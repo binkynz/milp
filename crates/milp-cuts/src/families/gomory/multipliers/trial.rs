@@ -35,7 +35,6 @@ pub(super) struct TrialInputs<'a> {
     pub(super) divisor: i128,
     pub(super) sign: i128,
     pub(super) joined_validity: validity::Validity,
-    pub(super) cand_limit: u64,
 }
 
 pub(super) fn search_best_k_cut(
@@ -44,14 +43,8 @@ pub(super) fn search_best_k_cut(
     meter: &mut gomory::GomoryMeter<'_>,
 ) -> gomory::DeriveOutcome {
     let mut best_cut: Option<cut::Cut> = None;
-    'k_loop: for k in [1_i128, -1_i128, 2_i128, -2_i128, 3_i128, -3_i128] {
-        if ctx.env.is_cancelled() {
-            return gomory::DeriveOutcome::Stopped;
-        }
-        if meter.work >= inp.cand_limit {
-            break;
-        }
-        if meter.is_expired() {
+    for k in [1_i128, -1_i128, 2_i128, -2_i128, 3_i128, -3_i128] {
+        if ctx.env.is_cancelled() || meter.is_expired() {
             return gomory::DeriveOutcome::Stopped;
         }
         if k.abs() > 1 && best_cut.is_some() {
@@ -86,13 +79,9 @@ pub(super) fn search_best_k_cut(
         for &(var, s_coeff, shift) in inp.shifted_terms {
             trial_pending = trial_pending.saturating_add(1);
             if trial_pending >= super::CHECK_STRIDE
-                && let Some(stop) =
-                    super::check_step(ctx, meter, &mut trial_pending, inp.cand_limit)
+                && super::check_step(ctx, meter, &mut trial_pending)
             {
-                if matches!(stop, gomory::DeriveOutcome::Stopped) {
-                    return stop;
-                }
-                break 'k_loop;
+                return gomory::DeriveOutcome::Stopped;
             }
             let Some(scaled) = s_coeff.checked_mul(k) else {
                 ok = false;
@@ -222,13 +211,9 @@ pub(super) fn search_best_k_cut(
         for vs in inp.vub_slacks {
             trial_pending = trial_pending.saturating_add(1);
             if trial_pending >= super::CHECK_STRIDE
-                && let Some(stop) =
-                    super::check_step(ctx, meter, &mut trial_pending, inp.cand_limit)
+                && super::check_step(ctx, meter, &mut trial_pending)
             {
-                if matches!(stop, gomory::DeriveOutcome::Stopped) {
-                    return stop;
-                }
-                break 'k_loop;
+                return gomory::DeriveOutcome::Stopped;
             }
             let Some(scaled_s) = (match vs.kind {
                 gomory_tableau::VarBoundKind::Vub => {
@@ -323,11 +308,8 @@ pub(super) fn search_best_k_cut(
         }
         meter.charge(trial_pending);
         trial_pending = 0;
-        if let Some(stop) = super::check_step(ctx, meter, &mut trial_pending, inp.cand_limit) {
-            if matches!(stop, gomory::DeriveOutcome::Stopped) {
-                return stop;
-            }
-            break 'k_loop;
+        if super::check_step(ctx, meter, &mut trial_pending) {
+            return gomory::DeriveOutcome::Stopped;
         }
         if rem_comp > 1 {
             let mut scaled_ok = true;
@@ -363,20 +345,13 @@ pub(super) fn search_best_k_cut(
         }
 
         // Slack-row expansion plus the sort-merge canonicalisation, and the premise lists that
-        // are built here and copied into the proof. Check the planning budget before charging
-        // so an already-found `best_cut` from an earlier `k` is preserved.
+        // are built here and copied into the proof.
         let merge_prem_ops = exact::merge_ops(x_terms.len()).saturating_add(util::sat_u64(
             local_row_premises.len().saturating_add(col_premises.len()),
         ));
-        if best_cut.is_some() && meter.work.saturating_add(merge_prem_ops) > inp.cand_limit {
-            break 'k_loop;
-        }
         meter.charge(merge_prem_ops);
-        if let Some(stop) = super::check_step(ctx, meter, &mut trial_pending, inp.cand_limit) {
-            if matches!(stop, gomory::DeriveOutcome::Stopped) {
-                return stop;
-            }
-            break 'k_loop;
+        if super::check_step(ctx, meter, &mut trial_pending) {
+            return gomory::DeriveOutcome::Stopped;
         }
         // Both branches keep denominator `divisor`: `unscale_rem_comp` either divides all four
         // arrays (`x_terms`, `rhs`, `col_premises`, `local_row_premises`) by `rem_comp` together
@@ -392,15 +367,9 @@ pub(super) fn search_best_k_cut(
             continue;
         };
         let finalize_ops = util::sat_u64(deriv.len());
-        if best_cut.is_some() && meter.work.saturating_add(finalize_ops) > inp.cand_limit {
-            break 'k_loop;
-        }
         meter.charge(finalize_ops);
-        if let Some(stop) = super::check_step(ctx, meter, &mut trial_pending, inp.cand_limit) {
-            if matches!(stop, gomory::DeriveOutcome::Stopped) {
-                return stop;
-            }
-            break 'k_loop;
+        if super::check_step(ctx, meter, &mut trial_pending) {
+            return gomory::DeriveOutcome::Stopped;
         }
         let all_int = deriv.all_integer(ctx.env.model.problem);
         if ctx.env.is_certified_vipr() && !all_int && inp.divisor > 1 {
@@ -472,26 +441,17 @@ pub(super) fn search_best_k_cut(
             if let Some(repaired) = repaired_opt {
                 cut_opt = Some(repaired);
             }
-            if let Some(stop) = super::check_step(ctx, meter, &mut trial_pending, inp.cand_limit) {
-                if matches!(stop, gomory::DeriveOutcome::Stopped) {
-                    return stop;
-                }
-                break 'k_loop;
+            if super::check_step(ctx, meter, &mut trial_pending) {
+                return gomory::DeriveOutcome::Stopped;
             }
         }
         if cut_opt
             .as_ref()
             .is_none_or(|c| c.dynamism().is_none_or(|d| d > ctx.limits.max_range))
         {
-            if best_cut.is_some() && meter.work.saturating_add(finalize_ops) > inp.cand_limit {
-                break 'k_loop;
-            }
             meter.charge(finalize_ops);
-            if let Some(stop) = super::check_step(ctx, meter, &mut trial_pending, inp.cand_limit) {
-                if matches!(stop, gomory::DeriveOutcome::Stopped) {
-                    return stop;
-                }
-                break 'k_loop;
+            if super::check_step(ctx, meter, &mut trial_pending) {
+                return gomory::DeriveOutcome::Stopped;
             }
             cut_opt = separate::finalize_cut_bounded_dynamism_with_fallback(
                 &deriv,

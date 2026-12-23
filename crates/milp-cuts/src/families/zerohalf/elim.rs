@@ -147,6 +147,8 @@ pub(super) fn eliminate_mod2(
         }
         let col_word = col_slot / 64;
         let col_bit = 1_u64 << (col_slot & 63);
+        *work =
+            work.saturating_add(u64::try_from(active_rows.len().div_ceil(8).max(1)).unwrap_or(1));
         hit_indices.clear();
         let mut pivot_pos: Option<usize> = None;
         for (idx, row) in active_rows.iter().enumerate() {

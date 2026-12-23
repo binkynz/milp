@@ -62,12 +62,20 @@ pub fn separate(
     let mut work = 0_u64;
     let mut shifts: BTreeMap<column::Id, (exact::Shift, f64)> = BTreeMap::new();
     let mut screened: Vec<ScreenedBase<'_>> = Vec::new();
+    let mut skipped_bases = 0_usize;
 
     for base in bases {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(Vec::new(), work);
         }
         if base.derivation.is_empty() || base.derivation.len() > max_base_len {
+            skipped_bases = skipped_bases.saturating_add(1);
+            if skipped_bases.is_multiple_of(8) {
+                work = work.saturating_add(1);
+            }
+            if work >= env.control.budget {
+                break;
+            }
             continue;
         }
         work = work.saturating_add(u64::try_from(base.derivation.len()).unwrap_or(0));
@@ -91,6 +99,12 @@ pub fn separate(
 
     let mut odd_deg: BTreeMap<column::Id, usize> = BTreeMap::new();
     for sb in &screened {
+        if env.is_cancelled() {
+            return separate::SeparationResult::cancelled(Vec::new(), work);
+        }
+        if work >= env.control.budget {
+            break;
+        }
         work = work.saturating_add(
             u64::try_from(sb.base.derivation.len().div_ceil(8).max(1)).unwrap_or(1),
         );
@@ -178,6 +192,12 @@ pub fn separate(
     let mut init_slacks: Vec<f64> = Vec::new();
 
     for sb in selected_bases {
+        if env.is_cancelled() {
+            return separate::SeparationResult::cancelled(Vec::new(), work);
+        }
+        if work >= env.control.budget {
+            break;
+        }
         work = work.saturating_add(
             u64::try_from(sb.base.derivation.len().div_ceil(8).max(1)).unwrap_or(1),
         );
@@ -532,5 +552,50 @@ mod tests {
             }
             other => panic!("expected CombinedProof, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pivot_search_scan_is_charged_even_without_pivots() {
+        let mut pb = builder::Builder::new();
+        let x0 = pb.add_binary().expect("x0");
+        let lvl = pb
+            .add_level(
+                objective::Sense::Minimize,
+                [(x0, 0)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+        let prob = pb.build().expect("prob");
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let stores = structure::Structure::new();
+        let point = [0.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), lvl),
+        );
+
+        let num_rows = 64_usize;
+        let num_cols = 4_usize;
+        let rows: Vec<zerohalf::ParityRow> = (0..num_rows)
+            .map(|r| zerohalf::ParityRow {
+                col_words: vec![0_u64],
+                base_words: vec![1_u64 << (r & 63)],
+                base_count: 1,
+                rhs_odd: false,
+                slack: 0.0,
+            })
+            .collect();
+        let init_slacks = vec![0.0_f64; num_rows];
+        let mut work = 0_u64;
+        let _ = zerohalf::elim::eliminate_mod2(&env, rows, &init_slacks, num_cols, 1, &mut work);
+        // 64 rows / 8 = 8 ops per column scanned, even when every column has zero hits.
+        let min_scan_work = u64::try_from(num_cols * (num_rows / 8)).expect("work");
+        assert!(
+            work >= min_scan_work,
+            "expected pivot search scan to charge >= {min_scan_work} ops, got {work}"
+        );
     }
 }

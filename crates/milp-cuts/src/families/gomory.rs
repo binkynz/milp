@@ -960,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn check_step_checks_cand_limit_before_frame_expiry() {
+    fn check_step_stops_on_frame_expiry() {
         use milp_core::clock;
 
         let mut b = builder::Builder::new();
@@ -1012,33 +1012,25 @@ mod tests {
         };
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let cut_rate = u64::from(clk.weights().rate(clock::CounterFamily::Cut)).max(1);
-        let cand_limit = 50_u64;
-        // Planning frame equals `cand_limit`: once `meter.work >= cand_limit`, `is_expired()` is
-        // also true, so `cand_limit` must win and return `NoCut` instead of `Stopped`.
-        let mut frame = clk.push_frame_sub_ticks(cand_limit.saturating_mul(cut_rate));
-        let mut meter = gomory::GomoryMeter::new(cand_limit, Some(frame.clock_mut()));
-        let mut pending = cand_limit;
-        let outcome = gomory::multipliers::check_step(&ctx, &mut meter, &mut pending, cand_limit);
-        assert!(meter.is_expired());
-        assert!(
-            matches!(outcome, Some(gomory::DeriveOutcome::NoCut)),
-            "expected cand_limit to return NoCut before frame expiry returns Stopped"
-        );
-        let _ = frame.finish();
-
-        // When `meter.work < cand_limit`, frame expiry must still return `Stopped`.
         let stop_at = 10_u64;
-        let mut stop_frame = clk.push_stop_frame_sub_ticks(stop_at.saturating_mul(cut_rate));
-        let mut stop_meter = gomory::GomoryMeter::new(cand_limit, Some(stop_frame.clock_mut()));
-        let mut stop_pending = stop_at;
-        let stop_outcome =
-            gomory::multipliers::check_step(&ctx, &mut stop_meter, &mut stop_pending, cand_limit);
-        assert!(stop_meter.is_expired());
-        assert!(
-            matches!(stop_outcome, Some(gomory::DeriveOutcome::Stopped)),
-            "expected StopFrame below cand_limit to return Stopped"
-        );
-        let _ = stop_frame.finish();
+        let mut frame = clk.push_stop_frame_sub_ticks(stop_at.saturating_mul(cut_rate));
+        let mut meter = gomory::GomoryMeter::new(100, Some(frame.clock_mut()));
+        let mut pending = stop_at - 1;
+        assert!(!gomory::multipliers::check_step(
+            &ctx,
+            &mut meter,
+            &mut pending
+        ));
+        assert_eq!(pending, 0);
+        assert!(!meter.is_expired());
+        pending = 1;
+        assert!(gomory::multipliers::check_step(
+            &ctx,
+            &mut meter,
+            &mut pending
+        ));
+        assert!(meter.is_expired());
+        let _ = frame.finish();
 
         // Verify the row fixture itself produces a valid cut when unbounded.
         let cut = gomory::separate_explicit_row(

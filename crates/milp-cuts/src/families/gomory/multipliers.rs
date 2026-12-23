@@ -29,21 +29,12 @@ pub(super) fn check_step(
     ctx: &gomory_tableau::GomoryContext<'_>,
     meter: &mut super::GomoryMeter<'_>,
     pending: &mut u64,
-    cand_limit: u64,
-) -> Option<super::DeriveOutcome> {
+) -> bool {
     if *pending > 0 {
         meter.charge(*pending);
         *pending = 0;
     }
-    if ctx.env.is_cancelled() {
-        Some(super::DeriveOutcome::Stopped)
-    } else if meter.work >= cand_limit {
-        Some(super::DeriveOutcome::NoCut)
-    } else if meter.is_expired() {
-        Some(super::DeriveOutcome::Stopped)
-    } else {
-        None
-    }
+    ctx.env.is_cancelled() || meter.is_expired()
 }
 
 pub(super) fn derive_gmi_cut_from_multipliers(
@@ -64,7 +55,6 @@ pub(super) fn derive_gmi_cut_from_multipliers(
     if !meter.fits_pass_budget(raw_terms) {
         return super::DeriveOutcome::SkippedBudget;
     }
-    let cand_limit = u64::MAX;
 
     let cfg = ctx.env.control.settings.gomory;
     let mut terms: BTreeMap<gomory_tableau::TableauVar, i128> = BTreeMap::new();
@@ -100,8 +90,8 @@ pub(super) fn derive_gmi_cut_from_multipliers(
         let mut merged_inputs = 0_usize;
         let mut charged_merge = 0_u64;
         for &(origin, mult) in &multipliers {
-            if let Some(stop) = check_step(ctx, meter, &mut pending, cand_limit) {
-                return Err(stop);
+            if check_step(ctx, meter, &mut pending) {
+                return Err(super::DeriveOutcome::Stopped);
             }
             let info = gomory_tableau::read_row_activity(ctx, origin)
                 .ok_or(super::DeriveOutcome::NoCut)?;
@@ -123,10 +113,8 @@ pub(super) fn derive_gmi_cut_from_multipliers(
                     )
                     .ok_or(super::DeriveOutcome::NoCut)?;
                 pending = pending.saturating_add(1);
-                if pending >= CHECK_STRIDE
-                    && let Some(stop) = check_step(ctx, meter, &mut pending, cand_limit)
-                {
-                    return Err(stop);
+                if pending >= CHECK_STRIDE && check_step(ctx, meter, &mut pending) {
+                    return Err(super::DeriveOutcome::Stopped);
                 }
             }
             let row_var = match origin {
@@ -150,8 +138,8 @@ pub(super) fn derive_gmi_cut_from_multipliers(
             pending = pending.saturating_add(next_merge.saturating_sub(charged_merge));
             charged_merge = next_merge;
         }
-        if let Some(stop) = check_step(ctx, meter, &mut pending, cand_limit) {
-            return Err(stop);
+        if check_step(ctx, meter, &mut pending) {
+            return Err(super::DeriveOutcome::Stopped);
         }
         Ok(())
     })();
@@ -186,10 +174,8 @@ pub(super) fn derive_gmi_cut_from_multipliers(
                 gomory_tableau::TableauVar::Column(_) | gomory_tableau::TableauVar::CutRow(_) => 0,
             };
             pending = pending.saturating_add(1_u64.saturating_add(util::sat_u64(row_extra)));
-            if pending >= CHECK_STRIDE
-                && let Some(stop) = check_step(ctx, meter, &mut pending, cand_limit)
-            {
-                return Err(stop);
+            if pending >= CHECK_STRIDE && check_step(ctx, meter, &mut pending) {
+                return Err(super::DeriveOutcome::Stopped);
             }
             let signed_coeff = coeff.checked_mul(sign).ok_or(super::DeriveOutcome::NoCut)?;
             let shift_choice = gomory_tableau::determine_var_shift(
@@ -233,8 +219,8 @@ pub(super) fn derive_gmi_cut_from_multipliers(
                 }
             }
         }
-        if let Some(stop) = check_step(ctx, meter, &mut pending, cand_limit) {
-            return Err(stop);
+        if check_step(ctx, meter, &mut pending) {
+            return Err(super::DeriveOutcome::Stopped);
         }
         Ok(())
     })();
@@ -287,7 +273,6 @@ pub(super) fn derive_gmi_cut_from_multipliers(
             divisor,
             sign,
             joined_validity,
-            cand_limit,
         },
         meter,
     )
