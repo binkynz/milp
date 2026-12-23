@@ -9,13 +9,13 @@ use milp_core::util;
 
 /// Sign-separated arbitrary-precision integer accumulator representing `pos - neg`.
 #[derive(Clone, Default)]
-pub(super) struct SplitAcc {
+pub(crate) struct SplitAcc {
     pos: Vec<u64>,
     neg: Vec<u64>,
 }
 
 impl SplitAcc {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             pos: Vec::new(),
             neg: Vec::new(),
@@ -23,14 +23,14 @@ impl SplitAcc {
     }
 
     #[inline]
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.pos.clear();
         self.neg.clear();
     }
 
     /// Accumulates `x * coeff` into `self` using fused `u64` multiply-add.
     #[inline]
-    pub(super) fn add_mul_bigint_i64(&mut self, x: &num_bigint::BigInt, coeff: i64) {
+    pub(crate) fn add_mul_bigint_i64(&mut self, x: &num_bigint::BigInt, coeff: i64) {
         if coeff == 0 || x.is_zero() {
             return;
         }
@@ -130,7 +130,7 @@ impl SplitAcc {
 
     /// Converts `pos - neg` into a canonical [`num_bigint::BigInt`] in a single allocation.
     #[must_use]
-    pub(super) fn to_bigint(&self) -> num_bigint::BigInt {
+    pub(crate) fn to_bigint(&self) -> num_bigint::BigInt {
         let (pos, neg) = (trim_slice(&self.pos), trim_slice(&self.neg));
         let (big, small, sign) = match cmp_limbs(pos, neg) {
             Ordering::Equal => return num_bigint::BigInt::zero(),

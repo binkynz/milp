@@ -1,6 +1,6 @@
 //! Exact `i128` fast-path and `BigInt` fallback primal feasibility verification.
 
-mod acc;
+pub(crate) mod acc;
 mod big;
 mod row;
 

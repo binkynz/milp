@@ -112,6 +112,9 @@ pub(crate) fn try_solve_presolved(
             ));
         }
         simplex_presolve::Outcome::Presolved(p) => p,
+        simplex_presolve::Outcome::Fault(fault) => {
+            return Err(crate::map_simplex_invariant_err(fault));
+        }
         _ => return Ok(PresolvedRun::Fallback { extra_pivots: 0 }),
     };
 

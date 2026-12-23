@@ -1,10 +1,11 @@
 //! Exact primal-dual basis reconstruction over `milp-exact` (`dixon` + `linear`).
 //!
-//! Solves `B x_B = b - A_N x_N` and `B^T y_N = c_B` via p-adic lifting with sparse Markowitz
-//! fallback, threading cooperative cancellation (`abort: Option<&clock::CancelToken>`) through
-//! both solvers.
+//! Solves `B x_B = b - A_N x_N` and `B^T y_N = c_B` by exact substitution over the triangular
+//! border of `B` and p-adic lifting of its core with sparse Markowitz fallback, threading
+//! cooperative cancellation (`abort: Option<&clock::CancelToken>`) through both.
 
 mod fallback;
+mod peel;
 #[cfg(test)]
 mod tests;
 
@@ -461,18 +462,8 @@ pub(crate) fn reconstruct_basis_deferred_with_limit(
         })
         .collect::<Option<Vec<_>>>()?;
 
-    let pair = linear::solve_pair_i64_scaled_with(
-        k,
-        &primal_rows,
-        &primal_rhs,
-        &dual_rhs,
-        linear::DixonPolicy::AlwaysFirst,
-        limit,
-        abort.map(clock::CancelToken::as_atomic),
-    )?;
-    let ((mut x_b_nums, mut x_den), (mut y_n_nums, mut y_den)) = pair.solution;
-    verify::normalize_positive_den(&mut x_b_nums, &mut x_den);
-    verify::normalize_positive_den(&mut y_n_nums, &mut y_den);
+    let ((x_b_nums, x_den), (y_n_nums, y_den)) =
+        peel::solve_pair(k, &primal_rows, &primal_rhs, &dual_rhs, limit, abort)?;
 
     // Check dual signs first without running `FixedDenomGcd` reduction.
     let duals = verify::dual::verify_duals_deferred(&ctx, &y_n_nums, &y_den)?;
