@@ -79,7 +79,10 @@ never internal refactors, threshold tuning, or private module reorganizations.
   Parallel tree epochs now settle at the work limit in canonical worker order (keeping only
   incumbents stamped within the remaining budget and reopening cut workers' nodes), and expired
   mixed-integer heuristic frames skip speculative LP completions while still certifying exact
-  all-integer candidates.
+  all-integer candidates. Sifting outer pricing now checks cancellation between batches and
+  refactorizes via direct polish when final duals exceed tolerance; the feasibility pump stops on
+  explicit work-cap truncation with a fixed `25%` completion reserve and adds L1 epigraph support
+  for half-bounded integers.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
