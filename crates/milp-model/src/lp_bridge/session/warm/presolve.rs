@@ -52,6 +52,15 @@ impl session::LpSession {
         let mut warm_frame = clock.push_frame_sub_ticks(warm_budget_sub);
         let orig_model = self.lowered.simplex_model.as_ref();
         let t_pre = warm_frame.clock_mut().spent_sub_ticks();
+        let not_settled = |clock: &mut clock::DetClock| {
+            let pre_spent = clock.spent_sub_ticks().saturating_sub(t_pre);
+            Ok(session::PresolveWarmOutcome {
+                applied_warm: false,
+                red_pivots: 0,
+                presolve_sub_ticks: pre_spent,
+                status: session::PresolveWarmStatus::NotSettled,
+            })
+        };
         let presolved = match simplex_presolve::presolve_with_clock(
             orig_model,
             simplex_presolve::PresolveConfig::default(),
@@ -59,18 +68,11 @@ impl session::LpSession {
             warm_frame.clock_mut(),
         ) {
             simplex_presolve::Outcome::Presolved(p) => p,
-            _ => {
-                let pre_spent = warm_frame
-                    .clock_mut()
-                    .spent_sub_ticks()
-                    .saturating_sub(t_pre);
-                return Ok(session::PresolveWarmOutcome {
-                    applied_warm: false,
-                    red_pivots: 0,
-                    presolve_sub_ticks: pre_spent,
-                    status: session::PresolveWarmStatus::NotSettled,
-                });
-            }
+            // Per `Outcome::Fault`'s contract, fall back to solving the unpresolved model.
+            simplex_presolve::Outcome::Fault(_)
+            | simplex_presolve::Outcome::Infeasible
+            | simplex_presolve::Outcome::Cancelled => return not_settled(warm_frame.clock_mut()),
+            _ => return not_settled(warm_frame.clock_mut()),
         };
         let pre_spent = warm_frame
             .clock_mut()
