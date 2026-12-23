@@ -280,14 +280,14 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
             );
         }
     };
-    if loaded.model().is_none() {
+    let Some(built) = loaded.model() else {
         let (nnz, max_col_nnz) = crate::raw_matrix_sparsity(&raw_model);
         let mut row =
             judge_trivial_infeasible(entry, &group, (rows, cols), &published_str, sense, started);
         row.id.nnz = Some(nnz);
         row.id.max_col_nnz = Some(max_col_nnz);
         return row;
-    }
+    };
 
     let (limits, work_budget_for_metrics) = if let Some(nodes) = req.node_limit {
         let mut limits = req.options.limits;
@@ -346,13 +346,11 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         last_event_work: 0,
     };
     let cancel = exec::CancelToken::new();
-    let timed = runner::run_with_timeout(req.timeout, &cancel, || {
-        match (req.ablation, loaded.model()) {
-            (Some(ablation), Some(built)) => {
-                built.solve_with_ablation(&opts, ablation, Some(&cancel), Some(&mut recorder))
-            }
-            _ => loaded.solve_with(&opts, &[], Some(&cancel), Some(&mut recorder)),
+    let timed = runner::run_with_timeout(req.timeout, &cancel, || match req.ablation {
+        Some(ablation) => {
+            built.solve_with_ablation(&opts, ablation, Some(&cancel), Some(&mut recorder))
         }
+        None => built.solve_with(&opts, &[], Some(&cancel), Some(&mut recorder)),
     });
     let timed_out = timed.outcome == runner::TimeoutOutcome::TimedOut;
 

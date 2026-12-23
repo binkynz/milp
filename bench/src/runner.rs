@@ -205,6 +205,11 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
             "--node-limit is not supported with --suite netlib".to_owned(),
         ));
     }
+    if args.exec.settings.is_some() && args.target.suite == crate::SuiteKind::Netlib {
+        return Err(crate::BenchError::InvalidArg(
+            "--settings is not supported with --suite netlib".to_owned(),
+        ));
+    }
     let workers = args.exec.workers.max(1);
     if args.exec.threads == 0 {
         return Err(crate::BenchError::InvalidArg(

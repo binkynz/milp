@@ -33,6 +33,8 @@ mod incumbent_events;
 mod lazy;
 #[path = "integration/lp.rs"]
 mod lp;
+#[path = "integration/lp_duals.rs"]
+mod lp_duals;
 #[cfg(feature = "mps")]
 #[path = "integration/mps.rs"]
 mod mps;

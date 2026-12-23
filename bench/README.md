@@ -24,8 +24,8 @@ cargo run --release -p milp-bench -- diff miplib-base.tsv miplib-cand.tsv --gate
 
 Key `run` flags: `--data <dir>`, `--netlib-data <dir>`, `--only`, `--workers <N>`, `--threads <M>`,
 `--budget <K>` (`441,706` work units/budget unit), `--raw-work-limit <W>`, `--node-limit <N>`,
-`--permutations <P>`, `--scale`, `--method dual|primal|sifting|auto`, `--settings <json>`,
-`--timeout <secs>`, `--phases-out <path>`, `--out <path>`.
+`--permutations <P>`, `--scale`, `--method dual|primal|sifting|auto`, `--settings <json>`
+(not with `--suite netlib`), `--timeout <secs>`, `--phases-out <path>`, `--out <path>`.
 
 ## Gates & Telemetry
 

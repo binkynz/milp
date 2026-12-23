@@ -218,6 +218,9 @@ impl LpOptions {
 
     /// Selects whether to report dual multipliers and reduced costs ([`LpDuals::Report`] or
     /// [`LpDuals::Skip`]).
+    ///
+    /// Prefer [`LpDuals::Skip`] when only primals and the objective are read: optimality is still
+    /// proven exactly, but neither vector is reduced to lowest terms.
     #[must_use]
     pub const fn with_duals(mut self, duals: LpDuals) -> Self {
         self.duals = duals;
@@ -328,12 +331,16 @@ impl LpSolution {
     }
 
     /// Returns the exact unscaled dual multiplier of `row` when solved to optimality.
+    ///
+    /// `None` under [`LpDuals::Skip`], or when [`LpPresolve`] settled the solve without the direct
+    /// simplex path.
     #[must_use]
     pub fn dual(&self, row: Row) -> Option<&exact::Rational> {
         self.duals.get(row.index())
     }
 
-    /// Returns the exact unscaled reduced cost of `var` when solved to optimality.
+    /// Returns the exact unscaled reduced cost of `var` when solved to optimality (`None` in the
+    /// same cases as [`LpSolution::dual`]).
     #[must_use]
     pub fn reduced_cost(&self, var: Var) -> Option<&exact::Rational> {
         self.reduced_costs.get(var.index())

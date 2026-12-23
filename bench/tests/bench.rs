@@ -1071,6 +1071,119 @@ fn settings_json_ablation_overrides_run_multilevel_exact() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Every permutation of a MIPLIB run solves under the `--settings` ablation, not only `#p0`.
+#[test]
+fn settings_json_ablation_applies_to_every_miplib_permutation() {
+    use std::io::Write as _;
+
+    let dir = temp_dir("miplib_perm_ablation");
+    let mut mps_text = String::from("NAME          PACK\nROWS\n N  OBJ\n");
+    for row in 0..4 {
+        mps_text.push_str(&format!(" L  R{row}\n"));
+    }
+    mps_text.push_str("COLUMNS\n    M1        'MARKER'                 'INTORG'\n");
+    for col in 0..18 {
+        mps_text.push_str(&format!("    X{col}  OBJ  -{}\n", 11 + (col * 7) % 19));
+        for row in 0..4 {
+            let weight = 5 + (col * (2 * row + 3) + row) % 17;
+            mps_text.push_str(&format!("    X{col}  R{row}  {weight}\n"));
+        }
+    }
+    mps_text.push_str("    M2        'MARKER'                 'INTEND'\nRHS\n");
+    for row in 0..4 {
+        mps_text.push_str(&format!("    RHS1  R{row}  {}\n", 61 + 2 * row));
+    }
+    mps_text.push_str("BOUNDS\n");
+    for col in 0..18 {
+        mps_text.push_str(&format!(" BV BND  X{col}\n"));
+    }
+    mps_text.push_str("ENDATA\n");
+
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(mps_text.as_bytes()).unwrap();
+    let gz = gz.finish().unwrap();
+    fs::write(dir.join("pack.mps.gz"), &gz).unwrap();
+    let digest = milp_bench::manifest::sha256_hex(&gz);
+    let manifest = dir.join("miplib.tsv");
+    fs::write(
+        &manifest,
+        format!("name\tsha256\tstatus\tvalue\tclass\tpanel\npack\t{digest}\tunkn\t-\tpure\t-\n"),
+    )
+    .unwrap();
+    let settings = dir.join("ablation.json");
+    let json = r#"{"ablation": {"disabled": ["cut:knapsack", "cut:mir", "cut:gomory",
+        "heur:feasibility_jump", "heur:rounding", "heur:shift"], "effort_per_mille": {}}}"#;
+    fs::write(&settings, json).unwrap();
+
+    let run = |out: &str, extra: &[&str]| {
+        let out = dir.join(out);
+        let mut args = vec![
+            "run",
+            "--suite",
+            "miplib",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--data",
+            dir.to_str().unwrap(),
+            "--raw-work-limit",
+            "2000000",
+            "--permutations",
+            "3",
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        let res = run_bench_cli(&args);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(res.status.success(), "stderr: {stderr}");
+        milp_bench::diff::read_tsv(&out).unwrap()
+    };
+    let plain = run("plain.tsv", &[]);
+    let repeat = run("repeat.tsv", &[]);
+    let ablated = run("ablated.tsv", &["--settings", settings.to_str().unwrap()]);
+    assert_eq!((plain.len(), repeat.len(), ablated.len()), (3, 3, 3));
+    for ((plain, repeat), ablated) in plain.iter().zip(&repeat).zip(&ablated) {
+        let name = &plain.id.instance;
+        assert_eq!(name, &ablated.id.instance);
+        assert_eq!(plain.outcome.status, "optimal", "{plain:?}");
+        assert_eq!(ablated.outcome.status, "optimal", "{ablated:?}");
+        assert_eq!(plain.outcome.objective, ablated.outcome.objective);
+        assert_eq!(plain.stats.work, repeat.stats.work, "{name} drifted");
+        assert_ne!(
+            plain.stats.work, ablated.stats.work,
+            "{name} ignored --settings"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn netlib_suite_rejects_settings_instead_of_ignoring_them() {
+    let dir = temp_dir("netlib_settings");
+    let settings = dir.join("settings.json");
+    fs::write(&settings, r#"{"presolve": "off"}"#).unwrap();
+    let res = run_bench_cli(&[
+        "run",
+        "--suite",
+        "netlib",
+        "--only",
+        "afiro",
+        "--data",
+        dir.to_str().unwrap(),
+        "--settings",
+        settings.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(!res.status.success());
+    assert!(
+        stderr.contains("--settings is not supported with --suite netlib"),
+        "unexpected stderr:\n{stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn legacy_29_col_baselines_and_31_col_sparsity_rows_round_trip() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

@@ -209,7 +209,8 @@ pub struct RunExecArgs {
     /// LP simplex algorithm selector for Netlib (`dual`, `primal`, `sifting`, or `auto`).
     #[arg(long, value_enum, default_value_t = MethodMode::Dual)]
     pub method: MethodMode,
-    /// Optional JSON settings file configuring solver options.
+    /// Optional JSON settings file configuring solver options (not supported with
+    /// `--suite netlib`).
     #[arg(long)]
     pub settings: Option<PathBuf>,
     /// Optional per-instance wall-clock timeout in seconds.
