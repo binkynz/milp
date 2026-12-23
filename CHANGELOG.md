@@ -34,9 +34,12 @@ never internal refactors, threshold tuning, or private module reorganizations.
   (`SimplexPolicy::race` disables it; `Session::set_execution` configures thread execution).
   Added `Session::with_method` (RAII guard) and `Session::apply_config`; a failed
   `Session::set_scaling` now preserves the previous scaling. Barrier solves use minimum-fill
-  ordering, 8-column dense kernels, and merged panels. Added opt-in `EarlyStart` on
-  `RaceBudget::early` (default `None`) for early barrier racing. Basis refactorization peels
-  column singletons directly into upper storage before loading any remaining active submatrix.
+  ordering, 8-column dense kernels, and merged panels. `Session::new` now initializes scaling,
+  state, basis, and engines lazily on first use (reporting any build fault on first use and every
+  subsequent solve). `RaceBudget::early` now defaults to `Some(EarlyStart::default())` for
+  cost-forecasted barrier head starts on dense-column LPs (with `EarlyStart::column_nonzeros`
+  replacing `EarlyStart::pace`). Basis refactorization peels column singletons directly into upper
+  storage before loading any remaining active submatrix.
 - **Exact LP/MIP session execution wiring (`milp-lp`, `milp-model`, `milp-search`):** Added
   `LpSession::set_execution`, `LpSession::race_report`, and `ExactLpSession::set_execution` with
   results independent of execution mode. Concurrent solves sharing one `ThreadPool` no longer
@@ -46,7 +49,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   `Options::execution` and skip unused dual reduction, and exact LP solves defer safe-bound
   evaluation until basis verification fails. Pre-LP primal search now runs only core rules before
   the opening LP, leaving set-cover, shift-and-propagate, and implication-graph fixing for the root
-  suite and omitting interval sweep prior to the root LP.
+  suite and omitting interval sweep prior to the root LP. Exact-basis polishing raised its
+  default per-rung pivot ceiling to `200_000` so simplex restart fallbacks complete on larger
+  LPs, and Gomory separation charges `DetClock` incrementally with abort-only stop-frame checks.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
