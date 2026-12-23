@@ -248,24 +248,27 @@ impl EngineBank {
     }
 
     /// Has every engine take its standing afresh from an iterate put back behind its back, whose
-    /// vertex `effective` reports as `confirmation`.
+    /// vertex `effective` reports as `confirmation`. Fails if that engine never ran.
     pub(super) fn stand_restored(
         &mut self,
         effective: session::ActiveEngine,
         confirmation: solve::solution::VertexConfirmation,
-    ) {
+    ) -> Result<(), session::InvariantError> {
         self.dual.mark_unweighed();
         self.invalidate_dual_from_peer();
         self.invalidate_primal_from_peer();
         self.invalidate_sifting_stage();
         match effective {
             session::ActiveEngine::Dual => self.dual.confirm_vertex(confirmation),
-            session::ActiveEngine::Primal | session::ActiveEngine::Sifting => {
-                if let Some(primal) = &mut self.primal {
-                    primal.confirm_vertex(confirmation);
-                }
-            }
+            session::ActiveEngine::Primal | session::ActiveEngine::Sifting => self
+                .primal
+                .as_deref_mut()
+                .ok_or(session::InvariantError {
+                    at: "engine::stand_restored",
+                })?
+                .confirm_vertex(confirmation),
         }
+        Ok(())
     }
 
     pub(super) fn vertex_confirmation(
@@ -396,7 +399,9 @@ impl EngineBank {
 
 #[cfg(test)]
 mod tests {
-    use crate::{primal, sifting};
+    use crate::model::{builder, fixture};
+    use crate::solve::solution;
+    use crate::{policy, primal, scale, session, sifting};
 
     impl super::EngineBank {
         pub(crate) fn primal(&self) -> Option<&primal::Primal> {
@@ -405,6 +410,34 @@ mod tests {
 
         pub(crate) fn sifting(&self) -> Option<&sifting::Sifting> {
             self.sifting.as_deref()
+        }
+    }
+
+    #[test]
+    fn an_optimum_of_an_engine_that_never_ran_is_not_put_back() {
+        let (builder, _) = builder::Builder::new()
+            .objective(fixture::terms([]))
+            .unwrap();
+        let scaling = scale::Scaling::new(&builder.build());
+        let settings = policy::SimplexPolicy::default();
+        let mut bank = super::EngineBank::new(&scaling, settings);
+        let doubted = solution::VertexConfirmation::Doubted;
+
+        bank.stand_restored(session::ActiveEngine::Dual, doubted)
+            .unwrap();
+        for engine in [
+            session::ActiveEngine::Primal,
+            session::ActiveEngine::Sifting,
+        ] {
+            assert!(bank.stand_restored(engine, doubted).is_err());
+        }
+        bank.primal_mut(&scaling, settings);
+        for engine in [
+            session::ActiveEngine::Primal,
+            session::ActiveEngine::Sifting,
+        ] {
+            bank.stand_restored(engine, doubted).unwrap();
+            assert_eq!(bank.vertex_confirmation(engine), doubted);
         }
     }
 }

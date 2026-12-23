@@ -7,15 +7,50 @@
 
 use milp_core::index::{self, Key as _};
 
-use crate::factor::arena::paired;
+use crate::factor::arena::{self, paired};
 use crate::{session, slot};
 
 // U's off-diagonal entries, by row and by position, and how many there are.
 #[derive(Debug, PartialEq)]
 pub(super) struct Entries {
-    rows: paired::Paired<slot::Row, slot::Position, f64>,
-    columns: paired::Paired<slot::Position, slot::Row, f64>,
+    rows: paired::Paired<slot::Row, RowEntry>,
+    columns: paired::Paired<slot::Position, ColumnEntry>,
     nonzeros: usize,
+}
+
+// An entry as its row holds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RowEntry {
+    pub(super) value: f64,
+    pub(super) position: slot::Position,
+}
+
+impl RowEntry {
+    fn filler() -> RowEntry {
+        RowEntry {
+            value: 0.0,
+            position: slot::Position::from_slot(0),
+        }
+    }
+}
+
+// An entry as its column holds it, with its row's rank, so that a walk marks the row without
+// looking the rank up. A row changes rank only once it is emptied, so no entry outlives its rank.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ColumnEntry {
+    pub(super) value: f64,
+    pub(super) row: slot::Row,
+    pub(super) rank: u32,
+}
+
+impl ColumnEntry {
+    fn filler() -> ColumnEntry {
+        ColumnEntry {
+            value: 0.0,
+            row: slot::Row::from_slot(0),
+            rank: 0,
+        }
+    }
 }
 
 impl Entries {
@@ -38,10 +73,8 @@ impl Entries {
         rows: &index::Vec<slot::Row, u32>,
         columns: &index::Vec<slot::Position, u32>,
     ) -> Result<(), session::InvariantError> {
-        self.rows
-            .lay_out(rows, (slot::Position::from_slot(0), 0.0))?;
-        self.columns
-            .lay_out(columns, (slot::Row::from_slot(0), 0.0))
+        self.rows.lay_out(rows, RowEntry::filler())?;
+        self.columns.lay_out(columns, ColumnEntry::filler())
     }
 
     pub(super) fn nonzeros(&self) -> usize {
@@ -49,23 +82,26 @@ impl Entries {
     }
 
     #[inline]
-    pub(super) fn row(&self, row: slot::Row) -> Option<(&[slot::Position], &[f64])> {
+    pub(super) fn row(&self, row: slot::Row) -> Option<&[RowEntry]> {
         self.rows.line(row)
     }
 
     #[inline]
-    pub(super) fn row_keys(&self, row: slot::Row) -> Option<&[slot::Position]> {
-        self.rows.keys(row)
-    }
-
-    #[inline]
-    pub(super) fn columns_view(&self) -> paired::LineView<'_, slot::Row, f64> {
+    pub(super) fn columns_view(&self) -> paired::LineView<'_, ColumnEntry> {
         self.columns.view()
     }
 
     #[inline]
-    pub(super) fn rows_view(&self) -> paired::LineView<'_, slot::Position, f64> {
+    pub(super) fn rows_view(&self) -> paired::LineView<'_, RowEntry> {
         self.rows.view()
+    }
+
+    pub(super) fn column_span(&self, position: slot::Position) -> Option<arena::Span> {
+        self.columns.span(position)
+    }
+
+    pub(super) fn column_compactions(&self) -> u32 {
+        self.columns.compactions()
     }
 
     pub(super) fn pack_columns(
@@ -73,20 +109,19 @@ impl Entries {
         order: impl Iterator<Item = slot::Position>,
     ) -> Result<(), session::InvariantError> {
         self.columns
-            .compact_ordered(order, (slot::Row::from_slot(0), 0.0), 2)
+            .compact_ordered(order, ColumnEntry::filler(), 2)
     }
 
     pub(super) fn pack_rows(
         &mut self,
         order: impl Iterator<Item = slot::Row>,
     ) -> Result<(), session::InvariantError> {
-        self.rows
-            .compact_ordered(order, (slot::Position::from_slot(0), 0.0), 2)
+        self.rows.compact_ordered(order, RowEntry::filler(), 2)
     }
 
     pub(super) fn push(
         &mut self,
-        row: slot::Row,
+        (row, rank): (slot::Row, u32),
         position: slot::Position,
         value: f64,
     ) -> Result<(), session::InvariantError> {
@@ -95,8 +130,10 @@ impl Entries {
         };
         let row_slot = self.rows.length(row).ok_or(missing)?;
         let col_slot = self.columns.length(position).ok_or(missing)?;
-        self.rows.push_twin(row, position, value, col_slot)?;
-        self.columns.push_twin(position, row, value, row_slot)?;
+        self.rows
+            .push_twin(row, RowEntry { value, position }, col_slot)?;
+        self.columns
+            .push_twin(position, ColumnEntry { value, row, rank }, row_slot)?;
         self.nonzeros += 1;
         Ok(())
     }
@@ -108,7 +145,7 @@ impl Entries {
         position: slot::Position,
         value: f64,
     ) -> Result<(), session::InvariantError> {
-        self.rows.fill(row, position, value)
+        self.rows.fill(row, RowEntry { value, position })
     }
 
     pub(super) fn staged(&self) -> bool {
@@ -117,7 +154,7 @@ impl Entries {
 
     pub(super) fn settle(
         &mut self,
-        row: slot::Row,
+        (row, rank): (slot::Row, u32),
         pivot: u32,
         mut visit: impl FnMut(slot::Position) -> Result<(), session::InvariantError>,
     ) -> Result<(), session::InvariantError> {
@@ -127,9 +164,9 @@ impl Entries {
         let columns = &mut self.columns;
         let kept = self
             .rows
-            .relink_without(row, pivot, |slot, position, value| {
+            .relink_without(row, pivot, |slot, RowEntry { value, position }| {
                 let twin = columns.length(position).ok_or(missing)?;
-                columns.push_twin(position, row, value, slot)?;
+                columns.push_twin(position, ColumnEntry { value, row, rank }, slot)?;
                 visit(position)?;
                 Ok(twin)
             })?;
@@ -152,10 +189,10 @@ impl Entries {
 
         let len = self.columns.length(position).ok_or(missing)? as usize;
         for slot in 0..len {
-            let (row, twin_in_row) = self.columns.key_twin_at(position, slot).ok_or(missing)?;
-            if let Some((moved_pos, moved_twin)) = self.rows.swap_remove_at(row, twin_in_row)? {
+            let (entry, twin_in_row) = self.columns.twinned_at(position, slot).ok_or(missing)?;
+            if let Some((moved, moved_twin)) = self.rows.swap_remove_at(entry.row, twin_in_row)? {
                 self.columns
-                    .set_twin_at(moved_pos, moved_twin, twin_in_row)?;
+                    .set_twin_at(moved.position, moved_twin, twin_in_row)?;
             }
         }
         self.nonzeros = self.nonzeros.checked_sub(len).ok_or(missing)?;
@@ -163,19 +200,24 @@ impl Entries {
         Ok(u64::try_from(len).unwrap_or(u64::MAX))
     }
 
-    pub(super) fn remove_row(&mut self, row: slot::Row) -> Result<u64, session::InvariantError> {
+    // Visits each column the row had an entry in with what is left of it.
+    pub(super) fn remove_row(
+        &mut self,
+        row: slot::Row,
+        mut shrunk: impl FnMut(slot::Position, arena::Span) -> Result<(), session::InvariantError>,
+    ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
             at: "entries::remove_row",
         };
 
         let len = self.rows.length(row).ok_or(missing)? as usize;
         for slot in 0..len {
-            let (position, twin_in_col) = self.rows.key_twin_at(row, slot).ok_or(missing)?;
-            if let Some((moved_row, moved_twin)) =
-                self.columns.swap_remove_at(position, twin_in_col)?
-            {
-                self.rows.set_twin_at(moved_row, moved_twin, twin_in_col)?;
+            let (entry, twin_in_col) = self.rows.twinned_at(row, slot).ok_or(missing)?;
+            let position = entry.position;
+            if let Some((moved, moved_twin)) = self.columns.swap_remove_at(position, twin_in_col)? {
+                self.rows.set_twin_at(moved.row, moved_twin, twin_in_col)?;
             }
+            shrunk(position, self.columns.span(position).ok_or(missing)?)?;
         }
         self.nonzeros = self.nonzeros.checked_sub(len).ok_or(missing)?;
         self.rows.clear(row)?;
@@ -264,12 +306,15 @@ impl Clone for Pivots {
     }
 }
 
-// One active pivot packed in rank order so solves read row, position, and diagonal together.
+// One active pivot packed in rank order so solves read row, position, diagonal, and where the
+// column's entries lie together. `column` is looked up by the first solve and kept up from then on,
+// in `Order::sequence` alone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RankPivot {
     pub(super) row: slot::Row,
     pub(super) position: slot::Position,
     pub(super) diagonal: f64,
+    pub(super) column: arena::Span,
 }
 
 impl RankPivot {
@@ -279,6 +324,7 @@ impl RankPivot {
             row: slot::Row::from_slot(u32::MAX),
             position: slot::Position::from_slot(u32::MAX),
             diagonal: 0.0,
+            column: arena::Span::default(),
         }
     }
 
@@ -399,6 +445,35 @@ impl Order {
         (!pivot.is_hole()).then_some(pivot)
     }
 
+    pub(super) fn hold_column(
+        &mut self,
+        rank: u32,
+        column: arena::Span,
+    ) -> Result<(), session::InvariantError> {
+        self.sequence
+            .get_mut(rank as usize)
+            .ok_or(session::InvariantError {
+                at: "order::hold_column",
+            })?
+            .column = column;
+        Ok(())
+    }
+
+    // Looks every pivot's column up afresh.
+    pub(super) fn hold_columns(
+        &mut self,
+        entries: &Entries,
+    ) -> Result<(), session::InvariantError> {
+        for pivot in self.sequence.iter_mut().filter(|pivot| !pivot.is_hole()) {
+            pivot.column = entries
+                .column_span(pivot.position)
+                .ok_or(session::InvariantError {
+                    at: "order::hold_columns",
+                })?;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub(super) fn rank(&self, row: slot::Row) -> Option<u32> {
         self.rank.get(row).copied()
@@ -428,6 +503,7 @@ impl Order {
             row,
             position,
             diagonal,
+            column: arena::Span::default(),
         };
 
         *self.rank.get_mut(row).ok_or(missing)? = rank;
@@ -493,10 +569,15 @@ impl Clone for Order {
 
 #[cfg(test)]
 mod tests {
-    use milp_core::index;
+    use milp_core::index::{self, Key as _};
 
     use crate::factor::arena::paired;
     use crate::{session, slot};
+
+    #[test]
+    fn a_column_entry_takes_a_quarter_of_a_cache_line() {
+        assert_eq!(size_of::<super::ColumnEntry>(), 16);
+    }
 
     impl super::Entries {
         pub(in crate::factor) fn twinned(
@@ -504,19 +585,27 @@ mod tests {
             row: slot::Row,
             position: slot::Position,
         ) -> [Vec<(usize, u64, u32)>; 2] {
-            fn line<I: index::Key, K: index::Key>(
-                lines: &paired::Paired<I, K, f64>,
+            fn line<I: index::Key, E: Copy>(
+                lines: &paired::Paired<I, E>,
                 at: I,
+                part: impl Fn(E) -> (usize, f64),
             ) -> Vec<(usize, u64, u32)> {
-                let (_, values) = lines.line(at).unwrap();
-                let twins = (0..).map_while(|slot| lines.key_twin_at(at, slot));
-                values
-                    .iter()
-                    .zip(twins)
-                    .map(|(value, (key, twin))| (key.slot(), value.to_bits(), twin))
+                (0..)
+                    .map_while(|slot| lines.twinned_at(at, slot))
+                    .map(|(entry, twin)| {
+                        let (key, value) = part(entry);
+                        (key, value.to_bits(), twin)
+                    })
                     .collect()
             }
-            [line(&self.rows, row), line(&self.columns, position)]
+            [
+                line(&self.rows, row, |entry| {
+                    (entry.position.slot(), entry.value)
+                }),
+                line(&self.columns, position, |entry| {
+                    (entry.row.slot(), entry.value)
+                }),
+            ]
         }
     }
 

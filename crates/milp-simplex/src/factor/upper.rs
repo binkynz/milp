@@ -79,7 +79,10 @@ impl Upper {
     }
 
     fn pack_columns_if_needed(&mut self) -> Result<(), session::InvariantError> {
-        if self.columns_packed == PackState::Unpacked && self.entries.nonzeros() >= 256 {
+        if self.columns_packed == PackState::Packed {
+            return Ok(());
+        }
+        if self.entries.nonzeros() >= 256 {
             self.order.ensure_dense();
             self.entries.pack_columns(
                 self.order
@@ -89,8 +92,9 @@ impl Upper {
                     .filter(|p| !p.is_hole())
                     .map(|p| p.position),
             )?;
-            self.columns_packed = PackState::Packed;
         }
+        self.order.hold_columns(&self.entries)?;
+        self.columns_packed = PackState::Packed;
         Ok(())
     }
 
@@ -129,7 +133,11 @@ impl Upper {
         position: slot::Position,
         value: f64,
     ) -> Result<(), session::InvariantError> {
-        self.entries.push(row, position, value)
+        let rank = self
+            .order
+            .rank(row)
+            .ok_or(session::InvariantError { at: "upper::push" })?;
+        self.entries.push((row, rank), position, value)
     }
 
     // Holds an entry in its row alone until the row is settled or unstaged.
@@ -156,10 +164,12 @@ impl Upper {
 
     // A staged entry's slot in its row, and its value.
     pub(crate) fn staged(&self, row: slot::Row, position: slot::Position) -> Option<(u32, f64)> {
-        let (positions, values) = self.entries.row(row)?;
-        let slot = positions.iter().position(|&entry| entry == position)?;
+        let entries = self.entries.row(row)?;
+        let (slot, entry) = (0..)
+            .zip(entries)
+            .find(|(_, entry)| entry.position == position)?;
 
-        Some((u32::try_from(slot).ok()?, *values.get(slot)?))
+        Some((slot, entry.value))
     }
 
     // Enters a staged row's entries into U, all but the pivot at `slot`, and visits their positions
@@ -170,7 +180,10 @@ impl Upper {
         slot: u32,
         visit: impl FnMut(slot::Position) -> Result<(), session::InvariantError>,
     ) -> Result<(), session::InvariantError> {
-        self.entries.settle(row, slot, visit)
+        let rank = self.order.rank(row).ok_or(session::InvariantError {
+            at: "upper::settle",
+        })?;
+        self.entries.settle((row, rank), slot, visit)
     }
 
     // Drops a staged row's entries.
@@ -195,6 +208,7 @@ impl Upper {
             at: "upper::replace",
         };
         let leaving = self.pivots.row(position).ok_or(missing)?;
+        let compactions = self.entries.column_compactions();
 
         let mut entries = self.entries.remove_column(position)?;
 
@@ -209,13 +223,12 @@ impl Upper {
             if row == leaving {
                 diagonal = value;
             } else if mag >= policy::ZERO || mag.is_nan() {
-                self.entries.push(row, position, value)?;
+                self.push(row, position, value)?;
             }
         }
 
-        if self.entries.row_keys(leaving).ok_or(missing)?.is_empty() {
-            let rank = self.order.move_to_end(leaving, position, diagonal)?;
-            self.pivots.set_rank(position, rank)?;
+        if self.entries.row(leaving).ok_or(missing)?.is_empty() {
+            self.move_to_end(leaving, position, diagonal, compactions)?;
             return Ok(Replaced {
                 diagonal,
                 spike: spike_norm,
@@ -252,8 +265,8 @@ impl Upper {
 
         let by_pos = self.pivots.by_position_slice();
         let (w_values, w_member, w_index) = work.sparse_parts_mut();
-        let (positions, values) = self.entries.row(leaving).ok_or(missing)?;
-        for (&after, &value) in positions.iter().zip(values) {
+        for entry in self.entries.row(leaving).ok_or(missing)? {
+            let (after, value) = (entry.position, entry.value);
             entries = entries.saturating_add(1);
             let slot = after.slot();
             if let Some(dst) = w_values.get_mut(slot) {
@@ -285,10 +298,11 @@ impl Upper {
 
             let multiplier = value / pivot.diagonal;
             etas.push(pivot.row, multiplier);
-            let (positions, values) = self.entries.row(pivot.row).ok_or(missing)?;
-            entries = entries.saturating_add(positions.len() as u64);
+            let line = self.entries.row(pivot.row).ok_or(missing)?;
+            entries = entries.saturating_add(line.len() as u64);
             let neg_mult = -multiplier;
-            for (&after, &entry) in positions.iter().zip(values) {
+            for held in line {
+                let (after, entry) = (held.position, held.value);
                 if after == position {
                     diagonal += neg_mult * entry;
                 } else {
@@ -316,15 +330,45 @@ impl Upper {
             self.pending = h.into_vec();
         }
 
-        entries = entries.saturating_add(self.entries.remove_row(leaving)?);
-        let rank = self.order.move_to_end(leaving, position, diagonal)?;
-        self.pivots.set_rank(position, rank)?;
+        let (pivots, order) = (&self.pivots, &mut self.order);
+        let removed = self.entries.remove_row(leaving, |after, column| {
+            let &(_, rank) = pivots
+                .by_position_slice()
+                .get(after.slot())
+                .ok_or(missing)?;
+            order.hold_column(rank, column)
+        })?;
+        entries = entries.saturating_add(removed);
+        self.move_to_end(leaving, position, diagonal, compactions)?;
 
         Ok(Replaced {
             diagonal,
             spike: spike_norm,
             entries,
         })
+    }
+
+    // Moves the replaced pivot to the end of the order, its new column with it, and looks every
+    // column up afresh if adding the spike moved them all.
+    fn move_to_end(
+        &mut self,
+        row: slot::Row,
+        position: slot::Position,
+        diagonal: f64,
+        compactions: u32,
+    ) -> Result<(), session::InvariantError> {
+        let rank = self.order.move_to_end(row, position, diagonal)?;
+        self.pivots.set_rank(position, rank)?;
+        if self.entries.column_compactions() != compactions {
+            return self.order.hold_columns(&self.entries);
+        }
+        let column = self
+            .entries
+            .column_span(position)
+            .ok_or(session::InvariantError {
+                at: "upper::move_to_end",
+            })?;
+        self.order.hold_column(rank, column)
     }
 }
 
@@ -362,7 +406,7 @@ mod tests {
     use milp_core::index::Key as _;
 
     use crate::factor::route::{self, queue};
-    use crate::factor::tests;
+    use crate::factor::{eta, tests};
     use crate::sparse::scattered;
     use crate::{session, slot};
 
@@ -386,6 +430,20 @@ mod tests {
                 .collect()
         }
 
+        // Whether every pivot holds its column's place, and every column entry its row's rank.
+        fn holds_columns(&self) -> bool {
+            self.order.pivots().all(|pivot| {
+                let span = self.entries.column_span(pivot.position);
+                let column = self.entries.columns_view().at(pivot.column);
+                span == Some(pivot.column)
+                    && column.is_some_and(|column| {
+                        column
+                            .iter()
+                            .all(|entry| self.order.rank(entry.row) == Some(entry.rank))
+                    })
+            })
+        }
+
         // Scales the last row's pivot, so solves through it come out wrong.
         pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), session::InvariantError> {
             let missing = session::InvariantError {
@@ -399,8 +457,6 @@ mod tests {
 
     #[test]
     fn replace_preserves_nan_in_spike_norm_and_off_diagonal_entries() {
-        use crate::factor::eta;
-
         let mut u = super::Upper::new();
         u.reset(2);
         let r0 = slot::Row::from_slot(0);
@@ -418,11 +474,11 @@ mod tests {
             .replace(p1, &spike, &mut work, &mut etas)
             .expect("replace");
         assert!(replaced.spike.is_nan(), "spike norm must preserve NaN");
-        let (cols, vals) = u.entries.row(r0).expect("row 0");
-        assert_eq!(cols, &[p1]);
-        assert_eq!(vals.len(), 1);
+        let row = u.entries.row(r0).expect("row 0");
+        assert_eq!(row.len(), 1);
         assert!(
-            vals.first().is_some_and(|v| v.is_nan()),
+            row.first()
+                .is_some_and(|entry| entry.position == p1 && entry.value.is_nan()),
             "off-diagonal NaN must be preserved in U"
         );
     }
@@ -534,7 +590,84 @@ mod tests {
         }
     }
 
+    // A spike this long outgrows what its column leaves behind each time it is moved, which compacts
+    // the table under it and moves the columns ahead of it, laid out here out of their order.
+    #[test]
+    fn a_spike_that_compacts_the_columns_leaves_each_pivot_its_place() {
+        let size = 1_200;
+        let mut upper = factor(size, &[(0, 3, 1.0), (1, 2, 1.0), (0, 1, 1.0)]);
+        let mut queue = queue::Queue::new();
+        solve(
+            &mut upper,
+            size,
+            &[(3, 1.0)],
+            route::Route::Walk,
+            &mut queue,
+        )
+        .expect("walk");
+        assert!(upper.holds_columns());
+
+        let before = upper.entries.column_compactions();
+        let spike: Vec<_> = (0..size)
+            .map(|row| (slot::Row::from_slot(row), 1.0))
+            .collect();
+        let mut work = scattered::Scattered::new(size);
+        let mut etas = eta::Etas::new();
+        upper
+            .replace(position(size - 1), &spike, &mut work, &mut etas)
+            .expect("replace");
+        assert_ne!(upper.entries.column_compactions(), before);
+        assert!(upper.holds_columns());
+    }
+
     proptest! {
+        // Spikes long and many enough to relocate columns, on both sides of the size a factor is
+        // packed from.
+        #[test]
+        fn updates_keep_what_a_walk_reads_beside_each_pivot(
+            size in prop::sample::select(vec![5_u32, 40, 90]),
+            entries in prop::collection::vec((any::<u32>(), any::<u32>(), 1_i32..4), 0..600),
+            updates in prop::collection::vec(
+                (any::<u32>(), prop::collection::vec((any::<u32>(), 1_i32..4), 0..90)),
+                1..60,
+            ),
+        ) {
+            let entries: BTreeMap<(u32, u32), f64> = entries
+                .into_iter()
+                .map(|(a, b, value)| ((a % size).min(b % size), (a % size).max(b % size), value))
+                .filter(|(row, column, _)| row < column)
+                .map(|(row, column, value)| ((row, column), 0.1 * f64::from(value)))
+                .collect();
+            let entries: Vec<_> = entries
+                .into_iter()
+                .map(|((row, column), value)| (row, column, value))
+                .collect();
+            let mut upper = factor(size, &entries);
+            let mut queue = queue::Queue::new();
+            let mut work = scattered::Scattered::new(size);
+            let mut etas = eta::Etas::new();
+            solve(&mut upper, size, &[(size - 1, 1.0)], route::Route::Walk, &mut queue)?;
+            prop_assert!(upper.holds_columns());
+
+            for (column, spike) in updates {
+                let column = position(column % size);
+                let leaving = upper.pivots.row(column).unwrap();
+                let mut spike: BTreeMap<slot::Row, f64> = spike
+                    .into_iter()
+                    .map(|(row, value)| (slot::Row::from_slot(row % size), 0.1 * f64::from(value)))
+                    .collect();
+                spike.insert(leaving, 4.0);
+                let spike: Vec<_> = spike.into_iter().collect();
+                upper.replace(column, &spike, &mut work, &mut etas)?;
+                prop_assert!(upper.holds_columns());
+            }
+            let rhs = [(0, 1.0), (size - 1, -3.0)];
+            let sparse = route::Route::Sweep(scattered::Mode::Sparse);
+            let walk = solve(&mut upper, size, &rhs, route::Route::Walk, &mut queue)?;
+            let sweep = solve(&mut upper, size, &rhs, sparse, &mut queue)?;
+            prop_assert_eq!(walk.0, sweep.0);
+        }
+
         // Sizes on both sides of a word and of the summary queue's threshold.
         #[test]
         fn a_walk_gives_the_bits_of_a_sweep(

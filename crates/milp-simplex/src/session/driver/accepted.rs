@@ -24,6 +24,9 @@ pub(in crate::session) struct Accepted {
 impl Accepted {
     /// Keeps the optimum `ctx` stands at in place of an earlier one, charging the copy to the
     /// solve. One under altered costs is none of the model's, and is not kept.
+    ///
+    /// The basis may already hold the strict tolerance the solve goes on under: taking it up moves
+    /// nothing else, and the policy's own are held beside it for `restore` to go back to.
     pub(super) fn keep(
         ctx: &mut engine::EngineCtx<'_>,
         confirmation: solution::VertexConfirmation,
@@ -66,7 +69,7 @@ impl Accepted {
         body.basis.relax();
         body.basis.recovery_mut().begin(body.state.partition());
         body.basis.owe_copied(copied);
-        body.engines.stand_restored(effective, self.confirmation);
+        body.engines.stand_restored(effective, self.confirmation)?;
         session.proofs.proof.forget(counters);
         session.proofs.proof.settle(counters);
         Ok(())

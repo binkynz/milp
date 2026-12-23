@@ -1,71 +1,83 @@
-//! Paired key/value line storage whose entries carry the slot of their twin in the crossing table.
+//! Line storage in pairs of crossing tables, whose entries know the slot of their twin in the other.
+//!
+//! What a solve reads of an entry lies side by side, because most lines hold a few entries and a
+//! solve visits them in no memory order: a short line then costs one cache line to reach. The
+//! twins, which only updates read, are kept apart.
 
 use milp_core::index;
 
 use crate::session;
 
-// Growable per-line paired key/value storage with spare slots and automatic compaction.
+// Growable per-line entry storage with spare slots and automatic compaction.
 #[derive(Debug, PartialEq)]
-pub(crate) struct Paired<I, K, V> {
+pub(crate) struct Paired<I, E> {
     spans: index::Vec<I, super::Span>,
     capacities: index::Vec<I, u32>,
-    keys: Vec<K>,
-    values: Vec<V>,
+    entries: Vec<E>,
     twins: Vec<u32>,
-    scratch_keys: Vec<K>,
-    scratch_values: Vec<V>,
+    scratch: Vec<E>,
     scratch_twins: Vec<u32>,
     reserved: usize,
+    compactions: u32,
 }
 
 // Borrowed slice view over a `Paired` arena for tight loops to hoist slice pointers out of
 // inner loops without re-chasing fields on `&Entries` or `&Upper`.
 #[derive(Clone, Copy)]
-pub(crate) struct LineView<'a, K, V> {
+pub(crate) struct LineView<'a, E> {
     spans: &'a [super::Span],
-    keys: &'a [K],
-    values: &'a [V],
+    entries: &'a [E],
 }
 
-impl<'a, K, V> LineView<'a, K, V> {
+impl<'a, E> LineView<'a, E> {
+    // The line a span held elsewhere marks out.
     #[inline]
-    pub(crate) fn line(&self, slot: usize) -> Option<(&'a [K], &'a [V])> {
-        let span = self.spans.get(slot)?;
+    pub(crate) fn at(&self, span: super::Span) -> Option<&'a [E]> {
         let begin = span.start as usize;
-        let end = begin + span.length as usize;
-        Some((self.keys.get(begin..end)?, self.values.get(begin..end)?))
+        self.entries.get(begin..begin + span.length as usize)
+    }
+
+    #[inline]
+    pub(crate) fn line(&self, slot: usize) -> Option<&'a [E]> {
+        self.at(*self.spans.get(slot)?)
     }
 }
 
-impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
-    pub(crate) fn new() -> Paired<I, K, V> {
+impl<I: index::Key, E: Copy> Paired<I, E> {
+    pub(crate) fn new() -> Paired<I, E> {
         Paired {
             spans: index::Vec::new(),
             capacities: index::Vec::new(),
-            keys: Vec::new(),
-            values: Vec::new(),
+            entries: Vec::new(),
             twins: Vec::new(),
-            scratch_keys: Vec::new(),
-            scratch_values: Vec::new(),
+            scratch: Vec::new(),
             scratch_twins: Vec::new(),
             reserved: 0,
+            compactions: 0,
         }
     }
 
+    pub(crate) fn span(&self, line: I) -> Option<super::Span> {
+        self.spans.get(line).copied()
+    }
+
+    // How many times pushing has moved every line at once.
+    pub(crate) fn compactions(&self) -> u32 {
+        self.compactions
+    }
+
     #[inline]
-    pub(crate) fn view(&self) -> LineView<'_, K, V> {
+    pub(crate) fn view(&self) -> LineView<'_, E> {
         LineView {
             spans: self.spans.values(),
-            keys: &self.keys,
-            values: &self.values,
+            entries: &self.entries,
         }
     }
 
     pub(crate) fn reset(&mut self, lines: u32) {
         self.spans.fill(lines, super::Span::default());
         self.capacities.fill(lines, 0);
-        self.keys.clear();
-        self.values.clear();
+        self.entries.clear();
         self.twins.clear();
         self.reserved = 0;
     }
@@ -75,30 +87,21 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
     pub(crate) fn lay_out(
         &mut self,
         capacities: &index::Vec<I, u32>,
-        filler: (K, V),
+        filler: E,
     ) -> Result<(), session::InvariantError> {
         self.reserved = super::lay_out_spans(&mut self.spans, &mut self.capacities, capacities)?;
-        self.keys.clear();
-        self.keys.resize(self.reserved, filler.0);
-        self.values.clear();
-        self.values.resize(self.reserved, filler.1);
+        self.entries.clear();
+        self.entries.resize(self.reserved, filler);
         self.twins.clear();
         self.twins.resize(self.reserved, 0);
         Ok(())
     }
 
     #[inline]
-    pub(crate) fn line(&self, line: I) -> Option<(&[K], &[V])> {
+    pub(crate) fn line(&self, line: I) -> Option<&[E]> {
         let (begin, end) = super::line_bounds(&self.spans, line)?;
 
-        Some((self.keys.get(begin..end)?, self.values.get(begin..end)?))
-    }
-
-    #[inline]
-    pub(crate) fn keys(&self, line: I) -> Option<&[K]> {
-        let (begin, end) = super::line_bounds(&self.spans, line)?;
-
-        self.keys.get(begin..end)
+        self.entries.get(begin..end)
     }
 
     pub(crate) fn length(&self, line: I) -> Option<u32> {
@@ -116,13 +119,13 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
     }
 
     #[inline]
-    pub(crate) fn key_twin_at(&self, line: I, slot: usize) -> Option<(K, u32)> {
+    pub(crate) fn twinned_at(&self, line: I, slot: usize) -> Option<(E, u32)> {
         let span = self.spans.get(line)?;
         if slot >= span.length as usize {
             return None;
         }
         let idx = span.start as usize + slot;
-        Some((*self.keys.get(idx)?, *self.twins.get(idx)?))
+        Some((*self.entries.get(idx)?, *self.twins.get(idx)?))
     }
 
     #[inline]
@@ -148,8 +151,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
     pub(crate) fn push_twin(
         &mut self,
         line: I,
-        key: K,
-        value: V,
+        entry: E,
         twin: u32,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError { at: "arena::push" };
@@ -157,17 +159,15 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         let span = self.spans.get_mut(line).ok_or(missing)?;
         if span.length < cap {
             let idx = span.start as usize + span.length as usize;
-            *self.keys.get_mut(idx).ok_or(missing)? = key;
-            *self.values.get_mut(idx).ok_or(missing)? = value;
+            *self.entries.get_mut(idx).ok_or(missing)? = entry;
             *self.twins.get_mut(idx).ok_or(missing)? = twin;
             span.length += 1;
             return Ok(());
         }
-        self.relocate(line, (key, value))?;
+        self.relocate(line, entry)?;
         let span = self.spans.get_mut(line).ok_or(missing)?;
         let idx = span.start as usize + span.length as usize;
-        *self.keys.get_mut(idx).ok_or(missing)? = key;
-        *self.values.get_mut(idx).ok_or(missing)? = value;
+        *self.entries.get_mut(idx).ok_or(missing)? = entry;
         *self.twins.get_mut(idx).ok_or(missing)? = twin;
         span.length += 1;
         Ok(())
@@ -176,17 +176,11 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
     // Appends an entry whose twin is not known yet to a line laid out with room for it; `filled`
     // checks the room afterwards, all lines at once.
     #[inline]
-    pub(crate) fn fill(
-        &mut self,
-        line: I,
-        key: K,
-        value: V,
-    ) -> Result<(), session::InvariantError> {
+    pub(crate) fn fill(&mut self, line: I, entry: E) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError { at: "arena::fill" };
         let span = self.spans.get_mut(line).ok_or(missing)?;
         let idx = span.start as usize + span.length as usize;
-        *self.keys.get_mut(idx).ok_or(missing)? = key;
-        *self.values.get_mut(idx).ok_or(missing)? = value;
+        *self.entries.get_mut(idx).ok_or(missing)? = entry;
         span.length += 1;
         Ok(())
     }
@@ -207,7 +201,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         &mut self,
         line: I,
         dropped: u32,
-        mut link: impl FnMut(u32, K, V) -> Result<u32, session::InvariantError>,
+        mut link: impl FnMut(u32, E) -> Result<u32, session::InvariantError>,
     ) -> Result<u32, session::InvariantError> {
         let missing = session::InvariantError {
             at: "arena::relink_without",
@@ -221,8 +215,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
             span.start as usize + span.length as usize,
         );
         span.length -= 1;
-        let keys = self.keys.get_mut(begin..end).ok_or(missing)?;
-        let values = self.values.get_mut(begin..end).ok_or(missing)?;
+        let entries = self.entries.get_mut(begin..end).ok_or(missing)?;
         let twins = self.twins.get_mut(begin..end).ok_or(missing)?;
 
         let mut kept = 0_u32;
@@ -230,14 +223,11 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
             if slot == dropped {
                 continue;
             }
-            let key = *keys.get(slot as usize).ok_or(missing)?;
-            let value = *values.get(slot as usize).ok_or(missing)?;
-            let to = kept as usize;
+            let entry = *entries.get(slot as usize).ok_or(missing)?;
             if kept != slot {
-                *keys.get_mut(to).ok_or(missing)? = key;
-                *values.get_mut(to).ok_or(missing)? = value;
+                *entries.get_mut(kept as usize).ok_or(missing)? = entry;
             }
-            *twins.get_mut(to).ok_or(missing)? = link(kept, key, value)?;
+            *twins.get_mut(kept as usize).ok_or(missing)? = link(kept, entry)?;
             kept += 1;
         }
         Ok(kept)
@@ -247,7 +237,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         &mut self,
         line: I,
         slot: u32,
-    ) -> Result<Option<(K, u32)>, session::InvariantError> {
+    ) -> Result<Option<(E, u32)>, session::InvariantError> {
         let missing = session::InvariantError {
             at: "arena::remove",
         };
@@ -263,42 +253,30 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         if idx == last {
             return Ok(None);
         }
-        self.keys
-            .get_mut(begin..begin + length)
-            .ok_or(missing)?
-            .swap(idx, last);
-        self.values
-            .get_mut(begin..begin + length)
-            .ok_or(missing)?
-            .swap(idx, last);
-        self.twins
-            .get_mut(begin..begin + length)
-            .ok_or(missing)?
-            .swap(idx, last);
-        let moved_key = *self.keys.get(begin + idx).ok_or(missing)?;
-        let moved_twin = *self.twins.get(begin + idx).ok_or(missing)?;
-        Ok(Some((moved_key, moved_twin)))
+        let moved = *self.entries.get(begin + last).ok_or(missing)?;
+        let twin = *self.twins.get(begin + last).ok_or(missing)?;
+        *self.entries.get_mut(begin + idx).ok_or(missing)? = moved;
+        *self.twins.get_mut(begin + idx).ok_or(missing)? = twin;
+        Ok(Some((moved, twin)))
     }
 
     #[cold]
     #[inline(never)]
-    fn relocate(&mut self, line: I, filler: (K, V)) -> Result<(), session::InvariantError> {
+    fn relocate(&mut self, line: I, filler: E) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "arena::relocate",
         };
         let old = *self.capacities.get(line).ok_or(missing)?;
         let capacity = super::next_capacity(old);
 
-        if self.keys.len() + capacity as usize > 2 * self.reserved + 1024 {
+        if self.entries.len() + capacity as usize > 2 * self.reserved + 1024 {
             self.compact(filler)?;
         }
 
         let (begin, end) = super::line_bounds(&self.spans, line).ok_or(missing)?;
-        let start = self.keys.len();
-        self.keys.extend_from_within(begin..end);
-        self.keys.resize(start + capacity as usize, filler.0);
-        self.values.extend_from_within(begin..end);
-        self.values.resize(start + capacity as usize, filler.1);
+        let start = self.entries.len();
+        self.entries.extend_from_within(begin..end);
+        self.entries.resize(start + capacity as usize, filler);
         self.twins.extend_from_within(begin..end);
         self.twins.resize(start + capacity as usize, 0);
 
@@ -313,15 +291,13 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         Ok(())
     }
 
-    fn compact(&mut self, filler: (K, V)) -> Result<(), session::InvariantError> {
+    fn compact(&mut self, filler: E) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "arena::compact",
         };
 
-        self.scratch_keys.clear();
-        self.scratch_keys.reserve(self.reserved);
-        self.scratch_values.clear();
-        self.scratch_values.reserve(self.reserved);
+        self.scratch.clear();
+        self.scratch.reserve(self.reserved);
         self.scratch_twins.clear();
         self.scratch_twins.reserve(self.reserved);
         for (span, &cap) in self
@@ -332,44 +308,40 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         {
             let begin = span.start as usize;
             let end = begin + span.length as usize;
-            let live_keys = self.keys.get(begin..end).ok_or(missing)?;
-            let live_values = self.values.get(begin..end).ok_or(missing)?;
-            let live_twins = self.twins.get(begin..end).ok_or(missing)?;
+            let live = self.entries.get(begin..end).ok_or(missing)?;
 
-            span.start = u32::try_from(self.scratch_keys.len()).map_err(|_| missing)?;
-            self.scratch_keys.extend_from_slice(live_keys);
-            self.scratch_values.extend_from_slice(live_values);
-            self.scratch_twins.extend_from_slice(live_twins);
+            span.start = u32::try_from(self.scratch.len()).map_err(|_| missing)?;
+            self.scratch.extend_from_slice(live);
+            self.scratch_twins
+                .extend_from_slice(self.twins.get(begin..end).ok_or(missing)?);
             let spare = cap.checked_sub(span.length).ok_or(missing)?;
-            let new_len = self.scratch_keys.len() + spare as usize;
-            self.scratch_keys.resize(new_len, filler.0);
-            self.scratch_values.resize(new_len, filler.1);
+            let new_len = self.scratch.len() + spare as usize;
+            self.scratch.resize(new_len, filler);
             self.scratch_twins.resize(new_len, 0);
         }
 
-        std::mem::swap(&mut self.keys, &mut self.scratch_keys);
-        std::mem::swap(&mut self.values, &mut self.scratch_values);
+        std::mem::swap(&mut self.entries, &mut self.scratch);
         std::mem::swap(&mut self.twins, &mut self.scratch_twins);
-        self.scratch_keys.clear();
-        self.scratch_values.clear();
+        self.scratch.clear();
         self.scratch_twins.clear();
-        self.reserved = self.keys.len();
+        self.reserved = self.entries.len();
+        self.compactions = self.compactions.wrapping_add(1);
         Ok(())
     }
 
-    // Packs lines contiguously in `order` so sequential sweeps stream keys and values from cache,
+    // Packs lines contiguously in `order` so sequential sweeps stream entries from cache,
     // leaving small spare capacity on non-empty lines so updates avoid immediate relocations.
     pub(crate) fn compact_ordered(
         &mut self,
         order: impl Iterator<Item = I>,
-        filler: (K, V),
+        filler: E,
         spare: u32,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "arena::compact_ordered",
         };
-        // Most lines hold a few entries, so the arrays are sized once and each line's three parts
-        // copied in one loop. Slots past a line's length are never read.
+        // Most lines hold a few entries, so the arena is sized once and each line copied in a loop.
+        // Slots past a line's length are never read.
         let live = self
             .spans
             .values()
@@ -379,8 +351,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
                 sum.checked_add(span.length.saturating_add(spare) as usize)
             })
             .ok_or(missing)?;
-        self.scratch_keys.resize(live, filler.0);
-        self.scratch_values.resize(live, filler.1);
+        self.scratch.resize(live, filler);
         self.scratch_twins.resize(live, 0);
         let mut new_reserved = 0_usize;
         for line in order {
@@ -395,35 +366,24 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
             let from = span.start as usize..span.start as usize + length as usize;
             let start = new_reserved;
             let to = start..start + length as usize;
-            let read = self
-                .keys
-                .get(from.clone())
-                .ok_or(missing)?
-                .iter()
-                .zip(self.values.get(from.clone()).ok_or(missing)?)
-                .zip(self.twins.get(from).ok_or(missing)?);
-            let write = self
-                .scratch_keys
-                .get_mut(to.clone())
-                .ok_or(missing)?
+            let read = self.entries.get(from.clone()).ok_or(missing)?;
+            let read = read.iter().zip(self.twins.get(from).ok_or(missing)?);
+            let write = self.scratch.get_mut(to.clone()).ok_or(missing)?;
+            let write = write
                 .iter_mut()
-                .zip(self.scratch_values.get_mut(to.clone()).ok_or(missing)?)
                 .zip(self.scratch_twins.get_mut(to).ok_or(missing)?);
-            for (((key, value), twin), ((&from_key, &from_value), &from_twin)) in write.zip(read) {
-                *key = from_key;
-                *value = from_value;
-                *twin = from_twin;
+            for ((entry, twin), (&live, &linked)) in write.zip(read) {
+                *entry = live;
+                *twin = linked;
             }
             span.start = u32::try_from(start).map_err(|_| missing)?;
             let cap = length.saturating_add(spare);
             *cap_slot = cap;
             new_reserved += cap as usize;
         }
-        std::mem::swap(&mut self.keys, &mut self.scratch_keys);
-        std::mem::swap(&mut self.values, &mut self.scratch_values);
+        std::mem::swap(&mut self.entries, &mut self.scratch);
         std::mem::swap(&mut self.twins, &mut self.scratch_twins);
-        self.scratch_keys.clear();
-        self.scratch_values.clear();
+        self.scratch.clear();
         self.scratch_twins.clear();
         self.reserved = new_reserved;
         Ok(())
@@ -431,31 +391,29 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
 }
 
 // Field by field, so that copying into an existing value reuses its buffers.
-impl<I, K: Clone, V: Clone> Clone for Paired<I, K, V> {
-    fn clone(&self) -> Paired<I, K, V> {
+impl<I, E: Clone> Clone for Paired<I, E> {
+    fn clone(&self) -> Paired<I, E> {
         Paired {
             spans: self.spans.clone(),
             capacities: self.capacities.clone(),
-            keys: self.keys.clone(),
-            values: self.values.clone(),
+            entries: self.entries.clone(),
             twins: self.twins.clone(),
-            scratch_keys: self.scratch_keys.clone(),
-            scratch_values: self.scratch_values.clone(),
+            scratch: self.scratch.clone(),
             scratch_twins: self.scratch_twins.clone(),
             reserved: self.reserved,
+            compactions: self.compactions,
         }
     }
 
-    fn clone_from(&mut self, source: &Paired<I, K, V>) {
+    fn clone_from(&mut self, source: &Paired<I, E>) {
         self.spans.clone_from(&source.spans);
         self.capacities.clone_from(&source.capacities);
-        self.keys.clone_from(&source.keys);
-        self.values.clone_from(&source.values);
+        self.entries.clone_from(&source.entries);
         self.twins.clone_from(&source.twins);
-        self.scratch_keys.clone_from(&source.scratch_keys);
-        self.scratch_values.clone_from(&source.scratch_values);
+        self.scratch.clone_from(&source.scratch);
         self.scratch_twins.clone_from(&source.scratch_twins);
         self.reserved = source.reserved;
+        self.compactions = source.compactions;
     }
 }
 
@@ -474,38 +432,37 @@ mod tests {
         }
         let mut paired = super::Paired::new();
         paired.reset(4);
-        paired.lay_out(&capacities, (0_u32, 0.0)).unwrap();
+        paired.lay_out(&capacities, 0_u32).unwrap();
         for (line, &count) in (0_u32..).zip(&pushed) {
             for turn in 0..count {
                 let key = 10 * line + turn;
                 paired
-                    .push_twin(slot::Row::from_slot(line), key, f64::from(key), key + 100)
+                    .push_twin(slot::Row::from_slot(line), key, key + 100)
                     .unwrap();
             }
         }
         // Packed twice, so the second run writes over buffers the first left behind.
         for order in [[2_u32, 0, 3, 1], [3, 1, 0, 2]] {
             paired
-                .compact_ordered(order.into_iter().map(slot::Row::from_slot), (0, 0.0), 2)
+                .compact_ordered(order.into_iter().map(slot::Row::from_slot), 0, 2)
                 .unwrap();
             for (line, &count) in (0_u32..).zip(&pushed) {
                 let row = slot::Row::from_slot(line);
-                let keys: Vec<u32> = (0..count).map(|turn| 10 * line + turn).collect();
-                let values: Vec<f64> = keys.iter().map(|&key| f64::from(key)).collect();
-                assert_eq!(paired.line(row), Some((keys.as_slice(), values.as_slice())));
-                for (slot, &key) in keys.iter().enumerate() {
-                    assert_eq!(paired.key_twin_at(row, slot), Some((key, key + 100)));
+                let entries: Vec<u32> = (0..count).map(|turn| 10 * line + turn).collect();
+                assert_eq!(paired.line(row), Some(entries.as_slice()));
+                for (slot, &entry) in entries.iter().enumerate() {
+                    assert_eq!(paired.twinned_at(row, slot), Some((entry, entry + 100)));
                 }
             }
         }
         for line in 0_u32..4 {
             for turn in 0..3 {
                 let row = slot::Row::from_slot(line);
-                paired.push_twin(row, 1_000 + turn, 0.0, 0).unwrap();
+                paired.push_twin(row, 1_000 + turn, 0).unwrap();
             }
             let row = slot::Row::from_slot(line);
             assert_eq!(
-                paired.keys(row).map(|keys| keys.len()),
+                paired.line(row).map(|entries| entries.len()),
                 pushed.get(line as usize).map(|&count| count as usize + 3)
             );
         }

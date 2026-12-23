@@ -9,7 +9,7 @@ use crate::session;
 const MINIMUM_CAPACITY: u32 = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Span {
+pub(super) struct Span {
     start: u32,
     length: u32,
 }

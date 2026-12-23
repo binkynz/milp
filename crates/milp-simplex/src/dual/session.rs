@@ -118,8 +118,6 @@ impl dual::Dual {
     ) -> Result<dual::StartOutcome, crate::session::InvariantError> {
         self.step.perturbation.stop();
         self.session.acceptance.begin();
-        self.session.strictness = self.session.strictness.resumed();
-        self.session.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         if doubt == sharpness::Doubt::Dual {
             self.session.acceptance.clean_next();
         }
@@ -138,6 +136,8 @@ impl dual::Dual {
             basis.refine_primals(scaling, state)?;
             basis.refine_duals(scaling, state)?;
         }
+        self.session.strictness = self.session.strictness.resumed();
+        self.session.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.telemetry.trace.rebase();
         Ok(dual::StartOutcome::Started)
     }
@@ -287,7 +287,11 @@ impl dual::Dual {
 
 #[cfg(test)]
 mod tests {
-    use crate::dual;
+    use milp_core::clock;
+
+    use crate::basis::{self, sharpness, verification};
+    use crate::solve::solution;
+    use crate::{counter, dual, policy};
 
     impl dual::Dual {
         pub(crate) fn spend_retry(&mut self) {
@@ -296,6 +300,47 @@ mod tests {
 
         pub(crate) fn debt(&self) -> crate::basis::work::Debt {
             self.session.debt
+        }
+    }
+
+    // A refactorisation cut short leaves the optimum's standing as it was; one that completes
+    // gives the vertex checks their retries back.
+    #[test]
+    fn sharpening_moves_on_from_an_optimum_only_once_it_is_factored() {
+        let (mut state, scaling) = dual::tests::covering();
+        let settings = policy::SimplexPolicy::default();
+        let mut basis = basis::Basis::new(&scaling, settings);
+        let mut engine = dual::Dual::new(&scaling, settings);
+        engine.session.strictness = verification::Strictness::Retreated;
+        engine.confirm_vertex(solution::VertexConfirmation::SteeredSurrogate);
+
+        let cancelled = clock::CancelToken::new();
+        cancelled.cancel();
+        for (cancel, outcome, strictness, confirmation) in [
+            (
+                Some(&cancelled),
+                dual::StartOutcome::Cancelled,
+                verification::Strictness::Retreated,
+                solution::VertexConfirmation::SteeredSurrogate,
+            ),
+            (
+                None,
+                dual::StartOutcome::Started,
+                verification::Strictness::Strict,
+                solution::VertexConfirmation::Confirmed,
+            ),
+        ] {
+            let started = engine
+                .sharpen(
+                    &mut basis,
+                    (&mut state, &scaling, &mut counter::Counters::default()),
+                    sharpness::Doubt::Dual,
+                    cancel,
+                )
+                .unwrap();
+            assert_eq!(started, outcome);
+            assert_eq!(engine.session.strictness, strictness);
+            assert_eq!(engine.vertex_confirmation(), confirmation);
         }
     }
 }
