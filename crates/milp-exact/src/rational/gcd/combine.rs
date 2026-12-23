@@ -313,8 +313,8 @@ fn fused_sub_mul_wide(args: &WideArgs<'_>, out: &mut [u64]) -> usize {
 /// signed high carry.
 ///
 /// Requires `x.len() == y.len() == out.len()` and `kx, ky < 2^63`. Keeping one row per loop lets
-/// both coefficients and all slice pointers stay in registers without spilling; unrolling by two
-/// hides multiply latency and keeps the loop less sensitive to instruction fetch alignment.
+/// both coefficients and all slice pointers stay in registers without spilling; unrolling by four
+/// hides multiply latency and keeps loop control overhead negligible.
 #[inline(never)]
 fn sub_mul_row(x: &[u64], y: &[u64], kx: u64, ky: u64, out: &mut [u64]) -> i64 {
     debug_assert_eq!(x.len(), y.len());
@@ -326,21 +326,27 @@ fn sub_mul_row(x: &[u64], y: &[u64], kx: u64, ky: u64, out: &mut [u64]) -> i64 {
     let kx_u = u128::from(kx);
     let ky_u = u128::from(ky);
     let mut carry = 0_i64;
-    let (x_chunks, x_rem) = x.as_chunks::<2>();
-    let (y_chunks, y_rem) = y.as_chunks::<2>();
-    let (out_chunks, out_rem) = out.as_chunks_mut::<2>();
-    for ((&[x0, x1], &[y0, y1]), [o0, o1]) in
+    let (x_chunks, x_rem) = x.as_chunks::<4>();
+    let (y_chunks, y_rem) = y.as_chunks::<4>();
+    let (out_chunks, out_rem) = out.as_chunks_mut::<4>();
+    for ((&[x0, x1, x2, x3], &[y0, y1, y2, y3]), [o0, o1, o2, o3]) in
         x_chunks.iter().zip(y_chunks).zip(out_chunks.iter_mut())
     {
         let d0 = (u128::from(x0) * kx_u) as i128 - (u128::from(y0) * ky_u) as i128;
         let d1 = (u128::from(x1) * kx_u) as i128 - (u128::from(y1) * ky_u) as i128;
+        let d2 = (u128::from(x2) * kx_u) as i128 - (u128::from(y2) * ky_u) as i128;
+        let d3 = (u128::from(x3) * kx_u) as i128 - (u128::from(y3) * ky_u) as i128;
         let a0 = d0 + i128::from(carry);
         *o0 = a0 as u64;
         let a1 = d1 + i128::from((a0 >> 64) as i64);
         *o1 = a1 as u64;
-        carry = (a1 >> 64) as i64;
+        let a2 = d2 + i128::from((a1 >> 64) as i64);
+        *o2 = a2 as u64;
+        let a3 = d3 + i128::from((a2 >> 64) as i64);
+        *o3 = a3 as u64;
+        carry = (a3 >> 64) as i64;
     }
-    if let (Some(&xi), Some(&yi), Some(dst)) = (x_rem.first(), y_rem.first(), out_rem.first_mut()) {
+    for ((&xi, &yi), dst) in x_rem.iter().zip(y_rem).zip(out_rem.iter_mut()) {
         let acc =
             (u128::from(xi) * kx_u) as i128 - (u128::from(yi) * ky_u) as i128 + i128::from(carry);
         *dst = acc as u64;

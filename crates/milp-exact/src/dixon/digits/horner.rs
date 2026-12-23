@@ -4,12 +4,15 @@
 //! `-1` holds `d`), so each step costs one subtract-and-scale per slot and no word products or
 //! divisions. Slots are carried back into `[0, 2^61)` every few steps.
 
+use num_traits::Zero as _;
+
 use super::modular;
 
 /// Largest digit run converted here; longer runs are split by the binary-splitting caller.
 pub(super) const LEAF: usize = 512;
 
 const SLOT_MASK: i128 = modular::MASK61 as i128;
+const STACK_SLOTS: usize = LEAF + 64;
 
 /// Steps between carries. A step maps slot bounds `M` to `(c + 1) M + 2^64` with
 /// `c + 1 <= 2^b`, `b = bit_len(c)`, and carried slots start below `2^61`, so after `60 / b`
@@ -24,43 +27,89 @@ pub(super) fn eval<P: modular::PrimeSpec>(digits: &[u64]) -> num_bigint::BigInt 
     const {
         assert!(P::COMPLEMENT < (1_u128 << 60));
     }
-    let c = P::COMPLEMENT as i128;
-    let interval = carry_interval(P::COMPLEMENT);
-    let mut slots: Vec<i128> = Vec::with_capacity(digits.len() + 2);
+    let Some(last_nz) = digits.iter().rposition(|&d| d != 0) else {
+        return num_bigint::BigInt::zero();
+    };
+    let trimmed = digits.get(..=last_nz).unwrap_or(digits);
+    debug_assert!(trimmed.len() <= LEAF);
+    let mut buf = [0_i128; STACK_SLOTS];
+    let used = if P::COMPLEMENT == 1 {
+        eval_mersenne(trimmed, &mut buf)
+    } else {
+        eval_general::<P>(trimmed, &mut buf)
+    };
+    pack_words(buf.get(..used).unwrap_or(&[]))
+}
+
+/// Evaluates `sum_i digits[i] * (2^61 - 1)^i` in a stack-allocated radix-`2^61` buffer with zero
+/// multiplies and lazy carries every 60 steps.
+fn eval_mersenne(digits: &[u64], buf: &mut [i128; STACK_SLOTS]) -> usize {
+    const CARRY_INTERVAL: usize = 60;
+    let mut used = 0_usize;
     let mut since_carry = 0_usize;
     for &digit in digits.iter().rev() {
-        if slots.is_empty() && digit == 0 {
-            continue;
-        }
         let mut prev = i128::from(digit);
-        for slot in &mut slots {
+        for slot in buf.iter_mut().take(used) {
+            let old = *slot;
+            *slot = prev - old;
+            prev = old;
+        }
+        if let Some(slot) = buf.get_mut(used) {
+            *slot = prev;
+            used += 1;
+        }
+        since_carry += 1;
+        if since_carry == CARRY_INTERVAL {
+            used = carry_slice(buf, used);
+            since_carry = 0;
+        }
+    }
+    carry_slice(buf, used)
+}
+
+fn eval_general<P: modular::PrimeSpec>(digits: &[u64], buf: &mut [i128; STACK_SLOTS]) -> usize {
+    let c = P::COMPLEMENT as i128;
+    let interval = carry_interval(P::COMPLEMENT);
+    let mut used = 0_usize;
+    let mut since_carry = 0_usize;
+    for &digit in digits.iter().rev() {
+        let mut prev = i128::from(digit);
+        for slot in buf.iter_mut().take(used) {
             let old = *slot;
             *slot = prev - c * old;
             prev = old;
         }
-        slots.push(prev);
+        if let Some(slot) = buf.get_mut(used) {
+            *slot = prev;
+            used += 1;
+        }
         since_carry += 1;
         if since_carry == interval {
-            carry_slots(&mut slots);
+            used = carry_slice(buf, used);
             since_carry = 0;
         }
     }
-    carry_slots(&mut slots);
-    pack_words(&slots)
+    carry_slice(buf, used)
 }
 
 // Every partial Horner value of non-negative digits is non-negative, so the final carry is too.
-fn carry_slots(slots: &mut Vec<i128>) {
+fn carry_slice(slots: &mut [i128], mut used: usize) -> usize {
     let mut carry = 0_i128;
-    for slot in slots.iter_mut() {
+    for slot in slots.iter_mut().take(used) {
         let val = *slot + carry;
         *slot = val & SLOT_MASK;
         carry = val >> modular::PRIME_BITS;
     }
     while carry > 0 {
-        slots.push(carry & SLOT_MASK);
-        carry >>= modular::PRIME_BITS;
+        if let Some(slot) = slots.get_mut(used) {
+            *slot = carry & SLOT_MASK;
+            used += 1;
+            carry >>= modular::PRIME_BITS;
+        } else {
+            break;
+        }
     }
+    used
 }
 
 fn pack_words(slots: &[i128]) -> num_bigint::BigInt {

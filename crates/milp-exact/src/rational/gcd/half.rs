@@ -15,8 +15,8 @@ mod tests;
 /// Remainders kept by each stage stay at or above `2^32`, so stage cofactors stay below `2^32`.
 const STAGE_STOP: u64 = 1_u64 << 32;
 
-/// Composed cofactors stay below `2^62`, as required by `combine::lehmer_combine_pair`.
-const COFACTOR_LIMIT: u64 = 1_u64 << 62;
+/// Composed cofactors stay below `2^63`, matching `combine::lehmer_combine_pair`.
+const COFACTOR_LIMIT: u64 = 1_u64 << 63;
 
 /// Runs exact Euclid on `u >= v`, keeping only steps whose remainder is at least `STAGE_STOP` and
 /// whose cofactors stay below `limit`.
@@ -90,8 +90,8 @@ fn apply_u128(m: super::LehmerMatrix, u: u128, v: u128) -> Option<(u128, u128)> 
     }
 }
 
-/// Computes a unimodular matrix with cofactors below `2^62` reducing `a >= b` (where `a` has
-/// `a_bits` significant bits) by about 57 bits, or `None` when `a_bits <= 128` or the leading
+/// Computes a unimodular matrix with cofactors below `2^63` reducing `a >= b` (where `a` has
+/// `a_bits` significant bits) by about 60.5 bits, or `None` when `a_bits <= 128` or the leading
 /// words admit no Euclid step above the half-word stop.
 pub(super) fn half_cofactors(a: &[u64], b: &[u64], a_bits: u64) -> Option<super::LehmerMatrix> {
     if a_bits <= 128 {
@@ -105,7 +105,7 @@ pub(super) fn half_cofactors(a: &[u64], b: &[u64], a_bits: u64) -> Option<super:
         return Some(m1);
     };
     // Exchanging the rows of `m1` keeps it unimodular and orders the reduced pair.
-    let (m1, nu, nv) = if nu < nv {
+    let (mut m, mut cu, mut cv) = if nu < nv {
         let swapped = super::LehmerMatrix {
             a: m1.c,
             b: m1.d,
@@ -117,12 +117,42 @@ pub(super) fn half_cofactors(a: &[u64], b: &[u64], a_bits: u64) -> Option<super:
     } else {
         (m1, nu, nv)
     };
-    // Bounding the second stage by `2^61 / max(m1)` keeps every composed entry
-    // `x2 * y1 + z2 * w1` below `2^62`.
-    let m1_max = m1.a.max(m1.b).max(m1.c).max(m1.d).max(1);
-    let sh = (128 - nu.leading_zeros()).saturating_sub(64);
-    let limit2 = (COFACTOR_LIMIT >> 1) / m1_max;
-    let composed = euclid_u64((nu >> sh) as u64, (nv >> sh) as u64, limit2)
-        .and_then(|m2| super::combine::compose_lehmer(m1, m2));
-    Some(composed.unwrap_or(m1))
+    // Pack up to 4 additional single-word Euclid stages while keeping every composed entry
+    // strictly below `2^63`. Applying `mc` directly to `(u, v)` avoids cumulative rounding drift.
+    for _ in 0..4 {
+        let sh = (128 - cu.leading_zeros()).saturating_sub(64);
+        if sh == 0 {
+            break;
+        }
+        let max_sum = m.a.saturating_add(m.c).max(m.b.saturating_add(m.d)).max(1);
+        let limit = (COFACTOR_LIMIT - 1) / max_sum;
+        if limit <= 1 {
+            break;
+        }
+        let Some(m2) = euclid_u64((cu >> sh) as u64, (cv >> sh) as u64, limit) else {
+            break;
+        };
+        let Some(mc) = super::combine::compose_lehmer(m, m2) else {
+            break;
+        };
+        let Some((nu2, nv2)) = apply_u128(mc, u, v) else {
+            break;
+        };
+        m = mc;
+        if nu2 < nv2 {
+            m = super::LehmerMatrix {
+                a: m.c,
+                b: m.d,
+                c: m.a,
+                d: m.b,
+                even: !m.even,
+            };
+            cu = nv2;
+            cv = nu2;
+        } else {
+            cu = nu2;
+            cv = nv2;
+        }
+    }
+    Some(m)
 }

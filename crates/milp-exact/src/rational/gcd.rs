@@ -1,12 +1,14 @@
 //! Multi-limb greatest common divisor using Lehmer reduction and recursive Half-GCD.
 //!
 //! Lehmer reduction follows Donald E. Knuth (1997), *The Art of Computer Programming*, Volume 2:
-//! Seminumerical Algorithms, 3rd edition, Section 4.5.2. Plain GCD takes `u64` cofactors `< 2^62`
+//! Seminumerical Algorithms, 3rd edition, Section 4.5.2. Plain GCD takes `u64` cofactors `< 2^63`
 //! from the sibling `half` module; bounded reductions certify each quotient on 127-bit (`u128`)
 //! leading approximations. For large operands, recursive Half-GCD lives in the sibling `hgcd`
 //! module.
 
+mod cached;
 mod combine;
+mod div_rem;
 mod exact_div;
 mod half;
 mod hgcd;
@@ -31,6 +33,7 @@ pub struct GcdScratch {
     b: Vec<u64>,
     na: Vec<u64>,
     nb: Vec<u64>,
+    div_rem: div_rem::DivRemScratch,
     hgcd: hgcd::HgcdScratch,
 }
 
@@ -43,6 +46,7 @@ impl GcdScratch {
             b: Vec::new(),
             na: Vec::new(),
             nb: Vec::new(),
+            div_rem: div_rem::DivRemScratch::new(),
             hgcd: hgcd::HgcdScratch::new(),
         }
     }
@@ -60,6 +64,7 @@ pub struct FixedDenomGcd {
     denom_odd_big: Option<num_bigint::BigUint>,
     scratch: GcdScratch,
     div_scratch: exact_div::ExactDivScratch,
+    cached_factor: Option<cached::CachedFactor>,
 }
 
 impl FixedDenomGcd {
@@ -90,25 +95,33 @@ impl FixedDenomGcd {
             denom_odd_big,
             scratch: GcdScratch::new(),
             div_scratch: exact_div::ExactDivScratch::new(),
+            cached_factor: None,
         }
     }
 
-    /// Computes exact `self.denom() / divisor` assuming `divisor > 0` divides `self.denom()`,
-    /// avoiding cloning the cached denominator.
+    /// Reduces `n_abs / self.denom()` to lowest terms `(rn_abs, rd_abs)` reusing and updating the
+    /// cached divisor hint when applicable.
     #[must_use]
-    pub(crate) fn exact_div_denom(&mut self, divisor: &num_bigint::BigUint) -> num_bigint::BigUint {
-        exact_div::exact_div_biguint(&self.denom_abs, divisor, &mut self.div_scratch)
-    }
-
-    /// Computes exact `dividend / divisor` assuming `divisor > 0` divides `dividend`, using
-    /// Hensel/Jebelean exact division with reusable limb scratch buffers.
-    #[must_use]
-    pub(crate) fn exact_div(
+    pub(crate) fn reduce_pair(
         &mut self,
-        dividend: &num_bigint::BigUint,
-        divisor: &num_bigint::BigUint,
-    ) -> num_bigint::BigUint {
-        exact_div::exact_div_biguint(dividend, divisor, &mut self.div_scratch)
+        n_abs: num_bigint::BigUint,
+    ) -> (num_bigint::BigUint, num_bigint::BigUint) {
+        if let Some(ref cf) = self.cached_factor
+            && let Some((rn, rd, next_cache)) =
+                cf.try_reduce_pair(&n_abs, &mut self.scratch, &mut self.div_scratch)
+        {
+            self.cached_factor = next_cache;
+            return (rn, rd);
+        }
+        let g = self.gcd_uncached(&n_abs);
+        if g.is_one() {
+            self.cached_factor = None;
+            return (n_abs, self.denom_abs.clone());
+        }
+        let rn = exact_div::exact_div_biguint(&n_abs, &g, &mut self.div_scratch);
+        let rd = exact_div::exact_div_biguint(&self.denom_abs, &g, &mut self.div_scratch);
+        self.cached_factor = cached::CachedFactor::from_factor_and_cofactor(g, rd.clone());
+        (rn, rd)
     }
 
     /// Returns coprime `(p, q)` with `0 < p, q < 2^62` if `numer / self.denom() == p / q` exactly,
@@ -127,6 +140,24 @@ impl FixedDenomGcd {
     /// Computes `gcd(value, denom)` reusing the cached odd representation and scratch workspace.
     #[must_use]
     pub fn gcd(&mut self, value: &num_bigint::BigUint) -> num_bigint::BigUint {
+        if let Some(ref cf) = self.cached_factor
+            && let Some((g, next_cache)) = cf.try_gcd(value, &mut self.scratch)
+        {
+            self.cached_factor = next_cache;
+            return g;
+        }
+        let g = self.gcd_uncached(value);
+        if g.bits() >= cached::MIN_CACHED_FACTOR_BITS && g != self.denom_abs {
+            let cofactor = exact_div::exact_div_biguint(&self.denom_abs, &g, &mut self.div_scratch);
+            self.cached_factor =
+                cached::CachedFactor::from_factor_and_cofactor(g.clone(), cofactor);
+        } else {
+            self.cached_factor = None;
+        }
+        g
+    }
+
+    fn gcd_uncached(&mut self, value: &num_bigint::BigUint) -> num_bigint::BigUint {
         if self.denom_abs.is_zero() {
             return value.clone();
         }
@@ -551,10 +582,10 @@ pub(super) fn gcd_odd_limbs_with_scratch(
         } else {
             let a_sl = scratch.a.get(..a_len).unwrap_or(&[]);
             let b_sl = scratch.b.get(..b_len).unwrap_or(&[]);
-            let rem = limbs_to_biguint(a_sl) % limbs_to_biguint(b_sl);
+            div_rem::rem_limbs_into(a_sl, b_sl, &mut scratch.na, &mut scratch.div_rem);
             mem::swap(&mut scratch.a, &mut scratch.b);
             a_len = b_len;
-            load_shifted_limbs(&rem, 0, &mut scratch.b);
+            mem::swap(&mut scratch.b, &mut scratch.na);
             b_len = scratch.b.len();
         }
         // Intentionally strip trailing zeros only when a full low 64-bit word is zero.

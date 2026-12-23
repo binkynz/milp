@@ -203,14 +203,7 @@ impl Rational {
             ));
         }
 
-        let g = fixed_gcd.gcd(&n_abs);
-        let (rn_abs, rd_abs) = if g.is_one() {
-            (n_abs, fixed_gcd.denom().clone())
-        } else {
-            let rn = fixed_gcd.exact_div(&n_abs, &g);
-            let rd = fixed_gcd.exact_div_denom(&g);
-            (rn, rd)
-        };
+        let (rn_abs, rd_abs) = fixed_gcd.reduce_pair(n_abs);
         Ok(finish_already_reduced_bigint_parts(
             rn_abs, rd_abs, negative,
         ))
