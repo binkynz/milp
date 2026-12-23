@@ -62,7 +62,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   infeasibility rays fall back to small-denominator rounding under exact verification. Bound
   certification now keeps planning allowances separate from outer stop frames so stop limits
   preempt work without altering planning decisions, and primal stall state resets cleanly across
-  phase handoffs.
+  phase handoffs. Dual ratio walks treat cancelled slopes within `16 * f64::EPSILON` as rounding,
+  and an uncertified ray on an updated factor triggers one refactorization before forbidding the
+  row. Discovery RENS plunges now use `DiveArm::BasisRoom` instead of repeating `Coefficient`.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
