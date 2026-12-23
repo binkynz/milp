@@ -39,6 +39,7 @@ mod sub_presolve;
 mod sub_solve;
 mod tie_passes;
 mod vipr_bridge;
+mod waves;
 mod worker_budget;
 
 pub use self::branch::BranchError;

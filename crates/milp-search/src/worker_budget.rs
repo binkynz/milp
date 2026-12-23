@@ -265,19 +265,15 @@ pub(crate) fn par_root_worker_planned_cap(role: search::RootTaskRole, spec: ParR
     }
 }
 
-/// Computes water-filled per-worker stop caps for a parallel root round in canonical `WorkerId`
-/// order, returning `None` when `global_rem` is unlimited.
-pub(crate) fn par_root_water_fill_stop_caps(
+/// Exact planned frame caps of one parallel root round in canonical `WorkerId` order.
+pub(crate) fn par_root_planned_caps(
     roles: &[search::RootTaskRole],
     spec: ParRootCapSpec,
-    global_rem: Option<u64>,
-) -> Option<Vec<u64>> {
-    global_rem?;
-    let planned: Vec<u64> = roles
+) -> Vec<u64> {
+    roles
         .iter()
         .map(|&role| par_root_worker_planned_cap(role, spec))
-        .collect();
-    water_fill_stop_caps(&planned, global_rem)
+        .collect()
 }
 
 /// Completion headroom granted to a single Stage-4 role.
@@ -657,7 +653,7 @@ mod tests {
             super::par_root_worker_planned_cap(search::RootTaskRole::DiveWorker, disabled),
             0
         );
-        let wf = super::par_root_water_fill_stop_caps(
+        let planned = super::par_root_planned_caps(
             &[
                 search::RootTaskRole::CutLoop,
                 search::RootTaskRole::AuxLp,
@@ -665,9 +661,9 @@ mod tests {
                 search::RootTaskRole::DiveWorker,
             ],
             disabled,
-            Some(wu(10_000)),
-        )
-        .expect("wf");
+        );
+        assert_eq!(planned, vec![wu(50_000), wu(4_000), 0, 0]);
+        let wf = super::water_fill_stop_caps(&planned, Some(wu(10_000))).expect("wf");
         assert_eq!(wf, vec![wu(6_000), wu(4_000), 0, 0]);
 
         // Stage-4 planned caps include completion headroom only when enabled and reserve verify

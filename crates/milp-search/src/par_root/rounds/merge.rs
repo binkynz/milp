@@ -1,0 +1,220 @@
+//! Canonical merge of one parallel root round, worker by worker in `WorkerId` order.
+
+use milp_core::clock;
+use milp_heur as heur;
+use milp_model::kernel::metrics;
+use milp_model::lp_bridge::{basis, session, verify};
+
+use crate::par_root::{self, steering};
+use crate::{self as search, commit, node_tasks, root_tasks, waves};
+
+/// Live LP of the furthest `CutLoop` worker, carried across rounds.
+#[derive(Default)]
+pub(super) struct CutLoopCarry {
+    pub(super) advanced: bool,
+    pub(super) lp: Option<Box<session::LpSession>>,
+}
+
+/// Merges the workers of one round as if they had run one after the other, so every point and
+/// bound ahead of a stopped worker keeps the time stamp it has under a larger work limit.
+pub(super) struct RoundMerge<'a, 'r, 't> {
+    pub(super) req: &'a par_root::ParRootRequest<'r>,
+    pub(super) targets: &'a mut par_root::ParRootTargets<'t>,
+    pub(super) acc: &'a mut par_root::ParRootState,
+    pub(super) cut_loop: &'a mut CutLoopCarry,
+    pub(super) cut_loop_settled: bool,
+    pub(super) aux: Option<(basis::AuxSettlement, Option<verify::RawReducedCostBundle>)>,
+    pub(super) infeasible: bool,
+}
+
+impl RoundMerge<'_, '_, '_> {
+    /// Merges the next worker. A stopped worker still pays its work, but yields no events.
+    pub(super) fn absorb(&mut self, wout: root_tasks::RootTaskOutput) -> waves::WaveStep {
+        self.targets.global_clock.merge_deltas([wout.clock_delta]);
+        steering::add_metrics_delta(self.targets.delta, &wout.metrics_delta);
+        // Never poison tree LNS cooldowns with misses from unsettled par_root steering rounds,
+        // while still preserving CutoffJump outcomes, LNS hits, and sub-MIP cost samples.
+        let heur_delta = if wout.role == search::RootTaskRole::DiveWorker {
+            wout.artifacts.heur_delta.without_lns_misses()
+        } else {
+            wout.artifacts.heur_delta
+        };
+        self.targets.heur_scheduler.merge_delta(&heur_delta);
+        self.targets.heur_delta.merge(&heur_delta);
+
+        let live = !wout.stopped_by_stop_frame && self.within_budget();
+        if live {
+            self.adopt_candidates(wout.artifacts.candidates);
+        }
+
+        if !wout.artifacts.fixings.is_empty() {
+            // Best-effort parallel worker fixing merge (duplicates ignored).
+            let _ = self.targets.fixings.merge_fixings(&wout.artifacts.fixings);
+        }
+        for cut in wout.artifacts.separated_cuts {
+            // Best-effort cut pool hint; duplicate or full-pool rejections are non-fatal.
+            let _ = self.targets.cut_pool.insert(cut);
+        }
+
+        match wout.role {
+            search::RootTaskRole::CutLoop => {
+                self.adopt_cut_loop(wout.lp, live);
+                if self.infeasible {
+                    return waves::WaveStep::Stop;
+                }
+            }
+            search::RootTaskRole::AuxLp => {
+                if let Some(settlement) = wout.lp.aux_settlement
+                    && self.aux.is_none()
+                {
+                    self.aux = Some((settlement, wout.lp.reduced_costs));
+                }
+            }
+            search::RootTaskRole::DiveWorker => {}
+        }
+
+        waves::WaveStep::Continue(search::remaining_work_sub_ticks(
+            self.req.mip_policy,
+            self.targets.global_clock,
+        ))
+    }
+
+    fn within_budget(&self) -> bool {
+        matches!(
+            search::check_budget(
+                self.req.mip_policy,
+                self.targets.global_clock,
+                self.req.cancel
+            ),
+            clock::CheckOutcome::Continue
+        )
+    }
+
+    fn adopt_candidates(&mut self, candidates: Vec<heur::PrimalCandidate>) {
+        let ctx = self.req.ctx;
+        for cand in candidates {
+            let global_clock = &mut *self.targets.global_clock;
+            let cand_rem = search::remaining_work_sub_ticks(self.req.mip_policy, global_clock);
+            if cand_rem == Some(0) || clock::CancelToken::any_cancelled(self.req.cancel) {
+                break;
+            }
+            let det_clock = &mut *self.targets.det_clock;
+            let evaluated = search::with_optional_stop_frame(det_clock, cand_rem, |active_clk| {
+                node_tasks::incumbent_from_heur_candidate(
+                    node_tasks::HeurEvalInput {
+                        ctx,
+                        mip_policy: self.req.mip_policy,
+                        incumbent_bound: self
+                            .acc
+                            .best_incumbent
+                            .as_ref()
+                            .map(|b| &b.point.objective),
+                        held_limits: self.req.exact_held,
+                        found_at_node: 0,
+                        found_work_sub_ticks: global_clock.level_sub_ticks(),
+                        discovery: search::Discovery::new(
+                            heur::ExecutionStage::Root,
+                            metrics::Phase::RootHeuristics,
+                            global_clock.cumulative_sub_ticks(),
+                        ),
+                        cancel: self.req.cancel,
+                    },
+                    cand,
+                    active_clk,
+                )
+            });
+            let eval_clk = det_clock.take_delta();
+            let eval_sub = eval_clk.sub_ticks();
+            if eval_sub > 0 {
+                self.targets
+                    .delta
+                    .add_phase_sub_ticks(metrics::Phase::RootHeuristics, eval_sub);
+                global_clock.merge_deltas([eval_clk]);
+            }
+            if !self.within_budget() {
+                break;
+            }
+            if let Some(rec) = evaluated
+                && self
+                    .acc
+                    .best_incumbent
+                    .as_ref()
+                    .is_none_or(|prev| rec.point.objective < prev.point.objective)
+            {
+                commit::announce_incumbent(
+                    self.targets.observer,
+                    ctx.objective.active_level,
+                    &rec,
+                    self.targets.global_clock.cumulative_sub_ticks(),
+                );
+                search::adopt_incumbent(&mut self.acc.best_incumbent, rec);
+            }
+        }
+    }
+
+    fn adopt_cut_loop(&mut self, lp: root_tasks::RootLpResult, live: bool) {
+        let Some(out) = lp.lp_outcome else {
+            return;
+        };
+        let objective = &self.req.ctx.objective;
+        if let Some(sb) = steering::outcome_safe_bound(&out) {
+            let r = objective.bound_from_safe(sb.value());
+            if self.acc.best_safe_bound.as_ref().is_none_or(|old| r > *old) {
+                self.acc.best_safe_bound = Some(r);
+                if live
+                    && !matches!(
+                        out,
+                        session::LpOutcome::Unsolved {
+                            cause: milp_simplex::solve::Cause::Cancelled,
+                            ..
+                        }
+                    )
+                {
+                    search::report_dual_bound(
+                        self.targets.observer,
+                        objective.active_level,
+                        self.acc.best_safe_bound.as_ref(),
+                        self.acc.best_incumbent.as_ref().map(|i| &i.point.objective),
+                        self.targets.global_clock.cumulative_sub_ticks(),
+                    );
+                }
+            }
+        }
+        if matches!(out, session::LpOutcome::Infeasible { verified: true, .. }) {
+            self.infeasible = live;
+            return;
+        }
+
+        let is_terminal = steering::is_outcome_settled(&out);
+        if !is_terminal && self.cut_loop_settled {
+            return;
+        }
+        if lp.primals.is_some() {
+            if matches!(out, session::LpOutcome::Optimal { .. }) {
+                self.acc.settled_primals.clone_from(&lp.primals);
+            }
+            self.acc.steering_primals = lp.primals;
+        }
+        if lp.basis.is_some() {
+            self.acc.best_basis = lp.basis;
+            self.cut_loop.advanced = true;
+        }
+        if lp.lp_session.is_some() {
+            self.cut_loop.lp = lp.lp_session;
+            self.cut_loop.advanced = true;
+        }
+        if is_terminal
+            || !self
+                .acc
+                .last_lp_outcome
+                .as_ref()
+                .is_some_and(steering::is_outcome_settled)
+        {
+            self.acc.last_lp_outcome = Some(out);
+        }
+        if lp.reduced_costs.is_some() {
+            self.acc.best_reduced_costs = lp.reduced_costs;
+        }
+        self.cut_loop_settled |= is_terminal;
+    }
+}

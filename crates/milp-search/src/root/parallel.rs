@@ -13,7 +13,7 @@ use super::budgets;
 use super::heur_pass;
 use super::schedule;
 use crate::branch::state;
-use crate::{self as search, commit, node_tasks, worker_budget};
+use crate::{self as search, commit, node_tasks, waves, worker_budget};
 
 pub(super) struct Stage4WorkerOutput {
     pub(super) worker: clock::WorkerId,
@@ -408,12 +408,7 @@ pub(super) struct WaveBatch<T> {
     pub(super) all_ran: bool,
 }
 
-/// Runs `planned_caps.len()` indexed tasks in canonical waves whose stop caps follow
-/// [`worker_budget::next_wave_stop_caps`].
-///
-/// Whenever a worker stops at a wave stop cap strictly smaller than the serial remaining budget
-/// left by the unstopped prefix ahead of it, that stopped attempt (and every worker after it in
-/// the wave) is dropped and the worker is re-run alone with the exact remaining budget.
+/// Collects the outputs of one [`waves::run_waves`] batch, whose only cost is each worker's own.
 pub(super) fn run_stage4_waves<T, F>(
     execution: &exec::Execution,
     cancel: Option<&clock::CancelToken>,
@@ -426,82 +421,29 @@ where
     T: Send + 'static,
     F: Fn(clock::WorkerId, Option<u64>) -> Result<T, search::SearchError> + Send + Sync + 'static,
 {
-    let workers = planned_caps.len();
-    let mut sorted: Vec<T> = Vec::with_capacity(workers);
+    let mut outputs: Vec<T> = Vec::with_capacity(planned_caps.len());
     let mut wave_rem = global_rem;
-    let mut retry_lone = false;
-    let mut all_ran = true;
+    waves::run_waves(
+        waves::WaveSpec {
+            execution,
+            cancel,
+            planned_caps,
+            global_rem,
+        },
+        run_worker,
+        |w| {
+            let (wid, _, stopped) = info(w);
+            (wid, stopped)
+        },
+        |w| {
+            wave_rem = wave_rem.map(|rem| rem.saturating_sub(info(&w).1));
+            outputs.push(w);
+            Ok(waves::WaveStep::Continue(wave_rem))
+        },
+    )?;
+    let all_ran = outputs.len() == planned_caps.len();
 
-    while sorted.len() < workers {
-        let first = sorted.len();
-        let first_id = u16::try_from(first).unwrap_or(u16::MAX);
-        let wave = if retry_lone {
-            vec![wave_rem]
-        } else {
-            worker_budget::next_wave_stop_caps(
-                planned_caps.get(first..).unwrap_or_default(),
-                wave_rem,
-            )
-        };
-        retry_lone = false;
-        let run = Arc::clone(&run_worker);
-        let wave_caps = wave.clone();
-        let raw_res =
-            execution.execute_epoch(search::next_solve_id(execution), cancel, move |slot| {
-                let stop = wave_caps.get(slot.index()).copied()?;
-                Some(run(
-                    clock::WorkerId::new(slot.get().saturating_add(first_id)),
-                    stop,
-                ))
-            });
-        let mut outputs = match raw_res {
-            Ok(list) => list.into_iter().flatten().collect::<Result<Vec<_>, _>>()?,
-            Err(exec::ExecError::Cancelled { .. }) => Vec::new(),
-            Err(source) => return Err(search::SearchError::Exec { source }),
-        };
-        if outputs.is_empty() {
-            all_ran = false;
-            break;
-        }
-        outputs.sort_by_key(|w| info(w).0);
-        let mut stopped_truly = false;
-        for w in outputs {
-            let (wid, spent, stopped) = info(&w);
-            let stop_cap = wid
-                .index()
-                .checked_sub(first)
-                .and_then(|slot_idx| wave.get(slot_idx))
-                .copied()
-                .flatten();
-            if stopped
-                && let (Some(actual_rem), Some(cap)) = (wave_rem, stop_cap)
-                && actual_rem > cap
-            {
-                // Earlier workers finished below their planned caps, so this worker's wave stop
-                // cap was strictly smaller than the serial remaining budget. Drop this stopped
-                // attempt and re-run it alone with the exact remaining budget.
-                retry_lone = true;
-                break;
-            }
-            wave_rem = wave_rem.map(|rem| rem.saturating_sub(spent));
-            sorted.push(w);
-            if stopped || wave_rem == Some(0) {
-                stopped_truly = true;
-                break;
-            }
-        }
-        if stopped_truly {
-            if sorted.len() < workers {
-                all_ran = false;
-            }
-            break;
-        }
-    }
-
-    Ok(WaveBatch {
-        outputs: sorted,
-        all_ran,
-    })
+    Ok(WaveBatch { outputs, all_ran })
 }
 
 pub(super) fn delta_root_heur_spent(delta: &metrics::MetricsDelta) -> u64 {

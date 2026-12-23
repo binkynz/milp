@@ -556,10 +556,13 @@ fn run_restarted_root_preserves_stopped_and_suspended_under_par_root_worker_stop
         },
     )
     .expect("restarted root under tight 4-worker limit");
+    // A worker is stopped only once the workers ahead of it left too little work, so the round
+    // spends the limit up to one atomic operation.
+    let work = gclk.cumulative_sub_ticks();
+    let overshoot = clock::DetClock::work_units_to_sub_ticks(1_024);
     assert!(
-        gclk.cumulative_sub_ticks() < limit.sub_ticks(),
-        "expected per-worker stop below global limit ({} < {})",
-        gclk.cumulative_sub_ticks(),
+        (limit.sub_ticks()..limit.sub_ticks().saturating_add(overshoot)).contains(&work),
+        "expected a stop at the global limit ({work} vs {})",
         limit.sub_ticks()
     );
     assert!(

@@ -54,21 +54,12 @@ pub(crate) struct ParRootEnv {
     pub(crate) incumbent: Option<search::IncumbentRecord>,
     pub(crate) round_index: u32,
     pub(crate) worker_stage_budget_sub_ticks: u64,
-    pub(crate) worker_stop_sub_ticks: Option<Arc<[u64]>>,
     pub(crate) root_lp_sub_ticks: u64,
     pub(crate) heur_scheduler: Box<scheduler::HeurScheduler>,
 }
 
 impl ParRootEnv {
-    /// Per-worker outer stop cap allocated by water-filling across active workers in canonical
-    /// `WorkerId` order, ending each task's frame cleanly without entering its planning budget.
-    fn stop_cap(&self, worker_id: clock::WorkerId) -> Option<u64> {
-        self.worker_stop_sub_ticks
-            .as_deref()
-            .and_then(|caps| caps.get(worker_id.index()).copied())
-    }
-
-    fn cap_spec(&self, dive_setup_sub_ticks: u64) -> worker_budget::ParRootCapSpec {
+    pub(crate) fn cap_spec(&self, dive_setup_sub_ticks: u64) -> worker_budget::ParRootCapSpec {
         worker_budget::ParRootCapSpec {
             worker_stage_budget_sub_ticks: self.worker_stage_budget_sub_ticks,
             root_lp_sub_ticks: self.root_lp_sub_ticks,
@@ -83,10 +74,13 @@ impl ParRootEnv {
 }
 
 /// Executes the assigned [`search::RootTaskRole`] for `worker_id`, metering setup and solve cleanly.
+///
+/// `stop_cap` ends the task's frame without entering its planning budget.
 pub(crate) fn run_root_worker_task(
     worker_id: clock::WorkerId,
     role: search::RootTaskRole,
     env: &ParRootEnv,
+    stop_cap: Option<u64>,
     cancel: Option<&clock::CancelToken>,
 ) -> Result<RootTaskOutput, search::SearchError> {
     let mut clk = clock::DetClock::new(worker_id, env.mip_policy.execution.family_weights());
@@ -97,7 +91,6 @@ pub(crate) fn run_root_worker_task(
     match role {
         search::RootTaskRole::CutLoop => {
             let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec(0));
-            let stop_cap = env.stop_cap(worker_id);
             if stop_cap == Some(0) {
                 return Ok(RootTaskOutput {
                     worker_id,
@@ -182,7 +175,6 @@ pub(crate) fn run_root_worker_task(
         search::RootTaskRole::AuxLp => {
             // Meter auxiliary LP creation and solve strictly with DetClock frames without dimension blacklists.
             let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec(0));
-            let stop_cap = env.stop_cap(worker_id);
             if stop_cap == Some(0) {
                 return Ok(RootTaskOutput {
                     worker_id,
@@ -252,14 +244,14 @@ pub(crate) fn run_root_worker_task(
             })
         }
         search::RootTaskRole::DiveWorker => {
-            run_dive_worker_task(worker_id, env, cancel, clk, delta)
+            run_dive_worker_task((worker_id, stop_cap), env, cancel, clk, delta)
         }
     }
 }
 
 #[inline(never)]
 fn run_dive_worker_task(
-    worker_id: clock::WorkerId,
+    (worker_id, stop_cap): (clock::WorkerId, Option<u64>),
     env: &ParRootEnv,
     cancel: Option<&clock::CancelToken>,
     mut clk: clock::DetClock,
@@ -285,7 +277,6 @@ fn run_dive_worker_task(
             stopped_by_stop_frame: false,
         });
     }
-    let stop_cap = env.stop_cap(worker_id);
     if stop_cap == Some(0) {
         return Ok(RootTaskOutput {
             worker_id,
@@ -597,7 +588,6 @@ mod tests {
             incumbent,
             round_index: 0,
             worker_stage_budget_sub_ticks: policy::DetBudget::from_ticks(4_096).sub_ticks(),
-            worker_stop_sub_ticks: None,
             root_lp_sub_ticks: policy::DetBudget::from_ticks(16).sub_ticks(),
             heur_scheduler: Box::new(scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur)),
         };
@@ -605,6 +595,7 @@ mod tests {
             clock::WorkerId::new(worker),
             search::RootTaskRole::DiveWorker,
             &env,
+            None,
             None,
         )
         .expect("dive worker")

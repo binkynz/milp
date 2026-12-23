@@ -197,6 +197,7 @@ mod tests {
     use milp_core::problem::{builder, constraint, objective};
     use milp_core::{clock, domain, exec};
     use milp_cuts::pool;
+    use milp_exact::number;
     use milp_heur::{self as heur, scheduler};
     use milp_model::kernel::metrics;
     use milp_model::lp_bridge::{direct, session};
@@ -1166,6 +1167,161 @@ mod tests {
             rec_u.bounds.starts_with(&rec_2l.bounds)
                 && rec_u.incumbents.starts_with(&rec_2l.incumbents),
             "2*L events must be an exact prefix of unlimited events"
+        );
+    }
+
+    #[test]
+    fn par_root_round_keeps_points_ahead_of_a_stopped_worker_and_drops_the_rest() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Event {
+            Incumbent(number::Rational, u64),
+            Bound(u64),
+        }
+        #[derive(Default)]
+        struct Recorder(Vec<Event>);
+        impl search::SearchObserver for Recorder {
+            fn on_event(&mut self, event: &search::SearchEvent) {
+                match event {
+                    search::SearchEvent::IncumbentAccepted {
+                        objective,
+                        cumulative_sub_ticks,
+                        ..
+                    } => self
+                        .0
+                        .push(Event::Incumbent(objective.clone(), *cumulative_sub_ticks)),
+                    search::SearchEvent::DualBoundImproved {
+                        cumulative_sub_ticks,
+                        ..
+                    } => self.0.push(Event::Bound(*cumulative_sub_ticks)),
+                    _ => {}
+                }
+            }
+        }
+
+        // Odd-cycle vertex cover: the dive workers of one round find successively better covers.
+        let mut mb = builder::Builder::new();
+        let vars: Vec<_> = (0..31).map(|_| mb.add_binary().expect("bin")).collect();
+        for (i, &v) in vars.iter().enumerate() {
+            let next = vars.get((i + 1) % vars.len()).copied().expect("next");
+            mb.add_linear_domain(
+                vec![(v, 1), (next, 1)],
+                domain::Range::AtLeast(1),
+                constraint::Origin::Model(constraint::Tag::new(u32::try_from(i).expect("tag"))),
+            )
+            .expect("row");
+        }
+        mb.add_level(
+            objective::Sense::Minimize,
+            vars.iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i64::try_from(3 + (i * 5) % 11).expect("cost"))),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let bundle =
+            state::ProblemBundle::unreduced(Arc::new(mb.build().expect("prob"))).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let lowered =
+            Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("low"));
+        let execution = exec::Execution::Dedicated(exec::WorkerCount::new(4).expect("4"));
+
+        let run = |limit_sub: Option<u64>| {
+            let mut mip_policy = policy::MipPolicy::default();
+            mip_policy.search.par_root.initial_lp_before_spawn = policy::Switch::Off;
+            mip_policy.execution.workers = policy::WorkerCount::const_clamped(4);
+            mip_policy.execution.work_limit = limit_sub.map(policy::DetBudget::from_sub_ticks);
+            let weights = mip_policy.execution.family_weights();
+            let mut primary_lp =
+                session::LpSession::from_lowered(Arc::clone(&lowered), mip_policy.lp_bridge);
+            let mut global_clock = clock::GlobalClock::new(weights);
+            let mut delta = metrics::MetricsDelta::new();
+            let mut rec = Recorder::default();
+            let out = run_par_root(
+                super::ParRootRequest {
+                    ctx: &ctx,
+                    mip_policy: &mip_policy,
+                    execution: &execution,
+                    carried_incumbent: None,
+                    exact_held: &[],
+                    held_levels: milp_core::proof::HeldLevels::AllEarlier,
+                    cancel: None,
+                },
+                super::ParRootTargets {
+                    primary_lp: &mut primary_lp,
+                    cut_pool: &mut pool::CutPool::with_capacity(16),
+                    fixings: &mut reduced_costs::GlobalFixingTable::new(),
+                    global_clock: &mut global_clock,
+                    det_clock: &mut clock::DetClock::new(clock::WorkerId::MAIN, weights),
+                    delta: &mut delta,
+                    heur_scheduler: &mut scheduler::HeurScheduler::from_heur_policy(
+                        &mip_policy.heur,
+                    ),
+                    heur_delta: &mut scheduler::SchedulerDelta::new(),
+                    observer: &mut rec,
+                },
+            )
+            .expect("par_root");
+            let kept = match out {
+                super::ParRootOutcome::Stopped { incumbent, .. } => {
+                    Some(incumbent.map(|i| i.point.objective))
+                }
+                _ => None,
+            };
+            let work = global_clock.cumulative_sub_ticks();
+            assert_eq!(
+                work,
+                delta.phase_sub_ticks.iter().sum::<u64>(),
+                "phase work must match the clock at {limit_sub:?}"
+            );
+            (kept, work, rec.0)
+        };
+
+        let (stopped, total, all) = run(None);
+        assert!(stopped.is_none());
+        let stamps: Vec<u64> = all
+            .iter()
+            .filter_map(|e| match e {
+                Event::Incumbent(_, at) => Some(*at),
+                Event::Bound(_) => None,
+            })
+            .collect();
+        let first = stamps.first().copied().expect("a worker finds a point");
+        assert!(
+            stamps.last().is_some_and(|&last| last > first) && first < total,
+            "test needs points of two workers: {stamps:?} of {total}"
+        );
+
+        let (mut kept_before_stop, mut dropped_behind_stop) = (0_u32, 0_u32);
+        for step in 1..=48_u64 {
+            let limit = total.saturating_mul(step) / 48;
+            let (out_l, work_l, ev_l) = run(Some(limit));
+            let (_, _, ev_2l) = run(Some(limit.saturating_mul(2)));
+            assert!(
+                ev_2l.starts_with(&ev_l) && all.starts_with(&ev_2l),
+                "L={limit}: {ev_l:?} vs 2L {ev_2l:?} vs unlimited {all:?}"
+            );
+            if let Some(best) = out_l {
+                let last = ev_l.iter().rev().find_map(|e| match e {
+                    Event::Incumbent(obj, _) => Some(obj.clone()),
+                    Event::Bound(_) => None,
+                });
+                assert_eq!(best, last, "L={limit}");
+                // Everything stamped inside the limit is kept; nothing behind the stop is.
+                let due = stamps.iter().filter(|&&at| at < limit).count();
+                let got = ev_l
+                    .iter()
+                    .filter(|e| matches!(e, Event::Incumbent(..)))
+                    .count();
+                assert_eq!(got, due, "L={limit} spent {work_l}: {ev_l:?} of {all:?}");
+                kept_before_stop += u32::from(got > 0);
+                dropped_behind_stop += u32::from(got < stamps.len());
+            }
+        }
+        assert!(kept_before_stop > 0, "no limit kept a point before a stop");
+        assert!(
+            dropped_behind_stop > 0,
+            "no limit dropped a trailing worker"
         );
     }
 
