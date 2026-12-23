@@ -15,7 +15,7 @@ impl super::CutRound {
     /// `controller` yields and updates `controller` with per-family observations from the round.
     pub fn run_with_controller(
         &self,
-        input: super::CutRoundInput<'_>,
+        mut input: super::CutRoundInput<'_>,
         active_cuts: &[separate::ActiveCutSnapshot<'_>],
         tableau: Option<super::TableauInput<'_, '_>>,
         cut_pool: &mut pool::CutPool,
@@ -45,6 +45,11 @@ impl super::CutRound {
             };
         }
 
+        let round_cap = controller.tableau_support_cap(input.orig_nnz);
+        input.settings.gomory.support_cap = match (input.settings.gomory.support_cap, round_cap) {
+            (Some(user), Some(cap)) => Some(user.min(cap)),
+            (user, cap) => user.or(cap),
+        };
         let mut work_spent = 0_u64;
         let scan_rate = u64::from(clock.weights().rate(clock::CounterFamily::Scan)).max(1);
         let probe_sub_budget = if input.scope.lineage.is_some() {

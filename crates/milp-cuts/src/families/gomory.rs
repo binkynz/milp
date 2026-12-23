@@ -71,6 +71,23 @@ impl SupportBudgetPolicy {
     }
 }
 
+/// Largest cut support admitted: the base limit plus its smooth bonus, under the round's cap.
+fn support_limit(env: &separate::SeparationEnv<'_>) -> usize {
+    let cfg = env.control.settings.gomory;
+    let rows = env.model.problem.constraints().linear_count();
+    let cols = env.model.problem.columns().len();
+    let nnz_mult = usize::try_from(env.control.settings.policy.budget.nnz_mult.get()).unwrap_or(8);
+    let nnz_cap = rows.max(1).saturating_add(cols).saturating_mul(nnz_mult);
+    let smooth = cfg
+        .max_support
+        .as_usize()
+        .saturating_add(SupportBudgetPolicy::DEFAULT.bonus(rows, cols))
+        .min(nnz_cap);
+
+    cfg.support_cap
+        .map_or(smooth, |cap| smooth.min(cap.as_usize()))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CandidateRow {
     position_slot: u32,
@@ -363,19 +380,10 @@ pub(crate) fn separate_session_clocked(
         return separate::SeparationResult::completed(Vec::new(), meter.work);
     }
 
-    let max_support_cfg = cfg.max_support.as_usize();
-    let rows_cnt = env.model.problem.constraints().linear_count();
-    let cols_cnt = env.model.problem.columns().len();
-    let nnz_mult = usize::try_from(env.control.settings.policy.budget.nnz_mult.get()).unwrap_or(8);
-    let nnz_cap = rows_cnt
-        .max(1)
-        .saturating_add(cols_cnt)
-        .saturating_mul(nnz_mult);
-    let support_bonus = SupportBudgetPolicy::DEFAULT.bonus(rows_cnt, cols_cnt);
     let limits = gomory_tableau::GomoryLimits {
         away_rhs: crate::settings::ppm_to_f64(cfg.away_rhs),
         min_eff: cfg.min_efficacy.approximate(),
-        max_support: max_support_cfg.saturating_add(support_bonus).min(nnz_cap),
+        max_support: support_limit(env),
         max_range: u128::from(cfg.max_range),
     };
     let statuses = gomory_tableau::TableauStatuses {
@@ -460,19 +468,10 @@ pub fn separate_explicit_row(
         })
         .map(|ac| (ac.row_ref, ac.clone()))
         .collect();
-    let max_support_cfg = cfg.max_support.as_usize();
-    let rows_cnt = env.model.problem.constraints().linear_count();
-    let cols_cnt = env.model.problem.columns().len();
-    let nnz_mult = usize::try_from(env.control.settings.policy.budget.nnz_mult.get()).unwrap_or(8);
-    let nnz_cap = rows_cnt
-        .max(1)
-        .saturating_add(cols_cnt)
-        .saturating_mul(nnz_mult);
-    let support_bonus = SupportBudgetPolicy::DEFAULT.bonus(rows_cnt, cols_cnt);
     let limits = gomory_tableau::GomoryLimits {
         away_rhs: crate::settings::ppm_to_f64(cfg.away_rhs),
         min_eff: cfg.min_efficacy.approximate(),
-        max_support: max_support_cfg.saturating_add(support_bonus).min(nnz_cap),
+        max_support: support_limit(env),
         max_range: u128::from(cfg.max_range),
     };
     let statuses = gomory_tableau::TableauStatuses {

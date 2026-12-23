@@ -218,6 +218,8 @@ pub struct GomorySettings {
     pub max_support: policy::PositiveCount,
     /// Maximum coefficient dynamism ratio admitted.
     pub max_range: u64,
+    /// Ceiling on the smooth support limit, set per round by the cut-loop controller.
+    pub support_cap: Option<policy::PositiveCount>,
 }
 
 impl Default for GomorySettings {
@@ -233,6 +235,7 @@ impl Default for GomorySettings {
             min_efficacy: value::Value::ratio(1, 1_000_000).unwrap_or(value::Value::ZERO),
             max_support: policy::PositiveCount::const_new(1_000),
             max_range: 1_000_000,
+            support_cap: None,
         }
     }
 }
