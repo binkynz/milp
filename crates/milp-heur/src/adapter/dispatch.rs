@@ -34,6 +34,10 @@ pub(super) struct DispatchOutput {
 /// Share of a discovery `Rens` budget that first dives on the warm relaxation LP: a sub-MIP pays
 /// for a cold root LP before it can find a point, the dive only for warm re-solves.
 const PLUNGE_PER_MILLE: u64 = 750;
+/// Arm of that dive: columns with few locks and most room to their bounds first, each rounded to
+/// its lock-safe side. The root schedule dives `Coefficient` from the same relaxation, so the
+/// plunge takes another path.
+const PLUNGE_ARM: milp_model::kernel::dive::DiveArm = milp_model::kernel::dive::DiveArm::BasisRoom;
 
 struct DiveRuleSpec<'a> {
     arm: milp_model::kernel::dive::DiveArm,
@@ -395,7 +399,7 @@ pub(super) fn dispatch_rule(
                     let outcome = run_dive_rule(
                         input,
                         DiveRuleSpec {
-                            arm: milp_model::kernel::dive::DiveArm::Coefficient,
+                            arm: PLUNGE_ARM,
                             st,
                             lp_policy,
                             incumbent_f64: None,

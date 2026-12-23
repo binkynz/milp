@@ -778,6 +778,48 @@ mod tests {
     }
 
     #[test]
+    fn conflict_arm_rounds_half_up() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("bin");
+        b.add_linear(
+            [(x, 1_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let cur_trail = trail::Trail::from_model(&km);
+
+        for (value, side) in [
+            (0.25, domain::Side::Upper),
+            (0.5, domain::Side::Lower),
+            (0.75, domain::Side::Lower),
+        ] {
+            let choices = branch::collect_branch_candidates(
+                &branch::BranchScoreInput {
+                    km: &km,
+                    st: &st,
+                    arm: milp_model::kernel::dive::DiveArm::Conflict,
+                    cur_trail: &cur_trail,
+                    primal: &[value],
+                    root_point: None,
+                    incumbent: None,
+                    obj_coeffs: &[0.0],
+                    up_pc: &[1.0],
+                    down_pc: &[1.0],
+                    has_seeded_pseudocosts: false,
+                },
+                &mut vec![0],
+                &mut clk,
+            );
+            let sides: Vec<_> = choices.iter().map(|c| c.primary_side).collect();
+            assert_eq!(sides, [side], "x = {value}");
+        }
+    }
+
+    #[test]
     fn collect_branch_candidates_charges_scan_per_column_and_candidate_instead_of_polish() {
         let n = 64_usize;
         let mut b = problem::builder::Builder::new();

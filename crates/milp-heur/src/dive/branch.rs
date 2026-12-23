@@ -307,7 +307,8 @@ pub struct DiveArmContext<'a> {
     pub root_point: Option<&'a [f64]>,
     /// Optional incumbent primal vector for `Guided` and `Linesearch`.
     pub incumbent: Option<&'a [f64]>,
-    /// Optional `(up, down)` pseudocost estimates (used by `Pseudocost` and `Guided`).
+    /// Optional `(up, down)` pseudocost estimates. Without them `Pseudocost` assumes unit costs
+    /// `(1.0, 1.0)`, while `Guided` without an incumbent falls back to fractionality.
     pub pseudocosts: Option<(f64, f64)>,
     /// Whether `Conflict` breaks exact half-integrality ties upward (`>= 0.5` vs `> 0.5`).
     pub conflict_tie_up: bool,

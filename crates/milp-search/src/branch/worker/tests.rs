@@ -1091,6 +1091,62 @@ fn live_node_dive_prefix_determinism_under_l_and_2l_budgets() {
 }
 
 #[test]
+fn live_node_dive_conflict_arm_rounds_half_down() {
+    use crate::branch::{self, trail};
+
+    let mut mb = builder::Builder::new();
+    let x = mb.add_binary().unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x, 1)],
+        0,
+        objective::HoldRule::Exact,
+    )
+    .unwrap();
+    let bundle = state::ProblemBundle::unreduced(Arc::new(mb.build().unwrap())).unwrap();
+    let ctx = state::LevelContext::new(bundle, 0, None);
+    let spec = worker::NodeRunSpec {
+        ctx: &ctx,
+        global_fixings: &[],
+        incumbent_bound: None,
+        incumbent_rank: None,
+        held_limits: &[],
+        topology: worker::ExecutionTopology::SingleWorker,
+        tree_cuts_enabled: policy::Switch::Off,
+        metrics: None,
+        stop_sub_ticks: None,
+    };
+    let root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
+    let pc_table = branch::PseudocostTable::new();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+    for (value, side) in [
+        (0.25, domain::Side::Upper),
+        (0.5, domain::Side::Upper),
+        (0.75, domain::Side::Lower),
+    ] {
+        let mut choices = Vec::new();
+        super::live_dive_ops::fill_live_dive_choices(
+            &super::live_dive::LiveDiveChoiceContext {
+                spec: &spec,
+                branch_trail: &root_trail,
+                arm: milp_model::kernel::dive::DiveArm::Conflict,
+                primal: &[value],
+                root_point: None,
+                incumbent_f64: None,
+                pc_table: &pc_table,
+                obj_coeffs: &[1.0],
+            },
+            &mut vec![0],
+            &mut clk,
+            &mut choices,
+        );
+        let sides: Vec<_> = choices.iter().map(|c| c.primary_side).collect();
+        assert_eq!(sides, [side], "x = {value}");
+    }
+}
+
+#[test]
 fn live_node_dive_linesearch_uses_root_point_when_incumbent_missing() {
     use milp_core::problem::scalar;
 

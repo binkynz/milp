@@ -162,9 +162,12 @@ pub(crate) struct IntegralScratch {
 /// re-solve pauses the node with its reached basis so the next visit resumes it. All of this
 /// work is charged to `clock`.
 ///
-/// Callers must not wrap the [`lp_candidate::confirm_leaf_closure`] phase of this call in a
-/// `StopFrame`: an expired stop frame causes `exact_dual_polish` to return `None`, turning a
-/// provable leaf into sticky [`LeafClosureProof::Unproved`] and freezing the epoch dual bound.
+/// Tree callers must not wrap this call in a `StopFrame`: an expired stop frame makes
+/// `exact_dual_polish` return `None` in [`lp_candidate::confirm_leaf_closure`], turning a provable
+/// leaf into sticky [`LeafClosureProof::Unproved`] on the open work and freezing the epoch dual
+/// bound. The parallel root is the one exception: its closure never reaches the open work, so
+/// `Unproved` only skips adopting the incumbent objective as the root bound, which the root dual
+/// polish still certifies afterwards.
 pub fn evaluate_integral_node(
     req: IntegralNodeRequest<'_>,
     primals: &[f64],

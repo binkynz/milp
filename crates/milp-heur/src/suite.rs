@@ -1211,9 +1211,13 @@ mod tests {
                 )
                 .expect("discovery rens ok");
             assert!(
-                found
-                    .iter()
-                    .any(|c| c.source == heur::CandidateSource::Diving),
+                found.iter().any(|c| {
+                    c.source == heur::CandidateSource::Diving
+                        && c.rule
+                            == Some(heur::RuleFamily::Dive(
+                                milp_model::kernel::dive::DiveArm::BasisRoom,
+                            ))
+                }),
                 "n={n} found={found:?}"
             );
         }

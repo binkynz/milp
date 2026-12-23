@@ -1517,7 +1517,7 @@ fn confirm_leaf_closure_stop_frame_degrades_polish_to_unproved() {
     use milp_model::policy;
 
     // Build a 1-integer, 1-continuous model where the integer variable is unfixed ([0, 1]) so
-    // `fixed_singleton` is false, and the LP basis is optimal at x = 1, y = 1 (obj = 1).
+    // `fixed_singleton` is false; every point with x + y = 1 is LP-optimal (obj = 1).
     let mut mb = builder::Builder::new();
     let x = mb.add_binary().unwrap();
     let y = mb.add_continuous(0, 2).unwrap();
