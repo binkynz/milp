@@ -24,7 +24,9 @@ mod tree_loop;
 #[cfg(test)]
 mod tests;
 
-use crate::{self as search, barrier, commit, holds, pure_lp, restart, root};
+use crate::{
+    self as search, barrier, clock_merge, commit, cut_carry, holds, pure_lp, restart, root,
+};
 
 /// Search-loop accounting bundles charged and observed across root and restart stages.
 pub(crate) struct SearchAccounting<'a> {
@@ -337,7 +339,7 @@ pub(crate) fn solve_single_level_with_control(
         context:
             self::root_stage::ReadyContext {
                 ctx_arc,
-                input,
+                mut input,
                 fixings_table,
                 initial_postsolve,
                 carried_pseudocost_table,
@@ -415,6 +417,15 @@ pub(crate) fn solve_single_level_with_control(
     {
         initial_kernel_pool.push(crushed);
     }
+    let mut carry_clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+    cut_carry::retire_unused(
+        &mut input.clone_state.carried_cuts,
+        input.clone_state.carried_below,
+        &mut carry_clk,
+    );
+    let spent = clock_merge::merge_pending(&mut carry_clk, &mut global_clock);
+    global_metrics.record_phase(metrics::Phase::RestartLexHandoff, spent);
     let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
         mip_policy: *mip_policy,
         frontier,

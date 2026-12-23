@@ -188,6 +188,7 @@ pub(super) fn handle_root_unbounded(
             carryover: records::LevelCarryover {
                 final_basis: input.clone_state.carried_basis,
                 surviving_cuts: input.clone_state.carried_cuts,
+                carried_below: input.clone_state.carried_below,
                 surviving_clauses: input.clone_state.carried_clauses,
                 surviving_fixings: fixings_table.active_slice(active_level, None),
                 surviving_pseudocosts: input.clone_state.carried_pseudocosts,
@@ -329,6 +330,7 @@ pub(super) fn handle_root_optimal(
             carryover: records::LevelCarryover {
                 final_basis: surviving.final_basis,
                 surviving_cuts: surviving.surviving_cuts,
+                carried_below: surviving.carried_below,
                 surviving_clauses: surviving.surviving_clauses,
                 surviving_fixings: surviving.surviving_fixings,
                 surviving_pseudocosts: surviving.surviving_pseudocosts,

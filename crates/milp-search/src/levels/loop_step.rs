@@ -301,6 +301,8 @@ pub(super) fn run_level_block_passes(
 
             block.working.carried_basis = res.carryover.final_basis;
             block.working.carried_cuts = res.carryover.surviving_cuts;
+            block.working.cuts_in_working_space = false;
+            block.working.carried_below = res.carryover.carried_below;
             block.working.carried_clauses = res.carryover.surviving_clauses;
             block.working.carried_fixings = res.carryover.surviving_fixings;
             block.working.carried_pseudocosts = res.carryover.surviving_pseudocosts;

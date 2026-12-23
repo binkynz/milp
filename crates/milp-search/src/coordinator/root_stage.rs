@@ -223,6 +223,7 @@ pub(super) fn run_root_stage_or_resume(
                             carryover: records::LevelCarryover {
                                 final_basis: surviving.final_basis,
                                 surviving_cuts: surviving.surviving_cuts,
+                                carried_below: surviving.carried_below,
                                 surviving_clauses: surviving.surviving_clauses,
                                 surviving_fixings: surviving.surviving_fixings,
                                 surviving_pseudocosts: surviving.surviving_pseudocosts,

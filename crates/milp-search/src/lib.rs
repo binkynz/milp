@@ -21,6 +21,7 @@ mod clock_merge;
 mod commit;
 mod coordinator;
 pub(crate) mod cut_apply;
+mod cut_carry;
 mod driver;
 mod epoch;
 mod holds;

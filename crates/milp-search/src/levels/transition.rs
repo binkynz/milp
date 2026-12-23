@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use milp_core::{clock, invariant, problem};
-use milp_cuts::pool;
 use milp_exact::number;
-use milp_model::kernel::{conflict, metrics};
+use milp_model::kernel::{cert_policy, conflict, metrics};
 use milp_model::policy;
 
 use super::decompose;
@@ -13,7 +12,7 @@ use super::loop_step;
 use super::project;
 use super::reassemble;
 use crate as search;
-use crate::{coordinator, holds, holds_apply};
+use crate::{coordinator, cut_carry, holds, holds_apply};
 
 pub(super) struct TransitionContext<'a> {
     pub(super) problem: &'a problem::Problem,
@@ -111,7 +110,10 @@ pub(super) fn advance_blocks_to_next_level(
             .as_ref()
             .is_some_and(|cached| !cached.orig_fixings.is_empty());
         let postsolve_is_identity = level_postsolve.as_ref().is_none_or(|ps| ps.is_identity());
-        block.cached_reduced = None;
+        let finished = block.cached_reduced.take();
+        let broke_symmetry = finished
+            .as_ref()
+            .is_some_and(|cached| cached.ctx.symmetry.is_some());
         let next_limit = if single_block_mode {
             installed_parent_lim
                 .as_ref()
@@ -160,9 +162,6 @@ pub(super) fn advance_blocks_to_next_level(
             block.working.carried_fixings.clear();
             block.working.carried_clauses =
                 conflict::ConflictStore::from_policy(&next_level_policy.kernel);
-            block.working.carried_cuts = pool::CutPool::with_capacity(
-                usize::try_from(next_level_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
-            );
         } else if !postsolve_is_identity {
             let ps_ref = level_postsolve.as_deref();
             if !ps_ref.is_some_and(coordinator::records::is_column_identity) {
@@ -185,13 +184,26 @@ pub(super) fn advance_blocks_to_next_level(
                 reassemble::map_fixings_to_working(&block.working.carried_fixings, ps_ref);
             block.working.carried_clauses =
                 conflict::ConflictStore::from_policy(&next_level_policy.kernel);
-            block.working.carried_cuts = pool::CutPool::with_capacity(
-                usize::try_from(next_level_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
-            );
+        } else if broke_symmetry {
+            // Static lex pairs are clauses too, and learned clauses may resolve against them.
+            block.working.carried_clauses =
+                conflict::ConflictStore::from_policy(&next_level_policy.kernel);
         }
         block
             .working
             .filter_for_next_level(next_lvl_id, hold_table, next_lex_pol);
+        // Filtered first, so cuts the next level cannot use take no room in the lifted pool.
+        cut_carry::lift_carried(
+            &mut block.working,
+            finished.as_ref().and_then(|cached| {
+                cut_carry::liftable_postsolve(
+                    cached,
+                    cert_policy::CertificationPolicy::from_policy(next_level_policy.cert),
+                )
+            }),
+            usize::try_from(next_level_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
+            &mut trans_clk,
+        );
 
         if can_split_next {
             // Apply ONLY face fixings and prior column tightenings onto the hold-free
@@ -754,5 +766,184 @@ mod tests {
         assert!(next.working.carried_fixings.is_empty());
         assert!(next.working.carried_cuts.is_empty());
         assert_eq!(next.working.carried_clauses.unit_count(), 0);
+    }
+
+    /// Two binaries under one trivial row, with one exact level per column.
+    fn two_level_problem() -> problem::Problem {
+        let mut b = builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        b.add_linear_domain(
+            vec![(x, 1), (y, 1)],
+            domain::Range::AtLeast(0),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        for col in [x, y] {
+            b.add_level(
+                objective::Sense::Minimize,
+                vec![(col, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("level");
+        }
+        b.build().expect("problem")
+    }
+
+    /// Finishes level 0 of [`two_level_problem`] with one cut and one clause in hand, and returns
+    /// how many of each reach level 1.
+    fn carried_past_level_zero(
+        cached_reduced: Option<crate::coordinator::CachedReducedState>,
+        cert: policy::CertifiedMode,
+    ) -> (usize, usize) {
+        use milp_model::kernel::{cut, cut_proof, trail};
+
+        let prob = two_level_problem();
+        let mut mip = policy::MipPolicy::default();
+        mip.cert.mode = cert;
+        mip.search.epoch.component_decomposition = policy::Switch::Off;
+        let (x, y) = (problem::column::Id::new(0), problem::column::Id::new(1));
+        let mut working = holds::LexWorkingClone::new(prob.clone(), &mip);
+        let cut = cut::Cut::new(
+            cut::SeparatorSlot::Implied,
+            vec![(y, 1), (x, -1)],
+            0,
+            cut_proof::CutProof::uncertified(prob.validity()),
+        );
+        let _ = working
+            .carried_cuts
+            .insert(cut.expect("cut"))
+            .expect("insert");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+        let level_defs: Vec<_> = prob
+            .objectives()
+            .levels()
+            .map(|(id, lvl)| (id, *lvl))
+            .collect();
+        let (l0, lvl_def) = *level_defs.first().expect("level 0");
+        let _ = working
+            .carried_clauses
+            .insert_with_lbd(
+                &[trail::Literal::upper(y, 0), trail::Literal::lower(x, 1)],
+                prob.validity(),
+                1,
+                l0,
+                None,
+                &mut clk,
+            )
+            .expect("clause");
+
+        let reading = number::Rational::zero();
+        let block = super::super::ActiveBlock {
+            orig_col_map: None,
+            working,
+            warm_starts: Vec::new(),
+            local_exact_holds: vec![(l0, reading.clone())],
+            last_postsolve: None,
+            last_reduced_costs: None,
+            last_reading: Some(reading.clone()),
+            cached_reduced,
+            resumable: None,
+            settled_optimal: true,
+        };
+        let mut hold_table = holds::HoldTable::new(level_defs.len(), 1);
+        let kind = hold_table
+            .install_level(
+                0,
+                lvl_def.rule(),
+                holds::Combination::Sum,
+                true,
+                &[Some(reading.clone())],
+                &mip.search.lex_hold,
+            )
+            .expect("install hold");
+        let mut acc = super::super::loop_step::LevelAccumulators {
+            cumulative_sub_ticks: 0,
+            cumulative_stats: clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]),
+            total_metrics: metrics::Metrics::new(),
+            total_heur: heur::scheduler::HeurScheduler::from_heur_policy(&mip.heur),
+            final_ray: None,
+            final_opt: None,
+            final_vipr_status: crate::ViprStatus::NotRequested,
+            #[cfg(feature = "vipr")]
+            final_vipr_proof: None,
+            #[cfg(feature = "vipr")]
+            level_vipr_proofs: Vec::new(),
+        };
+        let out = super::advance_blocks_to_next_level(
+            &super::TransitionContext {
+                problem: &prob,
+                level_defs: &level_defs,
+                mip_policy: &mip,
+                level_overrides: &[],
+                lvl_idx: 0,
+                lvl_id: l0,
+                lvl_def,
+                fixed_offset_here: 0,
+                level_all_optimal: true,
+                kind,
+                comb_inc: Some(&reading),
+            },
+            super::TransitionTables {
+                blocks: vec![block],
+                fixed_parent_cols: &mut [None; 2],
+                all_fixed_obj_offsets: &mut [0_i128; 2],
+                hold_table: &hold_table,
+            },
+            &mut acc,
+        )
+        .expect("transition");
+        let working = &out.blocks.first().expect("block").working;
+        assert!(working.cuts_in_working_space);
+        (
+            working.carried_cuts.len(),
+            working.carried_clauses.live_multi_count(),
+        )
+    }
+
+    #[test]
+    fn cuts_cross_a_transition_only_from_a_known_symmetry_free_space() {
+        use std::sync::Arc;
+
+        use crate::branch::{reduced_costs, state};
+        use crate::coordinator;
+
+        let prob = Arc::new(two_level_problem());
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let plain = Arc::new(state::LevelContext::new(bundle, 0, None).expect("context"));
+        let mut broken = (*plain).clone();
+        let mip = policy::MipPolicy::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+        let det = coordinator::records::run_bounded_symmetry(&prob, &mip, None, None, &mut clk)
+            .expect("detection");
+        broken.symmetry = Some(Arc::new(det.propagator));
+        let broken = Arc::new(broken);
+        let baked = reduced_costs::GlobalFixing::new(
+            problem::column::Id::new(0),
+            domain::Side::Upper,
+            0,
+            plain.objective.cutoff_validity(),
+        );
+        let cached = |ctx: &Arc<state::LevelContext>, orig_fixings| {
+            Some(coordinator::CachedReducedState {
+                ctx: Arc::clone(ctx),
+                pseudocost_table: None,
+                orig_fixings,
+            })
+        };
+
+        let plain_mode = mip.cert.mode;
+        let run = |cached, mode| carried_past_level_zero(cached, mode);
+        assert_eq!(run(cached(&plain, Vec::new()), plain_mode), (1, 1));
+        // The space of these cuts is unknown.
+        assert_eq!(run(None, plain_mode).0, 0);
+        // Symmetry-breaking pairs and whatever was derived from them stay behind.
+        assert_eq!(run(cached(&broken, Vec::new()), plain_mode), (0, 0));
+        assert_eq!(run(cached(&plain, vec![baked]), plain_mode), (0, 0));
+        assert_eq!(
+            run(cached(&plain, Vec::new()), policy::CertifiedMode::Vipr).0,
+            0
+        );
     }
 }

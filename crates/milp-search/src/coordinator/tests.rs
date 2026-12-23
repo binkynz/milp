@@ -420,3 +420,142 @@ fn retain_tables_requires_empty_orig_fixings_under_only_when_identity() {
         &[baked],
     ));
 }
+
+/// Interchangeable facilities with separate continuous flows, held at one exact level before a
+/// second one: symmetry detection breaks them by static lex pairs.
+fn parallel_facilities(k: u32) -> problem::Problem {
+    let mut b = problem::builder::Builder::new();
+    let ys: Vec<_> = (0..k).map(|_| b.add_binary().unwrap()).collect();
+    let xs: Vec<_> = (0..k).map(|_| b.add_continuous(0, 10).unwrap()).collect();
+    let tag = |idx| problem::constraint::Origin::Model(problem::constraint::Tag::new(idx));
+    for (idx, (&y, &x)) in (0..k).zip(ys.iter().zip(&xs)) {
+        b.add_linear_domain(vec![(x, 1), (y, -10)], domain::Range::AtMost(0), tag(idx))
+            .unwrap();
+    }
+    b.add_linear_domain(
+        xs.iter().map(|&x| (x, 1)).collect(),
+        domain::Range::AtLeast(15),
+        tag(k),
+    )
+    .unwrap();
+    for (cols, cost) in [(&ys, 3_i64), (&xs, 1)] {
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            cols.iter().map(|&c| (c, cost)).collect::<Vec<_>>(),
+            0_i64,
+            problem::objective::HoldRule::exact(),
+        )
+        .unwrap();
+    }
+    b.build().unwrap()
+}
+
+#[test]
+fn symmetry_breaking_cuts_are_never_carried_across_levels() {
+    let mip_policy = policy::MipPolicy::default();
+    let cert_pol = super::cert_policy::CertificationPolicy::from_policy(mip_policy.cert);
+    let mut clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+    let prob = Arc::new(parallel_facilities(4));
+    let bundle = branch::state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+    let mut ctx = branch::state::LevelContext::new(bundle, 0, None).unwrap();
+    let det =
+        super::records::run_bounded_symmetry(&prob, &mip_policy, None, None, &mut clk).unwrap();
+    assert!(!det.propagator.static_lex_pairs().is_empty());
+    ctx.symmetry = Some(Arc::new(det.propagator));
+
+    let mut coord = super::commit::CoordinatorState::new(super::commit::CoordinatorInit {
+        mip_policy,
+        frontier: branch::store::FrontierQueue::new(mip_policy.branch.node_selection),
+        cut_pool: milp_cuts::pool::CutPool::with_capacity(64),
+        fixings: branch::reduced_costs::GlobalFixingTable::new(),
+        incumbent: None,
+        incumbent_kernel_pool: Vec::new(),
+        best_dual_bound: None,
+        held_limits: Vec::new(),
+        root_primals: None,
+    });
+    super::root_helpers::emit_static_lex_cuts_into_coord(&mut coord, &ctx, &mip_policy, &mut clk);
+    let lex_cuts = Arc::unwrap_or_clone(coord.tables.cuts.table);
+    // Validity alone would let them pass: they claim to hold at every level.
+    assert!(!lex_cuts.is_empty());
+    assert!(
+        lex_cuts
+            .iter()
+            .all(|e| { e.cut().validity().reach() == space::validity::Reach::AllLevels })
+    );
+
+    let finished = super::CachedReducedState {
+        ctx: Arc::new(ctx),
+        pseudocost_table: None,
+        orig_fixings: Vec::new(),
+    };
+    let ps = super::cut_carry::liftable_postsolve(&finished, cert_pol);
+    assert!(ps.is_none());
+    let mut working = super::holds::LexWorkingClone::new((*prob).clone(), &mip_policy);
+    working.carried_cuts = lex_cuts;
+    super::cut_carry::lift_carried(&mut working, ps, 64, &mut clk);
+    assert!(working.carried_cuts.is_empty());
+}
+
+/// Reduced-space cuts left over from another level have the wrong columns even when the new
+/// level's own reduction is the identity.
+#[test]
+fn identity_setup_drops_cuts_that_are_not_in_working_space() {
+    use milp_model::kernel::{cert_policy, cut, cut_proof, metrics};
+
+    let prob = Arc::new(parallel_facilities(2));
+    let mut mip_policy = policy::MipPolicy::default();
+    mip_policy.presolve.enabled = policy::Switch::Off;
+    for (in_working_space, expected) in [(true, 1), (false, 0)] {
+        let mut clone_state = super::holds::LexWorkingClone::new((*prob).clone(), &mip_policy);
+        let c = cut::Cut::new(
+            cut::SeparatorSlot::Cglp,
+            vec![(problem::column::Id::new(0), 1)],
+            1,
+            cut_proof::CutProof::uncertified(prob.validity()),
+        );
+        let _ = clone_state.carried_cuts.insert(c.unwrap()).unwrap();
+        clone_state.cuts_in_working_space = in_working_space;
+        let input = super::SingleLevelInput {
+            clone_state,
+            active_level: problem::objective::LevelId::new(0),
+            held_limits: Vec::new(),
+            exact_held: Vec::new(),
+            warm_start_points: Vec::new(),
+            historical_sub_ticks: 0,
+            historical_stats: clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]),
+            ablation: milp_model::ablation::AblationOverrides::default(),
+        };
+        let weights = mip_policy.execution.family_weights();
+        let outcome = super::setup::build_or_reuse_level_ctx(
+            input,
+            super::setup::LevelSetupEnv {
+                prob: &prob,
+                active_level: problem::objective::LevelId::new(0),
+                mip_policy: &mip_policy,
+                execution: &exec::Execution::Inline,
+                cert_pol: cert_policy::CertificationPolicy::from_policy(mip_policy.cert),
+                cancel: None,
+                cached_reduced: None,
+            },
+            super::setup::LevelSetupAccounting {
+                global_clock: &mut clock::GlobalClock::new(weights),
+                global_metrics: &mut metrics::Metrics::new(),
+                heur_scheduler: &heur::scheduler::HeurScheduler::default(),
+                heur_delta: heur::scheduler::SchedulerDelta::new(),
+                pre_clk: &mut clock::DetClock::new(clock::WorkerId::MAIN, weights),
+                #[cfg(feature = "vipr")]
+                vipr_recorder: &mut None,
+                observer: &mut crate::NullObserver,
+            },
+        )
+        .unwrap();
+        let super::setup::SetupOutcome::Ready(ready) = outcome else {
+            panic!("setup must hand over a level context");
+        };
+        assert!(ready.ctx_arc.problems.postsolve.is_identity());
+        assert_eq!(ready.input.clone_state.carried_cuts.len(), expected);
+        assert!(!ready.input.clone_state.cuts_in_working_space);
+    }
+}

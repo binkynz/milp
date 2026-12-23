@@ -264,6 +264,7 @@ pub(super) fn build_quantum_stop_result(
             carryover: records::LevelCarryover {
                 final_basis,
                 surviving_cuts: pool::CutPool::with_capacity(0),
+                carried_below: 0,
                 surviving_clauses: conflict::ConflictStore::with_limits(1, 1),
                 surviving_fixings: Vec::new(),
                 surviving_pseudocosts: None,

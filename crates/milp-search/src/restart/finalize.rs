@@ -66,6 +66,7 @@ pub(crate) fn finalize_early_result(
         carryover: coordinator::records::LevelCarryover {
             final_basis: input.clone_state.carried_basis,
             surviving_cuts: input.clone_state.carried_cuts,
+            carried_below: input.clone_state.carried_below,
             surviving_clauses: input.clone_state.carried_clauses,
             surviving_fixings: input.clone_state.carried_fixings,
             surviving_pseudocosts: input.clone_state.carried_pseudocosts,
@@ -425,6 +426,7 @@ pub(crate) fn finalize_tree_search(
         carryover: coordinator::records::LevelCarryover {
             final_basis,
             surviving_cuts,
+            carried_below: 0,
             surviving_clauses,
             surviving_fixings,
             surviving_pseudocosts,

@@ -74,6 +74,8 @@ pub(crate) struct PriorTreeState {
 pub(crate) struct LevelCarryover {
     pub(crate) final_basis: Option<basis::BasisState>,
     pub(crate) surviving_cuts: pool::CutPool,
+    /// [`crate::holds::LexWorkingClone::carried_below`] of `surviving_cuts`.
+    pub(crate) carried_below: u64,
     pub(crate) surviving_clauses: conflict::ConflictStore,
     pub(crate) surviving_fixings: Vec<branch::reduced_costs::GlobalFixing>,
     pub(crate) surviving_pseudocosts: Option<branch::pseudocost::PendingPseudocostUpdates>,
@@ -130,6 +132,7 @@ pub(super) struct RootStopCert<'a> {
 pub(super) struct SurvivingTables {
     pub(super) final_basis: Option<basis::BasisState>,
     pub(super) surviving_cuts: pool::CutPool,
+    pub(super) carried_below: u64,
     pub(super) surviving_clauses: conflict::ConflictStore,
     pub(super) surviving_fixings: Vec<branch::reduced_costs::GlobalFixing>,
     pub(super) surviving_pseudocosts: Option<branch::pseudocost::PendingPseudocostUpdates>,
@@ -145,6 +148,7 @@ pub(super) fn select_surviving_tables(
         SurvivingTables {
             final_basis: clone_state.carried_basis,
             surviving_cuts: clone_state.carried_cuts,
+            carried_below: clone_state.carried_below,
             surviving_clauses: clone_state.carried_clauses,
             surviving_fixings: fixings_table.active_slice(active_level, None),
             surviving_pseudocosts: clone_state.carried_pseudocosts,
@@ -153,6 +157,7 @@ pub(super) fn select_surviving_tables(
         SurvivingTables {
             final_basis: None,
             surviving_cuts: pool::CutPool::with_capacity(0),
+            carried_below: 0,
             surviving_clauses: conflict::ConflictStore::with_limits(1, 1),
             surviving_fixings: Vec::new(),
             surviving_pseudocosts: None,

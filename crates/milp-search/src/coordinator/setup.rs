@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use milp_core::{clock, exec, problem, proof, space};
-use milp_cuts::pool;
 use milp_heur as heur;
 use milp_model::kernel::{cert_policy, conflict, metrics};
 use milp_model::policy;
@@ -14,7 +13,7 @@ use super::root_helpers;
 use crate::branch::{self, reduced_costs, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
-use crate::{self as search, commit, pure_lp, restart};
+use crate::{self as search, commit, cut_carry, pure_lp, restart};
 
 pub(super) struct LevelSetupEnv<'a> {
     pub(super) prob: &'a Arc<problem::Problem>,
@@ -111,6 +110,7 @@ pub(super) fn run_pure_lp_fast_path(
             carryover: records::LevelCarryover {
                 final_basis: lp_res.basis,
                 surviving_cuts,
+                carried_below: 0,
                 surviving_clauses,
                 surviving_fixings,
                 surviving_pseudocosts,
@@ -221,6 +221,7 @@ pub(super) fn build_or_reuse_level_ctx(
                             carryover: records::LevelCarryover {
                                 final_basis: input.clone_state.carried_basis,
                                 surviving_cuts: input.clone_state.carried_cuts,
+                                carried_below: input.clone_state.carried_below,
                                 surviving_clauses: input.clone_state.carried_clauses,
                                 surviving_fixings: input.clone_state.carried_fixings,
                                 surviving_pseudocosts: input.clone_state.carried_pseudocosts,
@@ -295,12 +296,21 @@ pub(super) fn build_or_reuse_level_ctx(
         }
 
         let built_ctx = Arc::new(level_ctx);
+        cut_carry::lower_carried(
+            &mut input.clone_state,
+            &built_ctx.problems.postsolve,
+            cert_pol,
+            usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
+            &mut *pre_clk,
+        );
+        let sd = pre_clk.take_delta();
+        if sd.sub_ticks() > 0 {
+            global_metrics.record_phase(metrics::Phase::RestartLexHandoff, sd.sub_ticks());
+            global_clock.merge_deltas([sd]);
+        }
         if built_ctx.problems.postsolve.is_identity() {
             let _ = fixings_table.merge_fixings(&input.clone_state.carried_fixings);
         } else {
-            input.clone_state.carried_cuts = pool::CutPool::with_capacity(
-                usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
-            );
             if !records::is_column_identity(&built_ctx.problems.postsolve) {
                 input.clone_state.carried_basis = None;
             }

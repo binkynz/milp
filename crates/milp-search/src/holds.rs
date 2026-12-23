@@ -278,6 +278,11 @@ pub(crate) struct LexWorkingClone {
     pub(crate) carried_fixings: Vec<reduced_costs::GlobalFixing>,
     pub(crate) carried_clauses: conflict::ConflictStore,
     pub(crate) carried_cuts: pool::CutPool,
+    /// Whether `carried_cuts` use working-space columns, not those of a finished level's reduction.
+    pub(crate) cuts_in_working_space: bool,
+    /// Pool generation below which `carried_cuts` were remapped from an earlier level and await
+    /// their root trial (`0` when none do).
+    pub(crate) carried_below: u64,
     pub(crate) carried_incumbent: Option<search::IncumbentRecord>,
 }
 
@@ -296,6 +301,8 @@ impl LexWorkingClone {
             carried_fixings: Vec::new(),
             carried_clauses,
             carried_cuts,
+            cuts_in_working_space: false,
+            carried_below: 0,
             carried_incumbent: None,
         }
     }
