@@ -427,16 +427,10 @@ proptest! {
         let options = milp_lp::LpOptions::new();
         let mut clk = main_clock();
         let mut solve = |session: &mut milp_lp::ExactLpSession, model: &Declared| {
-            // Only the known pricing-list defect is tolerated here; proof and other errors fail.
-            match session.solve(&options, &mut clk) {
-                Ok(solution) => model.check(&solution),
-                Err(milp_lp::LpError::Simplex { detail })
-                    if detail.contains("pricing::choose list") =>
-                {
-                    Ok(())
-                }
-                Err(err) => Err(format!("unexpected solve error: {err}")),
-            }
+            session
+                .solve(&options, &mut clk)
+                .map_err(|err| format!("unexpected solve error: {err}"))
+                .and_then(|solution| model.check(&solution))
         };
         prop_assert_eq!(solve(&mut session, &model), Ok(()));
 
