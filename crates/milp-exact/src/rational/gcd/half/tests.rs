@@ -82,6 +82,35 @@ fn check_half(a: &num_bigint::BigUint, b: &num_bigint::BigUint) -> bool {
     true
 }
 
+/// Single-word Euclid with the half-word stop rule in `u128`, forming cofactors only for kept steps.
+fn euclid_u64_oracle(u: u64, v: u64, limit: u64) -> Option<super::super::LehmerMatrix> {
+    let stop = u128::from(super::STAGE_STOP);
+    let (mut u, mut v) = (u128::from(u), u128::from(v));
+    let (mut a0, mut b0, mut a1, mut b1) = (1_u128, 0_u128, 0_u128, 1_u128);
+    let mut steps = 0_u32;
+    while v >= stop {
+        let (q, r) = (u / v, u % v);
+        if r < stop {
+            break;
+        }
+        let (na, nb) = (a0 + q * a1, b0 + q * b1);
+        // Same conservative `|` test as production, which is exact only for power-of-two limits.
+        if (na | nb) >= u128::from(limit) {
+            break;
+        }
+        (a0, b0, a1, b1, u, v) = (a1, b1, na, nb, v, r);
+        steps += 1;
+    }
+    let word = |x: u128| u64::try_from(x).unwrap_or(u64::MAX);
+    (steps > 0).then_some(super::super::LehmerMatrix {
+        a: word(a0),
+        b: word(b0),
+        c: word(a1),
+        d: word(b1),
+        even: steps & 1 == 0,
+    })
+}
+
 fn gcd_paths_match(a: &num_bigint::BigUint, b: &num_bigint::BigUint) {
     let expected = euclid(a, b);
     let mut scratch = super::super::GcdScratch::new();
@@ -92,6 +121,36 @@ fn gcd_paths_match(a: &num_bigint::BigUint, b: &num_bigint::BigUint) {
     if !b.is_zero() {
         let mut fixed = super::super::FixedDenomGcd::new(b);
         assert_eq!(fixed.gcd(a), expected);
+    }
+}
+
+#[test]
+fn euclid_u64_matches_oracle_on_exit_steps_and_limits() {
+    let stop = super::STAGE_STOP;
+    // Exiting steps with quotients near `2^32` still form in-range cofactors.
+    let (f1, f0) = fib(92);
+    let (f1, f0) = (
+        u64::try_from(f1).unwrap_or(0),
+        u64::try_from(f0).unwrap_or(0),
+    );
+    let cases = [
+        (u64::MAX, stop),
+        (u64::MAX, stop + 1),
+        (u64::MAX - 1, u64::MAX >> 31),
+        (u64::MAX - stop, stop + 7),
+        (u64::MAX, u64::MAX),
+        (u64::MAX, u64::MAX - 1),
+        (f1, f0),
+        (1_483_340_746_209_466_571, 593_336_297_624_793_169),
+    ];
+    for (u, v) in cases {
+        for limit in [u64::MAX, super::COFACTOR_LIMIT, 1_u64 << 20, 3, 2] {
+            assert_eq!(
+                super::euclid_u64(u, v, limit),
+                euclid_u64_oracle(u, v, limit),
+                "u={u} v={v} limit={limit}"
+            );
+        }
     }
 }
 
@@ -166,6 +225,18 @@ fn combine_handles_negative_rows_unequal_lengths_and_stale_buffers() {
 }
 
 proptest! {
+    #[test]
+    fn prop_euclid_u64_matches_oracle(
+        x in any::<u64>(),
+        y in any::<u64>(),
+        shift in 0_u32..64,
+        limit_bits in 1_u32..=64,
+    ) {
+        let (u, v) = (x.max(y >> shift), x.min(y >> shift));
+        let limit = u64::MAX >> (64 - limit_bits);
+        prop_assert_eq!(super::euclid_u64(u, v, limit), euclid_u64_oracle(u, v, limit));
+    }
+
     #[test]
     fn prop_combine_matches_signed_oracle(
         a_w in prop::collection::vec(any::<u64>(), 0..12),

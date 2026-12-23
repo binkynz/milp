@@ -22,9 +22,10 @@ const COFACTOR_LIMIT: u64 = 1_u64 << 62;
 /// whose cofactors stay below `limit`.
 ///
 /// Every cofactor `t_k` of Euclid on `(u, v)` satisfies `t_k * r_(k-1) <= u < 2^64`, and every
-/// kept remainder is `>= 2^32`, so cofactors and quotients stay below `2^32` and the updates never
-/// overflow. Quotients always use the hardware divider: the remainder chain is then bound by
-/// divide latency rather than by mispredicted small-quotient branches.
+/// divisor is `>= 2^32`, so cofactors, even those of an exiting step, stay at most `2^32` and the
+/// updates never overflow. Quotients always use the hardware divider: the remainder chain is then
+/// bound by divide latency rather than by mispredicted small-quotient branches. Forming the
+/// cofactors before the exit test lets one division yield both quotient and remainder.
 #[inline]
 fn euclid_u64(mut u: u64, mut v: u64, limit: u64) -> Option<super::LehmerMatrix> {
     debug_assert!(u >= v);
@@ -32,12 +33,9 @@ fn euclid_u64(mut u: u64, mut v: u64, limit: u64) -> Option<super::LehmerMatrix>
     let mut steps = 0_u32;
     while v >= STAGE_STOP {
         let (q, r) = (u / v, u % v);
-        if r < STAGE_STOP {
-            break;
-        }
         let na = a0 + q * a1;
         let nb = b0 + q * b1;
-        if (na | nb) >= limit {
+        if r < STAGE_STOP || (na | nb) >= limit {
             break;
         }
         a0 = a1;
