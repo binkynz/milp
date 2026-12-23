@@ -365,6 +365,121 @@ fn forrest_tomlin_replace_deduplicates_overlapping_rows_and_preserves_solves() {
     }
 }
 
+// A row-eta file solved entry by entry, counting only the etas a tracked pattern reads: the
+// values' bits, the pattern in the order it grew, and the work.
+fn row_etas_by_hand(
+    etas: &[(usize, Vec<(usize, f64)>)],
+    rhs: &[(usize, f64)],
+    rows: usize,
+    transposed: bool,
+) -> (Vec<u64>, Vec<usize>, u64) {
+    let mut x = vec![0.0_f64; rows];
+    let mut held: Vec<usize> = Vec::new();
+    for &(row, value) in rhs {
+        *x.get_mut(row).unwrap() += value;
+        held.push(row);
+    }
+    let entries: usize = etas.iter().map(|(_, line)| line.len()).sum();
+    let limit = if transposed { etas.len() } else { entries };
+    let every = held.len() >= limit;
+    let mut work = 0;
+    let order: Vec<_> = if transposed {
+        etas.iter().rev().collect()
+    } else {
+        etas.iter().collect()
+    };
+    for (pivot, line) in order {
+        if transposed {
+            if !every && !held.contains(pivot) {
+                continue;
+            }
+            let value = *x.get(*pivot).unwrap();
+            work += 1;
+            if value == 0.0 {
+                continue;
+            }
+            work += line.len() as u64;
+            for (row, multiplier) in line {
+                if !held.contains(row) {
+                    held.push(*row);
+                }
+                *x.get_mut(*row).unwrap() += multiplier * -value;
+            }
+        } else {
+            if !every && !line.iter().any(|(row, _)| held.contains(row)) {
+                continue;
+            }
+            work += 1 + line.len() as u64;
+            let mut sum = 0.0;
+            for (row, multiplier) in line {
+                sum += multiplier * x.get(*row).unwrap();
+            }
+            if sum != 0.0 {
+                if !held.contains(pivot) {
+                    held.push(*pivot);
+                }
+                *x.get_mut(*pivot).unwrap() += -sum;
+            }
+        }
+    }
+    (harness::bits(&x), held, work)
+}
+
+// Swept and linked, on files short and long against the pattern, with rows that cancel to zero
+// yet stay in it, and with links brought up to date between solves as the file grows.
+#[test]
+fn row_etas_give_the_bits_pattern_and_work_of_a_solve_by_hand() {
+    let rows = 200_u32;
+    let mut rng = harness::Rng(41);
+    let mut etas = eta::Etas::new();
+    let mut listed = Vec::new();
+    for step in 0..150_u32 {
+        let pivot = rng.below(rows);
+        let mut line: Vec<(usize, f64)> = Vec::new();
+        for _ in 0..=rng.below(6) {
+            let row = rng.below(rows);
+            if row != pivot && line.iter().all(|&(held, _)| held != row as usize) {
+                line.push((row as usize, if step % 3 == 0 { 1.0 } else { rng.unit() }));
+            }
+        }
+        for &(row, value) in &line {
+            etas.push(slot::Row::from_slot(row as u32), value);
+        }
+        etas.finish(slot::Row::from_slot(pivot)).unwrap();
+        if !line.is_empty() {
+            listed.push((pivot as usize, line));
+        }
+
+        for count in [1_u32, 2, 12, 90] {
+            let mut rhs: Vec<(usize, f64)> = Vec::new();
+            for at in 0..count {
+                let row = rng.below(rows) as usize;
+                if rhs.iter().all(|&(held, _)| held != row) {
+                    rhs.push((row, if at % 2 == 0 { 1.0 } else { -1.0 }));
+                }
+            }
+            for transposed in [false, true] {
+                let mut x = scattered::Scattered::new(rows);
+                for &(row, value) in &rhs {
+                    x.add_sparse(slot::Row::from_slot(row as u32), value)
+                        .unwrap();
+                }
+                let touched = if transposed {
+                    etas.btran_row(&mut x, scattered::Mode::Sparse)
+                } else {
+                    etas.ftran_row(&mut x, scattered::Mode::Sparse)
+                };
+                let pattern: Vec<usize> = x.keys().map(|row| row.slot()).collect();
+                assert_eq!(
+                    (harness::bits(x.values()), pattern, touched.unwrap()),
+                    row_etas_by_hand(&listed, &rhs, rows as usize, transposed),
+                    "{step} {count} {transposed}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn row_etas_sparse_index_matches_dense_sweep_past_512() {
     let rows = 640_u32;

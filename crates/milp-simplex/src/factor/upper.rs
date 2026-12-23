@@ -20,9 +20,12 @@ use crate::slot;
 use crate::sparse::scattered;
 use crate::{policy, session};
 
+// How far the lines were laid out for solves since the last factorisation. `Held` columns are
+// looked up but still too few to pack, which they are once updates grow U past the least size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PackState {
     Unpacked,
+    Held,
     Packed,
 }
 
@@ -49,6 +52,9 @@ pub(crate) struct Replaced {
 }
 
 impl Upper {
+    // A smaller U fits the first-level cache in any order.
+    const LEAST_PACKED: usize = 256;
+
     pub(crate) fn new() -> Upper {
         Upper {
             entries: table::Entries::new(),
@@ -79,10 +85,13 @@ impl Upper {
     }
 
     fn pack_columns_if_needed(&mut self) -> Result<(), session::InvariantError> {
-        if self.columns_packed == PackState::Packed {
-            return Ok(());
+        let packs = self.entries.nonzeros() >= Upper::LEAST_PACKED;
+        match self.columns_packed {
+            PackState::Packed => return Ok(()),
+            PackState::Held if !packs => return Ok(()),
+            PackState::Held | PackState::Unpacked => {}
         }
-        if self.entries.nonzeros() >= 256 {
+        if packs {
             self.order.ensure_dense();
             self.entries.pack_columns(
                 self.order
@@ -94,12 +103,16 @@ impl Upper {
             )?;
         }
         self.order.hold_columns(&self.entries)?;
-        self.columns_packed = PackState::Packed;
+        self.columns_packed = if packs {
+            PackState::Packed
+        } else {
+            PackState::Held
+        };
         Ok(())
     }
 
     fn pack_rows_if_needed(&mut self) -> Result<(), session::InvariantError> {
-        if self.rows_packed == PackState::Unpacked && self.entries.nonzeros() >= 256 {
+        if self.rows_packed != PackState::Packed && self.entries.nonzeros() >= Upper::LEAST_PACKED {
             self.order.ensure_dense();
             self.entries.pack_rows(
                 self.order
@@ -453,6 +466,44 @@ mod tests {
 
             self.order.set_diagonal(pivot.row, pivot.diagonal * times)
         }
+    }
+
+    #[test]
+    fn columns_pack_once_updates_grow_u_past_the_least_size() {
+        let size = 40_u32;
+        let entries: Vec<(u32, u32, f64)> = (0..size)
+            .flat_map(|row| (row + 1..size.min(row + 6)).map(move |column| (row, column, 0.25)))
+            .collect();
+        let mut upper = factor(size, &entries);
+        let mut queue = queue::Queue::new();
+        let mut work = scattered::Scattered::new(size);
+        let mut etas = eta::Etas::new();
+        let rhs = [(size - 1, 1.0), (7, -2.0)];
+
+        assert!(upper.nonzeros() < super::Upper::LEAST_PACKED);
+        solve(&mut upper, size, &rhs, route::Route::Walk, &mut queue).unwrap();
+        assert_eq!(upper.columns_packed, super::PackState::Held);
+
+        for column in (0..size).rev() {
+            let column = slot::Position::from_slot(column);
+            let leaving = upper.pivots.row(column).unwrap();
+            let spike: Vec<_> = (0..size)
+                .map(slot::Row::from_slot)
+                .map(|row| (row, if row == leaving { 4.0 } else { 0.125 }))
+                .collect();
+            upper.replace(column, &spike, &mut work, &mut etas).unwrap();
+            if upper.nonzeros() >= super::Upper::LEAST_PACKED {
+                break;
+            }
+        }
+        assert!(upper.nonzeros() >= super::Upper::LEAST_PACKED);
+
+        let walk = solve(&mut upper, size, &rhs, route::Route::Walk, &mut queue).unwrap();
+        assert_eq!(upper.columns_packed, super::PackState::Packed);
+        assert!(upper.holds_columns());
+        let sparse = route::Route::Sweep(scattered::Mode::Sparse);
+        let sweep = solve(&mut upper, size, &rhs, sparse, &mut queue).unwrap();
+        assert_eq!(walk.0, sweep.0);
     }
 
     #[test]

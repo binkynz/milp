@@ -49,14 +49,14 @@ impl Lower {
         }
 
         self.rows = rows;
-        self.links.build(&self.etas, rows)?;
+        self.links.build(&mut self.etas, rows)?;
         filled
     }
 
     pub(crate) fn clear(&mut self) -> Result<(), session::InvariantError> {
         self.etas.clear();
         self.rows = 0;
-        self.links.build(&self.etas, 0)?;
+        self.links.build(&mut self.etas, 0)?;
         Ok(())
     }
 
@@ -110,30 +110,30 @@ impl Lower {
                 touched += 1 + pass.take_rest();
                 break;
             }
-            let (pivot, rows, multipliers) = self.etas.eta_slices(slot::Eta::from_slot(place))?;
-            touched += if WALK { 1 } else { 2 + rows.len() as u64 };
+            let (pivot, line) = self.etas.eta(place)?;
+            touched += if WALK { 1 } else { 2 + line.len() as u64 };
             let value = *values.get(pivot.slot())?;
             if value == 0.0 {
                 if !WALK {
-                    for &row in rows {
-                        pass.mark(*places.get(row.slot())?)?;
+                    for entry in line {
+                        pass.mark(entry.place)?;
                     }
                 }
                 continue;
             }
-            touched += rows.len() as u64;
+            touched += line.len() as u64;
             let scale = -value;
-            for (&row, &multiplier) in rows.iter().zip(multipliers) {
+            for entry in line {
+                let row = entry.row;
                 let target = values.get_mut(row.slot())?;
                 // A nonzero slot is already a member, and a member was marked when it became one.
                 if *target == 0.0 && member.insert(u32::try_from(row.slot()).ok()?) {
                     listed.push(row);
-                    let place = *places.get(row.slot())?;
-                    if !WALK || place < etas {
-                        pass.mark(place)?;
+                    if !WALK || entry.place < etas {
+                        pass.mark(entry.place)?;
                     }
                 }
-                *target += multiplier * scale;
+                *target += entry.value * scale;
             }
         }
         pass.is_ordered().then_some(touched)
@@ -217,17 +217,17 @@ impl Lower {
             let containing = self.links.containing(row)?;
             touched += 1 + containing.len() as u64;
             for &eta in containing {
-                pass.seed(u32::try_from(eta.slot()).ok()?)?;
+                pass.seed(eta)?;
             }
         }
         while let Some(place) = pass.take() {
-            let (pivot, rows, multipliers) = self.etas.eta_slices(slot::Eta::from_slot(place))?;
+            let (pivot, line) = self.etas.eta(place)?;
             let containing = self.links.containing(pivot)?;
-            touched += 2 + (containing.len() + rows.len()) as u64;
+            touched += 2 + (containing.len() + line.len()) as u64;
             for &eta in containing {
-                pass.mark(u32::try_from(eta.slot()).ok()?)?;
+                pass.mark(eta)?;
             }
-            let sum = eta::dot_rows(rows, multipliers, values);
+            let sum = eta::dot(line, values);
             if sum != 0.0 {
                 if member.insert(u32::try_from(pivot.slot()).ok()?) {
                     listed.push(pivot);
@@ -265,12 +265,9 @@ impl Lower {
         })?;
         let swept = match walked.sweep_from {
             None => 0,
-            Some(end) if end == count => self.etas.btran_column(x, scattered::Mode::Sparse)?,
-            Some(end) => {
-                let rest = (0..end).rev().map(slot::Eta::from_slot);
-                self.etas
-                    .btran_column_at(rest, x, scattered::Mode::Sparse)?
-            }
+            Some(end) => self
+                .etas
+                .btran_column_before(end, x, scattered::Mode::Sparse)?,
         };
         Ok(touched + walked.touched + swept)
     }
@@ -297,13 +294,13 @@ impl Lower {
             }
             links = more;
             for &eta in containing {
-                pass.seed(u32::try_from(eta.slot()).ok()?)?;
+                pass.seed(eta)?;
             }
         }
         while let Some(place) = pass.take() {
-            let (pivot, rows, multipliers) = self.etas.eta_slices(slot::Eta::from_slot(place))?;
-            let sum = eta::dot_rows(rows, multipliers, values);
-            touched += 1 + rows.len() as u64;
+            let (pivot, line) = self.etas.eta(place)?;
+            let sum = eta::dot(line, values);
+            touched += 1 + line.len() as u64;
             if sum == 0.0 {
                 continue;
             }
@@ -324,7 +321,7 @@ impl Lower {
             }
             links = more;
             for &eta in containing {
-                pass.mark(u32::try_from(eta.slot()).ok()?)?;
+                pass.mark(eta)?;
             }
         }
         pass.is_ordered().then_some(Walked {
@@ -367,7 +364,7 @@ struct Links {
     etas: u32,
     places: u32,
     start: Vec<u32>,
-    entries: Vec<slot::Eta>,
+    entries: Vec<u32>,
     cursor: Vec<u32>,
 }
 
@@ -385,22 +382,15 @@ impl Links {
         }
     }
 
-    fn build(&mut self, lower: &eta::Etas, rows: u32) -> Result<(), session::InvariantError> {
+    // Links the etas, and gives each entry its row's place.
+    fn build(&mut self, lower: &mut eta::Etas, rows: u32) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError { at: "links::build" };
 
         self.place.fill(rows, Links::NONE);
-        self.cursor.clear();
-        self.cursor.resize(rows as usize + 1, 0);
-        for eta in lower.all() {
-            let (pivot, entries) = lower.eta(eta).ok_or(missing)?;
-            *self.place.get_mut(pivot).ok_or(missing)? =
-                u32::try_from(eta.slot()).map_err(|_| missing)?;
-            for (row, _) in entries {
-                *self.cursor.get_mut(row.slot() + 1).ok_or(missing)? += 1;
-            }
-        }
-
         self.etas = lower.count();
+        for (eta, head) in (0_u32..).zip(lower.heads()) {
+            *self.place.get_mut(head.pivot).ok_or(missing)? = eta;
+        }
         self.places = self
             .etas
             .checked_next_multiple_of(u64::BITS)
@@ -412,6 +402,12 @@ impl Links {
             }
         }
 
+        self.cursor.clear();
+        self.cursor.resize(rows as usize + 1, 0);
+        for entry in lower.entries_mut() {
+            entry.place = *self.place.get(entry.row).ok_or(missing)?;
+            *self.cursor.get_mut(entry.row.slot() + 1).ok_or(missing)? += 1;
+        }
         let mut total = 0;
         for count in &mut self.cursor {
             total += *count;
@@ -419,11 +415,10 @@ impl Links {
         }
         self.start.clone_from(&self.cursor);
         self.entries.clear();
-        self.entries.resize(total as usize, slot::Eta::from_slot(0));
-        for eta in lower.all() {
-            let (_, entries) = lower.eta(eta).ok_or(missing)?;
-            for (row, _) in entries {
-                let next = self.cursor.get_mut(row.slot()).ok_or(missing)?;
+        self.entries.resize(total as usize, 0);
+        for (eta, head) in (0_u32..).zip(lower.heads()) {
+            for entry in lower.line(head).ok_or(missing)? {
+                let next = self.cursor.get_mut(entry.row.slot()).ok_or(missing)?;
                 *self.entries.get_mut(*next as usize).ok_or(missing)? = eta;
                 *next += 1;
             }
@@ -434,7 +429,7 @@ impl Links {
 
     // The etas with an entry in the row, in creation order.
     #[inline]
-    fn containing(&self, row: slot::Row) -> Option<&[slot::Eta]> {
+    fn containing(&self, row: slot::Row) -> Option<&[u32]> {
         let begin = *self.start.get(row.slot())? as usize;
         let end = *self.start.get(row.slot() + 1)? as usize;
 
@@ -557,9 +552,10 @@ mod tests {
                 fills: vec![Vec::new(); rows as usize],
                 filled_by: vec![Vec::new(); rows as usize],
             };
-            for eta in lower.etas.all() {
-                let (pivot, filled, _) = lower.etas.eta_slices(eta).unwrap();
-                for &row in filled {
+            for head in lower.etas.heads() {
+                let pivot = head.pivot;
+                for entry in lower.etas.line(head).unwrap() {
+                    let row = entry.row;
                     leads
                         .fills
                         .get_mut(pivot.slot())

@@ -8,6 +8,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
+use milp_core::clock;
 use milp_core::index::Key as _;
 
 use crate::sifting::working_set;
@@ -75,6 +76,8 @@ pub(crate) struct AdmittedColumn {
 pub(crate) enum OuterPriceOutcome {
     /// Frame budget expired mid-scan; state saved inside [`OuterPriceCursor`].
     Yielded,
+    /// Cancellation was signalled mid-scan; state saved inside [`OuterPriceCursor`].
+    Cancelled,
     /// Collected a batch of dual-improving columns to admit into `W_{k+1}`.
     Admit(Vec<AdmittedColumn>),
     /// Full unbroken `0..structurals` scan confirmed zero remaining improving columns.
@@ -122,13 +125,14 @@ impl OuterPriceCursor {
     }
 
     /// Scans cyclic batches of inactive columns in `N_off`, metering every read onto `scan_ops`
-    /// and polling `poll_budget` between chunks.
+    /// and polling `cancel` and the budget between chunks.
     pub(crate) fn step(
         &mut self,
         scaling: &scale::Scaling,
         state: &state::State,
         working_set: &working_set::WorkingSet,
         dual_tol: f64,
+        cancel: Option<&clock::CancelToken>,
         mut record_and_poll: impl FnMut(u64) -> bool,
     ) -> Result<OuterPriceOutcome, session::InvariantError> {
         let missing = session::InvariantError {
@@ -155,6 +159,9 @@ impl OuterPriceCursor {
         let min_section_scan = (structurals / 8).max(64).min(structurals);
 
         loop {
+            if clock::CancelToken::any_cancelled(cancel) {
+                return Ok(OuterPriceOutcome::Cancelled);
+            }
             let remaining_circle = structurals.saturating_sub(self.scanned_unbroken);
             if remaining_circle == 0 {
                 if !self.heap.is_empty() {

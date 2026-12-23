@@ -1,411 +1,306 @@
-//! Row-eta solves and lazy row-to-eta transpose index.
+//! Row-eta solves and the lazy row-to-eta transpose index.
 
 use milp_core::index::Key as _;
 
 use crate::sparse::scattered;
 use crate::{session, slot};
 
-impl super::Etas {
-    fn sync_row_index(
-        &mut self,
-        rows_len: usize,
-        missing: session::InvariantError,
-    ) -> Result<(), session::InvariantError> {
-        self.row_index
-            .sync(rows_len, &self.pivot, &self.start, &self.index, missing)
-    }
+// The entries a sweep may read per key of the pattern before chasing the keys' links costs less.
+const SWEEP_ENTRIES_PER_KEY: usize = 8;
 
-    // Row etas in creation order: x_pivot −= r_kᵀx.
+impl super::Etas {
+    // Row etas in creation order: x_pivot −= r_kᵀx. On a tracked pattern shorter than the file
+    // only the etas with an entry in a row the pattern holds are counted, and those the index
+    // finds are the ones a short sweep would count, so both give the same bits and work.
     pub(crate) fn ftran_row(
         &mut self,
         x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
     ) -> Result<u64, session::InvariantError> {
-        if self.pivot.is_empty() {
+        if self.heads.is_empty() {
             return Ok(0);
         }
-        let missing = session::InvariantError {
-            at: "eta::ftran_row",
-        };
-        let mut touched: u64 = 0;
-
         match mode {
             scattered::Mode::Sparse
-                if x.tracking() != scattered::Index::Lost && x.count() < self.index.len() =>
+                if x.tracking() != scattered::Index::Lost && x.count() < self.entries.len() =>
             {
                 if x.count() == 0 {
                     return Ok(0);
                 }
-                self.sync_row_index(x.values().len(), missing)?;
-                let words = self.pivot.len().div_ceil(64);
-                if self.row_index.active_words.len() < words {
-                    self.row_index.active_words.resize(words, 0);
+                if self.entries.len() <= x.count().saturating_mul(SWEEP_ENTRIES_PER_KEY) {
+                    self.ftran_row_swept::<true>(x)
+                } else {
+                    self.ftran_row_indexed(x)
                 }
-                if let Some(active) = self.row_index.active_words.get_mut(..words) {
-                    active.fill(0);
-                }
-                let row_head = &self.row_index.row_head;
-                let row_links = &self.row_index.row_links;
-                let active_words = &mut self.row_index.active_words;
-                for &row in x.keys_slice() {
-                    let mut link_idx = row_head.get(row.slot()).copied().unwrap_or(LINK_NONE);
-                    while link_idx != LINK_NONE {
-                        let link = *row_links.get(link_idx as usize).ok_or(missing)?;
-                        let w = (link.eta as usize) >> 6;
-                        if let Some(word) = active_words.get_mut(w) {
-                            *word |= 1_u64 << (link.eta & 63);
-                        }
-                        link_idx = link.next;
-                    }
-                }
-                let (x_values, x_member, x_index) = x.sparse_parts_mut();
-                for word_idx in 0..words {
-                    let word_base = word_idx << 6;
-                    while let Some(bit_idx) = active_words.get_mut(word_idx).and_then(|word| {
-                        let bits = *word;
-                        if bits == 0 {
-                            return None;
-                        }
-                        *word = bits & (bits - 1);
-                        Some(bits.trailing_zeros())
-                    }) {
-                        let k = word_base + bit_idx as usize;
-                        let pivot = *self.pivot.get(k).ok_or(missing)?;
-                        let begin = *self.start.get(k).ok_or(missing)? as usize;
-                        let end = *self.start.get(k + 1).ok_or(missing)? as usize;
-                        let rows = self.index.get(begin..end).ok_or(missing)?;
-                        let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                        let sum = super::dot_rows(rows, multipliers, x_values);
-                        touched += 1 + u64::try_from(rows.len()).unwrap_or(u64::MAX);
+            }
+            scattered::Mode::Sparse => self.ftran_row_swept::<false>(x),
+            scattered::Mode::Dense => self.ftran_row_dense(x),
+        }
+    }
 
-                        if sum != 0.0 {
-                            let pivot_slot = pivot.slot();
-                            let inserted =
-                                x_member.insert(u32::try_from(pivot_slot).unwrap_or(u32::MAX));
-                            if inserted {
-                                x_index.push(pivot);
-                            }
-                            *x_values.get_mut(pivot_slot).ok_or(missing)? += -sum;
-                            if inserted {
-                                let k_u32 = u32::try_from(k).unwrap_or(u32::MAX);
-                                let mut link_idx =
-                                    row_head.get(pivot_slot).copied().unwrap_or(LINK_NONE);
-                                while link_idx != LINK_NONE {
-                                    let link = *row_links.get(link_idx as usize).ok_or(missing)?;
-                                    if link.eta <= k_u32 {
-                                        break;
-                                    }
-                                    let w = (link.eta as usize) >> 6;
-                                    if let Some(word) = active_words.get_mut(w) {
-                                        *word |= 1_u64 << (link.eta & 63);
-                                    }
-                                    link_idx = link.next;
-                                }
-                            }
-                        }
-                    }
+    // Every eta in turn. `HELD` leaves out of the count those with no entry in the pattern.
+    fn ftran_row_swept<const HELD: bool>(
+        &self,
+        x: &mut scattered::Scattered<slot::Row>,
+    ) -> Result<u64, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "eta::ftran_row",
+        };
+        let mut touched: u64 = 0;
+        let (x_values, x_member, x_index) = x.sparse_parts_mut();
+        for head in &self.heads {
+            let line = self.line(head).ok_or(missing)?;
+            let sum = super::dot(line, x_values);
+            if sum != 0.0 {
+                let pivot_slot = head.pivot.slot();
+                if x_member.insert(u32::try_from(pivot_slot).unwrap_or(u32::MAX)) {
+                    x_index.push(head.pivot);
                 }
+                *x_values.get_mut(pivot_slot).ok_or(missing)? += -sum;
+            } else if HELD
+                && !line.iter().any(|entry| {
+                    x_member.contains(u32::try_from(entry.row.slot()).unwrap_or(u32::MAX))
+                })
+            {
+                continue;
             }
-            scattered::Mode::Sparse => {
-                let (x_values, x_member, x_index) = x.sparse_parts_mut();
-                for (&pivot, span) in self.pivot.iter().zip(self.start.windows(2)) {
-                    let &[begin, end] = span else {
-                        return Err(missing);
-                    };
-                    let (begin, end) = (begin as usize, end as usize);
-                    let rows = self.index.get(begin..end).ok_or(missing)?;
-                    let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                    let sum = super::dot_rows(rows, multipliers, x_values);
-                    touched += 1 + rows.len() as u64;
-
-                    if sum != 0.0 {
-                        let pivot_slot = pivot.slot();
-                        if x_member.insert(u32::try_from(pivot_slot).unwrap_or(u32::MAX)) {
-                            x_index.push(pivot);
-                        }
-                        *x_values.get_mut(pivot_slot).ok_or(missing)? += -sum;
-                    }
-                }
-            }
-            scattered::Mode::Dense => {
-                let mut wrote = false;
-                let values = x.values_mut();
-                for (&pivot, span) in self.pivot.iter().zip(self.start.windows(2)) {
-                    let &[begin, end] = span else {
-                        return Err(missing);
-                    };
-                    let (begin, end) = (begin as usize, end as usize);
-                    let rows = self.index.get(begin..end).ok_or(missing)?;
-                    let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                    let sum = super::dot_rows(rows, multipliers, values);
-                    touched += 1 + rows.len() as u64;
-                    if sum != 0.0 {
-                        *values.get_mut(pivot.slot()).ok_or(missing)? += -sum;
-                        wrote = true;
-                    }
-                }
-                if wrote {
-                    x.set_lost();
-                }
-            }
+            touched += 1 + line.len() as u64;
         }
         Ok(touched)
     }
 
-    // Row etas transposed, newest first: x_k −= r_k · x_pivot.
+    fn ftran_row_indexed(
+        &mut self,
+        x: &mut scattered::Scattered<slot::Row>,
+    ) -> Result<u64, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "eta::ftran_row",
+        };
+        let mut index = std::mem::take(&mut self.row_index);
+        let touched = index
+            .sync(x.values().len(), self)
+            .and_then(|()| self.ftran_row_linked(x, &mut index).ok_or(missing));
+        self.row_index = index;
+        touched
+    }
+
+    fn ftran_row_linked(
+        &self,
+        x: &mut scattered::Scattered<slot::Row>,
+        index: &mut RowIndex,
+    ) -> Option<u64> {
+        let mut touched: u64 = 0;
+        let RowIndex {
+            newest,
+            older,
+            active,
+            ..
+        } = index;
+        active.clear();
+        active.resize(self.heads.len().div_ceil(64), 0);
+        let (x_values, x_member, x_index) = x.sparse_parts_mut();
+        for &row in x_index.iter() {
+            let mut link = *newest.get(row.slot())?;
+            while link.eta != Link::NONE.eta {
+                *active.get_mut((link.eta >> 6) as usize)? |= 1_u64 << (link.eta & 63);
+                match older.get(link.next as usize) {
+                    Some(&next) => link = next,
+                    None => break,
+                }
+            }
+        }
+        for at in 0..active.len() {
+            loop {
+                let word = active.get_mut(at)?;
+                if *word == 0 {
+                    break;
+                }
+                let eta = u32::try_from(at << 6).ok()? + word.trailing_zeros();
+                *word &= *word - 1;
+                let (pivot, line) = self.eta(eta)?;
+                let sum = super::dot(line, x_values);
+                touched += 1 + line.len() as u64;
+                if sum == 0.0 {
+                    continue;
+                }
+                let pivot_slot = pivot.slot();
+                *x_values.get_mut(pivot_slot)? += -sum;
+                if !x_member.insert(u32::try_from(pivot_slot).ok()?) {
+                    continue;
+                }
+                x_index.push(pivot);
+                // Links run newest first, and only an eta still ahead reads the row just filled.
+                let mut link = *newest.get(pivot_slot)?;
+                while link.eta != Link::NONE.eta && link.eta > eta {
+                    *active.get_mut((link.eta >> 6) as usize)? |= 1_u64 << (link.eta & 63);
+                    match older.get(link.next as usize) {
+                        Some(&next) => link = next,
+                        None => break,
+                    }
+                }
+            }
+        }
+        Some(touched)
+    }
+
+    fn ftran_row_dense(
+        &self,
+        x: &mut scattered::Scattered<slot::Row>,
+    ) -> Result<u64, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "eta::ftran_row",
+        };
+        let mut touched: u64 = 0;
+        let mut wrote = false;
+        let values = x.values_mut();
+        for head in &self.heads {
+            let line = self.line(head).ok_or(missing)?;
+            let sum = super::dot(line, values);
+            touched += 1 + line.len() as u64;
+            if sum != 0.0 {
+                *values.get_mut(head.pivot.slot()).ok_or(missing)? += -sum;
+                wrote = true;
+            }
+        }
+        if wrote {
+            x.set_lost();
+        }
+        Ok(touched)
+    }
+
+    // Row etas transposed, newest first: x_k −= r_k · x_pivot. A tracked pattern shorter than the
+    // file counts only the etas whose pivot row it holds.
     pub(crate) fn btran_row(
         &mut self,
         x: &mut scattered::Scattered<slot::Row>,
         mode: scattered::Mode,
     ) -> Result<u64, session::InvariantError> {
-        if self.pivot.is_empty() {
+        if self.heads.is_empty() {
             return Ok(0);
         }
+        let held = x.tracking() != scattered::Index::Lost
+            && x.count() < self.heads.len()
+            && (mode == scattered::Mode::Sparse || x.count().saturating_mul(8) < x.values().len());
+        match mode {
+            _ if held && x.count() == 0 => Ok(0),
+            _ if held => self.btran_row_swept::<true>(x),
+            scattered::Mode::Sparse => self.btran_row_swept::<false>(x),
+            scattered::Mode::Dense => self.btran_row_dense(x),
+        }
+    }
+
+    fn btran_row_swept<const HELD: bool>(
+        &self,
+        x: &mut scattered::Scattered<slot::Row>,
+    ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
             at: "eta::btran_row",
         };
         let mut touched: u64 = 0;
-
-        match mode {
-            scattered::Mode::Sparse | scattered::Mode::Dense
-                if x.tracking() != scattered::Index::Lost
-                    && x.count() < self.pivot.len()
-                    && (mode == scattered::Mode::Sparse
-                        || x.count().saturating_mul(8) < x.values().len()) =>
-            {
-                if x.count() == 0 {
-                    return Ok(0);
-                }
-                self.sync_row_index(x.values().len(), missing)?;
-                let words = self.pivot.len().div_ceil(64);
-                if self.row_index.active_words.len() < words {
-                    self.row_index.active_words.resize(words, 0);
-                }
-                if let Some(active) = self.row_index.active_words.get_mut(..words) {
-                    active.fill(0);
-                }
-                let pivot_head = &self.row_index.pivot_head;
-                let pivot_links = &self.row_index.pivot_links;
-                let active_words = &mut self.row_index.active_words;
-                for &row in x.keys_slice() {
-                    let mut link_idx = pivot_head.get(row.slot()).copied().unwrap_or(LINK_NONE);
-                    while link_idx != LINK_NONE {
-                        let link = *pivot_links.get(link_idx as usize).ok_or(missing)?;
-                        let w = (link.eta as usize) >> 6;
-                        if let Some(word) = active_words.get_mut(w) {
-                            *word |= 1_u64 << (link.eta & 63);
-                        }
-                        link_idx = link.next;
-                    }
-                }
-                let (x_values, x_member, x_index) = x.sparse_parts_mut();
-                for word_idx in (0..words).rev() {
-                    let word_base = word_idx << 6;
-                    while let Some(bit_idx) = active_words.get_mut(word_idx).and_then(|word| {
-                        let bits = *word;
-                        if bits == 0 {
-                            return None;
-                        }
-                        let bit = 63 - bits.leading_zeros();
-                        *word = bits & !(1_u64 << bit);
-                        Some(bit)
-                    }) {
-                        let k = word_base + bit_idx as usize;
-                        let pivot = *self.pivot.get(k).ok_or(missing)?;
-                        let value = *x_values.get(pivot.slot()).ok_or(missing)?;
-                        touched += 1;
-                        if value != 0.0 {
-                            let begin = *self.start.get(k).ok_or(missing)? as usize;
-                            let end = *self.start.get(k + 1).ok_or(missing)? as usize;
-                            let rows = self.index.get(begin..end).ok_or(missing)?;
-                            let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                            let neg_value = -value;
-                            touched += rows.len() as u64;
-                            let k_u32 = u32::try_from(k).unwrap_or(u32::MAX);
-                            for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                                let row_slot = row.slot();
-                                let inserted =
-                                    x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX));
-                                if inserted {
-                                    x_index.push(row);
-                                    let mut link_idx =
-                                        pivot_head.get(row_slot).copied().unwrap_or(LINK_NONE);
-                                    while link_idx != LINK_NONE {
-                                        let link =
-                                            *pivot_links.get(link_idx as usize).ok_or(missing)?;
-                                        if link.eta < k_u32 {
-                                            let w = (link.eta as usize) >> 6;
-                                            if let Some(word) = active_words.get_mut(w) {
-                                                *word |= 1_u64 << (link.eta & 63);
-                                            }
-                                        }
-                                        link_idx = link.next;
-                                    }
-                                }
-                                if let Some(dst) = x_values.get_mut(row_slot) {
-                                    *dst += multiplier * neg_value;
-                                }
-                            }
-                        }
-                    }
-                }
+        let (x_values, x_member, x_index) = x.sparse_parts_mut();
+        for head in self.heads.iter().rev() {
+            let pivot_slot = head.pivot.slot();
+            if HELD && !x_member.contains(u32::try_from(pivot_slot).unwrap_or(u32::MAX)) {
+                continue;
             }
-            scattered::Mode::Sparse => {
-                let (x_values, x_member, x_index) = x.sparse_parts_mut();
-                for (&pivot, span) in self.pivot.iter().zip(self.start.windows(2)).rev() {
-                    let value = *x_values.get(pivot.slot()).ok_or(missing)?;
-                    touched += 1;
-
-                    if value != 0.0 {
-                        let &[begin, end] = span else {
-                            return Err(missing);
-                        };
-                        let begin = usize::try_from(begin).map_err(|_| missing)?;
-                        let end = usize::try_from(end).map_err(|_| missing)?;
-                        let rows = self.index.get(begin..end).ok_or(missing)?;
-                        let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                        let neg_value = -value;
-                        touched += rows.len() as u64;
-                        for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                            let row_slot = row.slot();
-                            if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
-                                x_index.push(row);
-                            }
-                            if let Some(dst) = x_values.get_mut(row_slot) {
-                                *dst += multiplier * neg_value;
-                            }
-                        }
-                    }
-                }
+            let value = *x_values.get(pivot_slot).ok_or(missing)?;
+            touched += 1;
+            if value != 0.0 {
+                let line = self.line(head).ok_or(missing)?;
+                touched += line.len() as u64;
+                super::axpy_sparse(line, -value, x_values, x_member, x_index)?;
             }
-            scattered::Mode::Dense => {
-                let mut wrote = false;
-                let values = x.values_mut();
-                for (&pivot, span) in self.pivot.iter().zip(self.start.windows(2)).rev() {
-                    let value = *values.get(pivot.slot()).ok_or(missing)?;
-                    touched += 1;
+        }
+        Ok(touched)
+    }
 
-                    if value != 0.0 {
-                        let &[begin, end] = span else {
-                            return Err(missing);
-                        };
-                        let begin = usize::try_from(begin).map_err(|_| missing)?;
-                        let end = usize::try_from(end).map_err(|_| missing)?;
-                        let rows = self.index.get(begin..end).ok_or(missing)?;
-                        let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                        if !rows.is_empty() {
-                            let neg_value = -value;
-                            touched += rows.len() as u64;
-                            for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                                *values.get_mut(row.slot()).ok_or(missing)? +=
-                                    multiplier * neg_value;
-                            }
-                            wrote = true;
-                        }
-                    }
-                }
-                if wrote {
-                    x.set_lost();
-                }
+    fn btran_row_dense(
+        &self,
+        x: &mut scattered::Scattered<slot::Row>,
+    ) -> Result<u64, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "eta::btran_row",
+        };
+        let mut touched: u64 = 0;
+        let mut wrote = false;
+        let values = x.values_mut();
+        for head in self.heads.iter().rev() {
+            let value = *values.get(head.pivot.slot()).ok_or(missing)?;
+            touched += 1;
+            if value != 0.0 {
+                let line = self.line(head).ok_or(missing)?;
+                touched += line.len() as u64;
+                super::axpy_dense(line, -value, values);
+                wrote = true;
             }
+        }
+        if wrote {
+            x.set_lost();
         }
         Ok(touched)
     }
 }
 
-// Singly-linked node in the lazy row-eta transpose index.
+// An eta with an entry in a row, and the place in `older` of the next one, created before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct EtaLink {
+struct Link {
     eta: u32,
     next: u32,
 }
 
-const LINK_NONE: u32 = u32::MAX;
+impl Link {
+    const NONE: Link = Link {
+        eta: u32::MAX,
+        next: u32::MAX,
+    };
+}
 
-// Lazy row-to-eta transpose index and reusable bitset workspace for `ftran_row` and `btran_row`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+// The etas with an entry in each row, newest first, brought up to date only by the solves that
+// read it. The newest link lies in the row's own slot, since most rows have one or none.
+#[derive(Debug, Default)]
 pub(super) struct RowIndex {
-    row_head: Vec<u32>,
-    row_links: Vec<EtaLink>,
-    pivot_head: Vec<u32>,
-    pivot_links: Vec<EtaLink>,
-    dirty_rows: Vec<slot::Row>,
-    dirty_pivots: Vec<slot::Row>,
-    indexed_etas: usize,
-    active_words: Vec<u64>,
+    newest: Vec<Link>,
+    older: Vec<Link>,
+    linked_rows: Vec<slot::Row>,
+    linked_etas: usize,
+    active: Vec<u64>,
 }
 
 impl RowIndex {
     pub(super) fn clear(&mut self) {
-        for row in self.dirty_rows.drain(..) {
-            if let Some(head) = self.row_head.get_mut(row.slot()) {
-                *head = LINK_NONE;
+        for row in self.linked_rows.drain(..) {
+            if let Some(newest) = self.newest.get_mut(row.slot()) {
+                *newest = Link::NONE;
             }
         }
-        for row in self.dirty_pivots.drain(..) {
-            if let Some(head) = self.pivot_head.get_mut(row.slot()) {
-                *head = LINK_NONE;
-            }
-        }
-        self.row_links.clear();
-        self.pivot_links.clear();
-        self.indexed_etas = 0;
+        self.older.clear();
+        self.linked_etas = 0;
     }
 
-    fn sync(
-        &mut self,
-        rows_len: usize,
-        pivot: &[slot::Row],
-        start: &[u32],
-        index: &[slot::Row],
-        missing: session::InvariantError,
-    ) -> Result<(), session::InvariantError> {
-        if self.row_head.len() < rows_len {
-            self.row_head.resize(rows_len, LINK_NONE);
+    fn sync(&mut self, rows: usize, etas: &super::Etas) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "eta::row_index",
+        };
+        if self.newest.len() < rows {
+            self.newest.resize(rows, Link::NONE);
         }
-        if self.pivot_head.len() < rows_len {
-            self.pivot_head.resize(rows_len, LINK_NONE);
+        for eta in self.linked_etas..etas.heads.len() {
+            let eta = u32::try_from(eta).map_err(|_| missing)?;
+            let (_, line) = etas.eta(eta).ok_or(missing)?;
+            for entry in line {
+                let newest = self.newest.get_mut(entry.row.slot()).ok_or(missing)?;
+                let next = if *newest == Link::NONE {
+                    self.linked_rows.push(entry.row);
+                    Link::NONE.next
+                } else {
+                    let at = u32::try_from(self.older.len()).map_err(|_| missing)?;
+                    self.older.push(*newest);
+                    at
+                };
+                *newest = Link { eta, next };
+            }
         }
-        let target = pivot.len();
-        while self.indexed_etas < target {
-            let k = self.indexed_etas;
-            let k_u32 = u32::try_from(k).map_err(|_| missing)?;
-            let pivot_row = *pivot.get(k).ok_or(missing)?;
-            let pivot_head = self.pivot_head.get_mut(pivot_row.slot()).ok_or(missing)?;
-            let old_pivot_head = *pivot_head;
-            if old_pivot_head == LINK_NONE {
-                self.dirty_pivots.push(pivot_row);
-            }
-            let new_pivot_idx = u32::try_from(self.pivot_links.len()).map_err(|_| missing)?;
-            if new_pivot_idx == LINK_NONE {
-                return Err(missing);
-            }
-            self.pivot_links.push(EtaLink {
-                eta: k_u32,
-                next: old_pivot_head,
-            });
-            *pivot_head = new_pivot_idx;
-
-            let begin = usize::try_from(*start.get(k).ok_or(missing)?).map_err(|_| missing)?;
-            let end = usize::try_from(*start.get(k + 1).ok_or(missing)?).map_err(|_| missing)?;
-            for &row in index.get(begin..end).ok_or(missing)? {
-                let row_head = self.row_head.get_mut(row.slot()).ok_or(missing)?;
-                let old_row_head = *row_head;
-                if old_row_head == LINK_NONE {
-                    self.dirty_rows.push(row);
-                }
-                let new_row_idx = u32::try_from(self.row_links.len()).map_err(|_| missing)?;
-                if new_row_idx == LINK_NONE {
-                    return Err(missing);
-                }
-                self.row_links.push(EtaLink {
-                    eta: k_u32,
-                    next: old_row_head,
-                });
-                *row_head = new_row_idx;
-            }
-            self.indexed_etas += 1;
-        }
+        self.linked_etas = etas.heads.len();
         Ok(())
     }
 }

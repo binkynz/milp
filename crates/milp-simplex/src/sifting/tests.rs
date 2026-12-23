@@ -278,7 +278,9 @@ fn outer_pricing_round_trip_admits_improving_and_confirms_zero() {
     // Phase II pricing finds x1 (and skips active x0 and dual-feasible x2).
     let mut cursor =
         outer_pricing::OuterPriceCursor::new(outer_pricing::OuterPriceMode::PhaseII, 0, 3, 1);
-    let outcome = cursor.step(&scaling, &st, &ws, 1e-7, |_| false).unwrap();
+    let outcome = cursor
+        .step(&scaling, &st, &ws, 1e-7, None, |_| false)
+        .unwrap();
     let outer_pricing::OuterPriceOutcome::Admit(admitted) = outcome else {
         panic!("expected Admit for negative-cost x1, got {outcome:?}");
     };
@@ -296,7 +298,9 @@ fn outer_pricing_round_trip_admits_improving_and_confirms_zero() {
         1,
     );
     assert_eq!(
-        confirm.step(&scaling, &st, &ws, 1e-7, |_| false).unwrap(),
+        confirm
+            .step(&scaling, &st, &ws, 1e-7, None, |_| false)
+            .unwrap(),
         outer_pricing::OuterPriceOutcome::ConfirmedZero
     );
 
@@ -310,7 +314,9 @@ fn outer_pricing_round_trip_admits_improving_and_confirms_zero() {
         1,
     );
     assert_eq!(
-        phase1.step(&scaling, &st, &ws, 1e-7, |_| false).unwrap(),
+        phase1
+            .step(&scaling, &st, &ws, 1e-7, None, |_| false)
+            .unwrap(),
         outer_pricing::OuterPriceOutcome::ConfirmedZero
     );
 
@@ -341,20 +347,73 @@ fn outer_pricing_round_trip_admits_improving_and_confirms_zero() {
     // Forcing budget expiration on first batch returns Yielded.
     let mut calls = 0_u32;
     let yielded = yielded_cursor
-        .step(&wide_scaling, &wide_st, &wide_ws, 1e-7, |_| {
+        .step(&wide_scaling, &wide_st, &wide_ws, 1e-7, None, |_| {
             calls += 1;
             calls == 1
         })
         .unwrap();
     assert_eq!(yielded, outer_pricing::OuterPriceOutcome::Yielded);
     let resumed = yielded_cursor
-        .step(&wide_scaling, &wide_st, &wide_ws, 1e-7, |_| false)
+        .step(&wide_scaling, &wide_st, &wide_ws, 1e-7, None, |_| false)
         .unwrap();
     let outer_pricing::OuterPriceOutcome::Admit(resumed_cols) = resumed else {
         panic!("expected Admit for column 300 after resume, got {resumed:?}");
     };
     assert_eq!(resumed_cols.len(), 1);
     assert_eq!(resumed_cols.first().unwrap().var, slot::Var::from_slot(300));
+}
+
+#[test]
+fn outer_pricing_stops_at_the_next_batch_once_cancelled_and_resumes() {
+    let model = build_wide_lp(8, 1_024, true, 0x51F7_0003);
+    let scaling = scale::Scaling::new(&model);
+    let st = state::State::slack(&model, &scaling);
+    let ws = ws::WorkingSet::new(1_024, 8);
+    let phase1 = outer_pricing::OuterPriceMode::PhaseI {
+        farkas_pos: slot::Position::from_slot(0),
+    };
+
+    // Uninterrupted, a Phase I sweep that prices nothing goes round again at tighter tolerances.
+    let mut whole = outer_pricing::OuterPriceCursor::new(phase1, 0, 1_024, 8);
+    let mut batches = 0_u32;
+    let outcome = whole.step(&scaling, &st, &ws, 1e-7, None, |_| {
+        batches += 1;
+        false
+    });
+    assert_eq!(
+        outcome.unwrap(),
+        outer_pricing::OuterPriceOutcome::ConfirmedZero
+    );
+    assert!(batches > 4, "{batches}");
+
+    // Signalled during a batch, it reads no further one, in the first sweep or a later one.
+    for signalled in [1_u32, 4, 6] {
+        let cancel = clock::CancelToken::new();
+        let mut cursor = outer_pricing::OuterPriceCursor::new(phase1, 0, 1_024, 8);
+        let mut read = 0_u32;
+        let outcome = cursor.step(&scaling, &st, &ws, 1e-7, Some(&cancel), |_| {
+            read += 1;
+            if read == signalled {
+                cancel.cancel();
+            }
+            false
+        });
+        assert_eq!(
+            outcome.unwrap(),
+            outer_pricing::OuterPriceOutcome::Cancelled
+        );
+        assert_eq!(read, signalled);
+
+        let resumed = cursor.step(&scaling, &st, &ws, 1e-7, None, |_| {
+            read += 1;
+            false
+        });
+        assert_eq!(
+            resumed.unwrap(),
+            outer_pricing::OuterPriceOutcome::ConfirmedZero
+        );
+        assert_eq!(read, batches);
+    }
 }
 
 #[test]
@@ -676,4 +735,81 @@ fn stall_and_rematerialize_diversion_and_lifecycle_helpers() {
         sifting.stage,
         SiftStage::DirectPolish(PolishMode::Primal(_))
     ));
+}
+
+// An outer sweep that confirms the optimum prices its duals afresh. Within tolerance they are
+// accepted on the factor at hand; past it, on a factor gone wrong, direct polish refactorises.
+#[test]
+fn a_confirmed_optimum_with_duals_past_tolerance_is_polished_on_a_fresh_factor() {
+    // Every row is an equality no other shares a column with, so every basic column has a cost
+    // and every dual, the one the last pivot of U gives among them, is positive.
+    let mut b = builder::Builder::new();
+    let columns: Vec<_> = (0..180_i64)
+        .map(|j| (j, b.column(fixture::bounds(0, 10)).unwrap()))
+        .collect();
+    for r in 0..12 {
+        let terms = columns.iter().filter(|(j, _)| j % 12 == r);
+        b.row(
+            fixture::terms(terms.map(|&(j, column)| (column, 1 + j % 5))),
+            row::Range::Equal(7),
+        )
+        .unwrap();
+    }
+    let costs = columns.iter().map(|&(j, column)| (column, 1 + j % 7));
+    let model = b.objective(fixture::terms(costs)).unwrap().0.build();
+    let scaling = scale::Scaling::new(&model);
+    let pol = sifting_policy(policy::SiftingStrategy::Primal);
+    let pivots = solve::Pivots::new(5_000);
+
+    for corrupted in [false, true] {
+        let mut sifting = Sifting::new(&scaling, pol);
+        let mut st = state::State::slack(&model, &scaling);
+        let mut bs = basis::Basis::new(&scaling, pol);
+        let mut dl = dual::Dual::new(&scaling, pol);
+        let mut pr = primal::Primal::new(&scaling, pol);
+        let mut counters = counter::Counters::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        sifting.begin(&mut bs, &mut pr, pivots, 0);
+        let mut iterate = |sifting: &mut Sifting, bs: &mut basis::Basis| {
+            let env = SiftEnv {
+                model: &model,
+                scaling: &scaling,
+                counters: &mut counters,
+                cutoff: None,
+                cancel: None,
+            };
+            let exit = sifting
+                .iterate(bs, &mut st, (&mut dl, &mut pr), env, pivots, &mut clk)
+                .unwrap();
+            assert!(matches!(exit, dual_iter::Exit::Optimal), "{exit:?}");
+            (
+                counters.rebuilds.refactors,
+                st.price().y().values().to_vec(),
+            )
+        };
+
+        sifting.outer.stalled = MAX_OUTER_STALL;
+        sifting.stage = SiftStage::PurgeAndAdmit {
+            mode: outer_pricing::OuterPriceMode::PhaseII,
+            admitted: Vec::new(),
+        };
+        let (before, expected) = iterate(&mut sifting, &mut bs);
+        if corrupted {
+            bs.inverse_mut().corrupt(4.0).unwrap();
+        }
+        sifting.stage = SiftStage::OuterPrice {
+            cursor: outer_pricing::OuterPriceCursor::new(
+                outer_pricing::OuterPriceMode::PhaseII,
+                0,
+                180,
+                12,
+            ),
+        };
+        let (after, duals) = iterate(&mut sifting, &mut bs);
+
+        assert_eq!(after > before, corrupted);
+        for (ours, theirs) in duals.iter().zip(&expected) {
+            assert!((ours - theirs).abs() <= 1e-9, "{ours} against {theirs}");
+        }
+    }
 }

@@ -1,4 +1,4 @@
-//! Internal dense slot and opaque identity keys (`Var`, `Row`, `Position`, `Eta`, `Identity`).
+//! Internal dense slot and opaque identity keys (`Var`, `Row`, `Position`, `Identity`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -67,20 +67,5 @@ impl index::Key for Position {
 
     fn from_slot(slot: u32) -> Position {
         Position(slot)
-    }
-}
-
-// An eta's place in its file: the order etas were created in, which is the order solves apply
-// them in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Eta(u32);
-
-impl index::Key for Eta {
-    fn slot(self) -> usize {
-        self.0 as usize
-    }
-
-    fn from_slot(slot: u32) -> Eta {
-        Eta(slot)
     }
 }

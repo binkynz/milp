@@ -2,6 +2,7 @@
 
 use milp_core::clock;
 
+use crate::basis::maintenance;
 use crate::dual::{self, iteration as dual_iter};
 use crate::primal::{self, phase};
 use crate::sifting::{dual_sub as sub, pricing as outer_pricing, working_set as ws};
@@ -242,14 +243,22 @@ impl super::Sifting {
                 super::SiftStage::OuterPrice { mut cursor } => {
                     let dual_tol = basis.tolerances().numerical.feasibility.dual;
                     let mode = cursor.mode;
-                    let outcome =
-                        cursor.step(env.scaling, state, &self.working_set, dual_tol, |ops| {
-                            primal.record_external_scan_poll(basis, ops, clock)
-                        })?;
+                    let outcome = cursor.step(
+                        env.scaling,
+                        state,
+                        &self.working_set,
+                        dual_tol,
+                        env.cancel,
+                        |ops| primal.record_external_scan_poll(basis, ops, clock),
+                    )?;
                     match outcome {
                         outer_pricing::OuterPriceOutcome::Yielded => {
                             self.stage = super::SiftStage::OuterPrice { cursor };
                             return Ok(dual_iter::Exit::Budget);
+                        }
+                        outer_pricing::OuterPriceOutcome::Cancelled => {
+                            self.stage = super::SiftStage::OuterPrice { cursor };
+                            return Ok(dual_iter::Exit::Cancelled);
                         }
                         outer_pricing::OuterPriceOutcome::Admit(admitted) => {
                             self.outer.last_cursor = cursor.cursor;
@@ -288,11 +297,13 @@ impl super::Sifting {
                                             super::dual_polish(super::DualPolishStage::Start);
                                         continue;
                                     }
-                                    let _ = basis.recompute_duals_scoped(
-                                        state,
-                                        env.scaling,
-                                        partition::scope::ColumnScope::All,
-                                    )?;
+                                    // Duals this factor cannot solve for confirm nothing, so
+                                    // direct polish refactorises and prices them again.
+                                    let residual = basis.recompute_duals(state, env.scaling)?;
+                                    if residual == maintenance::Residual::Beyond {
+                                        self.divert_to_direct(basis, state, primal, clock);
+                                        continue;
+                                    }
                                     self.engines.terminal = session::ActiveEngine::Primal;
                                     self.stage =
                                         super::primal_polish(super::PrimalPolishStage::Iterate);
