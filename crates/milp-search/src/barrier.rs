@@ -19,6 +19,8 @@ use crate as search;
 use crate::branch::{pseudocost, state, worker};
 use crate::{commit, epoch, node_tasks};
 
+mod settle;
+
 /// Inputs bundling coordinator state to construct an [`node_tasks::EpochSharedView`].
 pub(crate) struct EpochViewInput<'a> {
     pub(crate) coord: &'a commit::CoordinatorState,
@@ -433,10 +435,14 @@ impl BarrierRunner {
 
     /// Executes one barrier epoch across `plan.assignments`, running inline when `workers == 1`
     /// and sorted strictly by canonical `WorkerId` before returning.
+    ///
+    /// `limit_remaining` is the work left before the solve's own limit: a parallel epoch that
+    /// spent more is cut there.
     pub(crate) fn run_epoch(
         &self,
         plan: &epoch::EpochPlan,
         view: &Arc<node_tasks::EpochSharedView>,
+        limit_remaining: Option<u64>,
         cancel: Option<&clock::CancelToken>,
     ) -> Result<Vec<node_tasks::WorkerTaskResult>, search::SearchError> {
         if plan.assignments.is_empty() {
@@ -503,6 +509,7 @@ impl BarrierRunner {
 
         let mut sorted = collected;
         sorted.sort_by_key(|r| r.worker_id);
+        settle::settle_within_limit(&mut sorted, plan, limit_remaining);
 
         Ok(sorted)
     }

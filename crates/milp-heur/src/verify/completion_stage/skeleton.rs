@@ -98,8 +98,8 @@ pub(crate) fn complete_current_or_partial_i64(
     Ok(super::RuleOutcome::None)
 }
 
-/// Certifies `vals` exactly, or defers its LP completion on mixed models. An expired frame still
-/// certifies or defers; only an inline LP completion needs budget left.
+/// Certifies `vals` exactly, or completes or defers its LP on mixed models. An expired frame still
+/// certifies, but starts no LP: a mixed point cut off mid-rule seldom has a completion.
 pub(crate) fn complete_or_defer_i64(
     km: &model::Model,
     vals: &[i64],
@@ -111,10 +111,13 @@ pub(crate) fn complete_or_defer_i64(
     if vals.len() != km.num_cols() {
         return Ok(super::RuleOutcome::None);
     }
-    if !check::found_point_satisfies_integer_rows(km, vals, clock) {
+    let mixed = objective::has_continuous_columns(km);
+    if (mixed && clock.is_frame_expired())
+        || !check::found_point_satisfies_integer_rows(km, vals, clock)
+    {
         return Ok(super::RuleOutcome::None);
     }
-    if !objective::has_continuous_columns(km) {
+    if !mixed {
         return Ok(
             match check::verify_integer_values_at(
                 km,
@@ -365,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn point_found_as_the_frame_expires_is_still_certified_or_deferred() {
+    fn point_held_at_expiry_is_certified_but_buys_no_lp_completion() {
         let lp_policy = policy::LpBridgePolicy::default();
         let target = |defer| {
             completion_stage::CompletionTarget::new(
@@ -409,19 +412,32 @@ mod tests {
         assert!(matches!(broken, completion_stage::RuleOutcome::None));
 
         let mixed = pair_cover(true);
+        for defer in [true, false] {
+            let held = super::complete_or_defer_i64(
+                &mixed,
+                &[1, 0, 0],
+                &lp_policy,
+                target(defer),
+                None,
+                frame.clock_mut(),
+            )
+            .expect("held");
+            assert!(matches!(held, completion_stage::RuleOutcome::None));
+        }
+        let _ = frame.finish();
+
         let deferred = super::complete_or_defer_i64(
             &mixed,
             &[1, 0, 0],
             &lp_policy,
             target(true),
             None,
-            frame.clock_mut(),
+            &mut clk,
         )
         .expect("deferred");
         assert!(matches!(
             deferred,
             completion_stage::RuleOutcome::PendingSkeletons(ref list) if list.len() == 1
         ));
-        let _ = frame.finish();
     }
 }

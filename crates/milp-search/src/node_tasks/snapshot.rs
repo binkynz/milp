@@ -106,9 +106,16 @@ pub(crate) struct WorkerTreeOutput {
     pub(crate) tree_delta: estimate::TreeDelta,
 }
 
+/// Verified incumbent and the work its worker had spent in the epoch when it was found.
+#[derive(Clone, Debug)]
+pub(crate) struct FoundIncumbent {
+    pub(crate) record: search::IncumbentRecord,
+    pub(crate) found_sub_ticks: u64,
+}
+
 /// Primal candidates, relaxation snapshots, and heuristic telemetry from one worker task.
 pub(crate) struct WorkerPrimalOutput {
-    pub(crate) candidates: Vec<search::IncumbentRecord>,
+    pub(crate) candidates: Vec<FoundIncumbent>,
     pub(crate) heur_delta: scheduler::SchedulerDelta,
     pub(crate) last_primals: Option<Vec<f64>>,
     pub(crate) frac_snapshot: Option<super::FractionalNodeSnapshot>,

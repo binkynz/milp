@@ -31,7 +31,8 @@ pub(crate) enum WaveStep {
 /// `info` reports each output's id, spent work, and whether a stop cap ended it. A wave plans stop
 /// caps before the work of the workers ahead is known. A worker that stopped under a cap other
 /// than the budget really left to it, or that spent more than that budget, is dropped with every
-/// worker after it in the wave and re-run alone with the exact remaining budget.
+/// worker after it in the wave and re-run alone with the exact remaining budget. A worker planned
+/// without work never counts as stopped.
 pub(crate) fn run_waves<T, F>(
     spec: WaveSpec<'_>,
     run_worker: Arc<F>,
@@ -83,6 +84,8 @@ where
         outputs.sort_by_key(|w| info(w).0);
         for w in outputs {
             let (wid, spent, stopped) = info(&w);
+            // A worker planned without work had none to be cut off from.
+            let stopped = stopped && spec.planned_caps.get(wid.index()) != Some(&0);
             let stop_cap = wid
                 .index()
                 .checked_sub(first)
@@ -115,7 +118,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{self, Arc};
 
     use milp_core::{clock, exec};
 
@@ -148,6 +151,42 @@ mod tests {
         )
         .expect("waves run");
         (settled, all_ran)
+    }
+
+    #[test]
+    fn worker_planned_without_work_neither_reruns_nor_ends_the_batch() {
+        let workers = exec::WorkerCount::new(3).expect("worker count");
+        let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers)).expect("pool");
+        let execution = exec::Execution::Pool { pool, workers };
+        let runs = Arc::new(sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&runs);
+        let mut settled = Vec::new();
+        let all_ran = super::run_waves(
+            super::WaveSpec {
+                execution: &execution,
+                cancel: None,
+                planned_caps: &[10, 0, 10],
+                global_rem: Some(40),
+            },
+            Arc::new(move |wid: clock::WorkerId, stop_cap: Option<u64>| {
+                seen.lock().expect("runs").push(wid.index());
+                let spent = stop_cap.map_or(0, |cap| cap.min(10));
+                // An empty frame expires at once, so the idle worker reports a stop.
+                Ok((wid, spent, stop_cap == Some(0)))
+            }),
+            |w| *w,
+            |(wid, _, _)| {
+                settled.push(wid.index());
+                Ok(super::WaveStep::Continue(Some(30)))
+            },
+        )
+        .expect("waves run");
+
+        assert!(all_ran);
+        assert_eq!(settled, vec![0, 1, 2]);
+        let mut runs = runs.lock().expect("runs").clone();
+        runs.sort_unstable();
+        assert_eq!(runs, vec![0, 1, 2]);
     }
 
     #[test]

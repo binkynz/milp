@@ -254,7 +254,15 @@ pub(super) fn run_tree_search_loop(
                     .and_then(vipr_bridge::TreeViprState::as_active),
             })?;
 
-        let results = tree.barrier_runner.run_epoch(&plan, &view, cancel)?;
+        // A level limit only pauses the tree, so its overrun carries over; the solve's own does not.
+        let limit_remaining = mip_policy.execution.work_limit.map(|limit| {
+            limit
+                .sub_ticks()
+                .saturating_sub(global_clock.cumulative_sub_ticks())
+        });
+        let results = tree
+            .barrier_runner
+            .run_epoch(&plan, &view, limit_remaining, cancel)?;
         if results.is_empty() && clock::CancelToken::any_cancelled(cancel) {
             exit = Some(restart::finalize::TreeExit::Stopped(
                 clock::StopReason::Cancelled,

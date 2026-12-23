@@ -72,11 +72,9 @@ pub(crate) fn commit_barrier_epoch(
     #[cfg(feature = "vipr")]
     let mut fragments = Vec::new();
 
-    // Incumbents found during the epoch are stamped with the work that produced them.
-    let epoch_end_sub_ticks = results.iter().map(|r| r.clock_delta.sub_ticks()).fold(
-        targets.global_clock.cumulative_sub_ticks(),
-        u64::saturating_add,
-    );
+    // Workers count as run one after another, so an incumbent's stamp is the work spent ahead of
+    // its worker plus the worker's own up to it, whatever the rest of the epoch spent.
+    let mut worker_start_sub_ticks = targets.global_clock.cumulative_sub_ticks();
     coord.tree.tree_estimate.begin_barrier(
         coord.restart.generation,
         targets.global_clock.cumulative_sub_ticks(),
@@ -88,6 +86,8 @@ pub(crate) fn commit_barrier_epoch(
         .cumulative_sub_ticks()
         .checked_sub(targets.global_metrics.total_phase_sub_ticks());
     for res in results {
+        let start_sub_ticks = worker_start_sub_ticks;
+        worker_start_sub_ticks = start_sub_ticks.saturating_add(res.clock_delta.sub_ticks());
         records::record_node_overhead(targets.global_metrics, &res);
         coord
             .tree
@@ -123,7 +123,8 @@ pub(crate) fn commit_barrier_epoch(
         }
 
         // Merge verified incumbent candidates deterministically.
-        for cand in res.primal.candidates {
+        for found in res.primal.candidates {
+            let cand = found.record;
             if let Some(crushed) = super::crush_incumbent_for_pool(ctx, &cand)
                 && super::push_incumbent_kernel_pool(
                     &mut coord.primal_dual.incumbent_kernel_pool,
@@ -147,7 +148,7 @@ pub(crate) fn commit_barrier_epoch(
                         level: ctx.objective.active_level,
                         objective: cand.point.objective.clone(),
                         source: cand.point.source,
-                        cumulative_sub_ticks: epoch_end_sub_ticks,
+                        cumulative_sub_ticks: start_sub_ticks.saturating_add(found.found_sub_ticks),
                     });
                 coord.primal_dual.incumbent_rev = coord.primal_dual.incumbent_rev.saturating_add(1);
                 search::adopt_incumbent(&mut coord.primal_dual.incumbent, cand);

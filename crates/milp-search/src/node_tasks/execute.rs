@@ -16,6 +16,23 @@ use super::{cut_sync, live_dive, tree_heur};
 use crate::branch::{self, eval, store, worker};
 use crate::{self as search, commit, epoch};
 
+/// Appends `records`, stamped with the work the worker has spent in this epoch so far.
+fn push_found(
+    found: &mut Vec<super::snapshot::FoundIncumbent>,
+    records: impl IntoIterator<Item = search::IncumbentRecord>,
+    clock: &clock::DetClock,
+) {
+    let found_sub_ticks = clock.unflushed_sub_ticks();
+    found.extend(
+        records
+            .into_iter()
+            .map(|record| super::snapshot::FoundIncumbent {
+                record,
+                found_sub_ticks,
+            }),
+    );
+}
+
 /// Executes a single worker's epoch assignment cleanly under `DetClock::push_frame_sub_ticks`,
 /// synchronizing generation-stamped cuts, learned clauses, pseudocosts, and metered tree heuristics.
 pub(crate) fn execute_worker_assignment(
@@ -268,7 +285,7 @@ pub(crate) fn execute_worker_assignment(
                                         .pool
                                         .insert(&view.ctx.problems.kernel_model, crushed);
                                 }
-                                candidates.push(rec);
+                                push_found(&mut candidates, [rec], &slot.state.runtime.clock);
                                 found_candidate = true;
                             }
                             tree_delta.record_step(
@@ -388,7 +405,7 @@ pub(crate) fn execute_worker_assignment(
                                 tree_heur_ctx::record_box_build(slot, view, &node);
                                 boxes
                             });
-                        let mut out = tree_heur::dispatch_worker_tree_heur(
+                        let out = tree_heur::dispatch_worker_tree_heur(
                             slot,
                             view,
                             assignment,
@@ -405,7 +422,7 @@ pub(crate) fn execute_worker_assignment(
                         if !out.candidates.is_empty() {
                             found_candidate = true;
                         }
-                        candidates.append(&mut out.candidates);
+                        push_found(&mut candidates, out.candidates, &slot.state.runtime.clock);
                     }
 
                     if !ran_dive_on_this_node
@@ -437,7 +454,11 @@ pub(crate) fn execute_worker_assignment(
                         heur_delta.merge(&live_out.heur_delta);
                         if !live_out.candidates.is_empty() {
                             found_candidate = true;
-                            candidates.extend(live_out.candidates);
+                            push_found(
+                                &mut candidates,
+                                live_out.candidates,
+                                &slot.state.runtime.clock,
+                            );
                         }
                     }
 
@@ -528,7 +549,7 @@ pub(crate) fn execute_worker_assignment(
             let snap_boxes = gating::assignment_needs_local_boxes(view, assignment)
                 .then(|| snap.map(|s| s.local_boxes.build(&mut slot.state.runtime.clock)))
                 .flatten();
-            let mut out = tree_heur::dispatch_worker_tree_heur(
+            let out = tree_heur::dispatch_worker_tree_heur(
                 slot,
                 view,
                 assignment,
@@ -542,7 +563,7 @@ pub(crate) fn execute_worker_assignment(
                 cancel,
             )?;
             heur_delta.merge(&out.heur_delta);
-            candidates.append(&mut out.candidates);
+            push_found(&mut candidates, out.candidates, &slot.state.runtime.clock);
         }
     }
 

@@ -377,7 +377,9 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
                 vipr_rec: None,
             })
             .expect("view");
-        let results = runner.run_epoch(&plan, &view, None).expect("run_epoch");
+        let results = runner
+            .run_epoch(&plan, &view, None, None)
+            .expect("run_epoch");
         assert_eq!(results.len(), 2);
         for res in results {
             assert_eq!(

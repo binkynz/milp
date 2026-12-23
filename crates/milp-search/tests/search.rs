@@ -1265,3 +1265,86 @@ fn strict_prefix_determinism_multiblock_and_parallel_root_budgets() {
         );
     }
 }
+
+/// Tight knapsack inequalities over 30 binaries: a deep tree whose parallel epochs are long next
+/// to the limits below.
+fn deep_tree_problem() -> problem::Problem {
+    let mut b = problem::builder::Builder::new();
+    let vars: Vec<_> = (0..30).map(|_| b.add_binary().unwrap()).collect();
+    for row in 0..4_i64 {
+        let terms: Vec<_> = (0_i64..)
+            .zip(&vars)
+            .map(|(j, &v)| (v, 20 + (j * j * (7 + 2 * row) + 31 * j + 17 * row) % 80))
+            .collect();
+        let total: i64 = terms.iter().map(|t| t.1).sum();
+        b.add_linear_domain(
+            terms.clone(),
+            domain::Range::AtLeast(total / 2),
+            origin(u32::try_from(row).unwrap()),
+        )
+        .unwrap();
+    }
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        (0_i64..)
+            .zip(&vars)
+            .map(|(j, &v)| (v, 50 + (j * 37 + j * j * 11) % 61))
+            .collect::<Vec<_>>(),
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .unwrap();
+    b.build().unwrap()
+}
+
+/// Four workers share the work left in the last epoch: together they stop at the limit, not each
+/// of them, and doubling the limit keeps every incumbent and its stamp.
+#[test]
+fn parallel_tree_epochs_stop_at_the_work_limit_and_keep_incumbent_stamps() {
+    let prob = deep_tree_problem();
+    let workers = exec::WorkerCount::new(4).unwrap();
+    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers)).unwrap();
+    let mut pol = policy::MipPolicy::default();
+    pol.execution.workers = policy::WorkerCount::const_clamped(4);
+    let run = |ticks: u64| {
+        let mut limited = pol;
+        limited.execution.work_limit = Some(policy::DetBudget::from_ticks(ticks));
+        let execution = exec::Execution::Pool {
+            pool: pool.clone(),
+            workers,
+        };
+        solve_prob(&prob, &limited, execution, &[], None).1
+    };
+    let incumbents = |events: &[search::SearchEvent]| -> Vec<search::SearchEvent> {
+        events
+            .iter()
+            .filter(|ev| matches!(ev, search::SearchEvent::IncumbentAccepted { .. }))
+            .cloned()
+            .collect()
+    };
+    let mut tree_stops = 0_usize;
+    for ticks in [96_u64, 128, 160, 192, 256, 320, 384, 512] {
+        let limit = policy::DetBudget::from_ticks(ticks).sub_ticks();
+        let events = run(ticks);
+        let last_epoch = events.iter().rev().find_map(|ev| match ev {
+            search::SearchEvent::EpochCommitted {
+                cumulative_sub_ticks,
+                ..
+            } => Some(*cumulative_sub_ticks),
+            _ => None,
+        });
+        if let Some(work) = last_epoch.filter(|&work| work >= limit) {
+            tree_stops += 1;
+            assert!(
+                work <= limit + limit / 100,
+                "{ticks} ticks: stopped {:.2}% past the limit",
+                (work as f64 / limit as f64 - 1.0) * 100.0
+            );
+        }
+        assert!(
+            incumbents(&run(ticks * 2)).starts_with(&incumbents(&events)),
+            "{ticks} ticks: incumbents changed under a doubled limit"
+        );
+    }
+    assert!(tree_stops >= 3, "only {tree_stops} limits stopped the tree");
+}
