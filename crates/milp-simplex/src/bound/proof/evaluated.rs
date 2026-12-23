@@ -10,6 +10,13 @@ use crate::model::{self, column, row};
 use crate::sparse::scattered;
 use crate::{scale, session, slot, state};
 
+// What a ray's multipliers are rounded to: a power-of-two grid, or whole numbers.
+#[derive(Clone, Copy)]
+enum RayGrid {
+    Dyadic,
+    Whole,
+}
+
 impl super::Evaluated {
     pub(crate) fn new(rows: u32, columns: u32) -> super::Evaluated {
         super::Evaluated {
@@ -177,42 +184,46 @@ impl super::Evaluated {
         self.reading = None;
         let ray = (0..model.rows())
             .map(|row| direction * rho.value(slot::Row::from_slot(row)).unwrap_or(0.0));
-        if !self
-            .multipliers
-            .round_ray(scaling, state.rows().zeroed(ray.clone()))?
-        {
-            return Ok((None, 0));
-        }
+        let ray = state.rows().zeroed(ray);
 
         let mut overflows = 0;
-        for negated in [false, true] {
-            if negated {
+        for grid in [RayGrid::Dyadic, RayGrid::Whole] {
+            let mut unbounded = false;
+            for negated in [false, true] {
                 // The first sign's clamp zeroed entries the other sign may use, so a model with
                 // a steering side rounds the ray again before negating it.
-                if model.steered() {
-                    self.multipliers
-                        .round_ray(scaling, state.rows().zeroed(ray.clone()))?;
+                if !negated || model.steered() {
+                    let rounded = match grid {
+                        RayGrid::Dyadic => self.multipliers.round_ray(scaling, ray.clone())?,
+                        RayGrid::Whole => self.multipliers.round_ray_whole(scaling, ray.clone())?,
+                    };
+                    if !rounded {
+                        return Ok((None, overflows));
+                    }
                 }
-                self.multipliers.negate()?;
-            }
-            self.multipliers.clamp(model)?;
+                if negated {
+                    self.multipliers.negate()?;
+                }
+                self.multipliers.clamp(model)?;
 
-            let margin =
-                self.evaluation
-                    .evaluate(&self.multipliers, model, state.domain().boxes(), &[]);
-            let margin = match margin {
-                evaluation::Reading::Value(margin) => margin,
-                evaluation::Reading::Overflow => {
-                    overflows += 1;
-                    continue;
+                let margin =
+                    self.evaluation
+                        .evaluate(&self.multipliers, model, state.domain().boxes(), &[]);
+                match margin {
+                    evaluation::Reading::Value(margin) => {
+                        if margin.sign() == Ordering::Greater {
+                            return Ok((Some(margin), overflows));
+                        }
+                    }
+                    evaluation::Reading::Overflow => overflows += 1,
+                    evaluation::Reading::Unbounded => unbounded = true,
+                    // A certificate is never corrected, so these two do not arise here.
+                    evaluation::Reading::Corrected(_) | evaluation::Reading::Refused => {}
                 }
-                // A certificate is never corrected, so these two do not arise here.
-                evaluation::Reading::Unbounded
-                | evaluation::Reading::Corrected(_)
-                | evaluation::Reading::Refused => continue,
-            };
-            if margin.sign() == Ordering::Greater {
-                return Ok((Some(margin), overflows));
+            }
+            // Only a column with a steering side needs the ray to cancel exactly.
+            if !unbounded {
+                break;
             }
         }
         Ok((None, overflows))

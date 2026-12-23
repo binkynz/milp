@@ -4,8 +4,9 @@
 //! long-step piecewise-linear Phase I infeasibility minimization (`phase`), Harris/EXPAND Phase II
 //! optimization with Steepest-Edge / Devex pricing (`pricing`, `ratio`), deterministic
 //! anti-degeneracy perturbation (`perturbation`), Zobrist cycle guard with bounded Bland bursts,
-//! unperturbed polish (`acceptance`), chunked `DetClock` resumption, and optional active-column
-//! column subset masking (`partition::scope::ColumnScope`) for outer sifting.
+//! stall and phase-cycling guards (`stall`), unperturbed polish (`acceptance`), chunked `DetClock`
+//! resumption, and optional active-column subset masking (`partition::scope::ColumnScope`) for
+//! outer sifting.
 //!
 //! # References
 //!
@@ -22,6 +23,7 @@ pub(crate) mod phase;
 mod phase_transition;
 pub(crate) mod pricing;
 pub(crate) mod ratio;
+mod stall;
 mod startup;
 mod verify;
 pub(crate) mod weights;

@@ -218,10 +218,17 @@ impl session::Session {
     /// Fails with [`trail::Error::Stale`] or [`trail::Error::Foreign`] if `mark` is invalid.
     pub fn undo(&mut self, mark: trail::Mark) -> Result<(), trail::Error> {
         self.history.trail.validate(mark)?;
-        self.conclude(shared_basis::Optimum::Lost);
-        if !self.history.trail.at(mark) {
+        if self.history.trail.at(mark) {
+            // Nothing to unwind: a solve that stopped on its budget goes on, so its engine keeps
+            // the stage that concluding would drop.
+            if self.history.continuation == driver::Continuation::Continuing {
+                self.history.optimum = shared_basis::Optimum::Lost;
+                return Ok(());
+            }
+        } else {
             self.history.continuation = driver::Continuation::Fresh;
         }
+        self.conclude(shared_basis::Optimum::Lost);
         let method = self.spec.settings.dispatch.method;
         let (problem, body) = (&self.spec.problem, &mut *self.body);
 

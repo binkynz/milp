@@ -53,10 +53,8 @@ impl primal::Primal {
             if self.run.budget.poll_clock(clock) {
                 return Ok(dual_iter::Exit::Budget);
             }
-            if !self.core.perturbation.allows_primal_shift(primal_tol)
-                && self.stall.unperturbed_stall_pivots >= primal::UNPERTURBED_STALL_LIMIT
-            {
-                return Ok(dual_iter::Exit::Trouble(solve::Trouble::Dual));
+            if let Some(trouble) = self.stuck(vars, primal_tol) {
+                return Ok(dual_iter::Exit::Trouble(trouble));
             }
 
             let allowance = self.verify.strictness.allowance(primal_tol);
@@ -138,6 +136,7 @@ impl primal::Primal {
 
     fn active_polish_mode(&self, primal_tol: f64) -> ratio::PolishMode {
         let bland_active = self.stall.bland_remaining > 0
+            || self.stall.progress.bland()
             || (!self.core.perturbation.allows_primal_shift(primal_tol)
                 && self.stall.degen_unperturbed_streak >= primal::UNPERTURBED_BLAND_STREAK);
         if bland_active {

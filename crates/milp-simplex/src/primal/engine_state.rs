@@ -8,6 +8,7 @@ use crate::primal::perturbation;
 use crate::primal::phase;
 use crate::primal::pricing;
 use crate::primal::ratio;
+use crate::primal::stall;
 use crate::solve;
 use crate::state;
 
@@ -51,6 +52,9 @@ pub(super) struct StallState {
     pub(super) degen_unperturbed_streak: u32,
     pub(super) unperturbed_stall_pivots: u32,
     pub(super) unperturbed_best_obj: f64,
+    pub(super) progress: stall::Progress,
+    /// Handoffs to phase two in this solve, which no phase change clears.
+    pub(super) handoffs: u32,
 }
 
 impl StallState {
@@ -61,6 +65,8 @@ impl StallState {
             degen_unperturbed_streak: 0,
             unperturbed_stall_pivots: 0,
             unperturbed_best_obj: f64::INFINITY,
+            progress: stall::Progress::new(phase::PhaseMode::PhaseII),
+            handoffs: 0,
         }
     }
 

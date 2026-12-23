@@ -25,6 +25,12 @@ impl Multipliers {
     // 2^-SAFE_SHIFT grid every entry then keeps its precision relative to the largest.
     const RAY_EXPONENT: i32 = 9;
 
+    // The largest common denominator of a ray's entries over its largest one, and how near its
+    // fraction each must be: the error of a sound basis solve, far below the gap between fractions
+    // of such denominators.
+    const RAY_DENOMINATOR: i64 = 1 << 20;
+    const RAY_NEARNESS: f64 = 1e-13;
+
     pub(crate) fn new(rows: u32) -> Multipliers {
         let mut rounded = index::Vec::new();
         rounded.fill(rows, 0);
@@ -131,6 +137,48 @@ impl Multipliers {
         Ok(true)
     }
 
+    // Rounds a ray to the small whole numbers it is proportional to in model units; false when it is
+    // not near any. A power-of-two grid holds no ratio such as 1 : 9, so on it a column the ray
+    // cancels keeps a residue, which proves nothing if that column has a steering side.
+    pub(crate) fn round_ray_whole(
+        &mut self,
+        scaling: &scale::Scaling,
+        ray: impl Iterator<Item = f64> + Clone,
+    ) -> Result<bool, session::InvariantError> {
+        let ray = ray
+            .zip(scaling.row_exponents_slice())
+            .map(|(value, &exponent)| value * scale::Scaling::power(-exponent));
+        let largest = ray
+            .clone()
+            .fold(0.0, |largest: f64, value| largest.max(value.abs()));
+        if !largest.is_normal() {
+            return Ok(false);
+        }
+
+        let mut common = 1;
+        for value in ray.clone() {
+            let Some(denominator) = denominator(value / largest) else {
+                return Ok(false);
+            };
+            common *= denominator / gcd(common, denominator);
+            if common > Multipliers::RAY_DENOMINATOR {
+                return Ok(false);
+            }
+        }
+        for ((rounded, exponent), value) in self
+            .rounded
+            .values_mut()
+            .iter_mut()
+            .zip(self.exponents.values_mut())
+            .zip(ray)
+        {
+            *rounded = (value / largest * common as f64).round_ties_even() as i64;
+            *exponent = 0;
+        }
+        self.list()?;
+        Ok(true)
+    }
+
     // Zeroes every multiplier that would pick a steering side of its row's range, a positive one
     // the lower side and a negative one the upper, so neither the bound nor the multipliers
     // handed out rest on it. Any multipliers give a valid bound, so this only weakens it. A
@@ -217,6 +265,32 @@ impl Multipliers {
     }
 }
 
+// The denominator of the first continued-fraction convergent near `ratio`, which is at most 1 in
+// magnitude; none when it exceeds the limit.
+fn denominator(ratio: f64) -> Option<i64> {
+    let target = ratio.abs();
+    let (mut before, mut current) = ((1.0, 0.0), (0.0, 1.0));
+    let mut rest = target;
+    while (target - current.0 / current.1).abs() > Multipliers::RAY_NEARNESS {
+        let inverse = rest.recip();
+        let whole = inverse.floor();
+        rest = inverse - whole;
+        let next = (whole * current.0 + before.0, whole * current.1 + before.1);
+        (before, current) = (current, next);
+        if current.1.is_nan() || current.1 > Multipliers::RAY_DENOMINATOR as f64 {
+            return None;
+        }
+    }
+    Some(current.1 as i64)
+}
+
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 #[cfg(test)]
 mod tests {
     use milp_core::index::{self, Key as _};
@@ -237,6 +311,20 @@ mod tests {
 
     fn integer(value: i64) -> Fraction {
         Fraction::integer(vast::Vast::from_i128(i128::from(value)))
+    }
+
+    #[test]
+    fn denominators_are_the_smallest_a_ratio_is_near() {
+        for (ratio, expected) in [
+            (0.0, 1),
+            (1e-17, 1),
+            (-1.0, 1),
+            (-2.0 / 9.0, 9),
+            (355.0 / 1130.0, 226),
+        ] {
+            assert_eq!(super::denominator(ratio), Some(expected), "{ratio}");
+        }
+        assert_eq!(super::denominator(std::f64::consts::FRAC_1_PI), None);
     }
 
     // Σ_i min(y_i L_i, y_i U_i) + Σ_j min(r_j l_j, r_j u_j) with r = c − Aᵀy, in exact fractions,

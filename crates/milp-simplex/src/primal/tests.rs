@@ -246,6 +246,73 @@ fn perturbation_off_degeneracy_triggers_bland_and_stall_exits_trouble_dual() {
     assert_eq!(exit, dual::iteration::Exit::Trouble(solve::Trouble::Dual));
 }
 
+// The perturbation may shift this solve, so the unperturbed stall count never runs: idle windows
+// alone must turn on Bland's rule and then end it.
+#[test]
+fn a_stall_under_perturbation_turns_on_bland_and_then_ends_the_solve() {
+    let mut b = builder::Builder::new();
+    let x0 = b.column(fixture::bounds(0, 10)).unwrap();
+    b.row(fixture::terms([(x0, 1)]), row::Range::AtMost(10))
+        .unwrap();
+    let (b, _) = b.objective(fixture::terms([(x0, -1)])).unwrap();
+    let model = Arc::new(b.build());
+    let scaling = scale::Scaling::new(&model);
+    let mut st = state::State::slack(&model, &scaling);
+    let settings = policy::SimplexPolicy::default();
+    let mut bs = basis::Basis::new(&scaling, settings);
+    let mut pr = primal::Primal::new(&scaling, settings);
+    let mut cnt = counter::Counters::default();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let mut env = primal::RunEnv {
+        model: &model,
+        scaling: &scaling,
+        counters: &mut cnt,
+        cancel: None,
+    };
+
+    pr.begin(&mut bs, solve::Pivots::new(1_000_000));
+    pr.core.phase.set_phase_ii();
+    let tolerance = settings.numerical.feasibility.primal;
+    assert!(pr.core.perturbation.allows_primal_shift(tolerance));
+
+    let mut bland_at = None;
+    let mut pivots = 0_u32;
+    let trouble = loop {
+        if let Some(trouble) = pr.stuck(st.partition().vars(), tolerance) {
+            break trouble;
+        }
+        pr.advance_step_bookkeeping(
+            &mut bs,
+            &mut st,
+            &env,
+            ratio::StepClass::Degenerate,
+            (
+                state::domain::Allowance::Loose(tolerance),
+                weights::StepBoundary::InPlace,
+                partition::scope::ColumnScope::All,
+            ),
+            &mut clk,
+        )
+        .unwrap();
+        pivots += 1;
+        if pr.stall.progress.bland() {
+            bland_at.get_or_insert(pivots);
+        }
+        assert!(pivots < 1_000_000, "never stuck");
+    };
+    assert_eq!(trouble, solve::Trouble::Dual);
+    assert!(bland_at.is_some_and(|at| at < pivots / 4));
+
+    let exit = pr.pivots(
+        &mut bs,
+        &mut st,
+        &mut env,
+        partition::scope::ColumnScope::All,
+        &mut clk,
+    );
+    assert_eq!(exit, Ok(dual::iteration::Exit::Trouble(trouble)));
+}
+
 #[test]
 fn flush_touched_to_clock_absorbs_chuzr_and_phase1_finish_preserves_perturbation() {
     let mut b = builder::Builder::new();

@@ -1306,7 +1306,16 @@ fn dual_after_stopped(method: policy::Method, solves: &[u32]) -> f64 {
                 ..super::request(None)
             })
             .unwrap();
-        assert!(matches!(stopped, solve::Outcome::Unsolved(_)));
+        assert!(
+            matches!(
+                stopped,
+                solve::Outcome::Unsolved(solve::Unsolved {
+                    cause: solve::Cause::Budget,
+                    ..
+                })
+            ),
+            "{stopped:?}"
+        );
     }
     engine.set_method(policy::Method::Dual).unwrap();
     objective(&mut engine)
@@ -1334,5 +1343,148 @@ fn dual_starts_afresh_after_another_engine_stopped_on_its_budget() {
     for method in [policy::Method::Primal, policy::Method::Sifting] {
         assert_eq!(dual_after_stopped(method, &[0]), 8.0, "{method:?}");
         assert_eq!(dual_after_stopped(method, &[0, 1]), 8.0, "{method:?}");
+    }
+}
+
+// Columns with a ±2⁴⁴ stand-in for an open side leave rounding in x_B far above the feasibility
+// tolerance, so every phase-two optimum looks infeasible, phase one repairs it, and the next one
+// does again.
+fn open_columns(
+    costs: [i64; 2],
+    upper: [Option<i64>; 2],
+    ranges: [([i64; 2], i64, i64); 2],
+) -> (session::Session, [column::Id; 2]) {
+    let mut builder = builder::Builder::new();
+    let columns = upper.map(|upper| {
+        let limit = column::Bounds::LIMIT;
+        builder
+            .steered(
+                fixture::bounds(-limit, upper.unwrap_or(limit)),
+                column::Steering::of(
+                    column::SideRole::Steering,
+                    column::SideRole::from_steering(upper.is_none()),
+                ),
+            )
+            .unwrap()
+    });
+    for (coefficients, lower, upper) in ranges {
+        let terms = columns.into_iter().zip(coefficients);
+        let terms = terms.filter(|&(_, a)| a != 0);
+        builder
+            .row(fixture::terms(terms), fixture::between(lower, upper))
+            .unwrap();
+    }
+    let costs = columns
+        .into_iter()
+        .zip(costs)
+        .filter(|&(_, cost)| cost != 0);
+    let (builder, _) = builder.objective(fixture::terms(costs)).unwrap();
+    let mut settings = policy::SimplexPolicy::default();
+    settings.dispatch.method = policy::Method::Primal;
+    (
+        session::Session::new(Arc::new(builder.build()), settings),
+        columns,
+    )
+}
+
+fn stops_without_cycling(engine: &mut session::Session) {
+    let before = engine.counters().pivots;
+    let stopped = engine
+        .solve(solve::Request {
+            budget: solve::Budget::new(solve::Pivots::new(20_000)),
+            ..super::request(None)
+        })
+        .unwrap();
+    match stopped {
+        solve::Outcome::Unsolved(unsolved) => assert_eq!(
+            unsolved.cause,
+            solve::Cause::Numerical(solve::Trouble::Residual)
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(engine.counters().pivots - before < 5_000);
+}
+
+#[test]
+fn a_primal_solve_stops_when_its_phases_keep_undoing_each_other() {
+    for start in [None, Some(policy::Method::Dual)] {
+        let (mut engine, [x, _]) = open_columns(
+            [0, 4],
+            [Some(5), Some(-7)],
+            [([9, -9], -9, 12), ([7, -7], 2, 8)],
+        );
+        if let Some(method) = start {
+            engine.set_method(method).unwrap();
+            let first = engine.solve(super::request(None)).unwrap();
+            assert!(matches!(first, solve::Outcome::Optimal(_)));
+            let _ = engine.tighten(x, bound::Side::Upper, 4).unwrap();
+            engine.set_method(policy::Method::Primal).unwrap();
+        }
+        stops_without_cycling(&mut engine);
+    }
+}
+
+// The rows prove a free column both at most -1 and at least 15/2, in the ratio 2 : 9, which no
+// power-of-two grid holds: the ray must cancel the column exactly to prove anything.
+#[test]
+fn a_ray_that_cancels_a_free_column_in_ninths_is_certified() {
+    for method in [
+        policy::Method::Dual,
+        policy::Method::Primal,
+        policy::Method::Auto,
+    ] {
+        let (mut engine, _) = open_columns(
+            [-4, 0],
+            [None, Some(5)],
+            [([9, 0], -30, -9), ([-2, 0], -16, -15)],
+        );
+        engine.set_method(method).unwrap();
+        let outcome = engine.solve(super::request(None)).unwrap();
+        assert!(
+            matches!(outcome, solve::Outcome::Infeasible(_)),
+            "{method:?}"
+        );
+    }
+}
+
+// Undoing to the current mark changes nothing, so the stopped solve goes on under its new budget.
+#[test]
+fn an_idle_undo_keeps_a_stopped_solve_going() {
+    for method in [
+        policy::Method::Dual,
+        policy::Method::Primal,
+        policy::Method::Sifting,
+    ] {
+        // One row and many improving columns, so sifting prices a seed of them before it pivots.
+        let mut builder = builder::Builder::new();
+        let columns: [column::Id; 12] =
+            std::array::from_fn(|_| builder.column(fixture::bounds(0, 1)).unwrap());
+        builder
+            .row(
+                fixture::terms(columns.map(|column| (column, 1))),
+                row::Range::AtMost(6),
+            )
+            .unwrap();
+        let costs = columns.into_iter().zip(-12..);
+        let (builder, _) = builder.objective(fixture::terms(costs)).unwrap();
+        let mut settings = policy::SimplexPolicy::default();
+        settings.dispatch.method = method;
+        let mut engine = session::Session::new(Arc::new(builder.build()), settings);
+
+        let stopped = engine
+            .solve(solve::Request {
+                budget: solve::Budget::new(solve::Pivots::new(1)),
+                ..super::request(None)
+            })
+            .unwrap();
+        assert!(matches!(
+            stopped,
+            solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Budget,
+                ..
+            })
+        ));
+        engine.undo(engine.mark()).unwrap();
+        assert_eq!(objective(&mut engine), -57.0, "{method:?}");
     }
 }

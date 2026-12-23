@@ -92,6 +92,7 @@ impl primal::Primal {
             return Ok(());
         }
         self.core.phase.set_phase_ii();
+        self.stall.handoffs = self.stall.handoffs.saturating_add(1);
         self.stall.reset_phase_counters();
         self.core.expand.reset(primal_tol);
         let _ = basis.recompute_duals_scoped(state, env.scaling, scope)?;

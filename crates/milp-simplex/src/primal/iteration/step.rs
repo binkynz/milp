@@ -326,6 +326,7 @@ impl primal::Primal {
             self.stall.bland_remaining = self.stall.bland_remaining.saturating_sub(1);
         }
         self.core.perturbation.record_step(class);
+        self.watch_progress(state, clock)?;
         self.core.pricing.observe_crossover_step_scoped(
             env.scaling,
             state,

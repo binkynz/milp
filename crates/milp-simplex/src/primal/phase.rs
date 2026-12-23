@@ -373,6 +373,30 @@ impl PhaseState {
         Ok(true)
     }
 
+    /// The sum of infeasibilities phase one minimizes, with the positions scanned for it.
+    pub(crate) fn total_infeasibility(
+        &self,
+        state: &state::State,
+    ) -> Result<(f64, u64), session::InvariantError> {
+        let mut total = 0.0;
+        let mut scanned = 0_u64;
+        for &pos in &self.infeasible {
+            scanned = scanned.saturating_add(1);
+            let violated = self.state_at(pos).ok_or(session::InvariantError {
+                at: "primal_phase::total_infeasibility",
+            })?;
+            let var = state.partition().basic_at(pos)?;
+            let x = state.primal().value(var)?;
+            let (lower, upper) = state.domain().get(var)?;
+            match violated {
+                ViolateState::Feasible => {}
+                ViolateState::BelowLower => total += (lower - x).max(0.0),
+                ViolateState::AboveUpper => total += (x - upper).max(0.0),
+            }
+        }
+        Ok((total, scanned))
+    }
+
     fn sync_w_rhs(&mut self) -> Result<(), session::InvariantError> {
         self.w_rhs.clear();
         for &pos in &self.infeasible {
@@ -397,32 +421,11 @@ mod tests {
     use crate::model::{builder, column, fixture, row};
     use crate::primal::{acceptance, phase, pricing};
     use crate::state::{domain, partition};
-    use crate::{basis, counter, policy, scale, session, slot, state};
+    use crate::{basis, counter, policy, scale, slot, state};
 
     impl phase::PhaseState {
         pub(crate) fn infeasible_count(&self) -> usize {
             self.infeasible.len()
-        }
-
-        pub(crate) fn total_infeasibility(
-            &self,
-            state: &state::State,
-        ) -> Result<f64, session::InvariantError> {
-            let mut total = 0.0;
-            for &pos in &self.infeasible {
-                let vs = self.state_at(pos).ok_or(session::InvariantError {
-                    at: "primal_phase::total_infeasibility",
-                })?;
-                let var = state.partition().basic_at(pos)?;
-                let x = state.primal().value(var)?;
-                let (lower, upper) = state.domain().get(var)?;
-                match vs {
-                    phase::ViolateState::Feasible => {}
-                    phase::ViolateState::BelowLower => total += (lower - x).max(0.0),
-                    phase::ViolateState::AboveUpper => total += (x - upper).max(0.0),
-                }
-            }
-            Ok(total)
         }
     }
 
@@ -479,7 +482,7 @@ mod tests {
         let (s0_low, _) = st.domain().get(s0_var).unwrap();
         let expected_gap = (s0_low - st.primal().value(s0_var).unwrap()).max(0.0);
         assert!(expected_gap > 0.0);
-        assert!((ph.total_infeasibility(&st).unwrap() - expected_gap).abs() < 1e-9);
+        assert!((ph.total_infeasibility(&st).unwrap().0 - expected_gap).abs() < 1e-9);
 
         // Steered upper side of x0 must be classified Feasible even above surrogate bound.
         let x0_var: slot::Var = x0.into();

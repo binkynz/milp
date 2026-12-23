@@ -514,9 +514,7 @@ mod tests {
     use crate::basis::{self, maintenance, verify};
     use crate::counter;
     use crate::factor::policy as factor_policy;
-    use crate::model::{
-        row, {builder, fixture},
-    };
+    use crate::model::{builder, column, fixture, row};
     use crate::state::partition;
     use crate::{policy, scale, session, slot, solve, state};
 
@@ -597,49 +595,69 @@ mod tests {
         );
     }
 
-    // B links two [[1000, 999], [999, 998]] blocks, so |y| reaches ~1e12: rounding
-    // alone leaves c_B - Bᵀy far beyond the residual limit at every LU threshold. The factor is
-    // sound, and refining y must show it to the dual simplex as it does to the primal simplex.
-    #[test]
-    fn dual_verification_refines_large_duals_before_giving_up() {
+    // B, the first four columns, links two [[1000, 999], [999, 998]] blocks, so |y| reaches ~1e12:
+    // rounding alone leaves c_B - Bᵀy far beyond the residual limit at every LU threshold. Each
+    // `twins` pair adds a nonbasic column `scale` times a basic one, whose exact d is `reduced`.
+    const LINKED: [([i64; 4], i64); 4] = [
+        ([1000, 999, 0, 0], 1),
+        ([999, 998, 0, 0], 3),
+        ([1000, 0, 1000, 999], 1),
+        ([0, 0, 999, 998], 7),
+    ];
+
+    fn linked_blocks(
+        scale: i64,
+        twins: &[(usize, i64)],
+    ) -> (scale::Scaling, state::State, Vec<column::Id>) {
+        let twins = twins.iter().map(|&(of, reduced)| {
+            let (column, cost) = *LINKED.get(of).unwrap();
+            (column.map(|a| scale * a), scale * cost + reduced)
+        });
+        let columns: Vec<_> = LINKED.into_iter().chain(twins).collect();
         let mut build = builder::Builder::new();
-        let cols: [_; 4] = std::array::from_fn(|_| build.column(fixture::bounds(0, 10)).unwrap());
-        let [x0, x1, x2, x3] = cols;
-        let rows = [
-            vec![(x0, 1000), (x1, 999), (x2, 1000)],
-            vec![(x0, 999), (x1, 998)],
-            vec![(x2, 1000), (x3, 999)],
-            vec![(x2, 999), (x3, 998)],
-        ]
-        .map(|terms| {
+        let ids: Vec<_> = columns
+            .iter()
+            .map(|_| build.column(fixture::bounds(0, 10)).unwrap())
+            .collect();
+        let rows: [_; 4] = std::array::from_fn(|row| {
+            let terms = ids
+                .iter()
+                .zip(&columns)
+                .map(|(&id, (a, _))| (id, *a.get(row).unwrap()));
+            let terms = terms.filter(|&(_, a)| a != 0);
             build
                 .row(fixture::terms(terms), row::Range::Equal(1))
                 .unwrap()
         });
-        let (build, _) = build
-            .objective(fixture::terms([(x0, 1), (x1, 3), (x2, 1), (x3, 7)]))
-            .unwrap();
+        let costs = ids.iter().zip(&columns).map(|(&id, &(_, cost))| (id, cost));
+        let (build, _) = build.objective(fixture::terms(costs)).unwrap();
         let model = build.build();
         let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let mut partition = st.partition().clone();
+        for (row, &var) in rows.into_iter().zip(&ids) {
+            let row: slot::Row = row.into();
+            partition
+                .exchange(
+                    slot::Position::from_slot(row.slot() as u32),
+                    var.into(),
+                    partition::Status::Lower,
+                )
+                .unwrap();
+        }
+        st.placement().restore(partition).unwrap();
+        (scaling, st, ids)
+    }
 
+    // The factor is sound, and refining y must show it to the dual simplex as it does to the
+    // primal simplex.
+    #[test]
+    fn dual_verification_refines_large_duals_before_giving_up() {
         for adjust in [
             maintenance::NonbasicAdjust::FlipDualInfeasible,
             maintenance::NonbasicAdjust::Preserve,
         ] {
-            let mut st = state::State::slack(&model, &scaling);
-            let mut partition = st.partition().clone();
-            for (row, var) in rows.into_iter().zip(cols) {
-                let row: slot::Row = row.into();
-                partition
-                    .exchange(
-                        slot::Position::from_slot(row.slot() as u32),
-                        var.into(),
-                        partition::Status::Lower,
-                    )
-                    .unwrap();
-            }
-            st.placement().restore(partition).unwrap();
-
+            let (scaling, mut st, _) = linked_blocks(1, &[]);
             let mut basis = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
             let mut counters = counter::Counters::default();
             let mut pricing = DummyPricing(vec![1.0; 4]);
@@ -671,6 +689,47 @@ mod tests {
                 "{adjust:?} met the limit unrefined"
             );
         }
+    }
+
+    // Rounding in y gives a twin a d of the wrong sign, so the full check rests it on the wrong
+    // bound; the refined d must move it to the other one, and x_B must follow.
+    #[test]
+    fn refined_duals_flip_the_nonbasic_that_rounding_misplaced() {
+        let (scaling, mut st, ids) = linked_blocks(10_000, &[(2, 3), (2, -3)]);
+        let statuses = |st: &state::State| {
+            let twins = ids.iter().skip(LINKED.len());
+            twins
+                .map(|&id| st.partition().status(id.into()).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let tolerances = policy::SimplexPolicy::default();
+        let mut basis = basis::Basis::new(&scaling, tolerances);
+        basis.inverse.refactor(&mut st, &scaling, None).unwrap();
+        let recompute = &mut basis.maintenance.recompute;
+        let checked = recompute
+            .check(&mut basis.inverse, &scaling, &mut st, &tolerances)
+            .unwrap();
+        assert_eq!(checked, maintenance::Health::Residual);
+        assert_eq!(statuses(&st), [partition::Status::Lower; 2]);
+
+        let refined = recompute
+            .check_refined(
+                &mut basis.inverse,
+                &scaling,
+                &mut st,
+                &tolerances,
+                (
+                    maintenance::NonbasicAdjust::FlipDualInfeasible,
+                    partition::scope::ColumnScope::All,
+                ),
+            )
+            .unwrap();
+        assert_ne!(refined, maintenance::Health::Residual);
+        assert_eq!(
+            statuses(&st),
+            [partition::Status::Lower, partition::Status::Upper]
+        );
     }
 
     #[test]
