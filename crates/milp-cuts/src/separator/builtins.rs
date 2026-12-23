@@ -167,14 +167,58 @@ impl super::CutSeparator for GomorySeparator {
         sink: &mut dyn super::CutSink,
         clock: &mut clock::DetClock,
     ) -> Result<super::SeparatorOutcome, super::CutError> {
+        if budget.exhausted() {
+            return Ok(super::SeparatorOutcome {
+                emitted_cuts: 0,
+                emitted_nnz: 0,
+                raw_work: 0,
+                work_sub_ticks: 0,
+                status: separate::SeparationStatus::Completed,
+            });
+        }
         let env = view.env;
-        let tableau = view.tableau.as_mut();
-        dispatch_separator(budget, sink, clock, || {
-            if let Some(tab) = tableau {
-                gomory::separate_session(tab.session, tab.mapping, env)
-            } else {
-                separate::SeparationResult::completed(Vec::new(), 0)
+        let before_cut_ops = clock.family_count(clock::CounterFamily::Cut);
+        let res = if let Some(tab) = view.tableau.as_mut() {
+            gomory::separate_session_clocked(tab.session, tab.mapping, env, Some(clock))
+        } else {
+            separate::SeparationResult::completed(Vec::new(), 0)
+        };
+        let recorded = clock
+            .family_count(clock::CounterFamily::Cut)
+            .saturating_sub(before_cut_ops);
+        let unrecorded = res.work.saturating_sub(recorded);
+        if unrecorded > 0 {
+            clock.record(clock::CounterFamily::Cut, unrecorded);
+        }
+        let raw_work = recorded.max(res.work);
+        let work_sub_ticks = clock
+            .weights()
+            .charge_for(clock::CounterFamily::Cut, raw_work);
+        budget.consume_work(work_sub_ticks);
+
+        let mut emitted_cuts = 0_usize;
+        let mut emitted_nnz = 0_usize;
+        for candidate in res.cuts {
+            let nnz = candidate.support();
+            if nnz == 0 {
+                return Err(super::CutError::InvalidCut("separator emitted empty cut"));
             }
+            if !budget.can_accept_cut(nnz) {
+                continue;
+            }
+            if sink.push_cut(candidate)? {
+                budget.consume_cut(nnz);
+                emitted_cuts = emitted_cuts.saturating_add(1);
+                emitted_nnz = emitted_nnz.saturating_add(nnz);
+            }
+        }
+
+        Ok(super::SeparatorOutcome {
+            emitted_cuts,
+            emitted_nnz,
+            raw_work,
+            work_sub_ticks,
+            status: res.status,
         })
     }
 }

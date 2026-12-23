@@ -20,6 +20,7 @@ mod multipliers;
 
 use std::collections::BTreeMap;
 
+use milp_core::clock;
 use milp_core::problem::{column, constraint};
 use milp_core::row_origin;
 use milp_core::space::validity;
@@ -102,6 +103,57 @@ impl<'a> TableauRowMapping<'a> {
     }
 }
 
+pub(super) enum DeriveOutcome {
+    Cut(Box<cut::Cut>),
+    NoCut,
+    SkippedBudget,
+    Stopped,
+}
+
+/// Incremental work meter with abort-only frame-expiry checks for Gomory separation.
+///
+/// Expiry is consulted solely to stop promptly and never to rank, defer, or select candidates,
+/// keeping work strictly prefix-deterministic across differing outer limits.
+pub(super) struct GomoryMeter<'a> {
+    pub(super) work: u64,
+    budget: u64,
+    clock: Option<&'a mut clock::DetClock>,
+}
+
+impl<'a> GomoryMeter<'a> {
+    pub(super) fn new(budget: u64, clock: Option<&'a mut clock::DetClock>) -> Self {
+        Self {
+            work: 0,
+            budget,
+            clock,
+        }
+    }
+
+    pub(super) fn charge(&mut self, ops: u64) {
+        if ops == 0 {
+            return;
+        }
+        self.work = self.work.saturating_add(ops);
+        if let Some(clk) = self.clock.as_deref_mut() {
+            clk.record(clock::CounterFamily::Cut, ops);
+        }
+    }
+
+    pub(super) fn is_expired(&self) -> bool {
+        self.clock
+            .as_deref()
+            .is_some_and(clock::DetClock::is_frame_expired)
+    }
+
+    pub(super) const fn budget(&self) -> u64 {
+        self.budget
+    }
+
+    pub(super) const fn fits_pass_budget(&self, est_ops: u64) -> bool {
+        est_ops <= self.budget
+    }
+}
+
 /// Separates exact Gomory mixed-integer cuts from an optimal [`session::LpSession`] tableau.
 #[must_use]
 pub fn separate_session(
@@ -109,11 +161,26 @@ pub fn separate_session(
     mapping: &TableauRowMapping<'_>,
     env: &separate::SeparationEnv<'_>,
 ) -> separate::SeparationResult {
+    separate_session_clocked(lp_session, mapping, env, None)
+}
+
+/// Separates exact Gomory mixed-integer cuts while charging work incrementally onto `det_clock`
+/// so enclosing deadline frames abort promptly without steering candidate choice.
+pub(crate) fn separate_session_clocked(
+    lp_session: &mut session::LpSession,
+    mapping: &TableauRowMapping<'_>,
+    env: &separate::SeparationEnv<'_>,
+    det_clock: Option<&mut clock::DetClock>,
+) -> separate::SeparationResult {
     if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
     if env.is_cancelled() {
         return separate::SeparationResult::cancelled(Vec::new(), 0);
+    }
+    let mut meter = GomoryMeter::new(env.control.budget, det_clock);
+    if meter.is_expired() {
+        return separate::SeparationResult::completed(Vec::new(), 0);
     }
 
     let cfg = env.control.settings.gomory;
@@ -138,7 +205,6 @@ pub fn separate_session(
     let mut candidates = Vec::new();
     let mut inv_rows: Vec<(CandidateRow, Vec<(gomory_tableau::TableauRowOrigin, f64)>)> =
         Vec::new();
-    let mut work: u64;
 
     {
         let Some(mut tab) = lp_session.tableau(env.model.problem) else {
@@ -154,13 +220,12 @@ pub fn separate_session(
             .checked_div(3)
             .unwrap_or(env.control.budget)
             .max(env.control.budget.min(64));
-        work = 0;
         let mut positions = Vec::new();
 
         for (scan_idx, (pos, basic)) in header.into_iter().enumerate() {
             if scan_idx % 8 == 0 {
-                work = work.saturating_add(1);
-                if work >= header_budget || env.is_cancelled() {
+                meter.charge(1);
+                if meter.work >= header_budget || env.is_cancelled() || meter.is_expired() {
                     break;
                 }
             }
@@ -200,7 +265,10 @@ pub fn separate_session(
                         _ => continue,
                     };
                     // Copy, integrality sweep, gcd fold, and activity sum each touch every term.
-                    work = work.saturating_add(util::sat_u64(terms.len()));
+                    meter.charge(util::sat_u64(terms.len()));
+                    if env.is_cancelled() || meter.is_expired() {
+                        break;
+                    }
                     if terms.is_empty()
                         || !terms.iter().all(|&(c, _)| {
                             env.model.problem.columns().get(c).is_some_and(|col| {
@@ -257,7 +325,7 @@ pub fn separate_session(
         let pos_map: BTreeMap<u32, session::LpTableauPosition<'_>> =
             positions.into_iter().collect();
         for cand in &candidates {
-            if env.is_cancelled() || work >= inv_budget {
+            if env.is_cancelled() || meter.is_expired() || meter.work >= inv_budget {
                 break;
             }
             let Some(pos_ref) = pos_map.get(&cand.position_slot) else {
@@ -266,8 +334,10 @@ pub fn separate_session(
             if let Some(raw_buf) = tab.inverse_row(pos_ref)
                 && !raw_buf.is_empty()
             {
-                work = work
-                    .saturating_add(u64::try_from(raw_buf.len()).unwrap_or(0).saturating_mul(2));
+                meter.charge(u64::try_from(raw_buf.len()).unwrap_or(0).saturating_mul(2));
+                if env.is_cancelled() || meter.is_expired() {
+                    break;
+                }
                 let mut mapped = Vec::with_capacity(raw_buf.len());
                 for (orig, rho_val) in raw_buf {
                     match orig {
@@ -289,7 +359,10 @@ pub fn separate_session(
     }
 
     if env.is_cancelled() {
-        return separate::SeparationResult::cancelled(Vec::new(), work);
+        return separate::SeparationResult::cancelled(Vec::new(), meter.work);
+    }
+    if meter.is_expired() {
+        return separate::SeparationResult::completed(Vec::new(), meter.work);
     }
 
     let max_support_cfg = cfg.max_support.as_usize();
@@ -323,27 +396,49 @@ pub fn separate_session(
     let level_sides = if inv_rows.is_empty() {
         None
     } else {
-        derive::level_bound_sides(env, &mut work)
+        derive::level_bound_sides(env, &mut meter)
     };
+    if env.is_cancelled() {
+        return separate::SeparationResult::cancelled(Vec::new(), meter.work);
+    }
+    if meter.is_expired() {
+        return separate::SeparationResult::completed(Vec::new(), meter.work);
+    }
     let bound_sides = level_sides.as_deref().unwrap_or(env.relaxation.col_sides);
 
     let mut cuts = Vec::new();
     let mut row_norms: BTreeMap<gomory_tableau::TableauRowOrigin, u64> = BTreeMap::new();
     for (cand, raw_rho) in inv_rows {
         if env.is_cancelled() {
-            return separate::SeparationResult::cancelled(cuts, work);
+            return separate::SeparationResult::cancelled(cuts, meter.work);
         }
-        if let Some(c) =
-            derive::derive_gmi_cut(&ctx, cand, &raw_rho, bound_sides, &mut row_norms, &mut work)
-        {
-            cuts.push(c);
+        if meter.is_expired() {
+            return separate::SeparationResult::completed(cuts, meter.work);
         }
-        if work >= env.control.budget {
+        match derive::derive_gmi_cut(
+            &ctx,
+            cand,
+            &raw_rho,
+            bound_sides,
+            &mut row_norms,
+            &mut meter,
+        ) {
+            DeriveOutcome::Cut(c) => cuts.push(*c),
+            DeriveOutcome::NoCut | DeriveOutcome::SkippedBudget => {}
+            DeriveOutcome::Stopped => {
+                return if env.is_cancelled() {
+                    separate::SeparationResult::cancelled(cuts, meter.work)
+                } else {
+                    separate::SeparationResult::completed(cuts, meter.work)
+                };
+            }
+        }
+        if meter.work >= env.control.budget {
             break;
         }
     }
 
-    separate::SeparationResult::completed(cuts, work)
+    separate::SeparationResult::completed(cuts, meter.work)
 }
 
 /// Derives a single numerically safe Gomory mixed-integer cut directly from an explicit
@@ -392,11 +487,11 @@ pub fn separate_explicit_row(
         statuses,
         limits,
     };
-    let mut work = 0_u64;
-    let level_sides = derive::level_bound_sides(env, &mut work);
+    let mut meter = GomoryMeter::new(env.control.budget, None);
+    let level_sides = derive::level_bound_sides(env, &mut meter);
     let bound_sides = level_sides.as_deref().unwrap_or(env.relaxation.col_sides);
     let mut row_norms: BTreeMap<gomory_tableau::TableauRowOrigin, u64> = BTreeMap::new();
-    derive::derive_gmi_cut(
+    match derive::derive_gmi_cut(
         &ctx,
         CandidateRow {
             position_slot: 0,
@@ -406,8 +501,11 @@ pub fn separate_explicit_row(
         raw_rho,
         bound_sides,
         &mut row_norms,
-        &mut work,
-    )
+        &mut meter,
+    ) {
+        DeriveOutcome::Cut(c) => Some(*c),
+        DeriveOutcome::NoCut | DeriveOutcome::SkippedBudget | DeriveOutcome::Stopped => None,
+    }
 }
 
 #[cfg(test)]
@@ -501,22 +599,24 @@ mod tests {
             score: 1.0,
         };
         let mut row_norms = BTreeMap::new();
-        let mut work_via_derive = 0_u64;
-        let cut = gomory::derive::derive_gmi_cut(
+        let mut meter = gomory::GomoryMeter::new(u64::MAX, None);
+        let cut = match gomory::derive::derive_gmi_cut(
             &ctx,
             cand,
             &raw_rho,
             &col_sides,
             &mut row_norms,
-            &mut work_via_derive,
-        )
-        .expect("primary cut");
+            &mut meter,
+        ) {
+            gomory::DeriveOutcome::Cut(c) => c,
+            _ => panic!("primary cut"),
+        };
         assert!(
             row_norms.is_empty(),
             "primary success must not inspect row norms"
         );
         assert!(cut.efficacy(&point) > 0.0);
-        assert!(work_via_derive > 0);
+        assert!(meter.work > 0);
     }
 
     #[test]
@@ -575,16 +675,18 @@ mod tests {
             score: 1.0,
         };
         let mut row_norms = BTreeMap::new();
-        let mut work = 0_u64;
-        let cut = gomory::derive::derive_gmi_cut(
+        let mut meter = gomory::GomoryMeter::new(u64::MAX, None);
+        let cut = match gomory::derive::derive_gmi_cut(
             &ctx,
             cand,
             &raw_rho,
             &col_sides,
             &mut row_norms,
-            &mut work,
-        )
-        .expect("cut");
+            &mut meter,
+        ) {
+            gomory::DeriveOutcome::Cut(c) => c,
+            _ => panic!("cut"),
+        };
         if let milp_model::kernel::cut_proof::ProofEvidence::Combined(comb) = &cut.proof().evidence
         {
             let r0_count = comb
@@ -606,5 +708,644 @@ mod tests {
         } else {
             panic!("expected CombinedProof");
         }
+    }
+
+    #[test]
+    fn mixed_density_99_short_plus_1m_dense_runs_short_candidates() {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let x2 = b.add_integer(0, 10).expect("x2");
+        let mut short_rows = Vec::with_capacity(99);
+        for idx in 0_u32..99 {
+            let r = b
+                .add_linear_domain(
+                    vec![(x0, 2), (x1, 2), (x2, 2)],
+                    domain::Range::AtMost(5),
+                    constraint::Origin::Model(constraint::Tag::new(idx)),
+                )
+                .expect("short row");
+            short_rows.push(r);
+        }
+        // 1,000,000-nnz dense row using 1,000,000 columns.
+        let mut dense_terms = Vec::with_capacity(1_000_000);
+        dense_terms.push((x0, 1));
+        for _ in 1..1_000_000 {
+            let c = b.add_binary().expect("dense col");
+            dense_terms.push((c, 1));
+        }
+        let dense_row = b
+            .add_linear_domain(
+                dense_terms,
+                domain::Range::AtMost(500_000),
+                constraint::Origin::Model(constraint::Tag::new(99)),
+            )
+            .expect("dense_row");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1), (x1, 1), (x2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let mut point = vec![0.0_f64; prob.columns().len()];
+        if let Some(p) = point.get_mut(x0.slot()) {
+            *p = 2.5;
+        }
+        let budget = 10_000_u64;
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(
+            crate::settings::CutSettings::default(),
+            budget,
+            None,
+        ));
+        let active_cuts = BTreeMap::new();
+        let mut col_statuses = vec![Some(basis::BasisStatus::Lower); prob.columns().len()];
+        if let Some(s) = col_statuses.get_mut(x0.slot()) {
+            *s = Some(basis::BasisStatus::Basic);
+        }
+        let row_statuses = vec![Some(basis::BasisStatus::Upper); 100];
+        let ctx = gomory_tableau::GomoryContext {
+            env: &env,
+            statuses: gomory_tableau::TableauStatuses {
+                active_cuts: &active_cuts,
+                col_statuses: &col_statuses,
+                row_statuses: &row_statuses,
+            },
+            limits: gomory_tableau::GomoryLimits {
+                away_rhs: 1e-2,
+                min_eff: 1e-6,
+                max_support: 100,
+                max_range: 1_000_000,
+            },
+        };
+        let mut row_norms = BTreeMap::new();
+        let mut meter = gomory::GomoryMeter::new(budget, None);
+        let dense_outcome = gomory::derive::derive_gmi_cut(
+            &ctx,
+            gomory::CandidateRow {
+                position_slot: 0,
+                var: gomory_tableau::TableauVar::Column(x0),
+                score: 2.0,
+            },
+            &[(gomory_tableau::TableauRowOrigin::Problem(dense_row), 0.5)],
+            &col_sides,
+            &mut row_norms,
+            &mut meter,
+        );
+        assert!(matches!(
+            dense_outcome,
+            gomory::DeriveOutcome::SkippedBudget
+        ));
+        assert_eq!(meter.work, 0);
+
+        let mut emitted = 0_usize;
+        for (i, r) in short_rows.iter().copied().enumerate() {
+            let out = gomory::derive::derive_gmi_cut(
+                &ctx,
+                gomory::CandidateRow {
+                    position_slot: u32::try_from(i.saturating_add(1)).unwrap_or(0),
+                    var: gomory_tableau::TableauVar::Column(x0),
+                    score: 1.0,
+                },
+                &[(gomory_tableau::TableauRowOrigin::Problem(r), 0.5)],
+                &col_sides,
+                &mut row_norms,
+                &mut meter,
+            );
+            let gomory::DeriveOutcome::Cut(cut) = out else {
+                panic!("expected short row {i} to emit a cut");
+            };
+            assert!(cut.efficacy(&point) > 0.0);
+            emitted = emitted.saturating_add(1);
+        }
+        assert_eq!(emitted, 99);
+        assert!(meter.work < budget);
+    }
+
+    #[test]
+    fn mixed_density_5000_short_plus_600k_dense_skips_dense_without_overrun() {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let x2 = b.add_integer(0, 10).expect("x2");
+        let mut short_rows = Vec::with_capacity(5_000);
+        for idx in 0_u32..5_000 {
+            let r = b
+                .add_linear_domain(
+                    vec![(x0, 2), (x1, 2), (x2, 2)],
+                    domain::Range::AtMost(5),
+                    constraint::Origin::Model(constraint::Tag::new(idx)),
+                )
+                .expect("short row");
+            short_rows.push(r);
+        }
+        let mut dense_terms = Vec::with_capacity(600_000);
+        dense_terms.push((x0, 1));
+        for _ in 1..600_000 {
+            let c = b.add_binary().expect("dense col");
+            dense_terms.push((c, 1));
+        }
+        let dense_row = b
+            .add_linear_domain(
+                dense_terms,
+                domain::Range::AtMost(300_000),
+                constraint::Origin::Model(constraint::Tag::new(5_000)),
+            )
+            .expect("dense_row");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1), (x1, 1), (x2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let mut point = vec![0.0_f64; prob.columns().len()];
+        if let Some(p) = point.get_mut(x0.slot()) {
+            *p = 2.5;
+        }
+        let budget = 2_000_u64;
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(
+            crate::settings::CutSettings::default(),
+            budget,
+            None,
+        ));
+        let active_cuts = BTreeMap::new();
+        let mut col_statuses = vec![Some(basis::BasisStatus::Lower); prob.columns().len()];
+        if let Some(s) = col_statuses.get_mut(x0.slot()) {
+            *s = Some(basis::BasisStatus::Basic);
+        }
+        let row_statuses = vec![Some(basis::BasisStatus::Upper); 5_001];
+        let ctx = gomory_tableau::GomoryContext {
+            env: &env,
+            statuses: gomory_tableau::TableauStatuses {
+                active_cuts: &active_cuts,
+                col_statuses: &col_statuses,
+                row_statuses: &row_statuses,
+            },
+            limits: gomory_tableau::GomoryLimits {
+                away_rhs: 1e-2,
+                min_eff: 1e-6,
+                max_support: 100,
+                max_range: 1_000_000,
+            },
+        };
+        let mut row_norms = BTreeMap::new();
+        let mut meter = gomory::GomoryMeter::new(budget, None);
+        let dense_outcome = gomory::derive::derive_gmi_cut(
+            &ctx,
+            gomory::CandidateRow {
+                position_slot: 0,
+                var: gomory_tableau::TableauVar::Column(x0),
+                score: 2.0,
+            },
+            &[(gomory_tableau::TableauRowOrigin::Problem(dense_row), 0.5)],
+            &col_sides,
+            &mut row_norms,
+            &mut meter,
+        );
+        assert!(matches!(
+            dense_outcome,
+            gomory::DeriveOutcome::SkippedBudget
+        ));
+        assert_eq!(meter.work, 0);
+
+        let mut emitted = 0_usize;
+        for (i, r) in short_rows.iter().copied().enumerate() {
+            match gomory::derive::derive_gmi_cut(
+                &ctx,
+                gomory::CandidateRow {
+                    position_slot: u32::try_from(i).unwrap_or(0),
+                    var: gomory_tableau::TableauVar::Column(x0),
+                    score: 1.0,
+                },
+                &[(gomory_tableau::TableauRowOrigin::Problem(r), 0.5)],
+                &col_sides,
+                &mut row_norms,
+                &mut meter,
+            ) {
+                gomory::DeriveOutcome::Cut(_) => emitted = emitted.saturating_add(1),
+                gomory::DeriveOutcome::SkippedBudget => break,
+                gomory::DeriveOutcome::NoCut | gomory::DeriveOutcome::Stopped => {}
+            }
+            if meter.work >= budget {
+                break;
+            }
+        }
+        assert!(emitted > 0);
+        // Loop checks `meter.work >= budget` after each short row, so overshoot is at most one
+        // small row (~50 ops).
+        assert!(
+            meter.work <= budget.saturating_add(128),
+            "expected bounded completion near budget: work={} budget={budget}",
+            meter.work
+        );
+    }
+
+    #[test]
+    fn check_step_checks_cand_limit_before_frame_expiry() {
+        use milp_core::clock;
+
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x0, 2), (x1, 2)],
+                domain::Range::AtMost(5),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [2.5_f64, 0.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let active_cuts = BTreeMap::new();
+        let col_statuses = [
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Lower),
+        ];
+        let row_statuses = [Some(basis::BasisStatus::Upper)];
+        let ctx = gomory_tableau::GomoryContext {
+            env: &env,
+            statuses: gomory_tableau::TableauStatuses {
+                active_cuts: &active_cuts,
+                col_statuses: &col_statuses,
+                row_statuses: &row_statuses,
+            },
+            limits: gomory_tableau::GomoryLimits {
+                away_rhs: 1e-2,
+                min_eff: 1e-6,
+                max_support: 100,
+                max_range: 1_000_000,
+            },
+        };
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let cut_rate = u64::from(clk.weights().rate(clock::CounterFamily::Cut)).max(1);
+        let cand_limit = 50_u64;
+        // Planning frame equals `cand_limit`: once `meter.work >= cand_limit`, `is_expired()` is
+        // also true, so `cand_limit` must win and return `NoCut` instead of `Stopped`.
+        let mut frame = clk.push_frame_sub_ticks(cand_limit.saturating_mul(cut_rate));
+        let mut meter = gomory::GomoryMeter::new(cand_limit, Some(frame.clock_mut()));
+        let mut pending = cand_limit;
+        let outcome = gomory::multipliers::check_step(&ctx, &mut meter, &mut pending, cand_limit);
+        assert!(meter.is_expired());
+        assert!(
+            matches!(outcome, Some(gomory::DeriveOutcome::NoCut)),
+            "expected cand_limit to return NoCut before frame expiry returns Stopped"
+        );
+        let _ = frame.finish();
+
+        // When `meter.work < cand_limit`, frame expiry must still return `Stopped`.
+        let stop_at = 10_u64;
+        let mut stop_frame = clk.push_stop_frame_sub_ticks(stop_at.saturating_mul(cut_rate));
+        let mut stop_meter = gomory::GomoryMeter::new(cand_limit, Some(stop_frame.clock_mut()));
+        let mut stop_pending = stop_at;
+        let stop_outcome =
+            gomory::multipliers::check_step(&ctx, &mut stop_meter, &mut stop_pending, cand_limit);
+        assert!(stop_meter.is_expired());
+        assert!(
+            matches!(stop_outcome, Some(gomory::DeriveOutcome::Stopped)),
+            "expected StopFrame below cand_limit to return Stopped"
+        );
+        let _ = stop_frame.finish();
+
+        // Verify the row fixture itself produces a valid cut when unbounded.
+        let cut = gomory::separate_explicit_row(
+            &env,
+            gomory_tableau::TableauVar::Column(x0),
+            &[(gomory_tableau::TableauRowOrigin::Problem(r0), 0.5)],
+            &col_statuses,
+            &row_statuses,
+            &[],
+        );
+        assert!(cut.is_some());
+    }
+
+    #[test]
+    fn gomory_incremental_charge_aborts_on_stop_frame_and_preserves_prefix_determinism() {
+        use milp_core::clock;
+
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let mut others = Vec::with_capacity(512);
+        for _ in 0..512 {
+            others.push(b.add_integer(0, 10).expect("xi"));
+        }
+        let mut rows = Vec::with_capacity(4);
+        for tag in 0_u32..4 {
+            let mut terms = Vec::with_capacity(513);
+            terms.push((x0, 2));
+            for &c in &others {
+                terms.push((c, 2));
+            }
+            rows.push(
+                b.add_linear_domain(
+                    terms,
+                    domain::Range::AtMost(5),
+                    constraint::Origin::Model(constraint::Tag::new(tag)),
+                )
+                .expect("row"),
+            );
+        }
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let mut point = vec![0.0_f64; prob.columns().len()];
+        if let Some(p) = point.get_mut(x0.slot()) {
+            *p = 2.5;
+        }
+        let planning_budget = 500_000_u64;
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(
+            crate::settings::CutSettings::default(),
+            planning_budget,
+            None,
+        ));
+        let active_cuts = BTreeMap::new();
+        let mut col_statuses = vec![Some(basis::BasisStatus::Lower); prob.columns().len()];
+        if let Some(s) = col_statuses.get_mut(x0.slot()) {
+            *s = Some(basis::BasisStatus::Basic);
+        }
+        let row_statuses = vec![Some(basis::BasisStatus::Upper); rows.len()];
+        let ctx = gomory_tableau::GomoryContext {
+            env: &env,
+            statuses: gomory_tableau::TableauStatuses {
+                active_cuts: &active_cuts,
+                col_statuses: &col_statuses,
+                row_statuses: &row_statuses,
+            },
+            limits: gomory_tableau::GomoryLimits {
+                away_rhs: 1e-2,
+                min_eff: 1e-6,
+                max_support: 1_000,
+                max_range: 1_000_000,
+            },
+        };
+
+        let run_with_stop = |stop_raw_ops: u64| {
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let cut_rate = u64::from(clk.weights().rate(clock::CounterFamily::Cut)).max(1);
+            let mut frame = clk.push_stop_frame_sub_ticks(stop_raw_ops.saturating_mul(cut_rate));
+            let mut meter = gomory::GomoryMeter::new(planning_budget, Some(frame.clock_mut()));
+            let mut row_norms = BTreeMap::new();
+            let mut emitted = Vec::new();
+            let mut stopped = false;
+            for (idx, &r) in rows.iter().enumerate() {
+                match gomory::derive::derive_gmi_cut(
+                    &ctx,
+                    gomory::CandidateRow {
+                        position_slot: u32::try_from(idx).unwrap_or(0),
+                        var: gomory_tableau::TableauVar::Column(x0),
+                        score: 1.0,
+                    },
+                    &[(gomory_tableau::TableauRowOrigin::Problem(r), 0.5)],
+                    &col_sides,
+                    &mut row_norms,
+                    &mut meter,
+                ) {
+                    gomory::DeriveOutcome::Cut(c) => emitted.push(*c),
+                    gomory::DeriveOutcome::Stopped => {
+                        stopped = true;
+                        break;
+                    }
+                    gomory::DeriveOutcome::NoCut | gomory::DeriveOutcome::SkippedBudget => {}
+                }
+            }
+            let work = meter.work;
+            let recorded = frame.clock_mut().family_count(clock::CounterFamily::Cut);
+            let _ = frame.finish();
+            (emitted, work, recorded, stopped)
+        };
+
+        let (cuts_full, work_full, rec_full, stopped_full) = run_with_stop(1_000_000);
+        assert!(!stopped_full);
+        assert_eq!(work_full, rec_full);
+        assert_eq!(cuts_full.len(), rows.len());
+        let one_cand_cost = work_full / u64::try_from(rows.len()).unwrap_or(1);
+
+        // Tight stop expires mid-candidate with prompt abort and exact incremental charging.
+        let (cuts_tight, work_tight, rec_tight, stopped_tight) = run_with_stop(300);
+        assert!(stopped_tight);
+        assert_eq!(work_tight, rec_tight);
+        assert!(work_tight < 1_000, "got {work_tight}");
+        assert!(cuts_tight.is_empty());
+
+        // Non-vacuous stops strictly above one candidate: stopped runs emit non-empty prefixes,
+        // and doubling L preserves the exact prefix (including discarding mid-candidate work).
+        let stop_l = one_cand_cost
+            .saturating_mul(2)
+            .saturating_sub(one_cand_cost / 10);
+        let (cuts_l, work_l, rec_l, stopped_l) = run_with_stop(stop_l);
+        assert!(stopped_l, "expected stop mid-way through second candidate");
+        assert_eq!(work_l, rec_l);
+        assert!(
+            !cuts_l.is_empty() && cuts_l.len() < cuts_full.len(),
+            "expected non-empty strict prefix at L={stop_l}, got {} of {}",
+            cuts_l.len(),
+            cuts_full.len()
+        );
+        assert_eq!(cuts_l.len(), 1, "in-progress candidate 2 must be discarded");
+        assert_eq!(cuts_full.get(..cuts_l.len()), Some(cuts_l.as_slice()));
+
+        let (cuts_2l, work_2l, rec_2l, stopped_2l) = run_with_stop(stop_l.saturating_mul(2));
+        assert!(stopped_2l);
+        assert_eq!(work_2l, rec_2l);
+        assert!(cuts_2l.len() > cuts_l.len());
+        assert_eq!(cuts_2l.get(..cuts_l.len()), Some(cuts_l.as_slice()));
+        assert_eq!(cuts_full.get(..cuts_2l.len()), Some(cuts_2l.as_slice()));
+    }
+
+    #[test]
+    fn separate_session_clocked_records_incrementally_and_honors_stop_frame() {
+        use milp_core::clock;
+        use milp_model::lp_bridge::session;
+        use milp_model::policy;
+
+        use crate::separator::{self, CutSeparator as _};
+
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let x2 = b.add_integer(0, 10).expect("x2");
+        for (tag, a, c) in [(0_u32, x0, x1), (1_u32, x0, x2), (2_u32, x1, x2)] {
+            b.add_linear_domain(
+                vec![(a, 2), (c, 2)],
+                domain::Range::AtMost(5),
+                constraint::Origin::Model(constraint::Tag::new(tag)),
+            )
+            .expect("row");
+        }
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1), (x1, 1), (x2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).expect("lp");
+        let mut lp_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let req = session::LpRequest::from_policy(&lp_pol);
+        let outcome = lp.solve(req, None, &mut lp_clk).expect("solve");
+        let session::LpOutcome::Optimal { primal, .. } = outcome else {
+            panic!("expected Optimal LP, got {outcome:?}");
+        };
+        let col_sides = exact::read_session_col_bound_sides(&prob, &lp);
+        let row_sides = exact::read_session_row_bound_sides(&prob, &lp);
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &primal),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(
+            crate::settings::CutSettings::default(),
+            100_000,
+            None,
+        ));
+        let mapping = gomory::TableauRowMapping::empty();
+
+        // Direct `separate_session_clocked` run with exact incremental clock accounting.
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let cut_rate = u64::from(clk.weights().rate(clock::CounterFamily::Cut)).max(1);
+        let before = clk.family_count(clock::CounterFamily::Cut);
+        let mut full_frame = clk.push_stop_frame_sub_ticks(1_000_000_u64.saturating_mul(cut_rate));
+        let full_res =
+            gomory::separate_session_clocked(&mut lp, &mapping, &env, Some(full_frame.clock_mut()));
+        let recorded = full_frame
+            .clock_mut()
+            .family_count(clock::CounterFamily::Cut)
+            .saturating_sub(before);
+        let _ = full_frame.finish();
+        assert!(!full_res.cuts.is_empty(), "expected fractional LP cuts");
+        assert!(full_res.work > 0);
+        assert_eq!(recorded, full_res.work);
+
+        // Tight stop frame aborts promptly with exact incremental recording and prefix parity.
+        let before_tight = clk.family_count(clock::CounterFamily::Cut);
+        let mut tight_frame = clk.push_stop_frame_sub_ticks(cut_rate);
+        let tight_res = gomory::separate_session_clocked(
+            &mut lp,
+            &mapping,
+            &env,
+            Some(tight_frame.clock_mut()),
+        );
+        let tight_recorded = tight_frame
+            .clock_mut()
+            .family_count(clock::CounterFamily::Cut)
+            .saturating_sub(before_tight);
+        let _ = tight_frame.finish();
+        assert_eq!(tight_recorded, tight_res.work);
+        assert!(tight_res.work < full_res.work);
+        assert_eq!(
+            full_res.cuts.get(..tight_res.cuts.len()),
+            Some(tight_res.cuts.as_slice())
+        );
+
+        // Through `GomorySeparator::separate`: exact single-charged work accounting.
+        let sep = separator::GomorySeparator;
+        let mut sep_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut budget =
+            separator::CutPassBudget::new(16, 4_096, 100_000_u64.saturating_mul(cut_rate));
+        let mut sink = separator::CandidateSink::new(policy::CertifiedMode::Off);
+        let mut tab = crate::control::round::TableauInput {
+            session: &mut lp,
+            mapping: &mapping,
+        };
+        let mut view = separator::SeparatorView::new(&env, &[]).with_tableau(Some(&mut tab));
+        let sep_out = sep
+            .separate(&mut view, &mut budget, &mut sink, &mut sep_clk)
+            .expect("GomorySeparator::separate");
+        let sep_recorded = sep_clk.family_count(clock::CounterFamily::Cut);
+        assert!(sep_out.emitted_cuts > 0);
+        assert_eq!(sep_out.raw_work, sep_recorded);
+        assert_eq!(
+            sep_out.work_sub_ticks,
+            sep_clk
+                .weights()
+                .charge_for(clock::CounterFamily::Cut, sep_out.raw_work)
+        );
+
+        // Mid-run stop frame through `GomorySeparator::separate`: partial work, non-empty prefix.
+        let mid_limit = (full_res.work / 2).max(1).saturating_mul(cut_rate);
+        let mut mid_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut mid_frame = mid_clk.push_stop_frame_sub_ticks(mid_limit);
+        let mut mid_budget =
+            separator::CutPassBudget::new(16, 4_096, 100_000_u64.saturating_mul(cut_rate));
+        let mut mid_sink = separator::CandidateSink::new(policy::CertifiedMode::Off);
+        let mut mid_tab = crate::control::round::TableauInput {
+            session: &mut lp,
+            mapping: &mapping,
+        };
+        let mut mid_view =
+            separator::SeparatorView::new(&env, &[]).with_tableau(Some(&mut mid_tab));
+        let mid_out = sep
+            .separate(
+                &mut mid_view,
+                &mut mid_budget,
+                &mut mid_sink,
+                mid_frame.clock_mut(),
+            )
+            .expect("GomorySeparator::separate mid-stop");
+        let mid_recorded = mid_frame
+            .clock_mut()
+            .family_count(clock::CounterFamily::Cut);
+        let _ = mid_frame.finish();
+        assert_eq!(mid_out.raw_work, mid_recorded);
+        assert!(mid_out.raw_work < full_res.work);
+        assert!(
+            mid_out.emitted_cuts > 0 && mid_out.emitted_cuts <= sep_out.emitted_cuts,
+            "expected non-empty prefix through driver, got {} of {}",
+            mid_out.emitted_cuts,
+            sep_out.emitted_cuts
+        );
     }
 }

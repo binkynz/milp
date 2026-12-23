@@ -90,6 +90,30 @@ pub(crate) enum VarShift {
     Vub(VubSubstitution),
 }
 
+/// Returns the number of linear terms in `origin` without copying or scanning the row.
+pub(crate) fn row_term_count(ctx: &GomoryContext<'_>, origin: TableauRowOrigin) -> usize {
+    match origin {
+        TableauRowOrigin::Problem(cid) => {
+            ctx.env
+                .model
+                .problem
+                .constraints()
+                .get(cid)
+                .map_or(0, |con| match con.kind() {
+                    constraint::ConstraintKind::Linear(lin) => lin.terms().len(),
+                    constraint::ConstraintKind::Cardinality(card) => card.columns().len(),
+                    _ => 0,
+                })
+        }
+        TableauRowOrigin::Cut(rref) => ctx
+            .statuses
+            .active_cuts
+            .get(&rref)
+            .and_then(|ac| ac.cut)
+            .map_or(0, |c| c.terms().len()),
+    }
+}
+
 pub(crate) fn read_row_activity(
     ctx: &GomoryContext<'_>,
     origin: TableauRowOrigin,
