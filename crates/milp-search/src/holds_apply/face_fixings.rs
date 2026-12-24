@@ -5,8 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use milp_core::{domain, problem};
 use milp_presolve::{postsolve, record};
 
-use crate as search;
+use crate::{self as search, merged_runs};
 
+/// Collects the columns presolve fixed other than by dual reasoning.
+///
+/// Skips merged representatives: their fixed value is the sum of the run.
 pub(super) fn collect_presolve_face_fixings(
     ps: &postsolve::Postsolve,
     out: &mut Vec<(problem::column::Id, domain::Side, i64)>,
@@ -28,8 +31,10 @@ pub(super) fn collect_presolve_face_fixings(
             _ => {}
         }
     }
-    for (slot, fate) in fates.iter().enumerate() {
+    let merged = merged_runs::representatives(ps, fates.len());
+    for (slot, (fate, &is_merged)) in fates.iter().zip(&merged).enumerate() {
         if let postsolve::Fate::Fixed { value, fixing } = *fate
+            && !is_merged
             && fixing != record::Fixing::Dual
             && !dual_or_dominated.contains(&slot)
             && let Ok(idx) = u32::try_from(slot)

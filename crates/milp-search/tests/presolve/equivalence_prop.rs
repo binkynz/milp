@@ -1,6 +1,7 @@
 use proptest::prelude::*;
 
 use milp_core::{check, clock, domain, exec, problem, space};
+use milp_exact::number;
 use milp_model::policy;
 use milp_presolve as presolve;
 use milp_search as search;
@@ -308,8 +309,81 @@ fn regression_presolve_equivalence_case_3() {
     });
 }
 
+// Level 0 presolve merges the parallel `x0` and `x3` and fixes their sum at -1. Pinning `x0`
+// itself there left the level 0 optimal face, whose only values are `x0 = -2` and `x3 = 1`.
+#[test]
+fn fixed_sum_of_merged_columns_does_not_pin_the_representative() {
+    let obj1 = [20, 0, 0, 20];
+    let obj2 = [-2, 0, 0, -2];
+    let spec = ProptestMipSpec {
+        n_cols: 4,
+        is_int: &[true, false, false, true],
+        bounds: &[(-2, -1), (0, 0), (-3, 0), (1, 2)],
+        rows: &[(vec![(3, 8), (0, 4)], 0, 8)],
+        ind_spec: None,
+        card_cols: &[],
+        obj1: &obj1,
+        obj2: &obj2,
+    };
+    let prob = build_proptest_mip(&spec).unwrap();
+    let res = search::KernelSearchDriver::new()
+        .solve(
+            search::SearchRequest::new(
+                &prob,
+                &policy::MipPolicy::default(),
+                exec::Execution::Inline,
+            ),
+            &mut search::NullObserver,
+        )
+        .unwrap();
+    assert_eq!(res.status, search::SolveStatus::Optimal);
+    let values = &res.incumbent.as_ref().unwrap().point.values;
+    let rank = check::check_problem(&prob, values, check::CheckMode::Integral).unwrap();
+    assert_eq!(
+        rank,
+        [
+            number::Rational::from(-20_i64),
+            number::Rational::from(2_i64)
+        ]
+    );
+    check_presolve_equivalence_and_determinism(&spec);
+}
+
 proptest! {
     #![proptest_config(milp_testkit::proptest_config(32))]
+
+    // Every column comes with a parallel twin, so presolve merges runs in most cases.
+    #[test]
+    fn parallel_columns_keep_every_level_optimal(
+        n_groups in 1_usize..=3,
+        is_int in prop::collection::vec(any::<bool>(), 3),
+        bounds in prop::collection::vec((-3_i64..=2, -2_i64..=3), 6),
+        group_rows in prop::collection::vec(
+            (prop::collection::vec(-8_i64..=8, 3), 0_u8..=2, -12_i64..=12),
+            1..=3,
+        ),
+        group_obj1 in prop::collection::vec(-5_i64..=5, 3),
+        group_obj2 in prop::collection::vec(-5_i64..=5, 3),
+    ) {
+        let twins = |vals: &[i64]| -> Vec<i64> { vals.iter().flat_map(|&v| [v, v]).collect() };
+        let rows: Vec<RawRowSpec> = group_rows
+            .iter()
+            .map(|(coeffs, sense, rhs)| {
+                (twins(coeffs).into_iter().enumerate().collect(), *sense, *rhs)
+            })
+            .collect();
+        let is_int: Vec<bool> = is_int.iter().flat_map(|&kind| [kind, kind]).collect();
+        check_presolve_equivalence_and_determinism(&ProptestMipSpec {
+            n_cols: 2 * n_groups,
+            is_int: &is_int,
+            bounds: &bounds,
+            rows: &rows,
+            ind_spec: None,
+            card_cols: &[],
+            obj1: &twins(&group_obj1),
+            obj2: &twins(&group_obj2),
+        });
+    }
     #[test]
     fn presolve_exact_equivalence_and_determinism(
         n_cols in 3_usize..=7,

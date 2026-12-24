@@ -152,7 +152,8 @@ never internal refactors, threshold tuning, or private module reorganizations.
   Presolve row cleaning now processes dirty rows in FIFO order (`VecDeque`) instead of LIFO,
   probing skips linear row scans when exact slack precludes tightening and stops a probing loop
   after spending `1/8` of its budget without a reduction, and `cover/refute` now preserves
-  mid-group progress when its frame expires.
+  mid-group progress when its frame expires. Multi-level solves no longer return a non-optimal
+  point or a false `Infeasible` when presolve merges parallel columns and then fixes their sum.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.

@@ -1,6 +1,7 @@
 //! Final incumbent reassembly, tie-breaking passes, and anytime-status normalization.
 
-use milp_core::{clock, exec, problem};
+use milp_core::{clock, exec, invariant, problem};
+use milp_exact::number;
 use milp_model::policy;
 
 use super::loop_step;
@@ -16,6 +17,35 @@ pub(super) struct FinalizeContext<'a> {
     pub(super) cancel: Option<&'a clock::CancelToken>,
     pub(super) final_status: search::SolveStatus,
     pub(super) first_unsettled_reason: Option<clock::StopReason>,
+}
+
+/// Fails when `incumbent` breaks an enforced hold, or when `status` denies the feasible point an
+/// earlier level already found: either way an inter-level reduction cut off that level's optimum.
+fn check_against_settled_levels(
+    status: search::SolveStatus,
+    incumbent: Option<&search::IncumbentRecord>,
+    holds: &[(problem::objective::LevelId, number::Rational)],
+    levels: &[search::LevelOutcome],
+) -> Result<(), invariant::Error> {
+    if status == search::SolveStatus::Infeasible
+        && levels.iter().any(|lvl| lvl.best_incumbent.is_some())
+    {
+        return Err(invariant::Error::new(
+            &"levels::finalize::infeasible_after_incumbent",
+        ));
+    }
+    let Some(inc) = incumbent else {
+        return Ok(());
+    };
+    let kept = holds.iter().all(|(level, limit)| {
+        inc.rank_objectives
+            .get(level.slot())
+            .is_some_and(|value| value <= limit)
+    });
+    if !kept {
+        return Err(invariant::Error::new(&"levels::finalize::broken_hold"));
+    }
+    Ok(())
 }
 
 pub(super) fn finalize_levels_outcome(
@@ -95,6 +125,13 @@ pub(super) fn finalize_levels_outcome(
         }
     }
 
+    check_against_settled_levels(
+        final_status,
+        assembled_incumbent.as_ref(),
+        &hold_table.exact_holds_for_component(0, num_levels),
+        &level_outcomes,
+    )?;
+
     // Strict anytime contract: NEVER report Optimal or FeasibleStopped without a verified incumbent.
     final_status = match final_status {
         search::SolveStatus::FeasibleStopped { reason } if assembled_incumbent.is_none() => {
@@ -126,4 +163,76 @@ pub(super) fn finalize_levels_outcome(
             level_vipr_proofs: acc.level_vipr_proofs,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::objective;
+    use milp_core::space;
+    use milp_exact::number;
+    use milp_heur as heur;
+    use milp_model::kernel::metrics;
+
+    use crate as search;
+
+    fn incumbent(rank: &[i64]) -> search::IncumbentRecord {
+        search::IncumbentRecord::new(
+            heur::PrimalCandidate {
+                values: Vec::new(),
+                objective: number::Rational::zero(),
+                source: heur::CandidateSource::PreLpTrivial,
+                rule: None,
+            },
+            0,
+            0,
+            rank.iter().map(|&v| number::Rational::from(v)).collect(),
+            space::lazy::Source::Heuristic,
+            search::Discovery::new(heur::ExecutionStage::PreLp, metrics::Phase::Presolve, 0),
+        )
+    }
+
+    #[test]
+    fn a_broken_hold_fails_loudly() {
+        let holds = [(objective::LevelId::new(0), number::Rational::from(-20_i64))];
+        let check = |rank: &[i64]| {
+            super::check_against_settled_levels(
+                search::SolveStatus::Optimal,
+                Some(&incumbent(rank)),
+                &holds,
+                &[],
+            )
+            .map_err(|err| err.at())
+        };
+        assert_eq!(check(&[-20, 2]), Ok(()));
+        assert_eq!(check(&[0, 0]), Err("levels::finalize::broken_hold"));
+        assert_eq!(check(&[]), Err("levels::finalize::broken_hold"));
+    }
+
+    #[test]
+    fn infeasible_after_an_incumbent_fails_loudly() {
+        let level = |best_incumbent| search::LevelOutcome {
+            level: objective::LevelId::new(0),
+            status: search::SolveStatus::Optimal,
+            best_dual_bound: None,
+            best_incumbent,
+            hold_state: search::HoldState::None,
+            nodes_explored: 0,
+            work_spent_sub_ticks: 0,
+            incumbent_trail: search::IncumbentTrail::default(),
+        };
+        let check = |found| {
+            super::check_against_settled_levels(
+                search::SolveStatus::Infeasible,
+                None,
+                &[],
+                &[level(found)],
+            )
+            .map_err(|err| err.at())
+        };
+        assert_eq!(check(None), Ok(()));
+        assert_eq!(
+            check(Some(number::Rational::zero())),
+            Err("levels::finalize::infeasible_after_incumbent")
+        );
+    }
 }

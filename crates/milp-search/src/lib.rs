@@ -28,6 +28,7 @@ mod holds;
 mod holds_apply;
 mod level_events;
 mod levels;
+mod merged_runs;
 mod node_tasks;
 mod outcome;
 mod par_root;

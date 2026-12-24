@@ -16,6 +16,7 @@ use milp_model::lp_bridge::session;
 use milp_presolve::postsolve;
 
 use crate::branch::{self, state};
+use crate::merged_runs;
 
 /// Aggregated result of projecting original-space lazy rows into [`cut::Cut`] instances.
 #[non_exhaustive]
@@ -176,10 +177,15 @@ impl LazyEvaluator {
 
     /// Projects an original-space [`constraint::LinearConstraint`] onto presolved coordinates
     /// using [`postsolve::Postsolve::column_fates`].
+    ///
+    /// A row over a column of a parallel run has no image, as the reduced problem keeps only the
+    /// sum of the run. `merged_flags` marks the representatives of `postsolve_map`, as computed
+    /// once per batch by [`lazy_rows_to_cuts`].
     #[must_use]
     pub fn crush_linear_constraint(
         linear: &constraint::LinearConstraint,
         postsolve_map: &postsolve::Postsolve,
+        merged_flags: &[bool],
     ) -> CrushLazyOutcome {
         let Some(fates) = postsolve_map.column_fates() else {
             let terms = linear.terms();
@@ -206,7 +212,10 @@ impl LazyEvaluator {
             if coeff == 0 {
                 continue;
             }
-            let Some(&fate) = fates.get(orig_col.slot()) else {
+            let (Some(&fate), Some(false)) = (
+                fates.get(orig_col.slot()),
+                merged_flags.get(orig_col.slot()),
+            ) else {
                 return CrushLazyOutcome::Unmapped;
             };
             match fate {
@@ -269,6 +278,13 @@ impl LazyEvaluator {
     }
 }
 
+/// [`merged_runs::representatives`] of every original column, empty for an identity map.
+fn merged_flags(postsolve_map: &postsolve::Postsolve) -> Vec<bool> {
+    postsolve_map.column_fates().map_or_else(Vec::new, |fates| {
+        merged_runs::representatives(postsolve_map, fates.len())
+    })
+}
+
 fn build_range_i128(lo: Option<i128>, hi: Option<i128>) -> Option<domain::Range> {
     match (lo, hi) {
         (Some(l), Some(h)) if l > h => None,
@@ -291,9 +307,10 @@ pub fn lazy_rows_to_cuts(
     validity: validity::Validity,
 ) -> LazyCutsBatch {
     let mut batch = LazyCutsBatch::default();
+    let merged = merged_flags(postsolve_map);
 
     for (_, row) in rows {
-        match LazyEvaluator::crush_linear_constraint(row, postsolve_map) {
+        match LazyEvaluator::crush_linear_constraint(row, postsolve_map, &merged) {
             CrushLazyOutcome::Infeasible => {
                 batch.proved_infeasible = true;
                 return batch;
@@ -458,7 +475,7 @@ mod tests {
     use milp_exact::number;
     use milp_model::kernel::conflict;
     use milp_model::policy;
-    use milp_presolve::postsolve;
+    use milp_presolve::{postsolve, record};
 
     use crate::branch::{candidate_lazy, state, store, worker};
 
@@ -547,6 +564,7 @@ mod tests {
         let cr = candidate_lazy::LazyEvaluator::crush_linear_constraint(
             &verdict.rows.first().unwrap().1,
             &postsolve::Postsolve::identity(),
+            &[],
         );
         assert!(matches!(
             cr,
@@ -604,6 +622,60 @@ mod tests {
 
         fn locks(&self, _column: column::Id) -> Option<lazy::Locks> {
             None
+        }
+    }
+
+    /// `x` stands for the run `x + y`, whose sum is kept or fixed at `3`; `z` is its own column.
+    #[test]
+    fn rows_over_a_merged_run_have_no_image() {
+        let (x, y, z) = (column::Id::new(0), column::Id::new(1), column::Id::new(2));
+        let fixing = record::Fixing::SingletonRow;
+        let absorbed = record::Record::ColumnsMerged {
+            into: x,
+            absorbed: y,
+        };
+        for (rep, absorbed_fate, reduced_to_orig) in [
+            (
+                postsolve::Fate::Kept(y),
+                postsolve::Fate::Merged { into: y, upper: 3 },
+                vec![z, x],
+            ),
+            (
+                postsolve::Fate::Fixed { value: 3, fixing },
+                postsolve::Fate::MergedEliminated { rep: x, upper: 3 },
+                vec![z],
+            ),
+        ] {
+            let ps = postsolve::Postsolve::from_map(
+                postsolve::PostsolveMap {
+                    orig_cols: 3,
+                    reduced_cols: reduced_to_orig.len(),
+                    col_fates: vec![rep, absorbed_fate, postsolve::Fate::Kept(x)],
+                    row_fates: Vec::new(),
+                    reduced_to_orig,
+                    substitutions: Vec::new(),
+                    transforms: Vec::new(),
+                    obj_offsets: Vec::new(),
+                    runs: Vec::new(),
+                },
+                vec![absorbed.clone()],
+            );
+            let merged = super::merged_flags(&ps);
+            let crush = |col| {
+                let row =
+                    constraint::LinearConstraint::new(vec![(col, 1)], domain::Range::AtMost(1));
+                candidate_lazy::LazyEvaluator::crush_linear_constraint(&row, &ps, &merged)
+            };
+            for member in [x, y] {
+                assert!(matches!(
+                    crush(member),
+                    candidate_lazy::CrushLazyOutcome::Unmapped
+                ));
+            }
+            assert!(matches!(
+                crush(z),
+                candidate_lazy::CrushLazyOutcome::Crushed { terms, .. } if terms == [(x, 1)]
+            ));
         }
     }
 

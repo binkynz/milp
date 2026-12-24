@@ -5,7 +5,7 @@ use milp_cuts::pool;
 use milp_model::kernel::{cert_policy, cut, cut_proof};
 use milp_presolve::{postsolve, record};
 
-use crate::{coordinator, holds};
+use crate::{coordinator, holds, merged_runs};
 
 /// Whether `rec` keeps every feasible point: each feasible original point still has a reduced
 /// image with the same surviving column values.
@@ -48,24 +48,14 @@ enum Target {
 /// Exact image per source column, `None` where a column has none.
 type Images = Vec<Option<Target>>;
 
-/// Flags each original column that stands for the sum of a merged run, in one pass over `ps`.
+/// [`merged_runs::representatives`], charged to `clk`.
 fn merged_columns(ps: &postsolve::Postsolve, width: usize, clk: &mut clock::DetClock) -> Vec<bool> {
     clk.record_scan(
         width
             .saturating_add(ps.runs().len())
             .saturating_add(ps.records().len()),
     );
-    let mut merged = vec![false; width];
-    let recorded = ps.records().iter().filter_map(|rec| match rec {
-        record::Record::ColumnsMerged { into, .. } => Some(*into),
-        _ => None,
-    });
-    for rep in recorded.chain(ps.runs().iter().map(|run| run.orig_rep)) {
-        if let Some(flag) = merged.get_mut(rep.slot()) {
-            *flag = true;
-        }
-    }
-    merged
+    merged_runs::representatives(ps, width)
 }
 
 /// Original image of every reduced column.

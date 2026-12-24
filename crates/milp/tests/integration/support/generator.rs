@@ -67,6 +67,14 @@ impl FuzzSense {
             Self::Maximize => model::Sense::Maximize,
         }
     }
+
+    /// Whether `bound`, in original units, leaves the optimum `opt` attainable.
+    fn admits(self, bound: &num_rational::BigRational, opt: &num_rational::BigRational) -> bool {
+        match self {
+            Self::Minimize => bound <= opt,
+            Self::Maximize => bound >= opt,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -821,6 +829,22 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
     let driver = round::CutRound::new(cut_pol);
     let cut_settings = settings::CutSettings::from_policy(cut_pol);
 
+    let unscale_bound =
+        |raw: &milp_exact::number::Rational| -> Result<num_rational::BigRational, FuzzFailure> {
+            let orig = match problem.rescale() {
+                Some(rescale) => rescale.unscale_objective(0, raw).map_err(|err| {
+                    FuzzFailure::Cut(format!("failed to unscale safe bound: {err}"))
+                })?,
+                None => raw.clone(),
+            };
+            Ok(orig.into_big_rational())
+        };
+    // Only a single objective keeps its declared sense.
+    let sense = if spec.objectives.len() == 1 {
+        spec.sense
+    } else {
+        FuzzSense::Minimize
+    };
     let mut generated_cuts = Vec::new();
     let mut safe_bound_after: Option<num_rational::BigRational> = None;
 
@@ -853,15 +877,14 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
                 primal, safe_bound, ..
             }) => {
                 lp_point = primal;
-                safe_bound_after = safe_bound.map(|sb| {
-                    milp_exact::number::Rational::from_value(sb.value()).into_big_rational()
-                });
+                safe_bound_after = safe_bound
+                    .map(|sb| unscale_bound(&milp_exact::number::Rational::from_value(sb.value())))
+                    .transpose()?;
             }
             Ok(mip_lp_session::LpOutcome::Cutoff { safe_bound }) => {
-                safe_bound_after = Some(
-                    milp_exact::number::Rational::from_value(safe_bound.value())
-                        .into_big_rational(),
-                );
+                safe_bound_after = Some(unscale_bound(&milp_exact::number::Rational::from_value(
+                    safe_bound.value(),
+                ))?);
                 break;
             }
             Ok(mip_lp_session::LpOutcome::Infeasible { .. }) => {
@@ -913,10 +936,10 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
             && let oracle::OracleOutcome::Optimal { objectives, .. } =
                 oracle::BruteForce::with_limit(MAX_SMALL_CARDINALITY).solve(&small)
             && let Some(opt) = objectives.first()
-            && sb > opt
+            && !sense.admits(sb, opt)
         {
             return Err(FuzzFailure::Cut(format!(
-                "post-cut safe bound {sb} exceeds exact optimum {opt}"
+                "post-cut {sense:?} safe bound {sb} contradicts exact optimum {opt}"
             )));
         }
     } else if let oracle::OracleOutcome::Optimal { values, objectives } =
@@ -941,10 +964,10 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
             }
         }
         if let (Some(sb), Some(opt)) = (&safe_bound_after, objectives.first())
-            && sb > opt
+            && !sense.admits(sb, opt)
         {
             return Err(FuzzFailure::Cut(format!(
-                "post-cut safe bound {sb} exceeds exact optimum {opt}"
+                "post-cut {sense:?} safe bound {sb} contradicts exact optimum {opt}"
             )));
         }
     }
