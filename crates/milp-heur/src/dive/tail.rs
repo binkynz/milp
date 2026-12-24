@@ -310,6 +310,8 @@ pub(super) fn tail_complete(
     inp: &mut TailCompleteInput<'_>,
     clock: &mut clock::DetClock,
 ) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
+    // An expired frame must not start an LP; certifying a pure-integer point starts none.
+    let needs_budget = verify::has_continuous_columns(inp.km) && !inp.target.defer_completion;
     let vals = if inp.sweep_cap != Some(0) {
         let mut frame = clock.push_frame_sub_ticks(inp.sweep_cap.unwrap_or(u64::MAX / 4));
         let mut work_trail = inp.cur_trail.clone();
@@ -352,7 +354,7 @@ pub(super) fn tail_complete(
         }
         let expired = frame.is_expired();
         let _ = frame.finish();
-        if expired && inp.sweep_cap.is_none() && !inp.target.defer_completion {
+        if expired && inp.sweep_cap.is_none() && needs_budget {
             return Ok(verify::completion_stage::RuleOutcome::None);
         }
         rounded
@@ -360,7 +362,7 @@ pub(super) fn tail_complete(
         round_values_from_trail(inp.km, inp.cur_trail, inp.primal, clock)
     };
 
-    if clock.is_frame_expired() && !inp.target.defer_completion {
+    if clock.is_frame_expired() && needs_budget {
         return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
@@ -495,6 +497,63 @@ mod tests {
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
         inp.prop.record_pending_work(&mut probe_clk);
         assert_eq!(probe_clk.spent_sub_ticks(), 0);
+    }
+
+    #[test]
+    fn tail_certifies_rounded_pure_integer_point_on_expired_frame_but_starts_no_lp() {
+        for mixed in [false, true] {
+            let mut b = problem::builder::Builder::new();
+            let x0 = b.add_binary().expect("x0");
+            let x1 = b.add_binary().expect("x1");
+            if mixed {
+                b.add_continuous(0_i64, 4_i64).expect("z");
+            }
+            b.add_linear(
+                [(x0, 1_i64), (x1, 1_i64)],
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("cover");
+            let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let st = structure::Structure::extract_from_model(&km, &mut clk);
+            let cur_trail = trail::Trail::from_model(&km);
+            let mut prop = propagation::Propagation::new(std::sync::Arc::new(km.clone()));
+            let primal = vec![0.9_f64; km.num_cols()];
+            let obj_i64 = vec![0_i64; km.num_cols()];
+            for sweep_cap in [None, Some(1_000_000)] {
+                let mut inp = super::TailCompleteInput {
+                    km: &km,
+                    st: &st,
+                    level_id: problem::objective::LevelId::new(0),
+                    cur_trail: &cur_trail,
+                    prop: &mut prop,
+                    primal: &primal,
+                    obj_i64: &obj_i64,
+                    lp_policy: &policy::LpBridgePolicy::default(),
+                    target: verify::completion_stage::CompletionTarget::new(
+                        crate::CandidateSource::Diving,
+                        None,
+                        false,
+                        0,
+                    ),
+                    sweep_cap,
+                    cancel: None,
+                };
+                let mut frame = clk.push_frame_sub_ticks(1);
+                frame.record(clock::CounterFamily::Scan, 1);
+                assert!(frame.is_expired());
+                let out = super::tail_complete(&mut inp, frame.clock_mut()).expect("tail ok");
+                let _ = frame.finish();
+                assert_eq!(
+                    matches!(out, verify::completion_stage::RuleOutcome::Candidate(_)),
+                    !mixed,
+                    "mixed={mixed} sweep_cap={sweep_cap:?}: {out:?}"
+                );
+            }
+            assert_eq!(clk.family_count(clock::CounterFamily::Engine), 0);
+        }
     }
 
     #[test]

@@ -30,6 +30,17 @@ pub(super) struct MidPumpEscapeInput<'a> {
     pub(super) rem_mid_repair: u64,
 }
 
+/// Whether a repaired point goes on to completion. On an expired frame only a satisfying point
+/// does, and only when completing it starts no LP: pure-integer models certify it directly, and
+/// deferred completion leaves the LP to a later frame.
+fn may_complete(ctx: &super::PumpStageCtx<'_>, satisfied: bool, clock: &clock::DetClock) -> bool {
+    if clock.is_frame_expired() {
+        satisfied && (!ctx.has_continuous || ctx.opts.defer_completion)
+    } else {
+        satisfied || ctx.has_continuous
+    }
+}
+
 pub(super) fn try_interval_repair_step(
     ctx: &super::PumpStageCtx<'_>,
     budget: &super::PumpStageBudget,
@@ -94,11 +105,11 @@ pub(super) fn try_interval_repair_step(
         let sweep_spent = clock.spent_sub_ticks().saturating_sub(sweep_t0);
         *repair_state.repair_cooldown_sub = sweep_spent.saturating_mul(4).max(1);
         *repair_state.last_repair_sub = clock.spent_sub_ticks();
-        if clock.is_frame_expired() {
+        if clock.is_frame_expired() && !may_complete(ctx, repaired_sat, clock) {
             return Ok(IntervalRepairOutcome::BreakStage);
         }
     }
-    if !clock.is_frame_expired() && (repaired_sat || ctx.has_continuous) {
+    if may_complete(ctx, repaired_sat, clock) {
         match repair::try_complete_pump_point(ctx.verify_ctx, &repaired, state.comp_state, clock)? {
             repair::PumpCompletionOutcome::Candidate(cand) => {
                 if !ctx.opts.defer_completion && ctx.has_continuous {
@@ -185,7 +196,7 @@ pub(super) fn run_fallback_sweep(
         }
         let _ = fframe.finish();
     }
-    if !clock.is_frame_expired() && (fallback_sat || ctx.has_continuous) {
+    if may_complete(ctx, fallback_sat, clock) {
         match repair::try_complete_pump_point(ctx.verify_ctx, &fallback, state.comp_state, clock)? {
             repair::PumpCompletionOutcome::Candidate(cand) => {
                 if !ctx.opts.defer_completion && ctx.has_continuous {
@@ -290,4 +301,202 @@ pub(super) fn try_mid_pump_escape(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use milp_core::{clock, problem};
+    use milp_model::kernel::{model, propagation, structure, trail};
+    use milp_model::policy;
+
+    use super::super::super::{self as pump, repair};
+    use crate::{self as heur, pump_lp, verify};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        IntervalRepair,
+        FallbackSweep,
+    }
+
+    fn new_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default())
+    }
+
+    fn completion_target() -> verify::completion_stage::CompletionTarget {
+        verify::completion_stage::CompletionTarget::new(
+            heur::CandidateSource::FeasibilityPump,
+            Some(heur::RuleFamily::FeasibilityPump),
+            false,
+            0,
+        )
+    }
+
+    /// Work [`repair::try_complete_pump_point`] spends to certify `vals` on an unlimited clock.
+    fn certification_work(km: &model::Model, vals: &[i64]) -> u64 {
+        let lp_policy = policy::LpBridgePolicy::default();
+        let ctx = repair::PumpVerifyCtx {
+            km,
+            lp_policy: &lp_policy,
+            comp_target: completion_target(),
+            lp_cost_hint_sub_ticks: None,
+            cancel: None,
+        };
+        let mut state = repair::PumpCompletionState {
+            tried: BTreeSet::new(),
+            best_near: None,
+        };
+        let mut clk = new_clock();
+        let out = repair::try_complete_pump_point(&ctx, vals, &mut state, &mut clk);
+        assert!(matches!(
+            out.expect("certify"),
+            repair::PumpCompletionOutcome::Candidate(_)
+        ));
+        clk.spent_sub_ticks()
+    }
+
+    /// Runs one recovery step from the all-zero point inside a frame of `cap` sub-ticks and
+    /// returns the candidate it leaves with the work it spent.
+    fn run_step(
+        km: &Arc<model::Model>,
+        step: Step,
+        cap: u64,
+    ) -> Option<(heur::PrimalCandidate, u64)> {
+        let mut setup = new_clock();
+        let st = structure::Structure::extract_from_model(km, &mut setup);
+        let lp_policy = policy::LpBridgePolicy::default();
+        let verify_ctx = repair::PumpVerifyCtx {
+            km,
+            lp_policy: &lp_policy,
+            comp_target: completion_target(),
+            lp_cost_hint_sub_ticks: None,
+            cancel: None,
+        };
+        let opts = pump::PumpSuiteOpts {
+            shared_model: None,
+            root_prop: None,
+            local_boxes: None,
+            defer_completion: false,
+            active_slot: 0,
+        };
+        let cfg = pump::PumpConfig::default();
+        let zeros = vec![0_i64; km.num_cols()];
+        let zeros_f64 = vec![0.0_f64; km.num_cols()];
+        let ctx = super::super::PumpStageCtx {
+            verify_ctx: &verify_ctx,
+            st: &st,
+            opts: &opts,
+            cfg: &cfg,
+            obj_i64: &zeros,
+            obj_coeffs: &zeros_f64,
+            obj_norm: 0.0,
+            level_id: problem::objective::LevelId::new(0),
+            has_nonzero_obj: false,
+            has_general_ints: false,
+            has_continuous: false,
+        };
+        let budget = super::super::PumpStageBudget {
+            frame_start: 0,
+            frame_total_budget: u64::MAX / 8,
+            mixed_split: None,
+            pivots_cap: 64,
+            rounds_limit: 4,
+            prop_round_cap: 10_000,
+            mid_repair_budget_sub: 0,
+            nnz: 10,
+        };
+        let mut trial_trail = trail::Trail::from_model(km);
+        let mut prop = propagation::Propagation::new(Arc::clone(km));
+        let mut lp_engine = pump_lp::ProjectionLp::new(km, lp_policy).expect("lp");
+        let mut cur_lp = zeros_f64.clone();
+        let mut comp_state = repair::PumpCompletionState {
+            tried: BTreeSet::new(),
+            best_near: None,
+        };
+        let mut best_cand = None;
+        let mut skeletons = Vec::new();
+        let mut mid_repair_spent_sub = 0_u64;
+        let mut state = super::super::PumpStageMut {
+            trial_trail: &mut trial_trail,
+            prop: &mut prop,
+            lp_engine: &mut lp_engine,
+            cur_lp: &mut cur_lp,
+            comp_state: &mut comp_state,
+            best_cand: &mut best_cand,
+            skeletons: &mut skeletons,
+            mid_repair_spent_sub: &mut mid_repair_spent_sub,
+        };
+        let mut clk = new_clock();
+        let mut frame = clk.push_frame_sub_ticks(cap);
+        match step {
+            Step::IntervalRepair => {
+                let mut repair_state = super::IntervalRepairState {
+                    target: &zeros,
+                    round_near: &mut None,
+                    best_stage_target: &mut None,
+                    repair_cooldown_sub: &mut 0,
+                    last_repair_sub: &mut 0,
+                    need_perturb: &mut false,
+                    alpha_ppm: 0,
+                };
+                let _ = super::try_interval_repair_step(
+                    &ctx,
+                    &budget,
+                    &mut state,
+                    &mut repair_state,
+                    frame.clock_mut(),
+                )
+                .expect("repair ok");
+            }
+            Step::FallbackSweep => {
+                let direct = super::run_fallback_sweep(
+                    &ctx,
+                    &budget,
+                    &mut state,
+                    zeros.clone(),
+                    frame.clock_mut(),
+                )
+                .expect("fallback ok");
+                assert!(direct.is_none(), "pure-integer points stay in the state");
+            }
+        }
+        let spent = frame.finish();
+        best_cand.map(|cand| (cand, spent))
+    }
+
+    #[test]
+    fn recovery_certifies_a_pure_integer_repair_that_spent_the_frame() {
+        let mut b = problem::builder::Builder::new();
+        let cols: Vec<_> = (0..6).map(|_| b.add_binary().expect("x")).collect();
+        for (tag, pair) in cols.windows(2).enumerate() {
+            b.add_linear(
+                pair.iter().map(|&c| (c, 1_i64)),
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(tag).expect("tag"),
+                )),
+            )
+            .expect("cover");
+        }
+        let km = Arc::new(model::Model::from_problem(&b.build().expect("prob")).expect("km"));
+
+        let unit = clock::FamilyWeights::default().charge_for(clock::CounterFamily::Polish, 1);
+        for step in [Step::IntervalRepair, Step::FallbackSweep] {
+            let (cap, cand, spent) = (1..10_000_u64)
+                .find_map(|k| {
+                    let cap = k.saturating_mul(unit);
+                    run_step(&km, step, cap).map(|(cand, spent)| (cap, cand, spent))
+                })
+                .expect("a large enough frame repairs the point");
+            let one = milp_exact::number::Rational::from(1_i64);
+            let vals: Vec<i64> = cand.values.iter().map(|v| i64::from(*v == one)).collect();
+            assert!(
+                spent.saturating_sub(cap) >= certification_work(&km, &vals),
+                "{step:?}: the smallest frame that yields a point expires before certification: \
+                 spent {spent} of {cap}"
+            );
+        }
+    }
 }

@@ -3930,3 +3930,68 @@ fn partial_chunk_carries_work_into_ind_card_relands_without_early_expiry() {
         "partial cutoff chunk work must carry into skipped_cut reland loop before flushing"
     );
 }
+
+#[test]
+fn pure_integer_point_repaired_by_the_closing_sweep_survives_pass_expiry() {
+    // Cover chain over binaries: the all-zero seed violates every row.
+    let mut b = problem::builder::Builder::new();
+    let cols: Vec<_> = (0..6).map(|_| b.add_binary().expect("x")).collect();
+    for (tag, pair) in cols.windows(2).enumerate() {
+        b.add_linear(
+            pair.iter().map(|&c| (c, 1_i64)),
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                u32::try_from(tag).expect("tag"),
+            )),
+        )
+        .expect("cover");
+    }
+    let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+    let new_clock =
+        || clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let mut setup = new_clock();
+    let st = structure::Structure::extract_from_model(&km, &mut setup);
+    let boxes = vec![
+        milp_model::kernel::trail::ColBox {
+            lower: domain::Endpoint::Finite(0),
+            upper: domain::Endpoint::Finite(1),
+            integrality: problem::column::Integrality::Integer,
+        };
+        cols.len()
+    ];
+    // A cancelled token stops the walk before its first move, so only the closing sweep repairs.
+    let cancel = clock::CancelToken::new();
+    cancel.cancel();
+    let step = clock::FamilyWeights::default().charge_for(clock::CounterFamily::Polish, 1);
+    let (cap, spent, vals) = (1..100_000_u64)
+        .find_map(|k| {
+            let cap = k.saturating_mul(step);
+            let ctx = pass::WalkPassContext {
+                km: &km,
+                st: &st,
+                active_slot: 0,
+                boxes: &boxes,
+                obj_coeffs: &[0; 6],
+                cfg: super::WalkSatConfig::default(),
+                row_mode: row_eval::RowFilterMode::WidenedContinuous,
+                pass_cap_sub_ticks: cap,
+                has_completion_reserve: false,
+                rng_salt: 0,
+                on_failed_completion: pass::FailedCompletion::Perturb,
+            };
+            let mut clk = new_clock();
+            run_walk_sat_pass(&ctx, vec![0; 6], Some(&cancel), &mut clk)
+                .map(|vals| (cap, clk.spent_sub_ticks(), vals))
+        })
+        .expect("a large enough pass repairs the seed");
+
+    assert!(
+        spent >= cap,
+        "the smallest pass that repairs the seed ends expired: spent {spent} of {cap}"
+    );
+    assert!(verify::pure_integer_rows_satisfied(
+        &km,
+        &vals,
+        &mut new_clock()
+    ));
+}

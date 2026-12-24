@@ -51,7 +51,8 @@ pub(super) fn try_complete_pump_point(
     state: &mut PumpCompletionState,
     clock: &mut clock::DetClock,
 ) -> Result<PumpCompletionOutcome, heur::HeurError> {
-    if !verify::pure_integer_rows_satisfied(ctx.km, vals, clock) {
+    // Finishes on an expired frame, so a point found with the last of the budget is still tried.
+    if !verify::check::found_point_satisfies_integer_rows(ctx.km, vals, clock) {
         return Ok(PumpCompletionOutcome::NotTried);
     }
     if !verify::has_continuous_columns(ctx.km) || ctx.comp_target.defer_completion {
@@ -96,7 +97,7 @@ pub(super) fn try_complete_pump_point(
     );
 
     let mut comp_frame = clock.push_frame_sub_ticks(skel_sub);
-    let res = verify::complete_and_verify_target(
+    let res = verify::complete_and_verify_outcome(
         ctx.km,
         vals,
         ctx.lp_policy,
@@ -108,15 +109,20 @@ pub(super) fn try_complete_pump_point(
         ctx.cancel,
         comp_frame.clock_mut(),
     );
+    let cut_off = comp_frame.is_expired() || clock::CancelToken::any_cancelled(ctx.cancel);
     let _ = comp_frame.finish();
 
-    match res? {
-        Some(cand) => Ok(PumpCompletionOutcome::Candidate(cand)),
-        None => {
+    Ok(match res? {
+        verify::CompletionOutcome::Candidate(cand) => PumpCompletionOutcome::Candidate(cand),
+        verify::CompletionOutcome::Infeasible if !cut_off => {
             state.tried.insert(skel_hash);
-            Ok(PumpCompletionOutcome::InfeasibleOrSkipped)
+            PumpCompletionOutcome::InfeasibleOrSkipped
         }
-    }
+        // Stopped before a verdict: the skeleton may still have a completion.
+        verify::CompletionOutcome::Infeasible | verify::CompletionOutcome::Undecided => {
+            PumpCompletionOutcome::NotTried
+        }
+    })
 }
 
 pub(super) fn quick_violated_local_repair(
@@ -353,5 +359,110 @@ pub(super) fn quick_violated_local_repair(
             *slot_ref = next_v;
         }
         inc.update_column(km, col, cur_v, next_v, vals, frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use milp_core::{clock, problem};
+    use milp_model::kernel::model;
+    use milp_model::policy;
+
+    use crate::verify;
+
+    /// `x0 + x1 >= 1`, `z >= 2 x0`, `z <= ub`: `x0 = 1` completes exactly when `ub >= 2`.
+    fn mixed_model(ub: i64) -> model::Model {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let z = b.add_continuous(0_i64, 10_i64).expect("z");
+        let w = b.add_continuous(0_i64, 10_i64).expect("w");
+        let origin = |tag| problem::constraint::Origin::Model(problem::constraint::Tag::new(tag));
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            origin(0),
+        )
+        .expect("cover");
+        b.add_linear(
+            [(z, 1_i64), (w, 1_i64), (x0, -2_i64)],
+            problem::scalar::LinearRange::ge(0_i64),
+            origin(1),
+        )
+        .expect("lb");
+        b.add_linear(
+            [(z, 1_i64), (w, 1_i64)],
+            problem::scalar::LinearRange::le(ub),
+            origin(2),
+        )
+        .expect("ub");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(z, 1_i64), (w, 2_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        model::Model::from_problem(&b.build().expect("prob")).expect("km")
+    }
+
+    fn complete(
+        km: &model::Model,
+        cap_sub_ticks: Option<u64>,
+        cancel: Option<&clock::CancelToken>,
+    ) -> (super::PumpCompletionOutcome, BTreeSet<u64>) {
+        let mut lp_policy = policy::LpBridgePolicy::default();
+        if let Some(cap) = cap_sub_ticks {
+            lp_policy.node_work_cap = policy::DetBudget::from_sub_ticks(cap);
+        }
+        let ctx = super::PumpVerifyCtx {
+            km,
+            lp_policy: &lp_policy,
+            comp_target: verify::completion_stage::CompletionTarget::new(
+                crate::CandidateSource::FeasibilityPump,
+                Some(crate::RuleFamily::FeasibilityPump),
+                false,
+                0,
+            ),
+            lp_cost_hint_sub_ticks: None,
+            cancel,
+        };
+        let mut state = super::PumpCompletionState {
+            tried: BTreeSet::new(),
+            best_near: None,
+        };
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let out = super::try_complete_pump_point(&ctx, &[1, 0, 0, 0], &mut state, &mut clk)
+            .expect("complete");
+        (out, state.tried)
+    }
+
+    #[test]
+    fn only_a_settled_infeasible_completion_blacklists_the_skeleton() {
+        let feasible = mixed_model(10);
+        let (out, tried) = complete(&feasible, None, None);
+        assert!(matches!(out, super::PumpCompletionOutcome::Candidate(_)));
+        assert!(tried.is_empty());
+
+        // Cut off by its work cap: the skeleton does complete, so it must stay open.
+        let (out, tried) = complete(&feasible, Some(1), None);
+        assert!(matches!(out, super::PumpCompletionOutcome::NotTried));
+        assert!(tried.is_empty());
+
+        let cancel = clock::CancelToken::new();
+        cancel.cancel();
+        let (out, tried) = complete(&feasible, None, Some(&cancel));
+        assert!(matches!(out, super::PumpCompletionOutcome::NotTried));
+        assert!(tried.is_empty());
+
+        let (out, tried) = complete(&mixed_model(1), None, None);
+        assert!(matches!(
+            out,
+            super::PumpCompletionOutcome::InfeasibleOrSkipped
+        ));
+        assert_eq!(tried.len(), 1);
     }
 }

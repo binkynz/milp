@@ -390,10 +390,11 @@ pub(super) fn run_walk_sat_pass_with_completion(
         .is_some_and(rows::CutoffRow::is_violated);
     let all_sat = state.inc.total_violated() == 0 && !cutoff_violated;
     let can_complete_after_search = ctx.has_completion_reserve && !clock.is_frame_expired();
-    let ready_continuous = (!search_expired || can_complete_after_search)
-        && verify::has_continuous_columns(km)
-        && !cutoff_violated;
-    if (all_sat && (!search_expired || can_complete_after_search))
+    let mixed = verify::has_continuous_columns(km);
+    let ready_continuous =
+        (!search_expired || can_complete_after_search) && mixed && !cutoff_violated;
+    // Certifying a pure-integer point starts no LP, so it needs no budget after the search.
+    if (all_sat && (!mixed || !search_expired || can_complete_after_search))
         || (ready_continuous && verify::pure_integer_rows_satisfied(km, &fallback, clock))
     {
         let already_tried = if in_loop_completion.is_some() {

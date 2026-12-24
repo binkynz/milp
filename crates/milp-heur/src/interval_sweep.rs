@@ -159,13 +159,13 @@ pub fn sweep_in_place(
 
     for _pass in 0..max_passes.max(1) {
         if frame.is_expired() {
-            return false;
+            return inc.is_all_satisfied();
         }
         let mut improved = false;
 
         for (col, spec) in km.columns().iter().enumerate() {
             if frame.is_expired() {
-                return false;
+                return inc.is_all_satisfied();
             }
             if spec.integrality != problem::column::Integrality::Integer {
                 continue;
@@ -404,23 +404,30 @@ pub(crate) fn run_interval_sweep_in_suite(
         let expired = frame.is_expired();
         let _ = frame.finish();
 
-        if expired || (!ok && !verify::has_continuous_columns(km)) {
+        let target = verify::completion_stage::CompletionTarget::new(
+            heur::CandidateSource::Rounding,
+            rule,
+            false,
+            opts.active_slot,
+        );
+        let found = if verify::has_continuous_columns(km) {
+            if expired {
+                continue;
+            }
+            verify::complete_and_verify_target(km, &vals, lp_policy, target, cancel, clock)?
+        } else if ok {
+            // Starts no LP, so the point is certified even when its sweep spent the frame.
+            match verify::completion_stage::skeleton::complete_or_defer_i64(
+                km, &vals, lp_policy, target, cancel, clock,
+            )? {
+                verify::completion_stage::RuleOutcome::Candidate(cand) => Some(cand),
+                verify::completion_stage::RuleOutcome::PendingSkeletons(_)
+                | verify::completion_stage::RuleOutcome::None => None,
+            }
+        } else {
             continue;
-        }
-
-        if let Some(cand) = verify::complete_and_verify_target(
-            km,
-            &vals,
-            lp_policy,
-            verify::completion_stage::CompletionTarget::new(
-                heur::CandidateSource::Rounding,
-                rule,
-                false,
-                opts.active_slot,
-            ),
-            cancel,
-            clock,
-        )? {
+        };
+        if let Some(cand) = found {
             let better = best
                 .as_ref()
                 .is_none_or(|prev| cand.objective < prev.objective);
@@ -460,6 +467,64 @@ mod tests {
     use milp_core::{clock, problem};
     use milp_model::kernel::model;
     use milp_model::policy;
+
+    use crate::verify;
+
+    #[test]
+    fn interval_sweep_certifies_a_pure_integer_repair_that_spent_the_frame() {
+        let mut b = problem::builder::Builder::new();
+        let cols: Vec<_> = (0..6).map(|_| b.add_binary().expect("x")).collect();
+        for (tag, pair) in cols.windows(2).enumerate() {
+            b.add_linear(
+                pair.iter().map(|&c| (c, 1_i64)),
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(tag).expect("tag"),
+                )),
+            )
+            .expect("cover");
+        }
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let lp_policy = policy::LpBridgePolicy::default();
+        let new_clock =
+            || clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+
+        // Exact certification alone, on an unlimited clock.
+        let mut alone = new_clock();
+        let target = verify::completion_stage::CompletionTarget::new(
+            crate::CandidateSource::Rounding,
+            None,
+            false,
+            0,
+        );
+        let certified = verify::completion_stage::skeleton::complete_or_defer_i64(
+            &km, &[1; 6], &lp_policy, target, None, &mut alone,
+        )
+        .expect("certify");
+        assert!(matches!(
+            certified,
+            verify::completion_stage::RuleOutcome::Candidate(_)
+        ));
+
+        let step = clock::FamilyWeights::default().charge_for(clock::CounterFamily::Polish, 1);
+        let (cap, spent) = (1..100_000_u64)
+            .find_map(|k| {
+                let cap = k.saturating_mul(step);
+                let mut clk = new_clock();
+                let mut frame = clk.push_frame_sub_ticks(cap);
+                let found =
+                    run_interval_sweep(&km, None, None, &lp_policy, None, frame.clock_mut())
+                        .expect("sweep ok");
+                let spent = frame.finish();
+                found.map(|_| (cap, spent))
+            })
+            .expect("a large enough frame repairs a seed");
+        assert!(
+            spent.saturating_sub(cap) >= alone.spent_sub_ticks(),
+            "the smallest frame that yields a point expires before certification: \
+             spent {spent} of {cap}"
+        );
+    }
 
     #[test]
     fn interval_sweep_repairs_general_integer_packing_constraints() {
