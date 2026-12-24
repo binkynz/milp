@@ -14,11 +14,15 @@ mod graph;
 use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::space::validity;
-use milp_model::kernel::{cut_proof as cp, structure};
+use milp_model::kernel::{cut, cut_proof as cp, structure};
 
 use crate::env as separate;
 
 const MIN_VIOL: f64 = 1e-6;
+
+/// Most two-literal cliques (`x <= y` edges) emitted per call. A shared literal can violate
+/// hundreds of near-orthogonal edges at once, which would otherwise fill the round's cut cap.
+const MAX_EDGE_CUTS: usize = 16;
 
 /// Separates violated clique, conflict-lifted clique, and odd-cycle cuts over
 /// [`structure::Structure`] and binary packing bases.
@@ -47,7 +51,9 @@ pub fn separate(
     let mut cuts = Vec::new();
     let mut seen_cuts: BTreeMap<i128, BTreeSet<Vec<structure::BinaryLiteral>>> = BTreeMap::new();
 
-    // Pass 1: direct cliques stored in `Structure::cliques` and binary packing bases.
+    // Pass 1: direct cliques stored in `Structure::cliques` and binary packing bases. Violated
+    // edges wait until every clique is scanned so the cap keeps the most violated ones.
+    let mut edges: Vec<(f64, validity::Validity, &graph::IndexedClique)> = Vec::new();
     for entry in &graph.cliques {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
@@ -66,28 +72,35 @@ pub fn separate(
             .iter()
             .map(|&lit| separate::literal_value(lit, env.relaxation.point))
             .sum();
-        if sum > 1.0 + min_viol
-            && !seen_cuts
-                .get(&1)
-                .is_some_and(|set| set.contains(entry.members.as_slice()))
-            && let Some(cut_obj) = emit::build_clique_cut(
-                env,
-                &entry.members,
-                emit::CliqueProofSpec {
-                    rows: &entry.rows,
-                    col_premises: &entry.col_premises,
-                    divisor: entry.divisor,
-                    validity: scope,
-                    round_mode: cp::RoundMode::IntegerRounded,
-                },
-                min_eff,
-            )
-        {
-            seen_cuts
-                .entry(1)
-                .or_default()
-                .insert(entry.members.clone());
+        if sum > 1.0 + min_viol {
+            if entry.members.len() == 2 {
+                edges.push((sum, scope, entry));
+            } else {
+                cuts.extend(stored_clique_cut(
+                    env,
+                    entry,
+                    scope,
+                    min_eff,
+                    &mut seen_cuts,
+                ));
+            }
+        }
+    }
+    edges.sort_by(|l, r| {
+        r.0.total_cmp(&l.0)
+            .then_with(|| l.2.members.cmp(&r.2.members))
+    });
+    let mut emitted_edges = 0_usize;
+    for (_, scope, entry) in edges {
+        if emitted_edges >= MAX_EDGE_CUTS {
+            break;
+        }
+        if env.is_cancelled() {
+            return separate::SeparationResult::cancelled(cuts, work);
+        }
+        if let Some(cut_obj) = stored_clique_cut(env, entry, scope, min_eff, &mut seen_cuts) {
             cuts.push(cut_obj);
+            emitted_edges += 1;
         }
     }
 
@@ -294,6 +307,35 @@ pub fn separate(
     }
 }
 
+/// Builds the cut of a stored clique unless an identical clique was already emitted.
+fn stored_clique_cut(
+    env: &separate::SeparationEnv<'_>,
+    entry: &graph::IndexedClique,
+    scope: validity::Validity,
+    min_eff: f64,
+    seen_cuts: &mut BTreeMap<i128, BTreeSet<Vec<structure::BinaryLiteral>>>,
+) -> Option<cut::Cut> {
+    let seen = seen_cuts.entry(1).or_default();
+    if seen.contains(entry.members.as_slice()) {
+        return None;
+    }
+    let cut_obj = emit::build_clique_cut(
+        env,
+        &entry.members,
+        emit::CliqueProofSpec {
+            rows: &entry.rows,
+            col_premises: &entry.col_premises,
+            divisor: entry.divisor,
+            validity: scope,
+            round_mode: cp::RoundMode::IntegerRounded,
+        },
+        min_eff,
+    )?;
+    seen.insert(entry.members.clone());
+
+    Some(cut_obj)
+}
+
 #[cfg(test)]
 mod tests {
     use milp_core::domain;
@@ -395,6 +437,81 @@ mod tests {
                 comb.columns
             );
         }
+    }
+
+    /// Separates `leaves` stored edges `x + (1 - y) <= 1` sharing one hub `y`, plus one stored
+    /// triangle, and returns the `(support, violation)` of each emitted cut.
+    fn separate_hub_edges(leaves: usize) -> Vec<(usize, f64)> {
+        let mut pb = builder::Builder::new();
+        let hub = pb.add_binary().unwrap();
+        let xs: Vec<column::Id> = (0..leaves).map(|_| pb.add_binary().unwrap()).collect();
+        let tri: Vec<column::Id> = (0..3).map(|_| pb.add_binary().unwrap()).collect();
+        let lvl = pb
+            .add_level(
+                objective::Sense::Minimize,
+                [(hub, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = pb.build().unwrap();
+
+        let one = |col| structure::BinaryLiteral::new(col, structure::BinaryPolarity::One);
+        let mut stores = structure::Structure::new();
+        let mut insert = |members| {
+            stores.cliques.insert(structure::CliqueRecord {
+                members,
+                sense: structure::CliqueSense::AtMostOne,
+                support: None,
+                validity: prob.validity(),
+            });
+        };
+        for &x in &xs {
+            insert(vec![one(x), one(hub).negated()]);
+        }
+        insert(tri.iter().map(|&col| one(col)).collect());
+
+        // Violations rise with the leaf index, so index order is the reverse of the ranking.
+        let mut point = vec![0.0_f64];
+        point.extend((1..=leaves).map(|i| 0.2 + 0.5 * (i as f64) / (leaves as f64)));
+        point.extend([0.5_f64; 3]);
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), lvl),
+        );
+
+        clique::separate(&env, separate::BaseSlices::default())
+            .cuts
+            .iter()
+            .map(|c| (c.support(), c.activity(&point) - (c.upper() as f64)))
+            .collect()
+    }
+
+    #[test]
+    fn clique_caps_edge_cuts_at_the_most_violated_and_keeps_larger_cliques() {
+        let leaves = 3 * super::MAX_EDGE_CUTS;
+        let found = separate_hub_edges(leaves);
+        let edges: Vec<f64> = found.iter().filter(|c| c.0 == 2).map(|c| c.1).collect();
+
+        assert_eq!(edges.len(), super::MAX_EDGE_CUTS);
+        assert_eq!(found.iter().filter(|c| c.0 == 3).count(), 1);
+        assert!(edges.is_sorted_by(|l, r| l >= r));
+        let weakest_kept =
+            0.2 + 0.5 * ((leaves - super::MAX_EDGE_CUTS + 1) as f64) / (leaves as f64);
+        assert!(edges.iter().all(|&v| v >= weakest_kept - 1e-9));
+    }
+
+    #[test]
+    fn clique_emits_every_violated_edge_below_the_cap() {
+        let found = separate_hub_edges(super::MAX_EDGE_CUTS - 1);
+
+        assert_eq!(
+            found.iter().filter(|c| c.0 == 2).count(),
+            super::MAX_EDGE_CUTS - 1
+        );
     }
 
     #[test]
