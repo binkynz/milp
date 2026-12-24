@@ -111,7 +111,11 @@ never internal refactors, threshold tuning, or private module reorganizations.
   `Postsolve::with_reduced`) mapping original columns and rows into reduced coordinates.
   Added parallel 2-fold pseudo-Mersenne carry folding in `milp-exact` Dixon schoolbook leaves and
   cached radix-`2^61` Karatsuba divide-and-conquer Mersenne digit evaluation above 160 digits
-  (with fail-loud fallback to Horner evaluation).
+  (with fail-loud fallback to Horner evaluation). Added `milp_presolve::postsolve::ProblemBasis`,
+  `LpBasis`, and `ForwardMap::crush_basis()` for capturing, crushing, balancing, and lowering
+  warm bases across presolve boundaries without extra crate dependencies. Single-thread root
+  steering heuristics now scale their allowance to `2x` prior root LP work (with a 512-tick
+  warmup floor and the existing 32,768-tick ceiling) so paused root LPs resume promptly.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
