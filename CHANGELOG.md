@@ -146,6 +146,10 @@ never internal refactors, threshold tuning, or private module reorganizations.
   all-slack bases skip DSE BTRAN norm recomputation and take exact unit weights, and root opening
   skips redundant LP-level presolve after a completed linear MIP presolve leaves fewer than 1 in 20
   singleton columns (and fewer than the row count).
+  Presolve row cleaning now processes dirty rows in FIFO order (`VecDeque`) instead of LIFO,
+  probing skips linear row scans when exact slack precludes tightening and stops a probing loop
+  after spending `1/8` of its budget without a reduction, and `cover/refute` now preserves
+  mid-group progress when its frame expires.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
