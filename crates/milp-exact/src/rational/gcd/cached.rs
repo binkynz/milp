@@ -127,7 +127,11 @@ impl CachedFactor {
                 super::exact_div::exact_div_biguint(&self.cofactor, &g_rem, div_scratch) * e,
             )
         };
-        let c = &self.factor / e;
+        let c = super::exact_div::exact_div_biguint(
+            &self.factor,
+            &num_bigint::BigUint::from(e),
+            div_scratch,
+        );
         let next_factor = if g_rem.is_one() { c } else { c * &g_rem };
         let next_cache = Self::from_factor_and_cofactor(next_factor, rd.clone());
         Some((rn, rd, Next::Replace(next_cache)))
