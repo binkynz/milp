@@ -137,8 +137,13 @@ pub(super) const STEERING_CONSTRUCTIVE_CAP_TICKS: u64 = 512;
 pub(super) const STEERING_DIVE_CAP_TICKS: u64 = 384;
 const STEERING_LOCK_SEED_CAP_TICKS: u64 = 3_072;
 const STEERING_SEEDED_JUMP_CAP_TICKS: u64 = 8_192;
-/// Total cumulative budget across one single-thread LP-pause steering episode (in ticks).
+/// Most work one single-thread LP-pause steering episode may use, however long the LP ran (in
+/// ticks). [`steering_allowance_sub_ticks`] sets the usual limit.
 pub(super) const STEERING_TOTAL_CAP_TICKS: u64 = 32_768;
+/// Steering work allowed even when the opening LP stopped almost at once (in ticks).
+pub(super) const STEERING_WARMUP_TICKS: u64 = ROOT_ROUND_LP_BASE_TICKS;
+/// Steering work allowed per unit of opening LP work.
+pub(super) const STEERING_PER_LP_WORK: u64 = 2;
 /// Shared continuous sibling-completion headroom ceiling across one steering episode (in ticks).
 pub(super) const STEERING_COMP_CAP_TICKS: u64 = 4_096;
 
@@ -158,6 +163,18 @@ pub(super) const fn par_root_round_lp_cap_sub_ticks(
         }
         _ => round_lp_cap,
     }
+}
+
+/// Work (in sub-ticks) one steering episode may use after `lp_spent` sub-ticks of root LP work.
+///
+/// Tying the episode to the LP leaves the paused LP room to resume when steering finds nothing.
+/// It reads only work already done, so every work limit that reaches it gets the same allowance.
+pub(super) fn steering_allowance_sub_ticks(lp_spent: u64) -> u64 {
+    let sub_ticks = |ticks| policy::DetBudget::from_ticks(ticks).sub_ticks();
+    lp_spent
+        .saturating_mul(STEERING_PER_LP_WORK)
+        .max(sub_ticks(STEERING_WARMUP_TICKS))
+        .min(sub_ticks(STEERING_TOTAL_CAP_TICKS))
 }
 
 fn single_thread_steering_pass_cap(
@@ -340,7 +357,7 @@ pub(super) fn run_single_thread_steering_heuristics(
         (p_cons.0, p_cons.1, true, SeedSource::None),
         (p_dive.0, p_dive.1, true, SeedSource::None),
     ];
-    let mut steering_rem = policy::DetBudget::from_ticks(STEERING_TOTAL_CAP_TICKS).sub_ticks();
+    let mut steering_rem = steering_allowance_sub_ticks(root_lp_spent);
     let mut comp_rem = if km.has_continuous_columns() {
         adapter::sibling_completion_cap_for_policy(km, &m_snap, &mip_policy.lp_bridge, None)
             .min(policy::DetBudget::from_ticks(STEERING_COMP_CAP_TICKS).sub_ticks())
@@ -571,3 +588,6 @@ pub(super) fn detect_ray_budgeted(
     clock_merge::charge_phase(det_clock, global_clock, delta, metrics::Phase::RootLp);
     res
 }
+
+#[cfg(test)]
+mod tests;

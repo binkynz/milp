@@ -1,0 +1,366 @@
+//! Unit tests for the steering allowance and the paused opening LP that resumes after it.
+
+use std::sync::Arc;
+
+use milp_core::problem::{builder, column, constraint, objective};
+use milp_core::{clock, domain, exec, problem, proof};
+use milp_cuts::pool;
+use milp_heur::scheduler;
+use milp_model::kernel::metrics;
+use milp_model::lp_bridge::{direct, session};
+use milp_model::policy;
+
+use crate::branch::{reduced_costs, state};
+use crate::{self as search, clock_merge, root_cuts};
+
+const MARGIN_TICKS: u64 = 16;
+
+fn sub_ticks(ticks: u64) -> u64 {
+    policy::DetBudget::from_ticks(ticks).sub_ticks()
+}
+
+#[derive(Default)]
+struct BoundTimes(Vec<u64>);
+
+impl search::SearchObserver for BoundTimes {
+    fn on_event(&mut self, event: &search::SearchEvent) {
+        if let search::SearchEvent::DualBoundImproved {
+            cumulative_sub_ticks,
+            ..
+        } = event
+        {
+            self.0.push(*cumulative_sub_ticks);
+        }
+    }
+}
+
+/// A covering LP that presolve shrinks but does not solve, next to binaries whose even weights
+/// must reach an odd total: the relaxation is feasible and no heuristic can find a point.
+fn fractional_only_problem(blocks: usize, binaries: usize) -> problem::Problem {
+    let mut mb = builder::Builder::new();
+    let mut obj = Vec::new();
+    let mut links = Vec::new();
+    let add_row = |mb: &mut builder::Builder, lhs, range, tag| {
+        mb.add_linear_domain(
+            lhs,
+            range,
+            constraint::Origin::Model(constraint::Tag::new(tag)),
+        )
+        .expect("row");
+    };
+    for block in 0..blocks {
+        let mut real = |lo, hi| {
+            mb.add_column(
+                column::Column::bounded(lo, hi, column::Integrality::Continuous).expect("column"),
+            )
+            .expect("column")
+        };
+        let (x, y, p1, p2) = (real(0, 10), real(0, 10), real(0, 4), real(0, 4));
+        let free = real(-50, 50);
+        add_row(&mut mb, vec![(x, 2)], domain::Range::AtMost(14), 0);
+        add_row(&mut mb, vec![(free, 1), (x, 1)], domain::Range::Equal(8), 1);
+        add_row(
+            &mut mb,
+            vec![(x, 1), (p1, 1), (p2, 1)],
+            domain::Range::AtLeast(5),
+            2,
+        );
+        add_row(
+            &mut mb,
+            vec![(y, 1), (p1, 2), (p2, 2)],
+            domain::Range::AtLeast(7),
+            3,
+        );
+        let weight = i64::try_from(block + 4).expect("small");
+        obj.extend([(x, weight), (y, 5), (p1, 2), (p2, 2), (free, 1)]);
+        links.push((x, y));
+    }
+    for pair in links.windows(2) {
+        if let [(x0, y0), (x1, y1)] = *pair {
+            add_row(
+                &mut mb,
+                vec![(x0, 1), (x1, 1)],
+                domain::Range::AtLeast(5),
+                4,
+            );
+            add_row(
+                &mut mb,
+                vec![(y0, 1), (y1, 1)],
+                domain::Range::AtLeast(5),
+                4,
+            );
+        }
+    }
+    let odd: Vec<_> = (0..binaries)
+        .map(|i| {
+            let weight = i64::try_from(2 * (i % 7 + 1)).expect("small");
+            (mb.add_binary().expect("binary"), weight)
+        })
+        .collect();
+    let half: i64 = odd.iter().map(|&(_, weight)| weight).sum::<i64>() / 2;
+    obj.extend(odd.iter().map(|&(var, weight)| (var, weight % 5 + 1)));
+    add_row(&mut mb, odd, domain::Range::Equal(half | 1), 5);
+    mb.add_level(
+        objective::Sense::Minimize,
+        obj,
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .expect("objective");
+
+    mb.build().expect("problem")
+}
+
+fn context(prob: problem::Problem) -> Arc<state::LevelContext> {
+    let bundle = state::ProblemBundle::unreduced(Arc::new(prob)).expect("bundle");
+    Arc::new(state::LevelContext::new(bundle, 0, None).expect("context"))
+}
+
+fn phase(delta: &metrics::MetricsDelta, phase: metrics::Phase) -> u64 {
+    delta
+        .phase_sub_ticks
+        .get(phase.index())
+        .copied()
+        .expect("phase")
+}
+
+/// Runs one steering episode after `lp_spent` sub-ticks of root LP work.
+fn steer(ctx: &Arc<state::LevelContext>, lp_spent: u64) -> (u64, bool) {
+    let mip_policy = policy::MipPolicy::default();
+    let weights = mip_policy.execution.family_weights();
+    let mut delta = metrics::MetricsDelta::new();
+    delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_spent);
+    let found = super::run_single_thread_steering_heuristics(
+        super::SteeringRequest {
+            ctx,
+            mip_policy: &mip_policy,
+            steering_primals: None,
+            pre_lp_seed: None,
+            best_incumbent: None,
+            exact_held: &[],
+            cancel: None,
+        },
+        (
+            &mut clock::DetClock::new(clock::WorkerId::MAIN, weights),
+            &mut clock::GlobalClock::new(weights),
+            &mut delta,
+            &mut scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur),
+            &mut scheduler::SchedulerDelta::new(),
+            &mut search::NullObserver,
+        ),
+    )
+    .expect("steering");
+
+    (
+        phase(&delta, metrics::Phase::RootHeuristics),
+        found.is_some(),
+    )
+}
+
+struct Pass2Run {
+    out: super::super::ParRootOutcome,
+    delta: metrics::MetricsDelta,
+    lp_before: u64,
+    total: u64,
+    bound_times: Vec<u64>,
+    still_pending: bool,
+}
+
+/// Pauses the presolved root LP after `pause_sub_ticks`, then runs steering and the LP resume.
+fn run_from_paused_lp(
+    ctx: &Arc<state::LevelContext>,
+    pause_sub_ticks: u64,
+    work_limit: Option<u64>,
+) -> Pass2Run {
+    let mut mip_policy = policy::MipPolicy::default();
+    mip_policy.execution.work_limit = work_limit.map(policy::DetBudget::from_sub_ticks);
+    let weights = mip_policy.execution.family_weights();
+    let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("lower"));
+    let mut primary_lp = session::LpSession::from_lowered(lowered, mip_policy.lp_bridge);
+    let mut global_clock = clock::GlobalClock::new(weights);
+    let mut det_clock = clock::DetClock::new(clock::WorkerId::MAIN, weights);
+    let mut delta = metrics::MetricsDelta::new();
+    let request = root_cuts::purge::root_lp_request(
+        &mip_policy,
+        ctx.problems.problem.constraints().len(),
+        Some(pause_sub_ticks),
+    );
+    primary_lp
+        .presolve_warm_start(request, ctx.objective.active_slot, None, &mut det_clock)
+        .expect("warm start");
+    assert!(primary_lp.has_pending_presolve_warm());
+    clock_merge::charge_root_node_lp(&mut det_clock, &mut global_clock, &mut delta);
+    let lp_before = phase(&delta, metrics::Phase::RootLp);
+
+    let execution = exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("one"));
+    let mut bound_times = BoundTimes::default();
+    let steering_primals = primary_lp.primal_iterate();
+    let out = super::super::run_rounds_stage(
+        &super::super::ParRootRequest {
+            ctx,
+            mip_policy: &mip_policy,
+            execution: &execution,
+            carried_incumbent: None,
+            exact_held: &[],
+            held_levels: proof::HeldLevels::AllEarlier,
+            cancel: None,
+        },
+        &mut super::super::ParRootTargets {
+            primary_lp: &mut primary_lp,
+            cut_pool: &mut pool::CutPool::with_capacity(16),
+            fixings: &mut reduced_costs::GlobalFixingTable::new(),
+            global_clock: &mut global_clock,
+            det_clock: &mut det_clock,
+            delta: &mut delta,
+            heur_scheduler: &mut scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur),
+            heur_delta: &mut scheduler::SchedulerDelta::new(),
+            observer: &mut bound_times,
+        },
+        super::super::OpeningStage {
+            state: super::super::ParRootState {
+                best_incumbent: None,
+                best_safe_bound: None,
+                best_basis: None,
+                settled_primals: None,
+                steering_primals,
+                last_lp_outcome: None,
+                best_reduced_costs: None,
+                candidate_ray: None,
+            },
+            needs_pass2: true,
+        },
+        None,
+    )
+    .expect("pass 2");
+
+    Pass2Run {
+        out,
+        lp_before,
+        total: global_clock.cumulative_sub_ticks(),
+        delta,
+        bound_times: bound_times.0,
+        still_pending: primary_lp.has_pending_presolve_warm(),
+    }
+}
+
+/// Reduced LP work after which the warm start of `ctx` is about half done.
+fn half_warm_start(ctx: &Arc<state::LevelContext>) -> u64 {
+    let mip_policy = policy::MipPolicy::default();
+    let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("lower"));
+    let mut lp = session::LpSession::from_lowered(lowered, mip_policy.lp_bridge);
+    let mut clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+    let rows = ctx.problems.problem.constraints().len();
+    let request = root_cuts::purge::root_lp_request(&mip_policy, rows, None);
+    let warm = lp
+        .presolve_warm_start(request, ctx.objective.active_slot, None, &mut clk)
+        .expect("warm start");
+
+    warm.presolve_sub_ticks + (clk.spent_sub_ticks() - warm.presolve_sub_ticks) / 2
+}
+
+#[test]
+fn steering_allowance_scales_with_lp_work_between_warmup_and_total_cap() {
+    let warmup = sub_ticks(super::STEERING_WARMUP_TICKS);
+    let total = sub_ticks(super::STEERING_TOTAL_CAP_TICKS);
+    let allowance = super::steering_allowance_sub_ticks;
+    assert_eq!(allowance(0), warmup);
+    assert_eq!(allowance(warmup / super::STEERING_PER_LP_WORK), warmup);
+    for lp_ticks in [1_024, 2_048, super::SINGLE_THREAD_LP_BURST_TICKS] {
+        let lp_spent = sub_ticks(lp_ticks);
+        assert_eq!(allowance(lp_spent), lp_spent * super::STEERING_PER_LP_WORK);
+    }
+    assert_eq!(allowance(total), total);
+    assert_eq!(allowance(u64::MAX), total);
+}
+
+#[test]
+fn steering_without_a_find_stops_at_the_lp_scaled_allowance() {
+    let ctx = context(fractional_only_problem(4, 400));
+    let (whole_episode, _) = steer(&ctx, sub_ticks(super::STEERING_TOTAL_CAP_TICKS));
+    let mut last = 0;
+    for lp_ticks in [0, 300] {
+        let lp_spent = sub_ticks(lp_ticks);
+        let (spent, found) = steer(&ctx, lp_spent);
+        let allowance = super::steering_allowance_sub_ticks(lp_spent);
+        assert!(allowance + sub_ticks(MARGIN_TICKS) < whole_episode);
+        assert!(!found);
+        assert!(
+            spent <= allowance + sub_ticks(MARGIN_TICKS),
+            "lp={lp_ticks} spent={spent} allowance={allowance}"
+        );
+        assert!(spent > last, "lp={lp_ticks} spent={spent} last={last}");
+        last = spent;
+    }
+}
+
+#[test]
+fn steering_still_finds_points_of_small_models_without_lp_work() {
+    let prob = milp_testkit::test_model! {
+        vars: { a: bin, b: bin, c: bin, d: int(0, 5) },
+        rows: [
+            [(a, 2), (b, 3), (c, 4), (d, 1)] >= 6,
+            [(a, 1), (b, 1), (c, 1)] <= 2,
+        ],
+        obj: min [(a, 3), (b, 4), (c, 6), (d, 2)],
+    };
+    let (spent, found) = steer(&context(prob), 0);
+    assert!(found);
+    assert!(spent > 0 && spent <= sub_ticks(super::STEERING_WARMUP_TICKS + MARGIN_TICKS));
+}
+
+#[test]
+fn paused_lp_resumes_and_settles_after_steering_finds_nothing() {
+    let ctx = context(fractional_only_problem(10, 400));
+    let run = run_from_paused_lp(&ctx, half_warm_start(&ctx), None);
+    let steering = phase(&run.delta, metrics::Phase::RootHeuristics);
+    assert!(steering > 0);
+    assert!(
+        steering <= super::steering_allowance_sub_ticks(run.lp_before) + sub_ticks(MARGIN_TICKS)
+    );
+    assert!(phase(&run.delta, metrics::Phase::RootLp) > run.lp_before);
+    assert!(!run.still_pending);
+    let super::super::ParRootOutcome::ContinueToCuts(cont) = run.out else {
+        panic!("the resumed LP should settle");
+    };
+    assert!(cont.incumbent.is_none());
+    assert!(cont.primals.is_some());
+    assert!(cont.safe_bound.is_some());
+}
+
+#[test]
+fn steering_and_resume_keep_the_same_prefix_under_every_work_limit() {
+    let ctx = context(fractional_only_problem(10, 400));
+    let pause = half_warm_start(&ctx);
+    let free = run_from_paused_lp(&ctx, pause, None);
+    let steering = phase(&free.delta, metrics::Phase::RootHeuristics);
+    for limit in [free.total, free.total * 2] {
+        let same = run_from_paused_lp(&ctx, pause, Some(limit));
+        assert_eq!(same.total, free.total);
+        assert_eq!(same.delta.phase_sub_ticks, free.delta.phase_sub_ticks);
+        assert_eq!(same.delta.simplex_pivots, free.delta.simplex_pivots);
+        assert_eq!(same.bound_times, free.bound_times);
+    }
+
+    // Half way through steering, and half way through the resumed LP.
+    let steered = free.lp_before + steering;
+    for limit in [
+        free.lp_before + steering / 2,
+        steered + (free.total - steered) / 2,
+    ] {
+        let short = run_from_paused_lp(&ctx, pause, Some(limit));
+        let long = run_from_paused_lp(&ctx, pause, Some(limit * 2));
+        assert!(matches!(
+            short.out,
+            super::super::ParRootOutcome::Stopped { .. }
+        ));
+        assert!(long.bound_times.starts_with(&short.bound_times));
+        assert!(free.bound_times.starts_with(&long.bound_times));
+        let short_steering = phase(&short.delta, metrics::Phase::RootHeuristics);
+        if limit > steered {
+            assert_eq!(short_steering, steering);
+        } else {
+            assert!(short_steering < steering);
+        }
+    }
+}
