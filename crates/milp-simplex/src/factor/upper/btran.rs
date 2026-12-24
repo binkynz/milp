@@ -144,7 +144,7 @@ impl super::Upper {
                 let before = *target;
                 let sum = before + entry * scale;
                 *target = sum;
-                if !WALK || (before == 0.0 && sum != 0.0) {
+                if !WALK || ((before.to_bits() << 1) == 0 && (sum.to_bits() << 1) != 0) {
                     pass.mark(places.get(after.slot())?.1)?;
                 }
             }

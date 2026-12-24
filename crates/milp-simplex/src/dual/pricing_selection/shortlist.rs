@@ -51,6 +51,8 @@ pub(super) struct Shortlist {
     pub(super) kept: Vec<slot::Position>,
     pub(super) work_entries: Vec<slot::Position>,
     pub(super) work_dirty: Vec<slot::Position>,
+    /// Weakest-first min-heap while populated by [`Shortlist::push_top_k`], until sorted
+    /// descending by `Selection::listed`.
     pub(super) top_k: Vec<(f64, slot::Var, slot::Position)>,
     pub(super) floor: Option<ShortlistFloor>,
 }
@@ -354,6 +356,67 @@ impl Shortlist {
         }
     }
 
+    #[inline]
+    fn weaker(a: (f64, slot::Var, slot::Position), b: (f64, slot::Var, slot::Position)) -> bool {
+        a.0 < b.0 || (a.0 == b.0 && a.1 > b.1)
+    }
+
+    #[inline]
+    fn sift_up(
+        top_k: &mut [(f64, slot::Var, slot::Position)],
+        mut idx: usize,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"shortlist::sift_up",
+        };
+        while idx > 0 {
+            let parent = (idx - 1) >> 1;
+            let child_val = *top_k.get(idx).ok_or(missing)?;
+            let parent_val = *top_k.get(parent).ok_or(missing)?;
+            if !Shortlist::weaker(child_val, parent_val) {
+                break;
+            }
+            top_k.swap(idx, parent);
+            idx = parent;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn sift_down(
+        top_k: &mut [(f64, slot::Var, slot::Position)],
+        mut idx: usize,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"shortlist::sift_down",
+        };
+        let len = top_k.len();
+        loop {
+            let left = (idx << 1) + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let lval = *top_k.get(left).ok_or(missing)?;
+            let smallest =
+                if right < len && Shortlist::weaker(*top_k.get(right).ok_or(missing)?, lval) {
+                    right
+                } else {
+                    left
+                };
+            let cur_val = *top_k.get(idx).ok_or(missing)?;
+            let small_val = *top_k.get(smallest).ok_or(missing)?;
+            if !Shortlist::weaker(small_val, cur_val) {
+                break;
+            }
+            top_k.swap(idx, smallest);
+            idx = smallest;
+        }
+        Ok(())
+    }
+
+    // Maintains `top_k` as a weakest-first min-heap of at most `Shortlist::LIMIT` entries until
+    // sorted descending in `Selection::listed`.
     pub(super) fn push_top_k(
         top_k: &mut Vec<(f64, slot::Var, slot::Position)>,
         (score, var, position): (f64, slot::Var, slot::Position),
@@ -361,9 +424,70 @@ impl Shortlist {
         skip_bound: &mut f64,
         evict_floor: &mut f64,
         dropped_floor: &mut ShortlistFloor,
-    ) {
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"shortlist::push_top_k",
+        };
         if !score.is_finite() {
             *dropped_floor = ShortlistFloor {
+                score: f64::INFINITY,
+                var: None,
+            };
+            return Ok(());
+        }
+        let update_bounds = |top_k: &[(f64, slot::Var, slot::Position)],
+                             kth_floor: &mut (f64, slot::Var),
+                             skip_bound: &mut f64,
+                             evict_floor: &mut f64|
+         -> Result<(), session::InvariantError> {
+            let &(s, v, _) = top_k.first().ok_or(missing)?;
+            *kth_floor = (s, v);
+            if s.is_finite() && s >= Shortlist::SCORE_MIN {
+                *skip_bound = Shortlist::SKIP_FACTOR * s;
+                *evict_floor = Shortlist::EVICT_SAFETY * s;
+            } else {
+                *skip_bound = 0.0;
+                *evict_floor = 0.0;
+            }
+            Ok(())
+        };
+        if top_k.len() < Shortlist::LIMIT {
+            let idx = top_k.len();
+            top_k.push((score, var, position));
+            Shortlist::sift_up(top_k, idx)?;
+            if top_k.len() == Shortlist::LIMIT {
+                update_bounds(top_k, kth_floor, skip_bound, evict_floor)?;
+            }
+        } else if score > kth_floor.0 || (score == kth_floor.0 && var < kth_floor.1) {
+            let root = top_k.first_mut().ok_or(missing)?;
+            dropped_floor.raise(root.0, Some(root.1));
+            *root = (score, var, position);
+            Shortlist::sift_down(top_k, 0)?;
+            update_bounds(top_k, kth_floor, skip_bound, evict_floor)?;
+        } else {
+            dropped_floor.raise(score, Some(var));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::index::Key as _;
+
+    use crate::slot;
+
+    fn push_sorted_reference(
+        top_k: &mut Vec<(f64, slot::Var, slot::Position)>,
+        entry: (f64, slot::Var, slot::Position),
+        kth_floor: &mut (f64, slot::Var),
+        skip_bound: &mut f64,
+        evict_floor: &mut f64,
+        dropped_floor: &mut super::ShortlistFloor,
+    ) {
+        let (score, var, _) = entry;
+        if !score.is_finite() {
+            *dropped_floor = super::ShortlistFloor {
                 score: f64::INFINITY,
                 var: None,
             };
@@ -378,19 +502,19 @@ impl Shortlist {
                              evict_floor: &mut f64| {
             if let Some(&(s, v, _)) = top_k.last() {
                 *kth_floor = (s, v);
-                if s.is_finite() && s >= Shortlist::SCORE_MIN {
-                    *skip_bound = Shortlist::SKIP_FACTOR * s;
-                    *evict_floor = Shortlist::EVICT_SAFETY * s;
+                if s.is_finite() && s >= super::Shortlist::SCORE_MIN {
+                    *skip_bound = super::Shortlist::SKIP_FACTOR * s;
+                    *evict_floor = super::Shortlist::EVICT_SAFETY * s;
                 } else {
                     *skip_bound = 0.0;
                     *evict_floor = 0.0;
                 }
             }
         };
-        if top_k.len() < Shortlist::LIMIT {
+        if top_k.len() < super::Shortlist::LIMIT {
             let at = top_k.partition_point(beats);
-            top_k.insert(at, (score, var, position));
-            if top_k.len() == Shortlist::LIMIT {
+            top_k.insert(at, entry);
+            if top_k.len() == super::Shortlist::LIMIT {
                 update_bounds(top_k, kth_floor, skip_bound, evict_floor);
             }
         } else if score > kth_floor.0 || (score == kth_floor.0 && var < kth_floor.1) {
@@ -398,10 +522,102 @@ impl Shortlist {
                 dropped_floor.raise(ev_score, Some(ev_var));
             }
             let at = top_k.partition_point(beats);
-            top_k.insert(at, (score, var, position));
+            top_k.insert(at, entry);
             update_bounds(top_k, kth_floor, skip_bound, evict_floor);
         } else {
             dropped_floor.raise(score, Some(var));
         }
+    }
+
+    fn assert_matches_reference(stream: &[(f64, u32, u32)]) {
+        let mut heap = Vec::new();
+        let mut h_kth = (0.0_f64, slot::Var::from_slot(u32::MAX));
+        let mut h_skip = 0.0_f64;
+        let mut h_evict = 0.0_f64;
+        let mut h_dropped = super::ShortlistFloor::zero();
+
+        let mut sorted = Vec::new();
+        let mut s_kth = (0.0_f64, slot::Var::from_slot(u32::MAX));
+        let mut s_skip = 0.0_f64;
+        let mut s_evict = 0.0_f64;
+        let mut s_dropped = super::ShortlistFloor::zero();
+
+        for &(score, var_id, pos_id) in stream {
+            let entry = (
+                score,
+                slot::Var::from_slot(var_id),
+                slot::Position::from_slot(pos_id),
+            );
+            super::Shortlist::push_top_k(
+                &mut heap,
+                entry,
+                &mut h_kth,
+                &mut h_skip,
+                &mut h_evict,
+                &mut h_dropped,
+            )
+            .unwrap();
+            push_sorted_reference(
+                &mut sorted,
+                entry,
+                &mut s_kth,
+                &mut s_skip,
+                &mut s_evict,
+                &mut s_dropped,
+            );
+            assert_eq!(h_kth, s_kth);
+            assert_eq!(h_skip.to_bits(), s_skip.to_bits());
+            assert_eq!(h_evict.to_bits(), s_evict.to_bits());
+            assert_eq!(h_dropped, s_dropped);
+            assert_eq!(heap.len(), sorted.len());
+            if let (Some(&root), Some(&last)) = (heap.first(), sorted.last()) {
+                let mut check = heap.clone();
+                check.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                assert_eq!(check, sorted);
+                assert_eq!(root, last);
+            }
+        }
+    }
+
+    #[test]
+    fn heap_push_top_k_matches_sorted_reference() {
+        for len in [63_u32, 64, 65, 200] {
+            let ascending: Vec<(f64, u32, u32)> =
+                (0..len).map(|i| (f64::from(i) + 1.0, i, i)).collect();
+            assert_matches_reference(&ascending);
+
+            let tied_desc_var: Vec<(f64, u32, u32)> =
+                (0..len).map(|i| (7.5, len.saturating_sub(i), i)).collect();
+            assert_matches_reference(&tied_desc_var);
+
+            let mut vars: Vec<u32> = (0..len).collect();
+            let mut mixed = Vec::with_capacity(len as usize);
+            let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+            for i in (1..vars.len()).rev() {
+                rng = rng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let j =
+                    usize::try_from((rng >> 32) % u64::try_from(i + 1).unwrap_or(1)).unwrap_or(0);
+                vars.swap(i, j);
+            }
+            for (i, var) in vars.into_iter().enumerate() {
+                rng = rng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let bucket = u32::try_from((rng >> 56) % 12).unwrap_or(0);
+                mixed.push((
+                    f64::from(bucket + 1) * 0.25,
+                    var,
+                    u32::try_from(i).unwrap_or(0),
+                ));
+            }
+            assert_matches_reference(&mixed);
+        }
+
+        let mut with_inf: Vec<(f64, u32, u32)> =
+            (0..70_u32).map(|i| (f64::from(i) + 1.0, i, i)).collect();
+        with_inf.push((f64::INFINITY, 1, 70));
+        assert_matches_reference(&with_inf);
     }
 }

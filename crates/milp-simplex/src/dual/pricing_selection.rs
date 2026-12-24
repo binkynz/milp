@@ -382,6 +382,7 @@ impl Selection {
                     && dropped_floor.score.is_finite()
                     && !top_k.is_empty()
                 {
+                    top_k.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                     self.shortlist.ensure_allocated(self.candidates.rows());
                     for &(score, var, pos) in &top_k {
                         if self.shortlist.entries.len() >= shortlist::Shortlist::LIMIT {
@@ -456,7 +457,7 @@ impl Selection {
                         &mut skip_bound,
                         &mut evict_floor,
                         dropped_floor,
-                    );
+                    )?;
                     best = scoring::Choice::better_with_score(
                         best,
                         position,

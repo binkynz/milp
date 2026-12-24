@@ -142,7 +142,7 @@ impl super::Upper {
                 let before = *target;
                 let after = before + entry * scale;
                 *target = after;
-                if !WALK || (before == 0.0 && after != 0.0) {
+                if !WALK || ((before.to_bits() << 1) == 0 && (after.to_bits() << 1) != 0) {
                     pass.mark(held.rank)?;
                 }
             }
