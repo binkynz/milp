@@ -452,37 +452,30 @@ impl Block {
         sources: &[dense::Weighted<'_>],
         inside: usize,
     ) -> Result<(), session::InvariantError> {
-        for at in 0..inside {
-            let target = kernel::span(&self.target, at, self.target.len(), SITE)?;
-            let first = kernel::at(target, 0, SITE)? as usize;
-            let column = self
-                .entries
-                .get_mut(first * self.height..(first + 1) * self.height)
-                .ok_or(session::InvariantError { at: SITE })?;
-            if let &[(values, pivot)] = sources {
+        if let &[(values, pivot)] = sources {
+            for at in 0..inside {
+                let target = kernel::span(&self.target, at, self.target.len(), SITE)?;
+                let first = kernel::at(target, 0, SITE)? as usize;
+                let column = self
+                    .entries
+                    .get_mut(first * self.height..(first + 1) * self.height)
+                    .ok_or(session::InvariantError { at: SITE })?;
                 let values = kernel::span(values, at, values.len(), SITE)?;
                 let scale = kernel::at(values, 0, SITE)? * pivot;
                 for (&row, value) in target.iter().zip(values) {
                     *kernel::at_mut(column, row as usize, SITE)? -= scale * value;
                 }
-                continue;
             }
-            let last = kernel::at(target, target.len() - 1, SITE)? as usize;
-            if last - first + 1 == target.len() {
-                let run = column
-                    .get_mut(first..=last)
-                    .ok_or(session::InvariantError { at: SITE })?;
-                dense::subtract(run, sources, at, true)?;
-            } else {
-                self.product.clear();
-                self.product.resize(target.len(), 0.0);
-                dense::subtract(&mut self.product, sources, at, true)?;
-                for (&row, value) in target.iter().zip(&self.product) {
-                    *kernel::at_mut(column, row as usize, SITE)? += value;
-                }
-            }
+            return Ok(());
         }
-        Ok(())
+        dense::subtract_block(
+            &mut self.entries,
+            self.height,
+            &self.target,
+            inside,
+            sources,
+            &mut self.product,
+        )
     }
 
     // Removes the block columns before `at`, whose pivots are given, from column `at`.
