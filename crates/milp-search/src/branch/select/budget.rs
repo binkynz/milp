@@ -65,6 +65,18 @@ pub(super) struct SbBudgetContext {
     pub(super) top_unreliable_frac_ppm: u64,
 }
 
+/// Strong-branching work (sub-ticks) the search aims for: a quarter of the tree's LP work, counting
+/// the root LP at most once over, plus a warmup floor.
+pub(crate) fn target_sb_sub_ticks(search_metrics: &metrics::Metrics) -> u64 {
+    let root_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
+    let node_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+    let effective_lp_sub = node_lp_sub
+        .saturating_add(root_lp_sub.min(node_lp_sub))
+        .saturating_add(super::SB_WARMUP_FLOOR_SUB_TICKS);
+
+    (effective_lp_sub / 4).max(1)
+}
+
 pub(super) fn compute_sb_budget_with_context(
     input: &branch::BranchInput<'_>,
     ctx: SbBudgetContext,
@@ -72,11 +84,6 @@ pub(super) fn compute_sb_budget_with_context(
     let sb_sub = input
         .metrics
         .phase_sub_ticks(metrics::Phase::StrongBranching);
-    let root_lp_sub = input.metrics.phase_sub_ticks(metrics::Phase::RootLp);
-    let node_lp_sub = input.metrics.phase_sub_ticks(metrics::Phase::NodeLp);
-    let effective_lp_sub = node_lp_sub
-        .saturating_add(root_lp_sub.min(node_lp_sub))
-        .saturating_add(super::SB_WARMUP_FLOOR_SUB_TICKS);
     // No share cliff: an SB share above target shrinks probes and work smoothly via `share_ppm`.
     let mut allow_sb = (ctx.total_eligible > 1 || (input.depth == 0 && ctx.total_eligible == 1))
         && ctx.resolve_pass < 2
@@ -91,7 +98,7 @@ pub(super) fn compute_sb_budget_with_context(
         750_000_u64.saturating_mul(util::sat_u64(reliable_count))
             / u64::try_from(rel_denom).unwrap_or(1),
     );
-    let target_sb_sub = (effective_lp_sub / 4).max(1);
+    let target_sb_sub = target_sb_sub_ticks(input.metrics);
     // Below the root, the other workers' in-flight probes (each within the base cap) count
     // toward the share, so concurrent SB throttles on the same continuous scale.
     let workers = u64::try_from(ctx.active_workers.max(1)).unwrap_or(1);

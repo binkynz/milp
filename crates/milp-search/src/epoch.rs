@@ -8,6 +8,7 @@ use milp_model::kernel::{cert_policy, metrics, model, propagation, regime};
 use milp_model::policy;
 
 use crate as search;
+use crate::branch::select::budget;
 use crate::branch::{store, trail};
 use crate::commit::open_work;
 
@@ -185,6 +186,27 @@ pub(crate) fn standard_tree_budget_ceiling(
     let horizon = util::sat_u64(dive::planning_depth(heur_pol));
 
     (lp_ref / 16).min(costs.call_sub_ticks(rule, horizon, search_metrics))
+}
+
+/// Work (sub-ticks) granted to tree sub-MIPs on top of their LP-work share: the strong-branching
+/// work beyond [`budget::target_sb_sub_ticks`], weighted by `1 - normalized_gap`. The weight is `0`
+/// without an incumbent or dual bound and nears `1` as the gap closes. The LP share shrinks with
+/// the gap, so a search that branches expensively under a nearly tight bound would otherwise barely
+/// look for the better incumbent that closes it.
+///
+/// This is a ceiling on work over the level's lifetime, not a per-epoch grant: each barrier
+/// recomputes it from the level's cumulative counters, so a tick of excess is matched at most once.
+#[must_use]
+pub(crate) fn matched_lns_sub_ticks(
+    search_metrics: &metrics::Metrics,
+    search_regime: &regime::SearchRegime,
+) -> u64 {
+    let excess = search_metrics
+        .phase_sub_ticks(metrics::Phase::StrongBranching)
+        .saturating_sub(budget::target_sb_sub_ticks(search_metrics));
+    let weight = (1.0 - search_regime.normalized_gap()).clamp(0.0, 1.0);
+
+    util::f64_to_u64_clamped((excess as f64 * weight).round()).min(excess)
 }
 
 pub(crate) fn epoch_regime(

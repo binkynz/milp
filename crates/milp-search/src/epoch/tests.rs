@@ -4,7 +4,7 @@ use milp_core::space::node as space_node;
 use milp_exact::number;
 use milp_heur as heur;
 use milp_heur::scheduler;
-use milp_model::kernel::{metrics, model};
+use milp_model::kernel::{metrics, model, regime};
 use milp_model::policy;
 
 use crate as search;
@@ -1502,6 +1502,85 @@ fn tree_cuts_budget_honors_cut_strategy_and_custom_work_cap_floor_in_plan_epoch(
     assert!(plan_with_policy(aggr, 12));
     assert!(plan_with_policy(custom_floor, 12));
     assert!(plan_with_policy(aggr, 24));
+}
+
+fn bounds_regime(ub: Option<f64>, lb: Option<f64>, m: &metrics::Metrics) -> regime::SearchRegime {
+    regime::SearchRegime::from_f64_bounds_and_metrics(
+        ub,
+        None,
+        lb,
+        m,
+        0,
+        regime::RegimeConfig::default(),
+    )
+}
+
+/// Metrics whose strong-branching work exceeds its target by exactly `excess` sub-ticks.
+fn metrics_with_sb_excess(excess: u64) -> metrics::Metrics {
+    let mut m = tree_metrics(100, 10_000, 0);
+    let target = super::budget::target_sb_sub_ticks(&m);
+    m.record_phase(
+        metrics::Phase::StrongBranching,
+        target.saturating_add(excess),
+    );
+    m
+}
+
+#[test]
+fn matched_lns_work_is_zero_without_incumbent_bound_or_strong_branching_excess() {
+    let m = metrics_with_sb_excess(clock::DetClock::work_units_to_sub_ticks(50_000));
+    for (ub, lb) in [(None, Some(100.0)), (Some(100.0), None), (None, None)] {
+        assert_eq!(
+            super::matched_lns_sub_ticks(&m, &bounds_regime(ub, lb, &m)),
+            0
+        );
+    }
+
+    let on_target = metrics_with_sb_excess(0);
+    let closed = bounds_regime(Some(100.0), Some(100.0), &on_target);
+    assert_eq!(super::matched_lns_sub_ticks(&on_target, &closed), 0);
+}
+
+#[test]
+fn matched_lns_work_grows_smoothly_from_zero_to_the_full_excess_as_the_gap_closes() {
+    let excess = clock::DetClock::work_units_to_sub_ticks(50_000);
+    let m = metrics_with_sb_excess(excess);
+    let matched =
+        |ub: f64, lb: f64| super::matched_lns_sub_ticks(&m, &bounds_regime(Some(ub), Some(lb), &m));
+
+    // Relative gap 2: `1 - 2 / 2.15` of the excess.
+    assert!(matched(1.0, -1.0) < excess / 14);
+    // Relative gap 1e-4.
+    assert!(matched(10_000.0, 9_999.0) > excess / 1_000 * 999);
+    assert_eq!(matched(100.0, 100.0), excess);
+
+    let mut prev = matched(1_000.0, 0.0);
+    for lb in 1..=1_000 {
+        let next = matched(1_000.0, f64::from(lb));
+        assert!(prev < next && next - prev < excess / 100, "step at {lb}");
+        prev = next;
+    }
+}
+
+#[test]
+fn lns_pool_gains_exactly_the_matched_work_and_banks_no_unspent_exemption() {
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let hp = policy::MipPolicy::default().heur;
+    let mut m = metrics_with_sb_excess(wu(50_000));
+    let reg = bounds_regime(Some(101.0), Some(100.0), &m);
+    let matched = super::matched_lns_sub_ticks(&m, &reg);
+    assert!(matched > wu(40_000) && matched < wu(50_000));
+
+    let pool = |m: &metrics::Metrics, exempt: u64| {
+        let mut sched = scheduler::HeurScheduler::from_heur_policy(&hp);
+        sched.refresh_credits(m, &reg, &hp, exempt, 1, 1);
+        sched.lns_pool_credit_sub_ticks()
+    };
+    assert_eq!(pool(&m, matched), pool(&m, 0));
+
+    m.record_phase(metrics::Phase::SubMip, wu(60_000));
+    assert_eq!(super::matched_lns_sub_ticks(&m, &reg), matched);
+    assert_eq!(pool(&m, matched), pool(&m, 0) + matched);
 }
 
 #[test]

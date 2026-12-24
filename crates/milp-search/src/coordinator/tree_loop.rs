@@ -178,7 +178,14 @@ pub(super) fn run_tree_search_loop(
             &combined_metrics,
             &barrier_regime,
             &mip_policy.heur,
-            tree.root.sub_mip_sub_ticks,
+            // Lifetime sub-MIP work the tree pool is not charged for: the root's, plus the tree's up
+            // to the matched ceiling. It only offsets spend; unspent exemption adds no credit.
+            tree.root
+                .sub_mip_sub_ticks
+                .saturating_add(epoch::matched_lns_sub_ticks(
+                    &combined_metrics,
+                    &barrier_regime,
+                )),
             tree.coord.primal_dual.incumbent_kernel_pool.len(),
             tree.barrier_runner.num_workers(),
         );

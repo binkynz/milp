@@ -10,7 +10,7 @@ use milp_model::policy;
 
 use crate::branch::{self, probe, pseudocost, state, strong_cache, trail};
 
-mod budget;
+pub(crate) mod budget;
 mod lp_select;
 mod probe_eval;
 mod scoring;
