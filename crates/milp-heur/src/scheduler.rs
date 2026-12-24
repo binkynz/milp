@@ -131,12 +131,15 @@ impl HeurScheduler {
     /// Updates `std_pool_credit_sub_ticks`, `lns_pool_credit_sub_ticks`, and
     /// `live_dive_credit_sub_ticks` smoothly from committed `Metrics` and `SearchRegime` at epoch
     /// boundaries without altering historical rule accounts.
+    ///
+    /// `exempt_sub_mip_sub_ticks` is the sub-MIP work the LNS pool is not charged for; it only
+    /// offsets spend and never adds credit.
     pub fn refresh_credits(
         &mut self,
         search_metrics: &metrics::Metrics,
         regime: &regime::SearchRegime,
         heur_policy: &policy::HeurPolicy,
-        root_sub_mip_sub_ticks: u64,
+        exempt_sub_mip_sub_ticks: u64,
         incumbent_pool_len: usize,
         num_workers: usize,
     ) {
@@ -154,7 +157,7 @@ impl HeurScheduler {
         let periodic_tree_heur_sub = tree_heur_sub.saturating_sub(self.live_dive_work_sub_ticks);
         let tree_sub_mip_sub = search_metrics
             .phase_sub_ticks(metrics::Phase::SubMip)
-            .saturating_sub(root_sub_mip_sub_ticks);
+            .saturating_sub(exempt_sub_mip_sub_ticks);
 
         let w = regime.steering();
         let root_weight = 0.25 + 0.25 * w.normalized_gap;
