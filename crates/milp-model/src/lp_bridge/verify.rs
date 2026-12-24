@@ -2,9 +2,9 @@
 //! `SteeringOnly` vs. `safe_direct()` contracts.
 //!
 //! Verification that decides acceptance (rational candidates, reduced-cost extraction) is charged
-//! to the caller's clock. The debug-build Farkas re-verification stays on a muted lane, because a
-//! check that only runs with `debug_assertions` must not make debug and release builds charge
-//! different work; primal-dual certificate re-verification is muted inside the simplex crate.
+//! to the caller's clock. The debug-build Farkas and cutoff re-verifications are not charged,
+//! because a check that only runs with `debug_assertions` must not make debug and release builds
+//! charge different work; primal-dual certificate re-verification is muted inside the simplex crate.
 
 use thiserror::Error;
 
@@ -57,6 +57,9 @@ pub enum VerifyError {
     /// Verified Farkas certificate did not confirm dual infeasibility.
     #[error("Farkas certificate failed exact verification check")]
     FarkasRejected,
+    /// Cutoff certificate failed exact verification check.
+    #[error("cutoff certificate failed exact verification check")]
+    CutoffRejected,
     /// Verified primal-dual certificate failed exact verification check.
     #[error("primal-dual certificate failed exact verification check")]
     PrimalDualRejected,
@@ -160,6 +163,21 @@ pub fn verify_farkas(
 
         Ok(true)
     }
+}
+
+/// Confirms an exact [`cert::Cutoff`] proof's binding against `session` in `O(1)` in release
+/// builds, and additionally re-verifies the matrix proof under `debug_assertions`.
+pub fn verify_cutoff(
+    session: &simplex_session::Session,
+    cutoff: &cert::Cutoff,
+) -> Result<(), VerifyError> {
+    session.confirm(cutoff.binding())?;
+    #[cfg(debug_assertions)]
+    if !session.verify_cutoff(cutoff)? {
+        return Err(VerifyError::CutoffRejected);
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

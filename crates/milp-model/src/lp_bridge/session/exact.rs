@@ -7,10 +7,11 @@ use milp_core::{clock, domain, problem};
 use milp_exact::linear;
 pub use milp_lp::dyadic::DyadicMultiplier;
 use milp_lp::reconstruct as lp_reconstruct;
-use milp_simplex::cert;
+use milp_simplex::model::row;
+use milp_simplex::{bound, cert};
 
 use super::state;
-use crate::lp_bridge::session;
+use crate::lp_bridge::{session, verify};
 
 mod dual;
 mod primal;
@@ -60,6 +61,46 @@ pub struct FarkasRayEntry {
 pub struct FarkasRay {
     /// Sparse list of row origins paired with their exact multipliers.
     pub entries: Vec<FarkasRayEntry>,
+}
+
+/// Exact dual proof that every point of the working LP costs strictly more than the cutoff its
+/// solve was given, returned by [`session::LpSession::cutoff_proof`].
+///
+/// Holds for the column boxes, rows and active objective `c` (as minimized, without offset) the
+/// solve ran on. In the sign convention of a [`FarkasRay`], [`CutoffProof::rows`] with multiplier
+/// `−1` on `c·x ≤ cutoff` prove those boxes infeasible. As in a ray, a multiplier on a side its row
+/// leaves open rests on the row's activity over the built column boxes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutoffProof {
+    rows: Vec<FarkasRayEntry>,
+    objective_slot: usize,
+    cutoff: i64,
+    safe_bound: bound::Safe,
+}
+
+impl CutoffProof {
+    /// Row multipliers with their origins; empty when the column boxes alone prove the cutoff.
+    #[must_use]
+    pub fn rows(&self) -> &[FarkasRayEntry] {
+        &self.rows
+    }
+
+    /// Level slot of the minimized objective the proof bounds.
+    #[must_use]
+    pub const fn objective_slot(&self) -> usize {
+        self.objective_slot
+    }
+
+    /// Cutoff [`CutoffProof::safe_bound`] strictly exceeds.
+    #[must_use]
+    pub const fn cutoff(&self) -> i64 {
+        self.cutoff
+    }
+
+    /// Exact lower bound the multipliers prove.
+    pub const fn safe_bound(&self) -> bound::Safe {
+        self.safe_bound
+    }
 }
 
 /// Computes deterministic work operations charged for a scaled exact linear solve.
@@ -146,11 +187,43 @@ impl session::LpSession {
     }
 
     pub(super) fn build_farkas_ray(&mut self, farkas: &cert::Farkas) -> Option<FarkasRay> {
+        let entries = self.lift_multipliers(farkas.multipliers())?;
+
+        (!entries.is_empty()).then_some(FarkasRay { entries })
+    }
+
+    /// Returns the exact dual proof behind the latest [`Self::solve`] that ended in
+    /// [`session::LpOutcome::Cutoff`], built on demand and charging no work.
+    ///
+    /// Returns `Ok(None)` if the latest solve ended otherwise, if the session no longer stands at
+    /// its boxes, objective and rows, if a hold was resumed since, if a base linear row was
+    /// restricted, or if the bound rests on multipliers that are not dyadic.
+    pub fn cutoff_proof(&mut self) -> Result<Option<CutoffProof>, session::SessionError> {
+        let Some(cutoff) = self.simplex.cutoff_certificate() else {
+            return Ok(None);
+        };
+        verify::verify_cutoff(&self.simplex, &cutoff)?;
+        let objective_slot = self
+            .active_objective_slot()
+            .ok_or(session::SessionError::InvalidObjective { slot: None })?;
+
+        Ok(self
+            .lift_multipliers(cutoff.multipliers())
+            .map(|rows| CutoffProof {
+                rows,
+                objective_slot,
+                cutoff: cutoff.cutoff(),
+                safe_bound: cutoff.safe_bound(),
+            }))
+    }
+
+    /// Names the model row, cardinality or cut behind each multiplier; `None` when a base row was
+    /// restricted or a multiplier has no compact form.
+    fn lift_multipliers(
+        &mut self,
+        mults: &[(row::Id, bound::Multiplier)],
+    ) -> Option<Vec<FarkasRayEntry>> {
         if self.row_origins.is_restricted() {
-            return None;
-        }
-        let mults = farkas.multipliers();
-        if mults.is_empty() {
             return None;
         }
         if matches!(
@@ -210,7 +283,7 @@ impl session::LpSession {
             entries.push(FarkasRayEntry { origin, multiplier });
         }
 
-        (!entries.is_empty()).then_some(FarkasRay { entries })
+        Some(entries)
     }
 }
 

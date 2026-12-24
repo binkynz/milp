@@ -194,7 +194,8 @@ pub enum LpOutcome {
         /// Exact Farkas margin.
         margin: value::Value,
     },
-    /// Exact lower bound strictly exceeded requested cutoff.
+    /// Exact lower bound strictly exceeded requested cutoff; [`super::LpSession::cutoff_proof`]
+    /// returns its dual proof.
     Cutoff {
         /// Safe lower bound witnessing cutoff.
         safe_bound: bound::Safe,

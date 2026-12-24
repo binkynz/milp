@@ -10,6 +10,7 @@ use crate::kernel::model;
 use crate::lp_bridge::{basis, session};
 use crate::policy;
 
+mod cutoff;
 mod execution;
 
 #[test]

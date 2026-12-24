@@ -87,6 +87,14 @@ impl From<simplex_session::InvariantError> for session::SessionError {
     }
 }
 
+impl From<verify::VerifyError> for session::SessionError {
+    fn from(error: verify::VerifyError) -> Self {
+        Self::Direct {
+            error: error.into(),
+        }
+    }
+}
+
 /// Returns whether a basis load or polish step took, failing only on an engine fault.
 pub(super) fn took(
     applied: Result<(), snapshot::Error>,
@@ -150,6 +158,10 @@ mod tests {
             verify::VerifyError::from(fault),
             verify::VerifyError::from(cert::ConfirmationError::Invariant(fault)),
         ];
+        for error in &verify_errors {
+            let raised = session::SessionError::from(error.clone());
+            assert_eq!(raised.engine_fault(), Some(fault));
+        }
         let mut direct_errors = vec![
             direct::DirectError::from(fault),
             direct::DirectError::from(solve::Error::Invariant(fault)),
@@ -195,6 +207,10 @@ mod tests {
         );
         assert_eq!(
             direct::DirectError::from(verify::VerifyError::FarkasRejected).engine_fault(),
+            None
+        );
+        assert_eq!(
+            session::SessionError::from(verify::VerifyError::CutoffRejected).engine_fault(),
             None
         );
     }
