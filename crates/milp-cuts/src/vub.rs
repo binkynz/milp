@@ -147,7 +147,7 @@ pub(crate) fn iter_all_vubs<'a>(
 #[must_use]
 pub(crate) fn find_vub_row_premise(
     env: &env::SeparationEnv<'_>,
-    bases: &[env::BaseInequality],
+    bases: env::BaseSlices<'_>,
     vub: structure::VubEntry,
 ) -> Option<(Vec<(cp::RowPremise, i128)>, validity::Validity)> {
     if let Some(derived) = env.derived_vubs() {
@@ -417,7 +417,8 @@ mod tests {
         );
 
         let (premises, _) =
-            vub::find_vub_row_premise(&sep_env, &[], vub_entry).expect("negative ax lower premise");
+            vub::find_vub_row_premise(&sep_env, env::BaseSlices::default(), vub_entry)
+                .expect("negative ax lower premise");
         assert_eq!(
             premises,
             vec![(
@@ -440,8 +441,13 @@ mod tests {
             &comb,
         ));
 
-        let sub = env::remainder::lookup_remainder_sub(&sep_env, &[], x_free, domain::Side::Upper)
-            .expect("remainder sub");
+        let sub = env::remainder::lookup_remainder_sub(
+            &sep_env,
+            env::BaseSlices::default(),
+            x_free,
+            domain::Side::Upper,
+        )
+        .expect("remainder sub");
         assert_eq!(sub.binary, bin);
         assert_eq!(sub.factor, 5);
         assert_eq!(sub.offset, 10);
@@ -469,7 +475,7 @@ mod tests {
             &deriv,
             milp_model::kernel::cut::SeparatorSlot::Mir,
             &sep_env,
-            &[],
+            env::BaseSlices::default(),
             proof,
             16,
         )

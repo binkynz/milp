@@ -124,7 +124,7 @@ impl super::CutRound {
         let eff_families = classified.eff_families;
         let has_non_binary_unfixed = classified.has_non_binary_unfixed;
         let int_ratio_ppm = classified.int_ratio_ppm;
-        let bases_with_conservation = phases::classify::collect_conservation_bases(
+        let conservation_bases = phases::classify::collect_conservation_bases(
             &input,
             bases,
             derived_vubs_ref,
@@ -155,7 +155,7 @@ impl super::CutRound {
 
         // Active rank-1 cuts are fed only to ZeroHalf so cut rows never flood MIR/Flow/Implied/Cglp
         // or invalidate the static derived-VUB cache across rounds.
-        let bases_with_cuts = if input.scope.lineage.is_none()
+        let cut_bases = if input.scope.lineage.is_none()
             && !matches!(input.certified, policy::CertifiedMode::Vipr)
             && eff_families.contains(cut::SeparatorSlot::ZeroHalf)
             && !active_cuts.is_empty()
@@ -173,20 +173,19 @@ impl super::CutRound {
                 &mut sep_work_spent,
             );
             work_spent = work_spent.saturating_add(sep_work_spent);
-            (!cut_bases.is_empty()).then(|| {
-                // Deep copy of every base (terms and row premises) ahead of the cut-row bases.
-                let copy_ops = prep::base_copy_ops(bases).max(1);
-                let mut copy_sub = 0_u64;
-                prep::charge_round_work(clock, clock::CounterFamily::Scan, copy_ops, &mut copy_sub);
-                sep_work_spent = sep_work_spent.saturating_add(copy_sub);
-                work_spent = work_spent.saturating_add(copy_sub);
-                let mut combined = Vec::with_capacity(bases.len().saturating_add(cut_bases.len()));
-                combined.extend_from_slice(bases);
-                combined.extend(cut_bases);
-                combined
-            })
+            if !cut_bases.is_empty() {
+                // The mod-2 family walks every shared base again ahead of the cut rows.
+                let sweep_ops = prep::base_copy_ops(bases).max(1);
+                prep::charge_round_work(
+                    clock,
+                    clock::CounterFamily::Scan,
+                    sweep_ops,
+                    &mut work_spent,
+                );
+            }
+            cut_bases
         } else {
-            None
+            Vec::new()
         };
 
         let selection = phases::select::RoundSelection::new(&input, active_cuts, controller);
@@ -196,8 +195,8 @@ impl super::CutRound {
             controller: &*controller,
             bases: phases::families::FamilyBases {
                 shared: bases,
-                with_cuts: bases_with_cuts.as_deref(),
-                with_conservation: bases_with_conservation.as_deref(),
+                cuts: &cut_bases,
+                conservation: &conservation_bases,
                 derived_vubs: derived_vubs_ref,
             },
             tableau,

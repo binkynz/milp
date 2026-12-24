@@ -26,7 +26,7 @@ struct TripletPartnerPair<'a> {
 
 pub(super) fn collect_triplet_bases(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
     index: &BTreeMap<column::Id, super::PartnerBuckets>,
     seeds: &[(bool, f64, usize, usize, usize)],
     work: &mut u64,
@@ -313,7 +313,7 @@ fn has_common_col(left: &[column::Id], right: &[column::Id]) -> bool {
 
 fn evaluate_triplet(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
     ctx: &TripletPartnerPair<'_>,
     merge_buf: &mut Vec<(column::Id, i128)>,
     work: &mut u64,

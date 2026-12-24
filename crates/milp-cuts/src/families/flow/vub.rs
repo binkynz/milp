@@ -52,7 +52,7 @@ struct BoundRecord<'a> {
 impl VarBoundsIndex {
     pub(super) fn build(
         env: &separate::SeparationEnv<'_>,
-        bases: &[separate::BaseInequality],
+        bases: separate::BaseSlices<'_>,
         work: &mut u64,
     ) -> Option<Self> {
         Self::build_inner(env, bases, work)
@@ -278,8 +278,12 @@ mod tests {
         );
         assert_eq!(env_struct.vubs().entries_of(cont).len(), 1);
         let mut work_struct = 0_u64;
-        let idx_struct =
-            flow_vub::VarBoundsIndex::build(&env_struct, &bases, &mut work_struct).unwrap();
+        let idx_struct = flow_vub::VarBoundsIndex::build(
+            &env_struct,
+            separate::BaseSlices::new(&bases),
+            &mut work_struct,
+        )
+        .unwrap();
         assert_eq!(
             idx_struct.links(cont).first().and_then(|l| l.vub),
             Some((0, 10))
@@ -292,7 +296,7 @@ mod tests {
             &col_sides,
             prob.validity(),
             None,
-            &bases,
+            separate::BaseSlices::new(&bases),
         );
         let env_derived = separate::SeparationEnv::new(
             separate::ModelContext::new(&prob, &empty_st),
@@ -301,8 +305,12 @@ mod tests {
         )
         .with_derived_vubs(&derived);
         let mut work_derived = 0_u64;
-        let idx_derived =
-            flow_vub::VarBoundsIndex::build(&env_derived, &bases, &mut work_derived).unwrap();
+        let idx_derived = flow_vub::VarBoundsIndex::build(
+            &env_derived,
+            separate::BaseSlices::new(&bases),
+            &mut work_derived,
+        )
+        .unwrap();
         assert_eq!(
             idx_derived.links(cont).first().and_then(|l| l.vub),
             Some((0, 10))
@@ -363,7 +371,12 @@ mod tests {
             None,
         ));
         let mut work = 0_u64;
-        let idx = flow_vub::VarBoundsIndex::build(&wide_env, &bases, &mut work).unwrap();
+        let idx = flow_vub::VarBoundsIndex::build(
+            &wide_env,
+            separate::BaseSlices::new(&bases),
+            &mut work,
+        )
+        .unwrap();
         assert_eq!(idx.links(cont).len(), 40);
         assert_eq!(work, 95);
         assert!(
@@ -394,8 +407,12 @@ mod tests {
             None,
         ));
         let mut tight_work = 0_u64;
-        let _tight_idx =
-            flow_vub::VarBoundsIndex::build(&tight_env, &bases, &mut tight_work).unwrap();
+        let _tight_idx = flow_vub::VarBoundsIndex::build(
+            &tight_env,
+            separate::BaseSlices::new(&bases),
+            &mut tight_work,
+        )
+        .unwrap();
         assert!(tight_work > 0, "VUB scan must meter work");
         assert!(
             tight_work <= 12,
@@ -404,7 +421,12 @@ mod tests {
 
         // 3. With empty `bases`, uncached `find_vub_row_premise` lookups are metered up to 3/5 cap.
         let mut lookup_work = 0_u64;
-        let lookup_idx = flow_vub::VarBoundsIndex::build(&env, &[], &mut lookup_work).unwrap();
+        let lookup_idx = flow_vub::VarBoundsIndex::build(
+            &env,
+            separate::BaseSlices::default(),
+            &mut lookup_work,
+        )
+        .unwrap();
         assert!(!lookup_idx.links(cont).is_empty());
         assert!(
             lookup_work > 10,
@@ -450,7 +472,12 @@ mod tests {
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
         let mut work_std = 0_u64;
-        let idx_std = flow_vub::VarBoundsIndex::build(&env_std, &[], &mut work_std).unwrap();
+        let idx_std = flow_vub::VarBoundsIndex::build(
+            &env_std,
+            separate::BaseSlices::default(),
+            &mut work_std,
+        )
+        .unwrap();
         let links = idx_std.links(cont);
         assert_eq!(links.len(), 1);
         let link = links.first().expect("one VUB link");
@@ -459,7 +486,12 @@ mod tests {
 
         let env_vipr = env_std.with_certified(policy::CertifiedMode::Vipr);
         let mut work_vipr = 0_u64;
-        let idx_vipr = flow_vub::VarBoundsIndex::build(&env_vipr, &[], &mut work_vipr).unwrap();
+        let idx_vipr = flow_vub::VarBoundsIndex::build(
+            &env_vipr,
+            separate::BaseSlices::default(),
+            &mut work_vipr,
+        )
+        .unwrap();
         assert!(idx_vipr.links(cont).is_empty());
     }
 
@@ -498,7 +530,7 @@ mod tests {
             &col_sides,
             prob.validity(),
             None,
-            &bases,
+            separate::BaseSlices::new(&bases),
         );
         // Add VLB entries lacking `derived_vlb_premise`: they must be skipped before charging work.
         for &bin in &bins {
@@ -522,7 +554,9 @@ mod tests {
             None,
         ));
         let mut work = 0_u64;
-        let idx = flow_vub::VarBoundsIndex::build(&env, &bases, &mut work).unwrap();
+        let idx =
+            flow_vub::VarBoundsIndex::build(&env, separate::BaseSlices::new(&bases), &mut work)
+                .unwrap();
         assert_eq!(idx.links(cont).len(), 320);
         // 320 cached VUBs metered at 1/8 = 40 WU; 320 premiseless VLBs cost 0 WU.
         assert_eq!(work, 40);
@@ -571,7 +605,7 @@ mod tests {
                 &col_sides,
                 prob.validity(),
                 None,
-                &bases,
+                separate::BaseSlices::new(&bases),
             );
             let env = separate::SeparationEnv::new(
                 separate::ModelContext::new(&prob, &st),
@@ -580,7 +614,9 @@ mod tests {
             )
             .with_derived_vubs(&derived);
             let mut work = 0_u64;
-            let idx = flow_vub::VarBoundsIndex::build(&env, &bases, &mut work).unwrap();
+            let idx =
+                flow_vub::VarBoundsIndex::build(&env, separate::BaseSlices::new(&bases), &mut work)
+                    .unwrap();
             assert_eq!(idx.links(cont).len(), k);
             for col in std::iter::once(cont).chain(bins.iter().copied()) {
                 let links = idx.links(col);
@@ -671,7 +707,9 @@ mod tests {
             scope,
         );
         let mut work = 0_u64;
-        let idx = flow_vub::VarBoundsIndex::build(&env, &bases, &mut work).unwrap();
+        let idx =
+            flow_vub::VarBoundsIndex::build(&env, separate::BaseSlices::new(&bases), &mut work)
+                .unwrap();
         let links = idx.links(x);
         let has_upper_one = |cols: &[(cut_proof::ColumnPremise, i128)], col| {
             cols.iter()
@@ -755,7 +793,7 @@ mod tests {
             &col_sides,
             prob.validity(),
             None,
-            &bases,
+            separate::BaseSlices::new(&bases),
         );
         for &(y_val, exp_vub, exp_vub_row, exp_vlb, exp_vlb_row) in &[
             (0.2_f64, (0, 10), row_a, (2, 4), row_d),
@@ -770,7 +808,9 @@ mod tests {
             .with_derived_vubs(&derived)
             .with_certified(policy::CertifiedMode::Vipr);
             let mut work = 0_u64;
-            let idx = flow_vub::VarBoundsIndex::build(&env, &bases, &mut work).unwrap();
+            let idx =
+                flow_vub::VarBoundsIndex::build(&env, separate::BaseSlices::new(&bases), &mut work)
+                    .unwrap();
             let link = idx
                 .links(x)
                 .iter()
@@ -993,7 +1033,7 @@ mod tests {
             &col_sides,
             prob.validity(),
             None,
-            &bases,
+            separate::BaseSlices::new(&bases),
         );
         let point = vec![0.5_f64; prob.columns().len()];
         let env = separate::SeparationEnv::new(
@@ -1003,7 +1043,9 @@ mod tests {
         )
         .with_derived_vubs(&derived);
         let mut work = 0_u64;
-        let idx = flow_vub::VarBoundsIndex::build(&env, &bases, &mut work).unwrap();
+        let idx =
+            flow_vub::VarBoundsIndex::build(&env, separate::BaseSlices::new(&bases), &mut work)
+                .unwrap();
         assert!(!idx.is_empty());
         assert!(matches!(idx.spans, super::SpanIndex::Sparse(_)));
 

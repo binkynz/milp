@@ -45,6 +45,7 @@ pub mod test_support {
         env: &env::SeparationEnv<'_>,
         bases: &[env::BaseInequality],
     ) -> env::SeparationResult {
+        let bases = env::BaseSlices::new(bases);
         match slot {
             cut::SeparatorSlot::Knapsack => crate::families::knapsack::separate(env, bases),
             cut::SeparatorSlot::Mir => crate::families::mir::separate(env, bases),

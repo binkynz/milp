@@ -310,7 +310,13 @@ pub(super) fn build_knapsack_cut(
         ),
     );
 
-    separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Knapsack, env, &[], proof)
+    separate::finalize_cut_with_fallback(
+        &deriv,
+        cut::SeparatorSlot::Knapsack,
+        env,
+        separate::BaseSlices::default(),
+        proof,
+    )
 }
 
 pub(super) fn dp_up_lift(

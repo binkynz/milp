@@ -25,7 +25,7 @@ const MIN_VIOL: f64 = 1e-6;
 #[must_use]
 pub fn separate(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
 ) -> separate::SeparationResult {
     if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
@@ -373,7 +373,7 @@ mod tests {
             scope,
         );
 
-        let res = clique::separate(&env, &[]);
+        let res = clique::separate(&env, separate::BaseSlices::default());
         assert_eq!(res.cuts.len(), 1);
         let c = res.cuts.first().expect("clique cut");
         assert_eq!(c.proof().validity(), node_scope);
@@ -471,7 +471,7 @@ mod tests {
         );
 
         let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-        let res = clique::separate(&env, &bases);
+        let res = clique::separate(&env, separate::BaseSlices::new(&bases));
         let odd_cut = res
             .cuts
             .iter()
@@ -532,7 +532,7 @@ mod tests {
             separate::SeparationScope::root(prob.validity(), lvl),
         );
         let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-        let res = clique::separate(&env, &bases);
+        let res = clique::separate(&env, separate::BaseSlices::new(&bases));
         assert!(
             res.cuts
                 .iter()
@@ -601,7 +601,7 @@ mod tests {
             None,
         ));
         let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-        let res = clique::separate(&env, &bases);
+        let res = clique::separate(&env, separate::BaseSlices::new(&bases));
         assert!(
             res.cuts
                 .iter()
@@ -649,7 +649,7 @@ mod tests {
             separate::RelaxationState::new(&col_sides, &row_sides, &point),
             separate::SeparationScope::root(prob.validity(), lvl),
         );
-        let res = clique::separate(&env, &[]);
+        let res = clique::separate(&env, separate::BaseSlices::default());
         assert!(
             res.cuts
                 .iter()
@@ -720,7 +720,7 @@ mod tests {
                 scope,
             );
             let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-            let res = clique::separate(&env, &bases);
+            let res = clique::separate(&env, separate::BaseSlices::new(&bases));
             assert_eq!(
                 res.cuts.len(),
                 1,
@@ -775,7 +775,7 @@ mod tests {
             );
             let bases_eq =
                 separate::collect_base_inequalities(&prob_eq, &row_sides_eq, prob_eq.validity());
-            let res_eq = clique::separate(&env_eq, &bases_eq);
+            let res_eq = clique::separate(&env_eq, separate::BaseSlices::new(&bases_eq));
             let eq_cut = res_eq
                 .cuts
                 .iter()
@@ -826,7 +826,7 @@ mod tests {
             );
             let bases_wt =
                 separate::collect_base_inequalities(&prob_wt, &row_sides_wt, prob_wt.validity());
-            let res_wt = clique::separate(&env_wt, &bases_wt);
+            let res_wt = clique::separate(&env_wt, separate::BaseSlices::new(&bases_wt));
             let wt_cut = res_wt
                 .cuts
                 .iter()
@@ -866,7 +866,7 @@ mod tests {
         );
         let bases_rej =
             separate::collect_base_inequalities(&prob_rej, &row_sides_rej, prob_rej.validity());
-        let res_rej = clique::separate(&env_rej, &bases_rej);
+        let res_rej = clique::separate(&env_rej, separate::BaseSlices::new(&bases_rej));
         assert!(res_rej.cuts.is_empty());
     }
 }

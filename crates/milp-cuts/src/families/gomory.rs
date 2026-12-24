@@ -523,13 +523,84 @@ mod tests {
 
     use milp_core::domain;
     use milp_core::problem::{builder, constraint, objective};
-    use milp_model::kernel::structure;
+    use milp_model::kernel::{cut, structure};
     use milp_model::lp_bridge::basis;
 
     use crate::env as separate;
     use crate::exact;
     use crate::families::gomory;
     use crate::families::gomory::tableau as gomory_tableau;
+    use crate::settings;
+
+    // Gomory cut for `x0` at the all-half vertex of the odd cycle `x_i + x_{i+1} <= 1`, with each
+    // edge posed as a cardinality row or as an all-ones linear row.
+    fn odd_cycle_cut(as_cardinality: bool) -> cut::Cut {
+        let mut b = builder::Builder::new();
+        let [x0, x1, x2] = std::array::from_fn(|_| b.add_binary().expect("bin"));
+        let edges: Vec<_> = [[x0, x1], [x1, x2], [x2, x0]]
+            .into_iter()
+            .zip(0_u32..)
+            .map(|(ends, tag)| {
+                let origin = constraint::Origin::Model(constraint::Tag::new(tag));
+                if as_cardinality {
+                    b.add_cardinality(ends, constraint::CardinalitySense::AtMost, 1, origin)
+                } else {
+                    let terms = ends.into_iter().map(|c| (c, 1)).collect();
+                    b.add_linear_domain(terms, domain::Range::AtMost(1), origin)
+                }
+                .expect("edge")
+            })
+            .collect();
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1), (x1, 1), (x2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let is_cardinality = prob
+            .constraints()
+            .iter()
+            .all(|(_, con)| matches!(con.kind(), constraint::ConstraintKind::Cardinality(_)));
+        assert_eq!(is_cardinality, as_cardinality);
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        // Level scope reads each row's own range; `row_sides` is exact for linear rows only.
+        let mut cfg = settings::CutSettings::default();
+        cfg.gomory.scope = settings::GomoryScope::Level;
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &[0.5; 3]),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(cfg, u64::MAX, None));
+        let rho: Vec<_> = edges
+            .iter()
+            .zip([0.5, -0.5, 0.5])
+            .map(|(&cid, w)| (gomory_tableau::TableauRowOrigin::Problem(cid), w))
+            .collect();
+        gomory::separate_explicit_row(
+            &env,
+            gomory_tableau::TableauVar::Column(x0),
+            &rho,
+            &[Some(basis::BasisStatus::Basic); 3],
+            &[Some(basis::BasisStatus::Upper); 3],
+            &[],
+        )
+        .expect("odd-cycle cut")
+    }
+
+    #[test]
+    fn cardinality_rows_derive_the_same_cut_as_all_ones_linear_rows() {
+        let card = odd_cycle_cut(true);
+        let lin = odd_cycle_cut(false);
+        assert!(card.efficacy(&[0.5; 3]) > 0.0);
+        assert_eq!(card.terms(), lin.terms());
+        assert_eq!(card.upper(), lin.upper());
+        assert_eq!(card.proof().evidence, lin.proof().evidence);
+    }
 
     #[test]
     fn support_budget_policy_scales_smoothly_with_columns_without_truncation_cliff() {
@@ -1300,7 +1371,8 @@ mod tests {
             session: &mut lp,
             mapping: &mapping,
         };
-        let mut view = separator::SeparatorView::new(&env, &[]).with_tableau(Some(&mut tab));
+        let mut view = separator::SeparatorView::new(&env, separate::BaseSlices::default())
+            .with_tableau(Some(&mut tab));
         let sep_out = sep
             .separate(&mut view, &mut budget, &mut sink, &mut sep_clk)
             .expect("GomorySeparator::separate");
@@ -1326,8 +1398,8 @@ mod tests {
             session: &mut lp,
             mapping: &mapping,
         };
-        let mut mid_view =
-            separator::SeparatorView::new(&env, &[]).with_tableau(Some(&mut mid_tab));
+        let mut mid_view = separator::SeparatorView::new(&env, separate::BaseSlices::default())
+            .with_tableau(Some(&mut mid_tab));
         let mid_out = sep
             .separate(
                 &mut mid_view,

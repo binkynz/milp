@@ -27,7 +27,7 @@ const REMAINDER_DENOM: i128 = 20;
 #[must_use]
 pub fn separate(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
 ) -> separate::SeparationResult {
     if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
@@ -242,7 +242,7 @@ struct RescueSeed {
 
 fn rescue_single_complement(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
     row: &pure_row::PureRow,
     comp_cands: &[&exact::shifted::ShiftedIntVar],
     divisors: &[i128],
@@ -298,7 +298,7 @@ fn rescue_single_complement(
 
 fn separate_pure_row(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
     row: &pure_row::PureRow,
     work: &mut u64,
 ) -> Option<cut::Cut> {
@@ -507,7 +507,7 @@ mod tests {
             separate::RelaxationState::new(&col_sides, &row_sides, &point),
             separate::SeparationScope::root(prob.validity(), lvl),
         );
-        let res = strong_cg::separate(&env, &bases);
+        let res = strong_cg::separate(&env, separate::BaseSlices::new(&bases));
         assert!(
             !res.cuts.is_empty(),
             "expected strong-CG cut after continuous VUB elimination"
@@ -621,7 +621,7 @@ mod tests {
                 })
             })
             .collect();
-        let res = strong_cg::separate(&env, &r1_only);
+        let res = strong_cg::separate(&env, separate::BaseSlices::new(&r1_only));
         assert!(!res.cuts.is_empty());
         for c in &res.cuts {
             assert_eq!(c.proof().validity(), node_scope);
@@ -699,7 +699,7 @@ mod tests {
         let prioritized = super::prioritize_divisors(&pure);
         assert!(prioritized.contains(&3) && prioritized.contains(&36));
         assert!(prioritized.len() >= 12);
-        let res = strong_cg::separate(&env, &bases);
+        let res = strong_cg::separate(&env, separate::BaseSlices::new(&bases));
         assert!(
             res.cuts.iter().any(|c| c.efficacy(&point) > 0.03),
             "prioritized strong-CG must separate cut across full divisor spectrum: {:?}",
@@ -804,12 +804,16 @@ mod tests {
             separate::SeparationScope::root(prob_dyn.validity(), lvl_dyn),
         )
         .with_control(separate::PassControl::new(cfg_capped, 10_000, None));
-        assert!(strong_cg::separate(&env_capped, &bases_dyn).cuts.is_empty());
+        assert!(
+            strong_cg::separate(&env_capped, separate::BaseSlices::new(&bases_dyn))
+                .cuts
+                .is_empty()
+        );
 
         let mut cfg_dyn = cfg_capped;
         cfg_dyn.strong_cg.max_dynamism = 2_000_000;
         let env_dyn = env_capped.with_control(separate::PassControl::new(cfg_dyn, 10_000, None));
-        let res_dyn = strong_cg::separate(&env_dyn, &bases_dyn);
+        let res_dyn = strong_cg::separate(&env_dyn, separate::BaseSlices::new(&bases_dyn));
         assert!(
             !res_dyn.cuts.is_empty(),
             "strong_cg.max_dynamism = 2_000_000 must not be clamped to 1_000_000"
@@ -862,10 +866,13 @@ mod tests {
             assert_eq!(uncomp_upper, 0);
             for d in super::prioritize_divisors(&pure) {
                 assert!(!super::has_valid_remainder(uncomp_upper, d));
-                assert!(pure.strengthen(&env, &bases, d).is_none());
+                assert!(
+                    pure.strengthen(&env, separate::BaseSlices::new(&bases), d)
+                        .is_none()
+                );
             }
 
-            let res = strong_cg::separate(&env, &bases);
+            let res = strong_cg::separate(&env, separate::BaseSlices::new(&bases));
             assert!(
                 !res.cuts.is_empty(),
                 "complement rescue must recover cut for n_z={n_z}"
@@ -908,7 +915,7 @@ mod tests {
                 1,
                 None,
             ));
-            let tight_res = strong_cg::separate(&tight_env, &bases);
+            let tight_res = strong_cg::separate(&tight_env, separate::BaseSlices::new(&bases));
             assert!(tight_res.cuts.is_empty());
         }
     }

@@ -22,21 +22,24 @@ const STARVED_LEDGER_DIVISOR: u64 = 4;
 /// Base inequalities routed to the separator families of one round.
 pub(in crate::control::round) struct FamilyBases<'a> {
     pub(in crate::control::round) shared: &'a [separate::BaseInequality],
-    pub(in crate::control::round) with_cuts: Option<&'a [separate::BaseInequality]>,
-    pub(in crate::control::round) with_conservation: Option<&'a [separate::BaseInequality]>,
+    /// Active rank-1 cut rows, chained after `shared` for the mod-2 family.
+    pub(in crate::control::round) cuts: &'a [separate::BaseInequality],
+    /// Telescoped conservation chains, chained ahead of `shared` for the row-based families.
+    pub(in crate::control::round) conservation: &'a [separate::BaseInequality],
     pub(in crate::control::round) derived_vubs: Option<&'a crate::vub::DerivedVubIndex>,
 }
 
 impl<'a> FamilyBases<'a> {
-    fn for_slot(&self, slot: cut::SeparatorSlot) -> &'a [separate::BaseInequality] {
+    const fn for_slot(&self, slot: cut::SeparatorSlot) -> separate::BaseSlices<'a> {
         match slot {
-            cut::SeparatorSlot::ZeroHalf => self.with_cuts,
+            cut::SeparatorSlot::ZeroHalf => separate::BaseSlices::chained(self.shared, self.cuts),
             cut::SeparatorSlot::Knapsack
             | cut::SeparatorSlot::Mir
-            | cut::SeparatorSlot::StrongCg => self.with_conservation,
-            _ => None,
+            | cut::SeparatorSlot::StrongCg => {
+                separate::BaseSlices::chained(self.conservation, self.shared)
+            }
+            _ => separate::BaseSlices::new(self.shared),
         }
-        .unwrap_or(self.shared)
     }
 }
 

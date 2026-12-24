@@ -523,7 +523,7 @@ pub(super) fn build_derived_vub_index(
         input.model.problem,
         input.relaxation.col_sides,
         input.scope,
-        bases,
+        separate::BaseSlices::new(bases),
         crate::vub::derive::DerivedWorkMeter::new(vub_budget, &mut ops, input.cancel),
     )?;
     let merge_rem = vub_budget.saturating_sub(ops);

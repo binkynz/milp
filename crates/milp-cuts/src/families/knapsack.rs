@@ -69,7 +69,7 @@ struct CoverPartition<'a> {
 #[must_use]
 pub fn separate(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
 ) -> separate::SeparationResult {
     if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);

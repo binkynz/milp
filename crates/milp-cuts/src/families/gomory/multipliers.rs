@@ -695,7 +695,7 @@ mod tests {
             &col_sides,
             prob.validity(),
             None,
-            &bases,
+            separate::BaseSlices::new(&bases),
         );
         let st = structure::Structure::new();
         let point = [1.5_f64, 0.5_f64, 5.0 / 6.0];
@@ -821,7 +821,7 @@ mod tests {
             &col_sides2,
             prob2.validity(),
             None,
-            &bases2,
+            separate::BaseSlices::new(&bases2),
         );
         let st2 = structure::Structure::new();
         let point2 = [1.5_f64, 0.5_f64, 7.0 / 6.0];

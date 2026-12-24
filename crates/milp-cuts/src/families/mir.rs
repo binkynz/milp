@@ -35,7 +35,7 @@ pub(super) const DIVISOR_SCALES: [i128; 3] = [1, 2, 4];
 
 fn process_base_row(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
     base: &separate::BaseInequality,
     work: &mut u64,
     budget: u64,
@@ -72,7 +72,7 @@ fn process_base_row(
 #[must_use]
 pub fn separate(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
 ) -> separate::SeparationResult {
     if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
@@ -176,7 +176,7 @@ pub fn separate(
 
 fn separate_transformed(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
     transformed: &transform::MirTransformed,
     work: &mut u64,
     budget: u64,
@@ -354,7 +354,7 @@ mod tests {
         )
         .with_control(separate::PassControl::new(cfg, 5_000, None));
 
-        let res = mir::separate(&env, &bases);
+        let res = mir::separate(&env, separate::BaseSlices::new(&bases));
         assert!(res.cuts.is_empty());
     }
 
@@ -404,7 +404,7 @@ mod tests {
             &col_sides,
             prob.validity(),
             None,
-            &bases,
+            separate::BaseSlices::new(&bases),
         );
         let cfg = settings::CutSettings::default();
         let env = separate::SeparationEnv::new(
@@ -415,7 +415,7 @@ mod tests {
         .with_control(separate::PassControl::new(cfg, 10_000, None))
         .with_derived_vubs(&derived);
 
-        let res = mir::separate(&env, &bases);
+        let res = mir::separate(&env, separate::BaseSlices::new(&bases));
         assert!(
             !res.cuts.is_empty(),
             "MIR must separate violated inequality via DerivedVubIndex even when Structure::vubs is empty"
@@ -489,7 +489,7 @@ mod tests {
         .with_control(separate::PassControl::new(cfg, 10_000, None))
         .with_certified(milp_model::policy::CertifiedMode::Vipr);
 
-        let res_vipr = mir::separate(&env_vipr, &bases);
+        let res_vipr = mir::separate(&env_vipr, separate::BaseSlices::new(&bases));
         assert!(
             !res_vipr.cuts.is_empty(),
             "MIR must fall through failed find_vub_row_premise on y_bad in VIPR mode and separate complemented VUB on y_good"
@@ -498,7 +498,7 @@ mod tests {
 
         // Outside VIPR mode, non-VIPR fallback admits VUB entries without row premises too.
         let env_std = env_vipr.with_certified(milp_model::policy::CertifiedMode::Off);
-        let res_std = mir::separate(&env_std, &bases);
+        let res_std = mir::separate(&env_std, separate::BaseSlices::new(&bases));
         assert!(!res_std.cuts.is_empty());
     }
 
@@ -555,7 +555,7 @@ mod tests {
                 separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
             )
             .with_control(separate::PassControl::new(cfg, 50_000, None));
-            let res = mir::separate(&env, &bases);
+            let res = mir::separate(&env, separate::BaseSlices::new(&bases));
             assert!(
                 !res.cuts.is_empty(),
                 "MIR must separate cleanly across n_vars={n_vars}"
@@ -563,7 +563,7 @@ mod tests {
 
             // Tight budget stops smoothly without exceeding budget uncontrollably.
             let tight_env = env.with_control(separate::PassControl::new(cfg, 100, None));
-            let tight_res = mir::separate(&tight_env, &bases);
+            let tight_res = mir::separate(&tight_env, separate::BaseSlices::new(&bases));
             assert!(tight_res.work > 0);
         }
     }
@@ -765,7 +765,7 @@ mod tests {
                     &col_sides,
                     prob.validity(),
                     None,
-                    &bases,
+                    separate::BaseSlices::new(&bases),
                 );
                 let cfg = settings::CutSettings::default();
                 let env = separate::SeparationEnv::new(
@@ -787,7 +787,7 @@ mod tests {
                 assert!(
                     super::transform::MirTransformed::from_base_with_mode(
                         &env,
-                        &bases,
+                        separate::BaseSlices::new(&bases),
                         main_base,
                         super::transform::PremiseMode::Exact,
                     )
@@ -795,7 +795,7 @@ mod tests {
                     "primary from_base_with_mode must stay unchanged and return None"
                 );
 
-                let res = mir::separate(&env, &bases);
+                let res = mir::separate(&env, separate::BaseSlices::new(&bases));
                 assert!(
                     !res.cuts.is_empty(),
                     "VLB rescue must separate cut for factor={factor_mag}, complemented={complemented}"
@@ -867,7 +867,7 @@ mod tests {
             &col_sides,
             prob.validity(),
             None,
-            &bases,
+            separate::BaseSlices::new(&bases),
         );
         let without_vlbs = crate::vub::DerivedVubIndex::default();
         let cfg = settings::CutSettings::default();
@@ -877,8 +877,14 @@ mod tests {
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         )
         .with_control(separate::PassControl::new(cfg, 10_000, None));
-        let res_with = mir::separate(&base_env.with_derived_vubs(&with_vlbs), &bases);
-        let res_without = mir::separate(&base_env.with_derived_vubs(&without_vlbs), &bases);
+        let res_with = mir::separate(
+            &base_env.with_derived_vubs(&with_vlbs),
+            separate::BaseSlices::new(&bases),
+        );
+        let res_without = mir::separate(
+            &base_env.with_derived_vubs(&without_vlbs),
+            separate::BaseSlices::new(&bases),
+        );
         assert_eq!(res_with.cuts, res_without.cuts);
         assert_eq!(res_with.work, res_without.work);
     }
@@ -918,7 +924,7 @@ mod tests {
         );
         let transformed = super::transform::MirTransformed::from_base_with_mode(
             &env,
-            std::slice::from_ref(&base),
+            separate::BaseSlices::new(std::slice::from_ref(&base)),
             &base,
             super::transform::PremiseMode::Exact,
         );

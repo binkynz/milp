@@ -20,7 +20,7 @@ fn join_local_binary_validity(
 
 pub(crate) fn lookup_remainder_sub(
     env: &super::SeparationEnv<'_>,
-    bases: &[super::BaseInequality],
+    bases: super::BaseSlices<'_>,
     col: column::Id,
     side: domain::Side,
 ) -> Option<exact::RemainderSub> {

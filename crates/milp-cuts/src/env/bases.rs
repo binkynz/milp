@@ -1,5 +1,7 @@
 //! Canonical exact base-inequality extraction and O(1) support lookup tables.
 
+use std::{iter, slice};
+
 use milp_core::problem::{self, column, constraint};
 use milp_core::space::validity;
 use milp_core::{domain, row_origin};
@@ -33,6 +35,67 @@ impl BaseInequality {
         }
     }
 }
+
+/// Borrowed view chaining two runs of base inequalities, iterated and indexed as `head` then
+/// `tail`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BaseSlices<'a> {
+    head: &'a [BaseInequality],
+    tail: &'a [BaseInequality],
+}
+
+impl<'a> BaseSlices<'a> {
+    /// Views a single run of base inequalities.
+    #[must_use]
+    pub const fn new(bases: &'a [BaseInequality]) -> Self {
+        Self::chained(bases, &[])
+    }
+
+    /// Views `head` followed by `tail`.
+    #[must_use]
+    pub const fn chained(head: &'a [BaseInequality], tail: &'a [BaseInequality]) -> Self {
+        Self { head, tail }
+    }
+
+    /// Number of base inequalities across both runs.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.head.len().saturating_add(self.tail.len())
+    }
+
+    /// Whether both runs are empty.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.head.is_empty() && self.tail.is_empty()
+    }
+
+    /// Returns the base inequality at `idx` in chained order.
+    #[must_use]
+    pub fn get(self, idx: usize) -> Option<&'a BaseInequality> {
+        match idx.checked_sub(self.head.len()) {
+            None => self.head.get(idx),
+            Some(tail_idx) => self.tail.get(tail_idx),
+        }
+    }
+
+    /// Iterates every base inequality in chained order.
+    pub fn iter(self) -> BaseIter<'a> {
+        self.head.iter().chain(self.tail)
+    }
+}
+
+impl<'a> IntoIterator for BaseSlices<'a> {
+    type Item = &'a BaseInequality;
+    type IntoIter = BaseIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Iterator over a [`BaseSlices`] view in chained order.
+pub type BaseIter<'a> =
+    iter::Chain<slice::Iter<'a, BaseInequality>, slice::Iter<'a, BaseInequality>>;
 
 /// Active cut metadata snapshot needed by higher-rank or tableau separators.
 #[non_exhaustive]
@@ -197,7 +260,7 @@ pub struct SupportBaseLookup<'a> {
 impl<'a> SupportBaseLookup<'a> {
     /// Builds an indexed lookup over `bases` sized to `constraint_count`.
     #[must_use]
-    pub fn new(constraint_count: usize, bases: &'a [BaseInequality]) -> Self {
+    pub fn new(constraint_count: usize, bases: BaseSlices<'a>) -> Self {
         let mut by_upper = vec![None; constraint_count];
         let mut by_lower = vec![None; constraint_count];
         for base in bases {
@@ -323,7 +386,33 @@ fn row_covers_members<T>(
 #[cfg(test)]
 mod tests {
     use milp_core::problem::column;
+    use milp_core::space::{node, validity};
     use milp_model::kernel::structure;
+
+    use crate::exact;
+
+    #[test]
+    fn base_slices_match_the_concatenated_run_for_every_split() {
+        let val = validity::Validity::below(node::NodeId::new(0, 0));
+        let owned: Vec<super::BaseInequality> = (0..5_i128)
+            .map(|k| {
+                let deriv = exact::Derivation::raw_exact(vec![(column::Id::new(0), 1)], k)
+                    .expect("derivation");
+                super::BaseInequality::new(deriv, Vec::new(), val)
+            })
+            .collect();
+        for split in 0..=owned.len() {
+            let (head, tail) = owned.split_at(split);
+            let view = super::BaseSlices::chained(head, tail);
+            assert_eq!(view.len(), owned.len());
+            assert!(view.iter().eq(owned.iter()), "split {split}");
+            for idx in 0..=owned.len() {
+                assert_eq!(view.get(idx), owned.get(idx), "split {split} idx {idx}");
+            }
+        }
+        assert!(super::BaseSlices::default().is_empty());
+        assert!(!super::BaseSlices::new(&owned).is_empty());
+    }
 
     #[test]
     fn row_coverage_matches_the_pairwise_scan_across_member_counts() {

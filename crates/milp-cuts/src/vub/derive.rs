@@ -66,7 +66,7 @@ impl DerivedVubIndex {
         col_sides: &[exact::BoundSides],
         scope_validity: validity::Validity,
         lineage: Option<&space_node::Lineage>,
-        bases: &[env::BaseInequality],
+        bases: env::BaseSlices<'_>,
     ) -> Self {
         let mut work = 0_u64;
         Self::from_bases_budgeted(
@@ -86,7 +86,7 @@ impl DerivedVubIndex {
         problem: &problem::Problem,
         col_sides: &[exact::BoundSides],
         scope: env::SeparationScope<'_>,
-        bases: &[env::BaseInequality],
+        bases: env::BaseSlices<'_>,
         meter: DerivedWorkMeter<'_>,
     ) -> Option<Self> {
         let mut table = structure::VubTable::new();
@@ -625,8 +625,13 @@ mod tests {
             .map(exact::BoundSides::from_linear_constraint)
             .collect();
         let bases = env::collect_base_inequalities(&prob, &row_sides, prob.validity());
-        let derived =
-            vub::DerivedVubIndex::from_bases(&prob, &col_sides, prob.validity(), None, &bases);
+        let derived = vub::DerivedVubIndex::from_bases(
+            &prob,
+            &col_sides,
+            prob.validity(),
+            None,
+            env::BaseSlices::new(&bases),
+        );
         let point = vec![0.4_f64, 5.0_f64];
         let sep_env = env::SeparationEnv::new(
             env::ModelContext::new(&prob, &st),
@@ -643,7 +648,8 @@ mod tests {
         assert_eq!(entry.factor, 5);
         assert_eq!(entry.offset, 10);
 
-        let (premises, _) = vub::find_vub_row_premise(&sep_env, &[], *entry).expect("premise");
+        let (premises, _) = vub::find_vub_row_premise(&sep_env, env::BaseSlices::default(), *entry)
+            .expect("premise");
         assert_eq!(premises.len(), 1);
     }
 
@@ -682,8 +688,13 @@ mod tests {
         let col_sides = exact::read_col_bound_sides(&prob);
         let row_sides = exact::read_row_bound_sides(&prob);
         let bases = env::collect_base_inequalities(&prob, &row_sides, prob.validity());
-        let mut derived =
-            vub::DerivedVubIndex::from_bases(&prob, &col_sides, prob.validity(), None, &bases);
+        let mut derived = vub::DerivedVubIndex::from_bases(
+            &prob,
+            &col_sides,
+            prob.validity(),
+            None,
+            env::BaseSlices::new(&bases),
+        );
 
         let mut st = structure::Structure::new();
         st.vubs.insert(structure::VubEntry {
@@ -736,7 +747,7 @@ mod tests {
             .find(|e| e.binary == y0)
             .copied()
             .expect("vub_x");
-        assert!(vub::find_vub_row_premise(&sep_env, &bases, vub_x).is_some());
+        assert!(vub::find_vub_row_premise(&sep_env, env::BaseSlices::new(&bases), vub_x).is_some());
         let vlb_x = *derived.vlb_table.entries_of(x).first().expect("vlb_x");
         assert!(sep_env.derived_vlb_premise(vlb_x).is_some());
     }
@@ -783,8 +794,13 @@ mod tests {
                 validity: prob.validity(),
             },
         ];
-        let derived =
-            vub::DerivedVubIndex::from_bases(&prob, &col_sides, prob.validity(), None, &bases);
+        let derived = vub::DerivedVubIndex::from_bases(
+            &prob,
+            &col_sides,
+            prob.validity(),
+            None,
+            env::BaseSlices::new(&bases),
+        );
 
         let vlb = *derived.vlb_table.entries_of(x).first().expect("vlb");
         let (vlb_rows, _) = derived.lookup_vlb(vlb).expect("vlb rows");

@@ -456,7 +456,9 @@ fn find_vub_substitution(
             continue;
         }
         let premise = match kind {
-            VarBoundKind::Vub => crate::vub::find_vub_row_premise(ctx.env, &[], *entry),
+            VarBoundKind::Vub => {
+                crate::vub::find_vub_row_premise(ctx.env, separate::BaseSlices::default(), *entry)
+            }
             VarBoundKind::Vlb => ctx.env.derived_vlb_premise(*entry),
         };
         let (row_premises, row_val) = match premise {
@@ -1035,7 +1037,7 @@ mod tests {
             &col_sides,
             prob.validity(),
             None,
-            &bases,
+            separate::BaseSlices::new(&bases),
         );
 
         let activities = BTreeMap::new();

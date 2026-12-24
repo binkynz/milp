@@ -606,7 +606,10 @@ mod tests {
         ));
 
         let run = || {
-            let mut lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
+            let mut lookup = separate::SupportBaseLookup::new(
+                prob.constraints().len(),
+                separate::BaseSlices::new(&bases),
+            );
             let mut work = 0_u64;
             let mut emitted = Vec::new();
             super::separate_gub_knapsack(
@@ -648,7 +651,10 @@ mod tests {
 
         // Edge: negative capacity emits nothing.
         let mut neg_cuts = Vec::new();
-        let mut lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
+        let mut lookup = separate::SupportBaseLookup::new(
+            prob.constraints().len(),
+            separate::BaseSlices::new(&bases),
+        );
         let mut work = 0_u64;
         super::separate_gub_knapsack(
             &env,
@@ -672,7 +678,10 @@ mod tests {
             None,
         ));
         let mut zero_cuts = Vec::new();
-        let mut lookup0 = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
+        let mut lookup0 = separate::SupportBaseLookup::new(
+            prob.constraints().len(),
+            separate::BaseSlices::new(&bases),
+        );
         let mut work0 = 0_u64;
         super::separate_gub_knapsack(
             &zero_env,
@@ -736,7 +745,7 @@ mod tests {
             ));
 
             let run = || {
-                let mut lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
+                let mut lookup = separate::SupportBaseLookup::new(prob.constraints().len(), separate::BaseSlices::new(&bases));
                 let mut work = 0_u64;
                 let mut out = Vec::new();
                 super::separate_gub_knapsack(

@@ -503,7 +503,10 @@ mod tests {
         };
         let mut cuts = Vec::new();
         let mut work = 0_u64;
-        let lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &[]);
+        let lookup = separate::SupportBaseLookup::new(
+            prob.constraints().len(),
+            separate::BaseSlices::default(),
+        );
         let vubs = relations::RelationMap::new();
         let mut ctx = implied::CliqueImpliedCtx {
             lookup: &lookup,

@@ -17,7 +17,7 @@ use milp_model::kernel::{cut, cut_proof as cp, structure};
 use milp_model::policy;
 
 pub use self::bases::{
-    ActiveCutSnapshot, BaseInequality, SupportBaseLookup, collect_base_inequalities,
+    ActiveCutSnapshot, BaseInequality, BaseSlices, SupportBaseLookup, collect_base_inequalities,
     collect_cut_bases,
 };
 use crate::{exact, settings, vub};
@@ -415,7 +415,7 @@ pub fn finalize_cut_with_fallback(
     deriv: &exact::Derivation,
     slot: cut::SeparatorSlot,
     env: &SeparationEnv<'_>,
-    bases: &[BaseInequality],
+    bases: BaseSlices<'_>,
     proof: cp::CutProof,
 ) -> Option<cut::Cut> {
     deriv.build_cut_with_fallback(
@@ -438,7 +438,7 @@ pub struct RepairContext<'a> {
     /// Column exact lower/upper bound sides used to relax tiny terms.
     pub bound_sides: &'a [exact::BoundSides],
     /// Pre-collected canonical base inequalities used for VUB/VLB remainder substitution.
-    pub bases: &'a [BaseInequality],
+    pub bases: BaseSlices<'a>,
     /// Maximum allowed coefficient dynamism after relaxation.
     pub max_dynamism: u128,
     /// Scope validity of the derivation.
@@ -527,7 +527,13 @@ pub(crate) fn finalize_repaired_uncertified(
         }
     }
     let repaired_proof = cp::CutProof::uncertified(validity);
-    finalize_cut_with_fallback(&repaired_deriv, slot, env, &[], repaired_proof)
+    finalize_cut_with_fallback(
+        &repaired_deriv,
+        slot,
+        env,
+        BaseSlices::default(),
+        repaired_proof,
+    )
 }
 
 /// Converts [`exact::Derivation`] into [`cut::Cut`] bounded by `max_dynamism`, using exact VUB/VLB
@@ -537,7 +543,7 @@ pub fn finalize_cut_bounded_dynamism_with_fallback(
     deriv: &exact::Derivation,
     slot: cut::SeparatorSlot,
     env: &SeparationEnv<'_>,
-    bases: &[BaseInequality],
+    bases: BaseSlices<'_>,
     proof: cp::CutProof,
     max_dynamism: u128,
 ) -> Option<cut::Cut> {
@@ -629,7 +635,7 @@ mod tests {
             &env,
             super::RepairContext {
                 bound_sides: &col_sides,
-                bases: &[],
+                bases: super::BaseSlices::default(),
                 max_dynamism: 100,
                 validity: prob.validity(),
                 row_premises: Vec::new(),
@@ -683,7 +689,7 @@ mod tests {
             &env,
             super::RepairContext {
                 bound_sides: &col_sides,
-                bases: &[],
+                bases: super::BaseSlices::default(),
                 max_dynamism: 100,
                 validity: prob.validity(),
                 row_premises: Vec::new(),
@@ -750,7 +756,7 @@ mod tests {
             &local_env,
             super::RepairContext {
                 bound_sides: &local_sides,
-                bases: &[],
+                bases: super::BaseSlices::default(),
                 max_dynamism: 100,
                 validity: prob.validity(),
                 row_premises: Vec::new(),
@@ -781,7 +787,7 @@ mod tests {
             &root_env,
             super::RepairContext {
                 bound_sides: &local_sides,
-                bases: &[],
+                bases: super::BaseSlices::default(),
                 max_dynamism: 100,
                 validity: prob.validity(),
                 row_premises: Vec::new(),
@@ -868,7 +874,7 @@ mod tests {
             &local_sides,
             local_val,
             Some(&lineage),
-            &bases,
+            super::BaseSlices::new(&bases),
         );
 
         let local_env = super::SeparationEnv::new(
@@ -880,15 +886,23 @@ mod tests {
         .with_derived_vubs(&derived);
 
         // Branch 1: VUB path joins local scope validity.
-        let vub_sub =
-            super::remainder::lookup_remainder_sub(&local_env, &[], x_free, domain::Side::Upper)
-                .expect("vub sub");
+        let vub_sub = super::remainder::lookup_remainder_sub(
+            &local_env,
+            super::BaseSlices::default(),
+            x_free,
+            domain::Side::Upper,
+        )
+        .expect("vub sub");
         assert_eq!(vub_sub.validity, local_val);
 
         // Branch 2: VLB path joins local scope validity.
-        let vlb_sub =
-            super::remainder::lookup_remainder_sub(&local_env, &[], x_free, domain::Side::Lower)
-                .expect("vlb sub");
+        let vlb_sub = super::remainder::lookup_remainder_sub(
+            &local_env,
+            super::BaseSlices::default(),
+            x_free,
+            domain::Side::Lower,
+        )
+        .expect("vlb sub");
         assert_eq!(vlb_sub.validity, local_val);
 
         // Branch 3: `bases` fallback joins local scope validity and skips sibling bases.
@@ -919,7 +933,7 @@ mod tests {
         };
         let fb_up = super::remainder::lookup_remainder_sub(
             &fallback_env,
-            &[sibling_base, global_base.clone()],
+            super::BaseSlices::new(&[sibling_base, global_base.clone()]),
             x_free,
             domain::Side::Upper,
         )
@@ -929,7 +943,7 @@ mod tests {
 
         let fb_lo = super::remainder::lookup_remainder_sub(
             &fallback_env,
-            &[global_vlb_base],
+            super::BaseSlices::new(&[global_vlb_base]),
             x_free,
             domain::Side::Lower,
         )
@@ -946,7 +960,7 @@ mod tests {
             &local_sides,
             root_level_val,
             None,
-            &bases,
+            super::BaseSlices::new(&bases),
         );
         let root_env = super::SeparationEnv::new(
             super::ModelContext::new(&prob, &st),
@@ -955,15 +969,25 @@ mod tests {
         )
         .with_derived_vubs(&root_derived);
         assert_eq!(
-            super::remainder::lookup_remainder_sub(&root_env, &[], x_free, domain::Side::Upper)
-                .expect("root vub sub")
-                .validity,
+            super::remainder::lookup_remainder_sub(
+                &root_env,
+                super::BaseSlices::default(),
+                x_free,
+                domain::Side::Upper
+            )
+            .expect("root vub sub")
+            .validity,
             root_level_val
         );
         assert_eq!(
-            super::remainder::lookup_remainder_sub(&root_env, &[], x_free, domain::Side::Lower)
-                .expect("root vlb sub")
-                .validity,
+            super::remainder::lookup_remainder_sub(
+                &root_env,
+                super::BaseSlices::default(),
+                x_free,
+                domain::Side::Lower
+            )
+            .expect("root vlb sub")
+            .validity,
             root_level_val
         );
         let root_fb_env = super::SeparationEnv::new(
@@ -974,7 +998,7 @@ mod tests {
         assert_eq!(
             super::remainder::lookup_remainder_sub(
                 &root_fb_env,
-                &[global_base],
+                super::BaseSlices::new(&[global_base]),
                 x_free,
                 domain::Side::Upper
             )

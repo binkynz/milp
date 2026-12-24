@@ -83,7 +83,7 @@ struct ActiveRows {
 #[must_use]
 pub fn separate(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
 ) -> separate::SeparationResult {
     if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
@@ -151,7 +151,7 @@ pub fn separate(
 
 fn collect_active_rows(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
 ) -> ActiveRows {
     let mut rows = Vec::new();
     let mut col_to_rows: BTreeMap<column::Id, Vec<usize>> = BTreeMap::new();
@@ -475,7 +475,7 @@ mod tests {
                 None,
             ));
 
-            let active = super::collect_active_rows(&env, &bases);
+            let active = super::collect_active_rows(&env, separate::BaseSlices::new(&bases));
             assert!(
                 !active.cancelled,
                 "row_len={row_len} should not be cancelled"
@@ -529,7 +529,7 @@ mod tests {
             64,
             None,
         ));
-        let active = super::collect_active_rows(&env, &bases);
+        let active = super::collect_active_rows(&env, separate::BaseSlices::new(&bases));
         assert!(active.rows.is_empty());
         assert!(active.work <= 64);
     }

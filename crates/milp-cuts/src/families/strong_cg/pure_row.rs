@@ -203,7 +203,7 @@ impl PureRow {
     pub(super) fn strengthen(
         &self,
         env: &separate::SeparationEnv<'_>,
-        bases: &[separate::BaseInequality],
+        bases: separate::BaseSlices<'_>,
         divisor: i128,
     ) -> Option<cut::Cut> {
         if divisor <= 1 {

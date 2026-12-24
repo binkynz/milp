@@ -489,8 +489,13 @@ pub(super) fn rationalize_and_strengthen(
         ],
     );
     let proof = cut_proof::CutProof::split(arms.joined_validity, split_proof);
-    let cut =
-        separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Cglp, env, &[], proof)?;
+    let cut = separate::finalize_cut_with_fallback(
+        &deriv,
+        cut::SeparatorSlot::Cglp,
+        env,
+        separate::BaseSlices::default(),
+        proof,
+    )?;
 
     let cfg = env.control.settings.cglp;
     if cut.support() > cfg.max_support.as_usize() {

@@ -57,7 +57,7 @@ struct ScreenedBase<'a> {
 #[must_use]
 pub fn separate(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
 ) -> separate::SeparationResult {
     if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
@@ -382,7 +382,7 @@ mod tests {
             scope,
         );
 
-        zerohalf::separate(&env, &bases).cuts
+        zerohalf::separate(&env, separate::BaseSlices::new(&bases)).cuts
     }
 
     #[test]
@@ -541,7 +541,7 @@ mod tests {
         )
         .with_control(separate::PassControl::new(cfg, 1_000_000, None));
 
-        let res = zerohalf::separate(&env, &bases);
+        let res = zerohalf::separate(&env, separate::BaseSlices::new(&bases));
         assert!(
             res.cuts.len() > 64,
             "expected > 64 cuts across 280 rows when zerohalf_max_rows = 512, got {}",
@@ -581,7 +581,7 @@ mod tests {
         )
         .with_certified(milp_model::policy::CertifiedMode::Vipr);
 
-        let res = zerohalf::separate(&env, &bases);
+        let res = zerohalf::separate(&env, separate::BaseSlices::new(&bases));
         let cut_obj = res.cuts.first().expect("expected zerohalf cut");
         assert_eq!(cut_obj.terms(), &[(x0, 1), (x1, 1)]);
         assert_eq!(cut_obj.upper(), 1);
@@ -726,7 +726,10 @@ mod tests {
         let mut cfg = settings::CutSettings::default();
         cfg.structural.max_base_len = policy::PositiveCount::const_new(2);
         for (budget, want) in [(1_000, 5), (5, 5), (2, 2), (1, 1)] {
-            let res = zerohalf::separate(&fx.env(cfg, budget, None), &fx.bases);
+            let res = zerohalf::separate(
+                &fx.env(cfg, budget, None),
+                separate::BaseSlices::new(&fx.bases),
+            );
             assert_eq!(res.work, want, "budget {budget}");
             assert_eq!(res.status, separate::SeparationStatus::Completed);
             assert!(res.cuts.is_empty());
@@ -737,7 +740,10 @@ mod tests {
     fn budget_spent_on_screening_charges_nothing_further() {
         let fx = forty_odd_rows();
         // Three terms per base: the tenth base spends the budget, and later stages add nothing.
-        let res = zerohalf::separate(&fx.env(Default::default(), 30, None), &fx.bases);
+        let res = zerohalf::separate(
+            &fx.env(Default::default(), 30, None),
+            separate::BaseSlices::new(&fx.bases),
+        );
         assert_eq!(res.work, 30);
         assert_eq!(res.status, separate::SeparationStatus::Completed);
         assert!(res.cuts.is_empty());

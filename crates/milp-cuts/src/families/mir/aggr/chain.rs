@@ -29,7 +29,7 @@ pub(super) enum RowTightness {
 }
 
 pub(super) struct ChainIndex<'a> {
-    pub(super) bases: &'a [separate::BaseInequality],
+    pub(super) bases: separate::BaseSlices<'a>,
     pub(super) eq_pairs: &'a [EqPair],
     pub(super) cont_occ: &'a BTreeMap<column::Id, Vec<ContOcc>>,
     pub(super) eq_tight: &'a [RowTightness],
@@ -74,7 +74,7 @@ pub(crate) struct ConservationChainResult {
 /// [`separate::BaseInequality`] rows.
 pub(crate) fn collect_conservation_chain_bases(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
     work: &mut u64,
     budget: u64,
 ) -> ConservationChainResult {

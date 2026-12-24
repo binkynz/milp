@@ -17,7 +17,7 @@ pub(super) struct EmitScratch {
 }
 
 pub(super) struct EmitContext<'a> {
-    pub(super) all_bases: &'a [separate::BaseInequality],
+    pub(super) all_bases: separate::BaseSlices<'a>,
     pub(super) usable_bases: &'a [&'a separate::BaseInequality],
     pub(super) shifts: &'a BTreeMap<column::Id, (exact::Shift, f64)>,
     pub(super) min_eff: f64,

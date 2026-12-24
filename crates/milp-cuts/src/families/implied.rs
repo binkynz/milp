@@ -30,7 +30,7 @@ const MAX_DYNAMISM: u128 = 1_000_000;
 #[must_use]
 pub fn separate(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
 ) -> separate::SeparationResult {
     if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
@@ -66,7 +66,7 @@ pub fn separate(
     let lookup = if has_support {
         separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases)
     } else {
-        separate::SupportBaseLookup::new(0, &[])
+        separate::SupportBaseLookup::new(0, separate::BaseSlices::default())
     };
     let build_budget = (env.control.budget / 2).max(1);
 
@@ -180,7 +180,13 @@ fn finalize_cut(
     min_eff: f64,
 ) -> Option<cut::Cut> {
     let slot = cut::SeparatorSlot::Implied;
-    let cut = separate::finalize_cut_with_fallback(deriv, slot, env, &[], proof)?;
+    let cut = separate::finalize_cut_with_fallback(
+        deriv,
+        slot,
+        env,
+        separate::BaseSlices::default(),
+        proof,
+    )?;
     let viol = cut.activity(env.relaxation.point) - (cut.upper() as f64);
     let is_kept = cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
         && viol.is_finite()
@@ -347,11 +353,14 @@ mod tests {
             separate::RelaxationState::new(&col_sides, &row_sides, &point),
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
-        let lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
+        let lookup = separate::SupportBaseLookup::new(
+            prob.constraints().len(),
+            separate::BaseSlices::new(&bases),
+        );
         let mut work_struct = 0_u64;
         let (vubs_struct, _) = implied::relations::collect_relations(
             &env_struct,
-            &[],
+            separate::BaseSlices::default(),
             &lookup,
             1_000,
             &mut work_struct,
@@ -364,7 +373,7 @@ mod tests {
             &col_sides,
             prob.validity(),
             None,
-            &bases,
+            separate::BaseSlices::new(&bases),
         );
         let env_derived = separate::SeparationEnv::new(
             separate::ModelContext::new(&prob, &empty_st),
@@ -375,7 +384,7 @@ mod tests {
         let mut work_derived = 0_u64;
         let (vubs_derived, _) = implied::relations::collect_relations(
             &env_derived,
-            &[],
+            separate::BaseSlices::default(),
             &lookup,
             1_000,
             &mut work_derived,
@@ -416,12 +425,12 @@ mod tests {
             separate::RelaxationState::new(&col_sides, &row_sides, &point),
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
-        let res_std = implied::separate(&env_std, &[]);
+        let res_std = implied::separate(&env_std, separate::BaseSlices::default());
         assert_eq!(res_std.cuts.len(), 1);
         assert_eq!(res_std.cuts.first().expect("one cut").upper(), 10);
 
         let env_vipr = env_std.with_certified(policy::CertifiedMode::Vipr);
-        let res_vipr = implied::separate(&env_vipr, &[]);
+        let res_vipr = implied::separate(&env_vipr, separate::BaseSlices::default());
         assert!(res_vipr.cuts.is_empty());
     }
 
@@ -494,7 +503,7 @@ mod tests {
             separate::RelaxationState::new(&col_sides, &row_sides, &point),
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
-        let res = implied::separate(&env, &bases);
+        let res = implied::separate(&env, separate::BaseSlices::new(&bases));
         assert!(
             res.cuts
                 .iter()
@@ -542,7 +551,10 @@ mod tests {
         let col_sides = exact::read_col_bound_sides(&prob);
         let row_sides = exact::read_row_bound_sides(&prob);
         let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-        let lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
+        let lookup = separate::SupportBaseLookup::new(
+            prob.constraints().len(),
+            separate::BaseSlices::new(&bases),
+        );
         let point = [0.4, 0.4, 0.2, 40.0, 40.0];
         let run = |budget| {
             let env = separate::SeparationEnv::new(
@@ -639,7 +651,7 @@ mod tests {
             separate::RelaxationState::new(&col_sides, &row_sides, &point),
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
-        let res = implied::separate(&env, &[]);
+        let res = implied::separate(&env, separate::BaseSlices::default());
         assert!(
             res.cuts.iter().any(|c| {
                 c.terms().iter().any(|&(col, _)| col == y_assign) && c.efficacy(&point) > 1e-4
@@ -711,7 +723,7 @@ mod tests {
             separate::RelaxationState::new(&col_sides, &row_sides, &point),
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
-        let res = implied::separate(&env, &bases);
+        let res = implied::separate(&env, separate::BaseSlices::new(&bases));
         assert!(
             res.cuts
                 .iter()
@@ -779,7 +791,7 @@ mod tests {
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         )
         .with_certified(policy::CertifiedMode::Vipr);
-        let res = implied::separate(&env, &bases);
+        let res = implied::separate(&env, separate::BaseSlices::new(&bases));
         let tight = res
             .cuts
             .iter()
@@ -860,7 +872,7 @@ mod tests {
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         )
         .with_certified(policy::CertifiedMode::Vipr);
-        let res = implied::separate(&env, &bases);
+        let res = implied::separate(&env, separate::BaseSlices::new(&bases));
         let split_cut = res
             .cuts
             .iter()
@@ -928,7 +940,7 @@ mod tests {
             separate::RelaxationState::new(&col_sides, &row_sides, &point),
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
-        let res = implied::separate(&env, &[]);
+        let res = implied::separate(&env, separate::BaseSlices::default());
         for c in &res.cuts {
             if let milp_model::kernel::cut_proof::ProofEvidence::Combined(comb) =
                 &c.proof().evidence

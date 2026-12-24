@@ -272,8 +272,13 @@ pub(super) fn build_triangle_clique_cut(
         validity,
         cp::CombinedProof::new(row_premises, col_premises, 2, cp::RoundMode::IntegerRounded),
     );
-    let cut_obj =
-        separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Clique, env, &[], proof)?;
+    let cut_obj = separate::finalize_cut_with_fallback(
+        &deriv,
+        cut::SeparatorSlot::Clique,
+        env,
+        separate::BaseSlices::default(),
+        proof,
+    )?;
 
     env.relaxation
         .is_separated_by(&cut_obj, min_eff)
@@ -337,8 +342,13 @@ pub(super) fn build_clique_cut(
             proof_spec.round_mode,
         ),
     );
-    let cut_obj =
-        separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Clique, env, &[], proof)?;
+    let cut_obj = separate::finalize_cut_with_fallback(
+        &deriv,
+        cut::SeparatorSlot::Clique,
+        env,
+        separate::BaseSlices::default(),
+        proof,
+    )?;
 
     env.relaxation
         .is_separated_by(&cut_obj, min_eff)
@@ -383,8 +393,13 @@ fn build_odd_cycle_cut(
         scope,
         cp::CombinedProof::new(row_premises, col_premises, 2, cp::RoundMode::IntegerRounded),
     );
-    let cut_obj =
-        separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Clique, env, &[], proof)?;
+    let cut_obj = separate::finalize_cut_with_fallback(
+        &deriv,
+        cut::SeparatorSlot::Clique,
+        env,
+        separate::BaseSlices::default(),
+        proof,
+    )?;
 
     env.relaxation
         .is_separated_by(&cut_obj, min_eff)

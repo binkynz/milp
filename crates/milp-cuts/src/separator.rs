@@ -365,7 +365,7 @@ pub struct SeparatorView<'a, 'env, 's, 'm> {
     /// Shared read-only model, relaxation, scope, and pass-control environment.
     pub env: &'a separate::SeparationEnv<'env>,
     /// Pre-collected canonical base inequalities routed to this separator family.
-    pub bases: &'a [separate::BaseInequality],
+    pub bases: separate::BaseSlices<'a>,
     /// Optional live LP session and row mapping (used by [`ablation::CutFamily::Gomory`]).
     pub tableau: Option<&'a mut round::TableauInput<'s, 'm>>,
 }
@@ -375,7 +375,7 @@ impl<'a, 'env, 's, 'm> SeparatorView<'a, 'env, 's, 'm> {
     #[must_use]
     pub const fn new(
         env: &'a separate::SeparationEnv<'env>,
-        bases: &'a [separate::BaseInequality],
+        bases: separate::BaseSlices<'a>,
     ) -> Self {
         Self {
             env,

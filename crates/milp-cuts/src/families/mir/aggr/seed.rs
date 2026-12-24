@@ -11,7 +11,7 @@ use crate::env as separate;
 pub(super) fn aggregate_seed(
     env: &separate::SeparationEnv<'_>,
     seed: &separate::BaseInequality,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
     index: &BTreeMap<column::Id, super::PartnerBuckets>,
     work: &mut u64,
     seed_deadline: u64,

@@ -108,7 +108,7 @@ impl BaseTransformOutcome {
 impl MirTransformed {
     pub(super) fn from_base_outcome(
         env: &separate::SeparationEnv<'_>,
-        bases: &[separate::BaseInequality],
+        bases: separate::BaseSlices<'_>,
         base: &separate::BaseInequality,
     ) -> BaseTransformOutcome {
         Self::from_base_with_mode_inner(env, bases, base, PremiseMode::Exact, VlbUsage::Disabled)
@@ -116,7 +116,7 @@ impl MirTransformed {
 
     pub(super) fn from_base_with_vlb(
         env: &separate::SeparationEnv<'_>,
-        bases: &[separate::BaseInequality],
+        bases: separate::BaseSlices<'_>,
         base: &separate::BaseInequality,
     ) -> Option<Self> {
         Self::from_base_with_mode_inner(env, bases, base, PremiseMode::Exact, VlbUsage::Fallback)
@@ -125,7 +125,7 @@ impl MirTransformed {
 
     pub(super) fn from_base_with_mode(
         env: &separate::SeparationEnv<'_>,
-        bases: &[separate::BaseInequality],
+        bases: separate::BaseSlices<'_>,
         base: &separate::BaseInequality,
         mode: PremiseMode,
     ) -> Option<Self> {
@@ -135,7 +135,7 @@ impl MirTransformed {
 
     fn from_base_with_mode_inner(
         env: &separate::SeparationEnv<'_>,
-        bases: &[separate::BaseInequality],
+        bases: separate::BaseSlices<'_>,
         base: &separate::BaseInequality,
         mode: PremiseMode,
         vlb_usage: VlbUsage,
@@ -457,7 +457,7 @@ impl MirTransformed {
     pub(super) fn round(
         &self,
         env: &separate::SeparationEnv<'_>,
-        bases: &[separate::BaseInequality],
+        bases: separate::BaseSlices<'_>,
         divisor: i128,
         work: &mut u64,
     ) -> Option<cut::Cut> {
@@ -667,12 +667,15 @@ mod tests {
                 .with_lineage(Some(&lineage)),
         );
         let base = bases.first().expect("r0 base");
-        let transformed = super::MirTransformed::from_base_outcome(&env, &bases, base);
+        let transformed =
+            super::MirTransformed::from_base_outcome(&env, separate::BaseSlices::new(&bases), base);
         let super::BaseTransformOutcome::Transformed(tr) = transformed else {
             panic!("expected transformed base");
         };
         let mut work = 0_u64;
-        let cut = tr.round(&env, &bases, 3, &mut work).expect("MIR cut");
+        let cut = tr
+            .round(&env, separate::BaseSlices::new(&bases), 3, &mut work)
+            .expect("MIR cut");
         assert_eq!(cut.terms(), &[(x, 1)]);
         assert_eq!(cut.upper(), 2);
         let cut_proof::ProofEvidence::Combined(comb) = &cut.proof().evidence else {

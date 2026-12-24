@@ -144,7 +144,7 @@ pub(in crate::control::round) fn collect_conservation_bases(
     cons_presence: &mut Option<scheduler::ConservationPresence>,
     clock: &mut clock::DetClock,
     work_spent: &mut u64,
-) -> Option<Vec<separate::BaseInequality>> {
+) -> Vec<separate::BaseInequality> {
     let ConservationConfig {
         eff_families,
         has_non_binary_unfixed,
@@ -178,7 +178,7 @@ pub(in crate::control::round) fn collect_conservation_bases(
             let mut cons_ops = 0_u64;
             let cons_res = mir_aggr::chain::collect_conservation_chain_bases(
                 &cons_env,
-                bases,
+                separate::BaseSlices::new(bases),
                 &mut cons_ops,
                 cons_op_budget,
             );
@@ -191,26 +191,22 @@ pub(in crate::control::round) fn collect_conservation_bases(
                 cons_ops,
                 work_spent,
             );
-            let out = (!cons_res.bases.is_empty()).then(|| {
-                let copy_ops = prep::base_copy_ops(bases).max(1);
+            if !cons_res.bases.is_empty() {
+                // Row-based families walk every shared base again behind the chains.
+                let sweep_ops = prep::base_copy_ops(bases).max(1);
                 prep::charge_round_work(
                     cons_frame.clock_mut(),
                     clock::CounterFamily::Scan,
-                    copy_ops,
+                    sweep_ops,
                     work_spent,
                 );
-                let mut combined =
-                    Vec::with_capacity(cons_res.bases.len().saturating_add(bases.len()));
-                combined.extend(cons_res.bases);
-                combined.extend(bases.iter().cloned());
-                combined
-            });
+            }
             let _ = cons_frame.finish();
-            out
+            cons_res.bases
         } else {
-            None
+            Vec::new()
         }
     } else {
-        None
+        Vec::new()
     }
 }

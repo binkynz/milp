@@ -746,7 +746,7 @@ fn gomory_tableau_vlb_substitution_ladder() {
                         &col_sides,
                         prob.validity(),
                         None,
-                        &bases,
+                        milp_cuts::env::BaseSlices::new(&bases),
                     );
                     let y_pt = if complemented { 1.0_f64 } else { 0.0_f64 };
                     let point = [y_pt, 1.0_f64, 1.5_f64];
@@ -872,7 +872,7 @@ fn gomory_tableau_vlb_substitution_ladder() {
                         &col_sides,
                         prob.validity(),
                         None,
-                        &bases,
+                        milp_cuts::env::BaseSlices::new(&bases),
                     );
                     let y_pt = if complemented { 1.0_f64 } else { 0.0_f64 };
                     let point = [y_pt, 1.0_f64, 1.5_f64];
@@ -1072,7 +1072,7 @@ fn mir_vlb_skips_unproven_vlb_in_vipr_and_certifies_rescued_cut() {
                 &vcs,
                 vprob.validity(),
                 None,
-                &vbases,
+                milp_cuts::env::BaseSlices::new(&vbases),
             );
             let venv = separate::SeparationEnv::new(
                 separate::ModelContext::new(&vprob, &vst),

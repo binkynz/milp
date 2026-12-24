@@ -42,7 +42,7 @@ pub(super) type RelationMap = BTreeMap<column::Id, Vec<VarBoundRelation>>;
 
 pub(super) fn collect_relations(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
     lookup: &separate::SupportBaseLookup<'_>,
     build_budget: u64,
     work: &mut u64,
@@ -446,8 +446,13 @@ mod tests {
         let col_sides = exact::read_col_bound_sides(&prob);
         let row_sides = Vec::new();
         let point = [0.5_f64, 50.0_f64];
-        let mut derived =
-            crate::vub::DerivedVubIndex::from_bases(&prob, &col_sides, prob.validity(), None, &[]);
+        let mut derived = crate::vub::DerivedVubIndex::from_bases(
+            &prob,
+            &col_sides,
+            prob.validity(),
+            None,
+            separate::BaseSlices::default(),
+        );
         derived.vlb_table.insert(structure::VubEntry {
             variable: x,
             binary: y,
@@ -461,9 +466,15 @@ mod tests {
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         )
         .with_derived_vubs(&derived);
-        let lookup = separate::SupportBaseLookup::new(0, &[]);
+        let lookup = separate::SupportBaseLookup::new(0, separate::BaseSlices::default());
         let mut work = 0_u64;
-        let (vubs, vlbs) = super::collect_relations(&env, &[], &lookup, 100, &mut work);
+        let (vubs, vlbs) = super::collect_relations(
+            &env,
+            separate::BaseSlices::default(),
+            &lookup,
+            100,
+            &mut work,
+        );
         assert!(vubs.is_empty(), "overflowing VUB must be skipped");
         assert!(vlbs.is_empty(), "overflowing VLB must be skipped");
     }

@@ -113,7 +113,7 @@ impl SuperadditiveLifting {
 #[must_use]
 pub fn separate(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
 ) -> separate::SeparationResult {
     if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
@@ -407,8 +407,13 @@ fn separate_cover(
             cut_proof::RoundMode::Exact,
         ),
     );
-    let cut =
-        separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Flow, env, &[], proof)?;
+    let cut = separate::finalize_cut_with_fallback(
+        &deriv,
+        cut::SeparatorSlot::Flow,
+        env,
+        separate::BaseSlices::default(),
+        proof,
+    )?;
     let dyn_ok = cut.dynamism().is_some_and(|d| d <= max_dyn);
 
     (dyn_ok && env.relaxation.is_separated_by(&cut, min_eff)).then_some(cut)
@@ -667,7 +672,7 @@ mod tests {
         )
         .with_control(separate::PassControl::new(cfg, 10_000, None));
 
-        let res = flow::separate(&env, &bases);
+        let res = flow::separate(&env, separate::BaseSlices::new(&bases));
         assert!(
             !res.cuts.is_empty(),
             "2-arc continuous flow constraint x0+x1<=5 must emit lifted flow cover cut"
@@ -819,9 +824,9 @@ mod tests {
                 None,
             ));
 
-            let res = flow::separate(&env, &bases);
+            let res = flow::separate(&env, separate::BaseSlices::new(&bases));
             assert!(res.work > 0, "flow separation must charge DetClock work");
-            let res_repeat = flow::separate(&env, &bases);
+            let res_repeat = flow::separate(&env, separate::BaseSlices::new(&bases));
             assert_eq!(res, res_repeat, "flow separation must be deterministic");
 
             // At least when u0 - l0 == 1 (x0=2, x1=2, x2=u0+1), the lifted cut x0+x1+x2-2y0-2y1-2y2 <= 3+u0
@@ -894,7 +899,7 @@ mod tests {
 
             // Also verify budget exhaustion halts deterministically and accounts partial work.
             env.control.budget = 1;
-            let budgeted = flow::separate(&env, &bases);
+            let budgeted = flow::separate(&env, separate::BaseSlices::new(&bases));
             assert!(budgeted.work >= 1);
         }
     }
@@ -971,7 +976,7 @@ mod tests {
             None,
         ));
 
-        let res = flow::separate(&env, &bases);
+        let res = flow::separate(&env, separate::BaseSlices::new(&bases));
         assert!(
             !res.cuts.is_empty(),
             "zero-polarity offset_gap > 0 VUB with outflow must emit violated flow cut"

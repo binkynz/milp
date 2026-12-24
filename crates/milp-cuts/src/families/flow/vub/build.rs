@@ -14,7 +14,7 @@ type RawBoundMap = BTreeMap<(column::Id, structure::BinaryLiteral), super::VarBo
 impl super::VarBoundsIndex {
     pub(super) fn build_inner(
         env: &separate::SeparationEnv<'_>,
-        bases: &[separate::BaseInequality],
+        bases: separate::BaseSlices<'_>,
         work: &mut u64,
     ) -> Option<Self> {
         let mut raw: RawBoundMap = BTreeMap::new();
@@ -225,7 +225,7 @@ impl super::VarBoundsIndex {
 fn index_implication_edge<'a>(
     edge: &structure::ImplicationEdge,
     env: &separate::SeparationEnv<'_>,
-    bases: &'a [separate::BaseInequality],
+    bases: separate::BaseSlices<'a>,
     is_vipr: bool,
     base_lookup: &mut Option<separate::SupportBaseLookup<'a>>,
     cols_buf: &mut Vec<(cut_proof::ColumnPremise, i128)>,

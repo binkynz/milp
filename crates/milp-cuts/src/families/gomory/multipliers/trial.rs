@@ -403,7 +403,7 @@ pub(super) fn search_best_k_cut(
             &deriv,
             cut::SeparatorSlot::Gomory,
             ctx.env,
-            &[],
+            separate::BaseSlices::default(),
             proof.clone(),
         );
         if cut_opt
@@ -418,7 +418,7 @@ pub(super) fn search_best_k_cut(
                     ctx.env,
                     separate::RepairContext {
                         bound_sides: inp.bound_sides,
-                        bases: &[],
+                        bases: separate::BaseSlices::default(),
                         max_dynamism: ctx.limits.max_range,
                         validity: inp.joined_validity,
                         row_premises: local_row_premises,
@@ -463,7 +463,7 @@ pub(super) fn search_best_k_cut(
                 &deriv,
                 cut::SeparatorSlot::Gomory,
                 ctx.env,
-                &[],
+                separate::BaseSlices::default(),
                 proof,
                 ctx.limits.max_range,
             );

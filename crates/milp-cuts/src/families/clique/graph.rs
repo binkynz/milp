@@ -35,7 +35,7 @@ pub(super) struct ConflictAdj {
 impl ConflictAdj {
     pub(super) fn from_structure_and_bases(
         env: &separate::SeparationEnv<'_>,
-        bases: &[separate::BaseInequality],
+        bases: separate::BaseSlices<'_>,
         work: &mut u64,
     ) -> Option<Self> {
         let mut out = Self::default();

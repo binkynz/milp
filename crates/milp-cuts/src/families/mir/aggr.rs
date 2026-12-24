@@ -53,7 +53,7 @@ pub(super) struct PartnerBuckets {
 
 pub(super) fn collect_aggregated_bases(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
     work: &mut u64,
 ) -> Vec<separate::BaseInequality> {
     let mut index: BTreeMap<column::Id, PartnerBuckets> = BTreeMap::new();
@@ -173,7 +173,7 @@ pub(super) fn collect_aggregated_bases(
 
 pub(super) fn score_aggregated_candidate(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    bases: separate::BaseSlices<'_>,
     cand: &separate::BaseInequality,
     work: &mut u64,
     budget: u64,
@@ -453,7 +453,8 @@ mod tests {
         .with_control(separate::PassControl::new(cut_settings, 10_000, None));
 
         let mut work = 0_u64;
-        let _ = mir_aggr::collect_aggregated_bases(&env, &bases, &mut work);
+        let _ =
+            mir_aggr::collect_aggregated_bases(&env, separate::BaseSlices::new(&bases), &mut work);
         assert!(work > bases.len() as u64);
     }
 
@@ -510,7 +511,8 @@ mod tests {
         )
         .with_control(separate::PassControl::new(cut_settings, 50_000, None));
         let mut work = 0_u64;
-        let agg = mir_aggr::collect_aggregated_bases(&env, &bases, &mut work);
+        let agg =
+            mir_aggr::collect_aggregated_bases(&env, separate::BaseSlices::new(&bases), &mut work);
         assert!(!agg.is_empty());
         assert!(work <= 50_000);
     }
@@ -582,9 +584,13 @@ mod tests {
             .with_control(separate::PassControl::new(cut_settings, 50_000, None));
 
             let mut work = 0_u64;
-            let cons =
-                mir_aggr::chain::collect_conservation_chain_bases(&env, &bases, &mut work, 50_000)
-                    .bases;
+            let cons = mir_aggr::chain::collect_conservation_chain_bases(
+                &env,
+                separate::BaseSlices::new(&bases),
+                &mut work,
+                50_000,
+            )
+            .bases;
             assert!(
                 !cons.is_empty(),
                 "K={k}: expected telescoped pure-integer knapsack base"
@@ -600,8 +606,12 @@ mod tests {
 
             // Tiny budget bounds cleanly without blowup.
             let mut tight_work = 0_u64;
-            let _ =
-                mir_aggr::chain::collect_conservation_chain_bases(&env, &bases, &mut tight_work, 2);
+            let _ = mir_aggr::chain::collect_conservation_chain_bases(
+                &env,
+                separate::BaseSlices::new(&bases),
+                &mut tight_work,
+                2,
+            );
             assert!(tight_work <= 3);
 
             // CutRound feeds telescoped knapsack into Knapsack/Mir/StrongCg and emits pure-integer cut.
@@ -687,9 +697,13 @@ mod tests {
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
         let mut work = 0_u64;
-        let closed =
-            mir_aggr::chain::collect_conservation_chain_bases(&env, &bases, &mut work, 10_000)
-                .bases;
+        let closed = mir_aggr::chain::collect_conservation_chain_bases(
+            &env,
+            separate::BaseSlices::new(&bases),
+            &mut work,
+            10_000,
+        )
+        .bases;
         assert!(
             closed.iter().any(|base| {
                 base.derivation.upper() == 1
@@ -742,9 +756,13 @@ mod tests {
             separate::SeparationScope::root(prob3.validity(), objective::LevelId::new(0)),
         );
         let mut work3 = 0_u64;
-        let blocked =
-            mir_aggr::chain::collect_conservation_chain_bases(&env3, &bases3, &mut work3, 10_000)
-                .bases;
+        let blocked = mir_aggr::chain::collect_conservation_chain_bases(
+            &env3,
+            separate::BaseSlices::new(&bases3),
+            &mut work3,
+            10_000,
+        )
+        .bases;
         assert!(
             blocked.is_empty(),
             "degree-3 linking continuous variable must not telescope: {blocked:?}"
