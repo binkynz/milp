@@ -24,7 +24,7 @@ mod outcome;
 
 use thiserror::Error;
 
-use milp_core::{clock, domain, raw, scale as core_scale};
+use milp_core::{clock, domain, invariant, raw, scale as core_scale};
 use milp_exact::number;
 use milp_simplex::{session as simplex_session, solve as simplex_solve};
 
@@ -285,12 +285,39 @@ pub enum LpError {
     /// Coefficient, bound, or arithmetic value overflowed exact engine limits.
     #[error("LP coordinate or coefficient exceeds exact solver bounds")]
     Overflow,
-    /// Simplex model builder, snapshot, or solve call returned an error.
+    /// Simplex model builder, snapshot, or session edit refused its input.
     #[error("simplex engine error: {detail}")]
     Simplex {
         /// Diagnostic description.
         detail: String,
     },
+    /// Internal invariant of the simplex engine or of the exact LP layer over it failed.
+    ///
+    /// Numerical trouble never ends here: it leaves a solve unsolved. The session's iterate is
+    /// unspecified afterwards.
+    #[error(transparent)]
+    Invariant(#[from] invariant::Error),
+}
+
+impl LpError {
+    /// Returns the broken internal invariant behind this error, or `None` when the input was
+    /// refused.
+    #[must_use]
+    pub const fn engine_fault(&self) -> Option<invariant::Error> {
+        match self {
+            Self::Invariant(fault) => Some(*fault),
+            _ => None,
+        }
+    }
+}
+
+/// Turns a refusal the caller has a fallback for into `None`, leaving engine faults as errors.
+pub(crate) fn recoverable<T>(res: Result<T, LpError>) -> Result<Option<T>, LpError> {
+    match res {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.engine_fault().is_some() => Err(err),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Scaled-space linear row stored in the exact LP mirror.
@@ -375,25 +402,66 @@ pub(crate) fn map_simplex_build_err(err: milp_simplex::model::builder::Error) ->
 }
 
 pub(crate) fn map_simplex_solve_err(err: simplex_solve::Error) -> LpError {
-    LpError::Simplex {
-        detail: err.to_string(),
+    match err {
+        simplex_solve::Error::Invariant(fault) => map_simplex_invariant_err(fault),
+        other => LpError::Simplex {
+            detail: other.to_string(),
+        },
     }
 }
 
 pub(crate) fn map_simplex_snapshot_err(err: simplex_session::snapshot::Error) -> LpError {
-    LpError::Simplex {
-        detail: err.to_string(),
+    match err {
+        simplex_session::snapshot::Error::Invariant(fault) => map_simplex_invariant_err(fault),
+        other => LpError::Simplex {
+            detail: other.to_string(),
+        },
     }
 }
 
-pub(crate) fn map_simplex_invariant_err(err: simplex_session::InvariantError) -> LpError {
-    LpError::Simplex {
-        detail: err.to_string(),
-    }
+pub(crate) fn map_simplex_invariant_err(fault: simplex_session::InvariantError) -> LpError {
+    LpError::Invariant(fault.into())
 }
 
-pub(crate) fn map_engine_invariant_err(err: milp_core::invariant::Error) -> LpError {
-    LpError::Simplex {
-        detail: err.to_string(),
+#[cfg(test)]
+mod tests {
+    use milp_core::invariant;
+    use milp_simplex::model::builder;
+    use milp_simplex::session::{self as simplex_session, rowset, snapshot};
+    use milp_simplex::solve as simplex_solve;
+
+    // The one engine fault an outside crate can raise on demand.
+    fn engine_fault() -> simplex_session::InvariantError {
+        match rowset::Error::from(builder::Error::NoObjective) {
+            rowset::Error::Invariant(fault) => fault,
+            other => panic!("expected an engine fault, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn engine_faults_keep_their_site_and_origin_through_every_mapping() {
+        let fault = engine_fault();
+        for err in [
+            crate::map_simplex_invariant_err(fault),
+            crate::map_simplex_solve_err(simplex_solve::Error::Invariant(fault)),
+            crate::map_simplex_snapshot_err(snapshot::Error::Invariant(fault)),
+            crate::session::map_simplex_append_err(rowset::Error::Invariant(fault)),
+        ] {
+            let kept = err.engine_fault().expect("typed payload");
+            assert_eq!(kept.at(), fault.at());
+            assert_eq!(kept.origin(), invariant::Origin::Engine);
+            assert_eq!(err.to_string(), fault.to_string());
+        }
+    }
+
+    #[test]
+    fn only_refusals_are_recoverable() {
+        let refused = crate::map_simplex_snapshot_err(snapshot::Error::Foreign);
+        assert_eq!(refused.engine_fault(), None);
+        assert_eq!(crate::recoverable::<()>(Err(refused)), Ok(None));
+        assert_eq!(crate::recoverable(Ok(7)), Ok(Some(7)));
+
+        let fault = crate::map_simplex_invariant_err(engine_fault());
+        assert_eq!(crate::recoverable::<()>(Err(fault.clone())), Err(fault));
     }
 }

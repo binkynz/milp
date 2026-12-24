@@ -2,7 +2,7 @@
 
 use num_traits::ToPrimitive as _;
 
-use milp_core::{clock, scale as core_scale};
+use milp_core::{clock, invariant, scale as core_scale};
 use milp_exact::number;
 use milp_simplex::{
     bound as simplex_bound, policy as simplex_policy, session as simplex_session,
@@ -174,8 +174,7 @@ impl super::ExactLpSession {
                                     ray_b,
                                     cancel,
                                     clk,
-                                )
-                                .map_err(crate::map_engine_invariant_err)?;
+                                )?;
                                 self.pivots_offset = self.pivots_offset.saturating_add(rec_pivots);
                                 call_budget.record_pivots(rec_pivots);
                                 match verdict {
@@ -289,8 +288,7 @@ impl super::ExactLpSession {
                     let mirror = self.model.as_view();
                     let ray_start = clk.spent_sub_ticks();
                     let (ray, rec_pivots) =
-                        recession::ray(&mirror, (self.policy, &execution), ray_b, cancel, clk)
-                            .map_err(crate::map_engine_invariant_err)?;
+                        recession::ray(&mirror, (self.policy, &execution), ray_b, cancel, clk)?;
                     self.pivots_offset = self.pivots_offset.saturating_add(rec_pivots);
                     call_budget.record_pivots(rec_pivots);
                     call_budget.record_work(clk.spent_sub_ticks().saturating_sub(ray_start));
@@ -427,9 +425,7 @@ impl super::ExactLpSession {
             let st = basis_snap
                 .status(sid)
                 .map(crate::BasisStatus::from_simplex)
-                .ok_or_else(|| crate::LpError::Simplex {
-                    detail: "basis snapshot missing structural column status".to_owned(),
-                })?;
+                .ok_or_else(|| invariant::Error::engine(&"solve::column_status"))?;
             basis.push(st);
         }
 

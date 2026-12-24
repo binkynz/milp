@@ -566,6 +566,15 @@ fn next_stamp(stamp: &mut u32, seen: &mut [u32]) -> u32 {
     *stamp
 }
 
+pub(crate) fn map_simplex_append_err(err: simplex_session::rowset::Error) -> crate::LpError {
+    match err {
+        simplex_session::rowset::Error::Invariant(fault) => crate::map_simplex_invariant_err(fault),
+        other => crate::LpError::Simplex {
+            detail: other.to_string(),
+        },
+    }
+}
+
 fn out_of_range_var_err(idx: usize) -> crate::LpError {
     match u32::try_from(idx) {
         Ok(raw_slot) => crate::LpError::UnknownVar(crate::Var::from_slot(raw_slot)),

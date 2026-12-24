@@ -350,9 +350,7 @@ pub(super) fn append_rational_row(
     let st = simplex_terms(&row.terms, model.col_ids())?;
     let rid = session
         .append_row(st, range)
-        .map_err(|e| crate::LpError::Simplex {
-            detail: e.to_string(),
-        })?;
+        .map_err(super::map_simplex_append_err)?;
     model.rows.push(row);
     model.row_ids.push(Some(rid));
 
@@ -376,11 +374,14 @@ pub(super) fn replace_objective(
     }
     let next_obj = scale::scale_objective(sense, &mapped, constant, model.col_scales())?;
     let st = simplex_terms(&next_obj.terms, model.col_ids())?;
-    session
-        .replace_objective(st)
-        .map_err(|e| crate::LpError::Simplex {
-            detail: e.to_string(),
-        })?;
+    session.replace_objective(st).map_err(|e| match e {
+        simplex_model::objective::Error::Invariant(fault) => {
+            crate::map_simplex_invariant_err(fault)
+        }
+        other => crate::LpError::Simplex {
+            detail: other.to_string(),
+        },
+    })?;
     model.objective = next_obj;
 
     Ok(())

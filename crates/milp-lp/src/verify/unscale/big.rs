@@ -2,6 +2,7 @@
 
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
+use milp_core::invariant;
 use milp_exact::{number, rational};
 
 use super::single_dual;
@@ -36,9 +37,7 @@ pub(super) fn unscale_big_primal_and_obj(
         x_den,
     } = primal;
     if !x_den.is_positive() {
-        return Err(crate::LpError::Simplex {
-            detail: "exact primal denominator was non-positive".to_owned(),
-        });
+        return Err(invariant::Error::engine(&"unscale::primal_denominator").into());
     }
     let sequential_basic = col_to_basic
         .iter()
@@ -70,14 +69,13 @@ pub(super) fn unscale_big_primal_and_obj(
             primals.push(x);
         } else {
             let x_num = match &mut x_b_iter {
-                Some(iter) => iter.next().ok_or_else(|| crate::LpError::Simplex {
-                    detail: "missing basic primal coordinate".to_owned(),
-                })?,
-                None => x_b_ref.get(b_slot as usize).cloned().ok_or_else(|| {
-                    crate::LpError::Simplex {
-                        detail: "missing basic primal coordinate".to_owned(),
-                    }
-                })?,
+                Some(iter) => iter
+                    .next()
+                    .ok_or_else(|| invariant::Error::engine(&"unscale::basic_primal"))?,
+                None => x_b_ref
+                    .get(b_slot as usize)
+                    .cloned()
+                    .ok_or_else(|| invariant::Error::engine(&"unscale::basic_primal"))?,
             };
             let val = if x_num.is_zero() {
                 number::Rational::zero()

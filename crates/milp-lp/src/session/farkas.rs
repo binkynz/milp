@@ -1,5 +1,6 @@
 //! Infeasibility proofs restated against declared row sides for [`super::ExactLpSession`].
 
+use milp_core::invariant;
 use milp_exact::number;
 use milp_simplex::{
     bound as simplex_bound, cert as simplex_cert, model as simplex_model,
@@ -28,17 +29,17 @@ impl super::ExactLpSession {
             let slot = row_ids
                 .iter()
                 .position(|opt| *opt == Some(srow))
-                .ok_or_else(|| broken_proof("names an unknown row"))?;
+                .ok_or_else(|| invariant::Error::engine(&"farkas::unknown_row"))?;
             let row = self
                 .model
                 .rows()
                 .get(slot)
-                .ok_or_else(|| broken_proof("names an unknown row"))?;
+                .ok_or_else(|| invariant::Error::engine(&"farkas::unknown_row"))?;
             let (Some(range), Some(sides)) = (
                 row.range,
                 proved_on.bounds(simplex_bound::Target::Row(srow)),
             ) else {
-                return Err(broken_proof("names an unbounded row"));
+                return Err(invariant::Error::engine(&"farkas::unbounded_row").into());
             };
             let sign = sign_of(&mult);
             if !mult.is_zero()
@@ -84,13 +85,13 @@ impl super::ExactLpSession {
                 .model
                 .rows()
                 .get(*slot)
-                .ok_or_else(|| broken_proof("names an unknown row"))?;
+                .ok_or_else(|| invariant::Error::engine(&"farkas::unknown_row"))?;
             let (lower, upper) = row.range.map_or((None, None), |range| range.bounds());
             margin += priced(mult, (lower, upper))?;
             for &(col, coeff) in &row.terms {
                 let dst = residual
                     .get_mut(col)
-                    .ok_or_else(|| broken_proof("names an unknown column"))?;
+                    .ok_or_else(|| invariant::Error::engine(&"farkas::unknown_column"))?;
                 *dst = &*dst - &(mult * &number::Rational::from(i128::from(coeff)));
             }
         }
@@ -100,7 +101,7 @@ impl super::ExactLpSession {
             }
         }
         if !margin.is_positive() {
-            return Err(broken_proof("has no positive margin"));
+            return Err(invariant::Error::engine(&"farkas::margin").into());
         }
 
         Ok(margin)
@@ -115,7 +116,7 @@ fn priced(
     let side = if value.is_positive() { lower } else { upper };
 
     side.map(|side| value * &number::Rational::from(i128::from(side)))
-        .ok_or_else(|| broken_proof("prices an open side"))
+        .ok_or_else(|| invariant::Error::engine(&"farkas::open_side").into())
 }
 
 fn sign_of(value: &number::Rational) -> verify::SignClass {
@@ -125,11 +126,5 @@ fn sign_of(value: &number::Rational) -> verify::SignClass {
         verify::SignClass::Positive
     } else {
         verify::SignClass::Negative
-    }
-}
-
-fn broken_proof(what: &str) -> crate::LpError {
-    crate::LpError::Simplex {
-        detail: format!("infeasibility proof {what}"),
     }
 }

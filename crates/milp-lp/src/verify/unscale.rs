@@ -9,7 +9,7 @@ mod single_dual;
 
 use num_traits::Zero as _;
 
-use milp_core::scale as core_scale;
+use milp_core::{invariant, scale as core_scale};
 use milp_exact::{number, rational};
 
 use super::dual;
@@ -66,11 +66,10 @@ impl DeferredPrimal {
                         };
                         primal_nums.push(num);
                     } else {
-                        let v = x_b_nums.get(b_slot as usize).copied().ok_or_else(|| {
-                            crate::LpError::Simplex {
-                                detail: "missing basic primal coordinate".to_owned(),
-                            }
-                        })?;
+                        let v = x_b_nums
+                            .get(b_slot as usize)
+                            .copied()
+                            .ok_or_else(|| invariant::Error::engine(&"unscale::basic_primal"))?;
                         primal_nums.push(num_bigint::BigInt::from(v));
                     }
                 }
@@ -97,11 +96,10 @@ impl DeferredPrimal {
                         };
                         primal_nums.push(num);
                     } else {
-                        let num = x_b_nums.get(b_slot as usize).cloned().ok_or_else(|| {
-                            crate::LpError::Simplex {
-                                detail: "missing basic primal coordinate".to_owned(),
-                            }
-                        })?;
+                        let num = x_b_nums
+                            .get(b_slot as usize)
+                            .cloned()
+                            .ok_or_else(|| invariant::Error::engine(&"unscale::basic_primal"))?;
                         primal_nums.push(num);
                     }
                 }
@@ -214,9 +212,7 @@ fn unscale_primal_and_obj(
             x_den,
         } => {
             if x_den <= 0 {
-                return Err(crate::LpError::Simplex {
-                    detail: "exact primal denominator was zero".to_owned(),
-                });
+                return Err(invariant::Error::engine(&"unscale::primal_denominator").into());
             }
             let mut x_den_big: Option<num_bigint::BigInt> = None;
             let mut primals = Vec::with_capacity(col_to_basic.len());
@@ -237,12 +233,9 @@ fn unscale_primal_and_obj(
                     };
                     primals.push(x);
                 } else {
-                    let &x_num =
-                        x_b_nums
-                            .get(b_slot as usize)
-                            .ok_or_else(|| crate::LpError::Simplex {
-                                detail: "missing basic primal coordinate".to_owned(),
-                            })?;
+                    let &x_num = x_b_nums
+                        .get(b_slot as usize)
+                        .ok_or_else(|| invariant::Error::engine(&"unscale::basic_primal"))?;
                     primals.push(reduce_i128_div_scale(
                         x_num,
                         x_den,
@@ -674,7 +667,15 @@ mod tests {
             objective_min_num: 5,
             x_den: 2,
         };
-        assert!(p_small.into_scaled().is_err());
+        assert_eq!(
+            p_small
+                .into_scaled()
+                .unwrap_err()
+                .engine_fault()
+                .unwrap()
+                .at(),
+            "unscale::basic_primal"
+        );
 
         let p_big = unscale::DeferredPrimal::Big {
             nonbasic_vals: vec![0, 1],
@@ -683,7 +684,15 @@ mod tests {
             objective_min_num: num_bigint::BigInt::from(5_i64),
             x_den: num_bigint::BigInt::from(2_i64),
         };
-        assert!(p_big.into_scaled().is_err());
+        assert_eq!(
+            p_big
+                .into_scaled()
+                .unwrap_err()
+                .engine_fault()
+                .unwrap()
+                .at(),
+            "unscale::basic_primal"
+        );
     }
 
     #[test]

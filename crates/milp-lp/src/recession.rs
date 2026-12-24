@@ -79,7 +79,7 @@ pub(crate) fn ray(
     budget: simplex_solve::Budget,
     cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
-) -> Result<(Option<crate::LpRay>, u64), invariant::Error> {
+) -> Result<(Option<crate::LpRay>, u64), crate::LpError> {
     let (verdict, pivots) = settle_with_pivots(mirror, engine, budget, cancel, work_clock)?;
     let ray = match verdict {
         RecessionVerdict::Ray(ray) => Some(ray),
@@ -90,6 +90,8 @@ pub(crate) fn ray(
 
 /// Solves the normalized pure-linear recession LP of `mirror` and returns whether an exact
 /// improving ray exists, the cone is bounded, or the solve stopped undecided.
+///
+/// An engine fault is logged and reported as undecided; [`try_settle`] returns it.
 #[must_use]
 pub fn settle(
     mirror: &crate::MirrorView<'_>,
@@ -98,13 +100,23 @@ pub fn settle(
     cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
 ) -> RecessionVerdict {
+    try_settle(mirror, policy, budget, cancel, work_clock).unwrap_or(RecessionVerdict::Undecided {
+        reason: crate::StopReason::Aborted,
+    })
+}
+
+/// Solves the normalized pure-linear recession LP of `mirror` as [`settle`] does, failing with
+/// [`crate::LpError::Invariant`] when an engine or scaling invariant breaks.
+pub fn try_settle(
+    mirror: &crate::MirrorView<'_>,
+    policy: simplex_policy::SimplexPolicy,
+    budget: simplex_solve::Budget,
+    cancel: Option<&clock::CancelToken>,
+    work_clock: &mut clock::DetClock,
+) -> Result<RecessionVerdict, crate::LpError> {
     let engine = (policy, &exec::Execution::Inline);
-    match settle_with_pivots(mirror, engine, budget, cancel, work_clock) {
-        Ok((verdict, _)) => verdict,
-        Err(_err) => RecessionVerdict::Undecided {
-            reason: crate::StopReason::Aborted,
-        },
-    }
+    let (verdict, _) = settle_with_pivots(mirror, engine, budget, cancel, work_clock)?;
+    Ok(verdict)
 }
 
 /// Solves the normalized pure-linear recession LP of `mirror`, returning both its verdict and the
@@ -115,7 +127,7 @@ pub(crate) fn settle_with_pivots(
     budget: simplex_solve::Budget,
     cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
-) -> Result<(RecessionVerdict, u64), invariant::Error> {
+) -> Result<(RecessionVerdict, u64), crate::LpError> {
     if clock::CancelToken::any_cancelled(cancel) {
         return Ok((
             RecessionVerdict::Undecided {
@@ -127,9 +139,8 @@ pub(crate) fn settle_with_pivots(
 
     let (policy, execution) = engine;
     let (bounds, rows) = build_recession_model(mirror.prime_bounds, mirror.rows);
-    let Ok((mut sess, col_ids, row_ids)) =
-        session::model::rebuild_simplex_session(&bounds, &rows, mirror.objective, policy)
-    else {
+    let rebuilt = session::model::rebuild_simplex_session(&bounds, &rows, mirror.objective, policy);
+    let Some((mut sess, col_ids, row_ids)) = crate::recoverable(rebuilt)? else {
         return Ok((
             RecessionVerdict::Undecided {
                 reason: crate::StopReason::Aborted,
@@ -141,30 +152,15 @@ pub(crate) fn settle_with_pivots(
 
     let req = simplex_solve::Request::new(budget)
         .with_bound(simplex_policy::BoundEvaluationPolicy::Asked);
-    let solved = match sess.solve_with_clock(req, cancel, work_clock) {
-        Ok(out) => out,
-        Err(_) => {
-            return Ok((
-                RecessionVerdict::Undecided {
-                    reason: crate::StopReason::Aborted,
-                },
-                sess.counters().pivots,
-            ));
-        }
-    };
+    let solved = sess
+        .solve_with_clock(req, cancel, work_clock)
+        .map_err(crate::map_simplex_solve_err)?;
 
     let safe_bound = match solved {
-        simplex_solve::Outcome::Optimal(view) => match view.safe() {
-            Ok(opt) => opt.map(|s| number::Rational::from_value(s.value())),
-            Err(_) => {
-                return Ok((
-                    RecessionVerdict::Undecided {
-                        reason: crate::StopReason::Aborted,
-                    },
-                    sess.counters().pivots,
-                ));
-            }
-        },
+        simplex_solve::Outcome::Optimal(view) => view
+            .safe()
+            .map_err(crate::map_simplex_invariant_err)?
+            .map(|s| number::Rational::from_value(s.value())),
         simplex_solve::Outcome::Unsolved(unsolved) => {
             let reason = match unsolved.cause {
                 simplex_solve::Cause::Cancelled => crate::StopReason::Cancelled,
@@ -208,18 +204,8 @@ pub(crate) fn settle_with_pivots(
         mirror: None,
         budget: Some(budget),
     };
-    let polish::VerifiedBasis::Optimal { reconstructed, .. } =
-        (match polish::verify_or_polish_optimal(&ctx, &mut sess, cancel, work_clock) {
-            Ok(v) => v,
-            Err(_) => {
-                return Ok((
-                    RecessionVerdict::Undecided {
-                        reason: crate::StopReason::Aborted,
-                    },
-                    sess.counters().pivots,
-                ));
-            }
-        })
+    let polished = polish::verify_or_polish_optimal(&ctx, &mut sess, cancel, work_clock);
+    let Some(polish::VerifiedBasis::Optimal { reconstructed, .. }) = crate::recoverable(polished)?
     else {
         return Ok((
             RecessionVerdict::Undecided {
@@ -230,11 +216,7 @@ pub(crate) fn settle_with_pivots(
     };
 
     let pivots = sess.counters().pivots;
-    let (values, objective) = match reconstructed
-        .primal
-        .into_scaled()
-        .map_err(|_| invariant::Error::new(&"recession::into_scaled"))?
-    {
+    let (values, objective) = match reconstructed.primal.into_scaled()? {
         verify::PrimalCheck::Exact {
             scaled_primals,
             objective_min,
@@ -286,8 +268,7 @@ pub(crate) fn extract_unbounded_ray_mirror(
 ) -> Result<Option<crate::LpRay>, crate::LpError> {
     for (scol, _) in view.ray_candidates() {
         if let Some(cand) = view.ray(scol).map_err(crate::map_simplex_invariant_err)?
-            && let Some(ray) =
-                validate_and_unscale_ray(mirror, &cand).map_err(crate::map_engine_invariant_err)?
+            && let Some(ray) = validate_and_unscale_ray(mirror, &cand)?
         {
             return Ok(Some(ray));
         }
@@ -296,8 +277,7 @@ pub(crate) fn extract_unbounded_ray_mirror(
         if let Some(cand) = view
             .row_ray(srow)
             .map_err(crate::map_simplex_invariant_err)?
-            && let Some(ray) =
-                validate_and_unscale_ray(mirror, &cand).map_err(crate::map_engine_invariant_err)?
+            && let Some(ray) = validate_and_unscale_ray(mirror, &cand)?
         {
             return Ok(Some(ray));
         }
@@ -554,8 +534,9 @@ fn advance_min_t(
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{invariant, raw, scale as core_scale};
+    use milp_core::{clock, invariant, raw, scale as core_scale};
     use milp_exact::number;
+    use milp_simplex::{policy as simplex_policy, solve as simplex_solve};
 
     use crate::recession;
 
@@ -612,6 +593,38 @@ mod tests {
         let err = recession::validate_steps_mirror(&mirror, vec![1]).unwrap_err();
         assert_eq!(err.origin(), invariant::Origin::Engine);
         assert_eq!(err.at(), "recession::ray_column_mismatch");
+    }
+
+    #[test]
+    fn try_settle_returns_the_fault_settle_reports_as_undecided() {
+        let prime_bounds = [(Some(0), None)];
+        let objective = test_objective(vec![(0, -1)]);
+        let col_scales = [
+            number::Rational::from(1_i128),
+            number::Rational::from(1_i128),
+        ];
+        let mirror = crate::MirrorView {
+            prime_bounds: &prime_bounds,
+            rows: &[],
+            objective: &objective,
+            col_scales: &col_scales,
+            col_ids: &[],
+        };
+        let policy = simplex_policy::SimplexPolicy::default();
+        let budget = simplex_solve::Budget::new(simplex_solve::Pivots::new(1_000));
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+        let err = recession::try_settle(&mirror, policy, budget, None, &mut clk).unwrap_err();
+        let fault = err.engine_fault().expect("typed payload");
+        assert_eq!(fault.origin(), invariant::Origin::Engine);
+        assert_eq!(fault.at(), "recession::ray_column_mismatch");
+
+        assert_eq!(
+            recession::settle(&mirror, policy, budget, None, &mut clk),
+            recession::RecessionVerdict::Undecided {
+                reason: crate::StopReason::Aborted
+            }
+        );
     }
 
     #[test]

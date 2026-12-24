@@ -87,6 +87,7 @@ pub(super) fn tighten_bound(
                 simplex_bound::Error::Widens { .. } => crate::LpError::WidensBound {
                     reason: "bound does not tighten active side",
                 },
+                simplex_bound::Error::Invariant(fault) => crate::map_simplex_invariant_err(fault),
                 other => crate::LpError::Simplex {
                     detail: other.to_string(),
                 },

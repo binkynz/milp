@@ -205,9 +205,12 @@ pub(crate) fn polish_optimal(
                 work_clock,
             )
         });
-    sess.finish_polish(backup, winning_snap.as_ref(), work_clock)
-        .map_err(crate::map_simplex_snapshot_err)?;
-    outcome
+    let restored = sess
+        .finish_polish(backup, winning_snap.as_ref(), work_clock)
+        .map_err(crate::map_simplex_snapshot_err);
+    let verified = outcome?;
+    restored?;
+    Ok(verified)
 }
 
 fn run_polish_ladder(
@@ -243,18 +246,23 @@ fn run_polish_ladder(
         } else {
             simplex_session::PolishBasisSource::RestoreInitial
         };
-        if sess.apply_polish_step(pass, backup, source).is_err() {
+        let applied = sess
+            .apply_polish_step(pass, backup, source)
+            .map_err(crate::map_simplex_snapshot_err);
+        if crate::recoverable(applied)?.is_none() {
             continue;
         }
         let before_pivots = sess.counters().pivots;
         let req = simplex_solve::Request::new(pass_budget)
             .with_bound(simplex_policy::BoundEvaluationPolicy::Asked);
-        let outcome = sess.solve_with_clock(req, cancel, work_clock);
+        let outcome = sess
+            .solve_with_clock(req, cancel, work_clock)
+            .map_err(crate::map_simplex_solve_err)?;
         let mut keep_optimal = false;
         let mut unbounded_ray = None;
         let mut stop_reason = None;
         match outcome {
-            Ok(simplex_solve::Outcome::Optimal(view)) => {
+            simplex_solve::Outcome::Optimal(view) => {
                 let check_ray = has_free_side || view.row_ray_candidates().next().is_some();
                 let confirmed_free_ray = if check_ray
                     && view.vertex_confirmation()
@@ -268,7 +276,7 @@ fn run_polish_ladder(
                 unbounded_ray = confirmed_free_ray;
                 keep_optimal = true;
             }
-            Ok(simplex_solve::Outcome::Unsolved(unsolved)) => match unsolved.cause {
+            simplex_solve::Outcome::Unsolved(unsolved) => match unsolved.cause {
                 simplex_solve::Cause::Cancelled => stop_reason = Some(crate::StopReason::Cancelled),
                 simplex_solve::Cause::Budget => stop_reason = Some(crate::StopReason::WorkLimit),
                 _ => {}
@@ -330,11 +338,12 @@ pub(crate) fn polish_feasibility_session(
     let mut winning_snap: Option<simplex_session::snapshot::Snapshot> = None;
     let mut spent_pivots = 0_u64;
     let mut final_outcome: Option<FeasPolishOutcome> = None;
-    let refine_res = sess
+    let mut sound = sess
         .refine_primals_with_clock(work_clock)
+        .map(|_| ())
         .map_err(crate::map_simplex_invariant_err);
 
-    if refine_res.is_ok() {
+    if sound.is_ok() {
         for (rung_idx, pass) in simplex_policy::Polish::LADDER.into_iter().enumerate() {
             if clock::CancelToken::any_cancelled(cancel) {
                 final_outcome = Some(FeasPolishOutcome::Stopped {
@@ -356,8 +365,16 @@ pub(crate) fn polish_feasibility_session(
             } else {
                 simplex_session::PolishBasisSource::RestoreInitial
             };
-            if sess.apply_polish_step(pass, &mut backup, source).is_err() {
-                continue;
+            let applied = sess
+                .apply_polish_step(pass, &mut backup, source)
+                .map_err(crate::map_simplex_snapshot_err);
+            match crate::recoverable(applied) {
+                Ok(Some(())) => {}
+                Ok(None) => continue,
+                Err(fault) => {
+                    sound = Err(fault);
+                    break;
+                }
             }
             let before_pivots = sess.counters().pivots;
             let pass_req = simplex_solve::Request::new(pass_budget)
@@ -391,6 +408,10 @@ pub(crate) fn polish_feasibility_session(
                     }
                     _ => {}
                 },
+                Err(fault) => {
+                    sound = Err(crate::map_simplex_solve_err(fault));
+                    break;
+                }
                 _ => {}
             }
             let delta = sess.counters().pivots.saturating_sub(before_pivots);
@@ -420,9 +441,11 @@ pub(crate) fn polish_feasibility_session(
         }
     }
 
-    sess.finish_polish(backup, winning_snap.as_ref(), work_clock)
-        .map_err(crate::map_simplex_snapshot_err)?;
-    refine_res?;
+    let restored = sess
+        .finish_polish(backup, winning_snap.as_ref(), work_clock)
+        .map_err(crate::map_simplex_snapshot_err);
+    sound?;
+    restored?;
     Ok(final_outcome.unwrap_or(FeasPolishOutcome::Stopped {
         reason: crate::StopReason::Aborted,
         pivots: spent_pivots,

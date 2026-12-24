@@ -307,8 +307,10 @@ pub(crate) fn try_solve_presolved(
         mirror: None,
         budget: Some(polish_budget),
     };
-    match polish::verify_or_polish_optimal(&polish_ctx, &mut reduced.session, cancel, work_clock) {
-        Ok(polish::VerifiedBasis::Optimal {
+    let polished =
+        polish::verify_or_polish_optimal(&polish_ctx, &mut reduced.session, cancel, work_clock);
+    match crate::recoverable(polished)? {
+        Some(polish::VerifiedBasis::Optimal {
             reconstructed,
             extra_pivots,
             ..
@@ -328,7 +330,7 @@ pub(crate) fn try_solve_presolved(
                 work_clock,
             )
         }
-        Ok(polish::VerifiedBasis::Unsolved {
+        Some(polish::VerifiedBasis::Unsolved {
             reason: reason @ (crate::StopReason::WorkLimit | crate::StopReason::Cancelled),
         }) => Ok(attempt.stopped(reason, red_pivots, work_clock)),
         _ => Ok(fallback),
