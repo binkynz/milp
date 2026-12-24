@@ -115,7 +115,12 @@ never internal refactors, threshold tuning, or private module reorganizations.
   `LpBasis`, and `ForwardMap::crush_basis()` for capturing, crushing, balancing, and lowering
   warm bases across presolve boundaries without extra crate dependencies. Single-thread root
   steering heuristics now scale their allowance to `2x` prior root LP work (with a 512-tick
-  warmup floor and the existing 32,768-tick ceiling) so paused root LPs resume promptly.
+  warmup floor and the existing 32,768-tick ceiling) so paused root LPs resume promptly. Sub-MIPs
+  and root restarts now crush and load parent warm bases through `ForwardMap` and `ProblemBasis`.
+  Added lazy exact cutoff dual-proof certificates (`milp_simplex::cert::Cutoff`,
+  `Session::cutoff_certificate()`, `LpSession::cutoff_proof()`) sharing verification and lifting
+  with `Farkas`. Fixed three presolve replay/confirmation bugs for fixed columns under
+  `BoundSubstituted`, complementary indicator branch pairing, and folded clique conflicts.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
