@@ -21,6 +21,11 @@ pub(super) struct AdaptedDseWeights {
     pub(super) stale_positions: Vec<u32>,
 }
 
+/// Carries the source weights of surviving basics onto `statuses`, listing the positions whose
+/// weight must be recomputed.
+///
+/// Returns `None` when there is nothing to carry: without a basic structural the basis is the
+/// identity, so a load without weights starts from its exact unit norms with no BTRAN.
 pub(super) fn adapt_dse_weights(
     state: &basis::BasisState,
     statuses: &[simplex_snapshot::Status],
@@ -28,6 +33,13 @@ pub(super) fn adapt_dse_weights(
     nrows: usize,
     matched_src_row: &[u32],
 ) -> Option<AdaptedDseWeights> {
+    if !statuses
+        .iter()
+        .take(ncols)
+        .any(|&status| status == simplex_snapshot::Status::Basic)
+    {
+        return None;
+    }
     let src_weights = state.snapshot.carried_weights()?;
     let src_rows = usize::try_from(state.snapshot.rows()).ok()?;
     if src_weights.len() != src_rows {

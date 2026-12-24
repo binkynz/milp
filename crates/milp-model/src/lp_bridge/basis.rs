@@ -350,6 +350,93 @@ mod tests {
         assert_eq!(with_cross.footprint().1, 0);
     }
 
+    // `2 x0 + x1 >= need` holds at the origin for `need = 0`, leaving the optimal basis all slack;
+    // `need = 3` makes `x0` basic.
+    #[test]
+    fn an_adapted_all_slack_basis_takes_unit_weights_without_btran() {
+        for (need, slack_only) in [(0_i64, true), (3, false)] {
+            let mut mb = builder::Builder::new();
+            let x0 = mb
+                .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+                .unwrap();
+            let x1 = mb
+                .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+                .unwrap();
+            mb.add_linear_domain(
+                vec![(x0, 2), (x1, 1)],
+                domain::Range::AtLeast(need),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            mb.add_level(
+                objective::Sense::Minimize,
+                vec![(x0, 1), (x1, 3)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+
+            let lp_pol = policy::LpBridgePolicy::default();
+            let req = session::LpRequest::from_policy(&lp_pol);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let mut src = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+            assert!(matches!(
+                src.solve(req, None, &mut clk).unwrap(),
+                session::LpOutcome::Optimal { .. }
+            ));
+            let state = src.capture_basis(basis::CaptureWeights::Include);
+            assert!(state.snapshot.carried_weights().is_some());
+            let structural_basics = [x0, x1]
+                .into_iter()
+                .filter(|&x| {
+                    state.column_basis_status(src.lowered(), x) == Some(basis::BasisStatus::Basic)
+                })
+                .count();
+            assert_eq!(structural_basics == 0, slack_only, "need={need}");
+
+            for new_cuts in [1_usize, 3, 7] {
+                let mut dst = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+                for k in 0..new_cuts {
+                    let slot = u32::try_from(k).unwrap();
+                    let cut = dst
+                        .append_integer_rows(&[(
+                            &[(x0, i64::from(slot) + 2), (x1, 1)],
+                            domain::Range::AtLeast(0),
+                        )])
+                        .unwrap()
+                        .first()
+                        .copied()
+                        .flatten()
+                        .unwrap();
+                    dst.set_dynamic_cut_ref(
+                        cut,
+                        row_origin::RowRef::Pool(row_origin::PoolRef::new(slot + 1)),
+                    );
+                }
+
+                let btran =
+                    |lp: &session::LpSession| lp.counters().touched.linear.by_purpose.btran.unit;
+                let before = btran(&dst);
+                dst.load_basis_or_adapt(&state).unwrap();
+                assert_eq!(
+                    btran(&dst) == before,
+                    slack_only,
+                    "need={need} new_cuts={new_cuts}"
+                );
+                let loaded = dst.capture_basis(basis::CaptureWeights::Include);
+                let weights = loaded.snapshot.carried_weights().unwrap();
+                assert_eq!(weights.len(), new_cuts + 1);
+                assert_eq!(
+                    weights.iter().all(|&w| w == 1.0),
+                    slack_only,
+                    "need={need} new_cuts={new_cuts}: {weights:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn basis_state_rows_reports_total_rows_independent_of_weights() {
         let mut mb = builder::Builder::new();
