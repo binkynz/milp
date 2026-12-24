@@ -42,18 +42,19 @@ struct ReconstructScratch {
     sub_digits: Vec<u64>,
 }
 
-pub(super) fn try_small_centered<P: modular::PrimeSpec>(
+pub(super) fn try_small_centered_cached<P: modular::PrimeSpec>(
     u_digits: &[u64],
     bound: &num_bigint::BigInt,
     bound_digits_len: usize,
     p_powers: &[num_bigint::BigInt],
     scratch: &mut Vec<u64>,
+    eval_cache: &mut digits::horner::EvalCache,
 ) -> Option<num_bigint::BigInt> {
     let head_len = bound_digits_len.min(u_digits.len());
     let (head, tail) = u_digits.split_at(head_len);
 
     if tail.iter().all(|&d| d == 0) {
-        let val = digits::eval_slice::<P>(head, p_powers);
+        let val = digits::eval_slice_cached::<P>(head, p_powers, eval_cache);
         if val <= *bound {
             return Some(val);
         }
@@ -70,7 +71,7 @@ pub(super) fn try_small_centered<P: modular::PrimeSpec>(
         for &d in rest {
             scratch.push((P::PRIME - 1) - d);
         }
-        let val = digits::eval_slice::<P>(scratch, p_powers);
+        let val = digits::eval_slice_cached::<P>(scratch, p_powers, eval_cache);
         if val <= *bound {
             return Some(-val);
         }
@@ -177,6 +178,7 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
     let mut mul_scratch = Vec::new();
     let mut next_den_digits = Vec::new();
     let mut scratch = Vec::with_capacity(bounds.bound_digits_len);
+    let mut eval_cache = digits::horner::EvalCache::default();
     let mut rec_scratch = ReconstructScratch::default();
     let mut hint_tried = false;
 
@@ -204,12 +206,13 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
             );
             dst
         };
-        if try_small_centered::<P>(
+        if try_small_centered_cached::<P>(
             u_prefix,
             &bounds.num_bound,
             bounds.bound_digits_len,
             p_powers,
             &mut scratch,
+            &mut eval_cache,
         )
         .is_some()
         {
@@ -232,12 +235,13 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
                 u_prefix,
                 &mut mul_scratch,
             );
-            if try_small_centered::<P>(
+            if try_small_centered_cached::<P>(
                 u_prefix,
                 &bounds.num_bound,
                 bounds.bound_digits_len,
                 p_powers,
                 &mut scratch,
+                &mut eval_cache,
             )
             .is_some()
             {
@@ -256,7 +260,7 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
                 &mut mul_scratch,
             );
         }
-        let u = digits::eval_slice::<P>(&u_digits, p_powers);
+        let u = digits::eval_slice_cached::<P>(&u_digits, p_powers, &mut eval_cache);
         let (_, sub_den) = if extra_den.is_one() {
             reconstruct_bounded(&u, &bounds.modulus, &bounds.num_bound, &bounds.sub_bound)?
         } else {
@@ -308,12 +312,13 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
             u_prefix,
             &mut mul_scratch,
         );
-        if let Some(centered) = try_small_centered::<P>(
+        if let Some(centered) = try_small_centered_cached::<P>(
             u_prefix,
             &bounds.num_bound,
             bounds.bound_digits_len,
             p_powers,
             &mut scratch,
+            &mut eval_cache,
         ) {
             nums.push(centered);
             step_dens.push(None);
@@ -327,19 +332,20 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
                 &mut u_digits,
                 &mut mul_scratch,
             );
-            if let Some(centered) = try_small_centered::<P>(
+            if let Some(centered) = try_small_centered_cached::<P>(
                 &u_digits,
                 &bounds.num_bound,
                 bounds.bound_digits_len,
                 p_powers,
                 &mut scratch,
+                &mut eval_cache,
             ) {
                 nums.push(centered);
                 step_dens.push(None);
                 continue;
             }
         }
-        let u = digits::eval_slice::<P>(&u_digits, p_powers);
+        let u = digits::eval_slice_cached::<P>(&u_digits, p_powers, &mut eval_cache);
         let (sub_num, sub_den) = reconstruct_bounded_with_scratch(
             &u,
             &bounds.modulus,
@@ -813,7 +819,7 @@ mod tests {
         let bound_digits_len = digits::base_p_len::<P>(&bound, &mut p_powers, &p_big);
         assert_eq!(bound_digits_len.saturating_add(2).min(k), k);
 
-        // Choose hints <= bound that fail try_small_centered for x[0] = 7/5:
+        // Choose hints <= bound that fail try_small_centered_cached for x[0] = 7/5:
         // (a) divisible by 5 so (7/5) * hint is an exact integer > bound, and
         // (b) non-divisible by 5 so (7/5) * hint mod P^4 is a large residue.
         let base_hint = (&bound * 4_u32) / 5_u32;

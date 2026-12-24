@@ -173,6 +173,36 @@ fn mul_mod_pk_le_scratch<P: modular::PrimeSpec>(
     }
 }
 
+/// Folds accumulated base-`P` sums (each `< 2^128 - 2^68 + 64`) into canonical digits in
+/// `[0, P)` with incoming `carry_in <= 2^67 + 4096`, returning the outgoing carry.
+///
+/// Exploiting `2^61 = P + c` breaks the serial `u128` dependency across digits: the first fold
+/// reduces `sum` into `t = lo1 + c * hi1 + prev_hi1 < 2^73`, and the second reduces `t` into
+/// `v = lo2 + c * hi2 + prev_hi2 + carry < 2 * P`, leaving only a single-bit `u64` carry chain.
+#[inline]
+fn carry_fold<P: modular::PrimeSpec>(acc: &[u128], out: &mut [u64], carry_in: u128) -> u128 {
+    const {
+        assert!(P::COMPLEMENT <= 31);
+    }
+    let mut prev_hi1 = carry_in;
+    let mut prev_hi2 = 0_u64;
+    let mut carry = 0_u64;
+    for (slot, &sum) in out.iter_mut().zip(acc) {
+        let hi1 = sum >> modular::PRIME_BITS;
+        let lo1 = sum & modular::MASK61;
+        let t = lo1 + P::COMPLEMENT * hi1 + prev_hi1;
+        prev_hi1 = hi1;
+        let hi2 = (t >> modular::PRIME_BITS) as u64;
+        let lo2 = (t & modular::MASK61) as u64;
+        let v = lo2 + (P::COMPLEMENT as u64) * hi2 + prev_hi2 + carry;
+        prev_hi2 = hi2;
+        let extra = u64::from(v >= P::PRIME);
+        *slot = v.wrapping_sub(extra * P::PRIME);
+        carry = extra;
+    }
+    prev_hi1 + u128::from(prev_hi2) + u128::from(carry)
+}
+
 fn schoolbook_small_le<P: modular::PrimeSpec, const CAP: usize>(
     a: &[u64],
     b: &[u64],
@@ -194,12 +224,7 @@ fn schoolbook_small_le<P: modular::PrimeSpec, const CAP: usize>(
             }
         }
     }
-    let mut carry = 0_u128;
-    for (slot, &sum) in out.iter_mut().zip(&acc) {
-        let (q, rem) = super::div_rem_p::<P>(sum + carry);
-        *slot = rem;
-        carry = q;
-    }
+    let _ = carry_fold::<P>(&acc, out, 0);
 }
 
 fn schoolbook_base_p_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
@@ -235,11 +260,7 @@ fn schoolbook_base_p_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [
                 }
             }
             if let Some(dst_out) = out.get_mut(off..off + chunk_len) {
-                for (slot, &sum) in dst_out.iter_mut().zip(&acc) {
-                    let (q, rem) = super::div_rem_p::<P>(sum + carry);
-                    *slot = rem;
-                    carry = q;
-                }
+                carry = carry_fold::<P>(&acc, dst_out, carry);
             }
             off += chunk_len;
             if off < out_len {

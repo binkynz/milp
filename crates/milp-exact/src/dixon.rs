@@ -1076,10 +1076,11 @@ mod tests {
                     }
                     let mut col_rev = vec![0_u64; k];
                     let mut out = vec![0_u64; k];
+                    let mut eval_cache = digits::horner::EvalCache::default();
                     for col in 0..3 {
                         digits::gather_col_digits_rev(&digits_vec, col, &mut col_rev);
                         digits::mul_mod_pk::<P>(&col_rev, &den_digits, &mut out);
-                        let got = digits::eval_slice::<P>(&out, &p_powers);
+                        let got = digits::eval_slice_cached::<P>(&out, &p_powers, &mut eval_cache);
                         let expected =
                             (digits::eval_coord::<P>(&digits_vec, col, &p_powers) * den) % &modulus;
                         assert_eq!(got, expected, "k={k}, col={col}");
@@ -1102,6 +1103,7 @@ mod tests {
                 ];
                 let half = &modulus >> 1_u32;
                 let mut scratch = Vec::with_capacity(bound_len);
+                let mut eval_cache = digits::horner::EvalCache::default();
                 for sample in &samples {
                     let u_big = ((sample % &modulus) + &modulus) % &modulus;
                     let mut u_digits = digits::to_base_p::<P>(&u_big, &p_big);
@@ -1110,12 +1112,13 @@ mod tests {
                         lift::mod_p::<P>(&(num_bigint::BigInt::from(P::PRIME) * 3 + 7), &p_big),
                         Some(7)
                     );
-                    let got = reconstruct::try_small_centered::<P>(
+                    let got = reconstruct::try_small_centered_cached::<P>(
                         &u_digits,
                         &bound,
                         bound_len,
                         &p_powers,
                         &mut scratch,
+                        &mut eval_cache,
                     );
                     let expected_centered = if u_big > half {
                         &u_big - &modulus
@@ -1281,8 +1284,13 @@ mod tests {
             for &d in step_digits.iter().rev() {
                 expected = expected * &p_big + num_bigint::BigInt::from(d);
             }
+            let mut eval_cache = digits::horner::EvalCache::default();
             assert_eq!(
-                digits::eval_slice::<modular::PrimaryPrime>(&step_digits, &p_powers),
+                digits::eval_slice_cached::<modular::PrimaryPrime>(
+                    &step_digits,
+                    &p_powers,
+                    &mut eval_cache
+                ),
                 expected
             );
 
@@ -1291,11 +1299,19 @@ mod tests {
                 let den_digits: Vec<u64> = (0..len.min(70))
                     .map(|i| ((i as u64).wrapping_mul(65_537) + 3) % modular::PRIME)
                     .collect();
-                let den_big = digits::eval_slice::<modular::PrimaryPrime>(&den_digits, &p_powers);
+                let den_big = digits::eval_slice_cached::<modular::PrimaryPrime>(
+                    &den_digits,
+                    &p_powers,
+                    &mut eval_cache,
+                );
                 let modulus = digits::modulus_pow(len, &mut p_powers);
                 let mut out = vec![0_u64; len];
                 digits::mul_mod_pk::<modular::PrimaryPrime>(&col_rev, &den_digits, &mut out);
-                let got = digits::eval_slice::<modular::PrimaryPrime>(&out, &p_powers);
+                let got = digits::eval_slice_cached::<modular::PrimaryPrime>(
+                    &out,
+                    &p_powers,
+                    &mut eval_cache,
+                );
                 assert_eq!(got, (&expected * &den_big) % &modulus, "len={len}");
             }
         }

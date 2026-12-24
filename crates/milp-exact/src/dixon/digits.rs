@@ -2,10 +2,10 @@
 //!
 //! Supports p-adic lifting following John D. Dixon (1982), "Exact solution of linear equations
 //! using p-adic expansions", Numerische Mathematik 40(1):137-141, with stack-buffered 64-digit
-//! leaves, division-free radix-`2^61` `eval_slice` leaves up to 512 digits, and 4-way output-blocked
+//! leaves, division-free radix-`2^61` `eval_slice_cached` leaves up to 512 digits, and 4-way output-blocked
 //! multiplication modulo 61-bit primes `P_1 = 2^61 - 1` and `P_2 = 2^61 - 31`.
 
-mod horner;
+pub(super) mod horner;
 pub(super) mod karatsuba;
 
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
@@ -332,9 +332,10 @@ pub(super) fn mul_mod_pk<P: modular::PrimeSpec>(
     }
 }
 
-pub(super) fn eval_slice<P: modular::PrimeSpec>(
+pub(super) fn eval_slice_cached<P: modular::PrimeSpec>(
     digits: &[u64],
     p_powers: &[num_bigint::BigInt],
+    cache: &mut horner::EvalCache,
 ) -> num_bigint::BigInt {
     let Some(last) = digits.iter().rposition(|&d| d != 0) else {
         return num_bigint::BigInt::zero();
@@ -342,13 +343,14 @@ pub(super) fn eval_slice<P: modular::PrimeSpec>(
     digits
         .get(..=last)
         .map_or_else(num_bigint::BigInt::zero, |slice| {
-            eval_slice_range::<P>(slice, p_powers)
+            eval_slice_range::<P>(slice, p_powers, cache)
         })
 }
 
 fn eval_slice_range<P: modular::PrimeSpec>(
     digits: &[u64],
     p_powers: &[num_bigint::BigInt],
+    cache: &mut horner::EvalCache,
 ) -> num_bigint::BigInt {
     let len = digits.len();
     if len == 0 {
@@ -369,14 +371,14 @@ fn eval_slice_range<P: modular::PrimeSpec>(
         return eval_slice_leaf::<P>(digits);
     }
     if len <= horner::LEAF {
-        return horner::eval::<P>(digits);
+        return horner::eval_cached::<P>(digits, cache);
     }
 
     let bit = (usize::BITS - 1 - (len - 1).leading_zeros()) as usize;
     let mid = 1_usize << bit;
     let (low_slice, high_slice) = digits.split_at(mid);
-    let low = eval_slice_range::<P>(low_slice, p_powers);
-    let high = eval_slice_range::<P>(high_slice, p_powers);
+    let low = eval_slice_range::<P>(low_slice, p_powers, cache);
+    let high = eval_slice_range::<P>(high_slice, p_powers, cache);
     if high.is_zero() {
         return low;
     }
@@ -475,6 +477,14 @@ mod tests {
         super::karatsuba::mul_base_p_full_scratch::<P>(a, b, out, &mut scratch);
     }
 
+    fn eval_slice<P: modular::PrimeSpec>(
+        digits: &[u64],
+        p_powers: &[num_bigint::BigInt],
+    ) -> num_bigint::BigInt {
+        let mut cache = super::horner::EvalCache::default();
+        digits::eval_slice_cached::<P>(digits, p_powers, &mut cache)
+    }
+
     fn check_karatsuba_for_prime<P: modular::PrimeSpec>() {
         let p_big = num_bigint::BigInt::from(P::PRIME);
         let mut p_powers = vec![p_big];
@@ -500,8 +510,8 @@ mod tests {
             mul_base_p_full::<P>(&a, &b, &mut out);
             digits::modulus_pow(n + m + 2, &mut p_powers);
             assert_eq!(
-                digits::eval_slice::<P>(&out, &p_powers),
-                digits::eval_slice::<P>(&a, &p_powers) * digits::eval_slice::<P>(&b, &p_powers),
+                eval_slice::<P>(&out, &p_powers),
+                eval_slice::<P>(&a, &p_powers) * eval_slice::<P>(&b, &p_powers),
                 "mul_base_p_full failed at ({n}, {m})"
             );
         }
@@ -540,9 +550,9 @@ mod tests {
             mul_mod_pk_le::<P>(&a, &b, &mut out);
 
             let modulus = digits::modulus_pow(k, &mut p_powers);
-            let a_big = digits::eval_slice::<P>(&a, &p_powers);
-            let b_big = digits::eval_slice::<P>(&b, &p_powers);
-            let out_big = digits::eval_slice::<P>(&out, &p_powers);
+            let a_big = eval_slice::<P>(&a, &p_powers);
+            let b_big = eval_slice::<P>(&b, &p_powers);
+            let out_big = eval_slice::<P>(&out, &p_powers);
             assert_eq!(
                 out_big,
                 (a_big * b_big) % &modulus,
@@ -564,9 +574,8 @@ mod tests {
             mul_mod_pk_le::<P>(&a, &b, &mut out);
             let modulus = digits::modulus_pow(k, &mut p_powers);
             assert_eq!(
-                digits::eval_slice::<P>(&out, &p_powers),
-                (digits::eval_slice::<P>(&a, &p_powers) * digits::eval_slice::<P>(&b, &p_powers))
-                    % modulus,
+                eval_slice::<P>(&out, &p_powers),
+                (eval_slice::<P>(&a, &p_powers) * eval_slice::<P>(&b, &p_powers)) % modulus,
                 "leaf boundary ({len_a}, {len_b}, {k})"
             );
         }
@@ -587,9 +596,8 @@ mod tests {
         mul_mod_pk_le::<P>(&za, &zb, &mut zout);
         let zmod = digits::modulus_pow(418, &mut p_powers);
         assert_eq!(
-            digits::eval_slice::<P>(&zout, &p_powers),
-            (digits::eval_slice::<P>(&za, &p_powers) * digits::eval_slice::<P>(&zb, &p_powers))
-                % zmod,
+            eval_slice::<P>(&zout, &p_powers),
+            (eval_slice::<P>(&za, &p_powers) * eval_slice::<P>(&zb, &p_powers)) % zmod,
             "zero run across 3/5 cut"
         );
         // Carry cascade of all PRIME - 1 digits.
@@ -599,9 +607,8 @@ mod tests {
         mul_mod_pk_le::<P>(&a, &b, &mut out);
         let modulus = digits::modulus_pow(105, &mut p_powers);
         assert_eq!(
-            digits::eval_slice::<P>(&out, &p_powers),
-            (digits::eval_slice::<P>(&a, &p_powers) * digits::eval_slice::<P>(&b, &p_powers))
-                % modulus
+            eval_slice::<P>(&out, &p_powers),
+            (eval_slice::<P>(&a, &p_powers) * eval_slice::<P>(&b, &p_powers)) % modulus
         );
     }
 
