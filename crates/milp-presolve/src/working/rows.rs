@@ -565,6 +565,15 @@ impl working::Working {
 
     /// Rebuilds dirty incidence clean terms `(slot, coeff)` dropping zeros & duplicates.
     pub fn fold_linear_row_in_place(&mut self, r_idx: usize) -> Option<working::BoundUpdate> {
+        self.fold_fixed_row_terms_where(r_idx, |_| true)
+    }
+
+    /// Folds only the fixed columns of live row `r_idx` whose slot satisfies `selected`.
+    pub(crate) fn fold_fixed_row_terms_where(
+        &mut self,
+        r_idx: usize,
+        selected: impl Fn(u32) -> bool,
+    ) -> Option<working::BoundUpdate> {
         let row = self.form.rows.get(r_idx)?;
         if !row.live {
             return None;
@@ -578,7 +587,7 @@ impl working::Working {
                 changed = true;
                 continue;
             }
-            if let Some(val) = self.fixed_value(slot) {
+            if let Some(val) = self.fixed_value(slot).filter(|_| selected(slot)) {
                 fixed_sum =
                     fixed_sum.checked_add(i128::from(coeff).checked_mul(i128::from(val))?)?;
                 changed = true;

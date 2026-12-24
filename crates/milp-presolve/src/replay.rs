@@ -159,9 +159,22 @@ fn verify_replay_with_config_inner(
     let mut ws = working::Working::from_problem(orig_problem, None, clock)?;
     let mut checked = 0_usize;
     let mut last_ind_witness: Option<(u32, problem::constraint::Id)> = None;
+    let clique_start_idx = match contradiction {
+        Some(record::Contradiction::Row { .. } | record::Contradiction::Column { .. }) => {
+            contradiction::trailing_clique_pass_start(records)
+        }
+        _ => None,
+    };
+    let mut clique_start = None;
 
     for (idx, rec) in records.iter().enumerate() {
         clock.record(clock::CounterFamily::Scan, 1);
+        if clique_start_idx == Some(idx) {
+            clique_start = Some(contradiction::CliquePassStart::capture(
+                &ws,
+                records.len().saturating_sub(idx),
+            ));
+        }
         let prev_ind_witness = last_ind_witness.take();
         match rec {
             record::Record::ColumnFixed {
@@ -394,7 +407,7 @@ fn verify_replay_with_config_inner(
             c,
             config.big_m_limit,
             clock,
-        );
+        ) || clique_start.is_some_and(|start| start.confirm(c, clock));
         if !contradiction_confirmed {
             return Err(ReplayError::UnconfirmedContradiction(c.clone()));
         }

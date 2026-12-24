@@ -54,6 +54,10 @@ pub(super) fn replay_row_merged_step(
 ) -> Result<Option<replay::ReplayReport>, replay::ReplayError> {
     let mut merge_res = reduce::parallel_rows::replay_merge_parallel_rows(ws, k_idx, o_idx);
     if matches!(merge_res, Ok(false)) {
+        reduce::parallel_rows::fold_terms_blocking_merge(ws, k_idx, o_idx);
+        merge_res = reduce::parallel_rows::replay_merge_parallel_rows(ws, k_idx, o_idx);
+    }
+    if matches!(merge_res, Ok(false)) {
         let _ = ws.fold_linear_row_in_place(k_idx);
         let _ = ws.fold_linear_row_in_place(o_idx);
         merge_res = reduce::parallel_rows::replay_merge_parallel_rows(ws, k_idx, o_idx);

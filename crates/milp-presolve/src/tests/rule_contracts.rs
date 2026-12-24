@@ -2385,3 +2385,295 @@ fn mixed_clique_contradiction_replay_folds_fixed_terms_after_scaled_substitution
         assert_mixed_replay_and_ablation(&prob, &ov, &format!("mixed:disable:{id}"));
     }
 }
+
+fn small_spec(
+    columns: &[(i64, i64, problem::column::Integrality)],
+    rows: Vec<(Vec<(usize, i64)>, domain::Range)>,
+    indicators: Vec<oracle::IndicatorSpec>,
+    cardinalities: Vec<(Vec<usize>, problem::constraint::CardinalitySense, u32)>,
+    objective: Vec<(usize, i64)>,
+) -> oracle::SmallMilp {
+    oracle::SmallMilp {
+        name: "replay_regression".to_owned(),
+        columns: columns
+            .iter()
+            .map(|&(lower, upper, kind)| oracle::ColumnSpec { lower, upper, kind })
+            .collect(),
+        rows: rows
+            .into_iter()
+            .map(|(terms, range)| oracle::RowSpec { terms, range })
+            .collect(),
+        indicators,
+        cardinalities: cardinalities
+            .into_iter()
+            .map(|(vars, sense, rhs)| oracle::CardinalitySpec { vars, sense, rhs })
+            .collect(),
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: objective,
+            offset: 0,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    }
+}
+
+const BIN: (i64, i64, problem::column::Integrality) = (0, 1, problem::column::Integrality::Integer);
+
+fn without_rule(id: ablation::PresolveRuleId) -> ablation::AblationOverrides {
+    let mut ov = ablation::AblationOverrides::default();
+    ov.disable(ablation::ComponentId::Presolve(id));
+    ov
+}
+
+#[test]
+fn row_merge_replay_folds_only_terms_outside_the_common_support() {
+    // `x0` is folded before the merge, `x1 = x2 = 0` only after it: folding all three empties
+    // both rows.
+    let spec = small_spec(
+        &[(0, 2, problem::column::Integrality::Integer), BIN, BIN],
+        vec![
+            (vec![(1, -1), (2, 1), (0, 3)], domain::Range::AtLeast(6)),
+            (vec![(2, -2), (0, 1), (1, 2)], domain::Range::Equal(2)),
+        ],
+        vec![
+            oracle::IndicatorSpec {
+                literal: 1,
+                active_on: problem::constraint::ActiveOn::Zero,
+                mode: problem::constraint::IndicatorMode::Iff,
+                terms: vec![(2, 1)],
+                range: domain::Range::AtMost(1),
+            },
+            oracle::IndicatorSpec {
+                literal: 1,
+                active_on: problem::constraint::ActiveOn::Zero,
+                mode: problem::constraint::IndicatorMode::If,
+                terms: vec![(0, -1)],
+                range: domain::Range::AtMost(0),
+            },
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    let prob = spec.to_problem().expect("valid spec");
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &ablation::AblationOverrides::default(),
+        "full",
+    );
+}
+
+#[test]
+fn row_merge_replay_keeps_fixed_common_term_for_scaled_substitution() {
+    // The kept row still carries the fixed `x0` when `3*x2 = 3 - x0` is substituted; folding it
+    // during the merge would reduce the recorded denominator from 3 to 1.
+    let spec = small_spec(
+        &[BIN, BIN, (0, 3, problem::column::Integrality::Continuous)],
+        vec![
+            (vec![(0, 1), (2, 3)], domain::Range::Equal(3)),
+            (vec![(1, 2), (1, 2)], domain::Range::AtMost(0)),
+            (vec![(0, 1), (2, 3), (1, 1)], domain::Range::AtMost(3)),
+        ],
+        vec![oracle::IndicatorSpec {
+            literal: 0,
+            active_on: problem::constraint::ActiveOn::One,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(1, -1)],
+            range: domain::Range::AtLeast(1),
+        }],
+        vec![(vec![0, 1], problem::constraint::CardinalitySense::AtMost, 1)],
+        vec![(1, 1), (2, 3)],
+    );
+    let prob = spec.to_problem().expect("valid spec");
+    assert_mixed_replay_and_ablation(&prob, &ablation::AblationOverrides::default(), "full");
+}
+
+#[test]
+fn synthetic_row_merge_replay_folds_only_terms_outside_the_common_support() {
+    let spec = small_spec(
+        &[BIN; 4],
+        vec![(vec![(0, 3), (2, 3), (3, 3)], domain::Range::AtLeast(4))],
+        vec![oracle::IndicatorSpec {
+            literal: 2,
+            active_on: problem::constraint::ActiveOn::Zero,
+            mode: problem::constraint::IndicatorMode::Iff,
+            terms: vec![(0, 2)],
+            range: domain::Range::Equal(1),
+        }],
+        vec![(vec![2, 3], problem::constraint::CardinalitySense::AtMost, 1)],
+        Vec::new(),
+    );
+    let prob = spec.to_problem().expect("valid spec");
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &without_rule(ablation::PresolveRuleId::Probing),
+        "disable:probing",
+    );
+}
+
+#[test]
+fn clique_row_contradiction_replays_past_synthetic_equivalence_rows() {
+    // The equivalence rows logged by the contradicting clique pass add cliques that weaken the
+    // row's activity bound when cliques are extracted again after them.
+    let spec = small_spec(
+        &[BIN; 3],
+        vec![
+            (vec![(2, 3)], domain::Range::AtLeast(2)),
+            (vec![(0, 3), (1, 3), (2, 3)], domain::Range::Equal(0)),
+        ],
+        vec![oracle::IndicatorSpec {
+            literal: 0,
+            active_on: problem::constraint::ActiveOn::Zero,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(1, 2), (2, -1)],
+            range: domain::Range::Equal(2),
+        }],
+        vec![
+            (vec![1, 2], problem::constraint::CardinalitySense::Equal, 1),
+            (vec![0, 1], problem::constraint::CardinalitySense::Equal, 1),
+        ],
+        vec![(0, 1), (1, 4), (2, 3)],
+    );
+    let prob = spec.to_problem().expect("valid spec");
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &without_rule(ablation::PresolveRuleId::Clean),
+        "disable:clean",
+    );
+}
+
+#[test]
+fn clique_row_contradiction_replays_past_implication_fixings() {
+    // The pass fixes clique members before contradicting on the clique that contained them, so
+    // the clique no longer exists afterwards even without the synthetic rows.
+    let spec = small_spec(
+        &[BIN; 6],
+        vec![
+            (vec![(0, 1), (1, 1), (3, 3)], domain::Range::Equal(1)),
+            (vec![(0, -1), (4, 3), (5, -2)], domain::Range::Equal(1)),
+            (vec![(0, 1), (4, -2), (5, 1)], domain::Range::Equal(0)),
+        ],
+        Vec::new(),
+        vec![(
+            vec![0, 1, 5],
+            problem::constraint::CardinalitySense::Equal,
+            1,
+        )],
+        Vec::new(),
+    );
+    let prob = spec.to_problem().expect("valid spec");
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &without_rule(ablation::PresolveRuleId::Clean),
+        "disable:clean",
+    );
+}
+
+#[test]
+fn clique_column_contradiction_replays_past_implication_fixings() {
+    let spec = small_spec(
+        &[BIN; 6],
+        vec![
+            (vec![(0, 1), (2, 1)], domain::Range::AtMost(0)),
+            (vec![(3, 3), (5, 3)], domain::Range::Equal(4)),
+        ],
+        Vec::new(),
+        vec![(
+            vec![0, 1, 5],
+            problem::constraint::CardinalitySense::Equal,
+            1,
+        )],
+        Vec::new(),
+    );
+    let prob = spec.to_problem().expect("valid spec");
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &solo_ablation(ablation::PresolveRuleId::Clique),
+        "solo:clique",
+    );
+}
+
+#[test]
+fn coefficient_tightening_replays_when_both_row_sides_became_redundant() {
+    // The upper side is dropped while only it is redundant; fixing `x1` later makes the lower
+    // side redundant too, so replay must consider dropping either side.
+    let spec = small_spec(
+        &[BIN, BIN, (0, 3, problem::column::Integrality::Continuous)],
+        vec![(vec![(1, -1), (0, -2), (2, -1)], domain::Range::Equal(-2))],
+        vec![oracle::IndicatorSpec {
+            literal: 1,
+            active_on: problem::constraint::ActiveOn::One,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(0, 1)],
+            range: domain::Range::AtLeast(1),
+        }],
+        vec![(vec![0, 1], problem::constraint::CardinalitySense::AtMost, 1)],
+        Vec::new(),
+    );
+    let prob = spec.to_problem().expect("valid spec");
+    assert_mixed_replay_and_ablation(
+        &prob,
+        &without_rule(ablation::PresolveRuleId::Clean),
+        "disable:clean",
+    );
+}
+
+#[test]
+fn forged_witnesses_after_clique_records_are_rejected_on_a_feasible_model() {
+    let spec = small_spec(
+        &[BIN; 3],
+        vec![(vec![(0, 1), (1, 1), (2, 1)], domain::Range::AtMost(2))],
+        Vec::new(),
+        vec![
+            (vec![0, 1], problem::constraint::CardinalitySense::Equal, 1),
+            (vec![1, 2], problem::constraint::CardinalitySense::Equal, 1),
+        ],
+        Vec::new(),
+    );
+    let prob = spec.to_problem().expect("valid spec");
+    let mut clk = test_clock();
+    let out = crate::Presolve::run_with_ablation(
+        &prob,
+        policy::PresolvePolicy::default(),
+        space::Acceptance::Every,
+        None,
+        None,
+        &solo_ablation(ablation::PresolveRuleId::Clique),
+        &mut clk,
+    )
+    .expect("presolve");
+    let record::Outcome::Reduced(red) = out else {
+        panic!("expected equivalences to be logged, got {out:?}");
+    };
+    assert!(
+        matches!(
+            red.records.last(),
+            Some(record::Record::BinaryEquivalent { .. })
+        ),
+        "log must end in clique records: {:?}",
+        red.records
+    );
+    let rows = (0..3).map(|id| record::Contradiction::Row {
+        row: record::RowRef::Original(problem::constraint::Id::new(id)),
+        least: 3,
+        most: 6,
+    });
+    let columns = (0..3).map(|id| record::Contradiction::Column {
+        column: problem::column::Id::new(id),
+        row: None,
+    });
+    for forged in rows.chain(columns) {
+        let mut rclk = test_clock();
+        assert_eq!(
+            replay::verify_replay(&prob, &red.records, Some(&forged), &mut rclk),
+            Err(replay::ReplayError::UnconfirmedContradiction(
+                forged.clone()
+            ))
+        );
+    }
+}

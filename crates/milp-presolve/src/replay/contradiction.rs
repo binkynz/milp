@@ -1,11 +1,67 @@
 //! Contradiction witness verification helpers for reduction log replay.
 
+mod probes;
+
 use milp_core::{clock, domain, problem, space};
 use milp_model::{kernel, policy};
 
 use super::super::{
     clean, clique, component, cover, disjunctive, indicator, math, record, reduce, trivial, working,
 };
+
+/// Replayed state before the first record of the clique passes ending the log.
+pub(super) struct CliquePassStart {
+    state: working::Working,
+    logged: usize,
+}
+
+impl CliquePassStart {
+    /// Captures `ws`, which the clique passes then changed through `logged` records.
+    pub(super) fn capture(ws: &working::Working, logged: usize) -> Self {
+        Self {
+            state: probes::clone_working(ws),
+            logged,
+        }
+    }
+
+    /// Confirms `c` by rerunning the clique passes from the captured state.
+    pub(super) fn confirm(&self, c: &record::Contradiction, clock: &mut clock::DetClock) -> bool {
+        let max_runs = self.logged.saturating_add(1);
+        probes::confirm_from_clique_pass_start(&self.state, c, max_runs, clock)
+    }
+}
+
+/// Index of the first record logged by the clique passes that end `records`, if any.
+///
+/// Rows retired by subsumption are skipped: they contribute no clique of their own.
+pub(super) fn trailing_clique_pass_start(records: &[record::Record]) -> Option<usize> {
+    let tail = records
+        .iter()
+        .rev()
+        .take_while(|rec| {
+            matches!(
+                rec,
+                record::Record::RowRemoved { .. }
+                    | record::Record::BinaryEquivalent { .. }
+                    | record::Record::CoefficientTightened { .. }
+                    | record::Record::ColumnFixed {
+                        fixing: record::Fixing::Implication,
+                        ..
+                    }
+                    | record::Record::BoundTightened {
+                        fixing: record::Fixing::Implication,
+                        ..
+                    }
+            )
+        })
+        .count();
+    let start = records.len().checked_sub(tail)?;
+    let skipped = records
+        .get(start..)?
+        .iter()
+        .position(|rec| !matches!(rec, record::Record::RowRemoved { .. }))?;
+    start.checked_add(skipped)
+}
 
 pub(super) fn confirm_contradiction(
     ws: &mut working::Working,
@@ -20,18 +76,6 @@ pub(super) fn confirm_contradiction(
     let confirmed = confirm_contradiction_inner(ws, orig_problem, c, big_m_limit, &mut local_clock);
     clock.charge_sub_ticks(local_clock.spent_sub_ticks());
     confirmed
-}
-
-fn clone_working(ws: &working::Working) -> working::Working {
-    working::Working {
-        cols: ws.cols.clone(),
-        inc: ws.inc.clone(),
-        form: ws.form.clone(),
-        xform: ws.xform.clone(),
-        log: ws.log.clone(),
-        dirty: ws.dirty.clone(),
-        cliques: ws.cliques.clone(),
-    }
 }
 
 fn column_touches_constraint(
@@ -143,93 +187,6 @@ fn single_row_contradicts_column(ws: &working::Working, r_idx: usize, col_idx: u
     matches!((imp_lo, imp_hi), (Some(lo), Some(hi)) if lo > hi)
 }
 
-fn row_directly_infeasible(ws: &working::Working, row: record::RowRef) -> bool {
-    let row_idx = match row {
-        record::RowRef::Original(orig_id) => {
-            ws.form.orig_row_map.get(orig_id.slot()).copied().flatten()
-        }
-        record::RowRef::Synthetic(syn_id) => {
-            ws.form.synthetic_row_map.get(syn_id as usize).copied()
-        }
-    };
-    let Some(r_idx) = row_idx else {
-        return false;
-    };
-    let Some(rw) = ws.form.rows.get(r_idx) else {
-        return false;
-    };
-    if !rw.live {
-        return false;
-    }
-    math::Span::over(&rw.terms, &ws.cols.boxes, &ws.cols.opens)
-        .is_some_and(|span| span.is_infeasible(rw.lower, rw.upper))
-}
-
-fn has_unfolded_live_row(ws: &working::Working, clock: &mut clock::DetClock) -> bool {
-    for rw in &ws.form.rows {
-        if !rw.live {
-            continue;
-        }
-        clock.record_scan(rw.terms.len().max(1));
-        if rw
-            .terms
-            .iter()
-            .any(|&(slot, coeff)| coeff == 0 || ws.fixed_value(slot).is_some())
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn fold_live_rows(ws: &mut working::Working, clock: &mut clock::DetClock) -> bool {
-    let live_rows = ws.form.rows.len();
-    let mut folded = false;
-    for r_idx in 0..live_rows {
-        let Some(terms_len) = ws
-            .form
-            .rows
-            .get(r_idx)
-            .filter(|rw| rw.live)
-            .map(|rw| rw.terms.len())
-        else {
-            continue;
-        };
-        clock.record_scan(terms_len.max(1));
-        if matches!(
-            ws.fold_linear_row_in_place(r_idx),
-            Some(working::BoundUpdate::Updated)
-        ) {
-            folded = true;
-        }
-    }
-    folded
-}
-
-fn probe_fold_and_merge_row(
-    ws: &working::Working,
-    row: record::RowRef,
-    clock: &mut clock::DetClock,
-) -> bool {
-    {
-        let mut unfolded = clone_working(ws);
-        if matches!(
-            reduce::parallel_rows::merge_parallel_rows(&mut unfolded, None, clock),
-            Err(record::Contradiction::Row { row: d_row, .. }) if d_row == row
-        ) {
-            return true;
-        }
-    }
-    let mut snap = clone_working(ws);
-    if !fold_live_rows(&mut snap, clock) {
-        return false;
-    }
-    matches!(
-        reduce::parallel_rows::merge_parallel_rows(&mut snap, None, clock),
-        Err(record::Contradiction::Row { row: d_row, .. }) if d_row == row
-    )
-}
-
 fn confirm_contradiction_inner(
     ws: &mut working::Working,
     orig_problem: &problem::Problem,
@@ -284,7 +241,7 @@ fn confirm_contradiction_inner(
             // Probe isolated passes on cloned workspaces first so an unrelated contradiction
             // found earlier by another pass cannot preempt confirming the witnessed conflict.
             {
-                let mut snap = clone_working(ws);
+                let mut snap = probes::clone_working(ws);
                 if let Err(ref deduced) =
                     clique::run(&mut snap, space::Acceptance::Every, None, clock)
                     && matches_col(&snap, deduced)
@@ -292,12 +249,12 @@ fn confirm_contradiction_inner(
                     return true;
                 }
             }
-            if has_unfolded_live_row(ws, clock) {
+            if probes::has_unfolded_live_row(ws, clock) {
                 // `clean::run` may silently fold fixed columns out of live rows before `clique::run`
                 // extracts binary conflicts; replay folds those rows on a clone so an earlier
                 // unrelated row contradiction inside `clean::run` does not preempt `clique::run`.
-                let mut snap = clone_working(ws);
-                if fold_live_rows(&mut snap, clock)
+                let mut snap = probes::clone_working(ws);
+                if probes::fold_live_rows(&mut snap, clock)
                     && let Err(ref deduced) =
                         clique::run(&mut snap, space::Acceptance::Every, None, clock)
                     && matches_col(&snap, deduced)
@@ -306,7 +263,7 @@ fn confirm_contradiction_inner(
                 }
             }
             {
-                let mut snap = clone_working(ws);
+                let mut snap = probes::clone_working(ws);
                 if let Err(ref deduced) =
                     clean::run(&mut snap, space::Acceptance::Every, None, clock)
                     && matches_col(&snap, deduced)
@@ -315,7 +272,7 @@ fn confirm_contradiction_inner(
                 }
             }
             {
-                let mut snap = clone_working(ws);
+                let mut snap = probes::clone_working(ws);
                 match indicator::run(
                     &mut snap,
                     orig_problem,
@@ -329,8 +286,8 @@ fn confirm_contradiction_inner(
                     Ok(_) => match clique::run(&mut snap, space::Acceptance::Every, None, clock) {
                         Err(ref deduced) if matches_col(&snap, deduced) => return true,
                         Ok(_) => {
-                            if has_unfolded_live_row(&snap, clock)
-                                && fold_live_rows(&mut snap, clock)
+                            if probes::has_unfolded_live_row(&snap, clock)
+                                && probes::fold_live_rows(&mut snap, clock)
                                 && let Err(ref deduced) =
                                     clique::run(&mut snap, space::Acceptance::Every, None, clock)
                                 && matches_col(&snap, deduced)
@@ -381,7 +338,7 @@ fn confirm_contradiction_inner(
             false
         }
         record::Contradiction::Row { row, .. } => {
-            if row_directly_infeasible(ws, *row) {
+            if probes::row_directly_infeasible(ws, *row) {
                 return true;
             }
             let matches_row = |deduced: &record::Contradiction| matches!(deduced, record::Contradiction::Row { row: d_row, .. } if d_row == row);
@@ -406,7 +363,7 @@ fn confirm_contradiction_inner(
             // Probe isolated passes on cloned workspaces first so an unrelated contradiction
             // found earlier by another pass cannot preempt confirming the witnessed conflict.
             {
-                let mut snap = clone_working(ws);
+                let mut snap = probes::clone_working(ws);
                 if matches!(
                     clean::run(&mut snap, space::Acceptance::Every, None, clock),
                     Err(ref deduced) if matches_row(deduced)
@@ -414,29 +371,29 @@ fn confirm_contradiction_inner(
                     return true;
                 }
             }
-            if probe_fold_and_merge_row(ws, *row, clock) {
+            if probes::probe_fold_and_merge_row(ws, *row, clock) {
                 return true;
             }
             {
-                let mut snap = clone_working(ws);
+                let mut snap = probes::clone_working(ws);
                 match clique::run(&mut snap, space::Acceptance::Every, None, clock) {
                     Err(ref deduced) if matches_row(deduced) => return true,
-                    Ok(_) if row_directly_infeasible(&snap, *row) => return true,
+                    Ok(_) if probes::row_directly_infeasible(&snap, *row) => return true,
                     _ => {}
                 }
             }
-            if has_unfolded_live_row(ws, clock) {
-                let mut snap = clone_working(ws);
-                if fold_live_rows(&mut snap, clock) {
+            if probes::has_unfolded_live_row(ws, clock) {
+                let mut snap = probes::clone_working(ws);
+                if probes::fold_live_rows(&mut snap, clock) {
                     match clique::run(&mut snap, space::Acceptance::Every, None, clock) {
                         Err(ref deduced) if matches_row(deduced) => return true,
-                        Ok(_) if row_directly_infeasible(&snap, *row) => return true,
+                        Ok(_) if probes::row_directly_infeasible(&snap, *row) => return true,
                         _ => {}
                     }
                 }
             }
             {
-                let mut snap = clone_working(ws);
+                let mut snap = probes::clone_working(ws);
                 if matches!(
                     trivial::solve_trivial_components(
                         &mut snap,
@@ -541,7 +498,7 @@ fn confirm_contradiction_inner(
                 return true;
             }
             {
-                let mut snap = clone_working(ws);
+                let mut snap = probes::clone_working(ws);
                 if let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock)
                     && (!ca.implications.edges().is_empty() || ca.modified)
                     && cover::refute::verify_disjunctive_cover(
@@ -555,11 +512,11 @@ fn confirm_contradiction_inner(
                     return true;
                 }
             }
-            if !has_unfolded_live_row(ws, clock) {
+            if !probes::has_unfolded_live_row(ws, clock) {
                 return false;
             }
-            let mut snap = clone_working(ws);
-            if !fold_live_rows(&mut snap, clock) {
+            let mut snap = probes::clone_working(ws);
+            if !probes::fold_live_rows(&mut snap, clock) {
                 return false;
             }
             let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock) else {
@@ -629,7 +586,7 @@ fn confirm_probe_both_infeasible(
         return true;
     }
     {
-        let mut snap = clone_working(ws);
+        let mut snap = probes::clone_working(ws);
         if let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock)
             && (!ca.implications.edges().is_empty() || ca.modified)
         {
@@ -641,11 +598,11 @@ fn confirm_probe_both_infeasible(
             }
         }
     }
-    if !has_unfolded_live_row(ws, clock) {
+    if !probes::has_unfolded_live_row(ws, clock) {
         return false;
     }
-    let mut snap = clone_working(ws);
-    if !fold_live_rows(&mut snap, clock) {
+    let mut snap = probes::clone_working(ws);
+    if !probes::fold_live_rows(&mut snap, clock) {
         return false;
     }
     let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock) else {
@@ -1568,7 +1525,7 @@ mod tests {
         let big_m = milp_model::policy::IndicatorPresolve::DEFAULT_BIG_M_NUMERIC_LIMIT.get();
 
         // Guard: `clean::run` fails on `r_unrelated`, and unfolded `clique::run` leaves `r_target` feasible.
-        let mut snap_clean = super::clone_working(&ws);
+        let mut snap_clean = super::probes::clone_working(&ws);
         assert!(matches!(
             crate::clean::run(
                 &mut snap_clean,
@@ -1581,7 +1538,7 @@ mod tests {
                 ..
             }) if id == r_unrelated
         ));
-        let mut snap_unfolded = super::clone_working(&ws);
+        let mut snap_unfolded = super::probes::clone_working(&ws);
         let ca_unfolded = crate::clique::run(
             &mut snap_unfolded,
             milp_core::space::Acceptance::Every,
@@ -1590,7 +1547,7 @@ mod tests {
         )
         .expect("unfolded clique ok");
         assert!(!ca_unfolded.modified);
-        assert!(!super::row_directly_infeasible(
+        assert!(!super::probes::row_directly_infeasible(
             &snap_unfolded,
             record::RowRef::Original(r_target)
         ));
@@ -1703,8 +1660,11 @@ mod tests {
                 &mut clk,
             ))
         );
-        let mut snap_folded_no_clique = super::clone_working(&ws);
-        assert!(super::fold_live_rows(&mut snap_folded_no_clique, &mut clk));
+        let mut snap_folded_no_clique = super::probes::clone_working(&ws);
+        assert!(super::probes::fold_live_rows(
+            &mut snap_folded_no_clique,
+            &mut clk
+        ));
         assert!(!crate::cover::refute::verify_disjunctive_cover(
             &snap_folded_no_clique,
             &empty_imp,
@@ -1732,7 +1692,7 @@ mod tests {
             ))
         );
 
-        let mut snap_unfolded = super::clone_working(&ws);
+        let mut snap_unfolded = super::probes::clone_working(&ws);
         let ca_unfolded = crate::clique::run(
             &mut snap_unfolded,
             milp_core::space::Acceptance::Every,
@@ -1883,7 +1843,7 @@ mod tests {
         // Guards: pre-indicator unfolded and folded `clique::run` cannot confirm,
         // `clean::run` fails on `r_unrelated`, and post-indicator unfolded `clique::run`
         // also leaves `ws` feasible.
-        let mut snap_pre_u = super::clone_working(&ws);
+        let mut snap_pre_u = super::probes::clone_working(&ws);
         assert!(
             crate::clique::run(
                 &mut snap_pre_u,
@@ -1893,8 +1853,8 @@ mod tests {
             )
             .is_ok()
         );
-        let mut snap_pre_f = super::clone_working(&ws);
-        let _ = super::fold_live_rows(&mut snap_pre_f, &mut clk);
+        let mut snap_pre_f = super::probes::clone_working(&ws);
+        let _ = super::probes::fold_live_rows(&mut snap_pre_f, &mut clk);
         assert!(
             crate::clique::run(
                 &mut snap_pre_f,
@@ -1904,7 +1864,7 @@ mod tests {
             )
             .is_ok()
         );
-        let mut snap_clean = super::clone_working(&ws);
+        let mut snap_clean = super::probes::clone_working(&ws);
         assert!(matches!(
             crate::clean::run(
                 &mut snap_clean,
@@ -1917,7 +1877,7 @@ mod tests {
                 ..
             }) if id == r_unrelated
         ));
-        let mut snap_ind = super::clone_working(&ws);
+        let mut snap_ind = super::probes::clone_working(&ws);
         assert!(
             crate::indicator::run(
                 &mut snap_ind,

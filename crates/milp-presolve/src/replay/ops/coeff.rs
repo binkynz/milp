@@ -99,6 +99,46 @@ fn matches_box_span_tighten(
         .is_some_and(|step| step.new_coeff == new_coeff)
 }
 
+fn try_apply_coefficient_tightened(
+    ws: &mut working::Working,
+    r_idx: usize,
+    (lower, upper): (Option<i128>, Option<i128>),
+    col_slot: u32,
+    new_coeff: i64,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let Some(mut row) = ws.form.rows.get(r_idx).cloned() else {
+        return false;
+    };
+    row.lower = lower;
+    row.upper = upper;
+    let Some(next) =
+        compute_tightened_coeff_bounds(ws, &row.terms, lower, upper, col_slot, new_coeff)
+    else {
+        return false;
+    };
+    if !matches_box_span_tighten(
+        ws,
+        &row.terms,
+        (lower, upper),
+        col_slot,
+        next.old_coeff,
+        new_coeff,
+    ) && !indicator_shadow::matches_indicator_big_m_tighten(ws, &row, col_slot, new_coeff)
+        && !clique::coeff::verify_row_coeff_tighten_with_cliques(
+            ws, &row, col_slot, new_coeff, clock,
+        )
+    {
+        return false;
+    }
+    if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
+        row_mut.lower = next.lower;
+        row_mut.upper = next.upper;
+    }
+    ws.replace_row_terms(r_idx, next.terms);
+    true
+}
+
 pub(super) fn replay_coefficient_tightened(
     ws: &mut working::Working,
     r_idx: usize,
@@ -106,44 +146,40 @@ pub(super) fn replay_coefficient_tightened(
     new_coeff: i64,
     clock: &mut clock::DetClock,
 ) -> bool {
-    for attempt in 0..2 {
-        let Some(row) = ws.form.rows.get(r_idx).cloned() else {
-            return false;
-        };
-        if !super::is_open_linear_row(&row)
-            || ws.cols.eliminated.get(col_slot as usize).copied() != Some(false)
-        {
-            return false;
-        }
-        let next = compute_tightened_coeff_bounds(
-            ws, &row.terms, row.lower, row.upper, col_slot, new_coeff,
-        );
-        if let Some(next) = next
-            && (matches_box_span_tighten(
-                ws,
-                &row.terms,
-                (row.lower, row.upper),
-                col_slot,
-                next.old_coeff,
-                new_coeff,
-            ) || indicator_shadow::matches_indicator_big_m_tighten(
-                ws, &row, col_slot, new_coeff,
-            ) || clique::coeff::verify_row_coeff_tighten_with_cliques(
-                ws, &row, col_slot, new_coeff, clock,
-            ))
-        {
-            if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
-                row_mut.lower = next.lower;
-                row_mut.upper = next.upper;
-            }
-            ws.replace_row_terms(r_idx, next.terms);
-            return true;
-        }
-        if attempt != 0 || !clique::coeff::drop_redundant_row_side(ws, r_idx, clock) {
-            return false;
-        }
+    let row_sides = |ws: &working::Working| {
+        ws.form
+            .rows
+            .get(r_idx)
+            .filter(|row| super::is_open_linear_row(row))
+            .map(|row| (row.lower, row.upper))
+    };
+    if ws.cols.eliminated.get(col_slot as usize).copied() != Some(false) {
+        return false;
     }
-    false
+    let Some(sides) = row_sides(ws) else {
+        return false;
+    };
+    if try_apply_coefficient_tightened(ws, r_idx, sides, col_slot, new_coeff, clock) {
+        return true;
+    }
+    // Presolve drops a redundant side without logging it. Bounds tightened since then can make
+    // both sides redundant, so the log does not say which one went: either drop is exact, and
+    // only the side matching the recorded coefficient verifies.
+    if let (Some(lo), Some(hi)) = sides
+        && let Some(row) = ws.form.rows.get(r_idx)
+        && math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens)
+            .is_some_and(|span| span.always_satisfied(Some(lo), Some(hi)))
+    {
+        return [(Some(lo), None), (None, Some(hi))]
+            .into_iter()
+            .any(|one_sided| {
+                try_apply_coefficient_tightened(ws, r_idx, one_sided, col_slot, new_coeff, clock)
+            });
+    }
+    clique::coeff::drop_redundant_row_side(ws, r_idx, clock)
+        && row_sides(ws).is_some_and(|dropped| {
+            try_apply_coefficient_tightened(ws, r_idx, dropped, col_slot, new_coeff, clock)
+        })
 }
 
 pub(super) fn replay_indicator_coefficient_tightened(
