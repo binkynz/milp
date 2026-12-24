@@ -7,7 +7,7 @@
 //! - Arnold Neumaier, Oleg Shcherbina (2004). Safe bounds in linear and mixed-integer linear programming. Mathematical Programming 99(2):283-296.
 //! - Daniel E. Steffy, Kati Wolter (2013). Valid linear programming bounds for exact mixed-integer programming. INFORMS Journal on Computing 25(2):271-284.
 
-use std::borrow::Cow;
+pub(crate) mod pricing;
 
 use milp_core::index::{self, Key as _};
 use milp_exact::{value, wide};
@@ -15,12 +15,6 @@ use milp_exact::{value, wide};
 use crate::bound::{correction, effort, listing, multiplier, repair};
 use crate::model::{self, column};
 use crate::{counter, session, slot, state};
-
-pub(crate) struct CoarserGrid {
-    pub(crate) scaled: index::Vec<slot::Row, i128>,
-    pub(crate) reduced: index::Vec<slot::Var, wide::Wide>,
-    pub(crate) exponent: u16,
-}
 
 // The exact value of Σ_i min(Y_i L_i, Y_i U_i) + Σ_j min(R_j l_j, R_j u_j) with R = 2^E c − Aᵀ Y,
 // for multipliers brought to the common denominator 2^E. Weak duality makes it a lower bound
@@ -93,11 +87,14 @@ impl Evaluation {
         }
     }
 
-    // R_j of the last evaluation, over the same denominator as its value.
+    // R_j of the last evaluation, over the same denominator as its value; none where its pass over
+    // the columns stopped early.
     pub(crate) fn reduced(&self, var: slot::Var) -> Option<value::Value> {
-        self.reduced
+        let pricing = self.as_evaluated_pricing()?;
+        pricing
+            .reduced()
             .get(var)
-            .map(|&reduced| value::Value::new(reduced, self.common))
+            .map(|&reduced| value::Value::new(reduced, pricing.common()))
     }
 
     // `boxes` holds every variable's box in model units, logicals after the structurals; an
@@ -210,12 +207,13 @@ impl Evaluation {
         let steering = model.column_steering_in_force(boxes);
         let steps = self
             .reduce_with_budget(model, &mut effort, (model.pass(), budget))
-            .and_then(|()| {
+            .and_then(|()| self.as_evaluated_pricing())
+            .and_then(|pricing| {
                 repair::Repair {
                     model,
                     multipliers,
-                    reduced: &self.reduced,
-                    common: self.common,
+                    reduced: pricing.reduced(),
+                    common: pricing.common(),
                     steering: &steering,
                     rows,
                 }
@@ -273,29 +271,34 @@ impl Evaluation {
         self.reduce_with_budget(model, effort, (counter::Pass::NONE, budget))
     }
 
-    // Every R_j of the last evaluation's Y: as its last pass left them, or recomputed where that
+    // Y and every R_j of the last evaluation: as its last pass left them, or recomputed where that
     // pass stopped early, as a correction its budget ended does; none where one leaves 384 bits.
     pub(crate) fn whole(
         &self,
         model: &model::Model,
         effort: &mut effort::Effort,
-    ) -> Option<Cow<'_, index::Vec<slot::Var, wide::Wide>>> {
-        if self.whole {
-            return Some(Cow::Borrowed(&self.reduced));
+    ) -> Option<pricing::WholePricing<'_>> {
+        match self.as_evaluated_pricing() {
+            Some(pricing) => Some(pricing::WholePricing::Kept(pricing)),
+            None => self
+                .coarser(model, 0, effort)
+                .map(pricing::WholePricing::Recomputed),
         }
-        self.coarser(model, 0, effort)
-            .map(|grid| Cow::Owned(grid.reduced))
     }
 
-    // Y and R over 2^E of the last evaluation, with E; R only where that evaluation finished it.
-    pub(crate) fn parts(
-        &self,
-    ) -> (
-        &index::Vec<slot::Row, i128>,
-        &index::Vec<slot::Var, wide::Wide>,
-        u16,
-    ) {
-        (&self.scaled, &self.reduced, self.common)
+    // Y and every R_j over 2^E of the last evaluation; none where its pass over the columns stopped
+    // early.
+    pub(crate) fn as_evaluated_pricing(&self) -> Option<pricing::EvaluatedPricing<'_>> {
+        self.whole.then_some(pricing::EvaluatedPricing {
+            scaled: &self.scaled,
+            reduced: &self.reduced,
+            common: self.common,
+        })
+    }
+
+    // Y over 2^E of the last evaluation, with E.
+    pub(crate) fn multipliers(&self) -> (&index::Vec<slot::Row, i128>, u16) {
+        (&self.scaled, self.common)
     }
 
     // Y on the grid 2^(E − shift), each truncated toward zero so no sign flips and a zeroed
@@ -307,7 +310,7 @@ impl Evaluation {
         model: &model::Model,
         shift: u16,
         effort: &mut effort::Effort,
-    ) -> Option<CoarserGrid> {
+    ) -> Option<pricing::CoarserGrid> {
         let common = self.common.checked_sub(shift)?;
         let divisor = 1_i128.checked_shl(u32::from(shift))?;
         effort.passed(u64::try_from(self.scaled.values().len()).ok()?);
@@ -331,7 +334,7 @@ impl Evaluation {
                 },
             );
         }
-        Some(CoarserGrid {
+        Some(pricing::CoarserGrid {
             scaled,
             reduced,
             exponent: common,
@@ -378,7 +381,18 @@ impl Evaluation {
             return Reading::Refused;
         }
 
-        match correction::Corrector::bound(self, model, (boxes, rows), steering, effort, budget) {
+        let Some(pricing) = self.as_evaluated_pricing() else {
+            effort.refuse(effort::Refusal::Width);
+            return Reading::Refused;
+        };
+        match correction::Corrector::bound(
+            (self, pricing),
+            model,
+            (boxes, rows),
+            steering,
+            effort,
+            budget,
+        ) {
             Some((value, correction, widened)) => {
                 self.correction = correction;
                 self.widened = widened;

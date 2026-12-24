@@ -61,7 +61,7 @@ impl Root {
         let objective = model
             .objective(id)
             .ok_or(session::InvariantError { at: &"root::bound" })?;
-        let (scaled, _, common) = evaluated.evaluation().parts();
+        let (scaled, common) = evaluated.evaluation().multipliers();
         let barred = shift::Interior::barred(model, state);
 
         let current = matches!(&self.found, Some(cached) if cached.objective == id);
@@ -134,10 +134,10 @@ impl Root {
                 let reading = evaluated
                     .evaluation()
                     .whole(model, projected)
-                    .and_then(|reduced| {
+                    .and_then(|whole| {
                         shift::Projection::project(
                             model,
-                            (scaled, &reduced),
+                            whole.pricing(),
                             &free,
                             &barred,
                             projected,

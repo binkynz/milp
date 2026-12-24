@@ -4,11 +4,13 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 use milp_exact::integer::Integer as _;
 use milp_exact::{integer, value, vast};
 
+use crate::bound::{effort, evaluation, multiplier};
 use crate::model::{builder, column, row, term};
-use crate::{policy, session, solve};
+use crate::{policy, scale, session, slot, solve, state};
 
 mod cutoff;
 
@@ -352,4 +354,63 @@ fn root_bound_does_not_shift_reduced_costs_a_spent_budget_left_unfinished() {
 
     let root = sess.root_bound(solve::Pivots::new(10_000)).unwrap();
     assert!(root.is_none_or(|root| root.value().approximate() <= -48.0 / 7.0));
+}
+
+// A pass that stops at the first column leaves the second's reduced cost from the evaluation
+// before it: that pricing is not handed out, and is recomputed where a caller asks for all of it.
+#[test]
+fn a_pass_that_stops_early_hands_out_no_stale_reduced_costs() {
+    let mut b = builder::Builder::new();
+    let open = b
+        .steered(
+            column::Bounds::new(0, 1 << 20).unwrap(),
+            column::Steering::of(column::SideRole::Owned, column::SideRole::Steering),
+        )
+        .unwrap();
+    let boxed = b.column(column::Bounds::new(0, 5).unwrap()).unwrap();
+    let terms = term::Terms::from_values([(open, 1), (boxed, 1)]).unwrap();
+    b.row(terms, row::Range::between(1, 9).unwrap()).unwrap();
+    let costs = term::Terms::from_values([(open, 1), (boxed, 7)]).unwrap();
+    let (b, _) = b.objective(costs).unwrap();
+    let model = b.build();
+    let scaling = scale::Scaling::new(&model);
+    let state = state::State::slack(&model, &scaling);
+    let objective = model.objective(state.costs().objective()).unwrap();
+    let exponent = scaling.objective_exponent(objective);
+    let boxes = state.domain().boxes();
+    // A multiplier in model units, brought to the row's scale.
+    let power = scaling.exponent(slot::Row::from_slot(0)).unwrap() - exponent;
+    let multipliers = |dual: f64| {
+        let dual = dual * scale::Scaling::power(power);
+        let mut rounded = multiplier::Multipliers::new(model.rows());
+        rounded
+            .round(&scaling, exponent, [dual].into_iter())
+            .unwrap();
+        rounded
+    };
+    let of = |pricing: evaluation::pricing::EvaluatedPricing<'_>| {
+        let of = |slot| {
+            let &reduced = pricing.reduced().get(slot::Var::from_slot(slot)).unwrap();
+            value::Value::new(reduced, pricing.common()).approximate()
+        };
+        [of(0), of(1)]
+    };
+
+    let mut evaluation = evaluation::Evaluation::new(model.rows(), model.columns());
+    assert!(
+        evaluation.as_evaluated_pricing().is_none(),
+        "nothing evaluated"
+    );
+    let whole = evaluation.evaluate(&multipliers(0.0), &model, boxes, objective);
+    assert!(matches!(whole, evaluation::Reading::Value(_)), "{whole:?}");
+    assert_eq!(of(evaluation.as_evaluated_pricing().unwrap()), [1.0, 7.0]);
+
+    // R = (1 - 2, 7 - 2): the first picks its open upper side, so the pass stops there.
+    let cut = evaluation.evaluate(&multipliers(2.0), &model, boxes, objective);
+    assert_eq!(cut, evaluation::Reading::Unbounded);
+    assert!(evaluation.as_evaluated_pricing().is_none());
+    assert!(evaluation.reduced(slot::Var::from_slot(1)).is_none());
+    let mut spent = effort::Effort::default();
+    let recomputed = evaluation.whole(&model, &mut spent).unwrap();
+    assert_eq!(of(recomputed.pricing()), [-1.0, 5.0]);
 }

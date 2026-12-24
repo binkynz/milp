@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 
 use milp_core::index::{self, Key as _};
 use milp_exact::integer::Integer as _;
-use milp_exact::{integer, value, vast, wide};
+use milp_exact::{integer, value, vast};
 
 use crate::bound::{correction, effort, evaluation, kernel, multiplier, peeling};
 use crate::model::{self, column};
@@ -313,7 +313,9 @@ impl Interior {
         if budget.is_some_and(|b| b.exceeded(counter::Pass::NONE, effort)) {
             return Ok(VerifyOutcome::BudgetExhausted);
         }
-        let (scaled, reduced, common) = evaluation.parts();
+        let Some(pricing) = evaluation.as_evaluated_pricing() else {
+            return Ok(VerifyOutcome::Declined(failed));
+        };
         let barred = Interior::barred(model, state);
         let free: Vec<u32> = (0_u32..)
             .zip(model.column_steering().values())
@@ -322,21 +324,19 @@ impl Interior {
             .collect();
         let project_budget =
             budget.map(|b| b.consume(effort.sub_ticks(counter::Pass::NONE, b.weights())));
-        let Some(point) = Projection::project(
-            model,
-            (scaled, reduced),
-            &free,
-            &barred,
-            projected,
-            project_budget,
-        ) else {
+        let Some(point) =
+            Projection::project(model, pricing, &free, &barred, projected, project_budget)
+        else {
             if projected.refusal() == Some(effort::Refusal::Allowance) {
                 return Ok(VerifyOutcome::BudgetExhausted);
             }
             return Ok(VerifyOutcome::Declined(failed));
         };
 
-        let interior = Interior { point, common };
+        let interior = Interior {
+            point,
+            common: pricing.common(),
+        };
         let interior_budget = project_budget
             .map(|b| b.consume(projected.sub_ticks(counter::Pass::NONE, b.weights())));
         if interior_budget
@@ -439,10 +439,7 @@ impl Interior {
 impl Projection {
     pub(crate) fn project(
         model: &model::Model,
-        (scaled, reduced): (
-            &index::Vec<slot::Row, i128>,
-            &index::Vec<slot::Var, wide::Wide>,
-        ),
+        pricing: evaluation::pricing::EvaluatedPricing<'_>,
         free: &[u32],
         barred: &[bool],
         effort: &mut effort::Effort,
@@ -459,7 +456,7 @@ impl Projection {
                 model,
                 free,
                 barred,
-                (reduced, &mut *effort),
+                (pricing.reduced(), &mut *effort),
                 (model_pass, budget),
             )?
             .solve_with_budget((&mut allowance, &mut *effort), (model_pass, budget))
@@ -470,7 +467,7 @@ impl Projection {
             effort.refuse(effort::Refusal::Allowance);
             return None;
         }
-        let projected = correction::Corrected::new(model, scaled, reduced, &deltas, effort)?;
+        let projected = correction::Corrected::new(model, pricing, &deltas, effort)?;
 
         effort.scanned(effort::Effort::count(free.len()));
         let reduced = projected.reduced();

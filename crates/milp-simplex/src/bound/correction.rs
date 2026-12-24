@@ -84,24 +84,27 @@ impl Corrector {
     // Runs the 384-bit correction first, and where a value left that run's range, or its bound does
     // not fit one, runs the wide pass in the correction-only 3,584-bit integer. A run refused with
     // every value in range keeps its refusal: the wide pass would take the same rounds to it.
+    // `pricing` is `evaluation`'s own.
     pub(crate) fn bound(
-        evaluation: &evaluation::Evaluation,
+        (evaluation, pricing): (
+            &evaluation::Evaluation,
+            evaluation::pricing::EvaluatedPricing<'_>,
+        ),
         model: &model::Model,
         (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
         steering: &index::Vec<slot::Var, column::Steering>,
         effort: &mut effort::Effort,
         budget: Option<effort::Budget>,
     ) -> Option<(value::Value, Option<Correction>, Option<listing::Widened>)> {
-        let (scaled, reduced, common) = evaluation.parts();
         let held = match Corrector::correct_with_budget::<wide::Wide>(
             model,
             (rows, steering),
-            (scaled, reduced),
+            pricing,
             effort,
             budget,
         ) {
             Attempt::Held(corrected) => corrected
-                .bound(model, boxes, common, effort)
+                .bound(model, boxes, pricing.common(), effort)
                 .map(|(value, correction)| (value, Some(correction), None)),
             Attempt::Settled => return None,
             Attempt::Refused => None,
@@ -113,11 +116,18 @@ impl Corrector {
             effort.refuse(effort::Refusal::Allowance);
             return None;
         }
-        Widening::bound_with_budget(evaluation, model, (boxes, rows), steering, effort, budget)
+        Widening::bound_with_budget(
+            (evaluation, pricing),
+            model,
+            (boxes, rows),
+            steering,
+            effort,
+            budget,
+        )
     }
 
-    // `scaled` and `reduced` are Y and R over 2^common; deactivated rows never move, since their
-    // boxes come from the column boxes and may rest on a steering side the range does not mark.
+    // Deactivated rows never move, since their boxes come from the column boxes and may rest on a
+    // steering side the range does not mark.
     // `steering` holds each column's sides that steer in force over the reading's boxes.
     fn correct_with_budget<I: integer::Integer>(
         model: &model::Model,
@@ -125,14 +135,11 @@ impl Corrector {
             &state::domain::Rows,
             &index::Vec<slot::Var, column::Steering>,
         ),
-        (scaled, reduced): (
-            &index::Vec<slot::Row, i128>,
-            &index::Vec<slot::Var, wide::Wide>,
-        ),
+        pricing: evaluation::pricing::EvaluatedPricing<'_>,
         effort: &mut effort::Effort,
         budget: Option<effort::Budget>,
     ) -> Attempt<I> {
-        Corrector::rounds(model, (rows, steering), (scaled, reduced), effort, budget)
+        Corrector::rounds(model, (rows, steering), pricing, effort, budget)
             .unwrap_or(Attempt::Refused)
     }
 
@@ -142,10 +149,7 @@ impl Corrector {
             &state::domain::Rows,
             &index::Vec<slot::Var, column::Steering>,
         ),
-        (scaled, reduced): (
-            &index::Vec<slot::Row, i128>,
-            &index::Vec<slot::Var, wide::Wide>,
-        ),
+        pricing: evaluation::pricing::EvaluatedPricing<'_>,
         effort: &mut effort::Effort,
         budget: Option<effort::Budget>,
     ) -> Option<Attempt<I>> {
@@ -155,7 +159,8 @@ impl Corrector {
             return None;
         }
         effort.scanned(u64::from(model.columns()).saturating_add(u64::from(model.rows())));
-        let mut equations: Vec<bool> = reduced
+        let mut equations: Vec<bool> = pricing
+            .reduced()
             .values()
             .iter()
             .zip(steering.values())
@@ -200,7 +205,7 @@ impl Corrector {
                 model,
                 &listed,
                 &barred,
-                (reduced, &mut *effort),
+                (pricing.reduced(), &mut *effort),
                 (model_pass, budget),
             )?;
             let (deltas, torn) = match peeling
@@ -219,7 +224,7 @@ impl Corrector {
             }
             unread |= torn == peeling::Torn::Unread;
             refused |= torn == peeling::Torn::Refused;
-            let candidate = Corrected::new(model, scaled, reduced, &deltas, effort)?;
+            let candidate = Corrected::new(model, pricing, &deltas, effort)?;
             if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
                 effort.refuse(effort::Refusal::Allowance);
                 return None;
@@ -254,14 +259,14 @@ impl Corrector {
 impl<I: integer::Integer> Corrected<I> {
     pub(crate) fn new(
         model: &model::Model,
-        scaled: &index::Vec<slot::Row, i128>,
-        reduced: &index::Vec<slot::Var, wide::Wide>,
+        pricing: evaluation::pricing::EvaluatedPricing<'_>,
         deltas: &[(slot::Row, integer::Fraction<I>)],
         effort: &mut effort::Effort,
     ) -> Option<Corrected<I>> {
         // The common denominator and each delta's share of it are fraction operations; every
         // multiplier and reduced cost scaled to it and every entry a moved row changes, integer
         // ones.
+        let (scaled, reduced) = (pricing.scaled(), pricing.reduced());
         effort.fraction::<I>(effort::Effort::count(deltas.len().saturating_mul(2)));
         effort.integer::<I>(effort::Effort::count(
             scaled.values().len().saturating_add(reduced.values().len()),
@@ -481,7 +486,10 @@ impl Widening {
     const COARSER: [u16; 2] = [8, 16];
 
     fn bound_with_budget(
-        evaluation: &evaluation::Evaluation,
+        (evaluation, pricing): (
+            &evaluation::Evaluation,
+            evaluation::pricing::EvaluatedPricing<'_>,
+        ),
         model: &model::Model,
         (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
         steering: &index::Vec<slot::Var, column::Steering>,
@@ -493,12 +501,12 @@ impl Widening {
             effort.refuse(effort::Refusal::Allowance);
             return None;
         }
-        let (scaled, reduced, common) = evaluation.parts();
+        let common = pricing.common();
         effort.unrefused();
         let corrected = match Corrector::correct_with_budget::<vast::Vast>(
             model,
             (rows, steering),
-            (scaled, reduced),
+            pricing,
             effort,
             budget,
         ) {
@@ -531,7 +539,7 @@ impl Widening {
             let Attempt::Held(corrected) = Corrector::correct_with_budget::<wide::Wide>(
                 model,
                 (rows, steering),
-                (&grid.scaled, &grid.reduced),
+                grid.pricing(),
                 effort,
                 budget,
             ) else {
@@ -541,7 +549,8 @@ impl Widening {
                 }
                 continue;
             };
-            if let Some((value, correction)) = corrected.bound(model, boxes, grid.exponent, effort)
+            if let Some((value, correction)) =
+                corrected.bound(model, boxes, grid.pricing().common(), effort)
             {
                 return Some((value, Some(correction), None));
             }
