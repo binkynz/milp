@@ -615,7 +615,8 @@ pub fn emit_reduced(
             runs,
         },
         ws.log.records.clone(),
-    );
+    )
+    .with_reduced(&red_problem);
 
     Ok(EmittedReduction {
         problem: red_problem,

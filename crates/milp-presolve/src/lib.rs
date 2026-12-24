@@ -606,7 +606,7 @@ fn unchanged_outcome(
         .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
     let initial_struct = kernel::structure::Structure::extract_from_model(&initial_km, clock);
     Ok(record::Outcome::Unchanged {
-        postsolve: Box::new(postsolve::Postsolve::identity()),
+        postsolve: Box::new(postsolve::Postsolve::identity().with_reduced(problem)),
         structure: Box::new(initial_struct),
         counts,
     })

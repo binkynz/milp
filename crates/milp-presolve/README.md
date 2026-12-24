@@ -14,7 +14,8 @@ and LP-free trivial block solving.
 - **Crate root:** `Presolve` (`run`, `run_with_ablation`), `PresolveRule`,
   `PresolveRuleRegistry`, `CostClass`, `ReductionYield`, `RuleContext`, `RuleStatus`,
   `CliqueAnalysis`.
-- **`postsolve`:** `Postsolve`, `PostsolveMap`, `PostsolveError`, `Fate`, `RowFate`, `RunSplit`.
+- **`postsolve`:** `Postsolve`, `PostsolveMap`, `ForwardMap`, `PostsolveError`, `Fate`, `RowFate`,
+  `RunSplit`.
 - **`replay`:** `ReplayReport`, `ReplayError`, and exact presolve replay verification.
 - **`record`:** reduction counts, contradictions, outcomes, and reduced-problem metadata.
 - **`component`:** connected-component decomposition over active columns and rows.

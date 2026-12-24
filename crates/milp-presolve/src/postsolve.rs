@@ -13,9 +13,12 @@
 //!   Journal on Computing 32(2):473-506.
 
 mod crush;
+mod forward;
 
 use milp_core::problem;
 use milp_core::space;
+
+pub use forward::ForwardMap;
 
 use super::{record, working};
 
@@ -150,12 +153,20 @@ pub struct PostsolveMap {
     pub runs: Vec<RunSplit>,
 }
 
+/// Column and constraint counts of a problem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    cols: usize,
+    rows: usize,
+}
+
 /// Bidirectional postsolve map lifting reduced points back to original space cleanly.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Postsolve {
     map: Option<PostsolveMap>,
     records: Vec<record::Record>,
+    reduced: Option<Shape>,
 }
 
 impl Postsolve {
@@ -165,6 +176,7 @@ impl Postsolve {
         Self {
             map: None,
             records: Vec::new(),
+            reduced: None,
         }
     }
 
@@ -174,7 +186,18 @@ impl Postsolve {
         Self {
             map: Some(map),
             records,
+            reduced: None,
         }
+    }
+
+    /// Declares the reduced problem this postsolve lifts from, as [`Self::forward`] requires.
+    #[must_use]
+    pub fn with_reduced(mut self, reduced: &problem::Problem) -> Self {
+        self.reduced = Some(Shape {
+            cols: reduced.columns().len(),
+            rows: reduced.constraints().len(),
+        });
+        self
     }
 
     /// Returns `true` when this postsolve is the identity mapping.
