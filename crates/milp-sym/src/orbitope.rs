@@ -274,8 +274,8 @@ fn try_extract_component_orbitope(
     }
 
     // Align rows `r = 0..m-1` onto the column ordering of row `0` via orbit action of generators:
-    // verify an adjacent/pairwise transposition generator group induces consistent bijections on every row.
-    let aligned = align_matrix_by_transpositions(comp_gens, &orbits, clock)?;
+    // the generators must induce all of `S_k` on row `0` and commute with one bijection per row.
+    let aligned = align_symmetric_matrix(comp_gens, &orbits, clock)?;
     let reordered = classify_and_reorder_matrix(aligned, packing_sets, partitioning_sets);
     let rows = reordered.matrix.len();
 
@@ -289,205 +289,76 @@ fn try_extract_component_orbitope(
     })
 }
 
-fn align_matrix_by_transpositions(
+/// Aligns every orbit onto the column order of row `0`, or returns `None` unless the generators act
+/// as the full symmetric group on row `0` and equivalently on every other row.
+fn align_symmetric_matrix(
     comp_gens: &[verify::Permutation],
     orbits: &[Vec<u32>],
     clock: &mut clock::DetClock,
 ) -> Option<Vec<Vec<u32>>> {
     let row0 = orbits.first()?;
-    let k = row0.len();
-    let anchor = *row0.first()?;
-    let stab_gens = subgroup_stabilizing(comp_gens, anchor, clock);
-    let mut matrix = Vec::with_capacity(orbits.len());
-    matrix.push(row0.clone());
-
-    for row in orbits.iter().skip(1) {
-        let mut col0_to_row: BTreeMap<u32, u32> = BTreeMap::new();
-
-        let mut candidates = Vec::new();
-        for &cand in row {
-            if stab_gens.iter().all(|g| g.image_of(cand) == cand) {
-                candidates.push(cand);
-            }
-        }
-        let allow_s2_pair = k == 2 && stab_gens.is_empty() && candidates.len() == 2;
-        if candidates.len() != 1 && !allow_s2_pair {
-            return None;
-        }
-        let anchor_r = *candidates.first()?;
-        col0_to_row.insert(anchor, anchor_r);
-
-        let mut queue = vec![anchor];
-        let mut head = 0_usize;
-        while let Some(&x0) = queue.get(head) {
-            head = head.saturating_add(1);
-            let Some(&xr) = col0_to_row.get(&x0) else {
-                continue;
-            };
-            for perm in comp_gens {
-                let nx0 = perm.image_of(x0);
-                let nxr = perm.image_of(xr);
-                if let Some(&existing) = col0_to_row.get(&nx0) {
-                    if existing != nxr {
-                        return None;
-                    }
-                } else {
-                    col0_to_row.insert(nx0, nxr);
-                    queue.push(nx0);
-                }
-            }
-        }
-        if col0_to_row.len() != k {
-            return None;
-        }
-        let aligned_row: Vec<u32> = row0
-            .iter()
-            .map(|x0| col0_to_row.get(x0).copied())
-            .collect::<Option<Vec<u32>>>()?;
-        let mut sorted_aligned = aligned_row.clone();
-        sorted_aligned.sort_unstable();
-        if sorted_aligned != *row {
-            return None;
-        }
-        matrix.push(aligned_row);
+    // The transposition scan reads each generator once per column; the closure conjugates at most
+    // `k - 1` merged transpositions by each generator.
+    let scan_ops = row0.len().saturating_mul(comp_gens.len()).saturating_mul(2);
+    clock.record(
+        clock::CounterFamily::Detection,
+        u64::try_from(scan_ops).unwrap_or(u64::MAX),
+    );
+    if !verify_orbit_symmetric_action(comp_gens, row0) {
+        return None;
     }
 
-    if !verify_full_symmetric_action(comp_gens, row0, clock) {
-        return None;
+    let mut matrix = Vec::with_capacity(orbits.len());
+    matrix.push(row0.clone());
+    for row in orbits.iter().skip(1) {
+        // The aligning bijection is unique for `k >= 3`; for `k = 2` both orders are valid.
+        let aligned = row
+            .iter()
+            .find_map(|&image| equivariant_row(comp_gens, row0, image, clock))?;
+        matrix.push(aligned);
     }
 
     Some(matrix)
 }
 
-fn subgroup_stabilizing(
-    gens: &[verify::Permutation],
-    fixed: u32,
-    clock: &mut clock::DetClock,
-) -> Vec<verify::Permutation> {
-    let mut stab = Vec::new();
-    let mut work = u64::try_from(gens.len()).unwrap_or(u64::MAX);
-    for g in gens {
-        if g.image_of(fixed) == fixed {
-            stab.push(g.clone());
-        }
-    }
-    // Also include small products g_i * g_j^-1 in case stabilizer elements aren't direct generators
-    for g1 in gens {
-        let img1 = g1.image_of(fixed);
-        if img1 == fixed {
-            continue;
-        }
-        for g2 in gens {
-            work = work.saturating_add(1);
-            if g2.image_of(fixed) == img1 {
-                // g2^-1 * g1 fixes `fixed`
-                let inv2 = g2.inverse();
-                let mut prod_support = Vec::new();
-                let mut keys: Vec<u32> = g1
-                    .support
-                    .iter()
-                    .map(|&(c, _)| c)
-                    .chain(g2.support.iter().map(|&(c, _)| c))
-                    .collect();
-                keys.sort_unstable();
-                keys.dedup();
-                work = work.saturating_add(u64::try_from(keys.len()).unwrap_or(u64::MAX));
-                for c in keys {
-                    let v = inv2.image_of(g1.image_of(c));
-                    if v != c {
-                        prod_support.push((c, v));
-                    }
-                }
-                if !prod_support.is_empty() {
-                    stab.push(verify::Permutation {
-                        support: prod_support,
-                    });
-                }
-            }
-        }
-    }
-    clock.record(clock::CounterFamily::Detection, work);
-
-    stab
-}
-
-fn verify_full_symmetric_action(
-    gens: &[verify::Permutation],
+/// Extends `row0[0] -> image` to the bijection commuting with every generator, listed in `row0`
+/// order, or returns `None` when no such bijection exists.
+fn equivariant_row(
+    comp_gens: &[verify::Permutation],
     row0: &[u32],
+    image: u32,
     clock: &mut clock::DetClock,
-) -> bool {
-    let k = row0.len();
-    if k == 2 {
-        return gens.iter().any(|g| {
-            let (Some(&a), Some(&b)) = (row0.first(), row0.get(1)) else {
-                return false;
-            };
-            g.image_of(a) == b && g.image_of(b) == a
-        });
-    }
-
-    // Count how many adjacent / direct swaps or 2-transitivity tests pass:
-    // For k >= 3, an action on `k` points is `S_k` if it is 2-transitive AND contains a transposition,
-    // OR if direct BFS of stabilizer chains verifies every point in the point stabilizer's orbit!
-    // Check point stabilizer of row0[0] has single transitive orbit of size `k - 1` on `row0[1..]`,
-    // and double stabilizer has orbit of size `k - 2` etc., OR a generator induces a pure 2-cycle on `row0`!
-    let mut has_pure_swap = false;
-    for g in gens {
-        let moved: Vec<u32> = row0
-            .iter()
-            .copied()
-            .filter(|&x| g.image_of(x) != x)
-            .collect();
-        if moved.len() == 2 {
-            has_pure_swap = true;
-            break;
-        }
-    }
-    if has_pure_swap {
-        // A transitive group generated by elements that acts transitively AND has a transposition:
-        // verify BFS reachability from every pair under point stabilizer of `row0[0]`.
-        let anchor = match row0.first() {
-            Some(&x) => x,
-            None => return false,
-        };
-        let stab = subgroup_stabilizing(gens, anchor, clock);
-        if let Some(&second) = row0.get(1) {
-            let mut visited = BTreeMap::new();
-            let mut q = vec![second];
-            visited.insert(second, ());
-            let mut head = 0_usize;
-            while let Some(&u) = q.get(head) {
-                head = head.saturating_add(1);
-                for s in &stab {
-                    let v = s.image_of(u);
-                    if let Entry::Vacant(entry) = visited.entry(v) {
-                        entry.insert(());
-                        q.push(v);
-                    }
+) -> Option<Vec<u32>> {
+    let anchor = *row0.first()?;
+    let mut map: BTreeMap<u32, u32> = BTreeMap::from([(anchor, image)]);
+    let mut queue = vec![(anchor, image)];
+    let mut head = 0_usize;
+    while let Some(&(x0, xr)) = queue.get(head) {
+        head = head.saturating_add(1);
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(comp_gens.len()).unwrap_or(u64::MAX),
+        );
+        for perm in comp_gens {
+            let (nx0, nxr) = (perm.image_of(x0), perm.image_of(xr));
+            match map.entry(nx0) {
+                Entry::Occupied(known) if *known.get() != nxr => return None,
+                Entry::Occupied(_) => {}
+                Entry::Vacant(slot) => {
+                    slot.insert(nxr);
+                    queue.push((nx0, nxr));
                 }
             }
-            return visited.len() == k.saturating_sub(1);
         }
     }
 
-    let mut adj_swaps_seen = vec![false; k.saturating_sub(1)];
-    for g in gens {
-        let moved: Vec<usize> = row0
-            .iter()
-            .enumerate()
-            .filter(|&(_, &c)| g.image_of(c) != c)
-            .map(|(i, _)| i)
-            .collect();
-        if moved.len() == 2
-            && let (Some(&i0), Some(&i1)) = (moved.first(), moved.get(1))
-            && i0.saturating_add(1) == i1
-            && let Some(flag) = adj_swaps_seen.get_mut(i0)
-        {
-            *flag = true;
-        }
-    }
+    let aligned: Vec<u32> = row0
+        .iter()
+        .map(|x0| map.get(x0).copied())
+        .collect::<Option<_>>()?;
+    let distinct: BTreeSet<u32> = aligned.iter().copied().collect();
 
-    adj_swaps_seen.into_iter().all(|f| f)
+    (distinct.len() == row0.len()).then_some(aligned)
 }
 
 /// Verifies that the restriction of `<gens>` to sorted orbit `orbit` generates the full
@@ -605,5 +476,106 @@ fn classify_and_reorder_matrix(
         kind,
         staircase_rows,
         partitioning_rows,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+
+    use crate::verify;
+
+    /// Columns `row * k + c` of an `m x k` matrix permuted by `map` on `c` in every row.
+    fn column_action(map: &[u32], rows: u32) -> verify::Permutation {
+        let k = u32::try_from(map.len()).unwrap();
+        let dense: Vec<u32> = (0..rows)
+            .flat_map(|r| map.iter().map(move |&c| r * k + c))
+            .collect();
+        verify::Permutation::from_dense(&dense)
+    }
+
+    /// `rows` partitioning rows over `k` binaries each.
+    fn partitioning_problem(rows: u32, k: u32) -> problem::Problem {
+        let mut b = problem::builder::Builder::new();
+        for r in 0..rows {
+            let cols: Vec<_> = (0..k).map(|_| (b.add_binary().unwrap(), 1)).collect();
+            b.add_linear_domain(
+                cols,
+                domain::Range::Equal(1),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(r)),
+            )
+            .unwrap();
+        }
+        b.build().unwrap()
+    }
+
+    fn extract(rows: u32, k: u32, maps: &[&[u32]]) -> Vec<super::OrbitopalSpec> {
+        let gens: Vec<_> = maps.iter().map(|m| column_action(m, rows)).collect();
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        super::extract_orbitopes(&partitioning_problem(rows, k), &gens, &mut clk)
+    }
+
+    #[test]
+    fn cycle_with_any_swap_generating_the_symmetric_group_is_an_orbitope() {
+        for rows in [1_u32, 2, 4] {
+            // (cycle, swap) pairs whose swap is adjacent, wrapping, and strictly non-adjacent.
+            for maps in [
+                [&[1_u32, 2, 0][..], &[1, 0, 2][..]],
+                [&[1, 2, 0], &[2, 1, 0]],
+                [&[1, 2, 3, 0], &[3, 1, 2, 0]],
+                [&[1, 2, 3, 4, 0], &[2, 1, 0, 3, 4]],
+                [&[1, 2, 3, 4, 0], &[0, 4, 2, 3, 1]],
+            ] {
+                let k = u32::try_from(maps.first().unwrap().len()).unwrap();
+                let specs = extract(rows, k, &maps);
+                assert_eq!(specs.len(), 1, "rows {rows} gens {maps:?}");
+                let spec = specs.first().unwrap();
+                assert_eq!((spec.rows, spec.cols), (rows as usize, k as usize));
+                assert_eq!(spec.partitioning_rows, rows as usize);
+                // Every generator moves whole matrix columns.
+                for map in maps {
+                    let perm = column_action(map, rows);
+                    let column = |c: usize| -> Vec<u32> {
+                        spec.matrix.iter().map(|r| *r.get(c).unwrap()).collect()
+                    };
+                    let image = |c: usize| -> Vec<u32> {
+                        column(c).into_iter().map(|x| perm.image_of(x)).collect()
+                    };
+                    for c in 0..spec.cols {
+                        assert!((0..spec.cols).any(|d| image(c) == column(d)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proper_subgroups_of_the_symmetric_group_are_not_orbitopes() {
+        for rows in [1_u32, 2, 4] {
+            // C_3, C_4, C_5, and the dihedral group whose non-adjacent swap (0 2) is imprimitive.
+            for maps in [
+                vec![&[1_u32, 2, 0][..]],
+                vec![&[1, 2, 3, 0]],
+                vec![&[1, 2, 3, 4, 0]],
+                vec![&[1, 2, 3, 0], &[2, 1, 0, 3]],
+            ] {
+                let k = u32::try_from(maps.first().unwrap().len()).unwrap();
+                assert!(extract(rows, k, &maps).is_empty(), "rows {rows} {maps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_acting_inequivalently_are_not_aligned() {
+        // Row 0 sees the full S_3; row 1 is moved by the cycle only, so no bijection commutes.
+        let cycle = column_action(&[1, 2, 0], 2);
+        let swap = verify::Permutation {
+            support: vec![(0, 2), (2, 0)],
+        };
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let prob = partitioning_problem(2, 3);
+        assert!(super::extract_orbitopes(&prob, &[cycle, swap], &mut clk).is_empty());
     }
 }
