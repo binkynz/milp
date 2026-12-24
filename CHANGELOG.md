@@ -98,7 +98,11 @@ never internal refactors, threshold tuning, or private module reorganizations.
   `milp-exact` now reuses cached divisor factors across consecutive calls with exact small-ratio
   certification and zero-alloc `u64`-limb remainder fallback. Exposed `milp_lp::presolve::ReducedLp`
   as the shared LP presolve/postsolve driver reused by `milp-model` (and propagated reduced-solve
-  invariant faults loudly during warm starts).
+  invariant faults loudly during warm starts). Gap-weighted strong-branching overflow now grants
+  matching tree sub-MIP budget as the optimality gap closes; starved root cut escalation stops once
+  selection accepts a cut, preserves skipped families' next-round turn, skips escalation after
+  dense rounds, and uses widened `u128` LP-to-cut rate scaling; plain integer GCD lowers its
+  single-word Euclid stop to `2^31` with two packing stages up to `256` limbs.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
