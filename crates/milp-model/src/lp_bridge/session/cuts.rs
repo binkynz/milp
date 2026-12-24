@@ -4,7 +4,7 @@ use milp_core::{domain, problem, row_origin};
 use milp_simplex::{bound, model as simplex_model, session as simplex_session, solve};
 
 pub use self::tableau::{LpTableau, LpTableauBasic, LpTableauPosition, LpTableauRowOrigin};
-use crate::lp_bridge::{basis, direct, session};
+use crate::lp_bridge::{basis, direct, fault, session};
 
 mod compact;
 mod tableau;
@@ -42,7 +42,7 @@ impl session::LpSession {
         let rid = self
             .simplex
             .append_row(simplex_terms, range)
-            .map_err(|_| session::SessionError::CutRejected)?;
+            .map_err(fault::cut_append)?;
         debug_assert!(self.cuts.cuts.last().is_none_or(|last| last.row < rid));
         self.cuts.cuts.push(session::DynamicCutRow {
             row: rid,
@@ -122,7 +122,10 @@ impl session::LpSession {
             .append_rows(prepared, simplex_session::rowset::Charge::Batch)
         {
             Ok(ids) => ids,
-            Err(simplex_session::rowset::BatchError::Refused { at, .. }) => {
+            Err(simplex_session::rowset::BatchError::Refused { at, error }) => {
+                if let simplex_session::rowset::Error::Invariant(fault) = error {
+                    return Err(fault.into());
+                }
                 if at >= kept.len() {
                     return Err(session::SessionError::CutRejected);
                 }
@@ -152,18 +155,21 @@ impl session::LpSession {
                         .append_rows(retry_terms, simplex_session::rowset::Charge::Batch)
                     {
                         Ok(ids) => break ids,
-                        Err(simplex_session::rowset::BatchError::Refused { at, .. }) => {
+                        Err(simplex_session::rowset::BatchError::Refused { at, error }) => {
+                            if let simplex_session::rowset::Error::Invariant(fault) = error {
+                                return Err(fault.into());
+                            }
                             if at < kept.len() {
                                 let _ = kept.remove(at);
                             } else {
                                 return Err(session::SessionError::CutRejected);
                             }
                         }
-                        Err(_) => return Err(session::SessionError::CutRejected),
+                        Err(error) => return Err(fault::cut_batch(error)),
                     }
                 }
             }
-            Err(_) => return Err(session::SessionError::CutRejected),
+            Err(error) => return Err(fault::cut_batch(error)),
         };
 
         self.cuts.cuts.reserve(kept.len());

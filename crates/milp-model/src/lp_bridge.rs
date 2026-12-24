@@ -11,5 +11,6 @@ pub mod basis;
 pub mod completion;
 pub mod completion_working;
 pub mod direct;
+mod fault;
 pub mod session;
 pub mod verify;

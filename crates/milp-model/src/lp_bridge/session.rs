@@ -21,7 +21,7 @@ pub use self::types::{
     SessionError,
 };
 use crate::kernel::model;
-use crate::lp_bridge::{basis, direct, verify};
+use crate::lp_bridge::{basis, direct, fault, verify};
 use crate::policy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,11 +269,14 @@ impl LpSession {
                 slot: Some(obj_slot),
             },
         )?;
-        self.simplex
-            .activate(oid)
-            .map_err(|_| SessionError::InvalidObjective {
-                slot: Some(obj_slot),
-            })
+        self.simplex.activate(oid).map_err(|error| {
+            fault::activation(
+                error,
+                SessionError::InvalidObjective {
+                    slot: Some(obj_slot),
+                },
+            )
+        })
     }
 
     /// Captures a full simplex basis snapshot (including pricing weights) for warm re-solve ladders.
@@ -375,7 +378,7 @@ impl LpSession {
         self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.diag.solve_pivots = 0;
 
-        let _ = self.apply_pending_presolve_warm();
+        let _ = self.settle_pending_presolve_warm()?;
 
         let captured = std::mem::take(&mut self.diag.unrecorded_captures);
         if captured > 0 {

@@ -6,7 +6,7 @@ use milp_exact::{linear, number};
 use milp_simplex::{policy as simplex_policy, session as simplex_session, solve};
 
 use crate::kernel::model;
-use crate::lp_bridge::{basis, completion, session, verify};
+use crate::lp_bridge::{basis, completion, fault, session, verify};
 use crate::policy;
 
 pub(super) mod reconstruct;
@@ -296,12 +296,12 @@ fn fix_and_resolve(
     };
 
     let mut backup = lp.simplex.begin_polish();
-    let strict_applied = lp.simplex.apply_polish_step(
+    let strict_applied = fault::took(lp.simplex.apply_polish_step(
         strict_rung,
         &mut backup,
         simplex_session::PolishBasisSource::Live,
-    );
-    let strict_res = if strict_applied.is_ok() {
+    ));
+    let strict_res = if strict_applied == Ok(true) {
         let strict_req = request.with_budget(
             lp_policy.max_node_pivots,
             policy::DetBudget::from_sub_ticks(strict_sub),
@@ -317,10 +317,12 @@ fn fix_and_resolve(
             Err(err) => Err(err),
         }
     } else {
-        Ok(primary)
+        strict_applied.map(|_| primary).map_err(Into::into)
     };
-    lp.finish_polish_with_cache_reset(backup, None, clock)?;
-    strict_res
+    let restored = lp.finish_polish_with_cache_reset(backup, None, clock);
+    let completion = strict_res?;
+    restored?;
+    Ok(completion)
 }
 
 fn evaluate_working_solve_outcome(

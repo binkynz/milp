@@ -48,8 +48,12 @@ pub enum VerifyError {
         error: cert::ConfirmationError,
     },
     /// Simplex invariant check returned an internal verification failure.
-    #[error("simplex invariant verification failed during safe bound reconstruction")]
-    SimplexInvariant,
+    #[error("simplex invariant verification failed during safe bound reconstruction: {error}")]
+    SimplexInvariant {
+        /// Broken engine invariant.
+        #[from]
+        error: simplex_session::InvariantError,
+    },
     /// Verified Farkas certificate did not confirm dual infeasibility.
     #[error("Farkas certificate failed exact verification check")]
     FarkasRejected,
@@ -90,15 +94,11 @@ pub fn extract_safe_bounds(
             primal_dual: None,
         }),
         policy::BoundEvalMode::Direct => {
-            let direct = view
-                .safe_direct()
-                .map_err(|_| VerifyError::SimplexInvariant)?;
+            let direct = view.safe_direct()?;
 
             let safe_bound = match direct {
                 Some(bound) => Some(bound),
-                None => view
-                    .safe_with_clock(clock)
-                    .map_err(|_| VerifyError::SimplexInvariant)?,
+                None => view.safe_with_clock(clock)?,
             };
 
             Ok(VerifiedBounds {
@@ -107,12 +107,8 @@ pub fn extract_safe_bounds(
             })
         }
         policy::BoundEvalMode::Each | policy::BoundEvalMode::Asked => {
-            let safe_bound = view
-                .safe_with_clock(clock)
-                .map_err(|_| VerifyError::SimplexInvariant)?;
-            let primal_dual = view
-                .primal_dual()
-                .map_err(|_| VerifyError::SimplexInvariant)?;
+            let safe_bound = view.safe_with_clock(clock)?;
+            let primal_dual = view.primal_dual()?;
 
             Ok(VerifiedBounds {
                 safe_bound,

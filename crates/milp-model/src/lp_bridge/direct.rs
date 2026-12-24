@@ -14,7 +14,7 @@ pub use self::aux_lp::{
 };
 pub use self::leaf::{LeafSolveOutcome, LeafSolveRequest, solve_leaf_lp};
 use crate::kernel::model;
-use crate::lp_bridge::verify;
+use crate::lp_bridge::{fault, verify};
 use crate::policy;
 
 mod aux_lp;
@@ -330,11 +330,15 @@ pub fn solve_direct(
         },
     )?;
     if request.obj_slot > 0 {
-        sess.activate(obj_id)
-            .map_err(|_| DirectError::InvalidObjectiveSlot {
-                slot: request.obj_slot,
-                available: lowered.objective_ids.len(),
-            })?;
+        sess.activate(obj_id).map_err(|error| {
+            fault::activation(
+                error,
+                DirectError::InvalidObjectiveSlot {
+                    slot: request.obj_slot,
+                    available: lowered.objective_ids.len(),
+                },
+            )
+        })?;
     }
 
     let simplex_bound = map_bound_eval_mode(request.bound_mode);

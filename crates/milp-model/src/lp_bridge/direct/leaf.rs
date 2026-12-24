@@ -10,7 +10,7 @@ use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, model as simplex_model, session, solve};
 
 use crate::kernel::model;
-use crate::lp_bridge::basis;
+use crate::lp_bridge::{basis, fault};
 use crate::policy;
 
 /// Request parameters for certified leaf LP solve via [`solve_leaf_lp`].
@@ -109,11 +109,15 @@ pub fn solve_leaf_lp(
                 available: lowered.objective_ids.len(),
             },
         )?;
-        sess.activate(oid)
-            .map_err(|_| super::DirectError::InvalidObjectiveSlot {
-                slot: obj_slot,
-                available: lowered.objective_ids.len(),
-            })?;
+        sess.activate(oid).map_err(|error| {
+            fault::activation(
+                error,
+                super::DirectError::InvalidObjectiveSlot {
+                    slot: obj_slot,
+                    available: lowered.objective_ids.len(),
+                },
+            )
+        })?;
     }
     if let Some(warm) = request.warm_state {
         match sess.load(&warm.snapshot) {
@@ -129,10 +133,10 @@ pub fn solve_leaf_lp(
             .col_map
             .get(col.slot())
             .ok_or(super::DirectError::UnexpectedOutcome)?;
-        match sess
-            .tighten(sid, side, val)
-            .map_err(|_| super::DirectError::UnexpectedOutcome)?
-        {
+        match sess.tighten(sid, side, val).map_err(|error| match error {
+            bound::Error::Invariant(fault) => fault.into(),
+            _ => super::DirectError::UnexpectedOutcome,
+        })? {
             bound::Tightened::Empty => {
                 let _ = dummy.finish();
                 return Ok(LeafSolveOutcome::NonCertifiable(
@@ -167,9 +171,9 @@ pub fn solve_leaf_lp(
                         Some(multipliers_to_constraint_rationals(slice, &row_to_cid)?)
                     }
                     Ok(None) => None,
-                    Err(_) => {
+                    Err(fault) => {
                         let _ = dummy.finish();
-                        return Err(super::DirectError::UnexpectedOutcome);
+                        return Err(fault.into());
                     }
                 };
                 RawLeaf::Optimal(duals)

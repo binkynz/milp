@@ -7,7 +7,7 @@ use milp_simplex::{
     bound, model as simplex_model, presolve as simplex_presolve, session as simplex_session, solve,
 };
 
-use crate::lp_bridge::{direct, session};
+use crate::lp_bridge::{direct, fault, session};
 use crate::policy;
 
 /// How a steering solve of the reduced LP ended.
@@ -96,7 +96,7 @@ impl session::LpSession {
             let basis = presolved
                 .stack()
                 .restore_basis(orig_model, &snap, Some(&[]));
-            let applied_warm = self.load_uncrushed_basis(basis, 1.0);
+            let applied_warm = self.load_uncrushed_basis(basis, 1.0)?;
             return Ok(report(
                 session::PresolveWarmStatus::Settled,
                 applied_warm,
@@ -126,12 +126,14 @@ impl session::LpSession {
                 .ok_or(session::SessionError::InvalidObjective {
                     slot: Some(active_obj_slot),
                 })?;
-            reduced
-                .session
-                .activate(oid)
-                .map_err(|_| session::SessionError::InvalidObjective {
-                    slot: Some(active_obj_slot),
-                })?;
+            reduced.session.activate(oid).map_err(|error| {
+                fault::activation(
+                    error,
+                    session::SessionError::InvalidObjective {
+                        slot: Some(active_obj_slot),
+                    },
+                )
+            })?;
         }
         let stop = solve_steering(
             &mut reduced.session,
@@ -144,7 +146,7 @@ impl session::LpSession {
         let (status, applied_warm) = match stop {
             Stop::Optimal => (
                 session::PresolveWarmStatus::Settled,
-                self.apply_reduced_basis(&reduced),
+                self.apply_reduced_basis(&reduced)?,
             ),
             Stop::Budget => {
                 if !clock::CancelToken::any_cancelled(cancel) {
@@ -207,7 +209,7 @@ impl session::LpSession {
             Stop::Undecided => session::PresolveWarmStatus::NotSettled,
         };
         let has_basis = stop == Stop::Optimal || (stop != Stop::Undecided && total_pivots > 0);
-        let applied_warm = has_basis && self.apply_reduced_basis(&pending.reduced);
+        let applied_warm = has_basis && self.apply_reduced_basis(&pending.reduced)?;
         if stop == Stop::Budget {
             self.basis.presolve_warm_state = session::PresolveWarmState::Pending(pending);
         }
@@ -254,12 +256,30 @@ impl session::LpSession {
     /// Uncrushes and loads a budget-paused reduced presolve LP basis (with adapted pricing weights)
     /// onto `self.simplex` when the reduced session has pivoted and `self.simplex` is still cold
     /// and unmodified, returning `true` if the basis was applied.
+    ///
+    /// An engine fault met while loading is logged and reads as `false` here; callers that want
+    /// the typed fault use [`Self::settle_pending_presolve_warm`] (or [`Self::solve`] before this
+    /// method consumes the pending basis).
     pub fn apply_pending_presolve_warm(&mut self) -> bool {
+        match self.settle_pending_presolve_warm() {
+            Ok(applied) => applied,
+            Err(err) => {
+                if let Some(fault) = err.engine_fault() {
+                    let _logged = milp_core::invariant::Error::from(fault);
+                }
+                false
+            }
+        }
+    }
+
+    /// Applies a pending reduced basis as [`Self::apply_pending_presolve_warm`] does, failing on
+    /// an engine fault.
+    pub(crate) fn settle_pending_presolve_warm(&mut self) -> Result<bool, session::SessionError> {
         let session::PresolveWarmState::Pending(pending) = std::mem::replace(
             &mut self.basis.presolve_warm_state,
             session::PresolveWarmState::Attempted,
         ) else {
-            return false;
+            return Ok(false);
         };
         if pending.reduced.session.counters().pivots > 0
             && self.basis.loaded_basis.is_none()
@@ -271,11 +291,14 @@ impl session::LpSession {
             return self.apply_reduced_basis(&pending.reduced);
         }
 
-        false
+        Ok(false)
     }
 
     /// Uncrushes the basis `reduced` stands on onto `self.simplex`, returning `true` if it loaded.
-    fn apply_reduced_basis(&mut self, reduced: &milp_lp::presolve::ReducedLp) -> bool {
+    fn apply_reduced_basis(
+        &mut self,
+        reduced: &milp_lp::presolve::ReducedLp,
+    ) -> Result<bool, session::SessionError> {
         self.load_uncrushed_basis(
             reduced.restore_basis(self.lowered.simplex_model.as_ref()),
             reduced.session.last_solve_baseline_scale(),
@@ -286,12 +309,12 @@ impl session::LpSession {
         &mut self,
         basis: Result<simplex_snapshot::Snapshot, simplex_presolve::PostsolveError>,
         red_baseline_scale: f64,
-    ) -> bool {
+    ) -> Result<bool, session::SessionError> {
         let Ok(uncrushed) = basis else {
-            return false;
+            return Ok(false);
         };
-        if self.simplex.load(&uncrushed).is_err() {
-            return false;
+        if !fault::took(self.simplex.load(&uncrushed))? {
+            return Ok(false);
         }
 
         let (statuses_fp, weights_fp) = uncrushed.footprint();
@@ -304,7 +327,7 @@ impl session::LpSession {
         self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.diag.presolve_baseline_scale = red_baseline_scale;
 
-        true
+        Ok(true)
     }
 }
 

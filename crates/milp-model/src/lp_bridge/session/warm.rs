@@ -8,7 +8,7 @@ use milp_core::util;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, policy as simplex_policy, session as simplex_session, solve};
 
-use crate::lp_bridge::{basis, direct, session};
+use crate::lp_bridge::{basis, direct, fault, session};
 use crate::policy;
 
 pub(super) mod presolve;
@@ -27,16 +27,15 @@ impl session::LpSession {
         let Some(&strict_rung) = simplex_policy::Polish::LADDER.first() else {
             return self.solve(request, cancel, clock);
         };
-        if self
-            .simplex
-            .apply_polish_step(
-                strict_rung,
-                &mut backup,
-                simplex_session::PolishBasisSource::Live,
-            )
-            .is_err()
-        {
-            self.finish_polish_with_cache_reset(backup, None, clock)?;
+        let applied = fault::took(self.simplex.apply_polish_step(
+            strict_rung,
+            &mut backup,
+            simplex_session::PolishBasisSource::Live,
+        ));
+        if applied != Ok(true) {
+            let restored = self.finish_polish_with_cache_reset(backup, None, clock);
+            let _ = applied?;
+            restored?;
             return Ok(session::LpOutcome::Unsolved {
                 cause: solve::Cause::Numerical(solve::Trouble::Residual),
                 bound: None,
@@ -48,8 +47,10 @@ impl session::LpSession {
         } else {
             None
         };
-        self.finish_polish_with_cache_reset(backup, opt_snap.as_ref(), clock)?;
-        outcome
+        let restored = self.finish_polish_with_cache_reset(backup, opt_snap.as_ref(), clock);
+        let outcome = outcome?;
+        restored?;
+        Ok(outcome)
     }
 
     /// Invalidates cached basis handles and epoch around [`simplex_session::Session::finish_polish`]
@@ -85,13 +86,13 @@ impl session::LpSession {
             Arc::clone(&self.lowered.simplex_model),
             pass.apply(self.policy.to_simplex_policy()),
         );
-        simplex.activate(objective).map_err(|_| {
+        simplex.activate(objective).map_err(|error| {
             let slot = self
                 .lowered
                 .objective_ids
                 .iter()
                 .position(|&id| id == objective);
-            session::SessionError::InvalidObjective { slot }
+            fault::activation(error, session::SessionError::InvalidObjective { slot })
         })?;
         let mut copied = 0_u64;
         if pass.start() == simplex_policy::PolishStart::Warm {
@@ -105,7 +106,7 @@ impl session::LpSession {
             };
             let (statuses, weights) = snapshot.footprint();
             copied = u64::from(statuses).saturating_add(u64::from(weights));
-            if simplex.load(snapshot).is_err() {
+            if !fault::took(simplex.load(snapshot))? {
                 return Ok(false);
             }
         }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use milp_core::util;
 use milp_simplex::{model as simplex_model, session as simplex_session, solve};
 
-use crate::lp_bridge::{basis, session};
+use crate::lp_bridge::{basis, fault, session};
 
 impl session::LpSession {
     /// Deactivates the specified dynamic cutting planes in place (including interior rows),
@@ -115,6 +115,9 @@ impl session::LpSession {
                 Err(simplex_model::row::DeactivationError::Unrepresentable { .. }) => {
                     return self.compact_dynamic_cuts(to_deactivate, start_idx);
                 }
+                Err(simplex_model::row::DeactivationError::Invariant(fault)) => {
+                    return Err(fault.into());
+                }
                 Err(_) => return Err(session::SessionError::CutRejected),
             }
         }
@@ -174,7 +177,7 @@ impl session::LpSession {
             let (mut fresh_simplex, renumbering) = rebuilt.into_parts();
             fresh_simplex
                 .activate(active_obj)
-                .map_err(|_| session::SessionError::CutRejected)?;
+                .map_err(|error| fault::activation(error, session::SessionError::CutRejected))?;
 
             for (idx, entry) in self.cuts.cuts.iter().enumerate() {
                 if is_kept(idx, entry) && renumbering.get(entry.row).is_none() {
@@ -229,7 +232,7 @@ impl session::LpSession {
             fresh
                 .simplex
                 .activate(active_obj)
-                .map_err(|_| session::SessionError::CutRejected)?;
+                .map_err(|error| fault::activation(error, session::SessionError::CutRejected))?;
             fresh.row_origins.clear_restricted();
             fresh.diag.solve_pivots = self.diag.solve_pivots;
             fresh.diag.presolve_baseline_scale = self.diag.presolve_baseline_scale;

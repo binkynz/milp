@@ -184,10 +184,7 @@ pub fn extract_safe_reduced_costs_filtered(
     }
 
     (|| -> Result<Option<RawReducedCostBundle>, super::VerifyError> {
-        let Some(lp_bound) = view
-            .safe_direct()
-            .map_err(|_| super::VerifyError::SimplexInvariant)?
-        else {
+        let Some(lp_bound) = view.safe_direct()? else {
             return Ok(None);
         };
         let safe_gap = match raw_cutoff {
@@ -218,10 +215,7 @@ pub fn extract_safe_reduced_costs_filtered(
             if safe_gap.is_some() && lo >= hi {
                 continue;
             }
-            let Some(rc) = view
-                .safe_reduced_cost(sid)
-                .map_err(|_| super::VerifyError::SimplexInvariant)?
-            else {
+            let Some(rc) = view.safe_reduced_cost(sid)? else {
                 continue;
             };
             let rc_val = rc.value();
