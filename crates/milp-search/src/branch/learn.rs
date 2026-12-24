@@ -816,7 +816,6 @@ mod tests {
                     },
                 ],
             };
-            let max_exp = i32::from(e0.max(e1));
             let mut wide_clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
             let mut narrow_clk =
@@ -824,8 +823,7 @@ mod tests {
             let wide = farkas_extract::extract_farkas_wide(
                 l_ctx,
                 objective::Position::Last,
-                max_exp,
-                &ray,
+                &farkas::ChargedRows::of_ray(l_ctx.kernel_model, &ray).unwrap(),
                 &tr,
                 &store,
                 &mut wide_clk,
@@ -1509,7 +1507,7 @@ mod tests {
             terms: vec![(x0, 1)],
             range: domain::Range::AtMost(0),
         };
-        let (narrowed, _, _, _) =
+        let (narrowed, _, _) =
             farkas::resolve_farkas_row(ctx, objective::LevelId::new(0), &origin, global)
                 .expect("global cut resolves");
         assert_eq!(

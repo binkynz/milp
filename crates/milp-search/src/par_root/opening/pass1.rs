@@ -169,7 +169,7 @@ pub(super) fn run_opening_pass1(
     } else {
         if warm_out.status == session::PresolveWarmStatus::BudgetPaused {
             // Non-fatal warm-start hint; polish solve still proceeds if unapplied.
-            let _ = targets.primary_lp.apply_pending_presolve_warm();
+            let _ = targets.primary_lp.settle_pending_presolve_warm()?;
         }
         targets
             .delta

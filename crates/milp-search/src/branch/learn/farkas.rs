@@ -31,6 +31,82 @@ pub(super) enum NarrowFarkas {
     },
 }
 
+/// A ray row whose multiplier rests on the finite end `rhs` of its range.
+pub(super) struct ChargedRow<'a> {
+    pub(super) multiplier: session::DyadicMultiplier,
+    pub(super) origin: &'a session::FarkasRowOrigin,
+    pub(super) rhs: i64,
+}
+
+/// The rows of a ray that its conflict is drawn from, without those charged on an open side.
+pub(super) struct ChargedRows<'a> {
+    pub(super) rows: Vec<ChargedRow<'a>>,
+    /// Largest multiplier exponent in `rows`.
+    pub(super) max_exp: i32,
+    omitted: u64,
+}
+
+impl<'a> ChargedRows<'a> {
+    /// Returns `None` if a row is unknown to `km` or no row is left.
+    pub(super) fn of_ray(km: &model::Model, ray: &'a session::FarkasRay) -> Option<Self> {
+        let mut rows = Vec::with_capacity(ray.entries.len());
+        let mut omitted = 0_u64;
+        for entry in &ray.entries {
+            let multiplier = entry.multiplier;
+            if multiplier.numerator == 0 {
+                continue;
+            }
+            match charged_side(row_range(km, &entry.origin)?, multiplier) {
+                Some(rhs) => rows.push(ChargedRow {
+                    multiplier,
+                    origin: &entry.origin,
+                    rhs,
+                }),
+                None => omitted = omitted.saturating_add(1),
+            }
+        }
+        let max_exp = rows
+            .iter()
+            .map(|row| i32::from(row.multiplier.exponent))
+            .max()?;
+
+        Some(Self {
+            rows,
+            max_exp,
+            omitted,
+        })
+    }
+}
+
+fn row_range(km: &model::Model, origin: &session::FarkasRowOrigin) -> Option<domain::Range> {
+    match origin {
+        session::FarkasRowOrigin::LinearRow(slot) => {
+            km.linear_rows().get(*slot).map(|row| row.range)
+        }
+        session::FarkasRowOrigin::CardinalityRow(slot) => km
+            .cardinalities()
+            .get(*slot)
+            .map(|card| card.sense.to_domain_range(card.rhs)),
+        session::FarkasRowOrigin::GlobalCut { range, .. }
+        | session::FarkasRowOrigin::NodeLocal { range, .. } => Some(*range),
+    }
+}
+
+/// The end of `range` that `multiplier` rests on, or `None` where `range` leaves that side open.
+///
+/// The simplex engine zeroes a multiplier on an open side unless the built column boxes bound the
+/// row's activity there, and charges it that activity otherwise. Leaving such a row out moves its
+/// terms to the working boxes, which lie within the built ones, so the other rows prove no less.
+const fn charged_side(range: domain::Range, multiplier: session::DyadicMultiplier) -> Option<i64> {
+    let (lower, upper) = range.bounds();
+
+    if multiplier.numerator > 0 {
+        lower
+    } else {
+        upper
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ResolvedRowTerms<'a> {
     Linear(&'a [model::CsrTerm]),
@@ -54,7 +130,7 @@ pub(super) fn resolve_farkas_row<'a>(
     active_level: objective::LevelId,
     origin: &'a session::FarkasRowOrigin,
     validity_scope: validity::Validity,
-) -> Option<(validity::Validity, domain::Range, ResolvedRowTerms<'a>, u64)> {
+) -> Option<(validity::Validity, ResolvedRowTerms<'a>, u64)> {
     let km = ctx.kernel_model;
     match origin {
         session::FarkasRowOrigin::LinearRow(slot) => {
@@ -63,7 +139,7 @@ pub(super) fn resolve_farkas_row<'a>(
             let joined = super::join_validity(validity_scope, row_val, ctx.lineage)?;
             let terms = km.linear_terms(*slot);
             let op = u64::try_from(terms.len()).unwrap_or(1).max(1);
-            Some((joined, row_spec.range, ResolvedRowTerms::Linear(terms), op))
+            Some((joined, ResolvedRowTerms::Linear(terms), op))
         }
         session::FarkasRowOrigin::CardinalityRow(slot) => {
             let card_spec = km.cardinalities().get(*slot)?;
@@ -74,27 +150,22 @@ pub(super) fn resolve_farkas_row<'a>(
             )?;
             let cols = km.cardinality_columns(*slot);
             let op = u64::try_from(cols.len()).unwrap_or(1).max(1);
-            Some((
-                joined,
-                card_spec.sense.to_domain_range(card_spec.rhs),
-                ResolvedRowTerms::Unit(cols),
-                op,
-            ))
+            Some((joined, ResolvedRowTerms::Unit(cols), op))
         }
-        session::FarkasRowOrigin::GlobalCut { terms, range } => {
+        session::FarkasRowOrigin::GlobalCut { terms, .. } => {
             let cut_val = objective::View::new(active_level, objective::Position::Last).at_cutoff();
             let joined = super::join_validity(validity_scope, cut_val, ctx.lineage)?;
             let op = u64::try_from(terms.len()).unwrap_or(1).max(1);
-            Some((joined, *range, ResolvedRowTerms::Pairs(terms), op))
+            Some((joined, ResolvedRowTerms::Pairs(terms), op))
         }
-        session::FarkasRowOrigin::NodeLocal { terms, range } => {
+        session::FarkasRowOrigin::NodeLocal { terms, .. } => {
             let joined = super::join_validity(
                 validity_scope,
                 validity::Validity::below(ctx.node_id),
                 ctx.lineage,
             )?;
             let op = u64::try_from(terms.len()).unwrap_or(1).max(1);
-            Some((joined, *range, ResolvedRowTerms::Pairs(terms), op))
+            Some((joined, ResolvedRowTerms::Pairs(terms), op))
         }
     }
 }
@@ -374,34 +445,31 @@ pub(super) fn extract_farkas_conflict(
     clauses: &conflict::ConflictStore,
     clock: &mut clock::DetClock,
 ) -> Option<FarkasConflictAnalysis> {
-    let max_exp = ray
-        .entries
-        .iter()
-        .filter(|e| e.multiplier.numerator != 0)
-        .map(|e| i32::from(e.multiplier.exponent))
-        .max()?;
+    let charged = ChargedRows::of_ray(ctx.kernel_model, ray)?;
 
     match farkas_extract::extract_farkas_narrow(
         ctx,
         active_position,
-        max_exp,
-        ray,
+        &charged,
         branch_trail,
         clauses,
     ) {
         NarrowFarkas::Done { analysis, ops } => {
-            clock.record(clock::CounterFamily::Correction384, ops.max(1));
+            clock.record(
+                clock::CounterFamily::Correction384,
+                ops.saturating_add(charged.omitted).max(1),
+            );
             analysis
         }
         NarrowFarkas::Overflow { ops } => {
+            let ops = ops.saturating_add(charged.omitted);
             if ops > 0 {
                 clock.record(clock::CounterFamily::Correction384, ops);
             }
             farkas_extract::extract_farkas_wide(
                 ctx,
                 active_position,
-                max_exp,
-                ray,
+                &charged,
                 branch_trail,
                 clauses,
                 clock,
@@ -422,15 +490,9 @@ pub(super) fn accumulate_farkas_row(
     acc: &mut BTreeMap<column::Id, num_bigint::BigInt>,
     rhs: &mut num_bigint::BigInt,
     neg_mult: &num_bigint::BigInt,
-    range: domain::Range,
+    row_rhs: i64,
     terms: impl Iterator<Item = (column::Id, i64)>,
-) -> Option<()> {
-    let (lo, hi) = range.bounds();
-    let row_rhs = if neg_mult.sign() == num_bigint::Sign::Minus {
-        lo?
-    } else {
-        hi?
-    };
+) {
     *rhs += neg_mult * num_bigint::BigInt::from(row_rhs);
     for (col, coeff) in terms {
         if coeff != 0 {
@@ -441,6 +503,7 @@ pub(super) fn accumulate_farkas_row(
             *entry += delta;
         }
     }
-
-    Some(())
 }
+
+#[cfg(test)]
+mod tests;

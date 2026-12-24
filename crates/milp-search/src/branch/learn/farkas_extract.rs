@@ -9,7 +9,6 @@ use milp_core::clock;
 use milp_core::problem::{column, objective};
 use milp_exact::integer;
 use milp_model::kernel::conflict;
-use milp_model::lp_bridge::session;
 
 use super::farkas;
 use crate::bigint_math;
@@ -18,8 +17,7 @@ use crate::branch::trail;
 pub(super) fn extract_farkas_narrow(
     ctx: super::LearnContext<'_>,
     active_position: objective::Position,
-    max_exp: i32,
-    ray: &session::FarkasRay,
+    charged: &farkas::ChargedRows<'_>,
     branch_trail: &trail::BranchTrail,
     clauses: &conflict::ConflictStore,
 ) -> farkas::NarrowFarkas {
@@ -29,16 +27,13 @@ pub(super) fn extract_farkas_narrow(
     let mut terms_buf: Vec<(column::Id, i128)> = Vec::new();
     let mut rhs = 0_i128;
 
-    for entry in &ray.entries {
+    for row in &charged.rows {
         ops = ops.saturating_add(1);
-        if entry.multiplier.numerator == 0 {
-            continue;
-        }
-        let Ok(shift) = u32::try_from(max_exp - i32::from(entry.multiplier.exponent)) else {
+        let Ok(shift) = u32::try_from(charged.max_exp - i32::from(row.multiplier.exponent)) else {
             return farkas::NarrowFarkas::Overflow { ops };
         };
         let Some(int_mult) =
-            farkas::checked_mul_pow2_i128(i128::from(entry.multiplier.numerator), shift)
+            farkas::checked_mul_pow2_i128(i128::from(row.multiplier.numerator), shift)
         else {
             return farkas::NarrowFarkas::Overflow { ops };
         };
@@ -46,8 +41,8 @@ pub(super) fn extract_farkas_narrow(
             return farkas::NarrowFarkas::Overflow { ops };
         };
 
-        let Some((joined, range, terms, row_ops)) =
-            farkas::resolve_farkas_row(ctx, ctx.active_level, &entry.origin, validity_scope)
+        let Some((joined, terms, row_ops)) =
+            farkas::resolve_farkas_row(ctx, ctx.active_level, row.origin, validity_scope)
         else {
             return farkas::NarrowFarkas::Done {
                 analysis: None,
@@ -57,15 +52,7 @@ pub(super) fn extract_farkas_narrow(
         validity_scope = joined;
         ops = ops.saturating_add(row_ops);
 
-        let (lo, hi) = range.bounds();
-        let side_rhs = if neg_mult < 0 { lo } else { hi };
-        let Some(row_rhs) = side_rhs else {
-            return farkas::NarrowFarkas::Done {
-                analysis: None,
-                ops,
-            };
-        };
-        let Some(rhs_term) = neg_mult.checked_mul(i128::from(row_rhs)) else {
+        let Some(rhs_term) = neg_mult.checked_mul(i128::from(row.rhs)) else {
             return farkas::NarrowFarkas::Overflow { ops };
         };
         let Some(next_rhs) = rhs.checked_add(rhs_term) else {
@@ -310,8 +297,7 @@ pub(super) fn extract_farkas_narrow(
 pub(super) fn extract_farkas_wide(
     ctx: super::LearnContext<'_>,
     active_position: objective::Position,
-    max_exp: i32,
-    ray: &session::FarkasRay,
+    charged: &farkas::ChargedRows<'_>,
     branch_trail: &trail::BranchTrail,
     clauses: &conflict::ConflictStore,
     clock: &mut clock::DetClock,
@@ -322,16 +308,13 @@ pub(super) fn extract_farkas_wide(
     let mut acc: BTreeMap<column::Id, num_bigint::BigInt> = BTreeMap::new();
     let mut rhs = num_bigint::BigInt::from(0_i64);
 
-    for entry in &ray.entries {
+    for row in &charged.rows {
         ops = ops.saturating_add(1);
-        if entry.multiplier.numerator == 0 {
-            continue;
-        }
-        let shift = usize::try_from(max_exp - i32::from(entry.multiplier.exponent)).ok()?;
-        let neg_mult = -(num_bigint::BigInt::from(entry.multiplier.numerator) << shift);
+        let shift = usize::try_from(charged.max_exp - i32::from(row.multiplier.exponent)).ok()?;
+        let neg_mult = -(num_bigint::BigInt::from(row.multiplier.numerator) << shift);
 
-        let Some((joined, range, terms, row_ops)) =
-            farkas::resolve_farkas_row(ctx, ctx.active_level, &entry.origin, validity_scope)
+        let Some((joined, terms, row_ops)) =
+            farkas::resolve_farkas_row(ctx, ctx.active_level, row.origin, validity_scope)
         else {
             clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
             return None;
@@ -339,33 +322,28 @@ pub(super) fn extract_farkas_wide(
         validity_scope = joined;
         ops = ops.saturating_add(row_ops);
 
-        let ok = match terms {
+        match terms {
             farkas::ResolvedRowTerms::Linear(slice) => farkas::accumulate_farkas_row(
                 &mut acc,
                 &mut rhs,
                 &neg_mult,
-                range,
+                row.rhs,
                 slice.iter().map(|t| (t.column, t.coeff)),
             ),
             farkas::ResolvedRowTerms::Unit(cols) => farkas::accumulate_farkas_row(
                 &mut acc,
                 &mut rhs,
                 &neg_mult,
-                range,
+                row.rhs,
                 cols.iter().map(|&c| (c, 1_i64)),
             ),
             farkas::ResolvedRowTerms::Pairs(pairs) => farkas::accumulate_farkas_row(
                 &mut acc,
                 &mut rhs,
                 &neg_mult,
-                range,
+                row.rhs,
                 pairs.iter().copied(),
             ),
-        }
-        .is_some();
-        if !ok {
-            clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
-            return None;
         }
     }
 
