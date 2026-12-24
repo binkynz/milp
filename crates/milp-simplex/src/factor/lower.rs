@@ -220,17 +220,13 @@ impl Lower {
             }
             let containing = self.links.containing(row)?;
             touched += 1 + containing.len() as u64;
-            for &eta in containing {
-                pass.seed(eta)?;
-            }
+            pass.seed_sorted_asc(containing)?;
         }
         while let Some(place) = pass.take() {
             let (pivot, line) = self.etas.eta(place)?;
             let containing = self.links.containing(pivot)?;
             touched += 2 + (containing.len() + line.len()) as u64;
-            for &eta in containing {
-                pass.mark(eta)?;
-            }
+            pass.mark_sorted_asc(containing)?;
             let sum = eta::dot(line, values);
             if sum != 0.0 {
                 if member.insert(u32::try_from(pivot.slot()).ok()?) {
@@ -297,9 +293,7 @@ impl Lower {
                 });
             }
             links = more;
-            for &eta in containing {
-                pass.seed(eta)?;
-            }
+            pass.seed_sorted_asc(containing)?;
         }
         while let Some(place) = pass.take() {
             let (pivot, line) = self.etas.eta(place)?;
@@ -324,9 +318,7 @@ impl Lower {
                 });
             }
             links = more;
-            for &eta in containing {
-                pass.mark(eta)?;
-            }
+            pass.mark_sorted_asc(containing)?;
         }
         pass.is_ordered().then_some(Walked {
             touched: touched + links,

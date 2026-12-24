@@ -73,6 +73,11 @@ impl super::Price {
         let missing = session::InvariantError {
             at: &"price::load_by_rows",
         };
+        if solved.pattern() != scattered::Pattern::Tidy
+            || solved.tracking() == scattered::Index::Lost
+        {
+            return Err(missing);
+        }
         let seed = self.load_solved(solved)?;
         let structurals = scaling.structurals() as usize;
         let dots = self.d.values_mut().get_mut(..structurals).ok_or(missing)?;
