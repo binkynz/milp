@@ -7,6 +7,7 @@ use milp_model::lp_bridge::session;
 
 use crate::{self as search, clock_merge};
 
+mod lp_presolve;
 mod pass1;
 mod pass2;
 mod pauses;

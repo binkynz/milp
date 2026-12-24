@@ -120,6 +120,7 @@ pub(super) fn execute_restart(
     )?;
     global_metrics.record_phase(metrics::Phase::Presolve, spent_pre);
 
+    let linear_presolve = state::LinearPresolve::of(&presolve_out);
     match presolve_out {
         presolve_record::Outcome::Infeasible { .. } => Ok(ExecuteRestartOutcome::Infeasible),
         presolve_record::Outcome::Reduced(reduced) => {
@@ -129,7 +130,8 @@ pub(super) fn execute_restart(
                 reduced.postsolve,
                 reduced.structure,
                 ctx.objective.active_slot,
-            )?;
+            )?
+            .with_linear_presolve(linear_presolve);
             record_restart_bookkeeping(coord, global_metrics);
             Ok(ExecuteRestartOutcome::Restarted {
                 ctx: Arc::new(next_ctx),
@@ -143,7 +145,8 @@ pub(super) fn execute_restart(
                 stopped.partial.postsolve,
                 stopped.partial.structure,
                 ctx.objective.active_slot,
-            )?;
+            )?
+            .with_linear_presolve(linear_presolve);
             record_restart_bookkeeping(coord, global_metrics);
             Ok(ExecuteRestartOutcome::Restarted {
                 ctx: Arc::new(next_ctx),
@@ -161,7 +164,8 @@ pub(super) fn execute_restart(
                 *ps,
                 *st,
                 ctx.objective.active_slot,
-            )?;
+            )?
+            .with_linear_presolve(linear_presolve);
             record_restart_bookkeeping(coord, global_metrics);
             Ok(ExecuteRestartOutcome::Restarted {
                 ctx: Arc::new(next_ctx),

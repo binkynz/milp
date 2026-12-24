@@ -11,7 +11,7 @@ use milp_core::space::{self, lazy, validity};
 use milp_exact::{number, value};
 use milp_model::kernel::{model, structure};
 use milp_model::lp_bridge::session;
-use milp_presolve::postsolve;
+use milp_presolve::{postsolve, record as presolve_record};
 use milp_sym as symmetry;
 
 /// Shared immutable problem representations for original and reduced spaces.
@@ -281,6 +281,37 @@ impl ObjectiveState {
     }
 }
 
+/// How far presolve took the linear reductions of a level's problem.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinearPresolve {
+    /// Presolve did not run, or stopped before one pass over every linear reduction.
+    #[default]
+    Partial,
+    /// At least one pass over every linear reduction ran to its end.
+    Complete,
+}
+
+impl LinearPresolve {
+    /// Reads how far the presolve that returned `outcome` got.
+    ///
+    /// Clique extraction follows the linear reductions of a round, so a first round stopped after
+    /// it has completed them too.
+    #[must_use]
+    pub fn of(outcome: &presolve_record::Outcome) -> Self {
+        let counts = match outcome {
+            presolve_record::Outcome::Unchanged { counts, .. }
+            | presolve_record::Outcome::Infeasible { counts, .. } => counts,
+            presolve_record::Outcome::Reduced(reduced) => &reduced.counts,
+            presolve_record::Outcome::Stopped(stopped) => &stopped.partial.counts,
+        };
+        if counts.rounds > 0 || counts.cliques_extracted > 0 {
+            Self::Complete
+        } else {
+            Self::Partial
+        }
+    }
+}
+
 /// Complete immutable search context supplied to worker node execution at one level.
 #[non_exhaustive]
 #[derive(Clone)]
@@ -291,6 +322,8 @@ pub struct LevelContext {
     pub objective: ObjectiveState,
     /// Optional symmetry-breaking propagator shared across workers.
     pub symmetry: Option<Arc<symmetry::propagate::SymmetryPropagator>>,
+    /// How far presolve took the linear reductions of `problems.problem`.
+    pub linear_presolve: LinearPresolve,
 }
 
 impl LevelContext {
@@ -307,7 +340,15 @@ impl LevelContext {
             problems,
             objective,
             symmetry,
+            linear_presolve: LinearPresolve::default(),
         })
+    }
+
+    /// Records how far presolve took the linear reductions of the problem.
+    #[must_use]
+    pub fn with_linear_presolve(mut self, linear_presolve: LinearPresolve) -> Self {
+        self.linear_presolve = linear_presolve;
+        self
     }
 }
 

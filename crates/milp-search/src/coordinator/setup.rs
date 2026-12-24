@@ -189,6 +189,7 @@ pub(super) fn build_or_reuse_level_ctx(
         )?;
         global_metrics.record_phase(metrics::Phase::Presolve, pre_spent);
 
+        let linear_presolve = state::LinearPresolve::of(&presolve_out);
         let mut level_ctx = match presolve_out {
             presolve_record::Outcome::Infeasible { .. } => {
                 #[cfg(feature = "vipr")]
@@ -277,7 +278,8 @@ pub(super) fn build_or_reuse_level_ctx(
                 *st,
                 active_level.slot(),
             )?,
-        };
+        }
+        .with_linear_presolve(linear_presolve);
 
         if cert_pol.permits_symmetry(mip_policy.symmetry.enabled)
             && mip_policy.symmetry.trigger == policy::SymmetryTrigger::Root

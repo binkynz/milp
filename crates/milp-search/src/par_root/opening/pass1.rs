@@ -7,7 +7,7 @@ use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
 use super::super::steering;
-use super::pauses;
+use super::{lp_presolve, pauses};
 use crate::{self as search, root_cuts};
 
 pub(super) enum Pass1Outcome {
@@ -71,6 +71,9 @@ pub(super) fn run_opening_pass1(
     let warm_req =
         root_cuts::purge::root_lp_request(mip_policy, prob.constraints().len(), warm_cap);
     let warm_out = search::with_optional_stop_frame(targets.det_clock, global_rem, |active_clk| {
+        if lp_presolve::is_spent(ctx, active_clk) {
+            return Ok(session::PresolveWarmOutcome::default());
+        }
         targets.primary_lp.presolve_warm_start(
             warm_req,
             ctx.objective.active_slot,
