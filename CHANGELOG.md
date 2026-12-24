@@ -107,6 +107,11 @@ never internal refactors, threshold tuning, or private module reorganizations.
   bridge errors now preserve typed `InvariantError` payloads via `engine_fault()` (including
   `milp_lp::recession::try_settle()` and strict polish/presolve/cut-batch fault separation).
   Renamed `HeurScheduler::refresh_credits`'s exempt-spend parameter to `exempt_sub_mip_sub_ticks`.
+  Added `milp_presolve::Postsolve::forward()` and composable `ForwardMap` (plus
+  `Postsolve::with_reduced`) mapping original columns and rows into reduced coordinates.
+  Added parallel 2-fold pseudo-Mersenne carry folding in `milp-exact` Dixon schoolbook leaves and
+  cached radix-`2^61` Karatsuba divide-and-conquer Mersenne digit evaluation above 160 digits
+  (with fail-loud fallback to Horner evaluation).
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
