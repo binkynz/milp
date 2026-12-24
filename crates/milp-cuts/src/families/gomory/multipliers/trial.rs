@@ -471,9 +471,11 @@ pub(super) fn search_best_k_cut(
         let Some(cut) = cut_opt else {
             continue;
         };
-        if cut.support() > ctx.limits.max_support
-            || cut.dynamism().is_none_or(|d| d > ctx.limits.max_range)
-        {
+        // Heuristic early stop: over-dense cuts rarely become sparse enough under other k values.
+        if cut.support() > ctx.limits.max_support {
+            break;
+        }
+        if cut.dynamism().is_none_or(|d| d > ctx.limits.max_range) {
             continue;
         }
         let eff = cut.efficacy(ctx.env.relaxation.point);

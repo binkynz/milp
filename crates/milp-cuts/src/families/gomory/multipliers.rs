@@ -415,6 +415,61 @@ mod tests {
     }
 
     #[test]
+    fn over_dense_cut_stops_the_scaling_trials() {
+        // x0 + x1 + x2 <= 1.5 scaled by 2: both unit factors round it to a cut on all three columns.
+        let mut b = builder::Builder::new();
+        let xs: [_; 3] = std::array::from_fn(|_| b.add_integer(0, 10).expect("int"));
+        let r0 = b
+            .add_linear_domain(
+                xs.iter().map(|&c| (c, 2)).collect(),
+                domain::Range::AtMost(3),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.objective(xs.iter().map(|&c| (c, 1)).collect())
+            .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &[0.5; 3]),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let derive = |max_support: usize| {
+            let ctx = gomory_tableau::GomoryContext {
+                env: &env,
+                statuses: gomory_tableau::TableauStatuses {
+                    active_cuts: &BTreeMap::new(),
+                    col_statuses: &[Some(basis::BasisStatus::Basic); 3],
+                    row_statuses: &[Some(basis::BasisStatus::Upper)],
+                },
+                limits: gomory_tableau::GomoryLimits {
+                    away_rhs: 0.01,
+                    min_eff: 0.0,
+                    max_support,
+                    max_range: 100,
+                },
+            };
+            let cand = gomory::CandidateRow {
+                position_slot: 0,
+                var: gomory_tableau::TableauVar::Column(xs[0]),
+                score: 0.5,
+            };
+            let mut meter = gomory::GomoryMeter::new(u64::MAX, None);
+            let row = vec![(gomory_tableau::TableauRowOrigin::Problem(r0), 1)];
+            let out =
+                super::derive_gmi_cut_from_multipliers(&ctx, cand, row, &col_sides, &mut meter);
+            (matches!(out, gomory::DeriveOutcome::Cut(_)), meter.work)
+        };
+        let (accepted, two_trials) = derive(3);
+        let (over_dense, one_trial) = derive(2);
+        assert!(accepted && !over_dense);
+        assert!(one_trial < two_trials, "{one_trial} >= {two_trials}");
+    }
+
+    #[test]
     fn rounded_to_zero_col_premise_scales_by_rem_comp_and_cancels() {
         use milp_core::space::{node as space_node, validity};
 

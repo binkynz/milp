@@ -531,7 +531,7 @@ pub(super) fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use milp_core::problem::{builder, column, constraint, objective};
+    use milp_core::problem::{self, builder, column, constraint, objective};
     use milp_core::{domain, util};
 
     use crate::exact;
@@ -604,6 +604,74 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows.first().and_then(|s| s.exact_lower()), None);
         assert_eq!(rows.first().and_then(|s| s.exact_upper()), Some(5));
+    }
+
+    #[test]
+    fn cardinality_rows_read_the_same_sides_as_all_ones_linear_rows() {
+        use milp_model::lp_bridge::session;
+        use milp_model::policy;
+
+        let ranges = [
+            (
+                constraint::CardinalitySense::AtMost,
+                domain::Range::AtMost(2),
+            ),
+            (
+                constraint::CardinalitySense::AtLeast,
+                domain::Range::AtLeast(2),
+            ),
+            (constraint::CardinalitySense::Equal, domain::Range::Equal(2)),
+        ];
+        let build = |as_cardinality: bool| {
+            let mut mb = builder::Builder::new();
+            let xs: Vec<_> = (0..4).map(|_| mb.add_binary().expect("bin")).collect();
+            for (&(sense, range), tag) in ranges.iter().zip([0_u32, 2, 4]) {
+                let origin = |t| constraint::Origin::Model(constraint::Tag::new(t));
+                let unit = xs.iter().map(|&c| (c, 1)).collect();
+                if as_cardinality {
+                    mb.add_cardinality(xs.clone(), sense, 2, origin(tag))
+                } else {
+                    mb.add_linear_domain(unit, range, origin(tag))
+                }
+                .expect("unit row");
+                // Interleaved so that linear slots and constraint slots differ.
+                let weighted = xs.iter().zip(1_i64..).map(|(&c, w)| (c, w)).collect();
+                let cap = domain::Range::AtMost(7 + i64::from(tag));
+                mb.add_linear_domain(weighted, cap, origin(tag + 1))
+                    .expect("weighted row");
+            }
+            mb.objective(xs.iter().map(|&c| (c, 1)).collect())
+                .expect("obj");
+            mb.build().expect("prob")
+        };
+        let read = |prob: &problem::Problem| {
+            let lp = session::LpSession::from_problem(prob, policy::LpBridgePolicy::default())
+                .expect("lp");
+            (
+                exact::read_row_bound_sides(prob),
+                exact::read_session_row_bound_sides(prob, &lp),
+            )
+        };
+        let (card_global, card_live) = read(&build(true));
+        let (lin_global, lin_live) = read(&build(false));
+        assert_eq!(card_global, lin_global);
+        // Weighted rows stay matched to their own live LP rows.
+        assert!(
+            card_live
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .eq(lin_live.iter().skip(1).step_by(2))
+        );
+        let exact_sides: Vec<_> = card_live
+            .iter()
+            .step_by(2)
+            .map(|s| (s.exact_lower(), s.exact_upper()))
+            .collect();
+        assert_eq!(
+            exact_sides,
+            [(None, Some(2)), (Some(2), None), (Some(2), Some(2))]
+        );
     }
 
     #[test]

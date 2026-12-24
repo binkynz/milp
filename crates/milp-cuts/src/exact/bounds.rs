@@ -72,7 +72,17 @@ impl BoundSides {
     /// Constructs exact row [`BoundSides`] from a canonical problem linear constraint.
     #[must_use]
     pub fn from_linear_constraint(lin: &constraint::LinearConstraint) -> Self {
-        let (lo_opt, hi_opt) = lin.range().bounds();
+        Self::from_range(lin.range())
+    }
+
+    /// Constructs exact row [`BoundSides`] from a canonical problem cardinality constraint.
+    #[must_use]
+    pub fn from_cardinality_constraint(card: &constraint::CardinalityConstraint) -> Self {
+        Self::from_range(card.range())
+    }
+
+    fn from_range(range: domain::Range) -> Self {
+        let (lo_opt, hi_opt) = range.bounds();
         let lo_auth = if lo_opt.is_some() {
             SideAuthority::Exact
         } else {
@@ -126,8 +136,8 @@ pub fn read_col_bound_sides(problem: &problem::Problem) -> Vec<BoundSides> {
         .collect()
 }
 
-/// Reads exact linear-row bound sides indexed by `constraint::Id::slot()` for all problem
-/// constraints (non-linear slots receive steering-only unbounded sides).
+/// Reads exact linear- and cardinality-row bound sides indexed by `constraint::Id::slot()` for all
+/// problem constraints (indicator slots receive steering-only unbounded sides).
 #[must_use]
 pub fn read_row_bound_sides(problem: &problem::Problem) -> Vec<BoundSides> {
     let steer_bounds = domain::Bounds::new(-domain::BOUND_LIMIT, domain::BOUND_LIMIT)
@@ -143,6 +153,9 @@ pub fn read_row_bound_sides(problem: &problem::Problem) -> Vec<BoundSides> {
         .iter()
         .map(|(_, con)| match con.kind() {
             constraint::ConstraintKind::Linear(lin) => BoundSides::from_linear_constraint(lin),
+            constraint::ConstraintKind::Cardinality(card) => {
+                BoundSides::from_cardinality_constraint(card)
+            }
             _ => default_side,
         })
         .collect()
@@ -184,7 +197,7 @@ pub fn read_session_col_bound_sides(
 }
 
 /// Reads live [`session::LpSession`] linear-row bounds alongside global [`problem::Problem`]
-/// constraint authorities.
+/// constraint authorities. Sessions never tighten cardinality rows, so those keep their own range.
 #[must_use]
 pub fn read_session_row_bound_sides(
     problem: &problem::Problem,

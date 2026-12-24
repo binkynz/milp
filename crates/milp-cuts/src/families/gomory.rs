@@ -521,10 +521,11 @@ pub fn separate_explicit_row(
 mod tests {
     use std::collections::BTreeMap;
 
-    use milp_core::domain;
-    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::problem::{self, builder, constraint, objective};
+    use milp_core::{clock, domain};
     use milp_model::kernel::{cut, structure};
-    use milp_model::lp_bridge::basis;
+    use milp_model::lp_bridge::{basis, session};
+    use milp_model::policy;
 
     use crate::env as separate;
     use crate::exact;
@@ -532,25 +533,21 @@ mod tests {
     use crate::families::gomory::tableau as gomory_tableau;
     use crate::settings;
 
-    // Gomory cut for `x0` at the all-half vertex of the odd cycle `x_i + x_{i+1} <= 1`, with each
+    // Odd cycle `x_i + x_{i+1} <= 1` over three binaries, whose LP optimum is all-half, with each
     // edge posed as a cardinality row or as an all-ones linear row.
-    fn odd_cycle_cut(as_cardinality: bool) -> cut::Cut {
+    fn odd_cycle(as_cardinality: bool) -> problem::Problem {
         let mut b = builder::Builder::new();
         let [x0, x1, x2] = std::array::from_fn(|_| b.add_binary().expect("bin"));
-        let edges: Vec<_> = [[x0, x1], [x1, x2], [x2, x0]]
-            .into_iter()
-            .zip(0_u32..)
-            .map(|(ends, tag)| {
-                let origin = constraint::Origin::Model(constraint::Tag::new(tag));
-                if as_cardinality {
-                    b.add_cardinality(ends, constraint::CardinalitySense::AtMost, 1, origin)
-                } else {
-                    let terms = ends.into_iter().map(|c| (c, 1)).collect();
-                    b.add_linear_domain(terms, domain::Range::AtMost(1), origin)
-                }
-                .expect("edge")
-            })
-            .collect();
+        for (ends, tag) in [[x0, x1], [x1, x2], [x2, x0]].into_iter().zip(0_u32..) {
+            let origin = constraint::Origin::Model(constraint::Tag::new(tag));
+            if as_cardinality {
+                b.add_cardinality(ends, constraint::CardinalitySense::AtMost, 1, origin)
+            } else {
+                let terms = ends.into_iter().map(|c| (c, 1)).collect();
+                b.add_linear_domain(terms, domain::Range::AtMost(1), origin)
+            }
+            .expect("edge");
+        }
         b.add_level(
             objective::Sense::Maximize,
             [(x0, 1), (x1, 1), (x2, 1)],
@@ -564,23 +561,40 @@ mod tests {
             .iter()
             .all(|(_, con)| matches!(con.kind(), constraint::ConstraintKind::Cardinality(_)));
         assert_eq!(is_cardinality, as_cardinality);
+        prob
+    }
+
+    fn odd_cycle_env<'a>(
+        prob: &'a problem::Problem,
+        st: &'a structure::Structure,
+        relaxation: separate::RelaxationState<'a>,
+        scope: settings::GomoryScope,
+    ) -> separate::SeparationEnv<'a> {
+        let mut cfg = settings::CutSettings::default();
+        cfg.gomory.scope = scope;
+        separate::SeparationEnv::new(
+            separate::ModelContext::new(prob, st),
+            relaxation,
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(cfg, u64::MAX, None))
+    }
+
+    // Cut for the first column from an explicit all-half tableau row.
+    fn odd_cycle_explicit_cut(as_cardinality: bool, scope: settings::GomoryScope) -> cut::Cut {
+        let prob = odd_cycle(as_cardinality);
         let st = structure::Structure::new();
         let col_sides = exact::read_col_bound_sides(&prob);
         let row_sides = exact::read_row_bound_sides(&prob);
-        // Level scope reads each row's own range; `row_sides` is exact for linear rows only.
-        let mut cfg = settings::CutSettings::default();
-        cfg.gomory.scope = settings::GomoryScope::Level;
-        let env = separate::SeparationEnv::new(
-            separate::ModelContext::new(&prob, &st),
-            separate::RelaxationState::new(&col_sides, &row_sides, &[0.5; 3]),
-            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
-        )
-        .with_control(separate::PassControl::new(cfg, u64::MAX, None));
-        let rho: Vec<_> = edges
+        let relaxation = separate::RelaxationState::new(&col_sides, &row_sides, &[0.5; 3]);
+        let env = odd_cycle_env(&prob, &st, relaxation, scope);
+        let rho: Vec<_> = prob
+            .constraints()
             .iter()
             .zip([0.5, -0.5, 0.5])
-            .map(|(&cid, w)| (gomory_tableau::TableauRowOrigin::Problem(cid), w))
+            .map(|((cid, _), w)| (gomory_tableau::TableauRowOrigin::Problem(cid), w))
             .collect();
+        let (x0, _) = prob.columns().iter().next().expect("x0");
         gomory::separate_explicit_row(
             &env,
             gomory_tableau::TableauVar::Column(x0),
@@ -592,14 +606,59 @@ mod tests {
         .expect("odd-cycle cut")
     }
 
-    #[test]
-    fn cardinality_rows_derive_the_same_cut_as_all_ones_linear_rows() {
-        let card = odd_cycle_cut(true);
-        let lin = odd_cycle_cut(false);
+    // Cuts and work of a clocked pass over the live tableau of the solved relaxation.
+    fn odd_cycle_session_pass(
+        as_cardinality: bool,
+        scope: settings::GomoryScope,
+    ) -> separate::SeparationResult {
+        let prob = odd_cycle(as_cardinality);
+        let st = structure::Structure::new();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).expect("lp");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let req = session::LpRequest::from_policy(&lp_pol);
+        let session::LpOutcome::Optimal { primal, .. } =
+            lp.solve(req, None, &mut clk).expect("solve")
+        else {
+            panic!("odd-cycle relaxation is feasible and bounded");
+        };
+        assert!(primal.iter().all(|v| (v - 0.5).abs() < 1e-9));
+        let col_sides = exact::read_session_col_bound_sides(&prob, &lp);
+        let row_sides = exact::read_session_row_bound_sides(&prob, &lp);
+        let relaxation = separate::RelaxationState::new(&col_sides, &row_sides, &primal);
+        let env = odd_cycle_env(&prob, &st, relaxation, scope);
+        let before = clk.family_count(clock::CounterFamily::Cut);
+        let mapping = gomory::TableauRowMapping::empty();
+        let res = gomory::separate_session_clocked(&mut lp, &mapping, &env, Some(&mut clk));
+        let recorded = clk.family_count(clock::CounterFamily::Cut) - before;
+        assert_eq!(recorded, res.work);
+        res
+    }
+
+    fn assert_same_cut(card: &cut::Cut, lin: &cut::Cut) {
         assert!(card.efficacy(&[0.5; 3]) > 0.0);
         assert_eq!(card.terms(), lin.terms());
         assert_eq!(card.upper(), lin.upper());
         assert_eq!(card.proof().evidence, lin.proof().evidence);
+    }
+
+    #[test]
+    fn cardinality_rows_derive_the_same_cut_as_all_ones_linear_rows() {
+        for scope in [settings::GomoryScope::Node, settings::GomoryScope::Level] {
+            assert_same_cut(
+                &odd_cycle_explicit_cut(true, scope),
+                &odd_cycle_explicit_cut(false, scope),
+            );
+
+            let card = odd_cycle_session_pass(true, scope);
+            let lin = odd_cycle_session_pass(false, scope);
+            assert!(!card.cuts.is_empty(), "{scope:?} dropped every row");
+            assert_eq!(card.cuts.len(), lin.cuts.len());
+            for (c, l) in card.cuts.iter().zip(&lin.cuts) {
+                assert_same_cut(c, l);
+            }
+            assert_eq!(card.work, lin.work);
+        }
     }
 
     #[test]
