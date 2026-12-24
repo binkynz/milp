@@ -1,6 +1,6 @@
 use milp_core::index::Key as _;
 
-use crate::sparse::scattered;
+use crate::sparse::{bitmap, scattered};
 use crate::{policy, session, slot};
 
 impl<I: milp_core::index::Key + Ord> scattered::Scattered<I> {
@@ -1035,6 +1035,125 @@ fn extract_tidy_entries_into_matches_tidy_without_touching_member_or_index() {
                 .iter()
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn flat_tidy_matches_sort_reference_across_word_boundaries_and_overflow() {
+    type Case = (u32, Vec<(u32, f64)>, usize);
+    let at_zero = policy::ZERO;
+    let below_zero = f64::from_bits(policy::ZERO.to_bits() - 1);
+    let mut cases: Vec<Case> = Vec::new();
+
+    for size in [63_u32, 64, 65, 127, 128, 129] {
+        let mut entries = Vec::new();
+        for slot in [0_u32, 1, 31, 62, 63, 64, 65, 126, 127, 128] {
+            if slot < size {
+                let value = match slot % 6 {
+                    0 => at_zero,
+                    1 => below_zero,
+                    2 => -at_zero,
+                    3 => -0.0,
+                    4 => f64::NAN,
+                    _ => f64::from(slot) + 1.0,
+                };
+                entries.push((slot, value));
+            }
+        }
+        cases.push((size, entries, 0));
+    }
+
+    // All entries dropped across a full 64-slot word, with kept entries after it.
+    let mut dropped_word: Vec<(u32, f64)> = (0_u32..64).map(|s| (s, below_zero)).collect();
+    dropped_word.push((64, at_zero));
+    dropped_word.push((127, -below_zero));
+    dropped_word.push((128, f64::NAN));
+    cases.push((129, dropped_word, 0));
+
+    // `index` shorter than the member count (forces the slice overflow restart path).
+    let overflow_entries = vec![
+        (0_u32, below_zero),
+        (2, at_zero),
+        (3, 3.5),
+        (63, f64::NAN),
+        (64, -at_zero),
+        (128, -2.0),
+    ];
+    cases.push((129, overflow_entries, 1));
+
+    // Also test a `rem`-word overflow where `index` fills up at the tail chunk.
+    let tail_overflow = vec![(0_u32, 1.0), (64, 2.0), (128, 3.0)];
+    cases.push((129, tail_overflow, 2));
+
+    for (size, entries, truncate_index_to) in cases {
+        let mut direct = scattered::Scattered::<slot::Row>::new(size);
+        let mut expected = scattered::Scattered::<slot::Row>::new(size);
+        for &(raw, value) in &entries {
+            let key = slot::Row::from_slot(raw);
+            direct.add(key, value, scattered::Mode::Sparse).unwrap();
+            expected.add(key, value, scattered::Mode::Sparse).unwrap();
+            if let Some(slot) = direct.values_mut().get_mut(raw as usize) {
+                *slot = value;
+            }
+            if let Some(slot) = expected.values_mut().get_mut(raw as usize) {
+                *slot = value;
+            }
+        }
+        if truncate_index_to > 0 {
+            direct.index.truncate(truncate_index_to);
+        }
+        let words = bitmap::Bitmap::words_for(size);
+        assert!(
+            words
+                <= direct
+                    .index
+                    .len()
+                    .saturating_mul(scattered::Scattered::<slot::Row>::FLAT_WORDS_PER_ENTRY)
+        );
+
+        direct.tidy();
+
+        // Sort-based reference matching exact `tidy` semantics (keeps NaN and `|v| >= ZERO`,
+        // zeroes dropped entries to `+0.0` and clears their member bits).
+        expected.index.sort_unstable();
+        expected.index.retain(|&key| {
+            let Some(entry) = expected.value.get_mut(key.slot()) else {
+                return false;
+            };
+            if entry.abs() < policy::ZERO {
+                *entry = 0.0;
+                expected
+                    .member
+                    .remove(scattered::Scattered::<slot::Row>::bit(key));
+                false
+            } else {
+                true
+            }
+        });
+
+        assert_eq!(
+            direct.keys_slice(),
+            expected.keys_slice(),
+            "size={size} trunc={truncate_index_to}"
+        );
+        assert_eq!(
+            direct.member.words_slice(),
+            expected.member.words_slice(),
+            "size={size} trunc={truncate_index_to}"
+        );
+        assert_eq!(
+            direct
+                .values()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+                .values()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "size={size} trunc={truncate_index_to}"
         );
     }
 }

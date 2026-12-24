@@ -68,6 +68,49 @@ fn tidy_member_word<I: index::Key>(
     }
 }
 
+// Fast slice-backed variant of `tidy_member_word` that avoids reloading `Vec::len` and
+// `Vec::as_mut_ptr` per set bit. Stays branchless because which entries cancelled follows no
+// pattern a processor can predict, so every key is written, dropped values are masked to `+0.0`,
+// and only a kept entry advances `kept`. Returns `true` if `out` ran out of room before the word
+// finished (impossible while `member` agrees with `index`), leaving dropped values zeroed and
+// bits cleared so the caller can restart with `tidy_member_word`.
+#[inline]
+fn tidy_member_word_into<I: index::Key>(
+    values: &mut [f64],
+    word: &mut u64,
+    base: u32,
+    (out, kept): (&mut [I], &mut usize),
+) -> bool {
+    const MAGNITUDE: u64 = !(1 << 63);
+    let least = policy::ZERO.to_bits();
+    let mut rest = *word;
+    let mut local = *kept;
+    let mut dropped = 0_u64;
+    let mut overflow = false;
+    while rest != 0 {
+        let Some(lane) = out.get_mut(local) else {
+            overflow = true;
+            break;
+        };
+        let bit = rest.trailing_zeros();
+        rest &= rest - 1;
+        *lane = I::from_slot(base.saturating_add(bit));
+        let keep = values.get_mut(bit as usize).map_or(0, |entry| {
+            let bits = entry.to_bits();
+            let keep = u64::from(bits & MAGNITUDE >= least);
+            *entry = f64::from_bits(bits & keep.wrapping_neg());
+            keep
+        });
+        dropped |= (keep ^ 1) << bit;
+        local += usize::from(keep != 0);
+    }
+    *kept = local;
+    if dropped != 0 {
+        *word &= !dropped;
+    }
+    overflow
+}
+
 impl<I: index::Key + Ord> super::Scattered<I> {
     // Puts the pattern in slot order and drops entries that cancelled. A tracked pattern is
     // ordered by a pass over its members' words when it holds enough entries a word, else by a
@@ -82,17 +125,47 @@ impl<I: index::Key + Ord> super::Scattered<I> {
             let k = self.index.len();
             if words <= k.saturating_mul(Self::FLAT_WORDS_PER_ENTRY) {
                 let value = &mut self.value;
-                let index = &mut self.index;
+                let member_words = self.member.words_mut();
                 let mut kept = 0_usize;
                 let mut base = 0_u32;
-                for (values, word) in value
-                    .chunks_mut(bitmap::Bitmap::BITS as usize)
-                    .zip(self.member.words_mut())
+                let mut overflow = false;
                 {
-                    tidy_member_word(values, word, base, (index, &mut kept));
-                    base = base.saturating_add(bitmap::Bitmap::BITS);
+                    let out = self.index.as_mut_slice();
+                    let (chunks, rem) = value.as_chunks_mut::<{ bitmap::Bitmap::BITS as usize }>();
+                    let n_chunks = chunks.len();
+                    for (values, word) in chunks.iter_mut().zip(member_words.iter_mut()) {
+                        if *word != 0 && tidy_member_word_into(values, word, base, (out, &mut kept))
+                        {
+                            overflow = true;
+                            break;
+                        }
+                        base = base.saturating_add(bitmap::Bitmap::BITS);
+                    }
+                    if !overflow
+                        && !rem.is_empty()
+                        && let Some(word) = member_words.get_mut(n_chunks)
+                        && *word != 0
+                        && tidy_member_word_into(rem, word, base, (out, &mut kept))
+                    {
+                        overflow = true;
+                    }
                 }
-                index.truncate(kept);
+                if overflow {
+                    // The first pass leaves dropped values zeroed and bits cleared, so restarting
+                    // from word 0 finishes cleanly into the growable `index` buffer.
+                    kept = 0;
+                    base = 0;
+                    for (values, word) in value
+                        .chunks_mut(bitmap::Bitmap::BITS as usize)
+                        .zip(member_words.iter_mut())
+                    {
+                        if *word != 0 {
+                            tidy_member_word(values, word, base, (&mut self.index, &mut kept));
+                        }
+                        base = base.saturating_add(bitmap::Bitmap::BITS);
+                    }
+                }
+                self.index.truncate(kept);
             } else if k > Self::MIN_HIER_ENTRIES
                 && s_words <= k.saturating_mul(Self::SUMMARY_WORDS_PER_ENTRY)
             {

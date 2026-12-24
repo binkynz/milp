@@ -58,23 +58,29 @@ impl super::Verification {
     }
 
     // The multipliers a certificate lists, or none where the list as written proves nothing about
-    // the active rows: it names a row twice, out of order, deactivated or outside the model, or
-    // picks a steering side of a row. `Multipliers::from_listed` keeps the last entry of a repeated
-    // row, so without this check a list whose sum proves something else would pass.
+    // the active rows: it names a row twice, out of order, deactivated or outside the model, gives
+    // a zero multiplier, or picks a steering side of a row. `Multipliers::from_listed` keeps the
+    // last entry of a repeated row, so without this check a list whose sum proves something else
+    // would pass.
     fn listed(
         model: &model::Model,
         state: &state::State,
         multipliers: &[(row::Id, bound::Multiplier)],
     ) -> Result<Option<multiplier::Multipliers>, session::InvariantError> {
-        let standing = multipliers.iter().all(|&(row, _)| {
-            row.get() < model.rows() && !state.rows().deactivated(slot::Row::from(row))
+        let standing = multipliers.iter().all(|&(row, mult)| {
+            row.get() < model.rows()
+                && mult.numerator() != 0
+                && !state.rows().deactivated(slot::Row::from(row))
         });
         if !standing || !multipliers.is_sorted_by(|(row, _), (next, _)| row < next) {
             return Ok(None);
         }
 
         let listed = multiplier::Multipliers::from_listed(model.rows(), multipliers)?;
-        Ok((!listed.lean_on_steering(model)).then_some(listed))
+        if model.steered() && listed.lean_on_steering(model) {
+            return Ok(None);
+        }
+        Ok(Some(listed))
     }
 
     // Σ_i min(y_i L_i, y_i U_i) + Σ_j min(r_j l_j, r_j u_j) with r = c − Aᵀ y exactly, for a list
@@ -102,7 +108,8 @@ impl super::Verification {
     // `state`'s active boxes, and the active objective, checks that every column's exact reduced
     // cost matches `cert.reduced_costs()`, and checks that `cert.primal_values()` matches the
     // verified active iterate in ascending column order. Rejects deactivated, out-of-range,
-    // duplicate, or out-of-order rows, or multipliers/reduced costs leaning on steering sides.
+    // duplicate, out-of-order, or zero-numerator rows, or multipliers/reduced costs leaning on
+    // steering sides.
     pub(crate) fn primal_dual(
         model: &model::Model,
         scaling: &scale::Scaling,

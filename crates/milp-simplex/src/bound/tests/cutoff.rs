@@ -525,9 +525,10 @@ fn a_list_that_repeats_or_reorders_rows_proves_nothing() {
         assert_eq!(engine.verify_cutoff(&forgery), Ok(false), "{forgery:?}");
     }
 
-    // x0 + x1 ≥ 1 against x0 + x1 ≤ 0, whose Farkas proof is one of each.
-    let mut torn = path(2, 1);
-    torn.rows.push((vec![1, 1], row::Range::AtMost(0)));
+    // x0 + x1 ≥ 1 (row 0) against x0 + x1 ≤ 0 (row 2), leaving row 1 (x1 + x2 ≥ 1) unused so we
+    // can test inserting a zero multiplier into an otherwise valid Farkas proof.
+    let mut torn = path(3, 1);
+    torn.rows.push((vec![1, 1, 0], row::Range::AtMost(0)));
     let mut engine = torn.session();
     let farkas = match engine.solve(request(None)).unwrap() {
         solve::Outcome::Infeasible(farkas) => farkas,
@@ -536,11 +537,16 @@ fn a_list_that_repeats_or_reorders_rows_proves_nothing() {
     assert_eq!(engine.verify(&farkas), Ok(true));
     let rows = farkas.multipliers();
     let (&first, &last) = (rows.first().unwrap(), rows.last().unwrap());
-    let unknown = (row::Id::new(2), last.1);
+    assert_eq!((first.0, last.0), (row::Id::new(0), row::Id::new(2)));
+    let valid = cert::Farkas::new(vec![first, last], farkas.margin(), farkas.binding());
+    assert_eq!(engine.verify(&valid), Ok(true));
+    let unknown = (row::Id::new(3), last.1);
+    let zero_middle = (row::Id::new(1), bound::Multiplier::new(0, 0));
     for listed in [
         vec![first, first, last],
         vec![last, first],
         vec![first, last, unknown],
+        vec![first, zero_middle, last],
     ] {
         let forgery = cert::Farkas::new(listed, farkas.margin(), farkas.binding());
         assert_eq!(engine.verify(&forgery), Ok(false), "{forgery:?}");
@@ -568,9 +574,11 @@ fn a_list_that_leans_on_a_steering_side_proves_nothing() {
         forged(multipliers, (engine.active_objective(), -1), safe)
     };
     let open = (row::Id::new(2), bound::Multiplier::new(1, 0));
+    let zero = (row::Id::new(0), bound::Multiplier::new(0, 0));
 
     assert_eq!(engine.verify_cutoff(&claim(Vec::new())), Ok(true));
     assert_eq!(engine.verify_cutoff(&claim(vec![open])), Ok(false));
+    assert_eq!(engine.verify_cutoff(&claim(vec![zero])), Ok(false));
 }
 
 // Solves `lp` to its optimum, reads its bound with `read` and checks the certificate behind it;
