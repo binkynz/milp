@@ -447,8 +447,12 @@ impl super::CliqueTable {
         });
         self.by_col.clear();
         for (idx, rec) in self.records.iter().enumerate() {
+            let mut prev_col: Option<column::Id> = None;
             for member in &rec.members {
-                super::link_column(&mut self.by_col, member.column, idx);
+                if prev_col != Some(member.column) {
+                    super::push_column_index(&mut self.by_col, member.column, idx);
+                    prev_col = Some(member.column);
+                }
             }
         }
         remap

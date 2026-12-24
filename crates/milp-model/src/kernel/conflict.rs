@@ -218,10 +218,11 @@ impl ConflictStore {
         self.arena.clause_slice(id)
     }
 
-    /// Returns stored literals for `id`, searching both `units` and multi-literal clauses.
+    /// Returns stored literals for `id`, searching both `units` and multi-literal clauses,
+    /// or `None` when `id` is not present.
     #[must_use]
-    pub fn clause_literals(&self, id: trail::ClauseId) -> Vec<trail::Literal> {
-        self.clause_slice(id).unwrap_or(&[]).to_vec()
+    pub fn clause_literals(&self, id: trail::ClauseId) -> Option<&[trail::Literal]> {
+        self.clause_slice(id)
     }
 
     /// Returns stored validity scope for `id`, if present.
@@ -725,10 +726,13 @@ mod tests {
                 let linear = store.units().iter().find(|u| u.id == id);
                 match linear {
                     Some(unit) => {
-                        assert_eq!(store.clause_literals(id), vec![unit.literal]);
+                        assert_eq!(
+                            store.clause_literals(id),
+                            Some(std::slice::from_ref(&unit.literal))
+                        );
                         assert_eq!(store.clause_validity(id), Some(unit.validity));
                     }
-                    None => assert!(store.clause_literals(id).len() != 1),
+                    None => assert!(store.clause_literals(id).is_none_or(|lits| lits.len() != 1)),
                 }
             }
         }
@@ -1102,17 +1106,20 @@ mod tests {
         let missing_id = trail::ClauseId::new(999);
         assert_eq!(
             store.clause_literals(unit_id),
-            vec![trail::Literal::upper(x0, 0)]
+            Some([trail::Literal::upper(x0, 0)].as_slice())
         );
         assert_eq!(
             store.clause_literals(multi_id),
-            vec![
-                trail::Literal::upper(x1, 0),
-                trail::Literal::upper(x2, 0),
-                trail::Literal::lower(x3, 1),
-            ]
+            Some(
+                [
+                    trail::Literal::upper(x1, 0),
+                    trail::Literal::upper(x2, 0),
+                    trail::Literal::lower(x3, 1),
+                ]
+                .as_slice()
+            )
         );
-        assert!(store.clause_literals(missing_id).is_empty());
+        assert_eq!(store.clause_literals(missing_id), None);
 
         let mut tr = trail::Trail::from_model(&km);
         let _ = tr.push_decision(trail::Literal::lower(x1, 1)).unwrap(); // depth 1

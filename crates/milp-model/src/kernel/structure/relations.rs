@@ -20,13 +20,25 @@ pub struct ImplicationEdge {
     pub validity: validity::Validity,
 }
 
-/// Binary-to-bound implication graph indexed by `(column, side)` trigger.
+/// Binary-to-bound implication graph indexed by trigger column.
+///
+/// The trigger column side is a dense table indexed by column slot and grown on demand, so
+/// [`ImplicationTable::edges_of`] is a constant-time lookup. The index is a pure function of
+/// the stored edges, so equality compares edges only.
 #[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct ImplicationTable {
     edges: Vec<ImplicationEdge>,
-    by_trigger_col: BTreeMap<column::Id, Vec<usize>>,
+    by_trigger_col: Vec<Vec<usize>>,
 }
+
+impl PartialEq for ImplicationTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.edges == other.edges
+    }
+}
+
+impl Eq for ImplicationTable {}
 
 impl ImplicationTable {
     /// Creates an empty [`ImplicationTable`].
@@ -38,10 +50,7 @@ impl ImplicationTable {
     /// Appends an implication edge.
     pub fn insert(&mut self, edge: ImplicationEdge) -> usize {
         let idx = self.edges.len();
-        self.by_trigger_col
-            .entry(edge.trigger.column)
-            .or_default()
-            .push(idx);
+        super::push_column_index(&mut self.by_trigger_col, edge.trigger.column, idx);
         self.edges.push(edge);
 
         idx
@@ -56,7 +65,9 @@ impl ImplicationTable {
     /// Implication edge indices triggered by tightening `col`.
     #[must_use]
     pub fn edges_of(&self, col: column::Id) -> &[usize] {
-        self.by_trigger_col.get(&col).map_or(&[], Vec::as_slice)
+        self.by_trigger_col
+            .get(col.slot())
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Retains edges matching `pred` and rebuilds index lists.
@@ -67,10 +78,7 @@ impl ImplicationTable {
         self.edges.retain(|edge| pred(edge.validity));
         self.by_trigger_col.clear();
         for (idx, edge) in self.edges.iter().enumerate() {
-            self.by_trigger_col
-                .entry(edge.trigger.column)
-                .or_default()
-                .push(idx);
+            super::push_column_index(&mut self.by_trigger_col, edge.trigger.column, idx);
         }
     }
 }

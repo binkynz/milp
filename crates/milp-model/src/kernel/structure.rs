@@ -147,11 +147,14 @@ impl CliqueTable {
 
     /// Appends `record` and registers bipartite column links.
     pub fn insert(&mut self, mut record: CliqueRecord) -> usize {
-        record.members.sort();
-        record.members.dedup();
+        normalize_members(&mut record.members);
         let idx = self.records.len();
+        let mut prev_col: Option<column::Id> = None;
         for member in &record.members {
-            link_column(&mut self.by_col, member.column, idx);
+            if prev_col != Some(member.column) {
+                push_column_index(&mut self.by_col, member.column, idx);
+                prev_col = Some(member.column);
+            }
         }
         self.records.push(record);
 
@@ -182,17 +185,49 @@ impl CliqueTable {
     }
 }
 
-/// Appends clique `idx` to the dense incidence list of `col`, growing the table on demand.
-pub(super) fn link_column(by_col: &mut Vec<Vec<usize>>, col: column::Id, idx: usize) {
+fn normalize_members(members: &mut Vec<BinaryLiteral>) {
+    if let [a, b] = members.as_mut_slice() {
+        if a > b {
+            std::mem::swap(a, b);
+        } else if a == b {
+            members.truncate(1);
+        }
+        return;
+    }
+    if members.len() <= 1 {
+        return;
+    }
+    let mut sorted = true;
+    let mut has_dup = false;
+    for pair in members.windows(2) {
+        if let [a, b] = pair {
+            if a > b {
+                sorted = false;
+                break;
+            }
+            if a == b {
+                has_dup = true;
+            }
+        }
+    }
+    if !sorted {
+        members.sort();
+        members.dedup();
+    } else if has_dup {
+        members.dedup();
+    }
+}
+
+/// Appends index `idx` to the dense incidence list of `col`, growing the table on demand.
+#[inline]
+pub(super) fn push_column_index(by_col: &mut Vec<Vec<usize>>, col: column::Id, idx: usize) {
     let slot = col.slot();
     if slot >= by_col.len()
         && let Some(len) = slot.checked_add(1)
     {
         by_col.resize_with(len, Vec::new);
     }
-    if let Some(list) = by_col.get_mut(slot)
-        && list.last().copied() != Some(idx)
-    {
+    if let Some(list) = by_col.get_mut(slot) {
         list.push(idx);
     }
 }
@@ -1084,6 +1119,72 @@ mod tests {
         }
         assert_eq!(rebuilt, table);
         assert_eq!(rebuilt.by_col, table.by_col);
+    }
+
+    #[test]
+    fn dense_implication_index_matches_edges_after_retain() {
+        let mut table = structure::ImplicationTable::new();
+        let keep = structure::global_validity();
+        let drop_v =
+            milp_core::space::validity::Validity::below(milp_core::space::node::NodeId::new(1, 3));
+        let edge = |trig: u32, imp: u32, validity| structure::ImplicationEdge {
+            trigger: trail::Literal::lower(column::Id::new(trig), 1),
+            implied: trail::Literal::upper(column::Id::new(imp), 0),
+            support: None,
+            validity,
+        };
+        assert_eq!(table.insert(edge(5, 1, keep)), 0);
+        assert_eq!(table.insert(edge(2, 3, drop_v)), 1);
+        assert_eq!(table.insert(edge(5, 4, keep)), 2);
+        assert_eq!(table.edges_of(column::Id::new(5)), &[0, 2]);
+        assert_eq!(table.edges_of(column::Id::new(2)), &[1]);
+        assert!(table.edges_of(column::Id::new(99)).is_empty());
+
+        table.retain_with(|v| v == keep);
+        assert_eq!(table.edges().len(), 2);
+        assert_eq!(table.edges_of(column::Id::new(5)), &[0, 1]);
+        assert!(table.edges_of(column::Id::new(2)).is_empty());
+
+        let mut rebuilt = structure::ImplicationTable::new();
+        for &e in table.edges() {
+            rebuilt.insert(e);
+        }
+        assert_eq!(rebuilt, table);
+    }
+
+    #[test]
+    fn clique_insert_normalizes_sorted_unsorted_and_duplicate_members() {
+        let mut table = structure::CliqueTable::new();
+        let keep = structure::global_validity();
+        let cases = [
+            (
+                vec![lit(1, true), lit(3, false)],
+                vec![lit(1, true), lit(3, false)],
+            ),
+            (
+                vec![lit(5, true), lit(2, true), lit(5, true)],
+                vec![lit(2, true), lit(5, true)],
+            ),
+            (
+                vec![lit(4, false), lit(4, false), lit(6, true)],
+                vec![lit(4, false), lit(6, true)],
+            ),
+        ];
+        for (idx, (input, expected)) in cases.into_iter().enumerate() {
+            let got = table.insert(structure::CliqueRecord {
+                members: input,
+                sense: structure::CliqueSense::AtMostOne,
+                support: None,
+                validity: keep,
+            });
+            assert_eq!(got, idx);
+            assert_eq!(
+                table
+                    .record(structure::CliqueId::new(idx))
+                    .map(|r| r.members.as_slice()),
+                Some(expected.as_slice())
+            );
+        }
     }
 
     #[test]
