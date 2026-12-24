@@ -60,7 +60,7 @@ pub(super) fn derive_gmi_cut_from_multipliers(
     let mut terms: BTreeMap<gomory_tableau::TableauVar, i128> = BTreeMap::new();
     let mut activities: BTreeMap<
         gomory_tableau::TableauRowOrigin,
-        gomory_tableau::RowActivityInfo,
+        gomory_tableau::RowActivityInfo<'_>,
     > = BTreeMap::new();
     let mut joined_validity = match cfg.scope {
         settings::GomoryScope::Level => ctx.env.scope.validity.unscoped(),
@@ -102,7 +102,7 @@ pub(super) fn derive_gmi_cut_from_multipliers(
                 separate::join_validity(joined_validity, info.validity, effective_lineage)
                     .ok_or(super::DeriveOutcome::NoCut)?;
             let m128 = i128::from(mult);
-            for &(col, coeff) in &info.terms {
+            info.terms.try_for_each(|col, coeff| {
                 let entry = terms
                     .entry(gomory_tableau::TableauVar::Column(col))
                     .or_insert(0);
@@ -116,7 +116,8 @@ pub(super) fn derive_gmi_cut_from_multipliers(
                 if pending >= CHECK_STRIDE && check_step(ctx, meter, &mut pending) {
                     return Err(super::DeriveOutcome::Stopped);
                 }
-            }
+                Ok(())
+            })?;
             let row_var = match origin {
                 gomory_tableau::TableauRowOrigin::Problem(id) => {
                     gomory_tableau::TableauVar::ProblemRow(id)

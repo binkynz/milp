@@ -27,7 +27,7 @@ pub(super) struct VubSlackTerm {
 pub(super) struct TrialInputs<'a> {
     pub(super) multipliers: &'a [(gomory_tableau::TableauRowOrigin, i64)],
     pub(super) activities:
-        &'a BTreeMap<gomory_tableau::TableauRowOrigin, gomory_tableau::RowActivityInfo>,
+        &'a BTreeMap<gomory_tableau::TableauRowOrigin, gomory_tableau::RowActivityInfo<'a>>,
     pub(super) shifted_terms: &'a [(gomory_tableau::TableauVar, i128, exact::Shift)],
     pub(super) vub_slacks: &'a [VubSlackTerm],
     pub(super) bound_sides: &'a [exact::BoundSides],
@@ -42,7 +42,7 @@ pub(super) fn search_best_k_cut(
     inp: TrialInputs<'_>,
     meter: &mut gomory::GomoryMeter<'_>,
 ) -> gomory::DeriveOutcome {
-    let mut best_cut: Option<cut::Cut> = None;
+    let mut best_cut: Option<(f64, cut::Cut)> = None;
     for k in [1_i128, -1_i128, 2_i128, -2_i128, 3_i128, -3_i128] {
         if ctx.env.is_cancelled() || meter.is_expired() {
             return gomory::DeriveOutcome::Stopped;
@@ -152,19 +152,20 @@ pub(super) fn search_best_k_cut(
                         break;
                     };
                     let div = i128::from(act.divisor);
-                    for &(col, a_coeff) in &act.terms {
-                        let c_i128 = i128::from(a_coeff);
-                        if c_i128.rem_euclid(div) != 0 {
-                            ok = false;
-                            break;
-                        }
-                        let Some(term_c) = restored_coeff.checked_mul(c_i128 / div) else {
-                            ok = false;
-                            break;
-                        };
-                        x_terms.push((col, term_c));
-                    }
-                    if !ok {
+                    if act
+                        .terms
+                        .try_for_each(|col, a_coeff| {
+                            let c_i128 = i128::from(a_coeff);
+                            if c_i128.rem_euclid(div) != 0 {
+                                return Err(());
+                            }
+                            let term_c = restored_coeff.checked_mul(c_i128 / div).ok_or(())?;
+                            x_terms.push((col, term_c));
+                            Ok::<(), ()>(())
+                        })
+                        .is_err()
+                    {
+                        ok = false;
                         break;
                     }
                     let origin = gomory_tableau::TableauRowOrigin::Problem(cid);
@@ -183,12 +184,17 @@ pub(super) fn search_best_k_cut(
                         ok = false;
                         break;
                     };
-                    for &(col, a_coeff) in &act.terms {
-                        let Some(term_c) = restored_coeff.checked_mul(i128::from(a_coeff)) else {
-                            ok = false;
-                            break;
-                        };
-                        x_terms.push((col, term_c));
+                    if act
+                        .terms
+                        .try_for_each(|col, a_coeff| {
+                            let term_c =
+                                restored_coeff.checked_mul(i128::from(a_coeff)).ok_or(())?;
+                            x_terms.push((col, term_c));
+                            Ok::<(), ()>(())
+                        })
+                        .is_err()
+                    {
+                        ok = false;
                     }
                     if !ok || !matches!(shift, exact::Shift::Upper(_)) {
                         ok = false;
@@ -474,15 +480,15 @@ pub(super) fn search_best_k_cut(
         if !eff.is_finite() || eff < ctx.limits.min_eff {
             continue;
         }
-        let better = best_cut.as_ref().is_none_or(|prev| {
-            eff.total_cmp(&prev.efficacy(ctx.env.relaxation.point)) == Ordering::Greater
-        });
+        let better = best_cut
+            .as_ref()
+            .is_none_or(|(prev_eff, _)| eff.total_cmp(prev_eff) == Ordering::Greater);
         if better {
-            best_cut = Some(cut);
+            best_cut = Some((eff, cut));
         }
     }
 
-    best_cut.map_or(gomory::DeriveOutcome::NoCut, |c| {
+    best_cut.map_or(gomory::DeriveOutcome::NoCut, |(_, c)| {
         gomory::DeriveOutcome::Cut(Box::new(c))
     })
 }

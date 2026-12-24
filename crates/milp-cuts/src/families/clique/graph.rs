@@ -40,7 +40,7 @@ impl ConflictAdj {
     ) -> Option<Self> {
         let mut out = Self::default();
         let budget = env.control.budget;
-        let lookup = separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases);
+        let mut lookup: Option<separate::SupportBaseLookup<'_>> = None;
         let mut checks = unit_row::RowSideCache::new(env.model.problem, env.relaxation.col_sides);
 
         // 1. Ingest cliques from `Structure::cliques` valid at `(env.scope.level, env.scope.lineage)`.
@@ -85,13 +85,17 @@ impl ConflictAdj {
                 scope = joined;
             }
             let mut rows = Vec::new();
-            if let Some(support_id) = rec.support
-                && let Some((sr_rows, sr_val)) =
-                    lookup.row_premises_from_support(env, support_id, &valid_members)
-                && let Some(joined) = separate::join_validity(scope, sr_val, env.scope.lineage)
-            {
-                rows = sr_rows;
-                scope = joined;
+            if let Some(support_id) = rec.support {
+                let table = lookup.get_or_insert_with(|| {
+                    separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases)
+                });
+                if let Some((sr_rows, sr_val)) =
+                    table.row_premises_from_support(env, support_id, &valid_members)
+                    && let Some(joined) = separate::join_validity(scope, sr_val, env.scope.lineage)
+                {
+                    rows = sr_rows;
+                    scope = joined;
+                }
             }
             out.add_clique(&mut checks, valid_members, rows, scope, work);
         }
@@ -181,13 +185,17 @@ impl ConflictAdj {
                 scope = joined;
             }
             let mut rows = Vec::new();
-            if let Some(support_id) = edge.support
-                && let Some((sr_rows, sr_val)) =
-                    lookup.row_premises_from_support(env, support_id, &pair)
-                && let Some(joined) = separate::join_validity(scope, sr_val, env.scope.lineage)
-            {
-                rows = sr_rows;
-                scope = joined;
+            if let Some(support_id) = edge.support {
+                let table = lookup.get_or_insert_with(|| {
+                    separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases)
+                });
+                if let Some((sr_rows, sr_val)) =
+                    table.row_premises_from_support(env, support_id, &pair)
+                    && let Some(joined) = separate::join_validity(scope, sr_val, env.scope.lineage)
+                {
+                    rows = sr_rows;
+                    scope = joined;
+                }
             }
             out.add_clique(&mut checks, pair, rows, scope, work);
         }

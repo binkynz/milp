@@ -41,8 +41,60 @@ pub enum TableauVar {
     CutRow(row_origin::RowRef),
 }
 
-pub(crate) struct RowActivityInfo {
-    pub(crate) terms: Vec<(column::Id, i64)>,
+#[derive(Clone, Copy)]
+pub(crate) enum RowTerms<'a> {
+    Pairs(&'a [(column::Id, i64)]),
+    UnitCols(&'a [column::Id]),
+}
+
+impl RowTerms<'_> {
+    pub(crate) const fn len(self) -> usize {
+        match self {
+            Self::Pairs(pairs) => pairs.len(),
+            Self::UnitCols(cols) => cols.len(),
+        }
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn all(self, mut pred: impl FnMut(column::Id, i64) -> bool) -> bool {
+        match self {
+            Self::Pairs(pairs) => pairs.iter().all(|&(c, v)| pred(c, v)),
+            Self::UnitCols(cols) => cols.iter().all(|&c| pred(c, 1)),
+        }
+    }
+
+    pub(crate) fn try_for_each<E>(
+        self,
+        mut f: impl FnMut(column::Id, i64) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Pairs(pairs) => {
+                for &(c, v) in pairs {
+                    f(c, v)?;
+                }
+            }
+            Self::UnitCols(cols) => {
+                for &c in cols {
+                    f(c, 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fold<B>(self, init: B, mut f: impl FnMut(B, column::Id, i64) -> B) -> B {
+        match self {
+            Self::Pairs(pairs) => pairs.iter().fold(init, |acc, &(c, v)| f(acc, c, v)),
+            Self::UnitCols(cols) => cols.iter().fold(init, |acc, &c| f(acc, c, 1)),
+        }
+    }
+}
+
+pub(crate) struct RowActivityInfo<'a> {
+    pub(crate) terms: RowTerms<'a>,
     pub(crate) divisor: i64,
     pub(crate) integrality: column::Integrality,
     pub(crate) exact_lower: Option<i64>,
@@ -114,25 +166,23 @@ pub(crate) fn row_term_count(ctx: &GomoryContext<'_>, origin: TableauRowOrigin) 
     }
 }
 
-pub(crate) fn read_row_activity(
-    ctx: &GomoryContext<'_>,
+pub(crate) fn read_row_activity<'a>(
+    ctx: &GomoryContext<'a>,
     origin: TableauRowOrigin,
-) -> Option<RowActivityInfo> {
+) -> Option<RowActivityInfo<'a>> {
     let scope = ctx.env.control.settings.gomory.scope;
     match origin {
         TableauRowOrigin::Problem(cid) => {
             let con = ctx.env.model.problem.constraints().get(cid)?;
-            let terms: Vec<(column::Id, i64)> = match con.kind() {
-                constraint::ConstraintKind::Linear(lin) => lin.terms().to_vec(),
-                constraint::ConstraintKind::Cardinality(card) => {
-                    card.columns().iter().map(|&c| (c, 1_i64)).collect()
-                }
+            let terms = match con.kind() {
+                constraint::ConstraintKind::Linear(lin) => RowTerms::Pairs(lin.terms()),
+                constraint::ConstraintKind::Cardinality(card) => RowTerms::UnitCols(card.columns()),
                 _ => return None,
             };
             if terms.is_empty() {
                 return None;
             }
-            let all_int = terms.iter().all(|&(c, _)| {
+            let all_int = terms.all(|c, _| {
                 ctx.env
                     .model
                     .problem
@@ -187,7 +237,7 @@ pub(crate) fn read_row_activity(
             let ac = ctx.statuses.active_cuts.get(&rref)?;
             let cut_obj = ac.cut?;
             Some(RowActivityInfo {
-                terms: cut_obj.terms().to_vec(),
+                terms: RowTerms::Pairs(cut_obj.terms()),
                 divisor: 1,
                 integrality: column::Integrality::Continuous,
                 exact_lower: None,
@@ -200,7 +250,7 @@ pub(crate) fn read_row_activity(
 
 pub(crate) fn determine_var_shift(
     ctx: &GomoryContext<'_>,
-    activities: &BTreeMap<TableauRowOrigin, RowActivityInfo>,
+    activities: &BTreeMap<TableauRowOrigin, RowActivityInfo<'_>>,
     var: TableauVar,
     cand_var: TableauVar,
     bound_limit: i64,
@@ -250,7 +300,7 @@ pub(crate) fn determine_var_shift(
 
 pub(crate) fn determine_bound_shift(
     ctx: &GomoryContext<'_>,
-    activities: &BTreeMap<TableauRowOrigin, RowActivityInfo>,
+    activities: &BTreeMap<TableauRowOrigin, RowActivityInfo<'_>>,
     var: TableauVar,
     bound_limit: i64,
 ) -> Option<exact::Shift> {
@@ -276,11 +326,9 @@ pub(crate) fn determine_bound_shift(
                 .map(|v| v / act.divisor)
                 .filter(|&v| v.abs() <= bound_limit);
             let status = ctx.statuses.row_statuses.get(cid.slot()).copied().flatten();
-            let act_val: f64 = act
-                .terms
-                .iter()
-                .map(|&(c, coeff)| (coeff as f64) * ctx.env.relaxation.value(c))
-                .sum();
+            let act_val: f64 = act.terms.fold(0.0_f64, |acc, c, coeff| {
+                acc + (coeff as f64) * ctx.env.relaxation.value(c)
+            });
             pick_shift(lo, hi, status, act_val / (act.divisor as f64))
         }
         TableauVar::CutRow(rref) => {
@@ -460,7 +508,7 @@ pub(super) struct RowPremiseScale {
 }
 
 pub(super) fn push_net_row_premises(
-    activities: &BTreeMap<TableauRowOrigin, RowActivityInfo>,
+    activities: &BTreeMap<TableauRowOrigin, RowActivityInfo<'_>>,
     multipliers: &[(TableauRowOrigin, i64)],
     row_restored: &BTreeMap<TableauRowOrigin, i128>,
     scale: RowPremiseScale,
@@ -1097,7 +1145,7 @@ mod tests {
         let cid = constraint::Id::new(0);
         let origin = gomory_tableau::TableauRowOrigin::Problem(cid);
         let lower_only = gomory_tableau::RowActivityInfo {
-            terms: Vec::new(),
+            terms: gomory_tableau::RowTerms::Pairs(&[]),
             divisor: 1,
             integrality: milp_core::problem::column::Integrality::Integer,
             exact_lower: Some(5),
@@ -1125,7 +1173,7 @@ mod tests {
         assert!(out.is_empty());
 
         let upper_only = gomory_tableau::RowActivityInfo {
-            terms: Vec::new(),
+            terms: gomory_tableau::RowTerms::Pairs(&[]),
             divisor: 1,
             integrality: milp_core::problem::column::Integrality::Integer,
             exact_lower: None,

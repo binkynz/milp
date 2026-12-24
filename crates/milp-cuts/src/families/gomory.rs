@@ -219,7 +219,7 @@ pub(crate) fn separate_session_clocked(
 
     let col_statuses: Vec<Option<basis::BasisStatus>>;
     let row_statuses: Vec<Option<basis::BasisStatus>>;
-    let mut candidates = Vec::new();
+    let mut cand_pos = Vec::new();
     let mut inv_rows: Vec<(CandidateRow, Vec<(gomory_tableau::TableauRowOrigin, f64)>)> =
         Vec::new();
 
@@ -237,8 +237,6 @@ pub(crate) fn separate_session_clocked(
             .checked_div(3)
             .unwrap_or(env.control.budget)
             .max(env.control.budget.min(64));
-        let mut positions = Vec::new();
-
         for (scan_idx, (pos, basic)) in header.into_iter().enumerate() {
             if scan_idx % 8 == 0 {
                 meter.charge(1);
@@ -247,7 +245,6 @@ pub(crate) fn separate_session_clocked(
                 }
             }
             let pos_slot = pos.slot();
-            positions.push((pos_slot, pos));
             let Some(basic_var) = basic else {
                 continue;
             };
@@ -274,37 +271,54 @@ pub(crate) fn separate_session_clocked(
                     let Some(con) = env.model.problem.constraints().get(cid) else {
                         continue;
                     };
-                    let terms = match con.kind() {
-                        constraint::ConstraintKind::Linear(lin) => lin.terms().to_vec(),
+                    let frac = match con.kind() {
+                        constraint::ConstraintKind::Linear(lin) => {
+                            let terms = lin.terms();
+                            // Integrality sweep, gcd fold, and activity sum each touch every term.
+                            meter.charge(util::sat_u64(terms.len()));
+                            if env.is_cancelled() || meter.is_expired() {
+                                break;
+                            }
+                            let all_int = !terms.is_empty()
+                                && terms.iter().all(|&(c, _)| {
+                                    env.model.problem.columns().get(c).is_some_and(|col| {
+                                        col.integrality() == column::Integrality::Integer
+                                    })
+                                });
+                            if !all_int {
+                                continue;
+                            }
+                            let gcd_u64 = terms.iter().fold(0_u64, |acc, &(_, v)| {
+                                integer::gcd_u64(acc, v.unsigned_abs())
+                            });
+                            let div_f = (gcd_u64.max(1)) as f64;
+                            let act: f64 = terms
+                                .iter()
+                                .map(|&(c, v)| (v as f64) * env.relaxation.value(c))
+                                .sum();
+                            let scaled = act / div_f;
+                            (scaled - scaled.round()).abs()
+                        }
                         constraint::ConstraintKind::Cardinality(card) => {
-                            card.columns().iter().map(|&c| (c, 1_i64)).collect()
+                            let cols = card.columns();
+                            meter.charge(util::sat_u64(cols.len()));
+                            if env.is_cancelled() || meter.is_expired() {
+                                break;
+                            }
+                            let all_int = !cols.is_empty()
+                                && cols.iter().all(|&c| {
+                                    env.model.problem.columns().get(c).is_some_and(|col| {
+                                        col.integrality() == column::Integrality::Integer
+                                    })
+                                });
+                            if !all_int {
+                                continue;
+                            }
+                            let act: f64 = cols.iter().map(|&c| env.relaxation.value(c)).sum();
+                            (act - act.round()).abs()
                         }
                         _ => continue,
                     };
-                    // Copy, integrality sweep, gcd fold, and activity sum each touch every term.
-                    meter.charge(util::sat_u64(terms.len()));
-                    if env.is_cancelled() || meter.is_expired() {
-                        break;
-                    }
-                    if terms.is_empty()
-                        || !terms.iter().all(|&(c, _)| {
-                            env.model.problem.columns().get(c).is_some_and(|col| {
-                                col.integrality() == column::Integrality::Integer
-                            })
-                        })
-                    {
-                        continue;
-                    }
-                    let gcd_u64 = terms.iter().fold(0_u64, |acc, &(_, v)| {
-                        integer::gcd_u64(acc, v.unsigned_abs())
-                    });
-                    let div_f = (gcd_u64.max(1)) as f64;
-                    let act: f64 = terms
-                        .iter()
-                        .map(|&(c, v)| (v as f64) * env.relaxation.value(c))
-                        .sum();
-                    let scaled = act / div_f;
-                    let frac = (scaled - scaled.round()).abs();
                     if !frac.is_finite() || frac < away {
                         continue;
                     }
@@ -316,19 +330,22 @@ pub(crate) fn separate_session_clocked(
                 }
             };
             let score = frac / weight.max(1e-6).sqrt();
-            candidates.push(CandidateRow {
-                position_slot: pos_slot,
-                var,
-                score,
-            });
+            cand_pos.push((
+                CandidateRow {
+                    position_slot: pos_slot,
+                    var,
+                    score,
+                },
+                pos,
+            ));
         }
 
-        candidates.sort_by(|l, r| {
+        cand_pos.sort_by(|(l, _), (r, _)| {
             r.score
                 .total_cmp(&l.score)
                 .then_with(|| l.position_slot.cmp(&r.position_slot))
         });
-        candidates.truncate(max_cand);
+        cand_pos.truncate(max_cand);
 
         let inv_budget = env
             .control
@@ -337,15 +354,10 @@ pub(crate) fn separate_session_clocked(
             .checked_div(5)
             .unwrap_or(env.control.budget)
             .max(env.control.budget.min(128));
-        let pos_map: BTreeMap<u32, session::LpTableauPosition<'_>> =
-            positions.into_iter().collect();
-        for cand in &candidates {
+        for (cand, pos_ref) in &cand_pos {
             if env.is_cancelled() || meter.is_expired() || meter.work >= inv_budget {
                 break;
             }
-            let Some(pos_ref) = pos_map.get(&cand.position_slot) else {
-                continue;
-            };
             if let Some(raw_buf) = tab.inverse_row(pos_ref)
                 && !raw_buf.is_empty()
             {

@@ -49,7 +49,25 @@ pub fn separate(
         .max(MIN_VIOL);
     let mut work = 0_u64;
     let mut cuts = Vec::new();
-    let lookup = separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases);
+    let has_support = env
+        .model
+        .structure
+        .implications
+        .edges()
+        .iter()
+        .any(|e| e.support.is_some())
+        || env
+            .model
+            .structure
+            .cliques
+            .records()
+            .iter()
+            .any(|r| r.support.is_some());
+    let lookup = if has_support {
+        separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases)
+    } else {
+        separate::SupportBaseLookup::new(0, &[])
+    };
     let build_budget = (env.control.budget / 2).max(1);
 
     let (vubs_by_var, vlbs_by_var) =
