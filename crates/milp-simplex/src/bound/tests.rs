@@ -309,3 +309,47 @@ pub(super) fn rational(value: &value::Value) -> integer::Fraction<vast::Vast> {
         .unwrap();
     integer::Fraction::new(num, den).unwrap()
 }
+
+// min 4w + x over 6w + 2x ∈ [1, 53] and 2w + 3x ∈ [2, 53] with w open both ways and x above, whose
+// optimum is −48/7. A bound refused before its budget paid for the reduced costs leaves some from
+// before it, and a shift that read those gave 2/3.
+#[test]
+fn root_bound_does_not_shift_reduced_costs_a_spent_budget_left_unfinished() {
+    let mut b = builder::Builder::new();
+    let w = b
+        .steered(
+            column::Bounds::new(-(1 << 20), 1 << 20).unwrap(),
+            column::Steering::BOTH,
+        )
+        .unwrap();
+    let x = b
+        .steered(
+            column::Bounds::new(0, 1 << 20).unwrap(),
+            column::Steering::of(column::SideRole::Owned, column::SideRole::Steering),
+        )
+        .unwrap();
+    for (terms, least) in [([(w, 6), (x, 2)], 1), ([(w, 2), (x, 3)], 2)] {
+        b.row(
+            term::Terms::from_values(terms).unwrap(),
+            row::Range::between(least, 53).unwrap(),
+        )
+        .unwrap();
+    }
+    let costs = term::Terms::from_values([(w, 4), (x, 1)]).unwrap();
+    let (b, _) = b.objective(costs).unwrap();
+    let model = Arc::new(b.build());
+
+    let mut sess = session::Session::new(model, policy::SimplexPolicy::default());
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(2)))
+        .with_bound(policy::BoundEvaluationPolicy::Direct);
+    let out = sess.solve_with_clock(req, None, &mut clk).unwrap();
+    assert!(matches!(out, solve::Outcome::Unsolved(_)));
+
+    let mut frame = clk.push_frame_sub_ticks(0);
+    assert_eq!(sess.bound_with_clock(frame.clock_mut()).unwrap(), None);
+    let _ = frame.finish();
+
+    let root = sess.root_bound(solve::Pivots::new(10_000)).unwrap();
+    assert!(root.is_none_or(|root| root.value().approximate() <= -48.0 / 7.0));
+}

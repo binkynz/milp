@@ -61,7 +61,7 @@ impl Root {
         let objective = model
             .objective(id)
             .ok_or(session::InvariantError { at: &"root::bound" })?;
-        let (scaled, reduced, common) = evaluated.evaluation().parts();
+        let (scaled, _, common) = evaluated.evaluation().parts();
         let barred = shift::Interior::barred(model, state);
 
         let current = matches!(&self.found, Some(cached) if cached.objective == id);
@@ -131,14 +131,20 @@ impl Root {
                     })
                     .map(|(column, _)| column)
                     .collect();
-                match shift::Projection::project(
-                    model,
-                    (scaled, reduced),
-                    &free,
-                    &barred,
-                    projected,
-                    project_budget,
-                ) {
+                let reading = evaluated
+                    .evaluation()
+                    .whole(model, projected)
+                    .and_then(|reduced| {
+                        shift::Projection::project(
+                            model,
+                            (scaled, &reduced),
+                            &free,
+                            &barred,
+                            projected,
+                            project_budget,
+                        )
+                    });
+                match reading {
                     Some(reading) => shift::Shift::bound(
                         model,
                         (boxes, state.rows()),

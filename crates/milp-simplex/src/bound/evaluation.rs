@@ -7,6 +7,8 @@
 //! - Arnold Neumaier, Oleg Shcherbina (2004). Safe bounds in linear and mixed-integer linear programming. Mathematical Programming 99(2):283-296.
 //! - Daniel E. Steffy, Kati Wolter (2013). Valid linear programming bounds for exact mixed-integer programming. INFORMS Journal on Computing 25(2):271-284.
 
+use std::borrow::Cow;
+
 use milp_core::index::{self, Key as _};
 use milp_exact::{value, wide};
 
@@ -30,6 +32,9 @@ pub(crate) struct Evaluation {
     scaled: index::Vec<slot::Row, i128>,
     costs: index::Vec<slot::Var, i64>,
     reduced: index::Vec<slot::Var, wide::Wide>,
+    // Whether the last pass over the columns wrote every reduced cost; one that stopped at a
+    // steering side, a width or a spent budget leaves an earlier evaluation's after it.
+    whole: bool,
     common: u16,
     // The multipliers behind the last bound, when it was corrected.
     correction: Option<correction::Correction>,
@@ -77,6 +82,7 @@ impl Evaluation {
             scaled,
             costs,
             reduced,
+            whole: false,
             common: 0,
             correction: None,
             widened: None,
@@ -210,7 +216,21 @@ impl Evaluation {
         self.reduce_with_budget(model, effort, (counter::Pass::NONE, budget))
     }
 
-    // Y and R over 2^E of the last evaluation, with E.
+    // Every R_j of the last evaluation's Y: as its last pass left them, or recomputed where that
+    // pass stopped early, as a correction its budget ended does; none where one leaves 384 bits.
+    pub(crate) fn whole(
+        &self,
+        model: &model::Model,
+        effort: &mut effort::Effort,
+    ) -> Option<Cow<'_, index::Vec<slot::Var, wide::Wide>>> {
+        if self.whole {
+            return Some(Cow::Borrowed(&self.reduced));
+        }
+        self.coarser(model, 0, effort)
+            .map(|grid| Cow::Owned(grid.reduced))
+    }
+
+    // Y and R over 2^E of the last evaluation, with E; R only where that evaluation finished it.
     pub(crate) fn parts(
         &self,
     ) -> (
@@ -320,6 +340,7 @@ impl Evaluation {
         effort: &mut effort::Effort,
         (model_pass, budget): (crate::counter::Pass, Option<effort::Budget>),
     ) -> Option<()> {
+        self.whole = false;
         let unit = 1_i128.checked_shl(u32::from(self.common))?;
         let columns = model.by_column();
         for ((column, reduced), &cost) in self
@@ -347,6 +368,7 @@ impl Evaluation {
                     )?,
                 };
         }
+        self.whole = true;
         Some(())
     }
 
@@ -358,6 +380,7 @@ impl Evaluation {
         boxes: &index::Vec<slot::Var, column::Bounds>,
         objective: &[(slot::Var, i64)],
     ) -> Option<Reading> {
+        self.whole = false;
         let common = multipliers
             .terms()
             .map(|(_, _, exponent)| exponent)
@@ -415,6 +438,7 @@ impl Evaluation {
                 }
             }
         }
+        self.whole = true;
         let total = total.value()?;
 
         Some(Reading::Value(value::Value::new(total, self.common)))
