@@ -275,12 +275,21 @@ impl Proof {
         binding: certificate::Binding,
     ) -> Option<certificate::Cutoff> {
         let cutoff = self.current?.cutoff?;
-        let evaluated = self.last(binding)?;
-        Some(certificate::Cutoff::new(
-            evaluated.listed()?.to_vec(),
-            (state.costs().objective(), cutoff),
-            bound::Safe::new(evaluated.bound()?, binding),
-        ))
+        let proved = self.last(binding)?.dual_bound(state, binding)?;
+        Some(certificate::Cutoff::new(proved, cutoff))
+    }
+
+    // The certificate of the standing optimum's bound once a view read it, which `binding` names
+    // while the optimum stands, unless that bound was corrected.
+    pub(crate) fn optimum_bound(
+        &self,
+        state: &state::State,
+        binding: certificate::Binding,
+    ) -> Result<Option<certificate::DualBound>, session::InvariantError> {
+        Ok(self
+            .optimum
+            .read()?
+            .and_then(|evaluated| evaluated.dual_bound(state, binding)))
     }
 
     // The bound from the current y under the true costs, as `current` gives it, on scratch of

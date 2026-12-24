@@ -1,4 +1,4 @@
-//! Independent exact re-verification of Farkas, cutoff and primal-dual certificates.
+//! Independent exact re-verification of Farkas, dual bound, cutoff and primal-dual certificates.
 
 use std::cmp::Ordering;
 
@@ -32,11 +32,11 @@ impl super::Verification {
     }
 
     // Whether the multipliers of `cert` prove exactly the bound it states over the active
-    // objective, and that bound exceeds its cutoff.
-    pub(crate) fn cutoff(
+    // objective.
+    pub(crate) fn dual_bound(
         model: &model::Model,
         state: &state::State,
-        cert: &certificate::Cutoff,
+        cert: &certificate::DualBound,
     ) -> Result<bool, session::InvariantError> {
         if cert.objective() != state.costs().objective() {
             return Ok(false);
@@ -44,30 +44,51 @@ impl super::Verification {
         let objective = crate::bound::active_objective(model, state)?;
         let proved =
             super::Verification::weak_duality(model, state, cert.multipliers(), objective)?;
-        Ok(proved.is_some_and(|proved| {
-            proved.exceeds(cert.cutoff()) && same_exact_value(proved, cert.safe_bound().value())
-        }))
+        Ok(proved.is_some_and(|proved| same_exact_value(proved, cert.safe_bound().value())))
     }
 
-    // Σ_i min(y_i L_i, y_i U_i) + Σ_j min(r_j l_j, r_j u_j) with r = c − Aᵀ y exactly, after the
-    // multipliers that pick a steering side of their row are zeroed. Multipliers that lean on a
-    // deactivated row prove nothing about the active rows, and where r_j ≠ 0 picks a side of its
-    // column that steers in force over these boxes they prove nothing at all: that side is −∞.
+    // Whether `cert` proves the bound it states and that bound exceeds its cutoff.
+    pub(crate) fn cutoff(
+        model: &model::Model,
+        state: &state::State,
+        cert: &certificate::Cutoff,
+    ) -> Result<bool, session::InvariantError> {
+        Ok(cert.safe_bound().exceeds(cert.cutoff())
+            && super::Verification::dual_bound(model, state, cert.dual_bound())?)
+    }
+
+    // The multipliers a certificate lists, or none where the list as written proves nothing about
+    // the active rows: it names a row twice, out of order, deactivated or outside the model, or
+    // picks a steering side of a row. `Multipliers::from_listed` keeps the last entry of a repeated
+    // row, so without this check a list whose sum proves something else would pass.
+    fn listed(
+        model: &model::Model,
+        state: &state::State,
+        multipliers: &[(row::Id, bound::Multiplier)],
+    ) -> Result<Option<multiplier::Multipliers>, session::InvariantError> {
+        let standing = multipliers.iter().all(|&(row, _)| {
+            row.get() < model.rows() && !state.rows().deactivated(slot::Row::from(row))
+        });
+        if !standing || !multipliers.is_sorted_by(|(row, _), (next, _)| row < next) {
+            return Ok(None);
+        }
+
+        let listed = multiplier::Multipliers::from_listed(model.rows(), multipliers)?;
+        Ok((!listed.lean_on_steering(model)).then_some(listed))
+    }
+
+    // Σ_i min(y_i L_i, y_i U_i) + Σ_j min(r_j l_j, r_j u_j) with r = c − Aᵀ y exactly, for a list
+    // that `listed` takes. Where r_j ≠ 0 picks a side of its column that steers in force over these
+    // boxes the multipliers prove nothing: that side is −∞.
     fn weak_duality(
         model: &model::Model,
         state: &state::State,
         multipliers: &[(row::Id, bound::Multiplier)],
         objective: &[(slot::Var, i64)],
     ) -> Result<Option<value::Value>, session::InvariantError> {
-        if multipliers
-            .iter()
-            .any(|&(row, _)| state.rows().deactivated(slot::Row::from(row)))
-        {
+        let Some(listed) = super::Verification::listed(model, state, multipliers)? else {
             return Ok(None);
-        }
-
-        let mut listed = multiplier::Multipliers::from_listed(model.rows(), multipliers)?;
-        listed.clamp(model)?;
+        };
         let reading = evaluation::Evaluation::new(model.rows(), model.columns()).evaluate(
             &listed,
             model,
@@ -91,22 +112,10 @@ impl super::Verification {
         let Some(safe_bound) = cert.safe_bound() else {
             return Ok(false);
         };
-        let multipliers = cert.multipliers();
-        let mut prev_row: Option<row::Id> = None;
-        for &(row, _) in multipliers {
-            if prev_row.is_some_and(|prev| row <= prev)
-                || row.get() >= model.rows()
-                || state.rows().deactivated(slot::Row::from(row))
-            {
-                return Ok(false);
-            }
-            prev_row = Some(row);
-        }
-        let objective = crate::bound::active_objective(model, state)?;
-        let listed = multiplier::Multipliers::from_listed(model.rows(), multipliers)?;
-        if model.steered() && listed.lean_on_steering(model) {
+        let Some(listed) = super::Verification::listed(model, state, cert.multipliers())? else {
             return Ok(false);
-        }
+        };
+        let objective = crate::bound::active_objective(model, state)?;
         let mut eval = evaluation::Evaluation::new(model.rows(), model.columns());
         let reading = eval.evaluate(&listed, model, state.domain().boxes(), objective);
         let Some(recomputed) = reading.value() else {

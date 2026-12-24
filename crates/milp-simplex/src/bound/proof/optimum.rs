@@ -97,9 +97,7 @@ impl super::Optimum {
     ) -> Result<Option<&super::Evaluated>, session::InvariantError> {
         // Reuse an already computed uncorrected direct evaluation so reading `safe_direct()`
         // followed by reduced costs or multipliers never re-runs the 384-bit pass.
-        if let Some(Ok(evaluated)) = self.direct.as_ref().and_then(OnceLock::get)
-            && evaluated.reading() != Some(evaluation::Reading::Unbounded)
-        {
+        if let Some(Ok(evaluated)) = self.read_direct() {
             return Ok(Some(evaluated));
         }
 
@@ -110,6 +108,27 @@ impl super::Optimum {
             state,
             (evaluation::CorrectionPolicy::Allow, budget),
         )
+    }
+
+    // The direct evaluation, if one was read that needs no correction.
+    fn read_direct(&self) -> Option<&Result<super::Evaluated, session::InvariantError>> {
+        self.direct
+            .as_ref()
+            .and_then(OnceLock::get)
+            .filter(|direct| {
+                !direct.as_ref().is_ok_and(|evaluated| {
+                    evaluated.reading() == Some(evaluation::Reading::Unbounded)
+                })
+            })
+    }
+
+    // The evaluation `get` returns where one was read already; it never runs one, so asking
+    // changes no count.
+    pub(super) fn read(&self) -> Result<Option<&super::Evaluated>, session::InvariantError> {
+        self.read_direct()
+            .or_else(|| self.settled.as_ref().and_then(OnceLock::get))
+            .map(|read| read.as_ref().map_err(|error| *error))
+            .transpose()
     }
 
     // The optimum's evaluation, recorded onto `clock` once. An outer stop refuses its correction,

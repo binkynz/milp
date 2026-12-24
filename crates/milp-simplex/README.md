@@ -13,8 +13,9 @@ dependencies. Organizes `model`, `policy`, `session`, `solve`, `bound`, `cert`, 
   factorization, steepest-edge/Devex pricing, windowed bound-flipping ratio tests, and unified
   `SimplexPolicy` (`#![deny(dead_code)]`).
 - **Exact certification:** Dual lower bounds (`bound::Safe`), reduced costs (`cert::Reduced`),
-  cutoff proofs (`cert::Cutoff`), column/row recession rays (`cert::Ray`), Farkas proofs
-  (`cert::Farkas`), and paired primal-dual proofs (`cert::PrimalDual`) verified via `milp-exact`.
+  dual bound and cutoff proofs (`cert::DualBound`, `cert::Cutoff`), column/row recession rays
+  (`cert::Ray`), Farkas proofs (`cert::Farkas`), and paired primal-dual proofs
+  (`cert::PrimalDual`) verified via `milp-exact`.
 - **Incremental sessions:** `i128` LP presolve/postsolve, trailed bounds (`mark`/`tighten`/`undo`),
   objective switching (`activate`), global cut appending, cooperative cancellation, and crossover
   snapshots.

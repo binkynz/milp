@@ -1,0 +1,14 @@
+error[E0624]: associated function `new` is private
+ --> tests/ui/dual_bound_private_constructor.rs:6:52
+  |
+6 |       let _bound: cert::DualBound = cert::DualBound::new(Vec::new(), todo!(), todo!());
+  |                                                      ^^^ private associated function
+  |
+ ::: src/cert.rs
+  |
+  | /     pub(crate) fn new(
+  | |         multipliers: Vec<(row::Id, bound::Multiplier)>,
+  | |         objective: model::objective::Id,
+  | |         safe_bound: bound::Safe,
+  | |     ) -> DualBound {
+  | |__________________- private associated function defined here

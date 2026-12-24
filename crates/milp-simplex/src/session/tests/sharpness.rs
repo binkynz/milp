@@ -236,6 +236,7 @@ fn an_infeasible_lp_on_a_ray_is_never_a_confirmed_optimum() {
             }
             other => panic!("{other:?}"),
         }
+        assert_eq!(engine.bound_certificate(), Ok(None));
     }
 }
 
@@ -286,6 +287,9 @@ fn an_optimum_strict_pivots_fail_on_is_given_back_in_doubt() {
                 }
                 other => panic!("{method:?}: {other:?}"),
             }
+            // The bound needs no vertex, so its certificate stands beside the doubt.
+            let cert = engine.bound_certificate().unwrap().unwrap();
+            assert_eq!(engine.verify_bound(&cert), Ok(true));
             assert!(engine.body.accepted.is_none());
             assert_eq!(
                 engine.state().costs().exponent(),

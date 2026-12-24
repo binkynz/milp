@@ -4,9 +4,7 @@ use milp_simplex::cert;
 
 fn main() {
     let _cutoff = cert::Cutoff {
-        multipliers: Vec::new(),
-        objective: todo!(),
+        dual_bound: todo!(),
         cutoff: 0,
-        safe_bound: todo!(),
     };
 }

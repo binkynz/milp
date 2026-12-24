@@ -6,6 +6,7 @@ use milp_core::index::{self, Key as _};
 use milp_exact::value;
 
 use crate::bound::{self, correction, effort, evaluation, listing, multiplier};
+use crate::cert as certificate;
 use crate::model::{self, column, row};
 use crate::sparse::scattered;
 use crate::{scale, session, slot, state};
@@ -49,6 +50,19 @@ impl super::Evaluated {
     // multipliers, which `correction` hands out.
     pub(crate) fn listed(&self) -> Option<&[(row::Id, bound::Multiplier)]> {
         self.uncorrected().then(|| self.multipliers.listed())
+    }
+
+    // The certificate of an uncorrected bound over the active objective, copied out of the scratch.
+    pub(super) fn dual_bound(
+        &self,
+        state: &state::State,
+        binding: certificate::Binding,
+    ) -> Option<certificate::DualBound> {
+        Some(certificate::DualBound::new(
+            self.listed()?.to_vec(),
+            state.costs().objective(),
+            bound::Safe::new(self.bound()?, binding),
+        ))
     }
 
     // An uncorrected bound's exact reduced costs; a corrected bound's are not kept.

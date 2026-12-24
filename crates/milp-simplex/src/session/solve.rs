@@ -56,6 +56,21 @@ impl super::Session {
         )?)
     }
 
+    /// Confirms `proved`'s state binding and re-verifies its exact dual bound against the engine's
+    /// current boxes, objective, and rows.
+    ///
+    /// Fails with [`cert::ConfirmationError::Stale`] if `proved` is no longer bound to this
+    /// engine's current state.
+    pub fn verify_bound(&self, proved: &cert::DualBound) -> Result<bool, cert::ConfirmationError> {
+        self.confirm(proved.binding())?;
+
+        Ok(proof::Verification::dual_bound(
+            self.model(),
+            &self.body.state,
+            proved,
+        )?)
+    }
+
     /// Solves the active LP under `request` (pivot budget, optional exact cutoff, and unsolved
     /// bound policy).
     ///
@@ -379,6 +394,24 @@ impl super::Session {
         }
 
         self.proofs.proof.cutoff(&self.body.state, self.binding())
+    }
+
+    /// Returns the exact dual proof behind the safe bound read from the standing optimum, pairing
+    /// [`solution::View::safe_multipliers`] with their bound and objective once the view is gone.
+    ///
+    /// Copied on demand from the multipliers that reading already evaluated, charging no work.
+    /// Returns `None` if the engine no longer stands at an optimum, if no view read its bound since
+    /// the solve or the resumed hold that reached it, or if the bound needed a free-column
+    /// correction, whose multipliers are not dyadic. Weak duality needs no primal point, so an
+    /// optimum in [`solution::VertexConfirmation::Doubted`] has one too.
+    pub fn bound_certificate(&self) -> Result<Option<cert::DualBound>, super::InvariantError> {
+        if !self.is_optimal() {
+            return Ok(None);
+        }
+
+        self.proofs
+            .proof
+            .optimum_bound(&self.body.state, self.binding())
     }
 
     /// Returns the 384-bit corrected multipliers behind the most recent stopped-solve bound,

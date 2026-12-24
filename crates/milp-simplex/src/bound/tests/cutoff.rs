@@ -1,5 +1,5 @@
-//! Cutoff certificates against an oracle that rebuilds the LP from its written data in exact
-//! fractions and never reads the engine's matrix, boxes or evaluation.
+//! Dual bound and cutoff certificates against an oracle that rebuilds the LP from its written data
+//! in exact fractions and never reads the engine's matrix, boxes or evaluation.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -175,7 +175,7 @@ impl Lp {
 
     // The bound `cert`'s multipliers prove by weak duality and the reduced costs c − Aᵀ y; panics
     // where a term rests on a side the LP does not have.
-    fn proved(&self, cert: &cert::Cutoff) -> (Fraction, Vec<Fraction>) {
+    fn proved(&self, cert: &cert::DualBound) -> (Fraction, Vec<Fraction>) {
         let mut reduced: Vec<Fraction> = self.costs.iter().map(|&cost| whole(cost)).collect();
         let mut total = Fraction::ZERO;
         let mut last = None;
@@ -213,22 +213,46 @@ impl Lp {
         engine.confirm(cert.binding()).unwrap();
         assert!(engine.verify_cutoff(&cert).unwrap());
 
-        let (total, reduced) = self.proved(&cert);
-        assert_eq!(total, super::rational(&safe.value()));
+        let evaluated = engine.proof().last(engine.binding()).unwrap();
+        let total = self.check_bound(engine, cert.dual_bound(), |column| {
+            evaluated.reduced(slot::Var::from(column)).unwrap()
+        });
         let excess = total.checked_sub(whole(cutoff)).unwrap();
         assert_eq!(sign(excess), Ordering::Greater);
-        let evaluated = engine.proof().last(engine.binding()).unwrap();
+        true
+    }
+
+    // Checks that `cert` proves its bound from the written data, with the reduced costs `kept`, and
+    // that the witness costs no less; the bound.
+    fn check_bound(
+        &self,
+        engine: &session::Session,
+        cert: &cert::DualBound,
+        kept: impl Fn(column::Id) -> value::Value,
+    ) -> Fraction {
+        assert_eq!(cert.objective(), engine.active_objective());
+        assert_eq!(engine.verify_bound(cert), Ok(true));
+        let (total, reduced) = self.proved(cert);
+        assert_eq!(total, super::rational(&cert.safe_bound().value()));
         for (slot, &cost) in reduced.iter().enumerate() {
-            let kept = evaluated.reduced(slot::Var::from(column_id(slot))).unwrap();
-            assert_eq!(cost, super::rational(&kept), "column {slot}");
+            let kept = super::rational(&kept(column_id(slot)));
+            assert_eq!(cost, kept, "column {slot}");
         }
-        // A point of the LP costs at least what the proof says every one does.
         let spare = whole(dot(&self.costs, &self.witness))
             .checked_sub(total)
             .unwrap();
         assert_ne!(sign(spare), Ordering::Less);
-        true
+        total
     }
+}
+
+// A cutoff certificate as claimed, whether it holds or not.
+fn forged(
+    multipliers: Vec<(row::Id, bound::Multiplier)>,
+    (objective, cutoff): (objective::Id, i64),
+    safe: bound::Safe,
+) -> cert::Cutoff {
+    cert::Cutoff::new(cert::DualBound::new(multipliers, objective, safe), cutoff)
 }
 
 fn request(cutoff: Option<i64>) -> solve::Request {
@@ -330,7 +354,7 @@ fn the_boxes_alone_prove_a_cutoff_below_their_least_cost() {
     let least = lp.costs.get(1).copied().unwrap();
     let boxes = |cutoff| {
         let safe = bound::Safe::new(value::Value::from_i128(i128::from(least)), engine.binding());
-        cert::Cutoff::new(Vec::new(), (engine.active_objective(), cutoff), safe)
+        forged(Vec::new(), (engine.active_objective(), cutoff), safe)
     };
 
     assert!(engine.verify_cutoff(&boxes(least - 1)).unwrap());
@@ -468,16 +492,224 @@ fn a_tampered_certificate_is_rejected() {
         .map(|&(row, y)| (row, bound::Multiplier::new(y.numerator(), y.exponent() - 1)))
         .collect();
 
-    for forged in [
-        cert::Cutoff::new(rows.clone(), (objective, cutoff), raised),
-        cert::Cutoff::new(rows.clone(), (objective, past), safe),
-        cert::Cutoff::new(rows, (objective::Id::new(1), cutoff), safe),
-        cert::Cutoff::new(Vec::new(), (objective, cutoff), safe),
-        cert::Cutoff::new(doubled, (objective, cutoff), safe),
+    for forgery in [
+        forged(rows.clone(), (objective, cutoff), raised),
+        forged(rows.clone(), (objective, past), safe),
+        forged(rows, (objective::Id::new(1), cutoff), safe),
+        forged(Vec::new(), (objective, cutoff), safe),
+        forged(doubled, (objective, cutoff), safe),
     ] {
-        assert!(!engine.verify_cutoff(&forged).unwrap(), "{forged:?}");
+        assert!(!engine.verify_cutoff(&forgery).unwrap(), "{forgery:?}");
     }
     assert!(engine.verify_cutoff(&cert).unwrap());
+}
+
+// A verifier that read one entry per row would accept lists whose sum proves something else.
+#[test]
+fn a_list_that_repeats_or_reorders_rows_proves_nothing() {
+    let (lp, engine, cutoff) = stopped_below();
+    let cert = engine.cutoff_certificate().unwrap();
+    let rows = cert.multipliers().to_vec();
+    let (&first, &last) = (rows.first().unwrap(), rows.last().unwrap());
+    assert!(first.0 < last.0);
+
+    let repeated: Vec<_> = std::iter::once(first).chain(rows.clone()).collect();
+    let reversed: Vec<_> = rows.iter().rev().copied().collect();
+    let mut unknown = rows.clone();
+    unknown.push((
+        row::Id::new(u32::try_from(lp.rows.len()).unwrap()),
+        bound::Multiplier::new(1, 0),
+    ));
+    for listed in [repeated, reversed, unknown] {
+        let forgery = forged(listed, (cert.objective(), cutoff), cert.safe_bound());
+        assert_eq!(engine.verify_cutoff(&forgery), Ok(false), "{forgery:?}");
+    }
+
+    // x0 + x1 ≥ 1 against x0 + x1 ≤ 0, whose Farkas proof is one of each.
+    let mut torn = path(2, 1);
+    torn.rows.push((vec![1, 1], row::Range::AtMost(0)));
+    let mut engine = torn.session();
+    let farkas = match engine.solve(request(None)).unwrap() {
+        solve::Outcome::Infeasible(farkas) => farkas,
+        other => panic!("expected no feasible point, got {other:?}"),
+    };
+    assert_eq!(engine.verify(&farkas), Ok(true));
+    let rows = farkas.multipliers();
+    let (&first, &last) = (rows.first().unwrap(), rows.last().unwrap());
+    let unknown = (row::Id::new(2), last.1);
+    for listed in [
+        vec![first, first, last],
+        vec![last, first],
+        vec![first, last, unknown],
+    ] {
+        let forgery = cert::Farkas::new(listed, farkas.margin(), farkas.binding());
+        assert_eq!(engine.verify(&forgery), Ok(false), "{forgery:?}");
+    }
+}
+
+// x ≤ 3 has no lower side while x is open below: a multiplier resting there proves nothing, even
+// beside boxes that prove the bound without it.
+#[test]
+fn a_list_that_leans_on_a_steering_side_proves_nothing() {
+    let mut lp = path(3, 1);
+    lp.columns.push(Column {
+        lower: -OPEN,
+        upper: 5,
+        open: column::Steering::of(column::SideRole::Steering, column::SideRole::Owned),
+    });
+    lp.costs.push(0);
+    lp.rows
+        .iter_mut()
+        .for_each(|(coefficients, _)| coefficients.push(0));
+    lp.rows.push((vec![0, 0, 0, 1], row::Range::AtMost(3)));
+    let engine = lp.session();
+    let claim = |multipliers| {
+        let safe = bound::Safe::new(value::Value::from_i128(0), engine.binding());
+        forged(multipliers, (engine.active_objective(), -1), safe)
+    };
+    let open = (row::Id::new(2), bound::Multiplier::new(1, 0));
+
+    assert_eq!(engine.verify_cutoff(&claim(Vec::new())), Ok(true));
+    assert_eq!(engine.verify_cutoff(&claim(vec![open])), Ok(false));
+}
+
+// Solves `lp` to its optimum, reads its bound with `read` and checks the certificate behind it;
+// whether there was one.
+fn check_optimum(lp: &Lp, cutoff: Option<i64>, read: Read) -> bool {
+    let mut engine = lp.session();
+    let (safe, corrected, reduced) = match engine.solve(request(cutoff)).unwrap() {
+        solve::Outcome::Optimal(view) => {
+            let safe = read(&view);
+            let corrected = view.safe_correction().unwrap().is_some()
+                || view.safe_wide_correction().unwrap().is_some();
+            let reduced: Vec<_> = (0..lp.columns.len())
+                .map(|slot| view.safe_reduced_cost(column_id(slot)).unwrap())
+                .collect();
+            (safe, corrected, reduced)
+        }
+        _ => {
+            assert_eq!(engine.bound_certificate(), Ok(None));
+            return false;
+        }
+    };
+    assert_eq!(engine.cutoff_certificate(), None);
+    let Some(cert) = engine.bound_certificate().unwrap() else {
+        assert!(corrected || safe.is_none(), "a direct bound without proof");
+        return false;
+    };
+    assert!(!corrected);
+    assert_eq!(Some(cert.safe_bound()), safe);
+    let _ = lp.check_bound(&engine, &cert, |column| {
+        let slot = usize::try_from(column.get()).unwrap();
+        reduced.get(slot).unwrap().unwrap().value()
+    });
+    true
+}
+
+type Read = fn(&solve::solution::View<'_>) -> Option<bound::Safe>;
+
+const READS: [Read; 2] = [
+    |view| view.safe().unwrap(),
+    |view| {
+        let direct = view.safe_direct().unwrap();
+        direct.or_else(|| view.safe().unwrap())
+    },
+];
+
+// A cutoff is looked at every few pivots, so a short solve passes one and still ends optimal.
+#[test]
+fn an_optimum_past_its_cutoff_has_the_certificate_the_cutoff_would() {
+    for scale in [1, 1 << 10, 1 << 30] {
+        let lp = path(6, scale);
+        let cutoff = lp.cutoff(lp.optimum(), 0.0);
+        for read in READS {
+            assert!(check_optimum(&lp, Some(cutoff), read), "{scale}");
+        }
+        let mut engine = lp.session();
+        let solve::Outcome::Optimal(view) = engine.solve(request(Some(cutoff))).unwrap() else {
+            panic!("expected an optimum");
+        };
+        assert!(view.safe().unwrap().unwrap().exceeds(cutoff));
+        let cert = engine.bound_certificate().unwrap().unwrap();
+        let past = cert::Cutoff::new(cert, cutoff);
+        assert_eq!(engine.verify_cutoff(&past), Ok(true));
+    }
+}
+
+// Asking runs no evaluation: before a view reads the bound there is nothing to hand out, and the
+// next solve finds the counts it would have.
+#[test]
+fn asking_for_a_certificate_changes_no_count() {
+    let run = |ask: bool, read: bool| {
+        let mut engine = path(40, 1).session();
+        let solve::Outcome::Optimal(view) = engine.solve(request(None)).unwrap() else {
+            panic!("expected an optimum");
+        };
+        if read {
+            assert!(view.safe().unwrap().is_some());
+        }
+        if ask {
+            assert_eq!(engine.bound_certificate().unwrap().is_some(), read);
+        }
+        let stood = engine.counters();
+        let _ = engine.tighten(column_id(3), bound::Side::Upper, 0).unwrap();
+        let _ = engine.solve(request(None)).unwrap();
+        (stood, engine.counters(), engine.diagnostics())
+    };
+    for read in [false, true] {
+        assert_eq!(run(true, read), run(false, read));
+    }
+}
+
+#[test]
+fn only_a_standing_optimum_has_a_bound_certificate() {
+    let stood = || {
+        let mut engine = path(40, 1).session();
+        assert_eq!(engine.bound_certificate(), Ok(None));
+        let solve::Outcome::Optimal(view) = engine.solve(request(None)).unwrap() else {
+            panic!("expected an optimum");
+        };
+        let _ = view.safe().unwrap().unwrap();
+        engine
+    };
+    // Each leaves the optimum, and all but the last also what its proof was bound to.
+    let changes: [fn(&mut session::Session); 5] = [
+        |engine| {
+            let _ = engine.tighten(column_id(0), bound::Side::Upper, 0).unwrap();
+        },
+        |engine| {
+            engine
+                .append_row(terms(&[1, 1]), row::Range::AtMost(1))
+                .unwrap();
+        },
+        |engine| {
+            let _ = engine.deactivate(&[row::Id::new(0)]).unwrap();
+        },
+        |engine| {
+            engine.replace_objective(terms(&[1; 40])).unwrap();
+        },
+        |engine| {
+            let mark = engine.mark();
+            engine.undo(mark).unwrap();
+        },
+    ];
+    for (at, change) in changes.into_iter().enumerate() {
+        let mut engine = stood();
+        let cert = engine.bound_certificate().unwrap().unwrap();
+        change(&mut engine);
+        assert_eq!(engine.bound_certificate(), Ok(None), "{at}");
+        let verified = match at {
+            4 => Ok(true),
+            _ => Err(cert::ConfirmationError::Stale),
+        };
+        assert_eq!(engine.verify_bound(&cert), verified, "{at}");
+    }
+
+    // A resumed optimum has its bound to be read again.
+    let mut engine = stood();
+    let hold = engine.hold();
+    engine.resume(&hold).unwrap();
+    assert_eq!(engine.bound_certificate(), Ok(None));
 }
 
 fn column() -> impl Strategy<Value = (Column, i64)> {
@@ -616,6 +848,13 @@ proptest! {
     fn every_cutoff_certificate_proves_its_bound_exactly(lp in lp(), share in 0.0_f64..1.0) {
         check_below(&lp, share);
     }
+
+    #[test]
+    fn every_bound_certificate_proves_its_bound_exactly(lp in lp()) {
+        for read in READS {
+            check_optimum(&lp, None, read);
+        }
+    }
 }
 
 // The property above says nothing if its LPs are never cut off, so a fixed sample counts them.
@@ -626,6 +865,18 @@ fn sampled_lps_are_cut_off_with_certificates() {
     let mut runner = proptest::test_runner::TestRunner::deterministic();
     let certified = (0..200)
         .filter(|_| check_below(&lp().new_tree(&mut runner).unwrap().current(), 0.5))
+        .count();
+    assert!(certified >= 50, "{certified} of 200");
+
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let [safe, direct] = READS;
+    let certified = (0..200)
+        .filter(|_| {
+            let lp = lp().new_tree(&mut runner).unwrap().current();
+            let proved = check_optimum(&lp, None, safe);
+            assert_eq!(proved, check_optimum(&lp, None, direct));
+            proved
+        })
         .count();
     assert!(certified >= 50, "{certified} of 200");
 }
