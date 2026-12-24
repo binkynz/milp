@@ -5,7 +5,7 @@ use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::metrics;
-use milp_model::lp_bridge::direct;
+use milp_model::lp_bridge::{basis, direct};
 use milp_model::policy;
 
 use crate::branch::{self, reduced_costs, state, store};
@@ -40,14 +40,30 @@ pub(super) fn restart_fixture(
         problem::objective::HoldRule::Exact,
     )
     .expect("obj");
-    let prob = Arc::new(b.build().expect("prob"));
+    restart_fixture_on(b.build().expect("prob"), fix)
+}
+
+/// Restart fixture on a binary model that all ones satisfy.
+pub(super) fn restart_fixture_on(
+    prob: problem::Problem,
+    fix: impl Fn(&[problem::column::Id]) -> Vec<reduced_costs::GlobalFixing>,
+) -> RestartFixture {
+    let prob = Arc::new(prob);
+    let cols: Vec<_> = prob.columns().iter().map(|(id, _)| id).collect();
+    let n = cols.len();
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
     let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
 
     let mut fixings = reduced_costs::GlobalFixingTable::new();
     let _ = fixings.merge_fixings(&fix(&cols));
-    let total: i64 = (1_i64..).take(n).sum();
+    let total: i64 = ctx
+        .problems
+        .kernel_model
+        .level_terms(0)
+        .iter()
+        .map(|term| term.coeff)
+        .sum();
     let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
     frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
     let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
@@ -97,17 +113,28 @@ pub(super) fn restart_fixture(
 pub(super) fn run_restart(
     fx: &mut RestartFixture,
 ) -> super::super::root_restart::RootRestartOutcome {
-    let mip = policy::MipPolicy::default();
+    run_restart_from(fx, None, &policy::MipPolicy::default()).0
+}
+
+/// Restarts from `root_basis` and also returns the metrics of the restart.
+pub(super) fn run_restart_from(
+    fx: &mut RestartFixture,
+    root_basis: Option<&basis::BasisState>,
+    mip: &policy::MipPolicy,
+) -> (
+    super::super::root_restart::RootRestartOutcome,
+    metrics::Metrics,
+) {
     let mut clock = clock::GlobalClock::new(mip.execution.family_weights());
     let mut metrics = metrics::Metrics::new();
     let mut heur_scheduler = heur::scheduler::HeurScheduler::default();
     let mut heur_delta = heur::scheduler::SchedulerDelta::new();
     let mut observer = search::NullObserver;
-    super::super::root_restart::apply_root_restart(
+    let outcome = super::super::root_restart::apply_root_restart(
         &mut fx.coord,
         &mut fx.ctx,
         &mut fx.runner,
-        &mip,
+        mip,
         None,
         coordinator::SearchAccounting {
             global_clock: &mut clock,
@@ -116,7 +143,11 @@ pub(super) fn run_restart(
             heur_delta: &mut heur_delta,
             observer: &mut observer,
         },
-        root::RootCutSchedule::RunInStage3,
+        super::super::root_restart::RestartLaunch {
+            root_basis,
+            cut_schedule: root::RootCutSchedule::RunInStage3,
+        },
     )
-    .expect("restart")
+    .expect("restart");
+    (outcome, metrics)
 }

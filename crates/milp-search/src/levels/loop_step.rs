@@ -224,6 +224,7 @@ pub(super) fn run_level_block_passes(
                 .collect();
 
             let input = coordinator::SingleLevelInput {
+                projected_basis: None,
                 clone_state: block.working.clone(),
                 active_level: ctx.lvl_id,
                 held_limits,

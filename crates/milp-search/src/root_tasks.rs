@@ -344,7 +344,7 @@ fn run_dive_worker_task(
         cancel,
         selected_rules: Some(explicit_rules.as_slice()),
         active_slot: env.ctx.objective.active_slot,
-        sub_presolver: Some(&crate::sub_presolve::PresolveAdapter),
+        sub_presolver: None,
         sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
     };
     let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;

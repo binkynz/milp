@@ -149,7 +149,10 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
                 heur_delta: &mut heur_delta,
                 observer: &mut observer,
             },
-            root::RootCutSchedule::RunInStage3,
+            super::super::root_restart::RestartLaunch {
+                root_basis: None,
+                cut_schedule: root::RootCutSchedule::RunInStage3,
+            },
         )
         .expect("root_restart::apply_root_restart");
         assert!(matches!(
@@ -292,7 +295,10 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
                 heur_delta: &mut heur_delta,
                 observer: &mut observer,
             },
-            root::RootCutSchedule::RunInStage3,
+            super::super::root_restart::RestartLaunch {
+                root_basis: None,
+                cut_schedule: root::RootCutSchedule::RunInStage3,
+            },
         )
         .expect("orb restart");
         assert!(matches!(
@@ -646,6 +652,7 @@ fn suspended_restart_root_preserves_pre_restart_symmetry_across_resume() {
                 root_lp_sub_ticks: lp_a,
                 symmetry_status: super::super::SymmetryDetectionStatus::Pending,
                 pre_restart_symmetry: super::super::PreRestartSymmetry::Present,
+                warm_basis: None,
             },
             cut_schedule: root::RootCutSchedule::RunInStage3Resumable,
         },
@@ -693,6 +700,7 @@ fn suspended_restart_root_preserves_pre_restart_symmetry_across_resume() {
                 root_lp_sub_ticks: lp_b,
                 symmetry_status: super::super::SymmetryDetectionStatus::Pending,
                 pre_restart_symmetry: super::super::PreRestartSymmetry::Absent,
+                warm_basis: None,
             },
             cut_schedule: root::RootCutSchedule::RunInStage3Resumable,
         },

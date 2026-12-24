@@ -15,7 +15,7 @@ use super::execute;
 use super::finalize;
 use crate as search;
 use crate::branch::{reduced_costs, state, store, trail};
-use crate::{barrier, commit, coordinator, root};
+use crate::{barrier, commit, coordinator, root, warm};
 
 /// Outcome of [`apply_clean_frontier_restart`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +59,14 @@ pub(crate) struct SuspendedRestartRoot {
     pub(super) root_lp_sub_ticks: u64,
     pub(crate) symmetry_status: super::SymmetryDetectionStatus,
     pub(super) pre_restart_symmetry: super::PreRestartSymmetry,
+    /// Starting basis for a root LP that the stop came before.
+    pub(super) warm_basis: Option<postsolve::ProblemBasis>,
+}
+
+/// Previous root basis and cut schedule that [`apply_root_restart`] launches with.
+pub(crate) struct RestartLaunch<'a> {
+    pub(crate) root_basis: Option<&'a basis::BasisState>,
+    pub(crate) cut_schedule: root::RootCutSchedule,
 }
 
 /// Root state of the restarted formulation that the tree loop adopts.
@@ -124,7 +132,7 @@ pub(crate) fn apply_root_restart(
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
     hooks: coordinator::SearchAccounting<'_>,
-    cut_schedule: root::RootCutSchedule,
+    launch: RestartLaunch<'_>,
 ) -> Result<RootRestartOutcome, search::SearchError> {
     let pre_restart_symmetry = if ctx_arc.symmetry.is_some() {
         super::PreRestartSymmetry::Present
@@ -163,6 +171,19 @@ pub(crate) fn apply_root_restart(
     coord.tables.pending_pseudocosts = std::mem::take(&mut coord.tables.pending_pseudocosts)
         .remap_columns(col_map)
         .unwrap_or_default();
+    let mut clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+    let warm_basis = match launch.root_basis.zip(barrier_runner.lowered()) {
+        Some((state, lowered)) => {
+            warm::across_restart(state, &lowered, ctx_arc, &new_ctx, &mut clk)
+                .map_err(|detail| search::SearchError::Invariant { detail })?
+        }
+        None => None,
+    };
+    hooks
+        .global_metrics
+        .record_phase(metrics::Phase::RestartLexHandoff, clk.spent_sub_ticks());
+    hooks.global_clock.absorb(&mut clk);
     *ctx_arc = new_ctx;
 
     coord.fixings.table = reduced_costs::GlobalFixingTable::new();
@@ -193,9 +214,10 @@ pub(crate) fn apply_root_restart(
         cancel,
         hooks,
         super::RestartRootResume::Fresh {
-            cut_schedule,
+            cut_schedule: launch.cut_schedule,
             symmetry_status: sym_status,
             pre_restart_symmetry,
+            warm_basis,
         },
     )
 }
@@ -211,24 +233,39 @@ pub(crate) fn run_restarted_root(
     hooks: coordinator::SearchAccounting<'_>,
     resume: super::RestartRootResume,
 ) -> Result<RootRestartOutcome, search::SearchError> {
-    let (stage, cut_schedule, prior_root_lp_sub_ticks, mut sym_status, pre_restart_symmetry) =
-        match resume {
-            super::RestartRootResume::Suspended {
-                pending,
-                cut_schedule,
-            } => (
-                Some(pending.stage),
-                cut_schedule,
-                pending.root_lp_sub_ticks,
-                pending.symmetry_status,
-                pending.pre_restart_symmetry,
-            ),
-            super::RestartRootResume::Fresh {
-                cut_schedule,
-                symmetry_status,
-                pre_restart_symmetry,
-            } => (None, cut_schedule, 0, symmetry_status, pre_restart_symmetry),
-        };
+    let (
+        stage,
+        cut_schedule,
+        prior_root_lp_sub_ticks,
+        mut sym_status,
+        pre_restart_symmetry,
+        warm_basis,
+    ) = match resume {
+        super::RestartRootResume::Suspended {
+            pending,
+            cut_schedule,
+        } => (
+            Some(pending.stage),
+            cut_schedule,
+            pending.root_lp_sub_ticks,
+            pending.symmetry_status,
+            pending.pre_restart_symmetry,
+            pending.warm_basis,
+        ),
+        super::RestartRootResume::Fresh {
+            cut_schedule,
+            symmetry_status,
+            pre_restart_symmetry,
+            warm_basis,
+        } => (
+            None,
+            cut_schedule,
+            0,
+            symmetry_status,
+            pre_restart_symmetry,
+            warm_basis,
+        ),
+    };
     if sym_status == super::SymmetryDetectionStatus::Pending {
         sym_status = detect_restarted_symmetry_if_due(
             ctx_arc,
@@ -259,7 +296,7 @@ pub(crate) fn run_restarted_root(
             held_levels: proof::HeldLevels::Only(&held_level_ids),
             cancel,
             state: root::types::RootStageResume {
-                warm_basis: None,
+                warm_basis: warm_basis.as_ref().map(warm::WarmBasis::Carried),
                 resume: stage,
                 prior_root_lp_sub_ticks,
                 prior_lp_cost: hooks.global_metrics.lp_cost(),
@@ -368,6 +405,7 @@ pub(crate) fn run_restarted_root(
                         root_lp_sub_ticks,
                         symmetry_status: sym_status,
                         pre_restart_symmetry,
+                        warm_basis,
                     }),
                 symmetry_status: sym_status,
             };

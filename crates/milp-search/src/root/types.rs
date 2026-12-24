@@ -10,7 +10,7 @@ use milp_model::lp_bridge::{basis, direct, session, verify};
 use milp_model::policy;
 
 use crate::branch::{reduced_costs, store, trail};
-use crate::{self as search, before_lp, root_cuts};
+use crate::{self as search, before_lp, root_cuts, warm};
 
 /// Lowered model, basis, primal point, and reduced costs prepared by Node 0.
 pub(crate) struct RootModelState {
@@ -38,7 +38,7 @@ pub(crate) struct RootTreeHandoff {
 
 /// Warm-start and cross-slice resume inputs carried into [`super::run_root_stage`].
 pub(crate) struct RootStageResume<'a> {
-    pub(crate) warm_basis: Option<&'a basis::BasisState>,
+    pub(crate) warm_basis: Option<warm::WarmBasis<'a>>,
     pub(crate) resume: Option<Box<super::SuspendedRootStage>>,
     pub(crate) prior_root_lp_sub_ticks: u64,
     /// Cold root LP cost measured by earlier slices and epochs.

@@ -8,6 +8,7 @@ use milp_heur as heur;
 use milp_model::kernel::{cert_policy, cut, metrics};
 use milp_model::lp_bridge::{basis, direct};
 use milp_model::{ablation, policy};
+use milp_presolve::postsolve;
 
 use crate::branch::{self, pseudocost, reduced_costs, state};
 #[cfg(feature = "vipr")]
@@ -153,6 +154,9 @@ pub(crate) struct SliceControl {
 /// Single-level solve request built by `levels` and executed by [`solve_single_level`].
 pub(crate) struct SingleLevelInput {
     pub(crate) clone_state: holds::LexWorkingClone,
+    /// Root basis renamed from another formulation onto the working problem, used ahead of
+    /// `clone_state.carried_basis`.
+    pub(crate) projected_basis: Option<postsolve::ProblemBasis>,
     pub(crate) active_level: problem::objective::LevelId,
     pub(crate) held_limits: Vec<space::hold::Hold>,
     pub(crate) exact_held: Vec<number::Rational>,

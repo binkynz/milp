@@ -111,6 +111,7 @@ pub(crate) fn resolve_optimal_face_ties(
         single_clone.carried_incumbent = Some(working_face.clone());
 
         let single_input = coordinator::SingleLevelInput {
+            projected_basis: None,
             clone_state: single_clone,
             active_level: problem::objective::LevelId::new(0),
             held_limits: Vec::new(),

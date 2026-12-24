@@ -400,7 +400,7 @@ pub(super) fn run_pre_lp_job(
         stage_budget_sub_ticks: Some(req.spec.budget_sub_ticks),
         cancel: req.cancel,
         selected_rules: Some(rule_slice),
-        sub_presolver: Some(&crate::sub_presolve::PresolveAdapter),
+        sub_presolver: None,
         sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
     };
     let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;

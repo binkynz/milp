@@ -5,6 +5,7 @@ use milp_core::{clock, util};
 use milp_exact::number;
 use milp_model::kernel::{metrics, regime};
 use milp_model::policy;
+use milp_presolve::postsolve;
 
 use crate as search;
 use crate::branch::{reduced_costs, state};
@@ -79,6 +80,8 @@ pub(crate) enum RestartRootResume {
         cut_schedule: root::RootCutSchedule,
         symmetry_status: SymmetryDetectionStatus,
         pre_restart_symmetry: PreRestartSymmetry,
+        /// Basis of the previous formulation's root, renamed onto the restarted one.
+        warm_basis: Option<postsolve::ProblemBasis>,
     },
     /// Resume a slice-suspended restarted root stage.
     Suspended {

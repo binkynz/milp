@@ -423,7 +423,7 @@ pub(super) fn run_single_thread_steering_heuristics(
             cancel,
             selected_rules: Some(rules),
             active_slot: ctx.objective.active_slot,
-            sub_presolver: Some(&crate::sub_presolve::PresolveAdapter),
+            sub_presolver: None,
             sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
         };
         let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;

@@ -6,26 +6,19 @@
 //! proof log.
 
 use milp_core::{clock, exec, problem};
-use milp_exact::number;
-use milp_heur::{self as heur, sub_presolve, submip};
+use milp_heur::{self as heur, submip};
 use milp_model::kernel::metrics;
 use milp_model::{ablation, policy};
 use milp_presolve::record as presolve_record;
 
 use crate::branch;
-use crate::{self as search, coordinator, holds};
+use crate::{self as search, coordinator, holds, sub_presolve, warm};
 
 #[cfg(test)]
 mod tests;
 
 /// Top-level sequential inline runner shared across live search-to-heuristic call sites.
 pub(crate) const SUB_SOLVER: SearchSubSolveRunner = SearchSubSolveRunner::new();
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InnerPresolve {
-    Enabled,
-    Disabled,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SubMipCaps {
@@ -37,15 +30,6 @@ struct SubMipCaps {
 enum StopPolicy {
     Full,
     StopOnFirstSafe,
-}
-
-enum ProjectedPresolve {
-    Infeasible,
-    Ready {
-        problem: Box<problem::Problem>,
-        postsolve: Option<Box<dyn sub_presolve::SubPostsolve>>,
-        inner_presolve: InnerPresolve,
-    },
 }
 
 /// Strictly sequential inline runner executing bounded auxiliary sub-MIPs via
@@ -80,7 +64,6 @@ impl SearchSubSolveRunner {
         heur_policy: &policy::HeurPolicy,
         lp_policy: &policy::LpBridgePolicy,
         caps: SubMipCaps,
-        inner_presolve: InnerPresolve,
         stop_policy: StopPolicy,
     ) -> policy::MipPolicy {
         let mut sub_pol = policy::MipPolicy::default();
@@ -91,13 +74,8 @@ impl SearchSubSolveRunner {
         sub_pol.lp_bridge = *lp_policy;
         sub_pol.cert.mode = policy::CertifiedMode::Off;
         sub_pol.cert.farkas_conflict_proofs = policy::Switch::Off;
-        sub_pol.presolve.budget.rounds = policy::PositiveCount::const_new(2);
-        sub_pol.presolve.budget.effort_factor = policy::PositiveCount::const_new(4);
-        sub_pol.presolve.structure = policy::Switch::Off;
-        sub_pol.presolve.trivial_block_solve = policy::Switch::On;
-        if inner_presolve == InnerPresolve::Disabled {
-            sub_pol.presolve.enabled = policy::Switch::Off;
-        }
+        // The projection is already presolved.
+        sub_pol.presolve.enabled = policy::Switch::Off;
         sub_pol.search.budgets.level_work_limit =
             Some(policy::DetBudget::from_sub_ticks(caps.budget_sub_ticks));
         sub_pol.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(caps.stop_sub_ticks));
@@ -115,66 +93,6 @@ impl SearchSubSolveRunner {
                 policy::PositiveCount::const_new(128);
         }
         sub_pol
-    }
-
-    fn presolve_projected(
-        sub_prob: &problem::Problem,
-        presolver: Option<&dyn sub_presolve::SubPresolver>,
-        presolve_cap: u64,
-        cancel: Option<&clock::CancelToken>,
-        clock: &mut clock::DetClock,
-    ) -> Result<ProjectedPresolve, heur::HeurError> {
-        let Some(sp) = presolver else {
-            return Ok(ProjectedPresolve::Ready {
-                problem: Box::new(sub_prob.clone()),
-                postsolve: None,
-                inner_presolve: InnerPresolve::Enabled,
-            });
-        };
-        let mut ps_pol = policy::PresolvePolicy::default();
-        ps_pol.enabled = policy::Switch::On;
-        ps_pol.budget.rounds = policy::PositiveCount::const_new(2);
-        ps_pol.budget.effort_factor = policy::PositiveCount::const_new(4);
-        ps_pol.strengthen = policy::Switch::On;
-        ps_pol.structure = policy::Switch::Off;
-        ps_pol.trivial_block_solve = policy::Switch::On;
-
-        let mut pframe = clock.push_frame_sub_ticks(presolve_cap);
-        let outcome = sp.reduce_sub_model(sub_prob, ps_pol, cancel, pframe.clock_mut());
-        let _ = pframe.finish();
-
-        match outcome.map_err(heur::HeurError::Invariant)? {
-            sub_presolve::SubPresolveOutcome::Infeasible => Ok(ProjectedPresolve::Infeasible),
-            sub_presolve::SubPresolveOutcome::Reduced {
-                problem, postsolve, ..
-            } => Ok(ProjectedPresolve::Ready {
-                problem: Box::new(problem),
-                postsolve: Some(postsolve),
-                inner_presolve: InnerPresolve::Disabled,
-            }),
-            sub_presolve::SubPresolveOutcome::Stopped {
-                problem, postsolve, ..
-            } => Ok(ProjectedPresolve::Ready {
-                problem: Box::new(problem),
-                postsolve: Some(postsolve),
-                inner_presolve: InnerPresolve::Disabled,
-            }),
-            sub_presolve::SubPresolveOutcome::Unchanged { postsolve, .. } => {
-                Ok(ProjectedPresolve::Ready {
-                    problem: Box::new(sub_prob.clone()),
-                    postsolve: Some(postsolve),
-                    inner_presolve: InnerPresolve::Disabled,
-                })
-            }
-            // External presolve hit a non-invariant limitation; skip inner presolve too so
-            // `solve_single_level` proceeds directly on `sub_prob` instead of retrying the same
-            // failing reduction pass.
-            sub_presolve::SubPresolveOutcome::Skipped | _ => Ok(ProjectedPresolve::Ready {
-                problem: Box::new(sub_prob.clone()),
-                postsolve: None,
-                inner_presolve: InnerPresolve::Disabled,
-            }),
-        }
     }
 
     fn empty_problem_feasible(prob: &problem::Problem) -> bool {
@@ -262,25 +180,23 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
         }
 
         let ps_cap = proj.presolve_cap_sub_ticks(total_cap_sub_ticks);
-        let (solved_prob, postsolve_opt, inner_presolve) = match Self::presolve_projected(
+        let (solved_prob, lift) = match sub_presolve::reduce(
             proj.sub_prob(),
             extras.sub_presolver,
             ps_cap,
             cancel,
             frame.clock_mut(),
-        )? {
-            ProjectedPresolve::Infeasible => {
+        )
+        .map_err(heur::HeurError::Invariant)?
+        {
+            sub_presolve::Reduced::Infeasible => {
                 let _ = frame.finish();
                 return Ok(submip::SubMipOutcome {
                     presolve_infeasible: true,
                     ..submip::SubMipOutcome::default()
                 });
             }
-            ProjectedPresolve::Ready {
-                problem,
-                postsolve,
-                inner_presolve,
-            } => (*problem, postsolve, inner_presolve),
+            sub_presolve::Reduced::Ready { problem, lift } => (*problem, lift),
         };
 
         if frame.is_expired() {
@@ -299,11 +215,7 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
                     ..submip::SubMipOutcome::default()
                 });
             }
-            let proj_rats = match postsolve_opt {
-                Some(ps) => ps.uncrush_rational(&[]),
-                None => Some(Vec::new()),
-            };
-            let cand = match proj_rats {
+            let cand = match lift.uncrush(Vec::new()) {
                 Some(rats) => {
                     proj.verify_projected_point(km, &rats, spec, lp_policy, cancel, &mut frame)?
                 }
@@ -315,6 +227,16 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
                 ..submip::SubMipOutcome::default()
             });
         }
+
+        let projected_basis = match extras.warm_basis {
+            Some(hint) => {
+                match warm::project(&hint, km, spec, proj.sub_prob(), frame.clock_mut())? {
+                    Some(carried) => lift.crush(&carried, frame.clock_mut())?,
+                    None => None,
+                }
+            }
+            None => None,
+        };
 
         let budget_remaining = frame
             .budget_remaining_sub_ticks()
@@ -345,17 +267,14 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
                 budget_sub_ticks: budget_remaining,
                 stop_sub_ticks: stop_remaining,
             },
-            inner_presolve,
             stop_policy,
         );
-        // `extras.warm_basis` lives in parent-model coordinates (and may reference `parent_lowered`),
-        // whereas `solved_prob` is projected and optionally presolved. Leave `carried_basis` unset
-        // rather than aliasing slot spaces.
         let sub_clone = holds::LexWorkingClone::new(solved_prob, &sub_policy);
         let execution = exec::Execution::Inline;
         let res = coordinator::solve_single_level(
             coordinator::SingleLevelInput {
                 clone_state: sub_clone,
+                projected_basis,
                 active_level: problem::objective::LevelId::new(0),
                 held_limits: Vec::new(),
                 exact_held: Vec::new(),
@@ -426,11 +345,7 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
         let (candidate, to_first_leaf_sub_ticks, presolve_infeasible) =
             match (solved.incumbent, solved.outcome.status) {
                 (Some(inc), _) if !frame.is_expired() => {
-                    let proj_rats: Option<Vec<number::Rational>> = match postsolve_opt {
-                        Some(ps) => ps.uncrush_rational(&inc.point.values),
-                        None => Some(inc.point.values),
-                    };
-                    let verified = match proj_rats {
+                    let verified = match lift.uncrush(inc.point.values) {
                         Some(rats) => proj.verify_projected_point(
                             km, &rats, spec, lp_policy, cancel, &mut frame,
                         )?,

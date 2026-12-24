@@ -328,6 +328,7 @@ fn run_restarted_root_propagates_unbounded_with_ray() {
             cut_schedule: root::RootCutSchedule::RunInStage3,
             symmetry_status: super::super::SymmetryDetectionStatus::Checked,
             pre_restart_symmetry: super::super::PreRestartSymmetry::Absent,
+            warm_basis: None,
         },
     )
     .expect("unbounded restarted root");
@@ -454,6 +455,7 @@ fn run_restarted_root_infeasible_with_incumbent_rebuilds_worker_slots() {
             cut_schedule: root::RootCutSchedule::RunInStage3,
             symmetry_status: super::super::SymmetryDetectionStatus::Checked,
             pre_restart_symmetry: super::super::PreRestartSymmetry::Absent,
+            warm_basis: None,
         },
     )
     .expect("infeasible with incumbent restarted root");
@@ -559,6 +561,7 @@ fn run_restarted_root_preserves_stopped_and_suspended_under_par_root_worker_stop
             cut_schedule: root::RootCutSchedule::RunInStage3Resumable,
             symmetry_status: super::super::SymmetryDetectionStatus::Checked,
             pre_restart_symmetry: super::super::PreRestartSymmetry::Absent,
+            warm_basis: None,
         },
     )
     .expect("restarted root under tight 4-worker limit");
@@ -582,4 +585,76 @@ fn run_restarted_root_preserves_stopped_and_suspended_under_par_root_worker_stop
         ),
         "expected authoritative Stopped(WorkLimit) with Some(suspended)"
     );
+}
+
+#[test]
+fn root_restart_starts_from_the_previous_root_basis_with_fewer_pivots() {
+    use milp_model::lp_bridge::{basis, session};
+
+    let mip = policy::MipPolicy::default();
+    let mut pivots = [0_u64; 2];
+    for n in [24_usize, 48, 96] {
+        let prob = crate::test_support::cover_problem(n);
+        // Fixing the columns that the root leaves at zero keeps the optimum of the relaxation.
+        let mut root = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("root");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let solved = root
+            .solve(
+                session::LpRequest::from_policy(&mip.lp_bridge),
+                None,
+                &mut clk,
+            )
+            .expect("root solve");
+        let session::LpOutcome::Optimal { primal, .. } = solved else {
+            panic!("the root relaxation has an optimum");
+        };
+        let fix = |cols: &[problem::column::Id]| {
+            cols.iter()
+                .zip(&primal)
+                .filter(|(_, value)| **value < 1e-9)
+                .step_by(2)
+                .map(|(&c, _)| {
+                    reduced_costs::GlobalFixing::new(
+                        c,
+                        domain::Side::Upper,
+                        0,
+                        structure::global_validity(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let state = root.capture_basis(basis::CaptureWeights::Omit);
+
+        let mut objectives = Vec::new();
+        for (start, total) in [None, Some(&state)].into_iter().zip(&mut pivots) {
+            let run = |limit: Option<u64>| {
+                let mut mip = mip;
+                mip.execution.work_limit = limit.map(policy::DetBudget::from_ticks);
+                let mut fx = super::fixtures::restart_fixture_on(prob.clone(), fix);
+                let (outcome, metrics) = super::fixtures::run_restart_from(&mut fx, start, &mip);
+                assert!(matches!(
+                    outcome,
+                    root_restart::RootRestartOutcome::Restarted(_)
+                ));
+                let bound = fx.coord.primal_dual.best_dual_bound.clone();
+                let incumbent = fx.coord.primal_dual.incumbent.map(|i| i.point.objective);
+                (
+                    metrics.simplex_pivots(),
+                    metrics.lp_solves(),
+                    bound,
+                    incumbent,
+                )
+            };
+            let unlimited = run(None);
+            // A limit the restart never reaches must not steer it.
+            let limit = 1_u64 << 30;
+            assert_eq!(run(Some(limit)), unlimited);
+            assert_eq!(run(Some(2 * limit)), unlimited);
+            *total += unlimited.0;
+            objectives.push(unlimited.3);
+        }
+        assert!(objectives.iter().all(Option::is_some));
+    }
+    let [cold, warm] = pivots;
+    assert!(warm < cold, "warm {warm} against cold {cold}");
 }

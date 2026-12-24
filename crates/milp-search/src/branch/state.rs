@@ -40,13 +40,14 @@ impl ProblemBundle {
         );
         let st = Arc::new(structure::Structure::extract_from_model(&km, &mut clk));
         let original = Arc::clone(&problem);
+        let identity = postsolve::Postsolve::identity().with_reduced(&problem);
 
         Ok(Self {
             problem,
             original_problem: original,
             kernel_model: km,
             structure: st,
-            postsolve: Arc::new(postsolve::Postsolve::identity()),
+            postsolve: Arc::new(identity),
         })
     }
 

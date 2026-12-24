@@ -13,7 +13,7 @@ use super::heur_init;
 use super::heur_pass;
 use super::parallel;
 use crate::branch::{store, trail};
-use crate::{self as search, before_lp, par_root, root_cuts};
+use crate::{self as search, before_lp, par_root, root_cuts, warm};
 
 mod post_lp;
 
@@ -22,7 +22,7 @@ pub(super) struct ParRootEntry<'a> {
     pub(super) resumed_lowered: Option<Arc<direct::LoweredModel>>,
     pub(super) resumed_basis: Option<basis::BasisState>,
     pub(super) resumed_lb: Option<number::Rational>,
-    pub(super) warm_basis: Option<&'a basis::BasisState>,
+    pub(super) warm_basis: Option<warm::WarmBasis<'a>>,
     pub(super) pre_lp_seed: Option<Vec<i64>>,
     pub(super) root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
     pub(super) root_heur_spent: u64,
@@ -97,7 +97,12 @@ pub(super) fn run_stage_par_root(
     if let Some(ref bas) = resumed_basis {
         let _ = crate::load_basis_or_cold(&mut primary_lp, bas)?;
     } else if let Some(bas) = warm_basis {
-        let _ = crate::load_basis_or_cold(&mut primary_lp, bas)?;
+        let before = rmut.main_clk.spent_sub_ticks();
+        let _ = bas.load(&mut primary_lp, km, rmut.main_clk)?;
+        root_delta.add_phase_sub_ticks(
+            metrics::Phase::RestartLexHandoff,
+            rmut.main_clk.spent_sub_ticks().saturating_sub(before),
+        );
     }
 
     let mut pre_lp_seed = pre_lp_seed;

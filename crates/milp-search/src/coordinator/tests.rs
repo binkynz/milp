@@ -518,6 +518,7 @@ fn identity_setup_drops_cuts_that_are_not_in_working_space() {
         let _ = clone_state.carried_cuts.insert(c.unwrap()).unwrap();
         clone_state.cuts_in_working_space = in_working_space;
         let input = super::SingleLevelInput {
+            projected_basis: None,
             clone_state,
             active_level: problem::objective::LevelId::new(0),
             held_limits: Vec::new(),

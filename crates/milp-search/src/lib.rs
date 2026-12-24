@@ -42,6 +42,7 @@ mod sub_presolve;
 mod sub_solve;
 mod tie_passes;
 mod vipr_bridge;
+mod warm;
 mod waves;
 mod worker_budget;
 
@@ -497,6 +498,48 @@ pub(crate) const fn execution_limit_reached(
 
 #[cfg(test)]
 mod test_support {
+    /// Covering model of `n` binaries under `n / 2` rows of five pseudo-random members, two of
+    /// which must be chosen.
+    pub(crate) fn cover_problem(n: usize) -> milp_core::problem::Problem {
+        use milp_core::{domain, problem};
+
+        let mut b = problem::builder::Builder::new();
+        let cols: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+        let mut state = 0x9e37_79b9_u64;
+        let mut draw = |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695);
+            usize::try_from(state >> 33).expect("draw") % bound
+        };
+        for tag in 0..n / 2 {
+            let mut row = std::collections::BTreeSet::new();
+            while row.len() < 5 {
+                row.extend(cols.get(draw(n)));
+            }
+            b.add_linear_domain(
+                row.into_iter().map(|c| (c, 1)).collect(),
+                domain::Range::AtLeast(2),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(tag).expect("tag"),
+                )),
+            )
+            .expect("row");
+        }
+        let costs = cols
+            .iter()
+            .map(|&c| (c, 20 + i64::try_from(draw(31)).expect("cost")))
+            .collect::<Vec<_>>();
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            costs,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("objective");
+        b.build().expect("problem")
+    }
+
     use milp_core::space;
     use milp_exact::number;
     use milp_heur as heur;

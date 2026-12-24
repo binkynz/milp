@@ -13,7 +13,7 @@ use super::root_helpers;
 use crate::branch::{self, reduced_costs, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
-use crate::{self as search, commit, cut_carry, pure_lp, restart};
+use crate::{self as search, commit, cut_carry, pure_lp, restart, warm};
 
 pub(super) struct LevelSetupEnv<'a> {
     pub(super) prob: &'a Arc<problem::Problem>,
@@ -69,7 +69,10 @@ pub(super) fn run_pure_lp_fast_path(
         active_level,
         proof::HeldLevels::Only(&held_ids),
         (mip_policy, env.execution),
-        input.clone_state.carried_basis.as_ref(),
+        warm::WarmBasis::first_of(
+            input.projected_basis.as_ref(),
+            input.clone_state.carried_basis.as_ref(),
+        ),
         (cancel, &mut *global_clock, &mut *global_metrics),
     )?;
     let stopped_by_work_limit = matches!(
@@ -114,7 +117,9 @@ pub(super) fn run_pure_lp_fast_path(
                 surviving_clauses,
                 surviving_fixings,
                 surviving_pseudocosts,
-                root_postsolve: Some(Arc::new(postsolve::Postsolve::identity())),
+                root_postsolve: Some(Arc::new(
+                    postsolve::Postsolve::identity().with_reduced(prob),
+                )),
                 root_reduced_costs: lp_res.reduced_costs,
                 cached_reduced: env.cached_reduced,
             },
@@ -296,6 +301,13 @@ pub(super) fn build_or_reuse_level_ctx(
         }
 
         let built_ctx = Arc::new(level_ctx);
+        input.projected_basis = match input.projected_basis.take() {
+            Some(carried) => Some(
+                warm::crush(&carried, &built_ctx.problems.postsolve, &mut *pre_clk)
+                    .map_err(|detail| search::SearchError::Invariant { detail })?,
+            ),
+            None => None,
+        };
         cut_carry::lower_carried(
             &mut input.clone_state,
             &built_ctx.problems.postsolve,

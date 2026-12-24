@@ -563,7 +563,7 @@ mod tests {
             restart::root_restart::build_level_ctx(
                 Arc::clone(&prob),
                 Arc::clone(&prob),
-                postsolve::Postsolve::identity(),
+                postsolve::Postsolve::identity().with_reduced(&prob),
                 st,
                 0,
             )

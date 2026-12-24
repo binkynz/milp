@@ -71,7 +71,7 @@ pub(super) fn run_deferred_root_pass(
             stage_budget_sub_ticks: Some(budget_sub_ticks),
             cancel,
             selected_rules: Some(DEFERRED_ROOT_RULES),
-            sub_presolver: Some(&crate::sub_presolve::PresolveAdapter),
+            sub_presolver: None,
             sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
         },
         dive::DiveHints::new()
@@ -332,7 +332,7 @@ pub(super) fn run_tree_heur_pass(
             stage_budget_sub_ticks: Some(budget_sub_ticks),
             cancel,
             selected_rules: Some(selected_slice),
-            sub_presolver: Some(&crate::sub_presolve::PresolveAdapter),
+            sub_presolver: None,
             sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
         },
         dive::DiveHints::new()

@@ -144,7 +144,7 @@ pub(super) fn run_root_heur_pass(
         stage_budget_sub_ticks: Some(pass.pass_cap),
         cancel: pass.cancel,
         selected_rules: Some(pass.selected_rules),
-        sub_presolver: Some(&crate::sub_presolve::PresolveAdapter),
+        sub_presolver: None,
         sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
     };
     let cands = suite_driver.run_rules_with_live_lp(

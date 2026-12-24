@@ -14,7 +14,7 @@ use super::slice_policy;
 use crate::branch::{self, reduced_costs, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
-use crate::{self as search, commit, restart, root};
+use crate::{self as search, commit, restart, root, warm};
 
 pub(super) struct RootStageExecEnv<'a> {
     #[cfg(feature = "vipr")]
@@ -281,7 +281,10 @@ pub(super) fn run_root_stage_or_resume(
                     held_levels: proof::HeldLevels::Only(&held_level_ids),
                     cancel,
                     state: root::types::RootStageResume {
-                        warm_basis: input.clone_state.carried_basis.as_ref(),
+                        warm_basis: warm::WarmBasis::first_of(
+                            input.projected_basis.as_ref(),
+                            input.clone_state.carried_basis.as_ref(),
+                        ),
                         resume: resume_root,
                         prior_root_lp_sub_ticks,
                         prior_lp_cost: prior_metrics.lp_cost(),

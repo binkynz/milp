@@ -123,7 +123,7 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
                 mode: ep.polish.mode(),
                 ..polish::PolishConfig::default()
             },
-            sub_presolver: Some(&crate::sub_presolve::PresolveAdapter),
+            sub_presolver: None,
             sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
         },
         call.cancel,

@@ -188,6 +188,12 @@ impl BarrierRunner {
         Ok(())
     }
 
+    /// Relaxation the worker slots solve.
+    pub(crate) fn lowered(&self) -> Option<Arc<direct::LoweredModel>> {
+        let slot = self.slots.first()?;
+        Some(Arc::clone(&util::lock_unpoisoned(slot).lowered))
+    }
+
     /// The execution context the worker slots run on.
     pub(crate) const fn execution(&self) -> &exec::Execution {
         &self.execution

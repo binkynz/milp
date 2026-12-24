@@ -47,7 +47,10 @@ pub(super) fn run_root_restart(
                 heur_delta: accounting.heur_delta,
                 observer: accounting.observer,
             },
-            cut_schedule,
+            restart::root_restart::RestartLaunch {
+                root_basis: tree.root.basis.as_ref(),
+                cut_schedule,
+            },
         )?,
         Some(pending) => restart::root_restart::run_restarted_root(
             &mut tree.coord,

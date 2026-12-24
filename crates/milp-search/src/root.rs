@@ -313,7 +313,7 @@ pub(crate) fn run_root_stage(
                             if let Some(ref bas) = root_basis {
                                 let _ = crate::load_basis_or_cold(&mut lp, bas)?;
                             } else if let Some(bas) = warm_basis {
-                                let _ = crate::load_basis_or_cold(&mut lp, bas)?;
+                                let _ = bas.load(&mut lp, km, rmut.main_clk)?;
                             }
                             (Box::new(lp), t, None)
                         }

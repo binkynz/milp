@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use milp_core::{clock, exec, problem, proof};
-use milp_model::kernel::metrics;
+use milp_model::kernel::{metrics, model};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
 use milp_simplex::policy as simplex_policy;
 
 use crate::branch::reduced_costs;
-use crate::{self as search, root_cuts};
+use crate::{self as search, root_cuts, warm};
 
 /// Internal result produced when attempting immediate exact LP dispatch on a problem.
 pub(crate) struct PureLpResult {
@@ -85,7 +85,7 @@ pub(crate) fn solve_pure_lp_with_held_levels(
     active_level: problem::objective::LevelId,
     held_levels: proof::HeldLevels<'_>,
     config: (&policy::MipPolicy, &exec::Execution),
-    warm_basis: Option<&basis::BasisState>,
+    warm_basis: Option<warm::WarmBasis<'_>>,
     run: (
         Option<&clock::CancelToken>,
         &mut clock::GlobalClock,
@@ -116,14 +116,19 @@ pub(crate) fn solve_pure_lp_with_held_levels(
         ));
     }
 
-    let lowered = Arc::new(direct::lower_problem(problem)?);
+    let km = model::Model::from_problem(problem)?;
+    let lowered = Arc::new(direct::lower_kernel_model(&km)?);
     let mut lp = session::LpSession::from_lowered(Arc::clone(&lowered), mip_policy.lp_bridge);
     lp.set_execution(execution.clone());
     if active_level.slot() > 0 {
         lp.activate_objective(active_level.slot())?;
     }
     if let Some(bas) = warm_basis {
-        let _ = crate::load_basis_or_cold(&mut lp, bas)?;
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+        let _ = bas.load(&mut lp, &km, &mut clk)?;
+        global_metrics.record_phase(metrics::Phase::RestartLexHandoff, clk.spent_sub_ticks());
+        global_clock.absorb(&mut clk);
     }
 
     if let clock::CheckOutcome::Stop(reason) =
@@ -270,7 +275,7 @@ mod tests {
     use milp_model::kernel::metrics;
     use milp_model::policy;
 
-    use crate as search;
+    use crate::{self as search, warm};
 
     fn solve_pure_lp(
         problem: &Arc<problem::Problem>,
@@ -286,7 +291,7 @@ mod tests {
             active_level,
             milp_core::proof::HeldLevels::AllEarlier,
             (mip_policy, &exec::Execution::Inline),
-            warm_basis,
+            warm_basis.map(warm::WarmBasis::Solved),
             (cancel, global_clock, global_metrics),
         )
     }
