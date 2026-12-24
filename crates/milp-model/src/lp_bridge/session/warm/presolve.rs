@@ -274,7 +274,7 @@ impl session::LpSession {
 
     /// Applies a pending reduced basis as [`Self::apply_pending_presolve_warm`] does, failing on
     /// an engine fault.
-    pub(crate) fn settle_pending_presolve_warm(&mut self) -> Result<bool, session::SessionError> {
+    pub fn settle_pending_presolve_warm(&mut self) -> Result<bool, session::SessionError> {
         let session::PresolveWarmState::Pending(pending) = std::mem::replace(
             &mut self.basis.presolve_warm_state,
             session::PresolveWarmState::Attempted,

@@ -176,7 +176,8 @@ impl LpRequest {
 /// Terminal or budgeted outcome from [`super::LpSession::solve`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum LpOutcome {
-    /// LP solved to optimality.
+    /// LP solved to optimality; [`super::LpSession::bound_proof`] returns the dual proof of its
+    /// safe bound.
     Optimal {
         /// Steering floating-point objective value.
         objective_approx: f64,

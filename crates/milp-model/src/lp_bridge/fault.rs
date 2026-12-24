@@ -209,10 +209,12 @@ mod tests {
             direct::DirectError::from(verify::VerifyError::FarkasRejected).engine_fault(),
             None
         );
-        assert_eq!(
-            session::SessionError::from(verify::VerifyError::CutoffRejected).engine_fault(),
-            None
-        );
+        for rejected in [
+            verify::VerifyError::BoundRejected,
+            verify::VerifyError::CutoffRejected,
+        ] {
+            assert_eq!(session::SessionError::from(rejected).engine_fault(), None);
+        }
     }
 
     #[test]

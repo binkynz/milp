@@ -63,23 +63,23 @@ pub struct FarkasRay {
     pub entries: Vec<FarkasRayEntry>,
 }
 
-/// Exact dual proof that every point of the working LP costs strictly more than the cutoff its
-/// solve was given, returned by [`session::LpSession::cutoff_proof`].
+/// Exact dual proof of a lower bound on the working LP, returned by
+/// [`session::LpSession::bound_proof`] for an optimum and held by every [`CutoffProof`].
 ///
-/// Holds for the column boxes, rows and active objective `c` (as minimized, without offset) the
-/// solve ran on. In the sign convention of a [`FarkasRay`], [`CutoffProof::rows`] with multiplier
-/// `−1` on `c·x ≤ cutoff` prove those boxes infeasible. As in a ray, a multiplier on a side its row
-/// leaves open rests on the row's activity over the built column boxes.
+/// Holds for the column boxes, rows and active objective `c` the solve ran on. `c` is the level's
+/// minimized integer terms, so [`BoundProof::safe_bound`] leaves out the level's scale and offset.
+/// In the sign convention of a [`FarkasRay`], [`BoundProof::rows`] with multiplier `−1` on
+/// `c·x ≤ k` prove those boxes infeasible for any `k` below that bound. As in a ray, a multiplier
+/// rests on the tighter of its row's own side and the row's activity over the built column boxes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CutoffProof {
+pub struct BoundProof {
     rows: Vec<FarkasRayEntry>,
     objective_slot: usize,
-    cutoff: i64,
     safe_bound: bound::Safe,
 }
 
-impl CutoffProof {
-    /// Row multipliers with their origins; empty when the column boxes alone prove the cutoff.
+impl BoundProof {
+    /// Row multipliers with their origins; empty when the column boxes alone prove the bound.
     #[must_use]
     pub fn rows(&self) -> &[FarkasRayEntry] {
         &self.rows
@@ -91,6 +91,40 @@ impl CutoffProof {
         self.objective_slot
     }
 
+    /// Exact lower bound the multipliers prove.
+    #[must_use = "the bound is what the proof is for"]
+    pub const fn safe_bound(&self) -> bound::Safe {
+        self.safe_bound
+    }
+}
+
+/// Exact dual proof that every point of the working LP costs strictly more than the cutoff its
+/// solve was given, returned by [`session::LpSession::cutoff_proof`]: a [`BoundProof`] past it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutoffProof {
+    bound: BoundProof,
+    cutoff: i64,
+}
+
+impl CutoffProof {
+    /// Proof of the bound that exceeds [`CutoffProof::cutoff`].
+    #[must_use]
+    pub const fn bound(&self) -> &BoundProof {
+        &self.bound
+    }
+
+    /// The [`BoundProof::rows`]; empty when the column boxes alone prove the cutoff.
+    #[must_use]
+    pub fn rows(&self) -> &[FarkasRayEntry] {
+        self.bound.rows()
+    }
+
+    /// Level slot of the minimized objective the proof bounds.
+    #[must_use]
+    pub const fn objective_slot(&self) -> usize {
+        self.bound.objective_slot()
+    }
+
     /// Cutoff [`CutoffProof::safe_bound`] strictly exceeds.
     #[must_use]
     pub const fn cutoff(&self) -> i64 {
@@ -98,8 +132,9 @@ impl CutoffProof {
     }
 
     /// Exact lower bound the multipliers prove.
+    #[must_use = "the bound is what the proof is for"]
     pub const fn safe_bound(&self) -> bound::Safe {
-        self.safe_bound
+        self.bound.safe_bound()
     }
 }
 
@@ -203,17 +238,49 @@ impl session::LpSession {
             return Ok(None);
         };
         verify::verify_cutoff(&self.simplex, &cutoff)?;
+
+        Ok(self
+            .lift_bound(cutoff.dual_bound())?
+            .map(|bound| CutoffProof {
+                bound,
+                cutoff: cutoff.cutoff(),
+            }))
+    }
+
+    /// Returns the exact dual proof behind the safe bound of the latest [`Self::solve`] that ended
+    /// in [`session::LpOutcome::Optimal`], built on demand and charging no work.
+    ///
+    /// The cutoff is checked only every few pivots, so a solve can reach an optimum past it; this
+    /// proof then does what [`Self::cutoff_proof`] does after a cutoff. It needs no confirmed
+    /// vertex.
+    ///
+    /// Returns `Ok(None)` if the latest solve ended otherwise or read no safe bound (as under
+    /// [`crate::policy::BoundEvalMode::SteeringOnly`]), if the session no longer stands at its
+    /// boxes, objective and rows, if a hold was resumed since, if a base linear row was restricted,
+    /// or if the bound rests on multipliers that are not dyadic.
+    pub fn bound_proof(&mut self) -> Result<Option<BoundProof>, session::SessionError> {
+        let Some(proved) = self.simplex.bound_certificate()? else {
+            return Ok(None);
+        };
+        verify::verify_bound(&self.simplex, &proved)?;
+
+        self.lift_bound(&proved)
+    }
+
+    fn lift_bound(
+        &mut self,
+        proved: &cert::DualBound,
+    ) -> Result<Option<BoundProof>, session::SessionError> {
         let objective_slot = self
             .active_objective_slot()
             .ok_or(session::SessionError::InvalidObjective { slot: None })?;
 
         Ok(self
-            .lift_multipliers(cutoff.multipliers())
-            .map(|rows| CutoffProof {
+            .lift_multipliers(proved.multipliers())
+            .map(|rows| BoundProof {
                 rows,
                 objective_slot,
-                cutoff: cutoff.cutoff(),
-                safe_bound: cutoff.safe_bound(),
+                safe_bound: proved.safe_bound(),
             }))
     }
 

@@ -15,7 +15,9 @@ use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, counter, model as simplex_model, session as simplex_session, solve};
 
 pub use self::cuts::{LpTableau, LpTableauBasic, LpTableauPosition, LpTableauRowOrigin};
-pub use self::exact::{CutoffProof, DyadicMultiplier, FarkasRay, FarkasRayEntry, FarkasRowOrigin};
+pub use self::exact::{
+    BoundProof, CutoffProof, DyadicMultiplier, FarkasRay, FarkasRayEntry, FarkasRowOrigin,
+};
 pub use self::types::{
     ActiveDynamicCutRow, LpOutcome, LpRequest, PresolveWarmOutcome, PresolveWarmStatus,
     SessionError,
