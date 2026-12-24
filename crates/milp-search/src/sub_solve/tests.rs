@@ -257,3 +257,48 @@ fn solve_submip_is_prefix_deterministic_across_larger_outer_stops() {
         out_b.candidate.as_ref().map(|c| &c.values)
     );
 }
+
+#[test]
+fn solve_submip_returns_incumbents_found_before_its_own_budget_ran_out() {
+    use milp_heur::submip::{self, SubSolveRunner as _};
+
+    let km = build_sub_solve_knapsack(24);
+    let spec = submip::SubMipSpec::from_fixed(
+        Vec::new(),
+        heur::CandidateSource::Rens,
+        Some(heur::RuleFamily::Rens),
+    );
+    let lp_pol = policy::LpBridgePolicy::default();
+    let run = |cap_sub_ticks: u64| {
+        let mut heur_pol = policy::HeurPolicy::default();
+        heur_pol.submip.submip_work_cap = policy::DetBudget::from_sub_ticks(cap_sub_ticks);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let out = super::SUB_SOLVER
+            .solve_submip(
+                submip::SubSolveRequest {
+                    km: &km,
+                    spec: &spec,
+                    extras: submip::SubMipExtraInput::default(),
+                    heur_policy: &heur_pol,
+                    lp_policy: &lp_pol,
+                },
+                None,
+                &mut clk,
+            )
+            .expect("sub-solve succeeds");
+        (out, clk.spent_sub_ticks())
+    };
+
+    let (full, full_spent) = run(policy::HeurPolicy::default()
+        .submip
+        .submip_work_cap
+        .sub_ticks());
+    assert!(full.candidate.is_some());
+    let truncated_hits = (1..16_u64)
+        .filter(|k| run(full_spent / 16 * k).0.candidate.is_some())
+        .count();
+    assert!(
+        truncated_hits > 0,
+        "every incumbent of a budget-truncated sub-MIP was dropped (full_spent={full_spent})"
+    );
+}

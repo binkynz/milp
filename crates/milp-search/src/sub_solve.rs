@@ -5,9 +5,9 @@
 //! nested sub-MIP heuristics inside the sub-solve, and isolates certification from any parent
 //! proof log.
 
-use milp_core::{clock, exec, problem};
+use milp_core::{clock, exec, problem, util};
 use milp_heur::{self as heur, submip};
-use milp_model::kernel::metrics;
+use milp_model::kernel::{metrics, model};
 use milp_model::{ablation, policy};
 use milp_presolve::record as presolve_record;
 
@@ -30,6 +30,14 @@ struct SubMipCaps {
 enum StopPolicy {
     Full,
     StopOnFirstSafe,
+}
+
+/// Work held back from the sub-solve so an incumbent found before the budget ran out can still be
+/// lifted and verified inside the call's own frame.
+fn verify_reserve_sub_ticks(km: &model::Model, budget_sub_ticks: u64) -> u64 {
+    let size = util::sat_u64(km.total_nnz().saturating_add(km.num_cols()));
+
+    clock::DetClock::work_units_to_sub_ticks(size.saturating_mul(4)).min(budget_sub_ticks / 8)
 }
 
 /// Strictly sequential inline runner executing bounded auxiliary sub-MIPs via
@@ -238,9 +246,11 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
             None => None,
         };
 
-        let budget_remaining = frame
+        let frame_remaining = frame
             .budget_remaining_sub_ticks()
             .unwrap_or(total_cap_sub_ticks);
+        let budget_remaining =
+            frame_remaining.saturating_sub(verify_reserve_sub_ticks(km, frame_remaining));
         let stop_remaining = frame.stop_remaining_sub_ticks();
         if budget_remaining == 0 || stop_remaining == 0 {
             let _ = frame.finish();
