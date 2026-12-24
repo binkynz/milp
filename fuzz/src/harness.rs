@@ -1,5 +1,8 @@
 //! Deterministic LP/MILP/indicator/cardinality/multi-objective generators, exact binary
-//! `Arbitrary`-compatible fuzz codecs, and all 8 structure-aware verification harnesses.
+//! `Arbitrary`-compatible fuzz codecs, and all 10 structure-aware verification harnesses.
+
+pub mod lp_budget;
+pub mod pool_ops;
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -61,6 +64,14 @@ impl FuzzSense {
             Self::Maximize => model::Sense::Maximize,
         }
     }
+
+    /// Whether `bound`, in original units, leaves the optimum `opt` attainable.
+    fn admits(self, bound: &BigRational, opt: &BigRational) -> bool {
+        match self {
+            Self::Minimize => bound <= opt,
+            Self::Maximize => bound >= opt,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +98,10 @@ pub enum FuzzFailure {
     Parallel(String),
     #[error("anytime_contract failure: {0}")]
     Anytime(String),
+    #[error("lp_partial_budget failure: {0}")]
+    LpBudget(String),
+    #[error("cut_pool_ops failure: {0}")]
+    Pool(String),
 }
 
 /// Column bound mode used by [`FuzzLp`].
@@ -573,99 +588,129 @@ pub fn check_lp_exact(data: &[u8]) -> Result<(), FuzzFailure> {
 
 /// Runs exact LP verification directly on [`FuzzLp`].
 pub fn verify_lp_spec(spec: &FuzzLp) -> Result<(), FuzzFailure> {
-    let mut lm = lp::LpModel::new();
-    let mut vars = Vec::with_capacity(spec.bounds.len());
-    let mut bound_checks = Vec::with_capacity(spec.bounds.len());
-    for &b in &spec.bounds {
-        let (v_res, chk) = match b {
-            FuzzLpBound::Bounded { lower, upper } => (
-                lm.real_var(lower..=upper),
-                oracle::LpBoundCheck::Bounded { lower, upper },
-            ),
-            FuzzLpBound::AtLeast(lo) => (lm.real_var(lo..), oracle::LpBoundCheck::AtLeast(lo)),
-            FuzzLpBound::AtMost(hi) => (lm.real_var(..=hi), oracle::LpBoundCheck::AtMost(hi)),
-            FuzzLpBound::Free => (lm.free_var(), oracle::LpBoundCheck::Free),
-        };
-        let v = v_res.map_err(|e| FuzzFailure::Lp(format!("real_var failed: {e}")))?;
-        vars.push(v);
-        bound_checks.push(chk);
-    }
-
-    let mut row_handles = Vec::with_capacity(spec.rows.len());
-    let mut row_specs = Vec::with_capacity(spec.rows.len());
-    for row in &spec.rows {
-        let terms: Vec<(lp::Var, i64)> = row
-            .terms
-            .iter()
-            .filter_map(|&(c, coeff)| vars.get(c).map(|&v| (v, coeff)))
-            .collect();
-        if terms.is_empty() {
-            continue;
-        }
-        let rh = match row.range {
-            domain::Range::AtMost(hi) => lm.add_le(terms, hi),
-            domain::Range::AtLeast(lo) => lm.add_ge(terms, lo),
-            domain::Range::Equal(v) => lm.add_eq(terms, v),
-            domain::Range::Between(b) => lm.add_range(terms, b.lower(), b.upper()),
-        }
-        .map_err(|e| FuzzFailure::Lp(format!("add row failed: {e}")))?;
-        row_handles.push(rh);
-        row_specs.push(oracle::RowSpec {
-            terms: row.terms.clone(),
-            range: row.range,
-        });
-    }
-
-    let sense = spec.sense.to_model();
-    let obj_terms: Vec<(lp::Var, i64)> = vars
-        .iter()
-        .copied()
-        .zip(spec.costs.iter().copied())
-        .filter(|&(_, c)| c != 0)
-        .collect();
-    lm.set_objective(sense, obj_terms)
-        .map_err(|e| FuzzFailure::Lp(format!("set_objective failed: {e}")))?;
-
-    let mut solver = match lm.build() {
-        Ok(s) => s,
-        Err(lp::LpError::Build(model::BuildError::UnreachableRow) | lp::LpError::Overflow) => {
-            return Ok(());
-        }
-        Err(e) => return Err(FuzzFailure::Lp(format!("lp build error: {e}"))),
+    let Some(mut fixture) = LpFixture::build(spec)? else {
+        return Ok(());
     };
-
-    let sol = solver
+    let sol = fixture
+        .solver
         .solve_with(&lp::LpOptions::new().with_pivot_limit(10_000))
         .map_err(|e| FuzzFailure::Lp(format!("lp solve error: {e}")))?;
 
-    match sol.status() {
-        lp::Status::Optimal => oracle::verify_lp_optimal(
-            sense,
-            &bound_checks,
-            &row_specs,
-            &spec.costs,
-            &vars,
-            &row_handles,
-            &sol,
-        )
-        .map_err(FuzzFailure::Lp)?,
-        lp::Status::Infeasible => {
-            oracle::verify_lp_infeasible(&bound_checks, &row_specs, &row_handles, &sol)
-                .map_err(FuzzFailure::Lp)?;
+    fixture.verify(&sol).map_err(FuzzFailure::Lp)
+}
+
+/// Facade solver for one [`FuzzLp`], with everything the independent verifiers read.
+struct LpFixture {
+    solver: lp::LpSolver,
+    sense: model::Sense,
+    vars: Vec<lp::Var>,
+    bounds: Vec<oracle::LpBoundCheck>,
+    row_handles: Vec<lp::Row>,
+    rows: Vec<oracle::RowSpec>,
+    costs: Vec<i64>,
+}
+
+impl LpFixture {
+    /// Builds the solver, or `None` when the specification is outside the supported range.
+    fn build(spec: &FuzzLp) -> Result<Option<Self>, FuzzFailure> {
+        let mut lm = lp::LpModel::new();
+        let mut vars = Vec::with_capacity(spec.bounds.len());
+        let mut bound_checks = Vec::with_capacity(spec.bounds.len());
+        for &b in &spec.bounds {
+            let (v_res, chk) = match b {
+                FuzzLpBound::Bounded { lower, upper } => (
+                    lm.real_var(lower..=upper),
+                    oracle::LpBoundCheck::Bounded { lower, upper },
+                ),
+                FuzzLpBound::AtLeast(lo) => (lm.real_var(lo..), oracle::LpBoundCheck::AtLeast(lo)),
+                FuzzLpBound::AtMost(hi) => (lm.real_var(..=hi), oracle::LpBoundCheck::AtMost(hi)),
+                FuzzLpBound::Free => (lm.free_var(), oracle::LpBoundCheck::Free),
+            };
+            let v = v_res.map_err(|e| FuzzFailure::Lp(format!("real_var failed: {e}")))?;
+            vars.push(v);
+            bound_checks.push(chk);
         }
-        lp::Status::Unbounded => oracle::verify_lp_ray(
+
+        let mut row_handles = Vec::with_capacity(spec.rows.len());
+        let mut row_specs = Vec::with_capacity(spec.rows.len());
+        for row in &spec.rows {
+            let terms: Vec<(lp::Var, i64)> = row
+                .terms
+                .iter()
+                .filter_map(|&(c, coeff)| vars.get(c).map(|&v| (v, coeff)))
+                .collect();
+            if terms.is_empty() {
+                continue;
+            }
+            let rh = match row.range {
+                domain::Range::AtMost(hi) => lm.add_le(terms, hi),
+                domain::Range::AtLeast(lo) => lm.add_ge(terms, lo),
+                domain::Range::Equal(v) => lm.add_eq(terms, v),
+                domain::Range::Between(b) => lm.add_range(terms, b.lower(), b.upper()),
+            }
+            .map_err(|e| FuzzFailure::Lp(format!("add row failed: {e}")))?;
+            row_handles.push(rh);
+            row_specs.push(oracle::RowSpec {
+                terms: row.terms.clone(),
+                range: row.range,
+            });
+        }
+
+        let sense = spec.sense.to_model();
+        let obj_terms: Vec<(lp::Var, i64)> = vars
+            .iter()
+            .copied()
+            .zip(spec.costs.iter().copied())
+            .filter(|&(_, c)| c != 0)
+            .collect();
+        lm.set_objective(sense, obj_terms)
+            .map_err(|e| FuzzFailure::Lp(format!("set_objective failed: {e}")))?;
+
+        let solver = match lm.build() {
+            Ok(s) => s,
+            Err(lp::LpError::Build(model::BuildError::UnreachableRow) | lp::LpError::Overflow) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(FuzzFailure::Lp(format!("lp build error: {e}"))),
+        };
+
+        Ok(Some(Self {
+            solver,
             sense,
-            &bound_checks,
-            &row_specs,
-            &spec.costs,
-            &vars,
-            &sol,
-        )
-        .map_err(FuzzFailure::Lp)?,
-        lp::Status::Cutoff | lp::Status::Unsolved | _ => {}
+            vars,
+            bounds: bound_checks,
+            row_handles,
+            rows: row_specs,
+            costs: spec.costs.clone(),
+        }))
     }
 
-    Ok(())
+    /// Checks the certificate behind a settled status; unsettled ones claim nothing here.
+    fn verify(&self, sol: &lp::LpSolution) -> Result<(), String> {
+        match sol.status() {
+            lp::Status::Optimal => oracle::verify_lp_optimal(
+                self.sense,
+                &self.bounds,
+                &self.rows,
+                &self.costs,
+                &self.vars,
+                &self.row_handles,
+                sol,
+            ),
+            lp::Status::Infeasible => {
+                oracle::verify_lp_infeasible(&self.bounds, &self.rows, &self.row_handles, sol)
+            }
+            lp::Status::Unbounded => oracle::verify_lp_ray(
+                self.sense,
+                &self.bounds,
+                &self.rows,
+                &self.costs,
+                &self.vars,
+                sol,
+            ),
+            lp::Status::Cutoff | lp::Status::Unsolved | _ => Ok(()),
+        }
+    }
 }
 
 /// Fuzz target 3 (`milp_exact`): differential check against [`oracle::BruteForce`] and
@@ -816,6 +861,12 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
         };
         Ok(orig.into_big_rational())
     };
+    // Only a single objective keeps its declared sense.
+    let sense = if spec.objectives.len() == 1 {
+        spec.sense
+    } else {
+        FuzzSense::Minimize
+    };
     let mut generated_cuts = Vec::new();
     let mut safe_bound_after: Option<BigRational> = None;
 
@@ -907,10 +958,10 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
             && let oracle::OracleOutcome::Optimal { objectives, .. } =
                 oracle::BruteForce::with_limit(MAX_SMALL_CARDINALITY).solve(&small)
             && let Some(opt) = objectives.first()
-            && sb > opt
+            && !sense.admits(sb, opt)
         {
             return Err(FuzzFailure::Cut(format!(
-                "post-cut safe bound {sb} exceeds exact optimum {opt}"
+                "post-cut {sense:?} safe bound {sb} contradicts exact optimum {opt}"
             )));
         }
     } else if let oracle::OracleOutcome::Optimal { values, objectives } =
@@ -932,10 +983,10 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
             }
         }
         if let (Some(sb), Some(opt)) = (&safe_bound_after, objectives.first())
-            && sb > opt
+            && !sense.admits(sb, opt)
         {
             return Err(FuzzFailure::Cut(format!(
-                "post-cut safe bound {sb} exceeds exact optimum {opt}"
+                "post-cut {sense:?} safe bound {sb} contradicts exact optimum {opt}"
             )));
         }
     }
@@ -1511,4 +1562,32 @@ pub fn curated_v3_milp_seeds() -> Vec<(&'static str, FuzzMilp)> {
             },
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{domain, problem::column};
+
+    #[test]
+    fn cut_bounds_are_checked_in_the_direction_of_the_objective() {
+        // The cut relaxation keeps a fractional optimum, so its bound stays strictly beyond 16.
+        let spec = super::FuzzMilp {
+            sense: super::FuzzSense::Maximize,
+            offset: 0,
+            columns: vec![
+                super::FuzzMilpCol {
+                    lower: 0,
+                    upper: 3,
+                    kind: column::Integrality::Integer,
+                };
+                3
+            ],
+            rows: vec![
+                super::canonical_row([(0, 7), (1, 5), (2, 3)], domain::Range::AtMost(16)),
+                super::canonical_row([(0, 2), (1, 5), (2, 6)], domain::Range::AtMost(13)),
+            ],
+            objectives: vec![vec![5, 7, 4]],
+        };
+        assert_eq!(super::verify_cut_spec(&spec), Ok(()));
+    }
 }

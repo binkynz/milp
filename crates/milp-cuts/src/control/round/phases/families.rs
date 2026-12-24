@@ -325,10 +325,14 @@ impl FamilyPass<'_, '_, '_> {
         let mut view = separator::SeparatorView::new(&env, self.bases.for_slot(slot))
             .with_tableau(self.tableau.as_mut());
         match sep.separate(&mut view, &mut pass_budget, sink, clock) {
-            Ok(outcome) => Some(FamilyRun {
-                starved: outcome.emitted_cuts == 0 && outcome.raw_work >= raw_budget,
-                outcome,
-            }),
+            Ok(mut outcome) => {
+                outcome.status = outcome.status.within_budget(outcome.raw_work, raw_budget);
+                Some(FamilyRun {
+                    starved: outcome.emitted_cuts == 0
+                        && outcome.status == separate::SeparationStatus::BudgetExhausted,
+                    outcome,
+                })
+            }
             Err(err) => {
                 out.error = Some(err);
                 None

@@ -282,13 +282,31 @@ impl<'a> SeparationEnv<'a> {
 }
 
 /// Execution completion status of a separator call.
+///
+/// Separators themselves report only [`SeparationStatus::Completed`] or
+/// [`SeparationStatus::Cancelled`]; whoever sized the pass tells a finished scan from a truncated
+/// one through [`SeparationStatus::within_budget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SeparationStatus {
-    /// Separator ran to normal completion or internal work budget exhaustion.
+    /// Separator returned without observing cancellation.
     Completed,
+    /// Separator spent its whole work budget, so finding nothing says nothing about the family.
+    BudgetExhausted,
     /// Separator halted cleanly upon observing cancellation.
     Cancelled,
+}
+
+impl SeparationStatus {
+    /// Refines [`SeparationStatus::Completed`] into [`SeparationStatus::BudgetExhausted`] when the
+    /// pass spent at least `budget`.
+    #[must_use]
+    pub const fn within_budget(self, work: u64, budget: u64) -> Self {
+        match self {
+            Self::Completed if work >= budget => Self::BudgetExhausted,
+            _ => self,
+        }
+    }
 }
 
 /// Inequalities, deterministic work charged, and status returned by a single separator pass.
@@ -596,7 +614,31 @@ mod tests {
     use milp_core::problem::{builder, constraint, objective};
     use milp_model::kernel::{cut, cut_proof as cp, structure};
 
-    use crate::exact;
+    use crate::{env, exact};
+
+    #[test]
+    fn only_completed_passes_that_spent_their_budget_are_exhausted() {
+        assert_eq!(
+            env::SeparationStatus::Completed.within_budget(7, 8),
+            env::SeparationStatus::Completed
+        );
+        assert_eq!(
+            env::SeparationStatus::Completed.within_budget(8, 8),
+            env::SeparationStatus::BudgetExhausted
+        );
+        assert_eq!(
+            env::SeparationStatus::Completed.within_budget(9, 8),
+            env::SeparationStatus::BudgetExhausted
+        );
+        assert_eq!(
+            env::SeparationStatus::Completed.within_budget(0, 0),
+            env::SeparationStatus::BudgetExhausted
+        );
+        assert_eq!(
+            env::SeparationStatus::Cancelled.within_budget(9, 8),
+            env::SeparationStatus::Cancelled
+        );
+    }
 
     #[test]
     fn finalize_repaired_scales_relaxed_column_premises_by_divisor() {

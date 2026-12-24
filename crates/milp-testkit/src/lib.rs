@@ -149,6 +149,95 @@ macro_rules! contract_suite {
     };
 }
 
+/// Default work-cap grid for [`sweep_budget_contract`]: a spent budget, expiry inside the first
+/// steps, chunk edges, and an effectively unlimited run whose doubling cannot saturate.
+pub const BUDGET_SWEEP: [u64; 12] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 512, 2_048, u64::MAX / 4];
+
+/// Checks that a budgeted component stays sound and prefix-deterministic at every cap in
+/// `budgets`, returning how many events the capped runs reproduced.
+///
+/// `run` executes the component from a fresh state under a stop cap, `verify_sound` asserts
+/// whatever must hold of a possibly partial result, and `prefix_events` lists the observable
+/// events of a run in order, each stamped with a cumulative work count by which it was fixed.
+/// Each cap `L` runs at `L` and `2L`, and both are compared with each other and with the run at
+/// the largest cap, so a component that drops its results on every expiry cannot agree with
+/// itself:
+///
+/// - no event is stamped past the cap of its run;
+/// - the events of the tighter run open those of the wider one, so a cap never fabricates or
+///   reorders one (such as blacklisting an input it did not finish examining);
+/// - every event of the wider run stamped within the tighter cap also occurs in the tighter run,
+///   so expiry never drops one.
+///
+/// Stamps may be upper bounds; loose stamps only weaken the last check. A component whose choices
+/// legitimately depend on the cap should return no events and rely on `verify_sound`.
+///
+/// # Panics
+///
+/// Panics when a check fails.
+#[must_use = "assert that events were compared, or the prefix checks were vacuous"]
+#[track_caller]
+pub fn sweep_budget_contract<Out, Event>(
+    budgets: &[u64],
+    mut run: impl FnMut(u64) -> Out,
+    mut verify_sound: impl FnMut(u64, &Out),
+    mut prefix_events: impl FnMut(&Out) -> Vec<(u64, Event)>,
+) -> usize
+where
+    Event: PartialEq + core::fmt::Debug,
+{
+    let mut observe = |cap: u64| {
+        let out = run(cap);
+        verify_sound(cap, &out);
+        let events = prefix_events(&out);
+        for (stamp, event) in &events {
+            assert!(
+                *stamp <= cap,
+                "event {event:?} stamped {stamp} past its cap {cap}"
+            );
+        }
+        (cap, events)
+    };
+    let Some(&largest) = budgets.iter().max() else {
+        return 0;
+    };
+    let reference = observe(largest);
+    let mut compared = 0_usize;
+    for &cap in budgets {
+        let tight = observe(cap);
+        let wide = observe(cap.saturating_mul(2));
+        assert_prefix(&tight, &wide);
+        assert_prefix(&tight, &reference);
+        if wide.0 <= largest {
+            assert_prefix(&wide, &reference);
+        }
+        compared = compared.saturating_add(tight.1.len());
+    }
+
+    compared
+}
+
+/// Asserts that the capped event log `tight` holds exactly the events `wide` fixed within its cap.
+#[track_caller]
+fn assert_prefix<Event: PartialEq + core::fmt::Debug>(
+    (cap, tight): &(u64, Vec<(u64, Event)>),
+    (wide_cap, wide): &(u64, Vec<(u64, Event)>),
+) {
+    for (idx, (_, event)) in tight.iter().enumerate() {
+        assert_eq!(
+            Some(event),
+            wide.get(idx).map(|(_, twin)| twin),
+            "event {idx} at cap {cap} is not reproduced at cap {wide_cap}"
+        );
+    }
+    for (stamp, event) in wide.iter().skip(tight.len()) {
+        assert!(
+            stamp > cap,
+            "event {event:?} fixed by work {stamp} was dropped at cap {cap}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -176,6 +265,98 @@ mod tests {
         if std::env::var("MILP_PROPTEST_PERSIST").as_deref() != Ok("1") {
             assert!(cfg.failure_persistence.is_none());
         }
+    }
+
+    /// Scans `items`, charging each its own cost, and reports every even item it finished.
+    fn scan_evens(items: &[u64], cap: u64) -> Vec<(u64, u64)> {
+        let mut work = 0_u64;
+        let mut found = Vec::new();
+        for &item in items {
+            work = work.saturating_add(item);
+            if work > cap {
+                break;
+            }
+            if item % 2 == 0 {
+                found.push((work, item));
+            }
+        }
+        found
+    }
+
+    const ITEMS: [u64; 8] = [2, 3, 4, 7, 6, 40, 9, 300];
+
+    #[test]
+    fn budget_sweep_accepts_a_prefix_deterministic_component() {
+        let mut runs = Vec::new();
+        let compared = crate::sweep_budget_contract(
+            &crate::BUDGET_SWEEP,
+            |cap| {
+                runs.push(cap);
+                scan_evens(&ITEMS, cap)
+            },
+            |_, found| assert!(found.iter().all(|(_, item)| item % 2 == 0)),
+            Clone::clone,
+        );
+        assert!(compared >= 5, "{compared}");
+        let doubled = crate::BUDGET_SWEEP
+            .into_iter()
+            .flat_map(|cap| [cap, cap * 2]);
+        assert!(
+            runs.into_iter()
+                .eq([u64::MAX / 4].into_iter().chain(doubled))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "was dropped at cap 4")]
+    fn budget_sweep_rejects_a_result_dropped_on_expiry() {
+        let _ = crate::sweep_budget_contract(
+            &[4, 1_000],
+            // Every expiry discards the finds, so the runs at 4 and 8 agree with each other.
+            |cap| {
+                let mut found = scan_evens(&ITEMS, cap);
+                if cap < ITEMS.into_iter().sum() {
+                    found.clear();
+                }
+                found
+            },
+            |_, _| {},
+            Clone::clone,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "event 0 at cap 4 is not reproduced at cap 8")]
+    fn budget_sweep_rejects_a_blacklist_entry_caused_by_expiry() {
+        let _ = crate::sweep_budget_contract(
+            &[4],
+            // Blacklists the first item it could not afford.
+            |cap| ITEMS.into_iter().find(|&item| item > cap),
+            |_, _| {},
+            |blacklisted| blacklisted.iter().map(|&item| (0, item)).collect(),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "stamped 9 past its cap 8")]
+    fn budget_sweep_rejects_an_overshooting_event() {
+        let _ = crate::sweep_budget_contract(
+            &[8],
+            |cap| cap + 1,
+            |_, _| {},
+            |&stamp| vec![(stamp, ())],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "unsound at 2")]
+    fn budget_sweep_checks_soundness_of_the_doubled_run() {
+        let _ = crate::sweep_budget_contract(
+            &[1],
+            |cap| cap,
+            |cap, _| assert_ne!(cap, 2, "unsound at {cap}"),
+            |_| Vec::<(u64, ())>::new(),
+        );
     }
 
     #[test]

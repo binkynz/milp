@@ -546,6 +546,7 @@ mod tests {
 
     use milp_core::problem::{self, builder, constraint, objective};
     use milp_core::{clock, domain};
+    use milp_exact::number;
     use milp_model::kernel::{cut, structure};
     use milp_model::lp_bridge::{basis, session};
     use milp_model::policy;
@@ -1602,5 +1603,164 @@ mod tests {
             Some(bounded_res.cuts.as_slice())
         );
         assert!(bounded_res.work < full_res.work);
+    }
+
+    // How a sweep cap limits one session pass, all in raw cut operations.
+    #[derive(Clone, Copy, Debug)]
+    enum CapKind {
+        // Stop frame derived from an outer limit, invisible to planning.
+        Stop,
+        // Enclosing budget frame that sizes the scan and inversion slices.
+        Frame,
+        // The pass's own budget, with no clock attached.
+        Pass,
+    }
+
+    // Two disjoint odd cycles over general integers whose rows leave every variable fractional,
+    // plus every feasible integer point.
+    fn odd_cycles_with_points() -> (problem::Problem, Vec<Vec<i64>>) {
+        let prob = milp_testkit::test_model! {
+            vars: {
+                x0: int(0, 3), x1: int(0, 3), x2: int(0, 3),
+                y0: int(0, 3), y1: int(0, 3), y2: int(0, 3),
+            },
+            rows: [
+                [(x0, 2), (x1, 2)] <= 5,
+                [(x1, 2), (x2, 2)] <= 5,
+                [(x0, 2), (x2, 2)] <= 5,
+                [(y0, 2), (y1, 2)] <= 3,
+                [(y1, 2), (y2, 2)] <= 3,
+                [(y0, 2), (y2, 2)] <= 3,
+            ],
+            obj: max [(x0, 1), (x1, 1), (x2, 1), (y0, 1), (y1, 1), (y2, 1)],
+        };
+        let points = (0..4_i64.pow(6))
+            .map(|code| (0..6_u32).map(|i| code / 4_i64.pow(i) % 4).collect())
+            .filter(|p: &Vec<i64>| {
+                p.chunks(3).zip([5, 3]).all(|(cycle, cap)| {
+                    let sum: i64 = cycle.iter().sum();
+                    cycle.iter().all(|skipped| 2 * (sum - skipped) <= cap)
+                })
+            })
+            .collect();
+        (prob, points)
+    }
+
+    #[test]
+    fn budget_sweep_keeps_every_cut_valid_and_every_slice_within_its_cap() {
+        let (prob, points) = odd_cycles_with_points();
+        assert!(!points.is_empty());
+        let st = structure::Structure::new();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).expect("lp");
+        let mut lp_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let session::LpOutcome::Optimal { primal, .. } = lp
+            .solve(session::LpRequest::from_policy(&lp_pol), None, &mut lp_clk)
+            .expect("solve")
+        else {
+            panic!("the relaxation is feasible and bounded");
+        };
+        let col_sides = exact::read_session_col_bound_sides(&prob, &lp);
+        let row_sides = exact::read_session_row_bound_sides(&prob, &lp);
+        let relaxation = separate::RelaxationState::new(&col_sides, &row_sides, &primal);
+        let mapping = gomory::TableauRowMapping::empty();
+
+        let mut pass = |kind: CapKind, cap: u64| {
+            let pass_budget = match kind {
+                CapKind::Pass => cap,
+                CapKind::Stop | CapKind::Frame => 100_000,
+            };
+            let env =
+                odd_cycle_env(&prob, &st, relaxation, settings::GomoryScope::Level).with_control(
+                    separate::PassControl::new(settings::CutSettings::default(), pass_budget, None),
+                );
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let rate = u64::from(clk.weights().rate(clock::CounterFamily::Cut)).max(1);
+            let limit = cap.saturating_mul(rate);
+            let mut frame = match kind {
+                CapKind::Stop => clk.push_stop_frame_sub_ticks(limit),
+                CapKind::Frame => clk.push_frame_sub_ticks(limit),
+                CapKind::Pass => clk.push_stop_frame_sub_ticks(u64::MAX),
+            };
+            let res =
+                gomory::separate_session_clocked(&mut lp, &mapping, &env, Some(frame.clock_mut()));
+            assert_eq!(
+                frame.clock_mut().family_count(clock::CounterFamily::Cut),
+                res.work,
+                "{kind:?} at {cap} hides work from the clock"
+            );
+            res
+        };
+
+        let full = pass(CapKind::Stop, u64::MAX / 4);
+        assert!(full.cuts.len() >= 4, "{}", full.cuts.len());
+        // Work by which each cut was finished. A spent pass budget returns right after the
+        // candidate in hand, so these stamps come from outside the stop-frame runs they judge. A
+        // frame expires once work reaches its cap, hence the extra op.
+        let mut finished = vec![0_u64; full.cuts.len()];
+        for cap in 1..=full.work {
+            let res = pass(CapKind::Pass, cap);
+            if let Some(stamp) = res
+                .cuts
+                .len()
+                .checked_sub(1)
+                .and_then(|i| finished.get_mut(i))
+            {
+                *stamp = (*stamp).max(res.work + 1);
+            }
+        }
+        assert!(
+            finished.is_sorted_by(|a, b| 0 < *a && a < b),
+            "{finished:?}"
+        );
+
+        // Longest uninterruptible charge: one `B^{-1}` row over the six rows, at two ops an entry.
+        let step = 2 * u64::try_from(row_sides.len()).expect("rows");
+        let per_cut = full.work / u64::try_from(full.cuts.len()).expect("cuts");
+        let verify = |cap: u64, slack: u64, res: &separate::SeparationResult| {
+            assert!(
+                res.work <= cap.saturating_add(slack),
+                "{} past {cap}",
+                res.work
+            );
+            assert!(full.cuts.starts_with(&res.cuts), "cap {cap}");
+            for cut in &res.cuts {
+                for point in &points {
+                    let activity = cut
+                        .terms()
+                        .iter()
+                        .map(|&(col, coeff)| {
+                            let value = point.get(col.slot()).copied().expect("coordinate");
+                            number::Rational::from(coeff) * number::Rational::from(value)
+                        })
+                        .fold(number::Rational::zero(), |sum, term| sum + term);
+                    assert!(
+                        activity <= number::Rational::from(cut.upper()),
+                        "cap {cap}: {cut:?} cuts off {point:?}"
+                    );
+                }
+            }
+        };
+
+        let compared = milp_testkit::sweep_budget_contract(
+            &milp_testkit::BUDGET_SWEEP,
+            |cap| pass(CapKind::Stop, cap),
+            |cap, res| verify(cap, step, res),
+            |res| finished.iter().copied().zip(res.cuts.clone()).collect(),
+        );
+        assert!(compared > full.cuts.len(), "{compared}");
+        // Budget frames and pass budgets size the slices, so only soundness carries across caps. A
+        // spent pass budget still finishes the candidate in hand.
+        for (kind, slack) in [(CapKind::Frame, step), (CapKind::Pass, step + per_cut)] {
+            let compared = milp_testkit::sweep_budget_contract(
+                &milp_testkit::BUDGET_SWEEP,
+                |cap| pass(kind, cap),
+                |cap, res| verify(cap, slack, res),
+                |_| Vec::<(u64, ())>::new(),
+            );
+            assert_eq!(compared, 0);
+        }
     }
 }

@@ -83,3 +83,17 @@ path = "fuzz_targets/anytime_contract.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "lp_partial_budget"
+path = "fuzz_targets/lp_partial_budget.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cut_pool_ops"
+path = "fuzz_targets/cut_pool_ops.rs"
+test = false
+doc = false
+bench = false
