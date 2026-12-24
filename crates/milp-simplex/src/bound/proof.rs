@@ -26,12 +26,20 @@ use crate::{scale, session, slot, state};
 pub(crate) struct Proof {
     scratch: Option<Evaluated>,
     leaving_scratch: Mutex<Option<Evaluated>>,
-    // What the scratch's last bound was proved against; None once the rows it used changed.
-    current: Option<certificate::Binding>,
+    // None once the rows the scratch's last bound used changed.
+    current: Option<Current>,
     optimum: Optimum,
     vertex: vertex::Vertex,
     // What the bounds counted so far measured beyond the counters: the corrections tried.
     tallied: counter_diag::Diagnostics,
+}
+
+// What the scratch's last bound was proved against, and the cutoff the last solve ended on by
+// exceeding it with that bound.
+#[derive(Clone, Copy, Debug)]
+struct Current {
+    binding: certificate::Binding,
+    cutoff: Option<i64>,
 }
 
 // The exact bound of the optimum the last solve ended on. It is evaluated on the first request,
@@ -86,6 +94,9 @@ impl Proof {
 
     pub(crate) fn forget(&mut self, counters: &mut counter::Counters) {
         self.optimum.forget(counters, &mut self.tallied);
+        if let Some(current) = &mut self.current {
+            current.cutoff = None;
+        }
     }
 
     // The row set changed: the last bound `current` evaluated may lean on a row now deactivated,
@@ -212,7 +223,10 @@ impl Proof {
             .scratch
             .get_or_insert_with(|| Evaluated::new(model.rows(), model.columns()));
         let reading = scratch.evaluate_with_budget(model, scaling, state, correction, budget)?;
-        self.current = Some(binding);
+        self.current = Some(Current {
+            binding,
+            cutoff: None,
+        });
         let effort = scratch.effort();
         counters.passed_bound(model.pass());
         counters.corrected(effort);
@@ -221,6 +235,52 @@ impl Proof {
         counters.read(reading);
         self.tallied.read(reading);
         Ok(reading.value())
+    }
+
+    // The bound `current` gives, where it exceeds `cutoff` and so ends the solve; the multipliers
+    // behind it stay in the scratch for `cutoff`.
+    pub(crate) fn exceeding_with_clock(
+        &mut self,
+        cutoff: i64,
+        (model, scaling): (&model::Model, &scale::Scaling),
+        state: &state::State,
+        binding: certificate::Binding,
+        counters: &mut counter::Counters,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<bound::Safe>, session::InvariantError> {
+        let value = self
+            .current_with_clock(
+                (model, scaling),
+                state,
+                binding,
+                counters,
+                evaluation::CorrectionPolicy::Allow,
+                clock,
+            )?
+            .filter(|value| value.exceeds(cutoff));
+        if value.is_some() {
+            self.current = Some(Current {
+                binding,
+                cutoff: Some(cutoff),
+            });
+        }
+        Ok(value.map(|value| bound::Safe::new(value, binding)))
+    }
+
+    // The certificate of the cutoff the last solve ended on, while `binding` stands and unless the
+    // bound was corrected, whose multipliers are not dyadic.
+    pub(crate) fn cutoff(
+        &self,
+        state: &state::State,
+        binding: certificate::Binding,
+    ) -> Option<certificate::Cutoff> {
+        let cutoff = self.current?.cutoff?;
+        let evaluated = self.last(binding)?;
+        Some(certificate::Cutoff::new(
+            evaluated.listed()?.to_vec(),
+            (state.costs().objective(), cutoff),
+            bound::Safe::new(evaluated.bound()?, binding),
+        ))
     }
 
     // The bound from the current y under the true costs, as `current` gives it, on scratch of
@@ -260,21 +320,25 @@ impl Proof {
     pub(crate) fn last(&self, binding: certificate::Binding) -> Option<&Evaluated> {
         self.scratch
             .as_ref()
-            .filter(|_| self.current == Some(binding))
+            .filter(|_| self.bound_to() == Some(binding))
+    }
+
+    fn bound_to(&self) -> Option<certificate::Binding> {
+        self.current.map(|current| current.binding)
     }
 
     // The corrected multipliers behind the last bound `current` evaluated, while it gave one.
     pub(crate) fn current_correction(
         &self,
     ) -> Option<(certificate::Binding, &correction::Correction)> {
-        self.current
+        self.bound_to()
             .zip(self.scratch.as_ref().and_then(Evaluated::correction))
     }
 
     // The wide pass's multipliers behind that same bound, where its multipliers leave 384 bits or
     // its value was floored, the list then proving the exact value above the floored bound.
     pub(crate) fn current_widened(&self) -> Option<(certificate::Binding, &listing::Widened)> {
-        self.current
+        self.bound_to()
             .zip(self.scratch.as_ref().and_then(Evaluated::widened))
     }
 
@@ -283,7 +347,7 @@ impl Proof {
     pub(crate) fn current_multipliers(
         &self,
     ) -> Option<(certificate::Binding, &[(row::Id, bound::Multiplier)])> {
-        self.current
+        self.bound_to()
             .zip(self.scratch.as_ref().and_then(Evaluated::listed))
     }
 

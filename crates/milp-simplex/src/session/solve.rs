@@ -41,6 +41,21 @@ impl super::Session {
         )?)
     }
 
+    /// Confirms `cutoff`'s state binding and re-verifies its exact cutoff proof against the
+    /// engine's current boxes, objective, and rows.
+    ///
+    /// Fails with [`cert::ConfirmationError::Stale`] if `cutoff` is no longer bound to this
+    /// engine's current state.
+    pub fn verify_cutoff(&self, cutoff: &cert::Cutoff) -> Result<bool, cert::ConfirmationError> {
+        self.confirm(cutoff.binding())?;
+
+        Ok(proof::Verification::cutoff(
+            self.model(),
+            &self.body.state,
+            cutoff,
+        )?)
+    }
+
     /// Solves the active LP under `request` (pivot budget, optional exact cutoff, and unsolved
     /// bound policy).
     ///
@@ -348,6 +363,22 @@ impl super::Session {
     /// or held retry bound won, or rows were deactivated/reactivated since).
     pub fn multipliers(&self) -> Option<(cert::Binding, &[(row::Id, bound::Multiplier)])> {
         self.proofs.proof.current_multipliers()
+    }
+
+    /// Returns the exact dual proof behind the last solve's [`solve::Outcome::Cutoff`].
+    ///
+    /// Copied on demand from the multipliers the solve already verified, charging no work. Returns
+    /// `None` if the last solve ended otherwise, if the engine no longer stands at its boxes,
+    /// objective, and rows, if a hold was resumed since, or if the bound needed a free-column
+    /// correction, whose multipliers are not dyadic (use
+    /// [`Session::correction`](crate::session::Session::correction)).
+    pub fn cutoff_certificate(&self) -> Option<cert::Cutoff> {
+        // A race paused past its simplex arm's cutoff has not ended on it yet.
+        if self.history.continuation == driver::Continuation::Continuing {
+            return None;
+        }
+
+        self.proofs.proof.cutoff(&self.body.state, self.binding())
     }
 
     /// Returns the 384-bit corrected multipliers behind the most recent stopped-solve bound,

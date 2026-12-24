@@ -1,5 +1,5 @@
-//! Exact certificates for LP infeasibility, unbounded rays, reduced costs, and primal-dual
-//! optimality.
+//! Exact certificates for LP infeasibility, objective cutoffs, unbounded rays, reduced costs, and
+//! primal-dual optimality.
 //!
 //! All certificates are bound to an exact engine trail [`Binding`] and verified in exact
 //! integer/dyadic arithmetic under [`clock::DummyClockGuard`] so certificate checks never consume
@@ -86,9 +86,71 @@ impl PartialEq for Farkas {
 
 impl Eq for Farkas {}
 
+/// An exact dual proof that every point of the active LP costs strictly more than
+/// [`Cutoff::cutoff`].
+///
+/// With `y` the [`Cutoff::multipliers`] and `r = c − Aᵀ y` over the active minimization objective
+/// `c`, weak duality gives `c·x ≥ Σ_i min(y_i L_i, y_i U_i) + Σ_j min(r_j l_j, r_j u_j)` over the
+/// row ranges `[L, U]` and column boxes `[l, u]` of [`Cutoff::binding`]. That sum is
+/// [`Cutoff::safe_bound`] exactly, and no term of it rests on a steering side. Equivalently, `y`
+/// with `−1` on the row `c·x ≤ cutoff` is a [`Farkas`] proof of margin `safe_bound − cutoff`.
+///
+/// Has no public constructor; obtain one from
+/// [`crate::session::Session::cutoff_certificate`] and re-prove it with
+/// [`crate::session::Session::verify_cutoff`].
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cutoff {
+    multipliers: Vec<(row::Id, bound::Multiplier)>,
+    objective: model::objective::Id,
+    cutoff: i64,
+    safe_bound: bound::Safe,
+}
+
+impl Cutoff {
+    pub(crate) fn new(
+        multipliers: Vec<(row::Id, bound::Multiplier)>,
+        (objective, cutoff): (model::objective::Id, i64),
+        safe_bound: bound::Safe,
+    ) -> Cutoff {
+        Cutoff {
+            multipliers,
+            objective,
+            cutoff,
+            safe_bound,
+        }
+    }
+
+    /// Returns the non-zero dyadic row multipliers `(row, multiplier)` in ascending row order;
+    /// empty when the column boxes alone prove the cutoff.
+    pub fn multipliers(&self) -> &[(row::Id, bound::Multiplier)] {
+        &self.multipliers
+    }
+
+    /// Returns the minimization objective the proof bounds.
+    pub fn objective(&self) -> model::objective::Id {
+        self.objective
+    }
+
+    /// Returns the requested cutoff that [`Cutoff::safe_bound`] strictly exceeds.
+    pub fn cutoff(&self) -> i64 {
+        self.cutoff
+    }
+
+    /// Returns the exact lower bound proved by [`Cutoff::multipliers`].
+    pub fn safe_bound(&self) -> bound::Safe {
+        self.safe_bound
+    }
+
+    /// Returns the state [`Binding`] (boxes and row set) against which this certificate was proved.
+    pub fn binding(&self) -> Binding {
+        self.safe_bound.binding()
+    }
+}
+
 /// Identifies the exact box state and row set against which a proof was verified.
 ///
-/// Carried by every [`bound::Safe`], [`Reduced`], [`Farkas`], [`PrimalDual`],
+/// Carried by every [`bound::Safe`], [`Reduced`], [`Farkas`], [`Cutoff`], [`PrimalDual`],
 /// [`crate::bound::deferred::Deferred`], and multiplier list. Pass to
 /// [`crate::session::Session::confirm`] to verify that the session still stands at the same boxes
 /// and row set.

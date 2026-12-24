@@ -133,7 +133,7 @@ pub enum Outcome<'e> {
     /// The active LP is proven infeasible by an exact [`certificate::Farkas`] certificate.
     Infeasible(certificate::Farkas),
     /// The exact safe dual bound proved the active LP's objective strictly exceeds the requested
-    /// [`Request::cutoff`].
+    /// [`Request::cutoff`]; [`session::Session::cutoff_certificate`] returns its dual proof.
     Cutoff(bound::Safe),
     /// The solve stopped before proving optimality, infeasibility, or cutoff.
     Unsolved(Unsolved),

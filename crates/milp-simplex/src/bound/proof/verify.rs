@@ -1,4 +1,4 @@
-//! Independent exact re-verification of Farkas and primal-dual certificates.
+//! Independent exact re-verification of Farkas, cutoff and primal-dual certificates.
 
 use std::cmp::Ordering;
 
@@ -11,10 +11,7 @@ use crate::model::{self, row};
 use crate::{scale, session, slot, state};
 
 impl super::Verification {
-    // Whether Σ_i min(V_i L_i, V_i U_i) − Σ_j max(g_j l_j, g_j u_j) > 0 with g = Aᵀ V exactly. A
-    // certificate that leans on a deactivated row proves nothing about the active rows, and one
-    // whose g_j ≠ 0 picks a side of its column that steers in force over these boxes proves nothing
-    // at all: that side is −∞.
+    // Whether Σ_i min(V_i L_i, V_i U_i) − Σ_j max(g_j l_j, g_j u_j) > 0 with g = Aᵀ V exactly.
     pub(crate) fn farkas_guarded(
         model: &model::Model,
         state: &state::State,
@@ -30,24 +27,54 @@ impl super::Verification {
         state: &state::State,
         multipliers: &[(row::Id, bound::Multiplier)],
     ) -> Result<bool, session::InvariantError> {
+        let margin = super::Verification::weak_duality(model, state, multipliers, &[])?;
+        Ok(margin.is_some_and(|margin| margin.sign() == Ordering::Greater))
+    }
+
+    // Whether the multipliers of `cert` prove exactly the bound it states over the active
+    // objective, and that bound exceeds its cutoff.
+    pub(crate) fn cutoff(
+        model: &model::Model,
+        state: &state::State,
+        cert: &certificate::Cutoff,
+    ) -> Result<bool, session::InvariantError> {
+        if cert.objective() != state.costs().objective() {
+            return Ok(false);
+        }
+        let objective = crate::bound::active_objective(model, state)?;
+        let proved =
+            super::Verification::weak_duality(model, state, cert.multipliers(), objective)?;
+        Ok(proved.is_some_and(|proved| {
+            proved.exceeds(cert.cutoff()) && same_exact_value(proved, cert.safe_bound().value())
+        }))
+    }
+
+    // Σ_i min(y_i L_i, y_i U_i) + Σ_j min(r_j l_j, r_j u_j) with r = c − Aᵀ y exactly, after the
+    // multipliers that pick a steering side of their row are zeroed. Multipliers that lean on a
+    // deactivated row prove nothing about the active rows, and where r_j ≠ 0 picks a side of its
+    // column that steers in force over these boxes they prove nothing at all: that side is −∞.
+    fn weak_duality(
+        model: &model::Model,
+        state: &state::State,
+        multipliers: &[(row::Id, bound::Multiplier)],
+        objective: &[(slot::Var, i64)],
+    ) -> Result<Option<value::Value>, session::InvariantError> {
         if multipliers
             .iter()
             .any(|&(row, _)| state.rows().deactivated(slot::Row::from(row)))
         {
-            return Ok(false);
+            return Ok(None);
         }
 
         let mut listed = multiplier::Multipliers::from_listed(model.rows(), multipliers)?;
         listed.clamp(model)?;
-        let margin = evaluation::Evaluation::new(model.rows(), model.columns()).evaluate(
+        let reading = evaluation::Evaluation::new(model.rows(), model.columns()).evaluate(
             &listed,
             model,
             state.domain().boxes(),
-            &[],
+            objective,
         );
-        Ok(margin
-            .value()
-            .is_some_and(|margin| margin.sign() == Ordering::Greater))
+        Ok(reading.value())
     }
 
     // Re-verifies exact weak duality from `cert`'s dyadic row multipliers against `model`,

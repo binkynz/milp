@@ -1,0 +1,14 @@
+error[E0624]: associated function `new` is private
+ --> tests/ui/cutoff_private_constructor.rs:6:47
+  |
+6 |       let _cutoff: cert::Cutoff = cert::Cutoff::new(Vec::new(), (todo!(), 0), todo!());
+  |                                                 ^^^ private associated function
+  |
+ ::: src/cert.rs
+  |
+  | /     pub(crate) fn new(
+  | |         multipliers: Vec<(row::Id, bound::Multiplier)>,
+  | |         (objective, cutoff): (model::objective::Id, i64),
+  | |         safe_bound: bound::Safe,
+  | |     ) -> Cutoff {
+  | |_______________- private associated function defined here

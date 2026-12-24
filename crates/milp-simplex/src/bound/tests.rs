@@ -10,6 +10,8 @@ use milp_exact::{integer, value, vast};
 use crate::model::{builder, column, row, term};
 use crate::{policy, session, solve};
 
+mod cutoff;
+
 // w + x0 with 3w + x0 = 0 and w open both ways, whose multiplier 1/3 only the correction reaches.
 fn torn() -> session::Session {
     let mut b = builder::Builder::new();

@@ -229,19 +229,16 @@ fn step_engine<E: engine::SimplexEngine>(
             let Some(cutoff) = cutoff else {
                 return Ok(Step::Continue);
             };
-            match proof.current_with_clock(
-                (ctx.model, ctx.scaling),
-                ctx.state,
-                binding,
-                ctx.counters,
-                evaluation::CorrectionPolicy::Allow,
-                ctx.clock,
-            )? {
-                Some(value) if value.exceeds(cutoff) => {
-                    Step::Cutoff(bound::Safe::new(value, binding))
-                }
-                _ => Step::Continue,
-            }
+            proof
+                .exceeding_with_clock(
+                    cutoff,
+                    (ctx.model, ctx.scaling),
+                    ctx.state,
+                    binding,
+                    ctx.counters,
+                    ctx.clock,
+                )?
+                .map_or(Step::Continue, Step::Cutoff)
         }
         iteration::Exit::Ray {
             position,

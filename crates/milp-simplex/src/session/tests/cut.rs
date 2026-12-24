@@ -541,6 +541,20 @@ fn a_chunked_solve_with_a_cutoff_ends_as_one_solve() {
     }
 }
 
+// A paused race keeps the session `Continuing` past the cutoff its simplex arm met.
+#[test]
+fn a_solve_still_to_continue_has_no_cutoff_certificate_yet() {
+    let mut engine = engine();
+    let cutoff = (optimum() * 0.9).floor() as i64;
+    let outcome = engine.solve(chunk(u32::MAX, Some(cutoff))).unwrap();
+    assert!(matches!(outcome, solve::Outcome::Cutoff(_)));
+
+    engine.history.continuation = driver::Continuation::Continuing;
+    assert_eq!(engine.cutoff_certificate(), None);
+    engine.history.continuation = driver::Continuation::Fresh;
+    assert!(engine.cutoff_certificate().is_some());
+}
+
 // A cutoff first asked for by a later chunk still ends the solve, on a bound past it and before
 // the single call's optimum.
 #[test]

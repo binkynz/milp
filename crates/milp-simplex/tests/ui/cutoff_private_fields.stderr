@@ -1,0 +1,13 @@
+error[E0451]: fields `multipliers`, `objective`, `cutoff` and `safe_bound` of struct `milp_simplex::cert::Cutoff` are private
+  --> tests/ui/cutoff_private_fields.rs:7:9
+   |
+ 6 |     let _cutoff = cert::Cutoff {
+   |                   ------------ in this type
+ 7 |         multipliers: Vec::new(),
+   |         ^^^^^^^^^^^ private field
+ 8 |         objective: todo!(),
+   |         ^^^^^^^^^ private field
+ 9 |         cutoff: 0,
+   |         ^^^^^^ private field
+10 |         safe_bound: todo!(),
+   |         ^^^^^^^^^^ private field

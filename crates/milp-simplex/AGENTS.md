@@ -4,9 +4,10 @@ Local invariants for the pure-`i64` simplex LP engine (see root [AGENTS.md](../.
 
 - **Dependency ceiling:** Depend only on `milp-exact` (default) and `milp-core` (default). Never
   introduce `num-bigint`, `num-rational`, or `milp-format` dependencies.
-- **Unforgeable proof tokens:** Construct `Farkas`, `Ray`, `Reduced`, `PrimalDual`, and `Binding`
-  only through private checked constructors in `src/cert.rs` (and `Safe` in `src/bound.rs`). Never
-  bypass verification or wrap them in redundant outer proof structs downstream.
+- **Unforgeable proof tokens:** Construct `Farkas`, `Cutoff`, `Ray`, `Reduced`, `PrimalDual`, and
+  `Binding` only through private checked constructors in `src/cert.rs` (and `Safe` in
+  `src/bound.rs`). Never bypass verification or wrap them in redundant outer proof structs
+  downstream.
 - **Deterministic IEEE 754 order:** Preserve exact accumulation order in pricing, residual, and
   factor-solve kernels; break ties by `f64::total_cmp` then canonical index. Never rely on
   non-associative re-ordering or unordered iteration.
