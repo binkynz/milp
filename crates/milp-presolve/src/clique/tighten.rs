@@ -224,10 +224,10 @@ pub(super) fn tighten_with_cliques(
                     false
                 }
             } else if upper_redundant && row_upper.is_some() {
-                if let Some(r_mut) = ws.form.rows.get_mut(r_idx)
-                    && r_mut.live
+                if ws.form.rows.get(r_idx).is_some_and(|r| r.live)
+                    && let Some(sides) = ws.form.row_sides_mut(r_idx)
                 {
-                    r_mut.upper = None;
+                    *sides.upper = None;
                     ws.mark_row_dirty(r_idx);
                     true
                 } else {
@@ -235,10 +235,10 @@ pub(super) fn tighten_with_cliques(
                 }
             } else if lower_redundant
                 && row_lower.is_some()
-                && let Some(r_mut) = ws.form.rows.get_mut(r_idx)
-                && r_mut.live
+                && ws.form.rows.get(r_idx).is_some_and(|r| r.live)
+                && let Some(sides) = ws.form.row_sides_mut(r_idx)
             {
-                r_mut.lower = None;
+                *sides.lower = None;
                 ws.mark_row_dirty(r_idx);
                 true
             } else {

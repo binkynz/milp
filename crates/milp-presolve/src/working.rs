@@ -16,8 +16,10 @@ use milp_core::{domain, problem};
 
 mod build;
 pub(crate) mod edit;
+mod revision;
 mod rows;
 mod state;
+pub use self::revision::{InputMask, RevisionStamp, Tracked};
 pub use self::rows::canonicalize_terms;
 pub use self::state::{
     CliqueGuardSet, ColumnStore, DirtyQueues, FormulationStore, IncidenceIndex, ReductionLog,

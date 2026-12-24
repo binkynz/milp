@@ -16,6 +16,8 @@ pub(super) fn clone_working(ws: &working::Working) -> working::Working {
     }
 }
 
+/// Whether live row `row` alone admits no point: its activity range misses its sides, or its
+/// integer coefficients share a divisor no value between its sides has.
 pub(super) fn row_directly_infeasible(ws: &working::Working, row: record::RowRef) -> bool {
     let row_idx = match row {
         record::RowRef::Original(orig_id) => {
@@ -36,6 +38,17 @@ pub(super) fn row_directly_infeasible(ws: &working::Working, row: record::RowRef
     }
     math::Span::over(&rw.terms, &ws.cols.boxes, &ws.cols.opens)
         .is_some_and(|span| span.is_infeasible(rw.lower, rw.upper))
+        || matches!(
+            math::RowMath::scale_row(
+                &rw.terms,
+                rw.lower,
+                rw.upper,
+                &ws.cols.boxes,
+                &ws.cols.opens,
+                &ws.cols.kinds,
+            ),
+            math::ScaleResult::Infeasible
+        )
 }
 
 pub(super) fn has_unfolded_live_row(ws: &working::Working, clock: &mut clock::DetClock) -> bool {

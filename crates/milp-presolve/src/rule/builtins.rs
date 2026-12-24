@@ -65,6 +65,9 @@ pub(super) static PROBING_RULE: ProbingRule = ProbingRule;
 pub(super) static IMPLICATION_SCC_RULE: ImplicationSccRule = ImplicationSccRule;
 pub(super) static TRIVIAL_COMPONENTS_RULE: TrivialComponentsRule = TrivialComponentsRule;
 
+/// Everything a pass can read from the linear rows alone.
+const LINEAR: working::InputMask = working::InputMask::ROWS.union(working::InputMask::COEFFS);
+
 #[derive(Clone, Copy)]
 struct WorkingSnapshot {
     counts: record::Counts,
@@ -154,6 +157,10 @@ impl PresolveRule for CleanRule {
         super::CostClass::Cheap
     }
 
+    fn input_mask(&self) -> working::InputMask {
+        working::InputMask::MODEL
+    }
+
     fn run(
         &self,
         working: &mut working::Working,
@@ -182,6 +189,10 @@ impl PresolveRule for IndicatorRule {
 
     fn cost_class(&self) -> super::CostClass {
         super::CostClass::Medium
+    }
+
+    fn input_mask(&self) -> working::InputMask {
+        working::InputMask::MODEL
     }
 
     fn run(
@@ -216,6 +227,12 @@ impl PresolveRule for TightenCoeffRule {
         super::CostClass::Cheap
     }
 
+    fn input_mask(&self) -> working::InputMask {
+        LINEAR
+            .union(working::InputMask::BOUNDS)
+            .union(working::InputMask::COLS)
+    }
+
     fn run(
         &self,
         working: &mut working::Working,
@@ -235,6 +252,10 @@ impl PresolveRule for ParallelRowsRule {
 
     fn cost_class(&self) -> super::CostClass {
         super::CostClass::Medium
+    }
+
+    fn input_mask(&self) -> working::InputMask {
+        LINEAR
     }
 
     fn run(
@@ -258,6 +279,10 @@ impl PresolveRule for SubstEqRule {
 
     fn cost_class(&self) -> super::CostClass {
         super::CostClass::Medium
+    }
+
+    fn input_mask(&self) -> working::InputMask {
+        working::InputMask::MODEL
     }
 
     fn run(
@@ -288,6 +313,16 @@ impl PresolveRule for ParallelColsRule {
         super::CostClass::Medium
     }
 
+    fn input_mask(&self) -> working::InputMask {
+        // Liveness and coefficients, but never the sides of a row.
+        working::InputMask::COEFFS
+            .union(working::InputMask::COLS)
+            .union(working::InputMask::BOUNDS)
+            .union(working::InputMask::INDICATORS)
+            .union(working::InputMask::CARDINALITIES)
+            .union(working::InputMask::OBJECTIVE)
+    }
+
     fn run(
         &self,
         working: &mut working::Working,
@@ -312,6 +347,10 @@ impl PresolveRule for DualFixRule {
 
     fn cost_class(&self) -> super::CostClass {
         super::CostClass::Cheap
+    }
+
+    fn input_mask(&self) -> working::InputMask {
+        working::InputMask::MODEL
     }
 
     fn run(
@@ -342,6 +381,10 @@ impl PresolveRule for CliqueRule {
         super::CostClass::Expensive
     }
 
+    fn input_mask(&self) -> working::InputMask {
+        working::InputMask::ALL
+    }
+
     fn run(
         &self,
         working: &mut working::Working,
@@ -368,6 +411,10 @@ impl PresolveRule for LinkGubsRule {
 
     fn cost_class(&self) -> super::CostClass {
         super::CostClass::Expensive
+    }
+
+    fn input_mask(&self) -> working::InputMask {
+        working::InputMask::ALL
     }
 
     fn run(
@@ -399,6 +446,10 @@ impl PresolveRule for ProbingRule {
 
     fn cost_class(&self) -> super::CostClass {
         super::CostClass::Expensive
+    }
+
+    fn input_mask(&self) -> working::InputMask {
+        working::InputMask::MODEL
     }
 
     fn run(
@@ -436,6 +487,10 @@ impl PresolveRule for ImplicationSccRule {
         super::CostClass::Expensive
     }
 
+    fn input_mask(&self) -> working::InputMask {
+        working::InputMask::MODEL
+    }
+
     fn run(
         &self,
         working: &mut working::Working,
@@ -464,6 +519,10 @@ impl PresolveRule for TrivialComponentsRule {
 
     fn cost_class(&self) -> super::CostClass {
         super::CostClass::Medium
+    }
+
+    fn input_mask(&self) -> working::InputMask {
+        working::InputMask::MODEL
     }
 
     fn run(
@@ -505,7 +564,7 @@ pub(super) fn run_structure_phase(
     ctx: &mut super::RuleContext<'_>,
     ablation: &ablation::AblationOverrides,
     round_and_effort: (usize, u32),
-    probing_gate: &mut super::super::PassGate,
+    gates: &mut super::PassGates,
     clock: &mut clock::DetClock,
 ) -> Result<(bool, Option<record::Contradiction>), record::PresolveError> {
     let (round_idx, effort) = round_and_effort;
@@ -538,27 +597,22 @@ pub(super) fn run_structure_phase(
     let mut rerun_fast = false;
     if ctx.policy.strengthen.is_on() && !clock.is_frame_expired() {
         let probe_cap = super::super::presolve_pass_sub_ticks(clique_nnz, 4, effort);
-        if probing_gate.should_run(round_idx, super::super::ws_revision(ws))
-            && let Some(status) = registry.run_step(
-                ablation::PresolveRuleId::Probing,
-                ws,
-                ctx,
-                ablation,
-                probe_cap,
-                clock,
-            )?
-        {
-            match status {
-                super::RuleStatus::Completed { progressed } => {
-                    rerun_fast |= progressed;
-                    probing_gate.record(
-                        super::super::PassYield::from_progress(progressed),
-                        super::super::ws_revision(ws),
-                    );
-                }
-                super::RuleStatus::Stopped => {}
-                super::RuleStatus::Infeasible(c) => return Ok((false, Some(c))),
-            }
+        let probe = super::GatedPass {
+            ablation,
+            round_idx,
+            cap: probe_cap,
+        };
+        match registry.run_gated_step(
+            ablation::PresolveRuleId::Probing,
+            ws,
+            ctx,
+            gates,
+            probe,
+            clock,
+        )? {
+            Some(super::RuleStatus::Completed { progressed }) => rerun_fast |= progressed,
+            Some(super::RuleStatus::Infeasible(c)) => return Ok((false, Some(c))),
+            Some(super::RuleStatus::Stopped) | None => {}
         }
         if !clock::CancelToken::any_cancelled(ctx.cancel) && !clock.is_frame_expired() {
             let scc_cap = super::super::presolve_pass_sub_ticks(clique_nnz, 3, effort);

@@ -628,7 +628,8 @@ pub(super) fn is_same_contradiction_column(
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{clock, domain, problem};
+    use milp_core::{clock, domain, problem, space};
+    use milp_model::policy;
 
     use crate::{record, replay};
 
@@ -1750,7 +1751,7 @@ mod tests {
             Some(big_m),
             &mut clk
         ));
-        assert_eq!(ws.cols.boxes, ws_before_cols);
+        assert_eq!(*ws.cols.boxes, *ws_before_cols);
         assert_eq!(snap_rows(&ws), ws_before_rows);
 
         let cover_wrong = record::Contradiction::DisjunctiveCover {
@@ -1778,7 +1779,7 @@ mod tests {
             Some(big_m),
             &mut clk
         ));
-        assert_eq!(ws.cols.boxes, ws_before_cols);
+        assert_eq!(*ws.cols.boxes, *ws_before_cols);
         assert_eq!(snap_rows(&ws), ws_before_rows);
     }
 
@@ -1927,5 +1928,87 @@ mod tests {
             Some(big_m),
             &mut clk
         ));
+    }
+
+    /// Presolve folds the first row far enough to scale the second, whose coefficients share a
+    /// divisor its side does not. Replay reaches a column conflict on that same row first, so the
+    /// row witness must be confirmed from the row itself.
+    #[test]
+    fn indivisible_equality_confirms_row_witness_before_an_earlier_row_folds() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(-3, 1).unwrap();
+        let x1 = b.add_integer(0, 1).unwrap();
+        b.add_continuous(0, 2).unwrap();
+        let x3 = b.add_integer(-1, 3).unwrap();
+        b.add_linear_domain(vec![(x3, -10), (x0, 1)], domain::Range::Equal(7), origin(0))
+            .unwrap();
+        let r1 = b
+            .add_linear_domain(vec![(x1, 8), (x0, -8)], domain::Range::Equal(1), origin(1))
+            .unwrap();
+        b.objective(Vec::new()).unwrap();
+        let prob = b.build().unwrap();
+
+        let outcome = crate::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut test_clock(),
+        )
+        .unwrap();
+        let record::Outcome::Infeasible {
+            contradiction,
+            records,
+            ..
+        } = outcome
+        else {
+            panic!("indivisible equality must be infeasible");
+        };
+        assert!(matches!(
+            contradiction,
+            record::Contradiction::Row { row: record::RowRef::Original(id), .. } if id == r1
+        ));
+        assert!(
+            records
+                .iter()
+                .any(|r| matches!(r, record::Record::ColumnFixed { column, .. } if *column == x3))
+        );
+        let report =
+            replay::verify_replay(&prob, &records, Some(&contradiction), &mut test_clock())
+                .unwrap();
+        assert!(report.contradiction_confirmed);
+    }
+
+    /// The divisibility argument needs integer columns and an indivisible side: a continuous
+    /// column or a divisible side leaves the row satisfiable, so no witness on it is confirmed.
+    #[test]
+    fn row_witness_is_rejected_when_divisibility_proves_nothing() {
+        for (continuous, rhs) in [(true, 1), (false, 8)] {
+            let mut b = problem::builder::Builder::new();
+            let x = b.add_integer(-3, 3).unwrap();
+            let y = if continuous {
+                b.add_continuous(-3, 3).unwrap()
+            } else {
+                b.add_integer(-3, 3).unwrap()
+            };
+            let row = b
+                .add_linear_domain(vec![(x, 8), (y, -8)], domain::Range::Equal(rhs), origin(0))
+                .unwrap();
+            b.objective(vec![(x, 1)]).unwrap();
+            let prob = b.build().unwrap();
+            let witness = record::Contradiction::Row {
+                row: record::RowRef::Original(row),
+                least: 0,
+                most: 0,
+            };
+            assert!(
+                matches!(
+                    replay::verify_replay(&prob, &[], Some(&witness), &mut test_clock()),
+                    Err(replay::ReplayError::UnconfirmedContradiction(_))
+                ),
+                "continuous={continuous} rhs={rhs}"
+            );
+        }
     }
 }

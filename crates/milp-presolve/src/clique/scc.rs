@@ -14,7 +14,7 @@ use crate::{record, working};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SettledRevision {
     implications: u64,
-    model: usize,
+    model: working::RevisionStamp,
     allow_equivalences: bool,
 }
 
@@ -26,7 +26,7 @@ impl SettledRevision {
     ) -> Self {
         Self {
             implications: implications.revision(),
-            model: crate::ws_revision(ws),
+            model: ws.input_revisions(),
             allow_equivalences: !matches!(acceptance, space::Acceptance::Refusing),
         }
     }

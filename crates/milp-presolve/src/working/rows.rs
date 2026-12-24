@@ -181,12 +181,12 @@ impl working::Working {
     }
 
     fn set_row_live(&mut self, r_idx: usize, live: bool) -> bool {
+        if self.form.rows.get(r_idx).is_none_or(|r| r.live == live) {
+            return false;
+        }
         let Some(row) = self.form.rows.get_mut(r_idx) else {
             return false;
         };
-        if row.live == live {
-            return false;
-        }
         row.live = live;
         let (shadow_of, nnz) = (row.shadow_of_indicator, row.terms.len());
         self.form.live_nnz = if live {
@@ -194,11 +194,18 @@ impl working::Working {
         } else {
             self.form.live_nnz.saturating_sub(nnz)
         };
-        if let Some(ind) = shadow_of.and_then(|i| self.form.indicators.get_mut(i)) {
-            if !live && ind.shadow_row == Some(r_idx) {
-                ind.shadow_row = None;
-            } else if live && ind.live && ind.shadow_row.is_none() {
-                ind.shadow_row = Some(r_idx);
+        if let Some(i_idx) = shadow_of
+            && let Some(ind) = self.form.indicators.get(i_idx)
+        {
+            let relinked = if live {
+                (ind.live && ind.shadow_row.is_none()).then_some(Some(r_idx))
+            } else {
+                (ind.shadow_row == Some(r_idx)).then_some(None)
+            };
+            if let Some(shadow_row) = relinked
+                && let Some(ind) = self.form.indicators.get_mut(i_idx)
+            {
+                ind.shadow_row = shadow_row;
             }
         }
         true
@@ -463,12 +470,12 @@ impl working::Working {
 
     /// Retires native indicator `i_idx` cleanly and updates `live_nnz`.
     pub fn retire_indicator(&mut self, i_idx: usize) -> bool {
+        if !self.form.indicators.get(i_idx).is_some_and(|i| i.live) {
+            return false;
+        }
         let Some(ind) = self.form.indicators.get_mut(i_idx) else {
             return false;
         };
-        if !ind.live {
-            return false;
-        }
         ind.live = false;
         self.form.live_nnz = self
             .form
@@ -496,12 +503,12 @@ impl working::Working {
 
     /// Retires native cardinality `k_idx` cleanly and updates `live_nnz`.
     pub fn retire_cardinality(&mut self, k_idx: usize) -> bool {
+        if !self.form.cardinalities.get(k_idx).is_some_and(|c| c.live) {
+            return false;
+        }
         let Some(card) = self.form.cardinalities.get_mut(k_idx) else {
             return false;
         };
-        if !card.live {
-            return false;
-        }
         card.live = false;
         self.form.live_nnz = self.form.live_nnz.saturating_sub(card.columns.len());
         true

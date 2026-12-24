@@ -13,19 +13,20 @@ pub struct ColumnStore {
     /// Reference column count of original problem.
     pub num_orig_cols: usize,
     /// Active column domain bounds.
-    pub boxes: Vec<domain::Bounds>,
+    pub boxes: super::Tracked<Vec<domain::Bounds>>,
     /// Active column open-infinity descriptors.
-    pub opens: Vec<math::Open>,
+    pub opens: super::Tracked<Vec<math::Open>>,
     /// Column integrality kinds.
-    pub kinds: Vec<problem::column::Integrality>,
+    pub kinds: super::Tracked<Vec<problem::column::Integrality>>,
     /// True once a column has been fixed, substituted, merged, or dominated.
-    pub eliminated: Vec<bool>,
+    pub eliminated: super::Tracked<Vec<bool>>,
     /// Column protection guards (e.g. non-eliminable holds/lazy/tie columns).
-    pub col_guards: Vec<super::Guard>,
-    /// Recomputed global constraint+objective lock counts across ALL active forms.
+    pub col_guards: super::Tracked<Vec<super::Guard>>,
+    /// Recomputed global constraint+objective lock counts across ALL active forms; derived, so
+    /// untracked.
     pub locks: Vec<kernel::structure::LockCounts>,
     /// Columns appearing in pinned objective level rows or tie orders.
-    pub level_cols: Vec<bool>,
+    pub level_cols: super::Tracked<Vec<bool>>,
 }
 
 /// Bidirectional column-to-constraint incidence indices.
@@ -47,13 +48,13 @@ pub struct FormulationStore {
     /// Reference constraint count of original problem.
     pub num_orig_constraints: usize,
     /// Working linear constraints.
-    pub rows: Vec<super::WorkingRow>,
+    pub rows: super::Tracked<Vec<super::WorkingRow>>,
     /// Working native indicator constraints.
-    pub indicators: Vec<super::WorkingIndicator>,
+    pub indicators: super::Tracked<Vec<super::WorkingIndicator>>,
     /// Working native cardinality constraints.
-    pub cardinalities: Vec<super::WorkingCardinality>,
+    pub cardinalities: super::Tracked<Vec<super::WorkingCardinality>>,
     /// Working objectives preserving exact multi-level objective shifts.
-    pub objectives: Vec<super::WorkingObjective>,
+    pub objectives: super::Tracked<Vec<super::WorkingObjective>>,
     /// Original constraint slot -> owning working row index.
     pub orig_row_map: Vec<Option<usize>>,
     /// Synthesized row slot (`BinaryEquivalent` order) -> working row index.
@@ -62,6 +63,8 @@ pub struct FormulationStore {
     pub row_to_synthetic: BTreeMap<usize, u32>,
     /// Incrementally maintained total live nonzeros across linear, indicator, and cardinality rows.
     pub live_nnz: usize,
+    /// Moves with every side-only edit of `rows`, which leaves the revision of `rows` alone.
+    pub(super) sides_revision: u64,
 }
 
 /// Chronological variable-elimination transforms, fixing reasons, and dominated assignments.
@@ -164,12 +167,12 @@ pub struct DirtyQueues {
 }
 
 /// Rows participating in clique-justified implied side removals.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CliqueGuardSet {
     /// Rows that lost a side (or were retired) as implied by cliques of other rows.
-    pub weakened_rows: BTreeSet<usize>,
+    pub weakened_rows: super::Tracked<BTreeSet<usize>>,
     /// Rows whose cliques justified such a reduction, so they must keep their sides.
-    pub backing_rows: BTreeSet<usize>,
+    pub backing_rows: super::Tracked<BTreeSet<usize>>,
 }
 
 impl super::Working {

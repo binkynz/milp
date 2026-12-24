@@ -258,13 +258,13 @@ impl super::Working {
         let mut ws = Self {
             cols: super::ColumnStore {
                 num_orig_cols: num_cols,
-                boxes,
-                opens,
-                kinds,
-                eliminated: vec![false; num_cols],
-                col_guards,
+                boxes: super::Tracked::new(boxes),
+                opens: super::Tracked::new(opens),
+                kinds: super::Tracked::new(kinds),
+                eliminated: super::Tracked::new(vec![false; num_cols]),
+                col_guards: super::Tracked::new(col_guards),
                 locks: vec![kernel::structure::LockCounts::default(); num_cols],
-                level_cols,
+                level_cols: super::Tracked::new(level_cols),
             },
             inc: super::IncidenceIndex {
                 row_inc,
@@ -274,14 +274,15 @@ impl super::Working {
             },
             form: super::FormulationStore {
                 num_orig_constraints: num_cons,
-                rows,
-                indicators,
-                cardinalities,
-                objectives,
+                rows: super::Tracked::new(rows),
+                indicators: super::Tracked::new(indicators),
+                cardinalities: super::Tracked::new(cardinalities),
+                objectives: super::Tracked::new(objectives),
                 orig_row_map,
                 synthetic_row_map: Vec::new(),
                 row_to_synthetic: BTreeMap::new(),
                 live_nnz,
+                sides_revision: 0,
             },
             xform: super::TransformLog::with_fixings(col_fixings),
             log: super::ReductionLog::default(),
@@ -293,8 +294,8 @@ impl super::Working {
                 binary_dirty: true,
             },
             cliques: super::CliqueGuardSet {
-                weakened_rows: BTreeSet::new(),
-                backing_rows: BTreeSet::new(),
+                weakened_rows: super::Tracked::new(BTreeSet::new()),
+                backing_rows: super::Tracked::new(BTreeSet::new()),
             },
         };
         ws.recompute_locks(problem, clock);

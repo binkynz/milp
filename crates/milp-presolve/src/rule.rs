@@ -133,6 +133,12 @@ pub trait PresolveRule: Sync {
     /// Relative computational cost tier of this pass.
     fn cost_class(&self) -> CostClass;
 
+    /// Channels of `working::Working` this pass reads.
+    ///
+    /// A completed pass that yielded nothing is skipped until one of them moves, so a channel left
+    /// out is a missed rerun. There is no default: every rule must state its inputs.
+    fn input_mask(&self) -> working::InputMask;
+
     /// Executes the pass over `working` under `ctx` and deterministic `clock`.
     fn run(
         &self,
@@ -140,6 +146,47 @@ pub trait PresolveRule: Sync {
         ctx: &mut RuleContext<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<ReductionYield, record::PresolveError>;
+}
+
+/// Rerun gate of one rule across presolve rounds.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PassGate {
+    /// Input revisions when the rule last completed without yield; `None` while it has not run or
+    /// its last run yielded.
+    settled: Option<working::RevisionStamp>,
+}
+
+impl PassGate {
+    /// A deterministic pass re-run on unchanged input repeats its last outcome, so it runs
+    /// again only after it yielded or one of its `inputs` moved since it finished.
+    pub(super) fn should_run(
+        &self,
+        round_idx: usize,
+        inputs: working::InputMask,
+        now: &working::RevisionStamp,
+    ) -> bool {
+        round_idx == 0
+            || self
+                .settled
+                .is_none_or(|settled| now.changed_since(&settled, inputs))
+    }
+
+    /// Records a completed run that left the workspace at `now`.
+    pub(super) fn record(&mut self, progressed: bool, now: working::RevisionStamp) {
+        self.settled = (!progressed).then_some(now);
+    }
+}
+
+/// One [`PassGate`] for every registered rule.
+pub(super) type PassGates =
+    enum_table::EnumTable<ablation::PresolveRuleId, PassGate, { ablation::PresolveRuleId::COUNT }>;
+
+/// Round position and budget of one gated pass.
+#[derive(Clone, Copy)]
+pub(super) struct GatedPass<'a> {
+    pub(super) ablation: &'a ablation::AblationOverrides,
+    pub(super) round_idx: usize,
+    pub(super) cap: u64,
 }
 
 /// Total [`enum_table::EnumTable`]-backed registry mapping every [`ablation::PresolveRuleId`] to its live pass.
@@ -235,6 +282,32 @@ impl PresolveRuleRegistry {
         self.run_rule(id, working, ctx, ablation, base_sub_ticks, clock)
             .map(|opt| opt.map(|yld| yld.status))
     }
+
+    /// Runs `id` unless its gate in `gates` holds it back, recording a completed run.
+    ///
+    /// Returns `Ok(None)` when the gate or `pass.ablation` skips the rule.
+    pub(super) fn run_gated_step(
+        &self,
+        id: ablation::PresolveRuleId,
+        working: &mut working::Working,
+        ctx: &mut RuleContext<'_>,
+        gates: &mut PassGates,
+        pass: GatedPass<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<RuleStatus>, record::PresolveError> {
+        let gate = gates
+            .get_mut(id)
+            .map_err(record::PresolveError::Invariant)?;
+        let inputs = self.get(id)?.input_mask();
+        if !gate.should_run(pass.round_idx, inputs, &working.input_revisions()) {
+            return Ok(None);
+        }
+        let status = self.run_step(id, working, ctx, pass.ablation, pass.cap, clock)?;
+        if let Some(RuleStatus::Completed { progressed }) = status {
+            gate.record(progressed, working.input_revisions());
+        }
+        Ok(status)
+    }
 }
 
 /// Runs the structural clique/GUB/probing/SCC sequence for one presolve round.
@@ -244,23 +317,183 @@ pub(super) fn run_structure_phase(
     ctx: &mut RuleContext<'_>,
     ablation: &ablation::AblationOverrides,
     round_and_effort: (usize, u32),
-    probing_gate: &mut super::PassGate,
+    gates: &mut PassGates,
     clock: &mut clock::DetClock,
 ) -> Result<(bool, Option<record::Contradiction>), record::PresolveError> {
-    builtins::run_structure_phase(
-        registry,
-        ws,
-        ctx,
-        ablation,
-        round_and_effort,
-        probing_gate,
-        clock,
-    )
+    builtins::run_structure_phase(registry, ws, ctx, ablation, round_and_effort, gates, clock)
 }
 
 #[cfg(test)]
 mod tests {
-    use milp_model::ablation;
+    use proptest::prelude::*;
+
+    use milp_core::{clock, domain, problem, space};
+    use milp_model::{ablation, policy};
+
+    use crate::working;
+
+    type Column = (bool, i64, i64, i64);
+    type Row = (Vec<(usize, i64)>, u8, i64);
+
+    fn problem(cols: &[Column], rows: &[Row], indicator: Row, card: usize) -> problem::Problem {
+        let origin = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let mut cost = Vec::new();
+        let mut binaries = Vec::new();
+        let ids: Vec<_> = cols
+            .iter()
+            .map(|&(integer, lo, span, c)| {
+                let id = if integer {
+                    b.add_integer(lo, lo + span).unwrap()
+                } else {
+                    b.add_continuous(lo, lo + span).unwrap()
+                };
+                if integer && (lo, span) == (0, 1) {
+                    binaries.push(id);
+                }
+                cost.push((id, c));
+                id
+            })
+            .collect();
+        let range = |sense: u8, rhs| match sense % 3 {
+            0 => domain::Range::AtMost(rhs),
+            1 => domain::Range::AtLeast(rhs),
+            _ => domain::Range::Equal(rhs),
+        };
+        let terms = |raw: &[(usize, i64)]| {
+            let mut dense = vec![0_i64; ids.len()];
+            for &(at, a) in raw {
+                if let Some(slot) = dense.get_mut(at % ids.len()) {
+                    *slot = a;
+                }
+            }
+            let pairs = ids.iter().copied().zip(dense);
+            pairs.filter(|&(_, a)| a != 0).collect::<Vec<_>>()
+        };
+        for (at, (raw, sense, rhs)) in (0_u32..).zip(rows) {
+            let row = terms(raw);
+            // The builder refuses a row no point in the boxes meets; the model goes without it.
+            if !row.is_empty() {
+                let _refused = b.add_linear_domain(row, range(*sense, *rhs), origin(at));
+            }
+        }
+        let payload = terms(&indicator.0);
+        if let Some(&trigger) = binaries.first()
+            && !payload.is_empty()
+            && payload.iter().all(|&(id, _)| id != trigger)
+        {
+            let _refused = b.add_indicator_domain(
+                trigger,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::If,
+                payload,
+                range(indicator.1, indicator.2),
+                origin(100),
+            );
+        }
+        if card >= 2 && binaries.len() >= card {
+            binaries.truncate(card);
+            let sense = problem::constraint::CardinalitySense::AtMost;
+            b.add_cardinality(binaries, sense, 1, origin(101)).unwrap();
+        }
+        b.objective(cost).unwrap();
+        b.build().unwrap()
+    }
+
+    /// Two columns told apart only by one row: dropping that row's side changes nothing for the
+    /// column merge, so its gate stays shut, while retiring the row makes them parallel.
+    #[test]
+    fn parallel_columns_wait_for_coefficients_and_ignore_sides() {
+        let cols = [(true, 0, 3, 1), (true, 0, 3, 1)];
+        let rows = [(vec![(0, 1), (1, 1)], 1, 2), (vec![(0, 2), (1, 1)], 0, 8)];
+        let prob = problem(&cols, &rows, (Vec::new(), 0, 0), 0);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let mut cliques = None;
+        let mut ctx = super::RuleContext {
+            problem: &prob,
+            policy: policy::PresolvePolicy::default(),
+            acceptance: space::Acceptance::Every,
+            cancel: None,
+            clique_state: &mut cliques,
+            decomposition: None,
+        };
+        let mut gates = super::PassGates::default();
+        let ablation = ablation::AblationOverrides::default();
+        let mut step = |round_idx, ws: &mut working::Working| {
+            let pass = super::GatedPass {
+                ablation: &ablation,
+                round_idx,
+                cap: u64::MAX / 4,
+            };
+            let id = ablation::PresolveRuleId::ParallelCols;
+            super::PresolveRuleRegistry::standard()
+                .run_gated_step(id, ws, &mut ctx, &mut gates, pass, &mut clk)
+                .unwrap()
+        };
+        let idle = Some(super::RuleStatus::Completed { progressed: false });
+        let merged = Some(super::RuleStatus::Completed { progressed: true });
+        assert_eq!(step(0, &mut ws), idle);
+        *ws.form.row_sides_mut(1).unwrap().upper = None;
+        assert_eq!(step(1, &mut ws), None, "a side is not an input");
+        assert!(ws.retire_row(1));
+        assert_eq!(step(2, &mut ws), merged);
+    }
+
+    proptest! {
+        /// A rule its gate holds back would find nothing: run it anyway, after every other rule
+        /// has had the chance to change something its mask leaves out.
+        #[test]
+        fn a_gated_rule_would_yield_nothing(
+            cols in prop::collection::vec(
+                prop_oneof![
+                    3 => (Just(true), Just(0_i64), Just(1_i64), -2..=2_i64),
+                    2 => (any::<bool>(), -2..=1_i64, 0..=4_i64, -2..=2_i64),
+                ],
+                2..8,
+            ),
+            rows in prop::collection::vec(
+                (prop::collection::vec((0..8_usize, -4..=4_i64), 1..5), 0..3_u8, -4..=8_i64),
+                1..7,
+            ),
+            indicator in
+                (prop::collection::vec((0..8_usize, -3..=3_i64), 0..3), 0..3_u8, -2..=4_i64),
+            card in 0..4_usize,
+        ) {
+            let prob = problem(&cols, &rows, indicator, card);
+            let registry = super::PresolveRuleRegistry::standard();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+            let mut cliques = None;
+            let mut ctx = super::RuleContext {
+                problem: &prob,
+                policy: policy::PresolvePolicy::default(),
+                acceptance: space::Acceptance::Every,
+                cancel: None,
+                clique_state: &mut cliques,
+                decomposition: None,
+            };
+            let mut gates = super::PassGates::default();
+            let ablation = ablation::AblationOverrides::default();
+            for round in 0..5 {
+                for id in ablation::PresolveRuleId::ALL {
+                    let inputs = registry.get(id).unwrap().input_mask();
+                    let gate = gates.get_mut(id).unwrap();
+                    let held = !gate.should_run(round, inputs, &ws.input_revisions());
+                    let status = registry
+                        .run_step(id, &mut ws, &mut ctx, &ablation, u64::MAX / 4, &mut clk)
+                        .unwrap();
+                    let Some(super::RuleStatus::Completed { progressed }) = status else {
+                        prop_assert!(!held, "{id:?} was held back from {status:?}");
+                        return Ok(());
+                    };
+                    prop_assert!(!(held && progressed), "{id:?} was held back from progress");
+                    gate.record(progressed, ws.input_revisions());
+                }
+            }
+        }
+    }
 
     #[test]
     fn registry_covers_every_presolve_rule_id_bijectively() {

@@ -113,7 +113,7 @@ impl Presolve {
         let mut last_cliques: Option<clique::CliqueAnalysis> = None;
         let mut stopped_reason: Option<clock::StopReason> = None;
         let mut any_modification = false;
-        let mut gates = RoundPassGates::default();
+        let mut gates = rule::PassGates::default();
         let mut pace =
             pacer::PresolvePacer::new(pacer::PacerConfig::from_policy(policy, effort_base));
         let effort = policy.budget.effort_factor.get();
@@ -171,16 +171,16 @@ impl Presolve {
 
             // 2. Native six-phase indicator pass (gated by yield/triggers after round 0).
             if let Some(c) = run_gated_rule(
-                RulePassArgs {
-                    registry: &registry,
+                &registry,
+                ablation::PresolveRuleId::Indicator,
+                &mut ws,
+                &mut ctx,
+                &mut gates,
+                rule::GatedPass {
                     ablation,
                     round_idx,
                     cap: presolve_pass_sub_ticks(cur_nnz, 6, effort),
                 },
-                ablation::PresolveRuleId::Indicator,
-                &mut ws,
-                &mut ctx,
-                &mut gates.indicator,
                 frame.clock_mut(),
             )? {
                 return Ok(infeasible_outcome(
@@ -198,16 +198,16 @@ impl Presolve {
             // 3. Linear matrix reductions: coefficient tightening, parallel rows, and fast columns.
             if policy.strengthen.is_on()
                 && let Some(c) = run_gated_rule(
-                    RulePassArgs {
-                        registry: &registry,
+                    &registry,
+                    ablation::PresolveRuleId::TightenCoeff,
+                    &mut ws,
+                    &mut ctx,
+                    &mut gates,
+                    rule::GatedPass {
                         ablation,
                         round_idx,
                         cap: presolve_pass_sub_ticks(cur_nnz, 5, effort),
                     },
-                    ablation::PresolveRuleId::TightenCoeff,
-                    &mut ws,
-                    &mut ctx,
-                    &mut gates.tighten_coeff,
                     frame.clock_mut(),
                 )?
             {
@@ -218,16 +218,16 @@ impl Presolve {
                 ));
             }
             if let Some(c) = run_gated_rule(
-                RulePassArgs {
-                    registry: &registry,
+                &registry,
+                ablation::PresolveRuleId::ParallelRows,
+                &mut ws,
+                &mut ctx,
+                &mut gates,
+                rule::GatedPass {
                     ablation,
                     round_idx,
                     cap: presolve_pass_sub_ticks(cur_nnz, 5, effort),
                 },
-                ablation::PresolveRuleId::ParallelRows,
-                &mut ws,
-                &mut ctx,
-                &mut gates.parallel_rows,
                 frame.clock_mut(),
             )? {
                 return Ok(infeasible_outcome(
@@ -238,15 +238,15 @@ impl Presolve {
             }
             let fast_cap = presolve_pass_sub_ticks(cur_nnz, 5, effort);
             if let Some(c) = run_fast_column_reductions(
-                RulePassArgs {
-                    registry: &registry,
+                &registry,
+                &mut ws,
+                &mut ctx,
+                &mut gates,
+                rule::GatedPass {
                     ablation,
                     round_idx,
                     cap: fast_cap,
                 },
-                &mut ws,
-                &mut ctx,
-                &mut gates,
                 frame.clock_mut(),
             )? {
                 return Ok(infeasible_outcome(
@@ -275,7 +275,7 @@ impl Presolve {
                     &mut ctx,
                     ablation,
                     (round_idx, effort),
-                    &mut gates.probing,
+                    &mut gates,
                     frame.clock_mut(),
                 )?;
                 if let Some(c) = conflict {
@@ -297,15 +297,15 @@ impl Presolve {
             if rerun_fast {
                 let post_cap = presolve_pass_sub_ticks(ws.total_live_nnz().max(1), 5, effort);
                 if let Some(c) = run_fast_column_reductions(
-                    RulePassArgs {
-                        registry: &registry,
+                    &registry,
+                    &mut ws,
+                    &mut ctx,
+                    &mut gates,
+                    rule::GatedPass {
                         ablation,
                         round_idx,
                         cap: post_cap,
                     },
-                    &mut ws,
-                    &mut ctx,
-                    &mut gates,
                     frame.clock_mut(),
                 )? {
                     return Ok(infeasible_outcome(
@@ -454,147 +454,45 @@ impl Presolve {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum PassYield {
-    #[default]
-    Unchanged,
-    Progressed,
-}
-
-impl PassYield {
-    const fn from_progress(progressed: bool) -> Self {
-        if progressed {
-            Self::Progressed
-        } else {
-            Self::Unchanged
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct PassGate {
-    last_yield: PassYield,
-    rev_after_run: usize,
-}
-
-impl PassGate {
-    /// A deterministic pass re-run on unchanged input repeats its last outcome, so it runs
-    /// again only after it yielded or the working model changed since it finished.
-    const fn should_run(self, round_idx: usize, cur_rev: usize) -> bool {
-        round_idx == 0
-            || matches!(self.last_yield, PassYield::Progressed)
-            || cur_rev != self.rev_after_run
-    }
-
-    const fn record(&mut self, last_yield: PassYield, rev_after_run: usize) {
-        self.last_yield = last_yield;
-        self.rev_after_run = rev_after_run;
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct RoundPassGates {
-    indicator: PassGate,
-    tighten_coeff: PassGate,
-    parallel_rows: PassGate,
-    subst_eq: PassGate,
-    parallel_cols: PassGate,
-    dual_fix: PassGate,
-    probing: PassGate,
-}
-
-fn ws_revision(ws: &working::Working) -> usize {
-    ws.log
-        .records
-        .len()
-        .saturating_add(ws.xform.transforms.len())
-        .saturating_add(ws.log.counts.cols_removed)
-        .saturating_add(ws.log.counts.rows_removed)
-        .saturating_add(ws.log.counts.bounds_tightened)
-        .saturating_add(ws.log.counts.coeffs_tightened)
-        .saturating_add(ws.log.counts.special.indicators_reduced)
-        .saturating_add(ws.log.counts.special.cardinalities_reduced)
-        .saturating_add(ws.log.counts.probing_fixings)
-        .saturating_add(ws.xform.dominated.len())
-        .saturating_add(ws.cliques.weakened_rows.len())
-}
-
-#[derive(Clone, Copy)]
-struct RulePassArgs<'a> {
-    registry: &'a PresolveRuleRegistry,
-    ablation: &'a ablation::AblationOverrides,
-    round_idx: usize,
-    cap: u64,
-}
-
+/// Runs gated rule `id` and returns the contradiction it proved, if any.
 fn run_gated_rule(
-    args: RulePassArgs<'_>,
+    registry: &PresolveRuleRegistry,
     id: ablation::PresolveRuleId,
     ws: &mut working::Working,
     ctx: &mut RuleContext<'_>,
-    gate: &mut PassGate,
+    gates: &mut rule::PassGates,
+    pass: rule::GatedPass<'_>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<record::Contradiction>, record::PresolveError> {
-    if !gate.should_run(args.round_idx, ws_revision(ws)) {
-        return Ok(None);
-    }
-    let Some(yld) = args
-        .registry
-        .run_rule(id, ws, ctx, args.ablation, args.cap, clock)?
-    else {
-        return Ok(None);
-    };
-    match yld.status {
-        RuleStatus::Completed { progressed } => {
-            gate.record(PassYield::from_progress(progressed), ws_revision(ws));
-            Ok(None)
-        }
-        RuleStatus::Stopped => Ok(None),
-        RuleStatus::Infeasible(c) => Ok(Some(c)),
-    }
+    Ok(
+        match registry.run_gated_step(id, ws, ctx, gates, pass, clock)? {
+            Some(RuleStatus::Infeasible(c)) => Some(c),
+            Some(RuleStatus::Completed { .. } | RuleStatus::Stopped) | None => None,
+        },
+    )
 }
 
 fn run_fast_column_reductions(
-    args: RulePassArgs<'_>,
+    registry: &PresolveRuleRegistry,
     ws: &mut working::Working,
     ctx: &mut RuleContext<'_>,
-    gates: &mut RoundPassGates,
+    gates: &mut rule::PassGates,
+    pass: rule::GatedPass<'_>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<record::Contradiction>, record::PresolveError> {
-    if let Some(c) = run_gated_rule(
-        args,
+    for id in [
         ablation::PresolveRuleId::SubstEq,
-        ws,
-        ctx,
-        &mut gates.subst_eq,
-        clock,
-    )? {
-        return Ok(Some(c));
-    }
-    if clock::CancelToken::any_cancelled(ctx.cancel) || clock.is_frame_expired() {
-        return Ok(None);
-    }
-    if let Some(c) = run_gated_rule(
-        args,
         ablation::PresolveRuleId::ParallelCols,
-        ws,
-        ctx,
-        &mut gates.parallel_cols,
-        clock,
-    )? {
-        return Ok(Some(c));
-    }
-    if clock::CancelToken::any_cancelled(ctx.cancel) || clock.is_frame_expired() {
-        return Ok(None);
-    }
-    run_gated_rule(
-        args,
         ablation::PresolveRuleId::DualFix,
-        ws,
-        ctx,
-        &mut gates.dual_fix,
-        clock,
-    )
+    ] {
+        if let Some(c) = run_gated_rule(registry, id, ws, ctx, gates, pass, clock)? {
+            return Ok(Some(c));
+        }
+        if clock::CancelToken::any_cancelled(ctx.cancel) || clock.is_frame_expired() {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 fn unchanged_outcome(

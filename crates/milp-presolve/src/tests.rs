@@ -8,7 +8,7 @@ mod white_box;
 
 use milp_core::{check, clock, domain, problem, space};
 use milp_exact::number;
-use milp_model::policy;
+use milp_model::{ablation, policy};
 
 use crate::record;
 
@@ -554,18 +554,20 @@ fn pass_gate_reruns_an_idle_pass_after_a_later_pass_changes_the_model() {
         let prob = b.build().unwrap();
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).unwrap();
-        let mut gate = crate::PassGate::default();
-        assert!(gate.should_run(0, crate::ws_revision(&ws)));
+        let registry = crate::PresolveRuleRegistry::standard();
+        let inputs = registry
+            .get(ablation::PresolveRuleId::SubstEq)
+            .unwrap()
+            .input_mask();
+        let mut gate = crate::rule::PassGate::default();
+        assert!(gate.should_run(0, inputs, &ws.input_revisions()));
         let yielded =
             crate::tests::substitute_equalities(&mut ws, space::Acceptance::Every, None, &mut clk)
                 .unwrap();
         assert!(!yielded, "pairs={pairs}: no equality to substitute");
-        gate.record(
-            crate::PassYield::from_progress(yielded),
-            crate::ws_revision(&ws),
-        );
+        gate.record(yielded, ws.input_revisions());
         assert!(
-            !gate.should_run(1, crate::ws_revision(&ws)),
+            !gate.should_run(1, inputs, &ws.input_revisions()),
             "pairs={pairs}"
         );
         let merged = crate::reduce::parallel_cols::merge_parallel_cols(
@@ -576,7 +578,10 @@ fn pass_gate_reruns_an_idle_pass_after_a_later_pass_changes_the_model() {
         )
         .unwrap();
         assert!(merged, "pairs={pairs}: parallel columns did not merge");
-        assert!(gate.should_run(1, crate::ws_revision(&ws)), "pairs={pairs}");
+        assert!(
+            gate.should_run(1, inputs, &ws.input_revisions()),
+            "pairs={pairs}"
+        );
     }
 }
 
