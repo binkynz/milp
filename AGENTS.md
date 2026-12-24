@@ -54,7 +54,7 @@ python3 scripts/check_clean_room.py # Clean-room, AI-free, jargon-free, path-fre
 let val = table.get(idx).ok_or_else(|| invariant::Error::new(&"mod::site"))?; // GOOD
 let val = table.get(idx).copied().unwrap_or_default();                 // BAD
 
-// (b) Lexical TrailScope (currently unwired primitive) vs manual rollback_to
+// (b) Lexical TrailScope / PropagationScope vs manual rollback_to
 let mut scope = TrailScope::new(&mut trail);         // GOOD: unwinds automatically on drop
 let mark = trail.mark(); /* ... */ trail.rollback_to(mark); // BAD: leaks on early `?`
 

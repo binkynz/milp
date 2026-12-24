@@ -171,6 +171,10 @@ pub fn run_node_step(
             .rewind_to_lca(&mut worker.relaxation, spec, &incoming_global, node);
     if let Err(err) = rewind_res {
         worker.scratch.incoming_global = incoming_global;
+        worker
+            .policies
+            .branch_selector
+            .evict_node_probe_cache(node.tree.generation, node.id);
         return Err(err);
     }
     worker
@@ -180,14 +184,10 @@ pub fn run_node_step(
     let dyn_mark = worker.relaxation.lp.dynamic_cut_mark();
     let res = run_node_step_inner(spec, &incoming_global, dyn_mark, node, worker, tables);
     worker.scratch.incoming_global = incoming_global;
-    if let Ok(ref step_res) = res
-        && matches!(step_res.kind, NodeStepKind::Paused { .. })
-    {
-        worker
-            .policies
-            .branch_selector
-            .evict_node_probe_cache(node.tree.generation, node.id);
-    }
+    worker
+        .policies
+        .branch_selector
+        .evict_node_probe_cache(node.tree.generation, node.id);
 
     finish_node_step_cleanup(worker, dyn_mark, res)
 }

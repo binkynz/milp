@@ -2,7 +2,7 @@
 
 #[cfg(feature = "vipr")]
 use milp_cert::stitch;
-use milp_core::{clock, space};
+use milp_core::{clock, invariant, space};
 use milp_cuts::control;
 use milp_cuts::control::tree_policy;
 use milp_heur::{self as heur, scheduler};
@@ -33,6 +33,27 @@ fn push_found(
     );
 }
 
+/// Computes a unique non-zero `u32` epoch generation for `(epoch_index, worker_index)`,
+/// failing loudly instead of saturating and aliasing node IDs.
+pub(super) fn compute_epoch_gen(
+    epoch_index: u64,
+    worker_index: usize,
+) -> Result<u32, search::SearchError> {
+    let worker_u64 = u64::try_from(worker_index).map_err(|_| search::SearchError::Invariant {
+        detail: invariant::Error::new(&"node_tasks::execute::worker_index_overflow"),
+    })?;
+    let raw = epoch_index
+        .checked_mul(1_024)
+        .and_then(|v| v.checked_add(worker_u64))
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| search::SearchError::Invariant {
+            detail: invariant::Error::new(&"node_tasks::execute::epoch_gen_overflow"),
+        })?;
+    u32::try_from(raw).map_err(|_| search::SearchError::Invariant {
+        detail: invariant::Error::new(&"node_tasks::execute::epoch_gen_overflow"),
+    })
+}
+
 /// Executes a single worker's epoch assignment cleanly under `DetClock::push_frame_sub_ticks`,
 /// synchronizing generation-stamped cuts, learned clauses, pseudocosts, and metered tree heuristics.
 pub(crate) fn execute_worker_assignment(
@@ -42,14 +63,7 @@ pub(crate) fn execute_worker_assignment(
     cancel: Option<&clock::CancelToken>,
 ) -> Result<super::WorkerTaskResult, search::SearchError> {
     let worker_id = assignment.worker_id;
-    let epoch_gen = u32::try_from(
-        view.clock_ctx
-            .epoch_index
-            .saturating_mul(1_024)
-            .saturating_add(worker_id.index() as u64)
-            .saturating_add(1),
-    )
-    .unwrap_or(u32::MAX);
+    let epoch_gen = compute_epoch_gen(view.clock_ctx.epoch_index, worker_id.index())?;
     slot.state.runtime.node_allocator.reset_epoch(epoch_gen, 1);
 
     let mut heur_delta = scheduler::SchedulerDelta::new();

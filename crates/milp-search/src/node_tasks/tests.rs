@@ -1806,3 +1806,31 @@ fn cut_sync_skips_diverged_local_pool_when_table_is_none_and_syncs_coord_pool() 
     assert_eq!(slot.worker_cuts.len(), 1);
     assert_eq!(slot.worker_cuts.first().map(|r| r.stamped), Some(coord_ref));
 }
+
+#[test]
+fn compute_epoch_gen_rejects_overflow_instead_of_saturating() {
+    assert_eq!(super::execute::compute_epoch_gen(0, 0).unwrap(), 1);
+    assert_eq!(super::execute::compute_epoch_gen(0, 3).unwrap(), 4);
+    assert_eq!(super::execute::compute_epoch_gen(2, 5).unwrap(), 2_054);
+
+    // Largest epoch_index whose worker 0 still fits in u32::MAX: (u32::MAX - 1) / 1024.
+    let max_epoch_w0 = (u64::from(u32::MAX) - 1) / 1_024;
+    assert_eq!(
+        super::execute::compute_epoch_gen(max_epoch_w0, 0).unwrap(),
+        max_epoch_w0 as u32 * 1_024 + 1
+    );
+    // Next epoch overflows u32 and must return a loud SearchError::Invariant.
+    let err_u32 = super::execute::compute_epoch_gen(max_epoch_w0 + 1, 0).unwrap_err();
+    assert!(matches!(
+        err_u32,
+        crate::SearchError::Invariant { detail }
+            if detail.at() == "node_tasks::execute::epoch_gen_overflow"
+    ));
+    // u64 multiplication overflow must also return a loud SearchError::Invariant.
+    let err_u64 = super::execute::compute_epoch_gen(u64::MAX, 0).unwrap_err();
+    assert!(matches!(
+        err_u64,
+        crate::SearchError::Invariant { detail }
+            if detail.at() == "node_tasks::execute::epoch_gen_overflow"
+    ));
+}

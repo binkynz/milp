@@ -2270,3 +2270,105 @@ fn load_basis_or_cold_distinguishes_incompatible_from_corrupt_basis() {
     assert!(!status_err.is_incompatible());
     assert!(!basics_err.is_incompatible());
 }
+
+#[test]
+fn node_step_evicts_probe_cache_after_tightened_resolve_close() {
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_binary().unwrap();
+    let x1 = mb.add_binary().unwrap();
+    // 2 x0 + 2 x1 >= 3, min x0 + 2 x1: SB probes a fractional column, fathoms an arm,
+    // returns TightenedResolve, and closes the root as IntegralAccepted on the next pass.
+    mb.add_linear_domain(
+        vec![(x0, 2), (x1, 2)],
+        domain::Range::AtLeast(3),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x0, 1), (x1, 2)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
+    let mip = policy::MipPolicy::default();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+    let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+    let mut cpool = pool::CutPool::with_capacity(64);
+    let root_id = space_node::NodeId::new(0, 0);
+    let spec = worker::NodeRunSpec {
+        ctx: &ctx,
+        global_fixings: &[],
+        incumbent_bound: None,
+        incumbent_rank: None,
+        held_limits: &[],
+        topology: worker::ExecutionTopology::SingleWorker,
+        tree_cuts_enabled: policy::Switch::Off,
+        metrics: None,
+        stop_sub_ticks: None,
+    };
+
+    // First pass: TightenedResolve followed by IntegralAccepted close.
+    let mut root1 = store::StoredNode::root(root_id, 0);
+    let mut tables1 = worker::NodeStepTables {
+        clauses: Some(&mut clauses),
+        cut_pool: Some(&mut cpool),
+        cancel: None,
+    };
+    let res1 = worker::run_node_step(&spec, &mut root1, &mut w, &mut tables1).unwrap();
+    assert!(matches!(
+        res1.kind,
+        worker::NodeStepKind::IntegralAccepted { .. }
+    ));
+    let delta1 = w.flush_epoch_output();
+    assert!(
+        delta1.metrics.tightenings > 0,
+        "expected SB TightenedResolve fixing on first pass"
+    );
+    let probe_obs1 = delta1
+        .pseudocosts
+        .observations
+        .iter()
+        .filter(|o| o.probe_work_sub_ticks > 0)
+        .count();
+    let probe_arms1 = delta1.closes.probe_arms.total();
+    assert!(
+        probe_obs1 > 0 || probe_arms1 > 0,
+        "expected SB to probe and populate probe cache on first pass"
+    );
+
+    // Reset relaxation and active path while keeping branch_selector (and its probe_cache)
+    // intact, then rerun the exact same (generation, node_id). If the cache entry leaked,
+    // pass 0 would hit the cache and skip probe_candidate_with_learning (zero live probes).
+    let fresh_w =
+        test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+    w.relaxation = fresh_w.relaxation;
+    w.active_path = fresh_w.active_path;
+
+    let mut root2 = store::StoredNode::root(root_id, 0);
+    let mut tables2 = worker::NodeStepTables {
+        clauses: Some(&mut clauses),
+        cut_pool: Some(&mut cpool),
+        cancel: None,
+    };
+    let res2 = worker::run_node_step(&spec, &mut root2, &mut w, &mut tables2).unwrap();
+    assert!(matches!(
+        res2.kind,
+        worker::NodeStepKind::IntegralAccepted { .. }
+    ));
+    let delta2 = w.flush_epoch_output();
+    let probe_obs2 = delta2
+        .pseudocosts
+        .observations
+        .iter()
+        .filter(|o| o.probe_work_sub_ticks > 0)
+        .count();
+    let probe_arms2 = delta2.closes.probe_arms.total();
+    assert!(
+        probe_obs2 > 0 || probe_arms2 > 0,
+        "expected evicted probe cache to re-probe on rerun, got obs={probe_obs2} arms={probe_arms2}"
+    );
+}
