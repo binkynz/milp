@@ -485,7 +485,7 @@ fn standing_bound(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct CallBudget {
+pub(crate) struct CallBudget {
     work_cap_sub: Option<u64>,
     pivot_cap: Option<u64>,
     work_used_sub: u64,
@@ -493,7 +493,7 @@ pub(super) struct CallBudget {
 }
 
 impl CallBudget {
-    pub(super) fn from_options(opts: &crate::LpOptions) -> Self {
+    pub(crate) fn from_options(opts: &crate::LpOptions) -> Self {
         Self {
             work_cap_sub: opts
                 .work_limit
@@ -504,15 +504,15 @@ impl CallBudget {
         }
     }
 
-    pub(super) fn record_work(&mut self, sub_ticks: u64) {
+    pub(crate) fn record_work(&mut self, sub_ticks: u64) {
         self.work_used_sub = self.work_used_sub.saturating_add(sub_ticks);
     }
 
-    pub(super) fn record_pivots(&mut self, pivots: u64) {
+    pub(crate) fn record_pivots(&mut self, pivots: u64) {
         self.pivots_used = self.pivots_used.saturating_add(pivots);
     }
 
-    pub(super) fn remaining_budget(&self) -> Option<simplex_solve::Budget> {
+    pub(crate) fn remaining_budget(&self) -> Option<simplex_solve::Budget> {
         let pivots = match self.pivot_cap {
             Some(cap) => {
                 let left = cap.saturating_sub(self.pivots_used);

@@ -1,7 +1,5 @@
 //! Bounded LP presolve warm-starting, resume, and basis uncrushing for [`session::LpSession`].
 
-use std::sync::Arc;
-
 use milp_core::clock;
 use milp_exact::value;
 use milp_simplex::session::snapshot as simplex_snapshot;
@@ -12,7 +10,15 @@ use milp_simplex::{
 use crate::lp_bridge::{direct, session};
 use crate::policy;
 
-mod uncrush;
+/// How a steering solve of the reduced LP ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    Optimal,
+    Infeasible,
+    Budget,
+    /// Cancellation, cutoff, or numerical trouble.
+    Undecided,
+}
 
 impl session::LpSession {
     /// Runs bounded exact `i128` LP presolve on a cold Node-0 session, solves the reduced model
@@ -29,7 +35,8 @@ impl session::LpSession {
     /// work; any outer global work limit must be enforced by a parent [`clock::DetClock`] stop
     /// frame (`push_stop_frame_sub_ticks`).
     ///
-    /// Fails with [`session::SessionError::Direct`] when presolve breaks an internal invariant.
+    /// Fails with [`session::SessionError::Direct`] when presolve or the reduced solve breaks an
+    /// internal invariant; numerical trouble only leaves the start cold.
     pub fn presolve_warm_start(
         &mut self,
         request: session::LpRequest,
@@ -64,12 +71,13 @@ impl session::LpSession {
             .clock_mut()
             .spent_sub_ticks()
             .saturating_sub(t_pre);
-        let not_settled = session::PresolveWarmOutcome {
-            applied_warm: false,
-            red_pivots: 0,
+        let report = |status, applied_warm, red_pivots| session::PresolveWarmOutcome {
+            applied_warm,
+            red_pivots,
             presolve_sub_ticks: pre_spent,
-            status: session::PresolveWarmStatus::NotSettled,
+            status,
         };
+        let not_settled = report(session::PresolveWarmStatus::NotSettled, false, 0);
         let Some(presolved) = settled_presolve(outcome)? else {
             return Ok(not_settled);
         };
@@ -85,15 +93,15 @@ impl session::LpSession {
             let Ok(snap) = simplex_snapshot::Snapshot::from_statuses(red_model, &[]) else {
                 return Ok(not_settled);
             };
-            let empty_primals = Vec::new();
-            let applied_warm =
-                self.apply_uncrushed_basis(&presolved, &snap, Some(&empty_primals), 1.0);
-            return Ok(session::PresolveWarmOutcome {
+            let basis = presolved
+                .stack()
+                .restore_basis(orig_model, &snap, Some(&[]));
+            let applied_warm = self.load_uncrushed_basis(basis, 1.0);
+            return Ok(report(
+                session::PresolveWarmStatus::Settled,
                 applied_warm,
-                red_pivots: 0,
-                presolve_sub_ticks: pre_spent,
-                status: session::PresolveWarmStatus::Settled,
-            });
+                0,
+            ));
         }
 
         // Reserve 25% of the remaining prefix-invariant warm-start budget so `primary_lp.solve`
@@ -104,11 +112,11 @@ impl session::LpSession {
         }
         let rem_sub = (avail_sub.saturating_mul(3) / 4).max(1);
         let rem_cap = clock::QuantizedCap::from_sub_ticks(rem_sub);
-        let mut red_sess = simplex_session::Session::new(
-            Arc::new(red_model.clone()),
+        let mut reduced = milp_lp::presolve::ReducedLp::new(
+            *presolved,
             self.policy.to_simplex_policy(),
+            self.nested_execution(),
         );
-        red_sess.set_execution(self.nested_execution());
         if active_obj_slot > 0 {
             let oid = self
                 .lowered
@@ -118,78 +126,41 @@ impl session::LpSession {
                 .ok_or(session::SessionError::InvalidObjective {
                     slot: Some(active_obj_slot),
                 })?;
-            red_sess
+            reduced
+                .session
                 .activate(oid)
                 .map_err(|_| session::SessionError::InvalidObjective {
                     slot: Some(active_obj_slot),
                 })?;
         }
-        let red_req = solve::Request::new(
-            solve::Budget::new(solve::Pivots::new(request.pivots.get())).with_work(rem_cap),
-        )
-        .with_bound(solve::Bound::SteeringOnly);
-
-        let red_outcome = match red_sess.solve_with_clock(red_req, cancel, warm_frame.clock_mut()) {
-            Ok(out) => out,
-            Err(_) => {
-                return Ok(session::PresolveWarmOutcome {
-                    applied_warm: false,
-                    red_pivots: red_sess.counters().pivots,
-                    presolve_sub_ticks: pre_spent,
-                    status: session::PresolveWarmStatus::NotSettled,
-                });
+        let stop = solve_steering(
+            &mut reduced.session,
+            request.pivots,
+            rem_cap,
+            cancel,
+            warm_frame.clock_mut(),
+        )?;
+        let red_pivots = reduced.session.counters().pivots;
+        let (status, applied_warm) = match stop {
+            Stop::Optimal => (
+                session::PresolveWarmStatus::Settled,
+                self.apply_reduced_basis(&reduced),
+            ),
+            Stop::Budget => {
+                if !clock::CancelToken::any_cancelled(cancel) {
+                    self.basis.presolve_warm_state = session::PresolveWarmState::Pending(Box::new(
+                        session::PendingPresolveWarm {
+                            reduced,
+                            active_obj_slot,
+                        },
+                    ));
+                }
+                (session::PresolveWarmStatus::BudgetPaused, red_pivots > 0)
             }
+            Stop::Infeasible | Stop::Undecided => (session::PresolveWarmStatus::NotSettled, false),
         };
 
-        let (primals, is_optimal, hit_budget) = match red_outcome {
-            solve::Outcome::Optimal(view) => {
-                let vals = extract_reduced_primals(red_model, |cid| view.value(cid));
-                (Some(vals), true, false)
-            }
-            solve::Outcome::Unsolved(unsolved) if unsolved.cause == solve::Cause::Budget => {
-                (None, false, true)
-            }
-            _ => (None, false, false),
-        };
-        let red_pivots = red_sess.counters().pivots;
-        if is_optimal {
-            let snap = red_sess.basis(simplex_snapshot::Weights::Keep);
-            let red_baseline_scale = red_sess.last_solve_baseline_scale();
-            let applied_warm = self.apply_uncrushed_basis(
-                &presolved,
-                &snap,
-                primals.as_deref(),
-                red_baseline_scale,
-            );
-            return Ok(session::PresolveWarmOutcome {
-                applied_warm,
-                red_pivots,
-                presolve_sub_ticks: pre_spent,
-                status: session::PresolveWarmStatus::Settled,
-            });
-        }
-        if hit_budget {
-            if !clock::CancelToken::any_cancelled(cancel) {
-                self.basis.presolve_warm_state =
-                    session::PresolveWarmState::Pending(Box::new(session::PendingPresolveWarm {
-                        presolved,
-                        red_sess,
-                        active_obj_slot,
-                    }));
-            }
-            return Ok(session::PresolveWarmOutcome {
-                applied_warm: red_pivots > 0,
-                red_pivots,
-                presolve_sub_ticks: pre_spent,
-                status: session::PresolveWarmStatus::BudgetPaused,
-            });
-        }
-        Ok(session::PresolveWarmOutcome {
-            applied_warm: false,
-            red_pivots,
-            presolve_sub_ticks: pre_spent,
-            status: session::PresolveWarmStatus::NotSettled,
-        })
+        Ok(report(status, applied_warm, red_pivots))
     }
 
     /// Resumes an in-progress reduced presolve LP session paused at `Cause::Budget`, continuing
@@ -199,6 +170,9 @@ impl session::LpSession {
     /// When the reduced solve stops again on `Cause::Budget`, the uncrushed basis is applied to
     /// `self.simplex` and `Pending` stays live so the caller can certify a lifted exact bound via
     /// [`Self::certify_pending_presolve_bound`] before dropping `Pending`.
+    ///
+    /// Fails with [`session::SessionError::Direct`] when the reduced solve breaks an internal
+    /// invariant, dropping `Pending`.
     pub fn resume_presolve_warm(
         &mut self,
         pivots: policy::PositiveCount,
@@ -221,62 +195,25 @@ impl session::LpSession {
             return Ok(session::PresolveWarmOutcome::default());
         }
 
-        pending.red_sess.set_execution(self.nested_execution());
-        let pivots_before = pending.red_sess.counters().pivots;
-        let red_req = solve::Request::new(
-            solve::Budget::new(solve::Pivots::new(pivots.get())).with_work(work.as_cap()),
-        )
-        .with_bound(solve::Bound::SteeringOnly);
-        let red_outcome = pending.red_sess.solve_with_clock(red_req, cancel, clock);
-        let red_model = pending.presolved.model();
-        let (primals, status) = match red_outcome {
-            Ok(solve::Outcome::Optimal(view)) => {
-                let vals = extract_reduced_primals(red_model, |cid| view.value(cid));
-                (Some(vals), session::PresolveWarmStatus::Settled)
-            }
-            Ok(solve::Outcome::Infeasible(_)) => (None, session::PresolveWarmStatus::Settled),
-            Ok(solve::Outcome::Unsolved(unsolved)) if unsolved.cause == solve::Cause::Budget => {
-                (None, session::PresolveWarmStatus::BudgetPaused)
-            }
-            _ => (None, session::PresolveWarmStatus::NotSettled),
+        let execution = self.nested_execution();
+        let reduced = &mut pending.reduced;
+        reduced.session.set_execution(execution);
+        let pivots_before = reduced.session.counters().pivots;
+        let stop = solve_steering(&mut reduced.session, pivots, work.as_cap(), cancel, clock)?;
+        let total_pivots = reduced.session.counters().pivots;
+        let status = match stop {
+            Stop::Optimal | Stop::Infeasible => session::PresolveWarmStatus::Settled,
+            Stop::Budget => session::PresolveWarmStatus::BudgetPaused,
+            Stop::Undecided => session::PresolveWarmStatus::NotSettled,
         };
-        let red_pivots = pending
-            .red_sess
-            .counters()
-            .pivots
-            .saturating_sub(pivots_before);
-        if status == session::PresolveWarmStatus::NotSettled {
-            return Ok(session::PresolveWarmOutcome {
-                applied_warm: false,
-                red_pivots,
-                presolve_sub_ticks: 0,
-                status,
-            });
-        }
-        let applied_warm = if primals.is_none() && pending.red_sess.counters().pivots == 0 {
-            false
-        } else {
-            let final_primals = primals.or_else(|| {
-                pending
-                    .red_sess
-                    .iterate()
-                    .map(|it| extract_reduced_primals(red_model, |cid| it.value(cid)))
-            });
-            let snap = pending.red_sess.basis(simplex_snapshot::Weights::Keep);
-            let red_baseline_scale = pending.red_sess.last_solve_baseline_scale();
-            self.apply_uncrushed_basis(
-                &pending.presolved,
-                &snap,
-                final_primals.as_deref(),
-                red_baseline_scale,
-            )
-        };
-        if status == session::PresolveWarmStatus::BudgetPaused {
+        let has_basis = stop == Stop::Optimal || (stop != Stop::Undecided && total_pivots > 0);
+        let applied_warm = has_basis && self.apply_reduced_basis(&pending.reduced);
+        if stop == Stop::Budget {
             self.basis.presolve_warm_state = session::PresolveWarmState::Pending(pending);
         }
         Ok(session::PresolveWarmOutcome {
             applied_warm,
-            red_pivots,
+            red_pivots: total_pivots.saturating_sub(pivots_before),
             presolve_sub_ticks: 0,
             status,
         })
@@ -296,18 +233,19 @@ impl session::LpSession {
         else {
             return Ok(None);
         };
-        if pending.red_sess.iterate().is_none() {
+        if pending.reduced.session.iterate().is_none() {
             return Ok(None);
         }
         let Some(sb) = pending
-            .red_sess
+            .reduced
+            .session
             .bound_direct_with_clock(clock)
             .map_err(direct::DirectError::from)?
         else {
             return Ok(None);
         };
         Ok(lift_presolved_bound(
-            pending.presolved.stack(),
+            &pending.reduced.stack,
             pending.active_obj_slot,
             sb,
         ))
@@ -323,50 +261,33 @@ impl session::LpSession {
         ) else {
             return false;
         };
-        if pending.red_sess.counters().pivots > 0
+        if pending.reduced.session.counters().pivots > 0
             && self.basis.loaded_basis.is_none()
             && self.cuts.cuts.is_empty()
             && !self.row_origins.is_restricted()
             && !self.simplex.is_optimal()
             && self.simplex.counters().pivots == 0
         {
-            return self.apply_pending_partial_basis(&pending);
+            return self.apply_reduced_basis(&pending.reduced);
         }
 
         false
     }
 
-    pub(super) fn apply_pending_partial_basis(
-        &mut self,
-        pending: &session::PendingPresolveWarm,
-    ) -> bool {
-        let red_model = pending.presolved.model();
-        let red_primals = pending
-            .red_sess
-            .iterate()
-            .map(|it| extract_reduced_primals(red_model, |cid| it.value(cid)));
-        let snap = pending.red_sess.basis(simplex_snapshot::Weights::Keep);
-        let red_baseline_scale = pending.red_sess.last_solve_baseline_scale();
-        self.apply_uncrushed_basis(
-            &pending.presolved,
-            &snap,
-            red_primals.as_deref(),
-            red_baseline_scale,
+    /// Uncrushes the basis `reduced` stands on onto `self.simplex`, returning `true` if it loaded.
+    fn apply_reduced_basis(&mut self, reduced: &milp_lp::presolve::ReducedLp) -> bool {
+        self.load_uncrushed_basis(
+            reduced.restore_basis(self.lowered.simplex_model.as_ref()),
+            reduced.session.last_solve_baseline_scale(),
         )
     }
 
-    fn apply_uncrushed_basis(
+    fn load_uncrushed_basis(
         &mut self,
-        presolved: &simplex_presolve::Presolved,
-        red_snap: &simplex_snapshot::Snapshot,
-        red_primals: Option<&[f64]>,
+        basis: Result<simplex_snapshot::Snapshot, simplex_presolve::PostsolveError>,
         red_baseline_scale: f64,
     ) -> bool {
-        let Ok(uncrushed) = presolved.stack().restore_basis(
-            self.lowered.simplex_model.as_ref(),
-            red_snap,
-            red_primals,
-        ) else {
+        let Ok(uncrushed) = basis else {
             return false;
         };
         if self.simplex.load(&uncrushed).is_err() {
@@ -399,23 +320,32 @@ pub(super) fn settled_presolve(
     }
 }
 
-/// Extracts a dense primal iterate vector in reduced-model column order from a simplex view/iterate.
-fn extract_reduced_primals(
-    red_model: &simplex_model::Model,
-    lookup: impl Fn(simplex_model::column::Id) -> Option<f64>,
-) -> Vec<f64> {
-    (0..red_model.columns())
-        .map(|c| red_model.column_id(c).and_then(&lookup).unwrap_or(0.0))
-        .collect()
-}
-
-/// Reconstructs original-model steering primals in `col_map` order directly from a paused
-/// reduced LP session iterate without mutating or loading `self.simplex`.
-pub(crate) fn uncrush_pending_iterate_primals(
-    pending: &session::PendingPresolveWarm,
-    col_map: &[simplex_model::column::Id],
-) -> Option<Vec<f64>> {
-    self::uncrush::uncrush_pending_iterate_primals(pending, col_map)
+/// Solves a reduced session for steering only.
+///
+/// A solve reports numerical trouble as [`solve::Outcome::Unsolved`], so an `Err` always means a
+/// broken engine invariant and propagates instead of passing for an unsettled warm start.
+fn solve_steering(
+    red_sess: &mut simplex_session::Session,
+    pivots: policy::PositiveCount,
+    work: clock::QuantizedCap,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Stop, session::SessionError> {
+    let request =
+        solve::Request::new(solve::Budget::new(solve::Pivots::new(pivots.get())).with_work(work))
+            .with_bound(solve::Bound::SteeringOnly);
+    let outcome = red_sess
+        .solve_with_clock(request, cancel, clock)
+        .map_err(direct::DirectError::from)?;
+    Ok(match outcome {
+        solve::Outcome::Optimal(_) => Stop::Optimal,
+        solve::Outcome::Infeasible(_) => Stop::Infeasible,
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Budget,
+            ..
+        }) => Stop::Budget,
+        _ => Stop::Undecided,
+    })
 }
 
 /// Lifts an exact reduced-LP safe dual lower bound back to original-model minimization units.

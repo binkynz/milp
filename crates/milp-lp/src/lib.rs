@@ -4,7 +4,7 @@
 //! Unifies exact rational-to-`i64` row/column clearing ([`scale`]), dyadic multiplier decoding
 //! ([`dyadic`]), `i128` fast-path + `BigInt` fallback primal/dual verification ([`verify`]),
 //! p-adic lifting and sparse Markowitz basis reconstruction ([`reconstruct`]), tight-tolerance
-//! basis polishing (`polish`), exact LP presolve/postsolve (`presolve`), pure-linear
+//! basis polishing (`polish`), exact LP presolve/postsolve ([`presolve`]), pure-linear
 //! recession-cone ray certification ([`recession`]), and the incremental warm-started
 //! [`ExactLpSession`] implementing [`ExactLpRelaxation`] ([`session`]).
 
@@ -13,7 +13,7 @@
 
 pub mod dyadic;
 pub(crate) mod polish;
-pub(crate) mod presolve;
+pub mod presolve;
 pub mod recession;
 pub mod reconstruct;
 pub mod scale;

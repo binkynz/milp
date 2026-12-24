@@ -96,7 +96,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   non-symmetry, uncertified cuts across presolve boundaries (and no longer carry symmetry-breaking
   cuts or clauses across levels even when presolve is identity). Fixed-denominator GCD in
   `milp-exact` now reuses cached divisor factors across consecutive calls with exact small-ratio
-  certification and zero-alloc `u64`-limb remainder fallback.
+  certification and zero-alloc `u64`-limb remainder fallback. Exposed `milp_lp::presolve::ReducedLp`
+  as the shared LP presolve/postsolve driver reused by `milp-model` (and propagated reduced-solve
+  invariant faults loudly during warm starts).
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.

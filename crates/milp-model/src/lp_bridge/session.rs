@@ -12,10 +12,7 @@ use std::sync::Arc;
 use milp_core::{clock, domain, exec, problem, row_origin, util};
 use milp_exact::number;
 use milp_simplex::session::snapshot as simplex_snapshot;
-use milp_simplex::{
-    bound, counter, model as simplex_model, presolve as simplex_presolve,
-    session as simplex_session, solve,
-};
+use milp_simplex::{bound, counter, model as simplex_model, session as simplex_session, solve};
 
 pub use self::cuts::{LpTableau, LpTableauBasic, LpTableauPosition, LpTableauRowOrigin};
 pub use self::exact::{DyadicMultiplier, FarkasRay, FarkasRayEntry, FarkasRowOrigin};
@@ -57,8 +54,7 @@ pub struct LpHold(simplex_session::hold::Hold);
 /// Reduced LP session paused at `Cause::Budget` during the initial warm-start burst,
 /// ready to resume in place with its live LU factorization and dual weights intact.
 pub(super) struct PendingPresolveWarm {
-    pub(super) presolved: Box<simplex_presolve::Presolved>,
-    pub(super) red_sess: simplex_session::Session,
+    pub(super) reduced: milp_lp::presolve::ReducedLp,
     pub(super) active_obj_slot: usize,
 }
 
@@ -219,10 +215,13 @@ impl LpSession {
         }
 
         if let PresolveWarmState::Pending(ref pending) = self.basis.presolve_warm_state {
-            return self::warm::presolve::uncrush_pending_iterate_primals(
-                pending,
-                &self.lowered.col_map,
-            );
+            let primals = pending.reduced.uncrush_iterate()?;
+            return self
+                .lowered
+                .col_map
+                .iter()
+                .map(|cid| primals.get(cid.get() as usize).copied())
+                .collect();
         }
 
         None

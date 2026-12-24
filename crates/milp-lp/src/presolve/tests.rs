@@ -4,9 +4,10 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use milp_core::{clock, exec, raw, scale as core_scale};
-use milp_exact::number;
+use milp_exact::{number, value};
 use milp_simplex::{
     model as simplex_model, policy as simplex_policy, presolve as simplex_presolve,
+    solve as simplex_solve,
 };
 
 use crate::polish;
@@ -68,7 +69,7 @@ fn remaining_presolve_budget_reports_none_when_exhausted_and_zero_budget_blocks_
 }
 
 #[test]
-fn build_presolved_optimal_solution_returns_overflow_on_zero_col_scale() {
+fn unscale_point_returns_overflow_on_zero_col_scale() {
     let empty_terms = simplex_model::term::Terms::new([]).expect("empty terms");
     let (builder, _) = simplex_model::builder::Builder::new()
         .objective(empty_terms)
@@ -93,12 +94,10 @@ fn build_presolved_optimal_solution_returns_overflow_on_zero_col_scale() {
         objective: &obj,
         col_scales: &col_scales,
     };
-    let err = super::build_presolved_optimal_solution(
+    let err = super::unscale_point(
         &input,
         &number::Rational::zero(),
         &[number::Rational::one()],
-        0,
-        0,
     )
     .expect_err("zero col scale must fail closed with Overflow");
     assert_eq!(err, crate::LpError::Overflow);
@@ -122,18 +121,21 @@ fn terms(
 fn abs_rem_and_reduce_quotient_handle_i64_min_and_negative_values() {
     let min_u64 = NonZeroU64::new(i64::MIN.unsigned_abs()).unwrap();
     let six = NonZeroU64::new(6).unwrap();
-    assert_eq!(super::abs_rem_u64(&num_bigint::BigInt::from(0), min_u64), 0);
     assert_eq!(
-        super::abs_rem_u64(&num_bigint::BigInt::from(-1), min_u64),
+        super::postsolve::abs_rem_u64(&num_bigint::BigInt::from(0), min_u64),
+        0
+    );
+    assert_eq!(
+        super::postsolve::abs_rem_u64(&num_bigint::BigInt::from(-1), min_u64),
         1
     );
     assert_eq!(
-        super::abs_rem_u64(&num_bigint::BigInt::from(i64::MIN), min_u64),
+        super::postsolve::abs_rem_u64(&num_bigint::BigInt::from(i64::MIN), min_u64),
         0
     );
 
     let neg_half = -(num_bigint::BigInt::from(3_u64) * num_bigint::BigInt::from(1_u64 << 62));
-    let (acc_red, k_red) = super::reduce_quotient(neg_half.clone(), min_u64);
+    let (acc_red, k_red) = super::postsolve::reduce_quotient(neg_half.clone(), min_u64);
     assert_eq!(acc_red, num_bigint::BigInt::from(-3_i64));
     assert_eq!(k_red, 2);
     assert_eq!(
@@ -142,18 +144,18 @@ fn abs_rem_and_reduce_quotient_handle_i64_min_and_negative_values() {
     );
 
     let neg_two_sixths = num_bigint::BigInt::from(-10_i64);
-    let (red_n, red_d) = super::reduce_quotient(neg_two_sixths, six);
+    let (red_n, red_d) = super::postsolve::reduce_quotient(neg_two_sixths, six);
     assert_eq!(red_n, num_bigint::BigInt::from(-5_i64));
     assert_eq!(red_d, 3);
 
     let wide = -(num_bigint::BigInt::from(1_u64) << 130_u32) - num_bigint::BigInt::from(2_u64);
-    let (wide_n, wide_d) = super::reduce_quotient(wide.clone(), six);
+    let (wide_n, wide_d) = super::postsolve::reduce_quotient(wide.clone(), six);
     assert_eq!(wide_d, 1);
     assert_eq!(wide_n * 6_u64, wide);
 
     let wide_part =
         -((num_bigint::BigInt::from(1_u64) << 130_u32) + num_bigint::BigInt::from(6_u64));
-    let (wp_n, wp_d) = super::reduce_quotient(wide_part.clone(), six);
+    let (wp_n, wp_d) = super::postsolve::reduce_quotient(wide_part.clone(), six);
     assert_eq!(wp_d, 3);
     assert_eq!(
         num_rational::BigRational::new(wp_n, num_bigint::BigInt::from(wp_d)),
@@ -256,7 +258,7 @@ fn postsolve_substituted_scaled_col_reduces_gcd_and_matches_exact_fraction() {
     // Positive acc: (x, y) = (0, 1) -> acc = 2, k = 6, gcd(2, 6) = 2, k_red = 3, s = 1/3.
     let red_nums_pos = red_for(0, 1);
     let common_den = num_bigint::BigInt::from(1_i64);
-    let (obj_pos, primals_pos) = super::postsolve_and_verify(
+    let (obj_pos, primals_pos) = super::postsolve::postsolve_and_verify(
         &input,
         stack,
         &red_nums_pos,
@@ -274,7 +276,7 @@ fn postsolve_substituted_scaled_col_reduces_gcd_and_matches_exact_fraction() {
 
     // Negative acc: (x, y) = (4, 1) -> acc = -2, k = 6, gcd(|-2|, 6) = 2, k_red = 3, s = -1/3.
     let red_nums_neg = red_for(4, 1);
-    let (obj_neg, primals_neg) = super::postsolve_and_verify(
+    let (obj_neg, primals_neg) = super::postsolve::postsolve_and_verify(
         &input,
         stack,
         &red_nums_neg,
@@ -361,7 +363,7 @@ fn postsolve_parallel_scaled_merged_reduces_gcd_and_matches_exact_fraction() {
         ];
         let common_den = num_bigint::BigInt::from(1_i64);
         let red_obj = num_bigint::BigInt::from(10_i64);
-        let (obj, primals) = super::postsolve_and_verify(
+        let (obj, primals) = super::postsolve::postsolve_and_verify(
             &input,
             presolved.stack(),
             &red_nums,
@@ -382,4 +384,89 @@ fn postsolve_parallel_scaled_merged_reduces_gcd_and_matches_exact_fraction() {
     run_case(1, 0, 1, (1, 3));
     // Negative rem: (z, w) = (3, 4), x in [0, 5], y in [-1, 4] -> x = 5, rem = -2, y = -1/3.
     run_case(5, -1, 5, (-1, 3));
+}
+
+#[test]
+fn reduced_lp_uncrushes_iterate_onto_the_exact_postsolved_point() {
+    // `f` is fixed, `y` merges into `x` at scale 6, and the merged column substitutes out of the
+    // covering row at 7, which fills `x` first and spills into `y` only when `x_hi` is 1.
+    for (x_hi, expected) in [
+        (1_i64, [1.0, 1.0, 0.0, -1.0, 2.0]),
+        (40, [7.0, 0.0, 0.0, -1.0, 2.0]),
+    ] {
+        let mut b = simplex_model::builder::Builder::new();
+        let x = b.column(col_bounds(0, x_hi)).unwrap();
+        let y = b.column(col_bounds(0, 4)).unwrap();
+        let w = b.column(col_bounds(0, 5)).unwrap();
+        let s = b.column(col_bounds(-100, 100)).unwrap();
+        let f = b.column(col_bounds(2, 2)).unwrap();
+        b.row(
+            terms([(x, 2), (y, 12), (w, 1), (f, 1)]),
+            simplex_model::row::Range::AtLeast(16),
+        )
+        .unwrap();
+        b.row(
+            terms([(x, -1), (y, -6), (w, 1)]),
+            simplex_model::row::Range::AtMost(1),
+        )
+        .unwrap();
+        b.row(
+            terms([(s, -3), (w, 1), (f, 1)]),
+            simplex_model::row::Range::Equal(5),
+        )
+        .unwrap();
+        let (b, _) = b
+            .objective(terms([(x, 2), (y, 12), (w, 2), (s, 1)]))
+            .unwrap();
+        let model = b.build();
+        let simplex_presolve::Outcome::Presolved(presolved) = simplex_presolve::presolve(&model)
+        else {
+            panic!("expected presolved");
+        };
+        let steps = presolved.stack().steps();
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            simplex_presolve::Reduction::SubstitutedScaledCol { coeff: 2, .. }
+        )));
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            simplex_presolve::Reduction::ParallelScaledMerged { scale, .. } if scale.get() == 6
+        )));
+        let mut reduced = super::ReducedLp::new(
+            *presolved,
+            simplex_policy::SimplexPolicy::default(),
+            exec::Execution::Inline,
+        );
+        assert_eq!(reduced.uncrush_iterate(), None, "x_hi={x_hi}: no solve yet");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let request = simplex_solve::Request::new(simplex_solve::Budget::new(
+            simplex_solve::Pivots::new(1_000),
+        ));
+        assert!(matches!(
+            reduced.session.solve_with_clock(request, None, &mut clk),
+            Ok(simplex_solve::Outcome::Optimal(_))
+        ));
+
+        let iterate = reduced.session.iterate().unwrap();
+        let reduced_point: Vec<_> = (0..reduced.session.model().columns())
+            .map(|slot| {
+                let col = reduced.session.model().column_id(slot).unwrap();
+                value::Value::from_i128(iterate.value(col).unwrap().round() as i128)
+            })
+            .collect();
+        let exact: Vec<_> = reduced
+            .stack
+            .restore_dyadic(&reduced_point)
+            .unwrap()
+            .iter()
+            .map(value::Value::approximate)
+            .collect();
+        assert_eq!(exact, expected, "x_hi={x_hi}");
+        let steering = reduced.uncrush_iterate().unwrap();
+        assert_eq!(steering.len(), exact.len(), "x_hi={x_hi}");
+        for (slot, (got, want)) in steering.iter().zip(&exact).enumerate() {
+            assert!((got - want).abs() < 1e-9, "x_hi={x_hi} slot={slot}");
+        }
+        assert!(reduced.restore_basis(&model).is_ok());
+    }
 }

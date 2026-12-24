@@ -8,7 +8,7 @@
 
 mod farkas;
 pub(crate) mod model;
-mod solve;
+pub(crate) mod solve;
 mod surrogate;
 #[cfg(test)]
 mod tests;
