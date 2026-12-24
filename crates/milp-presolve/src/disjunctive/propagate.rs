@@ -125,6 +125,7 @@ impl super::SparseBranchEngine {
                     // Propagate tight slacks across arbitrary row lengths!
                     if !self.propagate_row_bounds(
                         ws,
+                        Some(r_idx),
                         disjunctive_eval::RowSpec {
                             terms: row.terms.as_slice(),
                             lower: row.lower,
@@ -173,7 +174,7 @@ impl super::SparseBranchEngine {
                                     witness: ind.orig_id,
                                 };
                             }
-                            if !self.propagate_row_bounds(ws, row_spec, span, clock)
+                            if !self.propagate_row_bounds(ws, None, row_spec, span, clock)
                                 || !disjunctive_eval::check_activated_indicator_against_rows(
                                     self.cols.boxes_view(ws),
                                     row_spec,
@@ -266,7 +267,7 @@ impl super::SparseBranchEngine {
                                 witness: ind.orig_id,
                             };
                         }
-                        if !self.propagate_row_bounds(ws, row_spec, span, clock)
+                        if !self.propagate_row_bounds(ws, None, row_spec, span, clock)
                             || !disjunctive_eval::check_activated_indicator_against_rows(
                                 self.cols.boxes_view(ws),
                                 row_spec,
@@ -409,21 +410,30 @@ impl super::SparseBranchEngine {
         super::BranchOutcome::Feasible { changes }
     }
 
+    /// Queues bounds implied by `row`, skipping the term scan when the step bound kept for
+    /// `linear_row` shows that no term can tighten.
     fn propagate_row_bounds(
         &mut self,
         ws: &working::Working,
+        linear_row: Option<usize>,
         row: disjunctive_eval::RowSpec<'_>,
         span: math::Span,
         clock: &mut clock::DetClock,
     ) -> bool {
+        if linear_row.is_some_and(|r| row.slack_covers(span, self.rows.max_step(r))) {
+            return true;
+        }
         let mut implied = std::mem::take(&mut self.refresh.implied_buf);
-        disjunctive_eval::collect_row_implied(
+        let max_step = disjunctive_eval::collect_row_implied(
             self.cols.boxes_view(ws),
             row,
             span,
             &mut implied,
             clock,
         );
+        if let Some(r) = linear_row {
+            self.rows.set_max_step(r, max_step);
+        }
         let mut ok = true;
         for i in 0..implied.len() {
             let Some(&(col, side, val)) = implied.get(i) else {

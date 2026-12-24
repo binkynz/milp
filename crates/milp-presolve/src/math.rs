@@ -286,6 +286,9 @@ pub(crate) fn presolve_work_base(live_nnz: usize) -> u64 {
     effective_presolve_nnz(live_nnz)
 }
 
+/// Work units granted to probing and cover passes on any model, however small.
+pub(crate) const PROBING_ADDITIVE_FLOOR_WU: u64 = 4_096;
+
 /// Additive-floor plus sublinear work-unit budget for probing and cover passes.
 #[must_use]
 pub(crate) fn probing_work_budget_wu(
@@ -293,7 +296,6 @@ pub(crate) fn probing_work_budget_wu(
     unfixed_bins: usize,
     effort_factor: u64,
 ) -> u64 {
-    const PROBING_ADDITIVE_FLOOR_WU: u64 = 4_096;
     const PROBING_WU_PER_NNZ: u64 = 1;
     const PROBING_WU_PER_BIN: u64 = 2;
 

@@ -25,6 +25,51 @@ pub(super) struct RowSpec<'a> {
     pub(super) upper: Option<i128>,
 }
 
+impl RowSpec<'_> {
+    /// Returns `true` when no term can be tightened because every finite side leaves at least
+    /// `max_step` of slack.
+    ///
+    /// A term's implied bound improves its box only if the slack is below `|a| * (hi - lo)`, and
+    /// integer rounding preserves that comparison because `hi - lo` is integral. `max_step` must
+    /// bound that product over all terms; boxes only shrink within a branch, so an earlier value
+    /// stays valid.
+    pub(super) fn slack_covers(&self, span: math::Span, max_step: i128) -> bool {
+        let covers = |slack: Option<i128>| slack.is_some_and(|s| s >= max_step);
+        max_step < i128::MAX
+            && self.upper.is_none_or(|u| covers(u.checked_sub(span.least)))
+            && self.lower.is_none_or(|l| covers(span.most.checked_sub(l)))
+    }
+}
+
+/// Largest activity change `|a| * (hi - lo)` one term can cause, or `i128::MAX` if unbounded.
+pub(super) fn term_step(coeff: i64, bound: (i64, i64, bool, bool)) -> i128 {
+    let (lo, hi, lo_open, hi_open) = bound;
+    if lo_open || hi_open {
+        return i128::MAX;
+    }
+    i128::from(coeff)
+        .saturating_abs()
+        .saturating_mul(i128::from(hi).saturating_sub(i128::from(lo)))
+}
+
+/// Largest [`term_step`] over `terms` under the global working boxes.
+pub(super) fn base_max_step(ws: &working::Working, terms: &[(u32, i64)]) -> i128 {
+    terms
+        .iter()
+        .filter(|&&(_, a)| a != 0)
+        .map(|&(slot, a)| {
+            let idx = slot as usize;
+            match (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) {
+                (Some(b), Some(o)) => {
+                    term_step(a, (b.lower(), b.upper(), o.lower_open, o.upper_open))
+                }
+                _ => i128::MAX,
+            }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 impl<'a> BranchBoxes<'a> {
     /// Returns the active lower/upper bounds and openness flags for `slot`.
     pub(super) fn cur_box(&self, slot: u32) -> Option<(i64, i64, bool, bool)> {
@@ -90,26 +135,28 @@ impl<'a> BranchBoxes<'a> {
     }
 }
 
-/// Collects integer bound tightenings implied by `row` under active branch domains.
+/// Collects integer bound tightenings implied by `row` under active branch domains and returns
+/// the largest [`term_step`] seen, or `i128::MAX` when the scan was skipped.
 pub(super) fn collect_row_implied(
     boxes: BranchBoxes<'_>,
     row: RowSpec<'_>,
     span: math::Span,
     implied_buf: &mut Vec<(u32, domain::Side, i64)>,
     clock: &mut clock::DetClock,
-) {
+) -> i128 {
     implied_buf.clear();
     // Skip term scan when both open-end counts exclude bound propagation.
     let check_u = row.upper.is_some() && span.open_least <= 1;
     let check_l = row.lower.is_some() && span.open_most <= 1;
     if !check_u && !check_l {
-        return;
+        return i128::MAX;
     }
     clock.record(
         clock::CounterFamily::Propagation,
         u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
     );
 
+    let mut max_step = 0_i128;
     for &(slot, a) in row.terms {
         if a == 0 {
             continue;
@@ -124,6 +171,7 @@ pub(super) fn collect_row_implied(
         if !lo_open && !hi_open && lo == hi {
             continue;
         }
+        max_step = max_step.max(term_step(a, (lo, hi, lo_open, hi_open)));
         let coeff = i128::from(a);
 
         if let Some(u) = row.upper {
@@ -230,6 +278,8 @@ pub(super) fn collect_row_implied(
             }
         }
     }
+
+    max_step
 }
 
 /// Evaluates exact 1-row Farkas activity dominance (`den * ind_act` vs `rem + num * row_rhs`)
@@ -618,12 +668,84 @@ fn combined_span(
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use milp_core::{clock, problem};
 
     use crate::{math, working};
 
     fn test_clock() -> clock::DetClock {
         clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
+    }
+
+    proptest! {
+        #![proptest_config(milp_testkit::proptest_config(256))]
+
+        /// A row the slack test skips has nothing to tighten, also when its step bound predates
+        /// the branch's box overrides.
+        #[test]
+        fn slack_covered_rows_have_no_implied_bounds(
+            cols in prop::collection::vec(
+                (-6_i64..=6, 0_i64..=8, 0_i64..=8, 0_i64..=8, any::<bool>(), 0_u8..10, -5_i64..=5),
+                1..6,
+            ),
+            lower in prop::option::of(-120_i128..=120),
+            upper in prop::option::of(-120_i128..=120),
+        ) {
+            let mut b = problem::builder::Builder::new();
+            let mut terms = Vec::new();
+            let (mut los, mut his) = (Vec::new(), Vec::new());
+            let mut open_hi = Vec::new();
+            for (i, &(lo, width, cut_lo, cut_hi, integral, open, coeff)) in cols.iter().enumerate() {
+                let kind = if integral {
+                    problem::column::Integrality::Integer
+                } else {
+                    problem::column::Integrality::Continuous
+                };
+                let hi_side = if open == 0 {
+                    problem::column::Side::Free
+                } else {
+                    problem::column::Side::Finite(lo + width)
+                };
+                b.sided(
+                    problem::column::Column::sided(problem::column::Side::Finite(lo), hi_side, kind)
+                        .expect("column"),
+                )
+                .expect("add column");
+                terms.push((u32::try_from(i).expect("slot"), coeff));
+                let new_lo = lo + cut_lo.min(width);
+                los.push(new_lo);
+                his.push((lo + width - cut_hi).max(new_lo));
+                open_hi.push(open == 0);
+            }
+            let prob = b.build().expect("problem");
+            let mut clk = test_clock();
+            let ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+            let base_step = super::base_max_step(&ws, &terms);
+            let row = super::RowSpec { terms: &terms, lower, upper };
+            let no_open = vec![false; terms.len()];
+            for stamp in [0_u32, 1] {
+                // Stamp 1 leaves the global boxes active; stamp 0 activates the shrunk overrides.
+                let boxes = super::BranchBoxes {
+                    ws: &ws,
+                    col_stamp: &vec![0; terms.len()],
+                    cur_col_stamp: stamp,
+                    lo_override: &los,
+                    hi_override: &his,
+                    lo_open_override: &no_open,
+                    hi_open_override: &open_hi,
+                };
+                let span = boxes.compute_branch_span(&terms).expect("span");
+                let mut implied = Vec::new();
+                let step = super::collect_row_implied(boxes, row, span, &mut implied, &mut clk);
+                prop_assert!(!row.slack_covers(span, base_step) || implied.is_empty());
+                prop_assert!(!row.slack_covers(span, step) || implied.is_empty());
+                prop_assert!(step == i128::MAX || step <= base_step);
+                if base_step < i128::MAX && !implied.is_empty() {
+                    prop_assert!(!row.slack_covers(span, step));
+                }
+            }
+        }
     }
 
     #[test]

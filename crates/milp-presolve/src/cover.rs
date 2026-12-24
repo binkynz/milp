@@ -94,6 +94,21 @@ pub(crate) struct ProbeCost {
     probes: u64,
 }
 
+/// Work a probing loop may spend before its first reduction: one eighth of its frame budget,
+/// but at least the additive probing floor.
+///
+/// Probe cost varies by orders of magnitude between models, so a warm-up counted in probes
+/// alone lets a few huge propagations consume the whole frame without a result. Without a frame
+/// there is no limit.
+pub(crate) fn fruitless_allowance(clock: &clock::DetClock) -> u64 {
+    clock
+        .frame_budget_remaining_sub_ticks()
+        .map_or(u64::MAX, |budget| {
+            let floor = clock::DetClock::work_units_to_sub_ticks(math::PROBING_ADDITIVE_FLOOR_WU);
+            (budget / 8).max(floor)
+        })
+}
+
 impl ProbeCost {
     /// Records one completed two-branch probe that cost `sub_ticks`.
     pub(crate) const fn record(&mut self, sub_ticks: u64) {

@@ -60,6 +60,8 @@ struct RowRefreshState {
 pub struct SparseBranchEngine {
     num_cols: usize,
     base_row_spans: Vec<Option<math::Span>>,
+    /// Term-step bound per base row; may overestimate after global bounds shrink.
+    base_max_steps: Vec<i128>,
     /// Stamp-isolated column bound overrides and queue for zero-allocation rollback.
     cols: stamp::StampedColBounds,
     /// Incremental row residual spans under the current branch.
@@ -76,13 +78,16 @@ impl SparseBranchEngine {
         let num_cols = ws.cols.boxes.len();
         let num_rows = ws.form.rows.len();
         let mut base_row_spans = Vec::with_capacity(num_rows);
+        let mut base_max_steps = Vec::with_capacity(num_rows);
         let mut scan_ops = util::sat_u64(num_cols);
         for row in &ws.form.rows {
             if row.live {
                 scan_ops = scan_ops.saturating_add(u64::try_from(row.terms.len()).unwrap_or(0));
                 base_row_spans.push(math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens));
+                base_max_steps.push(disjunctive_eval::base_max_step(ws, &row.terms));
             } else {
                 base_row_spans.push(None);
+                base_max_steps.push(i128::MAX);
             }
         }
         clock.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
@@ -93,6 +98,7 @@ impl SparseBranchEngine {
         Self {
             num_cols,
             base_row_spans,
+            base_max_steps,
             cols: stamp::StampedColBounds::new(num_cols, flushed),
             rows: stamp::StampedRowSpans::new(num_rows),
             refresh: RowRefreshState {
@@ -126,6 +132,7 @@ impl SparseBranchEngine {
     pub fn refresh_base(&mut self, ws: &working::Working, clock: &mut clock::DetClock) {
         self.ensure_col_capacity(ws);
         self.base_row_spans.clear();
+        self.base_max_steps.clear();
         let mut scan_ops = 0_u64;
         for row in &ws.form.rows {
             if row.live {
@@ -135,8 +142,11 @@ impl SparseBranchEngine {
                     &ws.cols.boxes,
                     &ws.cols.opens,
                 ));
+                self.base_max_steps
+                    .push(disjunctive_eval::base_max_step(ws, &row.terms));
             } else {
                 self.base_row_spans.push(None);
+                self.base_max_steps.push(i128::MAX);
             }
         }
         self.base_bounds.sync_from_working(ws);
@@ -199,8 +209,11 @@ impl SparseBranchEngine {
                         &ws.cols.boxes,
                         &ws.cols.opens,
                     ));
+                    self.base_max_steps
+                        .push(disjunctive_eval::base_max_step(ws, &row.terms));
                 } else {
                     self.base_row_spans.push(None);
+                    self.base_max_steps.push(i128::MAX);
                 }
             }
         }
@@ -228,6 +241,9 @@ impl SparseBranchEngine {
                 };
                 if let Some(slot_span) = self.base_row_spans.get_mut(r_idx) {
                     *slot_span = next_span;
+                }
+                if let Some(step) = self.base_max_steps.get_mut(r_idx) {
+                    *step = disjunctive_eval::base_max_step(ws, &row.terms);
                 }
             }
         }
@@ -314,7 +330,8 @@ impl SparseBranchEngine {
             return Some(span);
         }
         let base = (*self.base_row_spans.get(r_idx)?)?;
-        self.rows.store(r_idx, base);
+        let max_step = self.base_max_steps.get(r_idx).copied();
+        self.rows.store(r_idx, base, max_step.unwrap_or(i128::MAX));
         self.refresh.touched_rows.push(r_idx);
 
         Some(base)

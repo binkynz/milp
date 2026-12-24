@@ -184,6 +184,7 @@ fn probe_candidate_slice(
 ) -> Result<u64, record::Contradiction> {
     let cancel = opts.cancel;
     let slice_start_sub = clock.spent_sub_ticks();
+    let mut fruitless_rem = cover::fruitless_allowance(clock);
     let mut slice_probes = 0_u64;
     let mut slice_reductions = 0_u64;
 
@@ -205,14 +206,22 @@ fn probe_candidate_slice(
         if !ws.is_binary(col_slot) {
             continue;
         }
-        if !state.cost.fits(1, clock) {
+        if !opts.probing_roi.is_on() || slice_reductions > 0 {
+            fruitless_rem = u64::MAX;
+        }
+        if fruitless_rem == 0 || !state.cost.fits(1, clock) {
             return Ok(slice_reductions);
         }
         ws.log.counts.columns_probed = ws.log.counts.columns_probed.saturating_add(1);
         slice_probes = slice_probes.saturating_add(1);
 
         let probe_start = clock.spent_sub_ticks();
-        let mut out_0 = engine.probe_branch(ws, implications, col_slot, 0, cancel, clock);
+        let mut out_0 = {
+            let mut frame = clock.push_frame_sub_ticks(fruitless_rem);
+            engine.probe_branch(ws, implications, col_slot, 0, cancel, frame.clock_mut())
+        };
+        fruitless_rem =
+            fruitless_rem.saturating_sub(clock.spent_sub_ticks().saturating_sub(probe_start));
         maybe_refute_branch(
             &mut RefuteEnv {
                 ws,
@@ -225,7 +234,13 @@ fn probe_candidate_slice(
             &mut out_0,
             state,
         )?;
-        let mut out_1 = engine.probe_branch(ws, implications, col_slot, 1, cancel, clock);
+        let high_start = clock.spent_sub_ticks();
+        let mut out_1 = {
+            let mut frame = clock.push_frame_sub_ticks(fruitless_rem);
+            engine.probe_branch(ws, implications, col_slot, 1, cancel, frame.clock_mut())
+        };
+        fruitless_rem =
+            fruitless_rem.saturating_sub(clock.spent_sub_ticks().saturating_sub(high_start));
         maybe_refute_branch(
             &mut RefuteEnv {
                 ws,
@@ -1189,6 +1204,18 @@ mod tests {
         }
         // Coupling row scanned on each switch's `x` tightening so the trigger slice hits
         // `slice_cap_sub` cleanly via O(deg) propagation rather than relying on O(nnz) refresh.
+        // The unbounded column keeps the row's slack from ruling the scan out.
+        let unbounded = b
+            .sided(
+                problem::column::Column::sided(
+                    problem::column::Side::Finite(0),
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Continuous,
+                )
+                .expect("unbounded"),
+            )
+            .expect("add unbounded");
+        shared_x.push((unbounded, 1_i64));
         b.add_linear(
             shared_x,
             problem::scalar::LinearRange::le(10_000_i64),

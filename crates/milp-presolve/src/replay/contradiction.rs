@@ -1468,6 +1468,10 @@ mod tests {
         let u = b.add_continuous(0, 1).expect("u");
         let p = b.add_binary().expect("p");
         let q = b.add_binary().expect("q");
+        // Added first so FIFO `dirty_rows` makes `clean::run` fail on `r_unrelated` before `r_target`.
+        let r_unrelated = b
+            .add_linear_domain(vec![(p, 1), (q, 1)], domain::Range::AtLeast(2), origin(115))
+            .expect("r_unrelated");
         // 3-term rows referencing fixed `f = 0` have `norm_rhs == 0`, so unfolded `clique::run`
         // skips them in both `extract_linear_cliques` (`norm_rhs > 0`) and
         // `populate_two_var_linear_implications` (`terms.len() != 2`).
@@ -1495,10 +1499,6 @@ mod tests {
         let r_ok = b
             .add_linear_domain(vec![(z, 1), (u, 1)], domain::Range::AtLeast(0), origin(114))
             .expect("r_ok");
-        // Added last so LIFO `dirty_rows.pop()` makes `clean::run` fail on `r_unrelated` before `r_target`.
-        let r_unrelated = b
-            .add_linear_domain(vec![(p, 1), (q, 1)], domain::Range::AtLeast(2), origin(115))
-            .expect("r_unrelated");
         b.objective(vec![(z, 1), (w, 1), (u, 1)]).expect("obj");
         let prob = b.build().expect("prob");
 
@@ -1801,6 +1801,11 @@ mod tests {
             origin(130),
         )
         .expect("ind_fix_f");
+        // Added first so FIFO `dirty_rows` makes `clean::run` fail on `r_unrelated` first
+        // (both in the isolated `clean::run` probe and in the fixpoint retry loop).
+        let r_unrelated = b
+            .add_linear_domain(vec![(p, 1), (q, 1)], domain::Range::AtLeast(2), origin(133))
+            .expect("r_unrelated");
         // Both rows have 3 terms and `norm_rhs == 0` referencing `f`, so `clique::run` skips them
         // until `indicator::run` fixes `f = 0` and `fold_live_rows` removes `f`.
         b.add_linear_domain(
@@ -1815,11 +1820,6 @@ mod tests {
             origin(132),
         )
         .expect("r_two");
-        // Added last so LIFO `dirty_rows.pop()` makes `clean::run` fail on `r_unrelated` first
-        // (both in the isolated `clean::run` probe and in the fixpoint retry loop).
-        let r_unrelated = b
-            .add_linear_domain(vec![(p, 1), (q, 1)], domain::Range::AtLeast(2), origin(133))
-            .expect("r_unrelated");
         b.objective(vec![(f, 1), (b1, 1), (b2, 1), (b3, 1)])
             .expect("obj");
         let prob = b.build().expect("prob");

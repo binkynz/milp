@@ -1,6 +1,6 @@
 //! Decomposed storage tables owned by [`super::Working`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use milp_core::{domain, problem};
 use milp_model::kernel;
@@ -150,8 +150,9 @@ pub struct ReductionLog {
 /// Dirty row/column work queues and binary-structure invalidation flag.
 #[derive(Clone, Debug)]
 pub struct DirtyQueues {
-    /// Dirty linear row indices awaiting activity/clean rescan.
-    pub dirty_rows: Vec<usize>,
+    /// Dirty linear row indices awaiting activity/clean rescan, first in first out so a row
+    /// dirtied by many bound changes in one sweep is rescanned once.
+    pub dirty_rows: VecDeque<usize>,
     /// Dirty linear row membership flags.
     pub row_in_queue: Vec<bool>,
     /// Dirty column indices whose bounds narrowed cleanly.

@@ -78,6 +78,7 @@ pub(crate) fn run_cardinality_covering_refutations(
     let mut prober = prober::SwitchProber::new(ws);
     let mut margin_scratch = margins::MarginScratch::default();
     let start_sub = clock.spent_sub_ticks();
+    let fruitless_allowance = super::fruitless_allowance(clock);
     let start_fixings = ws.log.counts.probing_fixings;
     let mut switches_probed = 0_u64;
 
@@ -85,9 +86,8 @@ pub(crate) fn run_cardinality_covering_refutations(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        let spent_wu = clock::DetClock::sub_ticks_to_work_units(
-            clock.spent_sub_ticks().saturating_sub(start_sub),
-        );
+        let spent_sub = clock.spent_sub_ticks().saturating_sub(start_sub);
+        let spent_wu = clock::DetClock::sub_ticks_to_work_units(spent_sub);
         let reductions =
             u64::try_from(ws.log.counts.probing_fixings.saturating_sub(start_fixings)).unwrap_or(0);
         if probing_roi.is_on()
@@ -99,6 +99,16 @@ pub(crate) fn run_cardinality_covering_refutations(
         }
         let k = group.literals.len();
         let mut budget = group.budget_k as usize;
+        let group_cap = if probing_roi.is_on() && reductions == 0 {
+            fruitless_allowance.saturating_sub(spent_sub)
+        } else {
+            u64::MAX
+        };
+        let mut group_frame = clock.push_frame_sub_ticks(group_cap);
+        let clock = group_frame.clock_mut();
+        if clock.is_frame_expired() {
+            break;
+        }
         if k < 2 || budget == 0 || budget >= k || !cost.fits(k, clock) {
             continue;
         }
@@ -295,7 +305,7 @@ pub(crate) fn run_cardinality_covering_refutations(
         // Evaluate every candidate linear row in exact `i128` `O(k log k)` (zero row-length cutoff!).
         for r_idx in candidate_rows {
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                return Ok(progress);
+                return Ok(progress || group_progress);
             }
             let (row_len, lo_opt, hi_opt) = {
                 let Some(row) = ws.form.rows.get(r_idx) else {

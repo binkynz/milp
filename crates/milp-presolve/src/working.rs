@@ -283,7 +283,7 @@ impl Working {
             if let Some(f) = self.dirty.row_in_queue.get_mut(r_idx) {
                 *f = true;
             }
-            self.dirty.dirty_rows.push(r_idx);
+            self.dirty.dirty_rows.push_back(r_idx);
         }
     }
 

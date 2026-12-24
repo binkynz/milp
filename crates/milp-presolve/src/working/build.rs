@@ -1,6 +1,6 @@
 //! Construction of [`super::Working`] from a canonical [`problem::Problem`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use milp_core::{clock, invariant, problem, space};
 use milp_model::kernel;
@@ -220,7 +220,7 @@ impl super::Working {
             objectives.push(super::WorkingObjective { terms, constant: 0 });
         }
 
-        let dirty_rows: Vec<usize> = (0..rows.len()).collect();
+        let dirty_rows: VecDeque<usize> = (0..rows.len()).collect();
         let row_in_queue = vec![true; rows.len()];
         let dirty_cols: Vec<usize> = (0..num_cols).collect();
         let col_in_queue = vec![true; num_cols];

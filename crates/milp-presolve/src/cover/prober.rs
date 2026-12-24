@@ -58,6 +58,8 @@ impl ScanStamp {
 
 pub(crate) struct SwitchProber {
     pub(super) base_row_spans: Vec<Option<Option<math::Span>>>,
+    /// Term-step bound per row, filled together with its base span.
+    base_max_steps: Vec<i128>,
     pub(super) cols: disjunctive::stamp::StampedColBounds,
     pub(super) rows: disjunctive::stamp::StampedRowSpans,
     wave: WaveState,
@@ -75,6 +77,7 @@ impl SwitchProber {
 
         Self {
             base_row_spans: vec![None; num_rows],
+            base_max_steps: vec![i128::MAX; num_rows],
             cols: disjunctive::stamp::StampedColBounds::new(
                 num_cols,
                 disjunctive::stamp::ColBoundSnapshot::zeros(num_cols),
@@ -179,29 +182,47 @@ impl SwitchProber {
                 if let Some(slot) = self.base_row_spans.get_mut(r_idx) {
                     *slot = Some(computed);
                 }
+                if self.base_max_steps.len() < self.base_row_spans.len() {
+                    self.base_max_steps
+                        .resize(self.base_row_spans.len(), i128::MAX);
+                }
+                if let Some(step) = self.base_max_steps.get_mut(r_idx) {
+                    *step = disjunctive_eval::base_max_step(ws, &row.terms);
+                }
                 computed?
             }
         };
-        self.rows.store(r_idx, cached);
+        let max_step = self.base_max_steps.get(r_idx).copied();
+        self.rows
+            .store(r_idx, cached, max_step.unwrap_or(i128::MAX));
 
         Some(cached)
     }
 
+    /// Queues bounds implied by `row`, skipping the term scan when the step bound kept for
+    /// `linear_row` shows that no term can tighten.
     pub(super) fn propagate_row_bounds(
         &mut self,
         ws: &working::Working,
+        linear_row: Option<usize>,
         row: disjunctive_eval::RowSpec<'_>,
         span: math::Span,
         clock: &mut clock::DetClock,
     ) -> bool {
+        if linear_row.is_some_and(|r| row.slack_covers(span, self.rows.max_step(r))) {
+            return true;
+        }
         let mut implied = std::mem::take(&mut self.implied_buf);
-        disjunctive_eval::collect_row_implied(
+        let max_step = disjunctive_eval::collect_row_implied(
             self.cols.boxes_view(ws),
             row,
             span,
             &mut implied,
             clock,
         );
+        if let Some(r) = linear_row {
+            self.rows.set_max_step(r, max_step);
+        }
         let mut ok = true;
         for i in 0..implied.len() {
             let Some(&(col, side, val)) = implied.get(i) else {
@@ -377,7 +398,7 @@ impl SwitchProber {
                                     u64::try_from(ind.terms.len().div_ceil(8).max(1)).unwrap_or(1),
                                 );
                                 if span.is_infeasible(ind.lower, ind.upper)
-                                    || !self.propagate_row_bounds(ws, row_spec, span, clock)
+                                    || !self.propagate_row_bounds(ws, None, row_spec, span, clock)
                                     || !disjunctive_eval::check_activated_indicator_against_rows(
                                         self.cols.boxes_view(ws),
                                         row_spec,
@@ -465,7 +486,7 @@ impl SwitchProber {
                             && ind.active_on.matches_i64(lit_lo)
                             && ind.mode.includes_if()
                             && (span.is_infeasible(ind.lower, ind.upper)
-                                || !self.propagate_row_bounds(ws, row_spec, span, clock)
+                                || !self.propagate_row_bounds(ws, None, row_spec, span, clock)
                                 || !disjunctive_eval::check_activated_indicator_against_rows(
                                     self.cols.boxes_view(ws),
                                     row_spec,
@@ -595,7 +616,7 @@ impl SwitchProber {
                         lower: if need_l { row.lower } else { None },
                         upper: if need_u { row.upper } else { None },
                     };
-                    if !self.propagate_row_bounds(ws, eff_spec, span, clock) {
+                    if !self.propagate_row_bounds(ws, Some(r_idx), eff_spec, span, clock) {
                         return disjunctive::BranchOutcome::Infeasible {
                             witness: row.orig_id,
                         };

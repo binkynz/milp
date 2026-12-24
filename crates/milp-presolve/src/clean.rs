@@ -76,7 +76,7 @@ fn process_dirty_rows(
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let mut progress = false;
-    while let Some(r_idx) = ws.dirty.dirty_rows.pop() {
+    while let Some(r_idx) = ws.dirty.dirty_rows.pop_front() {
         if let Some(f) = ws.dirty.row_in_queue.get_mut(r_idx) {
             *f = false;
         }

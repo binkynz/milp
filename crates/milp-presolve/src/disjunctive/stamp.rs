@@ -307,6 +307,8 @@ pub(crate) struct StampedRowSpans {
     pub(crate) row_most: Vec<i128>,
     pub(crate) row_open_lo: Vec<usize>,
     pub(crate) row_open_hi: Vec<usize>,
+    /// Upper bound on any term's activity change, valid for the stamped branch.
+    pub(crate) row_max_step: Vec<i128>,
 }
 
 impl StampedRowSpans {
@@ -320,6 +322,7 @@ impl StampedRowSpans {
             row_most: vec![0; num_rows],
             row_open_lo: vec![0; num_rows],
             row_open_hi: vec![0; num_rows],
+            row_max_step: vec![i128::MAX; num_rows],
         }
     }
 
@@ -332,6 +335,7 @@ impl StampedRowSpans {
             self.row_most.resize(num_rows, 0);
             self.row_open_lo.resize(num_rows, 0);
             self.row_open_hi.resize(num_rows, 0);
+            self.row_max_step.resize(num_rows, i128::MAX);
         }
     }
 
@@ -372,12 +376,25 @@ impl StampedRowSpans {
         })
     }
 
-    /// Stamps and stores `span` for `r_idx` in the current branch.
-    pub(crate) fn store(&mut self, r_idx: usize, span: math::Span) {
+    /// Stamps and stores `span` and its term-step bound for `r_idx` in the current branch.
+    pub(crate) fn store(&mut self, r_idx: usize, span: math::Span, max_step: i128) {
         if let Some(st) = self.row_stamp.get_mut(r_idx) {
             *st = self.cur_row_stamp;
         }
+        self.set_max_step(r_idx, max_step);
         self.update(r_idx, span);
+    }
+
+    /// Returns the term-step bound of an already-stamped row, or `i128::MAX` if unknown.
+    pub(crate) fn max_step(&self, r_idx: usize) -> i128 {
+        self.row_max_step.get(r_idx).copied().unwrap_or(i128::MAX)
+    }
+
+    /// Replaces the term-step bound of an already-stamped row after a rescan.
+    pub(crate) fn set_max_step(&mut self, r_idx: usize, max_step: i128) {
+        if let Some(step) = self.row_max_step.get_mut(r_idx) {
+            *step = max_step;
+        }
     }
 
     /// Updates an already-stamped span for `r_idx`.
