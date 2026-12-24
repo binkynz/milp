@@ -18,6 +18,7 @@ use milp_heur as heur;
 use milp_model::kernel::metrics;
 
 use crate as search;
+use crate::branch::close_reason;
 
 /// Per-level combination state for block-local incumbents and dual bounds.
 pub(crate) struct LevelEvents {
@@ -286,6 +287,7 @@ pub(super) fn cancelled_early_outcome(
             incumbent_trail: search::IncumbentTrail::default(),
         }],
         metrics: metrics::Metrics::new(),
+        closes: close_reason::CloseCounts::default(),
         heuristics: heur::scheduler::HeurScheduler::default(),
         witnesses: search::SolveWitnesses {
             optimality: None,
@@ -318,6 +320,7 @@ pub(super) fn infeasible_outcome(
             incumbent_trail: search::IncumbentTrail::default(),
         }],
         metrics: metrics::Metrics::new(),
+        closes: close_reason::CloseCounts::default(),
         heuristics: heur::scheduler::HeurScheduler::default(),
         witnesses: search::SolveWitnesses {
             optimality: None,

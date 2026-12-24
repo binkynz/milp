@@ -9,7 +9,7 @@ use milp_model::lp_bridge::basis;
 use milp_model::policy;
 
 use super::{learning, path_cache};
-use crate::branch::{self, eval, reduced_costs, state, store, trail};
+use crate::branch::{self, close_reason, eval, reduced_costs, state, store, trail};
 
 mod resolve;
 
@@ -105,6 +105,27 @@ pub enum NodeStepKind {
     },
 }
 
+impl NodeStepKind {
+    /// Why the node closed, or `None` while work on it remains; `lp_close` is what its latest
+    /// relaxation proved by itself.
+    fn close_reason(
+        &self,
+        lp_close: Option<close_reason::CloseReason>,
+    ) -> Option<close_reason::CloseReason> {
+        match self {
+            Self::DomainCrossed | Self::Narrowed => Some(close_reason::CloseReason::Propagated),
+            Self::ClosedInfeasible | Self::ClosedCutoff | Self::ClosedDominated => {
+                Some(lp_close.unwrap_or(close_reason::CloseReason::Deduced))
+            }
+            Self::IntegralAccepted { children, .. } => children
+                .is_empty()
+                .then_some(close_reason::CloseReason::Integral),
+            Self::IntegralRejected { .. } => Some(close_reason::CloseReason::Integral),
+            Self::LazyReenqueue { .. } | Self::Branched { .. } | Self::Paused { .. } => None,
+        }
+    }
+}
+
 /// Complete return value of [`run_node_step`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -123,6 +144,8 @@ pub(super) struct StepArtifacts {
     pub(super) applied_cut_refs: Vec<row_origin::RowRef>,
     pub(super) last_primals: Option<Vec<f64>>,
     pub(super) pre_cut_basis: Option<basis::BasisState>,
+    /// How the latest relaxation of the node closed it by itself, if it did.
+    pub(super) lp_close: Option<close_reason::CloseReason>,
 }
 
 pub(super) enum OptimalDisposition {
@@ -227,6 +250,11 @@ pub(super) fn run_node_step_inner(
             if let Some(clauses) = tables.clauses.as_deref_mut() {
                 clauses.prune_closed_node(node.id);
             }
+            worker
+                .pending
+                .closes
+                .nodes
+                .record(close_reason::CloseReason::Propagated);
             let kind = if node.tree.depth == 0 {
                 NodeStepKind::DomainCrossed
             } else {
@@ -265,6 +293,11 @@ pub(super) fn run_node_step_inner(
         if let Some(clauses) = tables.clauses.as_deref_mut() {
             clauses.prune_closed_node(node.id);
         }
+        worker
+            .pending
+            .closes
+            .nodes
+            .record(close_reason::CloseReason::Propagated);
         let kind = if node.tree.depth == 0 {
             NodeStepKind::DomainCrossed
         } else {
@@ -347,6 +380,9 @@ pub(super) fn run_node_step_inner(
 
     worker.pending.metrics.nodes_processed =
         worker.pending.metrics.nodes_processed.saturating_add(1);
+    if let Some(reason) = kind.close_reason(artifacts.lp_close) {
+        worker.pending.closes.nodes.record(reason);
+    }
 
     Ok(NodeStepResult {
         kind,

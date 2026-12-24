@@ -28,15 +28,21 @@ pub(crate) struct PolishCallContext<'a> {
 }
 
 /// Executes end-of-search LNS/interval polishing if configured triggers fired cleanly.
-pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::IncumbentRecord> {
+///
+/// A polish the budget or model refused keeps the incumbent; only broken invariants fail.
+pub(crate) fn maybe_run_polish(
+    call: PolishCallContext<'_>,
+) -> Result<Option<search::IncumbentRecord>, search::SearchError> {
     let ep = &call.mip_policy.search.epoch;
-    let inc = call.current_incumbent.as_ref()?;
+    let Some(inc) = call.current_incumbent.as_ref() else {
+        return Ok(None);
+    };
     if cert_policy::CertificationPolicy::from_policy(call.mip_policy.cert).emit_vipr_certificate
         || ep.polish.is_off()
         || search::check_budget(call.mip_policy, call.global_clock, call.cancel)
             != clock::CheckOutcome::Continue
     {
-        return call.current_incumbent;
+        return Ok(call.current_incumbent);
     }
 
     let (trigger_hit, base_budget) = match ep.polish {
@@ -67,12 +73,12 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
         _ => (false, 1),
     };
     if !trigger_hit {
-        return call.current_incumbent;
+        return Ok(call.current_incumbent);
     }
     // The remaining global work is a stop frame only; polish plans against its own budget.
     let global_rem = search::remaining_work_sub_ticks(call.mip_policy, call.global_clock);
     if global_rem == Some(0) {
-        return call.current_incumbent;
+        return Ok(call.current_incumbent);
     }
     let inc_obj = inc.point.objective.clone();
     let inc_rank = inc.rank_objectives.clone();
@@ -157,10 +163,10 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
             0,
         );
     };
-    if let Ok(Some(cand)) = polish_res {
+    if let Some(cand) = search::SearchError::recoverable(polish_res)?.flatten() {
         let Ok(orig_rats) = call.ctx.problems.postsolve.uncrush_rational(&cand.values) else {
             record_polish(cand.rule, scheduler::IncumbentOutcome::NoImprovement);
-            return current;
+            return Ok(current);
         };
         let eval_req = candidate::EvalRequest {
             ctx: call.ctx,
@@ -212,5 +218,5 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
         record_polish(None, scheduler::IncumbentOutcome::NoImprovement);
     }
 
-    current
+    Ok(current)
 }

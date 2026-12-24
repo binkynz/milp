@@ -96,6 +96,7 @@ pub(crate) fn commit_barrier_epoch(
         coord.tree.open.record_leaf_closure(res.leaf_closure_proof);
         clk_deltas.push(res.clock_delta);
         targets.global_metrics.merge_delta(&res.epoch_delta.metrics);
+        coord.tree.closes.merge(&res.epoch_delta.closes);
         let rens_ran = res.primal.heur_delta.events.iter().any(|ev| {
             matches!(
                 ev.lane,

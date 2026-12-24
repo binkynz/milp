@@ -111,8 +111,8 @@ pub(crate) fn crush(
 
 /// Renames the parent basis `hint` of `km` onto its projection `sub_prob` under `spec`.
 ///
-/// Returns `Ok(None)` without a hint of matching shape, or when the projection has columns of its
-/// own.
+/// Returns `Ok(None)` without a hint of matching shape, when the projection has columns of its own,
+/// or when `spec` minimizes another objective, under which the parent basis is not dual feasible.
 pub(crate) fn project(
     hint: &submip::WarmBasisHint<'_>,
     km: &model::Model,
@@ -120,6 +120,9 @@ pub(crate) fn project(
     sub_prob: &problem::Problem,
     clock: &mut clock::DetClock,
 ) -> Result<Option<postsolve::ProblemBasis>, invariant::Error> {
+    if spec.override_objective.is_some() {
+        return Ok(None);
+    }
     let Some(lowered) = hint.parent_lowered else {
         return Ok(None);
     };

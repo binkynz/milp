@@ -13,7 +13,7 @@ use milp_simplex::bound;
 use super::records;
 use super::slice_policy;
 use super::tree_loop;
-use crate::branch::{eval, pseudocost, reduced_costs, state};
+use crate::branch::{close_reason, eval, pseudocost, reduced_costs, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
 use crate::{self as search, clock_merge, commit, holds, restart, root};
@@ -272,23 +272,27 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
     let mut frame = main_clk.push_stop_frame_sub_ticks(rem);
 
     let mut lp = session::LpSession::from_lowered(rp.lowered, mip_policy.lp_bridge);
-    if lp
-        .activate_objective(tree.ctx_arc.objective.active_slot)
-        .is_ok()
-        && rp.deltas.iter().all(|&(col, side, val)| {
-            matches!(
-                lp.tighten_column(col, side, val),
-                Ok(bound::Tightened::Applied | bound::Tightened::Unchanged)
-            )
-        })
-    {
+    let mut ready = search::SearchError::recoverable(
+        lp.activate_objective(tree.ctx_arc.objective.active_slot),
+    )?
+    .is_some();
+    for &(col, side, val) in &rp.deltas {
+        ready = ready
+            && matches!(
+                search::SearchError::recoverable(lp.tighten_column(col, side, val))?,
+                Some(bound::Tightened::Applied | bound::Tightened::Unchanged)
+            );
+    }
+    if ready {
         if !rp.cuts.is_empty() {
             let batch_rows: Vec<(&[(problem::column::Id, i64)], domain::Range)> = rp
                 .cuts
                 .iter()
                 .map(|(_, c)| (c.terms(), domain::Range::AtMost(c.upper())))
                 .collect();
-            if let Ok(appended) = lp.append_global_integer_rows(&batch_rows) {
+            if let Some(appended) =
+                search::SearchError::recoverable(lp.append_global_integer_rows(&batch_rows))?
+            {
                 for (maybe_id, (sref, _)) in appended.into_iter().zip(rp.cuts.iter()) {
                     if let Some(row_id) = maybe_id {
                         lp.set_dynamic_cut_ref(row_id, sref.row_ref);
@@ -299,8 +303,9 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
         let _ = search::load_basis_or_cold(&mut lp, &rp.basis)?;
         let req = session::LpRequest::from_policy(&mip_policy.lp_bridge)
             .with_capture_primal(policy::Switch::Off);
-        if let Ok(session::LpOutcome::Optimal { safe_bound, .. }) =
-            lp.solve(req, cancel, frame.clock_mut())
+        let polished = lp.solve(req, cancel, frame.clock_mut());
+        if let Some(session::LpOutcome::Optimal { safe_bound, .. }) =
+            search::SearchError::recoverable(polished)?
         {
             let mut root_lb = safe_bound
                 .map(|sb| tree.ctx_arc.objective.bound_from_safe(sb.value()))
@@ -485,6 +490,7 @@ pub(super) fn finalize_root_stop_result(
             heur_delta: accounting.heur_delta,
             telemetry: records::LevelTelemetry {
                 metrics: accounting.global_metrics,
+                closes: close_reason::CloseCounts::default(),
                 cumulative_sub_ticks: accounting.global_clock.cumulative_sub_ticks(),
                 cumulative_stats: accounting.global_clock.cumulative_stats(),
             },

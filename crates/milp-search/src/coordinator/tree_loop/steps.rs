@@ -275,6 +275,7 @@ pub(super) fn build_quantum_stop_result(
             heur_delta,
             telemetry: records::LevelTelemetry {
                 metrics: global_metrics,
+                closes: std::mem::take(&mut tree.coord.tree.closes),
                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                 cumulative_stats: global_clock.cumulative_stats(),
             },

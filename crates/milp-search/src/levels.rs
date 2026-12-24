@@ -11,7 +11,7 @@ use milp_model::{ablation, policy};
 use milp_presolve::postsolve;
 
 use crate as search;
-use crate::branch::reduced_costs;
+use crate::branch::{close_reason, reduced_costs};
 use crate::{coordinator, holds, level_events, vipr_bridge};
 
 mod decompose;
@@ -137,6 +137,7 @@ pub(crate) fn solve_all_levels_with_ablation(
         cumulative_sub_ticks,
         cumulative_stats,
         total_metrics,
+        total_closes: close_reason::CloseCounts::default(),
         total_heur,
         final_ray: None,
         final_opt: None,
@@ -1553,6 +1554,7 @@ mod tests {
                 [0; milp_core::clock::CounterFamily::COUNT],
             ),
             total_metrics: milp_model::kernel::metrics::Metrics::new(),
+            total_closes: crate::branch::close_reason::CloseCounts::default(),
             total_heur: milp_heur::scheduler::HeurScheduler::from_heur_policy(&mip.heur),
             final_ray: None,
             final_opt: None,

@@ -7,7 +7,9 @@ use milp_model::kernel::{cert_policy, metrics, trail as kernel_trail};
 use milp_model::lp_bridge::session;
 
 use super::super::{learning, optimal, path_cache, sync};
-use crate::branch::{self, eval, explain, learn, reduced_costs, spawn, state, store, trail};
+use crate::branch::{
+    self, close_reason, eval, explain, learn, reduced_costs, spawn, state, store, trail,
+};
 
 /// Per-node loop bounds and marks passed from `run_node_step_inner` into [`run_resolve_loop`].
 pub(super) struct ResolveLoopCtx {
@@ -81,9 +83,11 @@ pub(super) fn run_resolve_loop(
             artifacts.pre_cut_basis = cut_basis;
         }
         let _ = &mut lp_outcome;
+        artifacts.lp_close = None;
 
         match lp_outcome {
             session::LpOutcome::Infeasible { verified: true, .. } => {
+                artifacts.lp_close = Some(close_reason::CloseReason::Infeasible);
                 if let Some(clauses) = tables.clauses.as_deref_mut() {
                     learn::ConflictAnalyzer::record_farkas_infeasible(
                         (spec.ctx, node, worker.policies.mip),
@@ -106,6 +110,7 @@ pub(super) fn run_resolve_loop(
                 break Ok(finish_unsolved(spec, node, worker, loop_ctx.step_start_sub));
             }
             session::LpOutcome::Cutoff { .. } => {
+                artifacts.lp_close = Some(close_reason::CloseReason::Cutoff);
                 break Ok(super::NodeStepKind::ClosedCutoff);
             }
             ref unsolved @ session::LpOutcome::Unsolved { .. } => {
@@ -159,6 +164,7 @@ pub(super) fn run_resolve_loop(
                     own_lb = Some(polished.clone());
                 }
                 if super::is_node_bound_dominated(spec, node_lb.as_ref()) {
+                    artifacts.lp_close = Some(close_reason::CloseReason::OptimalDominated);
                     break Ok(super::NodeStepKind::ClosedDominated);
                 }
                 if learning::node_stop_remaining(

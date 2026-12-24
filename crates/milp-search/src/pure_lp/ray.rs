@@ -6,6 +6,7 @@ use milp_core::{clock, invariant, problem, proof};
 use milp_exact::number;
 use milp_model::lp_bridge::direct;
 use milp_model::policy;
+use milp_simplex::model::objective as simplex_objective;
 use milp_simplex::{session as simplex_session, solve as simplex_solve};
 
 use crate as search;
@@ -51,8 +52,13 @@ pub(super) fn detect_unbounded_ray_with_confirmation(
     );
     if let Some(&oid) = lowered.objective_ids.get(active_level.slot()) {
         // Never solve under the wrong objective if activation fails.
-        sess.activate(oid).map_err(|err| search::SearchError::Lp {
-            detail: format!("failed to activate objective for ray detection: {err}"),
+        sess.activate(oid).map_err(|err| match err {
+            simplex_objective::Error::Invariant(fault) => {
+                search::SearchError::from(invariant::Error::from(fault))
+            }
+            refused => search::SearchError::Lp {
+                detail: format!("failed to activate objective for ray detection: {refused}"),
+            },
         })?;
     }
     let req = simplex_solve::Request::new(
@@ -62,10 +68,11 @@ pub(super) fn detect_unbounded_ray_with_confirmation(
         .with_work(mip_policy.lp_bridge.node_work_cap.as_cap()),
     )
     .with_bound(direct::map_bound_eval_mode(policy::BoundEvalMode::Direct));
-    let Ok(out) = sess.solve_with_clock(req, cancel, clock) else {
-        return Ok(None);
-    };
-    let simplex_solve::Outcome::Optimal(view) = out else {
+    let solved = sess
+        .solve_with_clock(req, cancel, clock)
+        .map_err(direct::DirectError::from);
+    let Some(simplex_solve::Outcome::Optimal(view)) = search::SearchError::recoverable(solved)?
+    else {
         return Ok(None);
     };
     let vc = view.vertex_confirmation();

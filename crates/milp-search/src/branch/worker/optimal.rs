@@ -376,6 +376,7 @@ fn handle_optimal_node_with_cands(
                 metrics: &mut worker.pending.metrics,
                 pseudocosts: &mut worker.pending.pseudocosts,
                 learned_clauses: &mut worker.pending.learned_clauses,
+                closes: &mut worker.pending.closes.probe_arms,
             }),
         dominance,
         proof_bounds: select::StrongBranchProofBounds::default(),

@@ -11,6 +11,7 @@ use milp_model::policy;
 use super::decompose;
 use super::reassemble;
 use crate as search;
+use crate::branch::close_reason;
 use crate::{coordinator, holds, level_events, restart, vipr_bridge};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +53,7 @@ pub(super) struct LevelAccumulators {
     pub(super) cumulative_sub_ticks: u64,
     pub(super) cumulative_stats: clock::UnweightedStats,
     pub(super) total_metrics: metrics::Metrics,
+    pub(super) total_closes: close_reason::CloseCounts,
     pub(super) total_heur: heur::scheduler::HeurScheduler,
     pub(super) final_ray: Option<proof::Ray>,
     pub(super) final_opt: Option<proof::Optimality>,
@@ -290,6 +292,7 @@ pub(super) fn run_level_block_passes(
                 restarts: res.telemetry.metrics.restarts(),
             };
             acc.total_metrics.merge_delta(&delta);
+            acc.total_closes.merge(&res.telemetry.closes);
             let tp = res.telemetry.metrics.tree_progress();
             if tp.is_closed() {
                 closed_tree_progress = Some(tp);

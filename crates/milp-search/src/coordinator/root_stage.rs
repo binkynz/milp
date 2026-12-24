@@ -234,6 +234,7 @@ pub(super) fn run_root_stage_or_resume(
                             heur_delta,
                             telemetry: records::LevelTelemetry {
                                 metrics: global_metrics,
+                                closes: branch::close_reason::CloseCounts::default(),
                                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                                 cumulative_stats: global_clock.cumulative_stats(),
                             },

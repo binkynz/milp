@@ -51,6 +51,8 @@ pub(crate) struct SearchTreeState {
     pub(crate) open: open_work::OpenWork,
     pub(crate) node_allocator: store::NodeAllocator,
     pub(crate) tree_estimate: estimate::TreeEstimator,
+    /// Closures since the last level slice reported them.
+    pub(crate) closes: branch::close_reason::CloseCounts,
 }
 
 /// Incumbent record/pool, global dual bound, held levels, solution counter, and candidate ray.

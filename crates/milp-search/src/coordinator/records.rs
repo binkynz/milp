@@ -87,6 +87,7 @@ pub(crate) struct LevelCarryover {
 /// Level execution metrics and cumulative deterministic work totals.
 pub(crate) struct LevelTelemetry {
     pub(crate) metrics: metrics::Metrics,
+    pub(crate) closes: branch::close_reason::CloseCounts,
     pub(crate) cumulative_sub_ticks: u64,
     pub(crate) cumulative_stats: clock::UnweightedStats,
 }

@@ -242,17 +242,7 @@ fn pure_linear_recession_settle(
         col_scales: &col_scales,
         col_ids: &[],
     };
-    let budget = simplex_solve::Budget::new(simplex_solve::Pivots::new(
-        mip_policy.lp_bridge.max_node_pivots.get(),
-    ))
-    .with_work(mip_policy.lp_bridge.node_work_cap.as_cap());
-    let verdict = lp_recession::settle(
-        &mirror,
-        mip_policy.lp_bridge.to_simplex_policy(),
-        budget,
-        cancel,
-        clock,
-    );
+    let verdict = settle_mirror(&mirror, mip_policy, cancel, clock)?;
     Ok(Some(match verdict {
         lp_recession::RecessionVerdict::Ray(lp_ray) => {
             let entries = lp_ray
@@ -295,6 +285,33 @@ fn pure_linear_recession_settle(
     }))
 }
 
+/// Solves the recession LP of `mirror` within the policy node budget, reporting a refused model as
+/// undecided and a broken engine invariant as an error.
+fn settle_mirror(
+    mirror: &milp_lp::MirrorView<'_>,
+    mip_policy: &policy::MipPolicy,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<lp_recession::RecessionVerdict, search::SearchError> {
+    let budget = simplex_solve::Budget::new(simplex_solve::Pivots::new(
+        mip_policy.lp_bridge.max_node_pivots.get(),
+    ))
+    .with_work(mip_policy.lp_bridge.node_work_cap.as_cap());
+    let settled = lp_recession::try_settle(
+        mirror,
+        mip_policy.lp_bridge.to_simplex_policy(),
+        budget,
+        cancel,
+        clock,
+    );
+
+    Ok(search::SearchError::recoverable(settled)?.unwrap_or(
+        lp_recession::RecessionVerdict::Undecided {
+            reason: milp_lp::StopReason::Aborted,
+        },
+    ))
+}
+
 fn held_levels_includes(
     held_levels: proof::HeldLevels<'_>,
     earlier: problem::objective::LevelId,
@@ -308,7 +325,7 @@ fn held_levels_includes(
 #[cfg(test)]
 mod tests {
     use milp_core::problem::{builder, column, constraint, objective};
-    use milp_core::{clock, domain, exec, problem, proof};
+    use milp_core::{clock, domain, exec, invariant, problem, proof, raw, scale as core_scale};
     use milp_exact::number;
     use milp_model::policy;
 
@@ -670,5 +687,42 @@ mod tests {
             }
             other => panic!("expected Ray([(x, 1)]), got {other:?}"),
         }
+    }
+
+    // One column scale more than the recession has columns: its ray cannot be mapped back.
+    #[test]
+    fn an_engine_fault_in_the_recession_solve_is_an_error_not_undecided() {
+        let one = number::Rational::from(1_i64);
+        let objective = milp_lp::MirrorObjective {
+            sense: milp_lp::LpSense::Minimize,
+            terms: vec![(0, -1)],
+            rescale: core_scale::ObjectiveRescale::new(
+                raw::RawSense::Minimize,
+                one.clone(),
+                number::Rational::from(0_i64),
+            ),
+        };
+        let pol = policy::MipPolicy::default();
+        let run = |col_scales: &[number::Rational]| {
+            let mirror = milp_lp::MirrorView {
+                prime_bounds: &[(Some(0), None)],
+                rows: &[],
+                objective: &objective,
+                col_scales,
+                col_ids: &[],
+            };
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+            super::settle_mirror(&mirror, &pol, None, &mut clk)
+        };
+        assert!(matches!(
+            run(std::slice::from_ref(&one)),
+            Ok(milp_lp::recession::RecessionVerdict::Ray(_))
+        ));
+        let Err(search::SearchError::Invariant { detail }) = run(&[one.clone(), one]) else {
+            panic!("expected the engine fault");
+        };
+        assert_eq!(detail.origin(), invariant::Origin::Engine);
+        assert_eq!(detail.at(), "recession::ray_column_mismatch");
     }
 }

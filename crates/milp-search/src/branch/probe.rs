@@ -9,7 +9,7 @@ use milp_model::lp_bridge::session;
 use milp_model::policy;
 use milp_simplex::bound;
 
-use crate::branch::{self, learn, pseudocost, state, store, trail};
+use crate::branch::{self, close_reason, learn, pseudocost, state, store, trail};
 
 /// Outcome reported for one probe arm (`col <= floor` or `col >= ceil`).
 #[non_exhaustive]
@@ -39,6 +39,23 @@ pub enum ProbeArmOutcome {
         /// Partial safe bound if available.
         partial_bound: Option<number::Rational>,
     },
+}
+
+impl ProbeArmOutcome {
+    /// Why the arm holds nothing better than `cutoff`, or `None` when it may.
+    fn close_reason(&self, cutoff: Option<i64>) -> Option<close_reason::CloseReason> {
+        match self {
+            Self::Infeasible { .. } => Some(close_reason::CloseReason::Infeasible),
+            Self::Cutoff { .. } => Some(close_reason::CloseReason::Cutoff),
+            Self::Optimal {
+                safe_bound: Some(bound),
+                ..
+            } => cutoff
+                .is_some_and(|cut| *bound > number::Rational::from(cut))
+                .then_some(close_reason::CloseReason::OptimalDominated),
+            Self::Optimal { .. } | Self::Unsolved { .. } => None,
+        }
+    }
 }
 
 /// Complete symmetric two-arm strong-branching probe result for one candidate column.
@@ -77,6 +94,7 @@ pub(crate) struct ProbeLearnContext<'a> {
     pub(crate) metrics: &'a mut metrics::MetricsDelta,
     pub(crate) pseudocosts: &'a mut pseudocost::PendingPseudocostUpdates,
     pub(crate) learned_clauses: &'a mut Vec<learn::LearnedClauseRecord>,
+    pub(crate) closes: &'a mut close_reason::CloseTally,
 }
 
 /// Parameter bundle passed into [`probe_candidate_with_learning`] for symmetric two-arm probing.
@@ -187,7 +205,7 @@ fn probe_single_arm(
     hold: &session::LpHold,
     target: branch::DomainBoundChange,
     req: &ProbeRequest<'_>,
-    learn_ctx: Option<&mut ProbeLearnContext<'_>>,
+    mut learn_ctx: Option<&mut ProbeLearnContext<'_>>,
     clock: &mut clock::DetClock,
 ) -> Result<ProbeArmOutcome, branch::BranchError> {
     lp.resume(hold).map_err(branch::BranchError::Session)?;
@@ -195,8 +213,21 @@ fn probe_single_arm(
 
     let outcome = {
         let mut trail_scope = trail::BranchTrailScope::new(trail);
-        run_arm_inner(lp, &mut trail_scope, target, req, learn_ctx, clock)
+        run_arm_inner(
+            lp,
+            &mut trail_scope,
+            target,
+            req,
+            learn_ctx.as_deref_mut(),
+            clock,
+        )
     };
+    if let Some(ctx) = learn_ctx
+        && let Ok(arm) = &outcome
+        && let Some(reason) = arm.close_reason(req.cutoff)
+    {
+        ctx.closes.record(reason);
+    }
 
     if let Err(err) = lp.undo(lp_mark) {
         return Err(branch::BranchError::Session(err));
@@ -588,7 +619,7 @@ mod tests {
         use milp_core::space::node as space_node;
         use milp_model::kernel::{conflict, metrics};
 
-        use crate::branch::{learn, pseudocost, state, store};
+        use crate::branch::{close_reason, learn, pseudocost, state, store};
 
         let mut mb = builder::Builder::new();
         let x0 = mb.add_binary().unwrap();
@@ -641,12 +672,14 @@ mod tests {
         let mut m_delta = metrics::MetricsDelta::default();
         let mut ps_updates = pseudocost::PendingPseudocostUpdates::new();
         let mut learned = Vec::new();
+        let mut closes = close_reason::CloseTally::default();
         let mut learn_ctx = probe::ProbeLearnContext {
             spec: (&ctx, &node, mip),
             clauses: &mut clauses,
             metrics: &mut m_delta,
             pseudocosts: &mut ps_updates,
             learned_clauses: &mut learned,
+            closes: &mut closes,
         };
 
         let out = probe::probe_candidate_with_learning(

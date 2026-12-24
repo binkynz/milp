@@ -126,6 +126,7 @@ pub(super) fn run_pure_lp_fast_path(
             heur_delta,
             telemetry: records::LevelTelemetry {
                 metrics: global_metrics.clone(),
+                closes: branch::close_reason::CloseCounts::default(),
                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                 cumulative_stats: global_clock.cumulative_stats(),
             },
@@ -237,6 +238,7 @@ pub(super) fn build_or_reuse_level_ctx(
                             heur_delta,
                             telemetry: records::LevelTelemetry {
                                 metrics: global_metrics.clone(),
+                                closes: branch::close_reason::CloseCounts::default(),
                                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                                 cumulative_stats: global_clock.cumulative_stats(),
                             },

@@ -172,6 +172,8 @@ pub struct SolveOutcome {
     pub levels: Vec<LevelOutcome>,
     /// Deterministic search work and event counters.
     pub metrics: metrics::Metrics,
+    /// Why tree nodes and strong-branching probe arms closed (telemetry only).
+    pub closes: branch::close_reason::CloseCounts,
     /// Accumulated per-rule heuristic scheduler state.
     pub heuristics: heur::scheduler::HeurScheduler,
     /// Exact solution, ray, and certificate witnesses.
@@ -324,14 +326,14 @@ pub enum SearchError {
     #[error("branching error: {error}")]
     Branch {
         /// Underlying branch error.
-        #[from]
+        #[source]
         error: branch::BranchError,
     },
     /// Primal heuristic engine returned an internal fault.
     #[error("heuristic error: {error}")]
     Heur {
         /// Underlying heuristic error.
-        #[from]
+        #[source]
         error: heur::HeurError,
     },
     /// Parallel worker execution runtime faulted.
@@ -367,24 +369,88 @@ impl From<model::ModelError> for SearchError {
 
 impl From<direct::DirectError> for SearchError {
     fn from(err: direct::DirectError) -> Self {
-        Self::Lp {
+        Self::fault_or(err.engine_fault(), || Self::Lp {
             detail: err.to_string(),
-        }
+        })
     }
 }
 
 impl From<session::SessionError> for SearchError {
     fn from(err: session::SessionError) -> Self {
-        Self::Lp {
+        Self::fault_or(err.engine_fault(), || Self::Lp {
             detail: err.to_string(),
-        }
+        })
     }
 }
 
 impl From<basis::BridgeBasisError> for SearchError {
     fn from(err: basis::BridgeBasisError) -> Self {
-        Self::Lp {
+        Self::fault_or(err.engine_fault(), || Self::Lp {
             detail: err.to_string(),
+        })
+    }
+}
+
+impl From<milp_lp::LpError> for SearchError {
+    fn from(err: milp_lp::LpError) -> Self {
+        Self::fault_or(err.engine_fault(), || Self::Lp {
+            detail: err.to_string(),
+        })
+    }
+}
+
+impl From<branch::BranchError> for SearchError {
+    fn from(error: branch::BranchError) -> Self {
+        let fault = match &error {
+            branch::BranchError::Session(err) => err.engine_fault(),
+            branch::BranchError::Basis(err) => err.engine_fault(),
+            _ => None,
+        };
+        Self::fault_or(fault, || Self::Branch { error })
+    }
+}
+
+impl From<heur::HeurError> for SearchError {
+    fn from(error: heur::HeurError) -> Self {
+        let fault = match &error {
+            heur::HeurError::Verify(err) => err.engine_fault(),
+            heur::HeurError::LpSession(err) => err.engine_fault(),
+            heur::HeurError::LpDirect(err) => err.engine_fault(),
+            _ => None,
+        };
+        Self::fault_or(fault, || Self::Heur { error })
+    }
+}
+
+impl SearchError {
+    /// Reports a broken engine invariant as [`Self::Invariant`], and anything else as `refused`.
+    fn fault_or(
+        fault: Option<impl Into<invariant::Error>>,
+        refused: impl FnOnce() -> Self,
+    ) -> Self {
+        fault.map_or_else(refused, |fault| Self::Invariant {
+            detail: fault.into(),
+        })
+    }
+
+    /// Turns an LP refusal the caller has a fallback for into `None`, leaving engine faults as
+    /// errors.
+    pub(crate) fn recoverable<T, E>(res: Result<T, E>) -> Result<Option<T>, Self>
+    where
+        Self: From<E>,
+    {
+        match res.map_err(Self::from) {
+            Ok(value) => Ok(Some(value)),
+            Err(
+                fault @ (Self::Invariant { .. }
+                | Self::Branch {
+                    error: branch::BranchError::Invariant(_),
+                }
+                | Self::Heur {
+                    error: heur::HeurError::Invariant(_),
+                }),
+            ) => Err(fault),
+            Err(_) => Ok(None),
         }
     }
 }
@@ -392,5 +458,76 @@ impl From<basis::BridgeBasisError> for SearchError {
 impl From<invariant::Error> for SearchError {
     fn from(detail: invariant::Error) -> Self {
         Self::Invariant { detail }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::invariant;
+    use milp_heur as heur;
+    use milp_model::lp_bridge::{basis, direct, session, verify};
+    use milp_simplex::model::builder;
+    use milp_simplex::session::{self as simplex_session, rowset, snapshot};
+
+    use crate as search;
+    use crate::branch;
+
+    fn engine_fault() -> simplex_session::InvariantError {
+        match rowset::Error::from(builder::Error::NoObjective) {
+            rowset::Error::Invariant(fault) => fault,
+            other => panic!("expected an engine fault, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn engine_faults_reach_the_search_error_as_invariants_through_every_wrapper() {
+        let fault = engine_fault();
+        let basis_fault = || basis::BridgeBasisError::RestoreFailed {
+            error: snapshot::Error::Invariant(fault),
+        };
+        let raised: Vec<search::SearchError> = vec![
+            direct::DirectError::from(fault).into(),
+            session::SessionError::from(fault).into(),
+            basis_fault().into(),
+            branch::BranchError::Session(fault.into()).into(),
+            branch::BranchError::Basis(basis_fault()).into(),
+            heur::HeurError::LpSession(fault.into()).into(),
+            heur::HeurError::LpDirect(fault.into()).into(),
+            heur::HeurError::Verify(verify::VerifyError::SimplexInvariant { error: fault }).into(),
+        ];
+        for err in raised {
+            let search::SearchError::Invariant { detail } = err else {
+                panic!("expected an invariant, got {err:?}");
+            };
+            assert_eq!(detail.origin(), invariant::Origin::Engine);
+            assert_eq!(detail.at(), fault.at());
+        }
+    }
+
+    #[test]
+    fn recoverable_drops_refusals_and_keeps_every_invariant() {
+        type Outcome<E> = Result<u8, E>;
+
+        let refused: Outcome<_> = Err(session::SessionError::CutRejected);
+        assert!(matches!(
+            search::SearchError::recoverable(refused),
+            Ok(None)
+        ));
+        let fine: Outcome<session::SessionError> = Ok(3);
+        assert!(matches!(
+            search::SearchError::recoverable(fine),
+            Ok(Some(3))
+        ));
+
+        let fault: Outcome<_> = Err(session::SessionError::from(engine_fault()));
+        assert!(matches!(
+            search::SearchError::recoverable(fault),
+            Err(search::SearchError::Invariant { .. })
+        ));
+        let own = invariant::Error::new(&"outcome::tests");
+        let branch: Outcome<_> = Err(branch::BranchError::Invariant(own));
+        assert!(search::SearchError::recoverable(branch).is_err());
+        let heur: Outcome<_> = Err(heur::HeurError::Invariant(own));
+        assert!(search::SearchError::recoverable(heur).is_err());
     }
 }

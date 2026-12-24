@@ -12,7 +12,7 @@ use milp_model::policy;
 use milp_presolve::postsolve;
 
 use crate as search;
-use crate::branch::{reduced_costs, state, store};
+use crate::branch::{close_reason, reduced_costs, state, store};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
 use crate::{commit, coordinator};
@@ -77,6 +77,7 @@ pub(crate) fn finalize_early_result(
         heur_delta,
         telemetry: coordinator::records::LevelTelemetry {
             metrics: global_metrics,
+            closes: close_reason::CloseCounts::default(),
             cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
             cumulative_stats: global_clock.cumulative_stats(),
         },
@@ -288,7 +289,7 @@ pub(crate) fn finalize_tree_search(
         heur_delta: &mut heur_delta,
         cancel: input.cancel,
         observer,
-    });
+    })?;
 
     let (final_status, ray) = match input.exit {
         Some(TreeExit::Infeasible) => (search::SolveStatus::Infeasible, None),
@@ -437,6 +438,7 @@ pub(crate) fn finalize_tree_search(
         heur_delta,
         telemetry: coordinator::records::LevelTelemetry {
             metrics: global_metrics,
+            closes: coord.tree.closes,
             cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
             cumulative_stats: global_clock.cumulative_stats(),
         },

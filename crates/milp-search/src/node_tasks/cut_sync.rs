@@ -215,7 +215,7 @@ pub(super) fn sync_worker_pool_cuts_for_node(
             .filter(|rec| !rec.deactivated)
             .filter_map(|rec| live_entry(&rec.stamped).map(|e| (rec.stamped.row_ref, e)))
             .collect();
-        append_global_pool_cuts(&mut fresh_lp, &mut slot.state.runtime.clock, items);
+        append_global_pool_cuts(&mut fresh_lp, &mut slot.state.runtime.clock, items)?;
         if let Some(ref b_state) = prev_basis {
             let _ = crate::load_basis_or_cold(&mut fresh_lp, b_state)?;
         }
@@ -231,7 +231,7 @@ pub(super) fn sync_worker_pool_cuts_for_node(
             &mut slot.state.relaxation.lp,
             &mut slot.state.runtime.clock,
             items,
-        );
+        )?;
     }
 
     let sync_ticks = slot
@@ -253,9 +253,9 @@ pub(super) fn append_global_pool_cuts(
     lp: &mut session::LpSession,
     clk: &mut clock::DetClock,
     items: Vec<(row_origin::RowRef, &pool::PoolEntry)>,
-) {
+) -> Result<(), search::SearchError> {
     if items.is_empty() {
-        return;
+        return Ok(());
     }
     let nnz: usize = items.iter().map(|&(_, e)| e.cut().terms().len()).sum();
     clk.record(clock::CounterFamily::Cut, util::sat_u64(items.len()));
@@ -264,13 +264,16 @@ pub(super) fn append_global_pool_cuts(
         .iter()
         .map(|&(_, e)| (e.cut().terms(), domain::Range::AtMost(e.cut().upper())))
         .collect();
-    if let Ok(appended) = lp.append_global_integer_rows(&rows) {
+    if let Some(appended) = search::SearchError::recoverable(lp.append_global_integer_rows(&rows))?
+    {
         for (maybe_id, (rref, _)) in appended.into_iter().zip(items) {
             if let Some(row_id) = maybe_id {
                 lp.set_dynamic_cut_ref(row_id, rref);
             }
         }
     }
+
+    Ok(())
 }
 
 #[cfg(feature = "vipr")]

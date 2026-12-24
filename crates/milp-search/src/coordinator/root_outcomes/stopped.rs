@@ -71,7 +71,7 @@ pub(super) fn handle_root_stopped(
             heur_delta,
             cancel,
             observer,
-        })
+        })?
     } else {
         merged_inc
     };

@@ -199,6 +199,7 @@ pub(super) fn handle_root_unbounded(
             heur_delta,
             telemetry: records::LevelTelemetry {
                 metrics: global_metrics,
+                closes: branch::close_reason::CloseCounts::default(),
                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                 cumulative_stats: global_clock.cumulative_stats(),
             },
@@ -273,7 +274,7 @@ pub(super) fn handle_root_optimal(
         heur_delta,
         cancel,
         observer,
-    });
+    })?;
     let opt_w = final_inc.as_ref().and_then(|inc| {
         commit::verify::build_opt_witness(&ctx_arc.problems.original_problem, inc, active_level)
     });
@@ -343,6 +344,7 @@ pub(super) fn handle_root_optimal(
                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                 cumulative_stats: global_clock.cumulative_stats(),
                 metrics: acct.global_metrics,
+                closes: branch::close_reason::CloseCounts::default(),
             },
             cert: records::LevelCertResult {
                 vipr_status,

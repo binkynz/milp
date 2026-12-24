@@ -230,6 +230,56 @@ fn a_basis_that_does_not_fit_starts_cold() {
 }
 
 #[test]
+fn a_sub_mip_with_its_own_objective_ignores_the_parent_basis() {
+    use milp_heur::submip::SubSolveRunner as _;
+
+    let heur_policy = policy::HeurPolicy::default();
+    let lp_policy = policy::LpBridgePolicy::default();
+    for n in [24_usize, 48, 96] {
+        let mut parent = Parent::cover(n);
+        let proj = parent.projection(&[]);
+        let mut clk = det_clock();
+        let project = |parent: &Parent, clk: &mut clock::DetClock| {
+            warm::project(
+                &parent.hint(),
+                &parent.km,
+                &parent.spec,
+                proj.sub_prob(),
+                clk,
+            )
+            .expect("project")
+        };
+        assert!(project(&parent, &mut clk).is_some());
+
+        let costs = parent.km.columns().iter().map(|col| col.id);
+        parent.spec.override_objective = Some(costs.zip((1_i64..=5).cycle()).collect());
+        let before = clk.spent_sub_ticks();
+        assert!(project(&parent, &mut clk).is_none());
+        assert_eq!(clk.spent_sub_ticks(), before);
+
+        let run = |warm_basis| {
+            let mut clk = det_clock();
+            let request = submip::SubSolveRequest {
+                km: &parent.km,
+                spec: &parent.spec,
+                extras: submip::SubMipExtraInput {
+                    warm_basis,
+                    ..submip::SubMipExtraInput::default()
+                },
+                heur_policy: &heur_policy,
+                lp_policy: &lp_policy,
+            };
+            let out = crate::sub_solve::SUB_SOLVER
+                .solve_submip(request, None, &mut clk)
+                .expect("sub-MIP");
+            let values = out.candidate.expect("candidate").values;
+            (clk.spent_sub_ticks(), out.lp_solves, out.reach, values)
+        };
+        assert_eq!(run(Some(parent.hint())), run(None));
+    }
+}
+
+#[test]
 fn a_sub_mip_with_a_parent_basis_spends_less_and_ignores_unreached_stops() {
     use milp_heur::submip::SubSolveRunner as _;
 

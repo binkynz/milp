@@ -170,3 +170,16 @@ fn solves_sharing_one_pool_do_not_disturb_each_other() {
         assert_eq!(outcome.metrics, alone.metrics);
     }
 }
+
+#[test]
+fn a_tree_reports_why_its_nodes_closed_the_same_on_every_run() {
+    let prob = knapsack(30);
+    for threads in [1, 4] {
+        let (outcome, _) = solve(&prob, pool(threads));
+        let closes = outcome.closes;
+        assert_eq!(outcome.status, search::SolveStatus::Optimal);
+        assert!(closes.nodes.total() > 0);
+        assert!(closes.nodes.total() <= outcome.metrics.nodes_processed());
+        assert_eq!(solve(&prob, pool(threads)).0.closes, closes);
+    }
+}

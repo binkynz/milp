@@ -61,6 +61,7 @@ impl CoordinatorState {
                 open: open_work::OpenWork::new(init.frontier),
                 node_allocator: allocator,
                 tree_estimate: estimate::TreeEstimator::default(),
+                closes: branch::close_reason::CloseCounts::default(),
             },
             primal_dual: records::PrimalDualState {
                 incumbent: init.incumbent,

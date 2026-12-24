@@ -114,6 +114,7 @@ pub(super) fn finalize_levels_outcome(
         incumbent: assembled_incumbent,
         levels: level_outcomes,
         metrics: acc.total_metrics,
+        closes: acc.total_closes,
         heuristics: acc.total_heur,
         witnesses: search::SolveWitnesses {
             optimality: acc.final_opt,

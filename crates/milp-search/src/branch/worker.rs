@@ -14,7 +14,8 @@ use milp_model::policy;
 use milp_sym::propagate as sym_prop;
 
 use crate::branch::{
-    self, eval, learn, pseudocost, reduced_costs, select, state, store, trail, tree_cuts,
+    self, close_reason, eval, learn, pseudocost, reduced_costs, select, state, store, trail,
+    tree_cuts,
 };
 
 mod learning;
@@ -95,6 +96,8 @@ pub struct PendingWorkerOutput {
     pub pseudocosts: pseudocost::PendingPseudocostUpdates,
     /// Newly resolved 1-UIP and dual-infeasibility conflict clauses awaiting delta sync.
     pub learned_clauses: Vec<learn::LearnedClauseRecord>,
+    /// Why nodes and probe arms closed since the last flush.
+    pub closes: close_reason::CloseCounts,
     /// Newly deduced global reduced-cost fixings awaiting barrier merge.
     pub global_fixings: Vec<reduced_costs::GlobalFixing>,
     /// Cursor of `pseudocosts.conflict_bumps` already folded into worker-local conflict scores.
@@ -111,6 +114,8 @@ pub struct WorkerEpochDelta {
     pub pseudocosts: pseudocost::PendingPseudocostUpdates,
     /// Learned conflict clauses exported into global delta sync.
     pub learned_clauses: Vec<learn::LearnedClauseRecord>,
+    /// Why nodes and probe arms closed since the last flush.
+    pub closes: close_reason::CloseCounts,
     /// Global domain fixings deduced during this epoch.
     pub global_fixings: Vec<reduced_costs::GlobalFixing>,
 }
@@ -264,6 +269,7 @@ impl WorkerState {
             metrics: std::mem::take(&mut self.pending.metrics),
             pseudocosts: ps_out,
             learned_clauses: std::mem::take(&mut self.pending.learned_clauses),
+            closes: std::mem::take(&mut self.pending.closes),
             global_fixings: std::mem::take(&mut self.pending.global_fixings),
         }
     }
