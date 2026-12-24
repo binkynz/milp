@@ -165,6 +165,47 @@ fn row_directly_infeasible(ws: &working::Working, row: record::RowRef) -> bool {
         .is_some_and(|span| span.is_infeasible(rw.lower, rw.upper))
 }
 
+fn has_unfolded_live_row(ws: &working::Working, clock: &mut clock::DetClock) -> bool {
+    for rw in &ws.form.rows {
+        if !rw.live {
+            continue;
+        }
+        clock.record_scan(rw.terms.len().max(1));
+        if rw
+            .terms
+            .iter()
+            .any(|&(slot, coeff)| coeff == 0 || ws.fixed_value(slot).is_some())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn fold_live_rows(ws: &mut working::Working, clock: &mut clock::DetClock) -> bool {
+    let live_rows = ws.form.rows.len();
+    let mut folded = false;
+    for r_idx in 0..live_rows {
+        let Some(terms_len) = ws
+            .form
+            .rows
+            .get(r_idx)
+            .filter(|rw| rw.live)
+            .map(|rw| rw.terms.len())
+        else {
+            continue;
+        };
+        clock.record_scan(terms_len.max(1));
+        if matches!(
+            ws.fold_linear_row_in_place(r_idx),
+            Some(working::BoundUpdate::Updated)
+        ) {
+            folded = true;
+        }
+    }
+    folded
+}
+
 fn probe_fold_and_merge_row(
     ws: &working::Working,
     row: record::RowRef,
@@ -180,17 +221,8 @@ fn probe_fold_and_merge_row(
         }
     }
     let mut snap = clone_working(ws);
-    let live_rows = snap.form.rows.len();
-    for r_idx in 0..live_rows {
-        if snap.form.rows.get(r_idx).is_some_and(|rw| rw.live)
-            && matches!(
-                snap.fold_linear_row_in_place(r_idx),
-                Some(working::BoundUpdate::Infeasible)
-            )
-            && snap.row_ref(r_idx) == Some(row)
-        {
-            return true;
-        }
+    if !fold_live_rows(&mut snap, clock) {
+        return false;
     }
     matches!(
         reduce::parallel_rows::merge_parallel_rows(&mut snap, None, clock),
@@ -260,19 +292,14 @@ fn confirm_contradiction_inner(
                     return true;
                 }
             }
-            {
+            if has_unfolded_live_row(ws, clock) {
                 // `clean::run` may silently fold fixed columns out of live rows before `clique::run`
                 // extracts binary conflicts; replay folds those rows on a clone so an earlier
                 // unrelated row contradiction inside `clean::run` does not preempt `clique::run`.
                 let mut snap = clone_working(ws);
-                let live_rows = snap.form.rows.len();
-                for r_idx in 0..live_rows {
-                    if snap.form.rows.get(r_idx).is_some_and(|rw| rw.live) {
-                        let _ = snap.fold_linear_row_in_place(r_idx);
-                    }
-                }
-                if let Err(ref deduced) =
-                    clique::run(&mut snap, space::Acceptance::Every, None, clock)
+                if fold_live_rows(&mut snap, clock)
+                    && let Err(ref deduced) =
+                        clique::run(&mut snap, space::Acceptance::Every, None, clock)
                     && matches_col(&snap, deduced)
                 {
                     return true;
@@ -299,14 +326,20 @@ fn confirm_contradiction_inner(
                     clock,
                 ) {
                     Err(ref deduced) if matches_col(&snap, deduced) => return true,
-                    Ok(_) => {
-                        if let Err(ref deduced) =
-                            clique::run(&mut snap, space::Acceptance::Every, None, clock)
-                            && matches_col(&snap, deduced)
-                        {
-                            return true;
+                    Ok(_) => match clique::run(&mut snap, space::Acceptance::Every, None, clock) {
+                        Err(ref deduced) if matches_col(&snap, deduced) => return true,
+                        Ok(_) => {
+                            if has_unfolded_live_row(&snap, clock)
+                                && fold_live_rows(&mut snap, clock)
+                                && let Err(ref deduced) =
+                                    clique::run(&mut snap, space::Acceptance::Every, None, clock)
+                                && matches_col(&snap, deduced)
+                            {
+                                return true;
+                            }
                         }
-                    }
+                        Err(_) => {}
+                    },
                     Err(_) => {}
                 }
             }
@@ -390,6 +423,16 @@ fn confirm_contradiction_inner(
                     Err(ref deduced) if matches_row(deduced) => return true,
                     Ok(_) if row_directly_infeasible(&snap, *row) => return true,
                     _ => {}
+                }
+            }
+            if has_unfolded_live_row(ws, clock) {
+                let mut snap = clone_working(ws);
+                if fold_live_rows(&mut snap, clock) {
+                    match clique::run(&mut snap, space::Acceptance::Every, None, clock) {
+                        Err(ref deduced) if matches_row(deduced) => return true,
+                        Ok(_) if row_directly_infeasible(&snap, *row) => return true,
+                        _ => {}
+                    }
                 }
             }
             {
@@ -497,13 +540,35 @@ fn confirm_contradiction_inner(
             if cover::refute::verify_disjunctive_cover(ws, &empty_imp, *row, *budget_k, clock) {
                 return true;
             }
-            let Ok(ca) = clique::run(ws, space::Acceptance::Every, None, clock) else {
+            {
+                let mut snap = clone_working(ws);
+                if let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock)
+                    && (!ca.implications.edges().is_empty() || ca.modified)
+                    && cover::refute::verify_disjunctive_cover(
+                        &snap,
+                        &ca.implications,
+                        *row,
+                        *budget_k,
+                        clock,
+                    )
+                {
+                    return true;
+                }
+            }
+            if !has_unfolded_live_row(ws, clock) {
+                return false;
+            }
+            let mut snap = clone_working(ws);
+            if !fold_live_rows(&mut snap, clock) {
+                return false;
+            }
+            let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock) else {
                 return false;
             };
             if ca.implications.edges().is_empty() && !ca.modified {
                 return false;
             }
-            cover::refute::verify_disjunctive_cover(ws, &ca.implications, *row, *budget_k, clock)
+            cover::refute::verify_disjunctive_cover(&snap, &ca.implications, *row, *budget_k, clock)
         }
     }
 }
@@ -540,7 +605,7 @@ fn branch_refuted(
 }
 
 fn confirm_probe_both_infeasible(
-    ws: &mut working::Working,
+    ws: &working::Working,
     column: problem::column::Id,
     clock: &mut clock::DetClock,
 ) -> bool {
@@ -563,15 +628,35 @@ fn confirm_probe_both_infeasible(
     {
         return true;
     }
-    let Ok(ca) = clique::run(ws, space::Acceptance::Every, None, clock) else {
+    {
+        let mut snap = clone_working(ws);
+        if let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock)
+            && (!ca.implications.edges().is_empty() || ca.modified)
+        {
+            let mut engine2 = disjunctive::SparseBranchEngine::new(&snap, clock);
+            if branch_refuted(&snap, &mut engine2, &ca.implications, col_slot, 0, clock)
+                && branch_refuted(&snap, &mut engine2, &ca.implications, col_slot, 1, clock)
+            {
+                return true;
+            }
+        }
+    }
+    if !has_unfolded_live_row(ws, clock) {
+        return false;
+    }
+    let mut snap = clone_working(ws);
+    if !fold_live_rows(&mut snap, clock) {
+        return false;
+    }
+    let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock) else {
         return false;
     };
     if ca.implications.edges().is_empty() && !ca.modified {
         return false;
     }
-    let mut engine2 = disjunctive::SparseBranchEngine::new(ws, clock);
-    branch_refuted(ws, &mut engine2, &ca.implications, col_slot, 0, clock)
-        && branch_refuted(ws, &mut engine2, &ca.implications, col_slot, 1, clock)
+    let mut engine_f2 = disjunctive::SparseBranchEngine::new(&snap, clock);
+    branch_refuted(&snap, &mut engine_f2, &ca.implications, col_slot, 0, clock)
+        && branch_refuted(&snap, &mut engine_f2, &ca.implications, col_slot, 1, clock)
 }
 
 pub(super) fn is_same_contradiction_column(
@@ -1413,5 +1498,474 @@ mod tests {
         )
         .expect("raised big_m_limit + clique fixpoint must confirm Row contradiction");
         assert!(rep.contradiction_confirmed);
+    }
+
+    #[test]
+    fn row_confirmation_folds_live_rows_before_clique_probe() {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().expect("z");
+        let w = b.add_binary().expect("w");
+        let s = b.add_binary().expect("s");
+        let t = b.add_binary().expect("t");
+        let f = b.add_binary().expect("f");
+        let u = b.add_continuous(0, 1).expect("u");
+        let p = b.add_binary().expect("p");
+        let q = b.add_binary().expect("q");
+        // 3-term rows referencing fixed `f = 0` have `norm_rhs == 0`, so unfolded `clique::run`
+        // skips them in both `extract_linear_cliques` (`norm_rhs > 0`) and
+        // `populate_two_var_linear_implications` (`terms.len() != 2`).
+        b.add_linear_domain(
+            vec![(z, 1), (w, 1), (f, 1)],
+            domain::Range::AtMost(0),
+            origin(111),
+        )
+        .expect("r_imp1");
+        b.add_linear_domain(
+            vec![(s, 1), (t, 1), (f, 1)],
+            domain::Range::AtMost(0),
+            origin(112),
+        )
+        .expect("r_imp2");
+        // Target row has no pairwise binary conflict (`(1-z)+(1-w)+(1-s) <= 2`), so it becomes
+        // span-infeasible only once `z = w = s = 0` are deduced from the folded rows.
+        let r_target = b
+            .add_linear_domain(
+                vec![(z, 1), (w, 1), (s, 1), (u, 1)],
+                domain::Range::AtLeast(2),
+                origin(113),
+            )
+            .expect("r_target");
+        let r_ok = b
+            .add_linear_domain(vec![(z, 1), (u, 1)], domain::Range::AtLeast(0), origin(114))
+            .expect("r_ok");
+        // Added last so LIFO `dirty_rows.pop()` makes `clean::run` fail on `r_unrelated` before `r_target`.
+        let r_unrelated = b
+            .add_linear_domain(vec![(p, 1), (q, 1)], domain::Range::AtLeast(2), origin(115))
+            .expect("r_unrelated");
+        b.objective(vec![(z, 1), (w, 1), (u, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let _ = ws.fix_column(
+            u32::try_from(p.slot()).expect("p"),
+            0,
+            record::Fixing::FixedInitially,
+            None,
+        );
+        let _ = ws.fix_column(
+            u32::try_from(q.slot()).expect("q"),
+            0,
+            record::Fixing::FixedInitially,
+            None,
+        );
+        let _ = ws.fix_column(
+            u32::try_from(f.slot()).expect("f"),
+            0,
+            record::Fixing::FixedInitially,
+            None,
+        );
+        let big_m = milp_model::policy::IndicatorPresolve::DEFAULT_BIG_M_NUMERIC_LIMIT.get();
+
+        // Guard: `clean::run` fails on `r_unrelated`, and unfolded `clique::run` leaves `r_target` feasible.
+        let mut snap_clean = super::clone_working(&ws);
+        assert!(matches!(
+            crate::clean::run(
+                &mut snap_clean,
+                milp_core::space::Acceptance::Every,
+                None,
+                &mut clk,
+            ),
+            Err(record::Contradiction::Row {
+                row: record::RowRef::Original(id),
+                ..
+            }) if id == r_unrelated
+        ));
+        let mut snap_unfolded = super::clone_working(&ws);
+        let ca_unfolded = crate::clique::run(
+            &mut snap_unfolded,
+            milp_core::space::Acceptance::Every,
+            None,
+            &mut clk,
+        )
+        .expect("unfolded clique ok");
+        assert!(!ca_unfolded.modified);
+        assert!(!super::row_directly_infeasible(
+            &snap_unfolded,
+            record::RowRef::Original(r_target)
+        ));
+
+        let witness = record::Contradiction::Row {
+            row: record::RowRef::Original(r_target),
+            least: 0,
+            most: 1,
+        };
+        assert!(super::confirm_contradiction(
+            &mut ws,
+            &prob,
+            &witness,
+            Some(big_m),
+            &mut clk
+        ));
+        let wrong = record::Contradiction::Row {
+            row: record::RowRef::Original(r_ok),
+            least: 0,
+            most: 1,
+        };
+        assert!(!super::confirm_contradiction(
+            &mut ws,
+            &prob,
+            &wrong,
+            Some(big_m),
+            &mut clk
+        ));
+    }
+
+    #[test]
+    fn disjunctive_cover_and_probe_both_fold_live_rows_before_clique_fallback() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let b1 = b.add_binary().expect("b1");
+        let b2 = b.add_binary().expect("b2");
+        let f = b.add_binary().expect("f");
+        let u = b.add_binary().expect("u");
+        let v = b.add_binary().expect("v");
+        let card_target = b
+            .add_cardinality(
+                vec![x, u, v],
+                problem::constraint::CardinalitySense::AtMost,
+                1,
+                origin(120),
+            )
+            .expect("card_target");
+        // 3-term row referencing fixed `f = 0` has `norm_rhs == 0`, so unfolded `clique::run`
+        // skips it completely; once folded to `b1 + b2 <= 0`, `clique::run` fixes `b1 = b2 = 0`.
+        b.add_linear_domain(
+            vec![(b1, 1), (b2, 1), (f, 1)],
+            domain::Range::AtMost(0),
+            origin(121),
+        )
+        .expect("b1_b2_zero");
+        // Neither row propagates `b1`/`b2` when `x` is probed on unfolded `ws`, yet both
+        // `x = 0` and `x = 1` contradict immediately once folded `clique::run` fixes `b1 = 0, b2 = 0`.
+        b.add_linear_domain(
+            vec![(x, 1), (b1, 1), (b2, 1)],
+            domain::Range::AtLeast(1),
+            origin(125),
+        )
+        .expect("rx0");
+        b.add_linear_domain(
+            vec![(x, 1), (b1, -1), (b2, -1)],
+            domain::Range::AtMost(0),
+            origin(126),
+        )
+        .expect("rx1");
+        let r_ok = b
+            .add_linear_domain(vec![(u, 1), (v, 1)], domain::Range::AtLeast(0), origin(127))
+            .expect("r_ok");
+        b.objective(vec![(x, 1), (u, 1), (v, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let _ = ws.fix_column(
+            u32::try_from(f.slot()).expect("f"),
+            0,
+            record::Fixing::FixedInitially,
+            None,
+        );
+        let big_m = milp_model::policy::IndicatorPresolve::DEFAULT_BIG_M_NUMERIC_LIMIT.get();
+        let empty_imp = milp_model::kernel::structure::ImplicationTable::new();
+
+        // Guards: fast paths and unfolded `clique::run` cannot refute `x` or `card_target`.
+        assert!(!crate::cover::refute::verify_disjunctive_cover(
+            &ws,
+            &empty_imp,
+            card_target,
+            1,
+            &mut clk,
+        ));
+        let mut eng_guard = crate::disjunctive::SparseBranchEngine::new(&ws, &mut clk);
+        assert!(
+            !(super::branch_refuted(
+                &ws,
+                &mut eng_guard,
+                &empty_imp,
+                u32::try_from(x.slot()).expect("x"),
+                0,
+                &mut clk,
+            ) && super::branch_refuted(
+                &ws,
+                &mut eng_guard,
+                &empty_imp,
+                u32::try_from(x.slot()).expect("x"),
+                1,
+                &mut clk,
+            ))
+        );
+        let mut snap_folded_no_clique = super::clone_working(&ws);
+        assert!(super::fold_live_rows(&mut snap_folded_no_clique, &mut clk));
+        assert!(!crate::cover::refute::verify_disjunctive_cover(
+            &snap_folded_no_clique,
+            &empty_imp,
+            card_target,
+            1,
+            &mut clk,
+        ));
+        let mut eng_folded_no_clique =
+            crate::disjunctive::SparseBranchEngine::new(&snap_folded_no_clique, &mut clk);
+        assert!(
+            !(super::branch_refuted(
+                &snap_folded_no_clique,
+                &mut eng_folded_no_clique,
+                &empty_imp,
+                u32::try_from(x.slot()).expect("x"),
+                0,
+                &mut clk,
+            ) && super::branch_refuted(
+                &snap_folded_no_clique,
+                &mut eng_folded_no_clique,
+                &empty_imp,
+                u32::try_from(x.slot()).expect("x"),
+                1,
+                &mut clk,
+            ))
+        );
+
+        let mut snap_unfolded = super::clone_working(&ws);
+        let ca_unfolded = crate::clique::run(
+            &mut snap_unfolded,
+            milp_core::space::Acceptance::Every,
+            None,
+            &mut clk,
+        )
+        .expect("unfolded clique ok");
+        assert!(!ca_unfolded.modified);
+        assert!(!crate::cover::refute::verify_disjunctive_cover(
+            &snap_unfolded,
+            &ca_unfolded.implications,
+            card_target,
+            1,
+            &mut clk,
+        ));
+        let mut eng_unfolded =
+            crate::disjunctive::SparseBranchEngine::new(&snap_unfolded, &mut clk);
+        assert!(
+            !(super::branch_refuted(
+                &snap_unfolded,
+                &mut eng_unfolded,
+                &ca_unfolded.implications,
+                u32::try_from(x.slot()).expect("x"),
+                0,
+                &mut clk,
+            ) && super::branch_refuted(
+                &snap_unfolded,
+                &mut eng_unfolded,
+                &ca_unfolded.implications,
+                u32::try_from(x.slot()).expect("x"),
+                1,
+                &mut clk,
+            ))
+        );
+
+        // Both DisjunctiveCover and ProbeBothInfeasible confirm via folded `clique::run` without mutating `ws`.
+        let snap_rows = |w: &crate::working::Working| {
+            w.form
+                .rows
+                .iter()
+                .map(|r| (r.terms.clone(), r.lower, r.upper, r.live))
+                .collect::<Vec<_>>()
+        };
+        let ws_before_cols = ws.cols.boxes.clone();
+        let ws_before_rows = snap_rows(&ws);
+        let cover_w = record::Contradiction::DisjunctiveCover {
+            row: card_target,
+            budget_k: 1,
+            reachable_bound: 0,
+        };
+        assert!(super::confirm_contradiction(
+            &mut ws,
+            &prob,
+            &cover_w,
+            Some(big_m),
+            &mut clk
+        ));
+        assert_eq!(ws.cols.boxes, ws_before_cols);
+        assert_eq!(snap_rows(&ws), ws_before_rows);
+
+        let cover_wrong = record::Contradiction::DisjunctiveCover {
+            row: r_ok,
+            budget_k: 1,
+            reachable_bound: 0,
+        };
+        assert!(!super::confirm_contradiction(
+            &mut ws,
+            &prob,
+            &cover_wrong,
+            Some(big_m),
+            &mut clk
+        ));
+
+        let probe_w = record::Contradiction::ProbeBothInfeasible {
+            column: x,
+            low_witness: None,
+            high_witness: None,
+        };
+        assert!(super::confirm_contradiction(
+            &mut ws,
+            &prob,
+            &probe_w,
+            Some(big_m),
+            &mut clk
+        ));
+        assert_eq!(ws.cols.boxes, ws_before_cols);
+        assert_eq!(snap_rows(&ws), ws_before_rows);
+    }
+
+    #[test]
+    fn column_confirmation_indicator_then_fold_before_clique_probe() {
+        let mut b = problem::builder::Builder::new();
+        let f = b.add_binary().expect("f");
+        let b1 = b.add_binary().expect("b1");
+        let b2 = b.add_binary().expect("b2");
+        let b3 = b.add_binary().expect("b3");
+        let p = b.add_binary().expect("p");
+        let q = b.add_binary().expect("q");
+        // Infeasible active payload forces `indicator::run` to fix `f = 0` without folding linear rows.
+        b.add_indicator_domain(
+            f,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(b1, 1)],
+            domain::Range::AtLeast(2),
+            origin(130),
+        )
+        .expect("ind_fix_f");
+        // Both rows have 3 terms and `norm_rhs == 0` referencing `f`, so `clique::run` skips them
+        // until `indicator::run` fixes `f = 0` and `fold_live_rows` removes `f`.
+        b.add_linear_domain(
+            vec![(b1, 1), (b2, 1), (f, 1)],
+            domain::Range::AtMost(0),
+            origin(131),
+        )
+        .expect("r_zero");
+        b.add_linear_domain(
+            vec![(b1, 1), (b3, 1), (f, -1)],
+            domain::Range::AtLeast(2),
+            origin(132),
+        )
+        .expect("r_two");
+        // Added last so LIFO `dirty_rows.pop()` makes `clean::run` fail on `r_unrelated` first
+        // (both in the isolated `clean::run` probe and in the fixpoint retry loop).
+        let r_unrelated = b
+            .add_linear_domain(vec![(p, 1), (q, 1)], domain::Range::AtLeast(2), origin(133))
+            .expect("r_unrelated");
+        b.objective(vec![(f, 1), (b1, 1), (b2, 1), (b3, 1)])
+            .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let _ = ws.fix_column(
+            u32::try_from(p.slot()).expect("p"),
+            0,
+            record::Fixing::FixedInitially,
+            None,
+        );
+        let _ = ws.fix_column(
+            u32::try_from(q.slot()).expect("q"),
+            0,
+            record::Fixing::FixedInitially,
+            None,
+        );
+        let big_m = milp_model::policy::IndicatorPresolve::DEFAULT_BIG_M_NUMERIC_LIMIT.get();
+
+        // Guards: pre-indicator unfolded and folded `clique::run` cannot confirm,
+        // `clean::run` fails on `r_unrelated`, and post-indicator unfolded `clique::run`
+        // also leaves `ws` feasible.
+        let mut snap_pre_u = super::clone_working(&ws);
+        assert!(
+            crate::clique::run(
+                &mut snap_pre_u,
+                milp_core::space::Acceptance::Every,
+                None,
+                &mut clk,
+            )
+            .is_ok()
+        );
+        let mut snap_pre_f = super::clone_working(&ws);
+        let _ = super::fold_live_rows(&mut snap_pre_f, &mut clk);
+        assert!(
+            crate::clique::run(
+                &mut snap_pre_f,
+                milp_core::space::Acceptance::Every,
+                None,
+                &mut clk,
+            )
+            .is_ok()
+        );
+        let mut snap_clean = super::clone_working(&ws);
+        assert!(matches!(
+            crate::clean::run(
+                &mut snap_clean,
+                milp_core::space::Acceptance::Every,
+                None,
+                &mut clk,
+            ),
+            Err(record::Contradiction::Row {
+                row: record::RowRef::Original(id),
+                ..
+            }) if id == r_unrelated
+        ));
+        let mut snap_ind = super::clone_working(&ws);
+        assert!(
+            crate::indicator::run(
+                &mut snap_ind,
+                &prob,
+                milp_model::policy::IndicatorPresolveMode::SixPhase,
+                Some(big_m),
+                milp_core::space::Acceptance::Every,
+                None,
+                &mut clk,
+            )
+            .is_ok()
+        );
+        assert_eq!(ws.fixed_value(u32::try_from(f.slot()).expect("f")), None);
+        assert_eq!(
+            snap_ind.fixed_value(u32::try_from(f.slot()).expect("f")),
+            Some(0)
+        );
+        assert!(
+            crate::clique::run(
+                &mut snap_ind,
+                milp_core::space::Acceptance::Every,
+                None,
+                &mut clk,
+            )
+            .is_ok()
+        );
+
+        let witness = record::Contradiction::Column {
+            column: b1,
+            row: None,
+        };
+        assert!(super::confirm_contradiction(
+            &mut ws,
+            &prob,
+            &witness,
+            Some(big_m),
+            &mut clk
+        ));
+        let wrong = record::Contradiction::Column {
+            column: b2,
+            row: None,
+        };
+        assert!(!super::confirm_contradiction(
+            &mut ws,
+            &prob,
+            &wrong,
+            Some(big_m),
+            &mut clk
+        ));
     }
 }

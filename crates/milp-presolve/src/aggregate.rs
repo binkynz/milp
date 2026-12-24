@@ -661,4 +661,82 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn substitute_equalities_skips_fixed_column_for_bound_substituted() {
+        // Fixed zero-cost degree-1 column `x` in `x + 2*y == 6` must not be selected as a
+        // `BoundSubstituted` pivot; `y` is integer with `denom == 2` so it is ineligible too.
+        let mut b_fixed = problem::builder::Builder::new();
+        let x_f = b_fixed.add_integer(2, 2).expect("x_f");
+        let y_f = b_fixed.add_integer(0, 10).expect("y_f");
+        b_fixed
+            .add_linear_domain(vec![(x_f, 1), (y_f, 2)], domain::Range::Equal(6), origin(1))
+            .expect("eq_f");
+        b_fixed.objective(vec![(y_f, 1)]).expect("obj_f");
+        let prob_fixed = b_fixed.build().expect("prob_fixed");
+
+        let mut clk_f = test_clock();
+        let mut ws_f = working::Working::from_problem(&prob_fixed, None, &mut clk_f).expect("ws_f");
+        let progressed_f = super::substitute_equalities_with_policy(
+            &mut ws_f,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000_000),
+            None,
+            &mut clk_f,
+        )
+        .expect("fixed aggregate");
+        assert!(!progressed_f);
+        assert!(
+            !ws_f
+                .cols
+                .eliminated
+                .get(x_f.slot())
+                .copied()
+                .unwrap_or(true),
+            "fixed column must not be eliminated by equality substitution"
+        );
+        assert!(
+            !ws_f
+                .log
+                .records
+                .iter()
+                .any(|rec| matches!(rec, record::Record::BoundSubstituted { .. })),
+            "fixed column must not emit BoundSubstituted"
+        );
+
+        // Non-vacuity control: identical row with unfixed `x in [2, 3]` emits `BoundSubstituted`.
+        let mut b_free = problem::builder::Builder::new();
+        let x_u = b_free.add_integer(2, 3).expect("x_u");
+        let y_u = b_free.add_integer(0, 10).expect("y_u");
+        let r_u = b_free
+            .add_linear_domain(vec![(x_u, 1), (y_u, 2)], domain::Range::Equal(6), origin(2))
+            .expect("eq_u");
+        b_free.objective(vec![(y_u, 1)]).expect("obj_u");
+        let prob_free = b_free.build().expect("prob_free");
+
+        let mut clk_u = test_clock();
+        let mut ws_u = working::Working::from_problem(&prob_free, None, &mut clk_u).expect("ws_u");
+        let progressed_u = super::substitute_equalities_with_policy(
+            &mut ws_u,
+            space::Acceptance::Every,
+            policy::PerMille::const_clamped(500),
+            policy::PositiveU64::const_new(1_000_000),
+            None,
+            &mut clk_u,
+        )
+        .expect("unfixed aggregate");
+        assert!(progressed_u);
+        assert!(
+            ws_u.cols
+                .eliminated
+                .get(x_u.slot())
+                .copied()
+                .unwrap_or(false)
+        );
+        assert!(ws_u.log.records.iter().any(|rec| matches!(
+            rec,
+            record::Record::BoundSubstituted { column, row } if *column == x_u && *row == r_u
+        )));
+    }
 }

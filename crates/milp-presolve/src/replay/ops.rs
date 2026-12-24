@@ -427,21 +427,16 @@ pub(super) fn replay_bound_substituted_at_row(
     if try_apply_bound_substituted(ws, r_idx, col_slot, clock) {
         return Ok(());
     }
-    if ws.fixed_value(col_slot).is_some() {
-        let others: Vec<usize> = ws
-            .inc
-            .row_inc
-            .get(col_slot as usize)
-            .map(|inc| {
-                inc.iter()
-                    .copied()
-                    .filter(|&other_idx| {
-                        other_idx != r_idx
-                            && ws.form.rows.get(other_idx).is_some_and(is_open_linear_row)
-                    })
-                    .collect()
+    if ws.fixed_value(col_slot).is_some()
+        && let Some(inc) = ws.inc.row_inc.get(col_slot as usize)
+    {
+        let others: Vec<usize> = inc
+            .iter()
+            .copied()
+            .filter(|&other_idx| {
+                other_idx != r_idx && ws.form.rows.get(other_idx).is_some_and(is_open_linear_row)
             })
-            .unwrap_or_default();
+            .collect();
         let mut folded_other = false;
         for other_idx in others {
             if matches!(
