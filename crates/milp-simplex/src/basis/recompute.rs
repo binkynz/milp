@@ -152,13 +152,48 @@ impl Recompute {
         tolerance: f64,
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<maintenance::Residual, session::InvariantError> {
-        self.pass_over_scoped(scaling, state, scope);
         let largest = self.solve_duals(inverse, state)?;
-        let residual = state.load_duals_scoped(&self.duals, scaling, scope)?;
+        let residual = match self.sparse_dual_entries(scaling, scope)? {
+            Some(entries) => {
+                self.pass_touching(state, entries);
+                state.load_duals_by_rows(&self.duals, scaling)?
+            }
+            None => {
+                self.pass_over_scoped(scaling, state, scope);
+                state.load_duals_scoped(&self.duals, scaling, scope)?
+            }
+        };
         Ok(maintenance::Residual::of(
             residual,
             tolerance * (1.0 + largest),
         ))
+    }
+
+    // The entries in the rows of a sparse `y`, when walking those costs less than every column.
+    fn sparse_dual_entries(
+        &self,
+        scaling: &scale::Scaling,
+        scope: partition::scope::ColumnScope<'_>,
+    ) -> Result<Option<u64>, session::InvariantError> {
+        if scope.is_restricted()
+            || self.duals.pattern() != scattered::Pattern::Tidy
+            || self.duals.tracking() == scattered::Index::Lost
+        {
+            return Ok(None);
+        }
+        let missing = session::InvariantError {
+            at: &"recompute::sparse_dual_entries",
+        };
+        let limit = scaling.by_column().nonzeros() / 2;
+        let mut entries = self.duals.count();
+        for &row in self.duals.keys_slice() {
+            if entries > limit {
+                return Ok(None);
+            }
+            let line = u32::try_from(row.slot()).map_err(|_| missing)?;
+            entries = entries.saturating_add(scaling.by_row().length(line).ok_or(missing)?);
+        }
+        Ok((entries <= limit).then_some(u64::try_from(entries).unwrap_or(u64::MAX)))
     }
 
     // `y = B⁻ᵀc_B` under the working costs into `self.duals`; returns the largest basic cost.
@@ -376,6 +411,13 @@ impl Recompute {
 
     pub(super) fn charge(&mut self, pass: counter::Pass) {
         self.passed = self.passed.plus(pass);
+    }
+
+    // A pass over every variable that also read `entries` of the matrix.
+    pub(super) fn pass_touching(&mut self, state: &state::State, entries: u64) {
+        self.charge(counter::Pass::over(
+            u64::from(state.partition().vars()).saturating_add(entries),
+        ));
     }
 
     pub(super) fn pass_over(&mut self, scaling: &scale::Scaling, state: &state::State) {
@@ -632,8 +674,15 @@ mod tests {
             let mut recompute = recompute::Recompute::new(rows);
             recompute.primal(&mut inv, &scaling, &mut st).unwrap();
             let primal_work = recompute.take_passed();
-            let expected_primal_work =
-                u64::from(st.partition().vars()) + scaling.by_column().nonzeros() as u64;
+            let expected_primal_work = u64::from(st.partition().vars())
+                + (0..cols)
+                    .filter(|&col| {
+                        let var = slot::Var::from_slot(col);
+                        !st.partition().is_basic(var).unwrap()
+                            && st.primal().value(var).unwrap() != 0.0
+                    })
+                    .map(|col| scaling.by_column().length(col).unwrap() as u64)
+                    .sum::<u64>();
             assert_eq!(primal_work, expected_primal_work);
 
             let compensated = scaling.width() == scale::Width::Wide;
@@ -801,6 +850,18 @@ mod tests {
         (scaling, st)
     }
 
+    // What `check_routine` passes over from the slack basis, whose y is zero, when a flip has it
+    // compute x twice, but for the nonzero nonbasics' columns: two primal passes, the duals, the
+    // flip scan, the basic residual and the test solve over every row.
+    fn full_routine(scaling: &scale::Scaling, st: &state::State) -> u64 {
+        let basics = st
+            .partition()
+            .positions()
+            .filter(|&(_, var)| st.primal().value(var).unwrap() != 0.0)
+            .count() as u64;
+        4 * u64::from(st.partition().vars()) + 2 * u64::from(scaling.rows()) + basics
+    }
+
     #[test]
     fn check_routine_ignores_preexisting_dirty_moved_and_applies_sparse_flip() {
         let (scaling, mut st) = build_single_flip_problem(16, 20, 1, 6);
@@ -896,11 +957,9 @@ mod tests {
                 .unwrap(),
             maintenance::Residual::Within
         );
-        let full_pass = u64::from(st.partition().vars()) + scaling.by_column().nonzeros() as u64;
-        assert!(
-            routine_passes >= 3 * full_pass + u64::from(st.partition().vars()),
-            "expected fallback check_routine to charge two primal passes, duals, and flip scan"
-        );
+        // x1 rests at zero in the first primal pass and at its upper bound in the second.
+        let column = scaling.by_column().length(1).unwrap() as u64;
+        assert_eq!(routine_passes, full_routine(&scaling, &st) + column);
     }
 
     #[test]
@@ -953,11 +1012,9 @@ mod tests {
                 .unwrap(),
             maintenance::Residual::Within
         );
-        let full_pass = u64::from(st.partition().vars()) + scaling.by_column().nonzeros() as u64;
-        assert!(
-            routine_passes >= 3 * full_pass + u64::from(st.partition().vars()),
-            "expected Width::Wide fallback check_routine to charge two primal passes, duals, and flip scan"
-        );
+        // x1 rests at a nonzero bound in both primal passes.
+        let column = scaling.by_column().length(1).unwrap() as u64;
+        assert_eq!(routine_passes, full_routine(&scaling, &st) + 2 * column);
 
         let got: Vec<u64> = st
             .partition()
@@ -997,11 +1054,12 @@ mod tests {
             st.partition().status(slot::Var::from_slot(0)).unwrap(),
             partition::Status::Upper
         );
-        let full_pass = u64::from(st.partition().vars()) + scaling.by_column().nonzeros() as u64;
-        let old_two_primal_floor = 3 * full_pass + u64::from(st.partition().vars());
-        assert!(
-            routine_passes < old_two_primal_floor,
-            "sparse flip path must not charge a second full primal pass ({routine_passes} vs {old_two_primal_floor})"
+        // The flip reads x0 and its column and writes its rows, in place of a second pass.
+        let column = scaling.by_column().length(0).unwrap() as u64;
+        let vars = u64::from(st.partition().vars());
+        assert_eq!(
+            routine_passes,
+            full_routine(&scaling, &st) - vars + 1 + 2 * column
         );
 
         let got: Vec<u64> = st
@@ -1016,5 +1074,67 @@ mod tests {
             .map(|(_, v)| st.primal().value(v).unwrap().to_bits())
             .collect();
         assert_eq!(got, expected);
+    }
+
+    // A sparse y is priced from its rows alone, to the bit what the walk over every column gives.
+    #[test]
+    fn sparse_duals_match_the_column_walk_and_are_charged_by_their_rows() {
+        let mut sparse = 0;
+        for (rows, cols) in [(12_u32, 18_u32), (40, 60), (64, 30)] {
+            let (scaling, mut st) = build_single_flip_problem(rows, cols, 1, 6);
+            let mut inv = inverse::Inverse::new(&scaling, policy::SimplexPolicy::default());
+            inv.refactor(&mut st, &scaling, None).unwrap();
+            for c in 0..4 {
+                let var = slot::Var::from_slot(c);
+                let mut rhs = scattered::Scattered::new(rows);
+                scaling.add_column(var, 1.0, &mut rhs).unwrap();
+                rhs.tidy();
+                let mut column = scattered::Scattered::new(rows);
+                inv.ftran(&rhs, &mut column, route::Purpose::Primal)
+                    .unwrap();
+                let position = slot::Position::from_slot(c);
+                if column.value(position).unwrap().abs() > 1e-3 {
+                    st.placement()
+                        .pivot(position, var, &column, partition::Status::Lower)
+                        .unwrap();
+                    inv.refactor(&mut st, &scaling, None).unwrap();
+                }
+
+                let mut recompute = recompute::Recompute::new(rows);
+                let mut by_columns = st.clone();
+                let within = recompute.duals(&mut inv, &scaling, &mut st, 1e-9).unwrap();
+                assert_eq!(within, maintenance::Residual::Within);
+                let all = partition::scope::ColumnScope::All;
+                let _ = by_columns
+                    .load_duals_scoped(&recompute.duals, &scaling, all)
+                    .unwrap();
+                let bits = |st: &state::State| -> Vec<u64> {
+                    let reduced = st.price().reduced_slice().iter();
+                    reduced.map(|d| d.to_bits()).collect()
+                };
+                assert_eq!(bits(&st), bits(&by_columns), "rows={rows}, c={c}");
+
+                let read = recompute.take_passed();
+                let vars = u64::from(st.partition().vars());
+                let nonzeros = scaling.by_column().nonzeros() as u64;
+                let in_rows: u64 = recompute
+                    .duals
+                    .keys_slice()
+                    .iter()
+                    .map(|row| {
+                        let line = u32::try_from(row.slot()).unwrap();
+                        1 + scaling.by_row().length(line).unwrap() as u64
+                    })
+                    .sum();
+                if in_rows <= nonzeros / 2 {
+                    sparse += 1;
+                    assert!(in_rows > 0);
+                    assert_eq!(read, vars + in_rows);
+                } else {
+                    assert_eq!(read, vars + nonzeros);
+                }
+            }
+        }
+        assert!(sparse > 0);
     }
 }

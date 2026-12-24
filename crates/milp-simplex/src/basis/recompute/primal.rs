@@ -81,8 +81,7 @@ impl super::Recompute {
             SettleKind::Standard => state.placement().settle_nonbasics()?,
             SettleKind::PreserveFree => state.placement().settle_nonbasics_preserving_free()?,
         }
-        self.pass_over(scaling, state);
-
+        let mut touched: u64 = 0;
         self.rows.clear();
         self.rows.set_lost();
         let sides = state.partition().side_slice();
@@ -119,6 +118,7 @@ impl super::Recompute {
                 continue;
             }
             let (col_rows, col_vals) = by_col.line_slices(col).ok_or(missing)?;
+            touched = touched.saturating_add(col_rows.len() as u64);
             let times = -value;
             if compensated {
                 for (&row, &entry) in col_rows.iter().zip(col_vals) {
@@ -184,6 +184,7 @@ impl super::Recompute {
             }
         }
         self.rows.tidy();
+        self.pass_touching(state, touched);
 
         inverse.ftran(&self.rows, &mut self.solved, route::Purpose::Primal)?;
         state.load_basics(&self.solved)?;
@@ -257,8 +258,8 @@ impl super::Recompute {
         state: &state::State,
         tolerance: f64,
     ) -> Result<maintenance::Residual, session::InvariantError> {
-        self.pass_over(scaling, state);
-        let largest = self.accumulate_full_residual(scaling, state, 1.0)?;
+        let (largest, touched) = self.accumulate_full_residual(scaling, state, 1.0)?;
+        self.pass_touching(state, touched);
         let rows = scaling.rows() as usize;
         let residual = self
             .rows
@@ -280,7 +281,7 @@ impl super::Recompute {
         scaling: &scale::Scaling,
         state: &state::State,
         sign: f64,
-    ) -> Result<f64, session::InvariantError> {
+    ) -> Result<(f64, u64), session::InvariantError> {
         let missing = session::InvariantError {
             at: &"recompute::primal_residual",
         };
@@ -300,12 +301,14 @@ impl super::Recompute {
             return Err(missing);
         }
         let mut largest: f64 = 0.0;
+        let mut touched: u64 = 0;
         for col in 0..structurals {
             let value = *values.get(col).ok_or(missing)?;
             largest = super::Recompute::larger(largest, value);
             if value != 0.0 {
                 let line = u32::try_from(col).map_err(|_| missing)?;
                 let (col_rows, col_vals) = by_col.line_slices(line).ok_or(missing)?;
+                touched = touched.saturating_add(col_rows.len() as u64);
                 if compensated {
                     for (&row, &entry) in col_rows.iter().zip(col_vals) {
                         let slot = row.slot();
@@ -342,7 +345,7 @@ impl super::Recompute {
                 *sum += comp;
             }
         }
-        Ok(largest)
+        Ok((largest, touched))
     }
 
     /// Basic-column primal consistency `‖B x_B - rhs‖∞` using the `rhs = -N x_N` held in

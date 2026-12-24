@@ -61,8 +61,8 @@ impl recompute::Recompute {
         let rows = scaling.rows();
         let row_count = rows as usize;
         for _ in 0..6 {
-            self.pass_over(scaling, state);
-            let _largest = self.accumulate_full_residual(scaling, state, -1.0)?;
+            let (_, touched) = self.accumulate_full_residual(scaling, state, -1.0)?;
+            self.pass_touching(state, touched);
             let max_res = self
                 .rows
                 .values()

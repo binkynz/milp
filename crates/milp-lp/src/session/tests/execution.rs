@@ -58,7 +58,7 @@ fn staircase(rows: u32, columns: u32) -> session::ExactLpSession {
         .collect();
     let mut policy = simplex_policy::SimplexPolicy {
         race: simplex_policy::RacePolicy::Auto(simplex_policy::RaceBudget {
-            solo_work: 4_000,
+            solo_work: 2_000,
             solo_passes: 0,
             analysis_share: 1.0,
             steps: 1,

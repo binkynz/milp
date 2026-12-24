@@ -60,6 +60,46 @@ impl super::Price {
         )
     }
 
+    /// [`Self::load_scoped`] over every column from the rows of a tracked, tidy `solved` alone. A
+    /// column's terms are met in the same row order as its own walk meets them, and the zero terms
+    /// left out change no sum, so `d` is the same bit for bit.
+    pub(crate) fn load_by_rows(
+        &mut self,
+        solved: &scattered::Scattered<slot::Row>,
+        scaling: &scale::Scaling,
+        costs: &cost::Costs,
+        partition: &partition::Partition,
+    ) -> Result<f64, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"price::load_by_rows",
+        };
+        let seed = self.load_solved(solved)?;
+        let structurals = scaling.structurals() as usize;
+        let dots = self.d.values_mut().get_mut(..structurals).ok_or(missing)?;
+        dots.fill(0.0);
+        let by_row = scaling.by_row();
+        for (row, y) in solved.entries() {
+            let line = u32::try_from(row.slot()).map_err(|_| missing)?;
+            let (vars, values) = by_row.line_slices(line).ok_or(missing)?;
+            for (&var, &value) in vars.iter().zip(values) {
+                *dots.get_mut(var.slot()).ok_or(missing)? += value * y;
+            }
+        }
+
+        let working = costs.working_slice();
+        let mut residual = seed;
+        let (Some(sides), Some(working)) = (
+            partition.side_slice().get(..structurals),
+            working.get(..structurals),
+        ) else {
+            return Err(missing);
+        };
+        for ((&side, &cost), reduced) in sides.iter().zip(working).zip(dots) {
+            *reduced = settle_reduced(cost - *reduced, side, &mut residual);
+        }
+        self.load_logicals(scaling, costs.working_slice(), partition, residual)
+    }
+
     pub(crate) fn load_compensated_scoped(
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
@@ -334,18 +374,27 @@ impl super::Price {
                     }
                 }
                 visit(col_rows, col_values);
-                let d = cost - dot;
-                if side == 0 {
-                    if d.is_nan() || d.abs() > residual {
-                        residual = d.abs();
-                    }
-                    *reduced = 0.0;
-                } else {
-                    *reduced = d;
-                }
+                *reduced = settle_reduced(cost - dot, side, &mut residual);
             }
         }
+        self.load_logicals(scaling, working, partition, residual)
+    }
 
+    // The logicals' part of a load under the working costs: a logical's column is -1 in its row.
+    fn load_logicals(
+        &mut self,
+        scaling: &scale::Scaling,
+        working: &[f64],
+        partition: &partition::Partition,
+        mut residual: f64,
+    ) -> Result<f64, session::InvariantError> {
+        let missing = session::InvariantError { at: &"price::load" };
+        let y_values = self.y.values();
+        let sides = partition.side_slice();
+        let d_values = self.d.values_mut();
+        let structurals = scaling.structurals() as usize;
+        let rows = scaling.rows() as usize;
+        let total_vars = structurals.checked_add(rows).ok_or(missing)?;
         if let (Some(log_y), Some(log_sides), Some(log_working), Some(log_d)) = (
             y_values.get(..rows),
             sides.get(structurals..total_vars),
@@ -356,20 +405,25 @@ impl super::Price {
                 log_y.iter().zip(log_sides).zip(log_working).zip(log_d)
             {
                 let dot = -y;
-                let d = cost - dot;
-                if side == 0 {
-                    if d.is_nan() || d.abs() > residual {
-                        residual = d.abs();
-                    }
-                    *reduced = 0.0;
-                } else {
-                    *reduced = d;
-                }
+                *reduced = settle_reduced(cost - dot, side, &mut residual);
             }
+            Ok(residual)
+        } else {
+            Err(missing)
         }
-
-        Ok(residual)
     }
+}
+
+// The reduced cost a load keeps: a nonbasic's own, and a basic's zero with `d` in the residual.
+#[inline]
+fn settle_reduced(d: f64, side: i8, residual: &mut f64) -> f64 {
+    if side != 0 {
+        return d;
+    }
+    if d.is_nan() || d.abs() > *residual {
+        *residual = d.abs();
+    }
+    0.0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
