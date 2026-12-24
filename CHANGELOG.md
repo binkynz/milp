@@ -21,8 +21,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   `Linear`, native `Indicator`, and native `Cardinality` constraints, `DetClock` deterministic work
   accounting, bounded parallel execution, and exact rational feasibility/objective verification.
   Added `Execution::sub_executor`, `BudgetFrame`, `StopFrame`, `GlobalClock::absorb`,
-  `DetClock::record_scan`, `DetClock::with_optional_stop_frame`, `row_origin::StampedPoolRef`, and
-  shared `util` helpers. `ThreadPool::next_solve_id` now allocates above the `u32` range to avoid
+  `DetClock::record_scan`, `DetClock::with_optional_stop_frame`, `clock::Budgeted<T>` (keeping
+  budget exhaustion and cancellation, with any partial result, distinct from a completed answer),
+  `row_origin::StampedPoolRef`, and shared `util` helpers. `ThreadPool::next_solve_id` now allocates above the `u32` range to avoid
   colliding with caller-chosen IDs; cancelled or aborted pool epochs release tasks before returning;
   and building models with rational coefficients no longer emits spurious internal error logs.
   Common-denominator exact verification scales its bit limit with the widest coordinate denominator

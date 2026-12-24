@@ -294,6 +294,55 @@ impl CheckOutcome {
     }
 }
 
+/// Outcome of a budgeted computation, keeping an exhausted budget or a cancellation distinct
+/// from a finished answer that happens to be empty or infeasible.
+#[must_use = "an unfinished computation proves nothing; handle `Incomplete` and `Cancelled`"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Budgeted<T> {
+    /// Finished within its frame, so the value is the full answer.
+    Complete(T),
+    /// The frame expired first.
+    Incomplete {
+        /// Sound best result found before expiry, if any.
+        partial: Option<T>,
+    },
+    /// Cancellation was signaled first.
+    Cancelled {
+        /// Sound best result found before cancellation, if any.
+        partial: Option<T>,
+    },
+}
+
+impl<T> Budgeted<T> {
+    /// Returns `true` if the computation finished ([`Budgeted::Complete`]).
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        matches!(self, Budgeted::Complete(_))
+    }
+
+    /// Returns the full or best partial value, dropping why the computation ended.
+    #[must_use]
+    pub fn into_partial(self) -> Option<T> {
+        match self {
+            Budgeted::Complete(value) => Some(value),
+            Budgeted::Incomplete { partial } | Budgeted::Cancelled { partial } => partial,
+        }
+    }
+
+    /// Applies `f` to the full or partial value, keeping how the computation ended.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Budgeted<U> {
+        match self {
+            Budgeted::Complete(value) => Budgeted::Complete(f(value)),
+            Budgeted::Incomplete { partial } => Budgeted::Incomplete {
+                partial: partial.map(f),
+            },
+            Budgeted::Cancelled { partial } => Budgeted::Cancelled {
+                partial: partial.map(f),
+            },
+        }
+    }
+}
+
 /// Lock-free, worker-local monotonic deterministic clock (`Send`, zero locks) accumulating
 /// fixed-point sub-ticks (`2^20 = 1_048_576` sub-ticks per unit work).
 #[derive(Clone, Debug)]

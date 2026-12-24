@@ -731,3 +731,43 @@ fn clock_stack_tracks_budget_and_stop_deadlines_separately() {
     stack.truncate(2);
     assert_eq!(deadlines(&stack), (Some(50), Some(30), Some(30)));
 }
+
+#[test]
+fn budgeted_keeps_how_the_computation_ended() {
+    let outcomes = [
+        (clock::Budgeted::Complete(3_u32), true, Some(3)),
+        (
+            clock::Budgeted::Incomplete { partial: Some(3) },
+            false,
+            Some(3),
+        ),
+        (clock::Budgeted::Incomplete { partial: None }, false, None),
+        (
+            clock::Budgeted::Cancelled { partial: Some(3) },
+            false,
+            Some(3),
+        ),
+        (clock::Budgeted::Cancelled { partial: None }, false, None),
+    ];
+    for (outcome, complete, partial) in outcomes {
+        assert_eq!(outcome.is_complete(), complete, "{outcome:?}");
+        assert_eq!(outcome.into_partial(), partial, "{outcome:?}");
+        let mapped = outcome.map(|v| v * 2);
+        assert_eq!(
+            std::mem::discriminant(&mapped),
+            std::mem::discriminant(&outcome),
+            "map must not change how {outcome:?} ended"
+        );
+        assert_eq!(mapped.into_partial(), partial.map(|v| v * 2));
+    }
+}
+
+/// A finished empty answer and an expired search without one stay distinguishable.
+#[test]
+fn budgeted_separates_a_proven_empty_answer_from_an_expired_search() {
+    let proven_empty: clock::Budgeted<Option<u32>> = clock::Budgeted::Complete(None);
+    let expired: clock::Budgeted<Option<u32>> = clock::Budgeted::Incomplete { partial: None };
+    assert_ne!(proven_empty, expired);
+    assert_eq!(proven_empty.into_partial(), Some(None));
+    assert_eq!(expired.into_partial(), None);
+}
