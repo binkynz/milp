@@ -86,8 +86,8 @@ pub struct VerifiedBounds {
 ///
 /// - [`policy::BoundEvalMode::SteeringOnly`] skips exact safe reconstruction completely.
 /// - [`policy::BoundEvalMode::Direct`] uses the uncorrected `view.safe_direct()` first and falls
-///   back to metered `view.safe_with_clock(clock)` when free-column correction or wide widening
-///   is needed.
+///   back to metered `view.safe_repaired_with_clock(clock)` when a reduced cost rests on a
+///   steering side.
 /// - [`policy::BoundEvalMode::Each`] and [`policy::BoundEvalMode::Asked`] extract metered
 ///   `view.safe_with_clock(clock)` plus the owned `view.primal_dual()` certificate.
 pub fn extract_safe_bounds(
@@ -105,7 +105,7 @@ pub fn extract_safe_bounds(
 
             let safe_bound = match direct {
                 Some(bound) => Some(bound),
-                None => view.safe_with_clock(clock)?,
+                None => view.safe_repaired_with_clock(clock)?,
             };
 
             Ok(VerifiedBounds {
@@ -373,6 +373,68 @@ mod tests {
             verify::extract_safe_bounds(&view, policy::BoundEvalMode::Direct, &mut clk).unwrap();
         assert_eq!(extracted2.safe_bound, extracted.safe_bound);
         assert_eq!(clk.spent_sub_ticks(), t_after);
+    }
+
+    #[test]
+    fn direct_mode_steps_multipliers_of_columns_open_above_and_keeps_their_reduced_costs() {
+        // Each multiplier is one over an odd coefficient; those that round up leave their column a
+        // reduced cost below zero, where the column has no upper side.
+        let mut sb = simplex_model::builder::Builder::new();
+        let open = simplex_model::column::Steering::of(
+            simplex_model::column::SideRole::Owned,
+            simplex_model::column::SideRole::Steering,
+        );
+        let (mut ids, mut costs) = (Vec::new(), Vec::new());
+        for coefficient in [3, 5, 7, 11, 13] {
+            let [x, z] = [1, 5].map(|cost| {
+                let bounds = simplex_model::column::Bounds::new(0, 1 << 20).unwrap();
+                let id = sb.steered(bounds, open).unwrap();
+                ids.push(id);
+                costs.push((id, cost));
+                id
+            });
+            sb.row(
+                simplex_model::term::Terms::from_values([(x, coefficient), (z, 1)]).unwrap(),
+                domain::Range::AtLeast(coefficient),
+            )
+            .unwrap();
+        }
+        let (sb, _) = sb
+            .objective(simplex_model::term::Terms::from_values(costs).unwrap())
+            .unwrap();
+        let mut sess = session::Session::new(
+            Arc::new(sb.build()),
+            simplex_policy::SimplexPolicy::default(),
+        );
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(200)))
+            .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
+        let view = match sess.solve_with_clock(req, None, &mut clk).unwrap() {
+            solve::Outcome::Optimal(view) => view,
+            other => panic!("expected an optimum, got {other:?}"),
+        };
+        assert_eq!(view.safe_direct().unwrap(), None);
+
+        let extracted =
+            verify::extract_safe_bounds(&view, policy::BoundEvalMode::Direct, &mut clk).unwrap();
+        // The optimum is 5; a stepped bound lies just below it.
+        let bound = extracted.safe_bound.unwrap().value();
+        assert_eq!(bound.ceil(), Some(5));
+        assert!(bound.approximate() > 5.0 - 1e-9);
+        assert_eq!(clk.family_count(clock::CounterFamily::Correction384), 0);
+        assert_eq!(clk.family_count(clock::CounterFamily::CorrectionWide), 0);
+
+        let bundle = verify::extract_safe_reduced_costs(
+            &view,
+            &ids,
+            &[column::Integrality::Integer; 10],
+            policy::BoundEvalMode::Direct,
+            &mut clk,
+        )
+        .unwrap()
+        .unwrap();
+        let columns: Vec<_> = bundle.entries.iter().map(|entry| entry.column).collect();
+        assert_eq!(columns, [1, 3, 5, 7, 9].map(column::Id::new));
     }
 
     #[test]

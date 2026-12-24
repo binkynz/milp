@@ -76,6 +76,38 @@ impl Multipliers {
             .map(|((row, &rounded), &exponent)| (row, rounded, exponent))
     }
 
+    // A row's rounded multiplier and exponent.
+    pub(crate) fn term(&self, row: slot::Row) -> Option<(i64, i32)> {
+        Some((*self.rounded.get(row)?, *self.exponents.get(row)?))
+    }
+
+    // Moves each listed row's multiplier by whole steps of its own grid, or none of them where one
+    // leaves i64.
+    pub(crate) fn step(
+        &mut self,
+        steps: impl Iterator<Item = (slot::Row, i64)> + Clone,
+    ) -> Result<bool, session::InvariantError> {
+        let unknown = session::InvariantError {
+            at: &"multiplier::step",
+        };
+        for (row, step) in steps.clone() {
+            if self
+                .rounded
+                .get(row)
+                .ok_or(unknown)?
+                .checked_add(step)
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        for (row, step) in steps {
+            *self.rounded.get_mut(row).ok_or(unknown)? += step;
+        }
+        self.list()?;
+        Ok(true)
+    }
+
     // `duals` are the scaled ỹ of each row in order, for an objective scaled by
     // 2^-objective_exponent; missing rows count as 0. Any multipliers give a valid bound, so NaN
     // rounds to 0 and the clamp only keeps a non-finite value inside i64.

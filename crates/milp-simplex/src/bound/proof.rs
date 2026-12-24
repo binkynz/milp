@@ -149,9 +149,11 @@ impl Proof {
         model: &model::Model,
         scaling: &scale::Scaling,
         state: &state::State,
+        correction: evaluation::CorrectionPolicy,
         clock: &mut clock::DetClock,
     ) -> Result<Option<&Evaluated>, session::InvariantError> {
-        self.optimum.get_with_clock(model, scaling, state, clock)
+        self.optimum
+            .get_with_clock(model, scaling, state, correction, clock)
     }
 
     // Records an exact evaluation onto `clock`: the model pass over every row, column and nonzero

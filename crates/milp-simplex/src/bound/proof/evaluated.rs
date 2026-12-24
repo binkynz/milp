@@ -170,14 +170,25 @@ impl super::Evaluated {
         self.multipliers.round(scaling, exponent, duals)?;
         self.multipliers.clamp(model)?;
 
-        let reading = self.evaluation.evaluate_bound_with_budget(
-            &self.multipliers,
-            model,
-            (boxes, rows),
-            objective,
-            correction,
-            budget,
-        );
+        let reading = match correction {
+            evaluation::CorrectionPolicy::Repair => self.evaluation.evaluate_bound_repaired(
+                &mut self.multipliers,
+                model,
+                (boxes, rows),
+                objective,
+                budget,
+            )?,
+            evaluation::CorrectionPolicy::Allow | evaluation::CorrectionPolicy::Skip => {
+                self.evaluation.evaluate_bound_with_budget(
+                    &self.multipliers,
+                    model,
+                    (boxes, rows),
+                    objective,
+                    correction,
+                    budget,
+                )
+            }
+        };
         self.evaluation.effort().sound()?;
         self.reading = Some(reading);
         Ok(reading)

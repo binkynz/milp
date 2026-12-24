@@ -85,7 +85,12 @@ impl super::Optimum {
         scaling: &scale::Scaling,
         state: &state::State,
     ) -> Result<Option<&super::Evaluated>, session::InvariantError> {
-        self.get_with_budget(model, scaling, state, None)
+        self.get_with_budget(
+            model,
+            scaling,
+            state,
+            (evaluation::CorrectionPolicy::Allow, None),
+        )
     }
 
     fn get_with_budget(
@@ -93,7 +98,7 @@ impl super::Optimum {
         model: &model::Model,
         scaling: &scale::Scaling,
         state: &state::State,
-        budget: Option<effort::Budget>,
+        (correction, budget): (evaluation::CorrectionPolicy, Option<effort::Budget>),
     ) -> Result<Option<&super::Evaluated>, session::InvariantError> {
         // Reuse an already computed uncorrected direct evaluation so reading `safe_direct()`
         // followed by reduced costs or multipliers never re-runs the 384-bit pass.
@@ -106,7 +111,7 @@ impl super::Optimum {
             model,
             scaling,
             state,
-            (evaluation::CorrectionPolicy::Allow, budget),
+            (correction, budget),
         )
     }
 
@@ -138,10 +143,12 @@ impl super::Optimum {
         model: &model::Model,
         scaling: &scale::Scaling,
         state: &state::State,
+        correction: evaluation::CorrectionPolicy,
         clock: &mut clock::DetClock,
     ) -> Result<Option<&super::Evaluated>, session::InvariantError> {
         let budget = effort::Budget::stop_from_clock(clock);
-        let Some(evaluated) = self.get_with_budget(model, scaling, state, budget)? else {
+        let Some(evaluated) = self.get_with_budget(model, scaling, state, (correction, budget))?
+        else {
             return Ok(None);
         };
         let should_record = if clock.is_dummy() {

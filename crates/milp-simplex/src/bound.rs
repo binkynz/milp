@@ -16,6 +16,7 @@ pub(crate) mod multiplier;
 mod peeling;
 mod peeling_system;
 pub(crate) mod proof;
+mod repair;
 pub(crate) mod screen;
 pub(crate) mod shift;
 #[cfg(test)]

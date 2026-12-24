@@ -285,11 +285,13 @@ impl super::Session {
         let binding = self.binding();
         let (model, scaling) = (self.spec.problem.model(), &self.body.scaling);
         let evaluated = match self.last_optimum() {
-            shared_basis::Optimum::Factored => {
-                self.proofs
-                    .proof
-                    .optimum_with_clock(model, scaling, &self.body.state, clock)?
-            }
+            shared_basis::Optimum::Factored => self.proofs.proof.optimum_with_clock(
+                model,
+                scaling,
+                &self.body.state,
+                evaluation::CorrectionPolicy::Allow,
+                clock,
+            )?,
             shared_basis::Optimum::Stopped | shared_basis::Optimum::Troubled => {
                 self.proofs.proof.last(binding)
             }

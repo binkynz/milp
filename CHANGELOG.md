@@ -32,7 +32,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   unforgeable primal/dual/Farkas/ray certificates. Cold automatic LP solves may race an
   interior-point barrier with crossover against the selected simplex engine deterministically
   (`SimplexPolicy::race` disables it; `Session::set_execution` configures thread execution).
-  Added `Session::with_method` (RAII guard) and `Session::apply_config`; a failed
+  Added `Session::with_method` (RAII guard), `Session::apply_config`, and
+  `View::safe_repaired_with_clock` (an exact safe bound that keeps dyadic multipliers and reduced
+  costs readable on columns without finite bounds); a failed
   `Session::set_scaling` now preserves the previous scaling. Barrier solves use minimum-fill
   ordering, 8-column dense kernels, and merged panels. `Session::new` now initializes scaling,
   state, basis, and engines lazily on first use (reporting any build fault on first use and every

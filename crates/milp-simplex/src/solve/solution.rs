@@ -2,7 +2,7 @@
 
 use milp_core::{clock, util};
 
-use crate::bound::{self, correction, deferred, listing, proof};
+use crate::bound::{self, correction, deferred, evaluation, listing, proof};
 use crate::dual::devex_weight as weight;
 use crate::model::{column, row};
 use crate::session::{self, snapshot, trail};
@@ -138,12 +138,38 @@ impl<'e> View<'e> {
         &self,
         clock: &mut clock::DetClock,
     ) -> Result<Option<bound::Safe>, session::InvariantError> {
+        self.recorded(evaluation::CorrectionPolicy::Allow, clock)
+    }
+
+    /// Evaluates (and caches for this optimum) an exact safe dual lower bound that prefers dyadic
+    /// multipliers, recording its work onto `clock` once per standing optimum.
+    ///
+    /// Where rounding leaves a reduced cost on a steering stand-in side, the multipliers are first
+    /// moved by whole steps of their own grids, and corrected as by [`View::safe_with_clock`] only
+    /// where no such steps are found. A stepped bound is cheap and keeps its reduced costs and
+    /// multipliers readable, but may lie a few grid units below the corrected one. This shares
+    /// the standing optimum's cache slot with [`View::safe_with_clock`] and [`View::safe_direct`]:
+    /// once a repaired bound is cached, subsequent safe queries on the same optimum reuse it.
+    /// Returns `Ok(None)` and fails as [`View::safe_with_clock`] does.
+    pub fn safe_repaired_with_clock(
+        &self,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<bound::Safe>, session::InvariantError> {
+        self.recorded(evaluation::CorrectionPolicy::Repair, clock)
+    }
+
+    fn recorded(
+        &self,
+        correction: evaluation::CorrectionPolicy,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<bound::Safe>, session::InvariantError> {
         let binding = self.engine.binding();
         let engine = self.engine;
         let proven = engine.proof().optimum_with_clock(
             engine.model(),
             engine.scaling(),
             engine.state(),
+            correction,
             clock,
         )?;
 

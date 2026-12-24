@@ -12,9 +12,9 @@ use std::borrow::Cow;
 use milp_core::index::{self, Key as _};
 use milp_exact::{value, wide};
 
-use crate::bound::{correction, effort, listing, multiplier};
+use crate::bound::{correction, effort, listing, multiplier, repair};
 use crate::model::{self, column};
-use crate::{counter, slot, state};
+use crate::{counter, session, slot, state};
 
 pub(crate) struct CoarserGrid {
     pub(crate) scaled: index::Vec<slot::Row, i128>,
@@ -50,6 +50,9 @@ pub(crate) struct Evaluation {
 pub(crate) enum CorrectionPolicy {
     Allow,
     Skip,
+    // Steps on the multipliers' own grids first, for a caller that does not need the optimum's
+    // value exactly, and the correction where they give none.
+    Repair,
 }
 
 // What an exact evaluation gave: the value of the rounded multipliers, the value after the
@@ -172,7 +175,7 @@ impl Evaluation {
         let reading = self.evaluate(multipliers, model, boxes, objective);
         if reading != Reading::Unbounded
             || multipliers.lean_on_steering(model)
-            || correction == CorrectionPolicy::Skip
+            || correction != CorrectionPolicy::Allow
         {
             return reading;
         }
@@ -183,6 +186,60 @@ impl Evaluation {
             self.corrected_with_budget(model, (boxes, rows), &steering, &mut effort, budget);
         self.effort = effort;
         reading
+    }
+
+    // `evaluate_bound_with_budget` that first steps the multipliers along their own grids where a
+    // reduced cost picks a steering side, and corrects them as `Allow` does where no steps are
+    // found. The stepped bound lies a few grid units below the corrected one, but its multipliers
+    // stay dyadic and it costs no rational arithmetic.
+    pub(crate) fn evaluate_bound_repaired(
+        &mut self,
+        multipliers: &mut multiplier::Multipliers,
+        model: &model::Model,
+        (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
+        objective: &[(slot::Var, i64)],
+        budget: Option<effort::Budget>,
+    ) -> Result<Reading, session::InvariantError> {
+        self.correction = None;
+        let reading = self.evaluate(multipliers, model, boxes, objective);
+        if reading != Reading::Unbounded || multipliers.lean_on_steering(model) {
+            return Ok(reading);
+        }
+
+        let mut effort = effort::Effort::default();
+        let steering = model.column_steering_in_force(boxes);
+        let steps = self
+            .reduce_with_budget(model, &mut effort, (model.pass(), budget))
+            .and_then(|()| {
+                repair::Repair {
+                    model,
+                    multipliers,
+                    reduced: &self.reduced,
+                    common: self.common,
+                    steering: &steering,
+                    rows,
+                }
+                .steps(&mut effort, budget)
+            });
+        if let Some(steps) = steps
+            && multipliers.step(steps.iter().copied())?
+        {
+            // The bound rests on this evaluation alone, never on how the steps were found.
+            effort.passed(model.pass().count());
+            let reading = self.evaluate(multipliers, model, boxes, objective);
+            if matches!(reading, Reading::Value(_)) {
+                self.effort = effort;
+                return Ok(reading);
+            }
+            multipliers.step(steps.iter().map(|&(row, step)| (row, -step)))?;
+            effort.passed(model.pass().count());
+            self.evaluate(multipliers, model, boxes, objective);
+        }
+
+        let reading =
+            self.corrected_with_budget(model, (boxes, rows), &steering, &mut effort, budget);
+        self.effort = effort;
+        Ok(reading)
     }
 
     // What the last bound's correction did; nothing for a bound that ran none. A refused bound's

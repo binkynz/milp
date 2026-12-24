@@ -13,6 +13,8 @@ use milp_exact::{integer, value, vast};
 use crate::model::{builder, column, fixture, objective, row};
 use crate::{bound, cert, policy, session, slot, solve};
 
+mod repair;
+
 type Fraction = integer::Fraction<vast::Vast>;
 
 const OPEN: i64 = 1 << 20;
