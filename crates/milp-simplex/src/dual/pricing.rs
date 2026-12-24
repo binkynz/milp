@@ -27,6 +27,9 @@ use crate::state::{
     self, {domain, partition},
 };
 
+// Rows per column beyond which keeping exact weights up costs more than the pivots they save.
+const TALL: u64 = 10;
+
 /// Snapshot of the pricing-mode and CHUZR regime crossover controllers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CrossoverSnapshot {
@@ -59,6 +62,12 @@ impl Pricing {
         shape: (u32, u32),
         (devex, chuzr): (policy::Devex, policy::Chuzr),
     ) -> Pricing {
+        let (rows, columns) = shape;
+        let tall = u64::from(rows) > u64::from(columns).saturating_mul(TALL);
+        let devex = match devex {
+            policy::Devex::Account if tall => policy::Devex::Always,
+            devex => devex,
+        };
         let mode = match devex {
             policy::Devex::Always => Mode::Devex,
             policy::Devex::Off | policy::Devex::Account | policy::Devex::Rows => Mode::Dse,
@@ -503,5 +512,39 @@ mod tests {
             self.weights.recall();
             self.rewritten();
         }
+    }
+
+    #[test]
+    fn only_the_account_prices_tall_models_by_devex_from_the_start() {
+        let mode = |shape, devex| {
+            super::Pricing::new(shape, (devex, crate::policy::Chuzr::default())).mode()
+        };
+
+        for columns in [1, 7, 400] {
+            let [tall, at_limit] = [10 * columns + 1, 10 * columns]
+                .map(|rows| mode((rows, columns), crate::policy::Devex::Account));
+            assert_eq!(tall, super::Mode::Devex);
+            assert_eq!(at_limit, super::Mode::Dse);
+            assert_eq!(
+                mode((10 * columns + 1, columns), crate::policy::Devex::Off),
+                super::Mode::Dse
+            );
+            assert_eq!(
+                mode((10 * columns + 1, columns), crate::policy::Devex::Rows),
+                super::Mode::Dse
+            );
+            assert_eq!(
+                mode((10 * columns, columns), crate::policy::Devex::Always),
+                super::Mode::Devex
+            );
+        }
+        assert_eq!(
+            mode((0, 0), crate::policy::Devex::Account),
+            super::Mode::Dse
+        );
+        assert_eq!(
+            mode((1, 0), crate::policy::Devex::Account),
+            super::Mode::Devex
+        );
     }
 }

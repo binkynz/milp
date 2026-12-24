@@ -267,10 +267,12 @@ pub enum Devex {
     /// Use Devex reference weights throughout (skipping the steepest-edge update FTRAN).
     Always,
     /// Adaptively switch between steepest edge and Devex based on pivot-work accounting,
-    /// recalling steepest edge if Devex stalls or strict recovery runs.
+    /// recalling steepest edge if Devex stalls or strict recovery runs. Models with more than ten
+    /// rows per column use Devex throughout.
     #[default]
     Account,
-    /// Like [`Devex::Account`], also switching to Devex while pivot rows remain dense.
+    /// Adaptive switching like [`Devex::Account`] (without the tall-model Devex override), also
+    /// switching to Devex while pivot rows remain dense.
     Rows,
 }
 
