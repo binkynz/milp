@@ -102,7 +102,11 @@ never internal refactors, threshold tuning, or private module reorganizations.
   matching tree sub-MIP budget as the optimality gap closes; starved root cut escalation stops once
   selection accepts a cut, preserves skipped families' next-round turn, skips escalation after
   dense rounds, and uses widened `u128` LP-to-cut rate scaling; plain integer GCD lowers its
-  single-word Euclid stop to `2^31` with two packing stages up to `256` limbs.
+  single-word Euclid stop to `2^31` with two packing stages up to `256` limbs. Truncated radix-`2^61`
+  Dixon multiplication now uses a `3/5` short-product split above `128` digits. LP, simplex, and
+  bridge errors now preserve typed `InvariantError` payloads via `engine_fault()` (including
+  `milp_lp::recession::try_settle()` and strict polish/presolve/cut-batch fault separation).
+  Renamed `HeurScheduler::refresh_credits`'s exempt-spend parameter to `exempt_sub_mip_sub_ticks`.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
