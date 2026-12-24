@@ -9,6 +9,7 @@
 //! Mathematics 123:397-446, for clique/cover structure reduction.
 
 mod build;
+mod clauses;
 mod dfs;
 mod tracker;
 
@@ -387,6 +388,14 @@ mod tests {
         out
     }
 
+    fn last_nogood_lits(tracker: &super::tracker::ClauseTracker) -> Vec<(usize, i64)> {
+        let set = &tracker.nogoods.nogoods;
+        set.lits_of(set.clauses.last().expect("nogood"))
+            .iter()
+            .map(|l| (l.col, l.true_val))
+            .collect()
+    }
+
     #[test]
     fn add_nogood_stamped_dedup_matches_first_occurrence_scan() {
         for k in [1_usize, 2, 3] {
@@ -412,30 +421,14 @@ mod tests {
                 let before = tracker.nogoods.nogoods.len();
                 tracker.add_nogood(&forbidden, &mut frame);
                 assert_eq!(tracker.nogoods.nogoods.len(), before + 1);
-                let got: Vec<(usize, i64)> = tracker
-                    .nogoods
-                    .nogoods
-                    .last()
-                    .expect("nogood")
-                    .lits
-                    .iter()
-                    .map(|l| (l.col, l.true_val))
-                    .collect();
+                let got = last_nogood_lits(&tracker);
                 assert_eq!(got, naive_nogood_lits(&forbidden), "k={k} round={round}");
             }
             let before = tracker.nogoods.nogoods.len();
             tracker.add_nogood(&[(0, 1), (ncols, 0)], &mut frame);
             assert_eq!(tracker.nogoods.nogoods.len(), before);
             tracker.add_nogood(&[(0, 0), (1, 1)], &mut frame);
-            let got: Vec<(usize, i64)> = tracker
-                .nogoods
-                .nogoods
-                .last()
-                .expect("nogood")
-                .lits
-                .iter()
-                .map(|l| (l.col, l.true_val))
-                .collect();
+            let got = last_nogood_lits(&tracker);
             assert_eq!(got, vec![(0, 1), (1, 0)]);
             let _ = frame.finish();
         }

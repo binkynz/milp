@@ -1,12 +1,11 @@
 //! Construction and nogood/hub query helpers for [`super::tracker::ClauseTracker`].
 
-use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, structure};
 
-use super::tracker;
+use super::{clauses, tracker};
 
 impl tracker::ClauseTracker {
     pub(super) fn build(
@@ -16,8 +15,7 @@ impl tracker::ClauseTracker {
     ) -> Option<Self> {
         let ncols = km.num_cols();
         let cols = km.columns();
-        let mut clauses = Vec::new();
-        let mut col_to_clauses = vec![Vec::new(); ncols];
+        let mut set = clauses::ClauseSet::default();
 
         for (r, row) in km.linear_rows().iter().enumerate() {
             if frame.is_expired() {
@@ -31,17 +29,7 @@ impl tracker::ClauseTracker {
                 clock::CounterFamily::Detection,
                 u64::try_from(terms.len().div_ceil(8)).unwrap_or(1),
             );
-            if let Some(cl) = extract_unit_binary_clause(cols, terms, row.range)
-                && cl.max_true > 1
-            {
-                let cid = clauses.len();
-                for &lit in &cl.lits {
-                    if let Some(list) = col_to_clauses.get_mut(lit.col) {
-                        list.push((cid, lit.true_val));
-                    }
-                }
-                clauses.push(cl);
-            }
+            push_unit_binary_clause(cols, terms, row.range, &mut set);
         }
 
         for clq in st.cliques.records() {
@@ -55,46 +43,28 @@ impl tracker::ClauseTracker {
                 clock::CounterFamily::Detection,
                 u64::try_from(clq.members.len().div_ceil(8)).unwrap_or(1),
             );
-            let lits: Vec<tracker::ClauseLit> = clq
-                .members
-                .iter()
-                .filter_map(|m| {
-                    let col = m.column.slot();
-                    if col < ncols {
-                        Some(tracker::ClauseLit {
-                            col,
-                            true_val: match m.polarity {
-                                structure::BinaryPolarity::One => 1,
-                                structure::BinaryPolarity::Zero => 0,
-                            },
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let open_count = lits.len();
-            if open_count < 2 {
-                continue;
-            }
-            let (min_true, max_true) = match clq.sense {
-                structure::CliqueSense::AtMostOne => (0, 1),
-                structure::CliqueSense::ExactlyOne => (1, 1),
-            };
-            let cid = clauses.len();
-            for &lit in &lits {
-                if let Some(list) = col_to_clauses.get_mut(lit.col) {
-                    list.push((cid, lit.true_val));
+            let start = set.lits.len();
+            for m in &clq.members {
+                let col = m.column.slot();
+                if col < ncols {
+                    set.lits.push(clauses::ClauseLit {
+                        col,
+                        true_val: match m.polarity {
+                            structure::BinaryPolarity::One => 1,
+                            structure::BinaryPolarity::Zero => 0,
+                        },
+                    });
                 }
             }
-            clauses.push(tracker::Clause {
-                min_true,
-                max_true,
-                lits,
-                true_count: 0,
-                false_count: 0,
-                open_count,
-            });
+            if set.lits.len().saturating_sub(start) < 2 {
+                set.lits.truncate(start);
+                continue;
+            }
+            let min_true = match clq.sense {
+                structure::CliqueSense::AtMostOne => 0,
+                structure::CliqueSense::ExactlyOne => 1,
+            };
+            set.seal(start, min_true, 1);
         }
 
         for (slot_idx, card) in km.cardinalities().iter().enumerate() {
@@ -109,16 +79,20 @@ impl tracker::ClauseTracker {
                 clock::CounterFamily::Detection,
                 u64::try_from(members.len().div_ceil(8)).unwrap_or(1),
             );
-            let lits: Vec<tracker::ClauseLit> = members
-                .iter()
-                .filter(|c| c.slot() < ncols)
-                .map(|c| tracker::ClauseLit {
-                    col: c.slot(),
-                    true_val: 1,
-                })
-                .collect();
-            let open_count = lits.len();
+            let start = set.lits.len();
+            set.lits
+                .extend(
+                    members
+                        .iter()
+                        .filter(|c| c.slot() < ncols)
+                        .map(|c| clauses::ClauseLit {
+                            col: c.slot(),
+                            true_val: 1,
+                        }),
+                );
+            let open_count = set.lits.len().saturating_sub(start);
             if open_count < 2 {
+                set.lits.truncate(start);
                 continue;
             }
             let rhs = usize::try_from(card.rhs).unwrap_or(usize::MAX);
@@ -128,29 +102,16 @@ impl tracker::ClauseTracker {
                 problem::constraint::CardinalitySense::Equal => (rhs, rhs),
             };
             if min_true == 0 && max_true >= open_count {
+                set.lits.truncate(start);
                 continue;
             }
-            let cid = clauses.len();
-            for &lit in &lits {
-                if let Some(list) = col_to_clauses.get_mut(lit.col) {
-                    list.push((cid, lit.true_val));
-                }
-            }
-            clauses.push(tracker::Clause {
-                min_true,
-                max_true,
-                lits,
-                true_count: 0,
-                false_count: 0,
-                open_count,
-            });
+            set.seal(start, min_true, max_true);
         }
 
         frame.record(
             clock::CounterFamily::Detection,
             u64::try_from(
-                clauses
-                    .len()
+                set.len()
                     .saturating_mul(2)
                     .saturating_add(ncols)
                     .div_ceil(8)
@@ -158,13 +119,14 @@ impl tracker::ClauseTracker {
             )
             .unwrap_or(1),
         );
-        let col_total_deg: Vec<usize> = col_to_clauses.iter().map(Vec::len).collect();
+        let incidence = clauses::Incidence::build(&set, ncols);
+        let col_total_deg: Vec<usize> = (0..ncols).map(|col| incidence.degree(col)).collect();
         let mut col_couple_deg = col_total_deg.clone();
         let mut direct_span = vec![0_usize; ncols];
-        for cl in &clauses {
+        for cl in &set.clauses {
             if cl.min_true > 0 {
-                let row_wt = 1_000_usize.checked_div(cl.lits.len().max(1)).unwrap_or(1);
-                for &lit in &cl.lits {
+                let row_wt = 1_000_usize.checked_div(cl.len().max(1)).unwrap_or(1);
+                for &lit in set.lits_of(cl) {
                     if let Some(slot) = direct_span.get_mut(lit.col) {
                         *slot = slot.saturating_add(row_wt);
                     }
@@ -172,10 +134,8 @@ impl tracker::ClauseTracker {
             }
         }
         let mut col_span_score = direct_span.clone();
-        for cl in &clauses {
-            if cl.lits.len() == 2
-                && let (Some(a), Some(b)) = (cl.lits.first(), cl.lits.get(1))
-            {
+        for cl in &set.clauses {
+            if let &[a, b] = set.lits_of(cl) {
                 let da = col_total_deg.get(a.col).copied().unwrap_or(0);
                 let db = col_total_deg.get(b.col).copied().unwrap_or(0);
                 if let Some(slot) = col_couple_deg.get_mut(a.col) {
@@ -291,11 +251,9 @@ impl tracker::ClauseTracker {
             {
                 *slot = Some(hub_req_val);
             }
-            if let Some(incidents) = col_to_clauses.get(col)
-                && let Some(target_list) = hub_cover_clauses.get_mut(hub_col)
-            {
-                for &(cid, lit_tv) in incidents {
-                    if lit_tv == trig_val && clauses.get(cid).is_some_and(|c| c.min_true > 0) {
+            if let Some(target_list) = hub_cover_clauses.get_mut(hub_col) {
+                for &(cid, lit_tv) in incidence.of(col) {
+                    if lit_tv == trig_val && set.get(cid).is_some_and(|c| c.min_true > 0) {
                         target_list.push(cid);
                     }
                 }
@@ -316,11 +274,11 @@ impl tracker::ClauseTracker {
             list.dedup();
         }
 
-        let clause_tie_inv: Vec<usize> = clauses
+        let tie_scores: Vec<usize> = set
+            .clauses
             .iter()
             .map(|cl| {
-                let sum_deg: usize = cl
-                    .lits
+                set.lits_of(cl)
                     .iter()
                     .map(|l| {
                         col_span_score
@@ -329,33 +287,26 @@ impl tracker::ClauseTracker {
                             .unwrap_or(0)
                             .saturating_add(col_couple_deg.get(l.col).copied().unwrap_or(0))
                     })
-                    .fold(0_usize, usize::saturating_add);
-                usize::MAX.saturating_sub(sum_deg)
+                    .fold(0_usize, usize::saturating_add)
             })
             .collect();
 
-        let mut open_heap = BinaryHeap::with_capacity(clauses.len());
-        for (cid, cl) in clauses.iter().enumerate() {
-            if cl.needs_branch() {
-                let tie = clause_tie_inv.get(cid).copied().unwrap_or(usize::MAX);
-                open_heap.push(Reverse((cl.heap_priority(), tie, cid)));
-            }
-        }
-
-        let num_clauses = clauses.len();
+        let order = clauses::ClauseOrder::build(&tie_scores)?;
+        let open_queue = clauses::OpenQueue::build(&set, &order);
+        let num_clauses = set.len();
         frame.record(
             clock::CounterFamily::Scan,
             u64::try_from(num_clauses.div_ceil(8).max(1)).unwrap_or(1),
         );
         Some(Self {
             graph: tracker::ClauseGraph {
-                clauses,
-                clause_tie_inv,
-                col_to_clauses,
+                clauses: set,
+                order,
+                incidence,
                 col_total_deg,
                 col_couple_deg,
                 col_span_score,
-                open_heap,
+                open_queue,
                 covered_heap: BinaryHeap::new(),
             },
             hubs: tracker::HubCoverState {
@@ -366,7 +317,7 @@ impl tracker::ClauseTracker {
                 hub_undo_log: Vec::new(),
             },
             nogoods: tracker::NogoodStore {
-                nogoods: Vec::new(),
+                nogoods: clauses::ClauseSet::default(),
                 col_to_nogoods: vec![Vec::new(); ncols],
                 unit_nogood_queue: Vec::new(),
                 in_unit_nogood_queue: Vec::new(),
@@ -406,9 +357,8 @@ impl tracker::ClauseTracker {
         if forbidden.is_empty() {
             return;
         }
-        let mut lits = Vec::with_capacity(forbidden.len());
+        let start = self.nogoods.nogoods.lits.len();
         let mut true_count = 0_usize;
-        let mut false_count = 0_usize;
         let mut open_count = 0_usize;
         self.nogoods.nogood_stamp = self.nogoods.nogood_stamp.wrapping_add(1);
         if self.nogoods.nogood_stamp == 0 {
@@ -419,46 +369,51 @@ impl tracker::ClauseTracker {
 
         for &(col, bad_val) in forbidden {
             if col >= self.trail.lit_state.len() || (bad_val != 0 && bad_val != 1) {
+                self.nogoods.nogoods.lits.truncate(start);
                 return;
             }
             match self.nogoods.nogood_seen.get_mut(col) {
                 Some(seen) if *seen == stamp => continue,
                 Some(seen) => *seen = stamp,
                 None => {
-                    if lits.iter().any(|l: &tracker::ClauseLit| l.col == col) {
+                    if added(&self.nogoods.nogoods, start)
+                        .iter()
+                        .any(|l| l.col == col)
+                    {
                         continue;
                     }
                 }
             }
             let true_val = 1 - bad_val;
-            lits.push(tracker::ClauseLit { col, true_val });
+            self.nogoods
+                .nogoods
+                .lits
+                .push(clauses::ClauseLit { col, true_val });
             match self.trail.lit_state.get(col).copied().flatten() {
                 Some(v) if v == true_val => true_count = true_count.saturating_add(1),
-                Some(_) => false_count = false_count.saturating_add(1),
+                Some(_) => {}
                 None => open_count = open_count.saturating_add(1),
             }
         }
-        if lits.is_empty() {
+        let len = self.nogoods.nogoods.lits.len().saturating_sub(start);
+        if len == 0 {
             return;
         }
         frame.record(
             clock::CounterFamily::Polish,
-            u64::try_from(lits.len().div_ceil(8).max(1)).unwrap_or(1),
+            u64::try_from(len.div_ceil(8).max(1)).unwrap_or(1),
         );
         let nid = self.nogoods.nogoods.len();
-        for &lit in &lits {
+        for lit in added(&self.nogoods.nogoods, start) {
             if let Some(list) = self.nogoods.col_to_nogoods.get_mut(lit.col) {
                 list.push((nid, lit.true_val));
             }
         }
-        self.nogoods.nogoods.push(tracker::Clause {
-            min_true: 1,
-            max_true: lits.len(),
-            lits,
-            true_count,
-            false_count,
-            open_count,
-        });
+        self.nogoods.nogoods.seal(start, 1, len);
+        if let Some(ng) = self.nogoods.nogoods.clauses.last_mut() {
+            ng.true_count = true_count;
+            ng.open_count = open_count;
+        }
         self.nogoods.in_unit_nogood_queue.push(false);
         self.push_unit_nogood_if_due(nid);
     }
@@ -484,7 +439,7 @@ impl tracker::ClauseTracker {
             if let Some(ng) = self.nogoods.nogoods.get(nid)
                 && ng.true_count == 0
                 && ng.open_count == 1
-                && let Some(unit) = ng.lits.iter().find(|lit| {
+                && let Some(unit) = self.nogoods.nogoods.lits_of(ng).iter().find(|lit| {
                     self.trail
                         .lit_state
                         .get(lit.col)
@@ -505,56 +460,71 @@ impl tracker::ClauseTracker {
 
     pub(super) fn open_packing_pressure(&self, skip_cid: usize, col: usize, val: i64) -> usize {
         let mut pressure = 0_usize;
-        if let Some(incidents) = self.graph.col_to_clauses.get(col) {
-            for &(other_cid, true_val) in incidents {
-                if other_cid == skip_cid {
-                    continue;
-                }
-                let Some(cl) = self.graph.clauses.get(other_cid) else {
-                    continue;
-                };
-                if cl.needs_branch() && cl.min_true == 0 && val == true_val {
-                    pressure = pressure.saturating_add(1);
-                }
+        for &(other_cid, true_val) in self.graph.incidence.of(col) {
+            if other_cid == skip_cid {
+                continue;
+            }
+            let Some(cl) = self.graph.clauses.get(other_cid) else {
+                continue;
+            };
+            if cl.needs_branch() && cl.min_true == 0 && val == true_val {
+                pressure = pressure.saturating_add(1);
             }
         }
         pressure
     }
 }
 
-fn extract_unit_binary_clause(
+/// Literals pushed to `set`'s pool since `start`.
+fn added(set: &clauses::ClauseSet, start: usize) -> &[clauses::ClauseLit] {
+    set.lits.get(start..).unwrap_or(&[])
+}
+
+/// Appends a unit-coefficient binary row as a clause unless it is a clique (those
+/// come from the clique table), redundant, or not expressible as a true-literal count.
+fn push_unit_binary_clause(
     cols: &[model::ColumnSpec],
     terms: &[model::CsrTerm],
     range: domain::Range,
-) -> Option<tracker::Clause> {
-    let mut lits = Vec::with_capacity(terms.len());
+    set: &mut clauses::ClauseSet,
+) {
+    let start = set.lits.len();
+    match push_unit_literals(cols, terms, range, &mut set.lits) {
+        Some((min_true, max_true)) if max_true > 1 => set.seal(start, min_true, max_true),
+        _ => set.lits.truncate(start),
+    }
+}
+
+/// Pushes the row's literals and returns its `(min_true, max_true)` range. A `None`
+/// leaves a partial row in `lits` for the caller to drop.
+fn push_unit_literals(
+    cols: &[model::ColumnSpec],
+    terms: &[model::CsrTerm],
+    range: domain::Range,
+    lits: &mut Vec<clauses::ClauseLit>,
+) -> Option<(usize, usize)> {
     let mut neg_count: i128 = 0;
 
     for term in terms {
-        let spec = cols.get(term.column.slot())?;
-        if !spec.binary {
+        let col = term.column.slot();
+        if !cols.get(col)?.binary {
             return None;
         }
-        if term.coeff == 1 {
-            lits.push(tracker::ClauseLit {
-                col: term.column.slot(),
-                true_val: 1,
-            });
-        } else if term.coeff == -1 {
-            lits.push(tracker::ClauseLit {
-                col: term.column.slot(),
-                true_val: 0,
-            });
-            neg_count = neg_count.saturating_add(1);
-        } else {
-            return None;
-        }
+        let true_val = match term.coeff {
+            1 => 1,
+            -1 => {
+                neg_count = neg_count.saturating_add(1);
+                0
+            }
+            _ => return None,
+        };
+        lits.push(clauses::ClauseLit { col, true_val });
     }
 
     let (lo, hi) = range.bounds();
     let shifted_lo = lo.map(|v| i128::from(v) + neg_count);
     let shifted_hi = hi.map(|v| i128::from(v) + neg_count);
-    let open_count = lits.len();
+    let open_count = terms.len();
 
     let min_true = match shifted_lo {
         Some(l) if l > 0 => usize::try_from(l).ok()?,
@@ -566,16 +536,6 @@ fn extract_unit_binary_clause(
         None => open_count,
     };
 
-    if min_true > max_true || (min_true == 0 && max_true >= open_count) {
-        return None;
-    }
-
-    Some(tracker::Clause {
-        min_true,
-        max_true,
-        lits,
-        true_count: 0,
-        false_count: 0,
-        open_count,
-    })
+    (min_true <= max_true && (min_true > 0 || max_true < open_count))
+        .then_some((min_true, max_true))
 }

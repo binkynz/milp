@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use milp_core::{clock, domain, invariant, util};
 use milp_model::kernel::{model, trail};
 
+use crate::rapid_clique::clauses;
 use crate::verify;
 
 pub(super) fn assign_and_propagate(
@@ -86,27 +87,20 @@ pub(super) fn assign_and_propagate(
                 }
             }
 
-            let incidents = tracker
-                .graph
-                .col_to_clauses
-                .get(c)
-                .map_or(&[][..], Vec::as_slice);
+            let incidents = tracker.graph.incidence.of(c);
             ops = ops.saturating_add(incidents.len().max(1));
             for &(cid, true_val) in incidents {
-                let Some(cl) = tracker.graph.clauses.get_mut(cid) else {
+                let Some(cl) = tracker.graph.clauses.clauses.get_mut(cid) else {
                     continue;
                 };
                 tracker.trail.undo_log.push(super::UndoEntry {
                     clause_idx: cid,
                     prev_true: cl.true_count,
-                    prev_false: cl.false_count,
                     prev_open: cl.open_count,
                 });
                 cl.open_count = cl.open_count.saturating_sub(1);
                 if v == true_val {
                     cl.true_count = cl.true_count.saturating_add(1);
-                } else {
-                    cl.false_count = cl.false_count.saturating_add(1);
                 }
                 if cl.is_conflict() {
                     frame.record(
@@ -116,8 +110,8 @@ pub(super) fn assign_and_propagate(
                     break 'prop Ok(false);
                 }
                 if cl.open_count > 0 && cl.true_count == cl.max_true {
-                    ops = ops.saturating_add(cl.lits.len());
-                    for &other_lit in &cl.lits {
+                    ops = ops.saturating_add(cl.len());
+                    for &other_lit in clauses::lits_in(&tracker.graph.clauses.lits, cl) {
                         if tracker
                             .trail
                             .lit_state
@@ -133,8 +127,8 @@ pub(super) fn assign_and_propagate(
                 } else if cl.open_count > 0
                     && cl.true_count.saturating_add(cl.open_count) == cl.min_true
                 {
-                    ops = ops.saturating_add(cl.lits.len());
-                    for &other_lit in &cl.lits {
+                    ops = ops.saturating_add(cl.len());
+                    for &other_lit in clauses::lits_in(&tracker.graph.clauses.lits, cl) {
                         if tracker
                             .trail
                             .lit_state
@@ -154,12 +148,10 @@ pub(super) fn assign_and_propagate(
             if let Some(ng_list) = tracker.nogoods.col_to_nogoods.get(c) {
                 ops = ops.saturating_add(ng_list.len());
                 for &(nid, true_val) in ng_list {
-                    if let Some(ng) = tracker.nogoods.nogoods.get_mut(nid) {
+                    if let Some(ng) = tracker.nogoods.nogoods.clauses.get_mut(nid) {
                         ng.open_count = ng.open_count.saturating_sub(1);
                         if v == true_val {
                             ng.true_count = ng.true_count.saturating_add(1);
-                        } else {
-                            ng.false_count = ng.false_count.saturating_add(1);
                         }
                         if ng.is_conflict() {
                             frame.record(
@@ -169,7 +161,7 @@ pub(super) fn assign_and_propagate(
                             break 'prop Ok(false);
                         }
                         if ng.true_count == 0 && ng.open_count == 1 {
-                            for &other_lit in &ng.lits {
+                            for &other_lit in clauses::lits_in(&tracker.nogoods.nogoods.lits, ng) {
                                 if tracker
                                     .trail
                                     .lit_state
@@ -192,20 +184,14 @@ pub(super) fn assign_and_propagate(
         for &cid in &touched_cids {
             if let Some(cl) = tracker.graph.clauses.get(cid)
                 && cl.needs_branch()
+                && let Some(key) = tracker.graph.order.key(cid, cl)
             {
-                let tie = tracker
-                    .graph
-                    .clause_tie_inv
-                    .get(cid)
-                    .copied()
-                    .unwrap_or(usize::MAX);
-                let item = Reverse((cl.heap_priority(), tie, cid));
                 if cl.min_true > 0
                     && tracker.hubs.hub_cover_count.get(cid).copied().unwrap_or(0) > 0
                 {
-                    tracker.graph.covered_heap.push(item);
+                    tracker.graph.covered_heap.push(Reverse(key));
                 } else {
-                    tracker.graph.open_heap.push(item);
+                    tracker.graph.open_queue.push(key);
                 }
             }
         }
@@ -244,46 +230,32 @@ pub(super) fn assign_col(tracker: &mut super::ClauseTracker, col: usize, val: i6
         }
     }
 
-    let incidents = tracker
-        .graph
-        .col_to_clauses
-        .get(col)
-        .map_or(&[][..], Vec::as_slice);
+    let incidents = tracker.graph.incidence.of(col);
     for &(cid, true_val) in incidents {
-        let Some(cl) = tracker.graph.clauses.get_mut(cid) else {
+        let Some(cl) = tracker.graph.clauses.clauses.get_mut(cid) else {
             continue;
         };
         tracker.trail.undo_log.push(super::UndoEntry {
             clause_idx: cid,
             prev_true: cl.true_count,
-            prev_false: cl.false_count,
             prev_open: cl.open_count,
         });
         cl.open_count = cl.open_count.saturating_sub(1);
         if val == true_val {
             cl.true_count = cl.true_count.saturating_add(1);
-        } else {
-            cl.false_count = cl.false_count.saturating_add(1);
         }
         if cl.is_conflict() {
             return false;
         }
-        if cl.needs_branch() {
-            let tie = tracker
-                .graph
-                .clause_tie_inv
-                .get(cid)
-                .copied()
-                .unwrap_or(usize::MAX);
-            tracker
-                .graph
-                .open_heap
-                .push(Reverse((cl.heap_priority(), tie, cid)));
+        if cl.needs_branch()
+            && let Some(key) = tracker.graph.order.key(cid, cl)
+        {
+            tracker.graph.open_queue.push(key);
         }
     }
 
     if let Some(ng_list) = tracker.nogoods.col_to_nogoods.get(col) {
-        let nogoods = &mut tracker.nogoods.nogoods;
+        let nogoods = &mut tracker.nogoods.nogoods.clauses;
         let in_queue = &mut tracker.nogoods.in_unit_nogood_queue;
         let unit_queue = &mut tracker.nogoods.unit_nogood_queue;
         for &(nid, true_val) in ng_list {
@@ -291,8 +263,6 @@ pub(super) fn assign_col(tracker: &mut super::ClauseTracker, col: usize, val: i6
                 ng.open_count = ng.open_count.saturating_sub(1);
                 if val == true_val {
                     ng.true_count = ng.true_count.saturating_add(1);
-                } else {
-                    ng.false_count = ng.false_count.saturating_add(1);
                 }
                 if ng.is_conflict() {
                     return false;
@@ -336,12 +306,7 @@ pub(super) fn sync_from_trail(
         if lo != hi {
             continue;
         }
-        let deg = tracker
-            .graph
-            .col_to_clauses
-            .get(entry.column.slot())
-            .map_or(1, Vec::len)
-            .max(1);
+        let deg = tracker.graph.incidence.degree(entry.column.slot()).max(1);
         frame.record(
             clock::CounterFamily::Polish,
             u64::try_from(deg).unwrap_or(1),

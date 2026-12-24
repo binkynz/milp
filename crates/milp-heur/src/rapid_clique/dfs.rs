@@ -317,14 +317,15 @@ pub(super) fn dfs_clauses(
             let below_min = cl.true_count < cl.min_true;
             let clause_valid_now = !cl.is_conflict();
 
-            let mut branch_ops = cl.lits.len();
-            let col_to_clauses = &state.tracker.graph.col_to_clauses;
+            let lits = state.tracker.graph.clauses.lits_of(cl);
+            let mut branch_ops = lits.len();
+            let incidence = &state.tracker.graph.incidence;
             let col_couple_deg = &state.tracker.graph.col_couple_deg;
             let col_total_deg = &state.tracker.graph.col_total_deg;
             let col_span_score = &state.tracker.graph.col_span_score;
             let col_guard_hub = &state.tracker.hubs.col_guard_hub;
             branch_lits.clear();
-            branch_lits.extend(cl.lits.iter().filter_map(|lit| {
+            branch_lits.extend(lits.iter().filter_map(|lit| {
                 let spec = cols.get(lit.col)?;
                 let cbox = state.cur_trail.box_of(spec.id)?;
                 let (lo, hi) = (cbox.lower.finite()?, cbox.upper.finite()?);
@@ -337,8 +338,7 @@ pub(super) fn dfs_clauses(
                 let packing_pressure = if at_max {
                     0
                 } else {
-                    branch_ops =
-                        branch_ops.saturating_add(col_to_clauses.get(lit.col).map_or(0, Vec::len));
+                    branch_ops = branch_ops.saturating_add(incidence.degree(lit.col));
                     state
                         .tracker
                         .open_packing_pressure(cid, lit.col, lit.true_val)

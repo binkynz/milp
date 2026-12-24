@@ -141,6 +141,10 @@ pub(super) fn build_guard_graph_and_prios(
         structure::BinaryPolarity::One => (domain::Side::Lower, 1_i64, domain::Side::Upper, 0_i64),
         structure::BinaryPolarity::Zero => (domain::Side::Upper, 0_i64, domain::Side::Lower, 1_i64),
     };
+    // Most cliques are pairs, so the incident clique count sizes each edge list up front.
+    for (list, spec) in guard_edges.iter_mut().zip(cols) {
+        list.reserve_exact(st.cliques.cliques_of(spec.id).len());
+    }
     for clq in st.cliques.records() {
         scan_ops = scan_ops.saturating_add(1);
         if scan_ops >= 64 {
