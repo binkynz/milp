@@ -129,8 +129,8 @@ pub(super) enum DeriveOutcome {
 
 /// Incremental work meter with abort-only frame-expiry checks for Gomory separation.
 ///
-/// Expiry is consulted solely to stop promptly and never to rank, defer, or select candidates,
-/// keeping work strictly prefix-deterministic across differing outer limits.
+/// Stop caps are consulted solely to stop promptly and never to rank, defer, or select candidates;
+/// enclosing budget frames size the scan and inversion slices strictly deterministically.
 pub(super) struct GomoryMeter<'a> {
     pub(super) work: u64,
     budget: u64,
@@ -162,6 +162,13 @@ impl<'a> GomoryMeter<'a> {
             .is_some_and(clock::DetClock::is_frame_expired)
     }
 
+    pub(super) fn frame_remaining_ops(&self) -> Option<u64> {
+        let clk = self.clock.as_deref()?;
+        let rem_sub = clk.frame_budget_remaining_sub_ticks()?;
+        let rate = u64::from(clk.weights().rate(clock::CounterFamily::Cut)).max(1);
+        Some(rem_sub / rate)
+    }
+
     pub(super) const fn budget(&self) -> u64 {
         self.budget
     }
@@ -181,8 +188,8 @@ pub fn separate_session(
     separate_session_clocked(lp_session, mapping, env, None)
 }
 
-/// Separates exact Gomory mixed-integer cuts while charging work incrementally onto `det_clock`
-/// so enclosing deadline frames abort promptly without steering candidate choice.
+/// Separates exact Gomory mixed-integer cuts while charging work incrementally onto `det_clock`;
+/// stop caps abort promptly without steering choice, while enclosing budget frames cap scan and inversion slices.
 pub(crate) fn separate_session_clocked(
     lp_session: &mut session::LpSession,
     mapping: &TableauRowMapping<'_>,
@@ -231,12 +238,21 @@ pub(crate) fn separate_session_clocked(
         row_statuses = tab.constraint_row_statuses().to_vec();
 
         let header = tab.header();
-        let header_budget = env
+        let base_header_budget = env
             .control
             .budget
             .checked_div(3)
             .unwrap_or(env.control.budget)
             .max(env.control.budget.min(64));
+        let header_budget = meter
+            .frame_remaining_ops()
+            .map_or(base_header_budget, |rem| {
+                if rem >= env.control.budget {
+                    base_header_budget
+                } else {
+                    base_header_budget.min((rem / 3).max(rem.min(8)))
+                }
+            });
         for (scan_idx, (pos, basic)) in header.into_iter().enumerate() {
             if scan_idx % 8 == 0 {
                 meter.charge(1);
@@ -347,13 +363,20 @@ pub(crate) fn separate_session_clocked(
         });
         cand_pos.truncate(max_cand);
 
-        let inv_budget = env
+        let base_inv_budget = env
             .control
             .budget
             .saturating_mul(3)
             .checked_div(5)
             .unwrap_or(env.control.budget)
             .max(env.control.budget.min(128));
+        let inv_budget = meter.frame_remaining_ops().map_or(base_inv_budget, |rem| {
+            if meter.work.saturating_add(rem) >= env.control.budget {
+                base_inv_budget
+            } else {
+                base_inv_budget.min(meter.work.saturating_add(rem.saturating_mul(3) / 5))
+            }
+        });
         for (cand, pos_ref) in &cand_pos {
             if env.is_cancelled() || meter.is_expired() || meter.work >= inv_budget {
                 break;
@@ -1479,5 +1502,105 @@ mod tests {
             mid_out.emitted_cuts,
             sep_out.emitted_cuts
         );
+    }
+
+    #[test]
+    fn gomory_reserves_derive_slice_when_budget_frame_is_smaller_than_env_budget() {
+        use milp_core::clock;
+        use milp_model::lp_bridge::session;
+        use milp_model::policy;
+
+        // Four disjoint 11-cycles: every variable sits at 1.25 with an 11-entry B^{-1} row,
+        // so inverting all 44 candidates exhausts a tight 600-op frame before derive runs unless
+        // inv_budget is clamped to the enclosing BudgetFrame.
+        let blocks = 4_usize;
+        let cycle = 11_usize;
+        let mut b = builder::Builder::new();
+        let mut vars = Vec::with_capacity(blocks * cycle);
+        for _ in 0..(blocks * cycle) {
+            vars.push(b.add_integer(0, 10).expect("xi"));
+        }
+        let mut tag = 0_u32;
+        for blk in 0..blocks {
+            let base = blk * cycle;
+            for i in 0..cycle {
+                let Some(&v0) = vars.get(base + i) else {
+                    continue;
+                };
+                let Some(&v1) = vars.get(base + (i + 1) % cycle) else {
+                    continue;
+                };
+                b.add_linear_domain(
+                    vec![(v0, 2), (v1, 2)],
+                    domain::Range::AtMost(5),
+                    constraint::Origin::Model(constraint::Tag::new(tag)),
+                )
+                .expect("row");
+                tag = tag.saturating_add(1);
+            }
+        }
+        let obj_terms: Vec<_> = vars.iter().map(|&v| (v, 1)).collect();
+        b.add_level(
+            objective::Sense::Maximize,
+            obj_terms,
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).expect("lp");
+        let mut lp_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let outcome = lp
+            .solve(session::LpRequest::from_policy(&lp_pol), None, &mut lp_clk)
+            .expect("solve");
+        let session::LpOutcome::Optimal { primal, .. } = outcome else {
+            panic!("expected Optimal LP, got {outcome:?}");
+        };
+        let col_sides = exact::read_session_col_bound_sides(&prob, &lp);
+        let row_sides = exact::read_session_row_bound_sides(&prob, &lp);
+        // Deliberately larger than the enclosing BudgetFrame so clamping must kick in.
+        let env_budget = 100_000_u64;
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &primal),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(
+            crate::settings::CutSettings::default(),
+            env_budget,
+            None,
+        ));
+        let mapping = gomory::TableauRowMapping::empty();
+
+        let mut full_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let full_res =
+            gomory::separate_session_clocked(&mut lp, &mapping, &env, Some(&mut full_clk));
+        assert!(full_res.cuts.len() >= 4, "expected many cuts on fixture");
+
+        // Tight BudgetFrame strictly smaller than env_budget and smaller than full_res.work.
+        // Without clamping header_budget/inv_budget, inverse_row consumes all 600 ops and emits 0.
+        let cut_rate = u64::from(full_clk.weights().rate(clock::CounterFamily::Cut)).max(1);
+        let frame_ops = 600_u64;
+        assert!(frame_ops < env_budget && frame_ops < full_res.work);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut frame = clk.push_frame_sub_ticks(frame_ops.saturating_mul(cut_rate));
+        let bounded_res =
+            gomory::separate_session_clocked(&mut lp, &mapping, &env, Some(frame.clock_mut()));
+        let _ = frame.finish();
+        assert!(
+            !bounded_res.cuts.is_empty(),
+            "expected Gomory to emit cuts under tight BudgetFrame ({frame_ops} ops < {env_budget}); \
+             got 0 cuts with work={}",
+            bounded_res.work
+        );
+        assert_eq!(
+            full_res.cuts.get(..bounded_res.cuts.len()),
+            Some(bounded_res.cuts.as_slice())
+        );
+        assert!(bounded_res.work < full_res.work);
     }
 }
