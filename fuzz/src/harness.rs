@@ -807,6 +807,15 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
     let driver = round::CutRound::new(cut_pol);
     let cut_settings = settings::CutSettings::from_policy(cut_pol);
 
+    let unscale_bound = |raw: &milp_exact::number::Rational| -> Result<BigRational, FuzzFailure> {
+        let orig = match problem.rescale() {
+            Some(rescale) => rescale
+                .unscale_objective(0, raw)
+                .map_err(|err| FuzzFailure::Cut(format!("failed to unscale safe bound: {err}")))?,
+            None => raw.clone(),
+        };
+        Ok(orig.into_big_rational())
+    };
     let mut generated_cuts = Vec::new();
     let mut safe_bound_after: Option<BigRational> = None;
 
@@ -839,13 +848,14 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
                 primal, safe_bound, ..
             }) => {
                 lp_point = primal;
-                safe_bound_after = safe_bound.map(|sb| {
-                    milp_exact::number::Rational::from_value(sb.value()).into_big_rational()
-                });
+                safe_bound_after = safe_bound
+                    .map(|sb| unscale_bound(&milp_exact::number::Rational::from_value(sb.value())))
+                    .transpose()?;
             }
             Ok(mip_lp_session::LpOutcome::Cutoff { safe_bound }) => {
-                safe_bound_after =
-                    Some(milp_exact::number::Rational::from_value(safe_bound.value()).into_big_rational());
+                safe_bound_after = Some(unscale_bound(
+                    &milp_exact::number::Rational::from_value(safe_bound.value()),
+                )?);
                 break;
             }
             Ok(mip_lp_session::LpOutcome::Infeasible { .. }) => {
