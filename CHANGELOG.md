@@ -132,6 +132,12 @@ never internal refactors, threshold tuning, or private module reorganizations.
   across recession, polish, cut sync, and pure-LP ray paths, and `SolveOutcome.closes` exposes
   per-reason node and probe-arm closure counts. Hardened presolve replay confirmation paths to
   fold live rows before clique probes without mutating caller state.
+  Tightened shared weak-duality verification to skip steering scans on unsteered models and reject
+  explicit zero-numerator multipliers. Presolve replay now confirms trailing clique contradictions
+  from the pass-start snapshot, folds only non-parallel terms before parallel row merges, and tries
+  each redundant side during `CoefficientTightened` replay. Single-thread opening root warm starts
+  now propagate engine faults through `settle_pending_presolve_warm()`, and Farkas conflict
+  extraction omits open-side rows before resolving them.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
