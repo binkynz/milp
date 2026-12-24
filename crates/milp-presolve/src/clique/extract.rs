@@ -214,6 +214,7 @@ pub(super) fn extract_linear_cliques(
     ws: &working::Working,
     raw: &mut Vec<super::RawClique>,
     index: &mut cover_index::CoverIndex,
+    star_budget: &mut usize,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) {
@@ -406,8 +407,11 @@ pub(super) fn extract_linear_cliques(
                         linear_row_idx: r_idx,
                         flip_polarity: false,
                     },
-                    raw,
-                    index,
+                    &mut extract_cards::CliqueSink {
+                        raw,
+                        index,
+                        star_budget,
+                    },
                     cancel,
                     clock,
                 );
@@ -442,8 +446,11 @@ pub(super) fn extract_linear_cliques(
                         linear_row_idx: r_idx,
                         flip_polarity: true,
                     },
-                    raw,
-                    index,
+                    &mut extract_cards::CliqueSink {
+                        raw,
+                        index,
+                        star_budget,
+                    },
                     cancel,
                     clock,
                 );

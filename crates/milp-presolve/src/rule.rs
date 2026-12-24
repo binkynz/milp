@@ -254,6 +254,20 @@ impl PresolveRuleRegistry {
         base_sub_ticks: u64,
         clock: &mut clock::DetClock,
     ) -> Result<Option<ReductionYield>, record::PresolveError> {
+        self.run_rule_with_expiry(id, working, ctx, ablation, base_sub_ticks, clock)
+            .map(|opt| opt.map(|(yld, _)| yld))
+    }
+
+    /// Runs `id` and reports whether the rule's execution frame expired before finishing.
+    fn run_rule_with_expiry(
+        &self,
+        id: ablation::PresolveRuleId,
+        working: &mut working::Working,
+        ctx: &mut RuleContext<'_>,
+        ablation: &ablation::AblationOverrides,
+        base_sub_ticks: u64,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<(ReductionYield, bool)>, record::PresolveError> {
         let component_id = ablation::ComponentId::Presolve(id);
         if !ablation.is_enabled(component_id) {
             return Ok(None);
@@ -265,8 +279,9 @@ impl PresolveRuleRegistry {
         let rule = self.get(id)?;
         let mut frame = clock.push_frame_sub_ticks(cap);
         let outcome = rule.run(working, ctx, frame.clock_mut());
+        let expired = frame.is_expired();
         let _elapsed = frame.finish();
-        outcome.map(Some)
+        outcome.map(|yld| Some((yld, expired)))
     }
 
     /// Runs `id` and extracts its [`RuleStatus`] for round orchestration.
@@ -285,6 +300,9 @@ impl PresolveRuleRegistry {
 
     /// Runs `id` unless its gate in `gates` holds it back, recording a completed run.
     ///
+    /// Does not mark the gate settled when cancellation occurred or either the inner or outer
+    /// clock frame expired before the rule finished.
+    ///
     /// Returns `Ok(None)` when the gate or `pass.ablation` skips the rule.
     pub(super) fn run_gated_step(
         &self,
@@ -302,11 +320,21 @@ impl PresolveRuleRegistry {
         if !gate.should_run(pass.round_idx, inputs, &working.input_revisions()) {
             return Ok(None);
         }
-        let status = self.run_step(id, working, ctx, pass.ablation, pass.cap, clock)?;
-        if let Some(RuleStatus::Completed { progressed }) = status {
-            gate.record(progressed, working.input_revisions());
+        let Some((yld, inner_expired)) =
+            self.run_rule_with_expiry(id, working, ctx, pass.ablation, pass.cap, clock)?
+        else {
+            return Ok(None);
+        };
+        let status = yld.status;
+        if let RuleStatus::Completed { progressed } = status {
+            let complete = !clock::CancelToken::any_cancelled(ctx.cancel)
+                && !inner_expired
+                && !clock.is_frame_expired();
+            if progressed || complete {
+                gate.record(progressed, working.input_revisions());
+            }
         }
-        Ok(status)
+        Ok(Some(status))
     }
 }
 
@@ -493,6 +521,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn gated_step_does_not_settle_when_cancelled_or_expired() {
+        let cols = [(true, 0, 3, 1), (true, 0, 3, 1)];
+        let rows = [(vec![(0, 1), (1, 1)], 1, 2), (vec![(0, 2), (1, 1)], 0, 8)];
+        let prob = problem(&cols, &rows, (Vec::new(), 0, 0), 0);
+        let id = ablation::PresolveRuleId::ParallelCols;
+        let ablation = ablation::AblationOverrides::default();
+        let registry = super::PresolveRuleRegistry::standard();
+        let idle = Some(super::RuleStatus::Completed { progressed: false });
+
+        // Cancelled token: must NOT settle the gate.
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let mut cliques = None;
+        let cancel = clock::CancelToken::new();
+        cancel.cancel();
+        let mut ctx = super::RuleContext {
+            problem: &prob,
+            policy: policy::PresolvePolicy::default(),
+            acceptance: space::Acceptance::Every,
+            cancel: Some(&cancel),
+            clique_state: &mut cliques,
+            decomposition: None,
+        };
+        let mut gates = super::PassGates::default();
+        let pass = super::GatedPass {
+            ablation: &ablation,
+            round_idx: 0,
+            cap: u64::MAX / 4,
+        };
+        assert_eq!(
+            registry
+                .run_gated_step(id, &mut ws, &mut ctx, &mut gates, pass, &mut clk)
+                .unwrap(),
+            idle
+        );
+        assert!(gates.get(id).unwrap().settled.is_none());
+
+        // Inner frame expired: must NOT settle the gate.
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let mut cliques = None;
+        let mut ctx = super::RuleContext {
+            problem: &prob,
+            policy: policy::PresolvePolicy::default(),
+            acceptance: space::Acceptance::Every,
+            cancel: None,
+            clique_state: &mut cliques,
+            decomposition: None,
+        };
+        let mut gates = super::PassGates::default();
+        let pass = super::GatedPass {
+            ablation: &ablation,
+            round_idx: 0,
+            cap: 1,
+        };
+        assert_eq!(
+            registry
+                .run_gated_step(id, &mut ws, &mut ctx, &mut gates, pass, &mut clk)
+                .unwrap(),
+            idle
+        );
+        assert!(gates.get(id).unwrap().settled.is_none());
+
+        // Normal completion: settles the gate and skips the next round on unchanged inputs.
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let mut cliques = None;
+        let mut ctx = super::RuleContext {
+            problem: &prob,
+            policy: policy::PresolvePolicy::default(),
+            acceptance: space::Acceptance::Every,
+            cancel: None,
+            clique_state: &mut cliques,
+            decomposition: None,
+        };
+        let mut gates = super::PassGates::default();
+        let pass0 = super::GatedPass {
+            ablation: &ablation,
+            round_idx: 0,
+            cap: u64::MAX / 4,
+        };
+        assert_eq!(
+            registry
+                .run_gated_step(id, &mut ws, &mut ctx, &mut gates, pass0, &mut clk)
+                .unwrap(),
+            idle
+        );
+        assert!(gates.get(id).unwrap().settled.is_some());
+        let pass1 = super::GatedPass {
+            ablation: &ablation,
+            round_idx: 1,
+            cap: u64::MAX / 4,
+        };
+        assert_eq!(
+            registry
+                .run_gated_step(id, &mut ws, &mut ctx, &mut gates, pass1, &mut clk)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

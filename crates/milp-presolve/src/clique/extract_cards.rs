@@ -16,12 +16,17 @@ pub(super) struct KnapsackRowMeta {
     pub(super) flip_polarity: bool,
 }
 
+pub(super) struct CliqueSink<'a> {
+    pub(super) raw: &'a mut Vec<super::RawClique>,
+    pub(super) index: &'a mut cover_index::CoverIndex,
+    pub(super) star_budget: &'a mut usize,
+}
+
 pub(super) fn emit_knapsack_cliques(
     bin_terms: &[(u32, i64)],
     norm_rhs: i128,
     meta: KnapsackRowMeta,
-    raw: &mut Vec<super::RawClique>,
-    index: &mut cover_index::CoverIndex,
+    sink: &mut CliqueSink<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) {
@@ -66,7 +71,7 @@ pub(super) fn emit_knapsack_cliques(
             lits.sort_unstable();
             lits.dedup();
             if lits.len() >= 2 {
-                raw.push(super::RawClique {
+                sink.raw.push(super::RawClique {
                     members: lits,
                     sense: kernel::structure::CliqueSense::AtMostOne,
                     orig_id: meta.orig_id,
@@ -94,13 +99,34 @@ pub(super) fn emit_knapsack_cliques(
     if cutoff == 0 {
         return;
     }
+    // Bound total knapsack star expansion as a pure function of `Working` so dense hub rows
+    // never crowd out compact rows or exhaust the clique frame before Tarjan SCC runs; when a
+    // row's tail exceeds the remaining budget, keep its primary clique as a plain record and
+    // leave the budget intact for smaller rows.
+    let mut star_count = 0_usize;
+    if let Some(tail) = bin_weights.get(cutoff.saturating_add(1)..) {
+        for &(_, w_k) in tail {
+            if first_w.saturating_add(w_k) <= cap_u128 {
+                break;
+            }
+            star_count = star_count.saturating_add(1);
+            if star_count > *sink.star_budget {
+                break;
+            }
+        }
+    }
+    let expand_stars = star_count <= *sink.star_budget;
+    if expand_stars {
+        *sink.star_budget = sink.star_budget.saturating_sub(star_count);
+    }
+
     // Row terms are sorted by column, so strictly increasing slots mean distinct columns.
     let distinct = bin_terms
         .iter()
         .zip(bin_terms.iter().skip(1))
         .all(|(a, b)| a.0 < b.0);
-    let family = distinct
-        .then(|| u32::try_from(index.families.len()).ok())
+    let family = (distinct && expand_stars)
+        .then(|| u32::try_from(sink.index.families.len()).ok())
         .flatten();
     let tag = |member| family.map(|family| cover::FamilyTag { family, member });
     let mut reach: Vec<usize> = Vec::new();
@@ -112,7 +138,7 @@ pub(super) fn emit_knapsack_cliques(
     primary.sort_unstable();
     primary.dedup();
     if primary.len() >= 2 {
-        raw.push(super::RawClique {
+        sink.raw.push(super::RawClique {
             members: primary,
             sense: kernel::structure::CliqueSense::AtMostOne,
             orig_id: meta.orig_id,
@@ -120,6 +146,9 @@ pub(super) fn emit_knapsack_cliques(
             pure_at_most_one: false,
             family: tag(cover::FamilyMember::Primary),
         });
+    }
+    if !expand_stars {
+        return;
     }
     let mut m = cutoff;
     for &(lit_k, w_k) in bin_weights.iter().skip(cutoff.saturating_add(1)) {
@@ -156,7 +185,7 @@ pub(super) fn emit_knapsack_cliques(
         star.sort_unstable();
         star.dedup();
         if star.len() >= 2 {
-            raw.push(super::RawClique {
+            sink.raw.push(super::RawClique {
                 members: star,
                 sense: kernel::structure::CliqueSense::AtMostOne,
                 orig_id: meta.orig_id,
@@ -172,7 +201,8 @@ pub(super) fn emit_knapsack_cliques(
             .iter()
             .take(cutoff.saturating_add(1).saturating_add(reach.len()))
             .map(|&(lit, w)| (lit, w.saturating_mul(2) > cap_u128));
-        index.add_family(meta.orig_id, cutoff, reach, lits, clock);
+        sink.index
+            .add_family(meta.orig_id, cutoff, reach, lits, clock);
     }
 }
 

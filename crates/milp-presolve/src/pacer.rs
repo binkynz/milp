@@ -87,6 +87,7 @@ impl RoundSnapshot {
         view: clock::ClockView<'_>,
     ) -> Self {
         let imp_edges = cliques.map_or(0, |c| c.implications.edges().len());
+        let clique_count = cliques.map_or(0, |c| c.cliques.records().len());
         Self {
             live_nnz: ws.total_live_nnz(),
             live_cols: ws.col_count_live(),
@@ -98,7 +99,7 @@ impl RoundSnapshot {
             probing_fixings: ws.log.counts.probing_fixings,
             implications: imp_edges
                 .saturating_add(ws.cliques.weakened_rows.len())
-                .saturating_add(ws.log.counts.cliques_extracted),
+                .saturating_add(clique_count),
             spent_sub_ticks: view.spent_sub_ticks(),
         }
     }
@@ -511,5 +512,34 @@ mod tests {
         assert_eq!(p4.decision, super::PaceDecision::Continue);
         assert!(p4.allow_expensive_next);
         assert!(pacer.expensive_passes_enabled());
+    }
+
+    #[test]
+    fn snapshot_counts_current_cliques_not_cumulative_extracted_total() {
+        let mut b = milp_core::problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let tag = milp_core::problem::constraint::Origin::Model(
+            milp_core::problem::constraint::Tag::new(0),
+        );
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            milp_core::domain::Range::AtMost(1),
+            tag,
+        )
+        .expect("row");
+        b.objective(vec![(x0, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let ca = crate::clique::run(&mut ws, milp_core::space::Acceptance::Every, None, &mut clk)
+            .expect("clique");
+        let live_cliques = ca.cliques.records().len();
+        let live_imps = ca.implications.edges().len();
+        let snap1 = super::RoundSnapshot::capture(&ws, Some(&ca), clk.view());
+        ws.log.counts.cliques_extracted = ws.log.counts.cliques_extracted.saturating_add(50);
+        let snap2 = super::RoundSnapshot::capture(&ws, Some(&ca), clk.view());
+        assert_eq!(snap1.implications, live_imps.saturating_add(live_cliques));
+        assert_eq!(snap2.implications, snap1.implications);
     }
 }

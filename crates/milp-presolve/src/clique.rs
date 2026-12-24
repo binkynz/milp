@@ -84,9 +84,20 @@ fn extract_dedup_cliques(
     let mut cover = cover_index::CoverIndex::default();
     let root_val = kernel::structure::global_validity();
 
-    extract::extract_linear_cliques(ws, &mut raw_cliques, &mut cover, cancel, clock);
+    let mut star_budget = ws.form.rows.len().saturating_mul(4).max(32_768);
+    extract::extract_linear_cliques(
+        ws,
+        &mut raw_cliques,
+        &mut cover,
+        &mut star_budget,
+        cancel,
+        clock,
+    );
     extract_cards::extract_cardinality_cliques(ws, &mut raw_cliques, cancel, clock);
-    if raw_cliques.is_empty() {
+    if raw_cliques.is_empty()
+        || clock::CancelToken::any_cancelled(cancel)
+        || clock.is_frame_expired()
+    {
         return ExtractedCliques {
             cliques,
             gubs,

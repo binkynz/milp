@@ -2077,3 +2077,56 @@ fn settle_scc_reruns_when_acceptance_allows_equivalences() {
     .unwrap();
     assert!(allowed, "switching from Refusing to Every must rerun SCC");
 }
+
+#[test]
+fn knapsack_star_budget_keeps_primary_plain_and_preserves_budget_for_small_row() {
+    let mut raw = Vec::new();
+    let mut index = clique::cover_index::CoverIndex::default();
+    let mut clk = test_clock();
+    let mut budget = 2_usize;
+
+    // Large row needs 3 stars (> budget=2): emits only its primary clique (family: None)
+    // and leaves `budget` untouched.
+    let big = [(0_u32, 6_i64), (1, 5), (2, 2), (3, 2), (4, 2)];
+    let mut sink = super::extract_cards::CliqueSink {
+        raw: &mut raw,
+        index: &mut index,
+        star_budget: &mut budget,
+    };
+    super::extract_cards::emit_knapsack_cliques(
+        &big,
+        7,
+        super::extract_cards::KnapsackRowMeta {
+            orig_id: Some(problem::constraint::Id::new(0)),
+            linear_row_idx: 0,
+            flip_polarity: false,
+        },
+        &mut sink,
+        None,
+        &mut clk,
+    );
+    assert_eq!(sink.raw.len(), 1);
+    assert!(sink.raw.first().is_some_and(|c| c.family.is_none()));
+    assert_eq!(*sink.star_budget, 2);
+    assert!(sink.index.families.is_empty());
+
+    // Compact row needs 1 star (<= budget=2): emits primary + star and registers its family.
+    sink.raw.clear();
+    let small = [(5_u32, 6_i64), (6, 5), (7, 2)];
+    super::extract_cards::emit_knapsack_cliques(
+        &small,
+        7,
+        super::extract_cards::KnapsackRowMeta {
+            orig_id: Some(problem::constraint::Id::new(1)),
+            linear_row_idx: 1,
+            flip_polarity: false,
+        },
+        &mut sink,
+        None,
+        &mut clk,
+    );
+    assert_eq!(sink.raw.len(), 2);
+    assert_eq!(*sink.star_budget, 1);
+    assert_eq!(sink.index.families.len(), 1);
+    assert!(sink.raw.iter().all(|c| c.family.is_some()));
+}

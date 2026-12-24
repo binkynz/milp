@@ -103,6 +103,15 @@ pub(crate) fn pair_complementary_branches(
         {
             continue;
         }
+        // Without native indicators, a linear-only bucket can tighten or refute `lit` beyond
+        // single-row activity only when two rows share the same partner column, or a single
+        // two-sided row has a non-unit integer partner coefficient.
+        if bucket.ones.is_empty()
+            && bucket.zeros.is_empty()
+            && !linear_bucket_needs_pairing(ws, lit, &bucket.linear_rows, clock)
+        {
+            continue;
+        }
         clock.record(
             clock::CounterFamily::Propagation,
             util::sat_u64(one_count.saturating_add(zero_count)),
@@ -234,4 +243,119 @@ pub(crate) fn pair_complementary_branches(
     }
 
     Ok(progress)
+}
+
+/// Returns whether a linear-only two-variable bucket around `lit` can yield a tightening or
+/// infeasibility beyond single-row activity propagation.
+fn linear_bucket_needs_pairing(
+    ws: &working::Working,
+    lit: u32,
+    row_indices: &[usize],
+    clock: &mut clock::DetClock,
+) -> bool {
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(row_indices.len().div_ceil(8).max(1)).unwrap_or(1),
+    );
+    let mut partners: Vec<u32> = Vec::with_capacity(row_indices.len());
+    for &r_idx in row_indices {
+        let Some(row) = ws.form.rows.get(r_idx) else {
+            continue;
+        };
+        if !row.live || row.terms.len() != 2 {
+            continue;
+        }
+        let (Some(&(c0, a0)), Some(&(c1, a1))) = (row.terms.first(), row.terms.get(1)) else {
+            continue;
+        };
+        let (partner, a_partner) = if c0 == lit {
+            (c1, a1)
+        } else if c1 == lit {
+            (c0, a0)
+        } else {
+            continue;
+        };
+        if row.lower.is_some()
+            && row.upper.is_some()
+            && a_partner.unsigned_abs() > 1
+            && ws
+                .cols
+                .kinds
+                .get(partner as usize)
+                .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
+        {
+            return true;
+        }
+        partners.push(partner);
+    }
+    if partners.len() < 2 {
+        return false;
+    }
+    if partners.len() <= 8 {
+        for i in 0..partners.len() {
+            let Some(&p) = partners.get(i) else {
+                continue;
+            };
+            if partners
+                .get(i.saturating_add(1)..)
+                .is_some_and(|rest| rest.contains(&p))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    partners.sort_unstable();
+    partners.windows(2).any(|w| matches!(w, [a, b] if a == b))
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+
+    use crate::working;
+
+    #[test]
+    fn linear_bucket_filter_skips_disjoint_single_sided_and_keeps_shared_or_ranged_int() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_integer(0, 10).expect("y");
+        let z = b.add_integer(0, 10).expect("z");
+        let r_disjoint_a = b
+            .add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtMost(5), tag(0))
+            .expect("ra");
+        let r_disjoint_b = b
+            .add_linear_domain(vec![(x, 1), (z, 1)], domain::Range::AtMost(5), tag(1))
+            .expect("rb");
+        let r_shared_y = b
+            .add_linear_domain(vec![(x, -1), (y, 1)], domain::Range::AtLeast(1), tag(2))
+            .expect("rc");
+        let r_ranged_int = b
+            .add_linear_domain(vec![(x, 2), (z, 3)], domain::Range::Equal(3), tag(3))
+            .expect("rd");
+        b.objective(vec![(x, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+
+        assert!(!super::linear_bucket_needs_pairing(
+            &ws,
+            0,
+            &[r_disjoint_a.slot(), r_disjoint_b.slot()],
+            &mut clk
+        ));
+        assert!(super::linear_bucket_needs_pairing(
+            &ws,
+            0,
+            &[r_disjoint_a.slot(), r_shared_y.slot()],
+            &mut clk
+        ));
+        assert!(super::linear_bucket_needs_pairing(
+            &ws,
+            0,
+            &[r_disjoint_a.slot(), r_ranged_int.slot()],
+            &mut clk
+        ));
+    }
 }

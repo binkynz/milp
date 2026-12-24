@@ -28,6 +28,7 @@ pub fn run(
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let mut implied_buf = Vec::new();
+    let mut last_trivial_nnz: Option<usize> = None;
     let mut steps = 0_usize;
     let max_steps = ws
         .form
@@ -59,7 +60,13 @@ pub fn run(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(false);
         }
-        any_change |= trivial::eliminate_trivial_columns(ws, acceptance, cancel, clock)?;
+        let cur_nnz = ws.total_live_nnz();
+        if last_trivial_nnz.is_none_or(|prev| cur_nnz < prev) {
+            any_change |= trivial::eliminate_trivial_columns(ws, acceptance, cancel, clock)?;
+            if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
+                last_trivial_nnz = Some(ws.total_live_nnz());
+            }
+        }
 
         if !any_change && ws.dirty.dirty_rows.is_empty() {
             break;
@@ -455,6 +462,20 @@ fn infer_implied_integers(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
+    let has_continuous = ws
+        .cols
+        .kinds
+        .iter()
+        .zip(ws.cols.eliminated.iter())
+        .any(|(k, &elim)| !elim && matches!(k, problem::column::Integrality::Continuous));
+    let scan_units = u64::try_from(ws.cols.kinds.len().div_ceil(8)).unwrap_or(u64::MAX);
+    if scan_units > 0 {
+        clock.record(clock::CounterFamily::Scan, scan_units);
+    }
+    if !has_continuous {
+        return false;
+    }
+
     let mut progress = false;
     let mut queue = Vec::new();
     let mut in_queue = vec![false; ws.form.rows.len()];

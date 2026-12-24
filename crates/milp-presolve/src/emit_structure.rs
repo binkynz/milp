@@ -174,15 +174,49 @@ pub(super) fn merge_preserved_structure(
         }
     }
 
+    let clique_key = |members: &[kernel::structure::BinaryLiteral],
+                      sense: kernel::structure::CliqueSense|
+     -> Option<(
+        kernel::structure::BinaryLiteral,
+        kernel::structure::BinaryLiteral,
+        usize,
+        kernel::structure::CliqueSense,
+    )> {
+        let (&first, &last) = (members.first()?, members.last()?);
+        Some((first, last, members.len(), sense))
+    };
+    let records = structure.cliques.records();
+    let bucket_lookup = |bucket: &[usize],
+                         recs: &[kernel::structure::CliqueRecord],
+                         target: &[kernel::structure::BinaryLiteral]|
+     -> Result<usize, usize> {
+        bucket.binary_search_by(|&idx| {
+            recs.get(idx).map_or(std::cmp::Ordering::Less, |r| {
+                r.members.as_slice().cmp(target)
+            })
+        })
+    };
     let mut seen_cliques: BTreeMap<
         (
-            Vec<kernel::structure::BinaryLiteral>,
+            kernel::structure::BinaryLiteral,
+            kernel::structure::BinaryLiteral,
+            usize,
             kernel::structure::CliqueSense,
         ),
-        usize,
+        Vec<usize>,
     > = BTreeMap::new();
-    for (idx, rec) in structure.cliques.records().iter().enumerate() {
-        seen_cliques.insert((rec.members.clone(), rec.sense), idx);
+    for (idx, rec) in records.iter().enumerate() {
+        if let Some(key) = clique_key(&rec.members, rec.sense) {
+            let bucket = seen_cliques.entry(key).or_default();
+            match bucket_lookup(bucket, records, &rec.members) {
+                Ok(pos) => {
+                    if let Some(slot) = bucket.get_mut(pos) {
+                        *slot = idx;
+                    }
+                }
+                Err(pos) => bucket.insert(pos, idx),
+            }
+        }
     }
 
     let mut seen_gubs: BTreeSet<(problem::column::Id, kernel::structure::CliqueId)> = structure
@@ -259,21 +293,35 @@ pub(super) fn merge_preserved_structure(
             } else {
                 kernel::structure::CliqueSense::AtMostOne
             };
-            let red_c_idx =
-                if let Some(&existing) = seen_cliques.get(&(mapped_members.clone(), sense)) {
-                    existing
+            let Some(key) = clique_key(&mapped_members, sense) else {
+                continue;
+            };
+            let lookup = seen_cliques
+                .get(&key)
+                .map(|bucket| bucket_lookup(bucket, structure.cliques.records(), &mapped_members));
+            let red_c_idx = if let Some(Ok(pos)) = lookup
+                && let Some(idx) = seen_cliques
+                    .get(&key)
+                    .and_then(|bucket| bucket.get(pos).copied())
+            {
+                idx
+            } else {
+                let inserted = structure.cliques.insert(kernel::structure::CliqueRecord {
+                    members: mapped_members,
+                    sense,
+                    support: rec
+                        .support
+                        .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied()),
+                    validity: root_val,
+                });
+                let bucket = seen_cliques.entry(key).or_default();
+                if let Some(Err(pos)) = lookup {
+                    bucket.insert(pos, inserted);
                 } else {
-                    let inserted = structure.cliques.insert(kernel::structure::CliqueRecord {
-                        members: mapped_members.clone(),
-                        sense,
-                        support: rec
-                            .support
-                            .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied()),
-                        validity: root_val,
-                    });
-                    seen_cliques.insert((mapped_members, sense), inserted);
-                    inserted
-                };
+                    bucket.push(inserted);
+                }
+                inserted
+            };
             if let Some(slot) = ca_clique_to_red.get_mut(ca_idx) {
                 *slot = Some(red_c_idx);
             }
