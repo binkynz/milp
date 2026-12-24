@@ -10,7 +10,7 @@ use milp_core::index::Key as _;
 use crate::barrier::kernel;
 use crate::{scale, session, slot};
 
-const SITE: &str = "basis_recovery::matching";
+const SITE: &&str = &"basis_recovery::matching";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mark {

@@ -235,7 +235,7 @@ pub(crate) fn opposite_side(
         partition::Status::Lower => Ok(partition::Status::Upper),
         partition::Status::Upper => Ok(partition::Status::Lower),
         partition::Status::Basic(_) => Err(session::InvariantError {
-            at: "primal_ratio::opposite_side on basic",
+            at: &"primal_ratio::opposite_side on basic",
         }),
     }
 }

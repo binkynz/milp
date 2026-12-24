@@ -122,7 +122,7 @@ impl workspace::Workspace {
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "price::price_rows",
+            at: &"price::price_rows",
         };
         debug_assert!(self.tableau.rho.pattern() == scattered::Pattern::Tidy);
         debug_assert!(
@@ -141,7 +141,7 @@ impl workspace::Workspace {
         for row in self.tableau.rho.keys() {
             if !kept.agrees(row, scaling.by_row(), partition)? {
                 return Err(session::InvariantError {
-                    at: "price::price_rows: the nonbasic rows left the partition",
+                    at: &"price::price_rows: the nonbasic rows left the partition",
                 });
             }
         }
@@ -207,7 +207,7 @@ impl workspace::Workspace {
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "price::price_columns",
+            at: &"price::price_columns",
         };
         let structurals_u32 = scaling.structurals();
         let structurals = usize::try_from(structurals_u32).unwrap_or(usize::MAX);

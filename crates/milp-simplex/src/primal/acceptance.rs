@@ -175,7 +175,7 @@ pub(crate) fn has_improving_dual(
     retry_guard: Option<unscaled::RetryDualGuard<'_>>,
 ) -> Result<(bool, u64), session::InvariantError> {
     let missing = session::InvariantError {
-        at: "primal_acceptance::has_improving_dual",
+        at: &"primal_acceptance::has_improving_dual",
     };
     let sides = state.partition().side_slice();
     let reduced = state.price().reduced_slice();

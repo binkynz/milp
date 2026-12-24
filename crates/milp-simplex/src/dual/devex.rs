@@ -221,7 +221,7 @@ impl Framework {
                 let basic = partition.is_basic(var)?;
                 if (member == Membership::Basic) != basic || (member == Membership::Departed) {
                     return Err(session::InvariantError {
-                        at: "framework::start restarted",
+                        at: &"framework::start restarted",
                     });
                 }
             }
@@ -233,7 +233,7 @@ impl Framework {
         let mut written = u64::from(variables);
         for (_, var) in partition.positions() {
             *self.members.get_mut(var).ok_or(session::InvariantError {
-                at: "framework::start",
+                at: &"framework::start",
             })? = Membership::Basic;
             written = written.saturating_add(1);
         }
@@ -246,7 +246,7 @@ impl Framework {
         partition: &partition::Partition,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "framework::restart",
+            at: &"framework::restart",
         };
         let written = self.departed.len().saturating_add(self.entered.len());
         for var in self.departed.drain(..).chain(self.entered.drain(..)) {
@@ -269,7 +269,7 @@ impl Framework {
             return Ok(());
         }
         let missing = session::InvariantError {
-            at: "framework::exchange",
+            at: &"framework::exchange",
         };
         let member = self.members.get_mut(leaving).ok_or(missing)?;
         if *member == Membership::Basic {
@@ -301,7 +301,7 @@ impl Framework {
         row: &scattered::Scattered<slot::Var>,
     ) -> Result<(f64, usize), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "framework::reference",
+            at: &"framework::reference",
         };
         let outside = |var| -> Result<bool, session::InvariantError> {
             Ok(*self.members.get(var).ok_or(missing)? == Membership::Outside)

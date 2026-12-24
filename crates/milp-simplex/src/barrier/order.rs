@@ -24,7 +24,7 @@ use milp_core::clock;
 use super::{graph, kernel};
 use crate::session;
 
-const SITE: &str = "barrier::order";
+const SITE: &&str = &"barrier::order";
 // Queue entries per vertex kept before outdated ones are cleared out.
 const SLACK: usize = 4;
 

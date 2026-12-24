@@ -109,10 +109,9 @@ impl<I: index::Key, E: Copy> Paired<I, E> {
     }
 
     pub(crate) fn clear(&mut self, line: I) -> Result<(), session::InvariantError> {
-        let span = self
-            .spans
-            .get_mut(line)
-            .ok_or(session::InvariantError { at: "arena::clear" })?;
+        let span = self.spans.get_mut(line).ok_or(session::InvariantError {
+            at: &"arena::clear",
+        })?;
 
         span.length = 0;
         Ok(())
@@ -136,7 +135,7 @@ impl<I: index::Key, E: Copy> Paired<I, E> {
         twin: u32,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "arena::set_twin_at",
+            at: &"arena::set_twin_at",
         };
         let span = self.spans.get(line).ok_or(missing)?;
         if slot >= span.length {
@@ -154,7 +153,7 @@ impl<I: index::Key, E: Copy> Paired<I, E> {
         entry: E,
         twin: u32,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "arena::push" };
+        let missing = session::InvariantError { at: &"arena::push" };
         let cap = *self.capacities.get(line).ok_or(missing)?;
         let span = self.spans.get_mut(line).ok_or(missing)?;
         if span.length < cap {
@@ -177,7 +176,7 @@ impl<I: index::Key, E: Copy> Paired<I, E> {
     // checks the room afterwards, all lines at once.
     #[inline]
     pub(crate) fn fill(&mut self, line: I, entry: E) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "arena::fill" };
+        let missing = session::InvariantError { at: &"arena::fill" };
         let span = self.spans.get_mut(line).ok_or(missing)?;
         let idx = span.start as usize + span.length as usize;
         *self.entries.get_mut(idx).ok_or(missing)? = entry;
@@ -204,7 +203,7 @@ impl<I: index::Key, E: Copy> Paired<I, E> {
         mut link: impl FnMut(u32, E) -> Result<u32, session::InvariantError>,
     ) -> Result<u32, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "arena::relink_without",
+            at: &"arena::relink_without",
         };
         let span = self.spans.get_mut(line).ok_or(missing)?;
         if dropped >= span.length {
@@ -239,7 +238,7 @@ impl<I: index::Key, E: Copy> Paired<I, E> {
         slot: u32,
     ) -> Result<Option<(E, u32)>, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "arena::remove",
+            at: &"arena::remove",
         };
         let span = self.spans.get_mut(line).ok_or(missing)?;
         let begin = span.start as usize;
@@ -264,7 +263,7 @@ impl<I: index::Key, E: Copy> Paired<I, E> {
     #[inline(never)]
     fn relocate(&mut self, line: I, filler: E) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "arena::relocate",
+            at: &"arena::relocate",
         };
         let old = *self.capacities.get(line).ok_or(missing)?;
         let capacity = super::next_capacity(old);
@@ -293,7 +292,7 @@ impl<I: index::Key, E: Copy> Paired<I, E> {
 
     fn compact(&mut self, filler: E) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "arena::compact",
+            at: &"arena::compact",
         };
 
         self.scratch.clear();
@@ -338,7 +337,7 @@ impl<I: index::Key, E: Copy> Paired<I, E> {
         spare: u32,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "arena::compact_ordered",
+            at: &"arena::compact_ordered",
         };
         // Most lines hold a few entries, so the arena is sized once and each line copied in a loop.
         // Slots past a line's length are never read.

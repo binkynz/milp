@@ -60,7 +60,7 @@ impl Root {
         let id = state.costs().objective();
         let objective = model
             .objective(id)
-            .ok_or(session::InvariantError { at: "root::bound" })?;
+            .ok_or(session::InvariantError { at: &"root::bound" })?;
         let (scaled, reduced, common) = evaluated.evaluation().parts();
         let barred = shift::Interior::barred(model, state);
 
@@ -663,7 +663,7 @@ mod tests {
         assert!(capped.retries());
 
         let failed = super::Ending::of(&Err(solve::Error::Invariant(session::InvariantError {
-            at: "test",
+            at: &"test",
         })));
         assert_eq!(failed, super::Ending::Failed);
         assert!(!failed.retries());

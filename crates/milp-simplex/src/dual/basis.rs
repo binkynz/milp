@@ -372,7 +372,7 @@ impl<'b> Pivoting<'b> {
             .column()
             .value(position)
             .ok_or(session::InvariantError {
-                at: "pivoting::column",
+                at: &"pivoting::column",
             })
     }
 
@@ -419,7 +419,7 @@ impl<'b> Pivoting<'b> {
             .column()
             .value(position)
             .ok_or(session::InvariantError {
-                at: "pivoting::exchange",
+                at: &"pivoting::exchange",
             })?;
 
         self.pricing.update(

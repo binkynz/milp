@@ -14,7 +14,7 @@ use crate::sparse::scattered;
 use crate::state::partition;
 use crate::{session, slot};
 
-const SITE: &str = "basis_recovery::condition";
+const SITE: &&str = &"basis_recovery::condition";
 
 // Longest acceptable row of `B⁻¹`: about the square root of the largest growth that still leaves a
 // correct digit.

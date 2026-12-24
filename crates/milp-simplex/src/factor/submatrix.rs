@@ -125,7 +125,7 @@ impl Submatrix {
         value: f64,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "submatrix::insert",
+            at: &"submatrix::insert",
         };
         let in_row = self.rows.length(row).ok_or(missing)?;
         let in_column = self.columns.length(position).ok_or(missing)?;
@@ -199,7 +199,7 @@ impl Submatrix {
         position: slot::Position,
     ) -> Result<(f64, u32, u64), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "submatrix::unlink_row",
+            at: &"submatrix::unlink_row",
         };
         let slot = self
             .row(row)
@@ -220,7 +220,7 @@ impl Submatrix {
         position: slot::Position,
     ) -> Result<Option<u32>, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "submatrix::unlink_row",
+            at: &"submatrix::unlink_row",
         };
         let matches = self
             .row(row)
@@ -253,7 +253,7 @@ impl Submatrix {
         position: slot::Position,
     ) -> Result<(f64, u32), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "submatrix::unlink_row",
+            at: &"submatrix::unlink_row",
         };
         let ((value, _, in_column), moved_entry) = self
             .rows
@@ -282,7 +282,7 @@ impl Submatrix {
         row: slot::Row,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "submatrix::unlink_column",
+            at: &"submatrix::unlink_column",
         };
         let (_, moved_entry) = self
             .columns
@@ -330,7 +330,9 @@ impl Maxima {
         position: slot::Position,
         matrix: &Submatrix,
     ) -> Result<f64, session::InvariantError> {
-        let missing = session::InvariantError { at: "maxima::know" };
+        let missing = session::InvariantError {
+            at: &"maxima::know",
+        };
         let maximum = self.columns.get_mut(position).ok_or(missing)?;
 
         let current = *maximum;
@@ -365,7 +367,7 @@ fn change_max(
     let maximum = columns
         .get_mut(position.slot())
         .ok_or(session::InvariantError {
-            at: "maxima::change",
+            at: &"maxima::change",
         })?;
     let value = *maximum;
     let (old, new) = (old.abs(), new.abs());
@@ -477,7 +479,7 @@ mod tests {
         row: slot::Row,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "submatrix::unlink_column",
+            at: &"submatrix::unlink_column",
         };
         let slot = matrix
             .column(position)

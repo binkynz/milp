@@ -17,7 +17,7 @@ use milp_core::clock;
 use super::{dense, graph, kernel};
 use crate::session;
 
-const SITE: &str = "barrier::symbolic";
+const SITE: &&str = &"barrier::symbolic";
 const ROOT: u32 = u32::MAX;
 /// Most columns a panel may have.
 pub(super) const PANEL_WIDTH: usize = 64;
@@ -431,7 +431,7 @@ mod tests {
             .zip(0_u32..)
             .map(|(&vertex, at)| {
                 let near = graph.neighbours(vertex).unwrap().iter();
-                near.map(|&other| kernel::at(position, other as usize, "position").unwrap())
+                near.map(|&other| kernel::at(position, other as usize, &"position").unwrap())
                     .filter(|&other| other > at)
                     .collect()
             })
@@ -453,7 +453,7 @@ mod tests {
     fn column(symbolic: &symbolic::Symbolic, at: usize) -> &[u32] {
         let (begin, end) = symbolic.bounds(at).unwrap();
 
-        kernel::span(symbolic.index(), begin, end, "index").unwrap()
+        kernel::span(symbolic.index(), begin, end, &"index").unwrap()
     }
 
     #[test]

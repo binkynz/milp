@@ -140,7 +140,7 @@ impl Working {
         col_idx: usize,
     ) -> Result<i128, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "working::col_cost",
+            at: &"working::col_cost",
         };
         if obj_idx == 0 {
             self.cols.get(col_idx).map(|c| c.cost).ok_or(missing)
@@ -162,7 +162,7 @@ impl Working {
             .get(obj_idx - 1)
             .copied()
             .ok_or(session::InvariantError {
-                at: "working::obj_offset_at",
+                at: &"working::obj_offset_at",
             })
     }
 
@@ -199,7 +199,7 @@ impl Working {
         col_idx: usize,
     ) -> Result<i128, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "working::first_nonzero_cost",
+            at: &"working::first_nonzero_cost",
         };
         let mut cost = self.cols.get(col_idx).ok_or(missing)?.cost;
         for row in &self.extra_costs {

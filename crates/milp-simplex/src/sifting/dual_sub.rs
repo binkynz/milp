@@ -152,7 +152,7 @@ impl DualSubInit {
         working_set: &working_set::WorkingSet,
     ) -> Result<(u64, bool), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "dual_sub::init_step",
+            at: &"dual_sub::init_step",
         };
         let n = working_set.structurals();
         let end = self.next_col.saturating_add(INIT_ACTIVITY_BATCH).min(n);
@@ -317,7 +317,7 @@ impl DualSub {
         clock: &mut clock::DetClock,
     ) -> Result<bool, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "dual_sub::advance_round",
+            at: &"dual_sub::advance_round",
         };
         let by_col = model.by_column();
         let mut ops = 0_u64;
@@ -476,7 +476,7 @@ impl DualSub {
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "dual_sub::install_optimal_basis",
+            at: &"dual_sub::install_optimal_basis",
         };
         let ops = u64::from(state.partition().vars());
         if ops > 0 {

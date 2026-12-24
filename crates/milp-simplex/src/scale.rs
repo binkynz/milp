@@ -329,7 +329,7 @@ impl Scaling {
                     .ok()
                     .and_then(|column| self.matrix.by_column.line(column))
                     .ok_or(session::InvariantError {
-                        at: "scale::entries",
+                        at: &"scale::entries",
                     })?,
             ),
         };
@@ -370,7 +370,7 @@ impl Scaling {
                 * values
                     .get(row)
                     .copied()
-                    .ok_or(session::InvariantError { at: "scale::dot" })?;
+                    .ok_or(session::InvariantError { at: &"scale::dot" })?;
             entries = entries.saturating_add(1);
         }
         Ok((total, entries))

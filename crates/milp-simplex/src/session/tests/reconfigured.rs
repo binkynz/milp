@@ -6,7 +6,7 @@ use crate::session::{self, snapshot};
 use crate::{policy, solve, state};
 
 const FAULT: session::InvariantError = session::InvariantError {
-    at: "test::reconfigured",
+    at: &"test::reconfigured",
 };
 
 fn settings(engine: &session::Session) -> (policy::Method, policy::Scaling, policy::Scaling, u64) {

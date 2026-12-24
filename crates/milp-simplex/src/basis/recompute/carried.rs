@@ -6,7 +6,7 @@ use crate::basis::{inverse, maintenance, recompute};
 use crate::{policy, scale, session, state};
 
 const SITE: session::InvariantError = session::InvariantError {
-    at: "recompute::reprice_carried",
+    at: &"recompute::reprice_carried",
 };
 
 impl recompute::Recompute {

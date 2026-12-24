@@ -1,6 +1,7 @@
 //! Round duals to dyadic multipliers in scaled space, coarsening the grid rather than clamping, so the safe bound stays exact in integers.
 
 use milp_core::index::{self, Key as _};
+use milp_exact::integer;
 
 use crate::model::{self, row};
 use crate::{bound, scale, slot};
@@ -28,7 +29,7 @@ impl Multipliers {
     // The largest common denominator of a ray's entries over its largest one, and how near its
     // fraction each must be: the error of a sound basis solve, far below the gap between fractions
     // of such denominators.
-    const RAY_DENOMINATOR: i64 = 1 << 20;
+    const RAY_DENOMINATOR: u64 = 1 << 20;
     const RAY_NEARNESS: f64 = 1e-13;
 
     pub(crate) fn new(rows: u32) -> Multipliers {
@@ -50,7 +51,7 @@ impl Multipliers {
         listed: &[(row::Id, bound::Multiplier)],
     ) -> Result<Multipliers, session::InvariantError> {
         let unknown = session::InvariantError {
-            at: "multiplier::from_listed",
+            at: &"multiplier::from_listed",
         };
         let mut multipliers = Multipliers::new(rows);
         for &(row, multiplier) in listed {
@@ -99,7 +100,7 @@ impl Multipliers {
             .zip(self.exponents.values_mut())
         {
             let row_exp = *row_exps.get(row).ok_or(session::InvariantError {
-                at: "multiplier::round",
+                at: &"multiplier::round",
             })?;
             let dual = duals.next().unwrap_or(0.0);
             *rounded = if (dual.to_bits() << 1) == 0 || dual.is_nan() {
@@ -129,7 +130,7 @@ impl Multipliers {
 
         let biased = i32::try_from((largest.to_bits() >> 52) & 0x7ff).map_err(|_| {
             session::InvariantError {
-                at: "multiplier::round_ray",
+                at: &"multiplier::round_ray",
             }
         })?;
         let factor = scale::Scaling::power(Multipliers::RAY_EXPONENT - (biased - 1023));
@@ -159,12 +160,12 @@ impl Multipliers {
             return Ok(false);
         }
 
-        let mut common = 1;
+        let mut common = 1_u64;
         for value in ray.clone() {
             let Some(denominator) = denominator(value / largest) else {
                 return Ok(false);
             };
-            common *= denominator / gcd(common, denominator);
+            common *= denominator / integer::gcd_u64(common, denominator);
             if common > Multipliers::RAY_DENOMINATOR {
                 return Ok(false);
             }
@@ -243,7 +244,7 @@ impl Multipliers {
     fn binary_exponent(value: f64) -> Result<i32, session::InvariantError> {
         let biased = i32::try_from((value.to_bits() >> 52) & 0x7ff).map_err(|_| {
             session::InvariantError {
-                at: "multiplier::binary_exponent",
+                at: &"multiplier::binary_exponent",
             }
         })?;
         Ok(biased - 1023)
@@ -251,7 +252,7 @@ impl Multipliers {
 
     fn list(&mut self) -> Result<(), session::InvariantError> {
         let narrow = session::InvariantError {
-            at: "multiplier::list",
+            at: &"multiplier::list",
         };
 
         self.listed.clear();
@@ -271,7 +272,7 @@ impl Multipliers {
 
 // The denominator of the first continued-fraction convergent near `ratio`, which is at most 1 in
 // magnitude; none when it exceeds the limit.
-fn denominator(ratio: f64) -> Option<i64> {
+fn denominator(ratio: f64) -> Option<u64> {
     let target = ratio.abs();
     let (mut before, mut current) = ((1.0, 0.0), (0.0, 1.0));
     let mut rest = target;
@@ -285,14 +286,7 @@ fn denominator(ratio: f64) -> Option<i64> {
             return None;
         }
     }
-    Some(current.1 as i64)
-}
-
-fn gcd(mut a: i64, mut b: i64) -> i64 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
+    Some(current.1 as u64)
 }
 
 #[cfg(test)]

@@ -143,7 +143,7 @@ impl super::Price {
         mode: DotMode,
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(f64, u64, f64), session::InvariantError> {
-        let missing = session::InvariantError { at: "price::load" };
+        let missing = session::InvariantError { at: &"price::load" };
         let seed = self.load_solved(solved)?;
 
         if let (partition::scope::ColumnScope::All, DotMode::Plain, CostSource::Working(working)) =
@@ -282,7 +282,7 @@ impl super::Price {
         let solved = solved
             .values()
             .get(..y.len())
-            .ok_or(session::InvariantError { at: "price::load" })?;
+            .ok_or(session::InvariantError { at: &"price::load" })?;
         y.copy_from_slice(solved);
         Ok(if y.iter().all(|value| value.is_finite()) {
             0.0
@@ -300,7 +300,7 @@ impl super::Price {
         seed: f64,
         mut visit: impl FnMut(&[slot::Row], &[f64]),
     ) -> Result<f64, session::InvariantError> {
-        let missing = session::InvariantError { at: "price::load" };
+        let missing = session::InvariantError { at: &"price::load" };
         let y_values = self.y.values();
         let sides = partition.side_slice();
         let d_values = self.d.values_mut();
@@ -391,7 +391,7 @@ impl CostSource<'_> {
         side: i8,
         partition: &partition::Partition,
     ) -> Result<f64, session::InvariantError> {
-        let missing = session::InvariantError { at: "price::load" };
+        let missing = session::InvariantError { at: &"price::load" };
         match self {
             CostSource::Working(working) => working.get(var.slot()).copied().ok_or(missing),
             CostSource::PhaseI(w_basic) => {

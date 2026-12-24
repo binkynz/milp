@@ -114,7 +114,7 @@ impl<'e> Tableau<'e> {
         let factor = self.solve(position)?;
         let scaling = self.engine.scaling();
         let missing = session::InvariantError {
-            at: "tableau::inverse_row",
+            at: &"tableau::inverse_row",
         };
         let workspace = self.engine.tableau_workspace().ok_or(missing)?;
 
@@ -144,7 +144,7 @@ impl<'e> Tableau<'e> {
         let factor = self.solve(position)?;
         let (scaling, state, _, counters, workspace) = self.engine.tableau_parts()?;
         let missing = session::InvariantError {
-            at: "tableau::priced_row",
+            at: &"tableau::priced_row",
         };
 
         workspace.price_indexed(scaling, state)?;
@@ -170,7 +170,7 @@ impl<'e> Tableau<'e> {
     fn solve(&mut self, position: &Position<'e>) -> Result<f64, session::InvariantError> {
         if position.engine() != self.identity {
             return Err(session::InvariantError {
-                at: "tableau::solve: a position of another engine's view",
+                at: &"tableau::solve: a position of another engine's view",
             });
         }
         let (scaling, state, basis, counters, workspace) = self.engine.tableau_parts()?;
@@ -185,7 +185,7 @@ impl<'e> Tableau<'e> {
                     .exponent(row)
                     .map(scale::Scaling::power)
                     .ok_or(session::InvariantError {
-                        at: "tableau::solve",
+                        at: &"tableau::solve",
                     })
             }
             None => Ok(scaling.column_factor(var)),

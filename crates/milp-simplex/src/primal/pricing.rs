@@ -260,7 +260,7 @@ impl Pricing {
         mut poll_budget: impl FnMut(&mut clock::DetClock) -> bool,
     ) -> Result<PickOutcome, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "primal_pricing::pick_entering",
+            at: &"primal_pricing::pick_entering",
         };
         let total_vars = env.state.partition().vars();
         let scope_len = scope.candidate_len(total_vars, env.structurals);
@@ -414,7 +414,7 @@ impl Pricing {
         poll_budget: &mut impl FnMut(&mut clock::DetClock) -> bool,
     ) -> Result<PickOutcome, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "primal_pricing::pick_bland",
+            at: &"primal_pricing::pick_bland",
         };
         let total_vars = env.state.partition().vars();
         let scope_len = scope.candidate_len(total_vars, env.structurals);

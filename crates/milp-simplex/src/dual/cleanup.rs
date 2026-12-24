@@ -289,7 +289,7 @@ fn apply_pivot(
         .row()
         .value(entering.var)
         .ok_or(session::InvariantError {
-            at: "cleanup::apply_pivot",
+            at: &"cleanup::apply_pivot",
         })?;
     let agreement = basis.inverse().agreement(priced, leaving.alpha);
     if agreement == policy::numerical::Agreement::Reject {
@@ -354,7 +354,7 @@ fn find_entering(
     bland: bool,
 ) -> Result<Option<Entering>, session::InvariantError> {
     let missing = session::InvariantError {
-        at: "cleanup::find_entering",
+        at: &"cleanup::find_entering",
     };
     let partition = state.partition();
     let sides = partition.side_slice();

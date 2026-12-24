@@ -43,7 +43,7 @@ impl Plan {
         };
         let form = form::Form::new(&problem, pose)?;
         kernel::Step::Setup.charge(clock, kernel::ops(32 * form.by_column.nonzeros()));
-        let equations = kernel::narrow(form.equations(), "barrier::solve")?;
+        let equations = kernel::narrow(form.equations(), &"barrier::solve")?;
         let kept = match policy.dense_columns {
             barrier::DenseColumns::Split => graph::split(&form.by_column, equations),
             barrier::DenseColumns::Keep => vec![true; form.cost.len()],

@@ -763,7 +763,7 @@ fn rebuild_cannot_bypass_init_fault_and_only_renew_recovers() {
     let mark = sess.mark();
     let snap = sess.basis(session::snapshot::Weights::Drop);
     let fault = session::InvariantError {
-        at: "test::init_fault",
+        at: &"test::init_fault",
     };
     sess.body.fault = Some(fault);
 
@@ -913,7 +913,7 @@ fn renew_leaves_session_and_init_fault_intact_on_invalid_mark_or_snapshot() {
     let own_mark = sess.mark();
     let own_snap = sess.basis(session::snapshot::Weights::Drop);
     let fault = session::InvariantError {
-        at: "test::renew_fault",
+        at: &"test::renew_fault",
     };
     sess.body.fault = Some(fault);
 

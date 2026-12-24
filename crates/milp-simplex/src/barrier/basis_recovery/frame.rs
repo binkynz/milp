@@ -13,7 +13,7 @@ use crate::sparse::scattered;
 use crate::state::{self, partition};
 use crate::{scale, slot};
 
-const SITE: &str = "basis_recovery::frame";
+const SITE: &&str = &"basis_recovery::frame";
 
 // Entries scanned in the time a factorization takes over one singleton.
 const SINGLETON: u64 = 64;

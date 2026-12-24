@@ -104,12 +104,12 @@ pub(super) fn choose_phase2_inner(
     params: super::RatioParams,
 ) -> Result<(super::StepOutcome, u64), session::InvariantError> {
     let missing_basic = session::InvariantError {
-        at: "partition::basic_at",
+        at: &"partition::basic_at",
     };
     let missing_primal = session::InvariantError {
-        at: "primal::value",
+        at: &"primal::value",
     };
-    let missing_domain = session::InvariantError { at: "domain::get" };
+    let missing_domain = session::InvariantError { at: &"domain::get" };
 
     let column = basis.workspace().column();
     let col_keys = column.keys_slice();

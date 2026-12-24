@@ -136,7 +136,7 @@ impl OuterPriceCursor {
         mut record_and_poll: impl FnMut(u64) -> bool,
     ) -> Result<OuterPriceOutcome, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "sifting_pricing::step",
+            at: &"sifting_pricing::step",
         };
         let structurals = working_set.structurals();
         if structurals == 0 {

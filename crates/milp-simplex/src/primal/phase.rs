@@ -188,7 +188,7 @@ impl PhaseState {
         allowance: domain::Allowance,
     ) -> Result<bool, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "primal_phase::rebuild_from_primal",
+            at: &"primal_phase::rebuild_from_primal",
         };
         let rows = state.partition().rows();
         self.grow(rows);
@@ -259,7 +259,7 @@ impl PhaseState {
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<bool, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "primal_phase::update_after_step",
+            at: &"primal_phase::update_after_step",
         };
         self.dw_rhs.clear();
 
@@ -335,7 +335,7 @@ impl PhaseState {
         next: ViolateState,
     ) -> Result<bool, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "primal_phase::set_position_state",
+            at: &"primal_phase::set_position_state",
         };
         let slot = self.states.get_mut(position).ok_or(missing)?;
         let prev = *slot;
@@ -383,7 +383,7 @@ impl PhaseState {
         for &pos in &self.infeasible {
             scanned = scanned.saturating_add(1);
             let violated = self.state_at(pos).ok_or(session::InvariantError {
-                at: "primal_phase::total_infeasibility",
+                at: &"primal_phase::total_infeasibility",
             })?;
             let var = state.partition().basic_at(pos)?;
             let x = state.primal().value(var)?;
@@ -401,7 +401,7 @@ impl PhaseState {
         self.w_rhs.clear();
         for &pos in &self.infeasible {
             let w = *self.weights.get(pos).ok_or(session::InvariantError {
-                at: "primal_phase::sync_w_rhs",
+                at: &"primal_phase::sync_w_rhs",
             })?;
             if w != 0.0 {
                 self.w_rhs.add_sparse(pos, w)?;

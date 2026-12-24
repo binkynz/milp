@@ -6,7 +6,7 @@
 use super::kernel;
 use crate::session;
 
-const SITE: &str = "barrier::dense";
+const SITE: &&str = &"barrier::dense";
 
 /// Source columns taken in one pass.
 pub(super) const WIDTH: usize = 8;

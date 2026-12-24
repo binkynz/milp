@@ -145,7 +145,7 @@ impl<'s> Placement<'s> {
                 self.price.reduced_slice().get(chunk),
             ) else {
                 return Err(session::InvariantError {
-                    at: "placement::flip_infeasible",
+                    at: &"placement::flip_infeasible",
                 });
             };
             let wrong = sides.iter().zip(reduced).fold(false, |wrong, (&side, &d)| {
@@ -195,7 +195,7 @@ impl<'s> Placement<'s> {
         side: super::Status,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "state::flip_primal",
+            at: &"state::flip_primal",
         };
         let target = self.domain.rest(var, side)?.ok_or(missing)?;
         let step = target - self.primal.value(var)?;
@@ -220,7 +220,7 @@ impl<'s> Placement<'s> {
                 super::Status::Upper => super::Status::Lower,
                 super::Status::Basic(_) => {
                     return Err(session::InvariantError {
-                        at: "state::flip on a basic",
+                        at: &"state::flip on a basic",
                     });
                 }
             };
@@ -230,7 +230,7 @@ impl<'s> Placement<'s> {
         }
 
         self.move_basics(column, 1.0)?;
-        u32::try_from(vars.len()).map_err(|_| session::InvariantError { at: "state::flip" })
+        u32::try_from(vars.len()).map_err(|_| session::InvariantError { at: &"state::flip" })
     }
 
     // The primal step of a basis change: with α_q = `column`, the basic at `position` moves
@@ -243,7 +243,9 @@ impl<'s> Placement<'s> {
         column: &scattered::Scattered<slot::Position>,
         side: super::Status,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "state::pivot" };
+        let missing = session::InvariantError {
+            at: &"state::pivot",
+        };
         if self.partition.is_basic(entering)? {
             return Err(missing);
         }
@@ -268,7 +270,7 @@ impl<'s> Placement<'s> {
         column: &scattered::Scattered<slot::Position>,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "state::pivot_primal",
+            at: &"state::pivot_primal",
         };
         if self.partition.is_basic(exchange.entering)? {
             return Err(missing);
@@ -324,7 +326,7 @@ impl<'s> Placement<'s> {
     pub(crate) fn rest_free(&mut self, var: slot::Var) -> Result<(), session::InvariantError> {
         if self.partition.is_basic(var)? {
             return Err(session::InvariantError {
-                at: "state::rest_free on a basic",
+                at: &"state::rest_free on a basic",
             });
         }
         let before = self.primal.value(var)?;

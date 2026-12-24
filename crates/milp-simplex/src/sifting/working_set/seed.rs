@@ -17,7 +17,7 @@ impl super::WorkingSet {
         next_col: &mut u32,
     ) -> Result<(u64, bool), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "sifting_working_set::init_norms",
+            at: &"sifting_working_set::init_norms",
         };
         let mut ops = 0_u64;
         if *next_col == 0 {
@@ -68,7 +68,7 @@ impl super::WorkingSet {
         seed: &mut super::SeedBuilder,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "sifting_working_set::seed_step",
+            at: &"sifting_working_set::seed_step",
         };
         let start = seed.next_col;
         let end = start

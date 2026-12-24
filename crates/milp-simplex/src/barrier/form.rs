@@ -14,7 +14,7 @@ use milp_core::index::Key as _;
 use super::{kernel, problem, scaling};
 use crate::{session, slot, sparse};
 
-const SITE: &str = "barrier::form";
+const SITE: &&str = &"barrier::form";
 
 /// Which linear program the standard form poses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

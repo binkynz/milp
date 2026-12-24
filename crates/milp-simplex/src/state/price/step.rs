@@ -92,7 +92,7 @@ impl super::Price {
         partition: &partition::Partition,
         tolerance: f64,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "price::step" };
+        let missing = session::InvariantError { at: &"price::step" };
         if theta == 0.0 {
             return match leaving {
                 Some(var) => self.set_reduced(var, -theta),

@@ -25,8 +25,8 @@ pub use modify::{MethodGuard, PolishBackup, PolishBasisSource};
 
 use std::sync::{Arc, LazyLock};
 
-use milp_core::clock;
 use milp_core::index::Key as _;
+use milp_core::{clock, invariant};
 
 use crate::basis::{self as shared_basis, workspace};
 use crate::bound::proof;
@@ -63,13 +63,21 @@ impl ActiveEngine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("internal invariant broken at {at}")]
 pub struct InvariantError {
-    pub(crate) at: &'static str,
+    pub(crate) at: &'static &'static str,
 }
 
 impl InvariantError {
     /// Returns the static location label where the violated invariant was detected.
     pub fn at(&self) -> &'static str {
         self.at
+    }
+}
+
+/// Restates the fault in the workspace-wide type, keeping its site and logging it as an
+/// [`invariant::Origin::Engine`] fault.
+impl From<InvariantError> for invariant::Error {
+    fn from(fault: InvariantError) -> invariant::Error {
+        invariant::Error::engine(fault.at)
     }
 }
 
@@ -388,7 +396,7 @@ impl Session {
         InvariantError,
     > {
         let workspace = self.tableau_workspace.as_mut().ok_or(InvariantError {
-            at: "engine::tableau_parts",
+            at: &"engine::tableau_parts",
         })?;
         let body = &mut *self.body;
         Ok((
@@ -545,12 +553,14 @@ impl Problem {
 
 #[cfg(test)]
 mod invariant_tests {
+    use milp_core::invariant;
+
     use crate::session;
 
     #[test]
     fn invariant_error_reports_static_site_and_size() {
         let err = session::InvariantError {
-            at: "simplex::test::site",
+            at: &"simplex::test::site",
         };
 
         assert_eq!(err.at(), "simplex::test::site");
@@ -558,7 +568,19 @@ mod invariant_tests {
             err.to_string(),
             "internal invariant broken at simplex::test::site"
         );
-        assert_eq!(size_of::<session::InvariantError>(), 2 * size_of::<usize>());
+        assert_eq!(size_of::<session::InvariantError>(), size_of::<usize>());
+    }
+
+    #[test]
+    fn a_fault_restated_in_the_core_type_keeps_its_site_and_origin() {
+        let fault = session::InvariantError {
+            at: &"simplex::test::site",
+        };
+        let core = invariant::Error::from(fault);
+
+        assert_eq!(core.at(), fault.at());
+        assert_eq!(core.origin(), invariant::Origin::Engine);
+        assert_eq!(core.to_string(), fault.to_string());
     }
 }
 

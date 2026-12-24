@@ -10,7 +10,7 @@ use milp_core::index::Key as _;
 use super::{dense, kernel, numeric, symbolic};
 use crate::{session, slot, sparse};
 
-const SITE: &str = "barrier::schur";
+const SITE: &&str = &"barrier::schur";
 // Large enough to keep the border well conditioned, small enough for the outer iterations to undo.
 const SHARE: f64 = 1e-9;
 

@@ -290,7 +290,7 @@ impl Selection {
                     .map(scoring::Choice::leaving)
         {
             return Err(session::InvariantError {
-                at: "pricing::choose list",
+                at: &"pricing::choose list",
             });
         }
         Ok(chosen)
@@ -319,7 +319,7 @@ impl Selection {
         allowance: domain::Allowance,
         excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<Option<pivot::Leaving>, session::InvariantError> {
-        let rows = scoring::Rows::new(state, weights, allowance, "pricing::listed");
+        let rows = scoring::Rows::new(state, weights, allowance, &"pricing::listed");
         let examined = self.candidates.listed();
         if self.shortlist.is_active(examined)
             && let Some(top) = self.listed_from_shortlist(&rows, &excluded)?
@@ -491,7 +491,7 @@ impl Selection {
         allowance: domain::Allowance,
         excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<(Option<pivot::Leaving>, u64), session::InvariantError> {
-        let rows = scoring::Rows::new(state, weights, allowance, "pricing::ranked");
+        let rows = scoring::Rows::new(state, weights, allowance, &"pricing::ranked");
         let (work, built) = self.candidates.rank(|position| {
             let (var, infeasibility) = rows.row_infeasibility(position)?;
             if infeasibility == 0.0 {
@@ -542,7 +542,7 @@ impl Selection {
         excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<Option<scoring::Choice>, session::InvariantError> {
         let mut best: Option<scoring::Choice> = None;
-        let rows = scoring::Rows::new(state, weights, allowance, "pricing::best_choice");
+        let rows = scoring::Rows::new(state, weights, allowance, &"pricing::best_choice");
 
         for ((position, var), &weight) in state.partition().positions().zip(weights.values()) {
             if excluded(position) {

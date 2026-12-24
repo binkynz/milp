@@ -73,7 +73,9 @@ impl Weights {
         self.values
             .get(position)
             .copied()
-            .ok_or(session::InvariantError { at: "weights::get" })
+            .ok_or(session::InvariantError {
+                at: &"weights::get",
+            })
     }
 
     pub(crate) fn count(&self) -> u32 {
@@ -188,7 +190,7 @@ impl Weights {
             .values
             .get_mut(position)
             .ok_or(session::InvariantError {
-                at: "weights::reset",
+                at: &"weights::reset",
             })? = 1.0;
         Ok(())
     }
@@ -237,7 +239,7 @@ impl Weights {
     ) -> Result<(), session::InvariantError> {
         if weights.len() != self.values().len() {
             return Err(session::InvariantError {
-                at: "weights::restore",
+                at: &"weights::restore",
             });
         }
 

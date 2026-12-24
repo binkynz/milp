@@ -184,7 +184,7 @@ impl Perturbation {
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "primal_perturbation::apply_phase2",
+            at: &"primal_perturbation::apply_phase2",
         };
         let prev_scale_escalation = self.phase == PerturbPhase::Active
             && self.polish_reentries == 0

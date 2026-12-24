@@ -182,7 +182,7 @@ impl State {
         #[cfg(debug_assertions)]
         if self.domain != held.domain || self.costs.objective() != held.costs.objective() {
             return Err(session::InvariantError {
-                at: "state::resume off the hold's mark",
+                at: &"state::resume off the hold's mark",
             });
         }
 

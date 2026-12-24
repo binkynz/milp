@@ -41,7 +41,7 @@ impl Deferred {
         (binding, held): (certificate::Binding, Option<value::Value>),
     ) -> Result<Deferred, session::InvariantError> {
         let stale = || session::InvariantError {
-            at: "deferred::capture",
+            at: &"deferred::capture",
         };
         let boxes = trail
             .since(anchor)
@@ -105,7 +105,7 @@ impl Deferred {
         version: row::Version,
     ) -> Result<(evaluation::Reading, effort::Effort), session::InvariantError> {
         let stale = session::InvariantError {
-            at: "deferred::evaluate stale",
+            at: &"deferred::evaluate stale",
         };
         if !trail.owns(self.scope.anchor)
             || !trail.at(self.scope.anchor)
@@ -134,7 +134,7 @@ impl Deferred {
         #[cfg(debug_assertions)]
         if bound != self.eager {
             return Err(session::InvariantError {
-                at: "deferred::evaluate differs from the eager bound",
+                at: &"deferred::evaluate differs from the eager bound",
             });
         }
         Ok((bound, evaluated.effort()))

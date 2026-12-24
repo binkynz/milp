@@ -169,7 +169,7 @@ impl Rebuilt {
                 && c.weights().len() != model.rows() as usize
             {
                 return Err(session::InvariantError {
-                    at: "rebuilt::weights_len",
+                    at: &"rebuilt::weights_len",
                 }
                 .into());
             }
@@ -328,7 +328,7 @@ impl Repair {
         inverse: &mut inverse::Inverse,
     ) -> Result<Option<Repair>, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "repair: a position outside the basis",
+            at: &"repair: a position outside the basis",
         };
         let (scaling, state) = (old.scaling(), old.state());
         let partition = state.partition();
@@ -423,7 +423,7 @@ pub(super) struct Elimination {
 
 impl Elimination {
     const MISSING: session::InvariantError = session::InvariantError {
-        at: "elimination: a row outside the basis",
+        at: &"elimination: a row outside the basis",
     };
 
     pub(super) fn new(rows: usize) -> Elimination {

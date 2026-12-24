@@ -14,7 +14,7 @@ use milp_core::index::Key as _;
 use super::kernel;
 use crate::{session, slot, sparse};
 
-const SITE: &str = "barrier::graph";
+const SITE: &&str = &"barrier::graph";
 
 // Separated columns condition the bordered system worse than the plain one, so the estimate must
 // fall by this factor before any column leaves the sparse part.

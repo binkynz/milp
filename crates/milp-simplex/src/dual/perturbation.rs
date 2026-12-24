@@ -469,7 +469,7 @@ mod tests {
                 .map(|(exit, _)| exit);
         }
 
-        assert_eq!(watched.unwrap_err().at, "price::ensure_feasible");
+        assert_eq!(watched.unwrap_err().at(), "price::ensure_feasible");
     }
 
     #[test]

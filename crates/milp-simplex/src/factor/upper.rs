@@ -151,7 +151,7 @@ impl Upper {
         let rank = self
             .order
             .rank(row)
-            .ok_or(session::InvariantError { at: "upper::push" })?;
+            .ok_or(session::InvariantError { at: &"upper::push" })?;
         self.entries.push((row, rank), position, value)
     }
 
@@ -172,7 +172,7 @@ impl Upper {
             Ok(())
         } else {
             Err(session::InvariantError {
-                at: "upper::finish_staging",
+                at: &"upper::finish_staging",
             })
         }
     }
@@ -197,7 +197,7 @@ impl Upper {
         visit: impl FnMut(slot::Position) -> Result<(), session::InvariantError>,
     ) -> Result<(), session::InvariantError> {
         let rank = self.order.rank(row).ok_or(session::InvariantError {
-            at: "upper::settle",
+            at: &"upper::settle",
         })?;
         self.entries.settle((row, rank), slot, visit)
     }
@@ -221,7 +221,7 @@ impl Upper {
         etas: &mut eta::Etas,
     ) -> Result<Replaced, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "upper::replace",
+            at: &"upper::replace",
         };
         let leaving = self.pivots.row(position).ok_or(missing)?;
         let compactions = self.entries.column_compactions();
@@ -382,7 +382,7 @@ impl Upper {
             .entries
             .column_span(position)
             .ok_or(session::InvariantError {
-                at: "upper::move_to_end",
+                at: &"upper::move_to_end",
             })?;
         self.order.hold_column(rank, column)
     }
@@ -463,7 +463,7 @@ mod tests {
         // Scales the last row's pivot, so solves through it come out wrong.
         pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), session::InvariantError> {
             let missing = session::InvariantError {
-                at: "upper::corrupt",
+                at: &"upper::corrupt",
             };
             let pivot = self.order.pivots().next_back().ok_or(missing)?;
 

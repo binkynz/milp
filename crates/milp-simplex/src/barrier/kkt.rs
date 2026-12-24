@@ -13,7 +13,7 @@ use milp_core::clock;
 use super::{dense, form, graph, kernel, numeric, order, problem, schur, symbolic, weighted};
 use crate::session;
 
-const SITE: &str = "barrier::kkt";
+const SITE: &&str = &"barrier::kkt";
 
 const MAX_REFINEMENTS: u32 = 3;
 const MAX_CONJUGATE_STEPS: u32 = 20;

@@ -19,7 +19,7 @@ impl super::DualSub {
         ops: &mut u64,
     ) -> Result<Option<Box<session::Session>>, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "dual_sub::rebuild_submodel",
+            at: &"dual_sub::rebuild_submodel",
         };
         let active = working_set.active_structurals();
         let sub_cols = active.len();
@@ -111,7 +111,7 @@ impl super::DualSub {
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "dual_sub::capture_sub_solution",
+            at: &"dual_sub::capture_sub_solution",
         };
         let Some(ref sess) = self.sub_session else {
             return Err(missing);

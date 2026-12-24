@@ -11,7 +11,7 @@ use super::kernel;
 use crate::model::{self, column, objective, row};
 use crate::{session, slot, sparse};
 
-const SITE: &str = "barrier::problem";
+const SITE: &&str = &"barrier::problem";
 
 // Relative size of what cancellation leaves of a sum that should vanish.
 const ROUNDING: f64 = 4.0 * f64::EPSILON;

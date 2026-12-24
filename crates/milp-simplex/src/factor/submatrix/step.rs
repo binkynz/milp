@@ -15,7 +15,7 @@ impl super::Step {
     ) -> Result<(), session::InvariantError> {
         let super::Pivot { row, position } = pivot_cell;
         let super::Factors { upper, lower } = factors;
-        let missing = session::InvariantError { at: "step::run" };
+        let missing = session::InvariantError { at: &"step::run" };
 
         self.touched_rows.clear();
         self.touched_columns.clear();
@@ -108,7 +108,7 @@ impl super::Step {
         let super::Pivot { row, position } = pivot_cell;
         let super::Factors { upper, lower } = factors;
         let missing = session::InvariantError {
-            at: "step::run_row_singleton",
+            at: &"step::run_row_singleton",
         };
 
         self.touched_rows.clear();
@@ -146,7 +146,9 @@ impl super::Step {
         multiplier: f64,
         workspace: &mut super::Workspace,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "step::update" };
+        let missing = session::InvariantError {
+            at: &"step::update",
+        };
         // A pivot row with no entry beyond the pivot changes no row below it; most of a nearly
         // slack basis's rows pivot so, and their rows below can be long.
         if self.pivot_row_pos.is_empty() {

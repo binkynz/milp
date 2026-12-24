@@ -599,7 +599,7 @@ mod tests {
 
         let err = cert::Ray::edge(&solver, column::Id::new(999))
             .expect_err("out-of-range column must surface typed InvariantError");
-        assert_eq!(err.at, "partition::status");
+        assert_eq!(err.at(), "partition::status");
     }
 
     #[test]

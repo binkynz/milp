@@ -9,7 +9,7 @@ use milp_core::index::Key as _;
 use super::{form, kernel};
 use crate::{scale, session, slot, sparse};
 
-const SITE: &str = "barrier::scaling";
+const SITE: &&str = &"barrier::scaling";
 
 // Geometric passes; later ones change few exponents.
 const PASSES: u32 = 8;

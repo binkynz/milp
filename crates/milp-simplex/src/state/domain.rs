@@ -160,12 +160,12 @@ impl Domain {
         self.scaled
             .get(var)
             .map(|scaled| (scaled.lower, scaled.upper))
-            .ok_or(session::InvariantError { at: "domain::get" })
+            .ok_or(session::InvariantError { at: &"domain::get" })
     }
 
     pub(crate) fn bounds(&self, var: slot::Var) -> Result<column::Bounds, session::InvariantError> {
         self.boxes.get(var).copied().ok_or(session::InvariantError {
-            at: "domain::bounds",
+            at: &"domain::bounds",
         })
     }
 
@@ -177,7 +177,7 @@ impl Domain {
         bounds: column::Bounds,
         factor: f64,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "domain::set" };
+        let missing = session::InvariantError { at: &"domain::set" };
         let (low, high) = (bounds.lower(), bounds.upper());
 
         *self.boxes.get_mut(var).ok_or(missing)? = bounds;
@@ -312,7 +312,7 @@ impl Domain {
                 .copied()
                 .map(|factor| tolerance * factor)
                 .ok_or(session::InvariantError {
-                    at: "domain::scaled_tolerance",
+                    at: &"domain::scaled_tolerance",
                 }),
         }
     }
@@ -328,7 +328,7 @@ impl Domain {
         let &bounds = self
             .scaled
             .get(var)
-            .ok_or(session::InvariantError { at: "domain::get" })?;
+            .ok_or(session::InvariantError { at: &"domain::get" })?;
         let tolerance = self.scaled_tolerance(var, allowance)?;
 
         Ok(Domain::violation_with(bounds, value, tolerance))
@@ -346,7 +346,7 @@ impl Domain {
             partition::Status::Lower => Ok(upper - lower),
             partition::Status::Upper => Ok(lower - upper),
             partition::Status::Basic(_) => Err(session::InvariantError {
-                at: "domain::flip on a basic",
+                at: &"domain::flip on a basic",
             }),
         }
     }
@@ -461,7 +461,7 @@ impl Rows {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or(session::InvariantError {
-                at: "rows::activity",
+                at: &"rows::activity",
             })?;
         let activity = activity::Activity::of(terms);
         if !activity.representable() {
@@ -480,7 +480,7 @@ impl Rows {
         bounds: column::Bounds,
     ) -> Result<(), session::InvariantError> {
         let saved = self.saved.get_mut(row).ok_or(session::InvariantError {
-            at: "rows::deactivate",
+            at: &"rows::deactivate",
         })?;
         if saved.replace(bounds).is_none() {
             self.deactivated = self.deactivated.saturating_add(1);
@@ -494,7 +494,7 @@ impl Rows {
         row: slot::Row,
     ) -> Result<Option<column::Bounds>, session::InvariantError> {
         let saved = self.saved.get_mut(row).ok_or(session::InvariantError {
-            at: "rows::reactivate",
+            at: &"rows::reactivate",
         })?;
         let bounds = saved.take();
         if bounds.is_some() {
@@ -509,7 +509,7 @@ impl Rows {
         var: slot::Var,
         bounds: column::Bounds,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "rows::keep" };
+        let missing = session::InvariantError { at: &"rows::keep" };
         let row = self.row(var).ok_or(missing)?;
         let saved = self.saved.get_mut(row).ok_or(missing)?;
         if saved.is_none() {

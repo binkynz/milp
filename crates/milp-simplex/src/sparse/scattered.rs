@@ -199,7 +199,7 @@ impl<I: milp_core::index::Key + Ord> Scattered<I> {
                     .value
                     .get_mut(key.slot())
                     .ok_or(session::InvariantError {
-                        at: "scattered::add",
+                        at: &"scattered::add",
                     })?;
                 *value += delta;
                 self.tracking = Index::Lost;
@@ -216,7 +216,7 @@ impl<I: milp_core::index::Key + Ord> Scattered<I> {
             .value
             .get_mut(key.slot())
             .ok_or(session::InvariantError {
-                at: "scattered::add",
+                at: &"scattered::add",
             })?;
 
         if self.member.insert(Scattered::<I>::bit(key)) {
@@ -265,7 +265,7 @@ impl<I: milp_core::index::Key + Ord> Scattered<I> {
         mode: Mode,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "scattered::load",
+            at: &"scattered::load",
         };
         self.clear();
         if self.value.len() < other.value.len() {
@@ -318,7 +318,7 @@ impl<I: milp_core::index::Key + Ord> Scattered<I> {
         mode: Mode,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "scattered::load_sorted_column_for_mode",
+            at: &"scattered::load_sorted_column_for_mode",
         };
         if let SortedColumn::Slice(keys, values) = column
             && keys.len() != values.len()
@@ -387,7 +387,7 @@ impl<I: milp_core::index::Key + Ord> Scattered<I> {
         out: &mut Vec<(I, f64)>,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "scattered::copy_entries_into",
+            at: &"scattered::copy_entries_into",
         };
         out.clear();
         out.reserve(self.index.len());

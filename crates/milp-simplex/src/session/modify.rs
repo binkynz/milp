@@ -111,7 +111,7 @@ impl session::Session {
     ) -> Result<bound::Relaxed, bound::Error> {
         let var = self.open(target)?;
         let model = self.model().bounds(var).ok_or(session::InvariantError {
-            at: "engine::relax",
+            at: &"engine::relax",
         })?;
         let current = self.body.state.domain().bounds(var)?;
 
@@ -242,7 +242,7 @@ impl session::Session {
                     .activate(problem.model(), &body.scaling, previous)
                 {
                     return Err(super::InvariantError {
-                        at: "engine::undo objective",
+                        at: &"engine::undo objective",
                     });
                 }
                 if matches!(method, policy::Method::Primal | policy::Method::Sifting) {

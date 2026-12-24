@@ -29,7 +29,7 @@ impl super::Weights {
             .get(position)
             .copied()
             .ok_or(session::InvariantError {
-                at: "weights::refresh",
+                at: &"weights::refresh",
             })?;
         let exact = super::Weights::norm_squared(rho);
         let estimate = tally::Estimate::of(carried, exact, tolerances);
@@ -45,7 +45,7 @@ impl super::Weights {
                 .values
                 .get_mut(position)
                 .ok_or(session::InvariantError {
-                    at: "weights::refresh",
+                    at: &"weights::refresh",
                 })? = refreshed;
             if exact.is_finite()
                 && carried < policy::WEIGHT_REPICK_RATIO * exact
@@ -188,7 +188,7 @@ impl super::Weights {
             .values
             .get_mut(position)
             .ok_or(session::InvariantError {
-                at: "weights::reweigh",
+                at: &"weights::reweigh",
             })? = clamped;
         Ok(())
     }

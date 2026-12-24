@@ -190,7 +190,7 @@ fn least_shown(
         return Ok(None);
     }
     let at = || session::InvariantError {
-        at: "sharpness::least_shown",
+        at: &"sharpness::least_shown",
     };
     let partition = state.partition();
     let mut terms = vec![0.0_f64; partition.rows() as usize];
@@ -227,7 +227,7 @@ fn rounding(
     let mut magnitude = state.costs().working(var)?.abs();
     for (row, value) in scaling.entries(var)? {
         let dual = state.price().dual(row).ok_or(session::InvariantError {
-            at: "sharpness::rounding",
+            at: &"sharpness::rounding",
         })?;
         magnitude += (value * dual).abs();
     }

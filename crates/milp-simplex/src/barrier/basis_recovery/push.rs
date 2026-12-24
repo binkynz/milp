@@ -22,7 +22,7 @@ use crate::policy::numerical;
 use crate::state::partition;
 use crate::{session, slot};
 
-const SITE: &str = "basis_recovery::push";
+const SITE: &&str = &"basis_recovery::push";
 
 // Share of a feasibility tolerance the ratio tests give away for a larger pivot.
 const SLACK: f64 = 0.1;

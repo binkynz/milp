@@ -8,7 +8,7 @@ use crate::session;
 pub(super) fn at<T: Copy>(
     values: &[T],
     index: usize,
-    site: &'static str,
+    site: &'static &'static str,
 ) -> Result<T, session::InvariantError> {
     values
         .get(index)
@@ -20,7 +20,7 @@ pub(super) fn at<T: Copy>(
 pub(super) fn at_mut<'a, T>(
     values: &'a mut [T],
     index: usize,
-    site: &'static str,
+    site: &'static &'static str,
 ) -> Result<&'a mut T, session::InvariantError> {
     values
         .get_mut(index)
@@ -32,14 +32,17 @@ pub(super) fn span<'a, T>(
     values: &'a [T],
     begin: usize,
     end: usize,
-    site: &'static str,
+    site: &'static &'static str,
 ) -> Result<&'a [T], session::InvariantError> {
     values
         .get(begin..end)
         .ok_or(session::InvariantError { at: site })
 }
 
-pub(super) fn narrow(value: usize, site: &'static str) -> Result<u32, session::InvariantError> {
+pub(super) fn narrow(
+    value: usize,
+    site: &'static &'static str,
+) -> Result<u32, session::InvariantError> {
     u32::try_from(value).map_err(|_| session::InvariantError { at: site })
 }
 
@@ -130,10 +133,10 @@ mod tests {
     fn checked_access_reports_the_site_instead_of_a_default() {
         let values = [1.0, -3.0];
 
-        assert_eq!(kernel::at(&values, 1, "site"), Ok(-3.0));
-        assert_eq!(kernel::at(&values, 2, "site").unwrap_err().at(), "site");
+        assert_eq!(kernel::at(&values, 1, &"site"), Ok(-3.0));
+        assert_eq!(kernel::at(&values, 2, &"site").unwrap_err().at(), "site");
         assert_eq!(
-            kernel::span(&values, 1, 3, "span").unwrap_err().at(),
+            kernel::span(&values, 1, 3, &"span").unwrap_err().at(),
             "span"
         );
         assert_eq!(kernel::largest(&values), 3.0);

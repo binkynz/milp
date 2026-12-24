@@ -46,7 +46,7 @@ impl DenseBump {
         cancel: &mut elimination::Cancel<'_>,
     ) -> Result<(elimination::Completion, u64), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "dense_bump::run",
+            at: &"dense_bump::run",
         };
         let k = active.remaining() as usize;
         if k == 0 {

@@ -28,7 +28,7 @@ fn lay_out_spans<I: index::Key>(
     capacities: &index::Vec<I, u32>,
 ) -> Result<usize, session::InvariantError> {
     let misshapen = session::InvariantError {
-        at: "arena::lay_out",
+        at: &"arena::lay_out",
     };
     if spans.count() != capacities.count() || held.count() != capacities.count() {
         return Err(misshapen);
@@ -109,10 +109,9 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
     }
 
     pub(crate) fn clear(&mut self, line: I) -> Result<(), session::InvariantError> {
-        let span = self
-            .spans
-            .get_mut(line)
-            .ok_or(session::InvariantError { at: "arena::clear" })?;
+        let span = self.spans.get_mut(line).ok_or(session::InvariantError {
+            at: &"arena::clear",
+        })?;
 
         span.length = 0;
         Ok(())
@@ -120,7 +119,7 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
 
     #[inline]
     pub(crate) fn push(&mut self, line: I, entry: E) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "arena::push" };
+        let missing = session::InvariantError { at: &"arena::push" };
         let cap = *self.capacities.get(line).ok_or(missing)?;
         let span = self.spans.get_mut(line).ok_or(missing)?;
         if span.length < cap {
@@ -149,7 +148,7 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
         matches: impl FnOnce(E) -> bool,
     ) -> Result<(E, Option<E>), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "arena::remove",
+            at: &"arena::remove",
         };
         let span = self.spans.get_mut(line).ok_or(missing)?;
         let begin = span.start as usize;
@@ -189,7 +188,7 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
     #[inline(never)]
     fn relocate(&mut self, line: I, filler: E) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "arena::relocate",
+            at: &"arena::relocate",
         };
         let old = *self.capacities.get(line).ok_or(missing)?;
         let capacity = next_capacity(old);
@@ -216,7 +215,7 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
 
     fn compact(&mut self, filler: E) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "arena::compact",
+            at: &"arena::compact",
         };
 
         self.scratch.clear();

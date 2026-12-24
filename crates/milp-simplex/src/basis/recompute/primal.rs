@@ -75,7 +75,7 @@ impl super::Recompute {
         rhs_shift: Option<&[f64]>,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "recompute::primal",
+            at: &"recompute::primal",
         };
         match settle {
             SettleKind::Standard => state.placement().settle_nonbasics()?,
@@ -213,7 +213,7 @@ impl super::Recompute {
         }
 
         let missing = session::InvariantError {
-            at: "recompute::apply_flips",
+            at: &"recompute::apply_flips",
         };
         let mut scanned: u64 = 0;
         self.duals.clear();
@@ -282,7 +282,7 @@ impl super::Recompute {
         sign: f64,
     ) -> Result<f64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "recompute::primal_residual",
+            at: &"recompute::primal_residual",
         };
         self.rows.clear();
         self.rows.set_lost();
@@ -355,7 +355,7 @@ impl super::Recompute {
         tolerance: f64,
     ) -> Result<maintenance::Residual, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "recompute::basic_residual",
+            at: &"recompute::basic_residual",
         };
         self.rows.set_lost();
         let values = state.primal().values();

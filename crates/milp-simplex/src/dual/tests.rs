@@ -2331,7 +2331,9 @@ mod remedies {
         #[cfg(debug_assertions)]
         assert_eq!(
             res,
-            Err(crate::session::InvariantError { at: "audit::duals" })
+            Err(crate::session::InvariantError {
+                at: &"audit::duals"
+            })
         );
         #[cfg(not(debug_assertions))]
         assert_eq!(res, Ok(dual::StartOutcome::Started));

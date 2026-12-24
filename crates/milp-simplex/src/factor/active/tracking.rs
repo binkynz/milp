@@ -49,7 +49,9 @@ impl Counts {
         live: &Live,
         matrix: &submatrix::Submatrix,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "counts::sort" };
+        let missing = session::InvariantError {
+            at: &"counts::sort",
+        };
 
         for row in live.rows() {
             self.rows
@@ -70,7 +72,7 @@ impl Counts {
         let length = matrix
             .column_length(position)
             .ok_or(session::InvariantError {
-                at: "counts::requeue_column",
+                at: &"counts::requeue_column",
             })?;
 
         self.columns.set(position, length)
@@ -111,7 +113,7 @@ impl Counts {
         maxima: &submatrix::Maxima,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "counts::refresh",
+            at: &"counts::refresh",
         };
         let touched_cols = step.touched_columns();
         for &position in touched_cols {
@@ -201,7 +203,9 @@ impl Live {
         self.remaining = self
             .remaining
             .checked_sub(1)
-            .ok_or(session::InvariantError { at: "live::retire" })?;
+            .ok_or(session::InvariantError {
+                at: &"live::retire",
+            })?;
         Ok(())
     }
 
@@ -233,7 +237,7 @@ impl Live {
         position: slot::Position,
         liveness: Liveness,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "live::mark" };
+        let missing = session::InvariantError { at: &"live::mark" };
 
         *self.rows.get_mut(row).ok_or(missing)? = liveness;
         *self.columns.get_mut(position).ok_or(missing)? = liveness;
@@ -275,10 +279,9 @@ impl Parked {
     }
 
     fn park(&mut self, row: slot::Row) -> Result<(), session::InvariantError> {
-        let parking = self
-            .rows
-            .get_mut(row)
-            .ok_or(session::InvariantError { at: "parked::park" })?;
+        let parking = self.rows.get_mut(row).ok_or(session::InvariantError {
+            at: &"parked::park",
+        })?;
 
         if *parking == Parking::Bucketed {
             *parking = Parking::Parked;
@@ -291,7 +294,7 @@ impl Parked {
     #[inline]
     fn release(&mut self, row: slot::Row) -> Result<Parking, session::InvariantError> {
         let parking = self.rows.get_mut(row).ok_or(session::InvariantError {
-            at: "parked::release",
+            at: &"parked::release",
         })?;
         if *parking == Parking::Parked {
             *parking = Parking::Bucketed;

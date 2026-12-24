@@ -92,7 +92,7 @@ impl Recompute {
         tolerance: f64,
     ) -> Result<basis::verify::Restored, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "restoration::apply",
+            at: &"restoration::apply",
         };
         let count = state.costs().altered_count();
         let mut touched: u64 = 0;
@@ -328,7 +328,7 @@ impl Recompute {
             return Ok(maintenance::Residual::Within);
         }
         let missing = session::InvariantError {
-            at: "recompute::solve_error",
+            at: &"recompute::solve_error",
         };
         let rows = state.partition().rows();
         let stride = rows.div_ceil(policy::SOLVE_ERROR_COLUMNS).max(1) as usize;

@@ -182,7 +182,7 @@ impl Partition {
         rows: u32,
     ) -> Result<Partition, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "partition::restored",
+            at: &"partition::restored",
         };
         let mut status = index::Vec::new();
         let mut side = index::Vec::new();
@@ -265,7 +265,7 @@ impl Partition {
             .get(var)
             .copied()
             .ok_or(session::InvariantError {
-                at: "partition::status",
+                at: &"partition::status",
             })
     }
 
@@ -285,7 +285,7 @@ impl Partition {
             .get(position)
             .copied()
             .ok_or(session::InvariantError {
-                at: "partition::basic_at",
+                at: &"partition::basic_at",
             })
     }
 
@@ -312,17 +312,17 @@ impl Partition {
         side: Status,
     ) -> Result<(), session::InvariantError> {
         let status = self.status.get_mut(var).ok_or(session::InvariantError {
-            at: "partition::rest",
+            at: &"partition::rest",
         })?;
 
         match (*status, side) {
             (Status::Basic(_), _) | (_, Status::Basic(_)) => Err(session::InvariantError {
-                at: "partition::rest on a basic",
+                at: &"partition::rest on a basic",
             }),
             (old, new) => {
                 *status = new;
                 *self.side.get_mut(var).ok_or(session::InvariantError {
-                    at: "partition::rest",
+                    at: &"partition::rest",
                 })? = new.side_tag();
                 self.adjust_upper(var, old, new);
                 Ok(())
@@ -337,7 +337,7 @@ impl Partition {
         side: Status,
     ) -> Result<slot::Var, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "partition::exchange",
+            at: &"partition::exchange",
         };
         if matches!(side, Status::Basic(_)) || self.is_basic(entering)? {
             return Err(missing);
@@ -376,7 +376,7 @@ impl Partition {
         side: Status,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "partition::displace",
+            at: &"partition::displace",
         };
         let logical = self.basic_at(position)?;
         let logical_old = *self.status.get(logical).ok_or(missing)?;
@@ -413,14 +413,14 @@ impl Partition {
                         .ok()
                         .filter(|&i| i != Partition::ABSENT)
                         .ok_or(session::InvariantError {
-                            at: "partition::nonbasic_overflow",
+                            at: &"partition::nonbasic_overflow",
                         })?;
                     self.nonbasic_structurals.push(var);
                     let pos = self
                         .nonbasic_pos
                         .get_mut(var)
                         .ok_or(session::InvariantError {
-                            at: "partition::nonbasic_pos",
+                            at: &"partition::nonbasic_pos",
                         })?;
                     *pos = idx;
                 }
@@ -428,7 +428,7 @@ impl Partition {
             }
             BasisChange::EnterBasic => {
                 let pos = *self.nonbasic_pos.get(var).ok_or(session::InvariantError {
-                    at: "partition::nonbasic_pos",
+                    at: &"partition::nonbasic_pos",
                 })?;
                 if pos == Partition::ABSENT {
                     return Ok(());
@@ -436,19 +436,19 @@ impl Partition {
                 let pos_usize = pos as usize;
                 if pos_usize >= self.nonbasic_structurals.len() {
                     return Err(session::InvariantError {
-                        at: "partition::nonbasic_pos",
+                        at: &"partition::nonbasic_pos",
                     });
                 }
                 let last = self
                     .nonbasic_structurals
                     .pop()
                     .ok_or(session::InvariantError {
-                        at: "partition::nonbasic_empty",
+                        at: &"partition::nonbasic_empty",
                     })?;
                 if pos_usize < self.nonbasic_structurals.len() {
                     let dst = self.nonbasic_structurals.get_mut(pos_usize).ok_or(
                         session::InvariantError {
-                            at: "partition::nonbasic_swap",
+                            at: &"partition::nonbasic_swap",
                         },
                     )?;
                     *dst = last;
@@ -456,7 +456,7 @@ impl Partition {
                         self.nonbasic_pos
                             .get_mut(last)
                             .ok_or(session::InvariantError {
-                                at: "partition::nonbasic_last_pos",
+                                at: &"partition::nonbasic_last_pos",
                             })?;
                     *last_pos = pos;
                 }
@@ -464,7 +464,7 @@ impl Partition {
                     .nonbasic_pos
                     .get_mut(var)
                     .ok_or(session::InvariantError {
-                        at: "partition::nonbasic_clear",
+                        at: &"partition::nonbasic_clear",
                     })?;
                 *slot = Partition::ABSENT;
                 Ok(())

@@ -210,7 +210,7 @@ impl EdgeWeights {
         next_idx: &mut u32,
     ) -> Result<(u64, bool), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "primal_weights::seed_weights",
+            at: &"primal_weights::seed_weights",
         };
         let vars = state.partition().vars();
         let structurals_u32 = scaling.structurals();

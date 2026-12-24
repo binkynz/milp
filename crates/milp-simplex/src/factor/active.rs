@@ -88,7 +88,7 @@ impl<I: index::Key> Buckets<I> {
 
     #[inline]
     fn push_new(&mut self, member: I, count: u32) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "bucket::set" };
+        let missing = session::InvariantError { at: &"bucket::set" };
         let count_idx = count as usize;
         let member_slot = u32::try_from(member.slot()).map_err(|_| missing)?;
         let node = *self.nodes.get(member).ok_or(missing)?;
@@ -119,7 +119,7 @@ impl<I: index::Key> Buckets<I> {
 
     #[inline]
     fn set(&mut self, member: I, count: u32) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "bucket::set" };
+        let missing = session::InvariantError { at: &"bucket::set" };
         let count_idx = count as usize;
         if count_idx >= self.head.len() {
             return Err(missing);
@@ -169,7 +169,7 @@ impl<I: index::Key> Buckets<I> {
     #[inline]
     fn remove(&mut self, member: I) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "bucket::remove",
+            at: &"bucket::remove",
         };
         let node_slot = self.nodes.get_mut(member).ok_or(missing)?;
         let node = *node_slot;
@@ -335,7 +335,7 @@ impl Active {
     // Makes the maximum of every position in the row known, for `known_maximum` to read.
     pub(crate) fn know_maxima(&mut self, row: slot::Row) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "active::know_maxima",
+            at: &"active::know_maxima",
         };
 
         for &(_, position, _) in self.matrix.row(row).ok_or(missing)? {

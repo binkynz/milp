@@ -127,7 +127,7 @@ impl Entries {
         value: f64,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "entries::push",
+            at: &"entries::push",
         };
         let row_slot = self.rows.length(row).ok_or(missing)?;
         let col_slot = self.columns.length(position).ok_or(missing)?;
@@ -161,7 +161,7 @@ impl Entries {
         mut visit: impl FnMut(slot::Position) -> Result<(), session::InvariantError>,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "entries::settle",
+            at: &"entries::settle",
         };
         let columns = &mut self.columns;
         let kept = self
@@ -186,7 +186,7 @@ impl Entries {
         position: slot::Position,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "entries::remove_column",
+            at: &"entries::remove_column",
         };
 
         let len = self.columns.length(position).ok_or(missing)? as usize;
@@ -209,7 +209,7 @@ impl Entries {
         mut shrunk: impl FnMut(slot::Position, arena::Span) -> Result<(), session::InvariantError>,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "entries::remove_row",
+            at: &"entries::remove_row",
         };
 
         let len = self.rows.length(row).ok_or(missing)? as usize;
@@ -267,7 +267,7 @@ impl Pivots {
         position: slot::Position,
         rank: u32,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "pivots::set" };
+        let missing = session::InvariantError { at: &"pivots::set" };
 
         *self.by_position.get_mut(position).ok_or(missing)? = (row, rank);
         Ok(())
@@ -279,7 +279,7 @@ impl Pivots {
         rank: u32,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "pivots::set_rank",
+            at: &"pivots::set_rank",
         };
         self.by_position.get_mut(position).ok_or(missing)?.1 = rank;
         Ok(())
@@ -455,7 +455,7 @@ impl Order {
         self.sequence
             .get_mut(rank as usize)
             .ok_or(session::InvariantError {
-                at: "order::hold_column",
+                at: &"order::hold_column",
             })?
             .column = column;
         Ok(())
@@ -470,7 +470,7 @@ impl Order {
             pivot.column = entries
                 .column_span(pivot.position)
                 .ok_or(session::InvariantError {
-                    at: "order::hold_columns",
+                    at: &"order::hold_columns",
                 })?;
         }
         Ok(())
@@ -499,7 +499,7 @@ impl Order {
         diagonal: f64,
     ) -> Result<u32, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "order::append",
+            at: &"order::append",
         };
         let rank = u32::try_from(self.sequence.len()).map_err(|_| missing)?;
         let pivot = RankPivot {
@@ -527,7 +527,7 @@ impl Order {
         diagonal: f64,
     ) -> Result<u32, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "order::move_to_end",
+            at: &"order::move_to_end",
         };
         let rank = self.rank(row).ok_or(missing)? as usize;
 
@@ -628,7 +628,7 @@ mod tests {
             diagonal: f64,
         ) -> Result<(), session::InvariantError> {
             let missing = session::InvariantError {
-                at: "order::set_diagonal",
+                at: &"order::set_diagonal",
             };
             let rank = self.rank(row).ok_or(missing)? as usize;
             let pivot = self.sequence.get_mut(rank).ok_or(missing)?;

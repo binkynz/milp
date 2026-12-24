@@ -257,7 +257,7 @@ impl EngineBank {
                 .primal
                 .as_deref_mut()
                 .ok_or(session::InvariantError {
-                    at: "engine::stand_restored",
+                    at: &"engine::stand_restored",
                 })?
                 .lifecycle_mut(),
         };

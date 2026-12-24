@@ -38,7 +38,7 @@ fn active_objective<'a>(
     let found = model.objective(state.costs().objective());
     debug_assert!(found.is_some(), "active objective id missing from model");
     found.ok_or(session::InvariantError {
-        at: "bound::active_objective",
+        at: &"bound::active_objective",
     })
 }
 

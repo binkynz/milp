@@ -280,14 +280,14 @@ impl Workspace {
             factor::EnteringColumn::Logical(row)
         } else {
             let column = u32::try_from(entering.slot()).map_err(|_| session::InvariantError {
-                at: "scale::entries",
+                at: &"scale::entries",
             })?;
             let (rows, values) =
                 scaling
                     .by_column()
                     .line_slices(column)
                     .ok_or(session::InvariantError {
-                        at: "scale::entries",
+                        at: &"scale::entries",
                     })?;
             factor::EnteringColumn::Structural(rows, values)
         };

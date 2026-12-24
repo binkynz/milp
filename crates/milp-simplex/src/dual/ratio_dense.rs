@@ -38,7 +38,7 @@ impl breakpoint::Breakpoints {
         }
         let values = row.begin_dense_only_tidy();
         let missing = session::InvariantError {
-            at: "breakpoint::collect",
+            at: &"breakpoint::collect",
         };
         let sides = state.partition().side_slice();
         let scaled = state.domain().scaled_slice();
@@ -204,7 +204,7 @@ impl breakpoint::Breakpoints {
         filter: &mut collect::Filter,
     ) -> Result<usize, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "breakpoint::collect",
+            at: &"breakpoint::collect",
         };
         let n = values.len();
         let (alpha_chunks, alpha_rem) = values.as_chunks_mut::<8>();
@@ -305,7 +305,7 @@ impl breakpoint::Breakpoints {
         filter: &mut collect::Filter,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "breakpoint::collect",
+            at: &"breakpoint::collect",
         };
         let n = alphas.len();
         let offset_base = start_base as usize;
@@ -381,7 +381,7 @@ impl breakpoint::Breakpoints {
         filter: &mut collect::Filter,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "breakpoint::collect",
+            at: &"breakpoint::collect",
         };
         let dual_tol = limits.dual();
         let mut eligible = filter.eligible;
@@ -452,7 +452,7 @@ impl breakpoint::Breakpoints {
         filter: &mut collect::Filter,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "breakpoint::collect",
+            at: &"breakpoint::collect",
         };
         let n = alphas.len();
         let (alpha_chunks, alpha_rem) = alphas.as_chunks::<8>();
@@ -557,7 +557,7 @@ impl breakpoint::Breakpoints {
         filter: &mut collect::Filter,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "breakpoint::collect",
+            at: &"breakpoint::collect",
         };
         let dual_tol = limits.dual();
         let mut thresh = filter.thresh;

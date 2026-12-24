@@ -289,7 +289,7 @@ impl Finding {
         let reduced = price.reduced_slice();
         let has_free = domain.has_free_steered();
         let total = usize::try_from(partition.vars()).unwrap_or(0);
-        let missing = session::InvariantError { at: "finding::of" };
+        let missing = session::InvariantError { at: &"finding::of" };
 
         for slot_u in 0..total {
             let side = *sides.get(slot_u).ok_or(missing)?;
@@ -359,7 +359,7 @@ impl Finding {
         let mut read = 0_u64;
         for (row, value) in scaling.entries(var)? {
             let y = price.dual(row).ok_or(session::InvariantError {
-                at: "finding::rounding",
+                at: &"finding::rounding",
             })?;
             magnitude += (value * y).abs();
             read = read.saturating_add(1);

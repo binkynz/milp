@@ -108,7 +108,7 @@ impl primal::Primal {
                 .row()
                 .value(entering.var)
                 .ok_or(session::InvariantError {
-                    at: "primal::pivots",
+                    at: &"primal::pivots",
                 })?;
         let agreement = basis.inverse().agreement(priced, leaving.alpha);
         if agreement == policy::numerical::Agreement::Reject {

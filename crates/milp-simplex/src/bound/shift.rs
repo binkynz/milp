@@ -281,7 +281,7 @@ impl Interior {
         for (row, &dual) in (0_u32..).zip(duals) {
             let row = slot::Row::from_slot(row);
             let power = scaling.exponent(row).ok_or(session::InvariantError {
-                at: "interior::verify",
+                at: &"interior::verify",
             })?;
             scaled.push(dual * scale::Scaling::power(power - exponent));
         }

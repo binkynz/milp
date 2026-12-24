@@ -178,7 +178,7 @@ impl Sample {
                     .get(position.slot())
                     .copied()
                     .ok_or(crate::session::InvariantError {
-                        at: "sample::measure",
+                        at: &"sample::measure",
                     })?;
 
             self.sampled = self.sampled.saturating_add(1);

@@ -20,7 +20,9 @@ impl super::Upper {
         route: route::Route,
         queue: &mut queue::Queue,
     ) -> Result<u64, session::InvariantError> {
-        let missing = session::InvariantError { at: "upper::ftran" };
+        let missing = session::InvariantError {
+            at: &"upper::ftran",
+        };
         let mut touched: u64 = 0;
         self.pack_columns_if_needed()?;
 
@@ -153,7 +155,9 @@ impl super::Upper {
         y: &mut scattered::Scattered<slot::Row>,
         x: &mut scattered::Scattered<slot::Position>,
     ) -> Result<u64, session::InvariantError> {
-        let missing = session::InvariantError { at: "upper::ftran" };
+        let missing = session::InvariantError {
+            at: &"upper::ftran",
+        };
         let mut touched: u64 = 0;
         self.order.ensure_dense();
         let y_values = y.values_mut();

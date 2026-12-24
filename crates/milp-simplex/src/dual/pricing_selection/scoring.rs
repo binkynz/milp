@@ -25,7 +25,7 @@ impl<'a> Rows<'a> {
         state: &'a state::State,
         weights: &'a weight::Weights,
         allowance: domain::Allowance,
-        at: &'static str,
+        at: &'static &'static str,
     ) -> Rows<'a> {
         Rows {
             basics: state.partition().basic_slice(),

@@ -25,7 +25,7 @@ pub(super) fn score_candidate(
     dual_tol: f64,
 ) -> Result<Option<(super::Entering, f64)>, session::InvariantError> {
     let missing = session::InvariantError {
-        at: "primal_pricing::score_candidate",
+        at: &"primal_pricing::score_candidate",
     };
     let slot = var.slot();
     let side_tag = *table.sides.get(slot).ok_or(missing)?;
@@ -113,7 +113,7 @@ pub(super) fn scan_contiguous_chunk8(
     ),
 ) -> Result<(), session::InvariantError> {
     let missing = session::InvariantError {
-        at: "primal_pricing::scan_contiguous_chunk8",
+        at: &"primal_pricing::scan_contiguous_chunk8",
     };
     let (side_chunks, side_rem) = sides.as_chunks::<8>();
     let (d_chunks, d_rem) = reduced.as_chunks::<8>();

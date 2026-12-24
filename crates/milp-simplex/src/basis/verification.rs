@@ -338,7 +338,7 @@ impl Audit {
         let dual = Audit::dual_residual(scaling, state, tolerances.acceptance.residual)?;
         if primal.and(dual) != maintenance::Residual::Within {
             return Err(session::InvariantError {
-                at: "audit::carried residual",
+                at: &"audit::carried residual",
             });
         }
 
@@ -360,7 +360,7 @@ impl Audit {
         tolerance: f64,
     ) -> Result<(), session::InvariantError> {
         let drifted = session::InvariantError {
-            at: "audit::primal",
+            at: &"audit::primal",
         };
 
         self.rows.clear();
@@ -402,7 +402,9 @@ impl Audit {
         state: &state::State,
         tolerance: f64,
     ) -> Result<(), session::InvariantError> {
-        let drifted = session::InvariantError { at: "audit::duals" };
+        let drifted = session::InvariantError {
+            at: &"audit::duals",
+        };
 
         self.positions.clear();
         let mut largest_cost: f64 = 0.0;
@@ -639,7 +641,9 @@ mod tests {
         state.set_reduced(u_var, fresh_u_d + 5e-4).unwrap();
         assert_eq!(
             audit.carried(&mut inv, &mut recompute, scaling, &state, &tolerances),
-            Err(crate::session::InvariantError { at: "audit::duals" })
+            Err(crate::session::InvariantError {
+                at: &"audit::duals"
+            })
         );
 
         state.set_reduced(u_var, fresh_u_d).unwrap();
@@ -647,7 +651,7 @@ mod tests {
         assert_eq!(
             audit.carried(&mut inv, &mut recompute, scaling, &state, &tolerances),
             Err(crate::session::InvariantError {
-                at: "audit::primal"
+                at: &"audit::primal"
             })
         );
     }

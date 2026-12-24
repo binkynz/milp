@@ -197,7 +197,7 @@ impl Elimination {
         replacements: &mut Vec<(slot::Position, slot::Var)>,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "elimination::repair",
+            at: &"elimination::repair",
         };
 
         for (row, position) in self.active.live_rows().zip(self.active.live_columns()) {
@@ -361,7 +361,7 @@ impl Kernel {
         count: u32,
     ) -> Result<Option<Candidate>, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "kernel::in_column",
+            at: &"kernel::in_column",
         };
         let max = active.maximum(position)?;
         let rows = active.column(position).ok_or(missing)?;
@@ -395,7 +395,7 @@ impl Kernel {
     ) -> Result<Option<Candidate>, session::InvariantError> {
         active.know_maxima(row)?;
         let entries = active.row(row).ok_or(session::InvariantError {
-            at: "kernel::in_row",
+            at: &"kernel::in_row",
         })?;
         self.scanned = self.scanned.saturating_add(1 + entries.len() as u64);
 

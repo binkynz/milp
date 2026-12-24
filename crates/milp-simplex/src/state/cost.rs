@@ -322,7 +322,7 @@ impl Costs {
             .base
             .get(var)
             .copied()
-            .ok_or(session::InvariantError { at: "cost::base" })
+            .ok_or(session::InvariantError { at: &"cost::base" })
     }
 
     pub(crate) fn largest(&self) -> f64 {
@@ -343,7 +343,7 @@ impl Costs {
             .get(var)
             .copied()
             .ok_or(session::InvariantError {
-                at: "cost::working",
+                at: &"cost::working",
             })
     }
 
@@ -360,7 +360,7 @@ impl Costs {
         var: slot::Var,
         delta: f64,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "cost::shift" };
+        let missing = session::InvariantError { at: &"cost::shift" };
         if delta != 0.0 {
             self.alter(var)?;
         }
@@ -377,7 +377,7 @@ impl Costs {
         value: f64,
     ) -> Result<f64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "cost::perturb",
+            at: &"cost::perturb",
         };
         if value != 0.0 {
             self.alter(var)?;
@@ -392,7 +392,7 @@ impl Costs {
 
     // Lists the variable the first time its working cost leaves the true one.
     fn alter(&mut self, var: slot::Var) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "cost::alter" };
+        let missing = session::InvariantError { at: &"cost::alter" };
         let listed = self.tracking.listed.get_mut(var).ok_or(missing)?;
 
         if *listed == Listed::No {
@@ -450,7 +450,7 @@ impl Support {
             .words
             .get_mut(var.slot() / Support::BITS as usize)
             .ok_or(session::InvariantError {
-                at: "support::insert",
+                at: &"support::insert",
             })?;
         *word |= Support::bit(var);
         Ok(())

@@ -216,7 +216,7 @@ impl Snapshot {
         for &pos in stale_positions {
             if pos >= model.rows() {
                 return Err(Error::Invariant(session::InvariantError {
-                    at: "snapshot::stale_position",
+                    at: &"snapshot::stale_position",
                 }));
             }
             stale.push(slot::Position::from_slot(pos));

@@ -285,13 +285,13 @@ impl Candidates {
             .listing
             .get_mut(position)
             .ok_or(session::InvariantError {
-                at: "candidates::list",
+                at: &"candidates::list",
             })?;
 
         if *listing == Listing::Unlisted {
             *listing = Listing::Listed(u32::try_from(self.list.len()).map_err(|_| {
                 session::InvariantError {
-                    at: "candidates::list",
+                    at: &"candidates::list",
                 }
             })?);
             self.list.push(position);
@@ -306,7 +306,7 @@ impl Candidates {
             .listing
             .get_mut(position)
             .ok_or(session::InvariantError {
-                at: "candidates::unlist",
+                at: &"candidates::unlist",
             })?;
         if *listing != Listing::Unlisted {
             *listing = Listing::Unlisted;
@@ -533,7 +533,7 @@ mod tests {
             let rows = rows.to_vec();
             move |position: slot::Position| {
                 if position.slot() == at {
-                    return Err(crate::session::InvariantError { at: "test" });
+                    return Err(crate::session::InvariantError { at: &"test" });
                 }
                 Ok(entry(&rows, position))
             }

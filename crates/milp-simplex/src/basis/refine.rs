@@ -56,7 +56,7 @@ impl recompute::Recompute {
         state: &mut state::State,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "recompute::refine_primals",
+            at: &"recompute::refine_primals",
         };
         let rows = scaling.rows();
         let row_count = rows as usize;
@@ -135,7 +135,7 @@ impl recompute::Recompute {
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<maintenance::Residual, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "recompute::refine_duals",
+            at: &"recompute::refine_duals",
         };
         let rows = scaling.rows();
         let row_count = rows as usize;

@@ -46,7 +46,7 @@ impl workspace::Workspace {
         state: &state::State,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "price::price_rows",
+            at: &"price::price_rows",
         };
         let kept = state.nonbasic();
         let sides = state.partition().side_slice();

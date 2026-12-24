@@ -48,7 +48,7 @@ impl super::Update {
         tally: &mut tally::Tally,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "update::carried",
+            at: &"update::carried",
         };
         let row = *weights.get(self.leaving).ok_or(missing)?;
         let rows = weights.values().len();
@@ -106,7 +106,7 @@ impl super::Update {
         tally: &mut tally::Tally,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "update::devex",
+            at: &"update::devex",
         };
         let row = *weights.get(self.leaving).ok_or(missing)?;
         let rows = weights.values().len();

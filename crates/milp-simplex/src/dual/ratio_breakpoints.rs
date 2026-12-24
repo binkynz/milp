@@ -84,7 +84,7 @@ impl Breakpoints {
         group: Range<usize>,
     ) -> Result<&[Candidate], session::InvariantError> {
         self.candidates.get(group).ok_or(session::InvariantError {
-            at: "breakpoints::members",
+            at: &"breakpoints::members",
         })
     }
 

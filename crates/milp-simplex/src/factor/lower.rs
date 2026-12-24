@@ -76,7 +76,9 @@ impl Lower {
             }
         }
 
-        let missing = session::InvariantError { at: "lower::ftran" };
+        let missing = session::InvariantError {
+            at: &"lower::ftran",
+        };
         let places = self.links.places;
         if queue::Queue::is_deep(places) {
             queue.pass(places, |pass| self.ftran_pass::<true, false>(x, pass))
@@ -164,7 +166,7 @@ impl Lower {
             queue.pass(count, |pass| self.ftran_pass::<false, true>(x, pass))
         }
         .ok_or(session::InvariantError {
-            at: "lower::ftran_walked",
+            at: &"lower::ftran_walked",
         })?;
         Ok(touched + walked + words)
     }
@@ -187,7 +189,9 @@ impl Lower {
             }
         }
 
-        let missing = session::InvariantError { at: "lower::btran" };
+        let missing = session::InvariantError {
+            at: &"lower::btran",
+        };
         let etas = self.links.etas;
         if queue::Queue::is_deep(etas) {
             queue.pass(etas, |pass| self.btran_pass::<true>(x, pass))
@@ -261,7 +265,7 @@ impl Lower {
             queue.pass(count, |pass| self.btran_walk_pass::<false>(x, pass))
         }
         .ok_or(session::InvariantError {
-            at: "lower::btran_walked",
+            at: &"lower::btran_walked",
         })?;
         let swept = match walked.sweep_from {
             None => 0,
@@ -384,7 +388,9 @@ impl Links {
 
     // Links the etas, and gives each entry its row's place.
     fn build(&mut self, lower: &mut eta::Etas, rows: u32) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "links::build" };
+        let missing = session::InvariantError {
+            at: &"links::build",
+        };
 
         self.place.fill(rows, Links::NONE);
         self.etas = lower.count();

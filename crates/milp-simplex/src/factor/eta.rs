@@ -78,7 +78,7 @@ impl Etas {
 
     pub(crate) fn finish(&mut self, pivot: slot::Row) -> Result<(), session::InvariantError> {
         let end = u32::try_from(self.entries.len())
-            .map_err(|_| session::InvariantError { at: "eta::finish" })?;
+            .map_err(|_| session::InvariantError { at: &"eta::finish" })?;
         let begin = self.heads.last().map_or(0, |head| head.end);
 
         if begin < end {
@@ -120,7 +120,7 @@ impl Etas {
             return Ok(0);
         }
         let missing = session::InvariantError {
-            at: "eta::ftran_column",
+            at: &"eta::ftran_column",
         };
         let mut touched: u64 = 0;
 
@@ -177,7 +177,7 @@ impl Etas {
         mode: scattered::Mode,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "eta::btran_column",
+            at: &"eta::btran_column",
         };
         let heads = self.heads.get(..end as usize).ok_or(missing)?;
         if heads.is_empty() {
@@ -257,7 +257,7 @@ fn axpy_dense(
     values: &mut [f64],
 ) -> Result<(), session::InvariantError> {
     let missing = session::InvariantError {
-        at: "eta::axpy_dense",
+        at: &"eta::axpy_dense",
     };
     for entry in line {
         *values.get_mut(entry.row.slot()).ok_or(missing)? += entry.value * scale;
@@ -274,7 +274,7 @@ fn axpy_sparse(
     x_index: &mut Vec<slot::Row>,
 ) -> Result<(), session::InvariantError> {
     let missing = session::InvariantError {
-        at: "eta::axpy_sparse",
+        at: &"eta::axpy_sparse",
     };
     for entry in line {
         let row_slot = entry.row.slot();

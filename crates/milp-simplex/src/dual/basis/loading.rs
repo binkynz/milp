@@ -80,7 +80,7 @@ impl<'b> super::DualBasis<'b> {
         )?
         else {
             return Err(session::InvariantError {
-                at: "dual_basis::load",
+                at: &"dual_basis::load",
             });
         };
         let reweighed = self.reweigh_loaded_basis(coverage, state, scaling)?;
@@ -121,11 +121,11 @@ impl<'b> super::DualBasis<'b> {
         )?
         else {
             return Err(session::InvariantError {
-                at: "dual_basis::append",
+                at: &"dual_basis::append",
             });
         };
         let slot = u32::try_from(position.slot()).map_err(|_| session::InvariantError {
-            at: "dual_basis::append",
+            at: &"dual_basis::append",
         })?;
         let floor = self.shared.tolerances().pricing.dse_weight_floor;
         let reweighed = self.pricing.reweigh(
@@ -181,11 +181,11 @@ impl<'b> super::DualBasis<'b> {
         )?
         else {
             return Err(session::InvariantError {
-                at: "dual_basis::cuts_batch",
+                at: &"dual_basis::cuts_batch",
             });
         };
         let slot = u32::try_from(first.slot()).map_err(|_| session::InvariantError {
-            at: "dual_basis::cuts_batch",
+            at: &"dual_basis::cuts_batch",
         })?;
         let floor = self.shared.tolerances().pricing.dse_weight_floor;
         let reweighed = self.pricing.reweigh(
@@ -206,7 +206,7 @@ impl<'b> super::DualBasis<'b> {
         count: u32,
     ) -> Result<crate::basis::work::Work, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "dual_basis::cuts_as_rows",
+            at: &"dual_basis::cuts_as_rows",
         };
         let slot = u32::try_from(first.slot()).map_err(|_| missing)?;
         let before = scaling.rows().checked_sub(count).ok_or(missing)?;

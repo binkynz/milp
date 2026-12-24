@@ -282,7 +282,7 @@ mod tests {
 
         let failing = trail.unwind(root, |entry| {
             if entry == self::entry(2) {
-                Err(session::InvariantError { at: "test" })
+                Err(session::InvariantError { at: &"test" })
             } else {
                 Ok(())
             }

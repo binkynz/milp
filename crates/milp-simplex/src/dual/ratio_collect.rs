@@ -415,7 +415,7 @@ impl breakpoint::Breakpoints {
             return Ok(());
         }
         let missing = session::InvariantError {
-            at: "breakpoint::collect",
+            at: &"breakpoint::collect",
         };
         let slot = var.slot();
         if fixed_count != 0 && fixed.contains(u32::try_from(slot).unwrap_or(u32::MAX)) {

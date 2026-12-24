@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn a_fault_of_the_build_is_reported_by_the_first_solve_and_every_later_one() {
-        const FAULT: session::InvariantError = session::InvariantError { at: "body::tests" };
+        const FAULT: session::InvariantError = session::InvariantError { at: &"body::tests" };
         let settings = policy::SimplexPolicy::default();
         let model = covering();
         let mut session = session::Session::new(Arc::clone(&model), settings);

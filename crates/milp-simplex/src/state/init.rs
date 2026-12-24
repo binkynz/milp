@@ -204,7 +204,7 @@ impl super::State {
         state.rows = old.rows.clone();
         if !state.activate(model, scaling, old.costs.objective()) {
             return Err(session::InvariantError {
-                at: "state::renewed objective",
+                at: &"state::renewed objective",
             });
         }
 

@@ -127,7 +127,7 @@ pub(super) fn land(
         .ok_or(barrier::Error::UnknownObjective(objective))?;
     let pair = classify::Pair::read(session, &problem, point)?;
     let interior = pair.interior()?;
-    stats.interior = kernel::narrow(interior.len(), "barrier::recover_basis")?;
+    stats.interior = kernel::narrow(interior.len(), &"barrier::recover_basis")?;
     clock.record(
         clock::CounterFamily::Engine,
         kernel::ops(8 * problem.by_row.nonzeros() + 8 * pair.value.len()),

@@ -11,7 +11,7 @@ impl<I: milp_core::index::Key + Ord> scattered::Scattered<I> {
     ) -> Result<bool, session::InvariantError> {
         self.restore_member();
         let missing = session::InvariantError {
-            at: "scattered::add_marked",
+            at: &"scattered::add_marked",
         };
         let value = self.value.get_mut(key.slot()).ok_or(missing)?;
         let newly_marked = self.member.insert(scattered::Scattered::<I>::bit(key));
@@ -31,7 +31,7 @@ impl<I: milp_core::index::Key + Ord> scattered::Scattered<I> {
         value: f64,
     ) -> Result<(), session::InvariantError> {
         let invalid = session::InvariantError {
-            at: "scattered::push_ordered",
+            at: &"scattered::push_ordered",
         };
         if self.tracking != scattered::Index::Exact {
             return Err(invalid);
@@ -56,7 +56,7 @@ impl<I: milp_core::index::Key + Ord> scattered::Scattered<I> {
             .value
             .get_mut(key.slot())
             .ok_or(session::InvariantError {
-                at: "scattered::take",
+                at: &"scattered::take",
             })?;
         let value = *slot;
 

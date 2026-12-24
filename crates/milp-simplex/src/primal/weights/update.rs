@@ -24,7 +24,7 @@ impl super::EdgeWeights {
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(u64, u64), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "primal_weights::update_pse",
+            at: &"primal_weights::update_pse",
         };
         let (gamma_e_exact, col_scans) = {
             let col = basis.workspace().column();
@@ -104,7 +104,7 @@ impl super::EdgeWeights {
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "primal_weights::update_devex",
+            at: &"primal_weights::update_devex",
         };
         let partition = state.partition();
         let col = basis.workspace().column();

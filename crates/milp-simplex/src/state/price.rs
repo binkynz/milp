@@ -77,7 +77,7 @@ impl Price {
 
     pub(crate) fn reduced(&self, var: slot::Var) -> Result<f64, session::InvariantError> {
         self.d.get(var).copied().ok_or(session::InvariantError {
-            at: "price::reduced",
+            at: &"price::reduced",
         })
     }
 
@@ -87,7 +87,7 @@ impl Price {
         value: f64,
     ) -> Result<(), session::InvariantError> {
         *self.d.get_mut(var).ok_or(session::InvariantError {
-            at: "price::set_reduced",
+            at: &"price::set_reduced",
         })? = value;
         Ok(())
     }
@@ -97,7 +97,7 @@ impl Price {
         values: &[f64],
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "price::copy_duals_from_slice",
+            at: &"price::copy_duals_from_slice",
         };
         let dst = self.y.values_mut();
         if values.len() < dst.len() {
@@ -115,7 +115,7 @@ impl Price {
         delta: f64,
     ) -> Result<(), session::InvariantError> {
         *self.d.get_mut(var).ok_or(session::InvariantError {
-            at: "price::add_reduced",
+            at: &"price::add_reduced",
         })? += delta;
         Ok(())
     }
@@ -126,7 +126,7 @@ impl Price {
         delta: f64,
     ) -> Result<(), session::InvariantError> {
         *self.y.get_mut(row).ok_or(session::InvariantError {
-            at: "price::add_dual",
+            at: &"price::add_dual",
         })? += delta;
         Ok(())
     }
@@ -206,7 +206,7 @@ impl Price {
             let var = slot::Var::from_slot(slot);
             if self.beyond(var, partition, domain, tolerance)? && !self.crossed.contains(&var) {
                 return Err(session::InvariantError {
-                    at: "price::ensure_feasible",
+                    at: &"price::ensure_feasible",
                 });
             }
         }
@@ -258,7 +258,7 @@ mod tests {
             value: f64,
         ) -> Result<(), session::InvariantError> {
             *self.y.get_mut(row).ok_or(session::InvariantError {
-                at: "price::set_dual",
+                at: &"price::set_dual",
             })? = value;
             Ok(())
         }

@@ -5,7 +5,7 @@ use milp_core::index::Key as _;
 use super::{kernel, symbolic};
 use crate::{session, slot, sparse};
 
-const SITE: &str = "barrier::weighted";
+const SITE: &&str = &"barrier::weighted";
 
 /// Columns of `A` with rows renumbered to elimination positions.
 #[derive(Clone, Debug)]

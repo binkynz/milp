@@ -154,7 +154,7 @@ impl Residue {
     pub(super) const PRIME: u64 = integer::MERSENNE_61;
 
     const MISSING: session::InvariantError = session::InvariantError {
-        at: "screen::residue entry",
+        at: &"screen::residue entry",
     };
 
     // `lift` reads a matrix entry as I.
@@ -253,7 +253,7 @@ impl Residue {
     fn inverse(value: u64) -> Result<u64, session::InvariantError> {
         if value == 0 {
             return Err(session::InvariantError {
-                at: "screen::residue pivot",
+                at: &"screen::residue pivot",
             });
         }
         Ok(Residue::power(value, Residue::PRIME - 2))

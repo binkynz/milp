@@ -408,12 +408,12 @@ mod tests {
         assert_eq!(effort.sound(), Ok(()));
 
         let refused = effort.caused(|effort| {
-            effort.fail(fault("first"));
+            effort.fail(fault(&"first"));
             None::<()>
         });
         assert_eq!(refused, Err(None));
-        effort.fail(fault("second"));
+        effort.fail(fault(&"second"));
         effort.unrefused();
-        assert_eq!(effort.sound(), Err(fault("first")));
+        assert_eq!(effort.sound(), Err(fault(&"first")));
     }
 }

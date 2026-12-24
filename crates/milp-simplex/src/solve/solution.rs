@@ -90,7 +90,7 @@ impl<'e> View<'e> {
             .model()
             .objective(state.costs().objective())
             .ok_or(session::InvariantError {
-                at: "solution::objective",
+                at: &"solution::objective",
             })?;
 
         let scaling = self.engine.scaling();

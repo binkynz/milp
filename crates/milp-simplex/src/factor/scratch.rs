@@ -54,7 +54,7 @@ impl Scratch {
     pub(super) fn take_spike(&mut self) -> Result<Spike<'_>, session::InvariantError> {
         if self.held != Held::Spike {
             return Err(session::InvariantError {
-                at: "scratch::take_spike without a kept spike",
+                at: &"scratch::take_spike without a kept spike",
             });
         }
 

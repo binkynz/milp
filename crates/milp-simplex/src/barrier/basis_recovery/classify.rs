@@ -11,7 +11,7 @@ use crate::primal::phase;
 use crate::state::partition;
 use crate::{scale, session, slot};
 
-const SITE: &str = "basis_recovery::classify";
+const SITE: &&str = &"basis_recovery::classify";
 
 // Half the logarithm of the fall in complementarity a trend is measured over (`hsd::SPAN`).
 const CLEAR: f64 = 2.3;

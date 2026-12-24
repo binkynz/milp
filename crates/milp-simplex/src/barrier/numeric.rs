@@ -17,7 +17,7 @@ use milp_core::clock;
 use super::{dense, kernel, symbolic, weighted};
 use crate::session;
 
-const SITE: &str = "barrier::numeric";
+const SITE: &&str = &"barrier::numeric";
 const NONE: u32 = u32::MAX;
 
 // Relative level a pivot may cancel to before its row counts as dependent.

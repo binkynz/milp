@@ -44,7 +44,7 @@ enum Side {
 
 impl Rows {
     const MISSING: session::InvariantError = session::InvariantError {
-        at: "nonbasic::short",
+        at: &"nonbasic::short",
     };
 
     // The structurals compared at a time, and the share of them, one in so many, past which a pass

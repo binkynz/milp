@@ -342,7 +342,7 @@ impl Nonbasic {
         partition: &partition::Partition,
     ) -> Result<bool, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "nonbasic::agrees",
+            at: &"nonbasic::agrees",
         };
         let line = u32::try_from(row.slot()).map_err(|_| missing)?;
         if !self.keeps(row) {
@@ -397,7 +397,7 @@ impl Nonbasic {
 
     fn insert(&mut self, var: slot::Var) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "nonbasic::insert",
+            at: &"nonbasic::insert",
         };
         let (begin, end) = Nonbasic::span(&self.columns.start, var).ok_or(missing)?;
 
@@ -423,7 +423,7 @@ impl Nonbasic {
 
     fn remove(&mut self, var: slot::Var) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "nonbasic::remove",
+            at: &"nonbasic::remove",
         };
         let (begin, end) = Nonbasic::span(&self.columns.start, var).ok_or(missing)?;
 

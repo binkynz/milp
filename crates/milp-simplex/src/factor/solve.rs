@@ -17,7 +17,7 @@ impl super::Factor {
     ) -> Result<super::Factorised, session::InvariantError> {
         if !self.workspace.elimination.fits(basic, matrix) {
             return Err(session::InvariantError {
-                at: "factor::factorise",
+                at: &"factor::factorise",
             });
         }
         if clock::CancelToken::any_cancelled(cancel) {
@@ -56,7 +56,7 @@ impl super::Factor {
         }
 
         Err(session::InvariantError {
-            at: "factor::factorise repeated repair",
+            at: &"factor::factorise repeated repair",
         })
     }
 
@@ -65,7 +65,7 @@ impl super::Factor {
         replacements: &[(slot::Position, slot::Var)],
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "factor::rollback",
+            at: &"factor::rollback",
         };
         for &(position, displaced) in replacements.iter().rev() {
             *basic.get_mut(position).ok_or(missing)? = displaced;

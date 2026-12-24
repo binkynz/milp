@@ -53,7 +53,7 @@ impl breakpoint::Breakpoints {
         filter: &mut super::Filter,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "breakpoint::collect",
+            at: &"breakpoint::collect",
         };
         let sides = state.partition().side_slice();
         let scaled = state.domain().scaled_slice();
@@ -241,7 +241,7 @@ impl breakpoint::Breakpoints {
         filter: &mut super::Filter,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "breakpoint::collect",
+            at: &"breakpoint::collect",
         };
         let dual_tol = limits.dual();
         let pivot_tol = limits.pivot();
@@ -321,7 +321,7 @@ impl breakpoint::Breakpoints {
         filter: &mut super::Filter,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "breakpoint::collect",
+            at: &"breakpoint::collect",
         };
         let dual_tol = limits.dual();
         let mut eligible = filter.eligible;
@@ -427,7 +427,7 @@ mod tests {
         for slot in [0, 5, 14, 31] {
             fixed.insert(slot);
         }
-        let missing = session::InvariantError { at: "test" };
+        let missing = session::InvariantError { at: &"test" };
         for fixed_count in [0_u32, 4] {
             for (sign, positive) in [(1.0, true), (-1.0, false)] {
                 let mut found = [slot::Var::from_slot(0); super::BLOCKING_KEYS];

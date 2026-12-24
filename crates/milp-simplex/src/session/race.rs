@@ -30,7 +30,7 @@ use crate::model::objective;
 use crate::session::{self, driver};
 use crate::{basis as shared_basis, policy, solve};
 
-const SITE: &str = "session::race";
+const SITE: &&str = &"session::race";
 
 /// One of the two arms of a race, in the order that breaks ties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

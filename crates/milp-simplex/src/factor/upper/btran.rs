@@ -17,7 +17,9 @@ impl super::Upper {
         queue: &mut queue::Queue,
         rows: u32,
     ) -> Result<u64, session::InvariantError> {
-        let missing = session::InvariantError { at: "upper::btran" };
+        let missing = session::InvariantError {
+            at: &"upper::btran",
+        };
         let mut touched: u64 = 0;
         self.pack_rows_if_needed()?;
 
@@ -155,7 +157,9 @@ impl super::Upper {
         w: &mut scattered::Scattered<slot::Position>,
         z: &mut scattered::Scattered<slot::Row>,
     ) -> Result<u64, session::InvariantError> {
-        let missing = session::InvariantError { at: "upper::btran" };
+        let missing = session::InvariantError {
+            at: &"upper::btran",
+        };
         let mut touched: u64 = 0;
         self.order.ensure_dense();
         let w_values = w.values_mut();

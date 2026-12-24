@@ -49,7 +49,7 @@ pub(crate) fn choose_phase1(
     scratch: &mut RatioScratch,
 ) -> Result<(ratio::StepOutcome, u64), session::InvariantError> {
     let missing = session::InvariantError {
-        at: "primal_ratio::choose_phase1",
+        at: &"primal_ratio::choose_phase1",
     };
     let recovery = basis.recovery();
     let freshness = ratio::FactorFreshness::from_basis(basis);

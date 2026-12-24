@@ -131,7 +131,7 @@ impl Vertex {
         state: &state::State,
     ) -> Result<Fit, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "vertex::check",
+            at: &"vertex::check",
         };
         let n_cols = usize::try_from(model.columns()).unwrap_or(0);
         self.tags.clear();
@@ -308,7 +308,7 @@ impl Vertex {
         (vars, coeffs): (&[slot::Var], &[i64]),
     ) -> Result<Option<RowActivity>, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "vertex::activity",
+            at: &"vertex::activity",
         };
         let mut whole = 0_i128;
         let mut frac = 0_u128;

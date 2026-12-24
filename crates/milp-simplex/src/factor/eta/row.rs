@@ -44,7 +44,7 @@ impl super::Etas {
         x: &mut scattered::Scattered<slot::Row>,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "eta::ftran_row",
+            at: &"eta::ftran_row",
         };
         let mut touched: u64 = 0;
         let (x_values, x_member, x_index) = x.sparse_parts_mut();
@@ -74,7 +74,7 @@ impl super::Etas {
         x: &mut scattered::Scattered<slot::Row>,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "eta::ftran_row",
+            at: &"eta::ftran_row",
         };
         let mut index = std::mem::take(&mut self.row_index);
         let touched = index
@@ -148,7 +148,7 @@ impl super::Etas {
         x: &mut scattered::Scattered<slot::Row>,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "eta::ftran_row",
+            at: &"eta::ftran_row",
         };
         let mut touched: u64 = 0;
         let mut wrote = false;
@@ -194,7 +194,7 @@ impl super::Etas {
         x: &mut scattered::Scattered<slot::Row>,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "eta::btran_row",
+            at: &"eta::btran_row",
         };
         let mut touched: u64 = 0;
         let (x_values, x_member, x_index) = x.sparse_parts_mut();
@@ -219,7 +219,7 @@ impl super::Etas {
         x: &mut scattered::Scattered<slot::Row>,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "eta::btran_row",
+            at: &"eta::btran_row",
         };
         let mut touched: u64 = 0;
         let mut wrote = false;
@@ -286,7 +286,7 @@ impl RowIndex {
     // eta would be taken for all of it.
     fn sync(&mut self, rows: usize, etas: &super::Etas) -> Result<(), session::InvariantError> {
         let linked = self.link(rows, etas).ok_or(session::InvariantError {
-            at: "eta::row_index",
+            at: &"eta::row_index",
         });
         if linked.is_err() {
             self.clear();

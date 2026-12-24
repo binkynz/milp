@@ -110,7 +110,7 @@ impl<'a> Columns<'a> {
         var: slot::Var,
     ) -> Result<Option<impl Iterator<Item = (slot::Row, f64)> + 'a>, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "peel::structural",
+            at: &"peel::structural",
         };
         let column = u32::try_from(var.slot()).map_err(|_| missing)?;
         if column >= self.matrix.count() {
@@ -155,7 +155,7 @@ impl Peel {
         columns: Columns<'_>,
         upper: &mut upper::Upper,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "peel::load" };
+        let missing = session::InvariantError { at: &"peel::load" };
         let size = columns.basic.count();
 
         self.placement.fill(size, Placement::Active);
@@ -165,7 +165,7 @@ impl Peel {
                 let placed = self.placement.get_mut(row).ok_or(missing)?;
                 if *placed == Placement::Logical {
                     return Err(session::InvariantError {
-                        at: "peel::load duplicate logical",
+                        at: &"peel::load duplicate logical",
                     });
                 }
                 *placed = Placement::Logical;
@@ -192,7 +192,7 @@ impl Peel {
     // those its active part does not leave in L end up there too.
     fn measure(&mut self, columns: Columns<'_>) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "peel::measure",
+            at: &"peel::measure",
         };
         let size = columns.basic.count();
         self.shape.rows.fill(size, 0);
@@ -234,7 +234,7 @@ impl Peel {
         upper: &mut upper::Upper,
         cancel: &mut super::Cancel<'_>,
     ) -> Result<super::Completion, session::InvariantError> {
-        let missing = session::InvariantError { at: "peel::run" };
+        let missing = session::InvariantError { at: &"peel::run" };
         self.queue.clear();
         for ((position, pending), &var) in self.pending.iter().zip(basic.values()) {
             if pending.count == 1 {
@@ -317,7 +317,7 @@ impl Peel {
         active: &mut active::Active,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "peel::hand_over",
+            at: &"peel::hand_over",
         };
         let size = columns.basic.count();
         for ((row, &placed), length) in self.placement.iter().zip(self.shape.rows.values_mut()) {
@@ -391,7 +391,7 @@ impl Replay {
         placement: &index::Vec<slot::Row, Placement>,
         upper: &upper::Upper,
     ) -> Result<u32, session::InvariantError> {
-        let missing = session::InvariantError { at: "replay::run" };
+        let missing = session::InvariantError { at: &"replay::run" };
         self.line.clear();
         self.peeled.clear();
         for (row, value) in entries {

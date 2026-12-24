@@ -91,7 +91,7 @@ impl super::Verification {
         let reduced = cert.reduced_costs();
         let expected_cols =
             usize::try_from(model.columns()).map_err(|_| session::InvariantError {
-                at: "verification::primal_dual",
+                at: &"verification::primal_dual",
             })?;
         if reduced.len() != expected_cols {
             return Ok(false);

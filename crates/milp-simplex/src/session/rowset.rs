@@ -44,14 +44,14 @@ impl super::Session {
         let bounds: Vec<column::Bounds> = accepted.bounds().collect();
         let nonzeros = accepted.nonzeros();
         let count = u32::try_from(accepted.len()).map_err(|_| session::InvariantError {
-            at: "engine::append_rows",
+            at: &"engine::append_rows",
         })?;
         check_append_scaling(
             self.spec.problem.model(),
             &self.body.scaling,
             count,
-            "rowset::append_rows logical",
-            "rowset::append_rows scaling",
+            &"rowset::append_rows logical",
+            &"rowset::append_rows scaling",
         )?;
         self.history.continuation = driver::Continuation::Fresh;
         self.conclude(shared_basis::Optimum::Lost);
@@ -65,11 +65,11 @@ impl super::Session {
             .map(|(&row, bounds)| {
                 let row = slot::Row::from(row);
                 let logical = scaling.logical_of(row).ok_or(session::InvariantError {
-                    at: "rowset::append_rows logical",
+                    at: &"rowset::append_rows logical",
                 })?;
                 let strict = scaling.strict(logical);
                 let factor = scaling.factor(row).ok_or(session::InvariantError {
-                    at: "rowset::append_rows scaling",
+                    at: &"rowset::append_rows scaling",
                 })?;
                 Ok((bounds, factor, strict))
             })
@@ -148,8 +148,8 @@ impl super::Session {
             self.spec.problem.model(),
             &self.body.scaling,
             1,
-            "rowset::append_checked logical",
-            "rowset::append_checked scaling",
+            &"rowset::append_checked logical",
+            &"rowset::append_checked scaling",
         )?;
         self.history.continuation = driver::Continuation::Fresh;
         self.conclude(shared_basis::Optimum::Lost);
@@ -161,11 +161,11 @@ impl super::Session {
         let logical = scaling
             .logical_of(row_slot)
             .ok_or(session::InvariantError {
-                at: "rowset::append_checked logical",
+                at: &"rowset::append_checked logical",
             })?;
         let strict = scaling.strict(logical);
         let factor = scaling.factor(row_slot).ok_or(session::InvariantError {
-            at: "rowset::append_checked scaling",
+            at: &"rowset::append_checked scaling",
         })?;
         body.state.append(bounds, factor, strict, scaling)?;
         self.proofs.proof.forget(&mut self.stats.counters);
@@ -200,8 +200,8 @@ fn check_append_scaling(
     model: &model::Model,
     scaling: &scale::Scaling,
     count: u32,
-    at_logical: &'static str,
-    at_scaling: &'static str,
+    at_logical: &'static &'static str,
+    at_scaling: &'static &'static str,
 ) -> Result<(), session::InvariantError> {
     let old_rows = model.rows();
     let structurals = model.columns();
@@ -298,7 +298,7 @@ impl From<builder::Error> for Error {
             },
             builder::Error::TooMany { quantity } => Error::TooMany { quantity },
             builder::Error::NoObjective => Error::Invariant(session::InvariantError {
-                at: "cut from builder",
+                at: &"cut from builder",
             }),
         }
     }

@@ -72,7 +72,7 @@ impl Ranking {
             .pending
             .get_mut(position)
             .ok_or(session::InvariantError {
-                at: "ranking::mark",
+                at: &"ranking::mark",
             })?;
         if !*pending {
             *pending = true;
@@ -241,7 +241,7 @@ impl Ranking {
             .unordered
             .get_mut(position)
             .ok_or(session::InvariantError {
-                at: "ranking::order",
+                at: &"ranking::order",
             })?;
         match (*unordered, ordered) {
             (true, true) => self.nans = self.nans.saturating_sub(1),
@@ -362,7 +362,7 @@ impl Heap {
 
     // The entry of a position, in place of any it had.
     fn set(&mut self, entry: Entry) -> Result<u64, session::InvariantError> {
-        let missing = session::InvariantError { at: "heap::set" };
+        let missing = session::InvariantError { at: &"heap::set" };
         let position = entry.position();
         let (slot, direction) = match *self.slots.get(position).ok_or(missing)? {
             Some(slot) => {
@@ -396,7 +396,9 @@ impl Heap {
 
     // Takes a position's entry out, if it has one.
     fn remove(&mut self, position: slot::Position) -> Result<u64, session::InvariantError> {
-        let missing = session::InvariantError { at: "heap::remove" };
+        let missing = session::InvariantError {
+            at: &"heap::remove",
+        };
         let Some(slot) = self.slots.get_mut(position).ok_or(missing)?.take() else {
             return Ok(0);
         };
@@ -422,7 +424,7 @@ impl Heap {
         *self
             .slots
             .get_mut(entry.position())
-            .ok_or(session::InvariantError { at: "heap::stage" })? = Some(slot);
+            .ok_or(session::InvariantError { at: &"heap::stage" })? = Some(slot);
         self.entries.push(entry);
         Ok(())
     }
@@ -437,12 +439,12 @@ impl Heap {
     }
 
     fn index(slot: usize) -> Result<u32, session::InvariantError> {
-        u32::try_from(slot).map_err(|_| session::InvariantError { at: "heap::index" })
+        u32::try_from(slot).map_err(|_| session::InvariantError { at: &"heap::index" })
     }
 
     fn sift_up(&mut self, mut slot: usize) -> Result<(usize, u64), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "heap::sift_up",
+            at: &"heap::sift_up",
         };
         let _ = Heap::index(slot)?;
         let entries = self.entries.as_mut_slice();
@@ -468,7 +470,7 @@ impl Heap {
 
     fn sift_down(&mut self, mut slot: usize) -> Result<(usize, u64), session::InvariantError> {
         let missing = session::InvariantError {
-            at: "heap::sift_down",
+            at: &"heap::sift_down",
         };
         let len = self.entries.len();
         let _ = Heap::index(len)?;

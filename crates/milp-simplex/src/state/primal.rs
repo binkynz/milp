@@ -75,7 +75,7 @@ impl Primal {
 
     pub(crate) fn value(&self, var: slot::Var) -> Result<f64, session::InvariantError> {
         self.x.get(var).copied().ok_or(session::InvariantError {
-            at: "primal::value",
+            at: &"primal::value",
         })
     }
 
@@ -87,7 +87,7 @@ impl Primal {
         let slot = self
             .x
             .get_mut(var)
-            .ok_or(session::InvariantError { at: "primal::set" })?;
+            .ok_or(session::InvariantError { at: &"primal::set" })?;
 
         *slot = value;
         if !value.is_finite() {
@@ -105,7 +105,7 @@ impl Primal {
         let values = self.x.values_mut();
         if sides.len() != values.len() || boxes.len() != values.len() {
             return Err(session::InvariantError {
-                at: "primal::settle",
+                at: &"primal::settle",
             });
         }
         let mut finite = true;
@@ -130,7 +130,7 @@ impl Primal {
         let slot = self
             .x
             .get_mut(var)
-            .ok_or(session::InvariantError { at: "primal::add" })?;
+            .ok_or(session::InvariantError { at: &"primal::add" })?;
 
         *slot += delta;
         if !slot.is_finite() {
@@ -164,7 +164,7 @@ impl Primal {
         support: &cost::Support,
     ) -> Result<f64, session::InvariantError> {
         let missing = session::InvariantError {
-            at: "primal::dot_over",
+            at: &"primal::dot_over",
         };
         let x_values = self.x.values();
         let mut total = 0.0;
@@ -208,9 +208,9 @@ impl Primal {
     ) -> Result<(), session::InvariantError> {
         for slot in 0..partition.rows() {
             let position = slot::Position::from_slot(slot);
-            let value = solved
-                .value(position)
-                .ok_or(session::InvariantError { at: "primal::load" })?;
+            let value = solved.value(position).ok_or(session::InvariantError {
+                at: &"primal::load",
+            })?;
 
             self.set(partition.basic_at(position)?, value)?;
         }
