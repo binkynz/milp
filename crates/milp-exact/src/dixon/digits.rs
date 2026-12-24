@@ -505,7 +505,20 @@ mod tests {
                 "mul_base_p_full failed at ({n}, {m})"
             );
         }
-        for (len_a, len_b, k) in [(45, 41, 45), (120, 95, 110), (396, 386, 402)] {
+        for (len_a, len_b, k) in [
+            (45, 41, 45),
+            (120, 95, 110),
+            (128, 128, 128),
+            (129, 77, 129),
+            (129, 78, 129),
+            (130, 125, 130),
+            (131, 131, 131),
+            (290, 283, 290),
+            (395, 385, 395),
+            (396, 386, 402),
+            (418, 385, 418),
+            (385, 418, 418),
+        ] {
             let mut a = Vec::with_capacity(len_a);
             let mut b = Vec::with_capacity(len_b);
             let mut state = (len_a as u64)
@@ -543,6 +556,7 @@ mod tests {
             (129, 65, 129),
             (200, 128, 130),
             (256, 64, 256),
+            (418, 385, 418),
         ] {
             let a = vec![P::PRIME - 1; len_a];
             let b = vec![P::PRIME - 1; len_b];
@@ -556,6 +570,28 @@ mod tests {
                 "leaf boundary ({len_a}, {len_b}, {k})"
             );
         }
+        // Zero run straddling the 3/5 split (`h = 250` at `k = 418`).
+        let mut za = vec![0_u64; 418];
+        let mut zb = vec![0_u64; 385];
+        for i in (0..220).chain(290..418) {
+            if let Some(slot) = za.get_mut(i) {
+                *slot = P::PRIME - 1 - (i as u64);
+            }
+        }
+        for i in (0..220).chain(290..385) {
+            if let Some(slot) = zb.get_mut(i) {
+                *slot = (i as u64 * 97 + 13) % P::PRIME;
+            }
+        }
+        let mut zout = vec![0_u64; 418];
+        mul_mod_pk_le::<P>(&za, &zb, &mut zout);
+        let zmod = digits::modulus_pow(418, &mut p_powers);
+        assert_eq!(
+            digits::eval_slice::<P>(&zout, &p_powers),
+            (digits::eval_slice::<P>(&za, &p_powers) * digits::eval_slice::<P>(&zb, &p_powers))
+                % zmod,
+            "zero run across 3/5 cut"
+        );
         // Carry cascade of all PRIME - 1 digits.
         let a = vec![P::PRIME - 1; 100];
         let b = vec![P::PRIME - 1; 90];

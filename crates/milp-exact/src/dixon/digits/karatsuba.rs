@@ -100,41 +100,76 @@ fn mul_mod_pk_le_scratch<P: modular::PrimeSpec>(
         schoolbook_base_p_le::<P>(lhs, rhs, out);
         return;
     }
-    let h = k / 2;
-    let hi_len = k - h;
-    let Some((hi, rest)) = scratch.split_at_mut_checked(hi_len) else {
-        schoolbook_base_p_le::<P>(lhs, rhs, out);
-        return;
+    // Short product split of Thom Mulders (2000), "On short multiplications and divisions",
+    // AAECC 10(2):141-150. Requiring `k > 2 * KARA_LEAF` (128) keeps the low product above the
+    // leaf threshold and the extra `p0_buf` copy worthwhile; `rhs.len() > mulders_h` ensures the
+    // high slices are non-empty and `2 * mulders_h > k` skips the `a1 * b1` cross term.
+    let mulders_h = (k * 3) / 5;
+    let h = if k > KARA_LEAF * 2 && rhs.len() > mulders_h {
+        mulders_h
+    } else {
+        k / 2
     };
+    let hi_len = k - h;
     let a_mid = h.min(lhs.len());
     let b_mid = h.min(rhs.len());
     let (a0, a1) = lhs.split_at(a_mid);
     let (b0, b1) = rhs.split_at(b_mid);
     let p0_len = a0.len() + b0.len();
-    if let Some(p0_out) = out.get_mut(..p0_len) {
-        mul_base_p_full_scratch::<P>(a0, b0, p0_out, rest);
-    }
-    if let Some(tail) = out.get_mut(p0_len..) {
-        tail.fill(0);
-    }
-    if !b1.is_empty() {
-        mul_mod_pk_le_scratch::<P>(a0, b1, hi, rest);
-        add_base_p_at::<P>(out, h, hi);
-    }
-    if !a1.is_empty() {
-        mul_mod_pk_le_scratch::<P>(a1, b0, hi, rest);
-        add_base_p_at::<P>(out, h, hi);
-    }
-    if k & 1 == 1
-        && let (Some(&a_top), Some(&b_top), Some(last)) = (a1.first(), b1.first(), out.last_mut())
-    {
-        let prod = u128::from(a_top) * u128::from(b_top);
-        let (_, term) = super::div_rem_p::<P>(prod);
-        let mut sum = *last + term;
-        if sum >= P::PRIME {
-            sum -= P::PRIME;
+    if p0_len <= k {
+        let Some((hi, rest)) = scratch.split_at_mut_checked(hi_len) else {
+            schoolbook_base_p_le::<P>(lhs, rhs, out);
+            return;
+        };
+        if let Some(p0_out) = out.get_mut(..p0_len) {
+            mul_base_p_full_scratch::<P>(a0, b0, p0_out, rest);
         }
-        *last = sum;
+        if let Some(tail) = out.get_mut(p0_len..) {
+            tail.fill(0);
+        }
+        if !b1.is_empty() {
+            mul_mod_pk_le_scratch::<P>(a0, b1, hi, rest);
+            add_base_p_at::<P>(out, h, hi);
+        }
+        if !a1.is_empty() {
+            mul_mod_pk_le_scratch::<P>(a1, b0, hi, rest);
+            add_base_p_at::<P>(out, h, hi);
+        }
+        if k & 1 == 1
+            && let (Some(&a_top), Some(&b_top), Some(last)) =
+                (a1.first(), b1.first(), out.last_mut())
+        {
+            let prod = u128::from(a_top) * u128::from(b_top);
+            let (_, term) = super::div_rem_p::<P>(prod);
+            let mut sum = *last + term;
+            if sum >= P::PRIME {
+                sum -= P::PRIME;
+            }
+            *last = sum;
+        }
+    } else {
+        // Mulders 3/5 split: `a0 * b0` overflows `k`, so compute it in `scratch` and end its
+        // borrow before carving `hi` so peak scratch stays within `k * 6`.
+        let Some((p0_buf, rest)) = scratch.split_at_mut_checked(p0_len) else {
+            schoolbook_base_p_le::<P>(lhs, rhs, out);
+            return;
+        };
+        mul_base_p_full_scratch::<P>(a0, b0, p0_buf, rest);
+        if let Some(src) = p0_buf.get(..k) {
+            out.copy_from_slice(src);
+        }
+        let Some((hi, rest)) = scratch.split_at_mut_checked(hi_len) else {
+            schoolbook_base_p_le::<P>(lhs, rhs, out);
+            return;
+        };
+        if !b1.is_empty() {
+            mul_mod_pk_le_scratch::<P>(a0, b1, hi, rest);
+            add_base_p_at::<P>(out, h, hi);
+        }
+        if !a1.is_empty() {
+            mul_mod_pk_le_scratch::<P>(a1, b0, hi, rest);
+            add_base_p_at::<P>(out, h, hi);
+        }
     }
 }
 
