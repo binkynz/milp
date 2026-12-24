@@ -142,6 +142,10 @@ never internal refactors, threshold tuning, or private module reorganizations.
   LP-scaled allowance (returning unused work to the paused LP). Barrier panel subtraction now
   validates contiguous source lengths once per panel without altering floating-point order, and
   cached-factor GCD reduction uses exact division for the small-ratio divisor step.
+  `Devex::Account` now selects `Devex::Always` on tall models (`rows > 10 * columns`). Adapted
+  all-slack bases skip DSE BTRAN norm recomputation and take exact unit weights, and root opening
+  skips redundant LP-level presolve after a completed linear MIP presolve leaves fewer than 1 in 20
+  singleton columns (and fewer than the row count).
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
