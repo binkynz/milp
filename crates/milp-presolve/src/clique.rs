@@ -26,6 +26,7 @@ use milp_model::kernel;
 
 use super::{record, working};
 
+mod bin_imps;
 pub(super) mod coeff;
 mod cover;
 pub(crate) mod cover_index;
@@ -249,6 +250,24 @@ pub(super) fn run(
     let mut seen_imps: BTreeSet<(u32, domain::Side, i64, u32, domain::Side, i64)> = BTreeSet::new();
     let lit_count = ws.cols.boxes.len().saturating_mul(2);
     let mut next_aux_node = u32::try_from(lit_count).unwrap_or(u32::MAX);
+    let mut adj_cap = 0_usize;
+    let mut bin_cap = 0_usize;
+    for rec in cliques.records() {
+        let deg = rec.members.len();
+        if deg == 2 {
+            let edges = if matches!(rec.sense, kernel::structure::CliqueSense::ExactlyOne) {
+                4_usize
+            } else {
+                2_usize
+            };
+            adj_cap = adj_cap.saturating_add(edges);
+            bin_cap = bin_cap.saturating_add(edges);
+        } else if deg >= 3 {
+            adj_cap = adj_cap.saturating_add(deg.saturating_mul(6));
+        }
+    }
+    adj.reserve(adj_cap);
+    let mut bin_buf = bin_imps::BinImpBuffer::with_capacity(bin_cap);
     for rec in cliques.records() {
         let members = &rec.members;
         let sense = rec.sense;
@@ -269,49 +288,13 @@ pub(super) fn run(
             let trig_b = fix::literal_node_id(lit_b);
             adj.push((trig_a, trig_b ^ 1));
             adj.push((trig_b, trig_a ^ 1));
-            cover_index::push_unique_implication(
-                &mut implications,
-                &mut seen_imps,
-                kernel::structure::ImplicationEdge {
-                    trigger: cover_index::binary_lit_to_trail(lit_a),
-                    implied: cover_index::binary_lit_to_trail(fix::negated_literal(lit_b)),
-                    support: orig_id,
-                    validity: root_val,
-                },
-            );
-            cover_index::push_unique_implication(
-                &mut implications,
-                &mut seen_imps,
-                kernel::structure::ImplicationEdge {
-                    trigger: cover_index::binary_lit_to_trail(lit_b),
-                    implied: cover_index::binary_lit_to_trail(fix::negated_literal(lit_a)),
-                    support: orig_id,
-                    validity: root_val,
-                },
-            );
+            bin_buf.push(trig_a, trig_b ^ 1, orig_id);
+            bin_buf.push(trig_b, trig_a ^ 1, orig_id);
             if matches!(sense, kernel::structure::CliqueSense::ExactlyOne) {
                 adj.push((trig_a ^ 1, trig_b));
                 adj.push((trig_b ^ 1, trig_a));
-                cover_index::push_unique_implication(
-                    &mut implications,
-                    &mut seen_imps,
-                    kernel::structure::ImplicationEdge {
-                        trigger: cover_index::binary_lit_to_trail(fix::negated_literal(lit_a)),
-                        implied: cover_index::binary_lit_to_trail(lit_b),
-                        support: orig_id,
-                        validity: root_val,
-                    },
-                );
-                cover_index::push_unique_implication(
-                    &mut implications,
-                    &mut seen_imps,
-                    kernel::structure::ImplicationEdge {
-                        trigger: cover_index::binary_lit_to_trail(fix::negated_literal(lit_b)),
-                        implied: cover_index::binary_lit_to_trail(lit_a),
-                        support: orig_id,
-                        validity: root_val,
-                    },
-                );
+                bin_buf.push(trig_a ^ 1, trig_b, orig_id);
+                bin_buf.push(trig_b ^ 1, trig_a, orig_id);
             }
             continue;
         }
@@ -361,9 +344,10 @@ pub(super) fn run(
     }
 
     // 2-variable linear binary-binary and VUB/VLB implications for probing & Tarjan SCC.
+    let mut extra_imps = kernel::structure::ImplicationTable::new();
     let mut imp_ctx = extract::LinearImplicationCtx {
         adj: &mut adj,
-        implications: &mut implications,
+        implications: &mut extra_imps,
         seen_imps: &mut seen_imps,
         root_val,
     };
@@ -402,7 +386,7 @@ pub(super) fn run(
                         adj.push((trig, dst));
                         adj.push((dst ^ 1, trig ^ 1));
                         cover_index::push_unique_implication(
-                            &mut implications,
+                            &mut extra_imps,
                             &mut seen_imps,
                             kernel::structure::ImplicationEdge {
                                 trigger: trig_lit,
@@ -419,7 +403,7 @@ pub(super) fn run(
                         adj.push((trig, dst));
                         adj.push((dst ^ 1, trig ^ 1));
                         cover_index::push_unique_implication(
-                            &mut implications,
+                            &mut extra_imps,
                             &mut seen_imps,
                             kernel::structure::ImplicationEdge {
                                 trigger: trig_lit,
@@ -436,7 +420,7 @@ pub(super) fn run(
             } else {
                 extract::record_scalar_bound_implications(
                     ws,
-                    &mut implications,
+                    &mut extra_imps,
                     &mut seen_imps,
                     extract::ScalarBoundEdgeSpec {
                         trigger: trig_lit,
@@ -450,6 +434,8 @@ pub(super) fn run(
             }
         }
     }
+
+    bin_buf.flush_with_extra(lit_count, &extra_imps, &mut implications);
 
     let graph = scc::ImplicationGraph::from_edges(adj);
 

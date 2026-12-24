@@ -165,7 +165,14 @@ pub(super) fn merge_preserved_structure(
 
     let root_val = kernel::structure::global_validity();
     let cols = km.columns();
-    let merged_reps: BTreeSet<u32> = ws.xform.merges().map(|m| m.rep).collect();
+    let mut merged_reps = vec![false; ws.cols.boxes.len()];
+    let mut any_merged_rep = false;
+    for m in ws.xform.merges() {
+        if let Some(flag) = merged_reps.get_mut(m.rep as usize) {
+            *flag = true;
+            any_merged_rep = true;
+        }
+    }
 
     let mut seen_cliques: BTreeMap<
         (
@@ -185,21 +192,7 @@ pub(super) fn merge_preserved_structure(
         .map(|link| (link.target, link.clique_index))
         .collect();
 
-    let mut seen_imps: BTreeSet<ImplicationKey> = structure
-        .implications
-        .edges()
-        .iter()
-        .map(|edge| {
-            (
-                edge.trigger.column,
-                edge.trigger.side,
-                edge.trigger.value,
-                edge.implied.column,
-                edge.implied.side,
-                edge.implied.value,
-            )
-        })
-        .collect();
+    let mut seen_imps: Option<BTreeSet<ImplicationKey>> = None;
 
     let seed_ops = structure
         .cliques
@@ -227,9 +220,8 @@ pub(super) fn merge_preserved_structure(
             let mut mapped_members = Vec::with_capacity(rec.members.len());
             let mut all_dropped_falsified = true;
             for m in &rec.members {
-                let is_merged_rep = u32::try_from(m.column.slot())
-                    .ok()
-                    .is_some_and(|s| merged_reps.contains(&s));
+                let is_merged_rep =
+                    any_merged_rep && merged_reps.get(m.column.slot()).copied().unwrap_or(false);
                 if !is_merged_rep
                     && let Some(red_c) = orig_to_red.get(m.column.slot()).copied().flatten()
                     && cols.get(red_c.slot()).is_some_and(|c| c.binary)
@@ -294,9 +286,11 @@ pub(super) fn merge_preserved_structure(
                     return;
                 }
             }
-            if u32::try_from(link.target.slot())
-                .ok()
-                .is_some_and(|s| merged_reps.contains(&s))
+            if any_merged_rep
+                && merged_reps
+                    .get(link.target.slot())
+                    .copied()
+                    .unwrap_or(false)
             {
                 continue;
             }
@@ -318,24 +312,25 @@ pub(super) fn merge_preserved_structure(
             }
         }
 
-        let clique_supports: BTreeSet<problem::constraint::Id> = structure
-            .cliques
-            .records()
-            .iter()
-            .filter_map(|rec| rec.support)
-            .collect();
-        let mut vub_pairs: BTreeSet<(problem::column::Id, problem::column::Id)> = BTreeSet::new();
+        let mut clique_supports: Vec<bool> = Vec::new();
+        for rec in structure.cliques.records() {
+            if let Some(cid) = rec.support {
+                if cid.slot() >= clique_supports.len()
+                    && let Some(len) = cid.slot().checked_add(1)
+                {
+                    clique_supports.resize(len, false);
+                }
+                if let Some(flag) = clique_supports.get_mut(cid.slot()) {
+                    *flag = true;
+                }
+            }
+        }
+        let mut vub_pairs: Option<BTreeSet<(problem::column::Id, problem::column::Id)>> = None;
         for col_slot in 0..km.num_cols() {
             if col_slot.is_multiple_of(16) {
                 clock.record(clock::CounterFamily::Detection, 1);
                 if clock.is_frame_expired() {
                     return;
-                }
-            }
-            if let Ok(slot_u32) = u32::try_from(col_slot) {
-                let col_id = problem::column::Id::new(slot_u32);
-                for vub in structure.vubs.entries_of(col_id) {
-                    vub_pairs.insert((vub.variable, vub.binary));
                 }
             }
         }
@@ -347,12 +342,23 @@ pub(super) fn merge_preserved_structure(
                     return;
                 }
             }
-            if u32::try_from(edge.trigger.column.slot())
-                .ok()
-                .is_some_and(|s| merged_reps.contains(&s))
-                || u32::try_from(edge.implied.column.slot())
-                    .ok()
-                    .is_some_and(|s| merged_reps.contains(&s))
+            let red_support = edge
+                .support
+                .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied());
+            if red_support
+                .is_some_and(|rc| clique_supports.get(rc.slot()).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            if any_merged_rep
+                && (merged_reps
+                    .get(edge.trigger.column.slot())
+                    .copied()
+                    .unwrap_or(false)
+                    || merged_reps
+                        .get(edge.implied.column.slot())
+                        .copied()
+                        .unwrap_or(false))
             {
                 continue;
             }
@@ -376,18 +382,23 @@ pub(super) fn merge_preserved_structure(
             if !is_non_trivial_literal(cols, red_imp, edge.implied.side, edge.implied.value) {
                 continue;
             }
-            let red_support = edge
-                .support
-                .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied());
-            if red_support.is_some_and(|rc| clique_supports.contains(&rc)) {
-                continue;
-            }
             let imp_is_bin = cols.get(red_imp.slot()).is_some_and(|c| c.binary);
-            if !imp_is_bin
-                && matches!(edge.implied.side, domain::Side::Upper)
-                && vub_pairs.contains(&(red_imp, red_trig))
-            {
-                continue;
+            if !imp_is_bin && matches!(edge.implied.side, domain::Side::Upper) {
+                let pairs = vub_pairs.get_or_insert_with(|| {
+                    let mut set = BTreeSet::new();
+                    for col_slot in 0..km.num_cols() {
+                        if let Ok(slot_u32) = u32::try_from(col_slot) {
+                            let col_id = problem::column::Id::new(slot_u32);
+                            for vub in structure.vubs.entries_of(col_id) {
+                                set.insert((vub.variable, vub.binary));
+                            }
+                        }
+                    }
+                    set
+                });
+                if pairs.contains(&(red_imp, red_trig)) {
+                    continue;
+                }
             }
             let key = (
                 red_trig,
@@ -397,7 +408,8 @@ pub(super) fn merge_preserved_structure(
                 edge.implied.side,
                 edge.implied.value,
             );
-            if seen_imps.insert(key) {
+            let seen = seen_imps.get_or_insert_with(|| seed_seen_imps(&structure.implications));
+            if seen.insert(key) {
                 let _ = structure
                     .implications
                     .insert(kernel::structure::ImplicationEdge {
@@ -424,7 +436,11 @@ pub(super) fn merge_preserved_structure(
             return;
         }
         if !matches!(obs.verdict, record::ProbeVerdict::Feasible)
-            || merged_reps.contains(&obs.column)
+            || (any_merged_rep
+                && merged_reps
+                    .get(obs.column as usize)
+                    .copied()
+                    .unwrap_or(false))
         {
             continue;
         }
@@ -449,7 +465,7 @@ pub(super) fn merge_preserved_structure(
                     return;
                 }
             }
-            if merged_reps.contains(&imp_col) {
+            if any_merged_rep && merged_reps.get(imp_col as usize).copied().unwrap_or(false) {
                 continue;
             }
             let Some(red_imp) = orig_to_red.get(imp_col as usize).copied().flatten() else {
@@ -459,7 +475,8 @@ pub(super) fn merge_preserved_structure(
                 continue;
             }
             let key = (red_trig, trigger.side, trigger.value, red_imp, side, value);
-            if seen_imps.insert(key) {
+            let seen = seen_imps.get_or_insert_with(|| seed_seen_imps(&structure.implications));
+            if seen.insert(key) {
                 let _ = structure
                     .implications
                     .insert(kernel::structure::ImplicationEdge {
@@ -471,6 +488,23 @@ pub(super) fn merge_preserved_structure(
             }
         }
     }
+}
+
+fn seed_seen_imps(table: &kernel::structure::ImplicationTable) -> BTreeSet<ImplicationKey> {
+    table
+        .edges()
+        .iter()
+        .map(|edge| {
+            (
+                edge.trigger.column,
+                edge.trigger.side,
+                edge.trigger.value,
+                edge.implied.column,
+                edge.implied.side,
+                edge.implied.value,
+            )
+        })
+        .collect()
 }
 
 fn is_non_trivial_literal(

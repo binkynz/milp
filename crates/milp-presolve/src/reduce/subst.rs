@@ -12,7 +12,6 @@ pub(crate) mod fold;
 
 use milp_core::{clock, domain, problem};
 
-use super as reduce;
 use super::super::{math, record, working};
 
 pub(crate) const MAX_SUBSTITUTE_FILL: i128 = 12;
@@ -120,7 +119,13 @@ impl LiveDegreeMemo {
         }
     }
 
-    pub(crate) fn degree(&mut self, ws: &working::Working, idx: usize, slot: u32) -> usize {
+    pub(crate) fn degree_with_edits(
+        &mut self,
+        ws: &working::Working,
+        row_edits: &edit::RowEdits,
+        idx: usize,
+        slot: u32,
+    ) -> usize {
         if self.stamp.is_empty() {
             self.populate_all(ws, idx.saturating_add(1));
         }
@@ -129,7 +134,7 @@ impl LiveDegreeMemo {
         {
             return deg;
         }
-        let deg = live_degree(ws, idx, slot);
+        let deg = live_degree_with_edits(ws, row_edits, idx, slot);
         if idx >= self.stamp.len() {
             let new_len = ws.cols.boxes.len().max(idx.saturating_add(1));
             self.stamp.resize(new_len, 0);
@@ -144,13 +149,22 @@ impl LiveDegreeMemo {
 }
 
 pub(crate) fn live_degree(ws: &working::Working, idx: usize, slot: u32) -> usize {
+    live_degree_with_edits(ws, &edit::RowEdits::rebuilding(), idx, slot)
+}
+
+pub(crate) fn live_degree_with_edits(
+    ws: &working::Working,
+    row_edits: &edit::RowEdits,
+    idx: usize,
+    slot: u32,
+) -> usize {
     ws.inc.row_inc.get(idx).map_or(0, |v| {
         v.iter()
             .filter(|&&r| {
                 ws.form
                     .rows
                     .get(r)
-                    .is_some_and(|rw| rw.live && reduce::row_coeff(&rw.terms, slot) != 0)
+                    .is_some_and(|rw| rw.live && row_edits.coeff(r, &rw.terms, slot) != 0)
             })
             .count()
     })
@@ -488,10 +502,11 @@ mod tests {
         assert!(ws.retire_row(3));
 
         let mut memo = super::LiveDegreeMemo::new();
+        let no_edits = super::edit::RowEdits::rebuilding();
         // First lookup triggers populate_all; clean column x2 remains stamped and cached.
-        assert_eq!(memo.degree(&ws, x2.slot(), s2), 1);
+        assert_eq!(memo.degree_with_edits(&ws, &no_edits, x2.slot(), s2), 1);
         assert_eq!(memo.stamp.get(x2.slot()).copied(), Some(memo.cur));
-        assert_eq!(memo.degree(&ws, x2.slot(), s2), 1);
+        assert_eq!(memo.degree_with_edits(&ws, &no_edits, x2.slot(), s2), 1);
 
         // Columns in unsorted r1 (x0, x1) and duplicate r2 (x3, x4) have stamps invalidated
         // yet degree() falls back to exact live_degree.
@@ -507,13 +522,13 @@ mod tests {
                 "col {idx} in messy row must have stamp invalidated"
             );
             assert_eq!(
-                memo.degree(&ws, idx, slot),
+                memo.degree_with_edits(&ws, &no_edits, idx, slot),
                 super::live_degree(&ws, idx, slot),
                 "col {idx} degree mismatch"
             );
         }
         // Sorted duplicate r2 must count x4 once (1, not 2) and keep x3 exact (2).
-        assert_eq!(memo.degree(&ws, x3.slot(), s3), 2);
-        assert_eq!(memo.degree(&ws, x4.slot(), s4), 1);
+        assert_eq!(memo.degree_with_edits(&ws, &no_edits, x3.slot(), s3), 2);
+        assert_eq!(memo.degree_with_edits(&ws, &no_edits, x4.slot(), s4), 1);
     }
 }

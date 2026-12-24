@@ -92,6 +92,13 @@ pub(crate) fn pivot_implied_free_sides_from_rest_span(
     (lo_ok, hi_ok)
 }
 
+/// Workspace view for incident implied-free witness checks.
+pub(crate) struct WitnessView<'a> {
+    pub(crate) ws: &'a working::Working,
+    pub(crate) row_spans: &'a mut reduce::spans::SpanCache,
+    pub(crate) row_edits: &'a reduce::subst::edit::RowEdits,
+}
+
 pub(crate) fn has_incident_witnesses(
     ws: &working::Working,
     pivot_row_idx: usize,
@@ -101,6 +108,31 @@ pub(crate) fn has_incident_witnesses(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
+    let empty_edits = reduce::subst::edit::RowEdits::rebuilding();
+    has_incident_witnesses_with_edits(
+        &mut WitnessView {
+            ws,
+            row_spans,
+            row_edits: &empty_edits,
+        },
+        pivot_row_idx,
+        col_slot,
+        init_sides,
+        cancel,
+        clock,
+    )
+}
+
+pub(crate) fn has_incident_witnesses_with_edits(
+    view: &mut WitnessView<'_>,
+    pivot_row_idx: usize,
+    col_slot: u32,
+    init_sides: (bool, bool),
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let ws = view.ws;
+    let row_edits = view.row_edits;
     if init_sides.0 && init_sides.1 {
         return true;
     }
@@ -135,7 +167,7 @@ pub(crate) fn has_incident_witnesses(
             }
             continue;
         }
-        let coeff = reduce::row_coeff(&row.terms, col_slot);
+        let coeff = row_edits.coeff(w_idx, &row.terms, col_slot);
         if coeff == 0 {
             if pos.is_multiple_of(8) {
                 clock.record(clock::CounterFamily::Detection, 1);
@@ -145,9 +177,11 @@ pub(crate) fn has_incident_witnesses(
 
         // Each single witness row must close all missing sides alongside the pivot row's own
         // implied sides (`init_sides`), without combining one side from row A and one from row B.
+        let pending = row_edits.pending_of(w_idx);
         let (mut lo_ok, mut hi_ok) = init_sides;
-        let rest_opt = row_spans
-            .span(ws, w_idx, clock)
+        let rest_opt = view
+            .row_spans
+            .span_with_pending(ws, w_idx, pending, clock)
             .and_then(|span| span.without_term(coeff, bounds, open));
         if let Some(rest_span) = rest_opt {
             if !lo_ok
@@ -173,11 +207,19 @@ pub(crate) fn has_incident_witnesses(
                 hi_ok = true;
             }
         } else {
-            let scan_wu = u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1);
+            let scan_wu = u64::try_from(
+                row.terms
+                    .len()
+                    .saturating_add(pending.len())
+                    .div_ceil(8)
+                    .max(1),
+            )
+            .unwrap_or(1);
             if !lo_ok {
                 clock.record(clock::CounterFamily::Detection, scan_wu);
-                if row_implies_column_side(
+                if row_implies_column_side_with_pending(
                     row,
+                    pending,
                     col_slot,
                     domain::Side::Lower,
                     bounds.lower(),
@@ -189,8 +231,9 @@ pub(crate) fn has_incident_witnesses(
             }
             if !hi_ok {
                 clock.record(clock::CounterFamily::Detection, scan_wu);
-                if row_implies_column_side(
+                if row_implies_column_side_with_pending(
                     row,
+                    pending,
                     col_slot,
                     domain::Side::Upper,
                     bounds.upper(),
@@ -287,6 +330,18 @@ fn row_implies_column_side(
     boxes: &[domain::Bounds],
     opens: &[math::Open],
 ) -> bool {
+    row_implies_column_side_with_pending(row, &[], col_slot, side, bound, boxes, opens)
+}
+
+fn row_implies_column_side_with_pending(
+    row: &working::WorkingRow,
+    pending: &[(u32, i64)],
+    col_slot: u32,
+    side: domain::Side,
+    bound: i64,
+    boxes: &[domain::Bounds],
+    opens: &[math::Open],
+) -> bool {
     if !row.live || row.guard != working::Guard::Open || row.shadow_of_indicator.is_some() {
         return false;
     }
@@ -296,7 +351,7 @@ fn row_implies_column_side(
     let mut open_min = 0_usize;
     let mut open_max = 0_usize;
 
-    for &(slot, coeff) in &row.terms {
+    for &(slot, coeff) in row.terms.iter().chain(pending.iter()) {
         if slot == col_slot {
             if target_coeff.is_some() || coeff == 0 {
                 return false;

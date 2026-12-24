@@ -291,16 +291,6 @@ pub(super) fn clique_cover_gap(
     if rejected { None } else { Some(missing) }
 }
 
-pub(super) fn binary_lit_to_trail(lit: kernel::structure::BinaryLiteral) -> kernel::trail::Literal {
-    kernel::trail::Literal::from_indicator(
-        lit.column,
-        match lit.polarity {
-            kernel::structure::BinaryPolarity::One => problem::constraint::ActiveOn::One,
-            kernel::structure::BinaryPolarity::Zero => problem::constraint::ActiveOn::Zero,
-        },
-    )
-}
-
 pub(super) fn push_unique_implication(
     implications: &mut kernel::structure::ImplicationTable,
     seen: &mut BTreeSet<(u32, domain::Side, i64, u32, domain::Side, i64)>,

@@ -314,12 +314,3 @@ pub(super) const fn literal_node_id(lit: kernel::structure::BinaryLiteral) -> u3
         kernel::structure::BinaryPolarity::Zero => base | 1,
     }
 }
-
-pub(super) const fn negated_literal(
-    lit: kernel::structure::BinaryLiteral,
-) -> kernel::structure::BinaryLiteral {
-    kernel::structure::BinaryLiteral {
-        column: lit.column,
-        polarity: lit.polarity.negated(),
-    }
-}

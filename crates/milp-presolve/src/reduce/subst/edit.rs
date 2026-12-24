@@ -43,9 +43,15 @@ pub(crate) struct RowEdits {
     /// One state per row, or empty when every row is rebuilt.
     states: Vec<RowState>,
     holed: Vec<usize>,
+    /// One-based index into `pending` per row (`0` = no deferred insertions).
+    pending_slot: Vec<usize>,
+    /// Sorted deferred fresh insertions per row, disjoint from `row.terms`.
+    pending: Vec<Vec<(u32, i64)>>,
     /// Rows rewritten since the log was last cleared, the pivot row last.
     pub(crate) rewrites: Vec<RowRewrite>,
 }
+
+const MAX_PENDING_PER_ROW: usize = 512;
 
 impl RowEdits {
     /// Rebuilds every row, leaving no holes to compact.
@@ -53,6 +59,8 @@ impl RowEdits {
         Self {
             states: Vec::new(),
             holed: Vec::new(),
+            pending_slot: Vec::new(),
+            pending: Vec::new(),
             rewrites: Vec::new(),
         }
     }
@@ -61,8 +69,67 @@ impl RowEdits {
     pub(crate) fn in_place(num_rows: usize) -> Self {
         Self {
             states: vec![RowState::Unchecked; num_rows],
+            pending_slot: vec![0; num_rows],
             ..Self::rebuilding()
         }
+    }
+
+    /// Deferred sorted insertions awaiting compaction on row `r_idx`.
+    pub(crate) fn pending_of(&self, r_idx: usize) -> &[(u32, i64)] {
+        let Some(at) = self
+            .pending_slot
+            .get(r_idx)
+            .copied()
+            .and_then(|v| v.checked_sub(1))
+        else {
+            return &[];
+        };
+        self.pending.get(at).map_or(&[], Vec::as_slice)
+    }
+
+    /// Coefficient of `slot` in sorted row `r_idx`, checking both `terms` and deferred insertions.
+    pub(crate) fn coeff(&self, r_idx: usize, terms: &[(u32, i64)], slot: u32) -> i64 {
+        if let Ok(at) = terms.binary_search_by_key(&slot, |&(s, _)| s) {
+            return terms.get(at).map_or(0, |&(_, c)| c);
+        }
+        let pending = self.pending_of(r_idx);
+        if pending.is_empty() {
+            return 0;
+        }
+        pending
+            .binary_search_by_key(&slot, |&(s, _)| s)
+            .ok()
+            .and_then(|at| pending.get(at).map(|&(_, c)| c))
+            .unwrap_or(0)
+    }
+
+    /// Ensures row `r_idx` owns a pending buffer and returns a mutable reference to it.
+    fn pending_mut(&mut self, r_idx: usize) -> Option<&mut Vec<(u32, i64)>> {
+        if r_idx >= self.pending_slot.len() {
+            return None;
+        }
+        let slot = self.pending_slot.get_mut(r_idx)?;
+        if *slot == 0 {
+            self.pending.push(Vec::new());
+            *slot = self.pending.len();
+        }
+        let idx = slot.checked_sub(1)?;
+        self.pending.get_mut(idx)
+    }
+
+    /// Takes ownership of row `r_idx`'s deferred insertions, leaving its buffer empty.
+    fn take_pending(&mut self, r_idx: usize) -> Vec<(u32, i64)> {
+        let Some(at) = self
+            .pending_slot
+            .get(r_idx)
+            .copied()
+            .and_then(|v| v.checked_sub(1))
+        else {
+            return Vec::new();
+        };
+        self.pending
+            .get_mut(at)
+            .map_or_else(Vec::new, std::mem::take)
     }
 
     /// Whether to substitute a formula of `formula_len` terms into row `r_idx` by binary search:
@@ -91,14 +158,21 @@ impl RowEdits {
         *state != RowState::Unsorted
     }
 
-    /// Plans `terms - a_pivot * x_pivot + scale * formula` for a searchable row.
-    pub(super) fn plan(
+    /// Plans `terms - a_pivot * x_pivot + scale * formula` for a searchable row, seeing
+    /// any deferred insertions on `r_idx`.
+    pub(super) fn plan_for_row(
+        &self,
+        r_idx: usize,
         terms: &[(u32, i64)],
         (pivot, a_pivot): (u32, i64),
         formula_terms: &[(u32, i64)],
         scale: i128,
     ) -> EditPlan {
-        let rebuild_cost = terms.len().saturating_add(formula_terms.len());
+        let pending = self.pending_of(r_idx);
+        let rebuild_cost = terms
+            .len()
+            .saturating_add(pending.len())
+            .saturating_add(formula_terms.len());
         if !formula_terms.is_sorted_by(|a, b| a.0 < b.0) {
             return EditPlan::Rebuild;
         }
@@ -108,15 +182,18 @@ impl RowEdits {
             old: a_pivot,
             new: 0,
         });
-        // An insertion moves half the row on average.
+        // Deferred fresh insertions land in the small sorted `pending` buffer, not `terms`.
+        let pending_cost = search_steps(pending.len()).saturating_add(pending.len() / 2);
         let mut cost = search_cost(terms.len(), formula_terms.len());
         for &(slot, coeff) in formula_terms {
-            let old = match terms.binary_search_by_key(&slot, |&(s, _)| s) {
-                Ok(at) => terms.get(at).map_or(0, |&(_, c)| c),
-                Err(_) => {
-                    cost = cost.saturating_add(terms.len() / 2);
-                    0
-                }
+            let old = if let Ok(at) = terms.binary_search_by_key(&slot, |&(s, _)| s) {
+                terms.get(at).map_or(0, |&(_, c)| c)
+            } else if let Ok(at) = pending.binary_search_by_key(&slot, |&(s, _)| s) {
+                cost = cost.saturating_add(search_steps(pending.len()));
+                pending.get(at).map_or(0, |&(_, c)| c)
+            } else {
+                cost = cost.saturating_add(pending_cost);
+                0
             };
             let Some(new) = i128::from(coeff)
                 .checked_mul(scale)
@@ -137,7 +214,7 @@ impl RowEdits {
         EditPlan::Edit(edits)
     }
 
-    /// Applies planned `edits` to row `r_idx` and logs the rewrite.
+    /// Applies planned `edits` to row `r_idx`, deferring fresh insertions, and logs the rewrite.
     pub(super) fn apply(
         &mut self,
         ws: &mut working::Working,
@@ -145,9 +222,20 @@ impl RowEdits {
         edits: Vec<working::edit::TermEdit>,
         clock: &mut clock::DetClock,
     ) {
-        let outcome = ws.edit_row_terms(r_idx, &edits);
+        let mut scratch = self.take_pending(r_idx);
+        let outcome = ws.edit_row_terms_deferred(r_idx, &edits, &mut scratch);
+        let pending_len = scratch.len();
+        if pending_len > 0 {
+            if let Some(buf) = self.pending_mut(r_idx) {
+                *buf = scratch;
+            } else {
+                // Defensive fallback so buffered terms are never dropped if metadata drifts.
+                ws.merge_row_pending(r_idx, &scratch);
+            }
+        }
         record_eighths(clock, outcome.moved);
-        if outcome.holes > 0
+        let dirty = outcome.holes > 0 || pending_len > 0;
+        if dirty
             && let Some(state) = self.states.get_mut(r_idx)
             && *state != RowState::Holed
         {
@@ -158,10 +246,21 @@ impl RowEdits {
             row: r_idx,
             edits: Some(edits),
         });
+        let terms_len = ws.form.rows.get(r_idx).map_or(0, |r| r.terms.len());
+        if pending_len >= MAX_PENDING_PER_ROW
+            || (pending_len > 0 && pending_len.saturating_mul(8) >= terms_len)
+        {
+            self.compact_row(ws, r_idx, clock);
+        }
     }
 
-    /// Logs a row rebuilt from its old terms, which drops its holes.
-    pub(super) fn log_rebuilt(&mut self, r_idx: usize) {
+    /// Clears deferred insertions before a rebuild (updating `live_nnz`) and marks `r_idx`
+    /// unchecked.
+    pub(super) fn log_rebuilt(&mut self, ws: &mut working::Working, r_idx: usize) {
+        let dropped = self.take_pending(r_idx).len();
+        if dropped > 0 {
+            ws.uncount_live_pending(r_idx, dropped);
+        }
         if let Some(state) = self.states.get_mut(r_idx) {
             *state = RowState::Unchecked;
         }
@@ -176,13 +275,21 @@ impl RowEdits {
         });
     }
 
-    /// Drops the holes of row `r_idx`, if any.
+    /// Drops holes and merges any deferred insertions into row `r_idx`.
     pub(crate) fn compact_row(
         &mut self,
         ws: &mut working::Working,
         r_idx: usize,
         clock: &mut clock::DetClock,
     ) {
+        let pending = self.take_pending(r_idx);
+        if !pending.is_empty() {
+            if let Some(state) = self.states.get_mut(r_idx) {
+                *state = RowState::Sorted;
+            }
+            record_eighths(clock, ws.merge_row_pending(r_idx, &pending));
+            return;
+        }
         if let Some(state) = self.states.get_mut(r_idx)
             && *state == RowState::Holed
         {
@@ -191,7 +298,7 @@ impl RowEdits {
         }
     }
 
-    /// Drops every remaining hole.
+    /// Drops every remaining hole and flushes every remaining deferred insertion buffer.
     pub(crate) fn compact(&mut self, ws: &mut working::Working, clock: &mut clock::DetClock) {
         for r_idx in std::mem::take(&mut self.holed) {
             self.compact_row(ws, r_idx, clock);
@@ -291,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn new_column_takes_the_place_of_the_pivot_on_either_side() {
+    fn new_column_takes_the_place_of_the_pivot_after_compaction() {
         for (new, expected) in [(1_u32, 1_usize), (255, 127)] {
             let mut ws = workspace(256, &[vec![(200, 1)], long_row(128)]);
             let mut row_edits = super::RowEdits::in_place(ws.form.rows.len());
@@ -307,7 +414,17 @@ mod tests {
 
             let rewrite = row_edits.rewrites.first().expect("rewrite");
             assert!(rewrite.edits.is_some(), "edited in place");
-            assert!(row_edits.holed.is_empty());
+            assert_eq!(row_edits.pending_of(1), &[(new, 3)]);
+            assert_eq!(ws.total_live_nnz(), nnz);
+            assert_eq!(
+                row_edits.coeff(1, &ws.form.rows.get(1).expect("row").terms, new),
+                3
+            );
+            assert_eq!(
+                row_edits.coeff(1, &ws.form.rows.get(1).expect("row").terms, 200),
+                0
+            );
+            row_edits.compact(&mut ws, &mut test_clock());
             let row = ws.form.rows.get(1).expect("row");
             assert_eq!(row.terms.len(), 128);
             assert!(row.terms.is_sorted_by(|a, b| a.0 < b.0));
@@ -318,6 +435,94 @@ mod tests {
             );
             assert_eq!(ws.total_live_nnz(), nnz - 1);
         }
+    }
+
+    #[test]
+    fn deferred_insertions_charge_sublinearly_and_handle_update_cancel_and_refill() {
+        let len = 4_096;
+        let mut pivots: Vec<Vec<(usize, i64)>> = (0..16).map(|i| vec![(2 * i, 1)]).collect();
+        pivots.push(long_row(len));
+        let target = pivots.len() - 1;
+        let mut ws = workspace(2 * len + 16, &pivots);
+        let mut row_edits = super::RowEdits::in_place(ws.form.rows.len());
+        let mut clk = test_clock();
+        let before = clk.spent_sub_ticks();
+        let base_nnz = ws.total_live_nnz();
+
+        for i in 0..16_u32 {
+            let new_col = u32::try_from(2 * len).expect("new") - 1 - 2 * i;
+            let f = formula(2 * i, &[(new_col, 2)]);
+            assert!(substitute(
+                &mut ws,
+                i as usize,
+                &f,
+                &mut row_edits,
+                &mut clk
+            ));
+        }
+        // Update a pending term, cancel another pending term, and refill a zeroed hole.
+        let p_update = u32::try_from(2 * len - 1).expect("u");
+        let p_cancel = u32::try_from(2 * len - 3).expect("c");
+        row_edits.apply(
+            &mut ws,
+            target,
+            vec![
+                crate::working::edit::TermEdit {
+                    slot: p_update,
+                    old: 2,
+                    new: 5,
+                },
+                crate::working::edit::TermEdit {
+                    slot: p_cancel,
+                    old: 2,
+                    new: 0,
+                },
+                crate::working::edit::TermEdit {
+                    slot: 0,
+                    old: 0,
+                    new: 7,
+                },
+            ],
+            &mut clk,
+        );
+        // 16 pivot rows retired (-16) plus 15 active pending insertions (+15).
+        assert_eq!(ws.total_live_nnz(), base_nnz - 1);
+        assert_eq!(
+            row_edits.coeff(
+                target,
+                &ws.form.rows.get(target).expect("row").terms,
+                p_update
+            ),
+            5
+        );
+        assert_eq!(
+            row_edits.coeff(
+                target,
+                &ws.form.rows.get(target).expect("row").terms,
+                p_cancel
+            ),
+            0
+        );
+        assert_eq!(
+            row_edits.coeff(target, &ws.form.rows.get(target).expect("row").terms, 0),
+            7
+        );
+        row_edits.compact(&mut ws, &mut clk);
+        let row = ws.form.rows.get(target).expect("row");
+        assert_eq!(row.terms.len(), len - 15 + 15);
+        assert!(row.terms.is_sorted_by(|a, b| a.0 < b.0));
+        assert!(row.terms.iter().all(|&(_, c)| c != 0));
+        assert_eq!(ws.total_live_nnz(), base_nnz - 16);
+        assert!(row_edits.pending_of(target).is_empty());
+
+        let total = clk.spent_sub_ticks() - before;
+        let mut eager = test_clock();
+        super::record_eighths(&mut eager, 16 * len);
+        assert!(
+            total < eager.spent_sub_ticks(),
+            "deferred batching must cost less than 16 full-row shifts ({total} vs {})",
+            eager.spent_sub_ticks()
+        );
     }
 
     #[test]

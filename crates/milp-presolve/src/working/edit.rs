@@ -11,7 +11,7 @@ pub(crate) struct TermEdit {
     pub(crate) new: i64,
 }
 
-/// Bookkeeping of one [`working::Working::edit_row_terms`] call.
+/// Bookkeeping of one [`working::Working::edit_row_terms_deferred`] call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EditOutcome {
     /// Terms shifted to keep the row sorted.
@@ -21,76 +21,139 @@ pub(crate) struct EditOutcome {
 }
 
 impl working::Working {
-    /// Sets the coefficients in `edits` on strictly sorted row `r_idx`, keeping it strictly sorted
-    /// and `row_inc` covering.
+    /// Sets the coefficients in `edits` on strictly sorted row `r_idx`, updating existing slots
+    /// (including zero holes) in place and buffering brand-new columns in sorted `pending`.
     ///
-    /// Zeroed terms stay as zero coefficients until [`Self::drop_zero_terms`], except that a new
-    /// column takes the place of one, so only the terms between the two positions move.
-    pub(crate) fn edit_row_terms(&mut self, r_idx: usize, edits: &[TermEdit]) -> EditOutcome {
+    /// Keeps `row.terms` and `pending` strictly sorted and disjoint on all slots, while keeping
+    /// `row_inc` covering and `live_nnz` exact.
+    pub(crate) fn edit_row_terms_deferred(
+        &mut self,
+        r_idx: usize,
+        edits: &[TermEdit],
+        pending: &mut Vec<(u32, i64)>,
+    ) -> EditOutcome {
         let mut outcome = EditOutcome::default();
         let Some(row) = self.form.rows.get_mut(r_idx) else {
             return outcome;
         };
         let terms = &mut row.terms;
-        let old_len = terms.len();
-        let mut holes: Vec<u32> = Vec::new();
-        let mut fresh: Vec<TermEdit> = Vec::new();
+        let old_pending = pending.len();
+        let mut inserted_slots: Vec<u32> = Vec::new();
         for &edit in edits {
-            match terms.binary_search_by_key(&edit.slot, |&(s, _)| s) {
+            if let Ok(at) = terms.binary_search_by_key(&edit.slot, |&(s, _)| s) {
+                if let Some(term) = terms.get_mut(at) {
+                    term.1 = edit.new;
+                }
+                if edit.new == 0 {
+                    outcome.holes = outcome.holes.saturating_add(1);
+                }
+                continue;
+            }
+            match pending.binary_search_by_key(&edit.slot, |&(s, _)| s) {
                 Ok(at) => {
-                    if let Some(term) = terms.get_mut(at) {
+                    if edit.new == 0 {
+                        outcome.moved = outcome
+                            .moved
+                            .saturating_add(pending.len().saturating_sub(at));
+                        pending.remove(at);
+                    } else if let Some(term) = pending.get_mut(at) {
                         term.1 = edit.new;
                     }
-                    if edit.new == 0 {
-                        holes.push(edit.slot);
-                    }
                 }
-                Err(_) if edit.new != 0 => fresh.push(edit),
+                Err(at) if edit.new != 0 => {
+                    outcome.moved = outcome
+                        .moved
+                        .saturating_add(pending.len().saturating_sub(at));
+                    pending.insert(at, (edit.slot, edit.new));
+                    inserted_slots.push(edit.slot);
+                }
                 Err(_) => {}
             }
         }
-        for edit in &fresh {
-            let at = terms.partition_point(|&(s, _)| s < edit.slot);
-            let hole = holes
-                .pop()
-                .and_then(|slot| terms.binary_search_by_key(&slot, |&(s, _)| s).ok());
-            let Some(hole) = hole else {
-                outcome.moved = outcome.moved.saturating_add(terms.len().saturating_sub(at));
-                terms.insert(at, (edit.slot, edit.new));
-                continue;
-            };
-            let (span, target) = if hole < at {
-                let span = terms.get_mut(hole..at);
-                (span.map(|s| (s, true)), at.saturating_sub(1))
-            } else {
-                let span = terms.get_mut(at..=hole);
-                (span.map(|s| (s, false)), at)
-            };
-            if let Some((span, left)) = span {
-                outcome.moved = outcome.moved.saturating_add(span.len());
-                if left {
-                    span.rotate_left(1);
-                } else {
-                    span.rotate_right(1);
-                }
-            }
-            if let Some(term) = terms.get_mut(target) {
-                *term = (edit.slot, edit.new);
-            }
-        }
-        outcome.holes = holes.len();
         if row.live {
-            self.form.live_nnz = self
-                .form
-                .live_nnz
-                .saturating_add(terms.len().saturating_sub(old_len));
+            if pending.len() >= old_pending {
+                self.form.live_nnz = self
+                    .form
+                    .live_nnz
+                    .saturating_add(pending.len().saturating_sub(old_pending));
+            } else {
+                self.form.live_nnz = self
+                    .form
+                    .live_nnz
+                    .saturating_sub(old_pending.saturating_sub(pending.len()));
+            }
         }
-        for edit in &fresh {
-            rows::insert_row_inc(&mut self.inc.row_inc, edit.slot, r_idx);
+        for slot in inserted_slots {
+            rows::insert_row_inc(&mut self.inc.row_inc, slot, r_idx);
         }
         self.mark_row_dirty(r_idx);
 
         outcome
+    }
+
+    /// Merges sorted non-zero `pending` terms into strictly sorted row `r_idx` while dropping
+    /// zero coefficients, returning the total terms visited.
+    ///
+    /// Expects `pending` and `row.terms` to be disjoint on all slots and `live_nnz` to already
+    /// include `pending.len()` when the row is live.
+    pub(crate) fn merge_row_pending(&mut self, r_idx: usize, pending: &[(u32, i64)]) -> usize {
+        let Some(row) = self.form.rows.get_mut(r_idx) else {
+            return 0;
+        };
+        let old_terms = std::mem::take(&mut row.terms);
+        let old_len = old_terms.len();
+        let mut merged = Vec::with_capacity(old_len.saturating_add(pending.len()));
+        let mut i = 0_usize;
+        let mut j = 0_usize;
+        let mut dropped_zeros = 0_usize;
+        while i < old_len || j < pending.len() {
+            match (old_terms.get(i), pending.get(j)) {
+                (Some(&(rs, rc)), Some(&(ps, pc))) => {
+                    if rs <= ps {
+                        if rc == 0 {
+                            dropped_zeros = dropped_zeros.saturating_add(1);
+                        } else {
+                            merged.push((rs, rc));
+                        }
+                        i = i.saturating_add(1);
+                    } else {
+                        if pc != 0 {
+                            merged.push((ps, pc));
+                        }
+                        j = j.saturating_add(1);
+                    }
+                }
+                (Some(&(rs, rc)), None) => {
+                    if rc == 0 {
+                        dropped_zeros = dropped_zeros.saturating_add(1);
+                    } else {
+                        merged.push((rs, rc));
+                    }
+                    i = i.saturating_add(1);
+                }
+                (None, Some(&(ps, pc))) => {
+                    if pc != 0 {
+                        merged.push((ps, pc));
+                    }
+                    j = j.saturating_add(1);
+                }
+                (None, None) => break,
+            }
+        }
+        if row.live {
+            self.form.live_nnz = self.form.live_nnz.saturating_sub(dropped_zeros);
+        }
+        row.terms = merged;
+
+        old_len.saturating_add(pending.len())
+    }
+
+    /// Subtracts `count` from `live_nnz` when row `r_idx` is live (used before rebuilding a row
+    /// whose deferred pending terms were already counted).
+    pub(crate) fn uncount_live_pending(&mut self, r_idx: usize, count: usize) {
+        if self.form.rows.get(r_idx).is_some_and(|r| r.live) {
+            self.form.live_nnz = self.form.live_nnz.saturating_sub(count);
+        }
     }
 
     /// Removes zero coefficients from row `r_idx`, returning the number of terms scanned.

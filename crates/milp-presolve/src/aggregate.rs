@@ -130,10 +130,10 @@ fn sweep_equalities(
 
         let Some(choice) = pivot::select_pivot_candidate_with_policy(
             ws,
-            r_idx,
+            (r_idx, lo),
             &row_ref.terms,
-            lo,
             &mut ctx,
+            row_edits,
             cancel,
             clock,
         ) else {
@@ -602,11 +602,12 @@ mod tests {
         let mut clk = test_clock();
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         let mut memo = crate::reduce::subst::LiveDegreeMemo::new();
+        let no_edits = crate::reduce::subst::edit::RowEdits::rebuilding();
         let n = ws.cols.boxes.len();
         for idx in 0..n {
             let slot = u32::try_from(idx).expect("slot");
             assert_eq!(
-                memo.degree(&ws, idx, slot),
+                memo.degree_with_edits(&ws, &no_edits, idx, slot),
                 crate::reduce::subst::live_degree(&ws, idx, slot)
             );
         }
@@ -636,7 +637,7 @@ mod tests {
         for idx in 0..n {
             let slot = u32::try_from(idx).expect("slot");
             assert_eq!(
-                memo.degree(&ws, idx, slot),
+                memo.degree_with_edits(&ws, &no_edits, idx, slot),
                 crate::reduce::subst::live_degree(&ws, idx, slot),
                 "parity mismatch after r0 subst for col {idx}"
             );
@@ -666,7 +667,7 @@ mod tests {
         for idx in 0..n {
             let slot = u32::try_from(idx).expect("slot");
             assert_eq!(
-                memo.degree(&ws, idx, slot),
+                memo.degree_with_edits(&ws, &no_edits, idx, slot),
                 crate::reduce::subst::live_degree(&ws, idx, slot),
                 "parity mismatch after r4 subst for col {idx}"
             );

@@ -122,10 +122,10 @@ fn objective_divisible(ws: &working::Working, slot: u32, denom: i64) -> bool {
 
 pub(super) fn select_pivot_candidate_with_policy(
     ws: &working::Working,
-    pivot_row_idx: usize,
+    (pivot_row_idx, rhs_eq): (usize, i128),
     terms: &[(u32, i64)],
-    rhs_eq: i128,
     ctx: &mut super::RoundSweepCtx<'_>,
+    row_edits: &reduce::subst::edit::RowEdits,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<super::RoundPivotChoice> {
@@ -223,7 +223,7 @@ pub(super) fn select_pivot_candidate_with_policy(
             clock::CounterFamily::Detection,
             u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
         );
-        let deg = ctx.degrees.degree(ws, idx, slot);
+        let deg = ctx.degrees.degree_with_edits(ws, row_edits, idx, slot);
         if deg == 0 {
             continue;
         }
@@ -264,12 +264,15 @@ pub(super) fn select_pivot_candidate_with_policy(
                     )
                 });
             if ((lo_piv && hi_piv)
-                || reduce::witness::has_incident_witnesses(
-                    ws,
+                || reduce::witness::has_incident_witnesses_with_edits(
+                    &mut reduce::witness::WitnessView {
+                        ws,
+                        row_spans: ctx.row_spans,
+                        row_edits,
+                    },
                     pivot_row_idx,
                     slot,
                     (lo_piv, hi_piv),
-                    ctx.row_spans,
                     cancel,
                     clock,
                 ))

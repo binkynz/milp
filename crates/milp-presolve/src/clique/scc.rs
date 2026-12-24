@@ -1,7 +1,5 @@
 //! Implication graph Tarjan SCC detection and binary equivalence collapse.
 
-use std::collections::BTreeMap;
-
 use milp_core::{clock, problem, space};
 use milp_model::kernel;
 
@@ -29,7 +27,7 @@ pub(crate) fn harvest_implication_scc(
     }
 
     let root_val = kernel::structure::global_validity();
-    let mut adj: Vec<(u32, u32)> = Vec::new();
+    let mut adj: Vec<(u32, u32)> = Vec::with_capacity(implications.edges().len().saturating_mul(2));
     for edge in implications.edges() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
@@ -76,14 +74,132 @@ pub(super) struct ImplicationGraph {
 }
 
 impl ImplicationGraph {
-    pub(super) fn from_edges(mut edges: Vec<(u32, u32)>) -> Self {
+    pub(super) fn from_edges(edges: Vec<(u32, u32)>) -> Self {
+        if edges.is_empty() {
+            return Self {
+                offsets: vec![0_usize],
+                targets: Vec::new(),
+                sources: Vec::new(),
+                node_bound: 0,
+            };
+        }
+        let max_node = edges.iter().map(|&(u, v)| u.max(v)).max().unwrap_or(0) as usize;
+        let node_bound = max_node.saturating_add(1);
+        let dense_limit = edges.len().saturating_mul(4).max(1_048_576);
+        if node_bound > dense_limit || node_bound == usize::MAX {
+            return Self::from_edges_sorted(edges, node_bound);
+        }
+
+        // O(E + V) counting-sort CSR build by source node, then per-bucket sort + dedup.
+        let mut counts = vec![0_usize; node_bound.saturating_add(1)];
+        for &(u, _) in &edges {
+            if let Some(count) = counts.get_mut((u as usize).saturating_add(1)) {
+                *count = count.saturating_add(1);
+            }
+        }
+        let mut running = 0_usize;
+        let mut sources: Vec<u32> = Vec::new();
+        for slot in &mut counts {
+            running = running.saturating_add(*slot);
+            *slot = running;
+        }
+        for u in 0..node_bound {
+            if let (Some(&start), Some(&end)) = (counts.get(u), counts.get(u.saturating_add(1)))
+                && start < end
+                && let Ok(u_u32) = u32::try_from(u)
+            {
+                sources.push(u_u32);
+            }
+        }
+        let mut cursor = counts.clone();
+        let mut targets = vec![0_u32; edges.len()];
+        for (u, v) in edges {
+            if let Some(pos) = cursor.get_mut(u as usize) {
+                if let Some(dst) = targets.get_mut(*pos) {
+                    *dst = v;
+                }
+                *pos = pos.saturating_add(1);
+            }
+        }
+        drop(cursor);
+
+        let mut offsets = vec![0_usize; node_bound.saturating_add(1)];
+        let mut write = 0_usize;
+        let mut prev_u = 0_usize;
+        for &u in &sources {
+            let u_idx = u as usize;
+            if let Some(fill) = offsets.get_mut(prev_u..=u_idx) {
+                fill.fill(write);
+            }
+            let (Some(&start), Some(&end)) =
+                (counts.get(u_idx), counts.get(u_idx.saturating_add(1)))
+            else {
+                prev_u = u_idx.saturating_add(1);
+                continue;
+            };
+            let len = end.saturating_sub(start);
+            if len == 1 {
+                let first = targets.get(start).copied();
+                if let (Some(v), Some(dst)) = (first, targets.get_mut(write)) {
+                    *dst = v;
+                }
+                write = write.saturating_add(1);
+            } else if len == 2 {
+                let (Some(&a), Some(&b)) =
+                    (targets.get(start), targets.get(start.saturating_add(1)))
+                else {
+                    prev_u = u_idx.saturating_add(1);
+                    continue;
+                };
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                if let Some(dst) = targets.get_mut(write) {
+                    *dst = lo;
+                }
+                write = write.saturating_add(1);
+                if hi != lo {
+                    if let Some(dst) = targets.get_mut(write) {
+                        *dst = hi;
+                    }
+                    write = write.saturating_add(1);
+                }
+            } else if len >= 3 {
+                if let Some(slice) = targets.get_mut(start..end) {
+                    slice.sort_unstable();
+                }
+                let mut last: Option<u32> = None;
+                let mut local_write = 0_usize;
+                for read in 0..len {
+                    let Some(v) = targets.get(start.saturating_add(read)).copied() else {
+                        break;
+                    };
+                    if last != Some(v) {
+                        last = Some(v);
+                        if let Some(dst) = targets.get_mut(write.saturating_add(local_write)) {
+                            *dst = v;
+                        }
+                        local_write = local_write.saturating_add(1);
+                    }
+                }
+                write = write.saturating_add(local_write);
+            }
+            prev_u = u_idx.saturating_add(1);
+        }
+        if let Some(fill) = offsets.get_mut(prev_u..=node_bound) {
+            fill.fill(write);
+        }
+        targets.truncate(write);
+
+        Self {
+            offsets,
+            targets,
+            sources,
+            node_bound,
+        }
+    }
+
+    fn from_edges_sorted(mut edges: Vec<(u32, u32)>, node_bound: usize) -> Self {
         edges.sort_unstable();
         edges.dedup();
-        let node_bound = edges
-            .iter()
-            .map(|&(u, v)| u.max(v))
-            .max()
-            .map_or(0, |m| (m as usize).saturating_add(1));
         let mut offsets = vec![0_usize; node_bound.saturating_add(1)];
         let mut sources: Vec<u32> = Vec::new();
         for &(u, _) in &edges {
@@ -148,11 +264,15 @@ pub(super) fn harvest_tarjan_equivalences(
         return Ok(false);
     }
     let total_nodes = lit_count.max(graph.node_bound());
+    const UNSET: u32 = u32::MAX;
+    if total_nodes >= UNSET as usize {
+        return Ok(false);
+    }
 
-    let mut index: Vec<Option<u32>> = vec![None; total_nodes];
-    let mut lowlink: Vec<Option<u32>> = vec![None; total_nodes];
+    let mut index: Vec<u32> = vec![UNSET; total_nodes];
+    let mut lowlink: Vec<u32> = vec![UNSET; total_nodes];
     let mut on_stack = vec![false; total_nodes];
-    let mut comp_of: Vec<Option<u32>> = vec![None; total_nodes];
+    let mut comp_of: Vec<u32> = vec![UNSET; total_nodes];
     let mut stack = Vec::new();
     let mut cur_index = 0_u32;
     let mut num_comps = 0_u32;
@@ -172,14 +292,14 @@ pub(super) fn harvest_tarjan_equivalences(
         if dfs_aborted || clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
-        if index.get(start as usize).copied() != Some(None) {
+        if index.get(start as usize).copied() != Some(UNSET) {
             continue;
         }
         if let Some(slot) = index.get_mut(start as usize) {
-            *slot = Some(cur_index);
+            *slot = cur_index;
         }
         if let Some(slot) = lowlink.get_mut(start as usize) {
-            *slot = Some(cur_index);
+            *slot = cur_index;
         }
         cur_index = cur_index.saturating_add(1);
         if let Some(slot) = on_stack.get_mut(start as usize) {
@@ -205,52 +325,49 @@ pub(super) fn harvest_tarjan_equivalences(
             if let Some(&v) = nbrs.get(top.next_edge) {
                 top.next_edge = top.next_edge.saturating_add(1);
                 let v_idx = v as usize;
-                match index.get(v_idx).copied() {
-                    Some(None) => {
-                        if let Some(slot) = index.get_mut(v_idx) {
-                            *slot = Some(cur_index);
-                        }
-                        if let Some(slot) = lowlink.get_mut(v_idx) {
-                            *slot = Some(cur_index);
-                        }
-                        cur_index = cur_index.saturating_add(1);
-                        if let Some(slot) = on_stack.get_mut(v_idx) {
-                            *slot = true;
-                        }
-                        stack.push(v);
-                        dfs_stack.push(Frame {
-                            node: v,
-                            next_edge: 0,
-                        });
+                let Some(&v_discovery) = index.get(v_idx) else {
+                    continue;
+                };
+                if v_discovery == UNSET {
+                    if let Some(slot) = index.get_mut(v_idx) {
+                        *slot = cur_index;
                     }
-                    Some(Some(v_discovery)) => {
-                        if on_stack.get(v_idx).copied().unwrap_or(false)
-                            && let Some(Some(lo_u)) = lowlink.get(u as usize).copied()
-                            && v_discovery < lo_u
-                            && let Some(slot) = lowlink.get_mut(u as usize)
-                        {
-                            *slot = Some(v_discovery);
-                        }
+                    if let Some(slot) = lowlink.get_mut(v_idx) {
+                        *slot = cur_index;
                     }
-                    None => {}
+                    cur_index = cur_index.saturating_add(1);
+                    if let Some(slot) = on_stack.get_mut(v_idx) {
+                        *slot = true;
+                    }
+                    stack.push(v);
+                    dfs_stack.push(Frame {
+                        node: v,
+                        next_edge: 0,
+                    });
+                } else if on_stack.get(v_idx).copied().unwrap_or(false)
+                    && let Some(&lo_u) = lowlink.get(u as usize)
+                    && v_discovery < lo_u
+                    && let Some(slot) = lowlink.get_mut(u as usize)
+                {
+                    *slot = v_discovery;
                 }
             } else {
                 let u_idx = u as usize;
                 let popped_node = u;
                 dfs_stack.pop();
-                let lo_u = lowlink.get(u_idx).copied().flatten();
+                let lo_u = lowlink.get(u_idx).copied().unwrap_or(UNSET);
                 if let Some(parent) = dfs_stack.last()
-                    && let Some(lo_u_val) = lo_u
+                    && lo_u != UNSET
                 {
                     let p_idx = parent.node as usize;
-                    if let Some(Some(lo_p)) = lowlink.get(p_idx).copied()
-                        && lo_u_val < lo_p
+                    if let Some(&lo_p) = lowlink.get(p_idx)
+                        && lo_u < lo_p
                         && let Some(slot) = lowlink.get_mut(p_idx)
                     {
-                        *slot = Some(lo_u_val);
+                        *slot = lo_u;
                     }
                 }
-                if lo_u.is_some() && lo_u == index.get(u_idx).copied().flatten() {
+                if lo_u != UNSET && Some(&lo_u) == index.get(u_idx) {
                     let comp_id = num_comps;
                     num_comps = num_comps.saturating_add(1);
                     while let Some(w) = stack.pop() {
@@ -258,7 +375,7 @@ pub(super) fn harvest_tarjan_equivalences(
                             *slot = false;
                         }
                         if let Some(slot) = comp_of.get_mut(w as usize) {
-                            *slot = Some(comp_id);
+                            *slot = comp_id;
                         }
                         if w == popped_node {
                             break;
@@ -281,11 +398,9 @@ pub(super) fn harvest_tarjan_equivalences(
         }
         let pos = col.saturating_mul(2);
         let neg = pos | 1;
-        let cp = comp_of.get(pos).copied().flatten();
-        let cn = comp_of.get(neg).copied().flatten();
-        if let (Some(cp_id), Some(cn_id)) = (cp, cn)
-            && cp_id == cn_id
-        {
+        let cp = comp_of.get(pos).copied().unwrap_or(UNSET);
+        let cn = comp_of.get(neg).copied().unwrap_or(UNSET);
+        if cp != UNSET && cp == cn {
             let col_u32 = u32::try_from(col).unwrap_or(u32::MAX);
             let c = record::Contradiction::Column {
                 column: problem::column::Id::new(col_u32),
@@ -337,12 +452,39 @@ pub(super) fn harvest_tarjan_equivalences(
     }
 
     // Group real binary literals sharing a finished SCC -> lowest un-substituted binary becomes representative.
-    let mut scc_groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for (lit_idx, cid_opt) in comp_of.iter().take(lit_count).enumerate() {
-        if let Some(cid) = cid_opt
+    // Flat counting pass skips singleton SCCs without allocating a `BTreeMap`.
+    let n_comps = num_comps as usize;
+    let mut comp_sizes = vec![0_u32; n_comps];
+    for &cid in comp_of.iter().take(lit_count) {
+        if cid != UNSET
+            && let Some(sz) = comp_sizes.get_mut(cid as usize)
+        {
+            *sz = sz.saturating_add(1);
+        }
+    }
+    let mut comp_to_group = vec![UNSET; n_comps];
+    let mut scc_groups: Vec<Vec<u32>> = Vec::new();
+    for (cid, &sz) in comp_sizes.iter().enumerate() {
+        if sz >= 2
+            && let Ok(g_idx) = u32::try_from(scc_groups.len())
+        {
+            if let Some(slot) = comp_to_group.get_mut(cid) {
+                *slot = g_idx;
+            }
+            scc_groups.push(Vec::with_capacity(sz as usize));
+        }
+    }
+    if scc_groups.is_empty() {
+        return Ok(progress);
+    }
+    for (lit_idx, &cid) in comp_of.iter().take(lit_count).enumerate() {
+        if cid != UNSET
+            && let Some(&g_idx) = comp_to_group.get(cid as usize)
+            && g_idx != UNSET
+            && let Some(group) = scc_groups.get_mut(g_idx as usize)
             && let Ok(lit_u32) = u32::try_from(lit_idx)
         {
-            scc_groups.entry(*cid).or_default().push(lit_u32);
+            group.push(lit_u32);
         }
     }
     let mut substituted_cols = vec![false; num_cols];
@@ -353,7 +495,7 @@ pub(super) fn harvest_tarjan_equivalences(
             *flag = true;
         }
     }
-    for group in scc_groups.into_values() {
+    for group in scc_groups {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
@@ -420,4 +562,29 @@ pub(super) fn harvest_tarjan_equivalences(
     }
 
     Ok(progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn counting_csr_matches_sorted_csr(
+            edges in prop::collection::vec((0_u32..40, 0_u32..40), 0..200),
+        ) {
+            let max_node = edges.iter().map(|&(u, v)| u.max(v)).max().unwrap_or(0) as usize;
+            let node_bound = if edges.is_empty() {
+                0
+            } else {
+                max_node.saturating_add(1)
+            };
+            let fast = super::ImplicationGraph::from_edges(edges.clone());
+            let slow = super::ImplicationGraph::from_edges_sorted(edges, node_bound);
+            prop_assert_eq!(fast.node_bound, slow.node_bound);
+            prop_assert_eq!(fast.sources, slow.sources);
+            prop_assert_eq!(fast.offsets, slow.offsets);
+            prop_assert_eq!(fast.targets, slow.targets);
+        }
+    }
 }

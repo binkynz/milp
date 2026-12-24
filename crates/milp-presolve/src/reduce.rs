@@ -1396,11 +1396,12 @@ mod tests {
             let mut ws = ladder_workspace(k, 0xdec0_u64.wrapping_add(u64::try_from(k).unwrap()));
             let n = ws.cols.boxes.len();
             let mut memo = reduce::subst::LiveDegreeMemo::new();
+            let no_edits = reduce::subst::edit::RowEdits::rebuilding();
             for _ in 0..2 {
                 for idx in 0..n {
                     let slot = u32::try_from(idx).unwrap();
                     assert_eq!(
-                        memo.degree(&ws, idx, slot),
+                        memo.degree_with_edits(&ws, &no_edits, idx, slot),
                         reduce::subst::live_degree(&ws, idx, slot)
                     );
                 }
@@ -1412,7 +1413,7 @@ mod tests {
             for idx in 0..n {
                 let slot = u32::try_from(idx).unwrap();
                 assert_eq!(
-                    memo.degree(&ws, idx, slot),
+                    memo.degree_with_edits(&ws, &no_edits, idx, slot),
                     reduce::subst::live_degree(&ws, idx, slot)
                 );
             }

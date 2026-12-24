@@ -188,9 +188,15 @@ pub(crate) fn apply_formula_substitution_tracking(
             return Ok(false);
         }
         let found = if searchable {
-            Some(super::super::row_coeff(&row.terms, pivot))
+            Some(row_edits.coeff(r_idx, &row.terms, pivot))
         } else {
-            row.terms.iter().find(|&&(s, _)| s == pivot).map(|t| t.1)
+            let in_row = row.terms.iter().find(|&&(s, _)| s == pivot).map(|t| t.1);
+            in_row.or_else(|| {
+                let p = row_edits.pending_of(r_idx);
+                (!p.is_empty())
+                    .then(|| p.iter().find(|&&(s, _)| s == pivot).map(|t| t.1))
+                    .flatten()
+            })
         };
         let Some(a_piv) = found.filter(|&a| a != 0) else {
             continue;
@@ -207,7 +213,13 @@ pub(crate) fn apply_formula_substitution_tracking(
             (denom_i / g, a_piv_i / g)
         };
         let plan = if searchable && scale_row == 1 {
-            super::edit::RowEdits::plan(&row.terms, (pivot, a_piv), &formula.terms, scale_form)
+            row_edits.plan_for_row(
+                r_idx,
+                &row.terms,
+                (pivot, a_piv),
+                &formula.terms,
+                scale_form,
+            )
         } else {
             super::edit::EditPlan::Rebuild
         };
@@ -222,13 +234,52 @@ pub(crate) fn apply_formula_substitution_tracking(
                 if searchable {
                     super::edit::record_eighths(clock, rebuild_len);
                 }
-                let Some(terms) = merge_substituted_terms(
-                    &row.terms,
-                    pivot,
-                    scale_row,
-                    &formula.terms,
-                    scale_form,
-                ) else {
+                let pending = row_edits.pending_of(r_idx);
+                let terms_opt = if pending.is_empty() {
+                    merge_substituted_terms(
+                        &row.terms,
+                        pivot,
+                        scale_row,
+                        &formula.terms,
+                        scale_form,
+                    )
+                } else {
+                    let mut combined =
+                        Vec::with_capacity(row.terms.len().saturating_add(pending.len()));
+                    let (mut i, mut j) = (0_usize, 0_usize);
+                    while i < row.terms.len() || j < pending.len() {
+                        match (row.terms.get(i), pending.get(j)) {
+                            (Some(&(rs, rc)), Some(&(ps, pc))) => {
+                                if rs <= ps {
+                                    if rc != 0 {
+                                        combined.push((rs, rc));
+                                    }
+                                    i = i.saturating_add(1);
+                                } else {
+                                    if pc != 0 {
+                                        combined.push((ps, pc));
+                                    }
+                                    j = j.saturating_add(1);
+                                }
+                            }
+                            (Some(&(rs, rc)), None) => {
+                                if rc != 0 {
+                                    combined.push((rs, rc));
+                                }
+                                i = i.saturating_add(1);
+                            }
+                            (None, Some(&(ps, pc))) => {
+                                if pc != 0 {
+                                    combined.push((ps, pc));
+                                }
+                                j = j.saturating_add(1);
+                            }
+                            (None, None) => break,
+                        }
+                    }
+                    merge_substituted_terms(&combined, pivot, scale_row, &formula.terms, scale_form)
+                };
+                let Some(terms) = terms_opt else {
                     return Ok(false);
                 };
                 RowChange::Rebuild(terms)
@@ -309,8 +360,8 @@ pub(crate) fn apply_formula_substitution_tracking(
         match change {
             RowChange::Edit(edits) => row_edits.apply(ws, r_idx, edits, clock),
             RowChange::Rebuild(terms) => {
+                row_edits.log_rebuilt(ws, r_idx);
                 ws.replace_row_terms(r_idx, terms);
-                row_edits.log_rebuilt(r_idx);
             }
         }
     }

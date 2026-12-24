@@ -50,6 +50,35 @@ impl SpanCache {
         }
     }
 
+    /// Span of row `r_idx`, including any deferred insertions in `pending`, computed on a miss.
+    pub(crate) fn span_with_pending(
+        &mut self,
+        ws: &working::Working,
+        r_idx: usize,
+        pending: &[(u32, i64)],
+        clock: &mut clock::DetClock,
+    ) -> Option<math::Span> {
+        if let Some(&mut Some(known)) = self.entry_mut(r_idx) {
+            return known;
+        }
+        let row = ws.form.rows.get(r_idx)?;
+        let len = row.terms.len().saturating_add(pending.len());
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(len.div_ceil(8).max(1)).unwrap_or(1),
+        );
+        let base = math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens);
+        let computed = if pending.is_empty() {
+            base
+        } else {
+            let extra = math::Span::over(pending, &ws.cols.boxes, &ws.cols.opens);
+            base.zip(extra).and_then(|(b, e)| b.plus(e))
+        };
+        self.insert(r_idx, computed);
+
+        computed
+    }
+
     /// Span of row `r_idx`, computed on a miss.
     pub(crate) fn span(
         &mut self,
@@ -57,18 +86,7 @@ impl SpanCache {
         r_idx: usize,
         clock: &mut clock::DetClock,
     ) -> Option<math::Span> {
-        if let Some(&mut Some(known)) = self.entry_mut(r_idx) {
-            return known;
-        }
-        let row = ws.form.rows.get(r_idx)?;
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
-        );
-        let computed = math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens);
-        self.insert(r_idx, computed);
-
-        computed
+        self.span_with_pending(ws, r_idx, &[], clock)
     }
 
     /// Carries cached spans over `rewrites`: edited rows are adjusted, rebuilt rows forgotten.
