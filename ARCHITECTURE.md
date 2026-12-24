@@ -78,7 +78,8 @@ Four resolved dependency rules keep this DAG strictly acyclic and publishable wi
 - **`milp-simplex`**: Dual, primal, and in-place sifting simplex engine in `i64` arithmetic with
   zero `num-bigint`/`milp-format` dependencies, sparse and L1-tiled dense LU factorization
   (`factor`), steepest-edge/Devex pricing, bound-flipping ratio tests, `bound::Safe`, and
-  unforgeable proof tokens in `cert.rs` (`Farkas`, `Ray`, `Reduced`, `PrimalDual`, `Binding`).
+  unforgeable proof tokens in `cert.rs` (`Farkas`, `DualBound`, `Cutoff`, `Ray`, `Reduced`,
+  `PrimalDual`, `Binding`).
 - **`milp-lp`**: Unifies pure-LP solving, recession-cone analysis, exact verification, scaling,
   dyadic decoding, basis reconstruction, polish, and incremental warm-started `ExactLpSession`
   behind `ExactLpRelaxation` (`dyadic`, `polish`, `presolve`, `recession`, `reconstruct`, `scale`,
@@ -218,8 +219,11 @@ All five core abstraction families execute on the live production path (checked 
    resumable runtime objects (`LpSession`, root stages) as encapsulated runtime enums with checked
    transitions.
 5. **Unforgeable simplex proof tokens**: `milp_simplex::bound::Safe` and
-   `milp_simplex::cert::{Farkas, Ray, Reduced, PrimalDual, Binding}` use private checked
-   constructors to bind every proof to its trail mark and row-set version.
+   `milp_simplex::cert::{Farkas, DualBound, Cutoff, Ray, Reduced, PrimalDual, Binding}` use private
+   checked constructors to bind every proof to its trail mark and row-set version.
+   `LpSession::cutoff_proof()` (cut-off solves) and `LpSession::bound_proof()` (optima, which may
+   lie past the cutoff) lift `Cutoff` and `DualBound` multipliers on demand to the model rows,
+   cardinalities, and cuts they name.
 6. **Exhaustive `EnumTable<K, V, N>` + tiny declarative macros**: Inline `[V; N]` arrays keyed by
    finite `EnumIndex` enums guarantee canonical order and complete registration; `contract_suite!`
    and `test_model!` in `milp-testkit` eliminate repetitive test boilerplate.

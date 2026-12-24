@@ -121,6 +121,17 @@ never internal refactors, threshold tuning, or private module reorganizations.
   `Session::cutoff_certificate()`, `LpSession::cutoff_proof()`) sharing verification and lifting
   with `Farkas`. Fixed three presolve replay/confirmation bugs for fixed columns under
   `BoundSubstituted`, complementary indicator branch pairing, and folded clique conflicts.
+  Added lazy exact dual-bound certificates (`milp_simplex::cert::DualBound`,
+  `Session::bound_certificate()`, `Session::verify_bound()`, `LpSession::bound_proof()`,
+  `CutoffProof::bound()`, `VerifyError::BoundRejected`), and tightened shared weak-duality
+  verification across `Farkas`, `Cutoff`, `DualBound`, and `PrimalDual` to reject duplicate,
+  out-of-order, unknown, deactivated, or steering-side multipliers. Made
+  `LpSession::settle_pending_presolve_warm` public (fixing its intra-doc link) and marked
+  `CutoffProof::safe_bound` `#[must_use]`. Override-objective sub-MIPs now start cold instead of
+  loading parent warm bases, `milp-search` now routes engine faults through `SearchError::Invariant`
+  across recession, polish, cut sync, and pure-LP ray paths, and `SolveOutcome.closes` exposes
+  per-reason node and probe-arm closure counts. Hardened presolve replay confirmation paths to
+  fold live rows before clique probes without mutating caller state.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
