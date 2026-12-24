@@ -2120,3 +2120,268 @@ fn pure_int_iff_indicator_and_cardinalities_replay_sound() {
         "full",
     );
 }
+
+#[test]
+fn mixed_bound_substituted_fixed_column_with_unfolded_row_replays() {
+    let spec = oracle::SmallMilp {
+        name: "mixed_bound_subst_fixed".to_owned(),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+        ],
+        rows: vec![
+            oracle::RowSpec {
+                terms: vec![(2, 1), (4, 2)],
+                range: domain::Range::AtMost(5),
+            },
+            oracle::RowSpec {
+                terms: vec![(1, 2)],
+                range: domain::Range::AtLeast(1),
+            },
+        ],
+        indicators: vec![oracle::IndicatorSpec {
+            literal: 0,
+            active_on: problem::constraint::ActiveOn::Zero,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(1, -1), (2, 1)],
+            range: domain::Range::Equal(0),
+        }],
+        cardinalities: vec![oracle::CardinalitySpec {
+            vars: vec![0, 1, 2, 3],
+            sense: problem::constraint::CardinalitySense::AtMost,
+            rhs: 1,
+        }],
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: Vec::new(),
+            offset: 0,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid mixed spec");
+    assert_mixed_replay_and_ablation(&prob, &ablation::AblationOverrides::default(), "mixed:full");
+    for id in ablation::PresolveRuleId::ALL {
+        let mut ov = ablation::AblationOverrides::default();
+        ov.disable(ablation::ComponentId::Presolve(id));
+        assert_mixed_replay_and_ablation(&prob, &ov, &format!("mixed:disable:{id}"));
+    }
+
+    // Also lock down direct replay of a BoundSubstituted record on a fixed column
+    // whose companion linear row has not yet been folded.
+    let records = vec![
+        record::Record::ColumnFixed {
+            column: problem::column::Id::new(1),
+            value: 1,
+            fixing: record::Fixing::SingletonRow,
+            witness: Some(problem::constraint::Id::new(1)),
+        },
+        record::Record::RowRemoved {
+            row: problem::constraint::Id::new(1),
+        },
+        record::Record::ColumnFixed {
+            column: problem::column::Id::new(0),
+            value: 0,
+            fixing: record::Fixing::IndicatorOrCardinality,
+            witness: Some(problem::constraint::Id::new(3)),
+        },
+        record::Record::ColumnFixed {
+            column: problem::column::Id::new(2),
+            value: 0,
+            fixing: record::Fixing::IndicatorOrCardinality,
+            witness: Some(problem::constraint::Id::new(3)),
+        },
+        record::Record::ColumnFixed {
+            column: problem::column::Id::new(3),
+            value: 0,
+            fixing: record::Fixing::IndicatorOrCardinality,
+            witness: Some(problem::constraint::Id::new(3)),
+        },
+        record::Record::CardinalityReduced {
+            constraint: problem::constraint::Id::new(3),
+        },
+        record::Record::ColumnFixed {
+            column: problem::column::Id::new(5),
+            value: 0,
+            fixing: record::Fixing::Dual,
+            witness: None,
+        },
+        record::Record::IndicatorReduced {
+            constraint: problem::constraint::Id::new(2),
+        },
+        record::Record::BoundSubstituted {
+            column: problem::column::Id::new(2),
+            row: problem::constraint::Id::new(2),
+        },
+    ];
+    let contradiction = record::Contradiction::Row {
+        row: record::RowRef::Original(problem::constraint::Id::new(2)),
+        least: 0,
+        most: 0,
+    };
+    let mut rclk = test_clock();
+    let rep = replay::verify_replay(&prob, &records, Some(&contradiction), &mut rclk)
+        .expect("replay must fold fixed column from companion open row before BoundSubstituted");
+    assert!(rep.contradiction_confirmed);
+}
+
+#[test]
+fn mixed_complementary_pairing_checks_column_bounds_against_branch_implications() {
+    let spec = oracle::SmallMilp {
+        name: "mixed_pairing_domain_conflict".to_owned(),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+        ],
+        rows: vec![
+            oracle::RowSpec {
+                terms: vec![(0, -1)],
+                range: domain::Range::AtMost(0),
+            },
+            oracle::RowSpec {
+                terms: vec![(0, 1)],
+                range: domain::Range::AtMost(0),
+            },
+            oracle::RowSpec {
+                terms: vec![(2, 1), (1, 1), (0, 1)],
+                range: domain::Range::AtMost(1),
+            },
+        ],
+        indicators: vec![oracle::IndicatorSpec {
+            literal: 0,
+            active_on: problem::constraint::ActiveOn::Zero,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(2, -1), (1, 1)],
+            range: domain::Range::Equal(2),
+        }],
+        cardinalities: vec![oracle::CardinalitySpec {
+            vars: vec![0, 1, 2],
+            sense: problem::constraint::CardinalitySense::AtMost,
+            rhs: 1,
+        }],
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: Vec::new(),
+            offset: 0,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid mixed spec");
+    assert_mixed_replay_and_ablation(&prob, &ablation::AblationOverrides::default(), "mixed:full");
+    for id in ablation::PresolveRuleId::ALL {
+        let mut ov = ablation::AblationOverrides::default();
+        ov.disable(ablation::ComponentId::Presolve(id));
+        assert_mixed_replay_and_ablation(&prob, &ov, &format!("mixed:disable:{id}"));
+    }
+}
+
+#[test]
+fn mixed_clique_contradiction_replay_folds_fixed_terms_after_scaled_substitution() {
+    let spec = oracle::SmallMilp {
+        name: "mixed_clique_scaled_subst".to_owned(),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+        ],
+        rows: vec![oracle::RowSpec {
+            terms: vec![(0, 2), (2, 3), (4, 3)],
+            range: domain::Range::Equal(2),
+        }],
+        indicators: vec![oracle::IndicatorSpec {
+            literal: 2,
+            active_on: problem::constraint::ActiveOn::Zero,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(1, 2), (4, -2)],
+            range: domain::Range::AtLeast(3),
+        }],
+        cardinalities: vec![oracle::CardinalitySpec {
+            vars: vec![0, 1, 2],
+            sense: problem::constraint::CardinalitySense::AtMost,
+            rhs: 1,
+        }],
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: Vec::new(),
+            offset: 0,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid mixed spec");
+    assert_mixed_replay_and_ablation(&prob, &ablation::AblationOverrides::default(), "mixed:full");
+    for id in ablation::PresolveRuleId::ALL {
+        let mut ov = ablation::AblationOverrides::default();
+        ov.disable(ablation::ComponentId::Presolve(id));
+        assert_mixed_replay_and_ablation(&prob, &ov, &format!("mixed:disable:{id}"));
+    }
+}

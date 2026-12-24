@@ -261,6 +261,24 @@ fn confirm_contradiction_inner(
                 }
             }
             {
+                // `clean::run` may silently fold fixed columns out of live rows before `clique::run`
+                // extracts binary conflicts; replay folds those rows on a clone so an earlier
+                // unrelated row contradiction inside `clean::run` does not preempt `clique::run`.
+                let mut snap = clone_working(ws);
+                let live_rows = snap.form.rows.len();
+                for r_idx in 0..live_rows {
+                    if snap.form.rows.get(r_idx).is_some_and(|rw| rw.live) {
+                        let _ = snap.fold_linear_row_in_place(r_idx);
+                    }
+                }
+                if let Err(ref deduced) =
+                    clique::run(&mut snap, space::Acceptance::Every, None, clock)
+                    && matches_col(&snap, deduced)
+                {
+                    return true;
+                }
+            }
+            {
                 let mut snap = clone_working(ws);
                 if let Err(ref deduced) =
                     clean::run(&mut snap, space::Acceptance::Every, None, clock)

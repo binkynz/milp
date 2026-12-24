@@ -161,6 +161,9 @@ pub(super) fn select_pivot_candidate_with_policy(
         ) else {
             continue;
         };
+        if open.both_bounded() && bounds.is_fixed() {
+            continue;
+        }
         let is_int = matches!(kind, problem::column::Integrality::Integer);
         let rest_all_int = summary.non_int_count == 0
             || (summary.non_int_count == 1 && summary.first_non_int_slot == Some(slot));

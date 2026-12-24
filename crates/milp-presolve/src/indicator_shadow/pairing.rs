@@ -7,6 +7,36 @@ use milp_core::{clock, domain, problem, util};
 use super::super::{record, working};
 use super::implications;
 
+fn bound_pair_infeasible(
+    ws: &working::Working,
+    col: u32,
+    lo: Option<i64>,
+    hi: Option<i64>,
+) -> bool {
+    if matches!((lo, hi), (Some(a), Some(b)) if a > b) {
+        return true;
+    }
+    let (Some(&bx), Some(&open)) = (
+        ws.cols.boxes.get(col as usize),
+        ws.cols.opens.get(col as usize),
+    ) else {
+        return false;
+    };
+    let eff_lo = match (lo, !open.lower_open) {
+        (Some(a), true) => Some(a.max(bx.lower())),
+        (Some(a), false) => Some(a),
+        (None, true) => Some(bx.lower()),
+        (None, false) => None,
+    };
+    let eff_hi = match (hi, !open.upper_open) {
+        (Some(b), true) => Some(b.min(bx.upper())),
+        (Some(b), false) => Some(b),
+        (None, true) => Some(bx.upper()),
+        (None, false) => None,
+    };
+    matches!((eff_lo, eff_hi), (Some(a), Some(b)) if a > b)
+}
+
 #[derive(Default)]
 struct LiteralBranchBucket {
     ones: Vec<usize>,
@@ -96,11 +126,11 @@ pub(crate) fn pair_complementary_branches(
         );
 
         let one_infeasible = one_bounds
-            .values()
-            .any(|&(lo1, hi1)| matches!((lo1, hi1), (Some(a), Some(b)) if a > b));
+            .iter()
+            .any(|(&col, &(lo1, hi1))| bound_pair_infeasible(ws, col, lo1, hi1));
         let zero_infeasible = zero_bounds
-            .values()
-            .any(|&(lo0, hi0)| matches!((lo0, hi0), (Some(a), Some(b)) if a > b));
+            .iter()
+            .any(|(&col, &(lo0, hi0))| bound_pair_infeasible(ws, col, lo0, hi0));
         if one_infeasible && zero_infeasible {
             let c = record::Contradiction::ProbeBothInfeasible {
                 column: problem::column::Id::new(lit),
