@@ -9,8 +9,6 @@
 mod headroom;
 mod shift;
 
-use std::collections::BTreeMap;
-
 use milp_core::{clock, problem, space};
 use milp_model::policy;
 
@@ -26,7 +24,7 @@ enum DomStep {
 
 struct DomPacing<'a> {
     eligible: &'a mut [Option<bool>],
-    row_span_cache: &'a mut BTreeMap<usize, Option<math::Span>>,
+    row_spans: &'a mut reduce::spans::SpanCache,
     row_stamp: &'a mut Vec<u32>,
     cur_stamp: &'a mut u32,
     lock_terms: &'a mut Vec<(u32, i64)>,
@@ -139,10 +137,10 @@ pub(crate) fn fix_dominated_cols_with_policy(
     let mut row_stamp = vec![0_u32; ws.form.rows.len()];
     let mut cur_stamp = 0_u32;
     let mut lock_terms = Vec::new();
-    let mut row_span_cache: BTreeMap<usize, Option<math::Span>> = BTreeMap::new();
+    let mut row_spans = reduce::spans::SpanCache::new(ws.form.rows.len());
     let mut pacing = DomPacing {
         eligible: &mut eligible,
-        row_span_cache: &mut row_span_cache,
+        row_spans: &mut row_spans,
         row_stamp: &mut row_stamp,
         cur_stamp: &mut cur_stamp,
         lock_terms: &mut lock_terms,
@@ -323,7 +321,7 @@ fn try_dominate_direction(
             shift,
             (col_i, col_j),
             pacing.open_only,
-            pacing.row_span_cache,
+            pacing.row_spans,
             cancel,
             clock,
         ) {
@@ -355,7 +353,7 @@ fn try_dominate_direction(
                 ));
             }
             working::BoundUpdate::Updated => {
-                invalidate_incident_row_spans(ws, c_i, pacing.row_span_cache);
+                invalidate_incident_row_spans(ws, c_i, pacing.row_spans);
                 if let Some(flag) = pacing.eligible.get_mut(c_i) {
                     *flag = Some(false);
                 }
@@ -388,11 +386,11 @@ fn try_dominate_direction(
 fn invalidate_incident_row_spans(
     ws: &working::Working,
     col_idx: usize,
-    cache: &mut BTreeMap<usize, Option<math::Span>>,
+    cache: &mut reduce::spans::SpanCache,
 ) {
     if let Some(inc) = ws.inc.row_inc.get(col_idx) {
         for &r_idx in inc {
-            cache.remove(&r_idx);
+            cache.forget(r_idx);
         }
     }
 }

@@ -1,18 +1,16 @@
 //! Metered locking-row lookup and activity headroom proofs for column dominance.
 
-use std::collections::BTreeMap;
-
 use milp_core::{clock, domain, problem};
 
+use super::super as reduce;
 use super::super::super::{math, working};
-use super::super::{self as reduce, witness};
 
 pub(super) fn dominator_headroom_ok(
     ws: &working::Working,
     shift: super::DominanceShift,
     (col_i, col_j): (u32, u32),
     open_only: bool,
-    row_span_cache: &mut BTreeMap<usize, Option<math::Span>>,
+    row_spans: &mut reduce::spans::SpanCache,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<bool> {
@@ -99,7 +97,7 @@ pub(super) fn dominator_headroom_ok(
                 pair_integrality,
                 target_sum,
             },
-            row_span_cache,
+            row_spans,
             clock,
         );
         if ok {
@@ -246,7 +244,7 @@ fn remainder_max_activity(
 fn headroom_row_proves(
     ws: &working::Working,
     ctx: &HeadroomRowCtx,
-    row_span_cache: &mut BTreeMap<usize, Option<math::Span>>,
+    row_spans: &mut reduce::spans::SpanCache,
     clock: &mut clock::DetClock,
 ) -> bool {
     let HeadroomRowCtx {
@@ -284,7 +282,7 @@ fn headroom_row_proves(
             if a_i > 0
                 && a_j > 0
                 && let Some(u) = row.upper
-                && let Some(span) = witness::cached_row_span(ws, r_idx, row_span_cache, clock)
+                && let Some(span) = row_spans.span(ws, r_idx, clock)
             {
                 let m = a_i.min(a_j);
                 if let Some(rem_min) =
@@ -298,7 +296,7 @@ fn headroom_row_proves(
             if a_i < 0
                 && a_j < 0
                 && let Some(l) = row.lower
-                && let Some(span) = witness::cached_row_span(ws, r_idx, row_span_cache, clock)
+                && let Some(span) = row_spans.span(ws, r_idx, clock)
                 && let Some(neg_i) = a_i.checked_neg()
                 && let Some(neg_j) = a_j.checked_neg()
             {
@@ -316,7 +314,7 @@ fn headroom_row_proves(
             if a_i > 0
                 && a_j > 0
                 && let Some(l) = row.lower
-                && let Some(span) = witness::cached_row_span(ws, r_idx, row_span_cache, clock)
+                && let Some(span) = row_spans.span(ws, r_idx, clock)
             {
                 let m = a_i.min(a_j);
                 if let Some(rem_max) =
@@ -330,7 +328,7 @@ fn headroom_row_proves(
             if a_i < 0
                 && a_j < 0
                 && let Some(u) = row.upper
-                && let Some(span) = witness::cached_row_span(ws, r_idx, row_span_cache, clock)
+                && let Some(span) = row_spans.span(ws, r_idx, clock)
                 && let Some(neg_i) = a_i.checked_neg()
                 && let Some(neg_j) = a_j.checked_neg()
             {

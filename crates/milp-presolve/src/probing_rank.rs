@@ -10,7 +10,7 @@
 
 use std::cmp::Reverse;
 
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, util};
 
 use super::{math, working};
 
@@ -23,59 +23,66 @@ struct ProbeCandidateKey {
     col_slot: u32,
 }
 
+/// Row-derived scores by column.
+struct RowScores {
+    /// Live rows holding the column.
+    degree: Vec<usize>,
+    /// Sizes of the rows the column switches between redundant and binding.
+    big_m: Vec<usize>,
+}
+
+/// Charges scanned terms in whole operations of eight, carrying the remainder across rows.
+struct ScanMeter<'a> {
+    clock: Option<&'a mut clock::DetClock>,
+    cancel: Option<&'a clock::CancelToken>,
+    terms: usize,
+}
+
+impl ScanMeter<'_> {
+    /// Adds `terms` and reports whether the scan must stop.
+    fn scan(&mut self, terms: usize) -> bool {
+        self.terms = self.terms.saturating_add(terms);
+        if let Some(clk) = self.clock.as_deref_mut() {
+            let ops = self.terms / 8;
+            if ops > 0 {
+                clk.record(clock::CounterFamily::Propagation, util::sat_u64(ops));
+                self.terms %= 8;
+            }
+            if clk.is_frame_expired() {
+                return true;
+            }
+        }
+
+        clock::CancelToken::any_cancelled(self.cancel)
+    }
+}
+
 pub(super) fn rank_binary_probe_candidates_metered(
     ws: &working::Working,
     cancel: Option<&clock::CancelToken>,
-    mut clock: Option<&mut clock::DetClock>,
+    clock: Option<&mut clock::DetClock>,
 ) -> (Vec<u32>, Vec<u32>) {
-    let big_m_scores = detect_linear_big_m_switches(ws, cancel, clock.as_deref_mut());
-    let num_cols = ws.cols.boxes.len();
-    let mut live_row_deg = vec![0_usize; num_cols];
-    for slot in 0..num_cols {
-        if clock::CancelToken::any_cancelled(cancel)
-            || clock
-                .as_deref()
-                .is_some_and(clock::DetClock::is_frame_expired)
-        {
-            break;
-        }
-        if let Some(rs) = ws.inc.row_inc.get(slot) {
-            if let Some(clk) = clock.as_deref_mut()
-                && !rs.is_empty()
-            {
-                let wu = u64::try_from(rs.len().div_ceil(8)).unwrap_or(1);
-                clk.record(clock::CounterFamily::Propagation, wu);
-            }
-            let deg = rs
-                .iter()
-                .filter(|&&r| ws.form.rows.get(r).is_some_and(|rw| rw.live))
-                .count();
-            if let Some(dst) = live_row_deg.get_mut(slot) {
-                *dst = deg;
-            }
-        }
+    let mut meter = ScanMeter {
+        clock,
+        cancel,
+        terms: 0,
+    };
+    let candidates: Vec<u32> = (0_u32..)
+        .zip(&ws.cols.eliminated)
+        .filter(|&(slot, &eliminated)| !eliminated && ws.is_binary(slot))
+        .map(|(slot, _)| slot)
+        .collect();
+    if meter.scan(ws.cols.eliminated.len()) || candidates.is_empty() {
+        return (Vec::new(), Vec::new());
     }
+    let scores = score_rows(ws, &candidates, &mut meter);
 
     let mut keyed = Vec::new();
-    for slot in 0..num_cols {
-        if clock::CancelToken::any_cancelled(cancel)
-            || clock
-                .as_deref()
-                .is_some_and(clock::DetClock::is_frame_expired)
-        {
+    for col_slot in candidates {
+        if meter.scan(1) {
             break;
         }
-        if let Some(clk) = clock.as_deref_mut()
-            && slot.is_multiple_of(8)
-        {
-            clk.record(clock::CounterFamily::Propagation, 1);
-        }
-        let Ok(col_slot) = u32::try_from(slot) else {
-            break;
-        };
-        if !ws.is_binary(col_slot) || ws.cols.eliminated.get(slot).copied().unwrap_or(true) {
-            continue;
-        }
+        let slot = col_slot as usize;
         let mut ind_impact = 0_usize;
         if let Some(ind_list) = ws.inc.ind_lit_inc.get(slot) {
             for &i_idx in ind_list {
@@ -85,14 +92,11 @@ pub(super) fn rank_binary_probe_candidates_metered(
                 if !ind.live {
                     continue;
                 }
-                if let Some(clk) = clock.as_deref_mut() {
-                    let wu = u64::try_from(ind.terms.len().div_ceil(8).max(1)).unwrap_or(1);
-                    clk.record(clock::CounterFamily::Propagation, wu);
-                }
+                meter.scan(ind.terms.len().max(1));
                 let coupled_deg: usize = ind
                     .terms
                     .iter()
-                    .map(|&(t_col, _)| live_row_deg.get(t_col as usize).copied().unwrap_or(0))
+                    .map(|&(t_col, _)| scores.degree.get(t_col as usize).copied().unwrap_or(0))
                     .sum();
                 ind_impact = ind_impact.saturating_add(1).saturating_add(
                     ind.terms
@@ -101,13 +105,13 @@ pub(super) fn rank_binary_probe_candidates_metered(
                 );
             }
         }
-        let big_m_impact = big_m_scores.get(slot).copied().unwrap_or(0);
+        let big_m_impact = scores.big_m.get(slot).copied().unwrap_or(0);
         let card_cnt = ws.inc.card_inc.get(slot).map_or(0, |v| {
             v.iter()
                 .filter(|&&k| ws.form.cardinalities.get(k).is_some_and(|c| c.live))
                 .count()
         });
-        let row_cnt = live_row_deg.get(slot).copied().unwrap_or(0);
+        let row_cnt = scores.degree.get(slot).copied().unwrap_or(0);
         let pay_cnt = ws.inc.ind_pay_inc.get(slot).map_or(0, |v| {
             v.iter()
                 .filter(|&&i| ws.form.indicators.get(i).is_some_and(|ind| ind.live))
@@ -130,58 +134,66 @@ pub(super) fn rank_binary_probe_candidates_metered(
             col_slot,
         });
     }
-    if let Some(clk) = clock
-        && !keyed.is_empty()
-    {
-        let wu = u64::try_from(keyed.len().div_ceil(8)).unwrap_or(1);
-        clk.record(clock::CounterFamily::Propagation, wu);
-    }
+    meter.scan(keyed.len());
     keyed.sort_unstable();
-    let ind_triggers = keyed
-        .iter()
-        .filter(|k| k.ind_impact.0 > 0 || k.big_m_impact.0 > 0)
-        .map(|k| k.col_slot)
-        .collect();
-    let rest_candidates = keyed
+    let (ind_triggers, rest): (Vec<_>, Vec<_>) = keyed
         .into_iter()
-        .filter(|k| k.ind_impact.0 == 0 && k.big_m_impact.0 == 0)
-        .map(|k| k.col_slot)
-        .collect();
+        .partition(|k| k.ind_impact.0 > 0 || k.big_m_impact.0 > 0);
+    let slots = |keys: Vec<ProbeCandidateKey>| keys.into_iter().map(|k| k.col_slot).collect();
 
-    (ind_triggers, rest_candidates)
+    (slots(ind_triggers), slots(rest))
 }
 
-fn detect_linear_big_m_switches(
-    ws: &working::Working,
-    cancel: Option<&clock::CancelToken>,
-    mut clock: Option<&mut clock::DetClock>,
-) -> Vec<usize> {
-    let mut scores = vec![0_usize; ws.cols.boxes.len()];
-    for (r_idx, row) in ws.form.rows.iter().enumerate() {
-        if clock::CancelToken::any_cancelled(cancel)
-            || clock
-                .as_deref()
-                .is_some_and(clock::DetClock::is_frame_expired)
-        {
-            break;
-        }
-        if !row.live || row.terms.len() < 2 || row.lower.is_some() == row.upper.is_some() {
-            if let Some(clk) = clock.as_deref_mut()
-                && r_idx.is_multiple_of(8)
-            {
-                clk.record(clock::CounterFamily::Propagation, 1);
-            }
-            continue;
-        }
-        if let Some(clk) = clock.as_deref_mut() {
-            let wu = u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1);
-            clk.record(clock::CounterFamily::Propagation, wu);
-        }
-        let Some((cand_slot, weight)) = detect_row_big_m_switch(ws, row) else {
+/// Scores `candidates` in one pass over the live rows.
+///
+/// Only rows listed for a candidate matter unless indicators ask for the degrees of their payload
+/// columns, so when the candidates are few the pass visits just those rows.
+fn score_rows(ws: &working::Working, candidates: &[u32], meter: &mut ScanMeter<'_>) -> RowScores {
+    let mut scores = RowScores {
+        degree: vec![0; ws.cols.boxes.len()],
+        big_m: vec![0; ws.cols.boxes.len()],
+    };
+    let listed = |slot: &u32| {
+        ws.inc
+            .row_inc
+            .get(*slot as usize)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let listings = candidates
+        .iter()
+        .fold(0_usize, |acc, slot| acc.saturating_add(listed(slot).len()));
+    let few = listings < ws.form.rows.len() && !ws.form.indicators.iter().any(|ind| ind.live);
+    let rows: Vec<usize> = if few {
+        meter.scan(listings);
+        let mut rows: Vec<usize> = candidates.iter().flat_map(listed).copied().collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    } else {
+        (0..ws.form.rows.len()).collect()
+    };
+    for r_idx in rows {
+        let Some(row) = ws.form.rows.get(r_idx) else {
             continue;
         };
-        if let Ok(idx) = usize::try_from(cand_slot)
-            && let Some(dst) = scores.get_mut(idx)
+        if meter.scan(if row.live { row.terms.len() } else { 1 }) {
+            break;
+        }
+        if !row.live {
+            continue;
+        }
+        for &(slot, coeff) in &row.terms {
+            if coeff != 0
+                && let Some(dst) = scores.degree.get_mut(slot as usize)
+            {
+                *dst = dst.saturating_add(1);
+            }
+        }
+        if row.terms.len() < 2 || row.lower.is_some() == row.upper.is_some() {
+            continue;
+        }
+        if let Some((cand_slot, weight)) = detect_row_big_m_switch(ws, row)
+            && let Some(dst) = scores.big_m.get_mut(cand_slot as usize)
         {
             *dst = dst.saturating_add(weight);
         }
@@ -472,25 +484,81 @@ mod tests {
 
     use crate::working;
 
-    #[test]
-    fn detect_linear_big_m_switches_meters_skipped_rows_onto_det_clock() {
-        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+    fn test_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform())
+    }
+
+    fn tag(i: usize) -> problem::constraint::Origin {
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(
+            u32::try_from(i).expect("row"),
+        ))
+    }
+
+    /// `n` integer pairs in equality rows, then `bins` binaries switching one integer each.
+    fn model(n: usize, bins: usize) -> working::Working {
         let mut b = problem::builder::Builder::new();
-        let x0 = b.add_binary().expect("x0");
-        let x1 = b.add_binary().expect("x1");
-        for i in 0..64_u32 {
-            // Equalities are skipped by `detect_linear_big_m_switches` yet must still meter `DetClock`.
-            b.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::Equal(1), tag(i))
+        let ints: Vec<_> = (0..n).map(|_| b.add_integer(0, 9).expect("int")).collect();
+        for (i, pair) in ints.windows(2).enumerate() {
+            let terms = pair.iter().map(|&x| (x, 1)).collect();
+            b.add_linear_domain(terms, domain::Range::Equal(9), tag(i))
                 .expect("eq");
         }
-        b.objective(vec![(x0, 1)]).expect("obj");
-        let prob = b.build().expect("prob");
+        for (i, &x) in ints.iter().enumerate().take(bins) {
+            let y = b.add_binary().expect("bin");
+            b.add_linear_domain(vec![(x, 1), (y, -9)], domain::Range::AtMost(0), tag(n + i))
+                .expect("switch");
+        }
+        b.objective(vec![]).expect("objective");
+        working::Working::from_problem(&b.build().expect("problem"), None, &mut test_clock())
+            .expect("workspace")
+    }
 
-        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        let ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
-        let before = clk.spent_sub_ticks();
-        let scores = super::detect_linear_big_m_switches(&ws, None, Some(&mut clk));
-        assert_eq!(scores, vec![0, 0]);
-        assert!(clk.spent_sub_ticks() > before);
+    fn rank_cost(ws: &working::Working) -> (Vec<u32>, Vec<u32>, u64) {
+        let mut clk = test_clock();
+        let (triggers, rest) =
+            super::rank_binary_probe_candidates_metered(ws, None, Some(&mut clk));
+        (triggers, rest, clk.spent_sub_ticks())
+    }
+
+    #[test]
+    fn rows_without_candidates_are_not_scanned() {
+        let (triggers, rest, sparse) = rank_cost(&model(4_096, 2));
+        assert_eq!((triggers, rest), (vec![4_096, 4_097], vec![]));
+        let (_, _, none) = rank_cost(&model(4_096, 0));
+        let mut clk = test_clock();
+        clk.record(clock::CounterFamily::Propagation, 4_096 / 8);
+        // Two listed rows add at most one operation each over the column pass.
+        assert_eq!(none, clk.spent_sub_ticks());
+        assert!(sparse <= none + 2 * (none / 512), "{sparse} vs {none}");
+    }
+
+    #[test]
+    fn listed_rows_and_all_rows_rank_alike() {
+        let ws = model(64, 8);
+        let candidates: Vec<u32> = (64..72).collect();
+        let every: Vec<u32> = (0..72).collect();
+        let mut meter = super::ScanMeter {
+            clock: None,
+            cancel: None,
+            terms: 0,
+        };
+        let few = super::score_rows(&ws, &candidates, &mut meter);
+        let all = super::score_rows(&ws, &every, &mut meter);
+        assert_eq!(few.big_m, all.big_m);
+        assert_eq!(few.degree.get(64..), all.degree.get(64..));
+        assert_ne!(few.degree, all.degree);
+    }
+
+    #[test]
+    fn stale_incidence_does_not_count_towards_the_degree() {
+        let mut ws = model(8, 2);
+        ws.replace_row_terms(7, vec![(0, 1)]);
+        let mut meter = super::ScanMeter {
+            clock: None,
+            cancel: None,
+            terms: 0,
+        };
+        let scores = super::score_rows(&ws, &[8, 9], &mut meter);
+        assert_eq!(scores.degree.get(8..), Some(&[0, 1][..]));
     }
 }

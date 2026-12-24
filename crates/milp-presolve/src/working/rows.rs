@@ -18,7 +18,7 @@ pub use self::terms::canonicalize_terms;
 use super as working;
 use super::super::{math, record};
 
-fn insert_row_inc(row_inc: &mut [Vec<usize>], slot: u32, r_idx: usize) {
+pub(super) fn insert_row_inc(row_inc: &mut [Vec<usize>], slot: u32, r_idx: usize) {
     if let Some(list) = row_inc.get_mut(slot as usize) {
         if list.last().is_none_or(|&last| last < r_idx) {
             list.push(r_idx);

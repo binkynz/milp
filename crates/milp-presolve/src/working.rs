@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use milp_core::{domain, problem};
 
 mod build;
+pub(crate) mod edit;
 mod rows;
 mod state;
 pub use self::rows::canonicalize_terms;

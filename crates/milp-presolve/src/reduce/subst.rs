@@ -7,6 +7,7 @@
 //!   Journal on Computing 32(2):473-506.
 
 pub(crate) mod apply;
+pub(crate) mod edit;
 pub(crate) mod fold;
 
 use milp_core::{clock, domain, problem};

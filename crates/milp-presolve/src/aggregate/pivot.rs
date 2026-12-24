@@ -130,7 +130,7 @@ pub(super) fn select_pivot_candidate_with_policy(
     clock: &mut clock::DetClock,
 ) -> Option<super::RoundPivotChoice> {
     let summary = summarize_row(ws, terms, ctx.prefix_gcd, ctx.suffix_gcd);
-    ctx.row_span_cache.insert(pivot_row_idx, summary.row_span);
+    ctx.row_spans.insert(pivot_row_idx, summary.row_span);
 
     let mut best_implied: Option<(bool, i64, usize, i128, working::Formula)> = None;
     let mut best_singleton: Option<(bool, i64, working::Formula)> = None;
@@ -269,7 +269,7 @@ pub(super) fn select_pivot_candidate_with_policy(
                     pivot_row_idx,
                     slot,
                     (lo_piv, hi_piv),
-                    ctx.row_span_cache,
+                    ctx.row_spans,
                     cancel,
                     clock,
                 ))

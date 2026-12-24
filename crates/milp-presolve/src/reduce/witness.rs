@@ -6,8 +6,6 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use std::collections::BTreeMap;
-
 use milp_core::{clock, domain};
 
 use super as reduce;
@@ -99,7 +97,7 @@ pub(crate) fn has_incident_witnesses(
     pivot_row_idx: usize,
     col_slot: u32,
     init_sides: (bool, bool),
-    row_span_cache: &mut BTreeMap<usize, Option<math::Span>>,
+    row_spans: &mut reduce::spans::SpanCache,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
@@ -148,7 +146,8 @@ pub(crate) fn has_incident_witnesses(
         // Each single witness row must close all missing sides alongside the pivot row's own
         // implied sides (`init_sides`), without combining one side from row A and one from row B.
         let (mut lo_ok, mut hi_ok) = init_sides;
-        let rest_opt = cached_row_span(ws, w_idx, row_span_cache, clock)
+        let rest_opt = row_spans
+            .span(ws, w_idx, clock)
             .and_then(|span| span.without_term(coeff, bounds, open));
         if let Some(rest_span) = rest_opt {
             if !lo_ok
@@ -439,32 +438,11 @@ fn row_implies_column_side_from_rest(
     }
 }
 
-pub(super) fn cached_row_span(
-    ws: &working::Working,
-    r_idx: usize,
-    cache: &mut BTreeMap<usize, Option<math::Span>>,
-    clock: &mut clock::DetClock,
-) -> Option<math::Span> {
-    if let Some(&span_opt) = cache.get(&r_idx) {
-        return span_opt;
-    }
-    let row = ws.form.rows.get(r_idx)?;
-    clock.record(
-        clock::CounterFamily::Detection,
-        u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
-    );
-    let computed = math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens);
-    cache.insert(r_idx, computed);
-    computed
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use milp_core::{clock, domain, problem};
 
-    use crate::working;
+    use crate::{reduce, working};
 
     #[test]
     fn has_incident_witnesses_meters_cached_and_fallback_scans() {
@@ -501,14 +479,14 @@ mod tests {
             row1.terms = overflow_terms;
             row1.lower = Some(0);
         }
-        let mut row_span_cache = BTreeMap::new();
+        let mut row_spans = reduce::spans::SpanCache::pass_through();
         let before = clk.spent_sub_ticks();
         let found = super::has_incident_witnesses(
             &ws,
             0,
             0,
             (false, false),
-            &mut row_span_cache,
+            &mut row_spans,
             None,
             &mut clk,
         );

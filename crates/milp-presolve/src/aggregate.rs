@@ -16,19 +16,17 @@
 mod doubleton;
 mod pivot;
 
-use std::collections::BTreeMap;
-
 use milp_core::{clock, space};
 use milp_model::policy;
 
-use super::{math, record, reduce, working};
+use super::{record, reduce, working};
 
 struct RoundSweepCtx<'a> {
     max_cum_fill: i128,
     cum_net_fill: i128,
     max_dynamism: policy::PositiveU64,
     degrees: &'a mut reduce::subst::LiveDegreeMemo,
-    row_span_cache: &'a mut BTreeMap<usize, Option<math::Span>>,
+    row_spans: &'a mut reduce::spans::SpanCache,
     prefix_gcd: &'a mut Vec<u128>,
     suffix_gcd: &'a mut Vec<u128>,
 }
@@ -51,21 +49,49 @@ pub fn substitute_equalities_with_policy(
     if matches!(acceptance, space::Acceptance::Refusing) {
         return Ok(false);
     }
+    let mut row_edits = reduce::subst::edit::RowEdits::in_place(ws.form.rows.len());
+    let swept = sweep_equalities(
+        ws,
+        fill_per_mille,
+        max_dynamism,
+        &mut row_edits,
+        cancel,
+        clock,
+    );
+    row_edits.compact(ws, clock);
+    let mut progress = swept?;
+
+    if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
+        progress |=
+            reduce::subst::fold::fold_continuous_inequalities(ws, acceptance, cancel, clock)?;
+    }
+
+    Ok(progress)
+}
+
+/// Substitutes along each equality row once, leaving holes in `row_edits` to compact.
+fn sweep_equalities(
+    ws: &mut working::Working,
+    fill_per_mille: policy::PerMille,
+    max_dynamism: policy::PositiveU64,
+    row_edits: &mut reduce::subst::edit::RowEdits,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
     let initial_nnz = i128::try_from(ws.total_live_nnz()).unwrap_or(i128::MAX);
     let max_cum_fill = initial_nnz.saturating_mul(i128::from(fill_per_mille.get())) / 1_000;
     let mut progress = false;
     let mut degrees = reduce::subst::LiveDegreeMemo::new();
-    let mut row_span_cache = BTreeMap::new();
+    let mut row_spans = reduce::spans::SpanCache::new(ws.form.rows.len());
     let mut prefix_gcd = Vec::new();
     let mut suffix_gcd = Vec::new();
     let mut terms_buf = Vec::new();
-    let mut rewritten_rows = Vec::new();
     let mut ctx = RoundSweepCtx {
         max_cum_fill,
         cum_net_fill: 0,
         max_dynamism,
         degrees: &mut degrees,
-        row_span_cache: &mut row_span_cache,
+        row_spans: &mut row_spans,
         prefix_gcd: &mut prefix_gcd,
         suffix_gcd: &mut suffix_gcd,
     };
@@ -75,6 +101,7 @@ pub fn substitute_equalities_with_policy(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
+        row_edits.compact_row(ws, r_idx, clock);
         let Some(row_ref) = ws.form.rows.get(r_idx) else {
             continue;
         };
@@ -116,7 +143,7 @@ pub fn substitute_equalities_with_policy(
             return Ok(progress);
         }
 
-        rewritten_rows.clear();
+        row_edits.rewrites.clear();
         let applied = match choice {
             RoundPivotChoice::Implied(formula, net_fill) => {
                 let ok = reduce::subst::apply::apply_formula_substitution_tracking(
@@ -125,7 +152,7 @@ pub fn substitute_equalities_with_policy(
                     orig_id,
                     formula,
                     reduce::subst::SubstitutionRecordKind::Equality,
-                    &mut rewritten_rows,
+                    row_edits,
                     clock,
                 )?;
                 if ok {
@@ -142,18 +169,13 @@ pub fn substitute_equalities_with_policy(
                     ws, r_idx, orig_id, &terms_buf, lo, formula, clock,
                 )?;
                 if ok {
-                    rewritten_rows.push(r_idx);
+                    row_edits.log_changed(r_idx);
                 }
                 ok
             }
             RoundPivotChoice::Doubleton(formula) => {
                 let outcome = doubleton::apply_doubleton_substitution(
-                    ws,
-                    r_idx,
-                    orig_id,
-                    &formula,
-                    &mut rewritten_rows,
-                    clock,
+                    ws, r_idx, orig_id, &formula, row_edits, clock,
                 )?;
                 if matches!(
                     outcome.bound_projection,
@@ -161,7 +183,9 @@ pub fn substitute_equalities_with_policy(
                 ) {
                     progress = true;
                     if let Some(inc) = ws.inc.row_inc.get(outcome.q_slot as usize) {
-                        invalidate_span_cache(ctx.row_span_cache, inc);
+                        for &row in inc {
+                            ctx.row_spans.forget(row);
+                        }
                     }
                 }
                 matches!(outcome.substitution, doubleton::SubstitutionStatus::Applied)
@@ -174,26 +198,14 @@ pub fn substitute_equalities_with_policy(
             } else {
                 ctx.degrees.invalidate();
             }
-            ctx.row_span_cache.remove(&r_idx);
-            invalidate_span_cache(ctx.row_span_cache, &rewritten_rows);
+            ctx.row_spans.follow(ws, &row_edits.rewrites);
         }
     }
     if skip_batch > 0 {
         clock.record(clock::CounterFamily::Scan, 1);
     }
 
-    if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
-        progress |=
-            reduce::subst::fold::fold_continuous_inequalities(ws, acceptance, cancel, clock)?;
-    }
-
     Ok(progress)
-}
-
-fn invalidate_span_cache(cache: &mut BTreeMap<usize, Option<math::Span>>, rows: &[usize]) {
-    for &r_idx in rows {
-        cache.remove(&r_idx);
-    }
 }
 
 pub(super) fn pivot_net_fill(row_len: usize, deg: usize) -> i128 {
@@ -607,7 +619,7 @@ mod tests {
             rhs: 4,
             terms: vec![(u32::try_from(x1.slot()).expect("x1"), -1)],
         };
-        let mut rewritten = Vec::new();
+        let mut row_edits = crate::reduce::subst::edit::RowEdits::rebuilding();
         assert!(
             crate::reduce::subst::apply::apply_formula_substitution_tracking(
                 &mut ws,
@@ -615,7 +627,7 @@ mod tests {
                 r0_id,
                 f0.clone(),
                 crate::reduce::subst::SubstitutionRecordKind::Equality,
-                &mut rewritten,
+                &mut row_edits,
                 &mut clk,
             )
             .expect("subst r0")
@@ -638,7 +650,6 @@ mod tests {
             rhs: 1,
             terms: vec![(u32::try_from(y1.slot()).expect("y1"), 1)],
         };
-        rewritten.clear();
         assert!(
             crate::reduce::subst::apply::apply_formula_substitution_tracking(
                 &mut ws,
@@ -646,7 +657,7 @@ mod tests {
                 r4_id,
                 f4.clone(),
                 crate::reduce::subst::SubstitutionRecordKind::Equality,
-                &mut rewritten,
+                &mut row_edits,
                 &mut clk,
             )
             .expect("subst r4")

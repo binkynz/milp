@@ -230,7 +230,7 @@ fn try_apply_slack_fold(
     if !implied_free {
         return false;
     }
-    let mut ignored = Vec::new();
+    let mut ignored = reduce::subst::edit::RowEdits::rebuilding();
     matches!(
         reduce::subst::apply::apply_formula_substitution_tracking(
             ws,

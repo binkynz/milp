@@ -150,7 +150,7 @@ pub(super) fn apply_doubleton_substitution(
     pivot_row_idx: usize,
     pivot_row_id: Option<problem::constraint::Id>,
     formula: &working::Formula,
-    rewritten_rows: &mut Vec<usize>,
+    row_edits: &mut reduce::subst::edit::RowEdits,
     clock: &mut clock::DetClock,
 ) -> Result<DoubletonOutcome, record::Contradiction> {
     let (q_slot, q_lo, q_hi) = match doubleton_box_projection(ws, formula) {
@@ -200,7 +200,7 @@ pub(super) fn apply_doubleton_substitution(
         pivot_row_id,
         formula.clone(),
         reduce::subst::SubstitutionRecordKind::Equality,
-        rewritten_rows,
+        row_edits,
         clock,
     )?;
 

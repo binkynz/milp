@@ -217,6 +217,17 @@ impl Span {
         })
     }
 
+    /// Adds the contributions of disjoint terms, or returns `None` on `i128` overflow.
+    #[must_use]
+    pub fn plus(self, other: Self) -> Option<Self> {
+        Some(Self {
+            least: self.least.checked_add(other.least)?,
+            most: self.most.checked_add(other.most)?,
+            open_least: self.open_least.checked_add(other.open_least)?,
+            open_most: self.open_most.checked_add(other.open_most)?,
+        })
+    }
+
     /// Returns `(open_least, open_most)` pair.
     #[must_use]
     pub const fn open(self) -> (usize, usize) {

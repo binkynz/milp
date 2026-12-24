@@ -14,7 +14,7 @@ pub(super) fn apply_formula_substitution(
     record_kind: super::SubstitutionRecordKind,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    let mut ignored = Vec::new();
+    let mut ignored = super::edit::RowEdits::rebuilding();
     apply_formula_substitution_tracking(
         ws,
         pivot_row_idx,
@@ -135,13 +135,21 @@ fn merge_substituted_terms(
     Some(new_terms)
 }
 
+/// New terms of one row holding the pivot.
+enum RowChange {
+    Edit(Vec<working::edit::TermEdit>),
+    Rebuild(Vec<(u32, i64)>),
+}
+
+/// Substitutes `formula` into every row and objective, or changes nothing and returns `false`.
+/// Rewritten rows are logged in `row_edits`.
 pub(crate) fn apply_formula_substitution_tracking(
     ws: &mut working::Working,
     pivot_row_idx: usize,
     pivot_row_id: Option<problem::constraint::Id>,
     formula: working::Formula,
     record_kind: super::SubstitutionRecordKind,
-    rewritten_rows: &mut Vec<usize>,
+    row_edits: &mut super::edit::RowEdits,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let pivot = formula.column;
@@ -166,21 +174,25 @@ pub(crate) fn apply_formula_substitution_tracking(
         if clock.is_frame_expired() {
             return Ok(false);
         }
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(
-                row.terms
-                    .len()
-                    .saturating_add(formula.terms.len())
-                    .div_ceil(8)
-                    .max(1),
-            )
-            .unwrap_or(1),
+        let rebuild_len = row.terms.len().saturating_add(formula.terms.len());
+        let searchable = row_edits.is_searchable(r_idx, &row.terms, formula.terms.len(), clock);
+        super::edit::record_eighths(
+            clock,
+            if searchable {
+                super::edit::search_steps(row.terms.len())
+            } else {
+                rebuild_len
+            },
         );
         if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
             return Ok(false);
         }
-        let Some(&(_, a_piv)) = row.terms.iter().find(|&&(s, _)| s == pivot) else {
+        let found = if searchable {
+            Some(super::super::row_coeff(&row.terms, pivot))
+        } else {
+            row.terms.iter().find(|&&(s, _)| s == pivot).map(|t| t.1)
+        };
+        let Some(a_piv) = found.filter(|&a| a != 0) else {
             continue;
         };
         let a_piv_i = i128::from(a_piv);
@@ -194,10 +206,33 @@ pub(crate) fn apply_formula_substitution_tracking(
             .unwrap_or(1);
             (denom_i / g, a_piv_i / g)
         };
-        let Some(new_terms) =
-            merge_substituted_terms(&row.terms, pivot, scale_row, &formula.terms, scale_form)
-        else {
-            return Ok(false);
+        let plan = if searchable && scale_row == 1 {
+            super::edit::RowEdits::plan(&row.terms, (pivot, a_piv), &formula.terms, scale_form)
+        } else {
+            super::edit::EditPlan::Rebuild
+        };
+        let change = match plan {
+            super::edit::EditPlan::OutOfRange => return Ok(false),
+            super::edit::EditPlan::Edit(edits) => {
+                let steps = super::edit::search_steps(row.terms.len());
+                super::edit::record_eighths(clock, edits.len().saturating_mul(steps));
+                RowChange::Edit(edits)
+            }
+            super::edit::EditPlan::Rebuild => {
+                if searchable {
+                    super::edit::record_eighths(clock, rebuild_len);
+                }
+                let Some(terms) = merge_substituted_terms(
+                    &row.terms,
+                    pivot,
+                    scale_row,
+                    &formula.terms,
+                    scale_form,
+                ) else {
+                    return Ok(false);
+                };
+                RowChange::Rebuild(terms)
+            }
         };
         let Some(shift) = formula.rhs.checked_mul(scale_form) else {
             return Ok(false);
@@ -232,7 +267,7 @@ pub(crate) fn apply_formula_substitution_tracking(
             }
             None => None,
         };
-        pending_rewrites.push((r_idx, new_terms, new_lo, new_hi));
+        pending_rewrites.push((r_idx, change, new_lo, new_hi));
     }
 
     let mut pending_obj_updates: Vec<(usize, i128, i128)> = Vec::new();
@@ -266,13 +301,18 @@ pub(crate) fn apply_formula_substitution_tracking(
         }
     }
 
-    for (r_idx, new_terms, new_lo, new_hi) in pending_rewrites {
-        rewritten_rows.push(r_idx);
+    for (r_idx, change, new_lo, new_hi) in pending_rewrites {
         if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
             row_mut.lower = new_lo;
             row_mut.upper = new_hi;
         }
-        ws.replace_row_terms(r_idx, new_terms);
+        match change {
+            RowChange::Edit(edits) => row_edits.apply(ws, r_idx, edits, clock),
+            RowChange::Rebuild(terms) => {
+                ws.replace_row_terms(r_idx, terms);
+                row_edits.log_rebuilt(r_idx);
+            }
+        }
     }
     for (o_idx, factor, const_delta) in pending_obj_updates {
         if let Some(obj) = ws.form.objectives.get_mut(o_idx) {
@@ -294,7 +334,7 @@ pub(crate) fn apply_formula_substitution_tracking(
         }
     }
 
-    rewritten_rows.push(pivot_row_idx);
+    row_edits.log_changed(pivot_row_idx);
     if ws.retire_row(pivot_row_idx) {
         ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
     }

@@ -1,7 +1,5 @@
 //! Equality substitution replay handler with implied-free and witness verification.
 
-use std::collections::BTreeMap;
-
 use milp_core::{clock, problem};
 
 use super::super as replay;
@@ -65,14 +63,14 @@ fn try_apply_equality_substitution(
             row_integrality,
         )
     });
-    let mut row_span_cache = BTreeMap::new();
+    let mut row_spans = reduce::spans::SpanCache::pass_through();
     let implied_or_witness = (init_sides.0 && init_sides.1)
         || reduce::witness::has_incident_witnesses(
             ws,
             r_idx,
             col_slot,
             init_sides,
-            &mut row_span_cache,
+            &mut row_spans,
             None,
             clock,
         );
@@ -84,7 +82,7 @@ fn try_apply_equality_substitution(
     else {
         return false;
     };
-    let mut ignored = Vec::new();
+    let mut ignored = reduce::subst::edit::RowEdits::rebuilding();
     matches!(
         reduce::subst::apply::apply_formula_substitution_tracking(
             ws,

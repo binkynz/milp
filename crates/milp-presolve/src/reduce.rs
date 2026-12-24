@@ -17,6 +17,7 @@ pub(crate) mod dominance;
 pub(crate) mod dual;
 pub(crate) mod parallel_cols;
 pub(crate) mod parallel_rows;
+pub(crate) mod spans;
 pub(crate) mod subst;
 pub(crate) mod witness;
 
@@ -1355,7 +1356,6 @@ mod tests {
             }
             let n = ws.cols.boxes.len();
             let by_col = reduce::parallel_cols::live_row_coefficients_by_column(&ws, n);
-            assert_eq!(by_col.len(), n);
             for idx in 0..n {
                 let slot = u32::try_from(idx).unwrap();
                 let inc = ws.inc.row_inc.get(idx).cloned().unwrap_or_default();
@@ -1372,7 +1372,7 @@ mod tests {
                             .map(|&(_, a)| (r, a))
                     })
                     .collect();
-                let entries = by_col.get(idx).unwrap();
+                let entries = by_col.column(idx);
                 let looked_up: Vec<(usize, i64)> = inc
                     .iter()
                     .filter_map(|&r| {
