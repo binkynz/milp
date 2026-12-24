@@ -12,12 +12,14 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
+mod basis;
 mod crush;
 mod forward;
 
 use milp_core::problem;
 use milp_core::space;
 
+pub use basis::{LpBasis, ProblemBasis};
 pub use forward::ForwardMap;
 
 use super::{record, working};

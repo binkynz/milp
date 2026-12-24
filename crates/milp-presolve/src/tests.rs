@@ -1,5 +1,6 @@
 //! Unit, contract, and white-box tests for `milp-presolve`.
 
+mod basis_crush;
 mod forward_map;
 mod presolve_lp;
 mod rule_contracts;

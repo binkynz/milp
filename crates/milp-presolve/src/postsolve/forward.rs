@@ -96,6 +96,24 @@ impl ForwardMap {
             && keeps_slots(&self.cols)
             && keeps_slots(&self.rows)
     }
+
+    /// Moves one value per original column onto the reduced ones, `fresh` where none arrives.
+    pub(super) fn carry_cols<T: Copy>(
+        &self,
+        original: &[T],
+        fresh: T,
+    ) -> Result<Vec<T>, invariant::Error> {
+        carry(&self.cols, self.reduced_cols, original, fresh)
+    }
+
+    /// Moves one value per original constraint onto the reduced ones, `fresh` where none arrives.
+    pub(super) fn carry_rows<T: Copy>(
+        &self,
+        original: &[T],
+        fresh: T,
+    ) -> Result<Vec<T>, invariant::Error> {
+        carry(&self.rows, self.reduced_rows, original, fresh)
+    }
 }
 
 impl super::Postsolve {
@@ -139,7 +157,9 @@ impl super::Postsolve {
 
         // Injective with a left inverse on every reduced column, hence a bijection.
         let col_hit = hit_slots(&cols, shape.cols)?;
-        for (red, &orig) in (0_u32..).zip(&map.reduced_to_orig) {
+        for (red, &orig) in map.reduced_to_orig.iter().enumerate() {
+            let red = u32::try_from(red)
+                .map_err(|_| invariant::Error::new(&"postsolve::forward::column_width"))?;
             if image(&cols, orig)? != Some(problem::column::Id::new(red)) {
                 return Err(invariant::Error::new(&"postsolve::forward::column_inverse"));
             }
@@ -199,6 +219,26 @@ fn chain<K: index::Key>(
         .collect()
 }
 
+fn carry<K: index::Key, T: Copy>(
+    images: &[Option<K>],
+    reduced: usize,
+    original: &[T],
+    fresh: T,
+) -> Result<Vec<T>, invariant::Error> {
+    if original.len() != images.len() {
+        return Err(invariant::Error::new(&"postsolve::forward::carry_shape"));
+    }
+    let mut out = vec![fresh; reduced];
+    for (image, &value) in images.iter().zip(original) {
+        if let Some(red) = image {
+            *out.get_mut(red.slot()).ok_or_else(|| {
+                invariant::Error::new(&"postsolve::forward::reduced_out_of_range")
+            })? = value;
+        }
+    }
+    Ok(out)
+}
+
 /// Flags the reduced slots that `images` reaches, failing on an out-of-range or repeated one.
 fn hit_slots<K: index::Key>(
     images: &[Option<K>],
@@ -219,7 +259,7 @@ fn hit_slots<K: index::Key>(
 }
 
 fn all_hit<K: index::Key>(mut into: impl Iterator<Item = K>, hit: &[bool]) -> bool {
-    into.all(|red| hit.get(red.slot()).copied().unwrap_or(false))
+    into.all(|red| hit.get(red.slot()).is_some_and(|&seen| seen))
 }
 
 #[cfg(test)]

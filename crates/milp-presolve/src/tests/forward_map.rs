@@ -216,7 +216,7 @@ fn reachable(columns: &[oracle::ColumnSpec], terms: &[(usize, i64)], range: doma
     }
 }
 
-fn arb_model() -> impl Strategy<Value = oracle::SmallMilp> {
+pub(super) fn arb_model() -> impl Strategy<Value = oracle::SmallMilp> {
     let column =
         (0_i64..=1, 1_i64..=3, prop::bool::weighted(0.8)).prop_map(|(lower, span, int)| {
             oracle::ColumnSpec {
@@ -283,16 +283,16 @@ fn arb_model() -> impl Strategy<Value = oracle::SmallMilp> {
 }
 
 /// Rule subset and optional work cap of one presolve pass.
-type PassSetup = (u16, Option<u64>);
+pub(super) type PassSetup = (u16, Option<u64>);
 
-fn arb_setup() -> impl Strategy<Value = PassSetup> {
+pub(super) fn arb_setup() -> impl Strategy<Value = PassSetup> {
     (
         any::<u16>(),
         prop::option::weighted(0.2, 1_000_u64..400_000),
     )
 }
 
-const FULL: PassSetup = (u16::MAX, None);
+pub(super) const FULL: PassSetup = (u16::MAX, None);
 
 /// One presolve pass, or `None` when it proved the problem infeasible.
 fn presolve(
@@ -433,7 +433,7 @@ fn assert_matches_uncrush(fwd: &postsolve::ForwardMap, post: &postsolve::Postsol
     }
 }
 
-fn checked_pass(
+pub(super) fn checked_pass(
     prob: &problem::Problem,
     setup: PassSetup,
 ) -> Option<(
