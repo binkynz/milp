@@ -211,10 +211,9 @@ All five core abstraction families execute on the live production path (checked 
 2. **Rule-4 imports (`scripts/check_imports.py`)**: Group imports strictly as
    `(1) std/core/alloc`, `(2) external`, `(3) workspace crates`, `(4) crate/super/self`, with blank
    lines between groups and **no blank line splitting group-4 imports**. Zero `HashMap`/`HashSet`.
-3. **Scoped RAII rollback (`TrailScope`)**: Unwired standalone primitive providing automatic
-   `rollback_to(mark)` on drop unless `.commit()` is called, intended for infallible single-trail
-   lexical probes (probing, diving, WalkSAT). Production callers currently use explicit `TrailMark`
-   / `rollback_to` and checkpoint tokens.
+3. **Scoped RAII rollback (`TrailScope`)**: `TrailScope` rolls back on drop (including early
+   `?`) unless `.commit()` is called; `PropagationScope` also covers the propagation cache;
+   `BranchTrailScope` always rolls back. Cross-call paths keep explicit marks.
 4. **Typestate for one-shot builders only**: Use typestate on by-value builders; keep cyclic or
    resumable runtime objects (`LpSession`, root stages) as encapsulated runtime enums with checked
    transitions.

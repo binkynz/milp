@@ -1518,7 +1518,7 @@ fn bounds_regime(ub: Option<f64>, lb: Option<f64>, m: &metrics::Metrics) -> regi
 /// Metrics whose strong-branching work exceeds its target by exactly `excess` sub-ticks.
 fn metrics_with_sb_excess(excess: u64) -> metrics::Metrics {
     let mut m = tree_metrics(100, 10_000, 0);
-    let target = super::budget::target_sb_sub_ticks(&m);
+    let target = super::lns_sb_baseline_sub_ticks(&m);
     m.record_phase(
         metrics::Phase::StrongBranching,
         target.saturating_add(excess),

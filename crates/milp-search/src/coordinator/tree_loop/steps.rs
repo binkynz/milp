@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use milp_core::clock;
+use milp_core::{clock, invariant};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur as heur;
@@ -172,7 +172,7 @@ pub(super) fn handle_restart_decision(
                 tree.root.basis.as_ref(),
                 mip_policy,
                 acct.global_metrics,
-            ) {
+            )? {
                 restart::root_restart::CleanFrontierOutcome::Skipped => {
                     Ok(RestartLoopAction::Continue)
                 }
@@ -195,8 +195,13 @@ pub(super) fn handle_restart_decision(
                         tree.coord.primal_dual.best_dual_bound.as_ref(),
                         tree.coord.primal_dual.incumbent.as_ref(),
                     );
-                    let epoch_gen =
-                        u32::try_from(tree.coord.restart.generation).unwrap_or(u32::MAX);
+                    let epoch_gen = u32::try_from(tree.coord.restart.generation).map_err(|_| {
+                        search::SearchError::Invariant {
+                            detail: invariant::Error::new(
+                                &"coordinator::tree_loop::steps::epoch_gen_overflow",
+                            ),
+                        }
+                    })?;
                     tree.barrier_runner.clean_frontier_epoch_sync(epoch_gen);
                     Ok(RestartLoopAction::Continue)
                 }

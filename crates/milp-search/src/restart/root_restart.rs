@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, problem, proof};
+use milp_core::{clock, invariant, problem, proof};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_model::kernel::{cert_policy, metrics, model, structure, trail as kernel_trail};
@@ -276,7 +276,10 @@ pub(crate) fn run_restarted_root(
             pre_restart_symmetry,
         )?;
     }
-    let epoch_gen = u32::try_from(coord.restart.generation).unwrap_or(u32::MAX);
+    let epoch_gen =
+        u32::try_from(coord.restart.generation).map_err(|_| search::SearchError::Invariant {
+            detail: invariant::Error::new(&"restart::root_restart::epoch_gen_overflow"),
+        })?;
     let mut cut_pool = std::mem::replace(
         &mut coord.tables.cuts.table,
         Arc::new(pool::CutPool::with_capacity(0)),
@@ -568,10 +571,10 @@ pub(crate) fn apply_clean_frontier_restart(
     root_basis: Option<&basis::BasisState>,
     mip_policy: &policy::MipPolicy,
     global_metrics: &mut metrics::Metrics,
-) -> CleanFrontierOutcome {
+) -> Result<CleanFrontierOutcome, search::SearchError> {
     let active_fixings = coord.active_global_fixings_slice(ctx.objective.active_level);
     if active_fixings.is_empty() && !super::has_learned_restart_state(coord) {
-        return CleanFrontierOutcome::Skipped;
+        return Ok(CleanFrontierOutcome::Skipped);
     }
 
     let mut boxes: Vec<kernel_trail::ColBox> = ctx
@@ -589,10 +592,10 @@ pub(crate) fn apply_clean_frontier_restart(
                     *cbox = next;
                 }
                 kernel_trail::TightenBoxOutcome::Conflict => {
-                    return match close_under_cutoff(coord, mip_policy) {
+                    return Ok(match close_under_cutoff(coord, mip_policy) {
                         RootRestartOutcome::Closed => CleanFrontierOutcome::Closed,
                         _ => CleanFrontierOutcome::Infeasible,
-                    };
+                    });
                 }
                 kernel_trail::TightenBoxOutcome::Unchanged => {}
             }
@@ -603,7 +606,7 @@ pub(crate) fn apply_clean_frontier_restart(
         );
     }
 
-    execute::record_restart_bookkeeping(coord, global_metrics);
+    execute::record_restart_bookkeeping(coord, global_metrics)?;
     coord.restart.fixings_at_restart = active_fixings.len();
 
     let mut restarted_frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
@@ -634,7 +637,7 @@ pub(crate) fn apply_clean_frontier_restart(
     coord.snapshots.last_frac_snapshot = None;
     coord.snapshots.last_rens_frac_snapshot_rev = coord.snapshots.last_frac_snapshot_rev;
 
-    CleanFrontierOutcome::Applied
+    Ok(CleanFrontierOutcome::Applied)
 }
 
 /// Builds a [`state::LevelContext`] from reduced problem, postsolve, and structure tables.

@@ -8,7 +8,6 @@ use milp_model::kernel::{cert_policy, metrics, model, propagation, regime};
 use milp_model::policy;
 
 use crate as search;
-use crate::branch::select::budget;
 use crate::branch::{store, trail};
 use crate::commit::open_work;
 
@@ -188,8 +187,27 @@ pub(crate) fn standard_tree_budget_ceiling(
     (lp_ref / 16).min(costs.call_sub_ticks(rule, horizon, search_metrics))
 }
 
+/// Independent baseline floor (sub-ticks) for the strong-branching work share subtracted when
+/// computing [`matched_lns_sub_ticks`]. Kept separate from strong-branching warmup policy so
+/// changes to branching budgets cannot silently alter LNS sub-MIP grants.
+const LNS_SB_BASELINE_FLOOR_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(16_384);
+
+/// Independent baseline strong-branching work (sub-ticks) before excess is matched by LNS:
+/// one quarter of the sum of tree LP work (root LP counted at most once over) and
+/// [`LNS_SB_BASELINE_FLOOR_SUB_TICKS`].
+#[must_use]
+pub(super) fn lns_sb_baseline_sub_ticks(search_metrics: &metrics::Metrics) -> u64 {
+    let root_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
+    let node_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+    let effective_lp_sub = node_lp_sub
+        .saturating_add(root_lp_sub.min(node_lp_sub))
+        .saturating_add(LNS_SB_BASELINE_FLOOR_SUB_TICKS);
+
+    (effective_lp_sub / 4).max(1)
+}
+
 /// Work (sub-ticks) granted to tree sub-MIPs on top of their LP-work share: the strong-branching
-/// work beyond [`budget::target_sb_sub_ticks`], weighted by `1 - normalized_gap`. The weight is `0`
+/// work beyond [`lns_sb_baseline_sub_ticks`], weighted by `1 - normalized_gap`. The weight is `0`
 /// without an incumbent or dual bound and nears `1` as the gap closes. The LP share shrinks with
 /// the gap, so a search that branches expensively under a nearly tight bound would otherwise barely
 /// look for the better incumbent that closes it.
@@ -203,7 +221,7 @@ pub(crate) fn matched_lns_sub_ticks(
 ) -> u64 {
     let excess = search_metrics
         .phase_sub_ticks(metrics::Phase::StrongBranching)
-        .saturating_sub(budget::target_sb_sub_ticks(search_metrics));
+        .saturating_sub(lns_sb_baseline_sub_ticks(search_metrics));
     let weight = (1.0 - search_regime.normalized_gap()).clamp(0.0, 1.0);
 
     util::f64_to_u64_clamped((excess as f64 * weight).round()).min(excess)

@@ -335,7 +335,8 @@ fn clairvoyant_stall_ema_restart_triggers_on_divergence_and_escalates_cleanly() 
     assert_eq!(
         super::super::root_restart::apply_clean_frontier_restart(
             &mut coord, &ctx, None, &mip, &mut m
-        ),
+        )
+        .expect("clean frontier restart"),
         super::super::root_restart::CleanFrontierOutcome::Applied
     );
     let cleaned_root = coord.tree.open.pop_queued().expect("cleaned root");

@@ -72,7 +72,8 @@ fn clean_frontier_conflict_closes_optimal_with_incumbent_and_infeasible_without(
             None,
             &mip,
             &mut m
-        ),
+        )
+        .expect("clean frontier restart"),
         super::super::root_restart::CleanFrontierOutcome::Closed
     );
     assert_eq!(
@@ -100,7 +101,8 @@ fn clean_frontier_conflict_closes_optimal_with_incumbent_and_infeasible_without(
             None,
             &mip,
             &mut m
-        ),
+        )
+        .expect("clean frontier restart"),
         super::super::root_restart::CleanFrontierOutcome::Infeasible
     );
 }
@@ -363,7 +365,8 @@ fn clean_frontier_closed_guards_unproved_leaf_and_dual_monotonicity() {
             None,
             &mip,
             &mut m
-        ),
+        )
+        .expect("clean frontier restart"),
         super::super::root_restart::CleanFrontierOutcome::Closed
     );
     assert_eq!(coord_unproved.primal_dual.best_dual_bound, None);
@@ -427,7 +430,8 @@ fn clean_frontier_closed_guards_unproved_leaf_and_dual_monotonicity() {
             None,
             &mip,
             &mut m2
-        ),
+        )
+        .expect("clean frontier restart"),
         super::super::root_restart::CleanFrontierOutcome::Closed
     );
     assert_eq!(

@@ -235,7 +235,8 @@ fn clean_frontier_restart_preserves_tables_and_requires_high_or_eq_fixings() {
 
     let applied = super::super::root_restart::apply_clean_frontier_restart(
         &mut coord, &ctx, None, &mip, &mut m,
-    );
+    )
+    .expect("clean frontier restart");
     assert_eq!(
         applied,
         super::super::root_restart::CleanFrontierOutcome::Applied

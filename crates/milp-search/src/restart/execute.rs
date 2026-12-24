@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem, space};
+use milp_core::{clock, domain, invariant, problem, space};
 use milp_model::kernel::metrics;
 use milp_model::{ablation, policy};
 use milp_presolve::{self as presolve, record as presolve_record};
@@ -132,7 +132,7 @@ pub(super) fn execute_restart(
                 ctx.objective.active_slot,
             )?
             .with_linear_presolve(linear_presolve);
-            record_restart_bookkeeping(coord, global_metrics);
+            record_restart_bookkeeping(coord, global_metrics)?;
             Ok(ExecuteRestartOutcome::Restarted {
                 ctx: Arc::new(next_ctx),
                 orig_fixings: all_orig_fixings,
@@ -147,7 +147,7 @@ pub(super) fn execute_restart(
                 ctx.objective.active_slot,
             )?
             .with_linear_presolve(linear_presolve);
-            record_restart_bookkeeping(coord, global_metrics);
+            record_restart_bookkeeping(coord, global_metrics)?;
             Ok(ExecuteRestartOutcome::Restarted {
                 ctx: Arc::new(next_ctx),
                 orig_fixings: all_orig_fixings,
@@ -166,7 +166,7 @@ pub(super) fn execute_restart(
                 ctx.objective.active_slot,
             )?
             .with_linear_presolve(linear_presolve);
-            record_restart_bookkeeping(coord, global_metrics);
+            record_restart_bookkeeping(coord, global_metrics)?;
             Ok(ExecuteRestartOutcome::Restarted {
                 ctx: Arc::new(next_ctx),
                 orig_fixings: all_orig_fixings,
@@ -178,8 +178,19 @@ pub(super) fn execute_restart(
 pub(super) fn record_restart_bookkeeping(
     coord: &mut commit::CoordinatorState,
     global_metrics: &mut metrics::Metrics,
-) {
-    coord.restart.generation = coord.restart.generation.saturating_add(1);
+) -> Result<(), search::SearchError> {
+    let next_gen =
+        coord
+            .restart
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| search::SearchError::Invariant {
+                detail: invariant::Error::new(&"restart::execute::epoch_gen_overflow"),
+            })?;
+    let epoch_gen = u32::try_from(next_gen).map_err(|_| search::SearchError::Invariant {
+        detail: invariant::Error::new(&"restart::execute::epoch_gen_overflow"),
+    })?;
+    coord.restart.generation = next_gen;
     coord.restart.nodes_processed_at_restart = global_metrics.nodes_processed();
     coord.restart.node_lp_at_restart = global_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
     let restart_delta = metrics::MetricsDelta {
@@ -187,10 +198,8 @@ pub(super) fn record_restart_bookkeeping(
         ..metrics::MetricsDelta::new()
     };
     global_metrics.merge_delta(&restart_delta);
-    coord.tree.node_allocator.reset_epoch(
-        u32::try_from(coord.restart.generation).unwrap_or(u32::MAX),
-        1,
-    );
+    coord.tree.node_allocator.reset_epoch(epoch_gen, 1);
+    Ok(())
 }
 
 enum TightenOutcome {
