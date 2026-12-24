@@ -139,18 +139,18 @@ fn replay_applies_column_dominated_and_implied_integer() {
     let mut pb_scale = problem::builder::Builder::new();
     let sy = pb_scale.add_continuous(0, 3).unwrap();
     let sz = pb_scale.add_integer(0, 3).unwrap();
-    let sc_ge = pb_scale
-        .add_linear_domain(
-            vec![(sy, 2)],
-            domain::Range::AtLeast(1),
-            super::model_origin(0),
-        )
-        .unwrap();
     let sc_le = pb_scale
         .add_linear_domain(
             vec![(sy, 2)],
             domain::Range::AtMost(1),
             super::model_origin(1),
+        )
+        .unwrap();
+    let sc_ge = pb_scale
+        .add_linear_domain(
+            vec![(sy, 2)],
+            domain::Range::AtLeast(1),
+            super::model_origin(0),
         )
         .unwrap();
     pb_scale
