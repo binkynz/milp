@@ -144,6 +144,11 @@ pub(super) const STEERING_TOTAL_CAP_TICKS: u64 = 32_768;
 pub(super) const STEERING_WARMUP_TICKS: u64 = ROOT_ROUND_LP_BASE_TICKS;
 /// Steering work allowed per unit of opening LP work.
 pub(super) const STEERING_PER_LP_WORK: u64 = 2;
+/// Most of one steering episode's allowance that each pass may use, in per mille and in schedule
+/// order: clique, LP-steered jump, jumps from the pre-LP and lock seeds with the lock pass between
+/// them, constructive rules, and dive. The LP-steered jump loses its work when cut short, so it
+/// gets the most. What a pass leaves over goes back to the paused LP.
+const STEERING_PASS_SHARES: [u64; 7] = [125, 625, 75, 50, 75, 25, 25];
 /// Shared continuous sibling-completion headroom ceiling across one steering episode (in ticks).
 pub(super) const STEERING_COMP_CAP_TICKS: u64 = 4_096;
 
@@ -175,6 +180,15 @@ pub(super) fn steering_allowance_sub_ticks(lp_spent: u64) -> u64 {
         .saturating_mul(STEERING_PER_LP_WORK)
         .max(sub_ticks(STEERING_WARMUP_TICKS))
         .min(sub_ticks(STEERING_TOTAL_CAP_TICKS))
+}
+
+/// Work (in sub-ticks) a pass with `per_mille` of the episode's `allowance` may use.
+///
+/// A pass that is enabled keeps at least one sub-tick, and a disabled one (`cap == 0`) stays off.
+fn steering_pass_share_sub_ticks(cap: u64, allowance: u64, per_mille: u64) -> u64 {
+    let share = (u128::from(allowance) * u128::from(per_mille)) / 1_000;
+    let share = u64::try_from(share).unwrap_or(u64::MAX);
+    cap.min(share.max(1))
 }
 
 fn single_thread_steering_pass_cap(
@@ -338,7 +352,7 @@ pub(super) fn run_single_thread_steering_heuristics(
     let [p_clique, p_jump, p_cons, p_dive] = passes;
     let lock_rules: &[heur::RuleFamily] = &[heur::RuleFamily::LockFixing];
     let jump_rules: &[heur::RuleFamily] = &[heur::RuleFamily::FeasibilityJump];
-    let schedule = [
+    let schedule: [_; 7] = [
         (p_clique.0, p_clique.1, true, SeedSource::None),
         (p_jump.0, p_jump.1, true, SeedSource::None),
         (
@@ -357,14 +371,18 @@ pub(super) fn run_single_thread_steering_heuristics(
         (p_cons.0, p_cons.1, true, SeedSource::None),
         (p_dive.0, p_dive.1, true, SeedSource::None),
     ];
-    let mut steering_rem = steering_allowance_sub_ticks(root_lp_spent);
+    let allowance = steering_allowance_sub_ticks(root_lp_spent);
+    let mut steering_rem = allowance;
     let mut comp_rem = if km.has_continuous_columns() {
         adapter::sibling_completion_cap_for_policy(km, &m_snap, &mip_policy.lp_bridge, None)
             .min(policy::DetBudget::from_ticks(STEERING_COMP_CAP_TICKS).sub_ticks())
     } else {
         0
     };
-    for (search_cap, rules, use_relaxation, seed_source) in schedule {
+    for ((full_cap, rules, use_relaxation, seed_source), per_mille) in
+        schedule.into_iter().zip(STEERING_PASS_SHARES)
+    {
+        let search_cap = steering_pass_share_sub_ticks(full_cap, allowance, per_mille);
         if search_cap == 0 || steering_rem == 0 || best_incumbent.is_some() {
             continue;
         }

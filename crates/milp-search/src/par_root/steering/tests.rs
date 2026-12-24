@@ -5,7 +5,7 @@ use std::sync::Arc;
 use milp_core::problem::{builder, column, constraint, objective};
 use milp_core::{clock, domain, exec, problem, proof};
 use milp_cuts::pool;
-use milp_heur::scheduler;
+use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{direct, session};
 use milp_model::policy;
@@ -126,9 +126,19 @@ fn phase(delta: &metrics::MetricsDelta, phase: metrics::Phase) -> u64 {
 
 /// Runs one steering episode after `lp_spent` sub-ticks of root LP work.
 fn steer(ctx: &Arc<state::LevelContext>, lp_spent: u64) -> (u64, bool) {
+    let (spent, found, _) = steer_with_rules(ctx, lp_spent);
+    (spent, found)
+}
+
+/// Runs [`steer`] and also returns the scheduler that booked the work of every rule.
+fn steer_with_rules(
+    ctx: &Arc<state::LevelContext>,
+    lp_spent: u64,
+) -> (u64, bool, scheduler::HeurScheduler) {
     let mip_policy = policy::MipPolicy::default();
     let weights = mip_policy.execution.family_weights();
     let mut delta = metrics::MetricsDelta::new();
+    let mut rules = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
     delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_spent);
     let found = super::run_single_thread_steering_heuristics(
         super::SteeringRequest {
@@ -144,7 +154,7 @@ fn steer(ctx: &Arc<state::LevelContext>, lp_spent: u64) -> (u64, bool) {
             &mut clock::DetClock::new(clock::WorkerId::MAIN, weights),
             &mut clock::GlobalClock::new(weights),
             &mut delta,
-            &mut scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur),
+            &mut rules,
             &mut scheduler::SchedulerDelta::new(),
             &mut search::NullObserver,
         ),
@@ -154,6 +164,7 @@ fn steer(ctx: &Arc<state::LevelContext>, lp_spent: u64) -> (u64, bool) {
     (
         phase(&delta, metrics::Phase::RootHeuristics),
         found.is_some(),
+        rules,
     )
 }
 
@@ -272,6 +283,105 @@ fn steering_allowance_scales_with_lp_work_between_warmup_and_total_cap() {
     }
     assert_eq!(allowance(total), total);
     assert_eq!(allowance(u64::MAX), total);
+}
+
+#[test]
+fn pass_shares_split_one_allowance_and_scale_with_it() {
+    let shares = super::STEERING_PASS_SHARES;
+    assert_eq!(shares.iter().sum::<u64>(), 1_000);
+    let share = super::steering_pass_share_sub_ticks;
+    for per_mille in shares {
+        let mut last = 0;
+        for lp_ticks in [0, 256, 1_024, 2_560, 4_096, 16_384] {
+            let allowance = super::steering_allowance_sub_ticks(sub_ticks(lp_ticks));
+            let cap = share(u64::MAX, allowance, per_mille);
+            assert!(cap >= last && cap <= allowance);
+            assert_eq!(cap, allowance * per_mille / 1_000);
+            assert_eq!(share(7, allowance, per_mille), 7);
+            assert_eq!(share(0, allowance, per_mille), 0);
+            last = cap;
+        }
+        assert_eq!(share(u64::MAX, 1, per_mille), 1);
+        assert_eq!(share(u64::MAX, 0, per_mille), 1);
+        assert_eq!(share(0, 0, per_mille), 0);
+        assert_eq!(share(u64::MAX, 512, per_mille), 512 * per_mille / 1_000);
+        assert_eq!(
+            share(u64::MAX, u64::MAX, per_mille),
+            u64::try_from((u128::from(u64::MAX) * u128::from(per_mille)) / 1_000).unwrap()
+        );
+    }
+}
+
+/// Exactly one binary per row and per column of a grid with one row too many.
+fn pigeonhole_problem(holes: usize) -> problem::Problem {
+    let mut mb = builder::Builder::new();
+    let cells: Vec<Vec<_>> = (0..=holes)
+        .map(|_| (0..holes).map(|_| mb.add_binary().expect("x")).collect())
+        .collect();
+    let mut add_row = |terms, range| {
+        mb.add_linear_domain(
+            terms,
+            range,
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("row");
+    };
+    for row in &cells {
+        add_row(
+            row.iter().map(|&x| (x, 1)).collect(),
+            domain::Range::Equal(1),
+        );
+    }
+    for hole in 0..holes {
+        let column = cells
+            .iter()
+            .filter_map(|row| row.get(hole))
+            .map(|&x| (x, 1));
+        add_row(column.collect::<Vec<_>>(), domain::Range::AtMost(1));
+    }
+    let obj: Vec<_> = cells.iter().flatten().map(|&x| (x, 1)).collect();
+    mb.add_level(
+        objective::Sense::Minimize,
+        obj,
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .expect("objective");
+
+    mb.build().expect("problem")
+}
+
+#[test]
+fn cliques_stop_at_their_share_and_leave_the_jump_its_own() {
+    let ctx = context(pigeonhole_problem(128));
+    let [
+        clique_share,
+        lp_jump_share,
+        before_jump_share,
+        _,
+        seeded_jump_share,
+        ..,
+    ] = super::STEERING_PASS_SHARES;
+    let clique_and_jump = |lp_spent| {
+        let (_, found, rules) = steer_with_rules(&ctx, lp_spent);
+        assert!(!found);
+        [
+            heur::RuleFamily::RapidClique,
+            heur::RuleFamily::FeasibilityJump,
+        ]
+        .map(|rule| rules.account(rule).work_spent_sub_ticks)
+    };
+    let allowance = super::steering_allowance_sub_ticks(0);
+    let share = allowance * clique_share / 1_000;
+    let max_jump_share =
+        allowance * (lp_jump_share + before_jump_share + seeded_jump_share) / 1_000;
+
+    let [free_clique, _] = clique_and_jump(sub_ticks(super::STEERING_TOTAL_CAP_TICKS));
+    let [clique, jump] = clique_and_jump(0);
+    assert!(clique <= share + sub_ticks(MARGIN_TICKS));
+    assert!(clique + sub_ticks(MARGIN_TICKS) < free_clique);
+    assert!(jump > clique);
+    assert!(jump <= max_jump_share + sub_ticks(3 * MARGIN_TICKS));
 }
 
 #[test]
