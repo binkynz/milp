@@ -60,6 +60,8 @@ pub struct CliqueAnalysis {
     pub modified: bool,
     /// Covering-clique index over `cliques`.
     pub(crate) cover: cover_index::CoverIndex,
+    /// Revisions at which `implications` was last fully harvested for SCC equivalences.
+    pub(crate) scc_settled: Option<scc::SettledRevision>,
 }
 
 /// Extracts deduplicated cliques from `ws` without mutating `ws` or `cover`/`gubs`.
@@ -445,6 +447,10 @@ pub(super) fn run(
     let tarjan_modified =
         scc::harvest_tarjan_equivalences(ws, lit_count, &graph, acceptance, cancel, clock)?;
     let mut modified = subsumption_modified | tarjan_modified;
+    // `adj` contains every binary edge of `implications` and its contrapositive, so this pass
+    // also settles the table until probing adds edges or the model changes.
+    let scc_settled =
+        scc::SettledRevision::after_pass(ws, &implications, acceptance, cancel, clock);
 
     // Also run clique-partitioned activity check on linear rows for extra bound tightening!
     // If Tarjan modified columns/rows, defer clique coefficient tightening until the next
@@ -466,7 +472,28 @@ pub(super) fn run(
         implications,
         modified,
         cover,
+        scc_settled,
     })
+}
+
+/// Harvests SCC equivalences over `analysis.implications`, or returns at once when neither the
+/// table nor the model changed since the last finished pass.
+pub(super) fn settle_scc(
+    ws: &mut working::Working,
+    analysis: &mut CliqueAnalysis,
+    acceptance: space::Acceptance,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    let current = scc::SettledRevision::current(ws, &analysis.implications, acceptance);
+    if analysis.scc_settled == Some(current) {
+        return Ok(false);
+    }
+    let progressed =
+        scc::harvest_implication_scc(ws, &analysis.implications, acceptance, cancel, clock)?;
+    analysis.scc_settled =
+        scc::SettledRevision::after_pass(ws, &analysis.implications, acceptance, cancel, clock);
+    Ok(progressed)
 }
 
 /// Extracts GUB links over `analysis.cliques` and tightens each supporting row by its covering

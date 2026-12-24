@@ -699,6 +699,7 @@ mod tests {
             implications: structure::ImplicationTable::new(),
             modified: false,
             cover: clique::cover_index::CoverIndex::default(),
+            scc_settled: None,
         };
         let root_val = structure::global_validity();
         let c_idx = ca.cliques.insert(structure::CliqueRecord {

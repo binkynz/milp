@@ -1153,6 +1153,46 @@ mod tests {
     }
 
     #[test]
+    fn implication_revision_changes_on_every_mutation_and_ignores_reads() {
+        let keep = structure::global_validity();
+        let edge = |trig: u32, imp: u32| structure::ImplicationEdge {
+            trigger: trail::Literal::lower(column::Id::new(trig), 1),
+            implied: trail::Literal::upper(column::Id::new(imp), 0),
+            support: None,
+            validity: keep,
+        };
+        let mut table = structure::ImplicationTable::new();
+        let mut seen = vec![table.revision()];
+        table.insert(edge(0, 1));
+        seen.push(table.revision());
+        // A repeated edge is still an edit.
+        table.insert(edge(0, 1));
+        seen.push(table.revision());
+        table.retain_with(|_| true);
+        seen.push(table.revision());
+        table.retain_with(|_| false);
+        seen.push(table.revision());
+        // Refilling to an earlier length must not bring an earlier revision back.
+        table.insert(edge(2, 3));
+        seen.push(table.revision());
+        assert!(
+            seen.iter().zip(seen.iter().skip(1)).all(|(a, b)| a < b),
+            "{seen:?}"
+        );
+
+        let before = table.revision();
+        assert_eq!(table.edges().len(), 1);
+        assert_eq!(table.edges_of(column::Id::new(2)), &[0]);
+        assert_eq!(table.revision(), before);
+
+        // The revision is bookkeeping only: equality still compares edges.
+        let mut fresh = structure::ImplicationTable::new();
+        fresh.insert(edge(2, 3));
+        assert_ne!(fresh.revision(), table.revision());
+        assert_eq!(fresh, table);
+    }
+
+    #[test]
     fn clique_insert_normalizes_sorted_unsorted_and_duplicate_members() {
         let mut table = structure::CliqueTable::new();
         let keep = structure::global_validity();

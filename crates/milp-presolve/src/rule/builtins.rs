@@ -442,13 +442,13 @@ impl PresolveRule for ImplicationSccRule {
         ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<super::ReductionYield, record::PresolveError> {
-        let Some(analysis) = ctx.clique_state.as_ref() else {
+        let Some(analysis) = ctx.clique_state.as_mut() else {
             return Ok(super::ReductionYield::unchanged());
         };
         let before = WorkingSnapshot::capture(working);
-        let status = map_progress(clique::scc::harvest_implication_scc(
+        let status = map_progress(clique::settle_scc(
             working,
-            &analysis.implications,
+            analysis,
             ctx.acceptance,
             ctx.cancel,
             clock,

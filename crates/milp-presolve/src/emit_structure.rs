@@ -558,6 +558,7 @@ mod tests {
             implications: structure::ImplicationTable::new(),
             modified: false,
             cover: clique::cover_index::CoverIndex::default(),
+            scc_settled: None,
         };
         let c_idx = ca.cliques.insert(structure::CliqueRecord {
             members: vec![

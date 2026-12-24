@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
 
+use proptest::prelude::*;
+
 use milp_core::{clock, domain, problem, space};
+use milp_model::ablation;
 use milp_model::kernel;
+use milp_model::policy;
 
 use super::super::clique;
 use super::super::record;
@@ -9,6 +13,7 @@ use super::super::working;
 use super::coeff;
 use super::cover;
 use super::fix;
+use super::scc;
 use super::tighten;
 
 fn test_clock() -> clock::DetClock {
@@ -1845,4 +1850,230 @@ fn find_subsuming_clique_breaks_once_length_drops_below_candidate() {
         None
     );
     assert_eq!(clk_stop.spent_sub_ticks(), 0);
+}
+
+fn binary_edge(
+    trigger: (problem::column::Id, bool),
+    implied: (problem::column::Id, bool),
+) -> kernel::structure::ImplicationEdge {
+    let literal = |(column, one): (problem::column::Id, bool)| {
+        if one {
+            kernel::trail::Literal::lower(column, 1)
+        } else {
+            kernel::trail::Literal::upper(column, 0)
+        }
+    };
+    kernel::structure::ImplicationEdge {
+        trigger: literal(trigger),
+        implied: literal(implied),
+        support: None,
+        validity: kernel::structure::global_validity(),
+    }
+}
+
+/// Runs the registered SCC rule and returns its progress flag and charged sub-ticks.
+fn run_scc_rule(
+    prob: &problem::Problem,
+    ws: &mut working::Working,
+    state: &mut Option<clique::CliqueAnalysis>,
+    cap: u64,
+) -> (bool, u64) {
+    let mut clk = test_clock();
+    let mut ctx = crate::RuleContext {
+        problem: prob,
+        policy: policy::PresolvePolicy::default(),
+        acceptance: space::Acceptance::Every,
+        cancel: None,
+        clique_state: state,
+        decomposition: None,
+    };
+    let yld = crate::PresolveRuleRegistry::standard()
+        .run_rule(
+            ablation::PresolveRuleId::ImplicationScc,
+            ws,
+            &mut ctx,
+            &ablation::AblationOverrides::default(),
+            cap,
+            &mut clk,
+        )
+        .unwrap()
+        .unwrap();
+    let crate::RuleStatus::Completed { progressed } = yld.status else {
+        panic!("SCC rule must complete: {:?}", yld.status);
+    };
+    (progressed, clk.spent_sub_ticks())
+}
+
+#[test]
+fn implication_scc_rule_skips_settled_tables_and_reruns_after_any_change() {
+    const CAP: u64 = 1 << 24;
+    let mut b = problem::builder::Builder::new();
+    let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+    let [x0, x1, x2] = std::array::from_fn(|_| b.add_binary().unwrap());
+    let free = b.add_integer(0, 9).unwrap();
+    b.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtMost(1), tag)
+        .unwrap();
+    b.objective(vec![(x0, 1), (x1, 1), (x2, 1)]).unwrap();
+    let prob = b.build().unwrap();
+
+    let mut clk = test_clock();
+    let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+    let mut state = Some(clique::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap());
+
+    // The extraction pass already settled its own edges, so the rule has nothing to rebuild.
+    assert!(!state.as_ref().unwrap().implications.edges().is_empty());
+    assert_eq!(run_scc_rule(&prob, &mut ws, &mut state, CAP), (false, 0));
+
+    // New edges close the cycle `x0 <=> x2`: the pass runs once, then skips.
+    let table = &mut state.as_mut().unwrap().implications;
+    table.insert(binary_edge((x0, true), (x2, true)));
+    table.insert(binary_edge((x2, true), (x0, true)));
+    let (progressed, ticks) = run_scc_rule(&prob, &mut ws, &mut state, CAP);
+    assert!(progressed && ticks > 0);
+    let records = ws.log.records.clone();
+    let rows = ws.form.rows.len();
+    assert_eq!(run_scc_rule(&prob, &mut ws, &mut state, CAP), (false, 0));
+    assert_eq!(ws.log.records, records);
+    assert_eq!(ws.form.rows.len(), rows);
+
+    // A table edit reruns the pass even when it leaves the edge count unchanged.
+    state.as_mut().unwrap().implications.retain_with(|_| true);
+    assert!(run_scc_rule(&prob, &mut ws, &mut state, CAP).1 > 0);
+    assert_eq!(run_scc_rule(&prob, &mut ws, &mut state, CAP), (false, 0));
+
+    // So does a model change.
+    let update = ws.tighten_bound(
+        free.get(),
+        domain::Side::Upper,
+        5,
+        record::Fixing::Implication,
+        None,
+    );
+    assert!(matches!(update, working::BoundUpdate::Updated));
+    assert!(run_scc_rule(&prob, &mut ws, &mut state, CAP).1 > 0);
+    assert_eq!(run_scc_rule(&prob, &mut ws, &mut state, CAP), (false, 0));
+
+    // A pass cut short by its frame settles nothing.
+    state.as_mut().unwrap().implications.retain_with(|_| true);
+    assert!(run_scc_rule(&prob, &mut ws, &mut state, 1).1 > 0);
+    assert!(state.as_ref().unwrap().scc_settled.is_none());
+    assert!(run_scc_rule(&prob, &mut ws, &mut state, CAP).1 > 0);
+}
+
+proptest! {
+    #![proptest_config(milp_testkit::proptest_config(256))]
+
+    /// Whenever the stamp allows a skip, an ungated pass changes nothing either.
+    #[test]
+    fn settled_implication_tables_leave_an_ungated_scc_pass_nothing_to_do(
+        pairs in prop::collection::vec((0_usize..8, 0_usize..8, any::<bool>(), 0_u8..3), 0..12),
+        packs in prop::collection::vec((prop::collection::btree_set(0_usize..8, 3..6), any::<bool>()), 0..3),
+        extra in prop::collection::vec((0_usize..8, any::<bool>(), 0_usize..8, any::<bool>()), 0..6),
+        refusing in any::<bool>(),
+    ) {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let xs: Vec<_> = (0..8).map(|_| b.add_binary().unwrap()).collect();
+        let x = |i: usize| xs.get(i).copied().unwrap();
+        for (i, j, opposite, kind) in pairs {
+            if i == j {
+                continue;
+            }
+            let range = match kind {
+                0 => domain::Range::AtMost(i64::from(!opposite)),
+                1 => domain::Range::AtLeast(i64::from(!opposite)),
+                _ => domain::Range::Equal(i64::from(!opposite)),
+            };
+            let terms = vec![(x(i), 1), (x(j), if opposite { -1 } else { 1 })];
+            b.add_linear_domain(terms, range, tag).unwrap();
+        }
+        for (members, exact) in packs {
+            let range = if exact { domain::Range::Equal(1) } else { domain::Range::AtMost(1) };
+            b.add_linear_domain(members.into_iter().map(|i| (x(i), 1)).collect(), range, tag).unwrap();
+        }
+        b.objective(vec![(x(0), 1)]).unwrap();
+        let prob = b.build().unwrap();
+        let acceptance = if refusing { space::Acceptance::Refusing } else { space::Acceptance::Every };
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let Ok(mut analysis) = clique::run(&mut ws, acceptance, None, &mut clk) else {
+            return Ok(());
+        };
+        for round in 0..2 {
+            if round == 1 {
+                for &(i, vi, j, vj) in &extra {
+                    if i != j {
+                        analysis.implications.insert(binary_edge((x(i), vi), (x(j), vj)));
+                    }
+                }
+                if clique::settle_scc(&mut ws, &mut analysis, acceptance, None, &mut clk).is_err() {
+                    return Ok(());
+                }
+            }
+            if analysis.scc_settled
+                == Some(scc::SettledRevision::current(
+                    &ws,
+                    &analysis.implications,
+                    acceptance,
+                ))
+            {
+                let records = ws.log.records.clone();
+                let ungated = scc::harvest_implication_scc(
+                    &mut ws,
+                    &analysis.implications,
+                    acceptance,
+                    None,
+                    &mut clk,
+                );
+                prop_assert!(matches!(ungated, Ok(false)));
+                prop_assert_eq!(&ws.log.records, &records);
+            } else {
+                prop_assert_eq!(round, 0, "a finished pass must settle its table");
+            }
+        }
+    }
+}
+
+#[test]
+fn settle_scc_reruns_when_acceptance_allows_equivalences() {
+    let mut b = problem::builder::Builder::new();
+    let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+    let x = b.add_binary().unwrap();
+    let y = b.add_binary().unwrap();
+    b.add_linear_domain(vec![(x, 1), (y, -1)], domain::Range::Equal(0), tag)
+        .unwrap();
+    b.objective(vec![(x, 1), (y, 2)]).unwrap();
+    let prob = b.build().unwrap();
+
+    let mut clk = test_clock();
+    let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+    let mut analysis = clique::run(&mut ws, space::Acceptance::Refusing, None, &mut clk).unwrap();
+    analysis
+        .implications
+        .insert(binary_edge((x, true), (y, true)));
+    analysis
+        .implications
+        .insert(binary_edge((y, true), (x, true)));
+
+    let refused = clique::settle_scc(
+        &mut ws,
+        &mut analysis,
+        space::Acceptance::Refusing,
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(!refused);
+    assert!(analysis.scc_settled.is_some());
+
+    let allowed = clique::settle_scc(
+        &mut ws,
+        &mut analysis,
+        space::Acceptance::Every,
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(allowed, "switching from Refusing to Every must rerun SCC");
 }

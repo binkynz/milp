@@ -6,9 +6,47 @@ use milp_model::kernel;
 use super::extract_cards;
 use crate::{record, working};
 
+/// Implication-table, model, and acceptance state left behind by a finished SCC pass.
+///
+/// The pass is idempotent, so it is skipped while all tracked fields still match. The stamp lives
+/// next to its table in [`super::CliqueAnalysis`] because table revisions restart with each new
+/// table; replacing `implications` directly requires clearing `scc_settled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SettledRevision {
+    implications: u64,
+    model: usize,
+    allow_equivalences: bool,
+}
+
+impl SettledRevision {
+    pub(super) fn current(
+        ws: &working::Working,
+        implications: &kernel::structure::ImplicationTable,
+        acceptance: space::Acceptance,
+    ) -> Self {
+        Self {
+            implications: implications.revision(),
+            model: crate::ws_revision(ws),
+            allow_equivalences: !matches!(acceptance, space::Acceptance::Refusing),
+        }
+    }
+
+    /// Stamp for a pass that just returned, or `None` if it may have been cut short.
+    pub(super) fn after_pass(
+        ws: &working::Working,
+        implications: &kernel::structure::ImplicationTable,
+        acceptance: space::Acceptance,
+        cancel: Option<&clock::CancelToken>,
+        clock: &clock::DetClock,
+    ) -> Option<Self> {
+        (!clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired())
+            .then(|| Self::current(ws, implications, acceptance))
+    }
+}
+
 /// Runs Tarjan SCC contradiction, self-forcing, and binary-equivalence extraction
 /// over directed implications in `implications`, bounded smoothly by `clock` and `cancel`.
-pub(crate) fn harvest_implication_scc(
+pub(super) fn harvest_implication_scc(
     ws: &mut working::Working,
     implications: &kernel::structure::ImplicationTable,
     acceptance: space::Acceptance,

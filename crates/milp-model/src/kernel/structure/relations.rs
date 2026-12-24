@@ -24,12 +24,13 @@ pub struct ImplicationEdge {
 ///
 /// The trigger column side is a dense table indexed by column slot and grown on demand, so
 /// [`ImplicationTable::edges_of`] is a constant-time lookup. The index is a pure function of
-/// the stored edges, so equality compares edges only.
+/// the stored edges, so equality compares edges only and ignores the edit revision.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub struct ImplicationTable {
     edges: Vec<ImplicationEdge>,
     by_trigger_col: Vec<Vec<usize>>,
+    revision: u64,
 }
 
 impl PartialEq for ImplicationTable {
@@ -52,8 +53,18 @@ impl ImplicationTable {
         let idx = self.edges.len();
         super::push_column_index(&mut self.by_trigger_col, edge.trigger.column, idx);
         self.edges.push(edge);
+        self.revision = self.revision.wrapping_add(1);
 
         idx
+    }
+
+    /// Edit revision of this table, changed by every mutating call.
+    ///
+    /// Equal revisions imply equal edges only when both were read from the same table: a new
+    /// table starts again at zero and a clone continues from its source's revision.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// All stored implication edges.
@@ -75,6 +86,7 @@ impl ImplicationTable {
     where
         F: FnMut(validity::Validity) -> bool,
     {
+        self.revision = self.revision.wrapping_add(1);
         self.edges.retain(|edge| pred(edge.validity));
         self.by_trigger_col.clear();
         for (idx, edge) in self.edges.iter().enumerate() {
