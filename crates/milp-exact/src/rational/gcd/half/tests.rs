@@ -192,6 +192,26 @@ fn half_cofactors_on_fibonacci_and_power_of_two_pairs() {
 }
 
 #[test]
+fn half_cofactors_across_two_stage_max_limbs_boundary() {
+    let one = num_bigint::BigUint::one();
+    for limbs in [256_usize, 257, 370] {
+        let bits = u32::try_from(limbs * 64).unwrap_or(0);
+        let a = (&one << (bits - 1)) | (&one << (bits - 17)) | &one;
+        let b_near = (&a >> 1_u32) + (&one << (bits - 12)) + 3_u32;
+        let b_close = (&a * 5_u32) / 8_u32 + 5_u32;
+        for b in [b_near, b_close] {
+            assert!(check_half(&a, &b), "limbs={limbs}");
+            gcd_paths_match(&a, &b);
+        }
+        // Long unit-quotient Fibonacci pair straddling the 256-limb gate.
+        let fib_n = limbs * 92;
+        let (fa, fb) = fib(fib_n);
+        assert!(check_half(&fa, &fb), "fib limbs={limbs}");
+        gcd_paths_match(&fa, &fb);
+    }
+}
+
+#[test]
 fn combine_handles_negative_rows_unequal_lengths_and_stale_buffers() {
     let max = (1_u64 << 63) - 1;
     let ones = |n: usize| from_words(&vec![u64::MAX; n]);

@@ -1,19 +1,24 @@
-//! Lehmer cofactors for plain GCD from exact single-word Euclid with a half-word stop rule.
+//! Lehmer cofactors for plain GCD from exact single-word Euclid with a relaxed stop rule.
 //!
 //! Plain GCD needs only a unimodular reduction, not a certified prefix of the quotient sequence:
 //! any integer matrix with `det = +/-1` maps `(a, b)` to a pair with the same GCD. Each stage runs
-//! exact Euclid on 64 leading bits and keeps only remainders of at least half a word, the
-//! single-limb rule of Niels Möller (2008), "On Schönhage's algorithm and subquadratic integer GCD
-//! computation", *Mathematics of Computation* 77(261):589–607. The caller takes absolute values
-//! after combining and falls back to a division step without progress, so an over-eager final
-//! quotient costs speed, never exactness. Wang reconstruction and Half-GCD keep the
-//! interval-checked kernels, which certify every quotient.
+//! exact Euclid on 64 leading bits and keeps only remainders of at least `2^31` — a relaxed
+//! version of the half-word (`2^32`) single-limb rule of Niels Möller (2008), "On Schönhage's
+//! algorithm and subquadratic integer GCD computation", *Mathematics of Computation*
+//! 77(261):589–607, so a stage can overshoot and return a negative leading row. The caller takes
+//! absolute values after combining and falls back to a division step without progress, so an
+//! over-eager final quotient costs speed, never exactness. Wang reconstruction and Half-GCD keep
+//! the interval-checked kernels, which certify every quotient.
 
 #[cfg(test)]
 mod tests;
 
-/// Remainders kept by each stage stay at or above `2^32`, so stage cofactors stay below `2^32`.
-const STAGE_STOP: u64 = 1_u64 << 32;
+/// Remainders kept by each stage stay at or above `2^31`, so stage cofactors stay below `2^33`
+/// and two stages already pack ~58 bits without invoking a third stage on typical widths.
+const STAGE_STOP: u64 = 1_u64 << 31;
+
+/// Maximum limb count that uses two packing stages before extra stages repay their setup cost.
+const TWO_STAGE_MAX_LIMBS: usize = 256;
 
 /// Composed cofactors stay below `2^63`, matching `combine::lehmer_combine_pair`.
 const COFACTOR_LIMIT: u64 = 1_u64 << 63;
@@ -22,8 +27,8 @@ const COFACTOR_LIMIT: u64 = 1_u64 << 63;
 /// whose cofactors stay below `limit`.
 ///
 /// Every cofactor `t_k` of Euclid on `(u, v)` satisfies `t_k * r_(k-1) <= u < 2^64`, and every
-/// divisor is `>= 2^32`, so cofactors, even those of an exiting step, stay at most `2^32` and the
-/// updates never overflow. Quotients always use the hardware divider: the remainder chain is then
+/// divisor is `>= 2^31`, so cofactors, even those of an exiting step, stay strictly below `2^33`
+/// and the updates never overflow `u64`. Quotients always use the hardware divider: the remainder chain is then
 /// bound by divide latency rather than by mispredicted small-quotient branches. Forming the
 /// cofactors before the exit test lets one division yield both quotient and remainder.
 #[inline]
@@ -91,8 +96,9 @@ fn apply_u128(m: super::LehmerMatrix, u: u128, v: u128) -> Option<(u128, u128)> 
 }
 
 /// Computes a unimodular matrix with cofactors below `2^63` reducing `a >= b` (where `a` has
-/// `a_bits` significant bits) by about 60.5 bits, or `None` when `a_bits <= 128` or the leading
-/// words admit no Euclid step above the half-word stop.
+/// `a_bits` significant bits) by about 58 bits up to `TWO_STAGE_MAX_LIMBS` limbs (or about 60.5
+/// bits above), or `None` when `a_bits <= 128` or the leading words admit no Euclid step above
+/// `STAGE_STOP`.
 pub(super) fn half_cofactors(a: &[u64], b: &[u64], a_bits: u64) -> Option<super::LehmerMatrix> {
     if a_bits <= 128 {
         return None;
@@ -117,9 +123,10 @@ pub(super) fn half_cofactors(a: &[u64], b: &[u64], a_bits: u64) -> Option<super:
     } else {
         (m1, nu, nv)
     };
-    // Pack up to 4 additional single-word Euclid stages while keeping every composed entry
-    // strictly below `2^63`. Applying `mc` directly to `(u, v)` avoids cumulative rounding drift.
-    for _ in 0..4 {
+    // A second single-word Euclid stage captures ~58 bits; further stages only reclaim a few
+    // bits at much higher cost per bit unless operands are very wide.
+    let extra_stages = if a.len() <= TWO_STAGE_MAX_LIMBS { 1 } else { 4 };
+    for stage in 0..extra_stages {
         let sh = (128 - cu.leading_zeros()).saturating_sub(64);
         if sh == 0 {
             break;
@@ -135,6 +142,9 @@ pub(super) fn half_cofactors(a: &[u64], b: &[u64], a_bits: u64) -> Option<super:
         let Some(mc) = super::combine::compose_lehmer(m, m2) else {
             break;
         };
+        if stage + 1 == extra_stages {
+            return Some(mc);
+        }
         let Some((nu2, nv2)) = apply_u128(mc, u, v) else {
             break;
         };
