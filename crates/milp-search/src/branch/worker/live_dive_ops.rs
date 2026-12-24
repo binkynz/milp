@@ -5,7 +5,7 @@ use milp_core::space::{self, lazy};
 use milp_core::{clock, domain};
 use milp_heur as heur;
 use milp_model::kernel::{
-    dive, propagation, pseudocost as kernel_pc, structure, trail as kernel_trail,
+    dive, model, propagation, pseudocost as kernel_pc, structure, trail as kernel_trail,
 };
 use milp_model::lp_bridge::session;
 use milp_model::policy;
@@ -215,6 +215,43 @@ pub(super) fn propagate_live_dive_step(
     }
 }
 
+/// Returns the distance from `x` to the nearest integer in `cbox` when `x` is still fractional.
+fn fractional_in_box(cbox: &kernel_trail::ColBox, x: f64) -> Option<f64> {
+    if !x.is_finite() {
+        return None;
+    }
+    let nearest = dive::round_f64_in_box(cbox.lower, cbox.upper, x);
+    let frac = (x - (nearest as f64)).abs();
+
+    (frac > 1e-6).then_some(frac)
+}
+
+/// Returns `true` when no open integer column is fractional at `primal`, so
+/// [`fill_live_dive_choices`] would find nothing left to branch on. Stops, and stops charging, at
+/// the first fractional one.
+pub(super) fn is_live_dive_integral(
+    km: &model::Model,
+    branch_trail: &trail::BranchTrail,
+    primal: &[f64],
+    open_int_cols: &[usize],
+    clock: &mut clock::DetClock,
+) -> bool {
+    let first_fractional = open_int_cols.iter().position(|&c| {
+        km.columns()
+            .get(c)
+            .and_then(|spec| branch_trail.box_of(spec.id))
+            .is_some_and(|cbox| {
+                let (lo, hi) = dive::box_bounds_i64(&cbox);
+                let x = primal.get(c).copied().unwrap_or(0.0);
+                lo < hi && fractional_in_box(&cbox, x).is_some()
+            })
+    });
+    let inspected = first_fractional.map_or(open_int_cols.len(), |idx| idx.saturating_add(1));
+    clock.record_scan(inspected.max(1));
+
+    first_fractional.is_none()
+}
+
 pub(super) fn fill_live_dive_choices(
     ctx: &live_dive::LiveDiveChoiceContext<'_>,
     open_int_cols: &mut Vec<usize>,
@@ -243,14 +280,9 @@ pub(super) fn fill_live_dive_choices(
             continue;
         };
         let x = ctx.primal.get(c).copied().unwrap_or(0.0);
-        if !x.is_finite() {
+        let Some(frac) = fractional_in_box(&cbox, x) else {
             continue;
-        }
-        let nearest = dive::round_f64_in_box(cbox.lower, cbox.upper, x);
-        let frac = (x - (nearest as f64)).abs();
-        if frac <= 1e-6 {
-            continue;
-        }
+        };
         let (lo, hi) = dive::box_bounds_i64(&cbox);
         if lo >= hi {
             continue;

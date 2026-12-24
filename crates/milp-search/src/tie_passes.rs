@@ -225,6 +225,51 @@ fn combine_tie_terms(
     Ok(out)
 }
 
+/// Rebuilds `face_problem` under `objectives` with `extra_rows` appended and no tie order, keeping
+/// its keys, families and rescale. `objective_rescales` replaces the face problem's own.
+fn rebuild_face_problem(
+    face_problem: &problem::Problem,
+    objectives: problem::objective::Objectives,
+    extra_rows: Vec<problem::constraint::Constraint>,
+    objective_rescales: Option<Vec<scale::ObjectiveRescale>>,
+) -> Result<problem::Problem, search::SearchError> {
+    let cols: Vec<problem::column::Column> =
+        face_problem.columns().iter().map(|(_, c)| *c).collect();
+    let constraints: Vec<problem::constraint::Constraint> = face_problem
+        .constraints()
+        .iter()
+        .map(|(_, c)| c.clone())
+        .chain(extra_rows)
+        .collect();
+
+    let base = problem::Problem::new(
+        problem::column::Columns::new(cols),
+        problem::constraint::Constraints::new(constraints),
+        objectives,
+        problem::metadata::TieOrder::default(),
+        face_problem.priorities().clone(),
+        face_problem.annotations().clone(),
+    );
+    let keyed =
+        base.keyed(face_problem.keys().clone())
+            .map_err(|err| search::SearchError::Model {
+                detail: err.to_string(),
+            })?;
+    let with_fam = keyed
+        .with_families(face_problem.families().clone())
+        .map_err(|err| search::SearchError::Model {
+            detail: err.to_string(),
+        })?;
+
+    Ok(match (face_problem.rescale(), objective_rescales) {
+        (Some(rescale), Some(objs)) => {
+            with_fam.with_rescale(scale::Rescale::new(rescale.column_scales().to_vec(), objs))
+        }
+        (Some(rescale), None) => with_fam.with_rescale(rescale.clone()),
+        (None, _) => with_fam,
+    })
+}
+
 fn build_single_tie_problem(
     face_problem: &problem::Problem,
     terms: &[(problem::column::Id, i64)],
@@ -247,46 +292,14 @@ fn build_single_tie_problem(
     );
     let objs = problem::objective::Objectives::new(vec![obj], vec![lvl]);
 
-    let cols: Vec<problem::column::Column> =
-        face_problem.columns().iter().map(|(_, c)| *c).collect();
-    let constraints: Vec<problem::constraint::Constraint> = face_problem
-        .constraints()
-        .iter()
-        .map(|(_, c)| c.clone())
-        .collect();
-
-    let base = problem::Problem::new(
-        problem::column::Columns::new(cols),
-        problem::constraint::Constraints::new(constraints),
-        objs,
-        problem::metadata::TieOrder::default(),
-        face_problem.priorities().clone(),
-        face_problem.annotations().clone(),
+    // Keep column scaling aligned with the face problem while leaving the synthetic minimized tie
+    // objective unflipped and unshifted.
+    let unscaled = scale::ObjectiveRescale::new(
+        raw::RawSense::Minimize,
+        number::Rational::one(),
+        number::Rational::zero(),
     );
-    let keyed =
-        base.keyed(face_problem.keys().clone())
-            .map_err(|err| search::SearchError::Model {
-                detail: err.to_string(),
-            })?;
-    let with_fam = keyed
-        .with_families(face_problem.families().clone())
-        .map_err(|err| search::SearchError::Model {
-            detail: err.to_string(),
-        })?;
-    Ok(if let Some(rescale) = face_problem.rescale() {
-        // Keep column scaling aligned with the face problem while leaving the synthetic minimized
-        // tie objective unflipped and unshifted.
-        with_fam.with_rescale(scale::Rescale::new(
-            rescale.column_scales().to_vec(),
-            vec![scale::ObjectiveRescale::new(
-                raw::RawSense::Minimize,
-                number::Rational::one(),
-                number::Rational::zero(),
-            )],
-        ))
-    } else {
-        with_fam
-    })
+    rebuild_face_problem(face_problem, objs, Vec::new(), Some(vec![unscaled]))
 }
 
 fn fix_tie_chunk_lower_bound(
@@ -321,43 +334,19 @@ fn fix_tie_chunk_lower_bound(
     let rhs_i64 = i64::try_from(sum).map_err(|_| search::SearchError::Model {
         detail: "tie coordinate lower-bound sum exceeds i64".to_owned(),
     })?;
-    let cols: Vec<problem::column::Column> =
-        face_problem.columns().iter().map(|(_, c)| *c).collect();
-    let mut constraints: Vec<problem::constraint::Constraint> = face_problem
-        .constraints()
-        .iter()
-        .map(|(_, c)| c.clone())
-        .collect();
     let lin =
         problem::constraint::LinearConstraint::new(terms.to_vec(), domain::Range::AtLeast(rhs_i64));
-    constraints.push(problem::constraint::Constraint::linear(
+    let bound_row = problem::constraint::Constraint::linear(
         lin,
         problem::constraint::Origin::Level(problem::objective::LevelId::new(0)),
-    ));
-
-    let base = problem::Problem::new(
-        problem::column::Columns::new(cols),
-        problem::constraint::Constraints::new(constraints),
-        face_problem.objectives().clone(),
-        problem::metadata::TieOrder::default(),
-        face_problem.priorities().clone(),
-        face_problem.annotations().clone(),
     );
-    let keyed =
-        base.keyed(face_problem.keys().clone())
-            .map_err(|err| search::SearchError::Model {
-                detail: err.to_string(),
-            })?;
-    let with_fam = keyed
-        .with_families(face_problem.families().clone())
-        .map_err(|err| search::SearchError::Model {
-            detail: err.to_string(),
-        })?;
-    Ok(if let Some(rescale) = face_problem.rescale() {
-        with_fam.with_rescale(rescale.clone())
-    } else {
-        with_fam
-    })
+
+    rebuild_face_problem(
+        face_problem,
+        face_problem.objectives().clone(),
+        vec![bound_row],
+        None,
+    )
 }
 
 fn holds_satisfied_exact(

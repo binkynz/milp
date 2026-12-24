@@ -6,6 +6,7 @@
 //! proof log.
 
 use milp_core::{clock, exec, problem, util};
+use milp_exact::number;
 use milp_heur::{self as heur, submip};
 use milp_model::kernel::{metrics, model};
 use milp_model::{ablation, policy};
@@ -38,6 +39,43 @@ fn verify_reserve_sub_ticks(km: &model::Model, budget_sub_ticks: u64) -> u64 {
     let size = util::sat_u64(km.total_nnz().saturating_add(km.num_cols()));
 
     clock::DetClock::work_units_to_sub_ticks(size.saturating_mul(4)).min(budget_sub_ticks / 8)
+}
+
+/// Lifts and certifies `point` in projected coordinates, also once `frame` has spent its budget.
+///
+/// A budget-expired frame still buys the zero-LP exact check: a pure-integer model is certified on
+/// an isolated lane whose work is charged back to `frame`, because the integer row scan gives up
+/// on an expired one. A mixed model keeps the expired frame, which refuses any completion LP.
+fn certify_found_point(
+    proj: &submip::ProjectedSubModel,
+    req: &submip::SubSolveRequest<'_>,
+    point: &[number::Rational],
+    cancel: Option<&clock::CancelToken>,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    let expired = frame.is_expired();
+    if expired && clock::CancelToken::any_cancelled(cancel) {
+        return Ok(None);
+    }
+    if !expired || req.km.has_continuous_columns() {
+        return proj.verify_projected_point(req.km, point, req.spec, req.lp_policy, cancel, frame);
+    }
+
+    let mut lane = frame.enter_dummy();
+    let mut lane_frame = lane.clock_mut().push_frame_sub_ticks(u64::MAX);
+    let verified = proj.verify_projected_point(
+        req.km,
+        point,
+        req.spec,
+        req.lp_policy,
+        cancel,
+        &mut lane_frame,
+    );
+    let _ = lane_frame.finish();
+    let spent = lane.finish();
+    frame.charge_sub_ticks(spent);
+
+    verified
 }
 
 /// Strictly sequential inline runner executing bounded auxiliary sub-MIPs via
@@ -252,6 +290,7 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
         let budget_remaining =
             frame_remaining.saturating_sub(verify_reserve_sub_ticks(km, frame_remaining));
         let stop_remaining = frame.stop_remaining_sub_ticks();
+        let solve_start = frame.elapsed_sub_ticks();
         if budget_remaining == 0 || stop_remaining == 0 {
             let _ = frame.finish();
             return Ok(submip::SubMipOutcome {
@@ -336,6 +375,9 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
             let pad = frame.stop_remaining_sub_ticks();
             frame.clock_mut().charge_sub_ticks(pad);
         }
+        // A point found past an outer stop lies beyond the work limit, so it is never certified.
+        let past_outer_stop = stop_remaining < frame_remaining
+            && frame.elapsed_sub_ticks().saturating_sub(solve_start) >= stop_remaining;
         let lp_solves = solved.telemetry.metrics.lp_solves();
         let root_sub_ticks = [
             metrics::Phase::Presolve,
@@ -354,11 +396,9 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
 
         let (candidate, to_first_leaf_sub_ticks, presolve_infeasible) =
             match (solved.incumbent, solved.outcome.status) {
-                (Some(inc), _) if !frame.is_expired() => {
+                (Some(inc), _) if !past_outer_stop => {
                     let verified = match lift.uncrush(inc.point.values) {
-                        Some(rats) => proj.verify_projected_point(
-                            km, &rats, spec, lp_policy, cancel, &mut frame,
-                        )?,
+                        Some(rats) => certify_found_point(&proj, &req, &rats, cancel, &mut frame)?,
                         None => None,
                     };
                     let leaf_ticks = verified

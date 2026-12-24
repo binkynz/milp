@@ -384,8 +384,36 @@ impl super::WorkerState {
         let mut batch_decisions = std::mem::take(&mut self.scratch.live_dive_decisions);
         let mut step_err: Option<branch::BranchError> = None;
 
-        for _depth in 0_usize.. {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(req.cancel) {
+        for depth in 0_usize.. {
+            if clock::CancelToken::any_cancelled(req.cancel) {
+                break;
+            }
+            if frame.is_expired() {
+                // The last step may have spent the budget on an integral point. Certifying it takes
+                // no LP on a pure-integer model; past an outer stop it lies beyond the work limit.
+                let past_outer_stop = req
+                    .stop_sub_ticks
+                    .is_some_and(|stop| frame.elapsed_sub_ticks() >= stop);
+                if depth > 0
+                    && !past_outer_stop
+                    && !km.has_continuous_columns()
+                    && live_dive_ops::is_live_dive_integral(
+                        km,
+                        &self.relaxation.trail,
+                        &cur_primal,
+                        &open_int_cols,
+                        frame.clock_mut(),
+                    )
+                {
+                    found_candidate = live_dive_ops::verify_live_dive_integral(
+                        req.spec,
+                        &self.policies.mip.lp_bridge,
+                        &self.relaxation.trail,
+                        &cur_primal,
+                        req.cancel,
+                        frame.clock_mut(),
+                    );
+                }
                 break;
             }
 

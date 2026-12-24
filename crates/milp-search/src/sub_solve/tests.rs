@@ -302,3 +302,140 @@ fn solve_submip_returns_incumbents_found_before_its_own_budget_ran_out() {
         "every incumbent of a budget-truncated sub-MIP was dropped (full_spent={full_spent})"
     );
 }
+
+#[test]
+fn solve_submip_keeps_its_incumbent_under_every_larger_overshot_budget() {
+    use milp_heur::submip::{self, SubSolveRunner as _};
+
+    let km = build_sub_solve_knapsack(24);
+    let spec = submip::SubMipSpec::from_fixed(
+        Vec::new(),
+        heur::CandidateSource::Rens,
+        Some(heur::RuleFamily::Rens),
+    );
+    let lp_pol = policy::LpBridgePolicy::default();
+    let run = |cap_sub_ticks: u64| {
+        let mut heur_pol = policy::HeurPolicy::default();
+        heur_pol.submip.submip_work_cap = policy::DetBudget::from_sub_ticks(cap_sub_ticks);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let out = super::SUB_SOLVER
+            .solve_submip(
+                submip::SubSolveRequest {
+                    km: &km,
+                    spec: &spec,
+                    extras: submip::SubMipExtraInput::default(),
+                    heur_policy: &heur_pol,
+                    lp_policy: &lp_pol,
+                },
+                None,
+                &mut clk,
+            )
+            .expect("sub-solve succeeds");
+        (out.candidate.is_some(), clk.spent_sub_ticks())
+    };
+
+    let (_, full_spent) = run(policy::HeurPolicy::default()
+        .submip
+        .submip_work_cap
+        .sub_ticks());
+    let runs: Vec<(u64, bool)> = (1..=128_u64)
+        .map(|k| full_spent / 128 * k)
+        .map(|cap| (cap, run(cap).0))
+        .collect();
+    let dropped: Vec<u64> = runs
+        .iter()
+        .skip_while(|&&(_, found)| !found)
+        .filter(|&&(_, found)| !found)
+        .map(|&(cap, _)| cap)
+        .collect();
+    assert!(runs.iter().any(|&(_, found)| found));
+    assert!(
+        dropped.is_empty(),
+        "larger budgets dropped an incumbent a smaller one kept: {dropped:?}"
+    );
+}
+
+#[test]
+fn certify_found_point_spends_no_lp_work_on_an_expired_frame() {
+    use milp_core::domain;
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_exact::number;
+    use milp_heur::submip;
+    use milp_model::kernel::model;
+
+    // min 2x + 2y st 2x + 2y >= 3, x binary, y in [0, 2]; `mixed` decides whether y is continuous.
+    let build = |mixed: bool| {
+        let mut b = builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = if mixed {
+            b.add_continuous(0_i64, 2_i64).expect("y")
+        } else {
+            b.add_integer(0_i64, 2_i64).expect("y")
+        };
+        b.add_linear_domain(
+            vec![(x, 2), (y, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("row");
+        b.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 2), (y, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        model::Model::from_problem(&b.build().expect("problem")).expect("kernel model")
+    };
+    let spec = submip::SubMipSpec::from_fixed(
+        Vec::new(),
+        heur::CandidateSource::Rens,
+        Some(heur::RuleFamily::Rens),
+    );
+    let heur_pol = policy::HeurPolicy::default();
+    let lp_pol = policy::LpBridgePolicy::default();
+    let certify = |mixed: bool, y: number::Rational, cancel: Option<&clock::CancelToken>| {
+        let km = build(mixed);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut build_frame = clk.push_frame_sub_ticks(u64::MAX);
+        let proj = submip::ProjectedSubModel::build(&km, &spec, &[], &mut build_frame)
+            .expect("projection builds")
+            .expect("projection is feasible");
+        let _ = build_frame.finish();
+        let mut frame = clk.push_frame_sub_ticks(1);
+        frame.charge_sub_ticks(1);
+        let before = frame.elapsed_sub_ticks();
+        let cand = super::certify_found_point(
+            &proj,
+            &submip::SubSolveRequest {
+                km: &km,
+                spec: &spec,
+                extras: submip::SubMipExtraInput::default(),
+                heur_policy: &heur_pol,
+                lp_policy: &lp_pol,
+            },
+            &[number::Rational::one(), y],
+            cancel,
+            &mut frame,
+        )
+        .expect("certification succeeds");
+        let charged = frame.finish() > before;
+        assert_eq!(clk.family_count(clock::CounterFamily::Engine), 0);
+        assert_eq!(clk.family_count(clock::CounterFamily::Factorisation), 0);
+        (cand.is_some(), charged)
+    };
+    let half = number::Rational::new(1_i128, 2_i128).expect("1/2");
+
+    assert_eq!(certify(false, number::Rational::one(), None), (true, true));
+    assert_eq!(certify(true, half, None), (true, true));
+    // Infeasible points never pass, with or without the frame.
+    assert!(!certify(false, number::Rational::zero(), None).0);
+    assert!(!certify(true, number::Rational::zero(), None).0);
+
+    let token = clock::CancelToken::new();
+    token.cancel();
+    assert_eq!(
+        certify(false, number::Rational::one(), Some(&token)),
+        (false, false)
+    );
+}

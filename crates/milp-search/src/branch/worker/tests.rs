@@ -1091,6 +1091,87 @@ fn live_node_dive_prefix_determinism_under_l_and_2l_budgets() {
 }
 
 #[test]
+fn live_node_dive_certifies_integral_point_reached_as_its_budget_expires() {
+    let mut mb = builder::Builder::new();
+    let vars: Vec<_> = (0..6).map(|_| mb.add_binary().unwrap()).collect();
+    for &(a, b) in &[(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3)] {
+        mb.add_linear_domain(
+            vec![
+                (vars.get(a).copied().unwrap(), 1),
+                (vars.get(b).copied().unwrap(), 1),
+            ],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+    }
+    mb.add_level(
+        objective::Sense::Minimize,
+        vars.iter().map(|&v| (v, 1_i64)),
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let bundle = state::ProblemBundle::unreduced(Arc::new(mb.build().unwrap())).unwrap();
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
+    let mip = policy::MipPolicy::default();
+    let spec = worker::NodeRunSpec {
+        ctx: &ctx,
+        global_fixings: &[],
+        incumbent_bound: None,
+        incumbent_rank: None,
+        held_limits: &[],
+        topology: worker::ExecutionTopology::SingleWorker,
+        tree_cuts_enabled: policy::Switch::Off,
+        metrics: None,
+        stop_sub_ticks: None,
+    };
+    let run = |budget_sub_ticks: u64, stop_sub_ticks: Option<u64>| {
+        let mut w =
+            test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 19, 0).unwrap();
+        let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
+        let mut tables = worker::NodeStepTables {
+            clauses: None,
+            cut_pool: None,
+            cancel: None,
+        };
+        let step = worker::run_node_step(&spec, &mut root, &mut w, &mut tables).unwrap();
+        let primals = step.last_primals.expect("primals");
+        w.run_live_node_dive(worker::LiveNodeDiveRequest {
+            spec: &spec,
+            node: &root,
+            initial_primals: &primals,
+            root_point: None,
+            incumbent_f64: None,
+            arm: milp_model::kernel::dive::DiveArm::Fractional,
+            budget_sub_ticks,
+            stop_sub_ticks,
+            cancel: None,
+        })
+        .expect("dive ok")
+    };
+    let full = run(clock::DetClock::work_units_to_sub_ticks(65_536), None);
+    assert!(full.candidate.is_some());
+
+    let (mut miss, mut hit) = (0_u64, full.spent_sub_ticks);
+    while miss.saturating_add(1) < hit {
+        let mid = miss.midpoint(hit);
+        if run(mid, None).candidate.is_some() {
+            hit = mid;
+        } else {
+            miss = mid;
+        }
+    }
+    // The smallest budget that reaches the leaf is already spent there. An outer stop at the same
+    // work puts the point beyond the work limit, so only the budget-bound dive certifies it.
+    assert!(run(hit, None).candidate.is_some());
+    assert!(
+        run(hit, Some(hit)).candidate.is_none(),
+        "the leaf reached as budget {hit} expired was not the one certified"
+    );
+}
+
+#[test]
 fn live_node_dive_conflict_arm_rounds_half_down() {
     use crate::branch::{self, trail};
 
