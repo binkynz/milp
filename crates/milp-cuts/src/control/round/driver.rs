@@ -189,6 +189,7 @@ impl super::CutRound {
             None
         };
 
+        let selection = phases::select::RoundSelection::new(&input, active_cuts, controller);
         let structural_skipped_mask = input.settings.families.bits() & !eff_families.bits();
         let mut family_pass = phases::families::FamilyPass {
             input: &input,
@@ -201,6 +202,8 @@ impl super::CutRound {
             },
             tableau,
             cut_rate,
+            selection: &selection,
+            cut_pool: &*cut_pool,
         };
         let pass = family_pass.run(
             phases::families::FamilySchedule {
@@ -213,21 +216,23 @@ impl super::CutRound {
             clock,
         );
         work_spent = work_spent.saturating_add(pass.work_spent);
-        let raw_candidates = cand_sink.into_cuts();
+        let picked = match pass.selected {
+            Some(picked) => picked,
+            None => selection.select(cand_sink.into_cuts(), cut_pool, clock, &mut work_spent),
+        };
 
         let selected = phases::select::select_and_insert_cuts(
             &input,
-            active_cuts,
-            raw_candidates,
+            picked,
             clock,
             cut_pool,
-            controller,
             &mut work_spent,
         );
         let accepted = selected.accepted;
         let pool_refs = selected.pool_refs;
 
         controller.set_starved_families(pass.starved);
+        controller.note_escalated_families(pass.escalated);
         controller.observe_round_families(&pass.generated, &accepted, &pass.work);
 
         super::CutRoundOutcome {

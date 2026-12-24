@@ -304,6 +304,7 @@ struct LpWorkLedger {
 #[derive(Clone, Debug)]
 struct FamilyScheduling {
     starved_families: settings::FamilyMask,
+    escalated_families: settings::FamilyMask,
     funded_families: settings::FamilyMask,
     family_starved_grace: [u32; cut::SeparatorSlot::ALL.len()],
     last_round_ran: [bool; cut::SeparatorSlot::ALL.len()],
@@ -364,6 +365,7 @@ impl CutLoopController {
             },
             scheduling: FamilyScheduling {
                 starved_families: settings::FamilyMask::new(0),
+                escalated_families: settings::FamilyMask::new(0),
                 funded_families: settings::FamilyMask::new(0),
                 family_starved_grace: [0; cut::SeparatorSlot::ALL.len()],
                 last_round_ran: [false; cut::SeparatorSlot::ALL.len()],
@@ -378,6 +380,11 @@ impl CutLoopController {
 
     pub(crate) const fn set_starved_families(&mut self, starved: settings::FamilyMask) {
         self.scheduling.starved_families = starved;
+    }
+
+    pub(crate) const fn note_escalated_families(&mut self, escalated: settings::FamilyMask) {
+        self.scheduling.escalated_families =
+            settings::FamilyMask::new(self.scheduling.escalated_families.bits() | escalated.bits());
     }
 
     /// Updates opening `root_lp_work` before separation rounds begin (used when the initial root LP

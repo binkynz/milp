@@ -7,6 +7,8 @@ use milp_model::kernel::cut;
 
 use crate::control as scheduler;
 use crate::env as separate;
+use crate::pool;
+use crate::pool::select as pool_select;
 use crate::separator;
 use crate::settings;
 
@@ -51,8 +53,11 @@ pub(in crate::control::round) struct FamilyPassOutcome {
     pub(in crate::control::round) work: [Option<u64>; FAMILY_COUNT],
     pub(in crate::control::round) work_spent: u64,
     pub(in crate::control::round) starved: settings::FamilyMask,
+    pub(in crate::control::round) escalated: settings::FamilyMask,
     pub(in crate::control::round) status: separate::SeparationStatus,
     pub(in crate::control::round) error: Option<separator::CutError>,
+    /// Selection over every candidate in the sink, when escalation already ran it.
+    pub(in crate::control::round) selected: Option<pool_select::SelectedCuts>,
     shares: [u64; FAMILY_COUNT],
 }
 
@@ -63,8 +68,10 @@ impl FamilyPassOutcome {
             work: [None; FAMILY_COUNT],
             work_spent: 0,
             starved: settings::FamilyMask::new(0),
+            escalated: settings::FamilyMask::new(0),
             status: separate::SeparationStatus::Completed,
             error: None,
+            selected: None,
             shares: [0; FAMILY_COUNT],
         }
     }
@@ -105,6 +112,8 @@ pub(in crate::control::round) struct FamilyPass<'a, 's, 'm> {
     pub(in crate::control::round) bases: FamilyBases<'a>,
     pub(in crate::control::round) tableau: Option<super::super::TableauInput<'s, 'm>>,
     pub(in crate::control::round) cut_rate: u64,
+    pub(in crate::control::round) selection: &'a super::select::RoundSelection<'a>,
+    pub(in crate::control::round) cut_pool: &'a pool::CutPool,
 }
 
 impl FamilyPass<'_, '_, '_> {
@@ -118,7 +127,7 @@ impl FamilyPass<'_, '_, '_> {
         schedule: FamilySchedule,
         mut budget: separator::CutPassBudget,
         ledger_work: u64,
-        sink: &mut dyn separator::CutSink,
+        sink: &mut separator::CandidateSink,
         clock: &mut clock::DetClock,
     ) -> FamilyPassOutcome {
         let mut out = FamilyPassOutcome::new();
@@ -157,31 +166,39 @@ impl FamilyPass<'_, '_, '_> {
             budget.consume_cuts(ran.outcome.emitted_cuts, ran.outcome.emitted_nnz);
             out.record(slot, share, &ran);
         }
-        if self.input.scope.lineage.is_none() && sink.accepted_count() == 0 {
+        if self.input.scope.lineage.is_none() && sink.cuts().is_empty() {
             self.escalate_starved(budget, ledger_work, sink, clock, &mut out);
         }
 
         out
     }
 
-    // An empty round ends the cut loop, so families that ran out of work before finishing their
-    // scan are rerun with a larger share of the unspent ledger first. Tableau rows are excluded:
-    // that family already drew past its share instead of being cut short by it.
+    // A round without cuts ends the cut loop, so families that ran out of work before finishing
+    // their scan are rerun in separation order with a larger share of the unspent ledger, until one
+    // yields a cut that selection would accept. A family rerun without an accepted cut is not rerun
+    // again until it yields; one skipped because an earlier family succeeded keeps its turn.
+    // Tableau rows are excluded: that family already drew past its share instead of being cut short
+    // by it.
     fn escalate_starved(
         &mut self,
-        budget: separator::CutPassBudget,
+        mut budget: separator::CutPassBudget,
         ledger_work: u64,
-        sink: &mut dyn separator::CutSink,
+        sink: &mut separator::CandidateSink,
         clock: &mut clock::DetClock,
         out: &mut FamilyPassOutcome,
     ) {
+        // A dense round that tails off has already ended the loop, so this only sees dense rounds
+        // that still moved the bound (or had none to compare). Their long cuts make every re-solve
+        // dearer, and ending the loop on the gain in hand beats buying more of them.
+        if self.controller.last_round_dense() {
+            return;
+        }
         let starved = out.starved.without(cut::SeparatorSlot::Gomory);
-        let mut budget = budget;
         for slot in self.controller.separation_order() {
             if out.error.is_some() || self.stopped(out, clock) {
                 break;
             }
-            if !starved.contains(slot) {
+            if !starved.contains(slot) || self.controller.escalated_dry(slot) {
                 continue;
             }
             let ledger_left = self
@@ -196,10 +213,28 @@ impl FamilyPass<'_, '_, '_> {
                 continue;
             }
             let Some(ran) = self.separate(slot, share, &budget, sink, clock, out) else {
+                // A failed run may leave candidates behind that the last selection never saw.
+                out.selected = None;
                 continue;
             };
-            budget.consume_cuts(ran.outcome.emitted_cuts, ran.outcome.emitted_nnz);
+            out.escalated = out.escalated.with(slot);
             out.record(slot, share, &ran);
+            if ran.outcome.emitted_cuts == 0 {
+                continue;
+            }
+            // Rejected candidates stay in the sink and keep counting against its limits.
+            budget.consume_cuts(ran.outcome.emitted_cuts, ran.outcome.emitted_nnz);
+            let selected = self.selection.select(
+                sink.cuts().to_vec(),
+                self.cut_pool,
+                clock,
+                &mut out.work_spent,
+            );
+            let accepted = !selected.accepted.is_empty();
+            out.selected = Some(selected);
+            if accepted {
+                break;
+            }
         }
     }
 
@@ -301,9 +336,11 @@ impl FamilyPass<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::problem::{builder, column, constraint, objective, value};
+    use milp_core::space::{node, validity};
     use milp_core::{clock, domain};
-    use milp_model::kernel::{cut, model, structure};
+    use milp_exact::number;
+    use milp_model::kernel::{cut, cut_proof, model, structure};
     use milp_model::policy;
 
     use crate::control as scheduler;
@@ -311,20 +348,63 @@ mod tests {
     use crate::env as separate;
     use crate::{exact, pool, settings};
 
-    // Runs one root round over `rows` overlapping covers `sum 3x >= 7` on `width` binaries each,
-    // with `round_work` for the round and `ledger_lp_work` sizing the loop ledger.
+    const ROWS: usize = 24;
+    const WIDTH: usize = 12;
+
+    // Controller for the cover model of `run_cover_round_with_ctrl`, whose loop ledger is sized by
+    // `ledger_lp_work`.
+    fn cover_controller(
+        ledger_lp_work: u64,
+        families: &[cut::SeparatorSlot],
+    ) -> scheduler::CutLoopController {
+        scheduler::CutLoopController::new(
+            cover_policy(families),
+            scheduler::ContextMode::Root,
+            ROWS,
+            ROWS + WIDTH,
+            ledger_lp_work,
+            Some(number::Rational::zero()),
+        )
+    }
+
+    fn cover_settings(families: &[cut::SeparatorSlot]) -> settings::CutSettings {
+        settings::CutSettings::from_policy(cover_policy(families))
+    }
+
+    fn cover_policy(families: &[cut::SeparatorSlot]) -> policy::CutsPolicy {
+        let mut pol = policy::CutsPolicy::default();
+        pol.family_bits = families
+            .iter()
+            .fold(settings::FamilyMask::new(0), |mask, &slot| mask.with(slot))
+            .bits();
+        pol
+    }
+
+    // Runs one opening root round over the cover model with a fresh controller.
     fn run_cover_round(
-        rows: usize,
-        width: usize,
         round_work: u64,
         ledger_lp_work: u64,
         families: &[cut::SeparatorSlot],
     ) -> round::CutRoundOutcome {
+        run_cover_round_with_ctrl(
+            round_work,
+            cover_settings(families),
+            &mut cover_controller(ledger_lp_work, families),
+        )
+    }
+
+    // Runs one root round over `ROWS` overlapping covers `sum 3x >= 7` on `WIDTH` binaries each,
+    // with `round_work` for the round.
+    fn run_cover_round_with_ctrl(
+        round_work: u64,
+        cfg: settings::CutSettings,
+        controller: &mut scheduler::CutLoopController,
+    ) -> round::CutRoundOutcome {
         let mut b = builder::Builder::new();
-        let xs: Vec<_> = (0..rows.saturating_add(width))
+        let xs: Vec<_> = (0..ROWS + WIDTH)
             .map(|_| b.add_binary().expect("bin"))
             .collect();
-        for (idx, window) in xs.windows(width).take(rows).enumerate() {
+        for (idx, window) in xs.windows(WIDTH).take(ROWS).enumerate() {
             b.add_linear_domain(
                 window.iter().map(|&c| (c, 3)).collect(),
                 domain::Range::AtLeast(7),
@@ -345,32 +425,19 @@ mod tests {
         let st = structure::Structure::extract_from_model(&km, &mut det);
         let col_sides = exact::read_col_bound_sides(&prob);
         let row_sides = exact::read_row_bound_sides(&prob);
-        let point = vec![7.0 / (3.0 * (width as f64)); xs.len()];
-        let mut pol = policy::CutsPolicy::default();
-        pol.family_bits = families
-            .iter()
-            .fold(settings::FamilyMask::new(0), |mask, &slot| mask.with(slot))
-            .bits();
-        let mut controller = scheduler::CutLoopController::new(
-            pol,
-            scheduler::ContextMode::Root,
-            rows,
-            xs.len(),
-            ledger_lp_work,
-            None,
-        );
-        round::CutRound::new(pol).run_with_controller(
+        let point = vec![7.0 / (3.0 * (WIDTH as f64)); xs.len()];
+        round::CutRound::new(cfg.policy).run_with_controller(
             round::CutRoundInput::new(
                 separate::ModelContext::new(&prob, &st),
                 separate::RelaxationState::new(&col_sides, &row_sides, &point),
                 separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
                 scheduler::RoundBudget::new(16, 4_096, round_work),
-                settings::CutSettings::from_policy(pol),
+                cfg,
             ),
             &[],
             None,
             &mut pool::CutPool::with_capacity(64),
-            &mut controller,
+            controller,
             &mut det,
         )
     }
@@ -387,7 +454,7 @@ mod tests {
     fn family_overrun_never_starves_its_siblings_across_round_budgets() {
         for wu in [8_u64, 32, 128, 512, 2_048] {
             let cap = clock::DetClock::work_units_to_sub_ticks(wu);
-            let out = run_cover_round(24, 12, cap, 1, &FAMILIES);
+            let out = run_cover_round(cap, 1, &FAMILIES);
             for slot in FAMILIES {
                 let ran = out.work_by_family.get(slot.bit() as usize).copied();
                 assert!(ran.flatten().is_some(), "{wu}: {slot:?} never ran");
@@ -402,18 +469,169 @@ mod tests {
     fn empty_root_round_escalates_starved_families_from_the_unspent_ledger() {
         for wu in [16_u64, 32] {
             let cap = clock::DetClock::work_units_to_sub_ticks(wu);
-            let spent_out = run_cover_round(24, 12, cap, 1, &FAMILIES);
+            let spent_out = run_cover_round(cap, 1, &FAMILIES);
             assert!(spent_out.accepted.is_empty(), "{wu}");
-            let funded = run_cover_round(24, 12, cap, RICH_LEDGER, &FAMILIES);
+            let funded = run_cover_round(cap, RICH_LEDGER, &FAMILIES);
             assert!(!funded.accepted.is_empty(), "{wu}");
         }
         // A round that already yields is never escalated.
         for wu in [64_u64, 256, 1_024] {
             let cap = clock::DetClock::work_units_to_sub_ticks(wu);
-            let lean = run_cover_round(24, 12, cap, 1, &FAMILIES);
-            let rich = run_cover_round(24, 12, cap, RICH_LEDGER, &FAMILIES);
+            let lean = run_cover_round(cap, 1, &FAMILIES);
+            let rich = run_cover_round(cap, RICH_LEDGER, &FAMILIES);
             assert!(!lean.accepted.is_empty(), "{wu}");
             assert_eq!(lean.work_spent, rich.work_spent, "{wu}");
         }
+    }
+
+    // Counts a productive round ending at dual bound `bound`; the loop opens at zero, and a round
+    // that leaves the bound in place funds no family past its regular share in the next one.
+    fn complete_round(controller: &mut scheduler::CutLoopController, bound: i64) {
+        let decision =
+            controller.record_round(1, 1, 1, Some(&number::Rational::from(bound)), None, false);
+        assert!(matches!(
+            decision,
+            scheduler::CutLoopDecision::Continue { .. }
+        ));
+    }
+
+    // Records which `families` ran dry in a round accepting `accepted`.
+    fn observe(
+        controller: &mut scheduler::CutLoopController,
+        families: &[cut::SeparatorSlot],
+        accepted: &[cut::Cut],
+    ) {
+        let mut generated = [None; super::FAMILY_COUNT];
+        for slot in families {
+            if let Some(cell) = generated.get_mut(slot.bit() as usize) {
+                *cell = Some(0);
+            }
+        }
+        controller.observe_round_families(&generated, accepted, &[None; super::FAMILY_COUNT]);
+    }
+
+    fn family_work(out: &round::CutRoundOutcome, slot: cut::SeparatorSlot) -> Option<u64> {
+        out.work_by_family
+            .get(slot.bit() as usize)
+            .copied()
+            .flatten()
+    }
+
+    fn knapsack_cut(len: u32) -> cut::Cut {
+        let proof = cut_proof::CutProof::combined(
+            validity::Validity::below(node::NodeId::new(0, 0)),
+            cut_proof::CombinedProof::new(
+                vec![(
+                    cut_proof::RowPremise::problem(
+                        constraint::Id::new(0),
+                        domain::Side::Upper,
+                        1,
+                        1,
+                    ),
+                    1,
+                )],
+                Vec::new(),
+                1,
+                cut_proof::RoundMode::Exact,
+            ),
+        );
+        let terms = (0..len).map(|c| (column::Id::new(c), 1_i64)).collect();
+        cut::Cut::new(cut::SeparatorSlot::Knapsack, terms, 0, proof).expect("cut")
+    }
+
+    #[test]
+    fn escalation_stops_at_the_first_family_with_an_accepted_cut() {
+        let cap = clock::DetClock::work_units_to_sub_ticks(16);
+        let lean = run_cover_round(cap, 1, &FAMILIES);
+        let rich = run_cover_round(cap, RICH_LEDGER, &FAMILIES);
+        assert!(!rich.accepted.is_empty());
+        let slot = cut::SeparatorSlot::Knapsack;
+        assert!(family_work(&rich, slot) > family_work(&lean, slot));
+        for slot in FAMILIES.into_iter().skip(1) {
+            assert_eq!(
+                family_work(&rich, slot),
+                family_work(&lean, slot),
+                "{slot:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn candidates_that_selection_rejects_do_not_end_escalation() {
+        let cap = clock::DetClock::work_units_to_sub_ticks(16);
+        let lean = run_cover_round(cap, 1, &FAMILIES);
+        // Separators still emit their covers, but none clears the selection efficacy floor.
+        let mut cfg = cover_settings(&FAMILIES);
+        cfg.structural.min_efficacy = value::Value::from(1_000);
+        let mut ctrl = cover_controller(RICH_LEDGER, &FAMILIES);
+        let out = run_cover_round_with_ctrl(cap, cfg, &mut ctrl);
+        assert!(out.accepted.is_empty());
+        let emitted = out
+            .generated_by_family
+            .get(cut::SeparatorSlot::Knapsack.bit() as usize)
+            .copied()
+            .flatten();
+        assert!(emitted.is_some_and(|n| n > 0));
+        assert!(
+            family_work(&out, cut::SeparatorSlot::Mir)
+                > family_work(&lean, cut::SeparatorSlot::Mir)
+        );
+    }
+
+    #[test]
+    fn later_rounds_escalate_after_sparse_rounds_but_not_after_dense_ones() {
+        let cap = clock::DetClock::work_units_to_sub_ticks(16);
+        for (len, escalates) in [(2_u32, true), (100, false)] {
+            let mut ctrl = cover_controller(RICH_LEDGER, &FAMILIES);
+            observe(&mut ctrl, &[], &[knapsack_cut(len)]);
+            // A dense round only leaves the loop running when it moved the bound.
+            complete_round(&mut ctrl, 1);
+            let track = ctrl.state().family_track(cut::SeparatorSlot::Knapsack);
+            assert_eq!(track.zero_streak, 0);
+            let out = run_cover_round_with_ctrl(cap, cover_settings(&FAMILIES), &mut ctrl);
+            assert_eq!(!out.accepted.is_empty(), escalates, "{len}");
+        }
+    }
+
+    #[test]
+    fn family_skipped_by_an_earlier_success_keeps_its_escalation() {
+        let (first, second) = (cut::SeparatorSlot::Knapsack, cut::SeparatorSlot::Mir);
+        let cap = clock::DetClock::work_units_to_sub_ticks(16);
+        let pair = [first, second];
+        let lean = run_cover_round(cap, 1, &pair);
+        assert!(lean.accepted.is_empty());
+
+        // Both starve in the opening round; the first is accepted and the second is skipped.
+        let mut ctrl = cover_controller(RICH_LEDGER, &pair);
+        let opening = run_cover_round_with_ctrl(cap, cover_settings(&pair), &mut ctrl);
+        assert!(!opening.accepted.is_empty());
+        assert!(opening.accepted.iter().all(|c| c.slot() == first));
+        assert_eq!(family_work(&opening, second), family_work(&lean, second));
+        assert!(ctrl.state().family_track(second).zero_streak > 0);
+        complete_round(&mut ctrl, 0);
+
+        // With the first out of escalations, both starve again and the second gets its turn.
+        ctrl.note_escalated_families(settings::FamilyMask::new(0).with(first));
+        let later = run_cover_round_with_ctrl(cap, cover_settings(&pair), &mut ctrl);
+        assert_eq!(family_work(&later, first), family_work(&lean, first));
+        assert!(family_work(&later, second) > family_work(&lean, second));
+        assert!(later.accepted.iter().any(|c| c.slot() == second));
+    }
+
+    #[test]
+    fn family_escalated_without_an_accepted_cut_waits_for_its_next_yield() {
+        let slot = cut::SeparatorSlot::Knapsack;
+        let cap = clock::DetClock::work_units_to_sub_ticks(8);
+        let mut ctrl = cover_controller(RICH_LEDGER, &[slot]);
+        ctrl.note_escalated_families(settings::FamilyMask::new(0).with(slot));
+        observe(&mut ctrl, &[slot], &[]);
+        complete_round(&mut ctrl, 0);
+        let dry = run_cover_round_with_ctrl(cap, cover_settings(&[slot]), &mut ctrl);
+        assert!(dry.accepted.is_empty());
+
+        observe(&mut ctrl, &[], &[knapsack_cut(2)]);
+        complete_round(&mut ctrl, 0);
+        let woken = run_cover_round_with_ctrl(cap, cover_settings(&[slot]), &mut ctrl);
+        assert!(!woken.accepted.is_empty());
     }
 }

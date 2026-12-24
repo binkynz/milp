@@ -405,7 +405,35 @@ pub fn smooth_row_roi_ppm(row_count: usize) -> u64 {
 /// Cut work past which a zero-gain root round ends the loop: twice the calibrated cut-to-LP rate
 /// of the LP work spent so far.
 fn dominated_cut_work(cumulative_lp_work: u64) -> u64 {
-    (cumulative_lp_work.saturating_mul(super::CUT_TO_LP_RATE_NUM.saturating_mul(2))
-        / super::CUT_TO_LP_RATE_DEN)
-        .max(super::TINY_WORK_FLOOR)
+    lp_cut_equivalent(cumulative_lp_work, 2).max(super::TINY_WORK_FLOOR)
+}
+
+/// Cut work matching `lp_work` at `multiple` times the calibrated cut-to-LP rate, widened so large
+/// work totals keep scaling instead of saturating before the division.
+pub(super) fn lp_cut_equivalent(lp_work: u64, multiple: u64) -> u64 {
+    let scaled = u128::from(lp_work).saturating_mul(u128::from(
+        super::CUT_TO_LP_RATE_NUM.saturating_mul(multiple),
+    )) / u128::from(super::CUT_TO_LP_RATE_DEN);
+
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cut_rates_keep_scaling_past_the_u64_product_range() {
+        let big = u64::MAX / 2;
+        for multiple in [1_u64, 2] {
+            let expected = u64::try_from(
+                u128::from(big) * u128::from(crate::control::CUT_TO_LP_RATE_NUM * multiple)
+                    / u128::from(crate::control::CUT_TO_LP_RATE_DEN),
+            )
+            .expect("fits in u64");
+            assert_eq!(super::lp_cut_equivalent(big, multiple), expected);
+        }
+        assert_eq!(
+            super::dominated_cut_work(big),
+            super::lp_cut_equivalent(big, 2)
+        );
+    }
 }

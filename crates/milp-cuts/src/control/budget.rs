@@ -3,6 +3,7 @@
 use milp_core::util;
 use milp_model::kernel::cut;
 
+use super::record;
 use crate::settings;
 
 impl super::CutLoopController {
@@ -21,6 +22,16 @@ impl super::CutLoopController {
             .copied()
             .unwrap_or(0)
             .min(self.ledger.remaining_total_work)
+    }
+
+    /// Returns whether the previous completed round consisted mostly of long dense cuts.
+    pub(super) const fn last_round_dense(&self) -> bool {
+        self.scheduling.last_round_dense
+    }
+
+    /// Returns whether `slot` was already escalated without a cut being accepted from it since.
+    pub(super) fn escalated_dry(&self, slot: cut::SeparatorSlot) -> bool {
+        self.scheduling.escalated_families.contains(slot)
     }
 
     /// Returns separation work left in the loop ledger, before the running round is charged.
@@ -138,8 +149,7 @@ impl super::CutLoopController {
             super::ContextMode::Root => {
                 let lp_anchor = self.ledger.lp_work_rolling.max(self.ledger.lp_work_initial);
                 let floor = (lp_anchor / 2).clamp(super::TINY_WORK_FLOOR, super::ROOT_BASE_FLOOR);
-                let lp_cut_equiv =
-                    lp_anchor.saturating_mul(super::CUT_TO_LP_RATE_NUM) / super::CUT_TO_LP_RATE_DEN;
+                let lp_cut_equiv = record::lp_cut_equivalent(lp_anchor, 1);
                 let raw = lp_cut_equiv.saturating_add(floor);
                 (floor, raw)
             }
@@ -165,9 +175,7 @@ impl super::CutLoopController {
             .ledger
             .cumulative_lp_work
             .max(self.ledger.lp_work_initial);
-        let lp_ref_cut = (lp_ref.saturating_mul(super::CUT_TO_LP_RATE_NUM)
-            / super::CUT_TO_LP_RATE_DEN)
-            .max(floor);
+        let lp_ref_cut = record::lp_cut_equivalent(lp_ref, 1).max(floor);
         let per_round_work = if self.state.totals.work_spent <= lp_ref_cut {
             raw_round_budget
         } else {
@@ -222,6 +230,8 @@ impl super::CutLoopController {
                 if let Some(grace) = self.scheduling.family_starved_grace.get_mut(idx) {
                     *grace = 0;
                 }
+                self.scheduling.escalated_families =
+                    self.scheduling.escalated_families.without(slot);
                 if let Some(track) = self.state.family_track_mut(slot) {
                     track.zero_streak = 0;
                     track.cooldown_left = 0;

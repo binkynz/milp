@@ -11,6 +11,7 @@ use crate::env as separate;
 use crate::pool;
 use crate::pool::select as pool_select;
 use crate::separator;
+use crate::settings;
 
 pub(in crate::control::round) struct SelectedCutsOutcome {
     pub(in crate::control::round) accepted: Vec<cut::Cut>,
@@ -18,79 +19,111 @@ pub(in crate::control::round) struct SelectedCutsOutcome {
     pub(in crate::control::round) error: Option<separator::CutError>,
 }
 
+/// Density-adjusted selection thresholds and cut budget shared by every selection pass of a round.
+pub(in crate::control::round) struct RoundSelection<'a> {
+    input: &'a super::super::CutRoundInput<'a>,
+    active_cuts: &'a [separate::ActiveCutSnapshot<'a>],
+    settings: settings::CutSettings,
+    cuts_budget: usize,
+}
+
+impl<'a> RoundSelection<'a> {
+    pub(in crate::control::round) fn new(
+        input: &'a super::super::CutRoundInput<'a>,
+        active_cuts: &'a [separate::ActiveCutSnapshot<'a>],
+        controller: &scheduler::CutLoopController,
+    ) -> Self {
+        let density = controller.density_control();
+        let mut sel_settings = input.settings;
+        if density.min_efficacy() > sel_settings.knapsack.min_efficacy.approximate() {
+            let eff_ppm = (density.min_efficacy() * 1_000_000.0).round() as i128;
+            if let Some(val) = problem::value::Value::ratio(eff_ppm.max(1), 1_000_000) {
+                sel_settings.knapsack.min_efficacy = val;
+            }
+        }
+        if density.min_efficacy() > sel_settings.structural.min_efficacy.approximate() {
+            let eff_ppm = (density.min_efficacy() * 1_000_000.0).round() as i128;
+            if let Some(val) = problem::value::Value::ratio(eff_ppm.max(1), 1_000_000) {
+                sel_settings.structural.min_efficacy = val;
+            }
+        }
+        if density.max_cosine_scale() < 1.0 {
+            let base_ortho = f64::from(sel_settings.policy.min_ortho_per_mille.get()) / 1_000.0;
+            let base_sim = 1.0 - base_ortho;
+            let min_sim = base_sim.min(0.75);
+            let scaled_sim = (base_sim * density.max_cosine_scale()).max(min_sim);
+            let new_ortho_pm = ((1.0 - scaled_sim) * 1_000.0).round().clamp(0.0, 1_000.0) as u32;
+            sel_settings.policy.min_ortho_per_mille = policy::PerMille::const_clamped(new_ortho_pm);
+        }
+        let cuts_budget = if input.budget.cuts_remaining == 0 {
+            0
+        } else {
+            let scaled = util::sat_u64(input.budget.cuts_remaining)
+                .saturating_mul(u64::from(density.round_cap_scale_milli()))
+                / 1_000;
+            usize::try_from(scaled).unwrap_or(usize::MAX).max(1)
+        };
+
+        Self {
+            input,
+            active_cuts,
+            settings: sel_settings,
+            cuts_budget,
+        }
+    }
+
+    /// Scores `candidates` and picks the cuts of the round, charging the scan to `clock`.
+    pub(in crate::control::round) fn select(
+        &self,
+        candidates: Vec<cut::Cut>,
+        cut_pool: &pool::CutPool,
+        clock: &mut clock::DetClock,
+        work_spent: &mut u64,
+    ) -> pool_select::SelectedCuts {
+        let input = self.input;
+        let cand_nnz_ops = candidates
+            .iter()
+            .map(|c| u64::try_from(c.support()).unwrap_or(1).div_ceil(4).max(1))
+            .fold(0_u64, u64::saturating_add);
+        let mut sel_req = pool_select::SelectionRequest::new(
+            input.model.problem,
+            input.relaxation.col_sides,
+            input.relaxation.point,
+            input.relaxation.incumbent_point,
+            &self.settings,
+            self.cuts_budget,
+            input.budget.nnz_remaining,
+        )
+        .with_level(input.scope.level)
+        .with_active_cuts(self.active_cuts)
+        .with_cut_pool(Some(cut_pool))
+        .with_pool_dedup_scope(pool_select::PoolDedupScope::ActiveOnly)
+        .with_certified(input.certified)
+        .with_lineage(input.scope.lineage)
+        .with_node_validity(Some(input.scope.validity));
+        if input.orig_nnz > 0 || input.active_lp_nnz > 0 {
+            sel_req = sel_req.with_active_lp_footprint(input.orig_nnz, input.active_lp_nnz);
+        }
+        let selected = pool_select::select_cuts(&sel_req, candidates);
+        prep::charge_round_work(
+            clock,
+            clock::CounterFamily::Scan,
+            cand_nnz_ops.saturating_add(selected.work_ops),
+            work_spent,
+        );
+
+        selected
+    }
+}
+
 pub(in crate::control::round) fn select_and_insert_cuts(
     input: &super::super::CutRoundInput<'_>,
-    active_cuts: &[separate::ActiveCutSnapshot<'_>],
-    raw_candidates: Vec<cut::Cut>,
+    selected: pool_select::SelectedCuts,
     round_clock: &mut clock::DetClock,
     cut_pool: &mut pool::CutPool,
-    controller: &scheduler::CutLoopController,
     work_spent: &mut u64,
 ) -> SelectedCutsOutcome {
     let mut round_error: Option<separator::CutError> = None;
-    let density = controller.density_control();
-    let mut sel_settings = input.settings;
-    if density.min_efficacy() > sel_settings.knapsack.min_efficacy.approximate() {
-        let eff_ppm = (density.min_efficacy() * 1_000_000.0).round() as i128;
-        if let Some(val) = problem::value::Value::ratio(eff_ppm.max(1), 1_000_000) {
-            sel_settings.knapsack.min_efficacy = val;
-        }
-    }
-    if density.min_efficacy() > sel_settings.structural.min_efficacy.approximate() {
-        let eff_ppm = (density.min_efficacy() * 1_000_000.0).round() as i128;
-        if let Some(val) = problem::value::Value::ratio(eff_ppm.max(1), 1_000_000) {
-            sel_settings.structural.min_efficacy = val;
-        }
-    }
-    if density.max_cosine_scale() < 1.0 {
-        let base_ortho = f64::from(sel_settings.policy.min_ortho_per_mille.get()) / 1_000.0;
-        let base_sim = 1.0 - base_ortho;
-        let min_sim = base_sim.min(0.75);
-        let scaled_sim = (base_sim * density.max_cosine_scale()).max(min_sim);
-        let new_ortho_pm = ((1.0 - scaled_sim) * 1_000.0).round().clamp(0.0, 1_000.0) as u32;
-        sel_settings.policy.min_ortho_per_mille = policy::PerMille::const_clamped(new_ortho_pm);
-    }
-    let cuts_budget = if input.budget.cuts_remaining == 0 {
-        0
-    } else {
-        let scaled = util::sat_u64(input.budget.cuts_remaining)
-            .saturating_mul(u64::from(density.round_cap_scale_milli()))
-            / 1_000;
-        usize::try_from(scaled).unwrap_or(usize::MAX).max(1)
-    };
-
-    let cand_nnz_ops = raw_candidates
-        .iter()
-        .map(|c| u64::try_from(c.support()).unwrap_or(1).div_ceil(4).max(1))
-        .fold(0_u64, u64::saturating_add);
-    let mut sel_req = pool_select::SelectionRequest::new(
-        input.model.problem,
-        input.relaxation.col_sides,
-        input.relaxation.point,
-        input.relaxation.incumbent_point,
-        &sel_settings,
-        cuts_budget,
-        input.budget.nnz_remaining,
-    )
-    .with_level(input.scope.level)
-    .with_active_cuts(active_cuts)
-    .with_cut_pool(Some(cut_pool))
-    .with_pool_dedup_scope(pool_select::PoolDedupScope::ActiveOnly)
-    .with_certified(input.certified)
-    .with_lineage(input.scope.lineage)
-    .with_node_validity(Some(input.scope.validity));
-    if input.orig_nnz > 0 || input.active_lp_nnz > 0 {
-        sel_req = sel_req.with_active_lp_footprint(input.orig_nnz, input.active_lp_nnz);
-    }
-    let selected = pool_select::select_cuts(&sel_req, raw_candidates);
-    let select_ops = cand_nnz_ops.saturating_add(selected.work_ops);
-    prep::charge_round_work(
-        round_clock,
-        clock::CounterFamily::Scan,
-        select_ops,
-        work_spent,
-    );
-
     for (old_rref, new_cut) in selected.replaced_pool_refs {
         if cut_pool.update_in_place(old_rref, new_cut).is_none() {
             round_error = Some(separator::CutError::SinkRejected(
