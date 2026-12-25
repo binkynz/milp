@@ -306,6 +306,45 @@ fn effective_stage4_phase_cap_accounts_for_half_prior_heur_without_incumbent() {
     }
 }
 
+/// With an incumbent the roles behind the lead sub-MIP stop at two and a half root LPs, not
+/// four, whatever quality the incumbent has; without one every role keeps the full cap.
+#[test]
+fn trailing_roles_stop_before_the_full_cap_once_an_incumbent_exists() {
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let trailing = [
+        schedule::Stage4PassKind::Constructive,
+        schedule::Stage4PassKind::Jump,
+        schedule::Stage4PassKind::DiveFractional,
+        schedule::Stage4PassKind::Pump,
+        schedule::Stage4PassKind::DiveSecondary,
+        schedule::Stage4PassKind::CrossoverDins,
+    ];
+    for lp in [wu(2_000), wu(500_000), wu(8_000_000)] {
+        let b = budgets::compute_stage4_budgets(lp, None);
+        for scale in [0.05, 0.2, 0.6, 1.0] {
+            let cap = |kind, present, spent, stage_cap| {
+                budgets::stage4_role_phase_cap(kind, &b, scale, present, spent, stage_cap)
+            };
+            let full = budgets::effective_stage4_phase_cap(&b, scale, true, 0, None);
+            assert_eq!(cap(schedule::Stage4PassKind::LnsRens, true, 0, None), full);
+            for kind in trailing {
+                let present = cap(kind, true, 0, None);
+                assert!(present <= full && present <= lp / 2 * 5);
+                assert!(
+                    present >= (full / 8 * 5).saturating_sub(1),
+                    "{kind:?} at scale {scale}"
+                );
+                assert_eq!(cap(kind, true, present, None), 0);
+                assert!(cap(kind, true, 0, Some(lp / 8)) <= lp / 8);
+                assert_eq!(
+                    cap(kind, false, lp, None),
+                    budgets::effective_stage4_phase_cap(&b, scale, false, lp, None)
+                );
+            }
+        }
+    }
+}
+
 /// The stage-4 reference is the larger of this epoch's root LP work and the carried cold
 /// root solve, rescaled by the nonzero ratio when the model changed.
 #[test]
@@ -703,6 +742,7 @@ fn root_lns_admission_is_priced_and_continuous_across_ladders() {
                         pool_len: 2,
                         phase_cap,
                         rem_phase: phase_cap,
+                        rem_trailing: phase_cap,
                         w_ref,
                         lns_cost: schedule::LnsRoleCost {
                             sched: &sched,
@@ -816,6 +856,7 @@ fn root_lns_need_is_capped_at_submip_work_cap_across_large_root_lp_ladder() {
                             pool_len: 2,
                             phase_cap: w_ref.saturating_mul(4),
                             rem_phase: too_tight_rem,
+                            rem_trailing: too_tight_rem,
                             w_ref,
                             lns_cost: schedule::LnsRoleCost {
                                 sched: &sched,
@@ -840,6 +881,7 @@ fn root_lns_need_is_capped_at_submip_work_cap_across_large_root_lp_ladder() {
                             pool_len: 2,
                             phase_cap: w_ref.saturating_mul(4),
                             rem_phase: admitted_rem,
+                            rem_trailing: admitted_rem,
                             w_ref,
                             lns_cost: schedule::LnsRoleCost {
                                 sched: &sched,
@@ -907,6 +949,7 @@ fn root_lns_need_is_capped_at_submip_work_cap_across_large_root_lp_ladder() {
         pool_len: 2,
         phase_cap: wu(16_000_000),
         rem_phase: wu(16_000_000),
+        rem_trailing: wu(16_000_000),
         w_ref: wu(4_000_000),
         lns_cost: schedule::LnsRoleCost {
             sched: &sched_exp,
@@ -978,6 +1021,15 @@ fn concurrent_roles(
     phase_cap: u64,
     w_ref: u64,
 ) -> Vec<schedule::Stage4WorkerRole> {
+    concurrent_roles_with_trailing(incumbent, phase_cap, w_ref, phase_cap)
+}
+
+fn concurrent_roles_with_trailing(
+    incumbent: schedule::IncumbentPresence,
+    phase_cap: u64,
+    w_ref: u64,
+    rem_trailing: u64,
+) -> Vec<schedule::Stage4WorkerRole> {
     let roles = policy::RootRolePolicy::default();
     let order = schedule::stage4_role_order(incumbent);
     schedule::stage4_concurrent_roles(schedule::Stage4ConcurrentRoleInput {
@@ -989,6 +1041,7 @@ fn concurrent_roles(
         pool_len: 1,
         phase_cap,
         rem_phase: phase_cap,
+        rem_trailing,
         w_ref,
         lns_cost: schedule::LnsRoleCost {
             sched: &heur::scheduler::HeurScheduler::default(),
@@ -997,6 +1050,33 @@ fn concurrent_roles(
         },
         setup_sub: 0,
     })
+}
+
+/// The concurrent batch holds back the roles behind the lead sub-MIP, never the sub-MIP itself.
+#[test]
+fn concurrent_trailing_roles_share_what_the_trailing_cap_leaves() {
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let present = schedule::IncumbentPresence::Present;
+    let phase_cap = wu(4_000_000);
+    let w_ref = wu(1_000_000);
+    let is_rens = |r: &schedule::Stage4WorkerRole| r.kind == schedule::Stage4PassKind::LnsRens;
+    let full = concurrent_roles(present, phase_cap, w_ref);
+    let rens = full.iter().find(|r| is_rens(r)).expect("rens role");
+
+    for rem_trailing in [0, wu(1), rens.budget_sub_ticks, wu(600_000), phase_cap] {
+        let batch = concurrent_roles_with_trailing(present, phase_cap, w_ref, rem_trailing);
+        assert_eq!(batch.iter().find(|r| is_rens(r)), Some(rens));
+        let trailing: u64 = batch
+            .iter()
+            .filter(|r| !is_rens(r))
+            .map(|r| r.budget_sub_ticks)
+            .sum();
+        assert!(trailing <= rem_trailing.saturating_sub(rens.budget_sub_ticks));
+    }
+    assert_eq!(
+        concurrent_roles_with_trailing(present, phase_cap, w_ref, phase_cap),
+        full
+    );
 }
 
 #[test]
@@ -1150,6 +1230,7 @@ fn stage4_concurrent_batch_never_exceeds_the_remaining_phase_budget() {
                 pool_len: 1,
                 phase_cap,
                 rem_phase,
+                rem_trailing: rem_phase,
                 w_ref: wu(2_097_152),
                 lns_cost: schedule::LnsRoleCost {
                     sched: &heur::scheduler::HeurScheduler::default(),

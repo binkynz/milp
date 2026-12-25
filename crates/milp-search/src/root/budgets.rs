@@ -124,6 +124,46 @@ pub(super) fn compute_stage4_budgets(
     }
 }
 
+impl Stage4Budgets {
+    /// Anchors of the roles behind the lead sub-MIP once an incumbent exists: two and a
+    /// half root LPs.
+    ///
+    /// Shares keep the full anchor, so this ends the phase sooner instead of shrinking every role.
+    const fn trailing(&self) -> Self {
+        Self {
+            base_phase_cap: self.base_phase_cap / 8 * 5,
+            min_stage_floor: self.min_stage_floor,
+            w_ref: self.w_ref,
+        }
+    }
+}
+
+/// Phase cap that limits a role of `kind`: the full [`effective_stage4_phase_cap`] while no
+/// incumbent is known and for the lead sub-MIP, else the smaller trailing-role cap.
+pub(super) fn stage4_role_phase_cap(
+    kind: schedule::Stage4PassKind,
+    budgets: &Stage4Budgets,
+    gap_scale: f64,
+    has_incumbent: bool,
+    root_heur_spent: u64,
+    remaining_root_cap: Option<u64>,
+) -> u64 {
+    let cap_of = |b: &Stage4Budgets| {
+        effective_stage4_phase_cap(
+            b,
+            gap_scale,
+            has_incumbent,
+            root_heur_spent,
+            remaining_root_cap,
+        )
+    };
+    if has_incumbent && kind != schedule::Stage4PassKind::LnsRens {
+        cap_of(&budgets.trailing())
+    } else {
+        cap_of(budgets)
+    }
+}
+
 /// Computes the effective Stage-4 root-heuristic phase cap.
 ///
 /// While an incumbent exists, prior pre-LP heuristic spend counts against the scaled 4-LP ceiling

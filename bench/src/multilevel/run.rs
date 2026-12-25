@@ -569,8 +569,13 @@ mod tests {
                 row.outcome.objective, row.outcome.bound,
                 "open multi-level row must align objective and bound with the active level used for rel_gap"
             );
-        } else {
+        } else if row.outcome.status == "optimal" {
             assert_eq!(row.outcome.objective, "1");
+        } else {
+            assert_eq!(
+                row.outcome.objective, row.outcome.bound,
+                "zero-gap open multi-level row must align active-level objective and bound"
+            );
         }
         let (built_ccc, _) = super::build_spec_model(&ccc_small.spec).expect("builds ccc");
         let ccc_opts = options::Options::new().with_limits(options::Limits::work(

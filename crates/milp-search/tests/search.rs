@@ -997,8 +997,8 @@ fn strict_prefix_determinism_under_doubled_work_limit() {
     }
 }
 
-#[test]
-fn strict_prefix_determinism_multiblock_and_parallel_root_budgets() {
+/// Two independent covering blocks of 40 bounded integers under one objective.
+fn two_block_covering_problem() -> problem::Problem {
     let mut b = problem::builder::Builder::new();
     let mut block_a = Vec::new();
     let mut block_b = Vec::new();
@@ -1049,7 +1049,47 @@ fn strict_prefix_determinism_multiblock_and_parallel_root_budgets() {
         problem::objective::HoldRule::exact(),
     )
     .unwrap();
-    let prob = b.build().unwrap();
+    b.build().unwrap()
+}
+
+/// A run that stops inside the root restart at tree entry must not announce the tree stage that
+/// a longer run reaches only after another root stage.
+#[test]
+fn stopped_runs_announce_only_stages_that_longer_runs_enter() {
+    let prob = two_block_covering_problem();
+    let workers = exec::WorkerCount::new(4).unwrap();
+    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers)).expect("pool");
+    let par = exec::Execution::Pool { pool, workers };
+    let mut pol = policy::MipPolicy::default();
+    pol.search.before_lp_gate.enabled = policy::Switch::On;
+    pol.execution.workers = policy::WorkerCount::const_clamped(4);
+    pol.search.par_root.enabled = policy::Switch::On;
+    pol.search.par_root.initial_lp_before_spawn = policy::Switch::Off;
+
+    let stages = |pol: &policy::MipPolicy| -> Vec<search::DriverStage> {
+        let (_, events) = solve_prob(&prob, pol, par.clone(), &[], None);
+        events
+            .iter()
+            .filter_map(|ev| match ev {
+                search::SearchEvent::StageEntered { stage, .. } => Some(*stage),
+                _ => None,
+            })
+            .collect()
+    };
+    let full = stages(&pol);
+    for limit in (4_000_000_u64..=14_000_000).step_by(100_000) {
+        pol.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(limit));
+        let stopped = stages(&pol);
+        assert!(
+            full.starts_with(&stopped),
+            "limit={limit}: {stopped:?} is no prefix of {full:?}"
+        );
+    }
+}
+
+#[test]
+fn strict_prefix_determinism_multiblock_and_parallel_root_budgets() {
+    let prob = two_block_covering_problem();
 
     // Sequential multi-block: test small budgets spanning BeforeLpGate, RootCuts, Stage 4, and
     // block quantum boundaries (including > 64 ticks = 67_108_864 sub-ticks).

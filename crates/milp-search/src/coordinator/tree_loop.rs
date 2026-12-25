@@ -69,11 +69,6 @@ pub(super) fn run_tree_search_loop(
     #[cfg(not(feature = "vipr"))]
     let cert_pol = env.cert_pol;
 
-    observer.on_event(&search::SearchEvent::StageEntered {
-        stage: search::DriverStage::EpochTreeSearch,
-        level: active_level,
-    });
-
     let lazy_has_frac = tree
         .ctx_arc
         .problems
@@ -83,6 +78,13 @@ pub(super) fn run_tree_search_loop(
         .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
 
     let mut exit: Option<restart::finalize::TreeExit> = initial_restart.into_exit();
+    // A restart at tree entry can end the search, so the tree stage is never entered.
+    if exit.is_none() {
+        observer.on_event(&search::SearchEvent::StageEntered {
+            stage: search::DriverStage::EpochTreeSearch,
+            level: active_level,
+        });
+    }
 
     loop {
         if exit.is_some() {

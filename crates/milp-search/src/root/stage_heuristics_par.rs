@@ -105,6 +105,15 @@ pub(super) fn maybe_dispatch_parallel_stage4(
         pool_len: entry.suite_driver.pool.entries().len(),
         phase_cap: post_p0_phase_cap,
         rem_phase: rem_after_p0,
+        rem_trailing: budgets::stage4_role_phase_cap(
+            schedule::Stage4PassKind::Jump,
+            &post_p0_budgets,
+            post_p0_scale,
+            rmut.best_incumbent.is_some(),
+            entry.resume.root_heur_spent,
+            params.remaining_root_cap,
+        )
+        .saturating_sub(prog.stage_used),
         w_ref: post_p0_budgets.w_ref,
         lns_cost: schedule::LnsRoleCost {
             sched: rmut.heur_scheduler,

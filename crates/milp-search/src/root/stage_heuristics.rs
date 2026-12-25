@@ -442,9 +442,17 @@ pub(super) fn run_stage_heuristics(
                     continue;
                 }
 
-                let rem_phase = phase_cap.saturating_sub(stage_used);
+                let rem_phase = budgets::stage4_role_phase_cap(
+                    pass_kind,
+                    &budgets,
+                    gap_scale,
+                    rmut.best_incumbent.is_some(),
+                    entry.resume.root_heur_spent,
+                    remaining_root_cap,
+                )
+                .saturating_sub(stage_used);
                 if rem_phase == 0 {
-                    break;
+                    continue;
                 }
 
                 let incumbent_now = schedule::IncumbentPresence::of(rmut.best_incumbent.as_ref());

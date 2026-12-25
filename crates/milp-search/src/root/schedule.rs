@@ -272,6 +272,8 @@ pub(super) struct Stage4ConcurrentRoleInput<'a> {
     pub(super) pool_len: usize,
     pub(super) phase_cap: u64,
     pub(super) rem_phase: u64,
+    /// Remaining phase budget open to the roles behind the lead sub-MIP; at most `rem_phase`.
+    pub(super) rem_trailing: u64,
     pub(super) w_ref: u64,
     pub(super) lns_cost: LnsRoleCost<'a>,
     pub(super) setup_sub: u64,
@@ -313,6 +315,7 @@ pub(super) fn stage4_concurrent_roles(
     // sequential loop would if every earlier role spent its full share, so the batch as a
     // whole never exceeds the remaining phase budget.
     let mut rem_phase = input.rem_phase;
+    let mut rem_trailing = input.rem_trailing.min(rem_phase);
     let mut out = Vec::new();
     for role in input.order {
         if !role.kind.runs_concurrently() || (input.completed_mask & role.kind.mask_bit()) != 0 {
@@ -335,7 +338,11 @@ pub(super) fn stage4_concurrent_roles(
             lns_cap: input.lns_cap,
             setup_sub: input.setup_sub,
         })
-        .min(rem_phase);
+        .min(if role.kind == Stage4PassKind::LnsRens {
+            rem_phase
+        } else {
+            rem_trailing
+        });
         let budget_sub_ticks = if role.kind.is_lns() {
             let need = lns_useful_need_sub_ticks(
                 input.lns_cost.sched,
@@ -352,6 +359,7 @@ pub(super) fn stage4_concurrent_roles(
         };
         if budget_sub_ticks > 0 {
             rem_phase = rem_phase.saturating_sub(budget_sub_ticks);
+            rem_trailing = rem_trailing.saturating_sub(budget_sub_ticks);
             out.push(Stage4WorkerRole {
                 kind: role.kind,
                 rules,
