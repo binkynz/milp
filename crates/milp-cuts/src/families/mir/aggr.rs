@@ -19,6 +19,7 @@ use crate::{env as separate, exact, families::mir};
 
 pub(crate) mod chain;
 mod seed;
+mod surrogate;
 mod telescope;
 mod triplet;
 

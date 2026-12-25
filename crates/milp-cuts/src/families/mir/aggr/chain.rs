@@ -7,7 +7,7 @@ use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
 use milp_model::kernel::cut_proof as cp;
 
-use super::telescope;
+use super::{surrogate, telescope};
 use crate::{control as scheduler, env as separate};
 
 #[derive(Clone, Copy)]
@@ -69,10 +69,29 @@ pub(crate) struct ConservationChainResult {
     pub(crate) presence: Option<scheduler::ConservationPresence>,
 }
 
+/// Collects telescoped conservation chains followed by surrogate capacity rows.
+pub(crate) fn collect_conservation_chain_bases(
+    env: &separate::SeparationEnv<'_>,
+    bases: separate::BaseSlices<'_>,
+    work: &mut u64,
+    budget: u64,
+) -> ConservationChainResult {
+    let mut found = collect_chain_bases(env, bases, work, budget);
+    let surrogate = surrogate::collect_surrogate_bases(env, bases, work, budget);
+    found.bases.extend(surrogate.bases);
+    found.presence = match (found.presence, surrogate.presence) {
+        (Some(scheduler::ConservationPresence::Absent), other) => other,
+        (known, None | Some(scheduler::ConservationPresence::Absent)) => known,
+        (_, present) => present,
+    };
+
+    found
+}
+
 /// Telescopes degree-2 continuous (and zero-cost implied-integer) conservation equality chains
 /// whose endpoints sit at finite bounds (or close cyclically) into tight pure-integer
 /// [`separate::BaseInequality`] rows.
-pub(crate) fn collect_conservation_chain_bases(
+fn collect_chain_bases(
     env: &separate::SeparationEnv<'_>,
     bases: separate::BaseSlices<'_>,
     work: &mut u64,
