@@ -102,7 +102,14 @@ never internal refactors, threshold tuning, or private module reorganizations.
   zero-gain root cut rounds stop once cut work exceeds `5/16` of cumulative LP work (was `5/8`).
   Removed the unused `milp_cuts::control::BranchTransition::final_strategy` and
   `CutLoopDecision::Continue::strategy` fields; `CutSchedulerState::strategy` now returns the
-  configured static strategy without escalation. Multi-objective level transitions now carry
+  configured static strategy without escalation. Global reduced-cost fixing now uses strict
+  integral cutoffs on final untied all-integer levels (while keeping tie-preserving level
+  transitions non-strict), presolve generalizes coefficient tightening to general integers with
+  closed binding bounds and meters covering-group extraction, `milp_cuts::pool::CutPool` returns
+  `Inserted::{New, Existing}` (aging only on new cuts and resetting age on duplicates) with
+  identity-anchored dormant probe cursors, conservation-base aggregation adds breadth-first
+  multi-node cut-set rows, and barrier dense updates cache-block targets in 4-column tiles with
+  reused solve buffers. Multi-objective level transitions now carry
   non-symmetry, uncertified cuts across presolve boundaries (and no longer carry symmetry-breaking
   cuts or clauses across levels even when presolve is identity). Fixed-denominator GCD in
   `milp-exact` now reuses cached divisor factors across consecutive calls with exact small-ratio

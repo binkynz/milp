@@ -116,7 +116,22 @@ pub(super) fn subtract_block(
         }
         let panel_entries = entries.get_mut(col_base..cols_end).ok_or(refused)?;
         let (full_groups, tail_group) = sources.as_chunks::<WIDTH>();
-        for (at, column) in panel_entries.chunks_exact_mut(height).enumerate() {
+        let mut tiles = panel_entries.chunks_exact_mut(TILE * height);
+        let mut at_base = 0;
+        for tile in tiles.by_ref() {
+            subtract_tile_four(
+                tile,
+                height,
+                first_all,
+                last_row,
+                at_base,
+                full_groups,
+                tail_group,
+            )?;
+            at_base += TILE;
+        }
+        for (offset, column) in tiles.into_remainder().chunks_exact_mut(height).enumerate() {
+            let at = at_base + offset;
             let row = first_all + at;
             let Some(into) = column.get_mut(row..last_row) else {
                 return Err(refused);
@@ -359,6 +374,57 @@ fn pass_four(
     let sources = a.iter().zip(b).zip(c.iter().zip(d));
     for (entry, ((a, b), (c, d))) in into.iter_mut().zip(sources) {
         *entry -= (by_a * a + by_b * b) + (by_c * c + by_d * d);
+    }
+    Ok(())
+}
+
+/// Target columns register-blocked together on the contiguous fast path.
+const TILE: usize = 4;
+
+fn subtract_tile_four(
+    tile: &mut [f64],
+    height: usize,
+    first_all: usize,
+    last_row: usize,
+    at_base: usize,
+    full_groups: &[[Weighted<'_>; WIDTH]],
+    tail_group: &[Weighted<'_>],
+) -> Result<(), session::InvariantError> {
+    let refused = session::InvariantError { at: SITE };
+    let (c0, rest) = tile.split_at_mut_checked(height).ok_or(refused)?;
+    let (c1, rest) = rest.split_at_mut_checked(height).ok_or(refused)?;
+    let (c2, c3) = rest.split_at_mut_checked(height).ok_or(refused)?;
+    let r0 = first_all + at_base;
+    let cols = [
+        c0.get_mut(r0..last_row).ok_or(refused)?,
+        c1.get_mut(r0 + 1..last_row).ok_or(refused)?,
+        c2.get_mut(r0 + 2..last_row).ok_or(refused)?,
+        c3.get_mut(r0 + 3..last_row).ok_or(refused)?,
+    ];
+    let [c0, c1, c2, c3] = cols;
+    for group in full_groups {
+        let mut target_iter = [&mut *c0, &mut *c1, &mut *c2, &mut *c3].into_iter();
+        for offset in 0..TILE {
+            let into = target_iter.next().ok_or(refused)?;
+            let (left, right, weights) = slice_eight_at(group, at_base + offset)?;
+            pass_eight(into, left, right, weights)?;
+        }
+    }
+    if !tail_group.is_empty() {
+        let mut target_iter = [c0, c1, c2, c3].into_iter();
+        if tail_group.len() > WIDTH / 2 {
+            for offset in 0..TILE {
+                let into = target_iter.next().ok_or(refused)?;
+                let (left, right, weights) = slice_eight_at(tail_group, at_base + offset)?;
+                pass_eight(into, left, right, weights)?;
+            }
+        } else {
+            for offset in 0..TILE {
+                let into = target_iter.next().ok_or(refused)?;
+                let (src, weights) = slice_four_at(tail_group, at_base + offset)?;
+                pass_four(into, src, weights)?;
+            }
+        }
     }
     Ok(())
 }

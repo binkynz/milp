@@ -293,8 +293,9 @@ mod tests {
                 rhs.resize((rows + long) as usize, 0.0);
                 let wanted = fixture::picked(&rhs, symbolic.order());
                 let mut inner = wanted.clone();
-                factor.forward(&symbolic, &mut inner).unwrap();
-                factor.backward(&symbolic, &mut inner).unwrap();
+                let mut local = Vec::new();
+                factor.forward(&symbolic, &mut inner, &mut local).unwrap();
+                factor.backward(&symbolic, &mut inner, &mut local).unwrap();
                 let image = matrix.product((&weights, 0.0), &inner).unwrap();
                 let mut y = fixture::picked(&inner, symbolic.position());
                 y.truncate(rows as usize);

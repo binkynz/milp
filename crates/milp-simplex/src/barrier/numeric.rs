@@ -42,6 +42,8 @@ pub(super) struct Factor {
     head: Vec<u32>,
     link: Vec<u32>,
     used: Vec<usize>,
+    // Per-panel diagonal kinds reused across refactorizations.
+    own: Vec<weighted::Diagonal>,
 }
 
 /// Dense scratch for the panel being gathered: its own rows first, then the rows below.
@@ -85,6 +87,7 @@ impl Factor {
             head: vec![NONE; panels],
             link: vec![NONE; panels],
             used: vec![0; panels],
+            own: Vec::with_capacity(symbolic::PANEL_WIDTH),
         }
     }
 
@@ -103,22 +106,21 @@ impl Factor {
     ) -> Result<Ended, session::InvariantError> {
         self.dependent = 0;
         self.head.fill(NONE);
-        let mut own = Vec::with_capacity(symbolic::PANEL_WIDTH);
         for (panel, bounds) in symbolic.panels().windows(2).enumerate() {
             let &[begin, end] = bounds else {
                 return Err(session::InvariantError { at: SITE });
             };
             let mut count = self.block.open(symbolic, begin, end)?;
-            own.clear();
+            self.own.clear();
             for column in begin..end {
                 let (local, entries) = self.block.column_mut(column - begin)?;
                 let (diagonal, steps) = matrix.scatter(column, (weights, shift), local, entries)?;
-                own.push(diagonal);
+                self.own.push(diagonal);
                 count += steps;
             }
 
             count += self.subtract_earlier(symbolic, panel, end)?;
-            let finite = self.eliminate(symbolic, &own, &mut count)?;
+            let finite = self.eliminate(symbolic, &mut count)?;
             self.enlist(symbolic, panel, 0)?;
 
             kernel::Step::Factor.charge(clock, count);
@@ -203,14 +205,14 @@ impl Factor {
         Ok(dense::steps(count, targets, covered))
     }
 
-    // Eliminates the open block and stores its columns; `false` if a pivot is not finite.
+    // Eliminates the open block and stores its columns; `false` if a pivot is not finite or zero.
     fn eliminate(
         &mut self,
         symbolic: &symbolic::Symbolic,
-        own: &[weighted::Diagonal],
         count: &mut u64,
     ) -> Result<bool, session::InvariantError> {
-        for (at, &own) in own.iter().enumerate() {
+        for at in 0..self.own.len() {
+            let own = kernel::at(&self.own, at, SITE)?;
             let finished = self.block.begin..self.block.begin + at;
             let pivots = kernel::span(&self.pivot, finished.start, finished.end, SITE)?;
             *count += self.block.reduce(at, pivots)?;
@@ -235,6 +237,9 @@ impl Factor {
                         self.dependent += 1;
                     }
                 }
+            }
+            if !pivot.is_finite() || pivot == 0.0 {
+                return Ok(false);
             }
             let column = self.block.begin + at;
             *kernel::at_mut(&mut self.pivot, column, SITE)? = pivot;
@@ -275,13 +280,13 @@ impl Factor {
         Ok(())
     }
 
-    /// Solves `L x = x` in place, in elimination order.
+    /// Solves `L x = x` in place using caller-provided `local` scratch.
     pub(super) fn forward(
         &self,
         symbolic: &symbolic::Symbolic,
         x: &mut [f64],
+        local: &mut Vec<f64>,
     ) -> Result<(), session::InvariantError> {
-        let mut local = Vec::new();
         for bounds in symbolic.panels().windows(2) {
             let (begin, end, below) = shape(symbolic, bounds)?;
             let own = kernel::span(x, begin, end, SITE)?;
@@ -305,7 +310,7 @@ impl Factor {
                 for (source, column) in sources.iter_mut().zip(first..last) {
                     let inside = last - 1 - column;
                     let values = self.column(symbolic, column)?;
-                    let entry = kernel::at(&local, column - begin, SITE)?;
+                    let entry = kernel::at(local, column - begin, SITE)?;
                     let group = local
                         .get_mut(column + 1 - begin..last - begin)
                         .ok_or(session::InvariantError { at: SITE })?;
@@ -333,13 +338,13 @@ impl Factor {
         Ok(())
     }
 
-    /// Solves `D Lᵀ x = x` in place, in elimination order.
+    /// Solves `D Lᵀ x = x` in place using caller-provided `local` scratch.
     pub(super) fn backward(
         &self,
         symbolic: &symbolic::Symbolic,
         x: &mut [f64],
+        local: &mut Vec<f64>,
     ) -> Result<(), session::InvariantError> {
-        let mut local = Vec::new();
         for bounds in symbolic.panels().windows(2).rev() {
             let (begin, end, below) = shape(symbolic, bounds)?;
             if end - begin == 1 {
@@ -366,7 +371,7 @@ impl Factor {
             }
             x.get_mut(begin..end)
                 .ok_or(session::InvariantError { at: SITE })?
-                .copy_from_slice(kernel::span(&local, 0, end - begin, SITE)?);
+                .copy_from_slice(kernel::span(local, 0, end - begin, SITE)?);
         }
         Ok(())
     }
@@ -581,8 +586,13 @@ mod tests {
         fn solve(&self, rhs: &[f64]) -> Vec<f64> {
             let order = self.symbolic.order();
             let mut inner = fixture::picked(rhs, order);
-            self.factor.forward(&self.symbolic, &mut inner).unwrap();
-            self.factor.backward(&self.symbolic, &mut inner).unwrap();
+            let mut local = Vec::new();
+            self.factor
+                .forward(&self.symbolic, &mut inner, &mut local)
+                .unwrap();
+            self.factor
+                .backward(&self.symbolic, &mut inner, &mut local)
+                .unwrap();
 
             fixture::picked(&inner, self.symbolic.position())
         }

@@ -206,8 +206,8 @@ impl<'s> Frame<'s> {
             let priced = self.workspace.row().value(var).unwrap_or(0.0);
             let reduced = self.state.costs().base(var)? - priced;
             let wrong = match status {
-                partition::Status::Lower => reduced < -tolerance.dual,
-                partition::Status::Upper => reduced > tolerance.dual,
+                partition::Status::Lower => !reduced.is_finite() || reduced < -tolerance.dual,
+                partition::Status::Upper => !reduced.is_finite() || reduced > tolerance.dual,
                 partition::Status::Basic(_) => false,
             };
             if wrong && !self.state.domain().fixed(var)? {
@@ -257,5 +257,64 @@ impl<'s> Frame<'s> {
             clock::CounterFamily::Factorisation,
             factor.saturating_add(eliminated).saturating_add(replaced),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::index::Key as _;
+
+    use crate::barrier::basis_recovery::{classify, frame};
+    use crate::barrier::problem;
+    use crate::model::{builder, fixture, row};
+    use crate::policy::{self, numerical};
+    use crate::{session, slot};
+
+    #[test]
+    fn finisher_chooses_primal_when_reduced_cost_is_non_finite() {
+        let mut b = builder::Builder::new();
+        let x = b.column(fixture::bounds(0, 10)).unwrap();
+        let y = b.column(fixture::bounds(0, 10)).unwrap();
+        b.row(fixture::terms([(x, 1), (y, 1)]), row::Range::Equal(5))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x, 1), (y, 1)])).unwrap();
+        let sess = session::Session::new(Arc::new(b.build()), policy::SimplexPolicy::default());
+        let vars = sess.scaling().structurals() as usize + sess.scaling().rows() as usize;
+        let pair = classify::Pair {
+            value: vec![0.0; vars],
+            reduced: vec![0.0; vars],
+            ratio: vec![0.0; vars],
+            rest: vec![classify::Rest::Lower; vars],
+            sides: (0..vars)
+                .map(|s| {
+                    let (lo, hi) = sess
+                        .state()
+                        .domain()
+                        .get(slot::Var::from_slot(s as u32))
+                        .unwrap();
+                    problem::Interval::of(Some(lo.round() as i64), Some(hi.round() as i64))
+                })
+                .collect(),
+        };
+        let mut recovered =
+            frame::Frame::new(&sess, pair, &[Some(slot::Var::from_slot(x.get()))]).unwrap();
+        recovered.factor(None).unwrap();
+        // Force x to be infeasible so finisher prices reduced costs, then overflow costs so
+        // `cost(y) - priced(y) = inf - inf = NaN`.
+        recovered
+            .state
+            .primal_mut()
+            .set(slot::Var::from_slot(x.get()), -10.0)
+            .unwrap();
+        // `Scaling::power` clamps each call to 2^1023, so two calls overflow costs to +inf and
+        // yield `cost(y) - priced(y) = inf - inf = NaN`.
+        let _ = recovered.state.rescale_costs(-1024);
+        let _ = recovered.state.rescale_costs(-2048);
+        let method = recovered
+            .finisher(numerical::Feasibility::default())
+            .unwrap();
+        assert_eq!(method, policy::Method::Primal);
     }
 }

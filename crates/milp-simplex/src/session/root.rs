@@ -296,12 +296,15 @@ impl Auxiliary {
                 *slot = cost;
             }
         }
-        let exponent = if largest > 0.0 {
+        let exponent = if largest > 0.0 && largest.is_finite() {
             Auxiliary::ceil_log2(largest).saturating_add(Auxiliary::HEADROOM)
         } else {
             Auxiliary::HEADROOM
         }
         .clamp(4, 90);
+        if !largest.is_finite() {
+            return AuxiliaryOutcome::Declined;
+        }
 
         if clock.is_frame_expired()
             || effort::Budget::from_clock(clock)
@@ -406,6 +409,9 @@ impl Auxiliary {
         costs: &[i64],
         (exponent, largest): (i32, f64),
     ) -> Option<BuiltLp> {
+        if !largest.is_finite() {
+            return None;
+        }
         let shift = (exponent - Auxiliary::GRID).max(0);
         let ymax = 1_i64.checked_shl(u32::try_from(exponent - shift).ok()?)?;
         let unit = (2.0_f64).powi(shift);
@@ -414,9 +420,13 @@ impl Auxiliary {
             .map(|cost| cost.unsigned_abs())
             .max()
             .unwrap_or(0);
-        let row_margin = ((largest.max(1.0) / unit / Auxiliary::MARGIN_SHARE) as i64).max(1);
+        let row_margin =
+            Auxiliary::checked_i64(largest.max(1.0) / unit / Auxiliary::MARGIN_SHARE)?.max(1);
+        let shifted_cost = u128::from(largest_cost)
+            .checked_shr(u32::try_from(shift).ok()?)
+            .unwrap_or(0);
         let column_margin =
-            ((((largest_cost >> shift) as f64) / Auxiliary::MARGIN_SHARE) as i64).max(1);
+            Auxiliary::checked_i64(shifted_cost as f64 / Auxiliary::MARGIN_SHARE)?.max(1);
 
         let mut built = builder::Builder::new();
         let mut duals = Vec::new();
@@ -477,7 +487,9 @@ impl Auxiliary {
                 })
                 .collect();
             let range = match (steering.lower.is_steering(), steering.upper.is_steering()) {
-                (true, true) => row::Range::Equal((cost as f64 / unit).round() as i64),
+                (true, true) => {
+                    row::Range::Equal(Auxiliary::checked_i64((cost as f64 / unit).round())?)
+                }
                 (false, true) => {
                     let margin = built
                         .column(column::Bounds::new(0, column_margin).ok()?)
@@ -487,7 +499,7 @@ impl Auxiliary {
                         column: margin,
                         cap: column_margin,
                     });
-                    row::Range::AtMost(cost >> shift)
+                    row::Range::AtMost(Auxiliary::floor_div_pow2(cost, shift)?)
                 }
                 _ => {
                     let margin = built
@@ -498,7 +510,7 @@ impl Auxiliary {
                         column: margin,
                         cap: column_margin,
                     });
-                    row::Range::AtLeast(-((-cost) >> shift))
+                    row::Range::AtLeast(Auxiliary::ceil_div_pow2(cost, shift)?)
                 }
             };
             if terms.is_empty() {
@@ -517,6 +529,34 @@ impl Auxiliary {
             duals,
             margins,
         })
+    }
+
+    // Converts a finite floating-point value to `i64` without saturating out-of-range values.
+    fn checked_i64(value: f64) -> Option<i64> {
+        const UPPER: f64 = -(i64::MIN as f64); // 2^63, exact in f64
+        if !value.is_finite() || value < i64::MIN as f64 || value >= UPPER {
+            return None;
+        }
+        Some(value as i64)
+    }
+
+    // ⌊cost / 2^shift⌋ computed in `i128` so `i64::MIN` never overflows.
+    fn floor_div_pow2(cost: i64, shift: i32) -> Option<i64> {
+        let shift = u32::try_from(shift).ok()?;
+        if shift >= 127 {
+            return Some(if cost < 0 { -1 } else { 0 });
+        }
+        i64::try_from(i128::from(cost) >> shift).ok()
+    }
+
+    // ⌈cost / 2^shift⌉ computed in `i128` so `i64::MIN` never overflows or flips sign.
+    fn ceil_div_pow2(cost: i64, shift: i32) -> Option<i64> {
+        let shift = u32::try_from(shift).ok()?;
+        if shift >= 127 {
+            return Some(if cost > 0 { 1 } else { 0 });
+        }
+        let widened = i128::from(cost);
+        i64::try_from(-((-widened) >> shift)).ok()
     }
 
     // ⌈log₂ v⌉ of a positive finite value, from its exponent bits and whether any mantissa bit
@@ -830,5 +870,103 @@ mod tests {
         sess.replace_objective(fixture::terms([(x, 3)])).unwrap();
         assert!(sess.proofs.root.found.is_none());
         assert!(sess.proofs.root.last.is_none());
+    }
+
+    #[test]
+    fn shift_helpers_handle_i64_min_without_overflow_or_sign_flip() {
+        assert_eq!(super::Auxiliary::ceil_div_pow2(i64::MIN, 0), Some(i64::MIN));
+        assert_eq!(
+            super::Auxiliary::ceil_div_pow2(i64::MIN, 1),
+            Some(-(1_i64 << 62))
+        );
+        assert_eq!(
+            super::Auxiliary::ceil_div_pow2(i64::MIN, 2),
+            Some(-(1_i64 << 61))
+        );
+        assert_eq!(super::Auxiliary::ceil_div_pow2(i64::MIN, 63), Some(-1));
+        assert_eq!(super::Auxiliary::ceil_div_pow2(i64::MIN, 127), Some(0));
+        assert_eq!(
+            super::Auxiliary::ceil_div_pow2(i64::MIN + 1, 1),
+            Some(-(1_i64 << 62) + 1)
+        );
+        assert_eq!(
+            super::Auxiliary::floor_div_pow2(i64::MIN, 1),
+            Some(-(1_i64 << 62))
+        );
+        assert_eq!(super::Auxiliary::floor_div_pow2(i64::MIN, 127), Some(-1));
+        assert_eq!(super::Auxiliary::ceil_div_pow2(3, 1), Some(2));
+        assert_eq!(super::Auxiliary::ceil_div_pow2(-3, 1), Some(-1));
+        assert_eq!(super::Auxiliary::floor_div_pow2(3, 1), Some(1));
+        assert_eq!(super::Auxiliary::floor_div_pow2(-3, 1), Some(-2));
+        assert_eq!(super::Auxiliary::checked_i64(f64::INFINITY), None);
+        assert_eq!(super::Auxiliary::checked_i64(f64::NAN), None);
+        assert_eq!(
+            super::Auxiliary::checked_i64(i64::MIN as f64),
+            Some(i64::MIN)
+        );
+        assert_eq!(super::Auxiliary::checked_i64(-(i64::MIN as f64)), None);
+    }
+
+    #[test]
+    fn auxiliary_build_handles_i64_min_cost_and_rejects_non_finite_largest() {
+        use milp_core::clock;
+        use milp_core::index::Key as _;
+
+        use crate::counter::{self, diagnostics};
+        use crate::model::{builder, fixture, row};
+
+        let mut b = builder::Builder::new();
+        let x = b.column(fixture::bounds(0, 10)).unwrap();
+        b.row(fixture::terms([(x, 1)]), row::Range::Equal(0))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x, 1)])).unwrap();
+        let model = b.build();
+
+        // Lower-steering column (x >= 0, no upper bound) builds Range::AtLeast(ceil(cost / 2^shift)).
+        let mut lb = builder::Builder::new();
+        let lx = lb
+            .steered(
+                crate::model::column::Bounds::new(0, 10).unwrap(),
+                crate::model::column::Steering::of(
+                    crate::model::column::SideRole::from_steering(true),
+                    crate::model::column::SideRole::from_steering(false),
+                ),
+            )
+            .unwrap();
+        lb.row(fixture::terms([(lx, 1)]), row::Range::Equal(0))
+            .unwrap();
+        let (lb, _) = lb.objective(fixture::terms([(lx, 1)])).unwrap();
+        let lower_model = lb.build();
+
+        // With exponent 63 -> shift 17, ceil(i64::MIN / 2^17) == -2^46, unclipped by BOUND_LIMIT.
+        let built =
+            super::Auxiliary::build(&lower_model, &[false], &[i64::MIN], (63, 1.0)).unwrap();
+        let row_range = built
+            .model
+            .ranges()
+            .get(crate::slot::Row::from_slot(0))
+            .unwrap();
+        assert_eq!(row_range.lower(), -(1_i64 << 46));
+        assert!(row_range.upper() > 0);
+
+        // Non-finite largest and overflowing row_margin are declined cleanly.
+        assert!(super::Auxiliary::build(&model, &[false], &[1], (47, f64::INFINITY)).is_none());
+        assert!(super::Auxiliary::build(&model, &[false], &[1], (47, f64::NAN)).is_none());
+        assert!(super::Auxiliary::build(&model, &[false], &[1], (90, 1e100)).is_none());
+
+        let mut counters = counter::Counters::default();
+        let mut effort = crate::bound::effort::Effort::default();
+        let mut clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let _ = diagnostics::Diagnostics::default();
+        let outcome = super::Auxiliary::solve(
+            &model,
+            &[false],
+            (&[(crate::slot::Var::from_slot(0), i64::MIN)], f64::INFINITY),
+            solve::Pivots::new(100),
+            (&mut counters, &mut effort),
+            &mut clock,
+        );
+        assert!(matches!(outcome, super::AuxiliaryOutcome::Declined));
     }
 }

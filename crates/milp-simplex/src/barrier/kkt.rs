@@ -198,7 +198,13 @@ pub(super) fn passes(nonzeros: u64) -> u64 {
 // How many times its goal the worst entry of a residual is.
 fn excess(rest: &[f64], goals: &[f64]) -> f64 {
     rest.iter().zip(goals).fold(0.0, |most: f64, (over, goal)| {
-        let times = if *over == 0.0 { 0.0 } else { over.abs() / goal };
+        let times = if *over == 0.0 {
+            0.0
+        } else if *goal <= 0.0 {
+            f64::INFINITY
+        } else {
+            over.abs() / goal
+        };
         if times.is_nan() {
             f64::INFINITY
         } else {
@@ -263,7 +269,8 @@ impl Solver {
         g: &[f64],
         clock: &mut clock::DetClock,
     ) -> Result<Solution, session::InvariantError> {
-        let mut solution = self.sweep(form, f, g, clock)?;
+        let mut local = Vec::new();
+        let mut solution = self.sweep(form, f, g, &mut local, clock)?;
         let (mut over_x, mut over_y) = self.residual(form, f, g, &solution, clock)?;
         solution.error = relative((&over_x, f), (&over_y, g));
 
@@ -271,7 +278,7 @@ impl Solver {
             if solution.error <= REFINED || !solution.error.is_finite() {
                 break;
             }
-            let step = self.sweep(form, &over_x, &over_y, clock)?;
+            let step = self.sweep(form, &over_x, &over_y, &mut local, clock)?;
             let mut next = solution.clone();
             for (entry, step) in next.x.iter_mut().zip(&step.x) {
                 *entry += step;
@@ -301,11 +308,18 @@ impl Solver {
         form: &form::Form,
         f: &[f64],
         g: &[f64],
+        local: &mut Vec<f64>,
         clock: &mut clock::DetClock,
     ) -> Result<Solution, session::InvariantError> {
         let mut weighted: Vec<f64> = f.iter().zip(&self.weights).map(|(f, w)| f * w).collect();
         let mut rows = lifted(form, &weighted, g)?;
-        let goal = CONJUGATE_GOAL * kernel::largest(&rows);
+        let largest_row = kernel::largest(&rows);
+        let goal = CONJUGATE_GOAL
+            * if largest_row.is_finite() {
+                largest_row.max(1e-12)
+            } else {
+                largest_row
+            };
         let dimension = self.symbolic.dimension();
         if dimension > g.len() {
             for column in (0..dimension).filter_map(|at| self.matrix.left_out(at)) {
@@ -327,7 +341,7 @@ impl Solver {
             goals.push(goal);
         }
 
-        let inner = self.conjugate(form, rhs, &goals, clock)?;
+        let inner = self.conjugate(form, rhs, &goals, local, clock)?;
         let y = self
             .symbolic
             .position()
@@ -360,9 +374,10 @@ impl Solver {
         form: &form::Form,
         mut rest: Vec<f64>,
         goals: &[f64],
+        local: &mut Vec<f64>,
         clock: &mut clock::DetClock,
     ) -> Result<Vec<f64>, session::InvariantError> {
-        let mut solution = self.precondition(&rest, clock)?;
+        let mut solution = self.precondition(&rest, local, clock)?;
         let image = self.product(form, &solution, clock)?;
         // The best length along the first solve makes up for the lifts of a definite matrix. With
         // columns left out it would undo what the solve has just settled in their equations.
@@ -383,7 +398,7 @@ impl Solver {
             if best.0 <= 1.0 {
                 break;
             }
-            let next = self.precondition(&rest, clock)?;
+            let next = self.precondition(&rest, local, clock)?;
             let ahead = kernel::dot(&rest, &next);
             let turn = ahead / along;
             if !ahead.is_finite() || ahead <= 0.0 || (!step.is_empty() && !turn.is_finite()) {
@@ -442,11 +457,12 @@ impl Solver {
     fn precondition(
         &self,
         rhs: &[f64],
+        local: &mut Vec<f64>,
         clock: &mut clock::DetClock,
     ) -> Result<Vec<f64>, session::InvariantError> {
         let mut inner = rhs.to_vec();
-        self.factor.forward(&self.symbolic, &mut inner)?;
-        self.factor.backward(&self.symbolic, &mut inner)?;
+        self.factor.forward(&self.symbolic, &mut inner, local)?;
+        self.factor.backward(&self.symbolic, &mut inner, local)?;
         let panels = self.symbolic.panels().len().saturating_sub(1);
         kernel::Step::Solve.charge(
             clock,
@@ -618,8 +634,9 @@ mod tests {
         let rhs: Vec<f64> = (0..60_i32).map(|row| f64::from(row % 7 - 3)).collect();
         let run = |goal: f64| {
             let mut clock = fixture::clock();
+            let mut local = Vec::new();
             let solution = solver
-                .conjugate(&form, rhs.clone(), &[goal; 60], &mut clock)
+                .conjugate(&form, rhs.clone(), &[goal; 60], &mut local, &mut clock)
                 .unwrap();
             let spent = clock.spent_sub_ticks();
             let image = solver.product(&form, &solution, &mut clock).unwrap();
@@ -637,5 +654,34 @@ mod tests {
             "{stalled} vs {once}"
         );
         assert!(last <= first, "{last} vs {first}");
+    }
+
+    #[test]
+    fn excess_guards_zero_goal_and_zero_rhs_solve_terminates_cleanly() {
+        assert_eq!(kkt::excess(&[0.0], &[0.0]), 0.0);
+        assert_eq!(kkt::excess(&[1e-18], &[0.0]), f64::INFINITY);
+        assert_eq!(kkt::excess(&[1.0], &[f64::INFINITY]), 0.0);
+        let form = planted(12, 0);
+        let kept = vec![true; form.by_column.count() as usize];
+        let diagonal = vec![1.0; form.cost.len()];
+        let mut clock = fixture::clock();
+        let mut solver = fixture::solver(&form, &kept, &mut clock);
+        assert_eq!(
+            solver
+                .refactor(
+                    &diagonal,
+                    kkt::Shifts {
+                        primal: 1e-10,
+                        dual: 1e-10,
+                    },
+                    &mut clock,
+                )
+                .unwrap(),
+            numeric::Ended::Factored
+        );
+        let zero_f = vec![0.0; form.cost.len()];
+        let zero_g = vec![0.0; form.rhs.len()];
+        let solution = solver.solve(&form, &zero_f, &zero_g, &mut clock).unwrap();
+        assert_eq!(solution.error, 0.0);
     }
 }
