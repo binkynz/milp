@@ -19,7 +19,7 @@ impl working::Working {
                 let Some(row) = rows.get_mut(r_idx) else {
                     continue;
                 };
-                if !row.status.is_alive() {
+                if !row.status.is_alive() || row.seen.pruned {
                     continue;
                 }
                 scanned =
@@ -35,9 +35,13 @@ impl working::Working {
                     None
                 };
                 let activity = if len > 1 && (row.lower.is_some() || row.upper.is_some()) {
-                    row_activity_from_cols(cols, &row.entries)
+                    working::Activity::of(&row.entries, |col| cols.get(col as usize))
                 } else {
                     None
+                };
+                row.seen = working::RowSeen {
+                    pruned: true,
+                    propagated: activity.is_some_and(|act| !act.may_tighten(row.lower, row.upper)),
                 };
                 (row.lower, row.upper, len, singleton, activity)
             };
@@ -123,6 +127,8 @@ impl working::Working {
                         self.eliminate_row(r_idx);
                         self.stats.rows.forcing_rows =
                             self.stats.rows.forcing_rows.saturating_add(1);
+                    } else if let Some(row) = self.rows.get_mut(r_idx) {
+                        row.seen = working::RowSeen::default();
                     }
                 }
             }
@@ -175,10 +181,9 @@ impl working::Working {
             None => None,
         };
 
-        let Some(col) = self.cols.get_mut(col_idx as usize) else {
+        let Some(mut updated) = self.cols.get(col_idx as usize).copied() else {
             return Ok(working::SingletonOutcome::Kept);
         };
-        let mut updated = *col;
         if let Some(lo) = cand_lo {
             if updated.steering.lower.is_steering() {
                 updated.steering.lower = column::SideRole::Owned;
@@ -204,12 +209,12 @@ impl working::Working {
         if aggregate::keep_steered_strict(&mut updated) == working::StrictBounds::Infeasible {
             return Ok(working::SingletonOutcome::Kept);
         }
-        *col = updated;
+        self.update_col(col_idx, updated);
 
-        let fixed_val = (!col.steering.lower.is_steering()
-            && !col.steering.upper.is_steering()
-            && col.lower == col.upper)
-            .then_some(col.lower);
+        let fixed_val = (!updated.steering.lower.is_steering()
+            && !updated.steering.upper.is_steering()
+            && updated.lower == updated.upper)
+            .then_some(updated.lower);
         self.eliminate_row(r_idx);
         self.stats.rows.singleton_rows = self.stats.rows.singleton_rows.saturating_add(1);
         if let Some(val) = fixed_val {
@@ -236,9 +241,6 @@ impl working::Working {
         };
 
         let mut entries_scratch: Vec<(u32, i64)> = Vec::new();
-        // Rows whose last visit tightened nothing and whose columns have not moved since: another
-        // visit would tighten nothing either, so it is only counted.
-        let mut settled = vec![false; self.rows.len()];
         for _pass in 0..max_passes {
             if clock::CancelToken::any_cancelled(cancel) {
                 return Ok(working::WorkingStatus::Cancelled);
@@ -259,10 +261,12 @@ impl working::Working {
                     overflow_lo,
                     overflow_hi,
                 ) = {
-                    let Some(row) = self.rows.get(r_idx) else {
+                    pass_scan = pass_scan.saturating_add(1);
+                    let Some(row) = self.rows.get_mut(r_idx) else {
                         continue;
                     };
                     if !row.status.is_alive()
+                        || row.seen.propagated
                         || row.entries.is_empty()
                         || (row.lower.is_none() && row.upper.is_none())
                     {
@@ -270,9 +274,8 @@ impl working::Working {
                     }
                     pass_scan = pass_scan
                         .saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
-                    if settled.get(r_idx).copied().unwrap_or(false) {
-                        continue;
-                    }
+                    // A column this visit moves clears the mark again.
+                    row.seen.propagated = true;
 
                     let mut free_lo_count = 0_u32;
                     let mut free_hi_count = 0_u32;
@@ -343,9 +346,6 @@ impl working::Working {
 
                 let do_lo = row_lo.is_some() && !overflow_hi && free_hi_count <= 1;
                 let do_hi = row_hi.is_some() && !overflow_lo && free_lo_count <= 1;
-                if let Some(slot) = settled.get_mut(r_idx) {
-                    *slot = true;
-                }
                 if !do_lo && !do_hi {
                     continue;
                 }
@@ -446,17 +446,10 @@ impl working::Working {
                             {
                                 continue;
                             }
-                            if let Some(slot) = self.cols.get_mut(c_u32 as usize) {
-                                *slot = updated;
-                            }
+                            self.update_col(c_u32, updated);
                             self.stats.rows.activity_tightenings =
                                 self.stats.rows.activity_tightenings.saturating_add(1);
                             changed = true;
-                            for &row in self.col_rows.get(c_u32 as usize).into_iter().flatten() {
-                                if let Some(slot) = settled.get_mut(row as usize) {
-                                    *slot = false;
-                                }
-                            }
                             if !updated.steering.lower.is_steering()
                                 && !updated.steering.upper.is_steering()
                                 && updated.lower == updated.upper
@@ -559,17 +552,10 @@ impl working::Working {
                             {
                                 continue;
                             }
-                            if let Some(slot) = self.cols.get_mut(c_u32 as usize) {
-                                *slot = updated;
-                            }
+                            self.update_col(c_u32, updated);
                             self.stats.rows.activity_tightenings =
                                 self.stats.rows.activity_tightenings.saturating_add(1);
                             changed = true;
-                            for &row in self.col_rows.get(c_u32 as usize).into_iter().flatten() {
-                                if let Some(slot) = settled.get_mut(row as usize) {
-                                    *slot = false;
-                                }
-                            }
                             if !updated.steering.lower.is_steering()
                                 && !updated.steering.upper.is_steering()
                                 && updated.lower == updated.upper
@@ -600,36 +586,6 @@ fn floor_exceeds(num: i128, den: i128, side: i64) -> bool {
 // Whether `num / den` rounded up is below `side`, likewise.
 fn ceil_undercuts(num: i128, den: i128, side: i64) -> bool {
     num <= den * (i128::from(side) - 1)
-}
-
-fn row_activity_from_cols(
-    cols: &[working::ColState],
-    entries: &[(u32, i64)],
-) -> Option<working::Activity> {
-    let mut min = 0_i128;
-    let mut max = 0_i128;
-    let mut lower_freedom = working::SideFreedom::Bounded;
-    let mut upper_freedom = working::SideFreedom::Bounded;
-    for &(c_u32, a) in entries {
-        let col = cols.get(c_u32 as usize)?;
-        if a > 0 {
-            lower_freedom = lower_freedom.join(col.steering.lower);
-            upper_freedom = upper_freedom.join(col.steering.upper);
-            min = min.checked_add(i128::from(a).checked_mul(i128::from(col.lower))?)?;
-            max = max.checked_add(i128::from(a).checked_mul(i128::from(col.upper))?)?;
-        } else if a < 0 {
-            lower_freedom = lower_freedom.join(col.steering.upper);
-            upper_freedom = upper_freedom.join(col.steering.lower);
-            min = min.checked_add(i128::from(a).checked_mul(i128::from(col.upper))?)?;
-            max = max.checked_add(i128::from(a).checked_mul(i128::from(col.lower))?)?;
-        }
-    }
-    Some(working::Activity {
-        min,
-        max,
-        lower_freedom,
-        upper_freedom,
-    })
 }
 
 #[cfg(test)]

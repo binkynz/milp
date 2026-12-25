@@ -345,17 +345,15 @@ impl working::Working {
             }
             let ref_max = merged.old_max_abs.max(pivot_max_abs).max(1);
             if new_max_abs > ref_max.saturating_mul(max_mult)
-                || new_max_abs > pivot.initial_max_abs.saturating_mul(max_mult)
+                || new_max_abs > pivot.limits.max_abs.saturating_mul(max_mult)
             {
                 return Ok(super::PivotOutcome::Kept { scanned_ops });
             }
 
-            let act = match doubleton_col_k {
-                Some((k_u32, new_col_k)) => {
-                    self.row_activity_with(&new_entries, (k_u32, new_col_k))
-                }
-                None => self.row_activity(&new_entries),
-            };
+            let act = working::Activity::of(&new_entries, |col| match &doubleton_col_k {
+                Some((k_u32, new_col_k)) if *k_u32 == col => Some(new_col_k),
+                _ => self.cols.get(col as usize),
+            });
             let Some(act) = act else {
                 return Ok(super::PivotOutcome::Kept { scanned_ops });
             };
@@ -401,6 +399,7 @@ impl working::Working {
                 row_mut.lower = edit.lower;
                 row_mut.upper = edit.upper;
                 row_mut.entries = edit.entries;
+                row_mut.seen = working::RowSeen::default();
             }
             let r2_u32_opt = u32::try_from(edit.r2_idx).ok();
             for (c_u32, delta) in edit.deg_deltas {
@@ -421,17 +420,15 @@ impl working::Working {
             if let Some(r2_u32) = r2_u32_opt {
                 for c_u32 in edit.inserted_cols {
                     if let Some(list) = self.col_rows.get_mut(c_u32 as usize)
-                        && !list.contains(&r2_u32)
+                        && let Err(at) = list.binary_search(&r2_u32)
                     {
-                        list.push(r2_u32);
+                        list.insert(at, r2_u32);
                     }
                 }
             }
         }
         if let Some((k_u32, new_col_k)) = doubleton_col_k {
-            if let Some(slot_k) = self.cols.get_mut(k_u32 as usize) {
-                *slot_k = new_col_k;
-            }
+            self.update_col(k_u32, new_col_k);
             if !new_col_k.steering.lower.is_steering()
                 && !new_col_k.steering.upper.is_steering()
                 && new_col_k.lower == new_col_k.upper

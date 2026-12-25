@@ -13,14 +13,18 @@ use milp_exact::integer;
 use crate::model::{column, row, term};
 use crate::presolve::{self, signature, working};
 use crate::session;
+use crate::state::partition;
 
 impl working::Working {
     pub(super) fn reduce_parallel_cols(&mut self) -> Result<u64, session::InvariantError> {
-        let (signatures, mut scanned) = self.column_signatures();
-        let lines = signatures.lines();
-        if lines.len() < 2 {
-            return Ok(scanned.saturating_add(u64::try_from(self.cols.len()).unwrap_or(u64::MAX)));
+        let pairable = self.pairable_columns();
+        let mut scanned = u64::try_from(self.cols.len()).unwrap_or(u64::MAX);
+        if pairable.len() < 2 {
+            return Ok(scanned);
         }
+        let (signatures, read) = self.column_signatures(&pairable);
+        scanned = scanned.saturating_add(read);
+        let lines = signatures.lines();
         scanned = scanned.saturating_add(u64::try_from(lines.len()).unwrap_or(u64::MAX));
         let mut candidates: Vec<signature::Line> = lines
             .iter()
@@ -98,55 +102,74 @@ impl working::Working {
         Ok(scanned)
     }
 
-    // Every live column's entries in live rows, normalised, and the entries read.
-    fn column_signatures(&self) -> (signature::Signatures, u64) {
-        let mut scanned = 0_u64;
-        let mut start = vec![0_usize; self.cols.len().saturating_add(1)];
-        let live = |&&(col, coeff): &&(u32, i64)| {
-            coeff != 0
-                && self
-                    .cols
-                    .get(col as usize)
-                    .is_some_and(|col| col.status.is_alive())
-        };
-        let rows = || {
-            (0_u32..)
-                .zip(&self.rows)
-                .filter(|(_, row)| row.status.is_alive())
-        };
-        for (_, row) in rows() {
-            scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
-            for &(col, _) in row.entries.iter().filter(live) {
-                if let Some(count) = start.get_mut(col as usize) {
-                    *count += 1;
-                }
+    /// The columns that may be parallel to one they can be merged with or fixed against, told from
+    /// how many rows they are in, which come first and last, and their cost there: a pair acts only
+    /// where one has a free side or both cost the same per unit of the row.
+    pub(super) fn pairable_columns(&self) -> Vec<u32> {
+        let mut shapes: Vec<(u32, u64)> = Vec::new();
+        let mut prices: Vec<(u32, u64)> = Vec::new();
+        let mut open: Vec<u64> = Vec::new();
+        for ((slot, col), (rows, &degree)) in (0_u32..)
+            .zip(&self.cols)
+            .zip(self.col_rows.iter().zip(&self.col_deg))
+        {
+            if !col.status.is_alive() || degree == 0 {
+                continue;
+            }
+            let mut live = rows.iter().filter_map(|&row| {
+                let state = self.rows.get(row as usize)?;
+                state.status.is_alive().then_some((row, state))
+            });
+            let Some((first, state)) = live.next() else {
+                continue;
+            };
+            let last = live.next_back().map_or(first, |(row, _)| row);
+            let ends = u64::from(first) << 32 | u64::from(last);
+            let shape =
+                partition::SplitMix::mix(partition::SplitMix::mix(ends) ^ u64::from(degree));
+            shapes.push((slot, shape));
+            if col.steering.any() {
+                open.push(shape);
+            } else if let Some(coeff) = state.coefficient(slot) {
+                prices.push((slot, shape ^ unit_price(col.cost, coeff)));
             }
         }
-        let mut total = 0_usize;
-        for slot in &mut start {
-            total += std::mem::replace(slot, total);
-        }
+        open.sort_unstable();
+        let shared = signature::repeated(&shapes, |&(_, shape)| shape);
+        let beside_open = shapes
+            .iter()
+            .zip(shared)
+            .filter(|((_, shape), shared)| *shared && open.binary_search(shape).is_ok())
+            .map(|(&(slot, _), _)| slot);
+        let shared = signature::repeated(&prices, |&(_, price)| price);
+        let same_price = prices
+            .iter()
+            .zip(shared)
+            .filter_map(|(&(slot, _), shared)| shared.then_some(slot));
+        let mut pairable: Vec<u32> = beside_open.chain(same_price).collect();
+        pairable.sort_unstable();
+        pairable.dedup();
+        pairable
+    }
 
-        // Filling a column moves its start to its end, where the next column's start was.
-        let mut entries = vec![(0_u32, 0_i64); total];
-        for (row_idx, row) in rows() {
-            for &(col, coeff) in row.entries.iter().filter(live) {
-                if let Some(next) = start.get_mut(col as usize)
-                    && let Some(entry) = entries.get_mut(*next)
-                {
-                    *entry = (row_idx, coeff);
-                    *next += 1;
-                }
-            }
+    // The entries of `columns` in live rows, normalised, and the entries read.
+    fn column_signatures(&self, columns: &[u32]) -> (signature::Signatures, u64) {
+        let mut signatures = signature::Signatures::default();
+        let mut read = 0_u64;
+        for &col in columns {
+            let rows = self
+                .col_rows
+                .get(col as usize)
+                .map_or(&[][..], Vec::as_slice);
+            read = read.saturating_add(u64::try_from(rows.len()).unwrap_or(u64::MAX));
+            let entries = rows.iter().filter_map(|&row| {
+                let state = self.rows.get(row as usize)?;
+                let coeff = state.status.is_alive().then(|| state.coefficient(col))??;
+                Some((row, coeff))
+            });
+            signatures.push(col, entries);
         }
-        let mut signatures = signature::Signatures::with_capacity(self.cols.len(), total);
-        let mut begin = 0_usize;
-        for (col, &end) in (0_u32..).zip(start.iter().take(self.cols.len())) {
-            let column = entries.get(begin..end).unwrap_or_default();
-            signatures.push(col, column.iter().copied());
-            begin = end;
-        }
-        (signatures, scanned)
+        (signatures, read)
     }
 
     fn try_parallel_pair(
@@ -206,6 +229,7 @@ impl working::Working {
                         && row.status.is_alive()
                     {
                         row.entries.retain(|&(c, _)| c != col);
+                        row.seen = working::RowSeen::default();
                     }
                 }
             }
@@ -249,9 +273,10 @@ impl working::Working {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> working::WorkingStatus {
-        let mut signatures = signature::Signatures::with_capacity(self.rows.len(), 0);
+        let mut signatures = signature::Signatures::default();
 
-        for (r_idx, row) in self.rows.iter().enumerate() {
+        let alike = signature::repeated(&self.rows, |row| row_ends(&row.entries));
+        for ((r_idx, row), alike) in self.rows.iter().enumerate().zip(alike) {
             if clock::CancelToken::any_cancelled(cancel) {
                 return working::WorkingStatus::Cancelled;
             }
@@ -259,7 +284,7 @@ impl working::Working {
             if clock.is_frame_expired() {
                 return working::WorkingStatus::Ready;
             }
-            if !row.status.is_alive() || row.entries.is_empty() {
+            if !alike || !row.status.is_alive() || row.entries.is_empty() {
                 continue;
             }
             let Ok(r_u32) = u32::try_from(r_idx) else {
@@ -470,6 +495,7 @@ impl working::Working {
                     }
                     keeper_mut.lower = new_lo;
                     keeper_mut.upper = new_hi;
+                    keeper_mut.seen = working::RowSeen::default();
                 }
                 self.eliminate_row(other_idx);
                 self.stats.rows.parallel_rows = self.stats.rows.parallel_rows.saturating_add(1);
@@ -488,6 +514,25 @@ impl working::Working {
 
         working::WorkingStatus::Ready
     }
+}
+
+// A hash of what parallel rows share and reading it whole is not needed for: how many entries
+// there are and which columns come first and last.
+fn row_ends(entries: &[(u32, i64)]) -> u64 {
+    let end = |entry: Option<&(u32, i64)>| entry.map_or(0, |&(col, _)| u64::from(col));
+    let len = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+    let ends = end(entries.first()) << 32 | end(entries.last());
+    partition::SplitMix::mix(partition::SplitMix::mix(ends) ^ len)
+}
+
+// A hash of `cost / |coeff|` in lowest terms.
+fn unit_price(cost: i128, coeff: i64) -> u64 {
+    let units = u128::from(coeff.unsigned_abs());
+    let gcd = integer::gcd_u128(cost.unsigned_abs(), units).max(1);
+    let (cost, units) = (cost.unsigned_abs() / gcd, units / gcd);
+    let low = |value: u128| u64::try_from(value & u128::from(u64::MAX)).unwrap_or_default();
+    let mixed = partition::SplitMix::mix(low(cost) ^ low(cost >> 64).rotate_left(32));
+    partition::SplitMix::mix(mixed ^ low(units))
 }
 
 // The rows sharing their terms with another, sorted by terms, then gcd, then row; and how many

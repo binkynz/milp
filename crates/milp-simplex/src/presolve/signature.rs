@@ -33,13 +33,6 @@ pub(super) struct Signatures {
 }
 
 impl Signatures {
-    pub(super) fn with_capacity(lines: usize, terms: usize) -> Signatures {
-        Signatures {
-            terms: Vec::with_capacity(terms),
-            lines: Vec::with_capacity(lines),
-        }
-    }
-
     pub(super) fn lines(&self) -> &[Line] {
         &self.lines
     }
@@ -105,24 +98,28 @@ impl Signatures {
 
     /// Whether each line may share its terms with another: never false for one that does.
     pub(super) fn repeated(&self) -> Vec<bool> {
-        let slots = u32::try_from(self.lines.len().saturating_mul(16))
-            .unwrap_or(u32::MAX)
-            .clamp(64, 1 << 24)
-            .next_power_of_two();
-        let slot =
-            |line: &Line| u32::try_from(line.hash & u64::from(slots - 1)).unwrap_or_default();
-        let mut seen = bitmap::Bitmap::new(slots);
-        let mut again = bitmap::Bitmap::new(slots);
-        for line in &self.lines {
-            if !seen.insert(slot(line)) {
-                again.insert(slot(line));
-            }
-        }
-        self.lines
-            .iter()
-            .map(|line| again.contains(slot(line)))
-            .collect()
+        repeated(&self.lines, |line| line.hash)
     }
+}
+
+/// Whether each item may share its hash with another: never false for one that does.
+pub(super) fn repeated<T>(items: &[T], hash: impl Fn(&T) -> u64) -> Vec<bool> {
+    let slots = u32::try_from(items.len().saturating_mul(16))
+        .unwrap_or(u32::MAX)
+        .clamp(64, 1 << 24)
+        .next_power_of_two();
+    let slot = |item: &T| u32::try_from(hash(item) & u64::from(slots - 1)).unwrap_or_default();
+    let mut seen = bitmap::Bitmap::new(slots);
+    let mut again = bitmap::Bitmap::new(slots);
+    for item in items {
+        if !seen.insert(slot(item)) {
+            again.insert(slot(item));
+        }
+    }
+    items
+        .iter()
+        .map(|item| again.contains(slot(item)))
+        .collect()
 }
 
 // `value / gcd` with the sign flipped for a negative `sign`; `gcd` divides `value`.
@@ -176,7 +173,7 @@ mod tests {
             lines in prop::collection::vec(
                 prop::collection::btree_map(0_u32..4, -3_i64..=3, 0..4), 0..60),
         ) {
-            let mut signatures = signature::Signatures::with_capacity(lines.len(), 0);
+            let mut signatures = signature::Signatures::default();
             for (owner, line) in (0_u32..).zip(&lines) {
                 signatures.push(owner, line.iter().map(|(&key, &value)| (key, value)));
             }

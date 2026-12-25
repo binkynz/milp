@@ -83,12 +83,22 @@ pub(super) struct ColState {
     pub(super) status: EntityStatus,
 }
 
+/// Which passes have nothing left to find in a row until it or one of its columns changes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RowSeen {
+    /// The row pass has visited it.
+    pub(super) pruned: bool,
+    /// Its activity tightens none of its columns.
+    pub(super) propagated: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct RowState {
     pub(super) lower: Option<i64>,
     pub(super) upper: Option<i64>,
     pub(super) status: EntityStatus,
-    /// In ascending column order, one entry per column.
+    pub(super) seen: RowSeen,
+    /// In ascending column order, one entry per live column.
     pub(super) entries: Vec<(u32, i64)>,
 }
 
@@ -107,9 +117,35 @@ pub(super) enum PendingFixes {
     Clear,
 }
 
+/// One step of a presolve round, in the order [`PASSES`] gives.
+#[derive(Clone, Copy)]
+enum Pass {
+    PendingFixes,
+    Rows,
+    FreeSingletons,
+    InequalitySingletons,
+    Activity,
+    ParallelRows,
+    Columns,
+    Equalities,
+}
+
+const PASSES: [Pass; 8] = [
+    Pass::PendingFixes,
+    Pass::Rows,
+    Pass::FreeSingletons,
+    Pass::InequalitySingletons,
+    Pass::Activity,
+    Pass::ParallelRows,
+    Pass::Columns,
+    Pass::Equalities,
+];
+
+#[derive(Clone)]
 pub(super) struct Working {
     pub(super) cols: Vec<ColState>,
     pub(super) rows: Vec<RowState>,
+    /// Each column's rows in ascending order, eliminated ones among them.
     pub(super) col_rows: Vec<Vec<u32>>,
     pub(super) col_deg: Vec<u32>,
     pub(super) steps: Vec<presolve::Reduction>,
@@ -232,7 +268,8 @@ impl Working {
         }
     }
 
-    fn row_elimination_count(stats: &presolve::Stats) -> u64 {
+    fn row_elimination_count(&self) -> u64 {
+        let stats = &self.stats;
         u64::from(stats.rows.empty_rows)
             .saturating_add(u64::from(stats.rows.singleton_rows))
             .saturating_add(u64::from(stats.rows.redundant_rows))
@@ -244,220 +281,113 @@ impl Working {
             .saturating_add(u64::from(stats.columns.aggregations))
     }
 
+    /// Replaces the state of `col`, whose rows then need another look.
+    pub(super) fn update_col(&mut self, col: u32, state: ColState) {
+        if let Some(slot) = self.cols.get_mut(col as usize) {
+            *slot = state;
+        }
+        for &row in self.col_rows.get(col as usize).into_iter().flatten() {
+            if let Some(row) = self.rows.get_mut(row as usize) {
+                row.seen = RowSeen::default();
+            }
+        }
+    }
+
+    /// Runs rounds of [`PASSES`] until every pass in turn has found nothing, `config` allows no
+    /// more, or the frame expires.
     pub(super) fn run(
         &mut self,
         config: presolve::PresolveConfig,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<WorkingStatus, session::InvariantError> {
-        let gcd_scan = self.reduce_row_gcds();
-        if gcd_scan > 0 {
-            clock.record(clock::CounterFamily::Scan, gcd_scan);
-        }
+        clock.record(clock::CounterFamily::Scan, self.reduce_row_gcds());
         if clock::CancelToken::any_cancelled(cancel) {
             return Ok(WorkingStatus::Cancelled);
         }
-        if clock.is_frame_expired() {
-            return Ok(WorkingStatus::Ready);
-        }
 
-        let mut last_row_elims = 0_u64;
-        for round in 0..config.max_rounds {
-            if clock.is_frame_expired() {
+        let mut columns_seen = None;
+        // Passes since the last one that changed anything; each depends on the state alone.
+        let mut quiet = 0_usize;
+        let rounds = (0..config.max_rounds).flat_map(|_| PASSES);
+        for pass in rounds {
+            if quiet == PASSES.len() || clock.is_frame_expired() {
                 break;
             }
             let before = self.stats;
-            if self.pending_fixes == PendingFixes::Needed {
-                self.pending_fixes = PendingFixes::Clear;
-                let (fix_status, fix_scan) = self.fix_initially_fixed_vars()?;
-                if fix_scan > 0 {
-                    clock.record(clock::CounterFamily::Scan, fix_scan);
-                }
-                if fix_status == WorkingStatus::Infeasible {
-                    return Ok(WorkingStatus::Infeasible);
-                }
-                if clock::CancelToken::any_cancelled(cancel) {
-                    return Ok(WorkingStatus::Cancelled);
-                }
-                if clock.is_frame_expired() {
-                    break;
-                }
-            }
-
-            let (row_status, row_scan) = self.process_rows()?;
-            if row_scan > 0 {
-                clock.record(clock::CounterFamily::Scan, row_scan);
-            }
-            if row_status == WorkingStatus::Infeasible {
-                return Ok(WorkingStatus::Infeasible);
+            let status = self.run_pass(pass, &mut columns_seen, config, cancel, clock)?;
+            if status != WorkingStatus::Ready {
+                return Ok(status);
             }
             if clock::CancelToken::any_cancelled(cancel) {
                 return Ok(WorkingStatus::Cancelled);
             }
-            if clock.is_frame_expired() {
-                break;
-            }
-
-            let free_scan = self.eliminate_free_col_singletons()?;
-            if free_scan > 0 {
-                clock.record(clock::CounterFamily::Scan, free_scan);
-            }
-            if clock::CancelToken::any_cancelled(cancel) {
-                return Ok(WorkingStatus::Cancelled);
-            }
-            if clock.is_frame_expired() {
-                break;
-            }
-
-            if self.is_single_objective() {
-                let ineq_scan = self.eliminate_inequality_col_singletons()?;
-                if ineq_scan > 0 {
-                    clock.record(clock::CounterFamily::Scan, ineq_scan);
-                }
-                if clock::CancelToken::any_cancelled(cancel) {
-                    return Ok(WorkingStatus::Cancelled);
-                }
-                if clock.is_frame_expired() {
-                    break;
-                }
-            }
-
-            let prop_status =
-                self.propagate_activity_bounds(config.activity_passes, cancel, clock)?;
-            if prop_status == WorkingStatus::Infeasible {
-                return Ok(WorkingStatus::Infeasible);
-            }
-            if prop_status == WorkingStatus::Cancelled || clock::CancelToken::any_cancelled(cancel)
-            {
-                return Ok(WorkingStatus::Cancelled);
-            }
-            if clock.is_frame_expired() {
-                break;
-            }
-
-            let par_row_status = self.reduce_parallel_rows(cancel, clock);
-            if par_row_status == WorkingStatus::Infeasible {
-                return Ok(WorkingStatus::Infeasible);
-            }
-            if par_row_status == WorkingStatus::Cancelled
-                || clock::CancelToken::any_cancelled(cancel)
-            {
-                return Ok(WorkingStatus::Cancelled);
-            }
-            if clock.is_frame_expired() {
-                break;
-            }
-
-            let curr_row_elims = Working::row_elimination_count(&self.stats);
-            if round == 0 || curr_row_elims > last_row_elims {
-                let empty_scan = self.eliminate_empty_cols()?;
-                if empty_scan > 0 {
-                    clock.record(clock::CounterFamily::Scan, empty_scan);
-                }
-                if self.is_single_objective() && !clock.is_frame_expired() {
-                    let dual_scan = self.dual_fix_cols()?;
-                    if dual_scan > 0 {
-                        clock.record(clock::CounterFamily::Scan, dual_scan);
-                    }
-                    if !clock.is_frame_expired() {
-                        let par_scan = self.reduce_parallel_cols()?;
-                        if par_scan > 0 {
-                            clock.record(clock::CounterFamily::Scan, par_scan);
-                        }
-                    }
-                }
-                last_row_elims = Working::row_elimination_count(&self.stats);
-            }
-            if clock::CancelToken::any_cancelled(cancel) {
-                return Ok(WorkingStatus::Cancelled);
-            }
-            if clock.is_frame_expired() {
-                break;
-            }
-
-            let aggr_status = self.aggregate_equalities(config, cancel, clock)?;
-            if aggr_status == WorkingStatus::Infeasible {
-                return Ok(WorkingStatus::Infeasible);
-            }
-            if aggr_status == WorkingStatus::Cancelled || clock::CancelToken::any_cancelled(cancel)
-            {
-                return Ok(WorkingStatus::Cancelled);
-            }
-
-            if self.stats == before || clock.is_frame_expired() {
-                break;
-            }
+            quiet = if self.stats == before { quiet + 1 } else { 0 };
         }
 
         if !clock.is_frame_expired() {
             let obj_scan = self.reduce_objective_gcd()?;
-            if obj_scan > 0 {
-                clock.record(clock::CounterFamily::Scan, obj_scan);
-            }
+            clock.record(clock::CounterFamily::Scan, obj_scan);
         }
         Ok(WorkingStatus::Ready)
     }
 
-    pub(super) fn row_activity(&self, entries: &[(u32, i64)]) -> Option<Activity> {
-        let mut min = 0_i128;
-        let mut max = 0_i128;
-        let mut lower_freedom = SideFreedom::Bounded;
-        let mut upper_freedom = SideFreedom::Bounded;
-        for &(c_u32, a) in entries {
-            let col = self.cols.get(c_u32 as usize)?;
-            if a > 0 {
-                lower_freedom = lower_freedom.join(col.steering.lower);
-                upper_freedom = upper_freedom.join(col.steering.upper);
-                min = min.checked_add(i128::from(a).checked_mul(i128::from(col.lower))?)?;
-                max = max.checked_add(i128::from(a).checked_mul(i128::from(col.upper))?)?;
-            } else if a < 0 {
-                lower_freedom = lower_freedom.join(col.steering.upper);
-                upper_freedom = upper_freedom.join(col.steering.lower);
-                min = min.checked_add(i128::from(a).checked_mul(i128::from(col.upper))?)?;
-                max = max.checked_add(i128::from(a).checked_mul(i128::from(col.lower))?)?;
+    /// `columns_seen` is the row elimination count [`Pass::Columns`] last ran at.
+    fn run_pass(
+        &mut self,
+        pass: Pass,
+        columns_seen: &mut Option<u64>,
+        config: presolve::PresolveConfig,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<WorkingStatus, session::InvariantError> {
+        let (status, scanned) = match pass {
+            Pass::PendingFixes if self.pending_fixes == PendingFixes::Needed => {
+                self.pending_fixes = PendingFixes::Clear;
+                self.fix_initially_fixed_vars()?
             }
-        }
-        Some(Activity {
-            min,
-            max,
-            lower_freedom,
-            upper_freedom,
-        })
+            Pass::PendingFixes => (WorkingStatus::Ready, 0),
+            Pass::Rows => self.process_rows()?,
+            Pass::FreeSingletons => (WorkingStatus::Ready, self.eliminate_free_col_singletons()?),
+            Pass::InequalitySingletons => (
+                WorkingStatus::Ready,
+                self.eliminate_inequality_col_singletons()?,
+            ),
+            Pass::Activity => {
+                let status =
+                    self.propagate_activity_bounds(config.activity_passes, cancel, clock)?;
+                (status, 0)
+            }
+            Pass::ParallelRows => (self.reduce_parallel_rows(cancel, clock), 0),
+            Pass::Columns => {
+                if columns_seen.is_none_or(|seen| self.row_elimination_count() > seen) {
+                    self.reduce_columns(clock)?;
+                    *columns_seen = Some(self.row_elimination_count());
+                }
+                (WorkingStatus::Ready, 0)
+            }
+            Pass::Equalities => (self.aggregate_equalities(config, cancel, clock)?, 0),
+        };
+        clock.record(clock::CounterFamily::Scan, scanned);
+        Ok(status)
     }
 
-    pub(super) fn row_activity_with(
-        &self,
-        entries: &[(u32, i64)],
-        override_col: (u32, ColState),
-    ) -> Option<Activity> {
-        let mut min = 0_i128;
-        let mut max = 0_i128;
-        let mut lower_freedom = SideFreedom::Bounded;
-        let mut upper_freedom = SideFreedom::Bounded;
-        for &(c_u32, a) in entries {
-            let col = if c_u32 == override_col.0 {
-                &override_col.1
-            } else {
-                self.cols.get(c_u32 as usize)?
-            };
-            if a > 0 {
-                lower_freedom = lower_freedom.join(col.steering.lower);
-                upper_freedom = upper_freedom.join(col.steering.upper);
-                min = min.checked_add(i128::from(a).checked_mul(i128::from(col.lower))?)?;
-                max = max.checked_add(i128::from(a).checked_mul(i128::from(col.upper))?)?;
-            } else if a < 0 {
-                lower_freedom = lower_freedom.join(col.steering.upper);
-                upper_freedom = upper_freedom.join(col.steering.lower);
-                min = min.checked_add(i128::from(a).checked_mul(i128::from(col.upper))?)?;
-                max = max.checked_add(i128::from(a).checked_mul(i128::from(col.lower))?)?;
-            }
+    fn reduce_columns(
+        &mut self,
+        clock: &mut clock::DetClock,
+    ) -> Result<(), session::InvariantError> {
+        let empty_scan = self.eliminate_empty_cols()?;
+        clock.record(clock::CounterFamily::Scan, empty_scan);
+        if !self.is_single_objective() || clock.is_frame_expired() {
+            return Ok(());
         }
-        Some(Activity {
-            min,
-            max,
-            lower_freedom,
-            upper_freedom,
-        })
+        let dual_scan = self.dual_fix_cols()?;
+        clock.record(clock::CounterFamily::Scan, dual_scan);
+        if !clock.is_frame_expired() {
+            let par_scan = self.reduce_parallel_cols()?;
+            clock.record(clock::CounterFamily::Scan, par_scan);
+        }
+        Ok(())
     }
 }
 
@@ -467,6 +397,56 @@ pub(super) struct Activity {
     pub(super) max: i128,
     pub(super) lower_freedom: SideFreedom,
     pub(super) upper_freedom: SideFreedom,
+    /// The most one column that owns both its sides moves the row.
+    widest: i128,
+}
+
+impl Activity {
+    /// The range `entries` span over the columns `col_at` gives, `None` where it leaves `i128`.
+    pub(super) fn of<'a>(
+        entries: &[(u32, i64)],
+        col_at: impl Fn(u32) -> Option<&'a ColState>,
+    ) -> Option<Activity> {
+        let mut act = Activity {
+            min: 0,
+            max: 0,
+            lower_freedom: SideFreedom::Bounded,
+            upper_freedom: SideFreedom::Bounded,
+            widest: 0,
+        };
+        for &(slot, a) in entries {
+            let col = col_at(slot)?;
+            let (low, low_role, high, high_role) = match a.cmp(&0) {
+                Ordering::Greater => (col.lower, col.steering.lower, col.upper, col.steering.upper),
+                Ordering::Less => (col.upper, col.steering.upper, col.lower, col.steering.lower),
+                Ordering::Equal => continue,
+            };
+            act.lower_freedom = act.lower_freedom.join(low_role);
+            act.upper_freedom = act.upper_freedom.join(high_role);
+            let low = i128::from(a).checked_mul(i128::from(low))?;
+            let high = i128::from(a).checked_mul(i128::from(high))?;
+            act.min = act.min.checked_add(low)?;
+            act.max = act.max.checked_add(high)?;
+            if !low_role.is_steering() && !high_role.is_steering() {
+                act.widest = act.widest.max(high.saturating_sub(low));
+            }
+        }
+        Some(act)
+    }
+
+    /// Whether a row holding this activity in `lower..=upper` could tighten one of its columns.
+    ///
+    /// A side does so only where a column can use up its slack alone (Achterberg et al. 2020).
+    /// Beside a free column it is taken to.
+    pub(super) fn may_tighten(&self, lower: Option<i64>, upper: Option<i64>) -> bool {
+        lower.is_some_and(|lower| {
+            !self.upper_freedom.is_bounded()
+                || self.max.saturating_sub(i128::from(lower)) < self.widest
+        }) || upper.is_some_and(|upper| {
+            !self.lower_freedom.is_bounded()
+                || i128::from(upper).saturating_sub(self.min) < self.widest
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

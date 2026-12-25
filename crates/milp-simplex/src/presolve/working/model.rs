@@ -51,7 +51,10 @@ impl super::Working {
         let extra_len = num_objs.saturating_sub(1);
 
         let mut rows = Vec::with_capacity(num_rows);
-        let mut col_rows = vec![Vec::new(); num_cols];
+        let mut col_rows: Vec<Vec<u32>> = (0..model.columns())
+            .map(|slot| model.by_column().line(slot).map_or(0, |line| line.count()))
+            .map(Vec::with_capacity)
+            .collect();
         let mut col_deg = vec![0_u32; num_cols];
         for r_slot in 0..model.rows() {
             let row_id = slot::Row::from_slot(r_slot);
@@ -74,30 +77,32 @@ impl super::Working {
                 }
                 None => (Some(0), Some(0)),
             };
-            let mut entries = Vec::new();
+            let mut entries =
+                Vec::with_capacity(model.by_row().line(r_slot).map_or(0, |line| line.count()));
             if let Some(line) = model.by_row().line(r_slot) {
                 for (var, coeff) in line {
                     let c_slot = u32::try_from(var.slot()).unwrap_or(u32::MAX);
-                    entries.push((c_slot, coeff));
+                    if coeff != 0 {
+                        entries.push((c_slot, coeff));
+                    }
                 }
             }
             if !entries.is_sorted_by(|a, b| a.0 < b.0) {
                 entries.sort_unstable_by_key(|&(c, _)| c);
             }
-            for &(c_slot, coeff) in &entries {
-                if coeff != 0 {
-                    if let Some(list) = col_rows.get_mut(c_slot as usize) {
-                        list.push(r_slot);
-                    }
-                    if let Some(deg) = col_deg.get_mut(c_slot as usize) {
-                        *deg = deg.saturating_add(1);
-                    }
+            for &(c_slot, _) in &entries {
+                if let Some(list) = col_rows.get_mut(c_slot as usize) {
+                    list.push(r_slot);
+                }
+                if let Some(deg) = col_deg.get_mut(c_slot as usize) {
+                    *deg = deg.saturating_add(1);
                 }
             }
             rows.push(super::RowState {
                 lower,
                 upper,
                 status: super::EntityStatus::Alive,
+                seen: super::RowSeen::default(),
                 entries,
             });
         }

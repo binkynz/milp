@@ -13,6 +13,8 @@ use crate::model::{
 use crate::session::snapshot;
 use crate::{policy, presolve, session, solve};
 
+mod work;
+
 #[test]
 fn row_and_objective_gcd_and_fixed_vars_preserve_exact_optimum() {
     let mut b = builder::Builder::new();

@@ -40,7 +40,16 @@ struct EqualityPivot<'a> {
     freedom: PivotFreedom,
     config: presolve::PresolveConfig,
     remaining_fill_budget: usize,
-    initial_max_abs: i128,
+    limits: GrowthLimits,
+}
+
+/// How far the substitutions of one pass may grow the matrix, from what it held before them.
+#[derive(Clone, Copy)]
+struct GrowthLimits {
+    /// Nonzeros all of them may add together.
+    fill: usize,
+    /// Largest coefficient magnitude the pass started with.
+    max_abs: i128,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,31 +74,9 @@ impl working::Working {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<working::WorkingStatus, session::InvariantError> {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(self.col_deg.len()).unwrap_or(u64::MAX),
-        );
-        let initial_nnz: usize = self.col_deg.iter().map(|&deg| deg as usize).sum();
-        let max_total_fill = initial_nnz / 4;
         let mut cumulative_added_nnz = 0_usize;
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(self.rows.len()).unwrap_or(u64::MAX),
-        );
-        let mut initial_max_abs = 1_i128;
-        for row in &self.rows {
-            if !row.status.is_alive() {
-                continue;
-            }
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(row.entries.len()).unwrap_or(u64::MAX),
-            );
-            for &(_, coeff) in &row.entries {
-                initial_max_abs = initial_max_abs.max(i128::from(coeff).abs());
-            }
-        }
-
+        // Read off the matrix once a pivot asks: most models that keep an equality have none.
+        let mut limits = None;
         let mut row_terms: Vec<(u32, i64)> = Vec::new();
         let mut candidates: Vec<PivotCandidate> = Vec::new();
         for r_idx in 0..self.rows.len() {
@@ -194,7 +181,11 @@ impl working::Working {
                 )
             });
 
-            let remaining_fill_budget = max_total_fill.saturating_sub(cumulative_added_nnz);
+            if candidates.is_empty() {
+                continue;
+            }
+            let limits = *limits.get_or_insert_with(|| self.growth_limits(clock));
+            let remaining_fill_budget = limits.fill.saturating_sub(cumulative_added_nnz);
             for &cand in &candidates {
                 let pivot = EqualityPivot {
                     row_idx: r_idx,
@@ -204,7 +195,7 @@ impl working::Working {
                     freedom: cand.freedom,
                     config,
                     remaining_fill_budget,
-                    initial_max_abs,
+                    limits,
                 };
                 match self.substitute_equality_pivot(pivot)? {
                     PivotOutcome::Eliminated {
@@ -229,6 +220,22 @@ impl working::Working {
             }
         }
         Ok(working::WorkingStatus::Ready)
+    }
+
+    fn growth_limits(&self, clock: &mut clock::DetClock) -> GrowthLimits {
+        let mut nonzeros = 0_usize;
+        let mut max_abs = 1_i128;
+        for row in self.rows.iter().filter(|row| row.status.is_alive()) {
+            nonzeros = nonzeros.saturating_add(row.entries.len());
+            for &(_, coeff) in &row.entries {
+                max_abs = max_abs.max(i128::from(coeff).abs());
+            }
+        }
+        clock.record_scan(self.rows.len().saturating_add(nonzeros));
+        GrowthLimits {
+            fill: nonzeros / 4,
+            max_abs,
+        }
     }
 }
 

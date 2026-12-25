@@ -5,6 +5,8 @@
 //! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
+use std::collections::BTreeMap;
+
 use crate::model::{column, row, term};
 use crate::presolve::{self, working};
 use crate::session;
@@ -179,9 +181,34 @@ impl RowActivitySummary {
     }
 }
 
+/// The activity of each row a singleton column asked for, read once: a singleton pass moves no
+/// bound, and the row it substitutes a column out of dies.
+#[derive(Default)]
+struct RowActivities(BTreeMap<u32, Option<RowActivitySummary>>);
+
+impl RowActivities {
+    fn of(
+        &mut self,
+        slot: u32,
+        row: &working::RowState,
+        cols: &[working::ColState],
+        scanned: &mut u64,
+    ) -> Option<&RowActivitySummary> {
+        self.0
+            .entry(slot)
+            .or_insert_with(|| {
+                let read = u64::try_from(row.entries.len()).unwrap_or(u64::MAX);
+                *scanned = scanned.saturating_add(read);
+                RowActivitySummary::of(&row.entries, cols)
+            })
+            .as_ref()
+    }
+}
+
 impl working::Working {
     pub(super) fn eliminate_free_col_singletons(&mut self) -> Result<u64, session::InvariantError> {
         let mut scanned = 0_u64;
+        let mut activities = RowActivities::default();
         let coeff_limit = i128::from(term::Coefficient::LIMIT);
         for c_idx in 0..self.cols.len() {
             scanned = scanned.saturating_add(1);
@@ -223,7 +250,8 @@ impl working::Working {
                 {
                     true
                 } else {
-                    RowActivitySummary::of(&row.entries, &self.cols)
+                    activities
+                        .of(r_u32, row, &self.cols, &mut scanned)
                         .is_some_and(|summary| summary.is_col_implied_free_in_eq(col, a_col, rhs))
                 };
                 (rhs, a_col, implied_free)
@@ -255,6 +283,7 @@ impl working::Working {
             return Ok(0);
         }
         let mut scanned = 0_u64;
+        let mut activities = RowActivities::default();
         let coeff_limit = i128::from(term::Coefficient::LIMIT);
         for c_idx in 0..self.cols.len() {
             scanned = scanned.saturating_add(1);
@@ -288,9 +317,19 @@ impl working::Working {
                 if a_col == 0 {
                     continue;
                 }
-                let Some((rest_min, rest_max, rest_lo_freedom, rest_hi_freedom)) =
-                    RowActivitySummary::of(&row.entries, &self.cols)
-                        .and_then(|summary| summary.rest_for(col, a_col))
+                // The column takes the side its cost pushes the row to, at a whole price per unit.
+                let (cheap, dear) = if a_col > 0 {
+                    (row.lower, row.upper)
+                } else {
+                    (row.upper, row.lower)
+                };
+                let sided = (col.cost >= 0 && cheap.is_some()) || (col.cost <= 0 && dear.is_some());
+                if !sided || col.cost % i128::from(a_col) != 0 {
+                    continue;
+                }
+                let Some((rest_min, rest_max, rest_lo_freedom, rest_hi_freedom)) = activities
+                    .of(r_u32, row, &self.cols, &mut scanned)
+                    .and_then(|summary| summary.rest_for(col, a_col))
                 else {
                     continue;
                 };

@@ -33,9 +33,9 @@ impl working::Working {
             if !row.status.is_alive() || row.entries.is_empty() {
                 continue;
             }
-            scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
             let mut g = 0_u64;
             for &(_, coeff) in &row.entries {
+                scanned = scanned.saturating_add(1);
                 g = integer::gcd_u64(g, coeff.unsigned_abs());
                 if g == 1 {
                     break;
@@ -282,6 +282,7 @@ impl working::Working {
                 row.lower = shift.lower;
                 row.upper = shift.upper;
                 row.entries.retain(|&(c, _)| c != c_slot);
+                row.seen = working::RowSeen::default();
             }
         }
         if let Some(deg) = self.col_deg.get_mut(c_slot as usize) {
