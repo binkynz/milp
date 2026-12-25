@@ -7,7 +7,7 @@ use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
 use milp_model::kernel::cut_proof as cp;
 
-use super::{surrogate, telescope};
+use super::{cutset, surrogate, telescope};
 use crate::{control as scheduler, env as separate};
 
 #[derive(Clone, Copy)]
@@ -26,6 +26,16 @@ pub(super) struct ContOcc {
 pub(super) enum RowTightness {
     Tight,
     Slack,
+}
+
+/// Equality rows and the continuous columns linking them, swept once for every collector.
+#[derive(Clone)]
+pub(super) struct EqualityIndex {
+    pub(super) pairs: Vec<EqPair>,
+    pub(super) cont_occ: BTreeMap<column::Id, Vec<ContOcc>>,
+    pub(super) tight: Vec<RowTightness>,
+    /// Continuous columns of each equality, with their upper-form coefficients.
+    conts: Vec<Vec<(column::Id, i128)>>,
 }
 
 pub(super) struct ChainIndex<'a> {
@@ -63,56 +73,65 @@ pub(super) type ChainCandidateKey = (Vec<(column::Id, i128)>, i128);
 pub(super) type ChainCandidateMap =
     BTreeMap<ChainCandidateKey, (f64, usize, separate::BaseInequality)>;
 
+/// Side of the original rows on which row-based families read the conservation rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    Ahead,
+    /// Node sets can outnumber the original rows and would spend the budget of every family that
+    /// reads them first.
+    Behind,
+}
+
 /// Output of a budgeted degree-2 conservation-chain telescoping scan.
 pub(crate) struct ConservationChainResult {
     pub(crate) bases: Vec<separate::BaseInequality>,
     pub(crate) presence: Option<scheduler::ConservationPresence>,
+    pub(crate) placement: Placement,
 }
 
-/// Collects telescoped conservation chains followed by surrogate capacity rows.
+/// Collects telescoped conservation chains, then surrogate capacity rows, then node-set rows.
 pub(crate) fn collect_conservation_chain_bases(
     env: &separate::SeparationEnv<'_>,
     bases: separate::BaseSlices<'_>,
     work: &mut u64,
     budget: u64,
 ) -> ConservationChainResult {
-    let mut found = collect_chain_bases(env, bases, work, budget);
+    let index = EqualityIndex::build(env, bases, work, budget);
+    let mut found = collect_chain_bases(env, bases, index.as_ref(), work, budget);
     let surrogate = surrogate::collect_surrogate_bases(env, bases, work, budget);
-    found.bases.extend(surrogate.bases);
-    found.presence = match (found.presence, surrogate.presence) {
-        (Some(scheduler::ConservationPresence::Absent), other) => other,
-        (known, None | Some(scheduler::ConservationPresence::Absent)) => known,
-        (_, present) => present,
-    };
+    let cutset = index.as_ref().map_or_else(
+        || ConservationChainResult {
+            bases: Vec::new(),
+            presence: None,
+            placement: Placement::Ahead,
+        },
+        |index| cutset::collect_cutset_bases(env, bases, index, work, budget),
+    );
+    found.placement = cutset.placement;
+    for more in [surrogate, cutset] {
+        found.bases.extend(more.bases);
+        found.presence = match (found.presence, more.presence) {
+            (Some(scheduler::ConservationPresence::Absent), other) => other,
+            (known, None | Some(scheduler::ConservationPresence::Absent)) => known,
+            (_, present) => present,
+        };
+    }
 
     found
 }
 
-/// Telescopes degree-2 continuous (and zero-cost implied-integer) conservation equality chains
-/// whose endpoints sit at finite bounds (or close cyclically) into tight pure-integer
-/// [`separate::BaseInequality`] rows.
-fn collect_chain_bases(
+/// Pairs the two directions of every equality row, or returns `None` once the budget is spent.
+fn collect_equality_pairs(
     env: &separate::SeparationEnv<'_>,
     bases: separate::BaseSlices<'_>,
     work: &mut u64,
     budget: u64,
-) -> ConservationChainResult {
-    let empty_with = |presence: Option<scheduler::ConservationPresence>| ConservationChainResult {
-        bases: Vec::new(),
-        presence,
-    };
-    if bases.len() < 2 {
-        return empty_with(Some(scheduler::ConservationPresence::Absent));
-    }
-    if *work >= budget || env.is_cancelled() {
-        return empty_with(None);
-    }
-
+) -> Option<Vec<EqPair>> {
     let mut by_cid: BTreeMap<constraint::Id, (Option<usize>, Option<usize>)> = BTreeMap::new();
     for (base_idx, base) in bases.iter().enumerate() {
         if base_idx.is_multiple_of(8) {
             if *work >= budget || env.is_cancelled() {
-                return empty_with(None);
+                return None;
             }
             *work = work.saturating_add(1);
         }
@@ -154,70 +173,134 @@ fn collect_chain_bases(
         }
     }
 
-    let eq_pairs: Vec<EqPair> = by_cid
-        .into_values()
-        .filter_map(|(u, l)| {
-            Some(EqPair {
-                upper_idx: u?,
-                lower_idx: l?,
+    (*work < budget && !env.is_cancelled()).then(|| {
+        by_cid
+            .into_values()
+            .filter_map(|(u, l)| {
+                let upper_idx = u?;
+                let lower_idx = l?;
+                let upper_base = bases.get(upper_idx)?;
+                let lower_base = bases.get(lower_idx)?;
+                // Verify the two stored base derivations are exact negations of each other;
+                // session-tightened `row_sides` can otherwise make a ranged row appear equal
+                // while `upper_base` and `lower_base` still carry distinct original bounds.
+                if upper_base.derivation.upper().checked_neg()
+                    != Some(lower_base.derivation.upper())
+                {
+                    return None;
+                }
+                Some(EqPair {
+                    upper_idx,
+                    lower_idx,
+                })
             })
-        })
-        .collect();
-    if *work >= budget || env.is_cancelled() {
-        return empty_with(None);
-    }
-    if eq_pairs.len() < 2 {
-        return empty_with(Some(scheduler::ConservationPresence::Absent));
-    }
+            .collect()
+    })
+}
 
-    let mut cont_occ: BTreeMap<column::Id, Vec<ContOcc>> = BTreeMap::new();
-    let mut eq_tight = vec![RowTightness::Slack; eq_pairs.len()];
-    let mut eq_conts: Vec<Vec<(column::Id, i128)>> = vec![Vec::new(); eq_pairs.len()];
-
-    for (eq_idx, pair) in eq_pairs.iter().enumerate() {
-        if *work >= budget || env.is_cancelled() {
-            break;
+impl EqualityIndex {
+    // Returns `None` once the budget is spent.
+    pub(super) fn build(
+        env: &separate::SeparationEnv<'_>,
+        bases: separate::BaseSlices<'_>,
+        work: &mut u64,
+        budget: u64,
+    ) -> Option<Self> {
+        let mut pairs = collect_equality_pairs(env, bases, work, budget)?;
+        if pairs.len() < 2 {
+            pairs.clear();
         }
-        let Some(upper_base) = bases.get(pair.upper_idx) else {
-            continue;
-        };
-        *work = work.saturating_add(
-            u64::try_from(upper_base.derivation.len())
-                .unwrap_or(1)
-                .div_ceil(4)
-                .max(1),
-        );
-        let mut act = 0.0_f64;
-        let mut row_cont = Vec::new();
-        for (col, coeff) in upper_base.derivation.terms() {
-            let val = env.relaxation.value(col);
-            act += (coeff as f64) * val;
-            if is_continuous_col(env, col) {
-                row_cont.push((col, coeff));
-                cont_occ.entry(col).or_default().push(ContOcc {
-                    eq_idx,
-                    coeff_in_upper: coeff,
-                });
+        let mut cont_occ: BTreeMap<column::Id, Vec<ContOcc>> = BTreeMap::new();
+        let mut eq_tight = vec![RowTightness::Slack; pairs.len()];
+        let mut eq_conts: Vec<Vec<(column::Id, i128)>> = vec![Vec::new(); pairs.len()];
+
+        for (eq_idx, pair) in pairs.iter().enumerate() {
+            if *work >= budget || env.is_cancelled() {
+                break;
+            }
+            let Some(upper_base) = bases.get(pair.upper_idx) else {
+                continue;
+            };
+            *work = work.saturating_add(
+                u64::try_from(upper_base.derivation.len())
+                    .unwrap_or(1)
+                    .div_ceil(4)
+                    .max(1),
+            );
+            let mut act = 0.0_f64;
+            let mut row_cont = Vec::new();
+            for (col, coeff) in upper_base.derivation.terms() {
+                let val = env.relaxation.value(col);
+                act += (coeff as f64) * val;
+                if is_continuous_col(env, col) {
+                    row_cont.push((col, coeff));
+                    cont_occ.entry(col).or_default().push(ContOcc {
+                        eq_idx,
+                        coeff_in_upper: coeff,
+                    });
+                }
+            }
+            let is_tight = act.is_finite()
+                && ((upper_base.derivation.upper() as f64) - act).abs() <= super::TIGHT_SLACK;
+            if let Some(slot) = eq_tight.get_mut(eq_idx) {
+                *slot = if is_tight {
+                    RowTightness::Tight
+                } else {
+                    RowTightness::Slack
+                };
+            }
+            if let Some(slot) = eq_conts.get_mut(eq_idx) {
+                *slot = row_cont;
             }
         }
-        let is_tight = act.is_finite()
-            && ((upper_base.derivation.upper() as f64) - act).abs() <= super::TIGHT_SLACK;
-        if let Some(slot) = eq_tight.get_mut(eq_idx) {
-            *slot = if is_tight {
-                RowTightness::Tight
-            } else {
-                RowTightness::Slack
-            };
-        }
-        if let Some(slot) = eq_conts.get_mut(eq_idx) {
-            *slot = row_cont;
-        }
+
+        (*work < budget && !env.is_cancelled()).then_some(Self {
+            pairs,
+            cont_occ,
+            tight: eq_tight,
+            conts: eq_conts,
+        })
     }
 
-    if *work >= budget || env.is_cancelled() {
-        return empty_with(None);
+    // Drops integer columns that carry an objective coefficient.
+    fn without_costed_integers(
+        &self,
+        env: &separate::SeparationEnv<'_>,
+        nonzero_obj: &[bool],
+    ) -> Self {
+        let is_kept = |col| !is_nonzero_obj_integer(env, nonzero_obj, col);
+        let mut kept = self.clone();
+        kept.cont_occ.retain(|&col, _| is_kept(col));
+        for row in &mut kept.conts {
+            row.retain(|&(col, _)| is_kept(col));
+        }
+
+        kept
     }
-    let has_deg2_int = cont_occ.iter().any(|(&col, occ)| {
+}
+
+/// Telescopes degree-2 continuous (and zero-cost implied-integer) conservation equality chains
+/// whose endpoints sit at finite bounds (or close cyclically) into tight pure-integer
+/// [`separate::BaseInequality`] rows.
+fn collect_chain_bases(
+    env: &separate::SeparationEnv<'_>,
+    bases: separate::BaseSlices<'_>,
+    index: Option<&EqualityIndex>,
+    work: &mut u64,
+    budget: u64,
+) -> ConservationChainResult {
+    let empty_with = |presence: Option<scheduler::ConservationPresence>| ConservationChainResult {
+        bases: Vec::new(),
+        presence,
+        placement: Placement::Ahead,
+    };
+    if bases.len() < 2 {
+        return empty_with(Some(scheduler::ConservationPresence::Absent));
+    }
+    let Some(index) = index else {
+        return empty_with(None);
+    };
+    let has_deg2_int = index.cont_occ.iter().any(|(&col, occ)| {
         occ.len() == 2
             && env
                 .model
@@ -226,40 +309,38 @@ fn collect_chain_bases(
                 .get(col)
                 .is_some_and(|c| c.integrality() != column::Integrality::Continuous)
     });
-    let nonzero_obj_vec = if has_deg2_int {
+    let filtered;
+    let (index, nonzero_obj_vec) = if has_deg2_int {
         let nonzero = collect_nonzero_objective_cols(env, work);
-        cont_occ.retain(|&col, _| !is_nonzero_obj_integer(env, &nonzero, col));
-        for row_cont in &mut eq_conts {
-            row_cont.retain(|&(col, _)| !is_nonzero_obj_integer(env, &nonzero, col));
-        }
         if *work >= budget || env.is_cancelled() {
             return empty_with(None);
         }
-        Some(nonzero)
+        filtered = index.without_costed_integers(env, &nonzero);
+        (&filtered, Some(nonzero))
     } else {
-        None
+        (index, None)
     };
-    if !cont_occ.values().any(|occ| occ.len() == 2) {
+    if !index.cont_occ.values().any(|occ| occ.len() == 2) {
         return empty_with(Some(scheduler::ConservationPresence::Absent));
     }
 
     let chain_idx = ChainIndex {
         bases,
-        eq_pairs: &eq_pairs,
-        cont_occ: &cont_occ,
-        eq_tight: &eq_tight,
+        eq_pairs: &index.pairs,
+        cont_occ: &index.cont_occ,
+        eq_tight: &index.tight,
         nonzero_obj: nonzero_obj_vec.as_deref(),
     };
     let mut candidates: ChainCandidateMap = BTreeMap::new();
 
-    for (start_eq, pair) in eq_pairs.iter().enumerate() {
+    for (start_eq, pair) in index.pairs.iter().enumerate() {
         if *work >= budget || env.is_cancelled() {
             break;
         }
-        if eq_tight.get(start_eq).copied() != Some(RowTightness::Tight) {
+        if index.tight.get(start_eq).copied() != Some(RowTightness::Tight) {
             continue;
         }
-        let Some(row_cont) = eq_conts.get(start_eq) else {
+        let Some(row_cont) = index.conts.get(start_eq) else {
             continue;
         };
         match row_cont.as_slice() {
@@ -270,7 +351,11 @@ fn collect_chain_bases(
                     if *work >= budget || env.is_cancelled() {
                         break;
                     }
-                    if !cont_occ.get(&z_link).is_some_and(|occ| occ.len() == 2) {
+                    if !index
+                        .cont_occ
+                        .get(&z_link)
+                        .is_some_and(|occ| occ.len() == 2)
+                    {
                         continue;
                     }
                     for (side, bound) in matching_endpoint_bounds(env, z_start) {
@@ -300,7 +385,7 @@ fn collect_chain_bases(
                 }
             }
             [(z_link, _)] => {
-                if !cont_occ.get(z_link).is_some_and(|occ| occ.len() == 2) {
+                if !index.cont_occ.get(z_link).is_some_and(|occ| occ.len() == 2) {
                     continue;
                 }
                 for base_idx in [pair.upper_idx, pair.lower_idx] {
@@ -339,6 +424,7 @@ fn collect_chain_bases(
     ConservationChainResult {
         bases: sorted.into_iter().map(|(_, _, _, base)| base).collect(),
         presence: Some(scheduler::ConservationPresence::Present),
+        placement: Placement::Ahead,
     }
 }
 

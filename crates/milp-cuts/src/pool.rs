@@ -19,6 +19,7 @@ use crate::settings;
 
 mod index;
 mod mutate;
+mod probe;
 mod sync;
 
 /// Converts a pool slot index into its canonical [`row_origin::RowRef`].
@@ -116,6 +117,26 @@ struct PoolSlot {
     acceptance: InsertAcceptanceMode,
 }
 
+/// Outcome of [`CutPool::insert_tracked`], telling a new entry from an already pooled one.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inserted {
+    /// The cut was not pooled and now occupies its own entry.
+    New(row_origin::StampedPoolRef),
+    /// An identical cut was already pooled; its age is reset.
+    Existing(row_origin::StampedPoolRef),
+}
+
+impl Inserted {
+    /// Returns the live reference of the pooled cut.
+    #[must_use]
+    pub const fn stamped(self) -> row_origin::StampedPoolRef {
+        match self {
+            Self::New(stamped) | Self::Existing(stamped) => stamped,
+        }
+    }
+}
+
 /// Worker LP cut tracking record holding generation and activation state.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,7 +185,7 @@ struct ResidencyIndex {
     active_ids: Vec<u32>,
     dormant_ids: Vec<u32>,
     reusable_dormant_ids: Vec<u32>,
-    dormant_cursor: usize,
+    probe_cursors: probe::ProbeCursors,
     active_nnz: usize,
     dormant_nnz: usize,
 }
@@ -372,16 +393,29 @@ impl CutPool {
         level: objective::LevelId,
         lineage: Option<&space_node::Lineage>,
     ) -> Vec<row_origin::StampedPoolRef> {
-        self.slots
-            .iter()
-            .filter(|slot| slot.acceptance == InsertAcceptanceMode::Accepted)
-            .filter_map(|slot| slot.entry.as_ref())
-            .filter(|e| structure::is_valid_at(e.cut.validity(), level, lineage))
-            .map(|e| row_origin::StampedPoolRef::new(e.row_ref, e.generation))
-            .collect()
+        let mut out = Vec::new();
+        self.valid_stamped_refs_into(level, lineage, &mut out);
+        out
     }
 
-    /// Ages non-sticky cuts and purges entries whose age exceeds `max_age` or that fail `pred`.
+    /// Fills `out` with [`Self::valid_stamped_refs`], replacing its contents.
+    pub fn valid_stamped_refs_into(
+        &self,
+        level: objective::LevelId,
+        lineage: Option<&space_node::Lineage>,
+        out: &mut Vec<row_origin::StampedPoolRef>,
+    ) {
+        out.clear();
+        out.extend(
+            self.slots
+                .iter()
+                .filter(|slot| slot.acceptance == InsertAcceptanceMode::Accepted)
+                .filter_map(|slot| slot.entry.as_ref())
+                .filter(|e| structure::is_valid_at(e.cut.validity(), level, lineage))
+                .map(|e| row_origin::StampedPoolRef::new(e.row_ref, e.generation)),
+        );
+    }
+
     fn bump_generation(&mut self) -> u64 {
         let g = self.meta.next_generation;
         self.meta.next_generation = self.meta.next_generation.saturating_add(1).max(1);
@@ -447,6 +481,28 @@ mod tests {
             Some(1)
         );
         assert_eq!(cut_pool.total_accepted(), 2);
+    }
+
+    #[test]
+    fn a_duplicate_refreshes_only_the_entry_it_matches() {
+        let x0 = column::Id::new(0);
+        let make = |upper| dummy_cut(cut::SeparatorSlot::Mir, x0, upper);
+        let mut cut_pool = pool::CutPool::with_capacity(8);
+        let first = cut_pool.insert_tracked(make(1)).expect("first");
+        let other = cut_pool.insert_tracked(make(2)).expect("other");
+        assert!(matches!(first, pool::Inserted::New(_)));
+        assert_eq!(cut_pool.age_and_purge(100, |_| true), 0);
+        let age_of = |cut_pool: &pool::CutPool, inserted: pool::Inserted| {
+            let row_ref = inserted.stamped().row_ref;
+            cut_pool.entry(row_ref).map(pool::PoolEntry::age)
+        };
+        assert_eq!(age_of(&cut_pool, first), Some(1));
+
+        let again = cut_pool.insert_tracked(make(1)).expect("again");
+        assert_eq!(again, pool::Inserted::Existing(first.stamped()));
+        assert_eq!(cut_pool.len(), 2);
+        assert_eq!(age_of(&cut_pool, first), Some(0));
+        assert_eq!(age_of(&cut_pool, other), Some(1));
     }
 
     #[test]
@@ -577,7 +633,7 @@ mod tests {
         use milp_core::problem::objective;
 
         let mut cut_pool = pool::CutPool::with_capacity(8);
-        // Clearing an already-empty pool is a no-op and resets dormant_cursor.
+        // Clearing an already-empty pool is a no-op and resets the probe cursors.
         cut_pool.clear();
         assert!(cut_pool.is_empty());
         assert_eq!(cut_pool.total_nnz(), 0);
@@ -633,7 +689,10 @@ mod tests {
         assert_eq!(cut_pool.active_nnz(), 0);
         assert_eq!(cut_pool.dormant_nnz(), 0);
         assert_eq!(cut_pool.total_nnz(), 0);
-        assert_eq!(cut_pool.residency.dormant_cursor, 0);
+        assert_eq!(
+            cut_pool.residency.probe_cursors,
+            super::probe::ProbeCursors::default()
+        );
         assert!(cut_pool.digests.by_digest.is_empty());
         assert!(cut_pool.digests.active_by_digest.is_empty());
         assert_eq!(cut_pool.entries_with_digest(r0_digest).count(), 0);

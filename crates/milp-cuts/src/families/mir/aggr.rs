@@ -18,6 +18,7 @@ use crate::{env as separate, exact, families::mir};
 // Mathematical aggregation chain depth (up to 2 partner elimination steps).
 
 pub(crate) mod chain;
+mod cutset;
 mod seed;
 mod surrogate;
 mod telescope;

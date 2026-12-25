@@ -327,12 +327,12 @@ impl Rig {
                 .find(|&slot| stamped.is_some() && stamped == self.model.stamped(slot));
             let slot =
                 twin.ok_or_else(|| format!("duplicate of {twins:?} returned {stamped:?}"))?;
-            if accepted
-                && let Some(entry) = self.model.live.get_mut(&slot)
-                && !entry.accepted
-            {
-                entry.accepted = true;
-                self.model.accepted_total += 1;
+            if let Some(entry) = self.model.live.get_mut(&slot) {
+                entry.age = 0;
+                if accepted && !entry.accepted {
+                    entry.accepted = true;
+                    self.model.accepted_total += 1;
+                }
             }
             return Ok(());
         }
@@ -459,26 +459,28 @@ impl Rig {
             ..probe
         })?;
 
-        // Root probes rotate over the reusable cuts, so one-op probes reach each of them within
-        // a lap. Subtree probes share that cursor between two lists and give no such guarantee: a
-        // budget spent among the reusable cuts leaves the cursor in place.
-        let eligible = self.hits(&point, None);
-        let mut rotating = self.shared.clone();
-        let mut seen = BTreeSet::new();
-        for _ in 0..rotating.reusable_dormant_len() {
-            let (hits, _) = rotating.probe_violated_budgeted(
-                &point,
-                objective::LevelId::new(0),
-                None,
-                MIN_VIOLATION,
-                usize::MAX,
-                1,
-            );
-            seen.extend(hits);
+        // Every probe resumes where the last one stopped, and a subtree probe owes a quarter of its
+        // budget to the never-selected cuts, so four laps of one-op probes reach every candidate.
+        for lineage in [None, Some(&script.lineage)] {
+            let eligible = self.hits(&point, lineage);
+            let mut rotating = self.shared.clone();
+            let mut seen = BTreeSet::new();
+            for _ in 0..rotating.dormant_len().saturating_mul(4) {
+                let (hits, _) = rotating.probe_violated_budgeted(
+                    &point,
+                    objective::LevelId::new(0),
+                    lineage,
+                    MIN_VIOLATION,
+                    usize::MAX,
+                    1,
+                );
+                seen.extend(hits);
+            }
+            ensure(eligible.iter().all(|hit| seen.contains(hit)), || {
+                format!("one-op probes under {lineage:?} saw {seen:?} of {eligible:?}")
+            })?;
         }
-        ensure(eligible.iter().all(|hit| seen.contains(hit)), || {
-            format!("a lap of one-op root probes saw {seen:?} of {eligible:?}")
-        })
+        Ok(())
     }
 
     /// Violated dormant cuts a probe with unlimited budget must return, best first.
@@ -579,11 +581,15 @@ impl Rig {
     }
 
     fn sync_local(&mut self) -> Check {
+        let kept = private_state(&self.local).1;
         self.local.sync_from(&self.shared);
-        // Debug output spells out every private field, including both cursors' positions.
-        let (local, shared) = (format!("{:?}", self.local), format!("{:?}", self.shared));
+        let (local, cursors) = private_state(&self.local);
+        let (shared, _) = private_state(&self.shared);
         ensure(local == shared, || {
             format!("synchronized copy differs:\n{local}\n{shared}")
+        })?;
+        ensure(cursors == kept, || {
+            format!("synchronization moved the cursors from {kept} to {cursors}")
         })
     }
 
@@ -739,6 +745,18 @@ impl Rig {
         }
         Ok(())
     }
+}
+
+/// Every private field of `pool` spelled out by its debug output, with the probe cursors, which
+/// each copy keeps for itself, split off.
+fn private_state(pool: &pool::CutPool) -> (String, String) {
+    let text = format!("{pool:?}");
+    let Some((head, rest)) = text.split_once("probe_cursors: ") else {
+        return (text, String::new());
+    };
+    let (cursors, tail) = rest.split_once(", active_nnz: ").unwrap_or((rest, ""));
+
+    (format!("{head}{tail}"), cursors.to_owned())
 }
 
 /// Checks that `entries` lists exactly the live slots `selects` picks, each once.

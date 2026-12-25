@@ -7,6 +7,7 @@ use milp_model::kernel::cut;
 
 use crate::control as scheduler;
 use crate::env as separate;
+use crate::families::mir::aggr::chain;
 use crate::pool;
 use crate::pool::select as pool_select;
 use crate::separator;
@@ -19,25 +20,43 @@ const STARVED_GROWTH: u64 = 4;
 /// family may draw.
 const STARVED_LEDGER_DIVISOR: u64 = 4;
 
+/// Conservation rows of one round and where the row-based families read them.
+pub(in crate::control::round) struct ConservationBases {
+    pub(in crate::control::round) rows: Vec<separate::BaseInequality>,
+    pub(in crate::control::round) placement: chain::Placement,
+}
+
+impl ConservationBases {
+    pub(in crate::control::round) const EMPTY: Self = Self {
+        rows: Vec::new(),
+        placement: chain::Placement::Ahead,
+    };
+}
+
 /// Base inequalities routed to the separator families of one round.
 pub(in crate::control::round) struct FamilyBases<'a> {
     pub(in crate::control::round) shared: &'a [separate::BaseInequality],
     /// Active rank-1 cut rows, chained after `shared` for the mod-2 family.
     pub(in crate::control::round) cuts: &'a [separate::BaseInequality],
-    /// Telescoped conservation chains, chained ahead of `shared` for the row-based families.
-    pub(in crate::control::round) conservation: &'a [separate::BaseInequality],
+    /// Conservation rows, chained to `shared` for the row-based families.
+    pub(in crate::control::round) conservation: &'a ConservationBases,
     pub(in crate::control::round) derived_vubs: Option<&'a crate::vub::DerivedVubIndex>,
 }
 
 impl<'a> FamilyBases<'a> {
-    const fn for_slot(&self, slot: cut::SeparatorSlot) -> separate::BaseSlices<'a> {
+    fn for_slot(&self, slot: cut::SeparatorSlot) -> separate::BaseSlices<'a> {
         match slot {
             cut::SeparatorSlot::ZeroHalf => separate::BaseSlices::chained(self.shared, self.cuts),
             cut::SeparatorSlot::Knapsack
             | cut::SeparatorSlot::Mir
-            | cut::SeparatorSlot::StrongCg => {
-                separate::BaseSlices::chained(self.conservation, self.shared)
-            }
+            | cut::SeparatorSlot::StrongCg => match self.conservation.placement {
+                chain::Placement::Ahead => {
+                    separate::BaseSlices::chained(&self.conservation.rows, self.shared)
+                }
+                chain::Placement::Behind => {
+                    separate::BaseSlices::chained(self.shared, &self.conservation.rows)
+                }
+            },
             _ => separate::BaseSlices::new(self.shared),
         }
     }
@@ -353,6 +372,7 @@ mod tests {
     use crate::control as scheduler;
     use crate::control::round;
     use crate::env as separate;
+    use crate::families::mir::aggr::chain;
     use crate::{exact, pool, settings};
 
     const ROWS: usize = 24;
@@ -456,6 +476,36 @@ mod tests {
         cut::SeparatorSlot::StrongCg,
     ];
     const RICH_LEDGER: u64 = 1 << 30;
+
+    #[test]
+    fn row_families_read_node_sets_after_the_original_rows() {
+        let row = |upper: i128| {
+            let terms = vec![(column::Id::new(0), 1)];
+            separate::BaseInequality::new(
+                exact::Derivation::raw_exact(terms, upper).expect("derivation"),
+                Vec::new(),
+                validity::Validity::below(node::NodeId::new(0, 0)),
+            )
+        };
+        let shared = [row(1)];
+        for (placement, order) in [
+            (chain::Placement::Ahead, [2, 1]),
+            (chain::Placement::Behind, [1, 2]),
+        ] {
+            let conservation = super::ConservationBases {
+                rows: vec![row(2)],
+                placement,
+            };
+            let bases = super::FamilyBases {
+                shared: &shared,
+                cuts: &[],
+                conservation: &conservation,
+                derived_vubs: None,
+            };
+            let read = bases.for_slot(cut::SeparatorSlot::Mir);
+            assert!(read.iter().map(|base| base.derivation.upper()).eq(order));
+        }
+    }
 
     #[test]
     fn family_overrun_never_starves_its_siblings_across_round_budgets() {

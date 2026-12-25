@@ -20,11 +20,6 @@ impl super::CutPool {
             reusable_pos,
             |slot, pos| slot.reusable_pos = Some(pos),
         );
-        self.residency.dormant_cursor = if self.residency.reusable_dormant_ids.is_empty() {
-            0
-        } else {
-            self.residency.dormant_cursor % self.residency.reusable_dormant_ids.len()
-        };
     }
 
     pub(super) fn set_slot_state(&mut self, slot_u32: u32, target: super::PoolEntryState) {

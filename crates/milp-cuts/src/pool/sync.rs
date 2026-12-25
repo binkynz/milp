@@ -1,4 +1,4 @@
-//! Lifecycle transitions, generation-safe worker sync, and budgeted probing.
+//! Lifecycle transitions and generation-safe worker sync.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -169,110 +169,6 @@ impl super::CutPool {
         delta
     }
 
-    /// Probes [`super::PoolEntryState::Dormant`] reusable entries using a deterministic rotating cursor up
-    /// to `max_dormant_scan_ops`, returning violated handles sorted by descending efficacy and
-    /// deterministic scan ops consumed.
-    pub fn probe_violated_budgeted(
-        &mut self,
-        point: &[f64],
-        level: objective::LevelId,
-        lineage: Option<&space_node::Lineage>,
-        min_violation: f64,
-        max_hits: usize,
-        max_dormant_scan_ops: u64,
-    ) -> (Vec<row_origin::StampedPoolRef>, u64) {
-        if max_hits == 0
-            || (self.residency.reusable_dormant_ids.is_empty()
-                && (lineage.is_none() || self.residency.dormant_ids.is_empty()))
-        {
-            return (Vec::new(), 0);
-        }
-        let mut scan_ops = 0_u64;
-        let mut hits: Vec<(f64, row_origin::StampedPoolRef)> = Vec::new();
-        // Always prioritize previously active / sticky dormant cuts first; on subtree nodes
-        // (`lineage.is_some()`), spend any remaining probe budget across unselected dormant cuts.
-        // Whenever `rem_ops > 0`, pass 1 exhausted `reusable_dormant_ids`, so checking
-        // `slot.reusable_pos.is_some()` skips already-probed slots in O(1) without allocation.
-        let mut probe_slice =
-            |probe_ids: &[u32], cursor_in: usize, ops_budget: u64, skip_reusable: bool| {
-                let len = probe_ids.len();
-                if len == 0 || ops_budget == 0 {
-                    return (cursor_in, 0_u64);
-                }
-                let mut cursor = cursor_in % len;
-                let mut used_ops = 0_u64;
-                let mut visited = 0_usize;
-                while visited < len && used_ops < ops_budget {
-                    let Some(&slot_u32) = probe_ids.get(cursor) else {
-                        break;
-                    };
-                    cursor = (cursor.saturating_add(1)) % len;
-                    visited = visited.saturating_add(1);
-                    let Ok(idx) = usize::try_from(slot_u32) else {
-                        continue;
-                    };
-                    let Some(slot) = self.slots.get(idx) else {
-                        continue;
-                    };
-                    if skip_reusable && slot.reusable_pos.is_some() {
-                        continue;
-                    }
-                    let Some(entry) = slot.entry.as_ref() else {
-                        continue;
-                    };
-                    let ops = u64::try_from(entry.cut.support())
-                        .unwrap_or(1)
-                        .div_ceil(4)
-                        .max(1);
-                    used_ops = used_ops.saturating_add(ops);
-                    if !structure::is_valid_at(entry.cut.validity(), level, lineage) {
-                        continue;
-                    }
-                    let viol = entry.cut.activity(point) - (entry.cut.upper() as f64);
-                    if viol.is_finite() && viol >= min_violation {
-                        let eff = entry.cut.efficacy(point);
-                        if eff.is_finite() {
-                            hits.push((
-                                eff,
-                                row_origin::StampedPoolRef::new(entry.row_ref, entry.generation),
-                            ));
-                        }
-                    }
-                }
-                (cursor, used_ops)
-            };
-        let (next_reusable_cursor, reusable_ops) = probe_slice(
-            &self.residency.reusable_dormant_ids,
-            self.residency.dormant_cursor,
-            max_dormant_scan_ops,
-            false,
-        );
-        scan_ops = scan_ops.saturating_add(reusable_ops);
-        if lineage.is_some() {
-            let rem_ops = max_dormant_scan_ops.saturating_sub(scan_ops);
-            let (next_cursor, extra_ops) = probe_slice(
-                &self.residency.dormant_ids,
-                self.residency.dormant_cursor,
-                rem_ops,
-                true,
-            );
-            scan_ops = scan_ops.saturating_add(extra_ops);
-            self.residency.dormant_cursor = next_cursor;
-        } else {
-            self.residency.dormant_cursor = next_reusable_cursor;
-        }
-        if hits.len() > 1 {
-            hits.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        }
-        let refs = hits
-            .into_iter()
-            .take(max_hits)
-            .map(|(_, sref)| sref)
-            .collect();
-
-        (refs, scan_ops)
-    }
-
     /// Reads violated exact cuts from the pool ordered deterministically, filtering by `scope`.
     #[must_use]
     pub fn collect_violated(
@@ -319,7 +215,8 @@ impl super::CutPool {
 
     /// Synchronizes `self` to match `shared` identically while reusing `self`'s allocated buffers
     /// and skipping `Arc` refcount updates when `(row_ref, generation)` and the underlying cut
-    /// allocation already match.
+    /// allocation already match. Only the probe cursors stay `self`'s own, so a worker continues its
+    /// rotation instead of re-probing the same prefix after every sync.
     pub fn sync_from(&mut self, shared: &Self) {
         self.slots.truncate(shared.slots.len());
         for (dst, src) in self.slots.iter_mut().zip(shared.slots.iter()) {
@@ -365,7 +262,6 @@ impl super::CutPool {
         self.residency
             .reusable_dormant_ids
             .extend_from_slice(&shared.residency.reusable_dormant_ids);
-        self.residency.dormant_cursor = shared.residency.dormant_cursor;
         self.residency.active_nnz = shared.residency.active_nnz;
         self.residency.dormant_nnz = shared.residency.dormant_nnz;
 
@@ -460,10 +356,6 @@ mod tests {
             actual.residency.reusable_dormant_ids,
             expected.residency.reusable_dormant_ids
         );
-        assert_eq!(
-            actual.residency.dormant_cursor,
-            expected.residency.dormant_cursor
-        );
         assert_eq!(actual.residency.active_nnz, expected.residency.active_nnz);
         assert_eq!(actual.residency.dormant_nnz, expected.residency.dormant_nnz);
         assert_eq!(actual.digests.by_digest, expected.digests.by_digest);
@@ -544,8 +436,8 @@ mod tests {
             .expect("r0_up");
         assert!(r0_up.generation > r0.generation);
 
-        // Advance dormant_cursor to a non-zero position: reusable_dormant_ids holds both
-        // r1 (sticky dormant) and r_deact (reusable dormant, activations >= 2).
+        // Advance the shared rotation: reusable_dormant_ids holds both r1 (sticky dormant) and
+        // r_deact (reusable dormant, activations >= 2).
         assert!(shared.reusable_dormant_len() >= 2);
         let _ = shared.probe_violated_budgeted(
             &[10.0, 10.0, 10.0],
@@ -556,7 +448,7 @@ mod tests {
             1,
         );
 
-        // Pre-sync assertions ensuring every fast-path field and dormant_cursor actually differ.
+        // Pre-sync assertions ensuring every fast-path field and the cursors actually differ.
         let r1_l = local.entry(r1.row_ref).expect("local r1");
         let r1_s = shared.entry(r1.row_ref).expect("shared r1");
         assert_eq!(r1_l.generation, r1_s.generation);
@@ -572,11 +464,8 @@ mod tests {
         assert_eq!(rd_s.state, pool::PoolEntryState::Dormant);
         assert_ne!(rd_l.age, rd_s.age);
 
-        assert_ne!(shared.residency.dormant_cursor, 0);
-        assert_ne!(
-            local.residency.dormant_cursor,
-            shared.residency.dormant_cursor
-        );
+        let local_cursors = local.residency.probe_cursors;
+        assert_ne!(local_cursors, shared.residency.probe_cursors);
 
         // Note: Arc exposes no public refcount-mutation counter; this post-sync count confirms
         // no refcount leak while Arc::ptr_eq confirms allocation identity (not zero traffic).
@@ -584,6 +473,7 @@ mod tests {
 
         local.sync_from(&shared);
         assert_pools_identical(&local, &shared);
+        assert_eq!(local.residency.probe_cursors, local_cursors);
         assert_eq!(Arc::strong_count(&r1_shared_arc), refcount_before);
         assert!(local.slots.capacity() >= slots_cap);
         assert!(local.residency.active_ids.capacity() >= active_cap);

@@ -28,12 +28,18 @@ impl super::CutPool {
             self.digests.active_by_digest.clear();
             self.meta.active_count = 0;
         }
-        self.residency.dormant_cursor = 0;
+        self.residency.probe_cursors = super::probe::ProbeCursors::default();
     }
 
     /// Inserts `new_cut` into the pool, deduplicating identical cuts and bumping the slot
     /// generation counter. Returns `None` if pool capacity is exhausted after purging aged entries.
     pub fn insert(&mut self, new_cut: cut::Cut) -> Option<row_origin::StampedPoolRef> {
+        self.insert_tracked(new_cut).map(super::Inserted::stamped)
+    }
+
+    /// Inserts `new_cut` as [`Self::insert`] does, reporting whether it created an entry or
+    /// refreshed the identical one already pooled.
+    pub fn insert_tracked(&mut self, new_cut: cut::Cut) -> Option<super::Inserted> {
         self.insert_with_mode(new_cut, super::InsertAcceptanceMode::Accepted)
     }
 
@@ -41,13 +47,14 @@ impl super::CutPool {
     /// incrementing accepted-family history counters.
     pub fn insert_dormant(&mut self, new_cut: cut::Cut) -> Option<row_origin::StampedPoolRef> {
         self.insert_with_mode(new_cut, super::InsertAcceptanceMode::UnselectedDormant)
+            .map(super::Inserted::stamped)
     }
 
     fn insert_with_mode(
         &mut self,
         new_cut: cut::Cut,
         mode: super::InsertAcceptanceMode,
-    ) -> Option<row_origin::StampedPoolRef> {
+    ) -> Option<super::Inserted> {
         let digest = new_cut.hash().digest;
         if let Some(bucket) = self.digests.by_digest.get(&digest) {
             let new_upper = new_cut.upper();
@@ -55,25 +62,25 @@ impl super::CutPool {
             let new_terms = new_cut.terms();
             for &slot_idx in bucket {
                 let slot_usize = usize::try_from(slot_idx).unwrap_or(usize::MAX);
-                if let Some(slot) = self.slots.get(slot_usize)
-                    && let Some(entry) = &slot.entry
+                if let Some(slot) = self.slots.get_mut(slot_usize)
+                    && let Some(entry) = slot.entry.as_mut()
                     && entry.cut.upper() == new_upper
                     && entry.cut.validity() == new_validity
                     && entry.cut.terms() == new_terms
                 {
                     let stamped = row_origin::StampedPoolRef::new(entry.row_ref, entry.generation);
+                    entry.age = 0;
                     if mode == super::InsertAcceptanceMode::Accepted
                         && slot.acceptance == super::InsertAcceptanceMode::UnselectedDormant
-                        && let Some(slot_mut) = self.slots.get_mut(slot_usize)
                     {
-                        slot_mut.acceptance = super::InsertAcceptanceMode::Accepted;
+                        slot.acceptance = super::InsertAcceptanceMode::Accepted;
                         let cut_slot_idx =
                             usize::try_from(new_cut.slot().bit()).unwrap_or(usize::MAX);
                         if let Some(cell) = self.meta.accepted_by_slot.get_mut(cut_slot_idx) {
                             *cell = cell.saturating_add(1);
                         }
                     }
-                    return Some(stamped);
+                    return Some(super::Inserted::Existing(stamped));
                 }
             }
         }
@@ -134,7 +141,9 @@ impl super::CutPool {
         self.meta.active_count = self.meta.active_count.saturating_add(1);
         self.residency.dormant_nnz = self.residency.dormant_nnz.saturating_add(cut_nnz);
 
-        Some(row_origin::StampedPoolRef::new(row_ref, slot_gen))
+        Some(super::Inserted::New(row_origin::StampedPoolRef::new(
+            row_ref, slot_gen,
+        )))
     }
 
     /// Replaces or tightens an existing pool slot in place, bumping its monotonic generation so

@@ -49,6 +49,7 @@ pub(super) fn collect_surrogate_bases(
     let mut out = chain::ConservationChainResult {
         bases: Vec::new(),
         presence: None,
+        placement: chain::Placement::Ahead,
     };
     let Some(found) = classify_rows(env, bases, work, budget) else {
         return out;

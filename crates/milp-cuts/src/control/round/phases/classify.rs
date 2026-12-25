@@ -144,7 +144,7 @@ pub(in crate::control::round) fn collect_conservation_bases(
     cons_presence: &mut Option<scheduler::ConservationPresence>,
     clock: &mut clock::DetClock,
     work_spent: &mut u64,
-) -> Vec<separate::BaseInequality> {
+) -> super::families::ConservationBases {
     let ConservationConfig {
         eff_families,
         has_non_binary_unfixed,
@@ -202,11 +202,14 @@ pub(in crate::control::round) fn collect_conservation_bases(
                 );
             }
             let _ = cons_frame.finish();
-            cons_res.bases
+            super::families::ConservationBases {
+                rows: cons_res.bases,
+                placement: cons_res.placement,
+            }
         } else {
-            Vec::new()
+            super::families::ConservationBases::EMPTY
         }
     } else {
-        Vec::new()
+        super::families::ConservationBases::EMPTY
     }
 }
