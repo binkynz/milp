@@ -1348,3 +1348,95 @@ fn parallel_tree_epochs_stop_at_the_work_limit_and_keep_incumbent_stamps() {
     }
     assert!(tree_stops >= 3, "only {tree_stops} limits stopped the tree");
 }
+
+/// `min y + 2 z` with `B y + B z >= B + 1`, `y >= 1`, and `z` binary: the vertex `y = 1, z = 0`
+/// misses its row by `1 / B`, below the simplex tolerance, while the optimum is `1 + 1 / B`.
+fn continuous_objective_within_tolerance() -> (problem::Problem, number::Rational) {
+    const SCALE: i64 = 1_000_000_000;
+
+    let mut b = problem::builder::Builder::new();
+    let y = b.add_continuous(1, 4).unwrap();
+    let z = b.add_binary().unwrap();
+    b.add_linear_domain(
+        vec![(y, SCALE), (z, SCALE)],
+        domain::Range::AtLeast(SCALE + 1),
+        origin(0),
+    )
+    .unwrap();
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        vec![(y, 1), (z, 2)],
+        0_i64,
+        problem::objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let scale = i128::from(SCALE);
+    let optimum = number::Rational::new(scale + 1, scale).unwrap();
+
+    (b.build().unwrap(), optimum)
+}
+
+fn tree_only_policy() -> policy::MipPolicy {
+    let mut pol = policy::MipPolicy::default();
+    pol.presolve.enabled = policy::Switch::Off;
+    pol.cuts.enabled = policy::Switch::Off;
+    pol.heur.enabled = policy::Switch::Off;
+    pol.search.before_lp_gate.enabled = policy::Switch::Off;
+
+    pol
+}
+
+#[test]
+fn continuous_objective_leaf_closes_to_exact_optimal() {
+    let (prob, optimum) = continuous_objective_within_tolerance();
+    let (out, _) = solve_prob(
+        &prob,
+        &tree_only_policy(),
+        exec::Execution::Inline,
+        &[],
+        None,
+    );
+    assert_eq!(out.status, search::SolveStatus::Optimal);
+    let inc = out.incumbent.as_ref().expect("incumbent");
+    assert_eq!(inc.point.objective, optimum);
+}
+
+#[test]
+fn continuous_objective_leaf_closure_keeps_its_prefix_under_any_work_limit() {
+    let (prob, optimum) = continuous_objective_within_tolerance();
+    let run = |limit: Option<u64>| {
+        let mut pol = tree_only_policy();
+        pol.search.budgets.level_work_limit = limit.map(policy::DetBudget::from_sub_ticks);
+        let (out, mut events) = solve_prob(&prob, &pol, exec::Execution::Inline, &[], None);
+        events.retain(|ev| matches!(ev, search::SearchEvent::IncumbentAccepted { .. }));
+        (out, events)
+    };
+    let (full, full_events) = run(None);
+    assert_eq!(full.status, search::SolveStatus::Optimal);
+    let total: u64 = full.levels.iter().map(|l| l.work_spent_sub_ticks).sum();
+
+    let mut stopped = 0;
+    for share in 1..=32 {
+        let limit = (total * share / 32).max(1);
+        let (small, small_events) = run(Some(limit));
+        let (large, large_events) = run(Some(8 * limit));
+        assert!(large_events.starts_with(&small_events), "limit {limit}");
+        assert!(full_events.starts_with(&large_events), "limit {limit}");
+        for out in [&small, &large] {
+            let level = out.levels.first().expect("level");
+            assert!(
+                level
+                    .best_dual_bound
+                    .as_ref()
+                    .is_none_or(|lb| *lb <= optimum)
+            );
+            if out.is_optimal() {
+                let inc = out.incumbent.as_ref().expect("incumbent");
+                assert_eq!(inc.point.objective, optimum);
+            } else {
+                stopped += 1;
+            }
+        }
+    }
+    assert!(stopped > 0, "some limit must stop the solve early");
+}

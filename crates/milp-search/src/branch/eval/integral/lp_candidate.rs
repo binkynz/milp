@@ -6,11 +6,16 @@ use milp_core::{clock, domain};
 use milp_exact::number;
 use milp_model::kernel::model;
 use milp_model::lp_bridge::{completion, completion_working, session};
+use milp_model::policy;
 
 use crate::branch::{self, trail};
 
 /// Confirms whether a closing integral leaf has a proven dual bound dominating `target_bound`
 /// (typically the leaf incumbent objective or cutoff bound) or a fixed-singleton column box.
+///
+/// The node basis may stand within simplex tolerance of the optimum without reaching it. Its
+/// exact dual value then falls short of a target the leaf attains, so a leaf with no integer
+/// column left to split is re-solved under strict tolerances and polished again.
 ///
 /// Must not execute under an expiring `StopFrame`: `exact_dual_polish` returns `None` immediately
 /// when `clock.is_frame_expired()`, which degrades a provable leaf into sticky
@@ -21,7 +26,7 @@ pub(super) fn confirm_leaf_closure(
     trail: &trail::BranchTrail,
     lp: &mut session::LpSession,
     clock: &mut clock::DetClock,
-) -> super::LeafClosureProof {
+) -> Result<super::LeafClosureProof, branch::BranchError> {
     let prob = &req.ctx.problems.problem;
     // Downstream lex levels optimize in subsequent passes after installing the hold
     // constraint, so `lb >= target_bound` proves active-level optimality on `Position::Earlier`
@@ -33,34 +38,84 @@ pub(super) fn confirm_leaf_closure(
     if req.own_lower_proven == super::LeafClosureProof::Proven
         && req.node_lower.is_some_and(dominates_target)
     {
-        return super::LeafClosureProof::Proven;
+        return Ok(super::LeafClosureProof::Proven);
     }
     let num_cols = prob.columns().len();
     clock.record_scan(num_cols.max(1));
-    let fixed_singleton = prob.columns().iter().all(|(col_id, _)| {
+    let is_fixed = |col_id| {
         trail.box_of(col_id).is_some_and(|cbox| {
             matches!(
                 (cbox.lower, cbox.upper),
                 (domain::Endpoint::Finite(lo), domain::Endpoint::Finite(hi)) if lo == hi
             )
         })
-    });
-    if fixed_singleton {
-        return super::LeafClosureProof::Proven;
+    };
+    let mut integers_fixed = true;
+    let mut continuous_fixed = true;
+    for (col_id, col_def) in prob.columns().iter() {
+        if col_def.integrality() == column::Integrality::Integer {
+            integers_fixed &= is_fixed(col_id);
+        } else {
+            continuous_fixed &= is_fixed(col_id);
+        }
     }
-    if let Some(raw) = lp.exact_dual_polish(
+    if integers_fixed && continuous_fixed {
+        return Ok(super::LeafClosureProof::Proven);
+    }
+
+    let node_bound = polished_leaf_bound(req, lp, clock);
+    if node_bound.as_ref().is_some_and(dominates_target) {
+        return Ok(super::LeafClosureProof::Proven);
+    }
+    let falls_short = match (target_bound, node_bound.as_ref().or(req.node_lower)) {
+        (Some(target), Some(bound)) => bound < target,
+        _ => true,
+    };
+    if !integers_fixed
+        || !falls_short
+        || clock::CancelToken::any_cancelled(req.cancel)
+        || clock.is_frame_expired()
+    {
+        return Ok(super::LeafClosureProof::Unproved);
+    }
+    let lp_req =
+        session::LpRequest::from_policy(&lp.policy()).with_capture_primal(policy::Switch::Off);
+    let strict = lp.solve_warm_strict(lp_req, req.cancel, clock)?;
+    let proven = match strict {
+        session::LpOutcome::Infeasible { verified: true, .. } => true,
+        // The strict pass hands its basis back unsettled, so the base policy confirms it first.
+        session::LpOutcome::Optimal { .. } => {
+            matches!(
+                lp.solve(lp_req, req.cancel, clock)?,
+                session::LpOutcome::Optimal { .. }
+            ) && polished_leaf_bound(req, lp, clock)
+                .as_ref()
+                .is_some_and(dominates_target)
+        }
+        _ => false,
+    };
+
+    Ok(if proven {
+        super::LeafClosureProof::Proven
+    } else {
+        super::LeafClosureProof::Unproved
+    })
+}
+
+/// Exact dual bound of the leaf LP's settled basis on the objective lattice.
+fn polished_leaf_bound(
+    req: &super::IntegralNodeRequest<'_>,
+    lp: &mut session::LpSession,
+    clock: &mut clock::DetClock,
+) -> Option<number::Rational> {
+    let raw = lp.exact_dual_polish(
         &req.ctx.problems.kernel_model,
         lp.policy().node_work_cap,
         clock,
         req.cancel,
-    ) {
-        let polished = req.ctx.objective.snap_rational_to_lattice(&raw);
-        if dominates_target(&polished) {
-            return super::LeafClosureProof::Proven;
-        }
-    }
+    )?;
 
-    super::LeafClosureProof::Unproved
+    Some(req.ctx.objective.snap_rational_to_lattice(&raw))
 }
 
 #[must_use]

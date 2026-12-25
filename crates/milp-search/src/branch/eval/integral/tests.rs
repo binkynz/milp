@@ -1635,7 +1635,8 @@ fn confirm_leaf_closure_stop_frame_degrades_polish_to_unproved() {
 
     // Unstopped closure runs `exact_dual_polish` and certifies `Proven`.
     let unstopped =
-        super::lp_candidate::confirm_leaf_closure(&req, Some(&target), &tr, &mut lp, &mut clk);
+        super::lp_candidate::confirm_leaf_closure(&req, Some(&target), &tr, &mut lp, &mut clk)
+            .unwrap();
     assert_eq!(unstopped, eval::LeafClosureProof::Proven);
 
     // Inside an already-expired StopFrame, `exact_dual_polish` aborts and returns `Unproved`.
@@ -1647,7 +1648,172 @@ fn confirm_leaf_closure_stop_frame_degrades_polish_to_unproved() {
         &tr,
         &mut lp,
         stop.clock_mut(),
-    );
+    )
+    .unwrap();
     let _ = stop.finish();
     assert_eq!(stopped, eval::LeafClosureProof::Unproved);
+}
+
+/// `min y` over `y >= 1` and `B y + B z >= B + 1` with `z` binary, whose LP stands on the basis
+/// of `z = 1` (`y = 1`) after `z` moved to `0`. That basis misses the true optimum `1 + 1 / B`
+/// by less than the simplex tolerance, so the engine keeps it as optimal.
+struct ToleranceLeaf {
+    ctx: state::LevelContext,
+    lp: milp_model::lp_bridge::session::LpSession,
+    trail: trail::BranchTrail,
+}
+
+const TOLERANCE_LEAF_SCALE: i64 = 1_000_000_000;
+
+fn tolerance_leaf() -> (ToleranceLeaf, milp_core::clock::DetClock) {
+    use milp_core::clock;
+    use milp_model::lp_bridge::session;
+    use milp_model::policy;
+
+    let mut mb = builder::Builder::new();
+    let y = mb.add_continuous(0_i64, 4_i64).unwrap();
+    let z = mb.add_binary().unwrap();
+    let rows = [
+        (vec![(y, 1)], 1),
+        (
+            vec![(y, TOLERANCE_LEAF_SCALE), (z, TOLERANCE_LEAF_SCALE)],
+            TOLERANCE_LEAF_SCALE + 1,
+        ),
+    ];
+    for (tag, (terms, rhs)) in (0_u32..).zip(rows) {
+        mb.add_linear_domain(
+            terms,
+            domain::Range::AtLeast(rhs),
+            constraint::Origin::Model(constraint::Tag::new(tag)),
+        )
+        .unwrap();
+    }
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(y, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut lp = session::LpSession::from_kernel_model(&ctx.problems.kernel_model, lp_pol).unwrap();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let req = session::LpRequest::from_policy(&lp_pol);
+
+    let mark = lp.mark();
+    let _ = lp.tighten_column(z, domain::Side::Lower, 1).unwrap();
+    let up = lp.solve(req, None, &mut clk).unwrap();
+    assert!(matches!(up, session::LpOutcome::Optimal { .. }));
+    lp.undo(mark).unwrap();
+    let _ = lp.tighten_column(z, domain::Side::Upper, 0).unwrap();
+    let down = lp.solve(req, None, &mut clk).unwrap();
+    assert!(matches!(down, session::LpOutcome::Optimal { .. }));
+
+    let mut br_trail = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
+    br_trail
+        .tighten(
+            z,
+            domain::Side::Upper,
+            0,
+            milp_model::kernel::trail::TrailReason::Decision,
+            trail::BoxOrigin::Exact,
+            false,
+        )
+        .unwrap();
+
+    let leaf = ToleranceLeaf {
+        ctx,
+        lp,
+        trail: br_trail,
+    };
+    (leaf, clk)
+}
+
+/// `1 + parts / B`; the leaf optimum is `parts = 1`.
+fn tolerance_leaf_value(parts: i128) -> number::Rational {
+    let scale = i128::from(TOLERANCE_LEAF_SCALE);
+
+    number::Rational::new(scale + parts, scale).unwrap()
+}
+
+fn confirm_tolerance_leaf(
+    leaf: &mut ToleranceLeaf,
+    target: &number::Rational,
+    clock: &mut milp_core::clock::DetClock,
+) -> eval::LeafClosureProof {
+    let node = store::StoredNode::root(space_node::NodeId::new(0, 43), 0);
+    let req = eval::IntegralNodeRequest {
+        ctx: &leaf.ctx,
+        node: &node,
+        lp_policy: milp_model::policy::LpBridgePolicy::default(),
+        incumbent_bound: None,
+        incumbent_rank: None,
+        held_limits: &[],
+        node_lower: None,
+        own_lower_proven: eval::LeafClosureProof::Unproved,
+        objective_approx: 1.0,
+        cancel: None,
+    };
+    super::lp_candidate::confirm_leaf_closure(&req, Some(target), &leaf.trail, &mut leaf.lp, clock)
+        .unwrap()
+}
+
+#[test]
+fn leaf_closure_proves_optimum_the_tolerance_basis_misses() {
+    let (mut leaf, mut clk) = tolerance_leaf();
+    let optimum = tolerance_leaf_value(1);
+    let loose = leaf
+        .lp
+        .exact_dual_polish(
+            &leaf.ctx.problems.kernel_model,
+            leaf.lp.policy().node_work_cap,
+            &mut clk,
+            None,
+        )
+        .unwrap();
+    assert_eq!(loose, number::Rational::one());
+
+    assert_eq!(
+        confirm_tolerance_leaf(&mut leaf, &optimum, &mut clk),
+        eval::LeafClosureProof::Proven
+    );
+}
+
+#[test]
+fn leaf_closure_stays_unproved_above_the_exact_optimum() {
+    for parts in [2, 50] {
+        let (mut leaf, mut clk) = tolerance_leaf();
+        assert_eq!(
+            confirm_tolerance_leaf(&mut leaf, &tolerance_leaf_value(parts), &mut clk),
+            eval::LeafClosureProof::Unproved,
+            "target 1 + {parts} / B exceeds the leaf optimum"
+        );
+    }
+}
+
+#[test]
+fn strict_leaf_closure_is_prefix_deterministic_across_stop_frames() {
+    let run = |stop_sub_ticks: u64| {
+        let (mut leaf, mut clk) = tolerance_leaf();
+        let before = clk.spent_sub_ticks();
+        let mut stop = clk.push_typed_stop_frame_sub_ticks(stop_sub_ticks);
+        let proof = confirm_tolerance_leaf(&mut leaf, &tolerance_leaf_value(1), stop.clock_mut());
+        let _ = stop.finish();
+
+        (proof, clk.spent_sub_ticks() - before)
+    };
+
+    let (full_proof, full) = run(u64::MAX / 8);
+    assert_eq!(full_proof, eval::LeafClosureProof::Proven);
+    for work in [full + 1, 8 * full, 64 * full] {
+        assert_eq!(run(work), (full_proof, full), "stop frame of {work}");
+    }
+    for work in [0, 1, full / 8, full / 2] {
+        let (proof, spent) = run(work);
+        assert_eq!(proof, eval::LeafClosureProof::Unproved, "stop at {work}");
+        assert!(spent <= full);
+    }
 }

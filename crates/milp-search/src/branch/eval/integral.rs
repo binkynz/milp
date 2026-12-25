@@ -214,7 +214,7 @@ pub(crate) fn evaluate_integral_node_with_scratch(
         req.incumbent_rank,
     ) {
         let closure_proof =
-            lp_candidate::confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+            lp_candidate::confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock)?;
         return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
     }
 
@@ -254,8 +254,13 @@ pub(crate) fn evaluate_integral_node_with_scratch(
         ) && lp_candidate::is_exact_obj_dominated(prob, &req, &partial_lb)
         {
             if all_int_fixed {
-                let closure_proof =
-                    lp_candidate::confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+                let closure_proof = lp_candidate::confirm_leaf_closure(
+                    &req,
+                    req.incumbent_bound,
+                    trail,
+                    lp,
+                    clock,
+                )?;
                 return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
             }
             return Ok(IntegralNodeDisposition::Rejected);
@@ -278,7 +283,7 @@ pub(crate) fn evaluate_integral_node_with_scratch(
                         trail,
                         lp,
                         clock,
-                    );
+                    )?;
                     return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
                 }
                 return Ok(IntegralNodeDisposition::Rejected);
@@ -312,8 +317,13 @@ pub(crate) fn evaluate_integral_node_with_scratch(
             && lp_candidate::is_exact_obj_dominated(prob, &req, &number::Rational::from(obj_exact))
         {
             if all_int_fixed {
-                let closure_proof =
-                    lp_candidate::confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+                let closure_proof = lp_candidate::confirm_leaf_closure(
+                    &req,
+                    req.incumbent_bound,
+                    trail,
+                    lp,
+                    clock,
+                )?;
                 return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
             }
             return Ok(IntegralNodeDisposition::Rejected);
@@ -346,7 +356,7 @@ pub(crate) fn evaluate_integral_node_with_scratch(
             trail,
             lp,
             clock,
-        );
+        )?;
         let parent_basis = lp.capture_basis(basis::CaptureWeights::Include);
         let tie_children = spawn::tie_branch_children(
             spawn::TieBranchRequest {
@@ -413,8 +423,13 @@ pub(crate) fn evaluate_integral_node_with_scratch(
     match eval_res.rejection {
         Some(candidate::RejectionReason::Cutoff) => {
             if all_int_fixed {
-                let closure_proof =
-                    lp_candidate::confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+                let closure_proof = lp_candidate::confirm_leaf_closure(
+                    &req,
+                    req.incumbent_bound,
+                    trail,
+                    lp,
+                    clock,
+                )?;
                 Ok(IntegralNodeDisposition::CutoffRejected { closure_proof })
             } else {
                 Ok(IntegralNodeDisposition::Rejected)
