@@ -516,7 +516,8 @@ impl LpSession {
     }
 
     /// Work that restoring a hold taken now and capturing the reached basis record: the resume's
-    /// copies and the capture's statuses, weights and cut references.
+    /// copies, the worst-case kept-row refill bound, and the capture's statuses, weights and cut
+    /// references.
     pub fn restore_charge_sub_ticks(&self, weights: clock::FamilyWeights) -> u64 {
         let rows = u64::from(self.simplex.model().rows());
         let captured = u64::from(self.simplex.model().columns())
@@ -525,14 +526,22 @@ impl LpSession {
         weights
             .charge_for(
                 clock::CounterFamily::Engine,
-                self.simplex.resume_footprint(),
+                self.simplex
+                    .resume_footprint()
+                    .saturating_add(self.simplex.refill_bound()),
             )
             .saturating_add(weights.charge_for(clock::CounterFamily::Scan, captured))
     }
 
-    /// Work a hold of the current state records, which also bounds a basis load's copies.
+    /// Work a hold of the current state records, plus the worst-case kept-row refill bound
+    /// covering a basis load or resume.
     pub fn hold_charge_sub_ticks(&self, weights: clock::FamilyWeights) -> u64 {
-        weights.charge_for(clock::CounterFamily::Engine, self.simplex.hold_footprint())
+        weights.charge_for(
+            clock::CounterFamily::Engine,
+            self.simplex
+                .hold_footprint()
+                .saturating_add(self.simplex.refill_bound()),
+        )
     }
 
     /// Records on `clock` the hold, resume and capture copies owed to the next [`Self::solve`].

@@ -9,6 +9,8 @@
 
 mod short;
 
+use std::sync::Arc;
+
 use milp_core::index::Key as _;
 
 use crate::state::partition;
@@ -29,7 +31,8 @@ pub(crate) struct Nonbasic {
     rows: Vec<RowBlock>,
     pool: BlockPool,
     entries: Vec<MatrixEntry>,
-    columns: ColumnMap,
+    columns: Arc<ColumnMap>,
+    sides: Vec<i8>,
     short: short::Rows,
     upkeep: u64,
 }
@@ -113,7 +116,8 @@ impl Nonbasic {
                 rows,
                 pool: BlockPool::default(),
                 entries: Vec::new(),
-                columns: ColumnMap::default(),
+                columns: Arc::new(ColumnMap::default()),
+                sides: Vec::new(),
                 short,
                 upkeep: 0,
             };
@@ -192,10 +196,11 @@ impl Nonbasic {
                 holds: pool_holds,
             },
             entries,
-            columns: ColumnMap {
+            columns: Arc::new(ColumnMap {
                 start: column_start,
                 entries: column_entries,
-            },
+            }),
+            sides: vec![1; structurals as usize],
             short,
             upkeep: 0,
         }
@@ -233,28 +238,85 @@ impl Nonbasic {
         })
     }
 
-    // Holds exactly the nonbasic structurals of the partition again.
+    const CHUNK: usize = 64;
+    const PASS_CHANGED: usize = 8;
+
+    // Holds exactly the nonbasic structurals of the partition again, updating only changed
+    // structurals when few differ from `self.sides`. Returns the kept-row entries moved.
     pub(crate) fn refill(
         &mut self,
         partition: &partition::Partition,
-    ) -> Result<(), session::InvariantError> {
+    ) -> Result<u64, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"nonbasic::refill",
+        };
         self.short.refill(partition)?;
         if self.mode == ActivityMode::Empty {
-            return Ok(());
+            return Ok(0);
         }
-        for block in &mut self.rows {
-            block.held = 0;
+        let target_sides = partition
+            .side_slice()
+            .get(..self.sides.len())
+            .ok_or(missing)?;
+        let before = self.upkeep;
+        let changed = self
+            .sides
+            .iter()
+            .zip(target_sides)
+            .filter(|&(&held, &side)| (held == 0) != (side == 0))
+            .count();
+        if changed == 0 {
+            return Ok(0);
         }
-        for entry in &mut self.entries {
-            entry.slot = Nonbasic::ABSENT;
+        if changed.saturating_mul(Nonbasic::PASS_CHANGED) > target_sides.len() {
+            for block in &mut self.rows {
+                block.held = 0;
+            }
+            for entry in &mut self.entries {
+                entry.slot = Nonbasic::ABSENT;
+            }
+            self.sides.fill(0);
+            for slot in 0..self.structurals() {
+                if *target_sides.get(slot as usize).ok_or(missing)? != 0 {
+                    self.insert(slot::Var::from_slot(slot))?;
+                }
+            }
+            let cleared = u64::try_from(self.rows.len().saturating_add(self.entries.len()))
+                .unwrap_or(u64::MAX);
+            self.upkeep = self.upkeep.saturating_add(cleared);
+            return Ok(self.upkeep.saturating_sub(before));
         }
-        for slot in 0..self.structurals() {
-            let var = slot::Var::from_slot(slot);
-            if !partition.is_basic(var)? {
-                self.insert(var)?;
+        let (mut removed, mut to_insert) = (0_usize, Vec::new());
+        for (base, chunk) in (0_u32..)
+            .step_by(Nonbasic::CHUNK)
+            .zip(target_sides.chunks(Nonbasic::CHUNK))
+        {
+            let begin = base as usize;
+            let held = self.sides.get(begin..begin + chunk.len()).ok_or(missing)?;
+            if held.iter().zip(chunk).all(|(&h, &s)| (h == 0) == (s == 0)) {
+                continue;
+            }
+            for (slot, &side) in (base..).zip(chunk) {
+                let h = *self.sides.get(slot as usize).ok_or(missing)?;
+                if (h == 0) == (side == 0) {
+                    continue;
+                }
+                let var = slot::Var::from_slot(slot);
+                if side == 0 {
+                    self.remove(var)?;
+                    removed += 1;
+                } else {
+                    to_insert.push(var);
+                }
+            }
+            if removed + to_insert.len() == changed {
+                break;
             }
         }
-        Ok(())
+        for var in to_insert {
+            self.insert(var)?;
+        }
+        Ok(self.upkeep.saturating_sub(before))
     }
 
     // The entering variable becomes basic and the leaving one nonbasic; logicals hold no entries.
@@ -311,6 +373,44 @@ impl Nonbasic {
             .sum()
     }
 
+    // Same as `refill`, but restores the previous `upkeep` so callers charging the returned count
+    // directly via `owe_copied` (such as `resume_hold`) never double-charge or disturb pending
+    // pivot upkeep.
+    pub(crate) fn refill_without_upkeep(
+        &mut self,
+        partition: &partition::Partition,
+    ) -> Result<u64, session::InvariantError> {
+        let saved = self.upkeep;
+        let result = self.refill(partition);
+        self.upkeep = saved;
+        result
+    }
+
+    // Adds `held_through(rows)` on top of pending upkeep without clearing prior pivot work.
+    pub(crate) fn add_held_through(&mut self, rows: usize) {
+        if self.mode == ActivityMode::Active {
+            self.upkeep = self.upkeep.saturating_add(self.held_through(rows));
+        }
+    }
+
+    pub(crate) fn pending_upkeep(&self) -> u64 {
+        self.upkeep
+    }
+
+    // Upper bound on entries a single `refill` can charge (full-rebuild fallback clears
+    // `rows.len() + entries.len()` and inserts at most `entries.len()`).
+    pub(crate) fn kept_entries(&self) -> u64 {
+        if self.mode == ActivityMode::Empty {
+            return 0;
+        }
+        u64::try_from(
+            self.rows
+                .len()
+                .saturating_add(self.entries.len().saturating_mul(2)),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
     pub(crate) fn take_upkeep(&mut self) -> u64 {
         std::mem::take(&mut self.upkeep)
     }
@@ -319,8 +419,8 @@ impl Nonbasic {
         self.upkeep = 0;
     }
 
-    // The entries a copy of the kept rows writes: their blocks, the pooled entries, the matrix
-    // entries and the column map.
+    // The entries a full copy of the kept rows writes: their blocks, the pooled entries, the matrix
+    // entries, the column map (for fresh rebuilds), and the side flags.
     pub(crate) fn footprint(&self) -> u64 {
         counter::copied([
             self.rows.len(),
@@ -330,6 +430,7 @@ impl Nonbasic {
             self.entries.len(),
             self.columns.start.len(),
             self.columns.entries.len(),
+            self.sides.len(),
         ])
     }
 
@@ -417,6 +518,7 @@ impl Nonbasic {
             *self.pool.value.get_mut(slot as usize).ok_or(missing)? = entry_value;
             *self.pool.holds.get_mut(slot as usize).ok_or(missing)? = entry_idx;
         }
+        *self.sides.get_mut(var.slot()).ok_or(missing)? = 1;
         self.upkeep = self.upkeep.saturating_add((end - begin) as u64);
         Ok(())
     }
@@ -453,6 +555,7 @@ impl Nonbasic {
                 self.entries.get_mut(moved as usize).ok_or(missing)?.slot = slot;
             }
         }
+        *self.sides.get_mut(var.slot()).ok_or(missing)? = 0;
         self.upkeep = self.upkeep.saturating_add((end - begin) as u64);
         Ok(())
     }
@@ -502,6 +605,7 @@ impl PartialEq for Nonbasic {
                 .zip(&other.entries)
                 .all(|(a, b)| a.row == b.row && a.value.to_bits() == b.value.to_bits())
             && self.columns == other.columns
+            && self.sides == other.sides
             && self.short == other.short
             && (0..self.entries.len()).all(|entry| self.content(entry) == other.content(entry))
     }
@@ -516,7 +620,8 @@ impl Clone for Nonbasic {
             rows: self.rows.clone(),
             pool: self.pool.clone(),
             entries: self.entries.clone(),
-            columns: self.columns.clone(),
+            columns: Arc::clone(&self.columns),
+            sides: self.sides.clone(),
             short: self.short.clone(),
             upkeep: 0,
         }
@@ -529,7 +634,10 @@ impl Clone for Nonbasic {
         self.pool.value.clone_from(&source.pool.value);
         self.pool.holds.clone_from(&source.pool.holds);
         self.entries.clone_from(&source.entries);
-        self.columns.clone_from(&source.columns);
+        if !Arc::ptr_eq(&self.columns, &source.columns) {
+            self.columns = Arc::clone(&source.columns);
+        }
+        self.sides.clone_from(&source.sides);
         self.short.clone_from(&source.short);
     }
 }
@@ -613,7 +721,7 @@ mod tests {
 
             // Refilled over every row, then along a few changes, then copied back over those.
             let mut refilled = nonbasic::Nonbasic::new(&by_row, structurals);
-            refilled.refill(&partition).unwrap();
+            let _ = refilled.refill(&partition).unwrap();
             assert!(agrees_everywhere(&refilled, &by_row, &partition));
             assert_eq!(refilled, nb);
             let held = refilled.clone();
@@ -629,7 +737,7 @@ mod tests {
                     partition::Status::Lower,
                 )
                 .unwrap();
-            refilled.refill(&moved).unwrap();
+            let _ = refilled.refill(&moved).unwrap();
             assert!(agrees_everywhere(&refilled, &by_row, &moved));
             refilled.clone_from(&held);
             assert!(agrees_everywhere(&refilled, &by_row, &partition));

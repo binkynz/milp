@@ -40,6 +40,7 @@ impl session::Session {
         self.history.continuation = driver::Continuation::Fresh;
         self.conclude(shared_basis::Optimum::Lost);
         let body = &mut *self.body;
+        let upkeep_before = body.state.pending_upkeep();
         body.state.placement().restore(partition)?;
         body.engines.dual_mut().load(
             &mut body.basis,
@@ -48,13 +49,14 @@ impl session::Session {
             &mut self.stats.counters,
             weights,
         )?;
+        let refilled = body.state.pending_upkeep().saturating_sub(upkeep_before);
         body.invalidate_non_dual();
         self.history.warm_loaded = true;
-        // The restore rewrote the partition, the nonbasic values and activity, and x; the load
-        // reset the pricing's weights.
+        // The restore rewrote the partition, the nonbasic values and x, synced the kept-row index
+        // incrementally (`refilled` entries), and reset the pricing's weights.
         let common = [
             self.body.state.partition().footprint(),
-            self.body.state.nonbasic().footprint(),
+            refilled,
             self.body.state.primal().footprint(),
         ]
         .into_iter()
@@ -121,17 +123,19 @@ impl session::Session {
         self.body.engines.footprint(self.spec.settings.dispatch)
     }
 
-    /// Entries a [`Self::hold`] of the current state copies.
+    /// Entries a [`Self::hold`] of the current state copies, excluding incremental kept-row
+    /// refills incurred by [`Self::load`] or [`Self::resume`] (see [`Self::refill_bound`]).
     pub fn hold_footprint(&self) -> u64 {
         let common = self
             .body
             .state
-            .footprint()
+            .hold_footprint()
             .saturating_add(self.body.basis.footprint());
         common.saturating_add(self.engine_footprint())
     }
 
-    /// Entries a [`Self::resume`] to a hold of the current state copies.
+    /// Entries a [`Self::resume`] to a hold of the current state copies, excluding incremental
+    /// kept-row refills (see [`Self::refill_bound`]).
     pub fn resume_footprint(&self) -> u64 {
         let common = self
             .body
@@ -139,6 +143,12 @@ impl session::Session {
             .resumed_footprint(&self.body.state)
             .saturating_add(self.body.basis.footprint());
         common.saturating_add(self.engine_footprint())
+    }
+
+    /// Upper bound on kept-row entries an incremental refill inside [`Self::resume`] or
+    /// [`Self::load`] can move.
+    pub fn refill_bound(&self) -> u64 {
+        self.body.state.nonbasic().kept_entries()
     }
 
     /// Saves the current basis, factorization, pricing weights, and state into the engine's single
@@ -185,7 +195,7 @@ impl session::Session {
             saved.dual().footprint(),
             saved_primal,
         ));
-        self.body.state.resume_hold(saved.state())?;
+        let refilled = self.body.state.resume_hold(saved.state())?;
         self.body.basis.resume_hold(saved.basis());
         let body = &mut *self.body;
         body.engines.resume_from(
@@ -202,7 +212,7 @@ impl session::Session {
         if saved.optimum() == shared_basis::Optimum::Factored {
             self.proofs.proof.settle(&mut self.stats.counters);
         }
-        self.body.basis.owe_copied(copied);
+        self.body.basis.owe_copied(copied.saturating_add(refilled));
         Ok(())
     }
 }

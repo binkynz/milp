@@ -215,7 +215,7 @@ fn primal_hold_footprint_excludes_dual_and_charges_once() {
         pr_sess
             .body
             .state
-            .footprint()
+            .hold_footprint()
             .saturating_add(pr_sess.body.basis.footprint())
             .saturating_add(pr_sess.body.engines.primal_footprint())
     );

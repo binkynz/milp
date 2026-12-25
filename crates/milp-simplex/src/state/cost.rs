@@ -237,6 +237,24 @@ impl Costs {
         ])
     }
 
+    // The entries `capture_hold` / `overwrite_hold` writes: none when unaltered, otherwise every
+    // vector it copies but the true costs.
+    pub(crate) fn hold_footprint(&self) -> u64 {
+        if self.tracking.altered.is_empty() {
+            return 0;
+        }
+        let vectors = &self.vectors;
+        let tracking = &self.tracking;
+        counter::copied([
+            vectors.perturbation.len(),
+            vectors.shift.len(),
+            vectors.working.len(),
+            tracking.altered.len(),
+            tracking.listed.len(),
+            tracking.support.words.len(),
+        ])
+    }
+
     pub(crate) fn capture_hold(&self) -> HeldCosts {
         let mut held = HeldCosts {
             altered: None,

@@ -146,7 +146,7 @@ impl super::State {
             };
             self.partition.rest(var, side)?;
         }
-        self.nonbasic.refill(&self.partition)?;
+        let _ = self.nonbasic.refill(&self.partition)?;
         // Cold repositioning must not bill initial refill work as pivot upkeep.
         self.nonbasic.clear_upkeep();
         self.placement().settle_nonbasics_preserving_free()

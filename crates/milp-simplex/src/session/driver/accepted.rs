@@ -43,7 +43,10 @@ impl Accepted {
                 unconfirmed => unconfirmed,
             },
         }));
-        let copied = ctx.state.footprint().saturating_add(ctx.basis.footprint());
+        let copied = ctx
+            .state
+            .hold_footprint()
+            .saturating_add(ctx.basis.footprint());
         ctx.basis.owe_copied(copied);
     }
 
@@ -60,7 +63,7 @@ impl Accepted {
             .state
             .resumed_hold_footprint(&self.state)
             .saturating_add(self.basis.footprint());
-        body.state.resume_hold(&self.state)?;
+        let refilled = body.state.resume_hold(&self.state)?;
         let shift = self.exponent.saturating_sub(body.state.costs().exponent());
         if shift != 0 {
             counters.passed(body.state.scale_prices(scale::Scaling::power(shift)));
@@ -68,7 +71,7 @@ impl Accepted {
         body.basis.resume_hold(&self.basis);
         body.basis.relax();
         body.basis.recovery_mut().begin(body.state.partition());
-        body.basis.owe_copied(copied);
+        body.basis.owe_copied(copied.saturating_add(refilled));
         body.engines.stand_restored(effective, self.confirmation)?;
         session.proofs.proof.forget(counters);
         session.proofs.proof.settle(counters);

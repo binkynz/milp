@@ -718,7 +718,7 @@ pub(crate) mod tests {
             let held = engine
                 .body
                 .state
-                .footprint()
+                .hold_footprint()
                 .saturating_add(engine.body.basis.footprint())
                 .saturating_add(engine.body.engines.dual().footprint());
             let resumed = engine

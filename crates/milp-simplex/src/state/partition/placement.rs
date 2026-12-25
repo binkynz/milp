@@ -85,7 +85,7 @@ impl<'s> Placement<'s> {
         partition: super::Partition,
     ) -> Result<(), session::InvariantError> {
         *self.partition = partition;
-        self.nonbasic.refill(self.partition)?;
+        let _ = self.nonbasic.refill(self.partition)?;
         self.moved.lose();
         self.settle_nonbasics()
     }

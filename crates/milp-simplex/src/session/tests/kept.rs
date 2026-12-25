@@ -47,7 +47,7 @@ fn kept_rows_agree(engine: &session::Session, step: &str) {
     }
     assert!(kept > 0, "{step}: no row is kept");
     let mut fresh = nonbasic::Nonbasic::new(by_row, scaling.structurals());
-    fresh.refill(state.partition()).unwrap();
+    let _ = fresh.refill(state.partition()).unwrap();
     assert!(&fresh == state.nonbasic(), "{step}: not the refilled rows");
 }
 
@@ -69,10 +69,10 @@ fn bought(engine: &mut session::Session, columns: &[column::Id]) -> Vec<column::
 }
 
 // The covering program's source rows hold about 90 entries each, so they are kept. Every way the
-// basic set changes other than a pivot replaces the kept rows wholesale: a branch's solve and its
-// undo, a resume, a loaded basis, an appended dense row (which rescales), a deactivated and
-// reactivated row, a rebuilt engine, and a repaired factorisation. After each the kept rows still
-// match the partition.
+// basic set changes other than a pivot keeps the kept rows aligned (incrementally on resume,
+// load, or repair, and rebuilt on append): a branch's solve and its undo, a resume, a loaded
+// basis, an appended dense row (which rescales), a deactivated and reactivated row, a rebuilt
+// engine, and a repaired factorisation. After each the kept rows still match the partition.
 #[test]
 fn the_kept_rows_follow_every_change_to_the_basic_set() {
     let (model, columns) = super::faults::covering();
@@ -341,4 +341,108 @@ fn a_bound_is_deferred_only_where_a_solve_stopped_short() {
 
     assert!(engine.defer_bound(anchor).unwrap().is_none());
     assert_eq!(engine.counters().touched, before.touched);
+}
+
+// On a model with dense kept rows, `hold`, `resume`, and `load` avoid copying the full `Nonbasic`
+// structure: pending copy debt stays strictly below `nonbasic().footprint()`, kept rows stay exact
+// against a fresh refill, and the resumed optimum matches bit-for-bit.
+#[test]
+fn hold_resume_and_load_sync_kept_rows_incrementally_without_full_copy_debt() {
+    let (model, columns) = super::faults::covering();
+    let mut engine = session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+    let root = optimum(&mut engine);
+    kept_rows_agree(&engine, "root");
+    let nb_fp = engine.state().nonbasic().footprint();
+    assert!(nb_fp > 0);
+
+    let hold = engine.hold();
+    let hold_debt = engine.pending_copies();
+    let full_state_hold_debt = engine
+        .state()
+        .footprint()
+        .saturating_add(engine.shared_basis().footprint())
+        .saturating_add(engine.dual().footprint());
+    assert!(
+        hold_debt.saturating_add(nb_fp) <= full_state_hold_debt,
+        "hold_debt={hold_debt} nb_fp={nb_fp} full={full_state_hold_debt}"
+    );
+    let mark = engine.mark();
+    for column in bought(&mut engine, &columns) {
+        let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
+    }
+    let _ = optimum(&mut engine);
+    let branch = engine.basis(snapshot::Weights::Keep);
+    kept_rows_agree(&engine, "branch");
+
+    engine.undo(mark).unwrap();
+    let mut clk = milp_core::clock::DetClock::new(
+        milp_core::clock::WorkerId::MAIN,
+        milp_core::clock::FamilyWeights::default(),
+    );
+    engine.settle_copies(&mut clk);
+    let upkeep_before_resume = engine.state().pending_upkeep();
+    let resume_base = engine.resume_footprint();
+    engine.resume(&hold).unwrap();
+    let resume_debt = engine.pending_copies();
+    let moved_on_resume = resume_debt.saturating_sub(resume_base);
+    assert!(moved_on_resume > 0, "branch must move kept-row entries");
+    assert_eq!(
+        engine.state().pending_upkeep(),
+        upkeep_before_resume,
+        "resume must not leave refill upkeep pending for double-charging"
+    );
+    assert!(
+        resume_debt < resume_base.saturating_add(nb_fp),
+        "resume_debt={resume_debt} resume_fp={resume_base} nb_fp={nb_fp}"
+    );
+    // Settling + solving must charge `resume_debt` once and must not add `moved_on_resume` again
+    // into `touched.linear.price` via `Nonbasic::upkeep`.
+    let price_before_settle = engine.counters().touched.linear.price;
+    let engine_before_settle = clk.family_count(milp_core::clock::CounterFamily::Engine);
+    engine.settle_copies(&mut clk);
+    let engine_after_settle = clk.family_count(milp_core::clock::CounterFamily::Engine);
+    assert_eq!(
+        engine_after_settle.saturating_sub(engine_before_settle),
+        resume_debt
+    );
+    kept_rows_agree(&engine, "resume");
+    let request = solve::Request {
+        budget: BUDGET,
+        cutoff: None,
+        bound: solve::Bound::Each,
+    };
+    let resumed_obj = match engine.solve_with_clock(request, None, &mut clk).unwrap() {
+        solve::Outcome::Optimal(view) => view.objective().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(resumed_obj.to_bits(), root.to_bits());
+    assert_eq!(engine.state().pending_upkeep(), 0);
+    // The optimal resume does zero pivots; `touched.linear.price` must not absorb refill upkeep.
+    assert_eq!(engine.counters().touched.linear.price, price_before_settle);
+
+    engine.settle_copies(&mut clk);
+    engine.load(&branch).unwrap();
+    let load_debt = engine.pending_copies();
+    let base_load_debt = engine
+        .state()
+        .partition()
+        .footprint()
+        .saturating_add(engine.state().primal().footprint())
+        .saturating_add(engine.dual().footprint());
+    assert!(
+        load_debt < base_load_debt.saturating_add(nb_fp),
+        "load_debt={load_debt} base={base_load_debt} nb_fp={nb_fp}"
+    );
+    kept_rows_agree(&engine, "load");
+
+    // Repeated `load` of the same partition moves zero kept-row entries.
+    engine.settle_copies(&mut clk);
+    let same = engine.basis(snapshot::Weights::Keep);
+    engine.load(&same).unwrap();
+    let noop_load_debt = engine.pending_copies();
+    assert_eq!(
+        noop_load_debt, base_load_debt,
+        "noop_load_debt={noop_load_debt} base={base_load_debt}"
+    );
+    assert!(noop_load_debt <= load_debt);
 }

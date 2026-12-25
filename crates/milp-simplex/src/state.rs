@@ -35,7 +35,6 @@ pub(crate) struct State {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HeldState {
     partition: partition::Partition,
-    nonbasic: nonbasic::Nonbasic,
     primal: primal::Primal,
     price: price::Price,
     costs: cost::HeldCosts,
@@ -72,6 +71,10 @@ impl State {
     }
 
     // The entries the nonbasic rows placed or moved since the last call.
+    pub(crate) fn pending_upkeep(&self) -> u64 {
+        self.nonbasic.pending_upkeep()
+    }
+
     pub(crate) fn take_upkeep(&mut self) -> u64 {
         self.nonbasic.take_upkeep()
     }
@@ -110,8 +113,8 @@ impl State {
         self.moved.lose();
     }
 
-    // The entries a full copy of the iterate writes, as a hold takes one: every part's arrays,
-    // counted from their lengths.
+    // The entries a full rebuild or copy of the iterate writes (as `renew` or a polish rebuild
+    // makes one): every part's arrays, counted from their lengths.
     pub(crate) fn footprint(&self) -> u64 {
         [
             self.domain.footprint(),
@@ -127,11 +130,25 @@ impl State {
         .fold(0, u64::saturating_add)
     }
 
-    // The entries `resume` from `held` writes: the parts it copies, as long as the held ones.
+    // The entries `capture_hold` / `overwrite_hold` writes (omitting `domain`, `rows`, and
+    // `nonbasic`, which is synced incrementally on resume).
+    pub(crate) fn hold_footprint(&self) -> u64 {
+        [
+            self.partition.footprint(),
+            self.primal.footprint(),
+            self.price.footprint(),
+            self.costs.hold_footprint(),
+            self.moved.footprint(),
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+
+    // The entries `resume` from `held` writes: the parts it copies, as long as the held ones
+    // (`nonbasic` is synced incrementally against `held.partition`).
     pub(crate) fn resumed_footprint(&self, held: &State) -> u64 {
         [
             held.partition.footprint(),
-            held.nonbasic.footprint(),
             held.primal.footprint(),
             held.price.footprint(),
             self.costs.resumed_footprint(&held.costs),
@@ -144,7 +161,6 @@ impl State {
     pub(crate) fn capture_hold(&self) -> HeldState {
         HeldState {
             partition: self.partition.clone(),
-            nonbasic: self.nonbasic.clone(),
             primal: self.primal.clone(),
             price: self.price.clone(),
             costs: self.costs.capture_hold(),
@@ -156,7 +172,6 @@ impl State {
 
     pub(crate) fn overwrite_hold(&self, held: &mut HeldState) {
         held.partition.clone_from(&self.partition);
-        held.nonbasic.clone_from(&self.nonbasic);
         held.primal.clone_from(&self.primal);
         held.price.clone_from(&self.price);
         self.costs.overwrite_hold(&mut held.costs);
@@ -168,7 +183,6 @@ impl State {
     pub(crate) fn resumed_hold_footprint(&self, held: &HeldState) -> u64 {
         [
             held.partition.footprint(),
-            held.nonbasic.footprint(),
             held.primal.footprint(),
             held.price.footprint(),
             self.costs.resumed_hold_footprint(&held.costs),
@@ -178,7 +192,9 @@ impl State {
         .fold(0, u64::saturating_add)
     }
 
-    pub(crate) fn resume_hold(&mut self, held: &HeldState) -> Result<(), session::InvariantError> {
+    /// Restores `held` and incrementally syncs `nonbasic` to `held.partition`, returning the
+    /// kept-row nonbasic entries moved.
+    pub(crate) fn resume_hold(&mut self, held: &HeldState) -> Result<u64, session::InvariantError> {
         #[cfg(debug_assertions)]
         if self.domain != held.domain || self.costs.objective() != held.costs.objective() {
             return Err(session::InvariantError {
@@ -187,12 +203,12 @@ impl State {
         }
 
         self.partition.clone_from(&held.partition);
-        self.nonbasic.clone_from(&held.nonbasic);
+        let moved = self.nonbasic.refill_without_upkeep(&self.partition)?;
         self.primal.clone_from(&held.primal);
         self.price.clone_from(&held.price);
         self.costs.resume_hold(&held.costs);
         self.moved.clone_from(&held.moved);
-        Ok(())
+        Ok(moved)
     }
 
     // The parts that say where each variable rests and what it is worth, lent together.
@@ -235,7 +251,9 @@ impl State {
         self.moved.grow(self.partition.rows());
         self.rows.append();
         self.nonbasic = nonbasic::Nonbasic::new(scaling.by_row(), scaling.structurals());
-        self.nonbasic.refill(&self.partition)
+        let _ = self.nonbasic.refill(&self.partition)?;
+        self.nonbasic.refilled_to(self.partition.rows() as usize);
+        Ok(())
     }
 
     // A batch of new rows' logicals, each as `append` adds one, with the recorded moves dropped
@@ -259,10 +277,13 @@ impl State {
         }
         self.moved.grow(self.partition.rows());
         self.nonbasic = nonbasic::Nonbasic::new(scaling.by_row(), scaling.structurals());
-        self.nonbasic.refill(&self.partition)?;
-        if charge == rowset::Charge::Rows {
-            self.nonbasic.refilled_to(first.saturating_add(1));
-        }
+        let _ = self.nonbasic.refill(&self.partition)?;
+        let charged_rows = if charge == rowset::Charge::Rows {
+            first.saturating_add(1)
+        } else {
+            self.partition.rows() as usize
+        };
+        self.nonbasic.refilled_to(charged_rows);
         Ok(())
     }
 
@@ -398,7 +419,9 @@ impl State {
                 self.partition.displace(position, displaced, side)?;
                 self.placement().settle(displaced)?;
             }
-            self.nonbasic.refill(&self.partition)?;
+            let _ = self.nonbasic.refill_without_upkeep(&self.partition)?;
+            self.nonbasic
+                .add_held_through(self.partition.rows() as usize);
         }
         Ok(factorised)
     }

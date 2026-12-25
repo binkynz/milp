@@ -1781,12 +1781,13 @@ mod tests {
         let start = clk.spent_sub_ticks().saturating_sub(t0);
         live_lp.resume(&hold).expect("resume");
         live_lp.settle_owed(clk);
-        // `start` only captures `refactor_start` (stopping before `reprice` / one pivot's
-        // linear + Forrest-Tomlin/DSE updates), so reserve a second `start` beside
-        // `SIMPLEX_PIVOT_OPS` for those non-fixed per-pivot operations.
+        // `start` measures only `refactor_start` on an un-fixed optimal basis (stopping before
+        // `reprice`, `primal`, and one pivot's Forrest-Tomlin/DSE + verify step), so reserve
+        // two `start` spans beside two `SIMPLEX_PIVOT_OPS` quanta to bound one full check step.
         start.saturating_mul(2).saturating_add(
             clk.weights()
-                .charge_for(clock::CounterFamily::Engine, clock::SIMPLEX_PIVOT_OPS),
+                .charge_for(clock::CounterFamily::Engine, clock::SIMPLEX_PIVOT_OPS)
+                .saturating_mul(2),
         )
     }
 
