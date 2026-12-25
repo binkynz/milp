@@ -1,6 +1,6 @@
 suite	instance	group	rows	cols	status	verdict	objective	bound	published	check	work	nodes	pivots	wall_ms	detail	levels_done	has_incumbent	root_heur_pct	root_lp_pct	rel_gap	first_inc_source	first_inc_stage	first_inc_work	final_inc_source	gap_integral	primal_integral	tree_progress_final	tree_estimate_error	nnz	max_col_nnz
-canary	bap_01_disjoint_4l	block_assign_part	182	560	optimal	pass	156	156	feas	met	75540	2	345	33	-	4	1	16.64	43.93	0.000000	rounding	pre_lp	24205	node_lp	-	-	-	-	1120	2
-canary	fcm_01_binary_3l	fac_cap_minmax	771	571	feasible	open	515	241	feas	met	200195	0	888	40	work_limit:200000	0	1	4.28	71.07	0.532039	lock_fixing	pre_lp	14563	lock_fixing	-	-	-	-	2330	110
-canary	sbs_01_pack_2l	sparse_bundle_setpack	273	560	optimal	pass	-184	-184	feas	met	61296	0	221	26	-	2	1	11.02	37.78	0.000000	rounding	pre_lp	11535	node_lp	-	-	-	-	2206	15
-canary	mkf_01_ind_tol_3l	multi_knap_fixed	214	600	feasible	open	-797	-8.386458594018e2	feas	met	200446	0	384	33	work_limit:200000	0	1	37.43	30.04	0.052253	rounding	pre_lp	8013	rens	-	-	-	-	1378	6
-canary	cond_card_cover_30x15	cond_card_cover	446	417	feasible	open	114	63	feas	met	200095	0	780	36	work_limit:200000	1	1	4.73	67.77	0.447368	lock_fixing	pre_lp	14240	lock_fixing	-	-	-	-	1640	29
+canary	bap_01_disjoint_4l	block_assign_part	182	560	optimal	pass	156	156	feas	met	74289	2	345	33	-	4	1	15.26	44.67	0.000000	rounding	pre_lp	24212	node_lp	-	-	-	-	1120	2
+canary	fcm_01_binary_3l	fac_cap_minmax	771	571	feasible	open	515	241	feas	met	200204	0	888	39	work_limit:200000	0	1	4.28	71.06	0.532039	lock_fixing	pre_lp	14572	lock_fixing	-	-	-	-	2330	110
+canary	sbs_01_pack_2l	sparse_bundle_setpack	273	560	optimal	pass	-184	-184	feas	met	61334	0	221	25	-	2	1	11.01	37.76	0.000000	rounding	pre_lp	11562	node_lp	-	-	-	-	2206	15
+canary	mkf_01_ind_tol_3l	multi_knap_fixed	214	600	feasible	open	-811	-8.385022323012e2	feas	met	200378	3	411	37	work_limit:200000	0	1	17.45	30.05	0.033912	rounding	pre_lp	8021	rins	-	-	-	-	1378	6
+canary	cond_card_cover_30x15	cond_card_cover	446	417	feasible	open	114	63	feas	met	200081	0	780	36	work_limit:200000	1	1	4.73	67.78	0.447368	lock_fixing	pre_lp	14250	lock_fixing	-	-	-	-	1640	29
