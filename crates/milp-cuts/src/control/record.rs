@@ -10,6 +10,7 @@ use milp_model::policy;
 const MIN_PROGRESS_REL_GAIN: f64 = 1e-4;
 
 impl super::CutLoopController {
+    /// Evaluates one completed separation round and decides whether to continue or cleanly transition
     /// into branching with `cuts_active == false`.
     pub fn record_round(
         &mut self,
@@ -133,18 +134,10 @@ impl super::CutLoopController {
                 .saturating_add(lp_resolve_work);
             self.state.counters.stagnant_rounds =
                 self.state.counters.stagnant_rounds.saturating_add(1);
-            let zero_gain_resolve_cap = if self.state.counters.stagnant_rounds >= 2 {
-                self.ledger
-                    .root_lp_work
-                    .max(self.cfg.policy.budget.work_cap_floor.sub_ticks() / 2)
-                    .max(super::TINY_WORK_FLOOR)
-            } else {
-                resolve_stall_cap
-            };
             if self.state.counters.stagnant_rounds
                 >= self.cfg.policy.tail_off.stagnation_rounds.get()
                 || (self.shape.mode == super::ContextMode::Root
-                    && self.ledger.stagnant_lp_resolve_work >= zero_gain_resolve_cap)
+                    && self.ledger.stagnant_lp_resolve_work >= resolve_stall_cap)
             {
                 return super::CutLoopDecision::Stop(self.finish(super::StopReason::TailOff));
             }
