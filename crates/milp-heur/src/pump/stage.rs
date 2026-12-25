@@ -110,7 +110,7 @@ pub(super) fn run_pump_stage(
         };
         let mut stall_rounds = 0_u32;
         let mut consecutive_cycles = 0_u32;
-        let mut best_dist: Option<f64> = None;
+        let mut dist_tracker = DistTracker::default();
         let mut truncated = false;
         let mut best_stage_target: Option<(usize, Vec<i64>)> = None;
         let mut rng = clock::DeterministicRng::new(
@@ -329,9 +329,9 @@ pub(super) fn run_pump_stage(
                 round::perturb_cycling_target(&mut perturb, clock);
                 if full_restart {
                     consecutive_cycles = 0;
-                    best_dist = None;
+                    dist_tracker.reset();
                 } else if need_perturb {
-                    best_dist = None;
+                    dist_tracker.reset();
                 }
             } else {
                 consecutive_cycles = 0;
@@ -386,7 +386,12 @@ pub(super) fn run_pump_stage(
                     && clock
                         .spent_sub_ticks()
                         .saturating_sub(last_dist_improve_sub)
-                        >= stall_work_budget
+                        >= early_stall_budget(
+                            stall_work_budget,
+                            state.best_cand.is_none(),
+                            dist_tracker.non_dec_rounds,
+                            min_stall_rounds,
+                        )
                 {
                     break;
                 }
@@ -420,23 +425,29 @@ pub(super) fn run_pump_stage(
                 clock::CounterFamily::Scan,
                 u64::try_from(active_mask.len().div_ceil(8).max(1)).unwrap_or(1),
             );
-            if best_dist.is_none_or(|b| dist < b * 0.9) {
-                best_dist = Some(dist);
-                stall_rounds = 0;
+            let (improved_best, next_alpha) = dist_tracker.observe(
+                dist,
+                alpha_ppm,
+                &mut stall_rounds,
+                state.best_cand.is_none(),
+            );
+            if improved_best {
                 consecutive_cycles = 0;
                 last_dist_improve_sub = clock.spent_sub_ticks();
-            } else {
-                stall_rounds = stall_rounds.saturating_add(1);
             }
-            alpha_ppm =
-                round::next_alpha_ppm(alpha_ppm, stall_rounds, super::PUMP_ALPHA_DECAY_PER_MILLE);
+            alpha_ppm = next_alpha;
             *state.cur_lp = next_lp;
             if alpha_ppm == 0
                 && stall_rounds >= min_stall_rounds
                 && clock
                     .spent_sub_ticks()
                     .saturating_sub(last_dist_improve_sub)
-                    >= stall_work_budget
+                    >= early_stall_budget(
+                        stall_work_budget,
+                        state.best_cand.is_none(),
+                        dist_tracker.non_dec_rounds,
+                        min_stall_rounds,
+                    )
             {
                 break;
             }
@@ -461,6 +472,64 @@ pub(super) fn run_pump_stage(
         })
     })();
     resolve_stage_unwind(result, state.lp_engine.undo(stage_mark))
+}
+
+#[derive(Default)]
+struct DistTracker {
+    prev_dist: Option<f64>,
+    best_dist: Option<f64>,
+    non_dec_rounds: u32,
+}
+
+impl DistTracker {
+    const fn reset(&mut self) {
+        self.prev_dist = None;
+        self.best_dist = None;
+        self.non_dec_rounds = 0;
+    }
+
+    fn observe(
+        &mut self,
+        dist: f64,
+        alpha_ppm: u32,
+        stall_rounds: &mut u32,
+        no_pump_candidate: bool,
+    ) -> (bool, u32) {
+        // Count rounds whose L1 distance improved by 1% or less.
+        if self.prev_dist.is_some_and(|p| dist >= p * 0.99) {
+            self.non_dec_rounds = self.non_dec_rounds.saturating_add(1);
+        } else {
+            self.non_dec_rounds = 0;
+        }
+        self.prev_dist = Some(dist);
+        let improved_best = if self.best_dist.is_none_or(|b| dist < b * 0.9) {
+            self.best_dist = Some(dist);
+            *stall_rounds = 0;
+            true
+        } else {
+            *stall_rounds = stall_rounds.saturating_add(1);
+            false
+        };
+        let next_alpha = if no_pump_candidate && alpha_ppm > 0 && self.non_dec_rounds >= 2 {
+            0
+        } else {
+            round::next_alpha_ppm(alpha_ppm, *stall_rounds, super::PUMP_ALPHA_DECAY_PER_MILLE)
+        };
+        (improved_best, next_alpha)
+    }
+}
+
+fn early_stall_budget(
+    stall_work_budget: u64,
+    no_pump_candidate: bool,
+    non_dec_rounds: u32,
+    min_stall_rounds: u32,
+) -> u64 {
+    if no_pump_candidate && non_dec_rounds >= (min_stall_rounds / 2).max(2) {
+        (stall_work_budget / 2).max(1)
+    } else {
+        stall_work_budget
+    }
 }
 
 fn resolve_stage_unwind<T>(
@@ -560,6 +629,58 @@ mod tests {
                 session::SessionError::Trail { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn early_stall_budget_halves_only_on_non_decreasing_no_pump_candidate_stages() {
+        assert_eq!(super::early_stall_budget(1_000, false, 10, 6), 1_000);
+        assert_eq!(super::early_stall_budget(1_000, true, 2, 6), 1_000);
+        assert_eq!(super::early_stall_budget(1_000, true, 3, 6), 500);
+        assert_eq!(super::early_stall_budget(1_000, true, 4, 10), 1_000);
+        assert_eq!(super::early_stall_budget(1_000, true, 5, 10), 500);
+        assert_eq!(super::early_stall_budget(1, true, 6, 6), 1);
+    }
+
+    #[test]
+    fn dist_tracker_drops_alpha_after_two_non_decreasing_rounds_and_resets_on_perturb() {
+        let mut tracker = super::DistTracker::default();
+        let mut stall = 0_u32;
+
+        // Round 0 establishes baseline distance; alpha decays normally.
+        let (improved, alpha) = tracker.observe(10.0, 500, &mut stall, true);
+        assert!(improved);
+        assert_eq!(tracker.non_dec_rounds, 0);
+        assert_eq!(alpha, 375);
+
+        // Round 1 improves by <= 1% (10.0 -> 9.95): non_dec_rounds = 1, alpha decays normally.
+        let (improved, alpha) = tracker.observe(9.95, alpha, &mut stall, true);
+        assert!(!improved);
+        assert_eq!(tracker.non_dec_rounds, 1);
+        assert!(alpha > 0);
+
+        // Round 2 improves by <= 1% (9.95 -> 10.2): non_dec_rounds = 2, alpha drops to 0.
+        let (_, alpha_dropped) = tracker.observe(10.2, alpha, &mut stall, true);
+        assert_eq!(tracker.non_dec_rounds, 2);
+        assert_eq!(alpha_dropped, 0);
+
+        // When the pump already holds a candidate, objective blending is not zeroed early.
+        let mut with_cand = super::DistTracker::default();
+        let mut stall_c = 0_u32;
+        let (_, a) = with_cand.observe(10.0, 500, &mut stall_c, false);
+        let (_, a) = with_cand.observe(10.0, a, &mut stall_c, false);
+        let (_, a) = with_cand.observe(10.0, a, &mut stall_c, false);
+        assert_eq!(with_cand.non_dec_rounds, 2);
+        assert!(a > 0);
+
+        // Perturbation reset clears prev_dist, best_dist, and non_dec_rounds together.
+        tracker.reset();
+        assert_eq!(tracker.prev_dist, None);
+        assert_eq!(tracker.best_dist, None);
+        assert_eq!(tracker.non_dec_rounds, 0);
+        assert_eq!(
+            super::early_stall_budget(1_000, true, tracker.non_dec_rounds, 6),
+            1_000
+        );
     }
 
     #[test]
