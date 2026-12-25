@@ -105,20 +105,21 @@ fn decode(reduction: &simplex_presolve::Reduction) -> Option<Step<'_>> {
     })
 }
 
-/// Original-order steering primals recovered from a reduced-model iterate.
-pub(super) fn uncrush_iterate(
+/// Uncrushes reduced-model primals through `stack` in reverse order using caller-supplied
+/// value and status lookups (steering-only; never touches exact certificates).
+fn uncrush_primals(
     stack: &simplex_presolve::PostsolveStack,
-    iterate: &simplex_solve::solution::Iterate<'_>,
+    default_status: simplex_snapshot::Status,
+    value_of: impl Fn(simplex_model::column::Id) -> Option<f64>,
+    status_of: impl Fn(simplex_model::column::Id) -> Option<simplex_snapshot::Status>,
 ) -> Option<Vec<f64>> {
     let (mut primals, mut statuses): (Vec<f64>, Vec<simplex_snapshot::Status>) = stack
         .col_map()
         .iter()
         .map(|mapped| {
             (
-                mapped.and_then(|col| iterate.value(col)).unwrap_or(0.0),
-                mapped
-                    .and_then(|col| iterate.status(col))
-                    .unwrap_or(simplex_snapshot::Status::Lower),
+                mapped.and_then(&value_of).unwrap_or(0.0),
+                mapped.and_then(&status_of).unwrap_or(default_status),
             )
         })
         .unzip();
@@ -148,6 +149,50 @@ pub(super) fn uncrush_iterate(
     }
 
     Some(primals)
+}
+
+/// Original-order steering primals recovered from a reduced-model iterate.
+pub(super) fn uncrush_iterate(
+    stack: &simplex_presolve::PostsolveStack,
+    iterate: &simplex_solve::solution::Iterate<'_>,
+) -> Option<Vec<f64>> {
+    uncrush_primals(
+        stack,
+        simplex_snapshot::Status::Lower,
+        |col| iterate.value(col),
+        |col| iterate.status(col),
+    )
+}
+
+/// Original-order steering primals recovered from a reduced-model interior iterate.
+///
+/// Seeds mapped and unmapped columns as [`simplex_snapshot::Status::Basic`] so
+/// [`split_steering`] takes its feasible interior branch even when a merged column is later
+/// fixed. Returns `None` when `x` is empty, mismatched in length, or contains/produces any
+/// non-finite value.
+pub(super) fn uncrush_interior_primal(
+    stack: &simplex_presolve::PostsolveStack,
+    x: &[f64],
+) -> Option<Vec<f64>> {
+    let expected_red = stack.col_map().iter().flatten().count();
+    if x.is_empty()
+        || x.len() != expected_red
+        || !x.iter().all(|v| v.is_finite())
+        || stack
+            .col_map()
+            .iter()
+            .flatten()
+            .any(|&col| slot(col) >= x.len())
+    {
+        return None;
+    }
+    let primals = uncrush_primals(
+        stack,
+        simplex_snapshot::Status::Basic,
+        |col| x.get(slot(col)).copied(),
+        |_| Some(simplex_snapshot::Status::Basic),
+    )?;
+    primals.iter().all(|v| v.is_finite()).then_some(primals)
 }
 
 fn split_steering(

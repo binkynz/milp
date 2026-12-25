@@ -13,6 +13,7 @@ use crate::policy;
 mod bound;
 mod cutoff;
 mod execution;
+mod steering;
 
 #[test]
 fn incremental_session_tightens_appends_cut_and_undoes_domain_cleanly() {

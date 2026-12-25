@@ -470,3 +470,163 @@ fn reduced_lp_uncrushes_iterate_onto_the_exact_postsolved_point() {
         assert!(reduced.restore_basis(&model).is_ok());
     }
 }
+
+fn parallel_merged_model(x_hi: i64) -> simplex_presolve::Presolved {
+    let mut b = simplex_model::builder::Builder::new();
+    let x = b.column(col_bounds(0, x_hi)).unwrap();
+    let y = b.column(col_bounds(0, 4)).unwrap();
+    let w = b.column(col_bounds(0, 5)).unwrap();
+    b.row(
+        terms([(x, 2), (y, 12), (w, 1)]),
+        simplex_model::row::Range::AtLeast(6),
+    )
+    .unwrap();
+    b.row(
+        terms([(x, -1), (y, -6), (w, 1)]),
+        simplex_model::row::Range::AtMost(1),
+    )
+    .unwrap();
+    let (b, _) = b.objective(terms([(x, 2), (y, 12), (w, 1)])).unwrap();
+    let model = b.build();
+    let simplex_presolve::Outcome::Presolved(presolved) = simplex_presolve::presolve(&model) else {
+        panic!("expected presolved");
+    };
+    assert!(presolved.stack().steps().iter().any(|step| matches!(
+        step,
+        simplex_presolve::Reduction::ParallelScaledMerged { scale, .. } if scale.get() == 6
+    )));
+    *presolved
+}
+
+#[test]
+fn uncrush_interior_primal_uses_basic_branch_for_parallel_scaled_merged() {
+    // x_hi = 1: merged sum 3.0 fills x to 1.0 and spills 2.0 / 6.0 into y = 1/3.
+    let spill = parallel_merged_model(1);
+    let got_spill = super::postsolve::uncrush_interior_primal(spill.stack(), &[3.0, 4.0]).unwrap();
+    assert_eq!(got_spill.len(), 3);
+    assert!((got_spill.first().copied().unwrap() - 1.0).abs() < 1e-12);
+    assert!((got_spill.get(1).copied().unwrap() - (1.0 / 3.0)).abs() < 1e-12);
+    assert!((got_spill.get(2).copied().unwrap() - 4.0).abs() < 1e-12);
+
+    // x_hi = 5: merged sum 3.0 fits wholly inside x = 3.0 with y = 0.0.
+    let fit = parallel_merged_model(5);
+    let got_fit = super::postsolve::uncrush_interior_primal(fit.stack(), &[3.0, 4.0]).unwrap();
+    assert_eq!(got_fit, vec![3.0, 0.0, 4.0]);
+}
+
+#[test]
+fn uncrush_interior_primal_rejects_empty_wrong_length_and_non_finite() {
+    let presolved = parallel_merged_model(1);
+    let stack = presolved.stack();
+    assert_eq!(super::postsolve::uncrush_interior_primal(stack, &[]), None);
+    assert_eq!(
+        super::postsolve::uncrush_interior_primal(stack, &[1.0]),
+        None
+    );
+    assert_eq!(
+        super::postsolve::uncrush_interior_primal(stack, &[1.0, 2.0, 3.0]),
+        None
+    );
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            super::postsolve::uncrush_interior_primal(stack, &[bad, 1.0]),
+            None
+        );
+        assert_eq!(
+            super::postsolve::uncrush_interior_primal(stack, &[1.0, bad]),
+            None
+        );
+    }
+
+    // Overflow during reverse substitution must return None instead of Inf.
+    let mut b = simplex_model::builder::Builder::new();
+    let s = b.column(col_bounds(-10, 10)).unwrap();
+    let x = b.column(col_bounds(0, 10)).unwrap();
+    let y = b.column(col_bounds(0, 10)).unwrap();
+    b.row(
+        terms([(s, 2), (x, 1_000_000), (y, 1)]),
+        simplex_model::row::Range::Equal(3),
+    )
+    .unwrap();
+    b.row(
+        terms([(x, 1), (y, 1)]),
+        simplex_model::row::Range::AtLeast(1),
+    )
+    .unwrap();
+    let (b, _) = b.objective(terms([(s, 2), (x, 2), (y, 3)])).unwrap();
+    let model = b.build();
+    let simplex_presolve::Outcome::Presolved(sub) = simplex_presolve::presolve(&model) else {
+        panic!("expected presolved");
+    };
+    assert_eq!(
+        super::postsolve::uncrush_interior_primal(sub.stack(), &[1e308, 0.0]),
+        None
+    );
+}
+
+#[test]
+fn reduced_lp_uncrush_interior_primal_is_none_when_unsolved() {
+    let presolved = parallel_merged_model(1);
+    let reduced = super::ReducedLp::new(
+        presolved,
+        simplex_policy::SimplexPolicy::default(),
+        exec::Execution::Inline,
+    );
+    assert_eq!(reduced.uncrush_interior_primal(), None);
+}
+
+#[test]
+fn uncrush_interior_primal_splits_merged_then_fixed_unmapped_partner() {
+    let mut b = simplex_model::builder::Builder::new();
+    let x = b.column(col_bounds(0, 4)).unwrap();
+    let y = b.column(col_bounds(0, 5)).unwrap();
+    let w = b.column(col_bounds(0, 5)).unwrap();
+    let z = b.column(col_bounds(0, 5)).unwrap();
+    // x and y are parallel with equal costs and appear together in two rows; merging yields
+    // partner p = x + y, which the equality row then fixes to p = 3 (leaving p unmapped).
+    b.row(terms([(x, 1), (y, 1)]), simplex_model::row::Range::Equal(3))
+        .unwrap();
+    b.row(
+        terms([(x, 1), (y, 1), (w, 1), (z, 1)]),
+        simplex_model::row::Range::AtLeast(4),
+    )
+    .unwrap();
+    b.row(
+        terms([(w, 1), (z, -1)]),
+        simplex_model::row::Range::AtMost(2),
+    )
+    .unwrap();
+    let (b, _) = b
+        .objective(terms([(x, 1), (y, 1), (w, 2), (z, 3)]))
+        .unwrap();
+    let model = b.build();
+    let simplex_presolve::Outcome::Presolved(presolved) = simplex_presolve::presolve(&model) else {
+        panic!("expected presolved");
+    };
+    let steps = presolved.stack().steps();
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step, simplex_presolve::Reduction::ParallelMerged { .. })),
+        "expected ParallelMerged reduction, got {steps:?}"
+    );
+    assert!(
+        steps.iter().any(|step| matches!(
+            step,
+            simplex_presolve::Reduction::FixedVar { value: 3, .. }
+                | simplex_presolve::Reduction::ParallelFixed { value: 3, .. }
+        )),
+        "expected fixed merged column reduction, got {steps:?}"
+    );
+    let red_len = presolved.stack().col_map().iter().flatten().count();
+    let reduced_x = vec![1.0; red_len];
+    let got = super::postsolve::uncrush_interior_primal(presolved.stack(), &reduced_x).unwrap();
+    let gx = got.first().copied().unwrap();
+    let gy = got.get(1).copied().unwrap();
+    assert!(
+        (gx + gy - 3.0).abs() < 1e-12,
+        "expected x + y == 3, got ({gx}, {gy})"
+    );
+    assert!((0.0..=4.0).contains(&gx), "x out of bounds: {gx}");
+    assert!((0.0..=5.0).contains(&gy), "y out of bounds: {gy}");
+}

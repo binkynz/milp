@@ -75,6 +75,15 @@ impl ReducedLp {
     pub fn uncrush_iterate(&self) -> Option<Vec<f64>> {
         self::postsolve::uncrush_iterate(&self.stack, &self.session.iterate()?)
     }
+
+    /// Uncrushes the barrier's last nearly feasible interior point from a paused race into
+    /// steering primals in original column order, or `None` when none is available or valid.
+    ///
+    /// Steering-only: this point is not a basis vertex and certifies no bound or optimum.
+    #[must_use]
+    pub fn uncrush_interior_primal(&self) -> Option<Vec<f64>> {
+        self::postsolve::uncrush_interior_primal(&self.stack, self.session.best_interior_primal()?)
+    }
 }
 
 /// Outcome of attempting an exact presolved solve before direct unpresolved fallback.

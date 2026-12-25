@@ -229,6 +229,32 @@ impl LpSession {
         None
     }
 
+    /// Steering-only column primal hint: prefers the paused barrier's last nearly feasible
+    /// interior point (mapping `self.simplex` directly or uncrushing a pending presolved session
+    /// into canonical column order), falling back to [`Self::primal_iterate`] when no valid
+    /// finite interior point is available.
+    ///
+    /// Because `best_interior_primal()` is only `Some` while a race is paused (never at
+    /// `Factored`), this never displaces an optimal iterate, certifies no bound, and leaves
+    /// [`simplex_session::Session::is_optimal`] untouched.
+    #[must_use]
+    pub fn steering_primal_iterate(&self) -> Option<Vec<f64>> {
+        self.interior_iterate().or_else(|| self.primal_iterate())
+    }
+
+    fn interior_iterate(&self) -> Option<Vec<f64>> {
+        if let Some(interior) = self.simplex.best_interior_primal() {
+            return map_finite_primals(&self.lowered.col_map, interior);
+        }
+
+        if let PresolveWarmState::Pending(ref pending) = self.basis.presolve_warm_state {
+            let primals = pending.reduced.uncrush_interior_primal()?;
+            return map_finite_primals(&self.lowered.col_map, &primals);
+        }
+
+        None
+    }
+
     /// Returns `true` when an in-progress reduced presolve LP session is waiting to resume.
     #[must_use]
     pub fn has_pending_presolve_warm(&self) -> bool {
@@ -626,6 +652,16 @@ impl LpSession {
 
         self.simplex.bounds(bound::Target::Row(s_row))
     }
+}
+
+fn map_finite_primals(col_map: &[simplex_model::column::Id], primals: &[f64]) -> Option<Vec<f64>> {
+    if col_map.is_empty() || primals.is_empty() || !primals.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    col_map
+        .iter()
+        .map(|cid| primals.get(cid.get() as usize).copied())
+        .collect()
 }
 
 #[cfg(test)]
