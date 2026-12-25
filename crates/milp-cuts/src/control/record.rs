@@ -5,6 +5,10 @@ use milp_exact::number;
 use milp_model::kernel::cut;
 use milp_model::policy;
 
+/// Relative or gap-relative dual gain a tail-off root round must exceed to count as progress; smaller
+/// gains count toward stagnation.
+const MIN_PROGRESS_REL_GAIN: f64 = 1e-4;
+
 impl super::CutLoopController {
     /// into branching with `cuts_active == false`.
     pub fn record_round(
@@ -108,11 +112,8 @@ impl super::CutLoopController {
             return super::CutLoopDecision::Stop(self.finish(super::StopReason::TailOff));
         }
 
-        let resolve_stall_cap = self
-            .ledger
-            .root_lp_work
-            .saturating_mul(2)
-            .max(super::TINY_WORK_FLOOR);
+        // Re-solves that together cost another root LP without clearing tail-off end the loop.
+        let resolve_stall_cap = self.ledger.root_lp_work.max(super::TINY_WORK_FLOOR);
         if !tail_eval.tail_off {
             self.state.counters.stagnant_rounds = 0;
             self.ledger.stagnant_lp_resolve_work = 0;
@@ -273,7 +274,8 @@ impl super::CutLoopController {
     }
 
     /// Evaluates smooth work-normalized relative gain checks across both Root and TreeNode modes
-    /// aligned with `stagnation_rounds`, distinguishing strict zero-gain from sub-threshold progress.
+    /// aligned with `stagnation_rounds`, distinguishing noise-level gains (`<= 1e-4`) from
+    /// sub-threshold progress.
     fn evaluate_tail_off(
         &self,
         work_spent: u64,
@@ -311,7 +313,7 @@ impl super::CutLoopController {
             }
             None => base_rel,
         };
-        let strict_positive_gain = rel_gain > 1e-9;
+        let strict_positive_gain = rel_gain > MIN_PROGRESS_REL_GAIN;
         let base_req = f64::from(self.cfg.policy.tail_off.rel_ppm.get()) * 1e-6;
         let work_ratio = if self.ledger.root_lp_work > 0 {
             ((work_spent as f64) / (self.ledger.root_lp_work as f64)).clamp(0.25, 4.0)

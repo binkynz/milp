@@ -1396,7 +1396,7 @@ mod tests {
     }
 
     #[test]
-    fn root_tiny_gain_continues_beyond_three_rounds_and_keeps_stall_lp() {
+    fn root_slow_progress_keeps_the_loop_while_noise_gain_counts_as_stagnant() {
         let pol = policy::CutsPolicy::default();
         let root_lp = clock::DetClock::work_units_to_sub_ticks(150_000);
         let mut root_ctrl = scheduler::CutLoopController::new(
@@ -1411,10 +1411,10 @@ mod tests {
         let sep_work = clock::DetClock::work_units_to_sub_ticks(2_048);
         let mod_lp = clock::DetClock::work_units_to_sub_ticks(16_384);
 
-        // Consecutive strict-positive tiny-gain rounds (`rel_gain = 1e-5 < 1e-4`, yet `> 1e-9`)
-        // continue beyond 3 rounds without incrementing `stagnant_rounds`, bounded by budget/stall LP.
+        // Tail-off rounds that still make slow progress (`rel_gain = 3e-4 > 1e-4`) continue beyond
+        // 3 rounds without incrementing `stagnant_rounds`, bounded by budget/stall LP.
         for step in 1_i128..=5 {
-            let b = number::Rational::new(100_000 + step, 100).expect("rat");
+            let b = number::Rational::new(100_000 + 30 * step, 100).expect("rat");
             let dec = root_ctrl.record_round_with_roi_work(
                 4,
                 16,
@@ -1425,13 +1425,73 @@ mod tests {
             );
             assert!(
                 matches!(dec, scheduler::CutLoopDecision::Continue { .. }),
-                "expected Continue on climbing tiny-gain step {step}, got {dec:?}"
+                "expected Continue on slow-progress step {step}, got {dec:?}"
             );
             assert_eq!(root_ctrl.state().stagnant_rounds(), 0);
         }
 
-        // Microscopic `< tail_off_rel_ppm` gain does NOT reset `stagnant_lp_resolve_work`, so
-        // expensive resolves accumulate into `resolve_stall_cap`, whereas real progress (`>= 1e-4`) resets it.
+        // Gains at noise level (`rel_gain = 1e-5 < 1e-4`) count as stagnant and stop on round 3.
+        let mut noise_ctrl = scheduler::CutLoopController::new(
+            pol,
+            scheduler::ContextMode::Root,
+            200,
+            200,
+            root_lp,
+            Some(number::Rational::from(1_000_i64)),
+        )
+        .with_max_rounds(16);
+        for step in 1_i128..=3 {
+            let b = number::Rational::new(100_000 + step, 100).expect("rat");
+            let dec = noise_ctrl.record_round_with_roi_work(
+                4,
+                16,
+                (sep_work, sep_work.saturating_add(mod_lp)),
+                Some(&b),
+                None,
+                false,
+            );
+            assert_eq!(i128::from(noise_ctrl.state().stagnant_rounds()), step);
+            assert_eq!(
+                matches!(
+                    dec,
+                    scheduler::CutLoopDecision::Stop(scheduler::BranchTransition {
+                        reason: scheduler::StopReason::TailOff,
+                        ..
+                    })
+                ),
+                step == 3,
+                "round {step} returned {dec:?}"
+            );
+        }
+
+        // The same bound step is progress once it closes a visible share of a tight gap,
+        // landing strictly inside `(MIN_PROGRESS_REL_GAIN, threshold)` so the tail-off
+        // progress branch itself is exercised (`base_rel = 1e-5`, `gain / gap = 2e-4`).
+        let mut gap_ctrl = scheduler::CutLoopController::new(
+            pol,
+            scheduler::ContextMode::Root,
+            200,
+            200,
+            root_lp,
+            Some(number::Rational::from(1_000_i64)),
+        );
+        let near_inc = number::Rational::from(1_050_i64);
+        let gap_dec = gap_ctrl.record_round_with_roi_work(
+            4,
+            16,
+            (sep_work, sep_work.saturating_add(mod_lp)),
+            Some(&number::Rational::new(100_001, 100).expect("rat")),
+            Some(&near_inc),
+            false,
+        );
+        assert!(matches!(
+            gap_dec,
+            scheduler::CutLoopDecision::Continue { .. }
+        ));
+        assert_eq!(gap_ctrl.state().stagnant_rounds(), 0);
+
+        // Slow `< tail_off_rel_ppm` gain does NOT reset `stagnant_lp_resolve_work`, so
+        // expensive resolves accumulate into `resolve_stall_cap`; only a gain past tail-off resets it.
         let mut tiny_stall_ctrl = scheduler::CutLoopController::new(
             pol,
             scheduler::ContextMode::Root,
@@ -1441,8 +1501,8 @@ mod tests {
             Some(number::Rational::from(1_000_i64)),
         )
         .with_max_rounds(16);
-        let half_cap_lp = clock::DetClock::work_units_to_sub_ticks(160_000);
-        let tiny_b1 = number::Rational::new(100_001, 100).expect("tiny_b1");
+        let half_cap_lp = clock::DetClock::work_units_to_sub_ticks(80_000);
+        let tiny_b1 = number::Rational::new(100_030, 100).expect("tiny_b1");
         let tiny_dec1 = tiny_stall_ctrl.record_round_with_roi_work(
             16,
             64,
@@ -1455,7 +1515,7 @@ mod tests {
             tiny_dec1,
             scheduler::CutLoopDecision::Continue { .. }
         ));
-        let tiny_b2 = number::Rational::new(100_002, 100).expect("tiny_b2");
+        let tiny_b2 = number::Rational::new(100_060, 100).expect("tiny_b2");
         let tiny_dec2 = tiny_stall_ctrl.record_round_with_roi_work(
             16,
             64,
@@ -1947,9 +2007,10 @@ mod tests {
                 "strong bound progress must continue even past 5/16 LP work share on round {step}"
             );
         }
-        // Slow strictly-positive bound progress (`tail_off == true && strict_positive_gain == true`)
-        // must NOT stop as `cut_dominated`; once bound gain drops to zero (`140 -> 140`), it stops.
-        let slow_gain = number::Rational::new(140_001_i128, 1_000_i128).expect("slow gain");
+        // Slow bound progress above noise (`tail_off == true && strict_positive_gain == true`)
+        // must NOT stop as `cut_dominated`; a noise-level gain (`140.030 -> 140.031`, ~7.1e-6)
+        // stops just like zero gain.
+        let slow_gain = number::Rational::new(140_030_i128, 1_000_i128).expect("slow gain");
         let dec_slow = dom_ctrl.record_round_with_roi_work(
             16,
             64,
@@ -1960,13 +2021,14 @@ mod tests {
         );
         assert!(
             matches!(dec_slow, scheduler::CutLoopDecision::Continue { .. }),
-            "strictly positive bound progress must not trigger cut_dominated stop"
+            "slow bound progress must not trigger cut_dominated stop"
         );
+        let noise_gain = number::Rational::new(140_031_i128, 1_000_i128).expect("noise gain");
         let dec_dom = dom_ctrl.record_round_with_roi_work(
             16,
             64,
             (dom_sep, dom_sep),
-            Some(&slow_gain),
+            Some(&noise_gain),
             None,
             false,
         );
