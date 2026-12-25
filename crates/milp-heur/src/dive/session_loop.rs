@@ -1,9 +1,7 @@
 //! Core backtracking LP-guided diving loop operating on a [`session::LpSession`].
 
-use std::sync::Arc;
-
 use milp_core::{clock, problem};
-use milp_model::kernel::{model, propagation, structure, trail_scope};
+use milp_model::kernel::{model, structure, trail_scope};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
@@ -101,73 +99,32 @@ pub(super) fn run_dive_with_session(
         .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    let (mut prop, mut cur_trail) = if let Some(pair) =
-        verify::completion_stage::setup::try_clone_root_propagation(
-            opts.root_prop,
-            km,
-            opts.local_boxes,
-            opts.active_slot,
-            clock,
-        ) {
-        pair
+    // A dive from the root relaxation starts on the model's own boxes.
+    let first_run = if relaxation.is_none() || opts.local_boxes.is_some() {
+        verify::completion_stage::setup::FirstRun::Capped(
+            verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km),
+        )
     } else {
-        if !verify::completion_stage::setup::setup_fits_frame(
-            clock,
-            verify::completion_stage::setup::propagation_setup_ops(
-                km,
-                opts.shared_model,
-                opts.local_boxes,
-            ),
-        ) {
-            return Ok(verify::completion_stage::RuleOutcome::None);
-        }
-        let km_arc =
-            verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
-        let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
-        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
-        let Some(mut fresh_trail) =
-            verify::completion_stage::setup::trail_from_model_and_boxes(km, opts.local_boxes)?
-        else {
-            return Ok(verify::completion_stage::RuleOutcome::None);
-        };
-        clock.record(
-            clock::CounterFamily::Scan,
-            verify::trail_setup_ops(km, opts.local_boxes),
-        );
-
-        if relaxation.is_none() || opts.local_boxes.is_some() {
-            let init_prop_cap =
-                verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km);
-            let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
-            let init_out =
-                fresh_prop.propagate(&mut fresh_trail, st, level_id, None, pframe.clock_mut());
-            let _ = pframe.finish();
-            match init_out {
-                propagation::PropagateOutcome::Consistent { .. } => {}
-                propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    let Some((rebuilt_prop, rebuilt_trail)) =
-                        verify::completion_stage::setup::rebuild_fresh_propagation(
-                            km,
-                            &km_arc,
-                            opts.local_boxes,
-                            clock,
-                        )?
-                    else {
-                        return Ok(verify::completion_stage::RuleOutcome::None);
-                    };
-                    fresh_prop = rebuilt_prop;
-                    fresh_trail = rebuilt_trail;
-                }
-                propagation::PropagateOutcome::Conflict { .. } => {
-                    return Ok(verify::completion_stage::RuleOutcome::None);
-                }
-                propagation::PropagateOutcome::Invariant(err) => {
-                    return Err(err.into());
-                }
-            }
-        }
-        (fresh_prop, fresh_trail)
+        verify::completion_stage::setup::FirstRun::Skip
     };
+    let verify::completion_stage::setup::BaseState::Ready(base) =
+        verify::completion_stage::setup::base_propagation(
+            verify::completion_stage::setup::BaseRequest {
+                km,
+                st,
+                shared_model: opts.shared_model,
+                root_prop: opts.root_prop,
+                local_boxes: opts.local_boxes,
+                active_slot: opts.active_slot,
+                built_trail: None,
+                first_run,
+            },
+            clock,
+        )?
+    else {
+        return Ok(verify::completion_stage::RuleOutcome::None);
+    };
+    let (mut prop, mut cur_trail) = (base.prop, base.trail);
 
     let mut synced_lp_len = 0_usize;
     if !branch::sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, clock)? {

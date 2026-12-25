@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use milp_core::{clock, domain, problem, space, util};
-use milp_model::kernel::{model, propagation, structure, trail};
+use milp_model::kernel::{model, structure, trail};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
 
@@ -365,90 +365,36 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     if frame_rem_now == 0 || clock.is_frame_expired() {
         return Ok(adapter_budget::cut_short(cancel, None));
     }
-    let (mut prop, mut trial_trail) = if let Some(pair) =
-        verify::completion_stage::setup::try_clone_root_propagation(
-            opts.root_prop,
+    let base = match verify::completion_stage::setup::base_propagation(
+        verify::completion_stage::setup::BaseRequest {
             km,
-            opts.local_boxes,
-            opts.active_slot,
-            clock,
-        ) {
-        pair
-    } else {
-        let mut fresh_trail = match trial_trail.take() {
-            Some(t) => t,
-            None => {
-                let Some(fresh) = verify::completion_stage::setup::trail_from_model_and_boxes(
-                    km,
-                    opts.local_boxes,
-                )?
-                else {
-                    return Ok(clock::Budgeted::Complete(
-                        verify::completion_stage::RuleOutcome::None,
-                    ));
-                };
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    verify::trail_setup_ops(km, opts.local_boxes),
-                );
-                fresh
-            }
-        };
-        if !verify::completion_stage::setup::setup_fits_frame(
-            clock,
-            verify::completion_stage::setup::propagator_setup_ops(km, opts.shared_model),
-        ) {
+            st,
+            shared_model: opts.shared_model,
+            root_prop: opts.root_prop,
+            local_boxes: opts.local_boxes,
+            active_slot: opts.active_slot,
+            built_trail: trial_trail.take(),
+            first_run: verify::completion_stage::setup::FirstRun::CappedUntil {
+                cap_sub_ticks: verify::completion_stage::setup::initial_propagation_cap_sub_ticks(
+                    clock, km,
+                ),
+                end_sub_ticks: frame_start.saturating_add(frame_total_budget),
+            },
+        },
+        clock,
+    )? {
+        verify::completion_stage::setup::BaseState::Ready(base) => base,
+        verify::completion_stage::setup::BaseState::Infeasible => {
+            return Ok(clock::Budgeted::Complete(
+                verify::completion_stage::RuleOutcome::None,
+            ));
+        }
+        verify::completion_stage::setup::BaseState::NoBudget => {
             return Ok(adapter_budget::cut_short(cancel, None));
         }
-        let km_arc =
-            verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
-        let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
-        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
-        let level_id = km
-            .levels()
-            .get(opts.active_slot)
-            .map_or(problem::objective::LevelId::new(0), |l| l.id);
-        let frame_rem_now =
-            frame_total_budget.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start));
-        if frame_rem_now == 0 || clock.is_frame_expired() {
-            return Ok(adapter_budget::cut_short(cancel, None));
-        }
-        let init_prop_cap =
-            verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km)
-                .min(frame_rem_now)
-                .max(1);
-        {
-            let mut pframe = clock.push_frame_sub_ticks(init_prop_cap);
-            let out =
-                fresh_prop.propagate(&mut fresh_trail, st, level_id, None, pframe.clock_mut());
-            let _ = pframe.finish();
-            match out {
-                propagation::PropagateOutcome::Consistent { .. } => {}
-                propagation::PropagateOutcome::Conflict { .. } => {
-                    return Ok(clock::Budgeted::Complete(
-                        verify::completion_stage::RuleOutcome::None,
-                    ));
-                }
-                propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
-                propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    init_interrupted = true;
-                    let Some((rebuilt_prop, rebuilt_trail)) =
-                        verify::completion_stage::setup::rebuild_fresh_propagation(
-                            km,
-                            &km_arc,
-                            opts.local_boxes,
-                            clock,
-                        )?
-                    else {
-                        return Ok(adapter_budget::cut_short(cancel, None));
-                    };
-                    fresh_prop = rebuilt_prop;
-                    fresh_trail = rebuilt_trail;
-                }
-            }
-        }
-        (fresh_prop, fresh_trail)
     };
+    init_interrupted |= !base.settled;
+    let (mut prop, mut trial_trail) = (base.prop, base.trail);
     let level_id = km
         .levels()
         .get(opts.active_slot)

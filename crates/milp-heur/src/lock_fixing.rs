@@ -217,72 +217,26 @@ fn run_lock_fixing_observed(
         .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    let (base_prop, base_trail, initial_prop_ok) = if let Some((cloned_prop, cloned_trail)) =
-        verify::completion_stage::setup::try_clone_root_propagation(
-            opts.root_prop,
-            km,
-            opts.local_boxes,
-            opts.active_slot,
-            clock,
-        ) {
-        (cloned_prop, cloned_trail, true)
-    } else {
-        if !verify::completion_stage::setup::setup_fits_frame(
-            clock,
-            verify::completion_stage::setup::propagation_setup_ops(
+    let verify::completion_stage::setup::BaseState::Ready(base) =
+        verify::completion_stage::setup::base_propagation(
+            verify::completion_stage::setup::BaseRequest {
                 km,
-                opts.shared_model,
-                opts.local_boxes,
-            ),
-        ) {
-            return Ok(LockFixingSuiteResult::default());
-        }
-        let km_arc =
-            verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
-        let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
-        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
-        let Some(mut fresh_trail) =
-            verify::completion_stage::setup::trail_from_model_and_boxes(km, opts.local_boxes)?
-        else {
-            return Ok(LockFixingSuiteResult::default());
-        };
-        clock.record(
-            clock::CounterFamily::Scan,
-            verify::trail_setup_ops(km, opts.local_boxes),
-        );
-
-        let init_prop_cap =
-            verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km);
-        let ok = {
-            let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
-            let out =
-                fresh_prop.propagate(&mut fresh_trail, st, level_id, None, pframe.clock_mut());
-            let _ = pframe.finish();
-            match out {
-                propagation::PropagateOutcome::Consistent { .. } => true,
-                propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    let Some((rebuilt_prop, rebuilt_trail)) =
-                        verify::completion_stage::setup::rebuild_fresh_propagation(
-                            km,
-                            &km_arc,
-                            opts.local_boxes,
-                            clock,
-                        )?
-                    else {
-                        return Ok(LockFixingSuiteResult::default());
-                    };
-                    fresh_prop = rebuilt_prop;
-                    fresh_trail = rebuilt_trail;
-                    false
-                }
-                propagation::PropagateOutcome::Conflict { .. } => {
-                    return Ok(LockFixingSuiteResult::default());
-                }
-                propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
-            }
-        };
-        (fresh_prop, fresh_trail, ok)
+                st,
+                shared_model: opts.shared_model,
+                root_prop: opts.root_prop,
+                local_boxes: opts.local_boxes,
+                active_slot: opts.active_slot,
+                built_trail: None,
+                first_run: verify::completion_stage::setup::FirstRun::Capped(
+                    verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km),
+                ),
+            },
+            clock,
+        )?
+    else {
+        return Ok(LockFixingSuiteResult::default());
     };
+    let (base_prop, base_trail, initial_prop_ok) = (base.prop, base.trail, base.settled);
 
     struct PartialFixingSnapshot {
         viol_rank: usize,

@@ -315,55 +315,30 @@ pub(crate) fn run_dep_graph_in_suite(
 
     // Propagate the root once (or clone the settled root snapshot); every restart then undoes
     // back to this fixpoint through the trail and propagator undo logs.
-    let (mut prop, mut cur_trail) = if let Some(pair) =
-        verify::completion_stage::setup::try_clone_root_propagation(
-            opts.root_prop,
+    let base = match verify::completion_stage::setup::base_propagation(
+        verify::completion_stage::setup::BaseRequest {
             km,
-            opts.local_boxes,
-            opts.active_slot,
-            clock,
-        ) {
-        pair
-    } else {
-        if !verify::completion_stage::setup::setup_fits_frame(
-            clock,
-            verify::completion_stage::setup::propagation_setup_ops(
-                km,
-                opts.shared_model,
-                opts.local_boxes,
-            ),
-        ) {
-            return Ok(adapter_budget::cut_short(cancel, None));
-        }
-        let Some(mut fresh_trail) =
-            verify::completion_stage::setup::trail_from_model_and_boxes(km, opts.local_boxes)?
-        else {
+            st,
+            shared_model: opts.shared_model,
+            root_prop: opts.root_prop,
+            local_boxes: opts.local_boxes,
+            active_slot: opts.active_slot,
+            built_trail: None,
+            first_run: verify::completion_stage::setup::FirstRun::ToFrameEnd,
+        },
+        clock,
+    )? {
+        verify::completion_stage::setup::BaseState::Ready(base) => base,
+        verify::completion_stage::setup::BaseState::Infeasible => {
             return Ok(clock::Budgeted::Complete(
                 verify::completion_stage::RuleOutcome::None,
             ));
-        };
-        clock.record(
-            clock::CounterFamily::Scan,
-            verify::trail_setup_ops(km, opts.local_boxes),
-        );
-        let km_arc =
-            verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
-        let mut fresh_prop = propagation::Propagation::new(km_arc);
-        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
-        match fresh_prop.propagate(&mut fresh_trail, st, level_id, None, clock) {
-            propagation::PropagateOutcome::Conflict { .. } => {
-                return Ok(clock::Budgeted::Complete(
-                    verify::completion_stage::RuleOutcome::None,
-                ));
-            }
-            propagation::PropagateOutcome::BudgetExpired { .. } => {
-                return Ok(adapter_budget::cut_short(cancel, None));
-            }
-            propagation::PropagateOutcome::Consistent { .. } => {}
-            propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
         }
-        (fresh_prop, fresh_trail)
+        verify::completion_stage::setup::BaseState::NoBudget => {
+            return Ok(adapter_budget::cut_short(cancel, None));
+        }
     };
+    let (mut prop, mut cur_trail) = (base.prop, base.trail);
     let root_mark = cur_trail.mark();
     let root_len = cur_trail.len();
     let root_prop_mark = prop.mark();

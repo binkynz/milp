@@ -16,7 +16,7 @@ mod tracker;
 use std::sync::Arc;
 
 use milp_core::{clock, problem};
-use milp_model::kernel::{model, propagation, structure, trail};
+use milp_model::kernel::{model, structure, trail};
 use milp_model::policy;
 
 use crate as heur;
@@ -88,52 +88,24 @@ pub(crate) fn run_rapid_clique_in_suite(
         .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    let (base_prop, base_trail) = if let Some(pair) =
-        verify::completion_stage::setup::try_clone_root_propagation(
-            opts.root_prop,
-            km,
-            opts.local_boxes,
-            opts.active_slot,
-            clock,
-        ) {
-        pair
-    } else {
-        if !verify::completion_stage::setup::setup_fits_frame(
-            clock,
-            verify::completion_stage::setup::propagation_setup_ops(
+    let verify::completion_stage::setup::BaseState::Ready(base) =
+        verify::completion_stage::setup::base_propagation(
+            verify::completion_stage::setup::BaseRequest {
                 km,
-                opts.shared_model,
-                opts.local_boxes,
-            ),
-        ) {
-            return Ok(verify::completion_stage::RuleOutcome::None);
-        }
-        let Some(mut fresh_trail) =
-            verify::completion_stage::setup::trail_from_model_and_boxes(km, opts.local_boxes)?
-        else {
-            return Ok(verify::completion_stage::RuleOutcome::None);
-        };
-        clock.record(
-            clock::CounterFamily::Scan,
-            verify::trail_setup_ops(km, opts.local_boxes),
-        );
-        let km_arc =
-            verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
-        let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
-        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
-
-        match fresh_prop.propagate(&mut fresh_trail, st, level_id, None, clock) {
-            propagation::PropagateOutcome::Consistent { .. } => {}
-            propagation::PropagateOutcome::Conflict { .. }
-            | propagation::PropagateOutcome::BudgetExpired { .. } => {
-                return Ok(verify::completion_stage::RuleOutcome::None);
-            }
-            propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
-        }
-        (fresh_prop, fresh_trail)
+                st,
+                shared_model: opts.shared_model,
+                root_prop: opts.root_prop,
+                local_boxes: opts.local_boxes,
+                active_slot: opts.active_slot,
+                built_trail: None,
+                first_run: verify::completion_stage::setup::FirstRun::ToFrameEnd,
+            },
+            clock,
+        )?
+    else {
+        return Ok(verify::completion_stage::RuleOutcome::None);
     };
-
-    let mut prop = base_prop;
+    let (mut prop, base_trail) = (base.prop, base.trail);
     let base_prop_mark = prop.mark();
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();

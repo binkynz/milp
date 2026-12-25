@@ -14,7 +14,7 @@ mod start;
 use std::sync::Arc;
 
 use milp_core::{clock, problem, space};
-use milp_model::kernel::{model, propagation, structure, trail};
+use milp_model::kernel::{model, structure, trail};
 use milp_model::policy;
 
 use crate as heur;
@@ -125,77 +125,32 @@ pub(crate) fn run_shift_in_suite(
         .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    let (mut prop, base_trail, initial_prop_ok) = if let Some((cloned_prop, cloned_trail)) =
-        verify::completion_stage::setup::try_clone_root_propagation(
-            opts.root_prop,
+    let base = match verify::completion_stage::setup::base_propagation(
+        verify::completion_stage::setup::BaseRequest {
             km,
-            opts.local_boxes,
-            opts.active_slot,
-            clock,
-        ) {
-        (cloned_prop, cloned_trail, true)
-    } else {
-        if !verify::completion_stage::setup::setup_fits_frame(
-            clock,
-            verify::completion_stage::setup::propagation_setup_ops(
-                km,
-                opts.shared_model,
-                opts.local_boxes,
+            st,
+            shared_model: opts.shared_model,
+            root_prop: opts.root_prop,
+            local_boxes: opts.local_boxes,
+            active_slot: opts.active_slot,
+            built_trail: None,
+            first_run: verify::completion_stage::setup::FirstRun::Capped(
+                verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km),
             ),
-        ) {
-            return Ok(adapter_budget::cut_short(cancel, None));
-        }
-        let km_arc =
-            verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
-        let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
-        clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
-        let Some(mut fresh_trail) =
-            verify::completion_stage::setup::trail_from_model_and_boxes(km, opts.local_boxes)?
-        else {
+        },
+        clock,
+    )? {
+        verify::completion_stage::setup::BaseState::Ready(base) => base,
+        verify::completion_stage::setup::BaseState::Infeasible => {
             return Ok(clock::Budgeted::Complete(
                 verify::completion_stage::RuleOutcome::None,
             ));
-        };
-        clock.record(
-            clock::CounterFamily::Scan,
-            verify::trail_setup_ops(km, opts.local_boxes),
-        );
-
-        let init_prop_cap =
-            verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km);
-        let mut ok = true;
-        {
-            let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
-            let init_out =
-                fresh_prop.propagate(&mut fresh_trail, st, level_id, None, pframe.clock_mut());
-            let _ = pframe.finish();
-            match init_out {
-                propagation::PropagateOutcome::Consistent { .. } => {}
-                propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    let Some((rebuilt_prop, rebuilt_trail)) =
-                        verify::completion_stage::setup::rebuild_fresh_propagation(
-                            km,
-                            &km_arc,
-                            opts.local_boxes,
-                            clock,
-                        )?
-                    else {
-                        return Ok(adapter_budget::cut_short(cancel, None));
-                    };
-                    fresh_prop = rebuilt_prop;
-                    fresh_trail = rebuilt_trail;
-                    ok = false;
-                }
-                propagation::PropagateOutcome::Conflict { .. } => {
-                    return Ok(clock::Budgeted::Complete(
-                        verify::completion_stage::RuleOutcome::None,
-                    ));
-                }
-                propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
-            }
         }
-        (fresh_prop, fresh_trail, ok)
+        verify::completion_stage::setup::BaseState::NoBudget => {
+            return Ok(adapter_budget::cut_short(cancel, None));
+        }
     };
+    let (mut prop, base_trail, initial_prop_ok) = (base.prop, base.trail, base.settled);
     let base_prop_mark = prop.mark();
 
     clock.record(

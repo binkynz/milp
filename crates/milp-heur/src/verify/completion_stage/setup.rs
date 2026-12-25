@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, invariant, util};
-use milp_model::kernel::{model, propagation, trail};
+use milp_core::{clock, invariant, problem, util};
+use milp_model::kernel::{model, propagation, structure, trail};
 
 use crate::verify;
 
@@ -94,7 +94,7 @@ pub(crate) fn effective_prop_setup_ops(
 /// Clones a shared settled root propagation snapshot when no local boxes override the model,
 /// charging its exact [`RootPropagationSnapshot::clone_ops`] cost as Scan work on `clock`.
 #[must_use]
-pub(crate) fn try_clone_root_propagation(
+fn try_clone_root_propagation(
     root_prop: Option<&Arc<RootPropagationSnapshot>>,
     km: &model::Model,
     local_boxes: Option<&[trail::ColBox]>,
@@ -155,7 +155,7 @@ pub(crate) fn trail_from_model_and_boxes(
 /// Checks whether a fresh propagator and trail rebuild fits the active frame budget and, if so,
 /// rebuilds both from `km` and `local_boxes` while charging their Scan work on `clock`.
 /// Returns `Ok(None)` when the rebuild would exceed the frame budget or `local_boxes` cross.
-pub(crate) fn rebuild_fresh_propagation(
+fn rebuild_fresh_propagation(
     km: &model::Model,
     km_arc: &Arc<model::Model>,
     local_boxes: Option<&[trail::ColBox]>,
@@ -172,6 +172,183 @@ pub(crate) fn rebuild_fresh_propagation(
     clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
 
     Ok(Some((fresh_prop, fresh_trail)))
+}
+
+/// How [`base_propagation`] runs the first propagation of a freshly built base trail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FirstRun {
+    /// Leave the starting boxes unpropagated.
+    Skip,
+    /// Run on the caller's frame and give up when that expires.
+    ToFrameEnd,
+    /// Run for at most this many sub-ticks; on expiry start over from an unpropagated base.
+    Capped(u64),
+    /// Like [`Self::Capped`], but on expiry keep the propagator and reset only the trail.
+    CappedKeepPropagator(u64),
+    /// Like [`Self::Capped`], also ending once the clock has spent `end_sub_ticks` in total. The
+    /// trail is charged even when the propagator then does not fit.
+    CappedUntil {
+        cap_sub_ticks: u64,
+        end_sub_ticks: u64,
+    },
+}
+
+/// Inputs of [`base_propagation`].
+pub(crate) struct BaseRequest<'a> {
+    pub(crate) km: &'a model::Model,
+    pub(crate) st: &'a structure::Structure,
+    pub(crate) shared_model: Option<&'a Arc<model::Model>>,
+    pub(crate) root_prop: Option<&'a Arc<RootPropagationSnapshot>>,
+    pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
+    pub(crate) active_slot: usize,
+    /// Starting trail when the caller already built (and charged) one.
+    pub(crate) built_trail: Option<trail::Trail>,
+    pub(crate) first_run: FirstRun,
+}
+
+/// Propagator and trail a propagation-based rule starts from.
+pub(crate) struct Base {
+    pub(crate) prop: propagation::Propagation,
+    pub(crate) trail: trail::Trail,
+    /// Whether the trail reached its propagation fixpoint.
+    pub(crate) settled: bool,
+    /// Work spent on the first propagation run.
+    pub(crate) first_run_sub_ticks: u64,
+}
+
+/// Outcome of [`base_propagation`].
+pub(crate) enum BaseState {
+    /// The rule can start.
+    Ready(Box<Base>),
+    /// The starting boxes cross or propagate to a conflict.
+    Infeasible,
+    /// The setup does not fit the active frame.
+    NoBudget,
+}
+
+/// Builds the propagator and trail a rule starts from: a copy of the settled root snapshot when it
+/// applies, otherwise a fresh pair propagated as [`BaseRequest::first_run`] asks. All setup work is
+/// charged to `clock`; a setup that cannot fit the active frame is declined before it is built.
+pub(crate) fn base_propagation(
+    req: BaseRequest<'_>,
+    clock: &mut clock::DetClock,
+) -> Result<BaseState, invariant::Error> {
+    let BaseRequest {
+        km,
+        st,
+        shared_model,
+        root_prop,
+        local_boxes,
+        active_slot,
+        built_trail,
+        first_run,
+    } = req;
+    if let Some((prop, trail)) =
+        try_clone_root_propagation(root_prop, km, local_boxes, active_slot, clock)
+    {
+        return Ok(BaseState::Ready(Box::new(Base {
+            prop,
+            trail,
+            settled: true,
+            first_run_sub_ticks: 0,
+        })));
+    }
+
+    let trail_ops = if built_trail.is_some() {
+        0
+    } else {
+        trail_setup_ops(km, local_boxes)
+    };
+    let setup_ops = propagator_setup_ops(km, shared_model).saturating_add(trail_ops);
+    if !setup_fits_frame(clock, setup_ops) {
+        if matches!(first_run, FirstRun::CappedUntil { .. }) {
+            clock.record(clock::CounterFamily::Scan, trail_ops);
+        }
+        return Ok(BaseState::NoBudget);
+    }
+    let starting_trail = match built_trail {
+        Some(built) => Some(built),
+        None => trail_from_model_and_boxes(km, local_boxes)?,
+    };
+    let Some(mut trail) = starting_trail else {
+        return Ok(BaseState::Infeasible);
+    };
+    clock.record(clock::CounterFamily::Scan, trail_ops);
+    let km_arc = shared_or_cloned_model(km, shared_model, clock);
+    let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
+
+    let cap = match first_run {
+        FirstRun::Skip => {
+            return Ok(BaseState::Ready(Box::new(Base {
+                prop,
+                trail,
+                settled: false,
+                first_run_sub_ticks: 0,
+            })));
+        }
+        FirstRun::ToFrameEnd => None,
+        FirstRun::Capped(cap) | FirstRun::CappedKeepPropagator(cap) => Some(cap),
+        FirstRun::CappedUntil {
+            cap_sub_ticks,
+            end_sub_ticks,
+        } => {
+            let left = end_sub_ticks.saturating_sub(clock.spent_sub_ticks());
+            if left == 0 || clock.is_frame_expired() {
+                return Ok(BaseState::NoBudget);
+            }
+            Some(cap_sub_ticks.min(left).max(1))
+        }
+    };
+    let level_id = km
+        .levels()
+        .get(active_slot)
+        .map_or(problem::objective::LevelId::new(0), |level| level.id);
+    let started = clock.spent_sub_ticks();
+    let outcome = match cap {
+        Some(cap) => {
+            let mut frame = clock.push_frame_sub_ticks(cap);
+            let outcome = prop.propagate(&mut trail, st, level_id, None, frame.clock_mut());
+            let _ = frame.finish();
+            outcome
+        }
+        None => prop.propagate(&mut trail, st, level_id, None, clock),
+    };
+    let first_run_sub_ticks = clock.spent_sub_ticks().saturating_sub(started);
+    let settled = match outcome {
+        propagation::PropagateOutcome::Consistent { .. } => true,
+        propagation::PropagateOutcome::Conflict { .. } => return Ok(BaseState::Infeasible),
+        propagation::PropagateOutcome::Invariant(err) => return Err(err),
+        propagation::PropagateOutcome::BudgetExpired { .. } => false,
+    };
+    if !settled {
+        match first_run {
+            FirstRun::Skip | FirstRun::ToFrameEnd => return Ok(BaseState::NoBudget),
+            FirstRun::Capped(_) | FirstRun::CappedUntil { .. } => {
+                let Some(rebuilt) = rebuild_fresh_propagation(km, &km_arc, local_boxes, clock)?
+                else {
+                    return Ok(BaseState::NoBudget);
+                };
+                (prop, trail) = rebuilt;
+            }
+            FirstRun::CappedKeepPropagator(_) => {
+                let Some(reset) = trail_from_model_and_boxes(km, local_boxes)? else {
+                    return Ok(BaseState::Infeasible);
+                };
+                clock.record(clock::CounterFamily::Scan, trail_setup_ops(km, local_boxes));
+                trail = reset;
+                prop.sync_root_boxes_idle(&trail);
+                prop.record_pending_work(clock);
+            }
+        }
+    }
+
+    Ok(BaseState::Ready(Box::new(Base {
+        prop,
+        trail,
+        settled,
+        first_run_sub_ticks,
+    })))
 }
 
 /// Elements touched by `trail_from_model_and_boxes`: one per column for the dense
@@ -297,4 +474,166 @@ pub(crate) fn model_clone_ops(km: &model::Model) -> u64 {
 #[must_use]
 pub fn objective_coeffs_ops(km: &model::Model, level_slot: usize) -> u64 {
     milp_model::kernel::dive::objective_coeffs_ops(km, level_slot)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::{clock, domain, problem};
+    use milp_model::kernel::{model, structure, trail};
+
+    /// A chain that fixes every binary once the last row forces the first one.
+    fn chain() -> (Arc<model::Model>, structure::Structure) {
+        let mut b = problem::builder::Builder::new();
+        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let xs: Vec<_> = (0..32).map(|_| b.add_binary().expect("x")).collect();
+        for pair in xs.windows(2) {
+            if let [x, y] = *pair {
+                b.add_linear_domain(vec![(y, 1), (x, -1)], domain::Range::AtLeast(0), origin)
+                    .expect("link");
+            }
+        }
+        let first = xs.first().copied().expect("first");
+        let last = xs.last().copied().expect("last");
+        b.add_linear_domain(
+            vec![(first, 2), (last, 1)],
+            domain::Range::AtLeast(2),
+            origin,
+        )
+        .expect("force");
+        let km = model::Model::from_problem(&b.build().expect("problem")).expect("model");
+        let st = structure::Structure::extract_from_model(&km, &mut test_clock());
+
+        (Arc::new(km), st)
+    }
+
+    fn test_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default())
+    }
+
+    fn request<'a>(
+        km: &'a Arc<model::Model>,
+        st: &'a structure::Structure,
+        first_run: super::FirstRun,
+    ) -> super::BaseRequest<'a> {
+        super::BaseRequest {
+            km,
+            st,
+            shared_model: Some(km),
+            root_prop: None,
+            local_boxes: None,
+            active_slot: 0,
+            built_trail: None,
+            first_run,
+        }
+    }
+
+    fn ready(state: super::BaseState) -> super::Base {
+        match state {
+            super::BaseState::Ready(base) => *base,
+            super::BaseState::Infeasible => panic!("infeasible"),
+            super::BaseState::NoBudget => panic!("no budget"),
+        }
+    }
+
+    #[test]
+    fn every_uncut_first_run_reaches_the_boxes_of_the_shared_snapshot() {
+        let (km, st) = chain();
+        let mut clk = test_clock();
+        let full = ready(
+            super::base_propagation(request(&km, &st, super::FirstRun::ToFrameEnd), &mut clk)
+                .expect("base"),
+        );
+        let fresh_work = clk.spent_sub_ticks();
+        assert!(full.settled && full.first_run_sub_ticks > 0);
+        assert!(
+            full.trail
+                .boxes()
+                .iter()
+                .all(|b| b.fixed_value() == Some(1))
+        );
+
+        for first_run in [
+            super::FirstRun::Capped(u64::MAX / 4),
+            super::FirstRun::CappedKeepPropagator(u64::MAX / 4),
+            super::FirstRun::CappedUntil {
+                cap_sub_ticks: u64::MAX / 4,
+                end_sub_ticks: u64::MAX / 4,
+            },
+        ] {
+            let mut clk = test_clock();
+            let base = ready(
+                super::base_propagation(request(&km, &st, first_run), &mut clk).expect("base"),
+            );
+            assert!(base.settled);
+            assert_eq!(base.trail.boxes(), full.trail.boxes());
+            assert_eq!(clk.spent_sub_ticks(), fresh_work);
+        }
+
+        let boxes = full.trail.boxes().to_vec();
+        let snapshot = Arc::new(super::RootPropagationSnapshot::new(
+            full.trail, full.prop, 0,
+        ));
+        let mut clk = test_clock();
+        let mut req = request(&km, &st, super::FirstRun::ToFrameEnd);
+        req.root_prop = Some(&snapshot);
+        let shared = ready(super::base_propagation(req, &mut clk).expect("base"));
+        assert!(shared.settled);
+        assert_eq!(shared.trail.boxes(), boxes);
+        assert!(clk.spent_sub_ticks() < fresh_work);
+    }
+
+    #[test]
+    fn a_cut_first_run_starts_over_or_gives_up_as_asked() {
+        let (km, st) = chain();
+        let start = trail::Trail::from_model(&km);
+        for first_run in [
+            super::FirstRun::Skip,
+            super::FirstRun::Capped(1),
+            super::FirstRun::CappedKeepPropagator(1),
+        ] {
+            let base = ready(
+                super::base_propagation(request(&km, &st, first_run), &mut test_clock())
+                    .expect("base"),
+            );
+            assert!(!base.settled);
+            assert_eq!(base.trail.boxes(), start.boxes());
+        }
+        let ended = super::FirstRun::CappedUntil {
+            cap_sub_ticks: 1,
+            end_sub_ticks: 0,
+        };
+        assert!(matches!(
+            super::base_propagation(request(&km, &st, ended), &mut test_clock()).expect("base"),
+            super::BaseState::NoBudget
+        ));
+    }
+
+    #[test]
+    fn crossing_boxes_are_infeasible_and_a_misfit_setup_is_free() {
+        let (km, st) = chain();
+        let mut boxes = trail::Trail::from_model(&km).boxes().to_vec();
+        if let Some(first) = boxes.first_mut() {
+            first.lower = domain::Endpoint::Finite(2);
+        }
+        let mut req = request(&km, &st, super::FirstRun::ToFrameEnd);
+        req.local_boxes = Some(&boxes);
+        assert!(matches!(
+            super::base_propagation(req, &mut test_clock()).expect("base"),
+            super::BaseState::Infeasible
+        ));
+
+        let mut clk = test_clock();
+        let mut frame = clk.push_frame_sub_ticks(1);
+        assert!(matches!(
+            super::base_propagation(
+                request(&km, &st, super::FirstRun::Capped(u64::MAX / 4)),
+                frame.clock_mut()
+            )
+            .expect("base"),
+            super::BaseState::NoBudget
+        ));
+        assert_eq!(frame.finish(), 0);
+    }
 }
