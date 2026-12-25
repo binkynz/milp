@@ -130,6 +130,20 @@ impl Heat {
         (self.simplex, self.barrier.spent())
     }
 
+    /// Whether the end of the simplex arm, if it has one, is also one under `cutoff`.
+    pub(super) fn stands(&self, cutoff: Option<i64>) -> bool {
+        match &self.ended {
+            Some(driver::Ended::Cutoff(bound)) => {
+                cutoff.is_some_and(|cutoff| bound.exceeds(cutoff))
+            }
+            _ => true,
+        }
+    }
+
+    pub(super) fn best_interior_primal(&self) -> Option<&[f64]> {
+        self.barrier.best_interior_primal()
+    }
+
     /// Advances both arms to the next horizon and charges `frame` for them in arm order.
     pub(super) fn advance(
         mut self,
@@ -378,6 +392,8 @@ fn charge(clock: &mut clock::DetClock, delta: &clock::ClockDelta) {
 mod tests {
     use super::*;
     use crate::barrier::{self, fixture, stepper};
+    use crate::bound;
+    use crate::session::race;
 
     // The barrier wins at `horizon` just when the simplex goes no further for it than it did.
     #[test]
@@ -452,5 +468,90 @@ mod tests {
             }
         }
         panic!("the horizon stood still");
+    }
+
+    // A race paused with the simplex arm stopped at a cutoff that `bound` exceeds, ahead of the
+    // horizon.
+    fn stopped(model: &Arc<model::Model>, bound: bound::Safe) -> session::Session {
+        let mut settings = policy::SimplexPolicy {
+            race: policy::RacePolicy::Auto(policy::RaceBudget {
+                solo_work: 0,
+                solo_passes: 32,
+                analysis_share: 1.0,
+                steps: 8,
+                epochs: 16,
+                early: None,
+            }),
+            ..policy::SimplexPolicy::default()
+        };
+        settings.dispatch.method = policy::Method::Auto;
+        let mut own = session::Session::new(Arc::clone(model), settings);
+        for _ in 0..1_000 {
+            let mut clock = fixture::clock();
+            let mut frame = clock.push_stop_frame_sub_ticks(1 << 16);
+            let paused = own
+                .solve_with_clock(request(None), None, frame.clock_mut())
+                .unwrap();
+            assert!(matches!(paused, solve::Outcome::Unsolved(_)), "{paused:?}");
+            let race = own.lanes.paused.as_mut().unwrap();
+            if let race::Stage::Racing(heat) = &mut race.stage
+                && heat.ended.is_none()
+            {
+                heat.ended = Some(driver::Ended::Cutoff(bound));
+                race.simplex = driver::Continuation::Fresh;
+                return own;
+            }
+        }
+        panic!("the race never started");
+    }
+
+    fn request(cutoff: Option<i64>) -> solve::Request {
+        solve::Request::new(solve::Budget::new(solve::Pivots::new(u32::MAX)))
+            .with_bound(solve::Bound::Asked)
+            .with_cutoff(cutoff)
+    }
+
+    #[test]
+    fn a_cutoff_behind_the_horizon_holds_for_no_looser_one() {
+        let program = fixture::Planted {
+            rows: 200,
+            columns: 400,
+            dense: 0,
+            seed: 3,
+        }
+        .banded(12);
+        let model = Arc::new(program.model);
+        let below = program.optimum - 1_000;
+        let mut alone = session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+        let solve::Outcome::Cutoff(bound) = alone.solve(request(Some(below))).unwrap() else {
+            panic!("the optimum is far above the cutoff");
+        };
+        assert!(bound.exceeds(below) && !bound.exceeds(program.optimum));
+
+        for looser in [None, Some(program.optimum)] {
+            let mut own = stopped(&model, bound);
+            let outcome = own.solve(request(looser)).unwrap();
+            let solve::Outcome::Optimal(view) = outcome else {
+                panic!("{looser:?}: {outcome:?}");
+            };
+            let value = view.objective().unwrap();
+            assert!((value - program.optimum as f64).abs() < 1e-3, "{value}");
+        }
+        for cutoff in [below, below - 1, below + 1] {
+            let mut own = stopped(&model, bound);
+            assert!(own.lanes.paused.as_ref().is_some_and(|race| {
+                matches!(&race.stage, race::Stage::Racing(heat) if heat.stands(Some(cutoff)))
+            }));
+            match own.solve(request(Some(cutoff))).unwrap() {
+                solve::Outcome::Cutoff(bound) => {
+                    assert!(bound.exceeds(cutoff));
+                    if let Some(cert) = own.cutoff_certificate() {
+                        assert_eq!(cert.cutoff(), cutoff);
+                    }
+                }
+                solve::Outcome::Optimal(_) => {}
+                other => panic!("{other:?}"),
+            }
+        }
     }
 }

@@ -110,6 +110,20 @@ impl session::Session {
     pub fn race_report(&self) -> Option<Report> {
         self.lanes.report
     }
+
+    /// The last nearly feasible point of the barrier in a race the last solve paused, one value
+    /// per column, or `None` if there is none or its basis has been recovered since.
+    ///
+    /// It is no vertex and proves nothing: it only steers a search for feasible points.
+    pub fn best_interior_primal(&self) -> Option<&[f64]> {
+        if self.history.continuation != driver::Continuation::Continuing {
+            return None;
+        }
+        match &self.lanes.paused.as_ref()?.stage {
+            Stage::Racing(heat) => heat.best_interior_primal(),
+            Stage::Solo { .. } | Stage::Priced { .. } => None,
+        }
+    }
 }
 
 // What a race does next.
@@ -177,7 +191,11 @@ impl Race {
         session.lanes.landed = false;
         if marked == driver::Continuation::Continuing {
             session.history.continuation = own;
-            return paused;
+            // What the simplex arm stopped at a cutoff with proves nothing about a looser one.
+            return paused.filter(|race| match &race.stage {
+                Stage::Racing(heat) => heat.stands(request.cutoff),
+                Stage::Solo { .. } | Stage::Priced { .. } => true,
+            });
         }
         let policy::RacePolicy::Auto(budget) = session.spec.settings.race else {
             return None;
@@ -186,7 +204,6 @@ impl Race {
         let cold = session.stats.counters.solves == 0
             && !session.history.warm_loaded
             && session.history.trail.is_empty()
-            && request.cutoff.is_none()
             && session.spec.settings.dispatch.method == policy::Method::Auto
             && session.model().rows() > 0
             && as_built(session);
@@ -346,6 +363,11 @@ impl Race {
                         }
                         epoch::Standing::Alone => return Ok(Verdict::Alone),
                         epoch::Standing::Simplex(ended, at) => {
+                            if matches!(ended, driver::Ended::Cutoff(_))
+                                && let Some(cutoff) = rest.cutoff
+                            {
+                                session.proofs.proof.retarget_cutoff(cutoff);
+                            }
                             self.report.finish = Some((Arm::Simplex, at));
                             return Ok(Verdict::Settled(ended));
                         }
@@ -400,17 +422,19 @@ impl Race {
     // have.
     fn forecast(&self, session: &session::Session, early: policy::EarlyStart) -> Grant {
         let model = session.model();
-        let full = u64::from(model.columns()).saturating_mul(u64::from(early.column_nonzeros));
-        if model.nonzeros() < full {
+        let made = session.stats.counters.pivots.saturating_sub(self.pivots);
+        if made < u64::from(early.sample) {
             return Grant::NONE;
         }
-        let made = session.stats.counters.pivots.saturating_sub(self.pivots);
         let expected =
             u64::from(model.rows().min(model.columns())).saturating_mul(u64::from(early.pivots));
         let spent = self.report.simplex_sub_ticks;
         let whole = spent
             .checked_div(made)
             .map_or(0, |each| each.saturating_mul(expected));
+        let full = f64::from(model.columns().max(1)) * f64::from(early.column_nonzeros.max(1));
+        let trust = (model.nonzeros() as f64 / full).min(1.0);
+        let whole = (trust * trust * whole as f64) as u64;
 
         Grant {
             step: whole.saturating_sub(spent) / u64::from(early.steps.max(1)),

@@ -281,6 +281,14 @@ impl Proof {
         Some(certificate::Cutoff::new(proved, cutoff))
     }
 
+    // Updates the recorded cutoff on the current binding when a resumed race confirms an earlier
+    // cutoff bound still exceeds the caller's new cutoff.
+    pub(crate) fn retarget_cutoff(&mut self, cutoff: i64) {
+        if let Some(current) = self.current.as_mut() {
+            current.cutoff = Some(cutoff);
+        }
+    }
+
     // The certificate of the standing optimum's bound once a view read it, which `binding` names
     // while the optimum stands, unless that bound was corrected.
     pub(crate) fn optimum_bound(

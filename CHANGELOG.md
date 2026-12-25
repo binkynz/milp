@@ -157,6 +157,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   point or a false `Infeasible` when presolve merges parallel columns and then fixes their sum.
   Mixed-integer solves with a continuous objective no longer stop as feasible with a near-zero gap
   when the last leaf's LP basis misses the exact optimum by less than the simplex tolerance.
+  Added `EarlyStart::sample` for smooth barrier-race forecasting, enabled cold races under a
+  cutoff (keeping the cutoff strictly on the simplex arm and updating `cutoff_certificate()` when
+  resumed with a different cutoff), and added read-only `Session::best_interior_primal()`.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.

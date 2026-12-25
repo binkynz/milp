@@ -64,6 +64,15 @@ impl Arm {
         self.spent
     }
 
+    /// The last nearly feasible iterate, until a basis has been recovered from the solve.
+    pub(crate) fn best_interior_primal(&self) -> Option<&[f64]> {
+        match &self.stage {
+            Stage::Interior(stepper) => stepper.best_interior_primal(),
+            Stage::Landing(point) => Some(&point.primal),
+            Stage::Polish(_) | Stage::Settled(_) | Stage::Retired => None,
+        }
+    }
+
     /// The session standing at the certified vertex, if the arm has settled. The arm is retired
     /// by it.
     pub(crate) fn take(&mut self) -> Option<Box<session::Session>> {

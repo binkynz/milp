@@ -49,9 +49,12 @@ pub struct RaceBudget {
 /// multiple of one barrier step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EarlyStart {
-    /// Least mean nonzeros per column. Pivots on sparser columns are too cheap to forecast from
-    /// the first of them.
+    /// Mean nonzeros per column from which on the forecast counts in full; `0` counts as `1`. The
+    /// first pivots on sparser columns say less about the rest, so there it shrinks with the
+    /// square of the mean.
     pub column_nonzeros: u32,
+    /// Pivots the simplex must have made before their cost is worth a forecast.
+    pub sample: u32,
     /// Pivots the simplex may make per row or per column, whichever are fewer, at the cost of the
     /// first ones.
     pub pivots: u32,
@@ -65,6 +68,7 @@ impl Default for EarlyStart {
     fn default() -> EarlyStart {
         EarlyStart {
             column_nonzeros: 8,
+            sample: 32,
             pivots: 4,
             steps: 48,
             analysis_share: 0.075,

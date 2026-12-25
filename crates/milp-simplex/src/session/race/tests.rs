@@ -56,6 +56,7 @@ fn forecast(steps: u32) -> policy::RacePolicy {
     policy::RacePolicy::Auto(policy::RaceBudget {
         early: Some(policy::EarlyStart {
             column_nonzeros: 1,
+            sample: 1,
             pivots: 1_000,
             steps: 1,
             analysis_share: 1.0,
@@ -380,8 +381,8 @@ fn a_rejected_vertex_restarts_the_simplex() {
     }
 }
 
-// Neither pivots nor passes that promise too little, nor sparse columns, let the analysis begin
-// before its time.
+// Neither pivots nor passes that promise too little, nor columns far too sparse, let the analysis
+// begin before its time.
 #[test]
 fn a_short_forecast_changes_nothing() {
     let model = Arc::new(PLANTED.banded(12).model);
@@ -957,4 +958,192 @@ fn a_race_cancelled_from_another_thread_ends_cleanly() {
         }
         assert!(cancelled > 0);
     }
+}
+
+// Mean nonzeros per column of about 3, 5, 8 and 12.
+fn ladder() -> [(Arc<model::Model>, i64); 4] {
+    [2, 4, 8, 13].map(|further| {
+        let program = PLANTED.braided(60, further);
+        (Arc::new(program.model), program.optimum)
+    })
+}
+
+fn early(column_nonzeros: u32, sample: u32) -> policy::EarlyStart {
+    policy::EarlyStart {
+        column_nonzeros,
+        sample,
+        ..policy::EarlyStart::default()
+    }
+}
+
+// What a race grants the analysis under each of `forecasts` once the simplex has made some pivots:
+// a share of the forecast.
+fn granted<const N: usize>(
+    model: &Arc<model::Model>,
+    forecasts: [policy::EarlyStart; N],
+) -> [f64; N] {
+    let mut session = session(model, racing(8));
+    let race = race_at(&mut session, 1 << 40);
+    let request = solve::Request::new(solve::Budget::new(solve::Pivots::new(40)));
+    let _ = driver::SolveDriver::drive(&mut session, request, None, &mut fixture::clock()).unwrap();
+    assert!(session.counters().pivots >= 32);
+
+    forecasts.map(|early| race.forecast(&session, early).analysis as f64)
+}
+
+// What the forecast grants grows with the square of the density up to the full one, where it
+// neither jumps nor falls to nothing.
+#[test]
+fn a_forecast_grows_smoothly_with_the_density_of_the_columns() {
+    const FULL: u32 = 8;
+    let mut before = 0.0;
+    for (model, _) in ladder() {
+        let density = model.nonzeros() as f64 / f64::from(model.columns());
+        assert!(density > before, "{density} after {before}");
+        before = density;
+
+        let grants: [f64; 32] = granted(&model, std::array::from_fn(|at| early(at as u32 + 1, 32)));
+        let [whole, .., last] = grants;
+        let [.., full, _] = granted(&model, [early(FULL, 32), early(1, 32)]);
+        let expected = (density / f64::from(FULL)).min(1.0).powi(2);
+        assert!((full / whole - expected).abs() < 1e-6, "{density}: {full}");
+        assert!(last > 0.0);
+
+        for (at, (own, next)) in (1..).zip(grants.iter().zip(grants.iter().skip(1))) {
+            let fall = (f64::from(at) / f64::from(at + 1)).powi(2);
+            assert!(next <= own, "{density}: a rise after {at}");
+            assert!(*next >= fall * own - 2.0, "{density}: a cliff after {at}");
+        }
+    }
+    assert!(before > f64::from(FULL));
+}
+
+#[test]
+fn a_forecast_waits_for_a_sample_of_pivots() {
+    let (model, _) = &ladder()[2];
+
+    let [enough, short] = granted(model, [early(8, 32), early(8, 1 << 20)]);
+    assert!(enough > 0.0);
+    assert_eq!(short, 0.0);
+}
+
+#[test]
+fn a_race_on_any_density_ends_the_same_inline_and_on_a_pool() {
+    let workers = exec::WorkerCount::new(2).unwrap();
+    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers)).unwrap();
+    let policy::RacePolicy::Auto(budget) = forecast(8) else {
+        unreachable!();
+    };
+    let race = policy::RacePolicy::Auto(policy::RaceBudget {
+        early: budget.early.map(|early| policy::EarlyStart {
+            column_nonzeros: 8,
+            ..early
+        }),
+        ..budget
+    });
+    for (model, optimum) in ladder() {
+        let [inline, pooled] = [
+            exec::Execution::Inline,
+            exec::Execution::Pool {
+                pool: pool.clone(),
+                workers,
+            },
+        ]
+        .map(|execution| {
+            let mut session = session(&model, race);
+            session.set_execution(execution);
+            seen(&mut session, u64::MAX)
+        });
+
+        assert!(inline.report.unwrap().barrier_sub_ticks > 0, "{inline:?}");
+        assert!(close(f64::from_bits(inline.optimum.unwrap()), optimum));
+        assert_eq!(inline, pooled);
+    }
+}
+
+// Reading the point leaves the race as it was, and it comes with neither a bound nor an optimum.
+#[test]
+fn a_paused_race_lends_its_interior_point_and_proves_nothing_by_it() {
+    let model = Arc::new(PLANTED.banded(12).model);
+    let whole = seen(&mut session(&model, forecast(1 << 20)), u64::MAX);
+    let total = whole.work.sub_ticks();
+    let mut lent = 0;
+    for part in (1..40).step_by(3) {
+        let [mut read, mut unread] = [(); 2].map(|()| session(&model, forecast(1 << 20)));
+        assert_eq!(read.best_interior_primal(), None);
+        let cut = seen(&mut read, total / 40 * part);
+        assert_eq!(cut, seen(&mut unread, total / 40 * part));
+        if let Some(point) = read.best_interior_primal() {
+            lent += 1;
+            assert_eq!(cut.optimum, None);
+            assert_eq!(point.len(), model.columns() as usize);
+            assert!(point.iter().all(|value| value.is_finite()));
+            assert!(!read.is_optimal());
+            assert!(read.bound_certificate().unwrap().is_none());
+            assert!(read.cutoff_certificate().is_none());
+        }
+        assert_eq!(seen(&mut read, u64::MAX), seen(&mut unread, u64::MAX));
+        assert_eq!(read.best_interior_primal(), None);
+    }
+    assert!(lent > 1, "{lent}");
+
+    let mut moved = (1..40)
+        .map(|part| {
+            let mut session = session(&model, forecast(1 << 20));
+            let _ = seen(&mut session, total / 40 * part);
+            session
+        })
+        .find(|session| session.best_interior_primal().is_some())
+        .unwrap();
+    tighten(&mut moved);
+    assert_eq!(moved.best_interior_primal(), None);
+}
+
+// Solves under `cutoff` for at most `stop` sub-ticks; the bound of a cutoff, or the optimum.
+fn under(
+    session: &mut session::Session,
+    cutoff: Option<i64>,
+    stop: u64,
+) -> Option<Result<f64, bound::Safe>> {
+    let mut clock = fixture::clock();
+    let mut frame = clock.push_stop_frame_sub_ticks(stop);
+    match session
+        .solve_with_clock(request().with_cutoff(cutoff), None, frame.clock_mut())
+        .unwrap()
+    {
+        solve::Outcome::Optimal(view) => Some(Ok(view.objective().unwrap())),
+        solve::Outcome::Cutoff(bound) => Some(Err(bound)),
+        solve::Outcome::Unsolved(_) => None,
+        other @ solve::Outcome::Infeasible(_) => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_cutoff_leaves_the_race_alone_unless_the_simplex_proves_it() {
+    let program = PLANTED.banded(12);
+    let model = Arc::new(program.model);
+    let mut plain = session(&model, racing(8));
+    let without = seen(&mut plain, u64::MAX);
+    let mut kept = session(&model, racing(8));
+    let value = under(&mut kept, Some(i64::MAX / 4), u64::MAX)
+        .unwrap()
+        .unwrap();
+    assert!(close(value, program.optimum));
+    assert_eq!(kept.race_report(), without.report);
+    assert!(matches!(
+        kept.race_report().unwrap().finish,
+        Some((race::Arm::Barrier, _))
+    ));
+
+    // Whichever arm ends first, a cutoff is reported only with an exact bound past it.
+    let below = program.optimum - 1_000;
+    let mut cut = session(&model, racing(1 << 20));
+    let proof = under(&mut cut, Some(below), u64::MAX).unwrap().unwrap_err();
+    assert!(proof.exceeds(below), "{proof:?}");
+    let mut alone = session(&model, policy::RacePolicy::Off);
+    let _ = under(&mut alone, Some(below), u64::MAX);
+    assert_eq!(
+        cut.cutoff_certificate().is_some(),
+        alone.cutoff_certificate().is_some()
+    );
 }

@@ -195,6 +195,11 @@ impl Stepper {
         })
     }
 
+    /// The last iterate close enough to the rows to steer by, one value per column.
+    pub(crate) fn best_interior_primal(&self) -> Option<&[f64]> {
+        self.trajectory.steering()
+    }
+
     /// Ends the solve on the best pair met, for a caller that will not go on.
     pub(super) fn expire(
         &self,

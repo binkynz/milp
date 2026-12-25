@@ -46,6 +46,9 @@ const SHIFTS: kkt::Shifts = kkt::Shifts {
 const SURPLUS: f64 = 1e-2;
 const WORTHWHILE: f64 = 0.5;
 
+// Relative primal residual below which an iterate is worth steering by.
+const STEERING: f64 = 1e-2;
+
 /// Fall in complementarity that tells a vanishing quantity from a lasting one.
 pub(super) const SPAN: f64 = 100.0;
 
@@ -143,6 +146,8 @@ pub(super) struct Trajectory {
     shifts: kkt::Shifts,
     lifts: u32,
     best: Best,
+    // Primal of the last iterate within `STEERING`.
+    steering: Option<Vec<f64>>,
     trail: Trail,
     iteration: u32,
 }
@@ -164,6 +169,7 @@ impl Trajectory {
                 earlier: first.clone(),
                 score: f64::INFINITY,
             },
+            steering: None,
             trail: Trail {
                 far: first.clone(),
                 near: first,
@@ -175,6 +181,11 @@ impl Trajectory {
 
     pub(super) fn iterations(&self) -> u32 {
         self.iteration
+    }
+
+    /// Primal of the last iterate that nearly satisfied the rows, if any has.
+    pub(super) fn steering(&self) -> Option<&[f64]> {
+        self.steering.as_deref()
     }
 
     /// The best pair met so far. Once the tolerance is met, whatever stops the trajectory leaves
@@ -206,7 +217,7 @@ impl Trajectory {
         } else {
             let residual = self.point.residual(form)?;
             self.trail.pass(form, &self.point, residual.product)?;
-            let judged = (&self.trail, &mut self.best);
+            let judged = (&self.trail, &mut self.best, &mut self.steering);
             match judge(problem, form, &self.point, limits.tolerance, judged)? {
                 Verdict::Continue => {}
                 Verdict::Stop(end) => return Ok(finish(self, end)),
@@ -273,7 +284,7 @@ fn judge(
     form: &form::Form,
     point: &point::Point,
     tolerance: f64,
-    (trail, best): (&Trail, &mut Best),
+    (trail, best, steering): (&Trail, &mut Best, &mut Option<Vec<f64>>),
 ) -> Result<Verdict, session::InvariantError> {
     let mut pair = form.recover(point.primal(), &point.y, point.tau)?;
     if !pair.x.iter().all(|v| v.is_finite()) || !pair.y.iter().all(|v| v.is_finite()) {
@@ -286,6 +297,9 @@ fn judge(
     let score = kernel::max_norm(kernel::max_norm(quality.primal, quality.dual), quality.gap);
     if !score.is_finite() {
         return Ok(Verdict::Stop(End::Numerical));
+    }
+    if quality.primal < STEERING {
+        *steering = Some(pair.x.clone());
     }
     let before = best.score;
     if score < before {

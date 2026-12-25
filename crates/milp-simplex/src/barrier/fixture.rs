@@ -132,17 +132,28 @@ pub(crate) struct Planted {
 
 impl Planted {
     pub(crate) fn program(self) -> Program {
-        self.covering(|rng, _| rng.gen_range(0..self.rows))
+        self.covering(2, |rng, _| rng.gen_range(0..self.rows))
     }
 
     /// The same kind of program with each column inside `width` neighbouring rows, so that its
     /// normal equations hardly fill.
     pub(crate) fn banded(self, width: usize) -> Program {
-        self.covering(|rng, column| (column + rng.gen_range(0..width)) % self.rows)
+        self.braided(width, 2)
     }
 
-    // `cover` picks the further rows of a column.
-    fn covering(self, cover: impl Fn(&mut rand_chacha::ChaCha8Rng, usize) -> usize) -> Program {
+    /// Like [`Planted::banded`] with up to `further` rows per column besides its own.
+    pub(crate) fn braided(self, width: usize, further: usize) -> Program {
+        self.covering(further, |rng, column| {
+            (column + rng.gen_range(0..width)) % self.rows
+        })
+    }
+
+    // `cover` picks the `further` rows of a column.
+    fn covering(
+        self,
+        further: usize,
+        cover: impl Fn(&mut rand_chacha::ChaCha8Rng, usize) -> usize,
+    ) -> Program {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(self.seed);
         let mut lines: Vec<Vec<(usize, i64)>> = vec![Vec::new(); self.rows];
         let mut sides = Vec::new();
@@ -152,7 +163,7 @@ impl Planted {
         for column in 0..self.columns + self.dense {
             let covered: Vec<usize> = if column < self.columns {
                 let mut covered: Vec<usize> = vec![column % self.rows];
-                covered.extend((0..2).map(|_| cover(&mut rng, column)));
+                covered.extend((0..further).map(|_| cover(&mut rng, column)));
                 covered.sort_unstable();
                 covered.dedup();
                 covered
