@@ -70,6 +70,7 @@ pub(super) fn fill_optimal_candidates(
         &spec.ctx.problems.structure,
         &worker.policies.inference_scores,
         worker.policies.inference_max,
+        &mut worker.scratch.struct_links,
         &mut worker.runtime.clock,
     );
 }

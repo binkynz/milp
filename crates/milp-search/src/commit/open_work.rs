@@ -304,17 +304,11 @@ mod tests {
     }
 
     fn paused_task(worker: u16, node: store::StoredNode) -> epoch::PausedNodeRecord {
-        epoch::PausedNodeRecord {
-            task: store::PausedTask::new(
-                clock::WorkerId::new(worker),
-                node.id,
-                node.bound.lower.clone(),
-                node.tree.depth,
-                0,
-                store::PausedTaskKind::NodeLp,
-            ),
+        epoch::PausedNodeRecord::from_node(
+            clock::WorkerId::new(worker),
             node,
-        }
+            store::PausedTaskKind::NodeLp,
+        )
     }
 
     type Bounds = &'static [Option<i64>];

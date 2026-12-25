@@ -33,6 +33,34 @@ fn push_found(
     );
 }
 
+/// Epoch work left to a batch that started at `batch_start` on `clock`, `None` when unlimited.
+fn remaining_batch_sub_ticks(
+    view: &super::EpochSharedView,
+    clock: &clock::DetClock,
+    batch_start: u64,
+) -> Option<u64> {
+    let spent = clock.spent_sub_ticks().saturating_sub(batch_start);
+    view.clock_ctx
+        .remaining_work_sub_ticks
+        .map(|remaining| remaining.saturating_sub(spent))
+}
+
+/// Drops worker-local clauses valid on no lineage of `queued` or `extra`.
+fn retain_open_lineages(
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
+    queued: &[store::StoredNode],
+    extra: Option<&store::StoredNode>,
+) {
+    let lineages: Vec<&space::node::Lineage> = queued
+        .iter()
+        .chain(extra)
+        .map(|node| &node.tree.lineage)
+        .collect();
+    slot.local_clauses
+        .retain_for_open_lineages(view.ctx.objective.active_level, &lineages);
+}
+
 /// Computes a unique non-zero `u32` epoch generation for `(epoch_index, worker_index)`,
 /// failing loudly instead of saturating and aliasing node IDs.
 pub(super) fn compute_epoch_gen(
@@ -114,14 +142,7 @@ pub(crate) fn execute_worker_assignment(
                     if slot.local_clauses.has_local_clauses()
                         && (prev_node_id.is_none() || node.tree.parent != prev_node_id)
                     {
-                        let mut lineages: Vec<&space::node::Lineage> =
-                            Vec::with_capacity(local_queue.len().saturating_add(1));
-                        lineages.push(&node.tree.lineage);
-                        for queued in &local_queue {
-                            lineages.push(&queued.tree.lineage);
-                        }
-                        slot.local_clauses
-                            .retain_for_open_lineages(view.ctx.objective.active_level, &lineages);
+                        retain_open_lineages(slot, view, &local_queue, Some(&node));
                     }
                     prev_node_id = Some(node.id);
                     let cuts_on_node = view.mip_policy.cuts.enabled.is_on()
@@ -172,28 +193,15 @@ pub(crate) fn execute_worker_assignment(
                     } else {
                         policy::Switch::Off
                     };
-                    let node_stop_rem = view.clock_ctx.remaining_work_sub_ticks.map(|r| {
-                        r.saturating_sub(
-                            slot.state
-                                .runtime
-                                .clock
-                                .spent_sub_ticks()
-                                .saturating_sub(batch_start),
-                        )
-                    });
+                    let node_stop_rem =
+                        remaining_batch_sub_ticks(view, &slot.state.runtime.clock, batch_start);
                     if node_stop_rem == Some(0) {
                         if first_node_in_batch {
-                            paused_task = Some(epoch::PausedNodeRecord {
-                                task: store::PausedTask::new(
-                                    worker_id,
-                                    node.id,
-                                    node.bound.lower.clone(),
-                                    node.tree.depth,
-                                    node.tree.generation,
-                                    store::PausedTaskKind::NodeLp,
-                                ),
+                            paused_task = Some(epoch::PausedNodeRecord::from_node(
+                                worker_id,
                                 node,
-                            });
+                                store::PausedTaskKind::NodeLp,
+                            ));
                         } else {
                             local_queue.push(node);
                         }
@@ -223,17 +231,11 @@ pub(crate) fn execute_worker_assignment(
                             Ok(res) => res,
                             Err(branch::BranchError::Stopped { .. }) => {
                                 if first_node_in_batch {
-                                    paused_task = Some(epoch::PausedNodeRecord {
-                                        task: store::PausedTask::new(
-                                            worker_id,
-                                            node.id,
-                                            node.bound.lower.clone(),
-                                            node.tree.depth,
-                                            node.tree.generation,
-                                            store::PausedTaskKind::NodeLp,
-                                        ),
+                                    paused_task = Some(epoch::PausedNodeRecord::from_node(
+                                        worker_id,
                                         node,
-                                    });
+                                        store::PausedTaskKind::NodeLp,
+                                    ));
                                 } else {
                                     local_queue.push(node);
                                 }
@@ -403,22 +405,13 @@ pub(crate) fn execute_worker_assignment(
                         } else {
                             tree_heur_ctx::LiveLpAccess::Detached
                         };
-                        let live_stop_cap = view.clock_ctx.remaining_work_sub_ticks.map(|r| {
-                            r.saturating_sub(
-                                slot.state
-                                    .runtime
-                                    .clock
-                                    .spent_sub_ticks()
-                                    .saturating_sub(batch_start),
-                            )
-                        });
-                        let local_boxes = gating::assignment_needs_local_boxes(view, assignment)
-                            .then(|| {
-                                let boxes =
-                                    tree_heur_ctx::build_node_local_boxes(slot, view, &node);
-                                tree_heur_ctx::record_box_build(slot, view, &node);
-                                boxes
-                            });
+                        let live_stop_cap =
+                            remaining_batch_sub_ticks(view, &slot.state.runtime.clock, batch_start);
+                        let needs_boxes = gating::assignment_needs_local_boxes(view, assignment);
+                        let mut boxes = std::mem::take(&mut slot.node_boxes_scratch);
+                        if needs_boxes {
+                            tree_heur_ctx::fill_node_local_boxes(slot, view, &node, &mut boxes);
+                        }
                         let out = tree_heur::dispatch_worker_tree_heur(
                             slot,
                             view,
@@ -426,12 +419,13 @@ pub(crate) fn execute_worker_assignment(
                             tree_heur_ctx::TreeNodeHeurContext {
                                 node_primals: last_primals.as_deref(),
                                 node_lower_bound: node.bound.lower.as_ref(),
-                                local_boxes: local_boxes.as_deref(),
+                                local_boxes: needs_boxes.then_some(boxes.as_slice()),
                                 live_lp,
                                 stop_sub_ticks: live_stop_cap,
                             },
                             cancel,
                         )?;
+                        slot.node_boxes_scratch = boxes;
                         heur_delta.merge(&out.heur_delta);
                         if !out.candidates.is_empty() {
                             found_candidate = true;
@@ -447,15 +441,8 @@ pub(crate) fn execute_worker_assignment(
                         && !cert_pol.emit_vipr_certificate
                         && let Some(ref node_primals) = last_primals
                     {
-                        let live_stop_cap = view.clock_ctx.remaining_work_sub_ticks.map(|r| {
-                            r.saturating_sub(
-                                slot.state
-                                    .runtime
-                                    .clock
-                                    .spent_sub_ticks()
-                                    .saturating_sub(batch_start),
-                            )
-                        });
+                        let live_stop_cap =
+                            remaining_batch_sub_ticks(view, &slot.state.runtime.clock, batch_start);
                         let live_out = live_dive::maybe_run_live_node_dive(
                             slot,
                             view,
@@ -511,33 +498,16 @@ pub(crate) fn execute_worker_assignment(
                             .spent_sub_ticks()
                             .saturating_sub(batch_start)
                             >= batch_work_cap
-                        || view.clock_ctx.remaining_work_sub_ticks.is_some_and(|rem| {
-                            slot.state
-                                .runtime
-                                .clock
-                                .spent_sub_ticks()
-                                .saturating_sub(batch_start)
-                                >= rem
-                        })
+                        || remaining_batch_sub_ticks(view, &slot.state.runtime.clock, batch_start)
+                            == Some(0)
                         || clock::CancelToken::any_cancelled(cancel)
                     {
                         break;
                     }
                 }
                 if slot.local_clauses.has_local_clauses() {
-                    let mut lineages: Vec<&space::node::Lineage> = Vec::with_capacity(
-                        local_queue
-                            .len()
-                            .saturating_add(usize::from(paused_task.is_some())),
-                    );
-                    for queued in &local_queue {
-                        lineages.push(&queued.tree.lineage);
-                    }
-                    if let Some(ref paused) = paused_task {
-                        lineages.push(&paused.node.tree.lineage);
-                    }
-                    slot.local_clauses
-                        .retain_for_open_lineages(view.ctx.objective.active_level, &lineages);
+                    let paused = paused_task.as_ref().map(|paused| &paused.node);
+                    retain_open_lineages(slot, view, &local_queue, paused);
                 }
                 spawned.extend(local_queue.into_iter().rev());
             }
@@ -547,8 +517,7 @@ pub(crate) fn execute_worker_assignment(
                 .clock_ctx
                 .metrics
                 .phase_sub_ticks(metrics::Phase::NodeLp)
-                .checked_div(view.bounds.nodes_explored.max(1))
-                .unwrap_or(0);
+                / view.bounds.nodes_explored.max(1);
             let fallback_lp_hint = if avg_node_lp > 0 {
                 avg_node_lp
             } else {

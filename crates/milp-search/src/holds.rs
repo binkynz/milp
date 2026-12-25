@@ -311,7 +311,7 @@ impl LexWorkingClone {
     /// the persistent working formulation when `lex_policy.persistent_working_clone` is enabled,
     /// or rebuilds cleanly from `base_problem`.
     ///
-    /// Returns `Ok(true)` when consistent or `Ok(false)` if holds/fixings prove infeasibility.
+    /// The working formulation changes only when the result is consistent.
     pub(crate) fn tighten_holds_with_fixings(
         &mut self,
         holds: &[(problem::objective::LevelId, number::Rational)],
@@ -319,7 +319,7 @@ impl LexWorkingClone {
         active_level: problem::objective::LevelId,
         lex_policy: &policy::LexHoldPolicy,
         clock: &mut clock::DetClock,
-    ) -> Result<bool, search::SearchError> {
+    ) -> Result<holds_apply::HoldStatus, search::SearchError> {
         let source = if lex_policy.persistent_working_clone.is_on() {
             &self.current_problem
         } else {
@@ -334,9 +334,12 @@ impl LexWorkingClone {
         )? {
             holds_apply::HoldApplyOutcome::Applied(rebuilt) => {
                 self.current_problem = *rebuilt;
-                Ok(true)
+                Ok(holds_apply::HoldStatus::Consistent)
             }
-            holds_apply::HoldApplyOutcome::Infeasible => Ok(false),
+            holds_apply::HoldApplyOutcome::Infeasible => Ok(holds_apply::HoldStatus::Infeasible),
+            holds_apply::HoldApplyOutcome::Unrepresentable => {
+                Ok(holds_apply::HoldStatus::Unrepresentable)
+            }
         }
     }
 

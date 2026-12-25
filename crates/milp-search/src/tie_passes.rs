@@ -9,7 +9,7 @@ use milp_model::kernel::metrics;
 use milp_model::policy;
 
 use crate as search;
-use crate::{coordinator, holds};
+use crate::{coordinator, holds, holds_apply};
 
 /// Context passed into [`resolve_optimal_face_ties`].
 pub(crate) struct TiePassRequest<'a> {
@@ -88,8 +88,12 @@ pub(crate) fn resolve_optimal_face_ties(
     req.cumulative_stats.merge(tie_delta.stats());
     req.metrics_acc
         .record_phase(metrics::Phase::RestartLexHandoff, tie_delta.sub_ticks());
-    if !applied {
-        return Ok((working_face, None));
+    match applied {
+        holds_apply::HoldStatus::Consistent => {}
+        holds_apply::HoldStatus::Infeasible => return Ok((working_face, None)),
+        holds_apply::HoldStatus::Unrepresentable => {
+            return Ok((working_face, Some(clock::StopReason::Fault)));
+        }
     }
     let mut face_problem = held_prob_clone.current_problem;
     let mut best_rank = working_rank;

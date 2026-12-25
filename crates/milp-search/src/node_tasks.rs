@@ -189,6 +189,8 @@ pub(crate) struct WorkerSlot {
     pub(crate) cursors: snapshot::WorkerSyncCursors,
     pub(crate) heur_runtime: snapshot::WorkerHeurRuntime,
     cut_sync_scratch: cut_sync::CutSyncScratch,
+    /// Reused buffer of [`tree_heur_ctx::fill_node_local_boxes`].
+    node_boxes_scratch: Vec<trail::ColBox>,
 }
 
 impl WorkerSlot {
@@ -215,9 +217,7 @@ impl WorkerSlot {
         heur_suite.set_lowered_model(Some(Arc::clone(&lowered)));
         heur_suite.set_warm_basis(warm_basis.cloned());
         let local_clauses = conflict::ConflictStore::from_policy(&mip_policy.kernel);
-        let local_pool = pool::CutPool::with_capacity(
-            usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
-        );
+        let local_pool = pool::CutPool::with_capacity(mip_policy.cuts.pool_capacity.as_usize());
 
         Ok(Self {
             worker_id,
@@ -230,6 +230,7 @@ impl WorkerSlot {
             cursors: snapshot::WorkerSyncCursors::default(),
             heur_runtime: snapshot::WorkerHeurRuntime::default(),
             cut_sync_scratch: cut_sync::CutSyncScratch::default(),
+            node_boxes_scratch: Vec::new(),
         })
     }
 }

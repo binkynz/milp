@@ -569,6 +569,7 @@ fn worker_records_child_lp_pseudocost_observation_and_inference_gains() {
         &ctx.problems.structure,
         &w.policies.inference_scores,
         w.policies.inference_max,
+        &mut Vec::new(),
         &mut w.runtime.clock,
     );
     let scan_after = w.runtime.clock.family_count(clock::CounterFamily::Scan);

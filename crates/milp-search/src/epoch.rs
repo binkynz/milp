@@ -265,6 +265,27 @@ pub(crate) struct PausedNodeRecord {
     pub(crate) node: store::StoredNode,
 }
 
+impl PausedNodeRecord {
+    /// Pauses `node` in `kind`, checkpointing its current bound, depth and generation.
+    pub(crate) fn from_node(
+        worker_id: clock::WorkerId,
+        node: store::StoredNode,
+        kind: store::PausedTaskKind,
+    ) -> Self {
+        Self {
+            task: store::PausedTask::new(
+                worker_id,
+                node.id,
+                node.bound.lower.clone(),
+                node.tree.depth,
+                node.tree.generation,
+                kind,
+            ),
+            node,
+        }
+    }
+}
+
 /// Selects whether an epoch heuristic slot runs one periodic rule or the one-shot deferred root pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TreeHeurMode {

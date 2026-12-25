@@ -128,6 +128,7 @@ struct WorkerScratch {
     incoming_global: Vec<(column::Id, domain::Side, i64)>,
     rc_fixings: Vec<reduced_costs::GlobalFixing>,
     candidates: Vec<branch::BranchCandidate>,
+    struct_links: Vec<usize>,
     live_dive_choices: Vec<live_dive::LiveDiveChoice>,
     live_dive_decisions: Vec<(column::Id, domain::Side, i64)>,
 }

@@ -203,7 +203,7 @@ pub(crate) fn apply_root_restart(
     coord.snapshots.last_rens_frac_snapshot_rev = 0;
     coord.restart.fixings_at_restart = 0;
     coord.tables.cuts.table = Arc::new(pool::CutPool::with_capacity(
-        usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
+        mip_policy.cuts.pool_capacity.as_usize(),
     ));
 
     run_restarted_root(

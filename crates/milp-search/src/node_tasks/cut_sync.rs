@@ -7,7 +7,7 @@ use std::sync::Arc;
 #[cfg(feature = "vipr")]
 use milp_cert::{self as cert, leaf as cert_leaf, stitch};
 use milp_core::problem::column;
-use milp_core::{clock, domain, row_origin, util};
+use milp_core::{clock, domain, invariant, row_origin, util};
 use milp_cuts::pool;
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session};
@@ -64,9 +64,7 @@ pub(super) fn sync_worker_pool_cuts_for_node(
         .linear_row_map
         .len()
         .saturating_add(slot.lowered.card_row_map.len());
-    let policy_pool_cap = usize::try_from(view.mip_policy.cuts.pool_capacity.get())
-        .unwrap_or(4_096)
-        .max(1);
+    let policy_pool_cap = view.mip_policy.cuts.pool_capacity.as_usize();
     let base_cut_cap = base_rows.div_ceil(2).max(32).min(policy_pool_cap);
     let Some(pool_ref) = view.tables.pool.table.as_deref() else {
         return Ok(());
@@ -121,7 +119,9 @@ pub(super) fn sync_worker_pool_cuts_for_node(
         && let Some(ref bas) = node.payload.basis
     {
         usize::try_from(bas.snapshot.rows())
-            .unwrap_or(0)
+            .map_err(|_| search::SearchError::Invariant {
+                detail: invariant::Error::new(&"node_tasks::cut_sync::basis_rows_overflow"),
+            })?
             .saturating_sub(base_rows)
     } else {
         slot.state.relaxation.lp.dynamic_cut_count()

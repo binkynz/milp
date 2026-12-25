@@ -375,15 +375,11 @@ mod tests {
                 trail::BoxOrigin::Exact,
             ));
         }
-        let task = store::PausedTask::new(
+        epoch::PausedNodeRecord::from_node(
             clock::WorkerId::MAIN,
-            id,
-            node.bound.lower.clone(),
-            0,
-            0,
+            node,
             store::PausedTaskKind::NodeLp,
-        );
-        epoch::PausedNodeRecord { task, node }
+        )
     }
 
     #[test]

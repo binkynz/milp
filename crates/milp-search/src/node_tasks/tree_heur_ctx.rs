@@ -24,48 +24,42 @@ pub(super) struct TreeNodeHeurContext<'a> {
     pub(super) stop_sub_ticks: Option<u64>,
 }
 
-pub(super) fn build_node_local_boxes(
-    slot: &super::WorkerSlot,
-    view: &super::EpochSharedView,
-    node: &store::StoredNode,
-) -> Vec<trail::ColBox> {
-    dense_node_boxes(
-        slot.state.relaxation.trail.kernel(),
-        &view.bounds.global_fixings,
-        &node.payload.deltas,
-    )
-}
-
-pub(super) fn dense_node_boxes(
-    kernel_trail: &trail::Trail,
-    global_fixings: &[reduced_costs::GlobalFixing],
-    deltas: &[branch::trail::PendingBoundDelta],
-) -> Vec<trail::ColBox> {
-    let mut boxes = kernel_trail.boxes().to_vec();
-    for gf in global_fixings {
-        snapshot::tighten_box(&mut boxes, gf.column, gf.side, gf.value);
-    }
-    for d in deltas {
-        snapshot::tighten_box(&mut boxes, d.column, d.side, d.value);
-    }
-
-    boxes
-}
-
-/// Charges [`build_node_local_boxes`]: one Scan op per column, global fixing and node delta.
-pub(super) fn record_box_build(
+/// Fills `boxes` with the dense boxes of `node`, charging one Scan op per column, global fixing
+/// and node delta.
+pub(super) fn fill_node_local_boxes(
     slot: &mut super::WorkerSlot,
     view: &super::EpochSharedView,
     node: &store::StoredNode,
+    boxes: &mut Vec<trail::ColBox>,
 ) {
+    let kernel_trail = slot.state.relaxation.trail.kernel();
+    let global_fixings = &view.bounds.global_fixings;
+    let deltas = &node.payload.deltas;
+    fill_dense_node_boxes(kernel_trail, global_fixings, deltas, boxes);
     let ops = slot
         .state
         .relaxation
         .trail
         .num_cols()
-        .saturating_add(view.bounds.global_fixings.len())
-        .saturating_add(node.payload.deltas.len());
+        .saturating_add(global_fixings.len())
+        .saturating_add(deltas.len());
     slot.state.runtime.clock.record_scan(ops);
+}
+
+pub(super) fn fill_dense_node_boxes(
+    kernel_trail: &trail::Trail,
+    global_fixings: &[reduced_costs::GlobalFixing],
+    deltas: &[branch::trail::PendingBoundDelta],
+    boxes: &mut Vec<trail::ColBox>,
+) {
+    boxes.clear();
+    boxes.extend_from_slice(kernel_trail.boxes());
+    for gf in global_fixings {
+        snapshot::tighten_box(boxes, gf.column, gf.side, gf.value);
+    }
+    for d in deltas {
+        snapshot::tighten_box(boxes, d.column, d.side, d.value);
+    }
 }
 
 pub(super) fn resolve_tree_heur_relaxation(

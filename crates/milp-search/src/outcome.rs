@@ -58,7 +58,8 @@ pub enum SolveStatus {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HoldState {
-    /// No hold installed (single-level problem or level did not settle cleanly).
+    /// No hold installed (single-level problem, level did not settle cleanly, or no row can
+    /// express its exact hold).
     None,
     /// Exact or tolerance hold lowered onto downstream levels in `LexWorkingClone`.
     Enforced {

@@ -316,7 +316,7 @@ pub(super) fn build_or_reuse_level_ctx(
             &mut input.clone_state,
             &built_ctx.problems.postsolve,
             cert_pol,
-            usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
+            mip_policy.cuts.pool_capacity.as_usize(),
             &mut *pre_clk,
         );
         let sd = pre_clk.take_delta();

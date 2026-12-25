@@ -12,6 +12,30 @@ mod sweep;
 use crate as search;
 use crate::branch::reduced_costs;
 
+/// Whether settled holds and face fixings could be installed on a working formulation.
+///
+/// Ordered by precedence: a proof of infeasibility outranks a hold no row can express.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[must_use]
+pub(crate) enum HoldStatus {
+    /// Every hold and fixing is installed exactly.
+    Consistent,
+    /// Some hold's exact row passes the core side or coefficient limit; nothing was installed.
+    Unrepresentable,
+    /// Holds and fixings proved the formulation infeasible.
+    Infeasible,
+}
+
+impl HoldStatus {
+    const fn from_consistent(consistent: bool) -> Self {
+        if consistent {
+            Self::Consistent
+        } else {
+            Self::Infeasible
+        }
+    }
+}
+
 /// Outcome of lowering lexicographic holds and optimal-face domain fixings onto a formulation.
 #[derive(Clone, Debug)]
 pub(crate) enum HoldApplyOutcome {
@@ -19,6 +43,8 @@ pub(crate) enum HoldApplyOutcome {
     Applied(Box<problem::Problem>),
     /// Applied holds and fixings proved the formulation infeasible by domain or activity check.
     Infeasible,
+    /// A hold's exact row passes the core side or coefficient limit.
+    Unrepresentable,
 }
 
 /// Inputs required to extract sound domain fixings valid across the settled optimal face of a level.
@@ -88,8 +114,10 @@ pub(crate) fn apply_exact_holds_and_face_fixings(
         .collect();
 
     for &(lvl_id, ref limit) in holds {
-        if !lower_hold::lower_single_hold(source, &mut cols, &mut constraints, lvl_id, limit)? {
-            return Ok(HoldApplyOutcome::Infeasible);
+        match lower_hold::lower_single_hold(source, &mut cols, &mut constraints, lvl_id, limit)? {
+            HoldStatus::Consistent => {}
+            HoldStatus::Infeasible => return Ok(HoldApplyOutcome::Infeasible),
+            HoldStatus::Unrepresentable => return Ok(HoldApplyOutcome::Unrepresentable),
         }
     }
 
@@ -184,20 +212,29 @@ mod tests {
         assert_eq!(lin.range(), domain::Range::AtMost(1));
     }
 
-    // A continuous hold whose reduced side passes the row-side limit is refused, as an integer
-    // hold is, instead of building a row the problem cannot hold; at the limit it is kept.
+    // A hold whose reduced side passes the row-side limit is reported unrepresentable, for
+    // continuous and integer terms alike, instead of building a row the problem cannot hold; at
+    // the limit it is kept.
     #[test]
-    fn refuses_a_fractional_hold_past_the_row_side_limit() {
+    fn reports_a_hold_past_the_row_side_limit_as_unrepresentable() {
         let limit = i128::from(domain::Bounds::LIMIT);
-        for (numerator, kept) in [
-            (limit, true),
-            (3 * limit, true),
-            (3 * (limit + 1), false),
-            (limit << 8, false),
+        let continuous = problem::column::Integrality::Continuous;
+        let integer = problem::column::Integrality::Integer;
+        for (kind, numerator, kept) in [
+            (continuous, limit, true),
+            (continuous, 3 * limit, true),
+            (continuous, 3 * (limit + 1), false),
+            (continuous, limit << 8, false),
+            (integer, 6 * limit, true),
+            (integer, 6 * (limit + 1), false),
         ] {
             let mut mb = builder::Builder::new();
-            let x0 = mb.add_continuous(0, domain::Bounds::LIMIT).unwrap();
-            let x1 = mb.add_continuous(0, domain::Bounds::LIMIT).unwrap();
+            let mut add = || match kind {
+                problem::column::Integrality::Integer => mb.add_integer(0, domain::Bounds::LIMIT),
+                _ => mb.add_continuous(0, domain::Bounds::LIMIT),
+            };
+            let x0 = add().unwrap();
+            let x1 = add().unwrap();
             let obj = mb.objective(vec![(x0, 3), (x1, 6)]).unwrap();
             let _ = mb
                 .level(objective::Level::new(
@@ -234,9 +271,12 @@ mod tests {
                 &[],
                 objective::LevelId::new(1),
                 &mut clk,
-            );
+            )
+            .expect("hold lowering succeeds");
 
-            assert_eq!(out.is_ok(), kept, "numerator {numerator}");
+            let applied = matches!(out, super::HoldApplyOutcome::Applied(_));
+            let refused = matches!(out, super::HoldApplyOutcome::Unrepresentable);
+            assert_eq!((applied, refused), (kept, !kept), "{kind:?} {numerator}");
         }
     }
 

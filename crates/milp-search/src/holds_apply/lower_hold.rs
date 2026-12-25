@@ -1,4 +1,7 @@
 //! Single-level exact hold lowering, attached-row elision, and GCD coefficient scaling.
+//!
+//! A hold whose reduced row passes the core side or coefficient limit has no exact row: lowering
+//! reports [`super::HoldStatus::Unrepresentable`] rather than rounding it.
 
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
@@ -14,12 +17,12 @@ pub(super) fn lower_single_hold(
     constraints: &mut Vec<Option<problem::constraint::Constraint>>,
     lvl_id: problem::objective::LevelId,
     limit: &number::Rational,
-) -> Result<bool, search::SearchError> {
+) -> Result<super::HoldStatus, search::SearchError> {
     let Some(listed) = source.objectives().level(lvl_id) else {
-        return Ok(true);
+        return Ok(super::HoldStatus::Consistent);
     };
     let Some(obj) = source.objectives().objective(listed.objective()) else {
-        return Ok(true);
+        return Ok(super::HoldStatus::Consistent);
     };
 
     let mut rhs_rat = limit.to_big_rational()
@@ -39,7 +42,7 @@ pub(super) fn lower_single_hold(
 
     if unfixed_terms.is_empty() {
         clear_level_rows(constraints, lvl_id);
-        return Ok(!rhs_rat.is_negative());
+        return Ok(super::HoldStatus::from_consistent(!rhs_rat.is_negative()));
     }
 
     let all_integer = unfixed_terms.iter().all(|&(c, _)| {
@@ -47,10 +50,13 @@ pub(super) fn lower_single_hold(
             .is_some_and(|col| col.integrality() == problem::column::Integrality::Integer)
     });
 
-    let (scaled_terms, rhs_i64) = if all_integer {
-        simplify_integer_hold_row(&unfixed_terms, &rhs_rat)?
+    let lowered = if all_integer {
+        simplify_integer_hold_row(&unfixed_terms, &rhs_rat)
     } else {
-        scale_fractional_hold_row(&unfixed_terms, &rhs_rat)?
+        scale_fractional_hold_row(&unfixed_terms, &rhs_rat)
+    };
+    let Some((scaled_terms, rhs_i64)) = lowered else {
+        return Ok(super::HoldStatus::Unrepresentable);
     };
 
     if scaled_terms.len() == 1
@@ -76,17 +82,18 @@ pub(super) fn lower_single_hold(
             && let Some(col_mut) = cols.get_mut(col_id.slot())
         {
             clear_level_rows(constraints, lvl_id);
-            return face_fixings::tighten_column_side(col_mut, side, bound_i64);
+            return face_fixings::tighten_column_side(col_mut, side, bound_i64)
+                .map(super::HoldStatus::from_consistent);
         }
     }
 
     if update_existing_level_row(constraints, lvl_id, &scaled_terms, rhs_i64) {
-        return Ok(true);
+        return Ok(super::HoldStatus::Consistent);
     }
     if let Some(attached_id) = listed.row()
         && try_elide_attached_row(cols, constraints, attached_id, &scaled_terms, rhs_i64)
     {
-        return Ok(true);
+        return Ok(super::HoldStatus::Consistent);
     }
 
     let lin =
@@ -96,7 +103,7 @@ pub(super) fn lower_single_hold(
         problem::constraint::Origin::Level(lvl_id),
     )));
 
-    Ok(true)
+    Ok(super::HoldStatus::Consistent)
 }
 
 /// Integer bound on `x` implied by `coeff * x <= rhs`: an upper bound when `coeff > 0`, a lower
@@ -281,81 +288,52 @@ fn proportional_positive_ratio(
     ratio
 }
 
+/// Reduced integer row equivalent to `terms <= rhs_rat` over integer columns, or `None` past the
+/// core side or coefficient limit.
 fn simplify_integer_hold_row(
     terms: &[(problem::column::Id, i64)],
     rhs_rat: &num_rational::BigRational,
-) -> Result<(Vec<(problem::column::Id, i64)>, i64), search::SearchError> {
-    let rhs_floor = floor_big_rational(rhs_rat);
+) -> Option<(Vec<(problem::column::Id, i64)>, i64)> {
     let g = gcd_coeffs_bigint(terms);
-    let div_rhs = if g > num_bigint::BigInt::from(1_i64) {
-        bigint_math::floor_div(&rhs_floor, &g)
-    } else {
-        rhs_floor
-    };
-    let div_terms: Option<Vec<(problem::column::Id, i64)>> = terms
-        .iter()
-        .map(|&(c, a)| {
-            let scaled = num_bigint::BigInt::from(a) / &g;
-            i64::try_from(&scaled)
-                .ok()
-                .filter(|&v| domain::Coefficient::admits(i128::from(v)))
-                .map(|v| (c, v))
-        })
-        .collect();
-    if let (Some(st), Ok(rhs_i64)) = (div_terms, i64::try_from(&div_rhs))
-        && domain::Bounds::admits(i128::from(rhs_i64))
-    {
-        return Ok((st, rhs_i64));
-    }
+    let rhs = row_side(&bigint_math::floor_div(&floor_big_rational(rhs_rat), &g))?;
+    let one = num_bigint::BigInt::from(1_i64);
 
-    Err(search::SearchError::Model {
-        detail: "integer lexicographic hold RHS exceeds representable i64 range".to_owned(),
-    })
+    Some((scale_terms(terms, &one, &g)?, rhs))
 }
 
+/// Reduced integer row equivalent to `terms <= rhs_rat` over any columns, or `None` past the core
+/// side or coefficient limit.
 fn scale_fractional_hold_row(
     terms: &[(problem::column::Id, i64)],
     rhs_rat: &num_rational::BigRational,
-) -> Result<(Vec<(problem::column::Id, i64)>, i64), search::SearchError> {
-    let n = rhs_rat.numer().clone();
-    let d = rhs_rat.denom().clone();
-    let row_gcd = gcd_coeffs_bigint(terms);
-    let g_all = integer::gcd_bigint(&row_gcd, &n);
-    let g_all = if g_all.is_zero() {
-        num_bigint::BigInt::from(1_i64)
-    } else {
-        g_all
-    };
+) -> Option<(Vec<(problem::column::Id, i64)>, i64)> {
+    let g = integer::gcd_bigint(&gcd_coeffs_bigint(terms), rhs_rat.numer());
+    let rhs = row_side(&(rhs_rat.numer() / &g))?;
 
-    let scaled_rhs = &n / &g_all;
-    let Some(rhs_i64) = i64::try_from(&scaled_rhs)
+    Some((scale_terms(terms, rhs_rat.denom(), &g)?, rhs))
+}
+
+fn row_side(side: &num_bigint::BigInt) -> Option<i64> {
+    i64::try_from(side)
         .ok()
-        .filter(|&rhs| domain::Bounds::admits(i128::from(rhs)))
-    else {
-        return Err(search::SearchError::Model {
-            detail: "fractional lexicographic hold RHS exceeds the row-side limit".to_owned(),
-        });
-    };
+        .filter(|&v| domain::Bounds::admits(i128::from(v)))
+}
 
-    let mut out_terms = Vec::with_capacity(terms.len());
-    for &(col, a) in terms {
-        let num = num_bigint::BigInt::from(a) * &d;
-        let coeff_big = num / &g_all;
-        let Ok(coeff_i64) = i64::try_from(&coeff_big) else {
-            return Err(search::SearchError::Model {
-                detail: "fractional lexicographic hold scaling exceeds coefficient range"
-                    .to_owned(),
-            });
-        };
-        if !domain::Coefficient::admits(i128::from(coeff_i64)) {
-            return Err(search::SearchError::Model {
-                detail: "fractional lexicographic hold coefficient exceeds 2^46 limit".to_owned(),
-            });
-        }
-        out_terms.push((col, coeff_i64));
-    }
-
-    Ok((out_terms, rhs_i64))
+/// Scales every coefficient by `mul / div`, which must divide exactly.
+fn scale_terms(
+    terms: &[(problem::column::Id, i64)],
+    mul: &num_bigint::BigInt,
+    div: &num_bigint::BigInt,
+) -> Option<Vec<(problem::column::Id, i64)>> {
+    terms
+        .iter()
+        .map(|&(col, coeff)| {
+            i64::try_from(num_bigint::BigInt::from(coeff) * mul / div)
+                .ok()
+                .filter(|&v| domain::Coefficient::admits(i128::from(v)))
+                .map(|v| (col, v))
+        })
+        .collect()
 }
 
 fn gcd_coeffs_bigint(terms: &[(problem::column::Id, i64)]) -> num_bigint::BigInt {

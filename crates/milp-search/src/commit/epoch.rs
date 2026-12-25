@@ -614,17 +614,11 @@ mod tests {
         };
         let make_paused = |id: u64, lb: Option<i64>| {
             let node = make_node(id, lb);
-            epoch::PausedNodeRecord {
-                task: store::PausedTask::new(
-                    clock::WorkerId::new(0),
-                    node.id,
-                    node.bound.lower.clone(),
-                    node.tree.depth,
-                    0,
-                    store::PausedTaskKind::NodeLp,
-                ),
+            epoch::PausedNodeRecord::from_node(
+                clock::WorkerId::new(0),
                 node,
-            }
+                store::PausedTaskKind::NodeLp,
+            )
         };
         let run_commit = |frontier_lbs: &[Option<i64>],
                           paused_lbs: &[Option<i64>],

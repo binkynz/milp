@@ -160,6 +160,8 @@ never internal refactors, threshold tuning, or private module reorganizations.
   Added `EarlyStart::sample` for smooth barrier-race forecasting, enabled cold races under a
   cutoff (keeping the cutoff strictly on the simplex arm and updating `cutoff_certificate()` when
   resumed with a different cutoff), and added read-only `Session::best_interior_primal()`.
+  Multi-level solves whose exact hold exceeds the row limits now return the settled levels'
+  solution as `Feasible` (`Aborted`) instead of failing with `InvalidOptions`.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.

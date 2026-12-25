@@ -294,29 +294,31 @@ pub(super) fn record_branch_inferences(
         .record_branch_inferences(last.column, dir, count);
 }
 
+/// Sets every candidate's inference gain from its dynamic score and its clique, implication and
+/// indicator link count, using `struct_links` as scratch for one graph lookup per candidate.
 pub(super) fn populate_inference_gains(
     cands: &mut [branch::BranchCandidate],
     km: &model::Model,
     st: &structure::Structure,
     inference_scores: &[u64],
     dyn_max: u64,
+    struct_links: &mut Vec<usize>,
     clock: &mut clock::DetClock,
 ) {
     if cands.is_empty() {
         return;
     }
     clock.record_scan(cands.len());
-    let mut struct_max = 0_usize;
-    for cand in cands.iter() {
-        let links = st
-            .implications
+    struct_links.clear();
+    struct_links.extend(cands.iter().map(|cand| {
+        st.implications
             .edges_of(cand.col)
             .len()
             .saturating_add(st.cliques.cliques_of(cand.col).len())
-            .saturating_add(km.literal_indicator_slots(cand.col).len());
-        struct_max = struct_max.max(links);
-    }
-    for cand in cands {
+            .saturating_add(km.literal_indicator_slots(cand.col).len())
+    }));
+    let struct_max = struct_links.iter().copied().max().unwrap_or(0);
+    for (cand, &links) in cands.iter_mut().zip(struct_links.iter()) {
         let col_id = cand.col;
         let dyn_ppm = if dyn_max > 0 {
             let dyn_count = inference_scores.get(col_id.slot()).copied().unwrap_or(0);
@@ -328,14 +330,7 @@ pub(super) fn populate_inference_gains(
             0
         };
         let struct_ppm = if struct_max > 0 {
-            let struct_links = st
-                .implications
-                .edges_of(col_id)
-                .len()
-                .saturating_add(st.cliques.cliques_of(col_id).len())
-                .saturating_add(km.literal_indicator_slots(col_id).len());
-            let scaled = (u128::from(util::sat_u64(struct_links))
-                * u128::from(INFER_STRUCT_CAP_PPM))
+            let scaled = (u128::from(util::sat_u64(links)) * u128::from(INFER_STRUCT_CAP_PPM))
                 / u128::from(u64::try_from(struct_max).unwrap_or(1));
 
             u64::try_from(scaled).unwrap_or(INFER_STRUCT_CAP_PPM)

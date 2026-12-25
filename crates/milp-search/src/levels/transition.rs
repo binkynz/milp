@@ -37,7 +37,8 @@ pub(super) struct TransitionTables<'a> {
 
 pub(super) struct TransitionOutcome {
     pub(super) blocks: Vec<super::ActiveBlock>,
-    pub(super) pending_infeasible: bool,
+    /// Whether every hold and fixing the next level needs is installed on its blocks.
+    pub(super) next_level: holds_apply::HoldStatus,
     pub(super) trans_sub: u64,
 }
 
@@ -66,7 +67,7 @@ pub(super) fn advance_blocks_to_next_level(
     if blocks.is_empty() {
         return Ok(TransitionOutcome {
             blocks,
-            pending_infeasible: false,
+            next_level: holds_apply::HoldStatus::Consistent,
             trans_sub: 0,
         });
     }
@@ -94,7 +95,7 @@ pub(super) fn advance_blocks_to_next_level(
         );
     let single_block_mode = blocks.len() == 1;
     let mut next_blocks = Vec::with_capacity(blocks.len());
-    let mut pending_infeasible = false;
+    let mut next_level = holds_apply::HoldStatus::Consistent;
 
     for mut block in blocks {
         if let Some(resumable) = block.resumable.take() {
@@ -201,7 +202,7 @@ pub(super) fn advance_blocks_to_next_level(
                     cert_policy::CertificationPolicy::from_policy(next_level_policy.cert),
                 )
             }),
-            usize::try_from(next_level_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
+            next_level_policy.cuts.pool_capacity.as_usize(),
             &mut trans_clk,
         );
 
@@ -214,7 +215,7 @@ pub(super) fn advance_blocks_to_next_level(
                 &block.working.current_problem,
                 &face_fixings,
             );
-            let base_ok = match holds_apply::apply_exact_holds_and_face_fixings(
+            let base_status = match holds_apply::apply_exact_holds_and_face_fixings(
                 &block.working.base_problem,
                 &[],
                 &split_fixings,
@@ -223,12 +224,15 @@ pub(super) fn advance_blocks_to_next_level(
             )? {
                 holds_apply::HoldApplyOutcome::Applied(rebuilt) => {
                     block.working.base_problem = *rebuilt;
-                    true
+                    holds_apply::HoldStatus::Consistent
                 }
-                holds_apply::HoldApplyOutcome::Infeasible => false,
+                holds_apply::HoldApplyOutcome::Infeasible => holds_apply::HoldStatus::Infeasible,
+                holds_apply::HoldApplyOutcome::Unrepresentable => {
+                    holds_apply::HoldStatus::Unrepresentable
+                }
             };
-            if !base_ok {
-                pending_infeasible = true;
+            if base_status != holds_apply::HoldStatus::Consistent {
+                next_level = next_level.max(base_status);
                 next_blocks.push(block);
                 continue;
             }
@@ -247,33 +251,29 @@ pub(super) fn advance_blocks_to_next_level(
                 &mut trans_clk,
             )? {
                 decompose::SplitAction::Infeasible => {
-                    pending_infeasible = true;
+                    next_level = holds_apply::HoldStatus::Infeasible;
                 }
                 decompose::SplitAction::Unsplit(mut unsplit_block) => {
-                    let consistent = unsplit_block.working.tighten_holds_with_fixings(
+                    let status = unsplit_block.working.tighten_holds_with_fixings(
                         &unsplit_block.local_exact_holds,
                         &face_fixings,
                         next_lvl_id,
                         next_lex_pol,
                         &mut trans_clk,
                     )?;
-                    if !consistent {
-                        pending_infeasible = true;
-                    }
+                    next_level = next_level.max(status);
                     next_blocks.push(*unsplit_block);
                 }
                 decompose::SplitAction::Children(children) => {
                     for mut child in children {
-                        let consistent = child.working.tighten_holds_with_fixings(
+                        let status = child.working.tighten_holds_with_fixings(
                             &child.local_exact_holds,
                             &[],
                             next_lvl_id,
                             next_lex_pol,
                             &mut trans_clk,
                         )?;
-                        if !consistent {
-                            pending_infeasible = true;
-                        }
+                        next_level = next_level.max(status);
                         next_blocks.push(child);
                     }
                 }
@@ -291,22 +291,25 @@ pub(super) fn advance_blocks_to_next_level(
                         block.working.base_problem = *rebuilt;
                     }
                     holds_apply::HoldApplyOutcome::Infeasible => {
-                        pending_infeasible = true;
+                        next_level = holds_apply::HoldStatus::Infeasible;
+                        next_blocks.push(block);
+                        continue;
+                    }
+                    holds_apply::HoldApplyOutcome::Unrepresentable => {
+                        next_level = next_level.max(holds_apply::HoldStatus::Unrepresentable);
                         next_blocks.push(block);
                         continue;
                     }
                 }
             }
-            let consistent = block.working.tighten_holds_with_fixings(
+            let status = block.working.tighten_holds_with_fixings(
                 &block.local_exact_holds,
                 &face_fixings,
                 next_lvl_id,
                 next_lex_pol,
                 &mut trans_clk,
             )?;
-            if !consistent {
-                pending_infeasible = true;
-            }
+            next_level = next_level.max(status);
             next_blocks.push(block);
         }
     }
@@ -324,7 +327,7 @@ pub(super) fn advance_blocks_to_next_level(
 
     Ok(TransitionOutcome {
         blocks: next_blocks,
-        pending_infeasible,
+        next_level,
         trans_sub,
     })
 }
@@ -365,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn non_split_base_problem_infeasible_sets_pending_infeasible() {
+    fn non_split_base_problem_infeasible_marks_the_next_level_infeasible() {
         // Base problem enforces x + y >= 2 (binary), while working current_problem omits that
         // constraint so only the base_problem check in the non-split branch detects infeasibility.
         let mut base_b = builder::Builder::new();
@@ -503,9 +506,10 @@ mod tests {
         )
         .expect("transition succeeds");
 
-        assert!(
-            out.pending_infeasible,
-            "non-split branch must set pending_infeasible when base_problem + face_fixings is infeasible"
+        assert_eq!(
+            out.next_level,
+            crate::holds_apply::HoldStatus::Infeasible,
+            "non-split branch must report an infeasible base_problem + face_fixings"
         );
         assert_eq!(out.blocks.len(), 1);
     }

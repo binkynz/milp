@@ -72,7 +72,9 @@ fn lazy_node_boxes_match_the_eager_build_and_capture_flat_in_columns() {
         let t0 = clk.spent_sub_ticks();
         let lazy = super::LazyNodeBoxes::from_parts(&km, &tr, &fixings, &deltas, &mut clk);
         capture_work.push(clk.spent_sub_ticks() - t0);
-        let eager = super::tree_heur_ctx::dense_node_boxes(&tr, &fixings, &deltas);
+        // Stale contents of the reused buffer must not survive a refill.
+        let mut eager = trail::Trail::from_model(&km).boxes().repeat(2);
+        super::tree_heur_ctx::fill_dense_node_boxes(&tr, &fixings, &deltas, &mut eager);
         assert_ne!(
             eager.as_slice(),
             trail::Trail::from_model(&km).boxes(),

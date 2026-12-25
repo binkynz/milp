@@ -744,17 +744,14 @@ mod tests {
                 // Half have lower bound >= incumbent (dominated), half < incumbent (open).
                 let lb = if i % 2 == 0 { 12_i64 } else { 4_i64 };
                 node.bound.lower = Some(number::Rational::from(lb));
-                coord.tree.open.push_paused(epoch::PausedNodeRecord {
-                    task: store::PausedTask::new(
+                coord
+                    .tree
+                    .open
+                    .push_paused(epoch::PausedNodeRecord::from_node(
                         clock::WorkerId::new(0),
-                        node.id,
-                        node.bound.lower.clone(),
-                        node.tree.depth,
-                        0,
+                        node,
                         store::PausedTaskKind::NodeLp,
-                    ),
-                    node,
-                });
+                    ));
             }
 
             let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());

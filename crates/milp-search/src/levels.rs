@@ -12,7 +12,7 @@ use milp_presolve::postsolve;
 
 use crate as search;
 use crate::branch::{close_reason, reduced_costs};
-use crate::{coordinator, holds, level_events, vipr_bridge};
+use crate::{coordinator, holds, holds_apply, level_events, vipr_bridge};
 
 mod decompose;
 mod finalize;
@@ -149,7 +149,7 @@ pub(crate) fn solve_all_levels_with_ablation(
     };
     let mut final_status = search::SolveStatus::Optimal;
     let mut first_unsettled_reason: Option<clock::StopReason> = None;
-    let mut pending_infeasible_next_level = false;
+    let mut next_level = holds_apply::HoldStatus::Consistent;
 
     for (lvl_idx, &(lvl_id, lvl_def)) in level_defs.iter().enumerate() {
         let is_last = lvl_idx + 1 == num_levels;
@@ -162,7 +162,7 @@ pub(crate) fn solve_all_levels_with_ablation(
             });
         }
 
-        if pending_infeasible_next_level {
+        if next_level == holds_apply::HoldStatus::Infeasible {
             let lo = search::LevelOutcome {
                 level: lvl_id,
                 status: search::SolveStatus::Infeasible,
@@ -381,8 +381,9 @@ pub(crate) fn solve_all_levels_with_ablation(
                 &mut acc,
             )?;
             blocks = transition.blocks;
-            if transition.pending_infeasible {
-                pending_infeasible_next_level = true;
+            next_level = transition.next_level;
+            if next_level == holds_apply::HoldStatus::Unrepresentable {
+                hold_state_reported = search::HoldState::None;
             }
             level_work = level_work.saturating_add(transition.trans_sub);
         }
@@ -409,6 +410,15 @@ pub(crate) fn solve_all_levels_with_ablation(
             && (lex_pol.unsettled_exact == policy::UnsettledExactMode::Stop || global_stopped)
         {
             final_status = level_status;
+            break;
+        }
+        if next_level == holds_apply::HoldStatus::Unrepresentable {
+            // Relaxing the hold could trade this level's proven value away, so later levels stay
+            // unsolved and the point found so far is returned unproven.
+            final_status = search::SolveStatus::FeasibleStopped {
+                reason: clock::StopReason::Fault,
+            };
+            acc.final_opt = None;
             break;
         }
     }
@@ -1588,6 +1598,87 @@ mod tests {
             }
         );
         assert!(out.witnesses.optimality.is_none());
+    }
+
+    /// Mixed-integer model whose first level settles at `-20828396657311749 / 32`: its exact hold
+    /// `1024 x0 + 160 x2 + 1024 x3 <= -20828396657311749` has a side past the `2^53` row limit.
+    fn unrepresentable_fractional_hold_model() -> milp_core::problem::Problem {
+        const EDGE: i64 = 1_i64 << 44;
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 7).unwrap();
+        let x1 = mb.add_continuous(4_294_967_296, 4_299_227_136).unwrap();
+        let x2 = mb.add_continuous(-EDGE, EDGE).unwrap();
+        let x3 = mb.add_continuous(-EDGE, 699_050).unwrap();
+        let origin = |slot| {
+            milp_core::problem::constraint::Origin::Model(milp_core::problem::constraint::Tag::new(
+                slot,
+            ))
+        };
+        mb.add_linear_domain(
+            vec![(x0, 32), (x1, -32), (x2, -1), (x3, 32)],
+            domain::Range::AtMost(12_884_901_888),
+            origin(0),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 32), (x1, -32), (x2, 32), (x3, -32)],
+            domain::Range::between(12_884_901_887, 893_370_327_579).unwrap(),
+            origin(1),
+        )
+        .unwrap();
+        for terms in [
+            vec![(x0, 32), (x2, 5), (x3, 32)],
+            vec![(x0, 1), (x1, 32), (x2, 32), (x3, -32)],
+        ] {
+            mb.add_level(
+                objective::Sense::Minimize,
+                terms,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        }
+        mb.build().unwrap()
+    }
+
+    // Shrunk fuzz counterexample: an exact hold no row can express stops the walk after the level
+    // it belongs to, keeping that level's proven optimum, instead of failing the whole solve.
+    #[test]
+    fn unrepresentable_fractional_hold_stops_after_the_settled_level() {
+        let prob = unrepresentable_fractional_hold_model();
+        let optimum = number::Rational::from_big(num_rational::BigRational::new(
+            num_bigint::BigInt::from(-20_828_396_657_311_749_i64),
+            num_bigint::BigInt::from(32_i64),
+        ));
+        let mut drop_hold = policy::MipPolicy::default();
+        drop_hold.search.lex_hold.unsettled_exact = policy::UnsettledExactMode::DropHold;
+        for mip in [policy::MipPolicy::default(), drop_hold] {
+            let outcome = solve_all_levels(
+                &prob,
+                &mip,
+                &exec::Execution::Inline,
+                &[],
+                None,
+                &mut NoopObserver,
+            )
+            .expect("an unrepresentable hold is a stop, not a failure");
+
+            assert_eq!(
+                outcome.status,
+                search::SolveStatus::FeasibleStopped {
+                    reason: milp_core::clock::StopReason::Fault,
+                }
+            );
+            assert!(outcome.witnesses.optimality.is_none());
+            assert_eq!(outcome.levels.len(), 1);
+            let first = outcome.levels.first().unwrap();
+            assert_eq!(first.status, search::SolveStatus::Optimal);
+            assert_eq!(first.best_incumbent.as_ref(), Some(&optimum));
+            assert_eq!(first.best_dual_bound.as_ref(), Some(&optimum));
+            assert_eq!(first.hold_state, search::HoldState::None);
+            let inc = outcome.incumbent.expect("the first level's optimum");
+            assert_eq!(inc.rank_objectives.first(), Some(&optimum));
+        }
     }
 
     #[test]
