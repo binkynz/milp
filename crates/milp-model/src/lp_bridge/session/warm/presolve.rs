@@ -221,6 +221,18 @@ impl session::LpSession {
         })
     }
 
+    /// Returns the lifted exact bound already held on a paused reduced presolve session without
+    /// running a new exact evaluation or consuming clock budget.
+    #[must_use]
+    pub fn held_pending_presolve_bound(&self) -> Option<value::Value> {
+        let session::PresolveWarmState::Pending(ref pending) = self.basis.presolve_warm_state
+        else {
+            return None;
+        };
+        let sb = pending.reduced.session.held_bound()?;
+        lift_presolved_bound(&pending.reduced.stack, pending.active_obj_slot, sb)
+    }
+
     /// Certifies an exact lifted emergency dual lower bound directly from the paused reduced
     /// presolved LP iterate when Pass-1 full-model polish is skipped before steering heuristics.
     pub fn certify_pending_presolve_bound(
@@ -229,7 +241,7 @@ impl session::LpSession {
         clock: &mut clock::DetClock,
     ) -> Result<Option<value::Value>, session::SessionError> {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(None);
+            return Ok(self.held_pending_presolve_bound());
         }
         let session::PresolveWarmState::Pending(ref mut pending) = self.basis.presolve_warm_state
         else {
