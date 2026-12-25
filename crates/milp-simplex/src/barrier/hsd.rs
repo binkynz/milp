@@ -242,7 +242,7 @@ impl Trajectory {
             let residual = self.point.residual(form)?;
             self.trail.pass(form, &self.point, residual.product)?;
             let judged = (&self.trail, &mut self.met);
-            match judge(problem, form, &self.point, limits.tolerance, judged)? {
+            match judge(problem, form, &self.point, limits.tolerance, judged, clock)? {
                 Verdict::Continue => {}
                 Verdict::Stop(end) => return Ok(finish(self, end)),
                 Verdict::Ray(end, pair) => {
@@ -309,6 +309,7 @@ fn judge(
     point: &point::Point,
     tolerance: f64,
     (trail, met): (&Trail, &mut Met),
+    clock: &mut clock::DetClock,
 ) -> Result<Verdict, session::InvariantError> {
     let mut pair = form.recover(point.primal(), &point.y, point.tau)?;
     if !pair.x.iter().all(|v| v.is_finite()) || !pair.y.iter().all(|v| v.is_finite()) {
@@ -331,7 +332,7 @@ fn judge(
         .is_none_or(|dual| quality.bound > dual.bound)
     {
         let mut multipliers = pair.y.clone();
-        let promised = problem.promise(&mut multipliers)?;
+        let promised = problem.promise(&mut multipliers, clock)?;
         if let Some(bound) = promised
             && bound.is_finite()
             && met.dual.as_ref().is_none_or(|dual| bound > dual.bound)

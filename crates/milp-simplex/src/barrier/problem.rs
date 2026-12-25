@@ -5,9 +5,10 @@
 
 use std::cmp::Ordering;
 
+use milp_core::clock;
 use milp_core::index::Key as _;
 
-use super::kernel;
+use super::{kernel, lift};
 use crate::model::{self, column, objective, row};
 use crate::{session, slot, sparse};
 
@@ -67,8 +68,13 @@ impl Interval {
         (self.lower - value).max(value - self.upper).max(0.0)
     }
 
-    // The side a multiplier of this sign leans on, if it is finite.
-    fn support(self, multiplier: f64) -> Option<f64> {
+    /// Whether a multiplier leans on no open side.
+    pub(super) fn bears(self, multiplier: f64) -> bool {
+        multiplier == 0.0 || self.support(multiplier).is_some()
+    }
+
+    /// The side a multiplier of this sign leans on, if it is finite.
+    pub(super) fn support(self, multiplier: f64) -> Option<f64> {
         let side = if multiplier > 0.0 {
             self.lower
         } else {
@@ -255,14 +261,22 @@ impl Problem {
     }
 
     /// Drops the multipliers of `y` that lean on an open side of their row and returns the bound the
-    /// others promise, or `None` if a reduced cost still leans on an open side of its column.
-    pub(super) fn promise(&self, y: &mut [f64]) -> Result<Option<f64>, session::InvariantError> {
+    /// others promise once a few steps have brought the reduced costs off the open sides of their
+    /// columns, or `None` if some still lean on one.
+    pub(super) fn promise(
+        &self,
+        y: &mut [f64],
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<f64>, session::InvariantError> {
         for (multiplier, side) in y.iter_mut().zip(&self.rows) {
             if side.support(*multiplier).is_none() {
                 *multiplier = 0.0;
             }
         }
-        let reduced = self.reduced_costs(y)?;
+        let mut reduced = self.reduced_costs(y)?;
+        if !lift::lift(self, y, &mut reduced, clock)? {
+            return Ok(None);
+        }
         let priced = self.columns.iter().zip(&reduced);
 
         Ok(priced
@@ -488,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn a_promise_drops_multipliers_that_lean_on_open_row_sides_only() {
+    fn a_promise_drops_multipliers_that_lean_on_open_row_sides() {
         let problem = read(&fixture::program(
             &[(Some(0), Some(4)), (Some(1), None), (None, Some(6))],
             &[
@@ -501,11 +515,13 @@ mod tests {
         ));
 
         let mut y = [3.0, 1.0, -1.0];
-        assert_eq!(problem.promise(&mut y).unwrap(), Some(2.0 - 90.0 + 1.0));
+        let mut clock = fixture::clock();
+        assert_eq!(
+            problem.promise(&mut y, &mut clock).unwrap(),
+            Some(2.0 - 90.0 + 1.0)
+        );
         assert_eq!(y, [0.0, 1.0, -1.0]);
-
-        // The last column is left to lean on its open lower side.
-        assert_eq!(problem.promise(&mut [0.0, 1.0, 1.0]).unwrap(), None);
+        assert_eq!(clock.spent_sub_ticks(), 0);
     }
 
     // `min x0 + x1` over `x0 + x1 >= 4` in `[0, 10]²`, whose dual optimum is one.

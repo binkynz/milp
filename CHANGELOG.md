@@ -47,7 +47,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   columns as vertices of a quasidefinite factorization instead of a dense Schur complement, and
   cold races that run out of budget now report the better proved bound between the simplex and
   interior-point arms while keeping the simplex arm advancing during the interior-point head
-  start.
+  start, including models with a few one-sided open columns. Added `Session::held_bound` and
+  `LpSession::held_pending_presolve_bound` so budget-paused solves surface already-proved exact
+  bounds without running another evaluation.
 - **Exact LP/MIP session execution wiring (`milp-lp`, `milp-model`, `milp-search`):** Added
   `LpSession::set_execution`, `LpSession::race_report`, and `ExactLpSession::set_execution` with
   results independent of execution mode. Concurrent solves sharing one `ThreadPool` no longer

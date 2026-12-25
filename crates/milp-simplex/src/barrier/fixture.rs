@@ -131,7 +131,7 @@ pub(crate) struct Planted {
 
 impl Planted {
     pub(crate) fn program(self) -> Program {
-        self.covering(2, None, |rng, _| rng.gen_range(0..self.rows))
+        self.covering(2, |_| None, |rng, _| rng.gen_range(0..self.rows))
     }
 
     /// The same kind of program with each column inside `width` neighbouring rows, so that its
@@ -142,25 +142,37 @@ impl Planted {
 
     /// Like [`Planted::banded`] with up to `further` rows per column besides its own.
     pub(crate) fn braided(self, width: usize, further: usize) -> Program {
-        self.covering(further, None, |rng, column| {
-            (column + rng.gen_range(0..width)) % self.rows
-        })
+        self.covering(
+            further,
+            |_| None,
+            |rng, column| (column + rng.gen_range(0..width)) % self.rows,
+        )
     }
 
     /// Like [`Planted::banded`] with both sides on every column, so that any multipliers with the
     /// signs of the rows prove a bound.
     pub(crate) fn boxed(self, width: usize) -> Program {
-        self.covering(2, Some(20), |rng, column| {
+        self.covering(
+            2,
+            |_| Some(20),
+            |rng, column| (column + rng.gen_range(0..width)) % self.rows,
+        )
+    }
+
+    /// Like [`Planted::boxed`], except that every fifteenth column has a lower side alone.
+    pub(crate) fn mostly_boxed(self, width: usize) -> Program {
+        let reach = |column| (column % 15 != 0).then_some(20);
+        self.covering(2, reach, |rng, column| {
             (column + rng.gen_range(0..width)) % self.rows
         })
     }
 
     // `cover` picks the `further` rows of a column, and `reach` is how far from its
-    // planted value an open side is closed, if at all.
+    // planted value an open side of it is closed, if at all.
     fn covering(
         self,
         further: usize,
-        reach: Option<i64>,
+        reach: impl Fn(usize) -> Option<i64>,
         cover: impl Fn(&mut rand_chacha::ChaCha8Rng, usize) -> usize,
     ) -> Program {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(self.seed);
@@ -199,6 +211,7 @@ impl Planted {
                 (3, _) => ((None, None), 0),
                 _ => ((Some(at), Some(at)), lean - 5),
             };
+            let reach = reach(column);
             sides.push((
                 side.0.or(reach.map(|reach| at - reach)),
                 side.1.or(reach.map(|reach| at + reach)),

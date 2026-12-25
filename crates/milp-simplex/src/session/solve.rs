@@ -228,6 +228,24 @@ impl super::Session {
         self.bound_with_policy(evaluation::CorrectionPolicy::Skip, clock)
     }
 
+    /// Exact safe dual lower bound already proved for the stopped iterate of the most recent
+    /// [`solve::Outcome::Unsolved`] solve while unchanged, or `None` if there is none.
+    ///
+    /// Evaluates nothing, so [`Session::bound`](crate::session::Session::bound) may give a better
+    /// one.
+    pub fn held_bound(&self) -> Option<bound::Safe> {
+        if !matches!(
+            self.last_optimum(),
+            shared_basis::Optimum::Stopped | shared_basis::Optimum::Troubled
+        ) {
+            return None;
+        }
+        let binding = self.binding();
+
+        self.last_held(binding)
+            .map(|value| bound::Safe::new(value, binding))
+    }
+
     fn bound_with_policy(
         &mut self,
         correction: evaluation::CorrectionPolicy,

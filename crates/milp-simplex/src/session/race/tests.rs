@@ -1144,6 +1144,36 @@ fn a_paused_race_answers_with_the_bound_of_the_barrier() {
     assert!(near > 1, "{near}");
 }
 
+// A few columns with an open side do not keep the barrier from proving a bound early on, the same on
+// any number of threads.
+#[test]
+fn a_paused_race_answers_with_a_bound_over_open_columns() {
+    let program = PLANTED.mostly_boxed(12);
+    let model = Arc::new(program.model);
+    let mut whole = session(&model, forecast(1 << 20));
+    let total = seen(&mut whole, u64::MAX).work.sub_ticks();
+    // An optimum has a bound of its own.
+    assert_eq!(whole.held_bound(), None);
+    for part in (10..40).step_by(3) {
+        let runs = executions().map(|execution| {
+            let mut raced = session(&model, forecast(1 << 20));
+            raced.set_execution(execution);
+            let cut = seen(&mut raced, total / 40 * part);
+            let held = raced.held_bound();
+            let bound = raced.bound().unwrap();
+            (cut, held, bound)
+        });
+        assert_eq!(runs[0], runs[1]);
+        assert_eq!(runs[0], runs[2]);
+
+        let (cut, held, bound) = &runs[0];
+        assert_eq!(cut.optimum, None);
+        let held = held.unwrap();
+        assert!(!held.exceeds(program.optimum), "{part}: {held:?}");
+        assert!(bound.is_some(), "{part}");
+    }
+}
+
 // The bound belongs to the boxes it was evaluated over.
 #[test]
 fn a_bound_of_the_barrier_goes_with_the_boxes_it_was_proved_over() {

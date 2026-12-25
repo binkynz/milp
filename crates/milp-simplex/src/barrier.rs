@@ -17,6 +17,7 @@ mod graph;
 pub(crate) mod hsd;
 mod kernel;
 mod kkt;
+mod lift;
 mod numeric;
 mod order;
 mod problem;
