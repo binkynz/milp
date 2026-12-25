@@ -270,14 +270,7 @@ pub(super) fn fix_clique_column(
 ) -> Result<bool, record::Contradiction> {
     match ws.fix_column(slot, value, record::Fixing::Implication, witness) {
         working::BoundUpdate::Infeasible => {
-            Err(ws
-                .log
-                .contradiction
-                .clone()
-                .unwrap_or(record::Contradiction::Column {
-                    column: problem::column::Id::new(slot),
-                    row: witness,
-                }))
+            Err(ws.take_conflict(problem::column::Id::new(slot), witness))
         }
         working::BoundUpdate::Updated => Ok(true),
         working::BoundUpdate::Unchanged => Ok(false),
@@ -293,14 +286,7 @@ pub(super) fn tighten_clique_column(
 ) -> Result<bool, record::Contradiction> {
     match ws.tighten_bound(slot, side, value, record::Fixing::Implication, witness) {
         working::BoundUpdate::Infeasible => {
-            Err(ws
-                .log
-                .contradiction
-                .clone()
-                .unwrap_or(record::Contradiction::Column {
-                    column: problem::column::Id::new(slot),
-                    row: witness,
-                }))
+            Err(ws.take_conflict(problem::column::Id::new(slot), witness))
         }
         working::BoundUpdate::Updated => Ok(true),
         working::BoundUpdate::Unchanged => Ok(false),

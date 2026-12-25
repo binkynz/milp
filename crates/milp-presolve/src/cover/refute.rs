@@ -31,14 +31,7 @@ fn fix_probed_column(
 ) -> Result<bool, record::Contradiction> {
     match ws.fix_column(col, val, record::Fixing::Probed, witness) {
         working::BoundUpdate::Infeasible => {
-            Err(ws
-                .log
-                .contradiction
-                .clone()
-                .unwrap_or(record::Contradiction::Column {
-                    column: problem::column::Id::new(col),
-                    row: witness,
-                }))
+            Err(ws.take_conflict(problem::column::Id::new(col), witness))
         }
         working::BoundUpdate::Updated => {
             ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
@@ -250,15 +243,16 @@ pub(crate) fn run_cardinality_covering_refutations(
 
         if complete && group.sense == super::GroupSense::ExactlyOne && budget == 1 {
             if active_switches.is_empty() {
-                let c = record::Contradiction::DisjunctiveCover {
-                    row: group
-                        .source
-                        .unwrap_or_else(|| problem::constraint::Id::new(0)),
-                    budget_k: 1,
-                    reachable_bound: 0,
-                };
-                ws.record_contradiction(c.clone());
-                return Err(c);
+                if let Some(row) = group.source {
+                    let c = record::Contradiction::DisjunctiveCover {
+                        row,
+                        budget_k: 1,
+                        reachable_bound: 0,
+                    };
+                    ws.record_contradiction(c.clone());
+                    return Err(c);
+                }
+                continue;
             }
             if let [(_, sole_col, sole_trig)] = active_switches.as_slice()
                 && fix_probed_column(ws, *sole_col, *sole_trig, group.source)?
@@ -454,12 +448,7 @@ pub(super) fn tighten_column_interval(
     for (side, val) in [(domain::Side::Lower, lo), (domain::Side::Upper, hi)] {
         match ws.tighten_bound(col, side, val, record::Fixing::Probed, witness) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws.log.contradiction.clone().unwrap_or(
-                    record::Contradiction::Column {
-                        column: problem::column::Id::new(col),
-                        row: witness,
-                    },
-                ));
+                return Err(ws.take_conflict(problem::column::Id::new(col), witness));
             }
             working::BoundUpdate::Updated => {
                 ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);

@@ -60,7 +60,7 @@ pub(super) fn verify_disjunctive_cover(
         return true;
     }
 
-    let groups = cover::extract::extract_covering_groups(ws);
+    let groups = cover::extract::extract_covering_groups(ws, clock);
     if groups.is_empty() {
         return false;
     }

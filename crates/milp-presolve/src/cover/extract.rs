@@ -1,51 +1,69 @@
 //! Extraction of cardinality covering groups from native cardinalities and linear rows.
 
-use milp_core::{domain, problem};
+use milp_core::{clock, domain, problem};
 
 use crate::working;
 
 /// Collects all cardinality switch budgets `sum_{i} y_i <= K` (`K >= 1`) from BOTH
 /// native cardinalities (`AtMost`, `AtLeast`, `Equal`) and normalized linear binary rows.
+///
+/// Charges scanned terms to `CounterFamily::Detection` and returns the groups collected
+/// so far if the clock frame expires.
 #[must_use]
-pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<super::CoveringGroup> {
+pub(crate) fn extract_covering_groups(
+    ws: &working::Working,
+    clock: &mut clock::DetClock,
+) -> Vec<super::CoveringGroup> {
     let mut groups = Vec::new();
+    let mut literals_buf = Vec::new();
 
     for card in &ws.form.cardinalities {
+        if clock.is_frame_expired() {
+            break;
+        }
         if !card.live || card.rhs == 0 || card.columns.len() < 2 {
             continue;
         }
-        match card.sense {
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(card.columns.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
+        literals_buf.clear();
+        let lit_trig = match card.sense {
             problem::constraint::CardinalitySense::AtMost
-            | problem::constraint::CardinalitySense::Equal => {
-                let mut literals = Vec::new();
-                let mut fixed_ones = 0_u32;
-                let mut fixed_zeros = 0_u32;
-                let mut valid = true;
-                for &s in &card.columns {
-                    if ws.is_binary(s) {
-                        literals.push((s, 1_i64));
-                    } else if ws.fixed_value(s) == Some(1) {
-                        fixed_ones = fixed_ones.saturating_add(1);
-                    } else if ws.fixed_value(s) == Some(0) {
-                        fixed_zeros = fixed_zeros.saturating_add(1);
-                    } else {
-                        valid = false;
-                        break;
-                    }
-                }
-                let eff_rhs = card.rhs.saturating_sub(fixed_ones);
-                let min_lits = if fixed_ones > 0 || fixed_zeros > 0 {
-                    2
-                } else {
-                    3
-                };
-                if valid
-                    && fixed_ones <= card.rhs
-                    && eff_rhs >= 1
-                    && let Ok(rhs_usize) = usize::try_from(eff_rhs)
-                    && literals.len() >= min_lits
-                    && literals.len() > rhs_usize
-                {
+            | problem::constraint::CardinalitySense::Equal => 1_i64,
+            problem::constraint::CardinalitySense::AtLeast => 0_i64,
+        };
+        let mut fixed_ones = 0_u32;
+        let mut fixed_zeros = 0_u32;
+        let mut valid = true;
+        for &s in &card.columns {
+            if ws.is_binary(s) {
+                literals_buf.push((s, lit_trig));
+            } else if ws.fixed_value(s) == Some(1) {
+                fixed_ones = fixed_ones.saturating_add(1);
+            } else if ws.fixed_value(s) == Some(0) {
+                fixed_zeros = fixed_zeros.saturating_add(1);
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        let eff_rhs = card.rhs.saturating_sub(fixed_ones);
+        let min_lits = if fixed_ones > 0 || fixed_zeros > 0 {
+            2
+        } else {
+            3
+        };
+        if valid
+            && eff_rhs >= 1
+            && let Ok(rhs_usize) = usize::try_from(eff_rhs)
+            && literals_buf.len() >= min_lits
+            && literals_buf.len() > rhs_usize
+        {
+            match card.sense {
+                problem::constraint::CardinalitySense::AtMost
+                | problem::constraint::CardinalitySense::Equal => {
                     let sense =
                         if matches!(card.sense, problem::constraint::CardinalitySense::Equal)
                             && eff_rhs == 1
@@ -55,57 +73,39 @@ pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<super::Cover
                             super::GroupSense::AtMost
                         };
                     groups.push(super::CoveringGroup {
-                        literals,
+                        literals: literals_buf.clone(),
                         budget_k: eff_rhs,
                         sense,
                         source: card.orig_id,
                     });
                 }
-            }
-            problem::constraint::CardinalitySense::AtLeast => {
-                let mut literals = Vec::new();
-                let mut fixed_ones = 0_u32;
-                let mut fixed_zeros = 0_u32;
-                let mut valid = true;
-                for &s in &card.columns {
-                    if ws.is_binary(s) {
-                        literals.push((s, 0_i64));
-                    } else if ws.fixed_value(s) == Some(1) {
-                        fixed_ones = fixed_ones.saturating_add(1);
-                    } else if ws.fixed_value(s) == Some(0) {
-                        fixed_zeros = fixed_zeros.saturating_add(1);
-                    } else {
-                        valid = false;
-                        break;
+                problem::constraint::CardinalitySense::AtLeast => {
+                    if let Ok(budget_k) = u32::try_from(literals_buf.len() - rhs_usize) {
+                        groups.push(super::CoveringGroup {
+                            literals: literals_buf.clone(),
+                            budget_k,
+                            sense: super::GroupSense::AtMost,
+                            source: card.orig_id,
+                        });
                     }
-                }
-                let eff_rhs = card.rhs.saturating_sub(fixed_ones);
-                let min_lits = if fixed_ones > 0 || fixed_zeros > 0 {
-                    2
-                } else {
-                    3
-                };
-                if valid
-                    && eff_rhs >= 1
-                    && let Ok(rhs_usize) = usize::try_from(eff_rhs)
-                    && literals.len() >= min_lits
-                    && literals.len() > rhs_usize
-                    && let Ok(budget_k) = u32::try_from(literals.len() - rhs_usize)
-                {
-                    groups.push(super::CoveringGroup {
-                        literals,
-                        budget_k,
-                        sense: super::GroupSense::AtMost,
-                        source: card.orig_id,
-                    });
                 }
             }
         }
     }
 
     for row in &ws.form.rows {
-        if let Some(group) = extract_linear_covering_group(ws, row, None)
-            && row.terms.iter().filter(|&&(_, a)| a != 0).count() >= 3
+        if clock.is_frame_expired() {
+            break;
+        }
+        if !row.live || row.terms.len() < 3 || row.shadow_of_indicator.is_some() {
+            continue;
+        }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
+        if let Some(group) =
+            extract_linear_covering_group_with_min_nz(ws, row, None, 3, &mut literals_buf)
         {
             groups.push(group);
         }
@@ -128,28 +128,45 @@ pub(super) fn extract_linear_covering_group_with_buf(
     overrides: Option<&[(u32, (i64, i64))]>,
     literals_buf: &mut Vec<(u32, i64)>,
 ) -> Option<super::CoveringGroup> {
-    if !row.live || row.terms.len() < 2 || row.shadow_of_indicator.is_some() {
-        return None;
-    }
-
-    extract_linear_covering_side(ws, row, overrides, domain::Side::Upper, literals_buf).or_else(
-        || extract_linear_covering_side(ws, row, overrides, domain::Side::Lower, literals_buf),
-    )
+    extract_linear_covering_group_with_min_nz(ws, row, overrides, 2, literals_buf)
 }
 
-pub(super) fn extract_linear_covering_group(
+fn extract_linear_covering_group_with_min_nz(
     ws: &working::Working,
     row: &working::WorkingRow,
     overrides: Option<&[(u32, (i64, i64))]>,
+    min_nonzero: usize,
+    literals_buf: &mut Vec<(u32, i64)>,
 ) -> Option<super::CoveringGroup> {
-    let mut literals_buf = Vec::new();
-    extract_linear_covering_group_with_buf(ws, row, overrides, &mut literals_buf)
+    if !row.live || row.terms.len() < min_nonzero || row.shadow_of_indicator.is_some() {
+        return None;
+    }
+
+    extract_linear_covering_side(
+        ws,
+        row,
+        overrides,
+        min_nonzero,
+        domain::Side::Upper,
+        literals_buf,
+    )
+    .or_else(|| {
+        extract_linear_covering_side(
+            ws,
+            row,
+            overrides,
+            min_nonzero,
+            domain::Side::Lower,
+            literals_buf,
+        )
+    })
 }
 
 fn extract_linear_covering_side(
     ws: &working::Working,
     row: &working::WorkingRow,
     overrides: Option<&[(u32, (i64, i64))]>,
+    min_nonzero: usize,
     side: domain::Side,
     literals: &mut Vec<(u32, i64)>,
 ) -> Option<super::CoveringGroup> {
@@ -163,6 +180,7 @@ fn extract_linear_covering_side(
         raw_rhs
     };
     let mut neg_count = 0_i128;
+    let mut nonzero_terms = 0_usize;
     literals.clear();
     let mut has_new_fixing = overrides.is_none();
 
@@ -170,6 +188,7 @@ fn extract_linear_covering_side(
         if a == 0 {
             continue;
         }
+        nonzero_terms = nonzero_terms.saturating_add(1);
         let idx = s as usize;
         let b = ws.cols.boxes.get(idx)?;
         let o = ws.cols.opens.get(idx)?;
@@ -203,7 +222,7 @@ fn extract_linear_covering_side(
         let trig = if eff_a > 0 { 1 } else { 0 };
         literals.push((s, trig));
     }
-    if !has_new_fixing {
+    if !has_new_fixing || nonzero_terms < min_nonzero {
         return None;
     }
 

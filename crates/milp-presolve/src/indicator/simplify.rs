@@ -200,12 +200,9 @@ pub(super) fn simplify_spans_and_dual_locks(
                     ind.orig_id,
                 ) {
                     working::BoundUpdate::Infeasible => {
-                        return Err(ws.log.contradiction.clone().unwrap_or(
-                            record::Contradiction::Column {
-                                column: problem::column::Id::new(ind.literal),
-                                row: ind.orig_id,
-                            },
-                        ));
+                        return Err(
+                            ws.take_conflict(problem::column::Id::new(ind.literal), ind.orig_id)
+                        );
                     }
                     working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
                 }
@@ -226,12 +223,9 @@ pub(super) fn simplify_spans_and_dual_locks(
                     ind.orig_id,
                 ) {
                     working::BoundUpdate::Infeasible => {
-                        return Err(ws.log.contradiction.clone().unwrap_or(
-                            record::Contradiction::Column {
-                                column: problem::column::Id::new(ind.literal),
-                                row: ind.orig_id,
-                            },
-                        ));
+                        return Err(
+                            ws.take_conflict(problem::column::Id::new(ind.literal), ind.orig_id)
+                        );
                     }
                     working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
                 }

@@ -25,7 +25,7 @@ use milp_core::{clock, problem};
 
 use super::{math, record, working};
 
-/// Runs Savelsbergh unit-span coefficient tightening on open linear constraints
+/// Runs Savelsbergh general-integer coefficient tightening on open linear constraints
 /// to fixpoint per row under `DetClock` and cancellation.
 pub fn tighten_coefficients(
     ws: &mut working::Working,
@@ -77,19 +77,19 @@ pub fn tighten_coefficients(
                 let Some((slot, coeff)) = term_opt else {
                     continue;
                 };
-                if !math::RowMath::is_unit_span_integer(
-                    slot as usize,
-                    &ws.cols.boxes,
-                    &ws.cols.opens,
-                    &ws.cols.kinds,
-                ) {
+                if ws.cols.kinds.get(slot as usize).copied()
+                    != Some(problem::column::Integrality::Integer)
+                {
                     continue;
                 }
-                let Some(&bounds) = ws.cols.boxes.get(slot as usize) else {
+                let (Some(&bounds), Some(&open)) = (
+                    ws.cols.boxes.get(slot as usize),
+                    ws.cols.opens.get(slot as usize),
+                ) else {
                     continue;
                 };
                 if let Some(step) =
-                    math::RowMath::try_step_unit_span_tighten((lo, hi), span, bounds.lower(), coeff)
+                    math::RowMath::try_step_int_tighten((lo, hi), span, bounds, open, coeff)
                 {
                     let terms_mut = match owned_terms {
                         Some(ref mut t) => t,
@@ -106,12 +106,6 @@ pub fn tighten_coefficients(
                     }
                     lo = step.next_lower;
                     hi = step.next_upper;
-                    let open = ws
-                        .cols
-                        .opens
-                        .get(slot as usize)
-                        .copied()
-                        .unwrap_or_default();
                     if !span.adjust_term_coeff(coeff, step.new_coeff, bounds, open)
                         && let Some(next_span) =
                             math::Span::over(terms_mut, &ws.cols.boxes, &ws.cols.opens)

@@ -70,12 +70,7 @@ pub(crate) fn dual_fix_with_policy(
         if let Some(val) = target {
             match ws.fix_column(slot, val, record::Fixing::Dual, None) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.log.contradiction.clone().unwrap_or(
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(slot),
-                            row: None,
-                        },
-                    ));
+                    return Err(ws.take_conflict(problem::column::Id::new(slot), None));
                 }
                 working::BoundUpdate::Updated => progress = true,
                 working::BoundUpdate::Unchanged => {}

@@ -182,12 +182,7 @@ pub(super) fn apply_doubleton_substitution(
         };
         match ws.tighten_bound(q_slot, side, val, record::Fixing::Activity, pivot_row_id) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws.log.contradiction.clone().unwrap_or(
-                    record::Contradiction::Column {
-                        column: problem::column::Id::new(q_slot),
-                        row: pivot_row_id,
-                    },
-                ));
+                return Err(ws.take_conflict(problem::column::Id::new(q_slot), pivot_row_id));
             }
             working::BoundUpdate::Updated => bound_projection = BoundProjectionStatus::Updated,
             working::BoundUpdate::Unchanged => {}

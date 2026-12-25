@@ -154,7 +154,7 @@ impl Presolve {
                 match yld.status {
                     RuleStatus::Completed { .. } => {}
                     RuleStatus::Stopped => {
-                        stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
+                        stopped_reason = Some(stop_reason_now(cancel));
                         break;
                     }
                     RuleStatus::Infeasible(c) => {
@@ -191,7 +191,7 @@ impl Presolve {
             }
 
             if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
-                stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
+                stopped_reason = Some(stop_reason_now(cancel));
                 break;
             }
 
@@ -257,7 +257,7 @@ impl Presolve {
             }
 
             if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
-                stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
+                stopped_reason = Some(stop_reason_now(cancel));
                 break;
             }
 
@@ -289,7 +289,7 @@ impl Presolve {
             }
 
             if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
-                stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
+                stopped_reason = Some(stop_reason_now(cancel));
                 break;
             }
 
@@ -328,7 +328,7 @@ impl Presolve {
                 match status {
                     RuleStatus::Completed { .. } => {}
                     RuleStatus::Stopped => {
-                        stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
+                        stopped_reason = Some(stop_reason_now(cancel));
                         break;
                     }
                     RuleStatus::Infeasible(c) => {
@@ -518,16 +518,12 @@ fn presolve_pass_sub_ticks(nnz: usize, mult: u64, effort_factor: u32) -> u64 {
         .max(mult.saturating_mul(1_048_576))
 }
 
-fn stop_reason_now(
-    cancel: Option<&clock::CancelToken>,
-    clock: &clock::DetClock,
-) -> clock::StopReason {
+fn stop_reason_now(cancel: Option<&clock::CancelToken>) -> clock::StopReason {
     if clock::CancelToken::any_cancelled(cancel) {
         clock::StopReason::Cancelled
-    } else if clock.is_frame_expired() {
-        clock::StopReason::WorkLimit
     } else {
-        clock::StopReason::Cancelled
+        // Either the outer frame or an inner rule frame reached its deterministic work limit.
+        clock::StopReason::WorkLimit
     }
 }
 

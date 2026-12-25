@@ -125,11 +125,7 @@ fn process_dirty_rows(
                 ws.record_contradiction(c.clone());
                 return Err(c);
             }
-            if is_open_guard && ws.retire_row(r_idx) {
-                ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
-                if let Some(id) = orig_id {
-                    ws.log.records.push(record::Record::RowRemoved { row: id });
-                }
+            if is_open_guard && ws.retire_row_logged(r_idx) {
                 progress = true;
             }
             continue;
@@ -166,11 +162,7 @@ fn process_dirty_rows(
                 return Err(c);
             }
             math::ScaleResult::Tautological => {
-                if is_open_guard && ws.retire_row(r_idx) {
-                    ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
-                    if let Some(id) = orig_id {
-                        ws.log.records.push(record::Record::RowRemoved { row: id });
-                    }
+                if is_open_guard && ws.retire_row_logged(r_idx) {
                     progress = true;
                     continue;
                 }
@@ -212,12 +204,7 @@ fn process_dirty_rows(
         }
 
         if is_open_guard && span.always_satisfied(lo_side, hi_side) {
-            if ws.retire_row(r_idx) {
-                ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
-                if let Some(id) = orig_id {
-                    ws.log.records.push(record::Record::RowRemoved { row: id });
-                }
-            }
+            ws.retire_row_logged(r_idx);
             progress = true;
             continue;
         }
@@ -286,12 +273,7 @@ fn process_dirty_rows(
                 orig_id,
             ) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.log.contradiction.clone().unwrap_or_else(|| {
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(imp.col),
-                            row: orig_id,
-                        }
-                    }));
+                    return Err(ws.take_conflict(problem::column::Id::new(imp.col), orig_id));
                 }
                 working::BoundUpdate::Updated => progress = true,
                 working::BoundUpdate::Unchanged => {}
@@ -319,11 +301,7 @@ fn simplify_singleton_row(
             ws.record_contradiction(c.clone());
             return Err(c);
         }
-        if is_open_guard && ws.retire_row(r_idx) {
-            ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
-            if let Some(id) = witness {
-                ws.log.records.push(record::Record::RowRemoved { row: id });
-            }
+        if is_open_guard && ws.retire_row_logged(r_idx) {
             return Ok(true);
         }
         return Ok(false);
@@ -357,12 +335,7 @@ fn simplify_singleton_row(
             witness,
         ) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws.log.contradiction.clone().unwrap_or(
-                    record::Contradiction::Column {
-                        column: problem::column::Id::new(slot),
-                        row: witness,
-                    },
-                ));
+                return Err(ws.take_conflict(problem::column::Id::new(slot), witness));
             }
             working::BoundUpdate::Updated => updated = true,
             working::BoundUpdate::Unchanged => {}
@@ -381,12 +354,7 @@ fn simplify_singleton_row(
             witness,
         ) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws.log.contradiction.clone().unwrap_or(
-                    record::Contradiction::Column {
-                        column: problem::column::Id::new(slot),
-                        row: witness,
-                    },
-                ));
+                return Err(ws.take_conflict(problem::column::Id::new(slot), witness));
             }
             working::BoundUpdate::Updated => updated = true,
             working::BoundUpdate::Unchanged => {}
@@ -399,11 +367,7 @@ fn simplify_singleton_row(
             ws.record_contradiction(c.clone());
             return Err(c);
         }
-        if is_open_guard && span.always_satisfied(lower, upper) && ws.retire_row(r_idx) {
-            ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
-            if let Some(id) = witness {
-                ws.log.records.push(record::Record::RowRemoved { row: id });
-            }
+        if is_open_guard && span.always_satisfied(lower, upper) && ws.retire_row_logged(r_idx) {
             updated = true;
         }
     }
@@ -442,12 +406,7 @@ fn force_all_terms_at_extreme(
         };
         match ws.fix_column(slot, target, record::Fixing::Activity, witness) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws.log.contradiction.clone().unwrap_or(
-                    record::Contradiction::Column {
-                        column: problem::column::Id::new(slot),
-                        row: witness,
-                    },
-                ));
+                return Err(ws.take_conflict(problem::column::Id::new(slot), witness));
             }
             working::BoundUpdate::Updated => progress = true,
             working::BoundUpdate::Unchanged => {}

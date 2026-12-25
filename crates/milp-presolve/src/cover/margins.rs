@@ -326,10 +326,11 @@ pub(super) fn evaluate_cover_side_indexed(
     };
 
     if is_violated(stats.overall_reachable, goal) {
+        let Some(row) = row_orig_id.or(cover_source) else {
+            return Ok(false);
+        };
         let c = record::Contradiction::DisjunctiveCover {
-            row: row_orig_id
-                .or(cover_source)
-                .unwrap_or_else(|| problem::constraint::Id::new(0)),
+            row,
             budget_k: u32::try_from(budget_k).unwrap_or(u32::MAX),
             reachable_bound: stats.overall_reachable,
         };
@@ -351,11 +352,9 @@ pub(super) fn evaluate_cover_side_indexed(
                 row_orig_id.or(cover_source),
             ) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.log.contradiction.clone().unwrap_or(
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(col),
-                            row: row_orig_id.or(cover_source),
-                        },
+                    return Err(ws.take_conflict(
+                        problem::column::Id::new(col),
+                        row_orig_id.or(cover_source),
                     ));
                 }
                 working::BoundUpdate::Updated => {
@@ -376,11 +375,9 @@ pub(super) fn evaluate_cover_side_indexed(
                 row_orig_id.or(cover_source),
             ) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.log.contradiction.clone().unwrap_or(
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(col),
-                            row: row_orig_id.or(cover_source),
-                        },
+                    return Err(ws.take_conflict(
+                        problem::column::Id::new(col),
+                        row_orig_id.or(cover_source),
                     ));
                 }
                 working::BoundUpdate::Updated => {

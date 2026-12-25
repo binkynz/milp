@@ -214,15 +214,7 @@ pub(super) fn tighten_with_cliques(
             let upper_redundant = row_upper.is_none_or(|hi| open_most == 0 && clique_most <= hi);
             let lower_redundant = row_lower.is_none_or(|lo| open_least == 0 && clique_least >= lo);
             let weakened = if upper_redundant && lower_redundant {
-                if ws.retire_row(r_idx) {
-                    ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
-                    if let Some(id) = row_orig_id {
-                        ws.log.records.push(record::Record::RowRemoved { row: id });
-                    }
-                    true
-                } else {
-                    false
-                }
+                ws.retire_row_logged(r_idx)
             } else if upper_redundant && row_upper.is_some() {
                 if ws.form.rows.get(r_idx).is_some_and(|r| r.live)
                     && let Some(sides) = ws.form.row_sides_mut(r_idx)

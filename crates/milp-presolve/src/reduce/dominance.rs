@@ -345,12 +345,7 @@ fn try_dominate_direction(
         match ws.fix_column(col_i, target, record::Fixing::Dual, None) {
             working::BoundUpdate::Infeasible => {
                 *pacing.lock_terms = lock_terms;
-                return Err(ws.log.contradiction.clone().unwrap_or(
-                    record::Contradiction::Column {
-                        column: problem::column::Id::new(col_i),
-                        row: None,
-                    },
-                ));
+                return Err(ws.take_conflict(problem::column::Id::new(col_i), None));
             }
             working::BoundUpdate::Updated => {
                 invalidate_incident_row_spans(ws, c_i, pacing.row_spans);

@@ -216,6 +216,22 @@ impl working::Working {
         self.set_row_live(r_idx, false)
     }
 
+    /// Retires linear row `r_idx`, increments `rows_removed`, and emits `RowRemoved` if original.
+    pub(crate) fn retire_row_logged(&mut self, r_idx: usize) -> bool {
+        let orig_id = self.form.rows.get(r_idx).and_then(|row| row.orig_id);
+        if self.retire_row(r_idx) {
+            self.log.counts.rows_removed = self.log.counts.rows_removed.saturating_add(1);
+            if let Some(id) = orig_id {
+                self.log
+                    .records
+                    .push(record::Record::RowRemoved { row: id });
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// Revives linear row `r_idx`, restores `live_nnz`, and re-links any live shadow indicator.
     pub fn revive_row(&mut self, r_idx: usize) -> bool {
         self.set_row_live(r_idx, true)

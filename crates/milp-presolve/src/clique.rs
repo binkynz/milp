@@ -238,15 +238,9 @@ pub(super) fn run(
             row.live
                 && matches!(row.guard, working::Guard::Open)
                 && row.shadow_of_indicator.is_none()
-        }) {
-            let orig_id = ws.form.rows.get(r_idx).and_then(|row| row.orig_id);
-            if ws.retire_row(r_idx) {
-                ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
-                if let Some(id) = orig_id {
-                    ws.log.records.push(record::Record::RowRemoved { row: id });
-                }
-                subsumption_modified = true;
-            }
+        }) && ws.retire_row_logged(r_idx)
+        {
+            subsumption_modified = true;
         }
     }
     ws.log.counts.cliques_extracted = ws

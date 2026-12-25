@@ -66,8 +66,11 @@ pub fn reduce_cardinalities(
                         | problem::constraint::CardinalitySense::Equal
                 )
             {
+                let Some(constraint) = orig_id else {
+                    continue;
+                };
                 let c = record::Contradiction::Cardinality {
-                    constraint: orig_id.unwrap_or_else(|| problem::constraint::Id::new(0)),
+                    constraint,
                     min_sum: fixed_ones,
                     max_sum: fixed_ones.saturating_add(free_u32),
                     rhs,
@@ -83,8 +86,11 @@ pub fn reduce_cardinalities(
                         | problem::constraint::CardinalitySense::Equal
                 )
             {
+                let Some(constraint) = orig_id else {
+                    continue;
+                };
                 let c = record::Contradiction::Cardinality {
-                    constraint: orig_id.unwrap_or_else(|| problem::constraint::Id::new(0)),
+                    constraint,
                     min_sum: fixed_ones,
                     max_sum: fixed_ones.saturating_add(free_u32),
                     rhs,
@@ -128,12 +134,9 @@ pub fn reduce_cardinalities(
                             orig_id,
                         ) {
                             working::BoundUpdate::Infeasible => {
-                                return Err(ws.log.contradiction.clone().unwrap_or(
-                                    record::Contradiction::Column {
-                                        column: problem::column::Id::new(*slot),
-                                        row: orig_id,
-                                    },
-                                ));
+                                return Err(
+                                    ws.take_conflict(problem::column::Id::new(*slot), orig_id)
+                                );
                             }
                             working::BoundUpdate::Updated => progress = true,
                             working::BoundUpdate::Unchanged => {}
@@ -146,8 +149,11 @@ pub fn reduce_cardinalities(
                 if rhs == 0 {
                     retire_card(ws, &mut progress, &mut retired);
                 } else if free_u32 < rhs {
+                    let Some(constraint) = orig_id else {
+                        continue;
+                    };
                     let c = record::Contradiction::Cardinality {
-                        constraint: orig_id.unwrap_or_else(|| problem::constraint::Id::new(0)),
+                        constraint,
                         min_sum: fixed_ones,
                         max_sum: fixed_ones.saturating_add(free_u32),
                         rhs: fixed_ones.saturating_add(rhs),
@@ -163,12 +169,9 @@ pub fn reduce_cardinalities(
                             orig_id,
                         ) {
                             working::BoundUpdate::Infeasible => {
-                                return Err(ws.log.contradiction.clone().unwrap_or(
-                                    record::Contradiction::Column {
-                                        column: problem::column::Id::new(*slot),
-                                        row: orig_id,
-                                    },
-                                ));
+                                return Err(
+                                    ws.take_conflict(problem::column::Id::new(*slot), orig_id)
+                                );
                             }
                             working::BoundUpdate::Updated => progress = true,
                             working::BoundUpdate::Unchanged => {}
@@ -179,8 +182,11 @@ pub fn reduce_cardinalities(
             }
             problem::constraint::CardinalitySense::Equal => {
                 if free_u32 < rhs {
+                    let Some(constraint) = orig_id else {
+                        continue;
+                    };
                     let c = record::Contradiction::Cardinality {
-                        constraint: orig_id.unwrap_or_else(|| problem::constraint::Id::new(0)),
+                        constraint,
                         min_sum: fixed_ones,
                         max_sum: fixed_ones.saturating_add(free_u32),
                         rhs: fixed_ones.saturating_add(rhs),
@@ -196,12 +202,9 @@ pub fn reduce_cardinalities(
                             orig_id,
                         ) {
                             working::BoundUpdate::Infeasible => {
-                                return Err(ws.log.contradiction.clone().unwrap_or(
-                                    record::Contradiction::Column {
-                                        column: problem::column::Id::new(*slot),
-                                        row: orig_id,
-                                    },
-                                ));
+                                return Err(
+                                    ws.take_conflict(problem::column::Id::new(*slot), orig_id)
+                                );
                             }
                             working::BoundUpdate::Updated => progress = true,
                             working::BoundUpdate::Unchanged => {}
@@ -217,12 +220,9 @@ pub fn reduce_cardinalities(
                             orig_id,
                         ) {
                             working::BoundUpdate::Infeasible => {
-                                return Err(ws.log.contradiction.clone().unwrap_or(
-                                    record::Contradiction::Column {
-                                        column: problem::column::Id::new(*slot),
-                                        row: orig_id,
-                                    },
-                                ));
+                                return Err(
+                                    ws.take_conflict(problem::column::Id::new(*slot), orig_id)
+                                );
                             }
                             working::BoundUpdate::Updated => progress = true,
                             working::BoundUpdate::Unchanged => {}

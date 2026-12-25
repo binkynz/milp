@@ -193,12 +193,7 @@ fn solve_zero_constraint_component(
 
         match ws.fix_column(slot, target, record::Fixing::TrivialBlock, None) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws.log.contradiction.clone().unwrap_or(
-                    record::Contradiction::Column {
-                        column: problem::column::Id::new(slot),
-                        row: None,
-                    },
-                ));
+                return Err(ws.take_conflict(problem::column::Id::new(slot), None));
             }
             working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
         }
@@ -305,12 +300,7 @@ fn solve_tiny_integer_component(
         let val = opt_point.get(pos).copied().unwrap_or(0);
         match ws.fix_column(slot, val, record::Fixing::TrivialBlock, None) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws.log.contradiction.clone().unwrap_or(
-                    record::Contradiction::Column {
-                        column: problem::column::Id::new(slot),
-                        row: None,
-                    },
-                ));
+                return Err(ws.take_conflict(problem::column::Id::new(slot), None));
             }
             working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
         }

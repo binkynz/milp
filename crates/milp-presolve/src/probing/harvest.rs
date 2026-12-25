@@ -36,14 +36,7 @@ pub(super) fn apply_implied_branch_fixing(
     let mut changed_cols = Vec::new();
     match ws.fix_column(col_slot, fixed_val, record::Fixing::Probed, witness) {
         working::BoundUpdate::Infeasible => {
-            return Err(ws
-                .log
-                .contradiction
-                .clone()
-                .unwrap_or(record::Contradiction::Column {
-                    column: problem::column::Id::new(col_slot),
-                    row: witness,
-                }));
+            return Err(ws.take_conflict(problem::column::Id::new(col_slot), witness));
         }
         working::BoundUpdate::Updated => {
             ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
@@ -63,12 +56,7 @@ pub(super) fn apply_implied_branch_fixing(
         ] {
             match ws.tighten_bound(ch.col, side, val, record::Fixing::Probed, witness) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.log.contradiction.clone().unwrap_or(
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(ch.col),
-                            row: witness,
-                        },
-                    ));
+                    return Err(ws.take_conflict(problem::column::Id::new(ch.col), witness));
                 }
                 working::BoundUpdate::Updated => {
                     reductions = reductions.saturating_add(1);
@@ -245,12 +233,7 @@ pub(super) fn harvest_common_and_equiv(
             None,
         ) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws.log.contradiction.clone().unwrap_or(
-                    record::Contradiction::Column {
-                        column: problem::column::Id::new(ch1.col),
-                        row: None,
-                    },
-                ));
+                return Err(ws.take_conflict(problem::column::Id::new(ch1.col), None));
             }
             working::BoundUpdate::Updated => {
                 ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
@@ -267,12 +250,7 @@ pub(super) fn harvest_common_and_equiv(
             None,
         ) {
             working::BoundUpdate::Infeasible => {
-                return Err(ws.log.contradiction.clone().unwrap_or(
-                    record::Contradiction::Column {
-                        column: problem::column::Id::new(ch1.col),
-                        row: None,
-                    },
-                ));
+                return Err(ws.take_conflict(problem::column::Id::new(ch1.col), None));
             }
             working::BoundUpdate::Updated => {
                 ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);

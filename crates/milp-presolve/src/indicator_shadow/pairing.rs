@@ -153,12 +153,7 @@ pub(crate) fn pair_complementary_branches(
         if one_infeasible {
             match ws.fix_column(lit, 0, record::Fixing::IndicatorOrCardinality, None) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.log.contradiction.clone().unwrap_or(
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(lit),
-                            row: None,
-                        },
-                    ));
+                    return Err(ws.take_conflict(problem::column::Id::new(lit), None));
                 }
                 working::BoundUpdate::Updated => {
                     progress = true;
@@ -170,12 +165,7 @@ pub(crate) fn pair_complementary_branches(
         if zero_infeasible {
             match ws.fix_column(lit, 1, record::Fixing::IndicatorOrCardinality, None) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.log.contradiction.clone().unwrap_or(
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(lit),
-                            row: None,
-                        },
-                    ));
+                    return Err(ws.take_conflict(problem::column::Id::new(lit), None));
                 }
                 working::BoundUpdate::Updated => {
                     progress = true;
@@ -207,12 +197,7 @@ pub(crate) fn pair_complementary_branches(
                         None,
                     ) {
                         working::BoundUpdate::Infeasible => {
-                            return Err(ws.log.contradiction.clone().unwrap_or(
-                                record::Contradiction::Column {
-                                    column: problem::column::Id::new(col),
-                                    row: None,
-                                },
-                            ));
+                            return Err(ws.take_conflict(problem::column::Id::new(col), None));
                         }
                         working::BoundUpdate::Updated => progress = true,
                         working::BoundUpdate::Unchanged => {}
@@ -227,12 +212,7 @@ pub(crate) fn pair_complementary_branches(
                         None,
                     ) {
                         working::BoundUpdate::Infeasible => {
-                            return Err(ws.log.contradiction.clone().unwrap_or(
-                                record::Contradiction::Column {
-                                    column: problem::column::Id::new(col),
-                                    row: None,
-                                },
-                            ));
+                            return Err(ws.take_conflict(problem::column::Id::new(col), None));
                         }
                         working::BoundUpdate::Updated => progress = true,
                         working::BoundUpdate::Unchanged => {}

@@ -1453,7 +1453,7 @@ mod tests {
 
     #[test]
     fn coefficient_tightened_rejects_invalid_and_accepts_box_indicator_and_clique_proofs() {
-        // 1. Continuous, non-unit-span integer, OnlyIf indicator, and unjustified [0, 1] shrinkage fail.
+        // 1. Continuous, unjustified general-integer, OnlyIf indicator, and unjustified [0, 1] shrinkage fail.
         let mut b = problem::builder::Builder::new();
         let x = b.add_binary().expect("x");
         let y = b.add_binary().expect("y");

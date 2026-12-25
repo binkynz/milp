@@ -200,7 +200,7 @@ fn exactly_one_disjunctive_bounds_parametric_and_replay_sound() {
                     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
                 let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
                 let imp = kernel::structure::ImplicationTable::new();
-                let groups = cover::extract::extract_covering_groups(&ws);
+                let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
                 assert_eq!(groups.len(), 1);
                 let expected_sense = if use_exactly_one {
                     cover::GroupSense::ExactlyOne
@@ -308,7 +308,7 @@ fn exactly_one_sole_survivor_and_all_infeasible_parametric() {
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
             let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
             let imp = kernel::structure::ImplicationTable::new();
-            let groups = cover::extract::extract_covering_groups(&ws);
+            let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
             assert_eq!(groups.len(), 1);
             assert_eq!(
                 groups.first().map(|g| g.sense),
@@ -360,7 +360,7 @@ fn exactly_one_sole_survivor_and_all_infeasible_parametric() {
                 let mut clk2 =
                     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
                 let mut ws2 = working::Working::from_problem(&prob, None, &mut clk2).unwrap();
-                let groups2 = cover::extract::extract_covering_groups(&ws2);
+                let groups2 = cover::extract::extract_covering_groups(&ws2, &mut clk2);
                 for &y in &ys {
                     let _ = ws2.fix_column(
                         u32::try_from(y.slot()).unwrap(),
@@ -440,7 +440,7 @@ fn exactly_one_does_not_misclassify_prefixed_one_or_incomplete_budget() {
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
     let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
     let imp = kernel::structure::ImplicationTable::new();
-    let groups = cover::extract::extract_covering_groups(&ws);
+    let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
     let mut cost = cover::ProbeCost::default();
     let progressed = cover::refute::run_cardinality_covering_refutations(
         &mut ws,
@@ -609,7 +609,7 @@ fn at_least_cardinality_and_linear_complemented_covering_parametric_and_replay_s
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
             let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
             let imp = kernel::structure::ImplicationTable::new();
-            let groups = cover::extract::extract_covering_groups(&ws);
+            let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
             assert_eq!(groups.len(), 1);
             let g = groups.first().unwrap();
             assert_eq!(g.budget_k, 2);
@@ -731,7 +731,7 @@ fn at_least_cardinality_accounts_for_prefixed_ones_and_complemented_budget_k_gt_
             None,
         );
 
-        let groups = cover::extract::extract_covering_groups(&ws);
+        let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
         assert_eq!(groups.len(), 1);
         let g = groups.first().unwrap();
         assert_eq!(g.literals.len(), k);
@@ -812,7 +812,7 @@ fn conditional_linear_at_least_and_ranged_covering_refutation_parametric() {
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
             let ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
-            assert!(cover::extract::extract_covering_groups(&ws).is_empty());
+            assert!(cover::extract::extract_covering_groups(&ws, &mut clk).is_empty());
 
             let imp = kernel::structure::ImplicationTable::new();
             let mut eng = crate::disjunctive::SparseBranchEngine::new(&ws, &mut clk);
@@ -914,7 +914,7 @@ fn extract_covering_groups_preserves_fixed_linear_and_native_cardinality_residua
             record::Fixing::Probed,
             None,
         );
-        let groups = cover::extract::extract_covering_groups(&ws);
+        let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
         assert_eq!(groups.len(), 1);
         let g = groups.first().unwrap();
         assert_eq!(g.literals.len(), 3);
@@ -943,7 +943,7 @@ fn extract_covering_groups_preserves_fixed_linear_and_native_cardinality_residua
             record::Fixing::Probed,
             None,
         );
-        let groups = cover::extract::extract_covering_groups(&ws);
+        let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
         assert_eq!(groups.len(), 1);
         let g = groups.first().unwrap();
         assert_eq!(g.literals.len(), 2);
@@ -973,7 +973,7 @@ fn extract_covering_groups_preserves_fixed_linear_and_native_cardinality_residua
             record::Fixing::Probed,
             None,
         );
-        let groups = cover::extract::extract_covering_groups(&ws);
+        let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
         assert_eq!(groups.len(), 1);
         let g = groups.first().unwrap();
         assert_eq!(g.literals.len(), 3);
@@ -1003,7 +1003,7 @@ fn extract_covering_groups_preserves_fixed_linear_and_native_cardinality_residua
             record::Fixing::Probed,
             None,
         );
-        let groups = cover::extract::extract_covering_groups(&ws);
+        let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
         assert_eq!(groups.len(), 1);
         let g = groups.first().unwrap();
         assert_eq!(g.literals.len(), 2);
@@ -1033,7 +1033,7 @@ fn extract_covering_groups_preserves_fixed_linear_and_native_cardinality_residua
         if let Some(bx) = ws.cols.boxes.get_mut(z.slot()) {
             *bx = domain::Bounds::new(2, 2).unwrap();
         }
-        assert!(cover::extract::extract_covering_groups(&ws).is_empty());
+        assert!(cover::extract::extract_covering_groups(&ws, &mut clk).is_empty());
     }
 
     // 6. Native AtLeast y1 + y2 + y3 >= 2 with y1 = 1 fixed -> 2-lit residual, budget_k = 1.
@@ -1058,7 +1058,7 @@ fn extract_covering_groups_preserves_fixed_linear_and_native_cardinality_residua
             record::Fixing::Probed,
             None,
         );
-        let groups = cover::extract::extract_covering_groups(&ws);
+        let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
         assert_eq!(groups.len(), 1);
         let g = groups.first().unwrap();
         assert_eq!(g.literals.len(), 2);
@@ -1088,7 +1088,7 @@ fn extract_covering_groups_preserves_fixed_linear_and_native_cardinality_residua
             record::Fixing::Probed,
             None,
         );
-        let groups = cover::extract::extract_covering_groups(&ws);
+        let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
         assert_eq!(groups.len(), 1);
         let g = groups.first().unwrap();
         assert_eq!(g.literals.len(), 2);
@@ -1535,4 +1535,45 @@ fn switch_prober_reused_preserves_exact_scan_clock_metering_across_calls() {
     sp.begin_branch();
     let _s3 = sp.ensure_row_span(&ws, 1, &mut clk_span).expect("s3");
     assert_eq!(clk_span.spent_sub_ticks(), after_first.saturating_mul(2));
+}
+
+#[test]
+fn extract_covering_groups_meters_detection_and_respects_frame_expiry() {
+    let tag = constraint::Tag::new(901);
+    let mut mb = builder::Builder::new();
+    let xs: Vec<_> = (0..15).map(|_| mb.add_binary().unwrap()).collect();
+    // 2-term row is skipped before scanning/charging.
+    let (&x0, &x1) = (xs.first().unwrap(), xs.get(1).unwrap());
+    mb.add_linear_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtMost(1),
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    for chunk in xs.chunks_exact(3) {
+        mb.add_linear_domain(
+            chunk.iter().map(|&x| (x, 1)).collect(),
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    }
+    mb.objective(vec![(x0, 1)]).unwrap();
+    let prob = mb.build().unwrap();
+
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+
+    let before = clk.spent_sub_ticks();
+    let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
+    let spent = clk.spent_sub_ticks().saturating_sub(before);
+    let unit = u64::from(clk.weights().rate(clock::CounterFamily::Detection));
+    assert_eq!(groups.len(), 5);
+    assert_eq!(spent, 5 * unit);
+
+    // Frame budget allowing only the first scanned row returns partial valid groups.
+    let mut frame = clk.push_frame_sub_ticks(unit);
+    let partial = cover::extract::extract_covering_groups(&ws, frame.clock_mut());
+    let _ = frame.finish();
+    assert_eq!(partial.len(), 1);
 }

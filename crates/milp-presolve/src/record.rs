@@ -140,7 +140,7 @@ pub enum Record {
         /// Source equality constraint.
         row: problem::constraint::Id,
     },
-    /// Variable coefficient tightened cleanly on a unit-span integer column.
+    /// Variable coefficient tightened cleanly on an integer column (general or unit-span).
     CoefficientTightened {
         /// Constraint modified.
         row: problem::constraint::Id,

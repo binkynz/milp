@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use milp_core::{domain, problem};
 
 mod build;
+mod conflict;
 pub(crate) mod edit;
 mod revision;
 mod rows;

@@ -504,12 +504,7 @@ pub(super) fn fix_marginal_side(
                 remaining = remaining.saturating_sub(cand.delta_act);
             }
             working::BoundUpdate::Infeasible => {
-                return Err(ws.log.contradiction.clone().unwrap_or(
-                    record::Contradiction::Column {
-                        column: problem::column::Id::new(cand.col_slot),
-                        row: None,
-                    },
-                ));
+                return Err(ws.take_conflict(problem::column::Id::new(cand.col_slot), None));
             }
         }
     }

@@ -1,4 +1,4 @@
-//! Exact `i128` row arithmetic: GCD scaling, implied bounds, and unit-span tightening.
+//! Exact `i128` row arithmetic: GCD scaling, implied bounds, and integer coefficient tightening.
 //!
 //! # References
 //!
@@ -48,7 +48,7 @@ pub struct ImpliedBound {
     pub value: i64,
 }
 
-/// Intermediate state emitted by unit-span integer coefficient tightening.
+/// Intermediate state emitted by integer coefficient tightening.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TightenStep {
     /// Updated smaller-magnitude coefficient.
@@ -414,6 +414,69 @@ impl RowMath {
         }
     }
 
+    /// Computes exact general-integer coefficient reduction `(new_coeff, new_lo, new_hi)`.
+    ///
+    /// For a one-sided row containing an integer variable `x` whose binding endpoint (`upper`
+    /// when `a > 0` on `<=` or `a < 0` on `>=`; `lower` otherwise) is finite and closed, reduces
+    /// `|a|` by `d = min(slack, |a| - 1)` and shifts the active row side by `d * endpoint`
+    /// whenever the residual activity with `x` backed off one integer step strictly satisfies
+    /// the row.
+    #[must_use]
+    pub fn try_step_int_tighten(
+        (cur_lower, cur_upper): (Option<i128>, Option<i128>),
+        span: math::Span,
+        col_bounds: domain::Bounds,
+        col_open: math::Open,
+        a: i64,
+    ) -> Option<TightenStep> {
+        if a == 0 || (col_open.both_bounded() && col_bounds.is_fixed()) {
+            return None;
+        }
+        let (m_slack, endpoint) = match (cur_lower, cur_upper) {
+            (None, Some(_)) if span.open_most == 0 => {
+                if a > 0 {
+                    if col_open.upper_open {
+                        return None;
+                    }
+                    (
+                        span.most.checked_sub(i128::from(a))?,
+                        i128::from(col_bounds.upper()),
+                    )
+                } else {
+                    if col_open.lower_open {
+                        return None;
+                    }
+                    (
+                        span.most.checked_add(i128::from(a))?,
+                        i128::from(col_bounds.lower()),
+                    )
+                }
+            }
+            (Some(_), None) if span.open_least == 0 => {
+                if a < 0 {
+                    if col_open.upper_open {
+                        return None;
+                    }
+                    (
+                        span.least.checked_sub(i128::from(a))?,
+                        i128::from(col_bounds.upper()),
+                    )
+                } else {
+                    if col_open.lower_open {
+                        return None;
+                    }
+                    (
+                        span.least.checked_add(i128::from(a))?,
+                        i128::from(col_bounds.lower()),
+                    )
+                }
+            }
+            _ => return None,
+        };
+
+        apply_tighten_with_slack((cur_lower, cur_upper), m_slack, endpoint, a)
+    }
+
     /// Computes exact unit-span coefficient reduction `(new_coeff, new_lo, new_hi)`.
     ///
     /// Applies Savelsbergh's coefficient tightening identity on integer variables with `[l, l+1]`
@@ -456,83 +519,94 @@ impl RowMath {
         col_lower: i64,
         a: i64,
     ) -> Option<TightenStep> {
-        if a == 0 {
-            return None;
-        }
-        let abs_a = i128::from(a).abs();
-        if abs_a <= 1 {
-            return None;
-        }
         let l = i128::from(col_lower);
-        let lp1 = l.checked_add(1)?;
+        let endpoint = match (cur_lower, cur_upper) {
+            (None, Some(_)) if a > 0 => l.checked_add(1)?,
+            (None, Some(_)) => l,
+            (Some(_), None) if a < 0 => l.checked_add(1)?,
+            (Some(_), None) => l,
+            _ => return None,
+        };
+        apply_tighten_with_slack((cur_lower, cur_upper), m_slack, endpoint, a)
+    }
+}
 
-        match (cur_lower, cur_upper) {
-            (None, Some(u)) => {
-                if m_slack >= u {
-                    return None;
-                }
-                let raw = u.checked_sub(m_slack)?;
-                let d = raw.min(abs_a.checked_sub(1)?);
-                if d <= 0 {
-                    return None;
-                }
-                let (new_a, new_u) = if a > 0 {
-                    let shift = d.checked_mul(lp1)?;
-                    (
-                        i64::try_from(i128::from(a).checked_sub(d)?).ok()?,
-                        u.checked_sub(shift)?,
-                    )
-                } else {
-                    let shift = d.checked_mul(l)?;
-                    (
-                        i64::try_from(i128::from(a).checked_add(d)?).ok()?,
-                        u.checked_add(shift)?,
-                    )
-                };
-                if new_a == 0 || !math::side_fits(new_u) {
-                    return None;
-                }
+fn apply_tighten_with_slack(
+    (cur_lower, cur_upper): (Option<i128>, Option<i128>),
+    m_slack: i128,
+    endpoint: i128,
+    a: i64,
+) -> Option<TightenStep> {
+    if a == 0 {
+        return None;
+    }
+    let abs_a = i128::from(a).abs();
+    if abs_a <= 1 {
+        return None;
+    }
 
-                Some(TightenStep {
-                    new_coeff: new_a,
-                    next_lower: None,
-                    next_upper: Some(new_u),
-                })
+    match (cur_lower, cur_upper) {
+        (None, Some(u)) => {
+            if m_slack >= u {
+                return None;
             }
-            (Some(lo), None) => {
-                if m_slack <= lo {
-                    return None;
-                }
-                let raw = m_slack.checked_sub(lo)?;
-                let d = raw.min(abs_a.checked_sub(1)?);
-                if d <= 0 {
-                    return None;
-                }
-                let (new_a, new_l) = if a < 0 {
-                    let shift = d.checked_mul(lp1)?;
-                    (
-                        i64::try_from(i128::from(a).checked_add(d)?).ok()?,
-                        lo.checked_add(shift)?,
-                    )
-                } else {
-                    let shift = d.checked_mul(l)?;
-                    (
-                        i64::try_from(i128::from(a).checked_sub(d)?).ok()?,
-                        lo.checked_sub(shift)?,
-                    )
-                };
-                if new_a == 0 || !math::side_fits(new_l) {
-                    return None;
-                }
-
-                Some(TightenStep {
-                    new_coeff: new_a,
-                    next_lower: Some(new_l),
-                    next_upper: None,
-                })
+            let d = u.checked_sub(m_slack)?.min(abs_a.checked_sub(1)?);
+            if d <= 0 {
+                return None;
             }
-            _ => None,
+            let shift = d.checked_mul(endpoint)?;
+            let (new_a, new_u) = if a > 0 {
+                (
+                    i64::try_from(i128::from(a).checked_sub(d)?).ok()?,
+                    u.checked_sub(shift)?,
+                )
+            } else {
+                (
+                    i64::try_from(i128::from(a).checked_add(d)?).ok()?,
+                    u.checked_add(shift)?,
+                )
+            };
+            if new_a == 0 || !math::side_fits(new_u) {
+                return None;
+            }
+
+            Some(TightenStep {
+                new_coeff: new_a,
+                next_lower: None,
+                next_upper: Some(new_u),
+            })
         }
+        (Some(lo), None) => {
+            if m_slack <= lo {
+                return None;
+            }
+            let d = m_slack.checked_sub(lo)?.min(abs_a.checked_sub(1)?);
+            if d <= 0 {
+                return None;
+            }
+            let shift = d.checked_mul(endpoint)?;
+            let (new_a, new_l) = if a < 0 {
+                (
+                    i64::try_from(i128::from(a).checked_add(d)?).ok()?,
+                    lo.checked_add(shift)?,
+                )
+            } else {
+                (
+                    i64::try_from(i128::from(a).checked_sub(d)?).ok()?,
+                    lo.checked_sub(shift)?,
+                )
+            };
+            if new_a == 0 || !math::side_fits(new_l) {
+                return None;
+            }
+
+            Some(TightenStep {
+                new_coeff: new_a,
+                next_lower: Some(new_l),
+                next_upper: None,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -748,5 +822,186 @@ mod tests {
         assert_eq!(super::RowMath::ceil_div(i128::MAX, i128::MIN), Some(0));
         assert_eq!(super::RowMath::floor_div(i128::MIN, -1), None);
         assert_eq!(super::RowMath::ceil_div(i128::MIN, -1), None);
+    }
+
+    #[test]
+    fn general_integer_tightening_keeps_the_integer_set() {
+        let boxes = [
+            domain::Bounds::new(0, 3).unwrap(),
+            domain::Bounds::new(0, 2).unwrap(),
+        ];
+        let opens = [math::Open::default(), math::Open::default()];
+        let terms = [(0_u32, 5_i64), (1_u32, 3_i64)];
+        let span = math::Span::over(&terms, &boxes, &opens).unwrap();
+        assert_eq!(span.most, 21);
+
+        // 5x + 3y <= 18 -> 3x + 3y <= 12 (m = 16, d = 2).
+        let step =
+            super::RowMath::try_step_int_tighten((None, Some(18)), span, boxes[0], opens[0], 5)
+                .expect("should tighten");
+        assert_eq!(step.new_coeff, 3);
+        assert_eq!(step.next_lower, None);
+        assert_eq!(step.next_upper, Some(12));
+
+        let mut old_set = Vec::new();
+        let mut new_set = Vec::new();
+        for x in 0..=3_i64 {
+            for y in 0..=2_i64 {
+                if 5 * x + 3 * y <= 18 {
+                    old_set.push((x, y));
+                }
+                if 3 * x + 3 * y <= 12 {
+                    new_set.push((x, y));
+                }
+            }
+        }
+        assert_eq!(old_set, new_set);
+    }
+
+    #[test]
+    fn general_integer_tightening_mirrors_unit_span_and_overflow() {
+        let boxes = [
+            domain::Bounds::new(-2, 1).unwrap(),
+            domain::Bounds::new(0, 2).unwrap(),
+        ];
+        let opens = [math::Open::default(), math::Open::default()];
+
+        // Negative coeff on <= row: -5x + 3y <= 14, x in [-2, 1], y in [0, 2] (most = 16, m = 11, d = 3).
+        let neg_le = [(0_u32, -5_i64), (1_u32, 3_i64)];
+        let span_nl = math::Span::over(&neg_le, &boxes, &opens).unwrap();
+        let s_nl =
+            super::RowMath::try_step_int_tighten((None, Some(14)), span_nl, boxes[0], opens[0], -5)
+                .expect("neg <=");
+        assert_eq!(s_nl.new_coeff, -2);
+        assert_eq!(s_nl.next_upper, Some(14 + 3 * (-2)));
+        for x in -2..=1_i64 {
+            for y in 0..=2_i64 {
+                assert_eq!(
+                    -5 * x + 3 * y <= 14,
+                    i128::from(s_nl.new_coeff) * i128::from(x) + 3 * i128::from(y)
+                        <= s_nl.next_upper.unwrap()
+                );
+            }
+        }
+
+        // Positive coeff on >= row: 5x + 3y >= -8, x in [-2, 1], y in [0, 2].
+        // least = -10, m = -5 > -8, d = 3 -> 2x + 3y >= -8 - 3*(-2) = -2.
+        let pos_ge = [(0_u32, 5_i64), (1_u32, 3_i64)];
+        let span_pg = math::Span::over(&pos_ge, &boxes, &opens).unwrap();
+        let s_pg =
+            super::RowMath::try_step_int_tighten((Some(-8), None), span_pg, boxes[0], opens[0], 5)
+                .expect("pos >=");
+        assert_eq!(s_pg.new_coeff, 2);
+        assert_eq!(s_pg.next_lower, Some(-2));
+        for x in -2..=1_i64 {
+            for y in 0..=2_i64 {
+                assert_eq!(
+                    5 * x + 3 * y >= -8,
+                    i128::from(s_pg.new_coeff) * i128::from(x) + 3 * i128::from(y)
+                        >= s_pg.next_lower.unwrap()
+                );
+            }
+        }
+
+        // Negative coeff on >= row: -5x + 3y >= -3, x in [-2, 1], y in [0, 2].
+        // least = -5, m = 0 > -3, d = 3 -> -2x + 3y >= -3 + 3*1 = 0.
+        let neg_ge = [(0_u32, -5_i64), (1_u32, 3_i64)];
+        let span_ng = math::Span::over(&neg_ge, &boxes, &opens).unwrap();
+        let s_ng =
+            super::RowMath::try_step_int_tighten((Some(-3), None), span_ng, boxes[0], opens[0], -5)
+                .expect("neg >=");
+        assert_eq!(s_ng.new_coeff, -2);
+        assert_eq!(s_ng.next_lower, Some(0));
+        for x in -2..=1_i64 {
+            for y in 0..=2_i64 {
+                assert_eq!(
+                    -5 * x + 3 * y >= -3,
+                    i128::from(s_ng.new_coeff) * i128::from(x) + 3 * i128::from(y)
+                        >= s_ng.next_lower.unwrap()
+                );
+            }
+        }
+
+        // Unit-span parity.
+        let ub = domain::Bounds::new(2, 3).unwrap();
+        let uspan = math::Span {
+            least: 0,
+            most: 15,
+            open_least: 0,
+            open_most: 0,
+        };
+        assert_eq!(
+            super::RowMath::try_step_int_tighten(
+                (None, Some(13)),
+                uspan,
+                ub,
+                math::Open::default(),
+                5
+            ),
+            super::RowMath::try_step_unit_span_tighten((None, Some(13)), uspan, 2, 5),
+        );
+        assert_eq!(
+            super::RowMath::try_step_int_tighten(
+                (Some(2), None),
+                uspan,
+                ub,
+                math::Open::default(),
+                -5
+            ),
+            super::RowMath::try_step_unit_span_tighten((Some(2), None), uspan, 2, -5),
+        );
+
+        // Overflow near domain::Bounds::LIMIT / i64::MAX / i128::MAX declines cleanly instead of wrapping.
+        let big_b = domain::Bounds::new(0, domain::Bounds::LIMIT).unwrap();
+        let big_span = math::Span {
+            least: 0,
+            most: i128::MAX,
+            open_least: 0,
+            open_most: 0,
+        };
+        assert!(
+            super::RowMath::try_step_int_tighten(
+                (None, Some(i128::MAX)),
+                big_span,
+                big_b,
+                math::Open::default(),
+                i64::MAX,
+            )
+            .is_none()
+        );
+        let shift_overflow_span = math::Span {
+            least: 0,
+            most: i128::MAX - 2,
+            open_least: 0,
+            open_most: 0,
+        };
+        assert!(
+            super::RowMath::try_step_int_tighten(
+                (None, Some(i128::MAX)),
+                shift_overflow_span,
+                big_b,
+                math::Open::default(),
+                i64::MAX,
+            )
+            .is_none()
+        );
+        assert!(
+            super::apply_tighten_with_slack(
+                (None, Some(i128::MAX)),
+                i128::MAX - 5,
+                i128::from(i64::MAX),
+                i64::MAX,
+            )
+            .is_none()
+        );
+        assert!(
+            super::apply_tighten_with_slack(
+                (Some(i128::MIN), None),
+                i128::MIN + 5,
+                i128::from(i64::MIN),
+                i64::MIN,
+            )
+            .is_none()
+        );
     }
 }

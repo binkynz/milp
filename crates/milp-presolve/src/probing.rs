@@ -92,7 +92,10 @@ pub(crate) fn run_with_policy(
     }
 
     // Generalized conditional cardinality covering refutations (sum y_s <= K, K >= 1).
-    let groups = cover::extract::extract_covering_groups(ws);
+    let groups = cover::extract::extract_covering_groups(ws, clock);
+    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        return Ok(loop_state.progress);
+    }
     if !groups.is_empty() {
         let mut cover_frame = clock.push_frame_sub_ticks(cover_cap_sub);
         let any_cover_progress = cover::refute::run_cardinality_covering_refutations(
@@ -863,7 +866,7 @@ mod tests {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         let mut imp = milp_model::kernel::structure::ImplicationTable::new();
-        let groups = crate::cover::extract::extract_covering_groups(&ws);
+        let groups = crate::cover::extract::extract_covering_groups(&ws, &mut clk);
         assert_eq!(groups.len(), 12);
 
         let before_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks());

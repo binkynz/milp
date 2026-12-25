@@ -108,8 +108,11 @@ impl Span {
         })
     }
 
-    /// Updates `self` in `O(1)` when a single closed-box term's coefficient changes
-    /// from `old_a` to `new_a`. Returns `false` if the column is open-ended or `i128` overflows.
+    /// Updates `self` in `O(1)` when a single term's coefficient changes from `old_a` to `new_a`.
+    ///
+    /// Supports half-open columns whenever `old_a` and `new_a` share the same non-zero sign
+    /// (so open-infinity counts never change), updating only the closed endpoint(s). Returns
+    /// `false` if open counts would change or `i128` overflows.
     #[must_use]
     pub fn adjust_term_coeff(
         &mut self,
@@ -118,7 +121,8 @@ impl Span {
         bounds: domain::Bounds,
         open: Open,
     ) -> bool {
-        if !open.both_bounded() {
+        let same_nonzero_sign = (old_a > 0 && new_a > 0) || (old_a < 0 && new_a < 0);
+        if !open.both_bounded() && !same_nonzero_sign {
             return false;
         }
         let lo = i128::from(bounds.lower());
@@ -126,39 +130,59 @@ impl Span {
         let old_c = i128::from(old_a);
         let new_c = i128::from(new_a);
 
-        let (old_min, old_max) = if old_a >= 0 {
-            let (Some(mn), Some(mx)) = (old_c.checked_mul(lo), old_c.checked_mul(hi)) else {
-                return false;
-            };
-            (mn, mx)
+        let (old_min_open, old_min_end, old_max_open, old_max_end) = if old_a >= 0 {
+            (open.lower_open, lo, open.upper_open, hi)
         } else {
-            let (Some(mn), Some(mx)) = (old_c.checked_mul(hi), old_c.checked_mul(lo)) else {
-                return false;
-            };
-            (mn, mx)
+            (open.upper_open, hi, open.lower_open, lo)
         };
-        let (new_min, new_max) = if new_a >= 0 {
-            let (Some(mn), Some(mx)) = (new_c.checked_mul(lo), new_c.checked_mul(hi)) else {
-                return false;
-            };
-            (mn, mx)
+        let (new_min_open, new_min_end, new_max_open, new_max_end) = if new_a >= 0 {
+            (open.lower_open, lo, open.upper_open, hi)
         } else {
-            let (Some(mn), Some(mx)) = (new_c.checked_mul(hi), new_c.checked_mul(lo)) else {
-                return false;
-            };
-            (mn, mx)
+            (open.upper_open, hi, open.lower_open, lo)
         };
 
-        let (Some(next_least), Some(next_most)) = (
-            self.least
+        let next_least = if !old_min_open && !new_min_open {
+            let (Some(old_min), Some(new_min)) = (
+                old_c.checked_mul(old_min_end),
+                new_c.checked_mul(new_min_end),
+            ) else {
+                return false;
+            };
+            let Some(v) = self
+                .least
                 .checked_sub(old_min)
-                .and_then(|v| v.checked_add(new_min)),
-            self.most
-                .checked_sub(old_max)
-                .and_then(|v| v.checked_add(new_max)),
-        ) else {
+                .and_then(|x| x.checked_add(new_min))
+            else {
+                return false;
+            };
+            v
+        } else if old_min_open && new_min_open {
+            self.least
+        } else {
             return false;
         };
+
+        let next_most = if !old_max_open && !new_max_open {
+            let (Some(old_max), Some(new_max)) = (
+                old_c.checked_mul(old_max_end),
+                new_c.checked_mul(new_max_end),
+            ) else {
+                return false;
+            };
+            let Some(v) = self
+                .most
+                .checked_sub(old_max)
+                .and_then(|x| x.checked_add(new_max))
+            else {
+                return false;
+            };
+            v
+        } else if old_max_open && new_max_open {
+            self.most
+        } else {
+            return false;
+        };
+
         self.least = next_least;
         self.most = next_most;
         true

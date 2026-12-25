@@ -459,12 +459,7 @@ pub(super) fn harvest_tarjan_equivalences(
         if graph.has_edge(pos_u32, neg_u32) {
             match ws.fix_column(col_u32, 0, record::Fixing::Implication, None) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.log.contradiction.clone().unwrap_or(
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(col_u32),
-                            row: None,
-                        },
-                    ));
+                    return Err(ws.take_conflict(problem::column::Id::new(col_u32), None));
                 }
                 working::BoundUpdate::Updated => progress = true,
                 working::BoundUpdate::Unchanged => {}
@@ -472,12 +467,7 @@ pub(super) fn harvest_tarjan_equivalences(
         } else if graph.has_edge(neg_u32, pos_u32) {
             match ws.fix_column(col_u32, 1, record::Fixing::Implication, None) {
                 working::BoundUpdate::Infeasible => {
-                    return Err(ws.log.contradiction.clone().unwrap_or(
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(col_u32),
-                            row: None,
-                        },
-                    ));
+                    return Err(ws.take_conflict(problem::column::Id::new(col_u32), None));
                 }
                 working::BoundUpdate::Updated => progress = true,
                 working::BoundUpdate::Unchanged => {}
