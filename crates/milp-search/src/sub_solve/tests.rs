@@ -439,3 +439,60 @@ fn certify_found_point_spends_no_lp_work_on_an_expired_frame() {
         (false, false)
     );
 }
+
+#[test]
+fn with_ablation_forwards_parent_overrides_into_submip() {
+    use milp_heur::submip;
+    use milp_model::ablation;
+
+    let km = build_sub_solve_knapsack(24);
+    let spec = submip::SubMipSpec::from_fixed(
+        Vec::new(),
+        heur::CandidateSource::Rens,
+        Some(heur::RuleFamily::Rens),
+    );
+    let heur_pol = policy::HeurPolicy::default();
+    let lp_pol = policy::LpBridgePolicy::default();
+
+    let run = |runner: &dyn submip::SubSolveRunner| {
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let out = runner
+            .solve_submip(
+                submip::SubSolveRequest {
+                    km: &km,
+                    spec: &spec,
+                    extras: submip::SubMipExtraInput::default(),
+                    heur_policy: &heur_pol,
+                    lp_policy: &lp_pol,
+                },
+                None,
+                &mut clk,
+            )
+            .expect("sub-solve succeeds");
+        (
+            clk.spent_sub_ticks(),
+            out.lp_solves,
+            out.reach,
+            out.candidate.map(|c| c.values),
+        )
+    };
+
+    let empty = ablation::AblationOverrides::default();
+    let base = run(&super::SUB_SOLVER);
+    let wrapped_empty = run(&super::SUB_SOLVER.with_ablation(&empty));
+    assert_eq!(
+        wrapped_empty, base,
+        "empty AblationOverrides must be bit-identical to default SUB_SOLVER"
+    );
+
+    let mut no_cuts = ablation::AblationOverrides::default();
+    for fam in ablation::CutFamily::ALL {
+        no_cuts.disable(ablation::ComponentId::Cut(fam));
+    }
+    let ablated = run(&super::SUB_SOLVER.with_ablation(&no_cuts));
+    assert_ne!(
+        (ablated.0, ablated.1),
+        (base.0, base.1),
+        "disabling all cut families via with_ablation must change sub-MIP execution"
+    );
+}

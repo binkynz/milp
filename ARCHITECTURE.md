@@ -38,7 +38,7 @@ Unpublished workspace packages (`publish = false`):
   milp-testkit  Dev-only exact oracle, generator, `test_model!`, `contract_suite!`
   milp-cli      Thin `milp` binary (`solve`, `check`, `verify`)
   bench         `milp-bench` runner, manifests, panels, JSON ablation, diff gates
-  fuzz          Excluded workspace; 8 `libFuzzer` targets sharing `milp-testkit`
+  fuzz          Excluded workspace; 10 `libFuzzer` targets sharing `milp-testkit`
 ```
 
 Four resolved dependency rules keep this DAG strictly acyclic and publishable without deadlocks:
@@ -257,8 +257,9 @@ All five specs under `specs/` are model-checked with TLC via `./scripts/tla.sh`:
 - **Tier 3 (full gate & deep fuzzing):** `./scripts/ci.sh` (format, clippy, rustdoc without
   `--document-private-items`, single `--all-features` doctest pass, feature-matrix `cargo check`,
   `profile.ci` nextest, packaging, `cargo deny`), `./scripts/tla.sh`, nightly `PROPTEST_CASES=10000`
-  sweeps, 8 `libFuzzer` targets (`mps_parse`, `lp_exact`, `milp_exact`, `cut_validity`,
-  `vipr_verify`, `presolve_replay`, `parallel_determinism`, `anytime_contract`), and
+  sweeps, 10 `libFuzzer` targets (`mps_parse`, `lp_exact`, `milp_exact`, `cut_validity`,
+  `vipr_verify`, `presolve_replay`, `parallel_determinism`, `anytime_contract`,
+  `lp_partial_budget`, `cut_pool_ops`), and
   `milp-bench` paired gates (`netlib` 109, `miplib` 185, `multilevel` 22).
 
 ## References

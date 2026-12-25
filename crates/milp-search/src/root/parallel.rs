@@ -212,6 +212,8 @@ pub(super) fn run_parallel_stage4_workers(
                 }
                 let t0 = clk.spent_sub_ticks();
                 let mut frame = clk.push_bounded_frame_sub_ticks(unclipped_frame_cap, stop_cap);
+                let sub_solver =
+                    crate::sub_solve::SUB_SOLVER.with_ablation(base_scheduler.ablation_overrides());
                 let req = suite::SuiteStageRequest {
                     stage: heur::ExecutionStage::Root,
                     model: &ctx_arc.problems.kernel_model,
@@ -224,7 +226,7 @@ pub(super) fn run_parallel_stage4_workers(
                     cancel: cancel_owned.as_ref(),
                     selected_rules: Some(role.rules),
                     sub_presolver: None,
-                    sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
+                    sub_solver: Some(&sub_solver),
                 };
                 cands.extend(worker_suite.run_stage(req, frame.clock_mut())?);
                 let frame_expired = frame.is_expired();

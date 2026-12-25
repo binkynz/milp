@@ -3,7 +3,7 @@
 use milp_core::{clock, invariant, problem, space};
 use milp_exact::number;
 use milp_heur::sub_presolve;
-use milp_model::policy;
+use milp_model::{ablation, policy};
 use milp_presolve::{self as presolve, postsolve, record as presolve_record};
 
 /// Way from the presolved sub-problem back to the projected one.
@@ -55,6 +55,7 @@ pub(crate) enum Reduced {
 pub(crate) fn reduce(
     sub_prob: &problem::Problem,
     external: Option<&dyn sub_presolve::SubPresolver>,
+    ablation_ov: &ablation::AblationOverrides,
     cap_sub_ticks: u64,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -70,7 +71,7 @@ pub(crate) fn reduce(
     let mut frame = clock.push_frame_sub_ticks(cap_sub_ticks);
     let reduced = match external {
         Some(presolver) => run_external(presolver, sub_prob, pol, cancel, frame.clock_mut()),
-        None => run_own(sub_prob, pol, cancel, frame.clock_mut()),
+        None => run_own(sub_prob, pol, ablation_ov, cancel, frame.clock_mut()),
     };
     let _ = frame.finish();
     reduced
@@ -86,19 +87,26 @@ fn unchanged(sub_prob: &problem::Problem) -> Reduced {
 fn run_own(
     sub_prob: &problem::Problem,
     pol: policy::PresolvePolicy,
+    ablation_ov: &ablation::AblationOverrides,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Reduced, invariant::Error> {
-    let reduced =
-        match presolve::Presolve::run(sub_prob, pol, space::Acceptance::Every, None, cancel, clock)
-        {
-            Ok(presolve_record::Outcome::Infeasible { .. }) => return Ok(Reduced::Infeasible),
-            Ok(presolve_record::Outcome::Unchanged { .. }) => return Ok(unchanged(sub_prob)),
-            Ok(presolve_record::Outcome::Reduced(reduced)) => *reduced,
-            Ok(presolve_record::Outcome::Stopped(stopped)) => stopped.partial,
-            Err(presolve_record::PresolveError::Invariant(fault)) => return Err(fault),
-            Err(_) => return Ok(unchanged(sub_prob)),
-        };
+    let reduced = match presolve::Presolve::run_with_ablation(
+        sub_prob,
+        pol,
+        space::Acceptance::Every,
+        None,
+        cancel,
+        ablation_ov,
+        clock,
+    ) {
+        Ok(presolve_record::Outcome::Infeasible { .. }) => return Ok(Reduced::Infeasible),
+        Ok(presolve_record::Outcome::Unchanged { .. }) => return Ok(unchanged(sub_prob)),
+        Ok(presolve_record::Outcome::Reduced(reduced)) => *reduced,
+        Ok(presolve_record::Outcome::Stopped(stopped)) => stopped.partial,
+        Err(presolve_record::PresolveError::Invariant(fault)) => return Err(fault),
+        Err(_) => return Ok(unchanged(sub_prob)),
+    };
     Ok(Reduced::Ready {
         problem: Box::new(reduced.problem),
         lift: Lift::Presolved(Box::new(reduced.postsolve)),

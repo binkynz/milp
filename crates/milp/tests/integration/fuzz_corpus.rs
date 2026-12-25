@@ -1,5 +1,6 @@
-//! Deterministic fuzz corpus replay and `SplitMix64` byte-stream coverage across all 8 libFuzzer
-//! harnesses without requiring `cargo-fuzz`.
+//! Deterministic fuzz corpus replay and `SplitMix64` byte-stream coverage across the 8
+//! generator-backed `libFuzzer` harnesses (out of 10 total in `fuzz/`; `lp_partial_budget` and
+//! `cut_pool_ops` carry dedicated unit tests in `fuzz/src/harness/`).
 
 use std::fs;
 use std::path::PathBuf;
@@ -12,7 +13,7 @@ use crate::support::generator;
 type HarnessFn = fn(&[u8]) -> Result<(), generator::FuzzFailure>;
 
 #[test]
-fn replays_existing_and_v3_fuzz_corpora_across_all_8_targets() {
+fn replays_existing_and_v3_fuzz_corpora_across_all_8_generator_targets() {
     let harnesses: [(&str, HarnessFn); 8] = [
         ("mps_parse", generator::check_mps_parse),
         ("lp_exact", generator::check_lp_exact),

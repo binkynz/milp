@@ -19,6 +19,8 @@ configuration, and declarative model/contract test macros.
 - **`prng`:** `SplitMix64` (also re-exported at the crate root).
 - **`proptest_config(default_cases)`:** honors `PROPTEST_CASES` and `MILP_PROPTEST_PERSIST`
   (failure persistence is disabled by default).
+- **`sweep_budget_contract(budgets, run, verify_sound, prefix_events)`:** checks soundness and
+  prefix determinism across tight/wide/reference work caps.
 - **Macros:** `test_model!` (concise `milp_core::problem::Problem` builder) and
   `contract_suite!` (uniform `#[cfg(test)]` contract-check module generator).
 

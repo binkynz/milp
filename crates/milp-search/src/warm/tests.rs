@@ -95,7 +95,14 @@ fn a_crushed_parent_basis_reaches_the_sub_root_optimum_in_fewer_pivots() {
 
         // From no presolve at all, through one cut short, to a complete one.
         for cap in [1, 1 << 14, 1 << 18, u64::MAX / 4] {
-            let reduced = sub_presolve::reduce(proj.sub_prob(), None, cap, None, &mut det_clock());
+            let reduced = sub_presolve::reduce(
+                proj.sub_prob(),
+                None,
+                &milp_model::ablation::AblationOverrides::default(),
+                cap,
+                None,
+                &mut det_clock(),
+            );
             let sub_presolve::Reduced::Ready { problem, lift } = reduced.expect("presolve") else {
                 panic!("the neighborhood keeps the feasible relaxation");
             };

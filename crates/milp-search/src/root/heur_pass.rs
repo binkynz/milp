@@ -133,6 +133,8 @@ pub(super) fn run_root_heur_pass(
     }
     let t_h = main_clk.spent_sub_ticks();
     let mut h_frame = main_clk.push_bounded_frame_sub_ticks(unclipped_frame_cap.max(1), global_rem);
+    let sub_solver =
+        crate::sub_solve::SUB_SOLVER.with_ablation(heur_scheduler.ablation_overrides());
     let req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::Root,
         model: pass.km,
@@ -145,7 +147,7 @@ pub(super) fn run_root_heur_pass(
         cancel: pass.cancel,
         selected_rules: Some(pass.selected_rules),
         sub_presolver: None,
-        sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
+        sub_solver: Some(&sub_solver),
     };
     let cands = suite_driver.run_rules_with_live_lp(
         req,

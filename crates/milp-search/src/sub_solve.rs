@@ -11,6 +11,7 @@ use milp_heur::{self as heur, submip};
 use milp_model::kernel::{metrics, model};
 use milp_model::{ablation, policy};
 use milp_presolve::record as presolve_record;
+use milp_sym as symmetry;
 
 use crate::branch;
 use crate::{self as search, coordinator, holds, sub_presolve, warm};
@@ -104,6 +105,18 @@ impl SearchSubSolveRunner {
         self.submip_depth
     }
 
+    /// Wraps this runner with parent [`ablation::AblationOverrides`] forwarded into sub-MIPs.
+    #[must_use]
+    pub(crate) const fn with_ablation<'a>(
+        self,
+        ablation: &'a ablation::AblationOverrides,
+    ) -> AblationSubSolveRunner<'a> {
+        AblationSubSolveRunner {
+            inner: self,
+            ablation,
+        }
+    }
+
     fn build_sub_policy(
         spec: &submip::SubMipSpec,
         extras: &submip::SubMipExtraInput<'_>,
@@ -184,6 +197,37 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<submip::SubMipOutcome, heur::HeurError> {
+        self.solve_submip_with_ablation(req, &ablation::AblationOverrides::default(), cancel, clock)
+    }
+}
+
+/// Borrowed runner wrapper forwarding parent [`ablation::AblationOverrides`] into sub-MIPs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AblationSubSolveRunner<'a> {
+    inner: SearchSubSolveRunner,
+    ablation: &'a ablation::AblationOverrides,
+}
+
+impl submip::SubSolveRunner for AblationSubSolveRunner<'_> {
+    fn solve_submip(
+        &self,
+        req: submip::SubSolveRequest<'_>,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<submip::SubMipOutcome, heur::HeurError> {
+        self.inner
+            .solve_submip_with_ablation(req, self.ablation, cancel, clock)
+    }
+}
+
+impl SearchSubSolveRunner {
+    fn solve_submip_with_ablation(
+        self,
+        req: submip::SubSolveRequest<'_>,
+        ablation_ov: &ablation::AblationOverrides,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<submip::SubMipOutcome, heur::HeurError> {
         let submip::SubSolveRequest {
             km,
             spec,
@@ -229,6 +273,7 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
         let (solved_prob, lift) = match sub_presolve::reduce(
             proj.sub_prob(),
             extras.sub_presolver,
+            ablation_ov,
             ps_cap,
             cancel,
             frame.clock_mut(),
@@ -307,7 +352,7 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
         } else {
             StopPolicy::Full
         };
-        let sub_policy = Self::build_sub_policy(
+        let mut sub_policy = Self::build_sub_policy(
             spec,
             &extras,
             heur_policy,
@@ -318,6 +363,7 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
             },
             stop_policy,
         );
+        sub_policy.symmetry = symmetry::apply_ablation_policy(sub_policy.symmetry, ablation_ov);
         let sub_clone = holds::LexWorkingClone::new(solved_prob, &sub_policy);
         let execution = exec::Execution::Inline;
         let res = coordinator::solve_single_level(
@@ -330,7 +376,7 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
                 warm_start_points: Vec::new(),
                 historical_sub_ticks: 0,
                 historical_stats: clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]),
-                ablation: ablation::AblationOverrides::default(),
+                ablation: ablation_ov.clone(),
             },
             &sub_policy,
             &execution,

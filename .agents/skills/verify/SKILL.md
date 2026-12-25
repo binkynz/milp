@@ -46,9 +46,10 @@ Zero `wrong` or `error` verdicts are allowed; review `--phases-out` diffs for un
 ./scripts/tla.sh                   # TLC check across all 5 specs/*.tla
 ```
 
-Deep property sweeps and structure-aware fuzzing (`fuzz/` hosts 8 `libFuzzer` targets sharing
+Deep property sweeps and structure-aware fuzzing (`fuzz/` hosts 10 `libFuzzer` targets sharing
 `milp-testkit`: `mps_parse`, `lp_exact`, `milp_exact`, `cut_validity`, `vipr_verify`,
-`presolve_replay`, `parallel_determinism`, `anytime_contract`):
+`presolve_replay`, `parallel_determinism`, `anytime_contract`, `lp_partial_budget`,
+`cut_pool_ops`):
 
 ```sh
 PROPTEST_CASES=10000 cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
