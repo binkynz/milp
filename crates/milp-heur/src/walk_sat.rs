@@ -495,14 +495,17 @@ pub(super) fn run_walk_sat_inner(
             rng_salt,
             on_failed_completion,
         };
-        match pass::run_walk_sat_pass_with_completion(
+        let ended = pass::run_walk_sat_pass_with_completion(
             &ctx,
             pass_vals,
             in_loop_completion,
             &mut memo,
             cancel,
             clock,
-        )? {
+        )?;
+        // A pass cut short still hands over the point it holds, and one that holds none leaves the
+        // rest of the search budget to the later passes.
+        match ended.into_partial().unwrap_or(pass::WalkPassOutcome::None) {
             pass::WalkPassOutcome::Candidate(cand) => {
                 return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
             }

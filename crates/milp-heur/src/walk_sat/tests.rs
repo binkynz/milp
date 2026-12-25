@@ -7,6 +7,7 @@ use super::guard;
 use super::pass;
 use super::rows;
 use super::scoring;
+use crate::budget_contract_tests;
 use crate::{row_eval, verify};
 
 fn run_walk_sat(
@@ -39,9 +40,12 @@ fn run_walk_sat_pass(
     clock: &mut clock::DetClock,
 ) -> Option<Vec<i64>> {
     let mut memo = guard::RunMemo::default();
-    match pass::run_walk_sat_pass_with_completion(ctx, seed_vals, None, &mut memo, cancel, clock) {
-        Ok(pass::WalkPassOutcome::Skeleton(vals)) => Some(vals),
-        Ok(pass::WalkPassOutcome::Candidate(_) | pass::WalkPassOutcome::None) | Err(_) => None,
+    let ended =
+        pass::run_walk_sat_pass_with_completion(ctx, seed_vals, None, &mut memo, cancel, clock)
+            .expect("pass ok");
+    match ended.into_partial() {
+        Some(pass::WalkPassOutcome::Skeleton(vals)) => Some(vals),
+        Some(pass::WalkPassOutcome::Candidate(_) | pass::WalkPassOutcome::None) | None => None,
     }
 }
 
@@ -793,7 +797,7 @@ fn walk_sat_continues_past_lp_infeasible_pure_integer_skeleton_when_not_deferred
     )
     .expect("pass ok");
     let _ = frame.finish();
-    let pass::WalkPassOutcome::Candidate(cand) = out else {
+    let clock::Budgeted::Complete(pass::WalkPassOutcome::Candidate(cand)) = out else {
         panic!("expected WalkPassOutcome::Candidate after escaping LP-infeasible skeleton");
     };
     assert_eq!(
@@ -2072,7 +2076,12 @@ fn failed_completion_policy_ends_or_continues_the_pass_across_ladder() {
                 &mut clk,
             );
             (
-                matches!(outcome, Ok(pass::WalkPassOutcome::Candidate(_))),
+                matches!(
+                    outcome,
+                    Ok(clock::Budgeted::Complete(pass::WalkPassOutcome::Candidate(
+                        _
+                    )))
+                ),
                 memo.tried_int_hashes.len(),
             )
         };
@@ -2172,7 +2181,10 @@ fn budget_expired_mixed_integer_skeleton_is_not_blacklisted() {
     );
     assert!(memo.deferred_int_hashes.contains(&skel_hash));
     assert_eq!(memo.deferred_skeletons.len(), 1);
-    assert!(matches!(outcome, pass::WalkPassOutcome::Skeleton(_)));
+    assert!(matches!(
+        outcome.into_partial(),
+        Some(pass::WalkPassOutcome::Skeleton(_))
+    ));
     assert!(super::first_try(
         &km,
         &seed,
@@ -3994,4 +4006,137 @@ fn pure_integer_point_repaired_by_the_closing_sweep_survives_pass_expiry() {
         &vals,
         &mut new_clock()
     ));
+}
+
+#[test]
+fn budget_sweep_never_drops_a_walk_point_or_blacklists_an_undecided_skeleton() {
+    // The zero seed of the mixed model has no completion; its other seed has one.
+    for (prob, seed) in [
+        (
+            budget_contract_tests::pure_integer_problem(),
+            vec![0_i64; 8],
+        ),
+        (
+            budget_contract_tests::mixed_integer_problem(),
+            vec![0_i64; 7],
+        ),
+        (
+            budget_contract_tests::mixed_integer_problem(),
+            vec![1, 1, 0, 1, 0, 0, 0],
+        ),
+    ] {
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mixed = crate::verify::has_continuous_columns(&km);
+        let mut setup =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut setup);
+        let boxes = model_boxes(&km);
+        // Polishing would walk a mixed point to integers without a completion.
+        let obj = if mixed {
+            vec![0_i64; km.num_cols()]
+        } else {
+            crate::verify::objective_coeffs_i64_at(&km, 0)
+        };
+        let lp_policy = policy::LpBridgePolicy::default();
+        let target = crate::verify::completion_stage::CompletionTarget::new(
+            crate::CandidateSource::Rounding,
+            Some(crate::RuleFamily::FeasibilityJump),
+            false,
+            0,
+        );
+        // Hashes of the integer assignments that no continuous completion makes feasible.
+        let mut refuted = std::collections::BTreeSet::new();
+        if mixed {
+            for code in 0..32_i64 {
+                let mut vals = vec![0_i64; km.num_cols()];
+                for (slot, val) in vals.iter_mut().take(3).enumerate() {
+                    *val = code >> slot & 1;
+                }
+                if let Some(k) = vals.get_mut(3) {
+                    *k = code >> 3;
+                }
+                let done = pass::verify_then_complete_outcome(
+                    &km, &vals, &lp_policy, target, None, &mut setup,
+                );
+                if matches!(done, Ok(crate::verify::CompletionOutcome::Infeasible)) {
+                    refuted.insert(crate::verify::check::hash_int_columns(&km, &vals));
+                }
+            }
+            assert!(!refuted.is_empty());
+        }
+        let completable = !refuted.contains(&crate::verify::check::hash_int_columns(&km, &seed));
+
+        let blacklisted = core::cell::Cell::new(0_usize);
+        let deferred = core::cell::Cell::new(0_usize);
+        let pass_until = |stop: u64| {
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let mut frame = clk.push_stop_frame_sub_ticks(stop);
+            let ctx = pass::WalkPassContext {
+                km: &km,
+                st: &st,
+                active_slot: 0,
+                boxes: &boxes,
+                obj_coeffs: &obj,
+                cfg: super::WalkSatConfig::default(),
+                row_mode: if mixed {
+                    row_eval::RowFilterMode::WidenedContinuous
+                } else {
+                    row_eval::RowFilterMode::AllColumns
+                },
+                pass_cap_sub_ticks: u64::MAX / 4,
+                has_completion_reserve: false,
+                rng_salt: 0,
+                on_failed_completion: pass::FailedCompletion::Perturb,
+            };
+            let completion = pass::InLoopCompletion {
+                lp_policy: &lp_policy,
+                source: crate::CandidateSource::Rounding,
+                rule: Some(crate::RuleFamily::FeasibilityJump),
+                active_slot: 0,
+            };
+            let mut memo = guard::RunMemo::default();
+            let ended = pass::run_walk_sat_pass_with_completion(
+                &ctx,
+                seed.clone(),
+                mixed.then_some(completion),
+                &mut memo,
+                None,
+                frame.clock_mut(),
+            )
+            .expect("pass");
+            let spent_sub_ticks = frame.finish();
+            assert!(
+                memo.tried_int_hashes.is_subset(&refuted),
+                "stop {stop}: blacklisted a skeleton that nothing refuted"
+            );
+            blacklisted.set(blacklisted.get().max(memo.tried_int_hashes.len()));
+            deferred.set(deferred.get().max(memo.deferred_skeletons.len()));
+            let complete = ended.is_complete();
+            let point = match ended.into_partial() {
+                Some(pass::WalkPassOutcome::Candidate(cand)) => Some(cand.values),
+                Some(pass::WalkPassOutcome::Skeleton(vals)) if !mixed => {
+                    Some(budget_contract_tests::rational_point(&vals))
+                }
+                _ => None,
+            };
+            budget_contract_tests::Held {
+                complete,
+                point,
+                spent_sub_ticks,
+            }
+        };
+        assert!(budget_contract_tests::sweep_stop_caps(&prob, pass_until) > 0);
+        // Stops between two scans of one completion attempt fall inside a single work unit.
+        for stop in (0..32_768).step_by(16) {
+            let held = pass_until(stop);
+            assert!(held.spent_sub_ticks < stop || !held.complete, "stop {stop}");
+        }
+        assert_eq!(blacklisted.get() > 0, !completable);
+        assert_eq!(
+            deferred.get() > 0,
+            mixed,
+            "no completion was cut short: {seed:?}"
+        );
+    }
 }

@@ -187,6 +187,10 @@ impl ClauseTracker {
         self.trail.synced_entries = trail_state.entries().len();
     }
 
+    /// Assigns `col = val` and every literal it forces; `Complete(false)` is a conflict.
+    ///
+    /// An expired frame leaves the cascade half done and says nothing about the assignment: the
+    /// caller must roll back without counting or learning a conflict.
     pub(super) fn assign_and_propagate(
         &mut self,
         km: &model::Model,
@@ -194,7 +198,7 @@ impl ClauseTracker {
         val: i64,
         cur_trail: &mut trail::Trail,
         frame: &mut clock::ClockFrame<'_>,
-    ) -> Result<bool, invariant::Error> {
+    ) -> Result<clock::Budgeted<bool>, invariant::Error> {
         propagate::assign_and_propagate(self, km, col, val, cur_trail, frame)
     }
 
@@ -202,22 +206,30 @@ impl ClauseTracker {
         propagate::assign_col(self, col, val)
     }
 
+    /// Applies the trail entries past the last synced one; `Complete(false)` is a conflict.
+    ///
+    /// An expired frame stops before the next entry, where a later call resumes.
     pub(super) fn sync_from_trail(
         &mut self,
         trail_state: &trail::Trail,
         frame: &mut clock::ClockFrame<'_>,
-    ) -> bool {
+    ) -> clock::Budgeted<bool> {
         propagate::sync_from_trail(self, trail_state, frame)
     }
 
-    /// Pops stale heap entries until an open clause that needs a branch surfaces.
+    /// Pops stale heap entries until an open clause that needs a branch surfaces;
+    /// `Complete(None)` means that no clause needs one.
     ///
     /// Every pop is one Polish operation. Pops are recorded in chunks of
     /// [`POP_CHARGE_CHUNK`] before each expiry check, so a drain through a long
     /// run of stale entries stops at the frame deadline instead of charging the
     /// whole drain after the fact.
-    pub(super) fn next_open_clause(&mut self, frame: &mut clock::ClockFrame<'_>) -> Option<usize> {
+    pub(super) fn next_open_clause(
+        &mut self,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> clock::Budgeted<Option<usize>> {
         let mut chosen = None;
+        let mut expired = false;
         let mut pops = 0_u64;
         loop {
             if pops >= POP_CHARGE_CHUNK {
@@ -225,6 +237,7 @@ impl ClauseTracker {
                 pops = 0;
             }
             if frame.is_expired() {
+                expired = true;
                 break;
             }
             let Some(key) = self.graph.open_queue.pop() else {
@@ -253,13 +266,14 @@ impl ClauseTracker {
             chosen = Some(cid);
             break;
         }
-        if chosen.is_none() {
+        if chosen.is_none() && !expired {
             loop {
                 if pops >= POP_CHARGE_CHUNK {
                     frame.record(clock::CounterFamily::Polish, pops);
                     pops = 0;
                 }
                 if frame.is_expired() {
+                    expired = true;
                     break;
                 }
                 let Some(Reverse(key)) = self.graph.covered_heap.pop() else {
@@ -283,6 +297,10 @@ impl ClauseTracker {
             frame.record(clock::CounterFamily::Polish, pops);
         }
 
-        chosen
+        if expired {
+            clock::Budgeted::Incomplete { partial: None }
+        } else {
+            clock::Budgeted::Complete(chosen)
+        }
     }
 }

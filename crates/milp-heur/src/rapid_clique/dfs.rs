@@ -5,8 +5,7 @@ use milp_core::{clock, invariant, problem, util};
 use milp_model::kernel::{model, propagation, structure, trail};
 
 use super::tracker;
-use crate as heur;
-use crate::verify;
+use crate::{self as heur, adapter_budget, verify};
 
 pub(super) struct DfsContext<'a> {
     pub(super) km: &'a model::Model,
@@ -139,15 +138,17 @@ type BranchMarks = (
     propagation::Checkpoint,
 );
 
+/// Assigns `col_idx = val` on top of the current state. `Complete(None)` is a refuted branch; a
+/// branch the frame cut short is undone too, but costs no backtrack.
 fn try_push_branch(
     ctx: &DfsContext<'_>,
     state: &mut DfsState<'_>,
     col_idx: usize,
     val: i64,
     clock: &mut clock::DetClock,
-) -> Result<Option<BranchMarks>, invariant::Error> {
+) -> Result<clock::Budgeted<Option<BranchMarks>>, invariant::Error> {
     if ctx.km.columns().get(col_idx).is_none() {
-        return Ok(None);
+        return Ok(clock::Budgeted::Complete(None));
     }
     let trail_mark = state.cur_trail.mark();
     let undo_mark = state.tracker.undo_mark();
@@ -157,31 +158,21 @@ fn try_push_branch(
         .tracker
         .assign_and_propagate(ctx.km, col_idx, val, state.cur_trail, &mut frame);
     let _ = frame.finish();
-    match res {
-        Ok(true) => Ok(Some((trail_mark, undo_mark, prop_mark))),
-        Ok(false) => {
-            state.rollback_trail(trail_mark);
-            state.prop.rollback_to(prop_mark);
-            state.prop.record_pending_work(clock);
-            state
-                .tracker
-                .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
-            state.backtracks_left = state.backtracks_left.saturating_sub(1);
-            Ok(None)
-        }
-        Err(err) => {
-            state.rollback_trail(trail_mark);
-            state.prop.rollback_to(prop_mark);
-            state.prop.record_pending_work(clock);
-            state
-                .tracker
-                .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
-            Err(err)
-        }
+    if matches!(res, Ok(clock::Budgeted::Complete(true))) {
+        return Ok(clock::Budgeted::Complete(Some((
+            trail_mark, undo_mark, prop_mark,
+        ))));
     }
+    undo_branch(state, trail_mark, undo_mark, prop_mark, clock);
+    let assigned = res?;
+    if assigned.is_complete() {
+        state.backtracks_left = state.backtracks_left.saturating_sub(1);
+    }
+
+    Ok(assigned.map(|_| None))
 }
 
-fn rollback_frame(
+fn undo_branch(
     state: &mut DfsState<'_>,
     trail_mark: trail::TrailMark,
     undo_mark: (usize, usize, usize),
@@ -194,14 +185,29 @@ fn rollback_frame(
     state
         .tracker
         .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
+}
+
+fn rollback_frame(
+    state: &mut DfsState<'_>,
+    trail_mark: trail::TrailMark,
+    undo_mark: (usize, usize, usize),
+    prop_mark: propagation::Checkpoint,
+    clock: &mut clock::DetClock,
+) {
+    undo_branch(state, trail_mark, undo_mark, prop_mark, clock);
     state.backtracks_left = state.backtracks_left.saturating_sub(1);
 }
 
+/// Searches for an assignment that satisfies every clause, left on the trail when
+/// `Complete(true)`; `Complete(false)` means that the search refuted every branch it opened.
+///
+/// A search cut short learns no nogood from the interrupted branch: nogoods outlive the search and
+/// would cut the next restart off from it.
 pub(super) fn dfs_clauses(
     ctx: &DfsContext<'_>,
     state: &mut DfsState<'_>,
     clock: &mut clock::DetClock,
-) -> Result<bool, invariant::Error> {
+) -> Result<clock::Budgeted<bool>, invariant::Error> {
     let mut stack: Vec<DfsFrame> = Vec::new();
     let mut branch_lits: Vec<BranchLitKey> = Vec::new();
     let mut hub_cache: Vec<(usize, usize)> = Vec::new();
@@ -211,7 +217,7 @@ pub(super) fn dfs_clauses(
 
     'dfs: loop {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(ctx.cancel) {
-            return Ok(false);
+            return Ok(adapter_budget::cut_short(ctx.cancel, None));
         }
 
         let fixed_here = state.cur_trail.entries().len();
@@ -234,14 +240,22 @@ pub(super) fn dfs_clauses(
         let mut descend_pushed = false;
         let (mut synced, unit_nogood, next_cid) = {
             let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-            let synced = state.tracker.sync_from_trail(state.cur_trail, &mut frame);
+            let clock::Budgeted::Complete(synced) =
+                state.tracker.sync_from_trail(state.cur_trail, &mut frame)
+            else {
+                return Ok(adapter_budget::cut_short(ctx.cancel, None));
+            };
             let unit_ng = if synced {
                 state.tracker.find_unit_nogood()
             } else {
                 None
             };
             let cid = if synced && unit_ng.is_none() {
-                state.tracker.next_open_clause(&mut frame)
+                let clock::Budgeted::Complete(cid) = state.tracker.next_open_clause(&mut frame)
+                else {
+                    return Ok(adapter_budget::cut_short(ctx.cancel, None));
+                };
+                cid
             } else {
                 None
             };
@@ -269,7 +283,7 @@ pub(super) fn dfs_clauses(
                     )
                 {
                     *state.leaf_cand = Some(cand);
-                    return Ok(true);
+                    return Ok(clock::Budgeted::Complete(true));
                 }
             }
             let leaf_tmark = state.cur_trail.mark();
@@ -279,9 +293,13 @@ pub(super) fn dfs_clauses(
                 .prop
                 .propagate(state.cur_trail, ctx.st, ctx.level_id, None, clock)
             {
-                propagation::PropagateOutcome::Consistent { .. } => return Ok(true),
-                propagation::PropagateOutcome::Conflict { .. }
-                | propagation::PropagateOutcome::BudgetExpired { .. } => {}
+                propagation::PropagateOutcome::Consistent { .. } => {
+                    return Ok(clock::Budgeted::Complete(true));
+                }
+                propagation::PropagateOutcome::Conflict { .. } => {}
+                propagation::PropagateOutcome::BudgetExpired { .. } => {
+                    return Ok(adapter_budget::cut_short(ctx.cancel, None));
+                }
                 propagation::PropagateOutcome::Invariant(err) => return Err(err),
             }
             state.rollback_trail(leaf_tmark);
@@ -295,11 +313,14 @@ pub(super) fn dfs_clauses(
 
         if let Some((u_col, u_val)) = unit_nogood {
             if state.backtracks_left == 0 || clock.is_frame_expired() {
-                return Ok(false);
+                return Ok(adapter_budget::cut_short(ctx.cancel, None));
             }
-            if let Some((trail_mark, undo_mark, prop_mark)) =
+            let clock::Budgeted::Complete(pushed) =
                 try_push_branch(ctx, state, u_col, u_val, clock)?
-            {
+            else {
+                return Ok(adapter_budget::cut_short(ctx.cancel, None));
+            };
+            if let Some((trail_mark, undo_mark, prop_mark)) = pushed {
                 stack.push(DfsFrame {
                     trail_mark,
                     undo_mark,
@@ -311,7 +332,7 @@ pub(super) fn dfs_clauses(
             }
         } else if synced && let Some(cid) = next_cid {
             let Some(cl) = state.tracker.graph.clauses.get(cid) else {
-                return Ok(true);
+                return Ok(clock::Budgeted::Complete(true));
             };
             let at_max = cl.true_count >= cl.max_true;
             let below_min = cl.true_count < cl.min_true;
@@ -434,7 +455,7 @@ pub(super) fn dfs_clauses(
 
             if branch_lits.is_empty() {
                 if clause_valid_now {
-                    return Ok(true);
+                    return Ok(clock::Budgeted::Complete(true));
                 }
             } else {
                 branch_lits.sort_unstable();
@@ -488,11 +509,14 @@ pub(super) fn dfs_clauses(
                         continue;
                     };
                     if state.backtracks_left == 0 || clock.is_frame_expired() {
-                        return Ok(false);
+                        return Ok(adapter_budget::cut_short(ctx.cancel, None));
                     }
-                    if let Some((trail_mark, undo_mark, prop_mark)) =
+                    let clock::Budgeted::Complete(pushed) =
                         try_push_branch(ctx, state, col_idx, val, clock)?
-                    {
+                    else {
+                        return Ok(adapter_budget::cut_short(ctx.cancel, None));
+                    };
+                    if let Some((trail_mark, undo_mark, prop_mark)) = pushed {
                         let alt = if pos == 0 { second } else { None };
                         stack.push(DfsFrame {
                             trail_mark,
@@ -531,11 +555,14 @@ pub(super) fn dfs_clauses(
             }
             if let Some((alt_col, alt_val)) = frame.alt {
                 if state.backtracks_left == 0 || clock.is_frame_expired() {
-                    return Ok(false);
+                    return Ok(adapter_budget::cut_short(ctx.cancel, None));
                 }
-                if let Some((trail_mark, undo_mark, prop_mark)) =
+                let clock::Budgeted::Complete(pushed) =
                     try_push_branch(ctx, state, alt_col, alt_val, clock)?
-                {
+                else {
+                    return Ok(adapter_budget::cut_short(ctx.cancel, None));
+                };
+                if let Some((trail_mark, undo_mark, prop_mark)) = pushed {
                     stack.push(DfsFrame {
                         trail_mark,
                         undo_mark,
@@ -551,6 +578,6 @@ pub(super) fn dfs_clauses(
             }
         }
 
-        return Ok(false);
+        return Ok(clock::Budgeted::Complete(false));
     }
 }

@@ -51,6 +51,11 @@ pub(crate) struct ShiftSuiteOpts<'a> {
     pub(crate) active_slot: usize,
 }
 
+/// Runs the shift starts and keeps the best verified point, else the skeletons to complete.
+///
+/// [`clock::Budgeted::Complete`] means that every start ran to its end inside its slice; a run cut
+/// short hands over what it found. An LP completion undecided under its own cap counts as no
+/// solution.
 pub(crate) fn run_shift_in_suite(
     km: &model::Model,
     st_opt: Option<&structure::Structure>,
@@ -59,9 +64,9 @@ pub(crate) fn run_shift_in_suite(
     opts: ShiftSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
+) -> Result<clock::Budgeted<verify::completion_stage::RuleOutcome>, heur::HeurError> {
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
+        return Ok(adapter_budget::cut_short(cancel, None));
     }
 
     let cfg = opts.cfg;
@@ -88,7 +93,7 @@ pub(crate) fn run_shift_in_suite(
         None => {
             owned_st = structure::Structure::extract_from_model(km, clock);
             if clock.is_frame_expired() {
-                return Ok(verify::completion_stage::RuleOutcome::None);
+                return Ok(adapter_budget::cut_short(cancel, None));
             }
             &owned_st
         }
@@ -96,14 +101,16 @@ pub(crate) fn run_shift_in_suite(
 
     let ncols = km.num_cols();
     if ncols == 0 {
-        return Ok(verify::completion_stage::RuleOutcome::None);
+        return Ok(clock::Budgeted::Complete(
+            verify::completion_stage::RuleOutcome::None,
+        ));
     }
     clock.record(
         clock::CounterFamily::Scan,
         u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
     );
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
+        return Ok(adapter_budget::cut_short(cancel, None));
     }
 
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
@@ -136,7 +143,7 @@ pub(crate) fn run_shift_in_suite(
                 opts.local_boxes,
             ),
         ) {
-            return Ok(verify::completion_stage::RuleOutcome::None);
+            return Ok(adapter_budget::cut_short(cancel, None));
         }
         let km_arc =
             verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
@@ -145,7 +152,9 @@ pub(crate) fn run_shift_in_suite(
         let Some(mut fresh_trail) =
             verify::completion_stage::setup::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
-            return Ok(verify::completion_stage::RuleOutcome::None);
+            return Ok(clock::Budgeted::Complete(
+                verify::completion_stage::RuleOutcome::None,
+            ));
         };
         clock.record(
             clock::CounterFamily::Scan,
@@ -171,14 +180,16 @@ pub(crate) fn run_shift_in_suite(
                             clock,
                         )?
                     else {
-                        return Ok(verify::completion_stage::RuleOutcome::None);
+                        return Ok(adapter_budget::cut_short(cancel, None));
                     };
                     fresh_prop = rebuilt_prop;
                     fresh_trail = rebuilt_trail;
                     ok = false;
                 }
                 propagation::PropagateOutcome::Conflict { .. } => {
-                    return Ok(verify::completion_stage::RuleOutcome::None);
+                    return Ok(clock::Budgeted::Complete(
+                        verify::completion_stage::RuleOutcome::None,
+                    ));
                 }
                 propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
             }
@@ -199,6 +210,8 @@ pub(crate) fn run_shift_in_suite(
     let has_continuous = verify::has_continuous_columns(km);
     let has_relaxation = relaxation.is_some();
     let starts = DEFAULT_MAX_STARTS;
+    // Set once a budget or cancellation keeps some start from running to its end.
+    let mut interrupted = !initial_prop_ok;
 
     for start_idx in 0..starts {
         let search_rem = mixed_split.map(|(cap, _)| {
@@ -208,6 +221,7 @@ pub(crate) fn run_shift_in_suite(
             || search_rem == Some(0)
             || clock::CancelToken::any_cancelled(cancel)
         {
+            interrupted = true;
             break;
         }
         let avail = match (search_rem, clock.frame_budget_remaining_sub_ticks()) {
@@ -268,6 +282,7 @@ pub(crate) fn run_shift_in_suite(
         let Some(mut inc) =
             row_eval::IncrementalRows::from_model_widened_continuous(km, &scratch.vals, &mut frame)
         else {
+            interrupted = true;
             let _ = frame.finish();
             // A start whose slice ran out leaves the rest of the rule frame to later starts.
             if start_idx.saturating_add(1) < starts
@@ -315,6 +330,7 @@ pub(crate) fn run_shift_in_suite(
             verify::check::count_pure_int_violations_metered(km, &scratch.vals, frame.clock_mut())
         };
         let search_frame_expired = frame.is_expired();
+        interrupted |= search_frame_expired;
         let _ = frame.finish();
 
         if clock::CancelToken::any_cancelled(cancel) {
@@ -386,15 +402,12 @@ pub(crate) fn run_shift_in_suite(
         record_shift_outcome(emitted, &mut best, &mut skeletons, clock);
     }
 
-    if let Some(cand) = best {
-        Ok(verify::completion_stage::RuleOutcome::Candidate(cand))
-    } else if !skeletons.is_empty() {
-        Ok(verify::completion_stage::RuleOutcome::PendingSkeletons(
-            skeletons,
-        ))
-    } else {
-        Ok(verify::completion_stage::RuleOutcome::None)
-    }
+    interrupted |= clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
+
+    Ok(
+        verify::completion_stage::RuleOutcome::from_found(best, skeletons)
+            .budgeted(interrupted, cancel),
+    )
 }
 
 fn record_shift_outcome(
@@ -427,6 +440,8 @@ mod tests {
     use milp_model::kernel::{model, structure};
     use milp_model::policy;
 
+    use crate::budget_contract_tests;
+
     fn run_shift(
         km: &model::Model,
         st_opt: Option<&structure::Structure>,
@@ -444,10 +459,11 @@ mod tests {
             defer_completion: false,
             active_slot: 0,
         };
-        match super::run_shift_in_suite(km, st_opt, relaxation, lp_policy, opts, cancel, clock)? {
-            crate::verify::completion_stage::RuleOutcome::Candidate(c) => Ok(Some(c)),
-            crate::verify::completion_stage::RuleOutcome::PendingSkeletons(_)
-            | crate::verify::completion_stage::RuleOutcome::None => Ok(None),
+        let ended =
+            super::run_shift_in_suite(km, st_opt, relaxation, lp_policy, opts, cancel, clock)?;
+        match ended.into_partial() {
+            Some(crate::verify::completion_stage::RuleOutcome::Candidate(c)) => Ok(Some(c)),
+            _ => Ok(None),
         }
     }
 
@@ -666,8 +682,8 @@ mod tests {
         .expect("shift ok");
         let _ = frame.finish();
         assert!(matches!(
-            out,
-            crate::verify::completion_stage::RuleOutcome::PendingSkeletons(_)
+            out.into_partial(),
+            Some(crate::verify::completion_stage::RuleOutcome::PendingSkeletons(_))
         ));
     }
 
@@ -971,5 +987,49 @@ mod tests {
             inc.delta_weighted_violation(&km, 0, 5, 15, &[])
         );
         let _ = frame.finish();
+    }
+
+    #[test]
+    fn budget_sweep_never_drops_or_invents_a_shift_point() {
+        for (prob, relaxed) in [
+            (budget_contract_tests::pure_integer_problem(), None),
+            (
+                budget_contract_tests::mixed_integer_problem(),
+                Some(space::Relaxed::new(vec![0.5; 7])),
+            ),
+        ] {
+            let km = model::Model::from_problem(&prob).expect("km");
+            let mut setup =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let st = structure::Structure::extract_from_model(&km, &mut setup);
+            let run = |frame: &mut clock::ClockFrame<'_>, cfg: super::ShiftConfig| {
+                let opts = super::ShiftSuiteOpts {
+                    cfg,
+                    shared_model: None,
+                    root_prop: None,
+                    local_boxes: None,
+                    defer_completion: false,
+                    active_slot: 0,
+                };
+                super::run_shift_in_suite(
+                    &km,
+                    Some(&st),
+                    relaxed.as_ref(),
+                    &policy::LpBridgePolicy::default(),
+                    opts,
+                    None,
+                    frame.clock_mut(),
+                )
+                .expect("shift")
+            };
+            budget_contract_tests::check_stop_and_budget_caps(
+                &prob,
+                |frame| run(frame, super::ShiftConfig::default()),
+                |frame, budget| {
+                    let cfg = super::ShiftConfig::default().with_frame_budget(Some(budget));
+                    run(frame, cfg)
+                },
+            );
+        }
     }
 }

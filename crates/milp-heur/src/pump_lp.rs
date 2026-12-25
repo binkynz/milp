@@ -299,12 +299,12 @@ impl ProjectionLp {
     }
 
     /// Solves the original primary relaxation LP once to obtain a warm starting iterate.
-    pub fn solve_original(
+    pub(crate) fn solve_original(
         &mut self,
         max_pivots: u32,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
-    ) -> Result<Option<Vec<f64>>, heur::HeurError> {
+    ) -> Result<ProjectionSolve, heur::HeurError> {
         let req = solve::Request::new(
             solve::Budget::new(solve::Pivots::new(max_pivots.max(1)))
                 .with_work(self.lp_policy.node_work_cap.as_cap()),
@@ -319,7 +319,7 @@ impl ProjectionLp {
             objective::classify_outcome(&self.lowered.col_map, out)
         };
 
-        Ok(objective::finish_primal_extract(
+        Ok(objective::finish_projection_solve(
             &self.lowered.col_map,
             &self.simplex,
             action,
@@ -482,6 +482,7 @@ mod tests {
         let orig = lp
             .solve_original(64, None, &mut clk)
             .expect("orig")
+            .point
             .expect("opt");
         let proj = lp
             .solve_projection(
@@ -533,6 +534,7 @@ mod tests {
         let _orig = lp
             .solve_original(64, None, &mut clk)
             .expect("orig")
+            .point
             .expect("opt");
 
         // Target [3, 4] is strictly interior in [0, 10]; L1 projection onto x0 + x1 >= 8
@@ -661,6 +663,7 @@ mod tests {
         let _orig = lp
             .solve_original(64, None, &mut clk)
             .expect("orig")
+            .point
             .expect("opt");
 
         // Target [5, 0], alpha = 950‰: non-binary integer x0 has one-sided lock (down=1, up=0),
@@ -743,6 +746,7 @@ mod tests {
             let _orig = lp
                 .solve_original(64, None, &mut clk)
                 .expect("orig")
+                .point
                 .expect("opt");
 
             let target = if with_interior_int {
@@ -857,6 +861,7 @@ mod tests {
             let mut cur_lp = lp
                 .solve_original(512, None, &mut clk)
                 .expect("orig")
+                .point
                 .expect("orig opt");
             let active_mask = vec![true; n];
 
@@ -923,6 +928,7 @@ mod tests {
         let _opt = lp1
             .solve_original(64, None, &mut clk)
             .expect("opt ok")
+            .point
             .expect("opt");
         let compat = basis::BasisState::capture(&lp1.simplex, basis::CaptureWeights::Include);
         assert!(
@@ -1474,6 +1480,7 @@ mod tests {
         assert!(
             lp.solve_original(64, None, &mut clk)
                 .expect("orig")
+                .point
                 .is_some()
         );
         assert_eq!(lp.dispatch, dispatch::ProjectionDispatch::MovedBounds);
@@ -1612,6 +1619,7 @@ mod tests {
                 assert!(
                     lp.solve_original(10_000, None, &mut clk)
                         .expect("root")
+                        .point
                         .is_some()
                 );
                 for &c in cols.iter().step_by(3) {
@@ -1626,6 +1634,7 @@ mod tests {
                     assert!(
                         lp.solve_original(10_000, None, &mut clk)
                             .expect("resolve")
+                            .point
                             .is_some()
                     );
                 }
@@ -1693,6 +1702,7 @@ mod tests {
                 let mut cur = lp
                     .solve_original(4_096, None, &mut clk)
                     .expect("orig")
+                    .point
                     .expect("opt");
                 if dual {
                     lp.start_dual();

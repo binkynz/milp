@@ -1,9 +1,23 @@
 //! Mixed-integer heuristic frame budget splitting helpers.
 
+use milp_core::clock;
 use milp_model::kernel::model;
 use milp_model::policy;
 
 use crate::{adapter, verify};
+
+/// Tags what an unfinished computation found with why it stopped: cancellation when it was
+/// signaled, else a spent budget.
+pub(crate) fn cut_short<T>(
+    cancel: Option<&clock::CancelToken>,
+    partial: Option<T>,
+) -> clock::Budgeted<T> {
+    if clock::CancelToken::any_cancelled(cancel) {
+        clock::Budgeted::Cancelled { partial }
+    } else {
+        clock::Budgeted::Incomplete { partial }
+    }
+}
 
 /// Splits a local rule frame budget into `(search_cap_sub_ticks, completion_reserve_sub_ticks)`
 /// when `km` contains continuous columns requiring metered exact LP completion.

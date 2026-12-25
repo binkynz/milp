@@ -10,7 +10,7 @@ use milp_model::policy;
 use super::guard;
 use super::rows;
 use super::scoring;
-use crate::{self as heur, adapter, interval_sweep, row_eval, verify};
+use crate::{self as heur, adapter, adapter_budget, interval_sweep, row_eval, verify};
 
 /// Walk work of one pass, split into moves and failed compound-escape searches.
 #[derive(Clone, Copy, Debug, Default)]
@@ -73,6 +73,11 @@ pub(super) enum WalkPassOutcome {
     None,
 }
 
+/// Runs one walk pass from `seed_vals` in a frame of `ctx.pass_cap_sub_ticks`.
+///
+/// A pass the frame or cancellation ended is not [`clock::Budgeted::Complete`], and its partial
+/// result, if any, is a point worth completing. LP completions that hit their own cap leave their
+/// skeleton in `memo.deferred_skeletons`, never in `memo.tried_int_hashes`.
 pub(super) fn run_walk_sat_pass_with_completion(
     ctx: &WalkPassContext<'_>,
     seed_vals: Vec<i64>,
@@ -80,7 +85,7 @@ pub(super) fn run_walk_sat_pass_with_completion(
     memo: &mut guard::RunMemo,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<WalkPassOutcome, heur::HeurError> {
+) -> Result<clock::Budgeted<WalkPassOutcome>, heur::HeurError> {
     let km = ctx.km;
     let ncols = km.num_cols();
     let mut frame = clock.push_frame_sub_ticks(ctx.pass_cap_sub_ticks.max(1));
@@ -88,11 +93,11 @@ pub(super) fn run_walk_sat_pass_with_completion(
         row_eval::IncrementalRows::from_model_with_mode(km, &seed_vals, ctx.row_mode, &mut frame)
     else {
         let _ = frame.finish();
-        return Ok(WalkPassOutcome::None);
+        return Ok(adapter_budget::cut_short(cancel, None));
     };
     if ctx.row_mode == row_eval::RowFilterMode::PureIntegerRows && !inc.has_active_constraints() {
         let _ = frame.finish();
-        return Ok(WalkPassOutcome::None);
+        return Ok(clock::Budgeted::Complete(WalkPassOutcome::None));
     }
 
     let lin_weights = vec![1_u64; km.num_linear()];
@@ -270,8 +275,13 @@ pub(super) fn run_walk_sat_pass_with_completion(
                         completion_work = completion_work.saturating_add(cframe.finish());
                         match lp_res? {
                             verify::CompletionOutcome::Candidate(cand) => {
+                                let interrupted = frame.is_expired() || cframe_cancelled;
                                 let _ = frame.finish();
-                                return Ok(WalkPassOutcome::Candidate(cand));
+                                return Ok(end_pass(
+                                    WalkPassOutcome::Candidate(cand),
+                                    interrupted,
+                                    cancel,
+                                ));
                             }
                             verify::CompletionOutcome::Infeasible
                                 if !cframe_expired && !cframe_cancelled =>
@@ -291,7 +301,10 @@ pub(super) fn run_walk_sat_pass_with_completion(
                                     && ctx.has_completion_reserve
                                 {
                                     let _ = frame.finish();
-                                    return Ok(WalkPassOutcome::Skeleton(state.vals));
+                                    return Ok(adapter_budget::cut_short(
+                                        cancel,
+                                        Some(WalkPassOutcome::Skeleton(state.vals)),
+                                    ));
                                 }
                             }
                         }
@@ -360,15 +373,21 @@ pub(super) fn run_walk_sat_pass_with_completion(
             best_feasible = Some(state.vals.clone());
         }
         if let Some(feasible) = best_feasible {
+            let interrupted = frame.is_expired() || clock::CancelToken::any_cancelled(cancel);
             let _ = frame.finish();
-            return Ok(WalkPassOutcome::Skeleton(feasible));
+            return Ok(end_pass(
+                WalkPassOutcome::Skeleton(feasible),
+                interrupted,
+                cancel,
+            ));
         }
     }
 
     // An idle pass at zero violations would have completed in the loop had it not stalled.
     if ended_idle && state.total_violated() == 0 {
+        let interrupted = frame.is_expired() || clock::CancelToken::any_cancelled(cancel);
         let _ = frame.finish();
-        return Ok(WalkPassOutcome::None);
+        return Ok(end_pass(WalkPassOutcome::None, interrupted, cancel));
     }
     let mut fallback = state.vals;
     if !frame.is_expired() && state.inc.mode() != row_eval::RowFilterMode::PureIntegerRows {
@@ -394,7 +413,7 @@ pub(super) fn run_walk_sat_pass_with_completion(
     let ready_continuous =
         (!search_expired || can_complete_after_search) && mixed && !cutoff_violated;
     // Certifying a pure-integer point starts no LP, so it needs no budget after the search.
-    if (all_sat && (!mixed || !search_expired || can_complete_after_search))
+    let outcome = if (all_sat && (!mixed || !search_expired || can_complete_after_search))
         || (ready_continuous && verify::pure_integer_rows_satisfied(km, &fallback, clock))
     {
         let already_tried = if in_loop_completion.is_some() {
@@ -405,13 +424,34 @@ pub(super) fn run_walk_sat_pass_with_completion(
             false
         };
         if already_tried {
-            Ok(WalkPassOutcome::None)
+            WalkPassOutcome::None
         } else {
-            Ok(WalkPassOutcome::Skeleton(fallback))
+            WalkPassOutcome::Skeleton(fallback)
         }
     } else {
-        Ok(WalkPassOutcome::None)
+        WalkPassOutcome::None
+    };
+    // The row scan above reads an expired clock as unsatisfied.
+    let interrupted =
+        search_expired || clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
+
+    Ok(end_pass(outcome, interrupted, cancel))
+}
+
+/// Tags how a pass ended; an interrupted one keeps the point it holds.
+fn end_pass(
+    outcome: WalkPassOutcome,
+    interrupted: bool,
+    cancel: Option<&clock::CancelToken>,
+) -> clock::Budgeted<WalkPassOutcome> {
+    if !interrupted {
+        return clock::Budgeted::Complete(outcome);
     }
+    let partial = match outcome {
+        WalkPassOutcome::None => None,
+        found => Some(found),
+    };
+    adapter_budget::cut_short(cancel, partial)
 }
 
 pub(super) fn verify_then_complete_outcome(

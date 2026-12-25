@@ -161,7 +161,8 @@ pub(super) fn run_pump_stage(
 
             let mut need_perturb = false;
             let mut round_near: Option<(usize, Vec<i64>)> = None;
-            let Some(target_viols) = row_eval::count_widened_row_violations(km, &target, clock)
+            let clock::Budgeted::Complete(target_viols) =
+                row_eval::count_widened_row_violations(km, &target, clock)
             else {
                 break;
             };

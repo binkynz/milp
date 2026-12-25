@@ -85,6 +85,17 @@ fn run_dive_rule(
     )
 }
 
+/// Unpacks a rule run that may have been cut short, keeping whatever it found by then: each
+/// candidate is verified and each skeleton completes under its own budget.
+fn unpack_budgeted_outcome(
+    outcome: clock::Budgeted<verify::completion_stage::RuleOutcome>,
+    skeletons: &mut Vec<verify::PendingSkeleton>,
+) -> Option<heur::PrimalCandidate> {
+    outcome
+        .into_partial()
+        .and_then(|found| unpack_rule_outcome(found, skeletons))
+}
+
 fn unpack_rule_outcome(
     outcome: verify::completion_stage::RuleOutcome,
     skeletons: &mut Vec<verify::PendingSkeleton>,
@@ -173,7 +184,7 @@ pub(super) fn dispatch_rule(
             }
             lf.candidate
         }
-        heur::RuleFamily::Shift => unpack_rule_outcome(
+        heur::RuleFamily::Shift => unpack_budgeted_outcome(
             shift::run_shift_in_suite(
                 input.model,
                 Some(st),
@@ -192,7 +203,7 @@ pub(super) fn dispatch_rule(
             )?,
             &mut skeletons,
         ),
-        heur::RuleFamily::DepGraph => unpack_rule_outcome(
+        heur::RuleFamily::DepGraph => unpack_budgeted_outcome(
             dep_graph::run_dep_graph_in_suite(
                 input.model,
                 Some(st),
@@ -346,7 +357,7 @@ pub(super) fn dispatch_rule(
                 &mut skeletons,
             )
         }
-        heur::RuleFamily::FeasibilityPump => unpack_rule_outcome(
+        heur::RuleFamily::FeasibilityPump => unpack_budgeted_outcome(
             pump::run_feasibility_pump_with_live_lp(
                 input.model,
                 Some(st),

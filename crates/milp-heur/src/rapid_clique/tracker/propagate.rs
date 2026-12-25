@@ -15,14 +15,14 @@ pub(super) fn assign_and_propagate(
     val: i64,
     cur_trail: &mut trail::Trail,
     frame: &mut clock::ClockFrame<'_>,
-) -> Result<bool, invariant::Error> {
+) -> Result<clock::Budgeted<bool>, invariant::Error> {
     let mut queue = std::mem::take(&mut tracker.trail.prop_queue);
     let mut touched_cids = std::mem::take(&mut tracker.trail.touched_cids);
     queue.clear();
     queue.push((col, val));
     touched_cids.clear();
 
-    let res: Result<bool, invariant::Error> = 'prop: {
+    let res: Result<clock::Budgeted<bool>, invariant::Error> = 'prop: {
         let mut ops = 0_usize;
 
         while let Some((c, v)) = queue.pop() {
@@ -37,7 +37,7 @@ pub(super) fn assign_and_propagate(
                     clock::CounterFamily::Polish,
                     u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
                 );
-                break 'prop Ok(false);
+                break 'prop Ok(clock::Budgeted::Incomplete { partial: None });
             }
             if let Some(prev) = tracker.trail.lit_state.get(c).copied().flatten() {
                 if prev == v {
@@ -47,7 +47,7 @@ pub(super) fn assign_and_propagate(
                     clock::CounterFamily::Polish,
                     u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
                 );
-                break 'prop Ok(false);
+                break 'prop Ok(clock::Budgeted::Complete(false));
             }
             let Some(col_spec) = km.columns().get(c) else {
                 continue;
@@ -69,7 +69,7 @@ pub(super) fn assign_and_propagate(
                     clock::CounterFamily::Polish,
                     u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
                 );
-                break 'prop pushed;
+                break 'prop pushed.map(clock::Budgeted::Complete);
             }
             if let Some(slot) = tracker.trail.lit_state.get_mut(c) {
                 *slot = Some(v);
@@ -107,7 +107,7 @@ pub(super) fn assign_and_propagate(
                         clock::CounterFamily::Polish,
                         u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
                     );
-                    break 'prop Ok(false);
+                    break 'prop Ok(clock::Budgeted::Complete(false));
                 }
                 if cl.open_count > 0 && cl.true_count == cl.max_true {
                     ops = ops.saturating_add(cl.len());
@@ -158,7 +158,7 @@ pub(super) fn assign_and_propagate(
                                 clock::CounterFamily::Polish,
                                 u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
                             );
-                            break 'prop Ok(false);
+                            break 'prop Ok(clock::Budgeted::Complete(false));
                         }
                         if ng.true_count == 0 && ng.open_count == 1 {
                             for &other_lit in clauses::lits_in(&tracker.nogoods.nogoods.lits, ng) {
@@ -202,7 +202,7 @@ pub(super) fn assign_and_propagate(
             u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
         );
 
-        Ok(true)
+        Ok(clock::Budgeted::Complete(true))
     };
 
     tracker.trail.prop_queue = queue;
@@ -286,16 +286,18 @@ pub(super) fn sync_from_trail(
     tracker: &mut super::ClauseTracker,
     trail_state: &trail::Trail,
     frame: &mut clock::ClockFrame<'_>,
-) -> bool {
+) -> clock::Budgeted<bool> {
     let entries = trail_state.entries();
     if tracker.trail.synced_entries > entries.len() {
         tracker.reset_states_from_trail(trail_state, frame.clock_mut());
-        return true;
+        return clock::Budgeted::Complete(true);
     }
 
-    for entry in entries.get(tracker.trail.synced_entries..).unwrap_or(&[]) {
+    let start = tracker.trail.synced_entries;
+    for (pos, entry) in entries.iter().enumerate().skip(start) {
         if frame.is_expired() {
-            break;
+            tracker.trail.synced_entries = pos;
+            return clock::Budgeted::Incomplete { partial: None };
         }
         let Some(cbox) = trail_state.box_of(entry.column) else {
             continue;
@@ -313,10 +315,10 @@ pub(super) fn sync_from_trail(
         );
         if !assign_col(tracker, entry.column.slot(), lo) {
             tracker.trail.synced_entries = entries.len();
-            return false;
+            return clock::Budgeted::Complete(false);
         }
     }
     tracker.trail.synced_entries = entries.len();
 
-    true
+    clock::Budgeted::Complete(true)
 }

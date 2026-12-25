@@ -182,7 +182,8 @@ pub(crate) fn run_rapid_clique_in_suite(
             let mut dfs_frame = clock.push_frame_sub_ticks(per_pass_cap_sub);
             let ok = dfs::dfs_clauses(&dfs_ctx, &mut state, dfs_frame.clock_mut());
             let _ = dfs_frame.finish();
-            ok?
+            // A search cut short leaves its deepest partial assignment to complete instead.
+            matches!(ok?, clock::Budgeted::Complete(true))
         };
 
         let cand_outcome = if let Some(cand) = leaf_cand {
@@ -307,7 +308,7 @@ mod tests {
         }
     }
     use milp_core::{clock, domain, problem};
-    use milp_model::kernel::{model, trail};
+    use milp_model::kernel::{model, propagation, structure, trail};
     use milp_model::policy;
 
     fn build_sparse_partition_model(triples: usize) -> model::Model {
@@ -773,5 +774,153 @@ mod tests {
             assert_eq!(tracker.find_unit_nogood(), None);
             let _ = frame.finish();
         }
+    }
+
+    fn main_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default())
+    }
+
+    fn build_tracker(
+        km: &model::Model,
+        st: &structure::Structure,
+    ) -> super::tracker::ClauseTracker {
+        let mut clk = main_clock();
+        let mut frame = clk.push_frame_sub_ticks(u64::MAX / 4);
+        super::tracker::ClauseTracker::build(km, st, &mut frame).expect("tracker")
+    }
+
+    #[test]
+    fn expired_tracker_steps_are_not_answers() {
+        let km = build_sparse_partition_model(8);
+        let st = structure::Structure::extract_from_model(&km, &mut main_clock());
+        let mut tracker = build_tracker(&km, &st);
+        let mut cur = trail::Trail::from_model(&km);
+        tracker.reset_states_from_trail(&cur, &mut main_clock());
+        let unknown = clock::Budgeted::Incomplete { partial: None };
+        let mut clk = main_clock();
+
+        let mut frame = clk.push_frame_sub_ticks(0);
+        let mark = (cur.mark(), tracker.undo_mark());
+        assert_eq!(
+            tracker.assign_and_propagate(&km, 0, 1, &mut cur, &mut frame),
+            Ok(unknown)
+        );
+        cur.rollback_to(mark.0);
+        tracker.rollback_to_undo(mark.1, cur.entries().len());
+        assert_eq!(
+            tracker.next_open_clause(&mut frame),
+            clock::Budgeted::Incomplete { partial: None }
+        );
+        let _ = frame.finish();
+
+        let mut frame = clk.push_frame_sub_ticks(u64::MAX / 4);
+        let open = tracker.next_open_clause(&mut frame);
+        assert!(matches!(open, clock::Budgeted::Complete(Some(_))));
+        assert_eq!(
+            tracker.assign_and_propagate(&km, 0, 1, &mut cur, &mut frame),
+            Ok(clock::Budgeted::Complete(true))
+        );
+        assert_eq!(
+            tracker.assign_and_propagate(&km, 1, 1, &mut cur, &mut frame),
+            Ok(clock::Budgeted::Complete(false))
+        );
+        let _ = frame.finish();
+    }
+
+    #[test]
+    fn interrupted_tracker_sync_resumes_at_the_entry_it_stopped_before() {
+        let km = build_sparse_partition_model(8);
+        let st = structure::Structure::extract_from_model(&km, &mut main_clock());
+        let base = trail::Trail::from_model(&km);
+        let mut cur = trail::Trail::from_model(&km);
+        for spec in km.columns().iter().step_by(3) {
+            assert!(cur.push_decision(trail::Literal::upper(spec.id, 0)).is_ok());
+        }
+        let entries = cur.entries().len();
+        let sync = |tracker: &mut super::tracker::ClauseTracker, cap: u64| {
+            let mut clk = main_clock();
+            let mut frame = clk.push_frame_sub_ticks(cap);
+            tracker.sync_from_trail(&cur, &mut frame)
+        };
+        let mut stops = Vec::new();
+        for cap in 0..=2_048 {
+            let mut tracker = build_tracker(&km, &st);
+            tracker.reset_states_from_trail(&base, &mut main_clock());
+            let first = sync(&mut tracker, cap);
+            assert_eq!(
+                first.is_complete(),
+                tracker.trail.synced_entries == entries,
+                "cap={cap}"
+            );
+            stops.push(tracker.trail.synced_entries);
+            assert_eq!(
+                sync(&mut tracker, u64::MAX / 4),
+                clock::Budgeted::Complete(true)
+            );
+            let fixed: Vec<_> = km
+                .columns()
+                .iter()
+                .enumerate()
+                .map(|(i, _)| (i % 3 == 0).then_some(0))
+                .collect();
+            assert_eq!(tracker.trail.lit_state, fixed, "cap={cap}");
+        }
+        assert!(stops.is_sorted(), "{stops:?}");
+        stops.dedup();
+        assert_eq!(stops, (0..=entries).collect::<Vec<_>>());
+    }
+
+    /// Fixing any literal of a disjoint partition extends to a solution, so the search never meets
+    /// a conflict: a nogood learned or a backtrack spent at any cap blames the budget on a branch.
+    #[test]
+    fn search_cut_short_learns_no_nogood_and_spends_no_backtrack() {
+        let km = build_sparse_partition_model(6);
+        let st = structure::Structure::extract_from_model(&km, &mut main_clock());
+        let km_arc = std::sync::Arc::new(km.clone());
+        let obj_coeffs = crate::verify::objective_coeffs_i64_at(&km, 0);
+        let run = |cap: u64| {
+            let mut tracker = build_tracker(&km, &st);
+            let mut cur = trail::Trail::from_model(&km);
+            let mut prop = propagation::Propagation::new(std::sync::Arc::clone(&km_arc));
+            tracker.reset_states_from_trail(&cur, &mut main_clock());
+            let ctx = super::dfs::DfsContext {
+                km: &km,
+                st: &st,
+                level_id: problem::objective::LevelId::new(0),
+                active_slot: 0,
+                obj_coeffs: &obj_coeffs,
+                rule: None,
+                restart: 0,
+                cancel: None,
+            };
+            let mut state = super::dfs::DfsState {
+                tracker: &mut tracker,
+                cur_trail: &mut cur,
+                prop: &mut prop,
+                backtracks_left: 100,
+                best_partial: &mut None,
+                leaf_cand: &mut None,
+            };
+            let mut clk = main_clock();
+            let mut frame = clk.push_frame_sub_ticks(cap);
+            let ended = super::dfs::dfs_clauses(&ctx, &mut state, frame.clock_mut()).expect("dfs");
+            let spent = frame.finish();
+            assert_eq!(state.backtracks_left, 100, "cap={cap}");
+            assert_eq!(tracker.nogoods.nogoods.len(), 0, "cap={cap}");
+            (ended, spent)
+        };
+        let (ended, full) = run(u64::MAX / 4);
+        assert_eq!(ended, clock::Budgeted::Complete(true));
+        for cap in 0..=full {
+            let (ended, _) = run(cap);
+            assert!(
+                matches!(
+                    ended,
+                    clock::Budgeted::Complete(true) | clock::Budgeted::Incomplete { partial: None }
+                ),
+                "cap={cap}: {ended:?}"
+            );
+        }
+        assert_eq!(run(0).0, clock::Budgeted::Incomplete { partial: None });
     }
 }

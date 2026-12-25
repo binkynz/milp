@@ -17,6 +17,8 @@
 
 pub mod adapter;
 pub(crate) mod adapter_budget;
+#[cfg(test)]
+mod budget_contract_tests;
 pub(crate) mod dep_graph;
 pub mod dive;
 mod dive_hints;

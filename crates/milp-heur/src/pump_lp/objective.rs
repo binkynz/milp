@@ -358,18 +358,6 @@ fn extract_iterate(
     Some(vals)
 }
 
-pub(super) fn finish_primal_extract(
-    col_map: &[simplex_model::column::Id],
-    simplex: &simplex_session::Session,
-    class: SolveClass,
-) -> Option<Vec<f64>> {
-    match class {
-        SolveClass::Optimal(vals) => Some(vals),
-        SolveClass::Truncated | SolveClass::StoppedTryIterate => extract_iterate(col_map, simplex),
-        SolveClass::StoppedNone => None,
-    }
-}
-
 pub(super) fn finish_projection_solve(
     col_map: &[simplex_model::column::Id],
     simplex: &simplex_session::Session,

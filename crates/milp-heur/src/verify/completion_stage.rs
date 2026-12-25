@@ -8,7 +8,7 @@ use milp_core::{clock, util};
 use milp_model::kernel::model;
 use milp_model::policy;
 
-use crate as heur;
+use crate::{self as heur, adapter_budget};
 
 pub use self::setup::{RootPropagationSnapshot, objective_coeffs_ops, trail_setup_ops};
 
@@ -53,6 +53,37 @@ pub(crate) enum RuleOutcome {
     Candidate(heur::PrimalCandidate),
     PendingSkeletons(Vec<PendingSkeleton>),
     None,
+}
+
+impl RuleOutcome {
+    /// The best candidate of a run, else the skeletons it leaves for completion.
+    pub(crate) fn from_found(
+        best: Option<heur::PrimalCandidate>,
+        skeletons: Vec<PendingSkeleton>,
+    ) -> Self {
+        match best {
+            Some(cand) => Self::Candidate(cand),
+            None if skeletons.is_empty() => Self::None,
+            None => Self::PendingSkeletons(skeletons),
+        }
+    }
+
+    /// Tags the outcome of a run, `interrupted` when a budget or cancellation cut it short. An
+    /// interrupted run keeps whatever it found; one that found nothing has no partial result.
+    pub(crate) fn budgeted(
+        self,
+        interrupted: bool,
+        cancel: Option<&clock::CancelToken>,
+    ) -> clock::Budgeted<Self> {
+        if !interrupted {
+            return clock::Budgeted::Complete(self);
+        }
+        let partial = match self {
+            Self::None => None,
+            found => Some(found),
+        };
+        adapter_budget::cut_short(cancel, partial)
+    }
 }
 
 /// Target metadata and deferral switch for [`skeleton::complete_or_defer_i64`].

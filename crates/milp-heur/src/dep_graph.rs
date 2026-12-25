@@ -16,8 +16,7 @@ use milp_core::{clock, domain, invariant, problem};
 use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 use milp_model::policy;
 
-use crate as heur;
-use crate::verify;
+use crate::{self as heur, adapter_budget, verify};
 
 mod graph;
 
@@ -48,6 +47,9 @@ impl TrailSyncCursor {
         }
     }
 
+    /// Applies the trail entries past the last synced one to the live degrees.
+    ///
+    /// An expired frame stops before the next entry, where a later call resumes.
     fn sync_from_trail(
         &mut self,
         graph: &graph::SparseGraph,
@@ -56,15 +58,16 @@ impl TrailSyncCursor {
         buckets: &mut DegreeBuckets,
         use_buckets: bool,
         frame: &mut clock::ClockFrame<'_>,
-    ) {
+    ) -> clock::Budgeted<()> {
         let entries = trail_state.entries();
         if self.synced_entries > entries.len() {
             self.synced_entries = entries.len();
-            return;
+            return clock::Budgeted::Complete(());
         }
-        for entry in entries.get(self.synced_entries..).unwrap_or(&[]) {
+        for (pos, entry) in entries.iter().enumerate().skip(self.synced_entries) {
             if frame.is_expired() {
-                break;
+                self.synced_entries = pos;
+                return clock::Budgeted::Incomplete { partial: None };
             }
             let c = entry.column.slot();
             let Some(cbox) = trail_state.box_of(entry.column) else {
@@ -150,6 +153,8 @@ impl TrailSyncCursor {
             }
         }
         self.synced_entries = entries.len();
+
+        clock::Budgeted::Complete(())
     }
 }
 
@@ -211,10 +216,11 @@ impl DegreeBuckets {
         }
     }
 
-    fn pop_min(&mut self, frame: &mut clock::ClockFrame<'_>) -> Option<usize> {
+    /// Takes a column of least degree; `Complete(None)` means that none is left.
+    fn pop_min(&mut self, frame: &mut clock::ClockFrame<'_>) -> clock::Budgeted<Option<usize>> {
         while self.min_nonempty < self.buckets.len() {
             if frame.is_expired() {
-                return None;
+                return clock::Budgeted::Incomplete { partial: None };
             }
             if let Some(bucket) = self.buckets.get_mut(self.min_nonempty)
                 && let Some(col) = bucket.pop()
@@ -222,16 +228,21 @@ impl DegreeBuckets {
                 if let Some(slot) = self.col_bucket.get_mut(col) {
                     *slot = None;
                 }
-                return Some(col);
+                return clock::Budgeted::Complete(Some(col));
             }
             self.min_nonempty = self.min_nonempty.saturating_add(1);
             frame.record(clock::CounterFamily::Polish, 1);
         }
 
-        None
+        clock::Budgeted::Complete(None)
     }
 }
 
+/// Fixes binaries in order of least live degree, propagating each, and keeps the best verified
+/// point over the restarts, else the skeletons to complete.
+///
+/// [`clock::Budgeted::Complete`] means that every restart ran to its end; a run cut short hands
+/// over what it found.
 pub(crate) fn run_dep_graph_in_suite(
     km: &model::Model,
     st_opt: Option<&structure::Structure>,
@@ -239,9 +250,9 @@ pub(crate) fn run_dep_graph_in_suite(
     opts: DepGraphSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
+) -> Result<clock::Budgeted<verify::completion_stage::RuleOutcome>, heur::HeurError> {
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
+        return Ok(adapter_budget::cut_short(cancel, None));
     }
 
     let rule = Some(heur::RuleFamily::DepGraph);
@@ -257,7 +268,7 @@ pub(crate) fn run_dep_graph_in_suite(
         None => {
             owned_st = structure::Structure::extract_from_model(km, clock);
             if clock.is_frame_expired() {
-                return Ok(verify::completion_stage::RuleOutcome::None);
+                return Ok(adapter_budget::cut_short(cancel, None));
             }
             &owned_st
         }
@@ -265,7 +276,9 @@ pub(crate) fn run_dep_graph_in_suite(
 
     let ncols = km.num_cols();
     if ncols == 0 {
-        return Ok(verify::completion_stage::RuleOutcome::None);
+        return Ok(clock::Budgeted::Complete(
+            verify::completion_stage::RuleOutcome::None,
+        ));
     }
 
     let level_id = km
@@ -281,21 +294,23 @@ pub(crate) fn run_dep_graph_in_suite(
         opts.active_slot,
     );
     if !verify::completion_stage::setup::setup_fits_frame(clock, prop_setup_ops) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
+        return Ok(adapter_budget::cut_short(cancel, None));
     }
 
     let graph = {
         let mut setup_frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
         let Some(g) = graph::SparseGraph::build(km, st, opts.active_slot, &mut setup_frame) else {
             let _ = setup_frame.finish();
-            return Ok(verify::completion_stage::RuleOutcome::None);
+            return Ok(adapter_budget::cut_short(cancel, None));
         };
         let _ = setup_frame.finish();
         g
     };
 
     if graph.binary_cols.is_empty() {
-        return Ok(verify::completion_stage::RuleOutcome::None);
+        return Ok(clock::Budgeted::Complete(
+            verify::completion_stage::RuleOutcome::None,
+        ));
     }
 
     // Propagate the root once (or clone the settled root snapshot); every restart then undoes
@@ -318,12 +333,14 @@ pub(crate) fn run_dep_graph_in_suite(
                 opts.local_boxes,
             ),
         ) {
-            return Ok(verify::completion_stage::RuleOutcome::None);
+            return Ok(adapter_budget::cut_short(cancel, None));
         }
         let Some(mut fresh_trail) =
             verify::completion_stage::setup::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
-            return Ok(verify::completion_stage::RuleOutcome::None);
+            return Ok(clock::Budgeted::Complete(
+                verify::completion_stage::RuleOutcome::None,
+            ));
         };
         clock.record(
             clock::CounterFamily::Scan,
@@ -334,9 +351,13 @@ pub(crate) fn run_dep_graph_in_suite(
         let mut fresh_prop = propagation::Propagation::new(km_arc);
         clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
         match fresh_prop.propagate(&mut fresh_trail, st, level_id, None, clock) {
-            propagation::PropagateOutcome::Conflict { .. }
-            | propagation::PropagateOutcome::BudgetExpired { .. } => {
-                return Ok(verify::completion_stage::RuleOutcome::None);
+            propagation::PropagateOutcome::Conflict { .. } => {
+                return Ok(clock::Budgeted::Complete(
+                    verify::completion_stage::RuleOutcome::None,
+                ));
+            }
+            propagation::PropagateOutcome::BudgetExpired { .. } => {
+                return Ok(adapter_budget::cut_short(cancel, None));
             }
             propagation::PropagateOutcome::Consistent { .. } => {}
             propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
@@ -350,9 +371,12 @@ pub(crate) fn run_dep_graph_in_suite(
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
     let max_passes = DEFAULT_MAX_RESTARTS;
+    // Set once a budget or cancellation keeps some restart from fixing every binary.
+    let mut interrupted = false;
 
     for restart in 0..max_passes {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
+            interrupted = true;
             break;
         }
 
@@ -365,6 +389,7 @@ pub(crate) fn run_dep_graph_in_suite(
         }
 
         if clock.is_frame_expired() {
+            interrupted = true;
             break;
         }
         let mut cursor = TrailSyncCursor::new(ncols, &graph);
@@ -380,7 +405,7 @@ pub(crate) fn run_dep_graph_in_suite(
         {
             let mut pass_frame =
                 clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-            cursor.sync_from_trail(
+            let synced = cursor.sync_from_trail(
                 &graph,
                 &cur_trail,
                 &mut touched,
@@ -388,6 +413,7 @@ pub(crate) fn run_dep_graph_in_suite(
                 use_buckets,
                 &mut pass_frame,
             );
+            interrupted |= !synced.is_complete();
 
             for &c in &graph.binary_cols {
                 if pass_frame.is_expired() {
@@ -432,12 +458,16 @@ pub(crate) fn run_dep_graph_in_suite(
                         chosen = Some(col);
                         break;
                     }
-                    chosen
+                    clock::Budgeted::Complete(chosen)
                 };
                 let _ = pick_frame.finish();
                 picked
             };
 
+            let clock::Budgeted::Complete(next_col) = next_col else {
+                interrupted = true;
+                break;
+            };
             let Some(col_slot) = next_col else {
                 break;
             };
@@ -491,6 +521,7 @@ pub(crate) fn run_dep_graph_in_suite(
                             }
                             propagation::PropagateOutcome::BudgetExpired { .. } => {
                                 scope.rollback_and_record(clock);
+                                interrupted = true;
                                 failed = true;
                                 break;
                             }
@@ -518,7 +549,7 @@ pub(crate) fn run_dep_graph_in_suite(
             touched.clear();
             let mut sync_frame =
                 clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-            cursor.sync_from_trail(
+            let synced = cursor.sync_from_trail(
                 &graph,
                 &cur_trail,
                 &mut touched,
@@ -526,6 +557,7 @@ pub(crate) fn run_dep_graph_in_suite(
                 use_buckets,
                 &mut sync_frame,
             );
+            interrupted |= !synced.is_complete();
             for c in touched.drain(..) {
                 if !use_buckets && !cursor.is_fixed_binary.get(c).copied().unwrap_or(true) {
                     let deg = cursor.live_degree.get(c).copied().unwrap_or(0);
@@ -540,6 +572,8 @@ pub(crate) fn run_dep_graph_in_suite(
             continue;
         }
 
+        // The trail holds a propagated assignment even when the pass was cut short, so its point is
+        // worth certifying either way.
         clock.record(
             clock::CounterFamily::Scan,
             u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(1),
@@ -580,21 +614,18 @@ pub(crate) fn run_dep_graph_in_suite(
         }
     }
 
-    if let Some(cand) = best {
-        Ok(verify::completion_stage::RuleOutcome::Candidate(cand))
-    } else if !skeletons.is_empty() {
-        Ok(verify::completion_stage::RuleOutcome::PendingSkeletons(
-            skeletons,
-        ))
-    } else {
-        Ok(verify::completion_stage::RuleOutcome::None)
-    }
+    interrupted |= clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
+
+    Ok(
+        verify::completion_stage::RuleOutcome::from_found(best, skeletons)
+            .budgeted(interrupted, cancel),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use milp_core::{clock, problem};
-    use milp_model::kernel::model;
+    use milp_model::kernel::{model, structure, trail};
     use milp_model::policy;
 
     use crate::verify;
@@ -645,10 +676,10 @@ mod tests {
             defer_completion: false,
             active_slot: 0,
         };
-        match super::run_dep_graph_in_suite(km, st_opt, lp_policy, opts, cancel, clock)? {
-            verify::completion_stage::RuleOutcome::Candidate(cand) => Ok(Some(cand)),
-            verify::completion_stage::RuleOutcome::PendingSkeletons(_)
-            | verify::completion_stage::RuleOutcome::None => Ok(None),
+        let ended = super::run_dep_graph_in_suite(km, st_opt, lp_policy, opts, cancel, clock)?;
+        match ended.into_partial() {
+            Some(verify::completion_stage::RuleOutcome::Candidate(cand)) => Ok(Some(cand)),
+            _ => Ok(None),
         }
     }
 
@@ -700,5 +731,133 @@ mod tests {
             spent <= 5_000,
             "tight budget abort overspent: {spent} (setup {setup_ops} ops must be declined)"
         );
+    }
+
+    fn main_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default())
+    }
+
+    #[test]
+    fn interrupted_trail_sync_resumes_at_the_entry_it_stopped_before() {
+        let n = 24_usize;
+        let km = build_sparse_chain_model(n);
+        let mut clk = main_clock();
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let mut frame = clk.push_frame_sub_ticks(u64::MAX / 4);
+        let graph = super::graph::SparseGraph::build(&km, &st, 0, &mut frame).expect("graph");
+        let _ = frame.finish();
+        // Every other column at zero, which each uses up an implication of both neighbors.
+        let mut tr = trail::Trail::from_model(&km);
+        for spec in km.columns().iter().step_by(2) {
+            assert!(tr.push_decision(trail::Literal::upper(spec.id, 0)).is_ok());
+        }
+        let entries = tr.entries().len();
+        let sync = |cursor: &mut super::TrailSyncCursor, cap: u64| {
+            let mut clk = main_clock();
+            let mut frame = clk.push_frame_sub_ticks(cap);
+            let mut buckets = super::DegreeBuckets::new(n);
+            cursor
+                .sync_from_trail(
+                    &graph,
+                    &tr,
+                    &mut Vec::new(),
+                    &mut buckets,
+                    false,
+                    &mut frame,
+                )
+                .is_complete()
+        };
+        let mut whole = super::TrailSyncCursor::new(n, &graph);
+        assert!(sync(&mut whole, u64::MAX / 4));
+        assert_ne!(whole.live_degree, graph.out_degree);
+
+        let mut stops = Vec::new();
+        for cap in (0..=16_384).step_by(64) {
+            let mut cursor = super::TrailSyncCursor::new(n, &graph);
+            let complete = sync(&mut cursor, cap);
+            assert_eq!(complete, cursor.synced_entries == entries, "cap={cap}");
+            stops.push(cursor.synced_entries);
+            assert!(sync(&mut cursor, u64::MAX / 4), "cap={cap}");
+            assert_eq!(cursor.synced_entries, entries, "cap={cap}");
+            assert_eq!(cursor.is_fixed_binary, whole.is_fixed_binary, "cap={cap}");
+            assert_eq!(cursor.live_degree, whole.live_degree, "cap={cap}");
+            assert_eq!(cursor.clique_settled, whole.clique_settled, "cap={cap}");
+        }
+        assert!(stops.is_sorted(), "{stops:?}");
+        stops.dedup();
+        assert_eq!(stops, (0..=entries).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn expired_bucket_pop_is_not_an_empty_queue() {
+        let mut buckets = super::DegreeBuckets::new(2);
+        buckets.insert(0, 40);
+        let mut clk = main_clock();
+        let mut pop = |buckets: &mut super::DegreeBuckets, cap: u64| {
+            let mut frame = clk.push_frame_sub_ticks(cap);
+            buckets.pop_min(&mut frame)
+        };
+        let mut unfinished = 0_u32;
+        while pop(&mut buckets, 500) == (clock::Budgeted::Incomplete { partial: None }) {
+            unfinished += 1;
+            assert!(unfinished < 40, "each frame advances the scan");
+        }
+        assert!(unfinished > 0);
+        assert_eq!(
+            pop(&mut buckets, u64::MAX / 4),
+            clock::Budgeted::Complete(None)
+        );
+        buckets.insert(1, 3);
+        assert_eq!(
+            pop(&mut buckets, 0),
+            clock::Budgeted::Incomplete { partial: None }
+        );
+        assert_eq!(
+            pop(&mut buckets, u64::MAX / 4),
+            clock::Budgeted::Complete(Some(1))
+        );
+    }
+
+    #[test]
+    fn dep_graph_never_reports_a_cut_short_run_as_complete() {
+        let km = build_sparse_chain_model(12);
+        let mut clk = main_clock();
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let run = |stop: u64| {
+            let mut clk = main_clock();
+            let mut frame = clk.push_stop_frame_sub_ticks(stop);
+            let opts = super::DepGraphSuiteOpts {
+                shared_model: None,
+                root_prop: None,
+                local_boxes: None,
+                defer_completion: false,
+                active_slot: 0,
+            };
+            let ended = super::run_dep_graph_in_suite(
+                &km,
+                Some(&st),
+                &policy::LpBridgePolicy::default(),
+                opts,
+                None,
+                frame.clock_mut(),
+            )
+            .expect("run");
+            (ended, frame.finish())
+        };
+        let (_, full) = run(u64::MAX / 4);
+        let mut partial_candidates = 0_u32;
+        for k in 0..=256_u64 {
+            let stop = full * k / 256;
+            let (ended, spent) = run(stop);
+            assert_eq!(ended.is_complete(), spent < stop, "stop={stop}");
+            partial_candidates += u32::from(matches!(
+                ended,
+                clock::Budgeted::Incomplete {
+                    partial: Some(verify::completion_stage::RuleOutcome::Candidate(_)),
+                }
+            ));
+        }
+        assert!(run(full + 1).0.is_complete());
+        assert!(partial_candidates > 0);
     }
 }

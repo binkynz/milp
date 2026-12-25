@@ -13,18 +13,18 @@ pub(super) fn row_eval_ops(len: usize) -> u64 {
 /// Counts violated linear, indicator, and cardinality constraints using
 /// continuous-interval widening, metered incrementally on `clock`.
 ///
-/// Returns `None` if `clock.is_frame_expired()` triggers mid-scan.
-#[must_use]
+/// An expired frame ends the scan as [`clock::Budgeted::Incomplete`] without a partial count,
+/// since the rows seen so far bound the violations only from below.
 pub fn count_widened_row_violations(
     km: &model::Model,
     vals: &[i64],
     clock: &mut clock::DetClock,
-) -> Option<usize> {
+) -> clock::Budgeted<usize> {
     let mut viols = 0_usize;
 
     for (r, row) in km.linear_rows().iter().enumerate() {
         if clock.is_frame_expired() {
-            return None;
+            return clock::Budgeted::Incomplete { partial: None };
         }
         let terms = km.linear_terms(r);
         clock.record(clock::CounterFamily::Scan, row_eval_ops(terms.len()));
@@ -36,7 +36,7 @@ pub fn count_widened_row_violations(
 
     for (ind_slot, ind) in km.indicators().iter().enumerate() {
         if clock.is_frame_expired() {
-            return None;
+            return clock::Budgeted::Incomplete { partial: None };
         }
         let terms = km.indicator_terms(ind_slot);
         clock.record(
@@ -59,7 +59,7 @@ pub fn count_widened_row_violations(
 
     for (card_slot, card) in km.cardinalities().iter().enumerate() {
         if clock.is_frame_expired() {
-            return None;
+            return clock::Budgeted::Incomplete { partial: None };
         }
         let ccols = km.cardinality_columns(card_slot);
         clock.record(
@@ -75,7 +75,7 @@ pub fn count_widened_row_violations(
         }
     }
 
-    Some(viols)
+    clock::Budgeted::Complete(viols)
 }
 
 pub(super) fn terms_all_integer(cols: &[model::ColumnSpec], terms: &[model::CsrTerm]) -> bool {
