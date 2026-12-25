@@ -100,6 +100,19 @@ pub(super) fn run_opening_pass1(
         if let clock::CheckOutcome::Stop(reason) =
             search::check_budget(mip_policy, targets.global_clock, cancel)
         {
+            if reason != clock::StopReason::Cancelled
+                && let Some(sb_val) = targets.primary_lp.held_pending_presolve_bound()
+            {
+                let lb = ctx.objective.bound_from_safe(sb_val);
+                super::update_dual_bound_if_improved(
+                    req_in,
+                    targets,
+                    &mut best_safe_bound,
+                    best_incumbent.as_ref(),
+                    lb,
+                    true,
+                );
+            }
             targets.primary_lp.discard_pending_presolve_warm();
             return Ok(Pass1Outcome::Done(super::OpeningOutcome::Done(
                 super::super::ParRootOutcome::Stopped {
@@ -154,6 +167,19 @@ pub(super) fn run_opening_pass1(
         if let clock::CheckOutcome::Stop(reason) =
             search::check_budget(mip_policy, targets.global_clock, cancel)
         {
+            if reason != clock::StopReason::Cancelled
+                && let Some(sb_val) = targets.primary_lp.held_pending_presolve_bound()
+            {
+                let lb = ctx.objective.bound_from_safe(sb_val);
+                super::update_dual_bound_if_improved(
+                    req_in,
+                    targets,
+                    &mut best_safe_bound,
+                    best_incumbent.as_ref(),
+                    lb,
+                    true,
+                );
+            }
             targets.primary_lp.discard_pending_presolve_warm();
             return Ok(Pass1Outcome::Done(super::OpeningOutcome::Done(
                 super::super::ParRootOutcome::Stopped {

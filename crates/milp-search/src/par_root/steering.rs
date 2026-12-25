@@ -60,11 +60,16 @@ pub(super) fn solve_pass2_with_optional_presolve_resume(
                     });
                 }
                 if active_clk.is_frame_expired() {
+                    let held = primary_lp.held_pending_presolve_bound();
                     if res_out.status == session::PresolveWarmStatus::BudgetPaused {
                         resumed_primals = primary_lp.primal_iterate();
                     }
                     primary_lp.discard_pending_presolve_warm();
-                    mode = Pass2ResumeOutcome::ResumedExpired;
+                    mode = if held.is_some() {
+                        Pass2ResumeOutcome::ResumedBudget(held)
+                    } else {
+                        Pass2ResumeOutcome::ResumedExpired
+                    };
                     return Ok(session::LpOutcome::Unsolved {
                         cause: milp_simplex::solve::Cause::Budget,
                         bound: None,
