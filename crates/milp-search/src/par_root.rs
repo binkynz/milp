@@ -5,7 +5,7 @@ use std::sync::Arc;
 use milp_core::{clock, exec, proof};
 use milp_cuts::pool;
 use milp_exact::number;
-use milp_heur::scheduler;
+use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session, verify};
 use milp_model::policy;
@@ -25,6 +25,8 @@ pub(crate) struct ParRootRequest<'a> {
     pub(crate) carried_incumbent: Option<search::IncumbentRecord>,
     pub(crate) exact_held: &'a [number::Rational],
     pub(crate) held_levels: proof::HeldLevels<'a>,
+    /// Settled root propagation shared with the steering heuristics.
+    pub(crate) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 

@@ -154,6 +154,8 @@ pub struct SafeReducedCostTable {
     raw_lp_lb: number::Rational,
     validity: validity::Validity,
     entries: Vec<SafeReducedCostEntry>,
+    /// The box behind the bound may exclude points that tie the incumbent.
+    improving_only: bool,
 }
 
 impl SafeReducedCostTable {
@@ -265,6 +267,7 @@ impl SafeReducedCostTable {
             raw_lp_lb,
             validity,
             entries,
+            improving_only: ties_may_be_cut(active_level, prob, existing_fixings),
         })
     }
 
@@ -274,15 +277,40 @@ impl SafeReducedCostTable {
         self.validity
     }
 
+    /// Whether the LP bound alone rules out every point whose level objective is `<= cutoff`.
+    #[must_use]
+    pub(crate) fn bound_exceeds(&self, cutoff: &number::Rational) -> bool {
+        self.raw_lp_lb > *cutoff
+    }
+
     /// Extracts exact `(column, side, value)` domain fixings proven across every point whose
-    /// level objective is `<= incumbent`.
+    /// level objective is `<= incumbent`, ties included.
+    ///
+    /// Empty when the bound was proven in a box that may exclude those ties.
     #[must_use]
     pub fn exact_optimal_face_fixings(
         &self,
         incumbent: &number::Rational,
     ) -> Vec<(column::Id, domain::Side, i64)> {
-        let gap = incumbent.to_big_rational() - self.raw_lp_lb.to_big_rational();
-        let gap_f64 = (incumbent - &self.raw_lp_lb).to_f64_lossy();
+        if self.improving_only {
+            return Vec::new();
+        }
+
+        self.cutoff_fixings(incumbent)
+    }
+
+    /// Extracts exact `(column, side, value)` domain fixings proven across every point of the
+    /// bound's box whose level objective is `<= cutoff`.
+    ///
+    /// `cutoff` comes from [`super::state::ObjectiveState::strict_rc_cutoff`] at the current
+    /// incumbent, which is never above the cutoff that shaped the box.
+    #[must_use]
+    pub(crate) fn cutoff_fixings(
+        &self,
+        cutoff: &number::Rational,
+    ) -> Vec<(column::Id, domain::Side, i64)> {
+        let gap = cutoff.to_big_rational() - self.raw_lp_lb.to_big_rational();
+        let gap_f64 = (cutoff - &self.raw_lp_lb).to_f64_lossy();
         let zero = num_rational::BigRational::zero();
         #[expect(
             clippy::cast_precision_loss,
@@ -350,6 +378,25 @@ impl SafeReducedCostTable {
 
         out
     }
+}
+
+/// Whether `fixings` may hold a strict-cutoff fixing, which drops points tying the incumbent.
+///
+/// Only the last level without tie-breaking coordinates cuts strictly, and every fixing that
+/// depends on a cutoff reaches that level alone.
+fn ties_may_be_cut(
+    active_level: objective::LevelId,
+    prob: &problem::Problem,
+    fixings: &[GlobalFixing],
+) -> bool {
+    prob.tie().entries().is_empty()
+        && prob
+            .objectives()
+            .level(active_level)
+            .is_none_or(|level| level.position() == objective::Position::Last)
+        && fixings
+            .iter()
+            .any(|fx| fx.validity.reach() == validity::Reach::Level(active_level))
 }
 
 /// Reduced-cost domain tightening engine computing conservative integer fixings from
@@ -1227,6 +1274,7 @@ mod tests {
                 is_integer: true,
                 abs_rc: verify::ReducedCostMagnitude::from_rational(number::Rational::zero()),
             }],
+            improving_only: false,
         };
         assert!(
             direct_table

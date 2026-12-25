@@ -136,6 +136,8 @@ fn compute_exact_tie_values(orig_prob: &problem::Problem, pt_vals: &[i64]) -> Op
 
 /// Deduces exact global reduced-cost fixings from saved root reduced costs whenever the incumbent
 /// improves, merging any strictly tighter bounds into [`super::CoordinatorState::fixings`].
+///
+/// The fixings keep every better point but may drop the incumbent itself.
 pub(crate) fn apply_incumbent_reduced_cost_fixings(
     coord: &mut super::CoordinatorState,
     ctx: &state::LevelContext,
@@ -158,7 +160,10 @@ pub(crate) fn apply_incumbent_reduced_cost_fixings(
         return 0;
     }
 
-    let raw_fixings = rc_table.exact_optimal_face_fixings(&inc.point.objective);
+    let cutoff = ctx
+        .objective
+        .strict_rc_cutoff(&ctx.problems.problem, &inc.point.objective);
+    let raw_fixings = rc_table.cutoff_fixings(&cutoff);
     if raw_fixings.is_empty() {
         return 0;
     }

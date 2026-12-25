@@ -188,6 +188,8 @@ pub(crate) struct WorkerSlot {
     pub(crate) local_pool: pool::CutPool,
     pub(crate) cursors: snapshot::WorkerSyncCursors,
     pub(crate) heur_runtime: snapshot::WorkerHeurRuntime,
+    /// Shared incumbents already offered to `heur_suite`'s pool.
+    offered_incumbents: Arc<Vec<Arc<heur::PrimalCandidate>>>,
     cut_sync_scratch: cut_sync::CutSyncScratch,
     /// Reused buffer of [`tree_heur_ctx::fill_node_local_boxes`].
     node_boxes_scratch: Vec<trail::ColBox>,
@@ -229,6 +231,7 @@ impl WorkerSlot {
             local_pool,
             cursors: snapshot::WorkerSyncCursors::default(),
             heur_runtime: snapshot::WorkerHeurRuntime::default(),
+            offered_incumbents: Arc::default(),
             cut_sync_scratch: cut_sync::CutSyncScratch::default(),
             node_boxes_scratch: Vec::new(),
         })

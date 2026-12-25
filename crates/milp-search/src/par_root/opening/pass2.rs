@@ -68,6 +68,7 @@ pub(super) fn run_opening_pass2(
             pre_lp_seed,
             best_incumbent,
             exact_held,
+            root_prop: req_in.root_prop,
             cancel,
         },
         (

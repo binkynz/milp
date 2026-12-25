@@ -370,7 +370,7 @@ mod tests {
     use milp_core::problem::{builder, column, constraint, objective};
     use milp_cuts::control as scheduler;
     use milp_cuts::pool;
-    use milp_model::kernel::{cert_policy, metrics};
+    use milp_model::kernel::metrics;
     use milp_model::lp_bridge::session;
     use milp_model::policy;
 
@@ -485,7 +485,6 @@ mod tests {
         let lctx = super::super::CutLoopCtx {
             ctx: &ctx,
             mip_policy: &mip,
-            cert_pol: cert_policy::CertificationPolicy::from_policy(mip.cert),
             initial_incumbent: None,
             exact_held: &[],
             has_frac_lazy: false,
@@ -533,7 +532,6 @@ mod tests {
             let lctx = super::super::CutLoopCtx {
                 ctx: &ctx,
                 mip_policy: &mip,
-                cert_pol: cert_policy::CertificationPolicy::from_policy(mip.cert),
                 initial_incumbent: None,
                 exact_held: &[],
                 has_frac_lazy: false,
@@ -706,7 +704,6 @@ mod tests {
         let lctx = super::super::CutLoopCtx {
             ctx: &ctx,
             mip_policy: &mip,
-            cert_pol: cert_policy::CertificationPolicy::from_policy(mip.cert),
             initial_incumbent: None,
             exact_held: &[],
             has_frac_lazy: false,

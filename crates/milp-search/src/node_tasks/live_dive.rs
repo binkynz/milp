@@ -1,5 +1,7 @@
 //! Live-dive scheduler setup and credit-gated execution on worker nodes.
 
+use std::sync::Arc;
+
 use milp_core::clock;
 use milp_core::problem::objective;
 use milp_exact::number;
@@ -178,24 +180,40 @@ pub(super) fn maybe_run_live_node_dive(
     Ok(out)
 }
 
-pub(super) fn sync_worker_local_pool_if_self_written(
+/// Copies the epoch's heuristic scheduler into the worker suite, which only
+/// [`super::tree_heur::dispatch_worker_tree_heur`] reads, when `assignment` carries a tree rule.
+pub(super) fn sync_worker_heur_scheduler(
     slot: &mut super::WorkerSlot,
     view: &super::EpochSharedView,
+    assignment: &epoch::WorkerEpochAssignment,
 ) {
-    if slot.cursors.local_pool_rev != view.tables.pool.rev
-        && view.tables.pool.table.is_none()
-        && view.tables.pool.last_writer == Some((slot.worker_id, slot.cursors.local_pool_rev))
-    {
-        let cuts = &view.mip_policy.cuts;
-        let max_age = cuts.tail_off.stagnation_rounds.get().saturating_mul(4);
-        let _purged = slot.local_pool.age_and_purge(max_age, |_| true);
-        let excess = slot
-            .local_pool
-            .len()
-            .saturating_sub(cuts.pool_capacity.get() as usize);
-        let _trimmed = slot.local_pool.purge_oldest(excess);
-        slot.cursors.local_pool_rev = view.tables.pool.rev;
+    if assignment.tree_heur.is_some() || assignment.heur_mode == epoch::TreeHeurMode::DeferredRoot {
+        slot.heur_suite
+            .scheduler
+            .clone_from(&view.runtime.heur_scheduler);
     }
+}
+
+/// Offers the worker's primal pool every shared incumbent it has not been offered yet.
+///
+/// The shared pool is ordered by objective, so new entries can appear anywhere in it. Kept entries
+/// stay in order, which makes one pass over both snapshots enough to tell them apart.
+fn sync_worker_incumbents(slot: &mut super::WorkerSlot, view: &super::EpochSharedView) {
+    let shared = &view.primals.incumbent_kernel_pool;
+    let offered = std::mem::replace(&mut slot.offered_incumbents, Arc::clone(shared));
+    let pool_empty = slot.heur_suite.pool.best().is_none();
+    let mut offered = offered.iter().filter(|_| !pool_empty).peekable();
+    for cand in shared.iter() {
+        if offered.next_if(|&old| Arc::ptr_eq(old, cand)).is_some() {
+            continue;
+        }
+        let _ = slot
+            .heur_suite
+            .pool
+            .insert(&view.ctx.problems.kernel_model, (**cand).clone());
+    }
+    slot.cursors.incumbent_rev = view.primals.incumbent_rev;
+    slot.cursors.incumbent_pool_len = shared.len();
 }
 
 pub(super) fn sync_worker_epoch_state(slot: &mut super::WorkerSlot, view: &super::EpochSharedView) {
@@ -227,14 +245,7 @@ pub(super) fn sync_worker_epoch_state(slot: &mut super::WorkerSlot, view: &super
         || slot.cursors.incumbent_pool_len != view.primals.incumbent_kernel_pool.len()
         || (slot.heur_suite.pool.best().is_none() && !view.primals.incumbent_kernel_pool.is_empty())
     {
-        for cand in view.primals.incumbent_kernel_pool.iter() {
-            let _ = slot
-                .heur_suite
-                .pool
-                .insert(&view.ctx.problems.kernel_model, (**cand).clone());
-        }
-        slot.cursors.incumbent_rev = view.primals.incumbent_rev;
-        slot.cursors.incumbent_pool_len = view.primals.incumbent_kernel_pool.len();
+        sync_worker_incumbents(slot, view);
     }
     if slot.heur_runtime.last_dual_bound_f64.is_none()
         && let Some(ref root_p) = view.primals.root_primals
@@ -248,7 +259,6 @@ pub(super) fn sync_worker_epoch_state(slot: &mut super::WorkerSlot, view: &super
             slot.heur_runtime.last_dual_bound_f64 = Some(lb_f);
         }
     }
-    slot.heur_suite.scheduler = (*view.runtime.heur_scheduler).clone();
     if view.runtime.heur_scheduler.is_deferred_root_fired() {
         slot.heur_runtime.deferred_root_fired = true;
     }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use milp_core::{clock, problem, proof, space, util};
 use milp_exact::{number, value};
 use milp_heur::{self as heur, adapter, scheduler, suite};
-use milp_model::kernel::{dive, metrics, regime};
+use milp_model::kernel::{dive, metrics, model, regime};
 use milp_model::lp_bridge::{direct, session};
 use milp_model::policy;
 
@@ -196,6 +196,24 @@ fn steering_pass_share_sub_ticks(cap: u64, allowance: u64, per_mille: u64) -> u6
     cap.min(share.max(1))
 }
 
+/// Work (in sub-ticks) one propagating rule pays before its first step: a copy of the settled root
+/// snapshot when that applies and is cheaper, otherwise a fresh propagator and trail.
+fn rule_setup_sub_ticks(
+    weights: &clock::FamilyWeights,
+    km: &model::Model,
+    active_slot: usize,
+    root_prop: Option<&Arc<heur::RootPropagationSnapshot>>,
+) -> u64 {
+    let fresh = search::root::schedule::lp_role_setup_sub_ticks(weights, km);
+    root_prop
+        .filter(|snapshot| snapshot.matches(km, active_slot))
+        .map_or(fresh, |snapshot| {
+            weights
+                .charge_for(clock::CounterFamily::Scan, snapshot.clone_ops())
+                .min(fresh)
+        })
+}
+
 fn single_thread_steering_pass_cap(
     share: policy::RootRoleShare,
     has_incumbent: bool,
@@ -281,6 +299,7 @@ pub(super) struct SteeringRequest<'a> {
     pub(super) pre_lp_seed: Option<&'a [i64]>,
     pub(super) best_incumbent: Option<search::IncumbentRecord>,
     pub(super) exact_held: &'a [number::Rational],
+    pub(super) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(super) cancel: Option<&'a clock::CancelToken>,
 }
 
@@ -302,6 +321,7 @@ pub(super) fn run_single_thread_steering_heuristics(
         pre_lp_seed,
         mut best_incumbent,
         exact_held,
+        root_prop,
         cancel,
     } = req;
     let (det_clock, global_clock, delta, heur_scheduler, heur_delta, observer) = targets;
@@ -313,6 +333,7 @@ pub(super) fn run_single_thread_steering_heuristics(
     let mut suite_driver = suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
     suite_driver.set_ablation_overrides(heur_scheduler.ablation_overrides().clone());
     suite_driver.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
+    suite_driver.set_root_propagation(root_prop.map(Arc::clone));
     let before_lp_seed = pre_lp_seed.map(<[i64]>::to_vec);
     let mut par_lock_seed: Option<Vec<i64>> = None;
 
@@ -328,8 +349,12 @@ pub(super) fn run_single_thread_steering_heuristics(
     let mut m_snap = metrics::Metrics::new();
     m_snap.record_phase(metrics::Phase::RootLp, root_lp_spent);
 
-    let setup_sub =
-        search::root::schedule::lp_role_setup_sub_ticks(&mip_policy.execution.family_weights(), km);
+    let setup_sub = rule_setup_sub_ticks(
+        &mip_policy.execution.family_weights(),
+        km,
+        ctx.objective.active_slot,
+        root_prop,
+    );
     #[derive(Clone, Copy)]
     enum SeedSource {
         None,

@@ -114,6 +114,7 @@ pub(super) fn run_stage_par_root(
         carried_incumbent: rmut.best_incumbent.clone(),
         exact_held: rctx.exact_held,
         held_levels: rctx.held_levels,
+        root_prop: root_prop.as_ref(),
         cancel: rctx.cancel,
     };
     let opening_out = {

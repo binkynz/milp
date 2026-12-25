@@ -13,6 +13,7 @@ use crate as search;
 use crate::branch::{reduced_costs, state, store, trail};
 
 mod aging;
+pub(crate) mod face_fixing;
 pub(crate) mod io;
 mod ledger;
 pub(crate) mod phase;
@@ -28,7 +29,6 @@ const FRESH_ROOT_LP_FALLBACK_WU: u64 = 1_024;
 pub(super) struct CutLoopCtx<'a> {
     pub(super) ctx: &'a state::LevelContext,
     pub(super) mip_policy: &'a policy::MipPolicy,
-    pub(super) cert_pol: cert_policy::CertificationPolicy,
     pub(super) initial_incumbent: Option<&'a search::IncumbentRecord>,
     pub(super) exact_held: &'a [number::Rational],
     pub(super) has_frac_lazy: bool,
@@ -213,7 +213,6 @@ pub(crate) fn run_root_cut_loop(
     let lctx = CutLoopCtx {
         ctx,
         mip_policy,
-        cert_pol,
         initial_incumbent: req_in.initial_incumbent,
         exact_held: req_in.exact_held,
         has_frac_lazy,
@@ -700,17 +699,19 @@ mod tests {
             .expect("cutoff validity");
 
         // Valid root face fixing stamps explicit depth 0 so depth-1 branches never collide.
-        let conflict = super::resolve_step::apply_root_face_fixings(
+        let fixed = super::face_fixing::apply_root_face_fixings(
             ctx.objective.active_level,
             cutoff_val,
             &[(x0, domain::Side::Upper, 0)],
-            &mut root_trail,
-            &mut lp,
-            &mut fixings,
-            &mut deltas,
+            super::face_fixing::FaceFixingMuts {
+                lp: &mut lp,
+                root_trail: &mut root_trail,
+                fixings: &mut fixings,
+                deltas: &mut deltas,
+            },
         )
         .expect("valid fixing");
-        assert!(!conflict);
+        assert_eq!(fixed, super::face_fixing::FaceFixing::Tightened);
         assert_eq!(deltas.len(), 1);
         assert_eq!(deltas.first().and_then(|d| d.depth), Some(0));
 
@@ -726,14 +727,16 @@ mod tests {
 
         // Invalid column id returns Err rather than false Optimal.
         let bad_col = milp_core::problem::column::Id::new(99);
-        let err = super::resolve_step::apply_root_face_fixings(
+        let err = super::face_fixing::apply_root_face_fixings(
             ctx.objective.active_level,
             cutoff_val,
             &[(bad_col, domain::Side::Upper, 0)],
-            &mut root_trail,
-            &mut lp,
-            &mut fixings,
-            &mut deltas,
+            super::face_fixing::FaceFixingMuts {
+                lp: &mut lp,
+                root_trail: &mut root_trail,
+                fixings: &mut fixings,
+                deltas: &mut deltas,
+            },
         );
         assert!(err.is_err(), "trail error must propagate loudly");
     }
@@ -775,14 +778,16 @@ mod tests {
             lp.tighten_column(x0, domain::Side::Lower, 1).expect("lp"),
             bound::Tightened::Applied
         );
-        let res = super::resolve_step::apply_root_face_fixings(
+        let res = super::face_fixing::apply_root_face_fixings(
             ctx.objective.active_level,
             cutoff_val,
             &[(x0, domain::Side::Upper, 0)],
-            &mut root_trail,
-            &mut lp,
-            &mut fixings,
-            &mut deltas,
+            super::face_fixing::FaceFixingMuts {
+                lp: &mut lp,
+                root_trail: &mut root_trail,
+                fixings: &mut fixings,
+                deltas: &mut deltas,
+            },
         );
         assert!(
             matches!(res, Err(crate::SearchError::Invariant { .. })),
@@ -1028,7 +1033,7 @@ mod tests {
     fn separate_step_attributes_lazy_apply_ticks_to_root_cuts() {
         use milp_cuts::control::{self as scheduler, round};
         use milp_cuts::settings;
-        use milp_model::kernel::{cert_policy, metrics};
+        use milp_model::kernel::metrics;
 
         use crate::branch::{reduced_costs, state, store, trail};
 
@@ -1097,7 +1102,6 @@ mod tests {
         let lctx = super::CutLoopCtx {
             ctx: &ctx,
             mip_policy: &mip,
-            cert_pol: cert_policy::CertificationPolicy::from_policy(mip.cert),
             initial_incumbent: None,
             exact_held: &[],
             has_frac_lazy: true,

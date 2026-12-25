@@ -70,6 +70,7 @@ fn par_root_transfers_worker0_live_lp_when_cut_loop_settles() {
             carried_incumbent: None,
             exact_held: &[],
             held_levels: milp_core::proof::HeldLevels::AllEarlier,
+            root_prop: None,
             cancel: None,
         },
         super::ParRootTargets {
@@ -146,6 +147,7 @@ fn par_root_skips_parallel_rounds_when_initial_lp_already_settled() {
             carried_incumbent: None,
             exact_held: &[],
             held_levels: milp_core::proof::HeldLevels::AllEarlier,
+            root_prop: None,
             cancel: None,
         },
         super::ParRootTargets {
@@ -264,6 +266,7 @@ fn par_root_stamps_worker_incumbents_with_merged_worker_deltas_and_emits_dual_bo
             carried_incumbent: None,
             exact_held: &[],
             held_levels: milp_core::proof::HeldLevels::AllEarlier,
+            root_prop: None,
             cancel: None,
         },
         super::ParRootTargets {
@@ -343,6 +346,7 @@ fn single_thread_par_root_records_pivots_and_bounds_steering_heuristics() {
             carried_incumbent: None,
             exact_held: &[],
             held_levels: milp_core::proof::HeldLevels::AllEarlier,
+            root_prop: None,
             cancel: None,
         },
         super::ParRootTargets {
@@ -378,6 +382,7 @@ fn single_thread_par_root_records_pivots_and_bounds_steering_heuristics() {
             pre_lp_seed: None,
             best_incumbent: None,
             exact_held: &[],
+            root_prop: None,
             cancel: None,
         },
         (
@@ -526,6 +531,7 @@ fn par_root_preserves_l_vs_2l_prefix_determinism_with_presolve_warm_start_across
                     carried_incumbent: with_inc.then(|| carried.clone()),
                     exact_held: &[],
                     held_levels: milp_core::proof::HeldLevels::AllEarlier,
+                    root_prop: None,
                     cancel: None,
                 },
                 super::ParRootTargets {
@@ -688,6 +694,7 @@ fn par_root_with_carried_incumbent_bounds_warm_start_and_certifies_stopped_dual_
                     carried_incumbent: Some(carried.clone()),
                     exact_held: &[],
                     held_levels: milp_core::proof::HeldLevels::AllEarlier,
+                    root_prop: None,
                     cancel: None,
                 },
                 super::ParRootTargets {
@@ -897,6 +904,7 @@ fn par_root_four_workers_respect_per_worker_stop_frames_without_overrun() {
                 carried_incumbent: None,
                 exact_held: &[],
                 held_levels: milp_core::proof::HeldLevels::AllEarlier,
+                root_prop: None,
                 cancel: None,
             },
             super::ParRootTargets {
@@ -1028,6 +1036,7 @@ fn par_root_round_keeps_points_ahead_of_a_stopped_worker_and_drops_the_rest() {
                 carried_incumbent: None,
                 exact_held: &[],
                 held_levels: milp_core::proof::HeldLevels::AllEarlier,
+                root_prop: None,
                 cancel: None,
             },
             super::ParRootTargets {
@@ -1541,6 +1550,7 @@ fn par_root_budget_paused_without_single_thread_steering_applies_partial_basis_b
                 carried_incumbent: None,
                 exact_held: &[],
                 held_levels: milp_core::proof::HeldLevels::AllEarlier,
+                root_prop: None,
                 cancel: None,
             },
             super::ParRootTargets {

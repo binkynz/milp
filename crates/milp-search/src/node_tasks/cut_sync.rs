@@ -69,24 +69,31 @@ pub(super) fn sync_worker_pool_cuts_for_node(
     let Some(pool_ref) = view.tables.pool.table.as_deref() else {
         return Ok(());
     };
-    let desired_all = pool_ref.valid_stamped_refs(view.ctx.objective.active_level, None);
-    slot.state.runtime.clock.record_scan(desired_all.len());
+    let scratch = &mut slot.cut_sync_scratch;
+    pool_ref.valid_stamped_refs_into(
+        view.ctx.objective.active_level,
+        None,
+        &mut scratch.desired_sorted,
+    );
+    slot.state
+        .runtime
+        .clock
+        .record_scan(scratch.desired_sorted.len());
     let live_entry = |s: &row_origin::StampedPoolRef| {
         pool_ref
             .entry(s.row_ref)
             .filter(|e| e.generation() == s.generation)
     };
-    let active_dual_cuts = desired_all
+    let active_dual_cuts = scratch
+        .desired_sorted
         .iter()
         .filter(|s| live_entry(s).is_some_and(pool::PoolEntry::is_reusable))
         .count();
-    let has_sticky = desired_all
+    let has_sticky = scratch
+        .desired_sorted
         .iter()
         .any(|s| live_entry(s).is_some_and(pool::PoolEntry::is_sticky));
 
-    let scratch = &mut slot.cut_sync_scratch;
-    scratch.desired_sorted.clear();
-    scratch.desired_sorted.extend_from_slice(&desired_all);
     scratch.desired_sorted.sort_unstable();
     scratch.desired_sorted.dedup();
     let sorted_len = scratch.desired_sorted.len();

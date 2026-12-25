@@ -1,16 +1,16 @@
 //! Post-cut LP re-solve, reduced-cost fixing, integrality closure, and tail-off purge.
 
-use milp_core::{clock, invariant, util};
+use milp_core::clock;
 use milp_cuts::control as scheduler;
-use milp_model::kernel::{metrics, trail as kernel_trail};
+use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session};
-use milp_simplex::bound;
 
 use super::aging;
+use super::face_fixing;
 use super::phase;
 use super::prepare;
 use super::purge;
-use crate::branch::{eval, reduced_costs, trail};
+use crate::branch::eval;
 use crate::{self as search, node_tasks};
 
 pub(super) fn resolve_after_cuts_step(
@@ -22,7 +22,6 @@ pub(super) fn resolve_after_cuts_step(
     sep_work_spent: u64,
 ) -> Result<prepare::StepFlow, search::SearchError> {
     let prob = &lctx.ctx.problems.problem;
-    let active_level = lctx.ctx.objective.active_level;
 
     // Invalidate stale pre-cut primals before resolving so a quantum stop triggers a re-solve.
     state.last_primals = None;
@@ -141,64 +140,32 @@ pub(super) fn resolve_after_cuts_step(
                     ));
                 }
                 if let Some(rc) = muts.lp.take_reduced_costs() {
-                    if lctx.mip_policy.cuts.root_fixing.is_on()
-                        && !lctx.cert_pol.emit_vipr_certificate
+                    let fixed = face_fixing::fix_root_face(
+                        &face_fixing::FaceFixingRequest {
+                            ctx: lctx.ctx,
+                            mip_policy: lctx.mip_policy,
+                            raw: &rc,
+                            incumbent: lctx.initial_incumbent,
+                            has_frac_lazy: lctx.has_frac_lazy,
+                        },
+                        face_fixing::FaceFixingMuts {
+                            lp: muts.lp,
+                            root_trail: muts.root_trail,
+                            fixings: muts.fixings,
+                            deltas: &mut state.root_node.payload.deltas,
+                        },
+                        muts.det_clock,
+                    )?;
+                    if fixed == face_fixing::FaceFixing::Closed
                         && let Some(inc) = lctx.initial_incumbent
-                        && let Some(cutoff_val) = lctx
-                            .ctx
-                            .objective
-                            .base_validity
-                            .join(lctx.ctx.objective.cutoff_validity())
                     {
-                        let existing = muts.fixings.active_slice(active_level, None);
-                        let rc_table = reduced_costs::SafeReducedCostTable::from_root_outcome(
-                            active_level,
-                            cutoff_val,
-                            lctx.ctx.objective.offset,
-                            prob,
-                            &rc,
-                            &existing,
-                        );
-                        // Table build: two column-bound sweeps, the existing-fixing overlay,
-                        // and one pass over the anchored reduced costs.
-                        muts.det_clock.record_scan(
-                            prob.columns()
-                                .len()
-                                .saturating_mul(2)
-                                .saturating_add(existing.len())
-                                .saturating_add(rc.entries.len()),
-                        );
-                        if let Some(rc_table) = rc_table {
-                            let face_fixings =
-                                rc_table.exact_optimal_face_fixings(&inc.point.objective);
-                            // Objective-cutoff propagation: one exact gap-over-reduced-cost
-                            // test per anchored entry, then one trail tightening per fixing.
-                            muts.det_clock.record(
-                                clock::CounterFamily::Propagation,
-                                util::sat_u64(rc.entries.len().saturating_add(face_fixings.len())),
-                            );
-                            if apply_root_face_fixings(
-                                active_level,
-                                cutoff_val,
-                                &face_fixings,
-                                muts.root_trail,
-                                muts.lp,
-                                muts.fixings,
-                                &mut state.root_node.payload.deltas,
-                            )? {
-                                state.best_reduced_costs = Some(rc);
-                                return Ok(prepare::StepFlow::Return(
-                                    super::RootCutLoopOutcome::Optimal {
-                                        dual_bound: inc.point.objective.clone(),
-                                        incumbent: inc.clone(),
-                                        reduced_costs: state
-                                            .best_reduced_costs
-                                            .take()
-                                            .map(Box::new),
-                                    },
-                                ));
-                            }
-                        }
+                        return Ok(prepare::StepFlow::Return(
+                            super::RootCutLoopOutcome::Optimal {
+                                dual_bound: inc.point.objective.clone(),
+                                incumbent: inc.clone(),
+                                reduced_costs: Some(Box::new(rc)),
+                            },
+                        ));
                     }
                     state.best_reduced_costs = Some(rc);
                 }
@@ -395,59 +362,4 @@ pub(super) fn resolve_after_cuts_step(
             Ok(prepare::StepFlow::Break)
         }
     }
-}
-
-pub(super) fn apply_root_face_fixings(
-    active_level: milp_core::problem::objective::LevelId,
-    cutoff_val: milp_core::space::validity::Validity,
-    face_fixings: &[(milp_core::problem::column::Id, milp_core::domain::Side, i64)],
-    root_trail: &mut trail::BranchTrail,
-    lp: &mut session::LpSession,
-    fixings: &mut reduced_costs::GlobalFixingTable,
-    deltas: &mut Vec<trail::PendingBoundDelta>,
-) -> Result<bool, search::SearchError> {
-    let mut rc_fixings = Vec::new();
-    for &(col, side, val) in face_fixings {
-        match root_trail.tighten(
-            col,
-            side,
-            val,
-            kernel_trail::TrailReason::ObjectiveCutoff {
-                level: active_level,
-            },
-            trail::BoxOrigin::Exact,
-            false,
-        ) {
-            Ok(kernel_trail::TightenOutcome::Tightened) => {
-                match lp.tighten_column(col, side, val)? {
-                    bound::Tightened::Applied | bound::Tightened::Unchanged => {}
-                    bound::Tightened::Empty => {
-                        return Err(search::SearchError::Invariant {
-                            detail: invariant::Error::new(
-                                &"root_cuts::apply_root_face_fixings::lp_box_desync",
-                            ),
-                        });
-                    }
-                }
-                rc_fixings.push(reduced_costs::GlobalFixing::new(col, side, val, cutoff_val));
-                deltas.push(
-                    trail::PendingBoundDelta::new(col, side, val, trail::BoxOrigin::Exact)
-                        .with_depth(0),
-                );
-            }
-            Ok(kernel_trail::TightenOutcome::Unchanged) => {}
-            Ok(kernel_trail::TightenOutcome::Conflict) => return Ok(true),
-            Err(err) => {
-                return Err(search::SearchError::Model {
-                    detail: err.to_string(),
-                });
-            }
-        }
-    }
-    if !rc_fixings.is_empty() {
-        // Updated entry count is informational; all face fixings are merged.
-        let _ = fixings.merge_fixings(&rc_fixings);
-    }
-
-    Ok(false)
 }

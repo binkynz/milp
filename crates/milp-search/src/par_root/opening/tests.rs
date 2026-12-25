@@ -353,6 +353,7 @@ fn the_opening_presolves_the_relaxation_only_when_that_is_not_spent() {
                 carried_incumbent: None,
                 exact_held: &[],
                 held_levels: milp_core::proof::HeldLevels::AllEarlier,
+                root_prop: None,
                 cancel: None,
             },
             &mut super::super::ParRootTargets {

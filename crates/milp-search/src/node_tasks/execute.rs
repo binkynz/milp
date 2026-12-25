@@ -104,7 +104,6 @@ pub(crate) fn execute_worker_assignment(
     let mut last_primals = None;
     let mut frac_snapshot: Option<super::FractionalNodeSnapshot> = None;
 
-    live_dive::sync_worker_local_pool_if_self_written(slot, view);
     cut_sync::sync_worker_pool_cuts_for_node(slot, view, assignment.node.as_ref())?;
     live_dive::sync_worker_epoch_state(slot, view);
 
@@ -119,11 +118,14 @@ pub(crate) fn execute_worker_assignment(
     let _ = active_node_id;
 
     let cert_pol = cert_policy::CertificationPolicy::from_policy(view.mip_policy.cert);
+    // Compared before the scheduler copy below, which would bring the overrides along and hide them
+    // from the tree cuts.
     let ab = view.runtime.heur_scheduler.ablation_overrides();
     if slot.heur_suite.ablation_overrides() != ab {
         slot.heur_suite.set_ablation_overrides(ab.clone());
         slot.state.set_tree_cut_ablation_overrides(ab.clone());
     }
+    live_dive::sync_worker_heur_scheduler(slot, view, assignment);
     match assignment.kind {
         search::EpochTaskKind::NodeBatch | search::EpochTaskKind::StrongBranchProbe => {
             if let Some(root_node) = assignment.node.clone() {
@@ -135,7 +137,7 @@ pub(crate) fn execute_worker_assignment(
                 let mut local_queue = vec![root_node];
                 let mut first_node_in_batch = true;
                 let mut tree_heur_ran = false;
-                let mut live_sched = live_dive::build_worker_live_scheduler(slot, view);
+                let mut live_sched: Option<scheduler::HeurScheduler> = None;
                 let mut prev_node_id: Option<space::node::NodeId> = None;
 
                 while let Some(mut node) = local_queue.pop() {
@@ -181,13 +183,11 @@ pub(crate) fn execute_worker_assignment(
                             .is_eligible()
                         };
                     let tree_cuts_switch = if cuts_on_node {
-                        if slot.cursors.local_pool_rev != view.tables.pool.rev {
-                            if let Some(ref shared_pool) = view.tables.pool.table {
-                                slot.local_pool.sync_from(shared_pool);
-                                slot.cursors.local_pool_rev = view.tables.pool.rev;
-                            } else {
-                                live_dive::sync_worker_local_pool_if_self_written(slot, view);
-                            }
+                        if slot.cursors.local_pool_rev != view.tables.pool.rev
+                            && let Some(ref shared_pool) = view.tables.pool.table
+                        {
+                            slot.local_pool.sync_from(shared_pool);
+                            slot.cursors.local_pool_rev = view.tables.pool.rev;
                         }
                         policy::Switch::On
                     } else {
@@ -443,12 +443,15 @@ pub(crate) fn execute_worker_assignment(
                     {
                         let live_stop_cap =
                             remaining_batch_sub_ticks(view, &slot.state.runtime.clock, batch_start);
+                        let live_sched = live_sched.get_or_insert_with(|| {
+                            live_dive::build_worker_live_scheduler(slot, view)
+                        });
                         let live_out = live_dive::maybe_run_live_node_dive(
                             slot,
                             view,
                             &spec,
                             (&node, node_primals),
-                            &mut live_sched,
+                            live_sched,
                             live_stop_cap,
                             cancel,
                         )?;

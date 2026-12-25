@@ -6,6 +6,7 @@ use std::sync::Arc;
 use milp_cert as cert;
 use milp_core::clock;
 use milp_core::problem;
+use milp_cuts::pool;
 use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{estimate, metrics};
 use milp_model::policy;
@@ -292,7 +293,8 @@ pub(crate) fn commit_barrier_epoch(
 
     if !separated_cuts_batch.is_empty() {
         let pool_mut = Arc::make_mut(&mut coord.tables.cuts.table);
-        let mut inserted_any = false;
+        let mut touched = false;
+        let mut created = false;
         for c in separated_cuts_batch {
             if !crate::root_tasks::accept_nonbin_cut(
                 &ctx.problems.problem,
@@ -301,11 +303,13 @@ pub(crate) fn commit_barrier_epoch(
             ) {
                 continue;
             }
-            if pool_mut.insert(c).is_some() {
-                inserted_any = true;
+            if let Some(inserted) = pool_mut.insert_tracked(c) {
+                touched = true;
+                created |= matches!(inserted, pool::Inserted::New(_));
             }
         }
-        if inserted_any {
+        // A barrier that only re-submits pooled cuts adds nothing for them to compete with.
+        if created {
             let max_age = mip_policy
                 .cuts
                 .tail_off
@@ -315,8 +319,10 @@ pub(crate) fn commit_barrier_epoch(
             let _purged = pool_mut.age_and_purge(max_age, |_| true);
             let excess = pool_mut
                 .len()
-                .saturating_sub(mip_policy.cuts.pool_capacity.get() as usize);
+                .saturating_sub(mip_policy.cuts.pool_capacity.as_usize());
             let _trimmed = pool_mut.purge_oldest(excess);
+        }
+        if touched {
             coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
             // Do not elide CutPool broadcasts via last_writer: single-worker local_pool
             // diverges with node-local and dormant cuts, so StampedPoolRef identities must
@@ -448,7 +454,14 @@ mod tests {
         mip: &policy::MipPolicy,
         results: Vec<node_tasks::WorkerTaskResult>,
     ) -> usize {
-        let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+        let mut coord = coordinator(mip);
+        commit_results(&mut coord, ctx, mip, results);
+
+        coord.tables.cuts.table.len()
+    }
+
+    fn coordinator(mip: &policy::MipPolicy) -> commit::CoordinatorState {
+        commit::CoordinatorState::new(commit::CoordinatorInit {
             mip_policy: *mip,
             frontier: store::FrontierQueue::new(mip.branch.node_selection),
             cut_pool: pool::CutPool::with_capacity(64),
@@ -458,13 +471,21 @@ mod tests {
             best_dual_bound: None,
             held_limits: Vec::new(),
             root_primals: None,
-        });
+        })
+    }
+
+    fn commit_results(
+        coord: &mut commit::CoordinatorState,
+        ctx: &state::LevelContext,
+        mip: &policy::MipPolicy,
+        results: Vec<node_tasks::WorkerTaskResult>,
+    ) {
         let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
         let mut gmetrics = metrics::Metrics::new();
         let mut gheur = scheduler::HeurScheduler::from_heur_policy(&mip.heur);
         let mut obs = NoopObserver;
         let _ = super::commit_barrier_epoch(
-            &mut coord,
+            coord,
             ctx,
             mip,
             results,
@@ -478,8 +499,60 @@ mod tests {
             },
         )
         .unwrap();
+    }
 
-        coord.tables.cuts.table.len()
+    /// Cuts `x <= upper` age only when a barrier adds one, and a resubmitted cut never ages out.
+    #[test]
+    fn only_new_cuts_age_the_shared_pool() {
+        let mut mb = builder::Builder::new();
+        let x = mb.add_integer(0, 100).unwrap();
+        let _ = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
+        let mip = policy::MipPolicy::default();
+        let proof = cut_proof::CutProof::combined(
+            ctx.objective.base_validity,
+            cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
+        );
+        let make = |upper| {
+            cut::Cut::new(cut::SeparatorSlot::Mir, vec![(x, 1)], upper, proof.clone()).unwrap()
+        };
+        let mut coord = coordinator(&mip);
+        let submit = |coord: &mut commit::CoordinatorState, uppers: &[i64]| {
+            let cuts = uppers.iter().map(|&u| make(u)).collect();
+            let result = make_worker_result(clock::WorkerId::MAIN, cuts);
+            commit_results(coord, &ctx, &mip, vec![result]);
+        };
+        let age_of = |coord: &commit::CoordinatorState, upper| {
+            let entries = &coord.tables.cuts.table;
+            entries
+                .iter()
+                .find(|e| e.cut().upper() == upper)
+                .map(pool::PoolEntry::age)
+        };
+
+        submit(&mut coord, &[1, 2]);
+        let start = age_of(&coord, 2);
+        for _ in 0..50 {
+            submit(&mut coord, &[1]);
+        }
+        assert_eq!(coord.tables.cuts.table.len(), 2);
+        assert_eq!(age_of(&coord, 2), start, "a duplicate leaves other ages");
+        assert_eq!(age_of(&coord, 1), Some(0), "a duplicate resets its own age");
+
+        for upper in 10..60 {
+            submit(&mut coord, &[1, upper]);
+        }
+        assert!(age_of(&coord, 1).is_some(), "resubmitted at every barrier");
+        assert_eq!(age_of(&coord, 2), None, "unused past the age limit");
     }
 
     #[test]

@@ -1,15 +1,16 @@
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, exec, problem};
 use milp_cuts::pool;
-use milp_heur::scheduler;
+use milp_exact::number;
+use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{conflict, metrics, model, structure, trail};
 use milp_model::kernel::{cut, cut_proof};
 use milp_model::policy;
 
 use super::gating;
-use crate::branch::{self, reduced_costs, state, worker};
-use crate::epoch;
+use crate::branch::{self, reduced_costs, state, store, worker};
+use crate::{barrier, commit, epoch};
 
 fn sync_worker_pool_cuts(
     slot: &mut super::WorkerSlot,
@@ -1750,7 +1751,7 @@ fn cut_sync_skips_diverged_local_pool_when_table_is_none_and_syncs_coord_pool() 
             pool: super::snapshot::SharedTableSnapshot {
                 table,
                 rev: 1,
-                last_writer: Some((clock::WorkerId::MAIN, 0)),
+                last_writer: None,
             },
             clauses: super::snapshot::SharedTableSnapshot {
                 table: None,
@@ -1835,4 +1836,100 @@ fn compute_epoch_gen_rejects_overflow_instead_of_saturating() {
         crate::SearchError::Invariant { detail }
             if detail.at() == "node_tasks::execute::epoch_gen_overflow"
     ));
+}
+
+/// Each shared incumbent reaches a worker's pool exactly as if the whole shared pool were offered
+/// again, although new entries are inserted by objective, ahead of or between those already offered.
+#[test]
+fn shared_incumbents_are_offered_once_wherever_they_are_inserted() {
+    let mut b = problem::builder::Builder::new();
+    let x = b.add_integer(0, 1_000).expect("x");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        vec![(x, 1)],
+        0_i64,
+        problem::objective::HoldRule::exact(),
+    )
+    .expect("obj");
+    let prob = Arc::new(b.build().expect("prob"));
+    let bundle = state::ProblemBundle::unreduced(prob).expect("bundle");
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).expect("ctx"));
+    let mip = policy::MipPolicy::default();
+    let workers = exec::Execution::Dedicated(exec::WorkerCount::new(2).expect("two"));
+    let km = &ctx.problems.kernel_model;
+    let lowered = Arc::new(milp_model::lp_bridge::direct::lower_kernel_model(km).expect("lp"));
+    let runner = barrier::BarrierRunner::new_with_lowered(
+        workers,
+        exec::SolveId::new(1),
+        &ctx,
+        lowered,
+        None,
+        &mip,
+        0,
+    )
+    .expect("runner");
+    let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+        mip_policy: mip,
+        frontier: store::FrontierQueue::new(mip.branch.node_selection),
+        cut_pool: pool::CutPool::with_capacity(4),
+        fixings: reduced_costs::GlobalFixingTable::new(),
+        incumbent: None,
+        incumbent_kernel_pool: Vec::new(),
+        best_dual_bound: None,
+        held_limits: Vec::new(),
+        root_primals: None,
+    });
+    let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
+    let mut full = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("full");
+    let values = |slot: &super::WorkerSlot| -> Vec<_> {
+        let entries = slot.heur_suite.pool.entries();
+        entries.iter().map(|e| e.candidate.values.clone()).collect()
+    };
+
+    for step in 0..40_i64 {
+        let objective = number::Rational::from((step * 377 + 500) % 1_000);
+        let added = commit::push_incumbent_kernel_pool(
+            &mut coord.primal_dual.incumbent_kernel_pool,
+            heur::PrimalCandidate {
+                values: vec![objective.clone()],
+                objective,
+                source: heur::CandidateSource::Rounding,
+                rule: None,
+            },
+        );
+        assert!(added);
+        coord.primal_dual.incumbent_rev += 1;
+        if step % 3 == 1 {
+            continue;
+        }
+        let view = runner
+            .build_epoch_view(barrier::EpochViewInput {
+                coord: &coord,
+                ctx: &ctx,
+                mip_policy: &mip,
+                metrics: &metrics::Metrics::new(),
+                heur_scheduler: &scheduler::HeurScheduler::default(),
+                search_regime: milp_model::kernel::regime::SearchRegime::default(),
+                global_clock: &clock::GlobalClock::new(mip.execution.family_weights()),
+                #[cfg(feature = "vipr")]
+                plan: &epoch::EpochPlan {
+                    assignments: Vec::new(),
+                },
+                #[cfg(feature = "vipr")]
+                vipr_rec: None,
+            })
+            .expect("view");
+        super::live_dive::sync_worker_epoch_state(&mut slot, &view);
+        full.offered_incumbents = Arc::default();
+        super::live_dive::sync_worker_epoch_state(&mut full, &view);
+        assert_eq!(values(&slot), values(&full), "step={step}");
+        assert_eq!(
+            slot.heur_suite.pool.best().map(|e| &e.candidate.values),
+            coord
+                .primal_dual
+                .incumbent_kernel_pool
+                .first()
+                .map(|c| &c.values)
+        );
+    }
 }

@@ -6,7 +6,7 @@ use milp_core::problem::{builder, column, constraint, objective};
 use milp_core::{clock, domain, exec, problem, proof};
 use milp_cuts::pool;
 use milp_heur::{self as heur, scheduler};
-use milp_model::kernel::metrics;
+use milp_model::kernel::{metrics, propagation, trail};
 use milp_model::lp_bridge::{direct, session};
 use milp_model::policy;
 
@@ -126,7 +126,7 @@ fn phase(delta: &metrics::MetricsDelta, phase: metrics::Phase) -> u64 {
 
 /// Runs one steering episode after `lp_spent` sub-ticks of root LP work.
 fn steer(ctx: &Arc<state::LevelContext>, lp_spent: u64) -> (u64, bool) {
-    let (spent, found, _) = steer_with_rules(ctx, lp_spent);
+    let (spent, found, _) = steer_with_rules(ctx, lp_spent, None);
     (spent, found)
 }
 
@@ -134,6 +134,7 @@ fn steer(ctx: &Arc<state::LevelContext>, lp_spent: u64) -> (u64, bool) {
 fn steer_with_rules(
     ctx: &Arc<state::LevelContext>,
     lp_spent: u64,
+    root_prop: Option<&Arc<heur::RootPropagationSnapshot>>,
 ) -> (u64, bool, scheduler::HeurScheduler) {
     let mip_policy = policy::MipPolicy::default();
     let weights = mip_policy.execution.family_weights();
@@ -148,6 +149,7 @@ fn steer_with_rules(
             pre_lp_seed: None,
             best_incumbent: None,
             exact_held: &[],
+            root_prop,
             cancel: None,
         },
         (
@@ -214,6 +216,7 @@ fn run_from_paused_lp(
             carried_incumbent: None,
             exact_held: &[],
             held_levels: proof::HeldLevels::AllEarlier,
+            root_prop: None,
             cancel: None,
         },
         &mut super::super::ParRootTargets {
@@ -363,7 +366,7 @@ fn cliques_stop_at_their_share_and_leave_the_jump_its_own() {
         ..,
     ] = super::STEERING_PASS_SHARES;
     let clique_and_jump = |lp_spent| {
-        let (_, found, rules) = steer_with_rules(&ctx, lp_spent);
+        let (_, found, rules) = steer_with_rules(&ctx, lp_spent, None);
         assert!(!found);
         [
             heur::RuleFamily::RapidClique,
@@ -402,6 +405,58 @@ fn steering_without_a_find_stops_at_the_lp_scaled_allowance() {
         assert!(spent > last, "lp={lp_ticks} spent={spent} last={last}");
         last = spent;
     }
+}
+
+/// Propagates the root of `ctx` to its fixpoint.
+fn settled_root(ctx: &Arc<state::LevelContext>) -> Arc<heur::RootPropagationSnapshot> {
+    let km = &ctx.problems.kernel_model;
+    let mut trail = trail::Trail::from_model(km);
+    let mut prop = propagation::Propagation::new(Arc::clone(km));
+    let weights = policy::MipPolicy::default().execution.family_weights();
+    let settled = prop.propagate(
+        &mut trail,
+        &ctx.problems.structure,
+        ctx.objective.active_level,
+        None,
+        &mut clock::DetClock::new(clock::WorkerId::MAIN, weights),
+    );
+    assert!(matches!(
+        settled,
+        propagation::PropagateOutcome::Consistent { .. }
+    ));
+
+    Arc::new(heur::RootPropagationSnapshot::new(
+        trail,
+        prop,
+        ctx.objective.active_slot,
+    ))
+}
+
+#[test]
+fn a_settled_root_snapshot_lowers_setup_work_and_keeps_the_root_box() {
+    let ctx = context(fractional_only_problem(40, 400));
+    let km = &ctx.problems.kernel_model;
+    let weights = policy::MipPolicy::default().execution.family_weights();
+    let snapshot = settled_root(&ctx);
+    assert_eq!(snapshot.trail().boxes(), settled_root(&ctx).trail().boxes());
+    assert_ne!(
+        snapshot.trail().boxes(),
+        trail::Trail::from_model(km).boxes()
+    );
+
+    let setup = |slot, root_prop| super::rule_setup_sub_ticks(&weights, km, slot, root_prop);
+    let fresh = setup(0, None);
+    assert!(setup(0, Some(&snapshot)) < fresh);
+    assert_eq!(setup(1, Some(&snapshot)), fresh);
+
+    let lp_spent = sub_ticks(super::STEERING_TOTAL_CAP_TICKS);
+    let (fresh_spent, fresh_found, _) = steer_with_rules(&ctx, lp_spent, None);
+    let (shared_spent, shared_found, _) = steer_with_rules(&ctx, lp_spent, Some(&snapshot));
+    assert_eq!(shared_found, fresh_found);
+    assert!(
+        shared_spent < fresh_spent,
+        "shared={shared_spent} fresh={fresh_spent}"
+    );
 }
 
 #[test]

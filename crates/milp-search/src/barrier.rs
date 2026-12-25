@@ -7,7 +7,7 @@ use std::sync::{
 
 #[cfg(feature = "vipr")]
 use milp_cert as cert;
-use milp_core::{clock, exec, util};
+use milp_core::{clock, exec, invariant, util};
 use milp_cuts::pool;
 use milp_heur::{scheduler, verify};
 use milp_model::kernel::regime;
@@ -45,11 +45,20 @@ pub(crate) struct RootSeed {
     pub(crate) zero_root_flags: bool,
 }
 
+/// Canonical identifier of the worker slot at `index`.
+fn worker_id_of(index: usize) -> Result<clock::WorkerId, search::SearchError> {
+    u16::try_from(index)
+        .map(clock::WorkerId::new)
+        .map_err(|_| search::SearchError::Invariant {
+            detail: invariant::Error::new(&"barrier::worker_id_overflow"),
+        })
+}
+
 /// Persistent worker pool and slot owner coordinating barrier epochs deterministically.
 pub(crate) struct BarrierRunner {
     execution: exec::Execution,
     solve_id: exec::SolveId,
-    slots: Vec<Arc<Mutex<node_tasks::WorkerSlot>>>,
+    slots: Arc<[Arc<Mutex<node_tasks::WorkerSlot>>]>,
     steering_rev: AtomicU64,
 }
 
@@ -67,7 +76,7 @@ impl BarrierRunner {
         let num_workers = usize::from(execution.workers().get()).max(1);
         let mut slots = Vec::with_capacity(num_workers);
         for w in 0..num_workers {
-            let wid = clock::WorkerId::new(u16::try_from(w).unwrap_or(0));
+            let wid = worker_id_of(w)?;
             let slot = node_tasks::WorkerSlot::new_with_lowered(
                 wid,
                 ctx,
@@ -82,7 +91,7 @@ impl BarrierRunner {
         Ok(Self {
             execution,
             solve_id,
-            slots,
+            slots: slots.into(),
             steering_rev: AtomicU64::new(1),
         })
     }
@@ -171,7 +180,7 @@ impl BarrierRunner {
         let num_workers = self.slots.len().max(1);
         let mut fresh = Vec::with_capacity(num_workers);
         for w in 0..num_workers {
-            let wid = clock::WorkerId::new(u16::try_from(w).unwrap_or(0));
+            let wid = worker_id_of(w)?;
             let slot = node_tasks::WorkerSlot::new_with_lowered(
                 wid,
                 ctx,
@@ -182,7 +191,7 @@ impl BarrierRunner {
             )?;
             fresh.push(Arc::new(Mutex::new(slot)));
         }
-        self.slots = fresh;
+        self.slots = fresh.into();
         self.steering_rev.store(1, Ordering::Relaxed);
 
         Ok(())
@@ -202,7 +211,7 @@ impl BarrierRunner {
     /// Synchronizes worker node allocators for a `CleanFrontier` restart while preserving
     /// worker LP sessions, warm bases, learned clauses, cuts, and heuristic state.
     pub(crate) fn clean_frontier_epoch_sync(&self, epoch_gen: u32) {
-        for slot_arc in &self.slots {
+        for slot_arc in self.slots.iter() {
             let mut slot = util::lock_unpoisoned(slot_arc);
             slot.state.runtime.node_allocator.reset_epoch(epoch_gen, 1);
         }
@@ -215,7 +224,7 @@ impl BarrierRunner {
 
     /// Notifies every worker heuristic scheduler that the global dual bound improved strictly.
     pub(crate) fn notify_dual_bound_improved(&self, submip: &policy::SubMipPolicy) {
-        for slot_arc in &self.slots {
+        for slot_arc in self.slots.iter() {
             let mut slot = util::lock_unpoisoned(slot_arc);
             slot.heur_suite.scheduler.notify_dual_bound_improved(submip);
         }
@@ -223,7 +232,7 @@ impl BarrierRunner {
 
     /// Resets root cutting-plane scheduler tail-off flags on entry to branch-and-cut.
     pub(crate) fn reset_root_cut_flags(&self, strategy: policy::CutStrategy) {
-        for slot_arc in &self.slots {
+        for slot_arc in self.slots.iter() {
             let mut slot = util::lock_unpoisoned(slot_arc);
             slot.state.policies.cut_scheduler =
                 milp_cuts::control::CutSchedulerState::new(strategy);
@@ -232,7 +241,7 @@ impl BarrierRunner {
 
     /// Synchronizes a newly detected [`sym_prop::SymmetryPropagator`] into every worker slot.
     pub(crate) fn sync_symmetry(&self, sym: Option<&Arc<sym_prop::SymmetryPropagator>>) {
-        for slot_arc in &self.slots {
+        for slot_arc in self.slots.iter() {
             let mut slot = util::lock_unpoisoned(slot_arc);
             slot.state.sync_symmetry(sym);
         }
@@ -264,7 +273,7 @@ impl BarrierRunner {
         }
 
         let mut any_changed = false;
-        for slot_arc in &self.slots {
+        for slot_arc in self.slots.iter() {
             let mut slot = util::lock_unpoisoned(slot_arc);
             let delta = slot.state.take_steering_delta();
             if !delta.is_empty() {
@@ -279,7 +288,7 @@ impl BarrierRunner {
         } else {
             self.steering_rev.load(Ordering::Relaxed)
         };
-        for slot_arc in &self.slots {
+        for slot_arc in self.slots.iter() {
             let mut slot = util::lock_unpoisoned(slot_arc);
             if slot.cursors.steering_rev != target_rev {
                 slot.state.sync_steering(steering);
@@ -293,7 +302,7 @@ impl BarrierRunner {
     #[must_use]
     pub(crate) fn tree_family_tracker(&self) -> milp_cuts::control::tree_policy::TreeFamilyTracker {
         let mut merged = milp_cuts::control::tree_policy::TreeFamilyTracker::new();
-        for slot_arc in &self.slots {
+        for slot_arc in self.slots.iter() {
             let slot = util::lock_unpoisoned(slot_arc);
             merged.merge_from(slot.state.tree_family_tracker());
         }
@@ -302,7 +311,7 @@ impl BarrierRunner {
 
     /// Synchronizes coordinator [`regime::SearchRegime`] snapshot across every worker slot.
     pub(crate) fn sync_regime(&self, search_regime: regime::SearchRegime) {
-        for slot_arc in &self.slots {
+        for slot_arc in self.slots.iter() {
             let mut slot = util::lock_unpoisoned(slot_arc);
             slot.state.sync_regime(search_regime);
         }
@@ -439,6 +448,25 @@ impl BarrierRunner {
         }))
     }
 
+    /// Places a copy of each assignment of `plan` at its worker's slot index.
+    fn assignments_by_slot(
+        &self,
+        plan: &epoch::EpochPlan,
+    ) -> Result<Arc<[Option<epoch::WorkerEpochAssignment>]>, search::SearchError> {
+        let mut by_slot = vec![None; self.slots.len()];
+        for assign in &plan.assignments {
+            let cell = by_slot
+                .get_mut(assign.worker_id.index())
+                .filter(|cell| cell.is_none())
+                .ok_or_else(|| search::SearchError::Invariant {
+                    detail: invariant::Error::new(&"barrier::assignment_without_free_slot"),
+                })?;
+            *cell = Some(assign.clone());
+        }
+
+        Ok(by_slot.into())
+    }
+
     /// Executes one barrier epoch across `plan.assignments`, running inline when `workers == 1`
     /// and sorted strictly by canonical `WorkerId` before returning.
     ///
@@ -471,16 +499,15 @@ impl BarrierRunner {
             return Ok(vec![res]);
         }
 
-        let assignments_arc = Arc::new(plan.assignments.clone());
-        let slots_arc = Arc::new(self.slots.clone());
+        let assignments = self.assignments_by_slot(plan)?;
+        let slots_arc = Arc::clone(&self.slots);
         let view_arc = Arc::clone(view);
         let cancel_owned = cancel.cloned();
 
         let raw_results = self
             .execution
             .execute_epoch(self.solve_id, cancel, move |wid| {
-                let maybe_assign = assignments_arc.iter().find(|a| a.worker_id == wid).cloned();
-                let Some(assign) = maybe_assign else {
+                let Some(Some(assign)) = assignments.get(wid.index()) else {
                     return Ok(None);
                 };
                 let Some(slot_arc) = slots_arc.get(wid.index()) else {
@@ -491,7 +518,7 @@ impl BarrierRunner {
                 let mut slot = util::lock_unpoisoned(slot_arc);
                 let res = node_tasks::execute::execute_worker_assignment(
                     &mut slot,
-                    &assign,
+                    assign,
                     &view_arc,
                     cancel_owned.as_ref(),
                 )?;
@@ -569,7 +596,7 @@ mod tests {
             0,
         )
         .unwrap();
-        for slot_arc in &runner.slots {
+        for slot_arc in runner.slots.iter() {
             let slot = util::lock_unpoisoned(slot_arc);
             assert!(slot.state.relaxation.sym_prop.is_none());
         }
@@ -588,9 +615,65 @@ mod tests {
         let sym_arc = Arc::new(sym_det.propagator);
         runner.sync_symmetry(Some(&sym_arc));
 
-        for slot_arc in &runner.slots {
+        for slot_arc in runner.slots.iter() {
             let slot = util::lock_unpoisoned(slot_arc);
             assert!(slot.state.relaxation.sym_prop.is_some());
+        }
+    }
+
+    #[test]
+    fn a_plan_that_would_lose_an_assignment_is_an_error() {
+        use crate::{self as search, epoch};
+
+        let mut mb = builder::Builder::new();
+        let x = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let bundle = state::ProblemBundle::unreduced(Arc::new(mb.build().unwrap())).unwrap();
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
+        let runner = barrier::BarrierRunner::new_with_lowered(
+            exec::Execution::Dedicated(exec::WorkerCount::new(3).unwrap()),
+            exec::SolveId::new(1),
+            &ctx,
+            Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).unwrap()),
+            None,
+            &policy::MipPolicy::default(),
+            0,
+        )
+        .unwrap();
+        let place = |workers: &[u16]| {
+            let assignments = workers.iter().map(|&w| epoch::WorkerEpochAssignment {
+                worker_id: clock::WorkerId::new(w),
+                kind: search::EpochTaskKind::NodeBatch,
+                node: None,
+                tree_heur: None,
+                tree_heur_cap_sub_ticks: None,
+                heur_mode: epoch::TreeHeurMode::SingleSlot,
+                apply_tree_cuts: false,
+                work_cap_sub_ticks: 1,
+            });
+            let plan = epoch::EpochPlan {
+                assignments: assignments.collect(),
+            };
+            runner.assignments_by_slot(&plan).map(|by_slot| {
+                let ids = by_slot
+                    .iter()
+                    .map(|a| a.as_ref().map(|a| a.worker_id.get()));
+                ids.collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(place(&[2, 0]).unwrap(), [Some(0), None, Some(2)]);
+        for lost in [[1, 1], [0, 3]] {
+            assert!(matches!(
+                place(&lost).unwrap_err(),
+                search::SearchError::Invariant { detail }
+                    if detail.at() == "barrier::assignment_without_free_slot"
+            ));
         }
     }
 
