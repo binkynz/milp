@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use milp_core::clock;
 
-use super::{basis_recovery, stepper};
+use super::{basis_recovery, hsd, stepper};
 use crate::model;
 use crate::session;
 use crate::solve;
@@ -35,6 +35,8 @@ pub(crate) struct Arm {
     stage: Stage,
     model: Arc<model::Model>,
     settings: policy::SimplexPolicy,
+    // What the interior-point solve left once it ended.
+    dual: Option<hsd::Dual>,
     spent: u64,
     // Work a stage may take past the horizon.
     overrun: u64,
@@ -53,6 +55,7 @@ impl Arm {
             stage: Stage::Interior(stepper),
             model,
             settings,
+            dual: None,
             spent: 0,
             overrun: step.saturating_mul(OVERRUN),
             strikes: 0,
@@ -70,6 +73,14 @@ impl Arm {
             Stage::Interior(stepper) => stepper.best_interior_primal(),
             Stage::Landing(point) => Some(&point.primal),
             Stage::Polish(_) | Stage::Settled(_) | Stage::Retired => None,
+        }
+    }
+
+    /// The multipliers with the best bound the interior-point solve has met.
+    pub(crate) fn best_dual(&self) -> Option<&hsd::Dual> {
+        match &self.stage {
+            Stage::Interior(stepper) => stepper.best_dual(),
+            _ => self.dual.as_ref(),
         }
     }
 
@@ -138,7 +149,7 @@ impl Arm {
     // Advances one stage by about `share` sub-ticks; `false` if the frame ran out before anything
     // lasting came of it.
     fn work(
-        &self,
+        &mut self,
         stage: Stage,
         share: u64,
         cancel: Option<&clock::CancelToken>,
@@ -149,17 +160,23 @@ impl Arm {
             Stage::Interior(mut stepper) => {
                 let mut moved = false;
                 while clock.spent_sub_ticks() < until {
-                    match stepper.step(cancel, clock)? {
-                        stepper::Progress::Moved => moved = true,
+                    let outcome = match stepper.step(cancel, clock)? {
+                        stepper::Progress::Moved => {
+                            moved = true;
+                            continue;
+                        }
                         stepper::Progress::Expired
                         | stepper::Progress::Ended(barrier::BarrierOutcome::Cancelled(_)) => {
                             return Ok((Stage::Interior(stepper), moved));
                         }
-                        stepper::Progress::Ended(barrier::BarrierOutcome::Optimal(point)) => {
-                            return Ok((Stage::Landing(Box::new(point)), true));
-                        }
-                        stepper::Progress::Ended(_) => return Ok((Stage::Retired, true)),
-                    }
+                        stepper::Progress::Ended(outcome) => outcome,
+                    };
+                    self.dual = stepper.best_dual().cloned();
+                    let stage = match outcome {
+                        barrier::BarrierOutcome::Optimal(point) => Stage::Landing(Box::new(point)),
+                        _ => Stage::Retired,
+                    };
+                    return Ok((stage, true));
                 }
                 Ok((Stage::Interior(stepper), true))
             }

@@ -1,12 +1,15 @@
-//! Normal-equations adjacency of `A Aᵀ` and the dense-column split that keeps it sparse.
+//! Adjacency of the normal equations `A Aᵀ` and the choice of the columns kept out of them.
 //!
-//! A column with `d` entries makes its rows a clique, so it alone costs a factor at least
-//! `d³ / 3` operations. [`split`] weighs that against the bordered solves each separated column
-//! adds, and moves the longest columns out only while the estimate falls clearly.
+//! A column with `d` entries joins its rows into a clique of `d(d - 1) / 2` edges. Left out, it is a
+//! vertex of its own with one edge to each of its rows, and the ordering decides when to eliminate
+//! it: before its rows, which gives the clique after all, or later, when less is left to join.
+//! [`split`] counts the edges either way. Cliques that lie on one another count once, so many like
+//! columns stay in.
 //!
 //! # References
 //!
-//! - Knud D. Andersen (1996). A modified Schur-complement method for handling dense columns in interior-point methods for linear programming. ACM Transactions on Mathematical Software 22(3):348-356.
+//! - Robert J. Vanderbei (1995). Symmetric quasidefinite matrices. SIAM Journal on Optimization 5(1):100-113.
+//! - Robert Fourer, Sanjay Mehrotra (1993). Solving symmetric indefinite systems in an interior-point method for linear programming. Mathematical Programming 62(1-3):15-39.
 
 use milp_core::clock;
 use milp_core::index::Key as _;
@@ -16,9 +19,11 @@ use crate::{session, slot, sparse};
 
 const SITE: &&str = &"barrier::graph";
 
-// Separated columns condition the bordered system worse than the plain one, so the estimate must
-// fall by this factor before any column leaves the sparse part.
-const SPLIT_GAIN: f64 = 4.0;
+// Edges a vertex of its own counts for: ordering and eliminating it takes as long as reading these.
+const VERTEX: u64 = 10;
+// Columns only leave where that divides the edges by more than this. Fewer edges fill less, but the
+// vertices left out make for narrow panels and longer solves.
+const GAIN: u64 = 2;
 
 /// Symmetric adjacency without diagonal entries: the neighbours of each vertex.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +34,7 @@ pub(super) struct Graph {
 
 impl Graph {
     /// Adjacency of `A Aᵀ` over the columns `kept` marks, or `None` once the clock frame expires.
+    /// The other columns follow the rows as vertices next to the rows they cover.
     pub(super) fn normal(
         by_row: &sparse::Lines<slot::Var, f64>,
         by_column: &sparse::Lines<slot::Row, f64>,
@@ -36,8 +42,14 @@ impl Graph {
         clock: &mut clock::DetClock,
     ) -> Result<Option<Graph>, session::InvariantError> {
         let rows = by_row.count();
+        let mut vertex = rows;
+        let mut apart = Vec::with_capacity(kept.len());
+        for &keep in kept {
+            apart.push((!keep).then_some(vertex));
+            vertex += u32::from(!keep);
+        }
         let mut seen = vec![u32::MAX; rows as usize];
-        let mut start = Vec::with_capacity(rows as usize + 1);
+        let mut start = Vec::with_capacity(vertex as usize + 1);
         let mut adjacent = Vec::new();
         start.push(0);
 
@@ -45,7 +57,9 @@ impl Graph {
             *kernel::at_mut(&mut seen, row as usize, SITE)? = row;
             let mut work = 1;
             for (column, _) in by_row.line(row).into_iter().flatten() {
-                if !kernel::at(kept, column.slot(), SITE)? {
+                if let Some(vertex) = kernel::at(&apart, column.slot(), SITE)? {
+                    adjacent.push(vertex);
+                    work += 1;
                     continue;
                 }
                 let column = kernel::narrow(column.slot(), SITE)?;
@@ -64,6 +78,12 @@ impl Graph {
             if clock.is_frame_expired() {
                 return Ok(None);
             }
+        }
+        for (column, _) in (0_u32..).zip(kept).filter(|&(_, &keep)| !keep) {
+            for (row, _) in by_column.line(column).into_iter().flatten() {
+                adjacent.push(kernel::narrow(row.slot(), SITE)?);
+            }
+            start.push(adjacent.len());
         }
         Ok(Some(Graph { start, adjacent }))
     }
@@ -85,59 +105,102 @@ impl Graph {
     }
 }
 
-/// Marks the columns of a matrix with `rows` rows that stay in the sparse normal equations.
-///
-/// Every unmarked column is handled by the bordered dense system in [`super::schur`].
-pub(super) fn split(by_column: &sparse::Lines<slot::Row, f64>, rows: u32) -> Vec<bool> {
-    let columns = by_column.count();
-    let mut lengths: Vec<(usize, u32)> = (0..columns)
-        .map(|column| (by_column.length(column).unwrap_or(0), column))
+/// Marks the columns that stay in the normal equations, or returns `None` once the clock frame
+/// expires. All of those left out are longer than any that stays.
+pub(super) fn split(
+    by_row: &sparse::Lines<slot::Var, f64>,
+    by_column: &sparse::Lines<slot::Row, f64>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<Vec<bool>>, session::InvariantError> {
+    let lengths: Vec<usize> = (0..by_column.count())
+        .map(|column| by_column.length(column).unwrap_or(0))
         .collect();
-    lengths.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-
-    let rows = f64::from(rows);
-    let mut pairs: f64 = lengths.iter().map(|&(length, _)| square(length)).sum();
-    let whole = estimate(0.0, lengths.first().map_or(0, |head| head.0), pairs, rows);
-    let mut best = (whole / SPLIT_GAIN, 0_usize);
-    let mut moved = 0.0;
-    for (count, &(length, _)) in (1_usize..).zip(&lengths) {
-        pairs -= square(length);
-        moved += 1.0;
-        // The border alone already costs more than the best split, and only grows from here.
-        if border(moved, 0.0, rows) > best.0 {
-            break;
-        }
-        let next = lengths.get(count).map_or(0, |head| head.0);
-        let cost = estimate(moved, next, pairs.max(0.0), rows);
-        if cost < best.0 {
-            best = (cost, count);
-        }
+    let longest = lengths.iter().copied().max().unwrap_or(0);
+    let mut count = vec![0_u64; longest + 1];
+    for &length in &lengths {
+        *kernel::at_mut(&mut count, length, SITE)? += 1;
+    }
+    let stars = |length: usize| -> Result<u64, session::InvariantError> {
+        Ok(kernel::at(&count, length, SITE)?.saturating_mul(kernel::ops(length) + VERTEX))
+    };
+    let mut every = 0_u64;
+    for length in 2..=longest {
+        every = every.saturating_add(stars(length)?);
+    }
+    // A column longer than this makes a clique that is worth leaving them all out for.
+    let worth = |edges: u64, whole: u64| edges.saturating_mul(GAIN) < whole;
+    let clique = |length: usize| kernel::ops(length).saturating_mul(kernel::ops(length - 1)) / 2;
+    let mut limit = longest;
+    while limit > 1 && worth(every, clique(limit)) {
+        limit -= 1;
     }
 
-    let mut kept = vec![true; columns as usize];
-    for &(_, column) in lengths.iter().take(best.1) {
-        if let Some(keep) = kept.get_mut(column as usize) {
-            *keep = false;
+    // Twice the edges that columns of each length add to those of the shorter ones.
+    let Some(added) = joined(by_row, by_column, (&lengths, limit), clock)? else {
+        return Ok(None);
+    };
+    let mut edges = 0;
+    let mut outside = every;
+    let mut best = (u64::MAX, limit);
+    let mut last = 0;
+    for length in 1..=limit {
+        edges += kernel::at(&added, length, SITE)? / 2;
+        if length > 1 {
+            outside -= stars(length)?;
+        }
+        last = edges + outside;
+        if last <= best.0 {
+            best = (last, length);
         }
     }
-    kept
+    if limit == longest && !worth(best.0, last) {
+        best.1 = longest;
+    }
+    Ok(Some(
+        lengths.iter().map(|&length| length <= best.1).collect(),
+    ))
 }
 
-fn square(length: usize) -> f64 {
-    (length as f64) * (length as f64)
-}
-
-// Operations of one factorization with `moved` columns separated, when the longest remaining
-// column has `longest` entries and the remaining columns have `pairs` entry pairs.
-fn estimate(moved: f64, longest: usize, pairs: f64, rows: f64) -> f64 {
-    let clique = square(longest) * (longest as f64) / 3.0;
-    let factor = (0.5 * pairs).min(0.5 * rows * rows) + rows;
-
-    clique + 0.5 * pairs + rows + border(moved, factor, rows)
-}
-
-fn border(moved: f64, factor: f64, rows: f64) -> f64 {
-    moved * factor + 0.5 * moved * moved * rows + moved * moved * moved / 3.0
+// For every length up to `limit`, the entries of the adjacency that columns of that length are the
+// shortest to give; `None` once the clock frame expires.
+fn joined(
+    by_row: &sparse::Lines<slot::Var, f64>,
+    by_column: &sparse::Lines<slot::Row, f64>,
+    (lengths, limit): (&[usize], usize),
+    clock: &mut clock::DetClock,
+) -> Result<Option<Vec<u64>>, session::InvariantError> {
+    let mut added = vec![0_u64; limit + 1];
+    let mut seen = vec![u32::MAX; by_row.count() as usize];
+    let mut line = Vec::new();
+    for row in 0..by_row.count() {
+        *kernel::at_mut(&mut seen, row as usize, SITE)? = row;
+        line.clear();
+        for (column, _) in by_row.line(row).into_iter().flatten() {
+            let length = kernel::at(lengths, column.slot(), SITE)?;
+            if length <= limit {
+                line.push((length, kernel::narrow(column.slot(), SITE)?));
+            }
+        }
+        line.sort_unstable();
+        let mut work = 1 + kernel::ops(line.len());
+        for &(length, column) in &line {
+            let mut fresh = 0;
+            for (other, _) in by_column.line(column).into_iter().flatten() {
+                let mark = kernel::at_mut(&mut seen, other.slot(), SITE)?;
+                if *mark != row {
+                    *mark = row;
+                    fresh += 1;
+                }
+            }
+            *kernel::at_mut(&mut added, length, SITE)? += fresh;
+            work += kernel::ops(length);
+        }
+        kernel::Step::Walk.charge(clock, 2 * work);
+        if clock.is_frame_expired() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(added))
 }
 
 #[cfg(test)]
@@ -168,10 +231,13 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(graph.vertices(), 4);
-        assert_eq!(graph.edges(), 2);
+        // The last column is the fifth vertex, next to the rows it covers.
+        assert_eq!(graph.vertices(), 5);
+        assert_eq!(graph.edges(), 4);
+        assert_eq!(graph.neighbours(0).unwrap(), &[1, 4]);
         assert_eq!(graph.neighbours(1).unwrap(), &[0, 2]);
-        assert!(graph.neighbours(3).unwrap().is_empty());
+        assert_eq!(graph.neighbours(3).unwrap(), &[4]);
+        assert_eq!(graph.neighbours(4).unwrap(), &[0, 3]);
     }
 
     #[test]
@@ -185,6 +251,19 @@ mod tests {
             graph::Graph::normal(&by_row, &by_column, &[true], frame.clock_mut()),
             Ok(None)
         );
+        assert_eq!(
+            graph::split(&by_row, &by_column, frame.clock_mut()),
+            Ok(None)
+        );
+    }
+
+    fn split(lines: &[Vec<u32>], rows: u32) -> Vec<bool> {
+        let by_column = columns(lines);
+        let by_row = by_column.transposed::<slot::Var>(rows);
+
+        graph::split(&by_row, &by_column, &mut clock())
+            .unwrap()
+            .unwrap()
     }
 
     #[test]
@@ -194,7 +273,7 @@ mod tests {
                 let mut lines: Vec<Vec<u32>> =
                     (0..rows).map(|row| vec![row, (row + 1) % rows]).collect();
                 lines.extend((0..linking).map(|_| (0..rows).collect()));
-                let kept = graph::split(&columns(&lines), rows);
+                let kept = split(&lines, rows);
 
                 assert_eq!(
                     kept.iter().filter(|&&keep| !keep).count(),
@@ -209,6 +288,35 @@ mod tests {
     fn a_uniformly_long_matrix_keeps_every_column() {
         let lines: Vec<Vec<u32>> = (0..30).map(|_| (0..30).collect()).collect();
 
-        assert!(graph::split(&columns(&lines), 30).iter().all(|&keep| keep));
+        assert!(split(&lines, 30).iter().all(|&keep| keep));
+    }
+
+    // Twenty rows to a column either way: repeated, the cliques lie on one another; scattered, each
+    // is new.
+    #[test]
+    fn columns_leave_for_the_edges_they_add_and_not_for_their_length() {
+        const ROWS: u32 = 2_000;
+        let alike: Vec<Vec<u32>> = (0..ROWS)
+            .map(|column| (0..20).map(|at| column / 20 * 20 + at).collect())
+            .collect();
+        let scattered: Vec<Vec<u32>> = (0..ROWS)
+            .map(|column| {
+                let mut line: Vec<u32> = (0..20_u32)
+                    .map(|at| (column * (2 * at + 1) + at * at * 37) % ROWS)
+                    .collect();
+                line.sort_unstable();
+                line.dedup();
+                line
+            })
+            .collect();
+
+        assert!(split(&alike, ROWS).iter().all(|&keep| keep));
+        assert!(split(&scattered, ROWS).iter().all(|&keep| !keep));
+    }
+
+    #[test]
+    fn a_matrix_without_entries_has_nothing_to_leave_out() {
+        assert!(split(&[], 3).is_empty());
+        assert_eq!(split(&[vec![], vec![1]], 3), [true, true]);
     }
 }

@@ -5,7 +5,9 @@
 //! Substitution goes panel by panel too, over the entries it touches gathered side by side.
 //!
 //! A pivot that cancels to rounding level marks a dependent row: it is replaced by a huge value,
-//! which sets that row's multiplier step to zero instead of amplifying noise.
+//! which sets that row's multiplier step to zero instead of amplifying noise. A row
+//! coupled to a column left out of the normal equations is lifted instead, since the two together
+//! have regular pivots.
 //!
 //! # References
 //!
@@ -23,6 +25,9 @@ const NONE: u32 = u32::MAX;
 // Relative level a pivot may cancel to before its row counts as dependent.
 const DEPENDENT: f64 = 1e-13;
 const DEPENDENT_PIVOT: f64 = 1e64;
+// Relative level the pivot of a coupled row is lifted to. A lower one lets rounding drown the
+// weights of the columns it is coupled to, a higher one takes the solves more steps to undo.
+const COUPLED: f64 = 1e-13;
 
 /// Numeric factor over a fixed [`symbolic::Symbolic`] pattern.
 #[derive(Clone, Debug)]
@@ -88,17 +93,12 @@ impl Factor {
         self.dependent
     }
 
-    pub(super) fn pivots(&self) -> &[f64] {
-        &self.pivot
-    }
-
-    /// Factors `A diag(weights) Aᵀ + diag(shifts)`, the shifts in elimination order.
+    /// Factors `matrix` under `weights`, with `shift` on the diagonal of every row.
     pub(super) fn refactor(
         &mut self,
         symbolic: &symbolic::Symbolic,
         matrix: &weighted::Weighted,
-        weights: &[f64],
-        shifts: &[f64],
+        (weights, shift): (&[f64], f64),
         clock: &mut clock::DetClock,
     ) -> Result<Ended, session::InvariantError> {
         self.dependent = 0;
@@ -109,15 +109,12 @@ impl Factor {
                 return Err(session::InvariantError { at: SITE });
             };
             let mut count = self.block.open(symbolic, begin, end)?;
+            own.clear();
             for column in begin..end {
                 let (local, entries) = self.block.column_mut(column - begin)?;
-                count += matrix.scatter(column, weights, local, entries)?;
-                *kernel::at_mut(entries, column - begin, SITE)? +=
-                    kernel::at(shifts, column, SITE)?;
-            }
-            own.clear();
-            for at in 0..end - begin {
-                own.push(self.block.diagonal(at)?);
+                let (diagonal, steps) = matrix.scatter(column, (weights, shift), local, entries)?;
+                own.push(diagonal);
+                count += steps;
             }
 
             count += self.subtract_earlier(symbolic, panel, end)?;
@@ -210,7 +207,7 @@ impl Factor {
     fn eliminate(
         &mut self,
         symbolic: &symbolic::Symbolic,
-        own: &[f64],
+        own: &[weighted::Diagonal],
         count: &mut u64,
     ) -> Result<bool, session::InvariantError> {
         for (at, &own) in own.iter().enumerate() {
@@ -221,9 +218,23 @@ impl Factor {
             if !pivot.is_finite() {
                 return Ok(false);
             }
-            if pivot <= own * DEPENDENT || pivot <= 0.0 {
-                pivot = DEPENDENT_PIVOT;
-                self.dependent += 1;
+            match own {
+                weighted::Diagonal::Column(most) => pivot = pivot.min(most),
+                weighted::Diagonal::Coupled(whole) => {
+                    let floor = COUPLED * whole;
+                    if floor > 0.0 {
+                        pivot = pivot.max(floor);
+                    } else if pivot <= 0.0 {
+                        pivot = DEPENDENT_PIVOT;
+                        self.dependent += 1;
+                    }
+                }
+                weighted::Diagonal::Row(whole) => {
+                    if pivot <= whole * DEPENDENT || pivot <= 0.0 {
+                        pivot = DEPENDENT_PIVOT;
+                        self.dependent += 1;
+                    }
+                }
             }
             let column = self.block.begin + at;
             *kernel::at_mut(&mut self.pivot, column, SITE)? = pivot;
@@ -556,14 +567,12 @@ mod tests {
         fn refactor(&mut self, shift: f64) -> numeric::Ended {
             let kept = vec![true; self.weights.len()];
             let matrix = weighted::Weighted::new(&self.by_column, &kept, &self.symbolic).unwrap();
-            let shifts = vec![shift; self.symbolic.dimension()];
 
             self.factor
                 .refactor(
                     &self.symbolic,
                     &matrix,
-                    &self.weights,
-                    &shifts,
+                    (&self.weights, shift),
                     &mut fixture::clock(),
                 )
                 .unwrap()
@@ -674,8 +683,7 @@ mod tests {
         let ended = numeric::Factor::new(&system.symbolic).refactor(
             &system.symbolic,
             &matrix,
-            &system.weights,
-            &[0.0; 20],
+            (&system.weights, 0.0),
             frame.clock_mut(),
         );
         assert_eq!(ended, Ok(numeric::Ended::Expired));

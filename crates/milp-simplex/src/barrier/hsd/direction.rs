@@ -165,7 +165,7 @@ mod tests {
                     primal: 1e-12,
                     dual: 1e-12,
                 };
-                let ended = solver.refactor(&form, &point.diagonal(), shifts, &mut clock);
+                let ended = solver.refactor(&point.diagonal(), shifts, &mut clock);
                 assert_eq!(ended, Ok(numeric::Ended::Factored));
 
                 let newton = direction::Newton::new(&form, &solver, &point, &mut clock).unwrap();

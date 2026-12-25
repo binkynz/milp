@@ -46,8 +46,8 @@ fn racing(steps: u32) -> policy::RacePolicy {
     })
 }
 
-// Races on the forecast alone, as soon as the analysis is done with. The simplex waits until the
-// barrier has taken `steps`.
+// Races on the forecast alone, as soon as the analysis is done with. The barrier may get `steps`
+// ahead, in epochs no longer than by default.
 fn forecast(steps: u32) -> policy::RacePolicy {
     let policy::RacePolicy::Auto(budget) = racing(steps) else {
         unreachable!();
@@ -61,6 +61,7 @@ fn forecast(steps: u32) -> policy::RacePolicy {
             steps: 1,
             analysis_share: 1.0,
         }),
+        epochs: steps.div_ceil(4).max(budget.epochs),
         ..budget
     })
 }
@@ -600,8 +601,12 @@ fn simplex_waits(session: &session::Session) -> bool {
 // still wins once the barrier is through.
 #[test]
 fn a_finish_behind_the_horizon_survives_a_stop() {
+    let close_run = fixture::Planted {
+        columns: 250,
+        ..PLANTED
+    };
     for (program, steps, winner) in [
-        (PLANTED.banded(4), 17, race::Arm::Barrier),
+        (close_run.braided(12, 4), 13, race::Arm::Barrier),
         (fixture::transport(20, 20, 7), 7, race::Arm::Simplex),
     ] {
         let model = Arc::new(program.model);
@@ -1097,6 +1102,70 @@ fn a_paused_race_lends_its_interior_point_and_proves_nothing_by_it() {
         .unwrap();
     tighten(&mut moved);
     assert_eq!(moved.best_interior_primal(), None);
+}
+
+// The simplex may have waited for most of the race, but its caller gets the better bound of the two.
+#[test]
+fn a_paused_race_answers_with_the_bound_of_the_barrier() {
+    let program = PLANTED.boxed(12);
+    let model = Arc::new(program.model);
+    let total = seen(&mut session(&model, forecast(1 << 20)), u64::MAX)
+        .work
+        .sub_ticks();
+    let mut near = 0;
+    for part in (1..40).step_by(3) {
+        let stop = total / 40 * part;
+        let runs = executions().map(|execution| {
+            let mut raced = session(&model, forecast(1 << 20));
+            raced.set_execution(execution);
+            let cut = seen(&mut raced, stop);
+            let bound = raced.bound().unwrap();
+            // Asked again, or after going on for nothing, it stands by it.
+            assert_eq!(raced.bound().unwrap(), bound);
+            if cut.optimum.is_none() {
+                let _ = seen(&mut raced, 0);
+                assert_eq!(raced.bound().unwrap(), bound);
+            }
+            (cut.optimum, bound)
+        });
+        assert_eq!(runs[0], runs[1]);
+        assert_eq!(runs[0], runs[2]);
+
+        let (None, Some(bound)) = runs[0] else {
+            continue;
+        };
+        assert!(!bound.exceeds(program.optimum), "{part}: {bound:?}");
+        let mut alone = session(&model, policy::RacePolicy::Off);
+        assert_eq!(seen(&mut alone, stop).optimum, None);
+        let slack = 1 + program.optimum.abs() / 100;
+        let within = |bound: bound::Safe| bound.exceeds(program.optimum - slack);
+        near += usize::from(within(bound) && !alone.bound().unwrap().is_some_and(within));
+    }
+    assert!(near > 1, "{near}");
+}
+
+// The bound belongs to the boxes it was evaluated over.
+#[test]
+fn a_bound_of_the_barrier_goes_with_the_boxes_it_was_proved_over() {
+    let program = PLANTED.boxed(12);
+    let model = Arc::new(program.model);
+    let total = seen(&mut session(&model, forecast(1 << 20)), u64::MAX)
+        .work
+        .sub_ticks();
+    let mut held = 0;
+    for part in 1..40 {
+        let mut raced = session(&model, forecast(1 << 20));
+        let _ = seen(&mut raced, total / 40 * part);
+        let binding = raced.binding();
+        if raced.last_held(binding).is_none() {
+            continue;
+        }
+        held += 1;
+        tighten(&mut raced);
+        assert_eq!(raced.last_held(raced.binding()), None);
+        assert!(raced.bound().unwrap().is_none());
+    }
+    assert!(held > 1, "{held}");
 }
 
 // Solves under `cutoff` for at most `stop` sub-ticks; the bound of a cutoff, or the optimum.

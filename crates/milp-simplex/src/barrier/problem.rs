@@ -254,6 +254,24 @@ impl Problem {
         })
     }
 
+    /// Drops the multipliers of `y` that lean on an open side of their row and returns the bound the
+    /// others promise, or `None` if a reduced cost still leans on an open side of its column.
+    pub(super) fn promise(&self, y: &mut [f64]) -> Result<Option<f64>, session::InvariantError> {
+        for (multiplier, side) in y.iter_mut().zip(&self.rows) {
+            if side.support(*multiplier).is_none() {
+                *multiplier = 0.0;
+            }
+        }
+        let reduced = self.reduced_costs(y)?;
+        let priced = self.columns.iter().zip(&reduced);
+
+        Ok(priced
+            .chain(self.rows.iter().zip(&*y))
+            .filter(|&(_, multiplier)| *multiplier != 0.0)
+            .map(|(side, multiplier)| Some(side.support(*multiplier)? * multiplier))
+            .sum())
+    }
+
     /// Relative violation of `y` as an infeasibility ray, or `None` when it proves nothing.
     ///
     /// Any feasible point would have to be larger than the largest side by the inverse of this.
@@ -467,6 +485,27 @@ mod tests {
                 side(None, Some(90))
             ]
         );
+    }
+
+    #[test]
+    fn a_promise_drops_multipliers_that_lean_on_open_row_sides_only() {
+        let problem = read(&fixture::program(
+            &[(Some(0), Some(4)), (Some(1), None), (None, Some(6))],
+            &[
+                (vec![(0, 2)], (None, Some(7))),
+                (vec![(0, 1), (1, 1)], (Some(2), Some(90))),
+                (vec![(1, 1), (2, -1)], (None, Some(90))),
+            ],
+            &[1, 1, 1],
+            0,
+        ));
+
+        let mut y = [3.0, 1.0, -1.0];
+        assert_eq!(problem.promise(&mut y).unwrap(), Some(2.0 - 90.0 + 1.0));
+        assert_eq!(y, [0.0, 1.0, -1.0]);
+
+        // The last column is left to lean on its open lower side.
+        assert_eq!(problem.promise(&mut [0.0, 1.0, 1.0]).unwrap(), None);
     }
 
     // `min x0 + x1` over `x0 + x1 >= 4` in `[0, 10]²`, whose dual optimum is one.

@@ -79,7 +79,9 @@ fn planted_programs_reach_their_optimum_in_both_poses_at_every_scale() {
 // The sizes of the planted reduced costs tell the two sides of the split apart in every column.
 #[test]
 fn the_trend_of_an_optimal_point_agrees_with_its_values() {
-    for seed in 0..6 {
+    let mut falling = 0;
+    let mut priced = 0;
+    for seed in 0..48 {
         let program = fixture::Planted {
             rows: 60,
             columns: 140,
@@ -93,8 +95,6 @@ fn the_trend_of_an_optimal_point_agrees_with_its_values() {
             let barrier::BarrierOutcome::Optimal(point) = report.outcome else {
                 panic!("{name}: {:?}", report.outcome);
             };
-            let mut falling = 0;
-            let mut priced = 0;
 
             assert_eq!(point.trend.len(), 200, "{name}");
             for (column, (trend, price)) in point.trend.iter().zip(&point.reduced_costs).enumerate()
@@ -111,10 +111,10 @@ fn the_trend_of_an_optimal_point_agrees_with_its_values() {
                     _ => assert!(*trend > 1.0, "{site}"),
                 }
             }
-            // The rest were on their bound to rounding at both ends.
-            assert!(4 * falling > 3 * priced, "{name}: {falling} of {priced}");
         }
     }
+    // The rest were on their bound to rounding at both ends.
+    assert!(4 * falling > 3 * priced, "{falling} of {priced}");
 }
 
 #[test]

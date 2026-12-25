@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use milp_core::{clock, exec, util};
 
-use crate::barrier::arm;
+use crate::barrier::{arm, hsd};
 use crate::model::{self, builder, term};
 use crate::session::{self, driver};
 use crate::{policy, solve};
@@ -70,8 +70,14 @@ pub(super) enum Standing {
     Barrier(Box<session::Session>, u64),
 }
 
-/// How far the simplex goes for every horizon, which counts the work of the barrier: it waits until
-/// the barrier has caught up or is `lead` sub-ticks ahead, and stays as much behind.
+// Work of the barrier for every unit of the simplex's while the barrier is catching up or getting
+// ahead. A barrier that wins then takes a sixteenth longer, and one that comes to nothing has not
+// held the simplex up altogether.
+const PACE: u64 = 16;
+
+/// How far the simplex goes for every horizon, which counts the work of the barrier: at a fraction
+/// of its [`PACE`] until the barrier has caught up or is `lead` sub-ticks ahead, and as much behind
+/// from there.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Course {
     // What the simplex had worked when the barrier started.
@@ -86,16 +92,16 @@ impl Course {
 
     // The simplex count that goes with `horizon`.
     fn simplex(self, horizon: u64) -> u64 {
-        self.start.max(horizon.saturating_sub(self.lead))
+        self.start
+            .saturating_add(horizon / PACE)
+            .max(horizon.saturating_sub(self.lead))
     }
 
     // The first horizon the simplex count of which reaches `count`.
     fn horizon(self, count: u64) -> u64 {
-        if count <= self.start {
-            0
-        } else {
-            count.saturating_add(self.lead)
-        }
+        let beside = count.saturating_sub(self.start).saturating_mul(PACE);
+
+        beside.min(count.saturating_add(self.lead))
     }
 }
 
@@ -142,6 +148,10 @@ impl Heat {
 
     pub(super) fn best_interior_primal(&self) -> Option<&[f64]> {
         self.barrier.best_interior_primal()
+    }
+
+    pub(super) fn best_dual(&self) -> Option<&hsd::Dual> {
+        self.barrier.best_dual()
     }
 
     /// Advances both arms to the next horizon and charges `frame` for them in arm order.
@@ -414,6 +424,8 @@ mod tests {
                 for horizon in 1..200 {
                     assert!(course.simplex(horizon) >= course.simplex(horizon - 1));
                     assert!(course.simplex(horizon) >= horizon.saturating_sub(lead));
+                    assert!(course.simplex(horizon) >= start + horizon / PACE);
+                    assert!(course.simplex(horizon) <= start + horizon);
                 }
             }
         }

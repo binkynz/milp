@@ -5,7 +5,7 @@
 
 use milp_core::clock;
 
-use super::{form, graph, hsd, kernel, kkt, problem};
+use super::{form, hsd, kernel, kkt, problem};
 use crate::model::{self, objective};
 use crate::{barrier, session};
 
@@ -23,7 +23,6 @@ pub(crate) struct Plan {
     problem: problem::Problem,
     form: form::Form,
     pose: barrier::Pose,
-    kept: Vec<bool>,
     draft: kkt::Draft,
     policy: barrier::BarrierPolicy,
 }
@@ -43,18 +42,16 @@ impl Plan {
         };
         let form = form::Form::new(&problem, pose)?;
         kernel::Step::Setup.charge(clock, kernel::ops(32 * form.by_column.nonzeros()));
-        let equations = kernel::narrow(form.equations(), &"barrier::solve")?;
-        let kept = match policy.dense_columns {
-            barrier::DenseColumns::Split => graph::split(&form.by_column, equations),
-            barrier::DenseColumns::Keep => vec![true; form.cost.len()],
+        let draft = match policy.dense_columns {
+            barrier::DenseColumns::Split => kkt::Draft::default(),
+            barrier::DenseColumns::Keep => kkt::Draft::keeping(vec![true; form.cost.len()]),
         };
 
         Ok(Plan {
             problem,
             form,
             pose,
-            kept,
-            draft: kkt::Draft::default(),
+            draft,
             policy: *policy,
         })
     }
@@ -84,18 +81,16 @@ impl Plan {
             .charge_for(clock::CounterFamily::Factorisation, 1);
         let most = most / rate.max(1);
 
-        Ok(
-            match self.draft.advance(&self.form, &self.kept, most, clock)? {
-                kkt::Drafted::Counted(analysis) => Analysis::Counted(Analysed {
-                    problem: self.problem,
-                    form: self.form,
-                    analysis: *analysis,
-                    policy: self.policy,
-                }),
-                kkt::Drafted::Expired => Analysis::Expired(self),
-                kkt::Drafted::Heavy => Analysis::Heavy(self),
-            },
-        )
+        Ok(match self.draft.advance(&self.form, most, clock)? {
+            kkt::Drafted::Counted(analysis) => Analysis::Counted(Analysed {
+                problem: self.problem,
+                form: self.form,
+                analysis: *analysis,
+                policy: self.policy,
+            }),
+            kkt::Drafted::Expired => Analysis::Expired(self),
+            kkt::Drafted::Heavy => Analysis::Heavy(self),
+        })
     }
 }
 
@@ -200,6 +195,11 @@ impl Stepper {
         self.trajectory.steering()
     }
 
+    /// The multipliers with the best bound met that lean on no open side.
+    pub(crate) fn best_dual(&self) -> Option<&hsd::Dual> {
+        self.trajectory.dual()
+    }
+
     /// Ends the solve on the best pair met, for a caller that will not go on.
     pub(super) fn expire(
         &self,
@@ -218,7 +218,7 @@ impl Stepper {
             iterations: self.trajectory.iterations(),
             factor_entries: self.solver.entries(),
             factor_operations: self.solver.operations(),
-            dense_columns: self.solver.separated(),
+            dense_columns: self.solver.separated(&self.form),
             dependent_rows: self.solver.dependent(),
             ..posed
         }

@@ -2,7 +2,8 @@
 //!
 //! One call solves `-D x + Aᵀy = f`, `A x = g` for a positive diagonal `D`.
 //! The factor sees `D` lifted by a small primal shift and `A D⁻¹ Aᵀ` by a small dual one;
-//! refinement against the unshifted system takes both back out.
+//! refinement against the unshifted system takes both back out. Columns that would fill the normal
+//! equations are eliminated along with the rows instead, see [`weighted`].
 //!
 //! # References
 //!
@@ -10,13 +11,15 @@
 
 use milp_core::clock;
 
-use super::{dense, form, graph, kernel, numeric, order, problem, schur, symbolic, weighted};
+use super::{dense, form, graph, kernel, numeric, order, problem, symbolic, weighted};
 use crate::session;
 
 const SITE: &&str = &"barrier::kkt";
 
 const MAX_REFINEMENTS: u32 = 3;
 const MAX_CONJUGATE_STEPS: u32 = 20;
+// Conjugate-gradient steps that have to halve the residual for more to follow.
+const PATIENCE: u32 = 4;
 const CONJUGATE_GOAL: f64 = 1e-6;
 const REFINED: f64 = 1e-9;
 // What a typical interior-point step takes, refinement included: sweeps, and conjugate-gradient
@@ -30,7 +33,6 @@ pub(super) struct Solver {
     matrix: weighted::Weighted,
     symbolic: symbolic::Symbolic,
     factor: numeric::Factor,
-    border: schur::Border,
     diagonal: Vec<f64>,
     weights: Vec<f64>,
     // Dual shift of the current factor, kept in the inner system so it stays nonsingular.
@@ -64,6 +66,7 @@ pub(super) struct Analysis {
 /// but for the shorter ones before and after the ordering.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Draft {
+    kept: Option<Vec<bool>>,
     graph: Option<graph::Graph>,
     ordering: Option<order::Ordering>,
 }
@@ -79,20 +82,37 @@ pub(super) enum Drafted {
 }
 
 impl Draft {
-    /// Orders and counts the normal equations over the `kept` columns, unless one step turns out to
-    /// take more than `most` charged operations first.
+    /// The draft of normal equations over the `kept` columns.
+    pub(super) fn keeping(kept: Vec<bool>) -> Draft {
+        Draft {
+            kept: Some(kept),
+            ..Draft::default()
+        }
+    }
+
+    /// Orders and counts the normal equations, unless one step turns out to take more than `most`
+    /// charged operations first.
     pub(super) fn advance(
         &mut self,
         form: &form::Form,
-        kept: &[bool],
         most: u64,
         clock: &mut clock::DetClock,
     ) -> Result<Drafted, session::InvariantError> {
+        let kept = match self.kept.take() {
+            Some(kept) => kept,
+            None => match graph::split(&form.by_row, &form.by_column, clock)? {
+                Some(kept) => kept,
+                None => return Ok(Drafted::Expired),
+            },
+        };
         let graph = match self.graph.take() {
             Some(graph) => graph,
-            None => match graph::Graph::normal(&form.by_row, &form.by_column, kept, clock)? {
+            None => match graph::Graph::normal(&form.by_row, &form.by_column, &kept, clock)? {
                 Some(graph) => graph,
-                None => return Ok(Drafted::Expired),
+                None => {
+                    self.kept = Some(kept);
+                    return Ok(Drafted::Expired);
+                }
             },
         };
         // The factor has no fewer entries than the graph has edges.
@@ -100,6 +120,7 @@ impl Draft {
         let known = passes(kernel::ops(form.by_column.nonzeros()))
             .saturating_add(kernel::Step::Solve.price(through));
         if known > most {
+            self.kept = Some(kept);
             self.graph = Some(graph);
             return Ok(Drafted::Heavy);
         }
@@ -118,13 +139,14 @@ impl Draft {
                         return Ok(Drafted::Counted(Box::new(Analysis {
                             graph,
                             profile,
-                            kept: kept.to_vec(),
+                            kept,
                         })));
                     }
                     None => Drafted::Expired,
                 }
             }
         };
+        self.kept = Some(kept);
         self.graph = Some(graph);
         self.ordering = Some(ordering);
         Ok(ended)
@@ -139,21 +161,11 @@ impl Analysis {
 
     /// Charged operations a typical interior-point step is expected to take.
     pub(super) fn step(&self, form: &form::Form) -> u64 {
-        let width = self.kept.iter().filter(|&&kept| !kept).count();
-        let dimension = form.equations();
-        let products = (1..=width).fold(0_u64, |total, count| {
-            total.saturating_add(schur::products(count, dimension))
-        });
         let through = substitution(self.profile.entries(), self.profile.panels());
-        let border = kernel::ops(width)
-            .saturating_mul(kernel::ops(dimension))
-            .saturating_mul(2);
-        let solves = (kernel::ops(width).saturating_mul(through) / 2)
-            .saturating_add(CONJUGATE_STEPS.saturating_mul(through.saturating_add(border)));
 
         kernel::Step::Factor
-            .price(self.profile.steps().saturating_add(products))
-            .saturating_add(kernel::Step::Solve.price(solves))
+            .price(self.profile.steps())
+            .saturating_add(kernel::Step::Solve.price(CONJUGATE_STEPS.saturating_mul(through)))
             .saturating_add(passes(kernel::ops(form.by_column.nonzeros())))
     }
 
@@ -170,7 +182,6 @@ impl Analysis {
         Ok(Some(Solver {
             matrix: weighted::Weighted::new(&form.by_column, &self.kept, &symbolic)?,
             factor: numeric::Factor::new(&symbolic),
-            border: schur::Border::new(&self.kept, &symbolic)?,
             diagonal: vec![0.0; self.kept.len()],
             weights: vec![0.0; self.kept.len()],
             shift: 0.0,
@@ -184,15 +195,21 @@ pub(super) fn passes(nonzeros: u64) -> u64 {
     kernel::Step::Pass.price(nonzeros.saturating_mul(4 * SWEEPS + 2 * CONJUGATE_STEPS))
 }
 
+// How many times its goal the worst entry of a residual is.
+fn excess(rest: &[f64], goals: &[f64]) -> f64 {
+    rest.iter().zip(goals).fold(0.0, |most: f64, (over, goal)| {
+        let times = if *over == 0.0 { 0.0 } else { over.abs() / goal };
+        if times.is_nan() {
+            f64::INFINITY
+        } else {
+            most.max(times)
+        }
+    })
+}
+
 // Steps of going forward and backward through a factor.
 fn substitution(entries: usize, panels: usize) -> u64 {
     symbolic::sweep(entries, panels).saturating_mul(2)
-}
-
-fn solve_operations(form: &form::Form, entries: usize, border: usize) -> u64 {
-    let border = 2 * border * form.equations();
-
-    kernel::ops(2 * entries + 6 * form.by_column.nonzeros() + border)
 }
 
 impl Solver {
@@ -206,11 +223,12 @@ impl Solver {
 
     /// Multiply-adds of one unrefined solve.
     pub(super) fn solve_operations(&self, form: &form::Form) -> u64 {
-        solve_operations(form, self.symbolic.entries(), self.border.width())
+        kernel::ops(2 * self.symbolic.entries() + 6 * form.by_column.nonzeros())
     }
 
-    pub(super) fn separated(&self) -> usize {
-        self.border.width()
+    /// Columns left out of the normal equations.
+    pub(super) fn separated(&self, form: &form::Form) -> usize {
+        self.symbolic.dimension().saturating_sub(form.equations())
     }
 
     pub(super) fn dependent(&self) -> u32 {
@@ -220,7 +238,6 @@ impl Solver {
     /// Factors the system for `diagonal`.
     pub(super) fn refactor(
         &mut self,
-        form: &form::Form,
         diagonal: &[f64],
         shifts: Shifts,
         clock: &mut clock::DetClock,
@@ -230,20 +247,10 @@ impl Solver {
         for (weight, own) in self.weights.iter_mut().zip(diagonal) {
             *weight = 1.0 / (own + shifts.primal);
         }
-        let mut lifts = vec![shifts.dual; form.equations()];
-        self.border
-            .lift(&form.by_column, &self.symbolic, &self.weights, &mut lifts)?;
-        let ended =
-            self.factor
-                .refactor(&self.symbolic, &self.matrix, &self.weights, &lifts, clock)?;
-        if ended != numeric::Ended::Factored {
-            return Ok(ended);
-        }
-        self.border.refactor(
-            &form.by_column,
+        self.factor.refactor(
             &self.symbolic,
-            &self.factor,
-            &self.weights,
+            &self.matrix,
+            (&self.weights, shifts.dual),
             clock,
         )
     }
@@ -286,7 +293,9 @@ impl Solver {
         Ok(solution)
     }
 
-    // Solves `(A W Aᵀ) y = g + A W f` and recovers `x = W (Aᵀy - f)`.
+    // Solves `-W⁻¹ x + Aᵀy = f`, `A x + δy = g` for the lifted weights `W`. The columns in the
+    // normal equations are eliminated beforehand, `x = W (Aᵀy - f)`; those left out are solved for
+    // along with the rows, so that their own equations are held to as well.
     fn sweep(
         &self,
         form: &form::Form,
@@ -294,107 +303,156 @@ impl Solver {
         g: &[f64],
         clock: &mut clock::DetClock,
     ) -> Result<Solution, session::InvariantError> {
-        let weighted: Vec<f64> = f.iter().zip(&self.weights).map(|(f, w)| f * w).collect();
-        let mut rhs = problem::gather(&form.by_row, &weighted)?;
-        for (entry, g) in rhs.iter_mut().zip(g) {
-            *entry += g;
+        let mut weighted: Vec<f64> = f.iter().zip(&self.weights).map(|(f, w)| f * w).collect();
+        let mut rows = lifted(form, &weighted, g)?;
+        let goal = CONJUGATE_GOAL * kernel::largest(&rows);
+        let dimension = self.symbolic.dimension();
+        if dimension > g.len() {
+            for column in (0..dimension).filter_map(|at| self.matrix.left_out(at)) {
+                *kernel::at_mut(&mut weighted, column, SITE)? = 0.0;
+            }
+            rows = lifted(form, &weighted, g)?;
         }
-        let y = self.conjugate(form, rhs, clock)?;
+        let mut rhs = Vec::with_capacity(dimension);
+        let mut goals = Vec::with_capacity(dimension);
+        for (at, &vertex) in self.symbolic.order().iter().enumerate() {
+            let (entry, goal) = match self.matrix.left_out(at) {
+                Some(column) => {
+                    let entry = kernel::at(f, column, SITE)?;
+                    (entry, CONJUGATE_GOAL * (1.0 + entry.abs()))
+                }
+                None => (kernel::at(&rows, vertex as usize, SITE)?, goal),
+            };
+            rhs.push(entry);
+            goals.push(goal);
+        }
 
+        let inner = self.conjugate(form, rhs, &goals, clock)?;
+        let y = self
+            .symbolic
+            .position()
+            .iter()
+            .take(g.len())
+            .map(|&at| kernel::at(&inner, at as usize, SITE))
+            .collect::<Result<Vec<f64>, _>>()?;
         let mut x = problem::gather(&form.by_column, &y)?;
         for ((entry, f), weight) in x.iter_mut().zip(f).zip(&self.weights) {
             *entry = weight * (*entry - f);
         }
-        kernel::Step::Pass.charge(clock, kernel::ops(2 * form.by_column.nonzeros()));
+        for (at, value) in inner.iter().enumerate() {
+            if let Some(column) = self.matrix.left_out(at) {
+                *kernel::at_mut(&mut x, column, SITE)? = *value;
+            }
+        }
+        let passes = if dimension > g.len() { 3 } else { 2 };
+        kernel::Step::Pass.charge(clock, kernel::ops(passes * form.by_column.nonzeros()));
         Ok(Solution { x, y, error: 0.0 })
     }
 
-    // Conjugate gradients on `A W Aᵀ` preconditioned by the factor. An accurate factor ends this
-    // after one step; a shifted, dependent or ill-conditioned bordered one is corrected here.
+    // Conjugate gradients on the factored matrix without its lifts, preconditioned by the factor,
+    // until every entry of the residual is within its goal or a few steps have not brought the
+    // worst one closer. An accurate factor ends this at once; a shifted, dependent or lifted one
+    // is corrected here. The matrix is indefinite, but after the first solve the equations of the
+    // columns left out hold up to rounding, and on those vectors it acts like the positive
+    // definite `A W Aᵀ + δI`.
     fn conjugate(
         &self,
         form: &form::Form,
         mut rest: Vec<f64>,
+        goals: &[f64],
         clock: &mut clock::DetClock,
     ) -> Result<Vec<f64>, session::InvariantError> {
-        let mut y = vec![0.0; rest.len()];
-        let goal = CONJUGATE_GOAL * kernel::largest(&rest);
-        let mut step = self.precondition(&rest, clock)?;
-        let mut along = kernel::dot(&rest, &step);
-        for _ in 0..MAX_CONJUGATE_STEPS {
-            let mut image = problem::gather(&form.by_column, &step)?;
-            for (entry, weight) in image.iter_mut().zip(&self.weights) {
-                *entry *= weight;
-            }
-            let mut image = problem::gather(&form.by_row, &image)?;
-            for (entry, step) in image.iter_mut().zip(&step) {
-                *entry += self.shift * step;
-            }
-            kernel::Step::Pass.charge(
-                clock,
-                kernel::ops(2 * form.by_column.nonzeros() + 4 * y.len()),
-            );
-            let length = along / kernel::dot(&step, &image);
-            if !length.is_finite() || length <= 0.0 {
-                break;
-            }
-            for ((entry, over), (step, image)) in
-                y.iter_mut().zip(&mut rest).zip(step.iter().zip(&image))
-            {
-                *entry += length * step;
-                *over -= length * image;
-            }
-            if kernel::largest(&rest) <= goal {
+        let mut solution = self.precondition(&rest, clock)?;
+        let image = self.product(form, &solution, clock)?;
+        // The best length along the first solve makes up for the lifts of a definite matrix. With
+        // columns left out it would undo what the solve has just settled in their equations.
+        let mut length = kernel::dot(&rest, &solution) / kernel::dot(&solution, &image);
+        let definite = self.symbolic.dimension() == form.equations();
+        if !definite || !length.is_finite() || length <= 0.0 {
+            length = 1.0;
+        }
+        for ((entry, over), image) in solution.iter_mut().zip(&mut rest).zip(&image) {
+            *entry *= length;
+            *over -= length * image;
+        }
+        let mut best = (excess(&rest, goals), solution.clone());
+        let mut mark = best.0;
+        let mut step: Vec<f64> = Vec::new();
+        let mut along = 0.0;
+        for taken in 1..=MAX_CONJUGATE_STEPS {
+            if best.0 <= 1.0 {
                 break;
             }
             let next = self.precondition(&rest, clock)?;
             let ahead = kernel::dot(&rest, &next);
             let turn = ahead / along;
-            if !turn.is_finite() || ahead <= 0.0 {
+            if !ahead.is_finite() || ahead <= 0.0 || (!step.is_empty() && !turn.is_finite()) {
                 break;
             }
+            if step.is_empty() {
+                step = next;
+            } else {
+                for (entry, next) in step.iter_mut().zip(&next) {
+                    *entry = next + turn * *entry;
+                }
+            }
             along = ahead;
-            for (entry, next) in step.iter_mut().zip(&next) {
-                *entry = next + turn * *entry;
+            let image = self.product(form, &step, clock)?;
+            let length = along / kernel::dot(&step, &image);
+            if !length.is_finite() || length <= 0.0 {
+                break;
+            }
+            for ((entry, over), (step, image)) in solution
+                .iter_mut()
+                .zip(&mut rest)
+                .zip(step.iter().zip(&image))
+            {
+                *entry += length * step;
+                *over -= length * image;
+            }
+            let left = excess(&rest, goals);
+            if left < best.0 {
+                best.0 = left;
+                best.1.clone_from(&solution);
+            }
+            if taken % PATIENCE == 0 {
+                if !best.0.is_finite() || best.0 > 0.5 * mark {
+                    break;
+                }
+                mark = best.0;
             }
         }
-        Ok(y)
+        Ok(best.1)
     }
 
-    // Applies the inverse of the factored matrix.
+    // The factored matrix without its lifts, in elimination order.
+    fn product(
+        &self,
+        form: &form::Form,
+        x: &[f64],
+        clock: &mut clock::DetClock,
+    ) -> Result<Vec<f64>, session::InvariantError> {
+        let count = kernel::ops(2 * form.by_column.nonzeros() + 4 * x.len());
+        kernel::Step::Pass.charge(clock, count);
+
+        self.matrix.product((&self.weights, self.shift), x)
+    }
+
+    // Applies the inverse of the factor, in elimination order.
     fn precondition(
         &self,
         rhs: &[f64],
         clock: &mut clock::DetClock,
     ) -> Result<Vec<f64>, session::InvariantError> {
-        let mut inner = self
-            .symbolic
-            .order()
-            .iter()
-            .map(|&row| kernel::at(rhs, row as usize, SITE))
-            .collect::<Result<Vec<f64>, _>>()?;
+        let mut inner = rhs.to_vec();
         self.factor.forward(&self.symbolic, &mut inner)?;
-        if self.border.width() > 0 {
-            self.border.correct(&self.factor, &mut inner)?;
-        }
         self.factor.backward(&self.symbolic, &mut inner)?;
-        let border = kernel::ops(self.border.width())
-            .saturating_mul(kernel::ops(inner.len()))
-            .saturating_mul(2);
+        let panels = self.symbolic.panels().len().saturating_sub(1);
         kernel::Step::Solve.charge(
             clock,
-            substitution(
-                self.symbolic.entries(),
-                self.symbolic.panels().len().saturating_sub(1),
-            )
-            .saturating_add(kernel::ops(inner.len()))
-            .saturating_add(border),
+            substitution(self.symbolic.entries(), panels).saturating_add(kernel::ops(inner.len())),
         );
-        self.symbolic
-            .position()
-            .iter()
-            .map(|&at| kernel::at(&inner, at as usize, SITE))
-            .collect()
+        Ok(inner)
     }
 
     fn residual(
@@ -423,6 +481,15 @@ impl Solver {
     }
 }
 
+// `A x + g`.
+fn lifted(form: &form::Form, x: &[f64], g: &[f64]) -> Result<Vec<f64>, session::InvariantError> {
+    let mut rows = problem::gather(&form.by_row, x)?;
+    for (entry, g) in rows.iter_mut().zip(g) {
+        *entry += g;
+    }
+    Ok(rows)
+}
+
 // Columns near a bound have huge right-hand sides, so their entries are measured one by one and
 // apart from the equations, whose accuracy decides whether the iterate stays primal feasible.
 fn relative((over_x, f): (&[f64], &[f64]), (over_y, g): (&[f64], &[f64])) -> f64 {
@@ -441,13 +508,16 @@ mod tests {
     use crate::barrier::{fixture, form, kernel, kkt, numeric, problem};
 
     fn planted(rows: usize, dense: usize) -> form::Form {
-        let program = fixture::Planted {
+        posed(fixture::Planted {
             rows,
             columns: 2 * rows,
             dense,
             seed: 11,
-        }
-        .program();
+        })
+    }
+
+    fn posed(planted: fixture::Planted) -> form::Form {
+        let program = planted.program();
         let problem = problem::Problem::read(&program.model, program.objective).unwrap();
 
         form::Form::new(&problem, form::Pose::Primal).unwrap()
@@ -480,39 +550,92 @@ mod tests {
         columns.max(rows)
     }
 
+    // From the dense columns alone up to every column there is, and with them the slack or free
+    // column that gave a row a pivot of its own.
     #[test]
-    fn refinement_removes_the_shifts_with_and_without_a_border() {
+    fn refinement_removes_the_shifts_whichever_columns_are_left_out() {
         for (rows, dense) in [(30, 0), (300, 0), (30, 3), (300, 3)] {
             let form = planted(rows, dense);
-            let dense_line = |column: u32| form.by_column.length(column).unwrap() > rows / 2;
-            let kept: Vec<bool> = (0..form.by_column.count())
-                .map(|column| !dense_line(column))
-                .collect();
-            for spread in [1, 3] {
-                for shift in [0.0, 1e-10, 1e-6] {
-                    let mut clock = fixture::clock();
-                    let diagonal = diagonal(&form, spread);
-                    let shifts = kkt::Shifts {
-                        primal: shift,
-                        dual: shift,
-                    };
-                    let mut solver = fixture::solver(&form, &kept, &mut clock);
-                    assert_eq!(solver.separated() > 0, dense > 0);
-                    assert_eq!(
-                        solver.refactor(&form, &diagonal, shifts, &mut clock),
-                        Ok(numeric::Ended::Factored)
-                    );
-                    let solution = solver
-                        .solve(&form, &form.cost, &form.rhs, &mut clock)
-                        .unwrap();
-                    let error = error(&form, &diagonal, &solution, &form.rhs);
+            for longest in [rows / 2, 2, 1, 0] {
+                let kept: Vec<bool> = (0..form.by_column.count())
+                    .map(|column| form.by_column.length(column).unwrap() <= longest)
+                    .collect();
+                let left_out = kept.iter().filter(|&&keep| !keep).count();
+                for spread in [1, 3] {
+                    for shift in [0.0, 1e-10, 1e-6] {
+                        let mut clock = fixture::clock();
+                        let diagonal = diagonal(&form, spread);
+                        let shifts = kkt::Shifts {
+                            primal: shift,
+                            dual: shift,
+                        };
+                        let mut solver = fixture::solver(&form, &kept, &mut clock);
+                        assert_eq!(solver.separated(&form), left_out);
+                        assert_eq!(
+                            solver.refactor(&diagonal, shifts, &mut clock),
+                            Ok(numeric::Ended::Factored)
+                        );
+                        let solution = solver
+                            .solve(&form, &form.cost, &form.rhs, &mut clock)
+                            .unwrap();
+                        let error = error(&form, &diagonal, &solution, &form.rhs);
 
-                    assert!(
-                        error < 1e-7 * (1.0 + kernel::largest(&solution.x)),
-                        "{rows} rows, {dense} dense, 1e±{spread}, shift {shift}: {error}"
-                    );
+                        assert!(
+                            error < 1e-7 * (1.0 + kernel::largest(&solution.x)),
+                            "{rows} rows, {left_out} left out, 1e±{spread}, shift {shift}: {error}"
+                        );
+                    }
                 }
             }
         }
+    }
+
+    // Without their slacks, most rows depend on the others, and nothing moves their residuals.
+    #[test]
+    fn conjugate_gradients_end_once_they_stop_gaining() {
+        let form = posed(fixture::Planted {
+            rows: 60,
+            columns: 20,
+            dense: 0,
+            seed: 11,
+        });
+        let count = form.by_column.count();
+        let diagonal: Vec<f64> = (0..count)
+            .map(|column| match form.by_column.length(column) {
+                Some(0 | 1) => 1e40,
+                _ => 1.0,
+            })
+            .collect();
+        let shifts = kkt::Shifts {
+            primal: 0.0,
+            dual: 0.0,
+        };
+        let kept = vec![true; diagonal.len()];
+        let mut solver = fixture::solver(&form, &kept, &mut fixture::clock());
+        solver
+            .refactor(&diagonal, shifts, &mut fixture::clock())
+            .unwrap();
+        let rhs: Vec<f64> = (0..60_i32).map(|row| f64::from(row % 7 - 3)).collect();
+        let run = |goal: f64| {
+            let mut clock = fixture::clock();
+            let solution = solver
+                .conjugate(&form, rhs.clone(), &[goal; 60], &mut clock)
+                .unwrap();
+            let spent = clock.spent_sub_ticks();
+            let image = solver.product(&form, &solution, &mut clock).unwrap();
+            let rest: Vec<f64> = rhs.iter().zip(&image).map(|(b, a)| b - a).collect();
+
+            (spent, kernel::largest(&rest))
+        };
+        let (once, first) = run(f64::INFINITY);
+        let (stalled, last) = run(1e-9);
+
+        assert!(solver.dependent() > 0);
+        assert!(stalled > once);
+        assert!(
+            stalled <= 3 * u64::from(kkt::PATIENCE) * once,
+            "{stalled} vs {once}"
+        );
+        assert!(last <= first, "{last} vs {first}");
     }
 }

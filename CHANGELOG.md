@@ -43,7 +43,11 @@ never internal refactors, threshold tuning, or private module reorganizations.
   subsequent solve). `RaceBudget::early` now defaults to `Some(EarlyStart::default())` for
   cost-forecasted barrier head starts on dense-column LPs (with `EarlyStart::column_nonzeros`
   replacing `EarlyStart::pace`). Basis refactorization peels column singletons directly into upper
-  storage before loading any remaining active submatrix.
+  storage before loading any remaining active submatrix. The interior-point method now keeps long
+  columns as vertices of a quasidefinite factorization instead of a dense Schur complement, and
+  cold races that run out of budget now report the better proved bound between the simplex and
+  interior-point arms while keeping the simplex arm advancing during the interior-point head
+  start.
 - **Exact LP/MIP session execution wiring (`milp-lp`, `milp-model`, `milp-search`):** Added
   `LpSession::set_execution`, `LpSession::race_report`, and `ExactLpSession::set_execution` with
   results independent of execution mode. Concurrent solves sharing one `ThreadPool` no longer

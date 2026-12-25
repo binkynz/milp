@@ -14,14 +14,13 @@ mod dense;
 pub(crate) mod fixture;
 mod form;
 mod graph;
-mod hsd;
+pub(crate) mod hsd;
 mod kernel;
 mod kkt;
 mod numeric;
 mod order;
 mod problem;
 mod scaling;
-mod schur;
 pub(crate) mod stepper;
 mod symbolic;
 #[cfg(test)]
@@ -46,7 +45,7 @@ pub struct BarrierPolicy {
     pub tolerance: f64,
     /// Which linear program to factor for.
     pub orientation: Orientation,
-    /// How long columns enter the normal equations.
+    /// Which columns enter the normal equations.
     pub dense_columns: DenseColumns,
 }
 
@@ -71,13 +70,14 @@ pub enum Orientation {
     Fixed(Pose),
 }
 
-/// Treatment of columns too long for sparse normal equations.
+/// Treatment of columns that would fill the normal equations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DenseColumns {
-    /// Separate them into a dense border where that lowers the estimated factor work.
+    /// Eliminate them along with the rows, each when the ordering has it, where that takes far
+    /// fewer edges than the cliques they make in the normal equations.
     #[default]
     Split,
-    /// Keep every column in the sparse factor.
+    /// Keep every column in the normal equations.
     Keep,
 }
 
@@ -157,7 +157,7 @@ pub struct BarrierStats {
     pub factor_entries: usize,
     /// Multiply-adds of one numeric factorization.
     pub factor_operations: u64,
-    /// Columns handled by the dense border.
+    /// Columns left out of the normal equations and eliminated along with the rows.
     pub dense_columns: usize,
     /// Rows the last factorization found dependent.
     pub dependent_rows: u32,

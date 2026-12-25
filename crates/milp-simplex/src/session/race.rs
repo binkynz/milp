@@ -4,19 +4,22 @@
 //! and on until it has spent what the analysis expects of the barrier. Then the barrier starts,
 //! catches up, and both arms advance to a shared horizon, one epoch at a time, each on a clock of
 //! its own. If the price of its pivots says that the simplex has much more than that ahead of it,
-//! the barrier starts at once, and the simplex waits until it is overdue or gives up.
+//! the barrier starts at once and gets as far ahead as it may take. While the barrier catches up or
+//! gets ahead, the simplex goes on at a fraction of its pace.
 //! The first arm to finish by the horizon wins, ties going to the simplex; a finish beyond the
 //! horizon waits until the horizon passes it, so the winner does not depend on the order or the
 //! threads the arms ran on.
 //!
 //! Nothing here reads what the caller has left to spend: a stop ends the race where it stands,
 //! and the next solve goes on from there while the session is unchanged. Whichever arm wins, the
-//! session itself certifies the outcome.
+//! session itself certifies the outcome, and a race stopped before that answers with the better
+//! of the exact bounds of both arms.
 //!
 //! # References
 //!
 //! - Robert E. Bixby (2002). Solving real-world linear programs: A decade and more of progress. Operations Research 50(1):3-15.
 
+mod dual;
 mod epoch;
 #[cfg(test)]
 mod tests;
@@ -135,7 +138,7 @@ enum Stage {
         plan: Option<Box<stepper::Plan>>,
     },
     // The barrier is priced and starts once the simplex has worked this much, to be that far ahead
-    // before the simplex goes on.
+    // before the simplex keeps up with it.
     Priced {
         analysed: Box<stepper::Analysed>,
         until: u64,
@@ -175,6 +178,8 @@ pub(super) struct Race {
     analysis: u64,
     // Where the simplex arm goes on from after a pause.
     simplex: driver::Continuation,
+    // The best bound of the barrier so far.
+    proved: Option<dual::Proved>,
     report: Report,
 }
 
@@ -224,6 +229,7 @@ impl Race {
                 pivots: session.stats.counters.pivots,
                 analysis: 0,
                 simplex: driver::Continuation::Fresh,
+                proved: None,
                 report: Report {
                     factor_operations: None,
                     simplex_sub_ticks: 0,
@@ -257,6 +263,9 @@ impl Race {
                 ended
             }
             Verdict::Alone => {
+                if !clock::CancelToken::any_cancelled(cancel) {
+                    self.vouch(session, frame.clock_mut())?;
+                }
                 return driver::SolveDriver::drive(session, rest, cancel, frame.clock_mut());
             }
             Verdict::Vertex(settled) => {
@@ -264,6 +273,7 @@ impl Race {
                 driver::Ended::Optimal
             }
             Verdict::Paused => {
+                self.vouch(session, frame.clock_mut())?;
                 self.simplex = std::mem::replace(
                     &mut session.history.continuation,
                     driver::Continuation::Continuing,
@@ -361,7 +371,10 @@ impl Race {
                             self.stage = heat;
                             return Ok(Verdict::Paused);
                         }
-                        epoch::Standing::Alone => return Ok(Verdict::Alone),
+                        epoch::Standing::Alone => {
+                            self.stage = heat;
+                            return Ok(Verdict::Alone);
+                        }
                         epoch::Standing::Simplex(ended, at) => {
                             if matches!(ended, driver::Ended::Cutoff(_))
                                 && let Some(cutoff) = rest.cutoff
@@ -379,6 +392,28 @@ impl Race {
                 }
             };
         }
+    }
+
+    // Has the session answer for the best multipliers of the barrier too. A caller that wants no
+    // bound of this solve may still ask the session for one.
+    fn vouch(
+        &mut self,
+        session: &mut session::Session,
+        clock: &mut clock::DetClock,
+    ) -> Result<(), session::InvariantError> {
+        let Stage::Racing(heat) = &self.stage else {
+            return Ok(());
+        };
+        let Some(best) = heat.best_dual() else {
+            return Ok(());
+        };
+        let proved = match self.proved {
+            Some(proved) if proved.covers(best) => proved,
+            _ => dual::Proved::of(best, session, clock)?,
+        };
+        proved.hold(session);
+        self.proved = Some(proved);
+        Ok(())
     }
 
     // Allocates the factor and sets both arms off. If the caller's stop comes first, the simplex

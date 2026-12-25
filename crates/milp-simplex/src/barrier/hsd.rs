@@ -74,6 +74,14 @@ pub(super) struct Finish {
     pub(super) earlier: form::Pair,
 }
 
+/// Row multipliers of an iterate that lean on no open side of a row or column, and the bound they
+/// promise.
+#[derive(Clone, Debug)]
+pub(crate) struct Dual {
+    pub(crate) multipliers: Vec<f64>,
+    pub(crate) bound: f64,
+}
+
 /// Stopping rules of a trajectory.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Limits<'a> {
@@ -88,6 +96,16 @@ struct Best {
     pair: form::Pair,
     earlier: form::Pair,
     score: f64,
+}
+
+// What the iterates met so far are worth to a caller that stops.
+#[derive(Clone, Debug)]
+struct Met {
+    best: Best,
+    // Primal of the last iterate within `STEERING`.
+    steering: Option<Vec<f64>>,
+    // Dual of the iterate with the best bound.
+    dual: Option<Dual>,
 }
 
 // What the current point says about going on.
@@ -145,9 +163,7 @@ pub(super) struct Trajectory {
     judged: Option<point::Residual>,
     shifts: kkt::Shifts,
     lifts: u32,
-    best: Best,
-    // Primal of the last iterate within `STEERING`.
-    steering: Option<Vec<f64>>,
+    met: Met,
     trail: Trail,
     iteration: u32,
 }
@@ -164,12 +180,15 @@ impl Trajectory {
             judged: None,
             shifts: SHIFTS,
             lifts: 0,
-            best: Best {
-                pair: first.clone(),
-                earlier: first.clone(),
-                score: f64::INFINITY,
+            met: Met {
+                best: Best {
+                    pair: first.clone(),
+                    earlier: first.clone(),
+                    score: f64::INFINITY,
+                },
+                steering: None,
+                dual: None,
             },
-            steering: None,
             trail: Trail {
                 far: first.clone(),
                 near: first,
@@ -185,20 +204,25 @@ impl Trajectory {
 
     /// Primal of the last iterate that nearly satisfied the rows, if any has.
     pub(super) fn steering(&self) -> Option<&[f64]> {
-        self.steering.as_deref()
+        self.met.steering.as_deref()
+    }
+
+    /// The multipliers with the best bound met so far.
+    pub(super) fn dual(&self) -> Option<&Dual> {
+        self.met.dual.as_ref()
     }
 
     /// The best pair met so far. Once the tolerance is met, whatever stops the trajectory leaves
     /// an optimal one.
     pub(super) fn finish(&self, end: End, tolerance: f64) -> Finish {
         Finish {
-            end: if self.best.score <= tolerance {
+            end: if self.met.best.score <= tolerance {
                 End::Optimal
             } else {
                 end
             },
-            pair: self.best.pair.clone(),
-            earlier: self.best.earlier.clone(),
+            pair: self.met.best.pair.clone(),
+            earlier: self.met.best.earlier.clone(),
         }
     }
 
@@ -217,7 +241,7 @@ impl Trajectory {
         } else {
             let residual = self.point.residual(form)?;
             self.trail.pass(form, &self.point, residual.product)?;
-            let judged = (&self.trail, &mut self.best, &mut self.steering);
+            let judged = (&self.trail, &mut self.met);
             match judge(problem, form, &self.point, limits.tolerance, judged)? {
                 Verdict::Continue => {}
                 Verdict::Stop(end) => return Ok(finish(self, end)),
@@ -229,7 +253,7 @@ impl Trajectory {
                     }));
                 }
             }
-            kernel::Step::Pass.charge(clock, kernel::ops(8 * form.by_column.nonzeros()));
+            kernel::Step::Pass.charge(clock, kernel::ops(9 * form.by_column.nonzeros()));
             residual
         };
         if self.iteration == limits.iterations {
@@ -284,7 +308,7 @@ fn judge(
     form: &form::Form,
     point: &point::Point,
     tolerance: f64,
-    (trail, best, steering): (&Trail, &mut Best, &mut Option<Vec<f64>>),
+    (trail, met): (&Trail, &mut Met),
 ) -> Result<Verdict, session::InvariantError> {
     let mut pair = form.recover(point.primal(), &point.y, point.tau)?;
     if !pair.x.iter().all(|v| v.is_finite()) || !pair.y.iter().all(|v| v.is_finite()) {
@@ -299,17 +323,31 @@ fn judge(
         return Ok(Verdict::Stop(End::Numerical));
     }
     if quality.primal < STEERING {
-        *steering = Some(pair.x.clone());
+        met.steering = Some(pair.x.clone());
     }
-    let before = best.score;
+    if met
+        .dual
+        .as_ref()
+        .is_none_or(|dual| quality.bound > dual.bound)
+    {
+        let mut multipliers = pair.y.clone();
+        let promised = problem.promise(&mut multipliers)?;
+        if let Some(bound) = promised
+            && bound.is_finite()
+            && met.dual.as_ref().is_none_or(|dual| bound > dual.bound)
+        {
+            met.dual = Some(Dual { multipliers, bound });
+        }
+    }
+    let before = met.best.score;
     if score < before {
-        *best = Best {
+        met.best = Best {
             pair,
             earlier: trail.far.clone(),
             score,
         };
     }
-    if best.score <= tolerance {
+    if met.best.score <= tolerance {
         let done = score <= SURPLUS * tolerance;
         let stuck = before <= tolerance && score > WORTHWHILE * before;
         return Ok(if done || stuck {
@@ -350,7 +388,7 @@ fn advance(
     if !residual.product.is_finite() || residual.product < 0.0 {
         return Ok(Step::Failed);
     }
-    match solver.refactor(form, &point.diagonal(), shifts, clock)? {
+    match solver.refactor(&point.diagonal(), shifts, clock)? {
         numeric::Ended::Factored => {}
         numeric::Ended::Overflow => return Ok(Step::Failed),
         numeric::Ended::Expired => return Ok(Step::Expired),

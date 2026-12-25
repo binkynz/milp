@@ -7,6 +7,10 @@
 //! Vertices left with no external neighbour are eliminated with the pivot, and an element whose
 //! vertices all lie in the new one is absorbed into it.
 //!
+//! The neighbours an element covers leave a vertex's own list, but reading a long list anew for
+//! every pivot next to it would take quadratic time. It is only read again once a good part of it
+//! may be covered, and until then the vertex counts as adjacent to all that was left.
+//!
 //! The ordering can stop between pivots and go on later. What it has eliminated, and the clique
 //! the last pivot left behind, bound the work of the factor from below all along, so a caller can
 //! give up on heavy fill long before it is all there.
@@ -27,6 +31,8 @@ use crate::session;
 const SITE: &&str = &"barrier::order";
 // Queue entries per vertex kept before outdated ones are cleared out.
 const SLACK: usize = 4;
+// Share of a list that may be covered, as a divisor, before it is read again.
+const COVERED: u32 = 8;
 
 /// An elimination order in the making.
 #[derive(Clone, Debug)]
@@ -132,9 +138,20 @@ struct Quotient {
     size: Vec<u32>,
     degree: Vec<u32>,
     merged: Vec<Vec<u32>>,
+    listed: Vec<Listed>,
     queue: Queue,
     marks: Marks,
     work: Work,
+}
+
+/// What the list of plain neighbours of a vertex came to when it was last read.
+#[derive(Clone, Debug, Default)]
+struct Listed {
+    size: u32,
+    key: u64,
+    // The elements the vertex has joined since, and the most of `size` they can have covered.
+    joined: Vec<u32>,
+    covered: u32,
 }
 
 /// Live vertices by score. An entry is outdated once its vertex has another score or is gone.
@@ -149,6 +166,8 @@ struct Queue {
 struct Marks {
     vertex: Vec<u64>,
     element: Vec<u64>,
+    // The last vertex, counted from one, whose list was read with the slot in an element it joined.
+    covered: Vec<u32>,
     // Size of an element outside the pivot's vertices, valid while its mark is current.
     outside: Vec<u32>,
     stamp: u64,
@@ -178,11 +197,17 @@ impl Quotient {
         let mut vertices = Vec::with_capacity(count);
         let mut degree = Vec::with_capacity(count);
         let mut score = Vec::with_capacity(count);
+        let mut listed = Vec::with_capacity(count);
         for vertex in 0..graph.vertices() {
             let line = graph.neighbours(vertex)?.to_vec();
             let length = kernel::narrow(line.len(), SITE)?;
             degree.push(length);
             score.push(self::score(length, 0, 1));
+            listed.push(Listed {
+                size: length,
+                key: line.iter().map(|&other| u64::from(other)).sum(),
+                ..Listed::default()
+            });
             vertices.push(line);
         }
 
@@ -194,6 +219,7 @@ impl Quotient {
             size: vec![1; count],
             degree,
             merged: vec![Vec::new(); count],
+            listed,
             queue: Queue {
                 entries: score.iter().copied().zip(0..).map(cmp::Reverse).collect(),
                 score,
@@ -201,6 +227,7 @@ impl Quotient {
             marks: Marks {
                 vertex: vec![0; count],
                 element: vec![0; count],
+                covered: vec![0; count],
                 outside: vec![0; count],
                 stamp: 0,
             },
@@ -234,9 +261,10 @@ impl Quotient {
         let mut gone = kernel::at(&self.size, pivot as usize, SITE)?;
         *kernel::at_mut(&mut self.size, pivot as usize, SITE)? = 0;
 
+        let covered = gone.saturating_add(self.total_size(&members)?);
         let mut keys = Vec::with_capacity(members.len());
         for &vertex in &members {
-            match self.refresh(pivot, vertex)? {
+            match self.refresh(pivot, vertex, covered)? {
                 Some(key) => keys.push((key, vertex)),
                 None => {
                     gone += kernel::at(&self.size, vertex as usize, SITE)?;
@@ -338,9 +366,15 @@ impl Quotient {
         Ok(())
     }
 
-    // Prunes the lists of `vertex` against the new element and stores its degree outside that
-    // element. Returns its twin-detection key, or `None` when nothing outside is left.
-    fn refresh(&mut self, pivot: u32, vertex: u32) -> Result<Option<u64>, session::InvariantError> {
+    // Prunes the lists of `vertex` against the new element, which covers `covered` vertices with
+    // its pivot, and stores its degree outside that element. Returns its twin-detection key, or
+    // `None` when nothing outside is left.
+    fn refresh(
+        &mut self,
+        pivot: u32,
+        vertex: u32,
+        covered: u32,
+    ) -> Result<Option<u64>, session::InvariantError> {
         let slot = vertex as usize;
         let mut external = 0_u32;
         let mut key = u64::from(pivot);
@@ -369,23 +403,19 @@ impl Quotient {
         elements.push(pivot);
         *kernel::at_mut(&mut self.elements, slot, SITE)? = elements;
 
-        let mut vertices = std::mem::take(kernel::at_mut(&mut self.vertices, slot, SITE)?);
-        self.work.read += kernel::ops(vertices.len());
-        let mut live = 0;
-        for index in 0..vertices.len() {
-            let other = kernel::at(&vertices, index, SITE)?;
-            let size = kernel::at(&self.size, other as usize, SITE)?;
-            let inside = kernel::at(&self.marks.vertex, other as usize, SITE)? == self.marks.stamp;
-            if size == 0 || inside {
-                continue;
-            }
-            external = external.saturating_add(size);
-            key = key.wrapping_add(u64::from(other));
-            *kernel::at_mut(&mut vertices, live, SITE)? = other;
-            live += 1;
+        let listed = kernel::at_mut(&mut self.listed, slot, SITE)?;
+        listed.covered = listed.covered.saturating_add(covered);
+        if listed.covered > listed.size / COVERED {
+            self.prune(vertex)?;
+        } else {
+            listed.joined.push(pivot);
         }
-        vertices.truncate(live);
-        *kernel::at_mut(&mut self.vertices, slot, SITE)? = vertices;
+        let listed = self
+            .listed
+            .get(slot)
+            .ok_or(session::InvariantError { at: SITE })?;
+        external = external.saturating_add(listed.size);
+        key = key.wrapping_add(listed.key);
 
         if external == 0 {
             return Ok(None);
@@ -394,6 +424,45 @@ impl Quotient {
         let degree = kernel::at_mut(&mut self.degree, slot, SITE)?;
         *degree = external.min(*degree);
         Ok(Some(key))
+    }
+
+    // Takes the vertices that are gone, marked as covered, or in an element that `vertex` has joined
+    // since off its list of plain neighbours.
+    fn prune(&mut self, vertex: u32) -> Result<(), session::InvariantError> {
+        let slot = vertex as usize;
+        let joined = std::mem::take(kernel::at_mut(&mut self.listed, slot, SITE)?).joined;
+        for element in joined {
+            let members = self
+                .members
+                .get(element as usize)
+                .ok_or(session::InvariantError { at: SITE })?;
+            self.work.read += kernel::ops(members.len());
+            for &member in members {
+                *kernel::at_mut(&mut self.marks.covered, member as usize, SITE)? = vertex + 1;
+            }
+        }
+        let mut listed = Listed::default();
+        let mut vertices = std::mem::take(kernel::at_mut(&mut self.vertices, slot, SITE)?);
+        self.work.read += kernel::ops(vertices.len());
+        let mut live = 0;
+        for index in 0..vertices.len() {
+            let other = kernel::at(&vertices, index, SITE)?;
+            let size = kernel::at(&self.size, other as usize, SITE)?;
+            if size == 0
+                || kernel::at(&self.marks.vertex, other as usize, SITE)? == self.marks.stamp
+                || kernel::at(&self.marks.covered, other as usize, SITE)? == vertex + 1
+            {
+                continue;
+            }
+            listed.size = listed.size.saturating_add(size);
+            listed.key = listed.key.wrapping_add(u64::from(other));
+            *kernel::at_mut(&mut vertices, live, SITE)? = other;
+            live += 1;
+        }
+        vertices.truncate(live);
+        *kernel::at_mut(&mut self.vertices, slot, SITE)? = vertices;
+        *kernel::at_mut(&mut self.listed, slot, SITE)? = listed;
+        Ok(())
     }
 
     // Merges vertices with equal keys whose lists agree; the lowest vertex stands for the rest.
@@ -570,6 +639,23 @@ mod tests {
 
             assert!(4 * ordered < 3 * natural, "{side}: {ordered} vs {natural}");
         }
+    }
+
+    // Every leaf joins the same hubs, so reading the hubs' lists for each would take quadratic time.
+    #[test]
+    fn long_lists_are_not_read_again_for_every_pivot() {
+        const HUBS: u32 = 8;
+        let read = |leaves: u32| {
+            let edges: Vec<(u32, u32)> = (0..leaves)
+                .flat_map(|leaf| (0..HUBS).map(move |hub| (hub, HUBS + leaf)))
+                .collect();
+            let graph = graph(HUBS + leaves, &edges);
+            let mut clock = clock();
+            fixture::order(&graph, &mut clock);
+            clock.spent_sub_ticks()
+        };
+
+        assert!(read(4_000) < 5 * read(1_000));
     }
 
     #[test]

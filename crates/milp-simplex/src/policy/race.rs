@@ -44,9 +44,9 @@ pub struct RaceBudget {
 /// A start of the barrier on the forecast that the simplex has a long way to go.
 ///
 /// The forecast multiplies what a pivot has taken so far by the pivots a solve may make. The
-/// simplex then waits until the barrier has worked as long as [`RaceBudget::steps`] expects of it
-/// or has given up, and works beside it from there, so a wrong forecast costs at most a fixed
-/// multiple of one barrier step.
+/// simplex then goes on at a fraction of the barrier's pace until the barrier has worked as long as
+/// [`RaceBudget::steps`] expects of it or has given up, and keeps up with it from there, so a wrong
+/// forecast costs at most a fixed multiple of one barrier step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EarlyStart {
     /// Mean nonzeros per column from which on the forecast counts in full; `0` counts as `1`. The
