@@ -1294,6 +1294,209 @@ pub fn verify_anytime_contract_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> 
     }
     verify_anytime_outcome(&built, &cancel_out, false)?;
 
+    const OBS_CAP_WU: u64 = 64;
+    let opts_64 =
+        options::Options::new().with_limits(options::Limits::work(options::work_units!(64)));
+    let opts_128 =
+        options::Options::new().with_limits(options::Limits::work(options::work_units!(128)));
+    let (out_64, ev_64) = record_progress_trace(&built, &opts_64)?;
+    let (out_128, ev_128) = record_progress_trace(&built, &opts_128)?;
+    verify_anytime_outcome(&built, &out_64, false)?;
+    verify_anytime_outcome(&built, &out_128, false)?;
+    if !is_work_limit_stop(&out_64) && out_64.stats().work_units < OBS_CAP_WU {
+        if ev_64 != ev_128 {
+            return Err(FuzzFailure::Anytime(format!(
+                "settled strictly below work_units!({OBS_CAP_WU}) but traces differed: \
+                 ev64={ev_64:?} ev128={ev_128:?}"
+            )));
+        }
+    } else {
+        let pre_64 = prefix_before_work_cap(&ev_64, OBS_CAP_WU);
+        if !ev_128.starts_with(pre_64) {
+            return Err(FuzzFailure::Anytime(format!(
+                "observer events at work_units!(128) did not extend pre-{OBS_CAP_WU} prefix: \
+                 pre64={pre_64:?} ev128={ev_128:?}"
+            )));
+        }
+    }
+
+    let mix = spec
+        .offset
+        .unsigned_abs()
+        .wrapping_add(
+            u64::try_from(spec.columns.len())
+                .unwrap_or(0)
+                .wrapping_mul(17),
+        )
+        .wrapping_add(
+            u64::try_from(spec.rows.len())
+                .unwrap_or(0)
+                .wrapping_mul(31),
+        )
+        .wrapping_add(
+            spec.objectives
+                .first()
+                .and_then(|o| o.first())
+                .map_or(0, |v| v.unsigned_abs()),
+        );
+    let half = i64::try_from(mix % 16_255).unwrap_or(0);
+    let p = 257_i64 + 2_i64 * half;
+    verify_unrepresentable_hold_spec(p)?;
+
+    Ok(())
+}
+
+fn record_progress_trace(
+    built: &model::BuiltModel,
+    opts: &options::Options,
+) -> Result<(outcome::Outcome, Vec<outcome::ProgressEvent>), FuzzFailure> {
+    let mut events = Vec::new();
+    let mut obs = outcome::FnObserver::new(|ev: &outcome::ProgressEvent| events.push(ev.clone()));
+    let out = built
+        .solve_with(opts, &[], None, Some(&mut obs))
+        .map_err(|e| FuzzFailure::Anytime(format!("observed solve failed: {e}")))?;
+    Ok((out, events))
+}
+
+fn is_work_limit_stop(out: &outcome::Outcome) -> bool {
+    matches!(
+        out,
+        outcome::Outcome::Feasible(f) if f.reason() == outcome::StopReason::WorkLimit
+    ) || matches!(
+        out,
+        outcome::Outcome::Unknown(u) if u.reason() == outcome::StopReason::WorkLimit
+    )
+}
+
+/// Returns the maximal prefix strictly before `LevelSettled` or the first timed event whose
+/// `work_units` reached `cap_wu` (an epoch crossing `cap_wu` reflects the truncated frame length).
+fn prefix_before_work_cap(
+    events: &[outcome::ProgressEvent],
+    cap_wu: u64,
+) -> &[outcome::ProgressEvent] {
+    let end = events
+        .iter()
+        .position(|ev| match ev {
+            outcome::ProgressEvent::LevelSettled { .. } => true,
+            outcome::ProgressEvent::EpochCommitted { work_units, .. }
+            | outcome::ProgressEvent::IncumbentAccepted { work_units, .. }
+            | outcome::ProgressEvent::DualBoundImproved { work_units, .. } => {
+                *work_units >= cap_wu
+            }
+            outcome::ProgressEvent::StageEntered { .. } | _ => false,
+        })
+        .unwrap_or(events.len());
+    events.get(..end).unwrap_or(events)
+}
+
+/// Builds a 2-level mixed-integer [`oracle::SmallMilp`] whose exact level-0 hold cannot be
+/// represented within `domain::COEFFICIENT_LIMIT` (`coeff = 1 << 40`).
+///
+/// `p` must be odd (in practice `2^8 < p < 2^16`): row coefficients `p` and `p + 2` are then
+/// coprime odd integers, `p` does not divide `2^41`, and `p + 2` does not divide `p`. This
+/// prevents rational cancellation (such as Fermat divisor `257 | 2^40 + 1`) so the exact hold
+/// denominator is always `p * (p + 2) > 2^16` with `gcd = 1`.
+#[must_use]
+pub fn unrepresentable_hold_small_milp(p: i64) -> oracle::SmallMilp {
+    const HIGH_COEFF: i64 = 1_i64 << 40;
+    oracle::SmallMilp {
+        name: format!("fuzz_unrepresentable_hold_{p}"),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: core_column::Integrality::Continuous,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: core_column::Integrality::Continuous,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: core_column::Integrality::Integer,
+            },
+        ],
+        rows: vec![
+            oracle::RowSpec {
+                terms: vec![(0, p)],
+                range: domain::Range::AtLeast(1),
+            },
+            oracle::RowSpec {
+                terms: vec![(1, p + 2)],
+                range: domain::Range::AtLeast(1),
+            },
+        ],
+        indicators: Vec::new(),
+        cardinalities: Vec::new(),
+        objectives: vec![
+            oracle::ObjectiveSpec {
+                sense: model::Sense::Minimize,
+                terms: vec![(0, HIGH_COEFF), (1, 1)],
+                offset: 0,
+                hold: oracle::HoldSpec::Exact,
+            },
+            oracle::ObjectiveSpec {
+                sense: model::Sense::Minimize,
+                terms: vec![(2, 1)],
+                offset: 0,
+                hold: oracle::HoldSpec::Exact,
+            },
+        ],
+        ties: Vec::new(),
+    }
+}
+
+/// Verifies that an unrepresentable exact hold stops cleanly with `Outcome::Feasible` and
+/// `StopReason::Aborted` under both default and `DropHold` policies.
+pub fn verify_unrepresentable_hold_spec(p: i64) -> Result<(), FuzzFailure> {
+    let small = unrepresentable_hold_small_milp(p);
+    let built = small
+        .to_built_model()
+        .map_err(|e| FuzzFailure::Anytime(format!("unrepresentable hold build error: {e}")))?;
+
+    for (label, opts, drop_hold_active) in [
+        ("default", options::Options::new(), false),
+        (
+            "drop_hold",
+            options::Options::new().with_unsettled(options::UnsettledPolicy::DropHold),
+            true,
+        ),
+    ] {
+        let out = built.solve(&opts).map_err(|e| {
+            FuzzFailure::Anytime(format!("unrepresentable hold ({label}) failed: {e}"))
+        })?;
+        verify_anytime_outcome(&built, &out, drop_hold_active)?;
+        let Some(feas) = out.as_feasible() else {
+            return Err(FuzzFailure::Anytime(format!(
+                "unrepresentable hold (p={p}, {label}) did not stop as Outcome::Feasible: {out:?}"
+            )));
+        };
+        if feas.reason() != outcome::StopReason::Aborted {
+            return Err(FuzzFailure::Anytime(format!(
+                "unrepresentable hold (p={p}, {label}) expected StopReason::Aborted, got {:?}",
+                feas.reason()
+            )));
+        }
+        if feas.levels().len() != 1 {
+            return Err(FuzzFailure::Anytime(format!(
+                "unrepresentable hold (p={p}, {label}) expected 1 settled level, got {}",
+                feas.levels().len()
+            )));
+        }
+        let Some(first) = feas.levels().first() else {
+            return Err(FuzzFailure::Anytime(
+                "unrepresentable hold missing level 0 summary".to_owned(),
+            ));
+        };
+        if first.status != outcome::LevelStatus::Optimal || first.hold != outcome::LevelHold::None {
+            return Err(FuzzFailure::Anytime(format!(
+                "unrepresentable hold (p={p}, {label}) unexpected level 0 summary: {first:?}"
+            )));
+        }
+    }
+
     Ok(())
 }
 
@@ -1589,5 +1792,73 @@ mod tests {
             objectives: vec![vec![5, 7, 4]],
         };
         assert_eq!(super::verify_cut_spec(&spec), Ok(()));
+    }
+
+    #[test]
+    fn anytime_contract_checks_observer_prefix_and_unrepresentable_holds() {
+        for (name, spec) in super::curated_v3_milp_seeds() {
+            assert_eq!(
+                super::verify_anytime_contract_spec(&spec),
+                Ok(()),
+                "curated seed {name}"
+            );
+        }
+
+        let mut rng = crate::SplitMix64::new(0xA171_0E00_5EED_0001);
+        let mut non_empty_prefixes = 0_usize;
+        let mut full_settled_eq = 0_usize;
+        let opts_64 = super::options::Options::new()
+            .with_limits(super::options::Limits::work(super::options::work_units!(64)));
+        let opts_128 = super::options::Options::new()
+            .with_limits(super::options::Limits::work(super::options::work_units!(128)));
+        for case in 0..128 {
+            let mut bytes = vec![0_u8; rng.range_usize(16, 256)];
+            rng.fill_bytes(&mut bytes);
+            let Some(spec) = super::FuzzMilp::decode(&bytes) else {
+                continue;
+            };
+            assert_eq!(
+                super::verify_anytime_contract_spec(&spec),
+                Ok(()),
+                "random case {case}: {spec:?}"
+            );
+            let small = spec.to_small_milp("fuzz_prefix_cov", false);
+            if small
+                .integer_cardinality()
+                .is_none_or(|c| c > super::MAX_MILP_CARDINALITY)
+            {
+                continue;
+            }
+            let Ok(built) = small.to_built_model() else {
+                continue;
+            };
+            let (out_64, ev_64) = super::record_progress_trace(&built, &opts_64).unwrap();
+            let (_, ev_128) = super::record_progress_trace(&built, &opts_128).unwrap();
+            if !super::is_work_limit_stop(&out_64) && out_64.stats().work_units < 64 {
+                assert_eq!(ev_64, ev_128);
+                full_settled_eq += 1;
+            }
+            let pre_64 = super::prefix_before_work_cap(&ev_64, 64);
+            if !pre_64.is_empty() {
+                assert!(ev_128.starts_with(pre_64));
+                non_empty_prefixes += 1;
+            }
+        }
+        assert!(
+            non_empty_prefixes > 0,
+            "expected at least one non-empty observer prefix under work_units!(64)"
+        );
+        assert!(
+            full_settled_eq > 0,
+            "expected at least one case settled strictly below work_units!(64)"
+        );
+
+        for p in [257_i64, 509, 1_021, 8_191, 32_749, 65_521] {
+            assert_eq!(
+                super::verify_unrepresentable_hold_spec(p),
+                Ok(()),
+                "unrepresentable hold p={p}"
+            );
+        }
     }
 }

@@ -399,6 +399,7 @@ impl Bridge<'_> {
             .map_err(|e| e.to_string())?;
         let work = clk.spent_sub_ticks();
         self.check(&outcome, request.cutoff)?;
+        self.check_steering(lp, &outcome)?;
         if outcome.is_budget_pause() {
             seen.bridge_stops += 1;
             let known = matches!(self.truth, Truth::Optimal(_));
@@ -415,6 +416,44 @@ impl Bridge<'_> {
             }
         }
         Ok((outcome, work))
+    }
+
+    /// Checks `steering_primal_iterate()` length/finiteness and no-displacement on `Optimal`.
+    ///
+    /// Default solo-simplex bridge policies do not activate the paused barrier interior branch on
+    /// small 6x6 fuzz LPs, so this exercises length/finiteness and verifies an `Optimal` solve
+    /// never returns a missing or displaced steering hint.
+    fn check_steering(&self, lp: &session::LpSession, outcome: &session::LpOutcome) -> Check {
+        let hint = lp.steering_primal_iterate();
+        let expected_len = lp.lowered().col_map.len();
+        if let Some(ref values) = hint {
+            if values.len() != expected_len {
+                return Err(format!(
+                    "steering_primal_iterate len {} != col_map len {expected_len}",
+                    values.len()
+                ));
+            }
+            if !values.iter().all(|v| v.is_finite()) {
+                return Err(format!(
+                    "steering_primal_iterate contained non-finite value: {values:?}"
+                ));
+            }
+        }
+        if matches!(outcome, session::LpOutcome::Optimal { .. }) {
+            let primal = lp.primal_iterate();
+            if primal.is_some() && hint.is_none() {
+                return Err(
+                    "steering_primal_iterate returned None on Optimal with primal iterate"
+                        .to_owned(),
+                );
+            }
+            if hint != primal {
+                return Err(format!(
+                    "steering_primal_iterate {hint:?} != primal_iterate {primal:?} on Optimal"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn check(&self, outcome: &session::LpOutcome, cutoff: Option<i64>) -> Check {

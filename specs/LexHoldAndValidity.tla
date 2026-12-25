@@ -12,7 +12,9 @@
  * - ONE persistent original-space LexWorkingClone across all levels: holds
  *   c_k^T x <= z_k* + slack (Exact, Relative, Drop) are appended in-place
  *   onto the clone without tearing down carried incumbents, MIP starts, or
- *   warm basis/crossover snapshots.
+ *   warm basis/crossover snapshots. When exact hold lowering fails with
+ *   Unrepresentable, the walk stops terminally on level k without advancing to
+ *   k + 1 and preserves the carried incumbent.
  * - Sum and Max component combinations (including Taking vs Idle participation).
  * - Filtering of CutPool, Structure, ConflictClauseStore, derived
  *   IndicatorConstraints (while preserving native AllLevels/Global model
@@ -28,7 +30,8 @@
  *   outside node subtree n across CutPool, Structure, ConflictClauseStore,
  *   IndicatorConstraints, and BasisSnapshot.
  * - HoldSoundness & HoldBoundsConserved: Exact/Relative holds match settled
- *   values + slack, carried incumbents satisfy active holds in-place on
+ *   values + slack, Unrepresentable stops terminally at level h with no later
+ *   level entered/settled, carried incumbents satisfy active holds in-place on
  *   LexWorkingClone, and native model indicators remain unconditionally active.
  * - ValidityLatticeMonotone: joining any two validities yields exact meet
  *   or fails closed, never widening to AllLevels or Global.
@@ -146,6 +149,7 @@ ActiveReachHoldsAt(r, j, holds) ==
             /\ \A h \in 0..r.level :
                 /\ holds[h].kind \in {"Exact", "Relative"}
                 /\ holds[h].kind /= "Drop"
+                /\ holds[h].kind /= "Unrepresentable"
 
 RegionHoldsAt(g, n) ==
     CASE g.kind = "Global" -> TRUE
@@ -272,7 +276,7 @@ NoneHold == [
 ]
 
 HoldRecordType == [
-    kind   : {"None", "Exact", "Relative", "Drop"},
+    kind   : {"None", "Exact", "Relative", "Drop", "Unrepresentable"},
     limits : [Components -> 0..HoldLimitMax]
 ]
 
@@ -447,7 +451,8 @@ DropHold(h) ==
     /\ h < currentLevel
     /\ installedHold[h].kind \in {"Exact", "Relative"}
     /\ LET newHolds == [k \in Levels |->
-                            IF k >= h /\ k < currentLevel /\ installedHold[k].kind /= "None"
+                            IF k >= h /\ k < currentLevel
+                               /\ installedHold[k].kind \notin {"None", "Unrepresentable"}
                             THEN [kind |-> "Drop", limits |-> [c \in Components |-> 0]]
                             ELSE installedHold[k]]
        IN /\ installedHold'    = newHolds
@@ -644,6 +649,41 @@ HandoffCrossoverSnapshot ==
                    savedBasis, activeBasis, savedCrossover, lastJoinOk>>
 
 (*
+ * Fail-closed terminal stop when lowering the exact hold for settled level k
+ * produces HoldStatus::Unrepresentable (exceeding core coefficient or side
+ * limits). Mirrors levels.rs:415-423: records Unrepresentable on level k,
+ * does NOT advance to level k + 1, leaves all later levels Open/None, and
+ * preserves the carried incumbent via parent reassembly (solveCancelled' = TRUE).
+ *)
+StopOnUnrepresentableHold ==
+    /\ ~solveCancelled
+    /\ currentLevel < MaxLevel
+    /\ LET k == currentLevel
+           st == levelStatus[k]
+           comb == levelCombine[k]
+           vals == compVal[k]
+           part == levelParticipation[k]
+           canExact ==
+                /\ st = "Optimal"
+                /\ IF comb = "Max"
+                   THEN (IF HasAnyTaking(part)
+                         THEN AllTakingValuesPresent(vals, part)
+                         ELSE AllValuesPresent(vals))
+                   ELSE AllValuesPresent(vals)
+       IN /\ canExact
+          /\ installedHold'        = [installedHold EXCEPT ![k] =
+                                        [kind |-> "Unrepresentable",
+                                         limits |-> [c \in Components |-> 0]]]
+          /\ solveCancelled'       = TRUE
+          /\ reassembledIncumbent' = hasCarriedIncumbent
+    /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
+                   levelStatus, compVal, hasCarriedIncumbent, globalCuts,
+                   activeCuts, globalStructure, activeStructure, globalClauses,
+                   activeClauses, globalIndicators, activeIndicators,
+                   savedBasis, activeBasis, savedCrossover, activeCrossover,
+                   lastJoinOk>>
+
+(*
  * Asynchronous cancellation triggers fail-closed parent incumbent reassembly
  * without propagating the fired cancel token into reassembly.
  *)
@@ -665,6 +705,7 @@ DoneStutter ==
 Next ==
     \/ (\E k \in Levels : SettleLevelOptimal(k) \/ FindFeasibleLevel(k))
     \/ (\E mode \in {"Exact", "Relative", "Drop"} : AdvanceLevel(mode))
+    \/ StopOnUnrepresentableHold
     \/ (\E h \in Levels : DropHold(h))
     \/ (\E n \in Nodes : SwitchNode(n))
     \/ AddValidCut
@@ -690,7 +731,8 @@ CheckNoLeak(v) ==
             /\ currentLevel > v.reach.level
             /\ \A h \in 0..v.reach.level :
                 /\ installedHold[h].kind /= "Drop"
-                /\ installedHold[h].kind /= "None")
+                /\ installedHold[h].kind /= "None"
+                /\ installedHold[h].kind /= "Unrepresentable")
     /\ (v.region.kind = "Local" => IsAncestor(v.region.node, currentNode))
 
 NoStaleCutLeakage ==
@@ -702,7 +744,8 @@ NoStaleCutLeakage ==
 
 (*
  * HoldSoundness: Exact/Relative holds come only from settled levels and
- * satisfy Max/Sum combination rules.
+ * satisfy Max/Sum combination rules; Unrepresentable is strictly terminal at
+ * level h with no downstream level entered or settled.
  *)
 HoldSoundness ==
     \A h \in Levels :
@@ -718,6 +761,12 @@ HoldSoundness ==
                 /\ AllValuesPresent(vals)
                 /\ LET exact == ExactLimitsForLevel(comb, vals, part)
                    IN \A c \in Components : hr.limits[c] >= exact[c])
+           /\ (hr.kind = "Unrepresentable" =>
+                /\ levelStatus[h] = "Optimal"
+                /\ solveCancelled
+                /\ h = currentLevel
+                /\ \A j \in Levels : j > h => levelStatus[j] = "Open"
+                /\ \A j \in Levels : j > h => installedHold[j].kind = "None")
            /\ (hr.kind \in {"Exact", "Relative"} => h < currentLevel)
 
 (*
@@ -726,6 +775,7 @@ HoldSoundness ==
  *   incumbent's feasibility on all participating components.
  * - Entering a level after an Exact/Relative hold preserves a live carried
  *   incumbent (enabling BeforeLpGate skip on level k + 1).
+ * - Stopping on an Unrepresentable hold keeps the carried incumbent intact.
  * - Native AllLevels/Global IndicatorConstraints remain active everywhere.
  * - Multi-parent cancellation never drops a settled carried incumbent.
  *)
@@ -737,6 +787,12 @@ HoldBoundsConserved ==
             /\ \A c \in Components :
                 ComponentCheckedForHold(levelCombine[h], levelParticipation[h], c) =>
                     compVal[h][c] <= installedHold[h].limits[c]
+    /\ \A h \in Levels :
+        installedHold[h].kind = "Unrepresentable" =>
+            /\ solveCancelled
+            /\ hasCarriedIncumbent
+            /\ reassembledIncumbent
+            /\ currentLevel = h
     /\ (solveCancelled /\ hasCarriedIncumbent) => reassembledIncumbent
 
 (*
