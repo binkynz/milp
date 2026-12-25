@@ -118,6 +118,8 @@ pub(crate) fn maybe_run_polish(
 
     let pool = heur_pool::CandidatePool::new(4);
     let mut frame = clk.push_bounded_frame_sub_ticks(base_budget, global_rem);
+    let sub_solver =
+        crate::sub_solve::SUB_SOLVER.with_ablation(call.heur_scheduler.ablation_overrides());
     let polish_res = polish::run_polish(
         &call.ctx.problems.kernel_model,
         polish::PolishRequest {
@@ -130,7 +132,7 @@ pub(crate) fn maybe_run_polish(
                 ..polish::PolishConfig::default()
             },
             sub_presolver: None,
-            sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
+            sub_solver: Some(&sub_solver),
         },
         call.cancel,
         frame.clock_mut(),
@@ -219,4 +221,106 @@ pub(crate) fn maybe_run_polish(
     }
 
     Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::{clock, problem};
+    use milp_exact::number;
+    use milp_heur::{self as heur, scheduler};
+    use milp_model::kernel::metrics;
+    use milp_model::{ablation, policy};
+
+    use crate as search;
+    use crate::branch::state;
+
+    fn build_polish_knapsack(n: usize) -> (Arc<state::LevelContext>, search::IncumbentRecord) {
+        let mut b = problem::builder::Builder::new();
+        let mut xs = Vec::with_capacity(n);
+        let mut row1 = Vec::with_capacity(n);
+        let mut row2 = Vec::with_capacity(n);
+        let mut obj = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = b.add_binary().expect("x");
+            xs.push(x);
+            let w1 = i64::try_from((i % 7) + 2).expect("w1");
+            let w2 = i64::try_from(((i * 3) % 5) + 1).expect("w2");
+            let c = -i64::try_from(((i * 5) % 11) + 3).expect("c");
+            row1.push((x, w1));
+            row2.push((x, w2));
+            obj.push((x, c));
+        }
+        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        b.add_linear(row1, problem::scalar::LinearRange::le(29_i64), origin)
+            .expect("r1");
+        b.add_linear(row2, problem::scalar::LinearRange::le(23_i64), origin)
+            .expect("r2");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).expect("ctx"));
+        let inc = crate::test_support::incumbent(
+            heur::PrimalCandidate {
+                values: vec![number::Rational::zero(); n],
+                objective: number::Rational::zero(),
+                source: heur::CandidateSource::Rounding,
+                rule: None,
+            },
+            vec![number::Rational::zero()],
+        );
+        (ctx, inc)
+    }
+
+    #[test]
+    fn maybe_run_polish_forwards_scheduler_ablation_into_submip() {
+        let (ctx, inc) = build_polish_knapsack(24);
+        let mut mip_policy = policy::MipPolicy::default();
+        mip_policy.search.epoch.polish = policy::PolishPolicy::On {
+            budget: policy::PolishPolicy::DEFAULT_BUDGET,
+        };
+
+        let run = |ab: ablation::AblationOverrides| {
+            let mut global_metrics = metrics::Metrics::new();
+            let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
+            let mut sched = scheduler::HeurScheduler::new(scheduler::SchedulerConfig::default());
+            sched.set_ablation_overrides(ab);
+            let mut delta = scheduler::SchedulerDelta::new();
+            let mut obs = search::NullObserver;
+            let _ = super::maybe_run_polish(super::PolishCallContext {
+                ctx: &ctx,
+                mip_policy: &mip_policy,
+                current_incumbent: Some(inc.clone()),
+                held_limits: &[],
+                best_dual: None,
+                global_metrics: &mut global_metrics,
+                solutions_found: 1,
+                global_clock: &mut global_clock,
+                heur_scheduler: &mut sched,
+                heur_delta: &mut delta,
+                cancel: None,
+                observer: &mut obs,
+            })
+            .expect("polish succeeds");
+            global_clock.cumulative_sub_ticks()
+        };
+
+        let base = run(ablation::AblationOverrides::default());
+        let mut no_cuts = ablation::AblationOverrides::default();
+        for fam in ablation::CutFamily::ALL {
+            no_cuts.disable(ablation::ComponentId::Cut(fam));
+        }
+        let ablated = run(no_cuts);
+        assert_ne!(
+            ablated, base,
+            "disabling all cut families on heur_scheduler must change polish sub-MIP work"
+        );
+    }
 }

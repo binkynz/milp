@@ -389,6 +389,7 @@ pub(super) fn run_pre_lp_job(
     suite_driver.set_pre_lp_seed(req.seed.map(<[i64]>::to_vec));
     let m_snap = metrics::Metrics::new();
     let mut frame = clk.push_bounded_frame_sub_ticks(req.frame_cap_sub_ticks, req.stop_sub_ticks);
+    let sub_solver = crate::sub_solve::SUB_SOLVER.with_ablation(req.ablation);
     let stage_req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::PreLp,
         model: req.km,
@@ -401,7 +402,7 @@ pub(super) fn run_pre_lp_job(
         cancel: req.cancel,
         selected_rules: Some(rule_slice),
         sub_presolver: None,
-        sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
+        sub_solver: Some(&sub_solver),
     };
     let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;
     let _ = frame.finish();

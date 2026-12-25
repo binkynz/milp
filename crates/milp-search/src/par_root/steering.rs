@@ -430,6 +430,8 @@ pub(super) fn run_single_thread_steering_heuristics(
             .saturating_add(comp_rem.min(steering_rem.saturating_sub(base_cap)))
             .max(1);
         let mut h_frame = det_clock.push_bounded_frame_sub_ticks(frame_cap, rem_opt);
+        let sub_solver =
+            crate::sub_solve::SUB_SOLVER.with_ablation(heur_scheduler.ablation_overrides());
         let req = suite::SuiteStageRequest {
             stage: heur::ExecutionStage::Root,
             model: km,
@@ -442,7 +444,7 @@ pub(super) fn run_single_thread_steering_heuristics(
             selected_rules: Some(rules),
             active_slot: ctx.objective.active_slot,
             sub_presolver: None,
-            sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
+            sub_solver: Some(&sub_solver),
         };
         let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;
         let _ = h_frame.finish();

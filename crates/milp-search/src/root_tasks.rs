@@ -333,6 +333,8 @@ fn run_dive_worker_task(
         env.heur_scheduler.global_consecutive_misses(),
         regime::RegimeConfig::default(),
     );
+    let sub_solver =
+        crate::sub_solve::SUB_SOLVER.with_ablation(env.heur_scheduler.ablation_overrides());
     let stage_req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::Root,
         model: &env.ctx.problems.kernel_model,
@@ -345,7 +347,7 @@ fn run_dive_worker_task(
         selected_rules: Some(explicit_rules.as_slice()),
         active_slot: env.ctx.objective.active_slot,
         sub_presolver: None,
-        sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
+        sub_solver: Some(&sub_solver),
     };
     let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;
     let frame_expired = frame.is_expired();

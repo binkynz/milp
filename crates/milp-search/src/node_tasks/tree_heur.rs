@@ -55,6 +55,8 @@ pub(super) fn run_deferred_root_pass(
         tree_heur_ctx::LiveLpAccess::ReuseWorkerLp => Some(&mut slot.state.relaxation.lp),
         tree_heur_ctx::LiveLpAccess::Detached => None,
     };
+    let sub_solver = crate::sub_solve::SUB_SOLVER
+        .with_ablation(view.runtime.heur_scheduler.ablation_overrides());
     let cands = slot.heur_suite.run_rules_with_live_lp(
         suite::SuiteStageRequest {
             stage: heur::ExecutionStage::Root,
@@ -72,7 +74,7 @@ pub(super) fn run_deferred_root_pass(
             cancel,
             selected_rules: Some(DEFERRED_ROOT_RULES),
             sub_presolver: None,
-            sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
+            sub_solver: Some(&sub_solver),
         },
         dive::DiveHints::new()
             .with_root_point(view.primals.root_primals.as_deref().map(Vec::as_slice))
@@ -320,6 +322,8 @@ pub(super) fn run_tree_heur_pass(
         tree_heur_ctx::LiveLpAccess::ReuseWorkerLp => Some(&mut slot.state.relaxation.lp),
         tree_heur_ctx::LiveLpAccess::Detached => None,
     };
+    let sub_solver = crate::sub_solve::SUB_SOLVER
+        .with_ablation(view.runtime.heur_scheduler.ablation_overrides());
     let cands = slot.heur_suite.run_rules_with_live_lp(
         suite::SuiteStageRequest {
             stage: heur::ExecutionStage::Tree,
@@ -333,7 +337,7 @@ pub(super) fn run_tree_heur_pass(
             cancel,
             selected_rules: Some(selected_slice),
             sub_presolver: None,
-            sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
+            sub_solver: Some(&sub_solver),
         },
         dive::DiveHints::new()
             .with_root_point(view.primals.root_primals.as_deref().map(Vec::as_slice))
