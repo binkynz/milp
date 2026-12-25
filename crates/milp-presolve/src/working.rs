@@ -144,6 +144,14 @@ pub struct WorkingObjective {
     pub constant: i128,
 }
 
+impl WorkingObjective {
+    /// Returns the exact coefficient for column `slot`, or `0` when absent.
+    #[must_use]
+    pub fn coeff(&self, slot: u32) -> i128 {
+        self.terms.get(&slot).copied().unwrap_or(0)
+    }
+}
+
 /// Result of tightening or fixing a column bound in [`Working`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoundUpdate {
@@ -473,5 +481,14 @@ mod tests {
         // Duplicates fall back to the merge and cancel exactly.
         let dup = [(id(3), 4_i64), (id(1), 2), (id(3), -4)];
         assert_eq!(working::canonicalize_terms(&dup), Ok(vec![(1, 2)]));
+    }
+
+    #[test]
+    fn working_objective_coeff_handles_present_and_absent_slots() {
+        let mut obj = working::WorkingObjective::default();
+        obj.terms.insert(2, -7);
+        assert_eq!(obj.coeff(2), -7);
+        assert_eq!(obj.coeff(0), 0);
+        assert_eq!(obj.coeff(u32::MAX), 0);
     }
 }

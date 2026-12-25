@@ -14,12 +14,7 @@ pub(crate) fn can_weaken_iff_to_if_preconditions(
         || !ws.is_binary(lit_slot)
         || ws.fixed_value(lit_slot).is_some()
         || ws.cols.col_guards.get(lit_slot as usize).copied() != Some(working::Guard::Open)
-        || ws
-            .cols
-            .level_cols
-            .get(lit_slot as usize)
-            .copied()
-            .unwrap_or(false)
+        || ws.cols.is_level_col(lit_slot as usize)
         || ws.form.objectives.len() > 1
         || ind.terms.iter().any(|&(s, _)| s == lit_slot)
     {

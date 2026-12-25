@@ -149,7 +149,7 @@ pub(super) fn build_level_metadata(
 fn column_cost_profile(ws: &working::Working, col_slot: u32) -> LexCostProfile {
     let mut profile = LexCostProfile::ZeroAll;
     for (obj_idx, obj) in ws.form.objectives.iter().enumerate() {
-        let coeff = obj.terms.get(&col_slot).copied().unwrap_or(0);
+        let coeff = obj.coeff(col_slot);
         profile = profile.merge_term(obj_idx, coeff);
     }
 
@@ -158,8 +158,7 @@ fn column_cost_profile(ws: &working::Working, col_slot: u32) -> LexCostProfile {
 
 fn touches_pinned_objective(ws: &working::Working, pinned_objs: &[bool], col_slot: u32) -> bool {
     ws.form.objectives.iter().enumerate().any(|(idx, obj)| {
-        pinned_objs.get(idx).copied().unwrap_or(false)
-            && obj.terms.get(&col_slot).copied().unwrap_or(0) != 0
+        pinned_objs.get(idx).copied().unwrap_or(false) && obj.coeff(col_slot) != 0
     })
 }
 
@@ -250,18 +249,8 @@ fn cmp_ratio_desc(
         let Some(obj) = objectives.get(lvl.obj_slot) else {
             continue;
         };
-        let l_c = obj
-            .terms
-            .get(&lhs.col_slot)
-            .copied()
-            .unwrap_or(0)
-            .unsigned_abs();
-        let r_c = obj
-            .terms
-            .get(&rhs.col_slot)
-            .copied()
-            .unwrap_or(0)
-            .unsigned_abs();
+        let l_c = obj.coeff(lhs.col_slot).unsigned_abs();
+        let r_c = obj.coeff(rhs.col_slot).unsigned_abs();
         let ord = mul_u128_u64(r_c, lhs.abs_coeff).cmp(&mul_u128_u64(l_c, rhs.abs_coeff));
         if ord != Ordering::Equal {
             return ord;
@@ -341,7 +330,7 @@ pub(super) fn fix_marginal_side(
             && !ws.cols.eliminated.get(col_idx).copied().unwrap_or(true)
             && !ctx.is_merged_head.get(col_idx).copied().unwrap_or(false)
             && ws.cols.col_guards.get(col_idx).copied() == Some(working::Guard::Open)
-            && !ws.cols.level_cols.get(col_idx).copied().unwrap_or(false)
+            && !ws.cols.is_level_col(col_idx)
             && !super::super::has_live_indicator_or_card(ws, col_idx)
             && !touches_pinned_objective(ws, ctx.pinned_objs, col_slot)
             && open.both_bounded()

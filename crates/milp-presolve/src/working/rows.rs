@@ -415,9 +415,8 @@ impl working::Working {
     ) -> bool {
         let mut pending_obj_updates = Vec::new();
         for (o_idx, obj) in self.form.objectives.iter().enumerate() {
-            if let Some(&c_piv) = obj.terms.get(&target_col)
-                && c_piv != 0
-            {
+            let c_piv = obj.coeff(target_col);
+            if c_piv != 0 {
                 let Some(const_delta) = i128::from(at_zero).checked_mul(c_piv) else {
                     return false;
                 };
@@ -427,7 +426,7 @@ impl working::Working {
                 let Some(probe_add) = i128::from(delta).checked_mul(c_piv) else {
                     return false;
                 };
-                let cur_probe = obj.terms.get(&rep_col).copied().unwrap_or(0);
+                let cur_probe = obj.coeff(rep_col);
                 let Some(next_val) = cur_probe.checked_add(probe_add) else {
                     return false;
                 };
@@ -555,7 +554,7 @@ impl working::Working {
         let mut all_nonneg = true;
         let mut all_nonpos = true;
         for obj in &self.form.objectives {
-            let c = obj.terms.get(&slot).copied().unwrap_or(0);
+            let c = obj.coeff(slot);
             if c != 0 {
                 all_zero = false;
                 if c < 0 {

@@ -133,7 +133,7 @@ pub fn emit_reduced(
         let is_fixed_open = ws.fixed_value(slot_u32).is_some()
             && !is_referenced
             && ws.cols.col_guards.get(slot).copied() == Some(working::Guard::Open)
-            && !ws.cols.level_cols.get(slot).copied().unwrap_or(false);
+            && !ws.cols.is_level_col(slot);
 
         if elim || is_fixed_open {
             continue;
@@ -230,7 +230,8 @@ pub fn emit_reduced(
             *f = postsolve::Fate::Fixed { value: val, fixing };
         }
         for (obj_i, obj) in ws.form.objectives.iter().enumerate() {
-            if let Some(&c) = obj.terms.get(&slot_u32)
+            let c = obj.coeff(slot_u32);
+            if c != 0
                 && let Some(off) = obj_offsets.get_mut(obj_i)
             {
                 let add = c

@@ -323,9 +323,8 @@ pub(crate) fn apply_formula_substitution_tracking(
 
     let mut pending_obj_updates: Vec<(usize, i128, i128)> = Vec::new();
     for (o_idx, obj) in ws.form.objectives.iter().enumerate() {
-        if let Some(&c_piv) = obj.terms.get(&pivot)
-            && c_piv != 0
-        {
+        let c_piv = obj.coeff(pivot);
+        if c_piv != 0 {
             if c_piv % denom_i != 0 {
                 return Ok(false);
             }
@@ -340,7 +339,7 @@ pub(crate) fn apply_formula_substitution_tracking(
                 let Some(add) = i128::from(fc).checked_mul(factor) else {
                     return Ok(false);
                 };
-                let cur = obj.terms.get(&fs).copied().unwrap_or(0);
+                let cur = obj.coeff(fs);
                 let Some(next_val) = cur.checked_add(add) else {
                     return Ok(false);
                 };

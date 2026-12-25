@@ -115,7 +115,7 @@ fn objective_divisible(ws: &working::Working, slot: u32, denom: i64) -> bool {
     }
     let denom_i = i128::from(denom);
     ws.form.objectives.iter().all(|obj| {
-        let c = obj.terms.get(&slot).copied().unwrap_or(0);
+        let c = obj.coeff(slot);
         c == 0 || c % denom_i == 0
     })
 }
@@ -149,7 +149,7 @@ pub(super) fn select_pivot_candidate_with_policy(
         };
         if ws.cols.eliminated.get(idx).copied().unwrap_or(true)
             || ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
+            || ws.cols.is_level_col(idx)
             || reduce::has_live_indicator_or_card(ws, idx)
         {
             continue;

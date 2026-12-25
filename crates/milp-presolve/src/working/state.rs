@@ -29,6 +29,14 @@ pub struct ColumnStore {
     pub level_cols: super::Tracked<Vec<bool>>,
 }
 
+impl ColumnStore {
+    /// Returns whether column `idx` appears in a pinned objective level row or tie order.
+    #[must_use]
+    pub fn is_level_col(&self, idx: usize) -> bool {
+        self.level_cols.get(idx).copied().unwrap_or(false)
+    }
+}
+
 /// Bidirectional column-to-constraint incidence indices.
 #[derive(Clone, Debug)]
 pub struct IncidenceIndex {
@@ -277,5 +285,33 @@ impl super::Working {
             .and_then(|i_idx| self.form.indicators.get(i_idx))
             .and_then(|ind| ind.orig_id)
             .map(record::RowRef::Original)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, problem};
+
+    use crate::working;
+
+    #[test]
+    fn is_level_col_handles_flags_and_out_of_range() {
+        let mut builder = problem::builder::Builder::new();
+        let x0 = builder.add_binary().expect("x0");
+        let x1 = builder.add_binary().expect("x1");
+        builder
+            .tie(problem::metadata::TieEntry::new(
+                problem::metadata::TieCoordinate::new(0),
+                x1,
+                1,
+            ))
+            .expect("tie entry");
+        let prob = builder.build().expect("valid problem");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let ws = working::Working::from_problem(&prob, None, &mut clk).expect("working state");
+        assert!(!ws.cols.is_level_col(x0.slot()));
+        assert!(ws.cols.is_level_col(x1.slot()));
+        assert!(!ws.cols.is_level_col(ws.cols.level_cols.len()));
     }
 }

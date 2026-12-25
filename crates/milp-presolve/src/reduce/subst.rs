@@ -171,10 +171,7 @@ pub(crate) fn live_degree_with_edits(
 }
 
 pub(crate) fn is_zero_cost(ws: &working::Working, slot: u32) -> bool {
-    ws.form
-        .objectives
-        .iter()
-        .all(|obj| obj.terms.get(&slot).copied().unwrap_or(0) == 0)
+    ws.form.objectives.iter().all(|obj| obj.coeff(slot) == 0)
 }
 
 pub(crate) fn build_formula(

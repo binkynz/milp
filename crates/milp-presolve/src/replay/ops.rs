@@ -99,7 +99,7 @@ pub(super) fn replay_row_merged_step(
 pub(super) fn is_open_pivot_column(ws: &working::Working, col_idx: usize) -> bool {
     ws.cols.eliminated.get(col_idx).copied() == Some(false)
         && ws.cols.col_guards.get(col_idx).copied() == Some(working::Guard::Open)
-        && !ws.cols.level_cols.get(col_idx).copied().unwrap_or(false)
+        && !ws.cols.is_level_col(col_idx)
         && !reduce::has_live_indicator_or_card(ws, col_idx)
 }
 

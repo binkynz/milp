@@ -404,7 +404,7 @@ pub(super) enum DominanceShift {
 fn is_col_eligible_for_dominance(ws: &working::Working, idx: usize) -> bool {
     if ws.cols.eliminated.get(idx).copied().unwrap_or(true)
         || ws.cols.col_guards.get(idx).copied() != Some(working::Guard::Open)
-        || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
+        || ws.cols.is_level_col(idx)
         || reduce::has_live_indicator_or_card(ws, idx)
     {
         return false;
@@ -418,8 +418,8 @@ fn is_col_eligible_for_dominance(ws: &working::Working, idx: usize) -> bool {
 
 fn dominates_all_objectives(ws: &working::Working, better_col: u32, worse_col: u32) -> bool {
     ws.form.objectives.iter().all(|obj| {
-        let c_better = obj.terms.get(&better_col).copied().unwrap_or(0);
-        let c_worse = obj.terms.get(&worse_col).copied().unwrap_or(0);
+        let c_better = obj.coeff(better_col);
+        let c_worse = obj.coeff(worse_col);
         c_better <= c_worse
     })
 }

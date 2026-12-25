@@ -102,7 +102,7 @@ fn component_eligible(ws: &working::Working, comp: &component::Component) -> boo
     for &slot in &comp.cols {
         let idx = slot as usize;
         if ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
+            || ws.cols.is_level_col(idx)
         {
             return false;
         }
@@ -159,7 +159,7 @@ fn solve_zero_constraint_component(
         let mut first_sign: i128 = 0;
         for &obj_id in active_objs {
             if let Some(obj) = ws.form.objectives.get(obj_id.slot()) {
-                let c = obj.terms.get(&slot).copied().unwrap_or(0);
+                let c = obj.coeff(slot);
                 if c != 0 {
                     first_sign = c;
                     break;
@@ -494,7 +494,7 @@ fn eval_lex_rank(
                 .iter()
                 .enumerate()
                 .try_fold(0_i128, |acc, (i, &(slot, _, _))| {
-                    let c = obj.terms.get(&slot).copied().unwrap_or(0);
+                    let c = obj.coeff(slot);
                     let v = i128::from(vals.get(i).copied().unwrap_or(0));
                     let prod = c.checked_mul(v)?;
                     acc.checked_add(prod)

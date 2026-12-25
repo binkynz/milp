@@ -46,7 +46,7 @@ pub(crate) fn dual_fix_with_policy(
         };
         if ws.cols.eliminated.get(idx).copied().unwrap_or(true)
             || ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
+            || ws.cols.is_level_col(idx)
         {
             continue;
         }

@@ -370,7 +370,7 @@ fn apply_probing_aggregation(
     };
     if ws.cols.eliminated.get(t_idx).copied().unwrap_or(true)
         || ws.cols.col_guards.get(t_idx).copied() != Some(working::Guard::Open)
-        || ws.cols.level_cols.get(t_idx).copied().unwrap_or(false)
+        || ws.cols.is_level_col(t_idx)
         || reduce::has_live_indicator_or_card(ws, t_idx)
     {
         return false;

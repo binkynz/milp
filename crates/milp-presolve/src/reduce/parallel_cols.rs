@@ -49,7 +49,7 @@ pub(crate) fn merge_parallel_cols(
         };
         if ws.cols.eliminated.get(idx).copied().unwrap_or(true)
             || ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
+            || ws.cols.is_level_col(idx)
             || super::has_live_indicator_or_card(ws, idx)
         {
             continue;
@@ -207,12 +207,7 @@ fn parallel_groups(
             .get(slot as usize)
             .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
     };
-    let objective = |slot: u32| {
-        ws.form
-            .objectives
-            .iter()
-            .map(move |o| o.terms.get(&slot).copied().unwrap_or(0))
-    };
+    let objective = |slot: u32| ws.form.objectives.iter().map(move |o| o.coeff(slot));
     let by_profile = |a: u32, b: u32| -> cmp::Ordering {
         is_int(a)
             .cmp(&is_int(b))

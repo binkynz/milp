@@ -86,7 +86,7 @@ pub(crate) fn fold_continuous_inequalities(
         };
         if ws.cols.eliminated.get(idx).copied().unwrap_or(true)
             || ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
+            || ws.cols.is_level_col(idx)
             || reduce::has_live_indicator_or_card(ws, idx)
         {
             continue;

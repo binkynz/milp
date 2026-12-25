@@ -73,10 +73,11 @@ pub(in super::super) fn replay_columns_merged(
     {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     }
-    let same_objectives = ws.form.objectives.iter().all(|obj| {
-        obj.terms.get(&into_slot).copied().unwrap_or(0)
-            == obj.terms.get(&abs_slot).copied().unwrap_or(0)
-    });
+    let same_objectives = ws
+        .form
+        .objectives
+        .iter()
+        .all(|obj| obj.coeff(into_slot) == obj.coeff(abs_slot));
     if !same_objectives {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     }

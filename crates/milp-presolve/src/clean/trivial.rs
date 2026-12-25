@@ -86,7 +86,7 @@ pub(super) fn eliminate_trivial_columns(
         };
         if ws.cols.eliminated.get(slot).copied().unwrap_or(true)
             || ws.cols.col_guards.get(slot).copied() == Some(working::Guard::Protected)
-            || ws.cols.level_cols.get(slot).copied().unwrap_or(false)
+            || ws.cols.is_level_col(slot)
             || col_touched.get(slot).copied().unwrap_or(false)
         {
             continue;
