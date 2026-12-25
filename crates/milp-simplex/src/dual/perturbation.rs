@@ -74,6 +74,11 @@ impl Perturbation {
         }
     }
 
+    // Whether `apply` would spread the costs now.
+    pub(crate) fn active(&self) -> bool {
+        self.mode == Mode::Active
+    }
+
     // Spreads the costs of non-fixed nonbasic structurals so that price ties stop producing
     // zero-length dual steps. Each moves in the direction its bound already makes feasible, so
     // d_j only moves away from infeasibility; basic costs stay true, so y is unchanged and no

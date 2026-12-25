@@ -215,14 +215,19 @@ impl Trust {
         }
     }
 
+    /// The buffers a computed iterate is checked against are no part of a hold.
     pub(crate) fn resume(&mut self, held: &Trust) {
-        *self = *held;
+        *self = Trust {
+            standing: held.standing.settled(),
+            ..*held
+        };
     }
 
     pub(crate) fn begin(&mut self) {
+        self.standing = self.standing.settled();
         self.check = match self.standing {
             Standing::Verified(_) => Check::Guarded,
-            Standing::Unverified | Standing::Priced => Check::Every,
+            Standing::Unverified | Standing::Priced | Standing::Computed => Check::Every,
         };
         if self.check == Check::Guarded && self.standing.due(self.limit) {
             self.trigger = CheckTrigger::ResidualOrDrift;
@@ -239,6 +244,11 @@ impl Trust {
 
     pub(crate) fn priced(&mut self) {
         self.standing = Standing::Priced;
+    }
+
+    /// The prologue of the solve that just started left every part of the iterate computed.
+    pub(crate) fn computed(&mut self) {
+        self.standing = Standing::Computed;
     }
 
     pub(crate) fn standing(&self) -> Standing {
@@ -339,6 +349,10 @@ pub(crate) enum Standing {
     /// switch), so the next solve's prologue need not reprice them again; `x_B` and acceptance still
     /// run in full.
     Priced,
+    /// `x_B`, `y` and `d` were computed from scratch under true costs by this solve's prologue, on a
+    /// factor without updates, but not checked. An acceptance before the first pivot checks them as
+    /// they are; the next solve starts from them as unverified.
+    Computed,
     /// Recomputed from scratch and checked, then carried by incremental updates.
     Verified(Drift),
 }
@@ -346,15 +360,23 @@ pub(crate) enum Standing {
 impl Standing {
     fn updated(self) -> Standing {
         match self {
-            Standing::Unverified | Standing::Priced => Standing::Unverified,
+            Standing::Unverified | Standing::Priced | Standing::Computed => Standing::Unverified,
             Standing::Verified(drift) => Standing::Verified(drift.updated()),
+        }
+    }
+
+    /// What is left of it once the solve that earned it is over.
+    fn settled(self) -> Standing {
+        match self {
+            Standing::Computed => Standing::Unverified,
+            Standing::Unverified | Standing::Priced | Standing::Verified(_) => self,
         }
     }
 
     /// Whether an acceptance must recompute and check before it trusts the iterate.
     fn due(self, limit: u32) -> bool {
         match self {
-            Standing::Unverified | Standing::Priced => true,
+            Standing::Unverified | Standing::Priced | Standing::Computed => true,
             Standing::Verified(drift) => drift.reaches(limit),
         }
     }

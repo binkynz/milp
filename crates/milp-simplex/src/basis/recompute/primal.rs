@@ -77,6 +77,7 @@ impl super::Recompute {
         let missing = session::InvariantError {
             at: &"recompute::primal",
         };
+        let held = std::mem::replace(&mut self.held, super::Held::Nothing);
         match settle {
             SettleKind::Standard => state.placement().settle_nonbasics()?,
             SettleKind::PreserveFree => state.placement().settle_nonbasics_preserving_free()?,
@@ -189,6 +190,9 @@ impl super::Recompute {
         inverse.ftran(&self.rows, &mut self.solved, route::Purpose::Primal)?;
         state.load_basics(&self.solved)?;
         state.settle_moved();
+        if let (super::Held::Duals(dual), SettleKind::Standard, None) = (held, settle, rhs_shift) {
+            self.held = super::Held::Iterate(dual);
+        }
         Ok(())
     }
 
@@ -216,6 +220,7 @@ impl super::Recompute {
         let missing = session::InvariantError {
             at: &"recompute::apply_flips",
         };
+        self.drop_held();
         let mut scanned: u64 = 0;
         self.duals.clear();
         for (var, delta) in state.moved().nonbasics() {
@@ -285,6 +290,7 @@ impl super::Recompute {
         let missing = session::InvariantError {
             at: &"recompute::primal_residual",
         };
+        self.drop_held();
         self.rows.clear();
         self.rows.set_lost();
         let values = state.primal().values();
@@ -360,6 +366,7 @@ impl super::Recompute {
         let missing = session::InvariantError {
             at: &"recompute::basic_residual",
         };
+        self.drop_held();
         self.rows.set_lost();
         let values = state.primal().values();
         let structurals = scaling.structurals() as usize;

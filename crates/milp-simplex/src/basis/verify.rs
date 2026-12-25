@@ -455,6 +455,18 @@ impl super::Basis {
                     0,
                 )
             }
+            Attempt::Current(factor_policy::Reason::PossiblyOptimal)
+                if self.maintenance.trust.standing() == maintenance::Standing::Computed
+                    && adjust == maintenance::NonbasicAdjust::FlipDualInfeasible
+                    && recompute.check_held(
+                        &mut self.inverse,
+                        scaling,
+                        state,
+                        &self.tolerances.policy,
+                    )? =>
+            {
+                (maintenance::Health::Clean, 0)
+            }
             Attempt::Current(_) | Attempt::Refactored(_) | Attempt::Rechecked(_) => (
                 match adjust {
                     maintenance::NonbasicAdjust::FlipDualInfeasible => recompute.check(

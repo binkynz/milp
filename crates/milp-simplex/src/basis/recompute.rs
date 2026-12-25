@@ -29,6 +29,19 @@ pub(crate) struct Recompute {
     passed: counter::Pass,
     // Where `primal` rests the fully free nonbasics.
     settle: primal::SettleKind,
+    held: Held,
+}
+
+/// What the last recomputations left of one iterate, with the residual its `y` and `d` had. Every
+/// method that writes the buffers or the iterate drops it; a pivot or a move made elsewhere does
+/// not, so [`maintenance::Standing::Computed`] must vouch for it too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    Nothing,
+    /// `y` and `d`, by [`Recompute::reprice`].
+    Duals(maintenance::Residual),
+    /// Those, then `x_B` solved from the `-N x_N` still in `rows`.
+    Iterate(maintenance::Residual),
 }
 
 impl Recompute {
@@ -41,6 +54,7 @@ impl Recompute {
             duals: scattered::Scattered::new(rows),
             passed: counter::Pass::NONE,
             settle: primal::SettleKind::Standard,
+            held: Held::Nothing,
         }
     }
 
@@ -94,6 +108,7 @@ impl Recompute {
         let missing = session::InvariantError {
             at: &"restoration::apply",
         };
+        self.drop_held();
         let count = state.costs().altered_count();
         let mut touched: u64 = 0;
         for slot in 0..count {
@@ -202,6 +217,7 @@ impl Recompute {
         inverse: &mut inverse::Inverse,
         state: &state::State,
     ) -> Result<f64, session::InvariantError> {
+        self.drop_held();
         self.positions.clear();
         let mut largest: f64 = 0.0;
         for (position, var) in state.partition().positions() {
@@ -226,8 +242,9 @@ impl Recompute {
         state: &mut state::State,
         tolerances: &policy::SimplexPolicy,
     ) -> Result<(), session::InvariantError> {
-        self.duals(inverse, scaling, state, tolerances.acceptance.residual)?;
+        let dual = self.duals(inverse, scaling, state, tolerances.acceptance.residual)?;
         self.flip_infeasible(state, tolerances)?;
+        self.held = Held::Duals(dual);
         Ok(())
     }
 
@@ -254,6 +271,40 @@ impl Recompute {
         };
         let solve = self.solve_error(inverse, scaling, state, tolerances.acceptance.solve_error)?;
         Ok(maintenance::Health::of(primal.and(dual), solve))
+    }
+
+    /// Checks the `x`, `y` and `d` that [`Recompute::reprice`] and then [`Recompute::primal`] left,
+    /// without solving for them again. `false` unless all of it stands: with nothing held, an update
+    /// on the factor, an altered cost, a move since, a nonbasic that flips, or a residual or test
+    /// solve beyond tolerance, only [`Recompute::check`] can tell.
+    pub(crate) fn check_held(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+        tolerances: &policy::SimplexPolicy,
+    ) -> Result<bool, session::InvariantError> {
+        let held = std::mem::replace(&mut self.held, Held::Nothing);
+        let unmoved = state.moved().tracking() == state::primal::Tracking::Tracked
+            && state.moved().is_empty();
+        if held != Held::Iterate(maintenance::Residual::Within)
+            || inverse.updates() > 0
+            || state.costs().altered()
+            || !unmoved
+            || self.preserves_free()
+            || self.flip_infeasible(state, tolerances)? > 0
+        {
+            return Ok(false);
+        }
+
+        let tolerance = tolerances.acceptance.residual;
+        if self.basic_residual(scaling, state, tolerance)? == maintenance::Residual::Beyond
+            && self.primal_residual(scaling, state, tolerance)? == maintenance::Residual::Beyond
+        {
+            return Ok(false);
+        }
+        let solve = self.solve_error(inverse, scaling, state, tolerances.acceptance.solve_error)?;
+        Ok(solve == maintenance::Residual::Within)
     }
 
     /// `x`, `y` and `d` from scratch, flipping what the fresh `d` left dual infeasible.
@@ -368,6 +419,7 @@ impl Recompute {
         let rows = state.partition().rows();
         let stride = rows.div_ceil(policy::SOLVE_ERROR_COLUMNS).max(1) as usize;
 
+        self.drop_held();
         self.rows.clear();
         for (_, var) in state.partition().positions().step_by(stride) {
             scaling.add_column(var, 1.0, &mut self.rows)?;
@@ -407,6 +459,11 @@ impl Recompute {
         } else {
             largest
         }
+    }
+
+    /// The iterate is about to change, or the buffers to be written over.
+    pub(super) fn drop_held(&mut self) {
+        self.held = Held::Nothing;
     }
 
     pub(super) fn charge(&mut self, pass: counter::Pass) {

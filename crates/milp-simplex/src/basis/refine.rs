@@ -137,6 +137,7 @@ impl recompute::Recompute {
         let missing = session::InvariantError {
             at: &"recompute::refine_duals",
         };
+        self.drop_held();
         let rows = scaling.rows();
         let row_count = rows as usize;
         let structurals = scaling.structurals() as usize;
