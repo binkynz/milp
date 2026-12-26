@@ -56,7 +56,8 @@ pub(super) fn run_opening_pass2(
     let rows = ctx.problems.problem.constraints().len();
     let pass2 = resume::solve_pass2(
         targets.primary_lp,
-        root_cuts::purge::root_lp_request(mip_policy, rows, None),
+        root_cuts::purge::root_lp_request(mip_policy, rows, None)
+            .with_cutoff(root_lp::cutoff(ctx, acc.incumbent_objective())),
         rem_after,
         cancel,
         targets.det_clock,
@@ -158,7 +159,7 @@ fn finish_before_resume(
     let done = if let Some(reason) = super::stop_reason(req_in, targets) {
         acc.stopped(reason)
     } else if root_lp::bound_meets_incumbent(
-        &req_in.ctx.problems.problem,
+        &req_in.ctx.problems.original_problem,
         acc.best_safe_bound.as_ref(),
         acc.incumbent_objective(),
     ) {
@@ -170,3 +171,6 @@ fn finish_before_resume(
 
     Err(Box::new(done))
 }
+
+#[cfg(test)]
+mod tests;
