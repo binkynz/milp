@@ -292,6 +292,7 @@ mod tests {
         let vars = sess.scaling().structurals() as usize + sess.scaling().rows() as usize;
         let pair = classify::Pair {
             value: vec![0.0; vars],
+            point: vec![0.0; vars],
             reduced: vec![0.0; vars],
             ratio: vec![0.0; vars],
             rest: vec![classify::Rest::Lower; vars],

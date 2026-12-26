@@ -216,6 +216,7 @@ mod tests {
         );
         let pair = classify::Pair {
             value: vec![0.0; 8],
+            point: vec![0.0; 8],
             reduced: vec![0.0; 8],
             ratio: vec![0.0; 8],
             rest: vec![classify::Rest::Lower; 8],

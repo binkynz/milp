@@ -53,6 +53,8 @@ pub(super) struct Pair {
     /// Bounds with open and implied sides infinite.
     pub(super) sides: Vec<problem::Interval>,
     pub(super) value: Vec<f64>,
+    /// The value before the variable was taken to its bound.
+    pub(super) point: Vec<f64>,
     pub(super) reduced: Vec<f64>,
     pub(super) rest: Vec<Rest>,
     /// Distance to the nearest bound over the size of the reduced cost.
@@ -75,6 +77,7 @@ impl Pair {
         let mut pair = Pair {
             sides: Vec::with_capacity(count),
             value: Vec::with_capacity(count),
+            point: Vec::with_capacity(count),
             reduced: Vec::with_capacity(count),
             rest: Vec::with_capacity(count),
             ratio: Vec::with_capacity(count),
@@ -146,6 +149,7 @@ impl Pair {
         } else {
             ratio > 1.0
         };
+        self.point.push(value);
         let interior = !sides.fixed() && (distance.is_infinite() || inside);
         let (rest, value) = if interior {
             (Rest::Interior, value)
@@ -185,6 +189,7 @@ mod tests {
     const EMPTY: classify::Pair = classify::Pair {
         sides: Vec::new(),
         value: Vec::new(),
+        point: Vec::new(),
         reduced: Vec::new(),
         rest: Vec::new(),
         ratio: Vec::new(),

@@ -8,6 +8,9 @@
 //! on past them to one that will do. Each push settles one variable for good, so both passes are
 //! finite.
 //!
+//! A pair that is not quite complementary may put variables at bounds that the basics cannot make
+//! up for. Those then start the primal pushes from where the pair has them.
+//!
 //! # References
 //!
 //! - Nimrod Megiddo (1991). On finding primal- and dual-optimal bases. ORSA Journal on Computing 3(1):63-65.
@@ -247,6 +250,9 @@ pub(super) fn primal(
     frame: &mut frame::Frame<'_>,
     limits: &mut Limits<'_, '_>,
 ) -> Result<Flow, session::InvariantError> {
+    if thrown(frame, limits.tolerance.primal)? {
+        put_back(frame, limits.tolerance.primal)?;
+    }
     let mut queue = Vec::new();
     for (var, status) in frame.state.partition().statuses() {
         if !matches!(status, partition::Status::Basic(_))
@@ -269,6 +275,42 @@ pub(super) fn primal(
         }
     }
     Ok(Flow::Done)
+}
+
+// Whether the basics together lie further outside their bounds than one may be left.
+fn thrown(frame: &mut frame::Frame<'_>, tolerance: f64) -> Result<bool, session::InvariantError> {
+    let mut excess = 0.0;
+    for &var in frame.state.partition().basic_slice() {
+        let sides = kernel::at(&frame.pair.sides, var.slot(), SITE)?;
+        excess += sides.excess(frame.state.primal().value(var)?);
+    }
+    frame.scanned += u64::from(frame.scaling.rows());
+    Ok(excess > LOOSE * tolerance)
+}
+
+// Makes superbasics of the nonbasics that lie elsewhere than in the point. It meets every row with
+// the basics between their bounds, which a short way to a bound along a long column undoes.
+fn put_back(frame: &mut frame::Frame<'_>, tolerance: f64) -> Result<(), session::InvariantError> {
+    let mut moved = Vec::new();
+    for (var, status) in frame.state.partition().statuses() {
+        let point = kernel::at(&frame.pair.point, var.slot(), SITE)?;
+        let by = point - frame.state.primal().value(var)?;
+        if !matches!(status, partition::Status::Basic(_))
+            && by.abs() > tolerance
+            && !kernel::at(&frame.pair.sides, var.slot(), SITE)?.fixed()
+        {
+            moved.push((var, point));
+        }
+    }
+    frame.scanned += kernel::ops(frame.pair.point.len());
+    if moved.is_empty() {
+        return Ok(());
+    }
+    for (var, point) in moved {
+        frame.state.primal_mut().set(var, point)?;
+        *kernel::at_mut(&mut frame.pair.rest, var.slot(), SITE)? = classify::Rest::Interior;
+    }
+    frame.settle()
 }
 
 fn push_primal(
@@ -533,6 +575,69 @@ mod tests {
 
         assert!(!matches!(status, partition::Status::Basic(_)), "{status:?}");
         assert_eq!(excess, 0.0);
+    }
+
+    // Pushes from a pair that holds `x0` of `x0 - x1 = 1` two above the bound it is classified at,
+    // which takes `x1` below its own. Returns the two values.
+    fn pushed(tolerance: f64) -> [f64; 2] {
+        let program = fixture::program(
+            &[(Some(0), None); 2],
+            &[(vec![(0, 1), (1, -1)], (Some(1), Some(1)))],
+            &[0; 2],
+            0,
+        );
+        let point = barrier::Point {
+            primal: vec![2.0, 1.0],
+            dual: vec![0.0],
+            reduced_costs: vec![0.0; 2],
+            trend: vec![-5.0, 5.0, 0.0],
+            residuals: barrier::Residuals {
+                primal: 0.0,
+                dual: 0.0,
+                gap: 0.0,
+                primal_objective: 0.0,
+                dual_objective: 0.0,
+            },
+        };
+        let session = session::Session::new(
+            Arc::new(program.model.clone()),
+            policy::SimplexPolicy::default(),
+        );
+        let problem = problem::Problem::read(&program.model, program.objective).unwrap();
+        let pair = classify::Pair::read(&session, &problem, &point).unwrap();
+        let owner = Some(slot::Var::from_slot(1));
+        let mut frame = frame::Frame::new(&session, pair, &[owner]).unwrap();
+        assert_eq!(frame.factor(None).unwrap(), frame::Factored::Yes);
+        frame.settle().unwrap();
+        let mut stats = basis_recovery::RecoveryStats::default();
+        let mut clock = fixture::clock();
+        let mut limits = push::Limits {
+            cancel: None,
+            clock: &mut clock,
+            tolerance: numerical::Feasibility {
+                primal: tolerance,
+                ..session.policy().numerical.feasibility
+            },
+            stats: &mut stats,
+        };
+
+        let done = push::primal(&mut frame, &mut limits).unwrap();
+
+        assert_eq!(done, push::Flow::Done);
+        [0, 1].map(|slot| {
+            let var = slot::Var::from_slot(slot);
+            frame.state.primal().value(var).unwrap() / session.scaling().box_factor(var)
+        })
+    }
+
+    #[test]
+    fn a_variable_whose_bound_throws_the_basics_out_is_pushed_from_the_point() {
+        assert_eq!(pushed(1e-12), [1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_variable_whose_bound_leaves_the_basics_near_theirs_stays_there() {
+        assert_eq!(pushed(1e-9), [0.0, -1.0]);
     }
 
     fn first(offers: &[(u8, f64, f64)], slack: f64, reach: f64) -> Option<push::Block<u8>> {
