@@ -422,9 +422,13 @@ fn resumable_root_cuts_persist_lp_session_and_controller_without_re_solve_on_res
         std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None).unwrap());
     let mut mip_policy = policy::MipPolicy::default();
     mip_policy.search.par_root.enabled = policy::Switch::Off;
+    mip_policy.search.before_lp_gate.enabled = policy::Switch::Off;
     let execution = exec::Execution::Inline;
 
     // Slice 1: RootInit defers to RootCuts while persisting solved LpSession.
+    // Heuristics stay off until Slice 3 so Slice 1 does not already close the 5-cycle at obj 3.
+    let mut init_pol = mip_policy;
+    init_pol.heur.enabled = policy::Switch::Off;
     let mut cut_pool = milp_cuts::pool::CutPool::with_capacity(64);
     let mut fixings = crate::branch::reduced_costs::GlobalFixingTable::new();
     let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
@@ -436,7 +440,7 @@ fn resumable_root_cuts_persist_lp_session_and_controller_without_re_solve_on_res
     let out1 = super::run_root_stage(
         super::RootStageRequest {
             ctx: &ctx,
-            mip_policy: &mip_policy,
+            mip_policy: &init_pol,
             execution: &execution,
             carried_incumbent: None,
             exact_held: &[],
@@ -572,6 +576,162 @@ fn resumable_root_cuts_persist_lp_session_and_controller_without_re_solve_on_res
     )
     .expect("Resumed completion ok");
     assert!(matches!(out3, super::RootStageOutcome::Optimal { .. }));
+}
+
+#[test]
+fn opening_root_lp_cutoff_proves_root_without_resolve_in_deferred_cuts() {
+    let mut mb = builder::Builder::new();
+    let tag = milp_core::problem::constraint::Tag::new(0);
+    let vars: Vec<_> = (0..5).map(|_| mb.add_binary().unwrap()).collect();
+    for i in 0..5 {
+        let u = vars.get(i).copied().unwrap();
+        let v = vars.get((i + 1) % 5).copied().unwrap();
+        mb.add_linear_domain(
+            vec![(u, 1), (v, 1)],
+            domain::Range::AtLeast(1),
+            milp_core::problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    }
+    mb.add_level(
+        objective::Sense::Minimize,
+        vars.iter().map(|&v| (v, 1_i64)),
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = std::sync::Arc::new(mb.build().unwrap());
+    let bundle =
+        crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob)).unwrap();
+    let ctx =
+        std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None).unwrap());
+    let mut mip_policy = policy::MipPolicy::default();
+    mip_policy.search.par_root.enabled = policy::Switch::Off;
+    mip_policy.search.before_lp_gate.enabled = policy::Switch::Off;
+    let execution = exec::Execution::Inline;
+    let optimal_inc = crate::test_support::incumbent(
+        heur::PrimalCandidate {
+            values: vec![
+                number::Rational::from(1_i64),
+                number::Rational::from(0_i64),
+                number::Rational::from(1_i64),
+                number::Rational::from(0_i64),
+                number::Rational::from(1_i64),
+            ],
+            objective: number::Rational::from(3_i64),
+            source: heur::CandidateSource::Rounding,
+            rule: None,
+        },
+        vec![number::Rational::from(3_i64)],
+    );
+
+    let mut cut_pool = milp_cuts::pool::CutPool::with_capacity(64);
+    let mut fixings = crate::branch::reduced_costs::GlobalFixingTable::new();
+    let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
+    let mut global_metrics = milp_model::kernel::metrics::Metrics::new();
+    let mut heur_scheduler = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+    let mut heur_delta = heur::scheduler::SchedulerDelta::new();
+    let mut obs = NoopObserver;
+
+    // Slice 1: opening root LP stops at safe_lp_cutoff = 2 (bound 2.5 -> ceil 3), leaving no
+    // primal point while deferring RootCuts.
+    let out1 = super::run_root_stage(
+        super::RootStageRequest {
+            ctx: &ctx,
+            mip_policy: &mip_policy,
+            execution: &execution,
+            carried_incumbent: Some(optimal_inc),
+            exact_held: &[],
+            held_levels: milp_core::proof::HeldLevels::AllEarlier,
+            cancel: None,
+            state: super::types::RootStageResume {
+                warm_basis: None,
+                resume: None,
+                prior_root_lp_sub_ticks: 0,
+                prior_lp_cost: milp_model::kernel::lp_cost::LpCostRecord::default(),
+            },
+            schedule: super::types::RootStageSchedule {
+                cut_schedule: super::RootCutSchedule::DeferToNextSlice,
+                pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
+            },
+        },
+        super::RootStageTargets {
+            cut_pool: &mut cut_pool,
+            fixings: &mut fixings,
+            global_clock: &mut global_clock,
+            global_metrics: &mut global_metrics,
+            heur_scheduler: &mut heur_scheduler,
+            heur_delta: &mut heur_delta,
+            observer: &mut obs,
+        },
+    )
+    .expect("RootInit cutoff ok");
+    let root_lp_after_init =
+        global_metrics.phase_sub_ticks(milp_model::kernel::metrics::Phase::RootLp);
+    let lp_solves_after_init = global_metrics.lp_solves();
+    let super::RootStageOutcome::Stopped {
+        suspended: Some(susp1),
+        ..
+    } = out1
+    else {
+        panic!("expected Stopped with SuspendedRootStage after DeferToNextSlice");
+    };
+    assert!(matches!(
+        susp1.point,
+        super::types::RootResumePoint::RootCuts {
+            ref root_lb,
+            ref lp_primals,
+            ..
+        } if root_lb.as_ref() == Some(&number::Rational::from(3_i64)) && lp_primals.is_none()
+    ));
+
+    // Slice 2: deferred RootCuts sees the exact bound already meets the incumbent and returns
+    // Optimal without re-solving the root LP.
+    let out2 = super::run_root_stage(
+        super::RootStageRequest {
+            ctx: &ctx,
+            mip_policy: &mip_policy,
+            execution: &execution,
+            carried_incumbent: None,
+            exact_held: &[],
+            held_levels: milp_core::proof::HeldLevels::AllEarlier,
+            cancel: None,
+            state: super::types::RootStageResume {
+                warm_basis: None,
+                resume: Some(susp1),
+                prior_root_lp_sub_ticks: root_lp_after_init,
+                prior_lp_cost: milp_model::kernel::lp_cost::LpCostRecord::default(),
+            },
+            schedule: super::types::RootStageSchedule {
+                cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
+                pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
+            },
+        },
+        super::RootStageTargets {
+            cut_pool: &mut cut_pool,
+            fixings: &mut fixings,
+            global_clock: &mut global_clock,
+            global_metrics: &mut global_metrics,
+            heur_scheduler: &mut heur_scheduler,
+            heur_delta: &mut heur_delta,
+            observer: &mut obs,
+        },
+    )
+    .expect("Resumed cutoff ok");
+    let super::RootStageOutcome::Optimal { dual_bound, .. } = out2 else {
+        panic!("expected Optimal without running cut loop");
+    };
+    assert_eq!(dual_bound, number::Rational::from(3_i64));
+    assert_eq!(
+        global_metrics.phase_sub_ticks(milp_model::kernel::metrics::Phase::RootLp),
+        root_lp_after_init,
+        "deferred RootCuts must not spend RootLp work on a proven root"
+    );
+    assert_eq!(
+        global_metrics.lp_solves(),
+        lp_solves_after_init,
+        "deferred RootCuts must not re-solve a proven root"
+    );
 }
 
 #[test]

@@ -35,11 +35,26 @@ pub(super) fn bound_meets_incumbent(
     safe_bound: Option<&number::Rational>,
     incumbent_objective: Option<&number::Rational>,
 ) -> bool {
-    let has_frac_lazy = prob
-        .families()
+    !separates_fractional(prob)
+        && matches!((safe_bound, incumbent_objective), (Some(lb), Some(ub)) if lb >= ub)
+}
+
+/// Cutoff past which the bound of the root LP proves the incumbent, so the LP may stop there.
+pub(super) fn cutoff(
+    ctx: &state::LevelContext,
+    incumbent_objective: Option<&number::Rational>,
+) -> Option<i64> {
+    let prob = &ctx.problems.problem;
+    if separates_fractional(&ctx.problems.original_problem) {
+        return None;
+    }
+    ctx.objective.safe_lp_cutoff(prob, incumbent_objective?)
+}
+
+fn separates_fractional(prob: &problem::Problem) -> bool {
+    prob.families()
         .iter()
-        .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
-    !has_frac_lazy && matches!((safe_bound, incumbent_objective), (Some(lb), Some(ub)) if lb >= ub)
+        .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional)
 }
 
 /// Looks for a recession ray within the remaining work and charges the search to the root LP.

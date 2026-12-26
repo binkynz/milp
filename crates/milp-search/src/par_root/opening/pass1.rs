@@ -5,7 +5,7 @@ use milp_core::{clock, invariant};
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session};
 
-use super::super::budgets;
+use super::super::{budgets, root_lp};
 use super::pauses;
 use crate::{self as search, root_cuts};
 
@@ -252,8 +252,10 @@ fn solve_opening_lp(
 ) -> Result<session::LpOutcome, search::SearchError> {
     let mut cap = burst.first_cap;
     let mut stop = burst.first_stop;
+    let cutoff = root_lp::cutoff(req_in.ctx, acc.incumbent_objective());
     for _ in 0..=pauses::MAX_PAUSES {
-        let lp_req = root_cuts::purge::root_lp_request(req_in.mip_policy, burst.rows, cap);
+        let lp_req = root_cuts::purge::root_lp_request(req_in.mip_policy, burst.rows, cap)
+            .with_cutoff(cutoff);
         let start = targets.det_clock.spent_sub_ticks();
         let out = targets
             .det_clock

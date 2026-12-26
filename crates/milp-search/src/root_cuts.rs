@@ -261,6 +261,15 @@ pub(crate) fn run_root_cut_loop(
         delta: targets.delta,
         node_allocator: targets.node_allocator,
     };
+    if let Some((incumbent, dual_bound)) =
+        purge::closing_incumbent(&state.root_node, lctx.initial_incumbent, lctx.has_frac_lazy)
+    {
+        return Ok(RootCutLoopOutcome::Optimal {
+            incumbent,
+            dual_bound,
+            reduced_costs: state.best_reduced_costs.take().map(Box::new),
+        });
+    }
     let round_env = RoundEnv {
         driver: round::CutRound::new(mip_policy.cuts),
         settings: settings::CutSettings::from_policy(mip_policy.cuts),
