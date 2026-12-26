@@ -5,27 +5,28 @@
 //! costs less than reading it by column and then by row. Every row still adds up its entries in
 //! ascending column order, as it does on its own, so the products are the same to the bit.
 
-use milp_core::index::Key as _;
+use milp_core::index;
 
+use super::coord::ColIdx;
 use super::{kernel, lanes};
-use crate::{session, slot, sparse};
+use crate::{session, sparse};
 
 const SITE: &&str = &"barrier::pass";
 
-/// One column of the matrix.
+/// One column of the matrix, over rows numbered by `I`.
 #[derive(Clone, Copy)]
-pub(super) struct Line<'a> {
-    index: &'a [slot::Row],
+pub(super) struct Line<'a, I> {
+    index: &'a [I],
     values: &'a [f64],
 }
 
-impl<'a> Line<'a> {
+impl<'a, I: index::Key> Line<'a, I> {
     fn new(
-        by_column: &'a sparse::Lines<slot::Row, f64>,
-        column: u32,
-    ) -> Result<Line<'a>, session::InvariantError> {
+        by_column: &'a sparse::Lines<I, f64>,
+        column: ColIdx,
+    ) -> Result<Line<'a, I>, session::InvariantError> {
         let (index, values) = by_column
-            .line_slices(column)
+            .line_slices(column.get())
             .ok_or(session::InvariantError { at: SITE })?;
 
         Ok(Line { index, values })
@@ -62,51 +63,51 @@ impl<'a> Line<'a> {
 
 /// Adds `A x` to `rows`, with the entry of `x` for each column being what `value_of` makes of the
 /// column's number, the column itself and its entry of `Aᵀy`.
-pub(super) fn through<const N: usize>(
-    by_column: &sparse::Lines<slot::Row, f64>,
+pub(super) fn through<I: index::Key, const N: usize>(
+    by_column: &sparse::Lines<I, f64>,
     y: &[lanes::Lanes<N>],
     rows: &mut [lanes::Lanes<N>],
     mut value_of: impl FnMut(
-        usize,
-        Line<'_>,
+        ColIdx,
+        Line<'_, I>,
         lanes::Lanes<N>,
     ) -> Result<lanes::Lanes<N>, session::InvariantError>,
 ) -> Result<(), session::InvariantError> {
-    for column in 0..by_column.count() {
+    for column in ColIdx::all().take(by_column.count() as usize) {
         let line = Line::new(by_column, column)?;
-        let x = value_of(column as usize, line, line.lift(y)?)?;
+        let x = value_of(column, line, line.lift(y)?)?;
         line.spread(x, rows)?;
     }
     Ok(())
 }
 
 /// `A x` for the entry of `x` that `value_of` gives for each column.
-pub(super) fn product<const N: usize>(
-    by_column: &sparse::Lines<slot::Row, f64>,
+pub(super) fn product<I: index::Key, const N: usize>(
+    by_column: &sparse::Lines<I, f64>,
     equations: usize,
-    value_of: impl Fn(usize) -> Result<lanes::Lanes<N>, session::InvariantError>,
+    value_of: impl Fn(ColIdx) -> Result<lanes::Lanes<N>, session::InvariantError>,
 ) -> Result<Vec<lanes::Lanes<N>>, session::InvariantError> {
     let mut rows = vec![[0.0; N]; equations];
-    for column in 0..by_column.count() {
-        Line::new(by_column, column)?.spread(value_of(column as usize)?, &mut rows)?;
+    for column in ColIdx::all().take(by_column.count() as usize) {
+        Line::new(by_column, column)?.spread(value_of(column)?, &mut rows)?;
     }
     Ok(rows)
 }
 
 /// What [`product`] gives, and the part of it from the columns `part_of` tells to be in it.
-pub(super) fn split<const N: usize>(
-    by_column: &sparse::Lines<slot::Row, f64>,
+pub(super) fn split<I: index::Key, const N: usize>(
+    by_column: &sparse::Lines<I, f64>,
     equations: usize,
-    value_of: impl Fn(usize) -> Result<lanes::Lanes<N>, session::InvariantError>,
-    part_of: impl Fn(usize) -> bool,
+    value_of: impl Fn(ColIdx) -> Result<lanes::Lanes<N>, session::InvariantError>,
+    part_of: impl Fn(ColIdx) -> bool,
 ) -> Result<[Vec<lanes::Lanes<N>>; 2], session::InvariantError> {
     let mut whole = vec![[0.0; N]; equations];
     let mut part = whole.clone();
-    for column in 0..by_column.count() {
+    for column in ColIdx::all().take(by_column.count() as usize) {
         let line = Line::new(by_column, column)?;
-        let x = value_of(column as usize)?;
+        let x = value_of(column)?;
         line.spread(x, &mut whole)?;
-        if part_of(column as usize) {
+        if part_of(column) {
             line.spread(x, &mut part)?;
         }
     }
@@ -117,17 +118,18 @@ pub(super) fn split<const N: usize>(
 mod tests {
     use milp_core::index::Key as _;
 
+    use crate::barrier::coord::{ColIdx, EqIdx};
     use crate::barrier::{kernel, pass, problem};
-    use crate::{slot, sparse};
+    use crate::sparse;
 
     // Entries whose sums depend on the order they are taken in, and columns without any.
-    fn matrix(rows: u32, columns: u32) -> sparse::Lines<slot::Row, f64> {
+    fn matrix(rows: u32, columns: u32) -> sparse::Lines<EqIdx, f64> {
         sparse::Lines::from_lines((0..columns).map(|column| {
             (0..rows)
                 .filter(move |row| (row * 7 + column * 5) % 11 < column % 5)
                 .map(move |row| {
                     let value = f64::from((row * 31 + column * 17) % 23) / 7.0 - 1.4;
-                    (slot::Row::from_slot(row), value)
+                    (EqIdx::from_slot(row), value)
                 })
         }))
     }
@@ -142,7 +144,7 @@ mod tests {
     fn a_shared_pass_gives_the_products_of_separate_ones_to_the_bit() {
         for (rows, columns) in [(0, 0), (1, 3), (13, 40), (60, 25)] {
             let by_column = matrix(rows, columns);
-            let by_row = by_column.transposed::<slot::Var>(rows);
+            let by_row = by_column.transposed::<ColIdx>(rows);
             let (x, y) = (vector(columns, 1), vector(rows, 2));
             let even: Vec<f64> = (0..)
                 .zip(&x)
@@ -161,15 +163,15 @@ mod tests {
                 |at, line, [own]| {
                     assert_eq!(line.lift(y.as_chunks::<1>().0), Ok([own]));
                     lifted.push(own);
-                    kernel::at(&x, at, &"x").map(|x| [x])
+                    kernel::at(&x, at.slot(), &"x").map(|x| [x])
                 },
             )
             .unwrap();
-            let value_of = |at: usize| kernel::at(&x, at, &"x").map(|x| [x]);
+            let value_of = |at: ColIdx| kernel::at(&x, at.slot(), &"x").map(|x| [x]);
             let equations = rows as usize;
             let alone = pass::product(&by_column, equations, value_of).unwrap();
             let [whole, half] =
-                pass::split(&by_column, equations, value_of, |at| at % 2 == 0).unwrap();
+                pass::split(&by_column, equations, value_of, |at| at.get() % 2 == 0).unwrap();
 
             assert_eq!(lifted, known);
             assert_eq!(through.as_flattened(), product);

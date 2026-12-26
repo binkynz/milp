@@ -6,8 +6,9 @@
 
 use milp_core::index::Key as _;
 
+use super::coord::EqIdx;
 use super::{form, kernel};
-use crate::{scale, session, slot, sparse};
+use crate::{scale, session, sparse};
 
 const SITE: &&str = &"barrier::scaling";
 
@@ -27,7 +28,7 @@ pub(super) struct Scale {
 impl Scale {
     /// Geometric passes followed by one that brings every column's largest entry near one.
     pub(super) fn equilibrate(
-        by_column: &sparse::Lines<slot::Row, f64>,
+        by_column: &sparse::Lines<EqIdx, f64>,
         rows: u32,
     ) -> Result<Scale, session::InvariantError> {
         let mut scale = Scale {
@@ -46,7 +47,7 @@ impl Scale {
     // Divides every row, then every column, by the power of two nearest `target` of its range.
     fn pass(
         &mut self,
-        by_column: &sparse::Lines<slot::Row, f64>,
+        by_column: &sparse::Lines<EqIdx, f64>,
         target: impl Fn(f64, f64) -> f64,
     ) -> Result<(), session::InvariantError> {
         let empty = (f64::INFINITY, 0.0_f64);
@@ -110,8 +111,8 @@ impl Scale {
 
     pub(super) fn matrix(
         &self,
-        by_column: &sparse::Lines<slot::Row, f64>,
-    ) -> Result<sparse::Lines<slot::Row, f64>, session::InvariantError> {
+        by_column: &sparse::Lines<EqIdx, f64>,
+    ) -> Result<sparse::Lines<EqIdx, f64>, session::InvariantError> {
         let mut lines = Vec::with_capacity(self.columns.len());
         for (column, own) in (0_u32..).zip(&self.columns) {
             let mut line = Vec::new();
@@ -155,14 +156,14 @@ fn reciprocal(size: f64) -> f64 {
 mod tests {
     use milp_core::index::Key as _;
 
+    use crate::barrier::coord::EqIdx;
     use crate::barrier::{form, kernel, scaling};
-    use crate::{slot, sparse};
+    use crate::sparse;
 
-    fn spread(magnitude: i32) -> sparse::Lines<slot::Row, f64> {
+    fn spread(magnitude: i32) -> sparse::Lines<EqIdx, f64> {
         let wide = 10.0_f64.powi(magnitude);
-        let line = |entries: [(u32, f64); 2]| {
-            entries.map(|(row, value)| (slot::Row::from_slot(row), value))
-        };
+        let line =
+            |entries: [(u32, f64); 2]| entries.map(|(row, value)| (EqIdx::from_slot(row), value));
 
         sparse::Lines::from_lines([
             line([(0, 1.0), (1, wide)]),
@@ -210,7 +211,7 @@ mod tests {
 
     #[test]
     fn empty_lines_keep_unit_factors() {
-        let matrix: sparse::Lines<slot::Row, f64> = sparse::Lines::from_lines([Vec::new()]);
+        let matrix: sparse::Lines<EqIdx, f64> = sparse::Lines::from_lines([Vec::new()]);
         let mut scale = scaling::Scale::equilibrate(&matrix, 2).unwrap();
         scale.normalise(&[0.0], &[0.0, 0.0]);
 

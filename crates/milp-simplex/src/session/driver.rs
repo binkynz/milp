@@ -174,7 +174,12 @@ impl SolveDriver {
         }
 
         let binding = cert::Binding::new(session.history.trail.mark(), session.history.version);
-        session.body.engines.invalidate_primal_from_peer();
+        session
+            .body
+            .engines
+            .apply_change(engine::StateChange::PeerMoved {
+                from: session::ActiveEngine::Dual,
+            });
         let mut ended = {
             let body = &mut *session.body;
             let mut ctx = engine::EngineCtx {
@@ -212,7 +217,10 @@ impl SolveDriver {
         {
             session.flush_effective_touched(frame.clock_mut());
             session.body.basis.distrust_from_trouble();
-            session.body.engines.invalidate_sifting_stage();
+            session
+                .body
+                .engines
+                .apply_change(engine::StateChange::SiftingStageEnded);
             session.history.continuation = Continuation::Fresh;
 
             session.last_engine = session::ActiveEngine::Dual;
@@ -250,7 +258,10 @@ impl SolveDriver {
         let prev_effective = session.effective_last_engine();
         let fresh = continuation == Continuation::Fresh;
         if fresh && active != session::ActiveEngine::Primal {
-            session.body.engines.invalidate_primal_from_peer();
+            session
+                .body
+                .engines
+                .apply_change(engine::StateChange::PeerMoved { from: active });
         }
         let switching_engine = fresh && active != prev_engine && active != prev_effective;
         if switching_engine {
@@ -363,9 +374,15 @@ impl SolveDriver {
         session.flush_effective_touched(clock);
         let complement = active.other();
         if complement != session::ActiveEngine::Primal {
-            session.body.engines.invalidate_primal_from_peer();
+            session
+                .body
+                .engines
+                .apply_change(engine::StateChange::PeerMoved { from: complement });
         }
-        session.body.engines.invalidate_sifting_stage();
+        session
+            .body
+            .engines
+            .apply_change(engine::StateChange::SiftingStageEnded);
         session.last_engine = complement;
         session.history.continuation = Continuation::Fresh;
         session.body.basis.distrust();
@@ -472,7 +489,8 @@ impl SolveDriver {
         let continuation = session.history.continuation;
         let body = &mut *session.body;
         if continuation == Continuation::Fresh && active != session::ActiveEngine::Dual {
-            body.engines.invalidate_dual_from_peer();
+            body.engines
+                .apply_change(engine::StateChange::PeerMoved { from: active });
         }
         let mut ctx = engine::EngineCtx {
             model: session.spec.problem.model(),

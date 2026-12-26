@@ -47,7 +47,8 @@ fn deep_lift_pair_is_exact_across_coarse_checkpoints() {
     assert!(super::verify_common_den_i64(
         &transpose, &dual_rhs, &dn, &dd
     ));
-    let (sn, sd) = super::super::solve_i64_scaled(n, &rows, &rhs).expect("primal-only solve");
+    let (sn, sd) =
+        super::super::solve_i64_scaled_with(n, &rows, &rhs, None).expect("primal-only solve");
     for (x, y) in pn.iter().zip(&sn) {
         assert_eq!(x * &sd, y * &pd);
     }

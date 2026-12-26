@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
 use milp_core::clock;
-use milp_exact::{dixon, integer, linear};
+use milp_exact::{integer, linear};
 
 use crate::verify;
 use crate::verify::primal::acc;
@@ -38,7 +38,7 @@ pub(super) fn solve_pair(
     dual_rhs: &[num_bigint::BigInt],
     limit: linear::Limit,
     abort: Option<&clock::CancelToken>,
-) -> Option<dixon::ScaledPair> {
+) -> Option<linear::ScaledPair> {
     let abort = abort.map(clock::CancelToken::as_atomic);
     if k == 0 || abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return None;
@@ -91,7 +91,7 @@ fn lift_pair(
     dual_rhs: &[num_bigint::BigInt],
     limit: linear::Limit,
     abort: Option<&AtomicBool>,
-) -> Option<dixon::ScaledPair> {
+) -> Option<linear::ScaledPair> {
     let (mut primal, mut dual) = linear::solve_pair_i64_scaled_with(
         k,
         rows,
@@ -375,7 +375,7 @@ impl<'a> Substitution<'a> {
 
     /// Inserts core values solved against [`Self::residuals`], hence over `den` times their own
     /// denominator.
-    fn insert_core(&mut self, unknowns: &[u32], core: dixon::ScaledSolution) -> Option<()> {
+    fn insert_core(&mut self, unknowns: &[u32], core: linear::ScaledSolution) -> Option<()> {
         let (nums, own) = core;
         if nums.len() != unknowns.len() || own.is_zero() {
             return None;
@@ -420,7 +420,7 @@ impl<'a> Substitution<'a> {
     }
 
     /// Rescales every numerator to the final denominator, newest epoch first.
-    fn finish(mut self) -> Option<dixon::ScaledSolution> {
+    fn finish(mut self) -> Option<linear::ScaledSolution> {
         if self.epochs.contains(&NONE) {
             return None;
         }

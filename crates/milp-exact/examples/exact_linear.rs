@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
-use milp_exact::{dixon, linear, number};
+use milp_exact::{integer, linear, number};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let price: number::Rational = "1.25".parse()?;
@@ -71,10 +71,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         solved.solution.get(&1),
     );
 
-    // Trigger deterministic Markowitz fallback when det(A) is divisible by both `dixon::PRIME`
-    // and `dixon::SECONDARY_PRIME`.
-    let p1 = i64::try_from(dixon::PRIME)?;
-    let p2 = i64::try_from(dixon::SECONDARY_PRIME)?;
+    // Trigger deterministic Markowitz fallback when det(A) is divisible by both lifting
+    // primes, `2^61 - 1` and `2^61 - 31`.
+    let p1 = i64::try_from(integer::MERSENNE_61)?;
+    let p2 = (1_i64 << 61) - 31;
     let fallback_rows = vec![vec![(0_u32, p1), (1, 0)], vec![(0, 1), (1, p2)]];
     let fallback_rhs = vec![num_bigint::BigInt::from(3), num_bigint::BigInt::from(2)];
     let fallback = linear::solve_i64_scaled(

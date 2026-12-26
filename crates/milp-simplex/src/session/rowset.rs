@@ -4,7 +4,7 @@ use milp_core::index::Key as _;
 
 use crate::bound::proof;
 use crate::model::{self, activity, builder, column, row, term};
-use crate::session::{self, driver, rebuilt, snapshot};
+use crate::session::{self, driver, engine, rebuilt, snapshot};
 use crate::{basis as shared_basis, scale, slot};
 
 impl super::Session {
@@ -90,7 +90,8 @@ impl super::Session {
             (count, nonzeros),
             charge,
         )?;
-        body.engines.grow(scaling);
+        body.engines
+            .apply_change(engine::StateChange::RowsGrown { scaling });
         self.tally();
         Ok(ids)
     }
@@ -178,7 +179,8 @@ impl super::Session {
             scaling,
             &mut self.stats.counters,
         )?;
-        body.engines.grow(scaling);
+        body.engines
+            .apply_change(engine::StateChange::RowsGrown { scaling });
         self.tally();
         Ok(row)
     }
@@ -192,7 +194,9 @@ impl super::Session {
         self.proofs.proof.unbind();
         self.history.hot.forget();
         self.history.version = self.history.version.following();
-        self.body.engines.invalidate_primal_primals_for_box_change();
+        self.body
+            .engines
+            .apply_change(engine::StateChange::BoxChanged);
     }
 }
 

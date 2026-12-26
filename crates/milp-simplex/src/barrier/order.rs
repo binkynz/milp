@@ -24,7 +24,9 @@ use std::cmp;
 use std::collections::BinaryHeap;
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
+use super::coord::EqIdx;
 use super::{graph, kernel};
 use crate::session;
 
@@ -38,7 +40,7 @@ const COVERED: u32 = 8;
 #[derive(Clone, Debug)]
 pub(super) struct Ordering {
     quotient: Quotient,
-    pivots: Vec<u32>,
+    pivots: Vec<EqIdx>,
     remaining: u32,
     // Multiply-adds of the columns eliminated so far, and the most any point of the ordering has
     // shown the whole factor to need.
@@ -105,7 +107,7 @@ impl Ordering {
     }
 
     /// Position to vertex, once every vertex is eliminated.
-    pub(super) fn order(&self) -> Result<Vec<u32>, session::InvariantError> {
+    pub(super) fn order(&self) -> Result<Vec<EqIdx>, session::InvariantError> {
         self.quotient.expand(&self.pivots)
     }
 }
@@ -129,15 +131,15 @@ fn score(degree: u32, clique: u32, size: u32) -> u64 {
 /// Quotient graph: each live vertex sees plain neighbours and elements (eliminated pivots).
 #[derive(Clone, Debug)]
 struct Quotient {
-    vertices: Vec<Vec<u32>>,
-    elements: Vec<Vec<u32>>,
+    vertices: Vec<Vec<EqIdx>>,
+    elements: Vec<Vec<EqIdx>>,
     // The live vertices of each element, and their total size; an absorbed element weighs 0.
-    members: Vec<Vec<u32>>,
+    members: Vec<Vec<EqIdx>>,
     weight: Vec<u32>,
     // How many original vertices each supervariable stands for; 0 once merged or eliminated.
     size: Vec<u32>,
     degree: Vec<u32>,
-    merged: Vec<Vec<u32>>,
+    merged: Vec<Vec<EqIdx>>,
     listed: Vec<Listed>,
     queue: Queue,
     marks: Marks,
@@ -150,14 +152,14 @@ struct Listed {
     size: u32,
     key: u64,
     // The elements the vertex has joined since, and the most of `size` they can have covered.
-    joined: Vec<u32>,
+    joined: Vec<EqIdx>,
     covered: u32,
 }
 
 /// Live vertices by score. An entry is outdated once its vertex has another score or is gone.
 #[derive(Clone, Debug)]
 struct Queue {
-    entries: BinaryHeap<cmp::Reverse<(u64, u32)>>,
+    entries: BinaryHeap<cmp::Reverse<(u64, EqIdx)>>,
     score: Vec<u64>,
 }
 
@@ -166,8 +168,8 @@ struct Queue {
 struct Marks {
     vertex: Vec<u64>,
     element: Vec<u64>,
-    // The last vertex, counted from one, whose list was read with the slot in an element it joined.
-    covered: Vec<u32>,
+    // The last vertex whose list was read with the slot in an element it joined.
+    covered: Vec<EqIdx>,
     // Size of an element outside the pivot's vertices, valid while its mark is current.
     outside: Vec<u32>,
     stamp: u64,
@@ -198,14 +200,14 @@ impl Quotient {
         let mut degree = Vec::with_capacity(count);
         let mut score = Vec::with_capacity(count);
         let mut listed = Vec::with_capacity(count);
-        for vertex in 0..graph.vertices() {
+        for vertex in EqIdx::all().take(count) {
             let line = graph.neighbours(vertex)?.to_vec();
             let length = kernel::narrow(line.len(), SITE)?;
             degree.push(length);
             score.push(self::score(length, 0, 1));
             listed.push(Listed {
                 size: length,
-                key: line.iter().map(|&other| u64::from(other)).sum(),
+                key: line.iter().map(|&other| u64::from(other.get())).sum(),
                 ..Listed::default()
             });
             vertices.push(line);
@@ -221,13 +223,18 @@ impl Quotient {
             merged: vec![Vec::new(); count],
             listed,
             queue: Queue {
-                entries: score.iter().copied().zip(0..).map(cmp::Reverse).collect(),
+                entries: score
+                    .iter()
+                    .copied()
+                    .zip(EqIdx::all())
+                    .map(cmp::Reverse)
+                    .collect(),
                 score,
             },
             marks: Marks {
                 vertex: vec![0; count],
                 element: vec![0; count],
-                covered: vec![0; count],
+                covered: vec![EqIdx::NONE; count],
                 outside: vec![0; count],
                 stamp: 0,
             },
@@ -236,9 +243,9 @@ impl Quotient {
     }
 
     // Takes the live vertex of the lowest score off the queue.
-    fn next_pivot(&mut self) -> Result<Option<u32>, session::InvariantError> {
+    fn next_pivot(&mut self) -> Result<Option<EqIdx>, session::InvariantError> {
         while let Some(cmp::Reverse((score, vertex))) = self.queue.entries.pop() {
-            let slot = vertex as usize;
+            let slot = vertex.slot();
             if kernel::at(&self.size, slot, SITE)? > 0
                 && kernel::at(&self.queue.score, slot, SITE)? == score
             {
@@ -252,14 +259,14 @@ impl Quotient {
     // many the clique they leave behind has.
     fn eliminate(
         &mut self,
-        pivot: u32,
+        pivot: EqIdx,
         remaining: u32,
     ) -> Result<(u32, u32), session::InvariantError> {
         let mut members = self.form_element(pivot)?;
         self.measure_overlaps(&members)?;
 
-        let mut gone = kernel::at(&self.size, pivot as usize, SITE)?;
-        *kernel::at_mut(&mut self.size, pivot as usize, SITE)? = 0;
+        let mut gone = kernel::at(&self.size, pivot.slot(), SITE)?;
+        *kernel::at_mut(&mut self.size, pivot.slot(), SITE)? = 0;
 
         let covered = gone.saturating_add(self.total_size(&members)?);
         let mut keys = Vec::with_capacity(members.len());
@@ -267,17 +274,17 @@ impl Quotient {
             match self.refresh(pivot, vertex, covered)? {
                 Some(key) => keys.push((key, vertex)),
                 None => {
-                    gone += kernel::at(&self.size, vertex as usize, SITE)?;
+                    gone += kernel::at(&self.size, vertex.slot(), SITE)?;
                     self.absorb(pivot, vertex)?;
                 }
             }
         }
         self.merge_twins(&mut keys)?;
 
-        members.retain(|&vertex| self.size.get(vertex as usize).is_some_and(|&size| size > 0));
+        members.retain(|&vertex| self.size.get(vertex.slot()).is_some_and(|&size| size > 0));
         let weight = self.total_size(&members)?;
         for &vertex in &members {
-            let slot = vertex as usize;
+            let slot = vertex.slot();
             let own = kernel::at(&self.size, slot, SITE)?;
             let degree = kernel::at(&self.degree, slot, SITE)?
                 .saturating_add(weight.saturating_sub(own))
@@ -287,8 +294,8 @@ impl Quotient {
             *kernel::at_mut(&mut self.queue.score, slot, SITE)? = score;
             self.queue.entries.push(cmp::Reverse((score, vertex)));
         }
-        *kernel::at_mut(&mut self.weight, pivot as usize, SITE)? = weight;
-        *kernel::at_mut(&mut self.members, pivot as usize, SITE)? = members;
+        *kernel::at_mut(&mut self.weight, pivot.slot(), SITE)? = weight;
+        *kernel::at_mut(&mut self.members, pivot.slot(), SITE)? = members;
         self.clear_queue();
         Ok((gone, weight))
     }
@@ -297,7 +304,7 @@ impl Quotient {
         let Quotient { queue, size, .. } = self;
         if queue.entries.len() > SLACK * size.len() {
             queue.entries.retain(|&cmp::Reverse((score, vertex))| {
-                let slot = vertex as usize;
+                let slot = vertex.slot();
                 size.get(slot).is_some_and(|&size| size > 0)
                     && queue.score.get(slot) == Some(&score)
             });
@@ -306,20 +313,20 @@ impl Quotient {
 
     // Gathers the live neighbours of `pivot` through vertices and elements, absorbing the
     // elements, and marks them with a fresh stamp.
-    fn form_element(&mut self, pivot: u32) -> Result<Vec<u32>, session::InvariantError> {
+    fn form_element(&mut self, pivot: EqIdx) -> Result<Vec<EqIdx>, session::InvariantError> {
         self.marks.stamp += 1;
-        *kernel::at_mut(&mut self.marks.vertex, pivot as usize, SITE)? = self.marks.stamp;
+        *kernel::at_mut(&mut self.marks.vertex, pivot.slot(), SITE)? = self.marks.stamp;
         let mut members = Vec::new();
-        let direct = std::mem::take(kernel::at_mut(&mut self.vertices, pivot as usize, SITE)?);
+        let direct = std::mem::take(kernel::at_mut(&mut self.vertices, pivot.slot(), SITE)?);
         self.gather(&direct, &mut members)?;
-        let elements = std::mem::take(kernel::at_mut(&mut self.elements, pivot as usize, SITE)?);
+        let elements = std::mem::take(kernel::at_mut(&mut self.elements, pivot.slot(), SITE)?);
         for element in elements {
-            let weight = kernel::at_mut(&mut self.weight, element as usize, SITE)?;
+            let weight = kernel::at_mut(&mut self.weight, element.slot(), SITE)?;
             if *weight == 0 {
                 continue;
             }
             *weight = 0;
-            let inner = std::mem::take(kernel::at_mut(&mut self.members, element as usize, SITE)?);
+            let inner = std::mem::take(kernel::at_mut(&mut self.members, element.slot(), SITE)?);
             self.gather(&inner, &mut members)?;
         }
         Ok(members)
@@ -327,13 +334,13 @@ impl Quotient {
 
     fn gather(
         &mut self,
-        from: &[u32],
-        members: &mut Vec<u32>,
+        from: &[EqIdx],
+        members: &mut Vec<EqIdx>,
     ) -> Result<(), session::InvariantError> {
         self.work.read += kernel::ops(from.len());
         for &vertex in from {
-            let mark = kernel::at_mut(&mut self.marks.vertex, vertex as usize, SITE)?;
-            if *mark == self.marks.stamp || kernel::at(&self.size, vertex as usize, SITE)? == 0 {
+            let mark = kernel::at_mut(&mut self.marks.vertex, vertex.slot(), SITE)?;
+            if *mark == self.marks.stamp || kernel::at(&self.size, vertex.slot(), SITE)? == 0 {
                 continue;
             }
             *mark = self.marks.stamp;
@@ -343,10 +350,10 @@ impl Quotient {
     }
 
     // For every element touching the new one, the size of its part outside the new one.
-    fn measure_overlaps(&mut self, members: &[u32]) -> Result<(), session::InvariantError> {
+    fn measure_overlaps(&mut self, members: &[EqIdx]) -> Result<(), session::InvariantError> {
         self.work.taken += kernel::ops(members.len());
         for &vertex in members {
-            let slot = vertex as usize;
+            let slot = vertex.slot();
             let size = kernel::at(&self.size, slot, SITE)?;
             for &element in self
                 .elements
@@ -354,11 +361,11 @@ impl Quotient {
                 .ok_or(session::InvariantError { at: SITE })?
             {
                 self.work.read += 1;
-                let mark = kernel::at_mut(&mut self.marks.element, element as usize, SITE)?;
-                let outside = kernel::at_mut(&mut self.marks.outside, element as usize, SITE)?;
+                let mark = kernel::at_mut(&mut self.marks.element, element.slot(), SITE)?;
+                let outside = kernel::at_mut(&mut self.marks.outside, element.slot(), SITE)?;
                 if *mark != self.marks.stamp {
                     *mark = self.marks.stamp;
-                    *outside = kernel::at(&self.weight, element as usize, SITE)?;
+                    *outside = kernel::at(&self.weight, element.slot(), SITE)?;
                 }
                 *outside = outside.saturating_sub(size);
             }
@@ -371,31 +378,31 @@ impl Quotient {
     // `None` when nothing outside is left.
     fn refresh(
         &mut self,
-        pivot: u32,
-        vertex: u32,
+        pivot: EqIdx,
+        vertex: EqIdx,
         covered: u32,
     ) -> Result<Option<u64>, session::InvariantError> {
-        let slot = vertex as usize;
+        let slot = vertex.slot();
         let mut external = 0_u32;
-        let mut key = u64::from(pivot);
+        let mut key = u64::from(pivot.get());
 
         let mut elements = std::mem::take(kernel::at_mut(&mut self.elements, slot, SITE)?);
         self.work.read += kernel::ops(elements.len());
         let mut live = 0;
         for index in 0..elements.len() {
             let element = kernel::at(&elements, index, SITE)?;
-            let outside = kernel::at(&self.marks.outside, element as usize, SITE)?;
-            let weight = kernel::at_mut(&mut self.weight, element as usize, SITE)?;
+            let outside = kernel::at(&self.marks.outside, element.slot(), SITE)?;
+            let weight = kernel::at_mut(&mut self.weight, element.slot(), SITE)?;
             if *weight == 0 {
                 continue;
             }
             if outside == 0 {
                 *weight = 0;
-                *kernel::at_mut(&mut self.members, element as usize, SITE)? = Vec::new();
+                *kernel::at_mut(&mut self.members, element.slot(), SITE)? = Vec::new();
                 continue;
             }
             external = external.saturating_add(outside);
-            key = key.wrapping_add(u64::from(element));
+            key = key.wrapping_add(u64::from(element.get()));
             *kernel::at_mut(&mut elements, live, SITE)? = element;
             live += 1;
         }
@@ -428,17 +435,17 @@ impl Quotient {
 
     // Takes the vertices that are gone, marked as covered, or in an element that `vertex` has joined
     // since off its list of plain neighbours.
-    fn prune(&mut self, vertex: u32) -> Result<(), session::InvariantError> {
-        let slot = vertex as usize;
+    fn prune(&mut self, vertex: EqIdx) -> Result<(), session::InvariantError> {
+        let slot = vertex.slot();
         let joined = std::mem::take(kernel::at_mut(&mut self.listed, slot, SITE)?).joined;
         for element in joined {
             let members = self
                 .members
-                .get(element as usize)
+                .get(element.slot())
                 .ok_or(session::InvariantError { at: SITE })?;
             self.work.read += kernel::ops(members.len());
             for &member in members {
-                *kernel::at_mut(&mut self.marks.covered, member as usize, SITE)? = vertex + 1;
+                *kernel::at_mut(&mut self.marks.covered, member.slot(), SITE)? = vertex;
             }
         }
         let mut listed = Listed::default();
@@ -447,15 +454,15 @@ impl Quotient {
         let mut live = 0;
         for index in 0..vertices.len() {
             let other = kernel::at(&vertices, index, SITE)?;
-            let size = kernel::at(&self.size, other as usize, SITE)?;
+            let size = kernel::at(&self.size, other.slot(), SITE)?;
             if size == 0
-                || kernel::at(&self.marks.vertex, other as usize, SITE)? == self.marks.stamp
-                || kernel::at(&self.marks.covered, other as usize, SITE)? == vertex + 1
+                || kernel::at(&self.marks.vertex, other.slot(), SITE)? == self.marks.stamp
+                || kernel::at(&self.marks.covered, other.slot(), SITE)? == vertex
             {
                 continue;
             }
             listed.size = listed.size.saturating_add(size);
-            listed.key = listed.key.wrapping_add(u64::from(other));
+            listed.key = listed.key.wrapping_add(u64::from(other.get()));
             *kernel::at_mut(&mut vertices, live, SITE)? = other;
             live += 1;
         }
@@ -466,7 +473,7 @@ impl Quotient {
     }
 
     // Merges vertices with equal keys whose lists agree; the lowest vertex stands for the rest.
-    fn merge_twins(&mut self, keys: &mut [(u64, u32)]) -> Result<(), session::InvariantError> {
+    fn merge_twins(&mut self, keys: &mut [(u64, EqIdx)]) -> Result<(), session::InvariantError> {
         keys.sort_unstable();
         let mut begin = 0;
         while begin < keys.len() {
@@ -478,14 +485,12 @@ impl Quotient {
                 .count();
             let group = kernel::span(keys, begin, begin + same, SITE)?;
             for (offset, &(_, head)) in group.iter().enumerate() {
-                if kernel::at(&self.size, head as usize, SITE)? == 0 || offset + 1 == same {
+                if kernel::at(&self.size, head.slot(), SITE)? == 0 || offset + 1 == same {
                     continue;
                 }
                 self.mark_lists(head)?;
                 for &(_, twin) in group.iter().skip(offset + 1) {
-                    if kernel::at(&self.size, twin as usize, SITE)? > 0
-                        && self.matches(head, twin)?
-                    {
+                    if kernel::at(&self.size, twin.slot(), SITE)? > 0 && self.matches(head, twin)? {
                         self.absorb(head, twin)?;
                     }
                 }
@@ -495,31 +500,31 @@ impl Quotient {
         Ok(())
     }
 
-    fn mark_lists(&mut self, head: u32) -> Result<(), session::InvariantError> {
+    fn mark_lists(&mut self, head: EqIdx) -> Result<(), session::InvariantError> {
         self.marks.stamp += 1;
         let missing = session::InvariantError { at: SITE };
-        for &vertex in self.vertices.get(head as usize).ok_or(missing)? {
-            *kernel::at_mut(&mut self.marks.vertex, vertex as usize, SITE)? = self.marks.stamp;
+        for &vertex in self.vertices.get(head.slot()).ok_or(missing)? {
+            *kernel::at_mut(&mut self.marks.vertex, vertex.slot(), SITE)? = self.marks.stamp;
         }
-        for &element in self.elements.get(head as usize).ok_or(missing)? {
-            *kernel::at_mut(&mut self.marks.element, element as usize, SITE)? = self.marks.stamp;
+        for &element in self.elements.get(head.slot()).ok_or(missing)? {
+            *kernel::at_mut(&mut self.marks.element, element.slot(), SITE)? = self.marks.stamp;
         }
         Ok(())
     }
 
-    fn matches(&mut self, head: u32, twin: u32) -> Result<bool, session::InvariantError> {
+    fn matches(&mut self, head: EqIdx, twin: EqIdx) -> Result<bool, session::InvariantError> {
         let missing = session::InvariantError { at: SITE };
-        let head_vertices = self.vertices.get(head as usize).ok_or(missing)?;
-        let head_elements = self.elements.get(head as usize).ok_or(missing)?;
-        let vertices = self.vertices.get(twin as usize).ok_or(missing)?;
-        let elements = self.elements.get(twin as usize).ok_or(missing)?;
+        let head_vertices = self.vertices.get(head.slot()).ok_or(missing)?;
+        let head_elements = self.elements.get(head.slot()).ok_or(missing)?;
+        let vertices = self.vertices.get(twin.slot()).ok_or(missing)?;
+        let elements = self.elements.get(twin.slot()).ok_or(missing)?;
         if head_vertices.len() != vertices.len() || head_elements.len() != elements.len() {
             return Ok(false);
         }
         self.work.read += kernel::ops(vertices.len() + elements.len());
 
         let stamp = self.marks.stamp;
-        let marked = |marks: &[u64], slot: &u32| marks.get(*slot as usize) == Some(&stamp);
+        let marked = |marks: &[u64], slot: &EqIdx| marks.get(slot.slot()) == Some(&stamp);
         Ok(vertices.iter().all(|slot| marked(&self.marks.vertex, slot))
             && elements
                 .iter()
@@ -527,26 +532,26 @@ impl Quotient {
     }
 
     // Folds `twin` into `head`, which may be the pivot being eliminated.
-    fn absorb(&mut self, head: u32, twin: u32) -> Result<(), session::InvariantError> {
-        let size = std::mem::take(kernel::at_mut(&mut self.size, twin as usize, SITE)?);
-        let own = kernel::at_mut(&mut self.size, head as usize, SITE)?;
+    fn absorb(&mut self, head: EqIdx, twin: EqIdx) -> Result<(), session::InvariantError> {
+        let size = std::mem::take(kernel::at_mut(&mut self.size, twin.slot(), SITE)?);
+        let own = kernel::at_mut(&mut self.size, head.slot(), SITE)?;
         if *own > 0 {
             *own += size;
         }
-        *kernel::at_mut(&mut self.vertices, twin as usize, SITE)? = Vec::new();
-        *kernel::at_mut(&mut self.elements, twin as usize, SITE)? = Vec::new();
-        kernel::at_mut(&mut self.merged, head as usize, SITE)?.push(twin);
+        *kernel::at_mut(&mut self.vertices, twin.slot(), SITE)? = Vec::new();
+        *kernel::at_mut(&mut self.elements, twin.slot(), SITE)? = Vec::new();
+        kernel::at_mut(&mut self.merged, head.slot(), SITE)?.push(twin);
         Ok(())
     }
 
-    fn total_size(&self, members: &[u32]) -> Result<u32, session::InvariantError> {
+    fn total_size(&self, members: &[EqIdx]) -> Result<u32, session::InvariantError> {
         members.iter().try_fold(0_u32, |total, &vertex| {
-            Ok(total + kernel::at(&self.size, vertex as usize, SITE)?)
+            Ok(total + kernel::at(&self.size, vertex.slot(), SITE)?)
         })
     }
 
     // Lists every pivot followed by all it stands for, each merge tree walked depth first.
-    fn expand(&self, pivots: &[u32]) -> Result<Vec<u32>, session::InvariantError> {
+    fn expand(&self, pivots: &[EqIdx]) -> Result<Vec<EqIdx>, session::InvariantError> {
         let mut order = Vec::with_capacity(self.size.len());
         let mut stack = Vec::new();
         for &pivot in pivots {
@@ -555,7 +560,7 @@ impl Quotient {
                 order.push(vertex);
                 let merged = self
                     .merged
-                    .get(vertex as usize)
+                    .get(vertex.slot())
                     .ok_or(session::InvariantError { at: SITE })?;
                 stack.extend(merged.iter().rev().copied());
             }
@@ -575,24 +580,25 @@ mod tests {
     use milp_core::clock;
     use milp_core::index::Key as _;
 
+    use crate::barrier::coord::{ColIdx, EqIdx};
     use crate::barrier::{fixture, graph, order};
-    use crate::{slot, sparse};
+    use crate::sparse;
 
     fn clock() -> clock::DetClock {
         clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default())
     }
 
     fn graph(rows: u32, edges: &[(u32, u32)]) -> graph::Graph {
-        let by_column: sparse::Lines<slot::Row, f64> = sparse::Lines::from_lines(
+        let by_column: sparse::Lines<EqIdx, f64> = sparse::Lines::from_lines(
             edges
                 .iter()
                 .filter(|(a, b)| a != b)
-                .map(|&(a, b)| [a.min(b), a.max(b)].map(|row| (slot::Row::from_slot(row), 1.0))),
+                .map(|&(a, b)| [a.min(b), a.max(b)].map(|row| (EqIdx::from_slot(row), 1.0))),
         );
         let kept = vec![true; by_column.count() as usize];
 
         graph::Graph::normal(
-            &by_column.transposed::<slot::Var>(rows),
+            &by_column.transposed::<ColIdx>(rows),
             &by_column,
             &kept,
             &mut clock(),
@@ -613,7 +619,7 @@ mod tests {
         graph(side * side, &edges)
     }
 
-    fn factor_entries(graph: &graph::Graph, order: &[u32]) -> usize {
+    fn factor_entries(graph: &graph::Graph, order: &[EqIdx]) -> usize {
         fixture::symbolic(graph, order, &mut clock()).entries()
     }
 
@@ -623,7 +629,7 @@ mod tests {
         let order = fixture::order(&star, &mut clock());
 
         assert_eq!(factor_entries(&star, &order), 5);
-        assert_eq!(order.first(), Some(&1));
+        assert_eq!(order.first(), Some(&EqIdx::from_slot(1)));
     }
 
     #[test]
@@ -631,7 +637,7 @@ mod tests {
         for side in [8_u32, 16, 32] {
             let grid = grid(side);
             let order = fixture::order(&grid, &mut clock());
-            let natural: Vec<u32> = (0..side * side).collect();
+            let natural = fixture::natural(side * side);
             let (ordered, natural) = (
                 factor_entries(&grid, &order),
                 factor_entries(&grid, &natural),
@@ -701,7 +707,7 @@ mod tests {
             let order = fixture::order(&graph, &mut clock());
             let mut sorted = order.clone();
             sorted.sort_unstable();
-            prop_assert_eq!(sorted, (0..40).collect::<Vec<u32>>());
+            prop_assert_eq!(sorted, fixture::natural(40));
 
             let operations = fixture::symbolic(&graph, &order, &mut clock()).operations();
             let mut clock = clock();

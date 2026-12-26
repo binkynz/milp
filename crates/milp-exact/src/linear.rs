@@ -1,6 +1,6 @@
-//! Unified exact sparse rational linear system solver.
+//! Exact sparse rational linear system solver, the single entry point for rational solves.
 //!
-//! Combines p-adic lifting and Wang rational reconstruction ([`crate::dixon`]) with a
+//! Combines p-adic lifting and Wang rational reconstruction with a
 //! deterministic, work-bounded sparse Markowitz Gaussian elimination fallback over [`num_rational::BigRational`].
 //! Unlimited calls (and explicit [`DixonPolicy::AlwaysFirst`] calls) attempt p-adic lifting
 //! first (clearing per-row denominators when given rational coefficients) and fall back cleanly
@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use num_traits::{One as _, Zero as _};
 
+pub use crate::dixon::{ScaledPair, ScaledSolution};
 use crate::{dixon, rational};
 
 /// Deterministic work limit for sparse Markowitz elimination fallback.
@@ -83,7 +84,7 @@ pub fn solve_i64_scaled(
     rhs: &[num_bigint::BigInt],
     limit: Limit,
     abort: Option<&AtomicBool>,
-) -> Option<SolveResult<dixon::ScaledSolution>> {
+) -> Option<SolveResult<ScaledSolution>> {
     solve_i64_scaled_with(
         unknowns,
         rows,
@@ -104,7 +105,7 @@ pub fn solve_i64_scaled_with(
     dixon: DixonPolicy,
     limit: Limit,
     abort: Option<&AtomicBool>,
-) -> Option<SolveResult<dixon::ScaledSolution>> {
+) -> Option<SolveResult<ScaledSolution>> {
     if is_aborted(abort) || unknowns == 0 || rows.len() != unknowns || rhs.len() != unknowns {
         return None;
     }
@@ -137,7 +138,7 @@ pub fn solve_bigint_scaled(
     rhs: &[num_bigint::BigInt],
     limit: Limit,
     abort: Option<&AtomicBool>,
-) -> Option<SolveResult<dixon::ScaledSolution>> {
+) -> Option<SolveResult<ScaledSolution>> {
     solve_bigint_scaled_with(
         unknowns,
         rows,
@@ -158,7 +159,7 @@ pub fn solve_bigint_scaled_with(
     dixon: DixonPolicy,
     limit: Limit,
     abort: Option<&AtomicBool>,
-) -> Option<SolveResult<dixon::ScaledSolution>> {
+) -> Option<SolveResult<ScaledSolution>> {
     if is_aborted(abort) || unknowns == 0 || rows.len() != unknowns || rhs.len() != unknowns {
         return None;
     }
@@ -193,7 +194,7 @@ pub fn solve_pair_i64_scaled(
     dual_rhs: &[num_bigint::BigInt],
     limit: Limit,
     abort: Option<&AtomicBool>,
-) -> Option<SolveResult<dixon::ScaledPair>> {
+) -> Option<SolveResult<ScaledPair>> {
     solve_pair_i64_scaled_with(
         unknowns,
         primal_rows,
@@ -216,7 +217,7 @@ pub fn solve_pair_i64_scaled_with(
     dixon: DixonPolicy,
     limit: Limit,
     abort: Option<&AtomicBool>,
-) -> Option<SolveResult<dixon::ScaledPair>> {
+) -> Option<SolveResult<ScaledPair>> {
     if is_aborted(abort)
         || unknowns == 0
         || primal_rows.len() != unknowns
@@ -438,7 +439,7 @@ fn solve_markowitz_dense_scaled(
     equations: Vec<DenseEquation>,
     limit: Limit,
     abort: Option<&AtomicBool>,
-) -> Option<SolveResult<dixon::ScaledSolution>> {
+) -> Option<SolveResult<ScaledSolution>> {
     let (solved, markowitz_ops) =
         markowitz::solve_markowitz_dense(unknowns, equations, limit, abort)?;
     let values: Vec<num_rational::BigRational> = solved.into_iter().collect::<Option<Vec<_>>>()?;
@@ -523,7 +524,10 @@ mod tests {
     use num_traits::Zero as _;
     use proptest::prelude::*;
 
+    use crate::integer::MERSENNE_61;
     use crate::{dixon, linear, rational};
+
+    const SECONDARY_PRIME: u64 = MERSENNE_61 - 30;
 
     fn rat(numer: i64, denom: i64) -> num_rational::BigRational {
         num_rational::BigRational::new(
@@ -609,10 +613,10 @@ mod tests {
 
     #[test]
     fn det_divisible_by_dixon_primes_falls_back_cleanly_while_single_prime_uses_secondary() {
-        let p1 = i64::try_from(dixon::PRIME).unwrap();
-        let p2 = i64::try_from(dixon::SECONDARY_PRIME).unwrap();
+        let p1 = i64::try_from(MERSENNE_61).unwrap();
+        let p2 = i64::try_from(SECONDARY_PRIME).unwrap();
 
-        // Single-prime singular (det == 0 mod PRIME, nonzero mod SECONDARY_PRIME) solves in Dixon.
+        // Single-prime singular (det == 0 mod p1, nonzero mod p2) solves in Dixon.
         let single_rows = vec![vec![(0_u32, p1), (1, 0)], vec![(0, 1), (1, 1)]];
         let rhs = vec![num_bigint::BigInt::from(3), num_bigint::BigInt::from(2)];
         let dixon_res =
@@ -624,9 +628,12 @@ mod tests {
             vec![rat(3, p1), rat(2 * p1 - 3, p1)]
         );
 
-        // Dual-prime singular (det divisible by both PRIME and SECONDARY_PRIME) forces Markowitz.
+        // Dual-prime singular (det divisible by both p1 and p2) forces Markowitz.
         let both_rows = vec![vec![(0_u32, p1), (1, 0)], vec![(0, 1), (1, p2)]];
-        assert_eq!(dixon::solve_i64_scaled(2, &both_rows, &rhs), None);
+        assert_eq!(
+            dixon::solve_i64_scaled_with(2, &both_rows, &rhs, None),
+            None
+        );
         let res =
             linear::solve_i64_scaled(2, &both_rows, &rhs, linear::Limit::Unlimited, None).unwrap();
         assert!(res.markowitz_ops > 0);
@@ -685,7 +692,7 @@ mod tests {
 
     #[test]
     fn abort_flag_stops_solver_cleanly() {
-        let p = i64::try_from(dixon::PRIME).unwrap();
+        let p = i64::try_from(MERSENNE_61).unwrap();
         let rows = vec![vec![(0_u32, p)], vec![(0, 1), (1, 1)]];
         let rhs = vec![num_bigint::BigInt::from(1), num_bigint::BigInt::from(2)];
 
@@ -709,8 +716,8 @@ mod tests {
     #[test]
     fn sparse_permuted_duplicate_and_singular_systems_match_exact_solutions() {
         // Duplicate and unsorted column indices (including cancellation to zero) in Markowitz path.
-        let p1 = i64::try_from(dixon::PRIME).unwrap();
-        let p2 = i64::try_from(dixon::SECONDARY_PRIME).unwrap();
+        let p1 = i64::try_from(MERSENNE_61).unwrap();
+        let p2 = i64::try_from(SECONDARY_PRIME).unwrap();
         let rows = vec![
             vec![(2_u32, 1_i64), (0, p1), (2, -1), (1, 3), (1, -3)],
             vec![(1, p2), (0, 1), (2, 1), (2, -1)],
@@ -817,8 +824,8 @@ mod tests {
         assert_eq!(scaled.solution.1, num_bigint::BigInt::from(1));
 
         // Dual-prime singular system falls back to step-limited Markowitz cleanly.
-        let p1 = num_bigint::BigInt::from(dixon::PRIME);
-        let p2 = num_bigint::BigInt::from(dixon::SECONDARY_PRIME);
+        let p1 = num_bigint::BigInt::from(MERSENNE_61);
+        let p2 = num_bigint::BigInt::from(SECONDARY_PRIME);
         let both_eqs = vec![
             (
                 BTreeMap::from([(0, num_rational::BigRational::from_integer(p1.clone()))]),

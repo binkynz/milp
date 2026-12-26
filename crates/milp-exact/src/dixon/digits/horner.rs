@@ -9,6 +9,7 @@
 use num_traits::Zero as _;
 
 use super::modular;
+use crate::integer::MERSENNE_61;
 
 /// Largest digit run converted here; longer runs are split by the binary-splitting caller.
 pub(super) const LEAF: usize = 512;
@@ -20,7 +21,6 @@ const R61_KARA_LEAF: usize = 64;
 const _: () = assert!(R61_KARA_LEAF <= 64);
 
 const SLOT_MASK: i128 = modular::MASK61 as i128;
-const MASK61_U64: u64 = (1_u64 << modular::PRIME_BITS) - 1;
 const STACK_SLOTS: usize = LEAF + 64;
 const DC_LEAF_SLOTS: usize = DC_LEAF + 64;
 
@@ -188,7 +188,7 @@ fn pow_mersenne_r61(mut exp: usize, scratch: &mut Vec<u64>) -> Option<Vec<u64>> 
     }
     let mut buf = vec![0_u64; exp.saturating_add(4)];
     let mut acc = vec![1_u64];
-    let mut base = vec![modular::PRIME];
+    let mut base = vec![MERSENNE_61];
     while exp > 0 {
         if exp & 1 == 1 {
             let prod_len = acc.len() + base.len();
@@ -231,7 +231,7 @@ fn add_r61_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     {
         for ((&av, &bv), slot) in a_lo.iter().zip(b_lo).zip(out_lo.iter_mut()) {
             let sum = av + bv + carry;
-            *slot = sum & MASK61_U64;
+            *slot = sum & MERSENNE_61;
             carry = sum >> modular::PRIME_BITS;
         }
         written = common;
@@ -244,7 +244,7 @@ fn add_r61_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if let Some(out_hi) = out.get_mut(written..) {
         for (&tv, slot) in tail.iter().zip(out_hi.iter_mut()) {
             let sum = tv + carry;
-            *slot = sum & MASK61_U64;
+            *slot = sum & MERSENNE_61;
             carry = sum >> modular::PRIME_BITS;
             written += 1;
         }
@@ -271,7 +271,7 @@ fn add_r61_at(acc: &mut [u64], offset: usize, term: &[u64]) {
     if let Some(dst_lo) = dst.get_mut(..split) {
         for (slot, &tv) in dst_lo.iter_mut().zip(src) {
             let sum = *slot + tv + carry;
-            *slot = sum & MASK61_U64;
+            *slot = sum & MERSENNE_61;
             carry = sum >> modular::PRIME_BITS;
         }
     }
@@ -280,7 +280,7 @@ fn add_r61_at(acc: &mut [u64], offset: usize, term: &[u64]) {
     {
         for slot in dst_hi {
             let sum = *slot + carry;
-            *slot = sum & MASK61_U64;
+            *slot = sum & MERSENNE_61;
             carry = sum >> modular::PRIME_BITS;
             if carry == 0 {
                 break;
@@ -299,7 +299,7 @@ fn sub_r61_in_place(acc: &mut [u64], rhs: &[u64]) {
     if let Some(acc_lo) = acc.get_mut(..split) {
         for (slot, &rv) in acc_lo.iter_mut().zip(src) {
             let diff = slot.wrapping_sub(rv).wrapping_sub(borrow);
-            *slot = diff & MASK61_U64;
+            *slot = diff & MERSENNE_61;
             borrow = diff >> 63;
         }
     }
@@ -308,7 +308,7 @@ fn sub_r61_in_place(acc: &mut [u64], rhs: &[u64]) {
     {
         for slot in acc_hi {
             let diff = slot.wrapping_sub(borrow);
-            *slot = diff & MASK61_U64;
+            *slot = diff & MERSENNE_61;
             borrow = diff >> 63;
             if borrow == 0 {
                 break;
@@ -521,6 +521,7 @@ mod tests {
     use num_traits::Zero as _;
 
     use crate::dixon::{digits, modular};
+    use crate::integer::MERSENNE_61;
 
     // Independent oracle: plain big-integer Horner.
     fn naive<P: modular::PrimeSpec>(digits: &[u64]) -> num_bigint::BigInt {
@@ -644,7 +645,7 @@ mod tests {
             let reduced = |p: u64| -> Vec<u64> {
                 digits.iter().map(|&d| if reduce { d % p } else { d }).collect()
             };
-            check::<modular::PrimaryPrime>(&reduced(modular::PRIME), &p1);
+            check::<modular::PrimaryPrime>(&reduced(MERSENNE_61), &p1);
             check::<modular::SecondaryPrime>(&reduced(modular::SECONDARY_PRIME), &p2);
         }
     }

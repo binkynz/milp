@@ -96,11 +96,6 @@ impl Body {
         Ok(())
     }
 
-    /// Has every engine but the dual take its standing from the iterate again.
-    pub(super) fn invalidate_non_dual(&mut self) {
-        self.engines.invalidate_non_dual(&self.scaling);
-    }
-
     /// Has the basis and engines follow `settings` from here on.
     pub(super) fn apply_policy(&mut self, settings: policy::SimplexPolicy) {
         self.basis.set_tolerances(settings);

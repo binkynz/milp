@@ -242,22 +242,7 @@ impl integer::Integer for super::Wide {
         }
         let magnitude = self.magnitude();
         if modulus == integer::MERSENNE_61 {
-            let p = u128::from(integer::MERSENNE_61);
-            let mut acc = 0_u128;
-            for &limb in magnitude.iter().rev() {
-                acc = (acc << 3) + u128::from(limb);
-                acc = (acc & p) + (acc >> 61);
-            }
-            acc = (acc & p) + (acc >> 61);
-            let mut rest = if acc >= p {
-                (acc - p) as u64
-            } else {
-                acc as u64
-            };
-            if self.is_negative() && rest != 0 {
-                rest = integer::MERSENNE_61 - rest;
-            }
-            return rest;
+            return integer::mersenne::residue(magnitude.iter(), self.is_negative());
         }
         let modulus = u128::from(modulus);
         let rest = magnitude.iter().rev().fold(0_u128, |rest, &limb| {

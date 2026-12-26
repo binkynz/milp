@@ -138,9 +138,10 @@ mod tests {
     use milp_core::exec;
     use milp_core::index::Key as _;
 
+    use crate::barrier::coord::{ColIdx, EqIdx};
     use crate::barrier::numeric::plan;
     use crate::barrier::{fixture, graph, symbolic};
-    use crate::{slot, sparse};
+    use crate::sparse;
 
     // Rows joined in a ring of `length` and as many chains hanging from one row as `chains` has,
     // each as long as it says.
@@ -159,12 +160,12 @@ mod tests {
             let mut line = vec![a, b];
             line.sort_unstable();
             line.dedup();
-            line.into_iter().map(|row| (slot::Row::from_slot(row), 1.0))
+            line.into_iter().map(|row| (EqIdx::from_slot(row), 1.0))
         });
-        let by_column: sparse::Lines<slot::Row, f64> = sparse::Lines::from_lines(lines);
+        let by_column: sparse::Lines<EqIdx, f64> = sparse::Lines::from_lines(lines);
         let mut clock = fixture::clock();
         let kept = vec![true; by_column.count() as usize];
-        let by_row = by_column.transposed::<slot::Var>(rows);
+        let by_row = by_column.transposed::<ColIdx>(rows);
         let graph = graph::Graph::normal(&by_row, &by_column, &kept, &mut clock)
             .unwrap()
             .unwrap();

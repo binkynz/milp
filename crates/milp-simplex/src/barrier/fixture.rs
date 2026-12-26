@@ -5,8 +5,9 @@ use std::thread;
 
 use rand::{Rng as _, SeedableRng as _};
 
-use milp_core::{clock, exec};
+use milp_core::{clock, exec, index};
 
+use super::coord::EqIdx;
 use super::{board, form, graph, kkt, order, symbolic};
 use crate::model::{self, builder, column, objective, row, term};
 
@@ -28,7 +29,7 @@ pub(crate) fn clock() -> clock::DetClock {
 }
 
 /// Orders `graph` to the end.
-pub(super) fn order(graph: &graph::Graph, clock: &mut clock::DetClock) -> Vec<u32> {
+pub(super) fn order(graph: &graph::Graph, clock: &mut clock::DetClock) -> Vec<EqIdx> {
     let mut ordering = order::Ordering::new(graph, clock).unwrap();
     let progress = ordering.advance(|_| false, clock).unwrap();
     assert_eq!(progress, order::Progress::Done);
@@ -36,10 +37,15 @@ pub(super) fn order(graph: &graph::Graph, clock: &mut clock::DetClock) -> Vec<u3
     ordering.order().unwrap()
 }
 
+/// The first `count` vertices as they are numbered.
+pub(super) fn natural(count: u32) -> Vec<EqIdx> {
+    EqIdx::all().take(count as usize).collect()
+}
+
 /// Analyses `graph` under `order` to the end.
 pub(super) fn symbolic(
     graph: &graph::Graph,
-    order: &[u32],
+    order: &[EqIdx],
     clock: &mut clock::DetClock,
 ) -> symbolic::Symbolic {
     let profile = symbolic::Profile::count(graph, order, clock).unwrap();
@@ -58,10 +64,10 @@ pub(super) fn solver(form: &form::Form, kept: &[bool], clock: &mut clock::DetClo
 }
 
 /// The values `order` names, in its order.
-pub(crate) fn picked(values: &[f64], order: &[u32]) -> Vec<f64> {
+pub(super) fn picked<K: index::Key>(values: &[f64], order: &[K]) -> Vec<f64> {
     order
         .iter()
-        .map(|&at| *values.get(at as usize).unwrap())
+        .map(|at| *values.get(at.slot()).unwrap())
         .collect()
 }
 

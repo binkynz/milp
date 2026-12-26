@@ -50,7 +50,10 @@ impl session::Session {
             weights,
         )?;
         let refilled = body.state.pending_upkeep().saturating_sub(upkeep_before);
-        body.invalidate_non_dual();
+        body.engines
+            .apply_change(engine::StateChange::BasisReplaced {
+                scaling: &body.scaling,
+            });
         self.history.warm_loaded = true;
         // The restore rewrote the partition, the nonbasic values and x, synced the kept-row index
         // incrementally (`refilled` entries), and reset the pricing's weights.

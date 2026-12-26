@@ -10,6 +10,7 @@
 pub(crate) mod arm;
 mod basis_recovery;
 pub(crate) mod board;
+mod coord;
 mod dense;
 #[cfg(test)]
 pub(crate) mod fixture;

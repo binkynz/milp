@@ -344,7 +344,9 @@ impl Session {
     pub(crate) fn conclude(&mut self, optimum: shared_basis::Optimum) {
         self.history.optimum = optimum;
         if optimum == shared_basis::Optimum::Lost {
-            self.body.engines.invalidate_sifting_stage();
+            self.body
+                .engines
+                .apply_change(engine::StateChange::SiftingStageEnded);
         }
     }
 

@@ -14,8 +14,9 @@
 use milp_core::clock;
 use milp_core::index::Key as _;
 
+use super::coord::{ColIdx, EqIdx};
 use super::kernel;
-use crate::{session, slot, sparse};
+use crate::{session, sparse};
 
 const SITE: &&str = &"barrier::graph";
 
@@ -29,15 +30,15 @@ const GAIN: u64 = 2;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Graph {
     start: Vec<usize>,
-    adjacent: Vec<u32>,
+    adjacent: Vec<EqIdx>,
 }
 
 impl Graph {
     /// Adjacency of `A Aᵀ` over the columns `kept` marks, or `None` once the clock frame expires.
     /// The other columns follow the rows as vertices next to the rows they cover.
     pub(super) fn normal(
-        by_row: &sparse::Lines<slot::Var, f64>,
-        by_column: &sparse::Lines<slot::Row, f64>,
+        by_row: &sparse::Lines<ColIdx, f64>,
+        by_column: &sparse::Lines<EqIdx, f64>,
         kept: &[bool],
         clock: &mut clock::DetClock,
     ) -> Result<Option<Graph>, session::InvariantError> {
@@ -45,30 +46,29 @@ impl Graph {
         let mut vertex = rows;
         let mut apart = Vec::with_capacity(kept.len());
         for &keep in kept {
-            apart.push((!keep).then_some(vertex));
+            apart.push((!keep).then_some(EqIdx::from_slot(vertex)));
             vertex += u32::from(!keep);
         }
-        let mut seen = vec![u32::MAX; rows as usize];
+        let mut seen = vec![EqIdx::NONE; rows as usize];
         let mut start = Vec::with_capacity(vertex as usize + 1);
         let mut adjacent = Vec::new();
         start.push(0);
 
-        for row in 0..rows {
-            *kernel::at_mut(&mut seen, row as usize, SITE)? = row;
+        for row in EqIdx::all().take(rows as usize) {
+            *kernel::at_mut(&mut seen, row.slot(), SITE)? = row;
             let mut work = 1;
-            for (column, _) in by_row.line(row).into_iter().flatten() {
+            for (column, _) in by_row.line(row.get()).into_iter().flatten() {
                 if let Some(vertex) = kernel::at(&apart, column.slot(), SITE)? {
                     adjacent.push(vertex);
                     work += 1;
                     continue;
                 }
-                let column = kernel::narrow(column.slot(), SITE)?;
-                for (other, _) in by_column.line(column).into_iter().flatten() {
+                for (other, _) in by_column.line(column.get()).into_iter().flatten() {
                     work += 1;
                     let mark = kernel::at_mut(&mut seen, other.slot(), SITE)?;
                     if *mark != row {
                         *mark = row;
-                        adjacent.push(kernel::narrow(other.slot(), SITE)?);
+                        adjacent.push(other);
                     }
                 }
             }
@@ -80,9 +80,8 @@ impl Graph {
             }
         }
         for (column, _) in (0_u32..).zip(kept).filter(|&(_, &keep)| !keep) {
-            for (row, _) in by_column.line(column).into_iter().flatten() {
-                adjacent.push(kernel::narrow(row.slot(), SITE)?);
-            }
+            let rows = by_column.line(column).into_iter().flatten();
+            adjacent.extend(rows.map(|(row, _)| row));
             start.push(adjacent.len());
         }
         Ok(Some(Graph { start, adjacent }))
@@ -97,9 +96,9 @@ impl Graph {
         self.adjacent.len() / 2
     }
 
-    pub(super) fn neighbours(&self, vertex: u32) -> Result<&[u32], session::InvariantError> {
-        let begin = kernel::at(&self.start, vertex as usize, SITE)?;
-        let end = kernel::at(&self.start, vertex as usize + 1, SITE)?;
+    pub(super) fn neighbours(&self, vertex: EqIdx) -> Result<&[EqIdx], session::InvariantError> {
+        let begin = kernel::at(&self.start, vertex.slot(), SITE)?;
+        let end = kernel::at(&self.start, vertex.slot() + 1, SITE)?;
 
         kernel::span(&self.adjacent, begin, end, SITE)
     }
@@ -108,8 +107,8 @@ impl Graph {
 /// Marks the columns that stay in the normal equations, or returns `None` once the clock frame
 /// expires. All of those left out are longer than any that stays.
 pub(super) fn split(
-    by_row: &sparse::Lines<slot::Var, f64>,
-    by_column: &sparse::Lines<slot::Row, f64>,
+    by_row: &sparse::Lines<ColIdx, f64>,
+    by_column: &sparse::Lines<EqIdx, f64>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<Vec<bool>>, session::InvariantError> {
     let lengths: Vec<usize> = (0..by_column.count())
@@ -164,28 +163,28 @@ pub(super) fn split(
 // For every length up to `limit`, the entries of the adjacency that columns of that length are the
 // shortest to give; `None` once the clock frame expires.
 fn joined(
-    by_row: &sparse::Lines<slot::Var, f64>,
-    by_column: &sparse::Lines<slot::Row, f64>,
+    by_row: &sparse::Lines<ColIdx, f64>,
+    by_column: &sparse::Lines<EqIdx, f64>,
     (lengths, limit): (&[usize], usize),
     clock: &mut clock::DetClock,
 ) -> Result<Option<Vec<u64>>, session::InvariantError> {
     let mut added = vec![0_u64; limit + 1];
-    let mut seen = vec![u32::MAX; by_row.count() as usize];
+    let mut seen = vec![EqIdx::NONE; by_row.count() as usize];
     let mut line = Vec::new();
-    for row in 0..by_row.count() {
-        *kernel::at_mut(&mut seen, row as usize, SITE)? = row;
+    for row in EqIdx::all().take(by_row.count() as usize) {
+        *kernel::at_mut(&mut seen, row.slot(), SITE)? = row;
         line.clear();
-        for (column, _) in by_row.line(row).into_iter().flatten() {
+        for (column, _) in by_row.line(row.get()).into_iter().flatten() {
             let length = kernel::at(lengths, column.slot(), SITE)?;
             if length <= limit {
-                line.push((length, kernel::narrow(column.slot(), SITE)?));
+                line.push((length, column));
             }
         }
         line.sort_unstable();
         let mut work = 1 + kernel::ops(line.len());
         for &(length, column) in &line {
             let mut fresh = 0;
-            for (other, _) in by_column.line(column).into_iter().flatten() {
+            for (other, _) in by_column.line(column.get()).into_iter().flatten() {
                 let mark = kernel::at_mut(&mut seen, other.slot(), SITE)?;
                 if *mark != row {
                     *mark = row;
@@ -208,14 +207,15 @@ mod tests {
     use milp_core::clock;
     use milp_core::index::Key as _;
 
+    use crate::barrier::coord::{ColIdx, EqIdx};
     use crate::barrier::graph;
-    use crate::{slot, sparse};
+    use crate::sparse;
 
-    fn columns(lines: &[Vec<u32>]) -> sparse::Lines<slot::Row, f64> {
+    fn columns(lines: &[Vec<u32>]) -> sparse::Lines<EqIdx, f64> {
         sparse::Lines::from_lines(
             lines
                 .iter()
-                .map(|line| line.iter().map(|&row| (slot::Row::from_slot(row), 1.0))),
+                .map(|line| line.iter().map(|&row| (EqIdx::from_slot(row), 1.0))),
         )
     }
 
@@ -226,24 +226,29 @@ mod tests {
     #[test]
     fn adjacency_joins_rows_that_share_a_kept_column() {
         let by_column = columns(&[vec![0, 1], vec![1, 2], vec![0, 3]]);
-        let by_row = by_column.transposed::<slot::Var>(4);
+        let by_row = by_column.transposed::<ColIdx>(4);
         let graph = graph::Graph::normal(&by_row, &by_column, &[true, true, false], &mut clock())
             .unwrap()
             .unwrap();
 
+        let neighbours = |vertex: u32| -> Vec<u32> {
+            let near = graph.neighbours(EqIdx::from_slot(vertex)).unwrap();
+            near.iter().map(|other| other.get()).collect()
+        };
+
         // The last column is the fifth vertex, next to the rows it covers.
         assert_eq!(graph.vertices(), 5);
         assert_eq!(graph.edges(), 4);
-        assert_eq!(graph.neighbours(0).unwrap(), &[1, 4]);
-        assert_eq!(graph.neighbours(1).unwrap(), &[0, 2]);
-        assert_eq!(graph.neighbours(3).unwrap(), &[4]);
-        assert_eq!(graph.neighbours(4).unwrap(), &[0, 3]);
+        assert_eq!(neighbours(0), [1, 4]);
+        assert_eq!(neighbours(1), [0, 2]);
+        assert_eq!(neighbours(3), [4]);
+        assert_eq!(neighbours(4), [0, 3]);
     }
 
     #[test]
     fn an_expired_frame_stops_the_graph_build() {
         let by_column = columns(&[vec![0, 1]]);
-        let by_row = by_column.transposed::<slot::Var>(2);
+        let by_row = by_column.transposed::<ColIdx>(2);
         let mut clock = clock();
         let mut frame = clock.push_frame_sub_ticks(1);
 
@@ -259,7 +264,7 @@ mod tests {
 
     fn split(lines: &[Vec<u32>], rows: u32) -> Vec<bool> {
         let by_column = columns(lines);
-        let by_row = by_column.transposed::<slot::Var>(rows);
+        let by_row = by_column.transposed::<ColIdx>(rows);
 
         graph::split(&by_row, &by_column, &mut clock())
             .unwrap()

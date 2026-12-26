@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod pivot;
 
-pub(super) const PRIME_BITS: u32 = 61;
-pub(super) const MASK61: u128 = (1_u128 << PRIME_BITS) - 1;
-pub(super) const PRIME: u64 = (1_u64 << PRIME_BITS) - 1;
+use crate::integer;
+pub(super) use crate::integer::mersenne::{MASK61, PRIME_BITS};
+
 pub(super) const SECONDARY_PRIME: u64 = (1_u64 << PRIME_BITS) - 31;
 
 const DOT_CHUNK: usize = 64;
@@ -28,9 +28,9 @@ pub(super) trait PrimeSpec {
 pub(super) struct PrimaryPrime;
 
 impl PrimeSpec for PrimaryPrime {
-    const PRIME: u64 = PRIME;
-    const P_U128: u128 = (1_u128 << PRIME_BITS) - 1;
-    const P_I128: i128 = (1_i128 << PRIME_BITS) - 1;
+    const PRIME: u64 = integer::MERSENNE_61;
+    const P_U128: u128 = MASK61;
+    const P_I128: i128 = MASK61 as i128;
     const COMPLEMENT: u128 = 1;
 }
 
@@ -452,12 +452,7 @@ pub(super) fn sub_mod<P: PrimeSpec>(a: u64, b: u64) -> u64 {
 #[inline]
 pub(super) fn mul_mod<P: PrimeSpec>(a: u64, b: u64) -> u64 {
     if P::COMPLEMENT == 1 {
-        let p = u128::from(a) * u128::from(b);
-        let lo = (p as u64) & P::PRIME;
-        let hi = (p >> PRIME_BITS) as u64;
-        let s = lo + hi;
-        let r = (s & P::PRIME) + (s >> PRIME_BITS);
-        if r >= P::PRIME { r - P::PRIME } else { r }
+        integer::mul_mod_mersenne(a, b)
     } else {
         fold_u128::<P>(u128::from(a) * u128::from(b))
     }

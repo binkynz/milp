@@ -612,22 +612,8 @@ impl integer::Integer for super::Vast {
         }
         let len = usize::from(self.len);
         if modulus == integer::MERSENNE_61 {
-            let p = u128::from(integer::MERSENNE_61);
-            let mut acc = 0_u128;
-            for &limb in self.limbs.iter().take(len).rev() {
-                acc = (acc << 3) + u128::from(limb);
-                acc = (acc & p) + (acc >> 61);
-            }
-            acc = (acc & p) + (acc >> 61);
-            let mut rest = if acc >= p {
-                (acc - p) as u64
-            } else {
-                acc as u64
-            };
-            if self.sign.is_negative() && rest != 0 {
-                rest = integer::MERSENNE_61 - rest;
-            }
-            return rest;
+            let limbs = self.limbs.iter().take(len);
+            return integer::mersenne::residue(limbs, self.sign.is_negative());
         }
         let modulus = u128::from(modulus);
         let rest = self

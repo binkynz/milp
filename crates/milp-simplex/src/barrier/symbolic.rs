@@ -13,12 +13,15 @@
 //! - Timothy A. Davis (2006). Direct Methods for Sparse Linear Systems. SIAM, Philadelphia.
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
+use super::coord::{EqIdx, PermIdx};
 use super::{dense, graph, kernel};
 use crate::session;
 
 const SITE: &&str = &"barrier::symbolic";
-const ROOT: u32 = u32::MAX;
+// Marks a panel without a parent.
+const TOP: u32 = u32::MAX;
 /// Most columns a panel may have.
 pub(super) const PANEL_WIDTH: usize = 64;
 
@@ -27,18 +30,18 @@ pub(super) const PANEL_WIDTH: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Symbolic {
     // Position to vertex, and back.
-    order: Vec<u32>,
-    position: Vec<u32>,
+    order: Vec<EqIdx>,
+    position: Vec<PermIdx>,
     start: Vec<usize>,
     // First column of every panel, then the dimension. Columns of a panel have patterns that
     // differ only by the panel's own rows.
     panels: Vec<usize>,
     // The rows below every panel one after the other, and where those of each panel begin.
-    below: Vec<u32>,
+    below: Vec<PermIdx>,
     first: Vec<usize>,
     // The panel each column belongs to.
     owner: Vec<u32>,
-    // The panel that eliminates the first row below each panel, or `ROOT`.
+    // The panel that eliminates the first row below each panel, or `TOP`.
     parent: Vec<u32>,
     // Steps of gathering and eliminating each panel together with all panels below it in the tree.
     work: Vec<u64>,
@@ -49,9 +52,10 @@ pub(super) struct Symbolic {
 /// pattern is stored.
 #[derive(Clone, Debug)]
 pub(super) struct Profile {
-    order: Vec<u32>,
-    position: Vec<u32>,
-    parent: Vec<u32>,
+    order: Vec<EqIdx>,
+    position: Vec<PermIdx>,
+    // The parent of each position in the elimination tree, or `PermIdx::NONE` at a root.
+    parent: Vec<PermIdx>,
     counts: Vec<usize>,
     operations: u64,
     steps: u64,
@@ -63,7 +67,7 @@ impl Profile {
     /// Counts the fill of `graph` under `order`, or returns `None` once the clock frame expires.
     pub(super) fn count(
         graph: &graph::Graph,
-        order: &[u32],
+        order: &[EqIdx],
         clock: &mut clock::DetClock,
     ) -> Result<Option<Profile>, session::InvariantError> {
         let position = inverse(order)?;
@@ -71,15 +75,15 @@ impl Profile {
         let post = postorder(&parent)?;
         let order = post
             .iter()
-            .map(|&at| kernel::at(order, at as usize, SITE))
-            .collect::<Result<Vec<u32>, _>>()?;
+            .map(|at| kernel::at(order, at.slot(), SITE))
+            .collect::<Result<Vec<EqIdx>, _>>()?;
         let position = inverse(&order)?;
         let parent = tree(graph, &order, &position)?;
         kernel::Step::Walk.charge(clock, kernel::ops(8 * graph.edges() + 8 * order.len()));
 
         let mut counts = vec![0_usize; order.len()];
         let counted = walk(graph, (&order, &position), &parent, clock, |column, _| {
-            *kernel::at_mut(&mut counts, column as usize, SITE)? += 1;
+            *kernel::at_mut(&mut counts, column.slot(), SITE)? += 1;
             Ok(())
         })?;
         if !counted {
@@ -155,8 +159,8 @@ impl Profile {
         let mut below = vec![Vec::new(); self.panels()];
         let vertices = (self.order.as_slice(), self.position.as_slice());
         let filled = walk(graph, vertices, &self.parent, clock, |column, row| {
-            let owner = kernel::at(&self.owner, column as usize, SITE)? as usize;
-            if kernel::at(&self.panels, owner + 1, SITE)? == column as usize + 1 {
+            let owner = kernel::at(&self.owner, column.slot(), SITE)? as usize;
+            if kernel::at(&self.panels, owner + 1, SITE)? == column.slot() + 1 {
                 kernel::at_mut(&mut below, owner, SITE)?.push(row);
             }
             Ok(())
@@ -195,7 +199,7 @@ impl Profile {
     // An update counts for the panel it lands on, which is the one that makes it.
     fn collapse(
         &self,
-        below: &[Vec<u32>],
+        below: &[Vec<PermIdx>],
     ) -> Result<(Vec<u32>, Vec<u64>), session::InvariantError> {
         let mut parent = Vec::with_capacity(below.len());
         let mut work = vec![0_u64; below.len()];
@@ -208,11 +212,11 @@ impl Profile {
             *own = own.saturating_add(dense::own_steps(width, rows.len()));
 
             let mut rest = rows.as_slice();
-            let mut above = ROOT;
+            let mut above = TOP;
             while let Some(&row) = rest.first() {
-                let target = kernel::at(&self.owner, row as usize, SITE)?;
+                let target = kernel::at(&self.owner, row.slot(), SITE)?;
                 let last = kernel::at(&self.panels, target as usize + 1, SITE)?;
-                let inside = rest.partition_point(|&row| (row as usize) < last);
+                let inside = rest.partition_point(|row| row.slot() < last);
                 let landed = kernel::at_mut(&mut work, target as usize, SITE)?;
                 *landed = landed.saturating_add(dense::update_steps(width, rest.len(), inside));
                 rest = kernel::span(rest, inside, rest.len(), SITE)?;
@@ -223,7 +227,7 @@ impl Profile {
 
         // Every panel follows the ones below it.
         for (panel, &above) in parent.iter().enumerate() {
-            if above != ROOT {
+            if above != TOP {
                 let below = kernel::at(&work, panel, SITE)?;
                 let above = kernel::at_mut(&mut work, above as usize, SITE)?;
                 *above = above.saturating_add(below);
@@ -247,11 +251,13 @@ impl Symbolic {
         self.operations
     }
 
-    pub(super) fn order(&self) -> &[u32] {
+    /// The vertex at each position.
+    pub(super) fn order(&self) -> &[EqIdx] {
         &self.order
     }
 
-    pub(super) fn position(&self) -> &[u32] {
+    /// The position of each vertex.
+    pub(super) fn position(&self) -> &[PermIdx] {
         &self.position
     }
 
@@ -268,12 +274,12 @@ impl Symbolic {
     }
 
     /// The panel `column` belongs to.
-    pub(super) fn owner(&self, column: usize) -> Result<u32, session::InvariantError> {
-        kernel::at(&self.owner, column, SITE)
+    pub(super) fn owner(&self, column: PermIdx) -> Result<u32, session::InvariantError> {
+        kernel::at(&self.owner, column.slot(), SITE)
     }
 
     /// The rows below `panel`, ascending. They are the last ones of each of its columns.
-    pub(super) fn below(&self, panel: usize) -> Result<&[u32], session::InvariantError> {
+    pub(super) fn below(&self, panel: usize) -> Result<&[PermIdx], session::InvariantError> {
         let begin = kernel::at(&self.first, panel, SITE)?;
         let end = kernel::at(&self.first, panel + 1, SITE)?;
 
@@ -284,7 +290,7 @@ impl Symbolic {
     pub(super) fn parent(&self, panel: usize) -> Result<Option<usize>, session::InvariantError> {
         let parent = kernel::at(&self.parent, panel, SITE)?;
 
-        Ok((parent != ROOT).then_some(parent as usize))
+        Ok((parent != TOP).then_some(parent as usize))
     }
 
     /// Steps of factoring each panel together with all panels below it.
@@ -293,10 +299,10 @@ impl Symbolic {
     }
 }
 
-fn inverse(order: &[u32]) -> Result<Vec<u32>, session::InvariantError> {
-    let mut position = vec![0_u32; order.len()];
-    for (at, &vertex) in (0_u32..).zip(order) {
-        *kernel::at_mut(&mut position, vertex as usize, SITE)? = at;
+fn inverse(order: &[EqIdx]) -> Result<Vec<PermIdx>, session::InvariantError> {
+    let mut position = vec![PermIdx::NONE; order.len()];
+    for (at, vertex) in PermIdx::all().zip(order) {
+        *kernel::at_mut(&mut position, vertex.slot(), SITE)? = at;
     }
     Ok(position)
 }
@@ -332,9 +338,9 @@ pub(super) fn sweep(entries: usize, panels: usize) -> u64 {
 // A column first joins the panel before it when that ends in its child and has only one more row,
 // which is this column. Then a finished panel takes in the one before it, if that ends in a child
 // of its first column, as long as this lowers the steps. No panel outgrows the cache.
-fn panels(parent: &[u32], counts: &[usize]) -> Result<Vec<Shape>, session::InvariantError> {
+fn panels(parent: &[PermIdx], counts: &[usize]) -> Result<Vec<Shape>, session::InvariantError> {
     let child = |last: usize, of: usize| -> Result<bool, session::InvariantError> {
-        Ok(kernel::at(parent, last, SITE)? as usize == of)
+        Ok(kernel::at(parent, last, SITE)?.slot() == of)
     };
     let mut shapes: Vec<Shape> = Vec::new();
     let mut begin = 0;
@@ -368,19 +374,19 @@ fn panels(parent: &[u32], counts: &[usize]) -> Result<Vec<Shape>, session::Invar
 // Parent of each position in the elimination tree, with path-compressed ancestor links.
 fn tree(
     graph: &graph::Graph,
-    order: &[u32],
-    position: &[u32],
-) -> Result<Vec<u32>, session::InvariantError> {
-    let mut parent = vec![ROOT; order.len()];
-    let mut ancestor = vec![ROOT; order.len()];
-    for (row, &vertex) in (0_u32..).zip(order) {
-        for &neighbour in graph.neighbours(vertex)? {
-            let mut at = kernel::at(position, neighbour as usize, SITE)?;
+    order: &[EqIdx],
+    position: &[PermIdx],
+) -> Result<Vec<PermIdx>, session::InvariantError> {
+    let mut parent = vec![PermIdx::NONE; order.len()];
+    let mut ancestor = vec![PermIdx::NONE; order.len()];
+    for (row, &vertex) in PermIdx::all().zip(order) {
+        for neighbour in graph.neighbours(vertex)? {
+            let mut at = kernel::at(position, neighbour.slot(), SITE)?;
             while at < row {
-                let above = kernel::at_mut(&mut ancestor, at as usize, SITE)?;
+                let above = kernel::at_mut(&mut ancestor, at.slot(), SITE)?;
                 let next = std::mem::replace(above, row);
-                if next == ROOT {
-                    *kernel::at_mut(&mut parent, at as usize, SITE)? = row;
+                if next == PermIdx::NONE {
+                    *kernel::at_mut(&mut parent, at.slot(), SITE)? = row;
                 }
                 at = next;
             }
@@ -389,32 +395,33 @@ fn tree(
     Ok(parent)
 }
 
-fn postorder(parent: &[u32]) -> Result<Vec<u32>, session::InvariantError> {
-    let mut child = vec![ROOT; parent.len()];
-    let mut sibling = vec![ROOT; parent.len()];
+fn postorder(parent: &[PermIdx]) -> Result<Vec<PermIdx>, session::InvariantError> {
+    let mut child = vec![PermIdx::NONE; parent.len()];
+    let mut sibling = vec![PermIdx::NONE; parent.len()];
     let mut roots = Vec::new();
     for at in (0..kernel::narrow(parent.len(), SITE)?).rev() {
-        let above = kernel::at(parent, at as usize, SITE)?;
-        if above == ROOT {
+        let at = PermIdx::from_slot(at);
+        let above = kernel::at(parent, at.slot(), SITE)?;
+        if above == PermIdx::NONE {
             roots.push(at);
         } else {
-            let head = kernel::at_mut(&mut child, above as usize, SITE)?;
-            *kernel::at_mut(&mut sibling, at as usize, SITE)? = std::mem::replace(head, at);
+            let head = kernel::at_mut(&mut child, above.slot(), SITE)?;
+            *kernel::at_mut(&mut sibling, at.slot(), SITE)? = std::mem::replace(head, at);
         }
     }
 
     // `roots` holds the last root first, so popping visits them in ascending order.
     let mut order = Vec::with_capacity(parent.len());
     while let Some(&at) = roots.last() {
-        let below = std::mem::replace(kernel::at_mut(&mut child, at as usize, SITE)?, ROOT);
-        if below != ROOT {
+        let below = std::mem::replace(kernel::at_mut(&mut child, at.slot(), SITE)?, PermIdx::NONE);
+        if below != PermIdx::NONE {
             roots.push(below);
             continue;
         }
         order.push(at);
         roots.pop();
-        let beside = kernel::at(&sibling, at as usize, SITE)?;
-        if beside != ROOT {
+        let beside = kernel::at(&sibling, at.slot(), SITE)?;
+        if beside != PermIdx::NONE {
             roots.push(beside);
         }
     }
@@ -426,27 +433,27 @@ fn postorder(parent: &[u32]) -> Result<Vec<u32>, session::InvariantError> {
 // `false` once the clock frame expires.
 fn walk(
     graph: &graph::Graph,
-    (order, position): (&[u32], &[u32]),
-    parent: &[u32],
+    (order, position): (&[EqIdx], &[PermIdx]),
+    parent: &[PermIdx],
     clock: &mut clock::DetClock,
-    mut visit: impl FnMut(u32, u32) -> Result<(), session::InvariantError>,
+    mut visit: impl FnMut(PermIdx, PermIdx) -> Result<(), session::InvariantError>,
 ) -> Result<bool, session::InvariantError> {
-    let mut seen = vec![ROOT; order.len()];
-    for (row, &vertex) in (0_u32..).zip(order) {
-        *kernel::at_mut(&mut seen, row as usize, SITE)? = row;
+    let mut seen = vec![PermIdx::NONE; order.len()];
+    for (row, &vertex) in PermIdx::all().zip(order) {
+        *kernel::at_mut(&mut seen, row.slot(), SITE)? = row;
         let mut work = 1;
-        for &neighbour in graph.neighbours(vertex)? {
-            let mut at = kernel::at(position, neighbour as usize, SITE)?;
+        for neighbour in graph.neighbours(vertex)? {
+            let mut at = kernel::at(position, neighbour.slot(), SITE)?;
             work += 1;
             while at < row {
-                let mark = kernel::at_mut(&mut seen, at as usize, SITE)?;
+                let mark = kernel::at_mut(&mut seen, at.slot(), SITE)?;
                 if *mark == row {
                     break;
                 }
                 *mark = row;
                 visit(at, row)?;
                 work += 1;
-                at = kernel::at(parent, at as usize, SITE)?;
+                at = kernel::at(parent, at.slot(), SITE)?;
             }
         }
         kernel::Step::Walk.charge(clock, work);
@@ -465,19 +472,20 @@ mod tests {
 
     use milp_core::index::Key as _;
 
+    use crate::barrier::coord::{ColIdx, EqIdx, PermIdx};
     use crate::barrier::{dense, fixture, graph, kernel, symbolic};
-    use crate::{slot, sparse};
+    use crate::sparse;
 
     fn graph(rows: u32, cliques: &[Vec<u32>]) -> graph::Graph {
-        let by_column: sparse::Lines<slot::Row, f64> =
+        let by_column: sparse::Lines<EqIdx, f64> =
             sparse::Lines::from_lines(cliques.iter().map(|clique| {
                 let rows: BTreeSet<u32> = clique.iter().copied().collect();
-                rows.into_iter().map(|row| (slot::Row::from_slot(row), 1.0))
+                rows.into_iter().map(|row| (EqIdx::from_slot(row), 1.0))
             }));
         let kept = vec![true; cliques.len()];
 
         graph::Graph::normal(
-            &by_column.transposed::<slot::Var>(rows),
+            &by_column.transposed::<ColIdx>(rows),
             &by_column,
             &kept,
             &mut fixture::clock(),
@@ -492,11 +500,12 @@ mod tests {
         let mut pattern: Vec<BTreeSet<u32>> = symbolic
             .order()
             .iter()
-            .zip(0_u32..)
+            .zip(PermIdx::all())
             .map(|(&vertex, at)| {
                 let near = graph.neighbours(vertex).unwrap().iter();
-                near.map(|&other| kernel::at(position, other as usize, &"position").unwrap())
+                near.map(|other| kernel::at(position, other.slot(), &"position").unwrap())
                     .filter(|&other| other > at)
+                    .map(PermIdx::get)
                     .collect()
             })
             .collect();
@@ -515,10 +524,10 @@ mod tests {
     }
 
     fn column(symbolic: &symbolic::Symbolic, at: usize) -> Vec<u32> {
-        let panel = symbolic.owner(at).unwrap() as usize;
+        let panel = symbolic.owner(PermIdx::from_slot(at as u32)).unwrap() as usize;
         let end = *symbolic.panels().get(panel + 1).unwrap() as u32;
         let mut rows: Vec<u32> = (at as u32 + 1..end).collect();
-        rows.extend_from_slice(symbolic.below(panel).unwrap());
+        rows.extend(symbolic.below(panel).unwrap().iter().map(|row| row.get()));
         let (begin, end) = symbolic.bounds(at).unwrap();
         assert_eq!(rows.len(), end - begin);
 
@@ -528,7 +537,7 @@ mod tests {
     #[test]
     fn a_clique_is_cut_into_panels_of_bounded_width() {
         let everyone = graph(150, &[(0..150).collect()]);
-        let order: Vec<u32> = (0..150).collect();
+        let order = fixture::natural(150);
         let symbolic = fixture::symbolic(&everyone, &order, &mut fixture::clock());
 
         assert_eq!(symbolic.panels(), &[0, 64, 128, 150]);
@@ -539,7 +548,7 @@ mod tests {
     #[test]
     fn a_frame_stops_the_analysis_but_never_steers_it() {
         let everyone = graph(1800, &[(0..1800).collect()]);
-        let order: Vec<u32> = (0..1800).collect();
+        let order = fixture::natural(1800);
         let analyse = |budget: Option<u64>, stop: u64| {
             let mut clock = fixture::clock();
             let mut frame = match budget {
@@ -570,7 +579,7 @@ mod tests {
         #[test]
         fn the_pattern_holds_all_that_elimination_fills_in_panels_that_pay(
             cliques in prop::collection::vec(prop::collection::vec(0_u32..30, 1..5), 0..40),
-            order in Just((0_u32..30).collect::<Vec<u32>>()).prop_shuffle(),
+            order in Just(fixture::natural(30)).prop_shuffle(),
         ) {
             let graph = graph(30, &cliques);
             let mut clock = fixture::clock();
@@ -594,7 +603,7 @@ mod tests {
             for (panel, &work) in symbolic.work().iter().enumerate() {
                 let last = *symbolic.panels().get(panel + 1).unwrap() - 1;
                 let above = column(&symbolic, last).first().copied();
-                let above = above.map(|row| symbolic.owner(row as usize).unwrap() as usize);
+                let above = above.map(|row| symbolic.owner(PermIdx::from_slot(row)).unwrap() as usize);
                 prop_assert_eq!(symbolic.parent(panel).unwrap(), above);
                 total += if above.is_none() { work } else { 0 };
             }

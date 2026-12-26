@@ -11,8 +11,9 @@
 
 use milp_core::index::Key as _;
 
+use super::coord::{ColIdx, EqIdx};
 use super::{kernel, problem, scaling};
-use crate::{session, slot, sparse};
+use crate::{session, sparse};
 
 const SITE: &&str = &"barrier::form";
 
@@ -54,8 +55,8 @@ struct Origin {
 /// Standard-form data, scaled for the iterations.
 #[derive(Clone, Debug)]
 pub(super) struct Form {
-    pub(super) by_column: sparse::Lines<slot::Row, f64>,
-    pub(super) by_row: sparse::Lines<slot::Var, f64>,
+    pub(super) by_column: sparse::Lines<EqIdx, f64>,
+    pub(super) by_row: sparse::Lines<ColIdx, f64>,
     pub(super) cost: Vec<f64>,
     pub(super) rhs: Vec<f64>,
     pub(super) domains: Vec<Domain>,
@@ -84,7 +85,7 @@ pub(super) struct Pair {
 // Columns collected before scaling.
 #[derive(Default)]
 struct Draft {
-    lines: Vec<Vec<(slot::Row, f64)>>,
+    lines: Vec<Vec<(EqIdx, f64)>>,
     cost: Vec<f64>,
     domains: Vec<Domain>,
     origins: Vec<Origin>,
@@ -96,12 +97,12 @@ impl Draft {
     fn push(
         &mut self,
         source: Source,
-        entries: impl IntoIterator<Item = (slot::Row, f64)>,
+        entries: impl IntoIterator<Item = (EqIdx, f64)>,
         cost: f64,
         side: problem::Interval,
     ) -> Result<(), session::InvariantError> {
         if side.open() {
-            let entries: Vec<(slot::Row, f64)> = entries.into_iter().collect();
+            let entries: Vec<(EqIdx, f64)> = entries.into_iter().collect();
             self.push(source, entries.iter().copied(), cost, NONNEGATIVE)?;
             return self.push(source, entries, cost, NONPOSITIVE);
         }
@@ -183,7 +184,7 @@ impl Form {
         let equations = kernel::narrow(draft.rhs.len(), SITE)?;
         let mut form = Form {
             by_column: sparse::Lines::from_lines(draft.lines),
-            by_row: sparse::Lines::from_lines(Vec::<Vec<(slot::Var, f64)>>::new()),
+            by_row: sparse::Lines::from_lines(Vec::<Vec<(ColIdx, f64)>>::new()),
             cost: draft.cost,
             rhs: draft.rhs,
             domains: draft.domains,
@@ -289,10 +290,7 @@ fn primal(
     let mut renumbered = vec![None; rows.len()];
     for ((row, side), slot) in (0_u32..).zip(rows).zip(&mut renumbered) {
         if !side.open() {
-            *slot = Some(slot::Row::from_slot(kernel::narrow(
-                equalities.len(),
-                SITE,
-            )?));
+            *slot = Some(kernel::narrow(equalities.len(), SITE).map(EqIdx::from_slot)?);
             equalities.push(row);
             draft.rhs.push(if side.fixed() { side.lower } else { 0.0 });
         }
@@ -334,10 +332,7 @@ fn dual(
         .zip(&mut renumbered)
     {
         if !side.fixed() {
-            *slot = Some(slot::Row::from_slot(kernel::narrow(
-                equalities.len(),
-                SITE,
-            )?));
+            *slot = Some(kernel::narrow(equalities.len(), SITE).map(EqIdx::from_slot)?);
             equalities.push(column);
             draft.rhs.push(cost);
         }

@@ -8,11 +8,11 @@
 //!
 #![cfg_attr(
     feature = "bigint",
-    doc = "Enabling the `bigint` feature adds canonical inline-or-boxed rationals ([`number::Rational`]), arbitrary-precision decimal arithmetic ([`decimal::Decimal`]), exact dyadic/rational scaling helpers ([`rational`]), a p-adic Dixon linear system solver ([`dixon`]), and a unified Dixon-plus-Markowitz exact sparse linear solver ([`linear`])."
+    doc = "Enabling the `bigint` feature adds canonical inline-or-boxed rationals ([`number::Rational`]), arbitrary-precision decimal arithmetic ([`decimal::Decimal`]), exact dyadic/rational scaling helpers ([`rational`]), and [`linear`], the single entry point for exact sparse rational solves."
 )]
 #![cfg_attr(
     not(feature = "bigint"),
-    doc = "Enabling the `bigint` feature adds canonical inline-or-boxed rationals (`number::Rational`), arbitrary-precision decimal arithmetic (`decimal::Decimal`), exact dyadic/rational scaling helpers (`rational`), a p-adic Dixon linear system solver (`dixon`), and a unified Dixon-plus-Markowitz exact sparse linear solver (`linear`)."
+    doc = "Enabling the `bigint` feature adds canonical inline-or-boxed rationals (`number::Rational`), arbitrary-precision decimal arithmetic (`decimal::Decimal`), exact dyadic/rational scaling helpers (`rational`), and `linear`, the single entry point for exact sparse rational solves."
 )]
 //!
 //! # Example
@@ -40,8 +40,7 @@ pub mod wide;
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 pub mod decimal;
 #[cfg(feature = "bigint")]
-#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
-pub mod dixon;
+pub(crate) mod dixon;
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 pub mod linear;

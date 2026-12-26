@@ -7,27 +7,26 @@
 
 use milp_core::index::Key as _;
 
+use super::coord::{ColIdx, EqIdx, PermIdx};
 use super::{kernel, lanes, pass, symbolic};
-use crate::{session, slot, sparse};
+use crate::{session, sparse};
 
 const SITE: &&str = &"barrier::weighted";
-// Marks the position of a row.
-const ROW: u32 = u32::MAX;
 
 /// The weighted matrix over elimination positions.
 #[derive(Clone, Debug)]
 pub(super) struct Weighted {
     // Kept columns hold their rows ascending, so the entries from any row on are a suffix.
-    by_column: sparse::Lines<slot::Row, f64>,
+    by_column: sparse::Lines<PermIdx, f64>,
     start: Vec<usize>,
     // For each row, its columns and the entry's offset within the column.
-    entries: Vec<(u32, u32)>,
+    entries: Vec<(ColIdx, u32)>,
     // The entries of `S` and `Sᵀ`, by position.
-    apart: sparse::Lines<slot::Row, f64>,
-    // The column left out at each position, or `ROW`.
-    column: Vec<u32>,
-    // The position of each column left out, or `ROW`.
-    outside: Vec<u32>,
+    apart: sparse::Lines<PermIdx, f64>,
+    // The column left out at each position, or `ColIdx::NONE` at that of a row.
+    column: Vec<ColIdx>,
+    // The position of each column left out, or `PermIdx::NONE` for one kept.
+    outside: Vec<PermIdx>,
     // Positions whose column of the factor reaches a column left out.
     coupled: Vec<bool>,
 }
@@ -48,7 +47,7 @@ impl Weighted {
     /// Permutes the columns `kept` marks, and the others that follow the rows as vertices of
     /// `symbolic`, into its order.
     pub(super) fn new(
-        by_column: &sparse::Lines<slot::Row, f64>,
+        by_column: &sparse::Lines<EqIdx, f64>,
         kept: &[bool],
         symbolic: &symbolic::Symbolic,
     ) -> Result<Weighted, session::InvariantError> {
@@ -57,16 +56,16 @@ impl Weighted {
         let mut vertex = dimension
             .checked_sub(left_out)
             .ok_or(session::InvariantError { at: SITE })?;
-        let mut lines: Vec<Vec<(slot::Row, f64)>> = Vec::with_capacity(kept.len());
+        let mut lines: Vec<Vec<(PermIdx, f64)>> = Vec::with_capacity(kept.len());
         let mut start = vec![0_usize; dimension + 1];
-        let mut apart: Vec<Vec<(slot::Row, f64)>> = vec![Vec::new(); dimension];
-        let mut columns = vec![ROW; dimension];
-        let mut outside = vec![ROW; kept.len()];
-        for (column, &keep) in (0_u32..).zip(kept) {
+        let mut apart: Vec<Vec<(PermIdx, f64)>> = vec![Vec::new(); dimension];
+        let mut columns = vec![ColIdx::NONE; dimension];
+        let mut outside = vec![PermIdx::NONE; kept.len()];
+        for (column, &keep) in ColIdx::all().zip(kept) {
             let mut line = Vec::new();
-            for (row, value) in by_column.line(column).into_iter().flatten() {
+            for (row, value) in by_column.line(column.get()).into_iter().flatten() {
                 let at = kernel::at(symbolic.position(), row.slot(), SITE)?;
-                line.push((slot::Row::from_slot(at), value));
+                line.push((at, value));
             }
             if keep {
                 line.sort_unstable_by_key(|&(row, _)| row);
@@ -78,13 +77,12 @@ impl Weighted {
             }
             let at = kernel::at(symbolic.position(), vertex, SITE)?;
             vertex += 1;
-            *kernel::at_mut(&mut columns, at as usize, SITE)? = column;
-            *kernel::at_mut(&mut outside, column as usize, SITE)? = at;
+            *kernel::at_mut(&mut columns, at.slot(), SITE)? = column;
+            *kernel::at_mut(&mut outside, column.slot(), SITE)? = at;
             for &(row, value) in &line {
-                kernel::at_mut(&mut apart, row.slot(), SITE)?
-                    .push((slot::Row::from_slot(at), value));
+                kernel::at_mut(&mut apart, row.slot(), SITE)?.push((at, value));
             }
-            *kernel::at_mut(&mut apart, at as usize, SITE)? = line;
+            *kernel::at_mut(&mut apart, at.slot(), SITE)? = line;
             lines.push(Vec::new());
         }
 
@@ -94,8 +92,8 @@ impl Weighted {
             *slot = total;
         }
         let mut next = start.clone();
-        let mut entries = vec![(0, 0); total];
-        for (column, line) in (0_u32..).zip(&lines) {
+        let mut entries = vec![(ColIdx::NONE, 0); total];
+        for (column, line) in ColIdx::all().zip(&lines) {
             for (offset, &(row, _)) in (0_u32..).zip(line) {
                 let slot = kernel::at_mut(&mut next, row.slot(), SITE)?;
                 *kernel::at_mut(&mut entries, *slot, SITE)? = (column, offset);
@@ -115,40 +113,40 @@ impl Weighted {
     }
 
     /// The column left out at position `at`, or `None` for a row.
-    pub(super) fn left_out(&self, at: usize) -> Option<usize> {
-        let column = self.column.get(at).filter(|&&column| column != ROW)?;
+    pub(super) fn left_out(&self, at: PermIdx) -> Option<ColIdx> {
+        let column = self.column.get(at.slot()).copied();
 
-        Some(*column as usize)
+        column.filter(|&column| column != ColIdx::NONE)
     }
 
     /// The position of `column` if it is left out.
-    pub(super) fn position(&self, column: usize) -> Option<usize> {
-        let position = self.outside.get(column).filter(|&&at| at != ROW)?;
+    pub(super) fn position(&self, column: ColIdx) -> Option<PermIdx> {
+        let position = self.outside.get(column.slot()).copied();
 
-        Some(*position as usize)
+        position.filter(|&at| at != PermIdx::NONE)
     }
 
     /// Adds the entries of position `at` from the diagonal on into `into`, at the places `local`
     /// gives them, with `shift` on the diagonal of a row. Also returns the steps taken.
     pub(super) fn scatter(
         &self,
-        at: usize,
+        at: PermIdx,
         (weights, shift): (&[f64], f64),
         local: &[u32],
         into: &mut [f64],
     ) -> Result<(Diagonal, u64), session::InvariantError> {
-        let begin = kernel::at(&self.start, at, SITE)?;
-        let end = kernel::at(&self.start, at + 1, SITE)?;
+        let begin = kernel::at(&self.start, at.slot(), SITE)?;
+        let end = kernel::at(&self.start, at.slot() + 1, SITE)?;
         let mut count = 1;
         for &(column, offset) in kernel::span(&self.entries, begin, end, SITE)? {
             let (rows, values) = self
                 .by_column
-                .line_slices(column)
+                .line_slices(column.get())
                 .ok_or(session::InvariantError { at: SITE })?;
             let offset = offset as usize;
             let rows = kernel::span(rows, offset, rows.len(), SITE)?;
             let values = kernel::span(values, offset, values.len(), SITE)?;
-            let scale = kernel::at(values, 0, SITE)? * kernel::at(weights, column as usize, SITE)?;
+            let scale = kernel::at(values, 0, SITE)? * kernel::at(weights, column.slot(), SITE)?;
             for (other, value) in rows.iter().zip(values) {
                 let at = kernel::at(local, other.slot(), SITE)?;
                 *kernel::at_mut(into, at as usize, SITE)? += scale * value;
@@ -158,25 +156,25 @@ impl Weighted {
 
         // What the columns left out add to the diagonal of a row once they are eliminated.
         let mut outside = 0.0;
-        for (other, value) in self.apart(at)? {
-            if other.slot() > at {
+        for (other, value) in self.apart(at) {
+            if other > at {
                 let place = kernel::at(local, other.slot(), SITE)?;
                 *kernel::at_mut(into, place as usize, SITE)? += value;
             }
-            if let Some(column) = self.left_out(other.slot()) {
-                outside += kernel::at(weights, column, SITE)? * value * value;
+            if let Some(column) = self.left_out(other) {
+                outside += kernel::at(weights, column.slot(), SITE)? * value * value;
             }
             count += 1;
         }
-        let place = kernel::at(local, at, SITE)?;
+        let place = kernel::at(local, at.slot(), SITE)?;
         let diagonal = kernel::at_mut(into, place as usize, SITE)?;
         let kind = if let Some(column) = self.left_out(at) {
-            *diagonal = -1.0 / kernel::at(weights, column, SITE)?;
+            *diagonal = -1.0 / kernel::at(weights, column.slot(), SITE)?;
             Diagonal::Column(*diagonal)
         } else {
             *diagonal += shift;
             let whole = *diagonal + outside;
-            if kernel::at(&self.coupled, at, SITE)? {
+            if kernel::at(&self.coupled, at.slot(), SITE)? {
                 Diagonal::Coupled(whole)
             } else {
                 Diagonal::Row(whole)
@@ -192,39 +190,37 @@ impl Weighted {
         x: &[lanes::Lanes<N>],
     ) -> Result<Vec<lanes::Lanes<N>>, session::InvariantError> {
         let mut image = Vec::with_capacity(x.len());
-        for (at, own) in x.iter().enumerate() {
+        for (at, own) in PermIdx::all().zip(x) {
             let mut sum = match self.left_out(at) {
                 Some(column) => {
-                    let weight = kernel::at(weights, column, SITE)?;
+                    let weight = kernel::at(weights, column.slot(), SITE)?;
                     own.map(|own| -own / weight)
                 }
                 None => lanes::scaled(*own, shift),
             };
-            for (other, value) in self.apart(at)? {
+            for (other, value) in self.apart(at) {
                 let other = kernel::at(x, other.slot(), SITE)?;
                 sum = lanes::plus(sum, lanes::scaled(other, value));
             }
             image.push(sum);
         }
         pass::through(&self.by_column, x, &mut image, |column, _, sum| {
-            Ok(lanes::scaled(sum, kernel::at(weights, column, SITE)?))
+            Ok(lanes::scaled(
+                sum,
+                kernel::at(weights, column.slot(), SITE)?,
+            ))
         })?;
         Ok(image)
     }
 
-    fn apart(
-        &self,
-        at: usize,
-    ) -> Result<impl Iterator<Item = (slot::Row, f64)> + '_, session::InvariantError> {
-        let line = self.apart.line(kernel::narrow(at, SITE)?);
-
-        Ok(line.into_iter().flatten())
+    fn apart(&self, at: PermIdx) -> impl Iterator<Item = (PermIdx, f64)> + '_ {
+        self.apart.line(at.get()).into_iter().flatten()
     }
 }
 
 // The rows of a column are those of the next one in its panel and that column itself.
 fn coupled(
-    columns: &[u32],
+    columns: &[ColIdx],
     symbolic: &symbolic::Symbolic,
 ) -> Result<Vec<bool>, session::InvariantError> {
     let mut coupled = vec![false; columns.len()];
@@ -233,12 +229,12 @@ fn coupled(
             return Err(session::InvariantError { at: SITE });
         };
         let mut reaches = false;
-        for &row in symbolic.below(panel)? {
-            reaches |= kernel::at(columns, row as usize, SITE)? != ROW;
+        for row in symbolic.below(panel)? {
+            reaches |= kernel::at(columns, row.slot(), SITE)? != ColIdx::NONE;
         }
         for at in (begin..end).rev() {
             *kernel::at_mut(&mut coupled, at, SITE)? = reaches;
-            reaches |= kernel::at(columns, at, SITE)? != ROW;
+            reaches |= kernel::at(columns, at, SITE)? != ColIdx::NONE;
         }
     }
     Ok(coupled)
@@ -248,16 +244,17 @@ fn coupled(
 mod tests {
     use milp_core::index::Key as _;
 
+    use crate::barrier::coord::{ColIdx, EqIdx};
     use crate::barrier::{fixture, graph, numeric, problem, weighted};
-    use crate::{slot, sparse};
+    use crate::sparse;
 
     // A ring of short columns with `long` ones across it, all but the short ones left out.
-    fn ring(rows: u32, long: u32) -> (sparse::Lines<slot::Row, f64>, Vec<bool>, Vec<f64>) {
-        let mut lines: Vec<Vec<(slot::Row, f64)>> = (0..rows)
+    fn ring(rows: u32, long: u32) -> (sparse::Lines<EqIdx, f64>, Vec<bool>, Vec<f64>) {
+        let mut lines: Vec<Vec<(EqIdx, f64)>> = (0..rows)
             .map(|row| {
                 let next = (row + 1) % rows;
                 [(row.min(next), 2.0), (row.max(next), -0.5)]
-                    .map(|(row, value)| (slot::Row::from_slot(row), value))
+                    .map(|(row, value)| (EqIdx::from_slot(row), value))
                     .to_vec()
             })
             .collect();
@@ -265,7 +262,7 @@ mod tests {
             (0..rows)
                 .map(|row| {
                     let value = f64::from((row * (column + 3) + column) % 7) - 2.5;
-                    (slot::Row::from_slot(row), value)
+                    (EqIdx::from_slot(row), value)
                 })
                 .collect()
         }));
@@ -282,13 +279,13 @@ mod tests {
     fn the_factor_inverts_the_whole_product_under_any_order() {
         for (rows, long) in [(12_u32, 0_u32), (12, 1), (40, 4), (150, 20)] {
             let (by_column, kept, weights) = ring(rows, long);
-            let by_row = by_column.transposed::<slot::Var>(rows);
+            let by_row = by_column.transposed::<ColIdx>(rows);
             let mut clock = fixture::clock();
             let graph = graph::Graph::normal(&by_row, &by_column, &kept, &mut clock)
                 .unwrap()
                 .unwrap();
-            let forth: Vec<u32> = (0..rows + long).collect();
-            let back: Vec<u32> = forth.iter().rev().copied().collect();
+            let forth = fixture::natural(rows + long);
+            let back: Vec<EqIdx> = forth.iter().rev().copied().collect();
             for order in [forth, back, fixture::order(&graph, &mut clock)] {
                 let symbolic = fixture::symbolic(&graph, &order, &mut clock);
                 let matrix = weighted::Weighted::new(&by_column, &kept, &symbolic).unwrap();
@@ -328,20 +325,20 @@ mod tests {
     // Two equal rows: dependent on their own, regular once a column left out tells them apart.
     #[test]
     fn only_a_row_no_column_left_out_can_tell_apart_is_dependent() {
-        let row = slot::Row::from_slot;
+        let row = EqIdx::from_slot;
         for (apart, dependent) in [(vec![(row(2), 1.0)], 1), (vec![(row(0), 1.0)], 0)] {
             let by_column = sparse::Lines::from_lines([
                 vec![(row(0), 1.0), (row(1), 1.0)],
                 vec![(row(2), 1.0)],
                 apart,
             ]);
-            let by_row = by_column.transposed::<slot::Var>(3);
+            let by_row = by_column.transposed::<ColIdx>(3);
             let kept = [true, true, false];
             let mut clock = fixture::clock();
             let graph = graph::Graph::normal(&by_row, &by_column, &kept, &mut clock)
                 .unwrap()
                 .unwrap();
-            let symbolic = fixture::symbolic(&graph, &[0, 1, 2, 3], &mut clock);
+            let symbolic = fixture::symbolic(&graph, &fixture::natural(4), &mut clock);
             let matrix = weighted::Weighted::new(&by_column, &kept, &symbolic).unwrap();
             let mut factor = numeric::Factor::new(&symbolic);
             let ended = factor.refactor(&symbolic, &matrix, (&[1.0; 3], 0.0), &mut clock);

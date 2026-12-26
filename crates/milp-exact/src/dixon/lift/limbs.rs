@@ -442,6 +442,7 @@ pub(super) fn update_residual_big<P: modular::PrimeSpec>(
 #[cfg(test)]
 mod tests {
     use super::modular;
+    use crate::integer::MERSENNE_61;
 
     fn signed_limbs_to_bigint(s: &super::SignedLimbs) -> num_bigint::BigInt {
         let mut words = Vec::with_capacity(s.limbs.len().saturating_mul(2));
@@ -473,7 +474,7 @@ mod tests {
             (true, u128::from(u64::MAX) + 1),
             (false, u128::from(i64::MIN.unsigned_abs())),
         ];
-        let p1_big = num_bigint::BigInt::from(modular::PRIME);
+        let p1_big = num_bigint::BigInt::from(MERSENNE_61);
         let p2_big = num_bigint::BigInt::from(modular::SECONDARY_PRIME);
         for (neg, mag) in ops {
             s.add_signed_u128(neg, mag);

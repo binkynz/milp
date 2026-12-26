@@ -4,7 +4,7 @@ use num_traits::{One as _, Signed as _, Zero as _};
 use proptest::prelude::*;
 
 use milp_core::clock;
-use milp_exact::{dixon, linear};
+use milp_exact::linear;
 
 type Row = Vec<(u32, i64)>;
 
@@ -33,7 +33,7 @@ fn peeled(
     rows: &[Row],
     b: &[num_bigint::BigInt],
     c: &[num_bigint::BigInt],
-) -> Option<dixon::ScaledPair> {
+) -> Option<linear::ScaledPair> {
     super::solve_pair(rows.len(), rows, b, c, linear::Limit::Unlimited, None)
 }
 
@@ -41,11 +41,11 @@ fn whole(
     rows: &[Row],
     b: &[num_bigint::BigInt],
     c: &[num_bigint::BigInt],
-) -> Option<dixon::ScaledPair> {
+) -> Option<linear::ScaledPair> {
     super::lift_pair(rows.len(), rows, b, c, linear::Limit::Unlimited, None)
 }
 
-fn assert_same_values(got: &dixon::ScaledSolution, want: &dixon::ScaledSolution) {
+fn assert_same_values(got: &linear::ScaledSolution, want: &linear::ScaledSolution) {
     assert!(got.1.is_positive() && want.1.is_positive());
     assert_eq!(got.0.len(), want.0.len());
     for (g, w) in got.0.iter().zip(&want.0) {
@@ -53,7 +53,7 @@ fn assert_same_values(got: &dixon::ScaledSolution, want: &dixon::ScaledSolution)
     }
 }
 
-fn assert_solves(rows: &[Row], rhs: &[num_bigint::BigInt], solution: &dixon::ScaledSolution) {
+fn assert_solves(rows: &[Row], rhs: &[num_bigint::BigInt], solution: &linear::ScaledSolution) {
     let (nums, den) = solution;
     for (row, target) in rows.iter().zip(rhs) {
         let lhs: num_bigint::BigInt = row

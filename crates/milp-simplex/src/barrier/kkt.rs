@@ -14,7 +14,9 @@ mod conjugate;
 use std::sync::Arc;
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
+use super::coord::{ColIdx, PermIdx};
 use super::{board, dense, form, graph, kernel, lanes, numeric, order, pass, symbolic, weighted};
 use crate::session;
 
@@ -357,15 +359,16 @@ impl Solver {
             .position()
             .iter()
             .take(equations)
-            .map(|&at| kernel::at(&inner, at as usize, SITE))
+            .map(|at| kernel::at(&inner, at.slot(), SITE))
             .collect::<Result<Vec<_>, _>>()?;
 
         let f = own.map(|(f, _)| f);
-        let value_of = |column: usize, lifted: lanes::Lanes<N>| match self.matrix.position(column) {
-            Some(at) => kernel::at(&inner, at, SITE),
+        let value_of = |column: ColIdx, lifted: lanes::Lanes<N>| match self.matrix.position(column)
+        {
+            Some(at) => kernel::at(&inner, at.slot(), SITE),
             None => {
-                let weight = kernel::at(&self.weights, column, SITE)?;
-                let over = lanes::minus(lifted, lanes::across(&f, column)?);
+                let weight = kernel::at(&self.weights, column.slot(), SITE)?;
+                let over = lanes::minus(lifted, lanes::across(&f, column.slot())?);
                 Ok(lanes::scaled(over, weight))
             }
         };
@@ -386,12 +389,12 @@ impl Solver {
     ) -> Result<Vec<lanes::Lanes<N>>, session::InvariantError> {
         let (f, g) = (systems.map(|(f, _)| f), systems.map(|(_, g)| g));
         let equations = form.equations();
-        let weighted = |column: usize| -> Result<lanes::Lanes<N>, session::InvariantError> {
-            let weight = kernel::at(&self.weights, column, SITE)?;
-            Ok(lanes::scaled(lanes::across(&f, column)?, weight))
+        let weighted = |column: ColIdx| -> Result<lanes::Lanes<N>, session::InvariantError> {
+            let weight = kernel::at(&self.weights, column.slot(), SITE)?;
+            Ok(lanes::scaled(lanes::across(&f, column.slot())?, weight))
         };
         let (mut rows, own) = if self.is_separated(form) {
-            let is_kept = |column: usize| self.matrix.position(column).is_none();
+            let is_kept = |column: ColIdx| self.matrix.position(column).is_none();
             let [rows, own] = pass::split(&form.by_column, equations, weighted, is_kept)?;
             (rows, Some(own))
         } else {
@@ -415,16 +418,16 @@ impl Solver {
         let dimension = self.symbolic.dimension();
         let mut rhs = Vec::with_capacity(dimension);
         let mut goals = Vec::with_capacity(dimension);
-        for (at, &vertex) in self.symbolic.order().iter().enumerate() {
+        for (at, vertex) in PermIdx::all().zip(self.symbolic.order()) {
             let (entry, goal) = match self.matrix.left_out(at) {
                 Some(column) => {
-                    let entry = lanes::across(&f, column)?;
+                    let entry = lanes::across(&f, column.slot())?;
                     (
                         entry,
                         entry.map(|entry| CONJUGATE_GOAL * (1.0 + entry.abs())),
                     )
                 }
-                None => (kernel::at(&rows, vertex as usize, SITE)?, goal),
+                None => (kernel::at(&rows, vertex.slot(), SITE)?, goal),
             };
             rhs.push(entry);
             goals.push(goal);
@@ -440,15 +443,15 @@ impl Solver {
         systems: [System<'_>; N],
         before: Option<&[Swept; N]>,
         y: Vec<lanes::Lanes<N>>,
-        value_of: impl Fn(usize, lanes::Lanes<N>) -> Result<lanes::Lanes<N>, session::InvariantError>,
+        value_of: impl Fn(ColIdx, lanes::Lanes<N>) -> Result<lanes::Lanes<N>, session::InvariantError>,
     ) -> Result<[Swept; N], session::InvariantError> {
         let f = systems.map(|(f, _)| f);
         let mut x = systems.map(|(f, _)| Vec::with_capacity(f.len()));
         let mut over_x = systems.map(|(f, _)| Vec::with_capacity(f.len()));
         let mut rows = vec![[0.0; N]; form.equations()];
-        let mut push = |column: usize, values: lanes::Lanes<N>, lifted: lanes::Lanes<N>| {
-            let own = kernel::at(&self.diagonal, column, SITE)?;
-            let over = lanes::minus(lanes::across(&f, column)?, lifted);
+        let mut push = |column: ColIdx, values: lanes::Lanes<N>, lifted: lanes::Lanes<N>| {
+            let own = kernel::at(&self.diagonal, column.slot(), SITE)?;
+            let over = lanes::minus(lanes::across(&f, column.slot())?, lifted);
             let over = lanes::plus(over, lanes::scaled(values, own));
             for (((x, value), over_x), over) in x.iter_mut().zip(values).zip(&mut over_x).zip(over)
             {
@@ -463,7 +466,7 @@ impl Solver {
             let mut whole = y.clone();
             add(&mut whole, &own_y)?;
             pass::through(&form.by_column, &y, &mut rows, |column, line, lifted| {
-                let own = lanes::across(&own_x, column)?;
+                let own = lanes::across(&own_x, column.slot())?;
                 let values = lanes::plus(value_of(column, lifted)?, own);
                 push(column, values, line.lift(&whole)?)
             })?;

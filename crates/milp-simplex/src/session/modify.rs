@@ -12,7 +12,7 @@ pub use method::MethodGuard;
 
 use crate::basis as shared_basis;
 use crate::model::{self, column, objective, row, term};
-use crate::session::{self, driver, snapshot, trail};
+use crate::session::{self, driver, engine, snapshot, trail};
 use crate::{bound, policy, scale, slot};
 
 /// Saved pre-polish policy, problem scaling, and initial basis snapshot captured by
@@ -198,16 +198,15 @@ impl session::Session {
         } else {
             self.body.reprice()?;
         }
-        if keep_primal_feasibility
+        let primal_preserved = keep_primal_feasibility
             && basis_factored
-            && self.last_engine == super::ActiveEngine::Primal
-        {
-            let body = &mut *self.body;
-            body.engines
-                .preserve_primal_for_objective_replace(&body.scaling);
-        } else {
-            self.body.invalidate_non_dual();
-        }
+            && self.last_engine == super::ActiveEngine::Primal;
+        let body = &mut *self.body;
+        body.engines
+            .apply_change(engine::StateChange::ObjectiveReplaced {
+                scaling: &body.scaling,
+                primal_preserved,
+            });
         self.tally();
         Ok(())
     }
@@ -256,7 +255,10 @@ impl session::Session {
                 }
             }
         })?;
-        body.invalidate_non_dual();
+        body.engines
+            .apply_change(engine::StateChange::BasisReplaced {
+                scaling: &body.scaling,
+            });
         self.tally();
         Ok(())
     }
@@ -306,7 +308,7 @@ impl session::Session {
         self.conclude(shared_basis::Optimum::Lost);
         let body = &mut *self.body;
         body.state.placement().reshape(var, next, &body.scaling)?;
-        body.engines.invalidate_primal_primals_for_box_change();
+        body.engines.apply_change(engine::StateChange::BoxChanged);
         self.history.trail.push(trail::Entry::Box { var, previous });
         Ok(())
     }
@@ -342,16 +344,15 @@ impl session::Session {
         } else {
             self.body.reprice()?;
         }
-        if keep_primal_feasibility
+        let primal_preserved = keep_primal_feasibility
             && basis_factored
-            && self.last_engine == super::ActiveEngine::Primal
-        {
-            let body = &mut *self.body;
-            body.engines
-                .preserve_primal_for_objective_replace(&body.scaling);
-        } else {
-            self.body.invalidate_non_dual();
-        }
+            && self.last_engine == super::ActiveEngine::Primal;
+        let body = &mut *self.body;
+        body.engines
+            .apply_change(engine::StateChange::ObjectiveReplaced {
+                scaling: &body.scaling,
+                primal_preserved,
+            });
         self.tally();
         Ok(())
     }

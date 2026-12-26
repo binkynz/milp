@@ -1,4 +1,4 @@
-//! Exact primal-dual basis reconstruction over `milp-exact` (`dixon` + `linear`).
+//! Exact primal-dual basis reconstruction over `milp_exact::linear`.
 //!
 //! Solves `B x_B = b - A_N x_N` and `B^T y_N = c_B` by exact substitution over the triangular
 //! border of `B` and p-adic lifting of its core with sparse Markowitz fallback, threading
@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use num_traits::{One as _, Zero as _};
 
 use milp_core::clock;
-use milp_exact::{dixon, linear, number};
+use milp_exact::{linear, number};
 use milp_simplex::{bound as simplex_bound, model as simplex_model, session as simplex_session};
 
 use crate::verify;
@@ -158,7 +158,7 @@ impl DirectLinearSystem {
         dixon: linear::DixonPolicy,
         limit: linear::Limit,
         abort: Option<&clock::CancelToken>,
-    ) -> Option<linear::SolveResult<dixon::ScaledSolution>> {
+    ) -> Option<linear::SolveResult<linear::ScaledSolution>> {
         let abort_flag = abort.map(clock::CancelToken::as_atomic);
         match &self.wide_rows {
             Some(wide) => linear::solve_bigint_scaled_with(
@@ -244,7 +244,7 @@ pub fn solve_primal_basis_system(
     rhs: &[num_bigint::BigInt],
     limit: linear::Limit,
     abort: Option<&clock::CancelToken>,
-) -> Option<linear::SolveResult<dixon::ScaledSolution>> {
+) -> Option<linear::SolveResult<linear::ScaledSolution>> {
     let flag = abort.map(clock::CancelToken::as_atomic);
     linear::solve_i64_scaled_with(k, rows, rhs, linear::DixonPolicy::AlwaysFirst, limit, flag)
 }
@@ -258,7 +258,7 @@ pub fn solve_dual_basis_system(
     c_b_rhs: &[num_bigint::BigInt],
     limit: linear::Limit,
     abort: Option<&clock::CancelToken>,
-) -> Option<linear::SolveResult<dixon::ScaledSolution>> {
+) -> Option<linear::SolveResult<linear::ScaledSolution>> {
     let flag = abort.map(clock::CancelToken::as_atomic);
     linear::solve_i64_scaled_with(
         k,

@@ -6,32 +6,19 @@
 //! on the 3,584-bit correction integer, and division-free Mersenne-61 verification for Bareiss
 //! elimination steps.
 
+#[cfg(feature = "bigint")]
+mod bigint;
 mod division;
+pub(crate) mod mersenne;
 
 use std::cmp::Ordering;
 use std::fmt;
 
 #[cfg(feature = "bigint")]
-use num_traits::{One as _, Zero as _};
-
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub use self::bigint::{gcd_bigint, lcm_bigint};
+pub use self::mersenne::{MERSENNE_61, mul_mod_mersenne};
 use crate::wide;
-
-/// Mersenne prime `2^61 - 1` used for division-free modular checks and contradiction screening.
-pub const MERSENNE_61: u64 = (1_u64 << 61) - 1;
-
-/// Returns `(a * b) mod (2^61 - 1)` for residues `a, b < 2^61 - 1` without hardware division.
-#[inline]
-pub fn mul_mod_mersenne(a: u64, b: u64) -> u64 {
-    let p = u128::from(MERSENNE_61);
-    let prod = u128::from(a) * u128::from(b);
-    let folded = (prod & p) + (prod >> 61);
-    let reduced = (folded & p) + (folded >> 61);
-    if reduced >= p {
-        (reduced - p) as u64
-    } else {
-        reduced as u64
-    }
-}
 
 /// Computes `gcd(a, b)` for `u32` via the binary GCD algorithm.
 #[inline]
@@ -86,45 +73,6 @@ pub const fn gcd_i64(a: i64, b: i64) -> u64 {
 #[inline]
 pub const fn gcd_i128(a: i128, b: i128) -> u128 {
     gcd_u128(a.unsigned_abs(), b.unsigned_abs())
-}
-
-/// Computes `gcd(|a|, |b|)` for arbitrary-precision signed integers.
-#[cfg(feature = "bigint")]
-#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
-#[must_use]
-pub fn gcd_bigint(a: &num_bigint::BigInt, b: &num_bigint::BigInt) -> num_bigint::BigInt {
-    num_bigint::BigInt::from(crate::rational::gcd::gcd_biguint_ref(
-        a.magnitude(),
-        b.magnitude(),
-    ))
-}
-
-/// Computes `lcm(|a|, |b|)` for arbitrary-precision signed integers (`0` if either operand is `0`).
-#[cfg(feature = "bigint")]
-#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
-#[must_use]
-pub fn lcm_bigint(a: &num_bigint::BigInt, b: &num_bigint::BigInt) -> num_bigint::BigInt {
-    if a.is_zero() || b.is_zero() {
-        return num_bigint::BigInt::zero();
-    }
-    let a_mag = a.magnitude();
-    let b_mag = b.magnitude();
-    if a_mag.is_one() {
-        return num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, b_mag.clone());
-    }
-    if b_mag.is_one() {
-        return num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, a_mag.clone());
-    }
-    let g = crate::rational::gcd::gcd_biguint_ref(a_mag, b_mag);
-    if g.is_zero() {
-        num_bigint::BigInt::zero()
-    } else if g.is_one() {
-        num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, a_mag * b_mag)
-    } else if a_mag.bits() <= b_mag.bits() {
-        num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, (a_mag / &g) * b_mag)
-    } else {
-        num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, (b_mag / &g) * a_mag)
-    }
 }
 
 /// Computes the multiplicative inverse of an odd `u64` modulo `2^64` via five Newton steps.

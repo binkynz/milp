@@ -559,6 +559,7 @@ mod tests {
     use num_traits::{One as _, Signed as _, Zero as _};
 
     use crate::dixon::{digits, modular};
+    use crate::integer::MERSENNE_61;
 
     fn mul_den_digits_incremental<P: modular::PrimeSpec>(
         den_digits: &mut Vec<u64>,
@@ -624,7 +625,7 @@ mod tests {
     #[test]
     fn reconstruct_bounded_u128_lehmer_matches_euclidean_across_bit_sizes() {
         let one = num_bigint::BigInt::one();
-        let p_big = num_bigint::BigInt::from(modular::PRIME);
+        let p_big = num_bigint::BigInt::from(MERSENNE_61);
         for bits in [64_u32, 127, 128, 129, 256, 512, 1024, 2048, 4096] {
             let steps = usize::try_from(bits.div_ceil(61)).unwrap_or(1).max(2);
             let modulus = p_big.pow(u32::try_from(steps).unwrap_or(2));

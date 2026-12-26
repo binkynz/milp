@@ -21,7 +21,9 @@ pub(super) mod crew;
 mod plan;
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
+use super::coord::PermIdx;
 use super::{dense, kernel, lanes, symbolic, weighted};
 use crate::session;
 
@@ -187,8 +189,8 @@ impl Factor {
             }
             let all = !live.contains(&false);
             if let &[entry] = own {
-                for (&row, &value) in below.iter().zip(self.column(symbolic, begin)?) {
-                    let into = kernel::at_mut(x, row as usize, SITE)?;
+                for (row, &value) in below.iter().zip(self.column(symbolic, begin)?) {
+                    let into = kernel::at_mut(x, row.slot(), SITE)?;
                     let less = lanes::minus(*into, lanes::scaled(entry, value));
                     *into = if all { less } else { chosen(live, less, *into) };
                 }
@@ -234,8 +236,8 @@ impl Factor {
                     *into = chosen(live, own, *into);
                 }
             }
-            for (&row, &added) in below.iter().zip(added) {
-                let into = kernel::at_mut(x, row as usize, SITE)?;
+            for (row, &added) in below.iter().zip(added) {
+                let into = kernel::at_mut(x, row.slot(), SITE)?;
                 let more = lanes::plus(*into, added);
                 *into = if all { more } else { chosen(live, more, *into) };
             }
@@ -256,8 +258,8 @@ impl Factor {
             if end - begin == 1 {
                 let pivot = kernel::at(&self.whole.pivot, begin, SITE)?;
                 let mut own = kernel::at(x, begin, SITE)?.map(|own| own / pivot);
-                for (&row, &value) in below.iter().zip(self.column(symbolic, begin)?) {
-                    let known = kernel::at(x, row as usize, SITE)?;
+                for (row, &value) in below.iter().zip(self.column(symbolic, begin)?) {
+                    let known = kernel::at(x, row.slot(), SITE)?;
                     own = lanes::minus(own, lanes::scaled(known, value));
                 }
                 *kernel::at_mut(x, begin, SITE)? = own;
@@ -265,8 +267,8 @@ impl Factor {
             }
             local.clear();
             local.extend_from_slice(kernel::span(x, begin, end, SITE)?);
-            for &row in below {
-                local.push(kernel::at(x, row as usize, SITE)?);
+            for row in below {
+                local.push(kernel::at(x, row.slot(), SITE)?);
             }
             for column in (begin..end).rev() {
                 let (head, after) = local
@@ -336,9 +338,8 @@ impl Store {
         self.own.clear();
         for column in begin..end {
             let (local, entries) = self.block.column_mut(column - begin)?;
-            let (diagonal, steps) = input
-                .matrix
-                .scatter(column, input.weights, local, entries)?;
+            let at = kernel::narrow(column, SITE).map(PermIdx::from_slot)?;
+            let (diagonal, steps) = input.matrix.scatter(at, input.weights, local, entries)?;
             self.own.push(diagonal);
             done.count += steps;
         }
@@ -366,7 +367,7 @@ impl Store {
                 ..kernel::at(symbolic.panels(), slot + 1, SITE)?;
             let below = symbolic.below(slot)?;
             let rows = kernel::span(below, used, below.len(), SITE)?;
-            let inside = rows.partition_point(|&row| (row as usize) < end);
+            let inside = rows.partition_point(|row| row.slot() < end);
 
             self.block.aim(rows)?;
             count += self.subtract(symbolic, columns, inside)?;
@@ -484,7 +485,7 @@ impl Store {
         let Some(&row) = symbolic.below(panel)?.get(used) else {
             return Ok(());
         };
-        let owner = symbolic.owner(row as usize)? as usize;
+        let owner = symbolic.owner(row)? as usize;
         let Some(head) = self.queue.head.get_mut(owner - self.panel) else {
             self.queue.left.push((panel, used));
             return Ok(());
@@ -530,7 +531,7 @@ impl Block {
     // Starts the block of columns `begin..end` with the rows `below` them, all zero.
     fn open(
         &mut self,
-        below: &[u32],
+        below: &[PermIdx],
         begin: usize,
         end: usize,
     ) -> Result<u64, session::InvariantError> {
@@ -543,8 +544,8 @@ impl Block {
         for (at, row) in (0_u32..).zip(begin..end) {
             *kernel::at_mut(&mut self.local, row, SITE)? = at;
         }
-        for (at, &row) in (self.width..).zip(below) {
-            *kernel::at_mut(&mut self.local, row as usize, SITE)? = kernel::narrow(at, SITE)?;
+        for (at, row) in (self.width..).zip(below) {
+            *kernel::at_mut(&mut self.local, row.slot(), SITE)? = kernel::narrow(at, SITE)?;
         }
         Ok(kernel::ops(self.height))
     }
@@ -573,11 +574,10 @@ impl Block {
     }
 
     // Translates `rows` to block rows for the next subtractions.
-    fn aim(&mut self, rows: &[u32]) -> Result<(), session::InvariantError> {
+    fn aim(&mut self, rows: &[PermIdx]) -> Result<(), session::InvariantError> {
         self.target.clear();
-        for &row in rows {
-            self.target
-                .push(kernel::at(&self.local, row as usize, SITE)?);
+        for row in rows {
+            self.target.push(kernel::at(&self.local, row.slot(), SITE)?);
         }
         Ok(())
     }
@@ -657,19 +657,20 @@ mod tests {
 
     use milp_core::index::Key as _;
 
+    use crate::barrier::coord::{ColIdx, EqIdx};
     use crate::barrier::{fixture, graph, lanes, numeric, problem, symbolic, weighted};
-    use crate::{slot, sparse};
+    use crate::sparse;
 
     struct System {
-        by_column: sparse::Lines<slot::Row, f64>,
-        by_row: sparse::Lines<slot::Var, f64>,
+        by_column: sparse::Lines<EqIdx, f64>,
+        by_row: sparse::Lines<ColIdx, f64>,
         weights: Vec<f64>,
         symbolic: symbolic::Symbolic,
         factor: numeric::Factor,
     }
 
     impl System {
-        fn new(lines: Vec<Vec<(slot::Row, f64)>>, rows: u32, weights: Vec<f64>) -> System {
+        fn new(lines: Vec<Vec<(EqIdx, f64)>>, rows: u32, weights: Vec<f64>) -> System {
             let mut clock = fixture::clock();
             let by_column = sparse::Lines::from_lines(lines);
             let by_row = by_column.transposed(rows);
@@ -730,7 +731,7 @@ mod tests {
 
     fn random(rows: u32, per_column: u32, seed: u64) -> System {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
-        let lines: Vec<Vec<(slot::Row, f64)>> = (0..3 * rows)
+        let lines: Vec<Vec<(EqIdx, f64)>> = (0..3 * rows)
             .map(|column| {
                 let mut covered = vec![column % rows];
                 covered.extend((1..per_column).map(|_| rng.gen_range(0..rows)));
@@ -738,7 +739,7 @@ mod tests {
                 covered.dedup();
                 covered
                     .into_iter()
-                    .map(|row| (slot::Row::from_slot(row), rng.gen_range(-2.0..2.0)))
+                    .map(|row| (EqIdx::from_slot(row), rng.gen_range(-2.0..2.0)))
                     .collect()
             })
             .collect();
@@ -816,7 +817,7 @@ mod tests {
 
     #[test]
     fn a_dependent_row_is_counted_and_its_solution_entry_stays_put() {
-        let row = slot::Row::from_slot;
+        let row = EqIdx::from_slot;
         let lines = vec![
             vec![(row(0), 1.0), (row(1), 1.0)],
             vec![(row(0), 2.0), (row(1), 2.0)],

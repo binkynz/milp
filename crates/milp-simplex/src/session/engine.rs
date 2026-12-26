@@ -92,6 +92,30 @@ pub(super) trait SimplexEngine {
     ) -> Result<Option<solve::Cause>, session::InvariantError>;
 }
 
+/// A change to what the engines share, by what it leaves of the standing each keeps between runs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StateChange<'a> {
+    /// Rows were appended. The dual has taken them up already.
+    RowsGrown { scaling: &'a scale::Scaling },
+    /// Another basis was loaded, or the trail was unwound. The dual has taken it up already.
+    BasisReplaced { scaling: &'a scale::Scaling },
+    /// Another objective is active. The primal keeps its edge weights where `primal_preserved`
+    /// says that it ran last and that its basis is still factored and primal feasible.
+    ObjectiveReplaced {
+        scaling: &'a scale::Scaling,
+        primal_preserved: bool,
+    },
+    /// The box of a column or the range of a row changed, or rows were switched on or off.
+    BoxChanged,
+    /// `from` takes over the iterate. It moves `x_B` and takes up the recorded moves, neither of
+    /// which the dual's list of infeasible rows or the primal's seeded weights hear of.
+    PeerMoved { from: session::ActiveEngine },
+    /// An accepted iterate was put back behind the back of every engine.
+    IterateRestored,
+    /// The sifting run cannot go on from its working set.
+    SiftingStageEnded,
+}
+
 /// Lazy owner of per-algorithm state under [`session::Session`], allocating Primal and Column
 /// Sifting engines only on first dispatch.
 #[derive(Debug)]
@@ -152,49 +176,77 @@ impl EngineBank {
         impls::SiftingDriver::new(sifting, &mut self.dual, primal)
     }
 
-    pub(super) fn grow(&mut self, scaling: &scale::Scaling) {
-        if let Some(primal) = &mut self.primal {
-            primal.grow(scaling);
+    /// Has every engine drop what `change` makes stale of the standing it keeps between runs.
+    /// Engines that never ran have none.
+    pub(crate) fn apply_change(&mut self, change: StateChange<'_>) {
+        let EngineBank {
+            dual,
+            primal,
+            sifting,
+        } = self;
+        let (primal, sifting) = (primal.as_deref_mut(), sifting.as_deref_mut());
+        match change {
+            StateChange::RowsGrown { scaling } => {
+                if let Some(primal) = primal {
+                    primal.grow(scaling);
+                }
+                if let Some(sifting) = sifting {
+                    sifting.invalidate(scaling);
+                }
+            }
+            StateChange::BasisReplaced { scaling }
+            | StateChange::ObjectiveReplaced {
+                scaling,
+                primal_preserved: false,
+            } => {
+                if let Some(primal) = primal {
+                    primal.invalidate_after_mutation(scaling);
+                }
+                if let Some(sifting) = sifting {
+                    sifting.invalidate(scaling);
+                }
+            }
+            StateChange::ObjectiveReplaced {
+                scaling,
+                primal_preserved: true,
+            } => {
+                if let Some(primal) = primal {
+                    primal.prepare_for_objective_replace(scaling);
+                }
+                if let Some(sifting) = sifting {
+                    sifting.invalidate(scaling);
+                }
+            }
+            StateChange::BoxChanged => {
+                if let Some(primal) = primal {
+                    primal.invalidate_primals_for_box_change();
+                }
+            }
+            StateChange::PeerMoved { from } => {
+                if from != session::ActiveEngine::Dual {
+                    dual.invalidate_pricing();
+                }
+                if from != session::ActiveEngine::Primal
+                    && let Some(primal) = primal
+                {
+                    primal.invalidate_from_peer_engine();
+                }
+            }
+            StateChange::IterateRestored => {
+                dual.invalidate_pricing();
+                if let Some(primal) = primal {
+                    primal.invalidate_from_peer_engine();
+                }
+                if let Some(sifting) = sifting {
+                    sifting.invalidate_stage();
+                }
+            }
+            StateChange::SiftingStageEnded => {
+                if let Some(sifting) = sifting {
+                    sifting.invalidate_stage();
+                }
+            }
         }
-        if let Some(sifting) = &mut self.sifting {
-            sifting.invalidate(scaling);
-        }
-    }
-
-    pub(super) fn invalidate_non_dual(&mut self, scaling: &scale::Scaling) {
-        if let Some(primal) = &mut self.primal {
-            primal.invalidate_after_mutation(scaling);
-        }
-        if let Some(sifting) = &mut self.sifting {
-            sifting.invalidate(scaling);
-        }
-    }
-
-    pub(super) fn preserve_primal_for_objective_replace(&mut self, scaling: &scale::Scaling) {
-        if let Some(primal) = &mut self.primal {
-            primal.prepare_for_objective_replace(scaling);
-        }
-        if let Some(sifting) = &mut self.sifting {
-            sifting.invalidate(scaling);
-        }
-    }
-
-    pub(super) fn invalidate_primal_primals_for_box_change(&mut self) {
-        if let Some(primal) = &mut self.primal {
-            primal.invalidate_primals_for_box_change();
-        }
-    }
-
-    pub(super) fn invalidate_primal_from_peer(&mut self) {
-        if let Some(primal) = &mut self.primal {
-            primal.invalidate_from_peer_engine();
-        }
-    }
-
-    // A peer engine moves x_B and takes up the recorded moves, neither of which the dual's list of
-    // infeasible rows hears of.
-    pub(super) fn invalidate_dual_from_peer(&mut self) {
-        self.dual.invalidate_pricing();
     }
 
     pub(super) fn apply_policy(
@@ -210,12 +262,6 @@ impl EngineBank {
         }
         if let Some(sifting) = &mut self.sifting {
             sifting.invalidate(scaling);
-        }
-    }
-
-    pub(super) fn invalidate_sifting_stage(&mut self) {
-        if let Some(sifting) = &mut self.sifting {
-            sifting.invalidate_stage();
         }
     }
 
@@ -248,9 +294,7 @@ impl EngineBank {
         confirmation: solve::solution::VertexConfirmation,
     ) -> Result<(), session::InvariantError> {
         self.dual.mark_unweighed();
-        self.invalidate_dual_from_peer();
-        self.invalidate_primal_from_peer();
-        self.invalidate_sifting_stage();
+        self.apply_change(StateChange::IterateRestored);
         let lifecycle = match effective {
             session::ActiveEngine::Dual => self.dual.lifecycle_mut(),
             session::ActiveEngine::Primal | session::ActiveEngine::Sifting => self
@@ -451,6 +495,37 @@ mod tests {
         ] {
             bank.stand_restored(engine, doubted).unwrap();
             assert_eq!(bank.vertex_confirmation(engine), doubted);
+        }
+    }
+
+    #[test]
+    fn no_change_sets_up_an_engine_that_never_ran() {
+        let (builder, _) = builder::Builder::new()
+            .objective(fixture::terms([]))
+            .unwrap();
+        let scaling = &scale::Scaling::new(&builder.build());
+        let mut bank = super::EngineBank::new(scaling, policy::SimplexPolicy::default());
+
+        for change in [
+            super::StateChange::RowsGrown { scaling },
+            super::StateChange::BasisReplaced { scaling },
+            super::StateChange::ObjectiveReplaced {
+                scaling,
+                primal_preserved: true,
+            },
+            super::StateChange::ObjectiveReplaced {
+                scaling,
+                primal_preserved: false,
+            },
+            super::StateChange::BoxChanged,
+            super::StateChange::PeerMoved {
+                from: session::ActiveEngine::Sifting,
+            },
+            super::StateChange::IterateRestored,
+            super::StateChange::SiftingStageEnded,
+        ] {
+            bank.apply_change(change);
+            assert!(bank.primal().is_none() && bank.sifting().is_none());
         }
     }
 
