@@ -3,7 +3,7 @@
 //! Each stage prices the next before anything of its size exists, so a caller can stop, compare
 //! or decline between them.
 
-use milp_core::clock;
+use milp_core::{clock, exec};
 
 use super::{form, hsd, kernel, kkt, problem};
 use crate::model::{self, objective};
@@ -168,6 +168,14 @@ pub(crate) struct Stepper {
 }
 
 impl Stepper {
+    /// Sets how factorizations run. Nothing but the time they take depends on it.
+    pub(super) fn set_execution(
+        &mut self,
+        execution: &exec::Execution,
+    ) -> Result<(), session::InvariantError> {
+        self.solver.set_execution(execution)
+    }
+
     pub(crate) fn step(
         &mut self,
         cancel: Option<&clock::CancelToken>,

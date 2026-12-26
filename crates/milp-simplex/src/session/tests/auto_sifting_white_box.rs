@@ -599,6 +599,42 @@ fn auto_cold_reads_nonzero_resting_bounds_from_domain_and_guards_wide_complement
 }
 
 #[test]
+fn auto_reports_a_state_that_does_not_fit_its_model() {
+    let pol = policy::SimplexPolicy {
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Auto,
+            ..policy::DispatchPolicy::default()
+        },
+        ..policy::SimplexPolicy::default()
+    };
+    let wide = build_wide_sifting_lp(200, 12_000, false, true, 0x5151_2323);
+    assert!(session::auto::exceeds_sift_upper_bound(&wide, &pol.sifting));
+    let select = |state_of: &session::Session| {
+        session::auto::select_engine(
+            &wide,
+            &state_of.body.state,
+            &state_of.body.basis,
+            &pol,
+            (
+                session::driver::Continuation::Fresh,
+                session::ActiveEngine::Dual,
+                session::ActiveEngine::Dual,
+                session::auto::BasisWarmth::Cold,
+            ),
+            &mut clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default()),
+        )
+    };
+
+    assert!(select(&session::Session::new(Arc::clone(&wide), pol)).is_ok());
+    // Fewer rows, then fewer columns, than the model asks about.
+    for (rows, cols) in [(12, 12_000), (12, 36)] {
+        let small = build_wide_sifting_lp(rows, cols, false, false, 0x5151_2323);
+        let fault = select(&session::Session::new(small, pol)).unwrap_err();
+        assert_eq!(fault.at(), "partition::status");
+    }
+}
+
+#[test]
 fn single_copy_debt_not_double_charged_across_hold_resume_load_and_auto_engine_switches() {
     let model = build_wide_sifting_lp(12, 36, false, false, 0x1122_3344);
     let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(5_000)));

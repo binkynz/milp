@@ -9,7 +9,9 @@
 //!
 //! - Michael A. Saunders (1996). Cholesky-based methods for sparse least squares: The benefits of regularization. In Linear and Nonlinear Conjugate Gradient-Related Methods, SIAM, Philadelphia, pp. 92-100.
 
-use milp_core::clock;
+use std::sync::Arc;
+
+use milp_core::{clock, exec};
 
 use super::{dense, form, graph, kernel, numeric, order, problem, symbolic, weighted};
 use crate::session;
@@ -30,11 +32,12 @@ const CONJUGATE_STEPS: u64 = 16;
 /// Factorization state for the normal equations of one [`form::Form`].
 #[derive(Clone, Debug)]
 pub(super) struct Solver {
-    matrix: weighted::Weighted,
-    symbolic: symbolic::Symbolic,
+    matrix: Arc<weighted::Weighted>,
+    symbolic: Arc<symbolic::Symbolic>,
     factor: numeric::Factor,
+    crew: Option<numeric::crew::Crew>,
     diagonal: Vec<f64>,
-    weights: Vec<f64>,
+    weights: Arc<Vec<f64>>,
     // Dual shift of the current factor, kept in the inner system so it stays nonsingular.
     shift: f64,
 }
@@ -180,12 +183,17 @@ impl Analysis {
         };
 
         Ok(Some(Solver {
-            matrix: weighted::Weighted::new(&form.by_column, &self.kept, &symbolic)?,
+            matrix: Arc::new(weighted::Weighted::new(
+                &form.by_column,
+                &self.kept,
+                &symbolic,
+            )?),
             factor: numeric::Factor::new(&symbolic),
+            crew: None,
             diagonal: vec![0.0; self.kept.len()],
-            weights: vec![0.0; self.kept.len()],
+            weights: Arc::new(vec![0.0; self.kept.len()]),
             shift: 0.0,
-            symbolic,
+            symbolic: Arc::new(symbolic),
         }))
     }
 }
@@ -241,6 +249,16 @@ impl Solver {
         self.factor.dependent()
     }
 
+    /// Sets how factorizations run: shared by the workers where that shortens them, otherwise in
+    /// turn. Factors and work counts are the same either way.
+    pub(super) fn set_execution(
+        &mut self,
+        execution: &exec::Execution,
+    ) -> Result<(), session::InvariantError> {
+        self.crew = numeric::crew::Crew::new(&self.symbolic, execution)?;
+        Ok(())
+    }
+
     /// Factors the system for `diagonal`.
     pub(super) fn refactor(
         &mut self,
@@ -250,15 +268,25 @@ impl Solver {
     ) -> Result<numeric::Ended, session::InvariantError> {
         self.diagonal.copy_from_slice(diagonal);
         self.shift = shifts.dual;
-        for (weight, own) in self.weights.iter_mut().zip(diagonal) {
+        for (weight, own) in Arc::make_mut(&mut self.weights).iter_mut().zip(diagonal) {
             *weight = 1.0 / (own + shifts.primal);
         }
-        self.factor.refactor(
-            &self.symbolic,
-            &self.matrix,
-            (&self.weights, shifts.dual),
-            clock,
-        )
+        match &mut self.crew {
+            Some(crew) => {
+                let shared = numeric::crew::Shared {
+                    symbolic: &self.symbolic,
+                    matrix: &self.matrix,
+                    weights: (&self.weights, shifts.dual),
+                };
+                crew.refactor(&mut self.factor, shared, clock)
+            }
+            None => self.factor.refactor(
+                &self.symbolic,
+                &self.matrix,
+                (&self.weights, shifts.dual),
+                clock,
+            ),
+        }
     }
 
     /// Solves the unshifted system for `(f, g)`, refining while the residual keeps halving.
@@ -311,7 +339,11 @@ impl Solver {
         local: &mut Vec<f64>,
         clock: &mut clock::DetClock,
     ) -> Result<Solution, session::InvariantError> {
-        let mut weighted: Vec<f64> = f.iter().zip(&self.weights).map(|(f, w)| f * w).collect();
+        let mut weighted: Vec<f64> = f
+            .iter()
+            .zip(self.weights.iter())
+            .map(|(f, w)| f * w)
+            .collect();
         let mut rows = lifted(form, &weighted, g)?;
         let largest_row = kernel::largest(&rows);
         let goal = CONJUGATE_GOAL
@@ -350,7 +382,7 @@ impl Solver {
             .map(|&at| kernel::at(&inner, at as usize, SITE))
             .collect::<Result<Vec<f64>, _>>()?;
         let mut x = problem::gather(&form.by_column, &y)?;
-        for ((entry, f), weight) in x.iter_mut().zip(f).zip(&self.weights) {
+        for ((entry, f), weight) in x.iter_mut().zip(f).zip(self.weights.iter()) {
             *entry = weight * (*entry - f);
         }
         for (at, value) in inner.iter().enumerate() {
@@ -521,6 +553,8 @@ fn relative((over_x, f): (&[f64], &[f64]), (over_y, g): (&[f64], &[f64])) -> f64
 
 #[cfg(test)]
 mod tests {
+    use milp_core::exec;
+
     use crate::barrier::{fixture, form, kernel, kkt, numeric, problem};
 
     fn planted(rows: usize, dense: usize) -> form::Form {
@@ -683,5 +717,47 @@ mod tests {
         let zero_g = vec![0.0; form.rhs.len()];
         let solution = solver.solve(&form, &zero_f, &zero_g, &mut clock).unwrap();
         assert_eq!(solution.error, 0.0);
+    }
+    // Large enough to outweigh an epoch.
+    #[test]
+    fn workers_that_pay_share_the_factorization_and_change_nothing() {
+        let planted = fixture::Planted {
+            rows: 30_000,
+            columns: 60_000,
+            dense: 0,
+            seed: 4,
+        };
+        let program = planted.banded(12);
+        let problem = problem::Problem::read(&program.model, program.objective).unwrap();
+        let form = form::Form::new(&problem, form::Pose::Primal).unwrap();
+        let kept = vec![true; form.by_column.count() as usize];
+        let shifts = kkt::Shifts {
+            primal: 1e-10,
+            dual: 1e-10,
+        };
+        let solver = fixture::solver(&form, &kept, &mut fixture::clock());
+        let run = |workers: u16| {
+            let mut solver = solver.clone();
+            let mut clock = fixture::clock();
+            let execution = exec::Execution::Dedicated(exec::WorkerCount::new(workers).unwrap());
+            solver.set_execution(&execution).unwrap();
+            for spread in [1, 3] {
+                let ended = solver.refactor(&diagonal(&form, spread), shifts, &mut clock);
+                assert_eq!(ended, Ok(numeric::Ended::Factored));
+            }
+            let solution = solver.solve(&form, &form.cost, &form.rhs, &mut clock);
+            let solution = solution.unwrap();
+            (
+                solver.crew.is_some(),
+                (solution.x, solution.y, clock.spent_sub_ticks()),
+            )
+        };
+        let (shared, alone) = run(1);
+        assert!(!shared);
+        for workers in [2, 4, 8] {
+            let (shared, together) = run(workers);
+            assert!(shared, "{workers} workers");
+            assert!(together == alone, "{workers} workers");
+        }
     }
 }

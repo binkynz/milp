@@ -36,6 +36,10 @@ pub(super) struct Symbolic {
     panels: Vec<usize>,
     // The panel each column belongs to.
     owner: Vec<u32>,
+    // The panel that eliminates the first row below each panel, or `ROOT`.
+    parent: Vec<u32>,
+    // Steps of gathering and eliminating each panel together with all panels below it in the tree.
+    work: Vec<u64>,
     operations: u64,
 }
 
@@ -173,7 +177,11 @@ impl Profile {
             return Err(session::InvariantError { at: SITE });
         }
 
+        let (parent, work) = self.collapse(&below)?;
+
         Ok(Some(Symbolic {
+            parent,
+            work,
             panels: self.panels.clone(),
             owner: self.owner.clone(),
             order: self.order.clone(),
@@ -182,6 +190,47 @@ impl Profile {
             index,
             operations: self.operations,
         }))
+    }
+
+    // The elimination tree over panels with the rows `below` each, and the steps of every subtree.
+    // An update counts for the panel it lands on, which is the one that makes it.
+    fn collapse(
+        &self,
+        below: &[Vec<u32>],
+    ) -> Result<(Vec<u32>, Vec<u64>), session::InvariantError> {
+        let mut parent = Vec::with_capacity(below.len());
+        let mut work = vec![0_u64; below.len()];
+        for (panel, (bounds, rows)) in self.panels.windows(2).zip(below).enumerate() {
+            let &[begin, end] = bounds else {
+                return Err(session::InvariantError { at: SITE });
+            };
+            let width = end - begin;
+            let own = kernel::at_mut(&mut work, panel, SITE)?;
+            *own = own.saturating_add(dense::own_steps(width, rows.len()));
+
+            let mut rest = rows.as_slice();
+            let mut above = ROOT;
+            while let Some(&row) = rest.first() {
+                let target = kernel::at(&self.owner, row as usize, SITE)?;
+                let last = kernel::at(&self.panels, target as usize + 1, SITE)?;
+                let inside = rest.partition_point(|&row| (row as usize) < last);
+                let landed = kernel::at_mut(&mut work, target as usize, SITE)?;
+                *landed = landed.saturating_add(dense::update_steps(width, rest.len(), inside));
+                rest = kernel::span(rest, inside, rest.len(), SITE)?;
+                above = above.min(target);
+            }
+            parent.push(above);
+        }
+
+        // Every panel follows the ones below it.
+        for (panel, &above) in parent.iter().enumerate() {
+            if above != ROOT {
+                let below = kernel::at(&work, panel, SITE)?;
+                let above = kernel::at_mut(&mut work, above as usize, SITE)?;
+                *above = above.saturating_add(below);
+            }
+        }
+        Ok((parent, work))
     }
 }
 
@@ -226,6 +275,18 @@ impl Symbolic {
 
     pub(super) fn index(&self) -> &[u32] {
         &self.index
+    }
+
+    /// The panel above `panel` in the elimination tree, or `None` at a root.
+    pub(super) fn parent(&self, panel: usize) -> Result<Option<usize>, session::InvariantError> {
+        let parent = kernel::at(&self.parent, panel, SITE)?;
+
+        Ok((parent != ROOT).then_some(parent as usize))
+    }
+
+    /// Steps of factoring each panel together with all panels below it.
+    pub(super) fn work(&self) -> &[u64] {
+        &self.work
     }
 }
 
@@ -519,6 +580,17 @@ mod tests {
                     prop_assert_eq!(stored, rows.as_slice());
                 }
             }
+
+            // The panels of the tree are above one another in the matrix, and all steps are in it.
+            let mut total = 0;
+            for (panel, &work) in symbolic.work().iter().enumerate() {
+                let last = *symbolic.panels().get(panel + 1).unwrap() - 1;
+                let above = column(&symbolic, last).first();
+                let above = above.map(|&row| symbolic.owner(row as usize).unwrap() as usize);
+                prop_assert_eq!(symbolic.parent(panel).unwrap(), above);
+                total += if above.is_none() { work } else { 0 };
+            }
+            prop_assert_eq!(total, profile.steps());
 
             // Within a panel each column has the next one's rows and that column itself.
             for at in (1..30).filter(|at| !symbolic.panels().contains(at)) {

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use milp_core::clock;
+use milp_core::{clock, exec};
 
 use crate::barrier::{self, fixture};
 use crate::model::{fixture as instances, generator, objective};
@@ -478,4 +478,47 @@ fn an_unknown_objective_is_refused() {
         ),
         Err(barrier::Error::UnknownObjective(unknown))
     );
+}
+
+// Large enough for the workers to share its factorizations.
+#[test]
+fn any_number_of_workers_gives_the_same_report_and_work() {
+    let program = fixture::Planted {
+        rows: 30_000,
+        columns: 60_000,
+        dense: 0,
+        seed: 4,
+    }
+    .banded(12);
+    let policy = barrier::BarrierPolicy {
+        max_iterations: 3,
+        ..posed(barrier::Pose::Primal)
+    };
+    let run = |execution: &exec::Execution| {
+        let mut clock = fixture::clock();
+        let report = barrier::solve_with_execution(
+            &program.model,
+            program.objective,
+            &policy,
+            execution,
+            None,
+            &mut clock,
+        );
+        (report.unwrap(), clock.spent_sub_ticks())
+    };
+    let alone = run(&exec::Execution::Inline);
+    assert_eq!(alone.0.stats.iterations, 3);
+
+    let workers = |count| exec::WorkerCount::new(count).unwrap();
+    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers(2))).unwrap();
+    for execution in [
+        exec::Execution::Dedicated(workers(2)),
+        exec::Execution::Dedicated(workers(8)),
+        exec::Execution::Pool {
+            pool,
+            workers: workers(4),
+        },
+    ] {
+        assert!(run(&execution) == alone, "{execution:?}");
+    }
 }

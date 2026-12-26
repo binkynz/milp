@@ -28,7 +28,7 @@ mod symbolic;
 mod tests;
 mod weighted;
 
-use milp_core::clock;
+use milp_core::{clock, exec};
 
 pub use self::basis_recovery::{Recovery, RecoveryStats, recover_basis};
 pub use self::form::Pose;
@@ -196,6 +196,28 @@ pub fn solve(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<BarrierReport, Error> {
+    solve_with_execution(
+        model,
+        objective,
+        policy,
+        &exec::Execution::Inline,
+        cancel,
+        clock,
+    )
+}
+
+/// Does what [`solve`] does, with the workers of `execution` sharing the factorizations where that
+/// shortens them. The report and the work counted are the same to the bit for any number of them.
+///
+/// A pool must not be the one the caller is running an epoch on.
+pub fn solve_with_execution(
+    model: &model::Model,
+    objective: objective::Id,
+    policy: &BarrierPolicy,
+    execution: &exec::Execution,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<BarrierReport, Error> {
     let plan = stepper::Plan::pose(model, objective, policy, clock)?;
     let mut stats = plan.stats();
     let stepper = match plan.analyse(u64::MAX, clock)? {
@@ -211,6 +233,7 @@ pub fn solve(
             stats,
         });
     };
+    stepper.set_execution(execution)?;
     let outcome = loop {
         match stepper.step(cancel, clock)? {
             stepper::Progress::Moved => {}

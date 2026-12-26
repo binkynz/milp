@@ -51,7 +51,7 @@ pub(super) fn select_engine(
             if basis.inverse().status() == shared_basis::inverse::Status::Factored {
                 return select_factored(model, state, basis, terminal_engine, clock);
             }
-            Ok(select_cold(model, state, basis, settings, clock))
+            select_cold(model, state, basis, settings, clock)
         }
     }
 }
@@ -210,6 +210,18 @@ pub(crate) fn should_fallback_to_primal_sifting(
         .is_some_and(|shape| shape.should_fallback_to_primal(sifting))
 }
 
+/// Reads the entry of `var` in a dense per-variable slice.
+fn entry<T: Copy>(
+    values: &[T],
+    var: slot::Var,
+    at: &'static &'static str,
+) -> Result<T, session::InvariantError> {
+    values
+        .get(var.slot())
+        .copied()
+        .ok_or(session::InvariantError { at })
+}
+
 fn select_factored(
     model: &model::Model,
     state: &state::State,
@@ -243,16 +255,16 @@ fn select_factored(
     let (fixed, fixed_count) = domain.fixed_bitmap();
     let primals = state.primal().values();
     for v_slot in 0..vars {
-        let side = sides.get(v_slot as usize).copied().unwrap_or(0);
+        let var = slot::Var::from_slot(v_slot);
+        let side = entry(sides, var, &"auto::factored_side")?;
         if side == 0 {
             continue;
         }
         if fixed_count > 0 && fixed.contains(v_slot) {
             continue;
         }
-        let var = slot::Var::from_slot(v_slot);
-        let d = reduced.get(v_slot as usize).copied().unwrap_or(0.0);
-        let x = primals.get(v_slot as usize).copied().unwrap_or(0.0);
+        let d = entry(reduced, var, &"auto::factored_reduced")?;
+        let x = entry(primals, var, &"auto::factored_primal")?;
         let viol = if domain.is_free_interior(var, x) {
             d.abs()
         } else {
@@ -294,11 +306,11 @@ fn select_cold(
     basis: &shared_basis::Basis,
     settings: &policy::SimplexPolicy,
     clock: &mut clock::DetClock,
-) -> session::ActiveEngine {
+) -> Result<session::ActiveEngine, session::InvariantError> {
     let Some(sift_shape) = ColdSiftShape::from_model(model, &settings.sifting)
         .filter(|shape| shape.exceeds_break_even_upper_bound(&settings.sifting))
     else {
-        return session::ActiveEngine::Dual;
+        return Ok(session::ActiveEngine::Dual);
     };
 
     let rows = model.rows();
@@ -309,9 +321,10 @@ fn select_cold(
     for r_slot in 0..rows {
         let row_id = milp_core::index::Key::from_slot(r_slot);
         let var = slot::Var::from_slot(cols.saturating_add(r_slot));
-        if state.partition().is_basic(var).unwrap_or(false)
-            && let Some(range) = model.ranges().get(row_id)
-        {
+        if state.partition().is_basic(var)? {
+            let range = model.ranges().get(row_id).ok_or(session::InvariantError {
+                at: &"auto::cold_range",
+            })?;
             let bounds = range.bounds();
             let st = range.steering();
             if (!st.lower.is_steering() && bounds.lower() > 0)
@@ -332,12 +345,13 @@ fn select_cold(
         if steering.any() {
             any_col_steered = true;
         }
-        let side = sides.get(c_slot as usize).copied().unwrap_or(1);
+        let side = entry(sides, var, &"auto::cold_side")?;
         if side == 0 {
             continue;
         }
         let is_free = steering.lower.is_steering() && steering.upper.is_steering();
-        if !is_free && let Ok(bounds) = state.domain().bounds(var) {
+        if !is_free {
+            let bounds = state.domain().bounds(var)?;
             let rest_val = if side > 0 {
                 if steering.lower.is_steering() {
                     0
@@ -353,7 +367,7 @@ fn select_cold(
                 nonzero_rest = nonzero_rest.saturating_add(1);
             }
         }
-        let cost = state.costs().working(var).unwrap_or(0.0);
+        let cost = state.costs().working(var)?;
         let viol = if is_free {
             cost.abs()
         } else {
@@ -369,15 +383,17 @@ fn select_cold(
         u64::from(rows).saturating_add(u64::from(cols)),
     );
 
-    if sift_shape.should_sift(
-        &settings.sifting,
-        (init_primal, init_dual, nonzero_rest),
-        any_col_steered,
-    ) {
-        session::ActiveEngine::Sifting
-    } else {
-        session::ActiveEngine::Dual
-    }
+    Ok(
+        if sift_shape.should_sift(
+            &settings.sifting,
+            (init_primal, init_dual, nonzero_rest),
+            any_col_steered,
+        ) {
+            session::ActiveEngine::Sifting
+        } else {
+            session::ActiveEngine::Dual
+        },
+    )
 }
 
 /// Evaluates the `O(1)` upper bound guarding cold sifting candidate scans and direct wide

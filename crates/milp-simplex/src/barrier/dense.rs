@@ -33,17 +33,30 @@ pub(super) fn least_price(operations: u64) -> u64 {
 /// Steps of eliminating `width` columns that share `below` further rows, and of subtracting their
 /// products from every column those rows name.
 pub(super) fn elimination_steps(width: usize, below: usize) -> u64 {
+    own_steps(width, below).saturating_add(update_steps(width, below, below))
+}
+
+/// Steps of eliminating `width` columns that share `below` further rows among themselves.
+pub(super) fn own_steps(width: usize, below: usize) -> u64 {
     let (columns, rows) = (kernel::ops(width), kernel::ops(below));
-    let own = (0..width).fold(0_u64, |total, at| {
+
+    (0..width).fold(0_u64, |total, at| {
         let height = columns.saturating_add(rows).saturating_sub(kernel::ops(at));
 
         total
             .saturating_add(steps(at, 1, height))
             .saturating_add(height)
-    });
-    let pairs = rows.saturating_mul(rows.saturating_add(1)) / 2;
+    })
+}
 
-    own.saturating_add(steps(width, rows, pairs))
+/// Steps of subtracting the products of `columns` columns over `reach` shared rows from the
+/// columns that the first `inside` of those rows name.
+pub(super) fn update_steps(columns: usize, reach: usize, inside: usize) -> u64 {
+    let (rows, targets) = (kernel::ops(reach), kernel::ops(inside));
+    let above = targets.saturating_mul(targets.saturating_sub(1)) / 2;
+    let covered = rows.saturating_mul(targets).saturating_sub(above);
+
+    steps(columns, targets, covered)
 }
 
 /// Subtracts from `into` the weighted sum of `sources`, each read from its own entry `from` on.

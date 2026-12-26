@@ -9,10 +9,16 @@
 //! coupled to a column left out of the normal equations is lifted instead, since the two together
 //! have regular pivots.
 //!
+//! Runs of panels that hold everything below them in the elimination tree can be factored side by
+//! side, see [`crew`]. The factor and the work counted come out the same to the bit.
+//!
 //! # References
 //!
 //! - Esmond G. Ng, Barry W. Peyton (1993). Block sparse Cholesky algorithms on advanced uniprocessor computers. SIAM Journal on Scientific Computing 14(5):1034-1056.
 //! - Anna Altman, Jacek Gondzio (1999). Regularized symmetric indefinite systems in interior point methods for linear and quadratic optimization. Optimization Methods and Software 11(1-4):275-302.
+
+pub(super) mod crew;
+mod plan;
 
 use milp_core::clock;
 
@@ -32,18 +38,51 @@ const COUPLED: f64 = 1e-13;
 /// Numeric factor over a fixed [`symbolic::Symbolic`] pattern.
 #[derive(Clone, Debug)]
 pub(super) struct Factor {
+    whole: Store,
+    dependent: u32,
+}
+
+/// The factor over a run of panels that holds all panels below its own.
+#[derive(Clone, Debug)]
+struct Store {
+    // First panel, column and entry of the run.
+    panel: usize,
+    column: usize,
+    entry: usize,
     // `L` without its unit diagonal, laid out as the symbolic index.
     value: Vec<f64>,
     pivot: Vec<f64>,
-    dependent: u32,
+    queue: Queue,
     block: Block,
-    // Finished panels whose next unused row lies in a given panel, as linked lists, and how many
-    // of their shared rows are already used.
+    // Diagonal kinds of the panel being gathered.
+    own: Vec<weighted::Diagonal>,
+}
+
+/// Finished panels by the panel their next unused row lies in, as linked lists, and how many of
+/// their shared rows are already used.
+#[derive(Clone, Debug)]
+struct Queue {
     head: Vec<u32>,
     link: Vec<u32>,
     used: Vec<usize>,
-    // Per-panel diagonal kinds reused across refactorizations.
-    own: Vec<weighted::Diagonal>,
+    // Panels due past the end of the run with the rows used, in the order they got there.
+    left: Vec<(usize, usize)>,
+}
+
+/// What factoring one panel took and found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Done {
+    count: u64,
+    dependent: u32,
+    finite: bool,
+}
+
+/// The matrix to factor.
+#[derive(Clone, Copy)]
+struct Input<'a> {
+    symbolic: &'a symbolic::Symbolic,
+    matrix: &'a weighted::Weighted,
+    weights: (&'a [f64], f64),
 }
 
 /// Dense scratch for the panel being gathered: its own rows first, then the rows below.
@@ -73,21 +112,20 @@ pub(super) enum Ended {
 
 impl Factor {
     pub(super) fn new(symbolic: &symbolic::Symbolic) -> Factor {
-        let dimension = symbolic.dimension();
         let panels = symbolic.panels().len();
 
         Factor {
-            value: vec![0.0; symbolic.entries()],
-            pivot: vec![1.0; dimension],
-            dependent: 0,
-            block: Block {
-                local: vec![0; dimension],
-                ..Block::default()
+            whole: Store {
+                panel: 0,
+                column: 0,
+                entry: 0,
+                value: vec![0.0; symbolic.entries()],
+                pivot: vec![1.0; symbolic.dimension()],
+                queue: Queue::new(panels),
+                block: Block::new(symbolic.dimension()),
+                own: Vec::with_capacity(symbolic::PANEL_WIDTH),
             },
-            head: vec![NONE; panels],
-            link: vec![NONE; panels],
-            used: vec![0; panels],
-            own: Vec::with_capacity(symbolic::PANEL_WIDTH),
+            dependent: 0,
         }
     }
 
@@ -101,183 +139,33 @@ impl Factor {
         &mut self,
         symbolic: &symbolic::Symbolic,
         matrix: &weighted::Weighted,
-        (weights, shift): (&[f64], f64),
+        weights: (&[f64], f64),
         clock: &mut clock::DetClock,
     ) -> Result<Ended, session::InvariantError> {
-        self.dependent = 0;
-        self.head.fill(NONE);
-        for (panel, bounds) in symbolic.panels().windows(2).enumerate() {
-            let &[begin, end] = bounds else {
-                return Err(session::InvariantError { at: SITE });
-            };
-            let mut count = self.block.open(symbolic, begin, end)?;
-            self.own.clear();
-            for column in begin..end {
-                let (local, entries) = self.block.column_mut(column - begin)?;
-                let (diagonal, steps) = matrix.scatter(column, (weights, shift), local, entries)?;
-                self.own.push(diagonal);
-                count += steps;
-            }
-
-            count += self.subtract_earlier(symbolic, panel, end)?;
-            let finite = self.eliminate(symbolic, &mut count)?;
-            self.enlist(symbolic, panel, 0)?;
-
-            kernel::Step::Factor.charge(clock, count);
-            if !finite {
-                return Ok(Ended::Overflow);
-            }
-            if clock.is_frame_expired() {
-                return Ok(Ended::Expired);
+        let input = Input {
+            symbolic,
+            matrix,
+            weights,
+        };
+        self.start();
+        for panel in 0..symbolic.panels().len().saturating_sub(1) {
+            let done = self.whole.factor(input, panel)?;
+            if let Some(ended) = self.book(done, clock) {
+                return Ok(ended);
             }
         }
         Ok(Ended::Factored)
     }
 
-    // Subtracts from the open block the products of every finished panel that reaches into it.
-    fn subtract_earlier(
-        &mut self,
-        symbolic: &symbolic::Symbolic,
-        panel: usize,
-        end: usize,
-    ) -> Result<u64, session::InvariantError> {
-        let mut count = 0;
-        let mut earlier = kernel::at(&self.head, panel, SITE)?;
-        while earlier != NONE {
-            let slot = earlier as usize;
-            let following = kernel::at(&self.link, slot, SITE)?;
-            let used = kernel::at(&self.used, slot, SITE)?;
-            let columns = kernel::at(symbolic.panels(), slot, SITE)?
-                ..kernel::at(symbolic.panels(), slot + 1, SITE)?;
-            let (first, last) = symbolic.bounds(columns.end - 1)?;
-            let rows = kernel::span(symbolic.index(), first + used, last, SITE)?;
-            let inside = rows.partition_point(|&row| (row as usize) < end);
-
-            self.block.aim(rows)?;
-            count += self.subtract(symbolic, columns, inside)?;
-            self.enlist(symbolic, slot, used + inside)?;
-            earlier = following;
-        }
-        Ok(count)
+    fn start(&mut self) {
+        self.dependent = 0;
+        self.whole.queue.clear();
     }
 
-    // Subtracts the products of `columns`, whose last entries cover the aimed rows, from the block
-    // columns the first `inside` of those rows name.
-    fn subtract(
-        &mut self,
-        symbolic: &symbolic::Symbolic,
-        columns: std::ops::Range<usize>,
-        inside: usize,
-    ) -> Result<u64, session::InvariantError> {
-        let Factor {
-            value,
-            pivot,
-            block,
-            ..
-        } = self;
-        let reach = block.target.len();
-        let tail = |column: usize| -> Result<dense::Weighted<'_>, session::InvariantError> {
-            let (_, end) = symbolic.bounds(column)?;
-            let begin = end
-                .checked_sub(reach)
-                .ok_or(session::InvariantError { at: SITE })?;
-
-            Ok((
-                kernel::span(value, begin, end, SITE)?,
-                kernel::at(pivot, column, SITE)?,
-            ))
-        };
-        let count = columns.len();
-        if count == 1 {
-            block.subtract(&[tail(columns.start)?], inside)?;
-        } else {
-            let mut sources: [dense::Weighted<'_>; symbolic::PANEL_WIDTH] =
-                [(&[], 0.0); symbolic::PANEL_WIDTH];
-            for (source, column) in sources.iter_mut().zip(columns) {
-                *source = tail(column)?;
-            }
-            block.subtract(kernel::span(&sources, 0, count, SITE)?, inside)?;
-        }
-
-        let (rows, targets) = (kernel::ops(reach), kernel::ops(inside));
-        let above = targets.saturating_mul(targets.saturating_sub(1)) / 2;
-        let covered = rows.saturating_mul(targets).saturating_sub(above);
-        Ok(dense::steps(count, targets, covered))
-    }
-
-    // Eliminates the open block and stores its columns; `false` if a pivot is not finite or zero.
-    fn eliminate(
-        &mut self,
-        symbolic: &symbolic::Symbolic,
-        count: &mut u64,
-    ) -> Result<bool, session::InvariantError> {
-        for at in 0..self.own.len() {
-            let own = kernel::at(&self.own, at, SITE)?;
-            let finished = self.block.begin..self.block.begin + at;
-            let pivots = kernel::span(&self.pivot, finished.start, finished.end, SITE)?;
-            *count += self.block.reduce(at, pivots)?;
-            let mut pivot = self.block.diagonal(at)?;
-            if !pivot.is_finite() {
-                return Ok(false);
-            }
-            match own {
-                weighted::Diagonal::Column(most) => pivot = pivot.min(most),
-                weighted::Diagonal::Coupled(whole) => {
-                    let floor = COUPLED * whole;
-                    if floor > 0.0 {
-                        pivot = pivot.max(floor);
-                    } else if pivot <= 0.0 {
-                        pivot = DEPENDENT_PIVOT;
-                        self.dependent += 1;
-                    }
-                }
-                weighted::Diagonal::Row(whole) => {
-                    if pivot <= whole * DEPENDENT || pivot <= 0.0 {
-                        pivot = DEPENDENT_PIVOT;
-                        self.dependent += 1;
-                    }
-                }
-            }
-            if !pivot.is_finite() || pivot == 0.0 {
-                return Ok(false);
-            }
-            let column = self.block.begin + at;
-            *kernel::at_mut(&mut self.pivot, column, SITE)? = pivot;
-            *count += self.block.divide(at, pivot)?;
-
-            let (begin, end) = symbolic.bounds(column)?;
-            let stored = self
-                .value
-                .get_mut(begin..end)
-                .ok_or(session::InvariantError { at: SITE })?;
-            let gathered = self.block.below(at)?;
-            if stored.len() != gathered.len() {
-                return Err(session::InvariantError { at: SITE });
-            }
-            stored.copy_from_slice(gathered);
-        }
-        Ok(true)
-    }
-
-    // Queues `panel` at its shared row number `used`, if it has one.
-    fn enlist(
-        &mut self,
-        symbolic: &symbolic::Symbolic,
-        panel: usize,
-        used: usize,
-    ) -> Result<(), session::InvariantError> {
-        let last = kernel::at(symbolic.panels(), panel + 1, SITE)? - 1;
-        let (begin, end) = symbolic.bounds(last)?;
-        if begin + used >= end {
-            return Ok(());
-        }
-        let row = kernel::at(symbolic.index(), begin + used, SITE)?;
-        *kernel::at_mut(&mut self.used, panel, SITE)? = used;
-        let owner = symbolic.owner(row as usize)? as usize;
-        let head = kernel::at_mut(&mut self.head, owner, SITE)?;
-        *kernel::at_mut(&mut self.link, panel, SITE)? =
-            std::mem::replace(head, kernel::narrow(panel, SITE)?);
-        Ok(())
+    // Counts a panel, and tells if the factorization ends with it.
+    fn book(&mut self, done: Done, clock: &mut clock::DetClock) -> Option<Ended> {
+        self.dependent += done.dependent;
+        done.charge(clock)
     }
 
     /// Solves `L x = x` in place using caller-provided `local` scratch.
@@ -348,7 +236,8 @@ impl Factor {
         for bounds in symbolic.panels().windows(2).rev() {
             let (begin, end, below) = shape(symbolic, bounds)?;
             if end - begin == 1 {
-                let mut own = kernel::at(x, begin, SITE)? / kernel::at(&self.pivot, begin, SITE)?;
+                let mut own =
+                    kernel::at(x, begin, SITE)? / kernel::at(&self.whole.pivot, begin, SITE)?;
                 for (&row, value) in below.iter().zip(self.column(symbolic, begin)?) {
                     own -= value * kernel::at(x, row as usize, SITE)?;
                 }
@@ -365,7 +254,7 @@ impl Factor {
                     .split_at_mut_checked(column + 1 - begin)
                     .ok_or(session::InvariantError { at: SITE })?;
                 let known = dense::dot(self.column(symbolic, column)?, after);
-                let pivot = kernel::at(&self.pivot, column, SITE)?;
+                let pivot = kernel::at(&self.whole.pivot, column, SITE)?;
                 let own = kernel::at_mut(head, column - begin, SITE)?;
                 *own = *own / pivot - known;
             }
@@ -383,7 +272,212 @@ impl Factor {
     ) -> Result<&[f64], session::InvariantError> {
         let (begin, end) = symbolic.bounds(column)?;
 
-        kernel::span(&self.value, begin, end, SITE)
+        kernel::span(&self.whole.value, begin, end, SITE)
+    }
+}
+
+impl Done {
+    // Counts the panel, and tells if a factorization ends with it.
+    fn charge(self, clock: &mut clock::DetClock) -> Option<Ended> {
+        kernel::Step::Factor.charge(clock, self.count);
+        if !self.finite {
+            return Some(Ended::Overflow);
+        }
+        clock.is_frame_expired().then_some(Ended::Expired)
+    }
+}
+
+impl Queue {
+    fn new(panels: usize) -> Queue {
+        Queue {
+            head: vec![NONE; panels],
+            link: vec![NONE; panels],
+            used: vec![0; panels],
+            left: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.head.fill(NONE);
+        self.left.clear();
+    }
+}
+
+impl Store {
+    // Factors `panel` once all panels of the run before it are.
+    fn factor(&mut self, input: Input<'_>, panel: usize) -> Result<Done, session::InvariantError> {
+        let symbolic = input.symbolic;
+        let begin = kernel::at(symbolic.panels(), panel, SITE)?;
+        let end = kernel::at(symbolic.panels(), panel + 1, SITE)?;
+        let mut done = Done {
+            count: self.block.open(symbolic, begin, end)?,
+            dependent: 0,
+            finite: false,
+        };
+        self.own.clear();
+        for column in begin..end {
+            let (local, entries) = self.block.column_mut(column - begin)?;
+            let (diagonal, steps) = input
+                .matrix
+                .scatter(column, input.weights, local, entries)?;
+            self.own.push(diagonal);
+            done.count += steps;
+        }
+
+        done.count += self.subtract_earlier(symbolic, panel, end)?;
+        self.eliminate(symbolic, &mut done)?;
+        self.enlist(symbolic, panel, 0)?;
+        Ok(done)
+    }
+
+    // Subtracts from the open block the products of every finished panel that reaches into it.
+    fn subtract_earlier(
+        &mut self,
+        symbolic: &symbolic::Symbolic,
+        panel: usize,
+        end: usize,
+    ) -> Result<u64, session::InvariantError> {
+        let mut count = 0;
+        let mut earlier = kernel::at(&self.queue.head, panel - self.panel, SITE)?;
+        while earlier != NONE {
+            let slot = earlier as usize;
+            let following = kernel::at(&self.queue.link, slot - self.panel, SITE)?;
+            let used = kernel::at(&self.queue.used, slot - self.panel, SITE)?;
+            let columns = kernel::at(symbolic.panels(), slot, SITE)?
+                ..kernel::at(symbolic.panels(), slot + 1, SITE)?;
+            let (first, last) = symbolic.bounds(columns.end - 1)?;
+            let rows = kernel::span(symbolic.index(), first + used, last, SITE)?;
+            let inside = rows.partition_point(|&row| (row as usize) < end);
+
+            self.block.aim(rows)?;
+            count += self.subtract(symbolic, columns, inside)?;
+            self.enlist(symbolic, slot, used + inside)?;
+            earlier = following;
+        }
+        Ok(count)
+    }
+
+    // Subtracts the products of `columns`, whose last entries cover the aimed rows, from the block
+    // columns the first `inside` of those rows name.
+    fn subtract(
+        &mut self,
+        symbolic: &symbolic::Symbolic,
+        columns: std::ops::Range<usize>,
+        inside: usize,
+    ) -> Result<u64, session::InvariantError> {
+        let Store {
+            column: before,
+            entry,
+            value,
+            pivot,
+            block,
+            ..
+        } = self;
+        let reach = block.target.len();
+        let tail = |column: usize| -> Result<dense::Weighted<'_>, session::InvariantError> {
+            let (_, end) = symbolic.bounds(column)?;
+            let end = end - *entry;
+            let begin = end
+                .checked_sub(reach)
+                .ok_or(session::InvariantError { at: SITE })?;
+
+            Ok((
+                kernel::span(value, begin, end, SITE)?,
+                kernel::at(pivot, column - *before, SITE)?,
+            ))
+        };
+        let count = columns.len();
+        if count == 1 {
+            block.subtract(&[tail(columns.start)?], inside)?;
+        } else {
+            let mut sources: [dense::Weighted<'_>; symbolic::PANEL_WIDTH] =
+                [(&[], 0.0); symbolic::PANEL_WIDTH];
+            for (source, column) in sources.iter_mut().zip(columns) {
+                *source = tail(column)?;
+            }
+            block.subtract(kernel::span(&sources, 0, count, SITE)?, inside)?;
+        }
+
+        Ok(dense::update_steps(count, reach, inside))
+    }
+
+    // Eliminates the open block and stores its columns, up to a pivot that is not finite or zero.
+    fn eliminate(
+        &mut self,
+        symbolic: &symbolic::Symbolic,
+        done: &mut Done,
+    ) -> Result<(), session::InvariantError> {
+        for at in 0..self.own.len() {
+            let own = kernel::at(&self.own, at, SITE)?;
+            let column = self.block.begin + at - self.column;
+            let pivots = kernel::span(&self.pivot, column - at, column, SITE)?;
+            done.count += self.block.reduce(at, pivots)?;
+            let mut pivot = self.block.diagonal(at)?;
+            if !pivot.is_finite() {
+                return Ok(());
+            }
+            match own {
+                weighted::Diagonal::Column(most) => pivot = pivot.min(most),
+                weighted::Diagonal::Coupled(whole) => {
+                    let floor = COUPLED * whole;
+                    if floor > 0.0 {
+                        pivot = pivot.max(floor);
+                    } else if pivot <= 0.0 {
+                        pivot = DEPENDENT_PIVOT;
+                        done.dependent += 1;
+                    }
+                }
+                weighted::Diagonal::Row(whole) => {
+                    if pivot <= whole * DEPENDENT || pivot <= 0.0 {
+                        pivot = DEPENDENT_PIVOT;
+                        done.dependent += 1;
+                    }
+                }
+            }
+            if !pivot.is_finite() || pivot == 0.0 {
+                return Ok(());
+            }
+            *kernel::at_mut(&mut self.pivot, column, SITE)? = pivot;
+            done.count += self.block.divide(at, pivot)?;
+
+            let (begin, end) = symbolic.bounds(self.block.begin + at)?;
+            let stored = self
+                .value
+                .get_mut(begin - self.entry..end - self.entry)
+                .ok_or(session::InvariantError { at: SITE })?;
+            let gathered = self.block.below(at)?;
+            if stored.len() != gathered.len() {
+                return Err(session::InvariantError { at: SITE });
+            }
+            stored.copy_from_slice(gathered);
+        }
+        done.finite = true;
+        Ok(())
+    }
+
+    // Queues `panel` at its shared row number `used`, if it has one.
+    fn enlist(
+        &mut self,
+        symbolic: &symbolic::Symbolic,
+        panel: usize,
+        used: usize,
+    ) -> Result<(), session::InvariantError> {
+        let last = kernel::at(symbolic.panels(), panel + 1, SITE)? - 1;
+        let (begin, end) = symbolic.bounds(last)?;
+        if begin + used >= end {
+            return Ok(());
+        }
+        let row = kernel::at(symbolic.index(), begin + used, SITE)?;
+        let owner = symbolic.owner(row as usize)? as usize;
+        let Some(head) = self.queue.head.get_mut(owner - self.panel) else {
+            self.queue.left.push((panel, used));
+            return Ok(());
+        };
+        let own = panel - self.panel;
+        *kernel::at_mut(&mut self.queue.used, own, SITE)? = used;
+        *kernel::at_mut(&mut self.queue.link, own, SITE)? =
+            std::mem::replace(head, kernel::narrow(panel, SITE)?);
+        Ok(())
     }
 }
 
@@ -405,6 +499,13 @@ fn shape<'a>(
 }
 
 impl Block {
+    fn new(dimension: usize) -> Block {
+        Block {
+            local: vec![0; dimension],
+            ..Block::default()
+        }
+    }
+
     // Starts the block of columns `begin..end`, all zero.
     fn open(
         &mut self,

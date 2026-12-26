@@ -9,7 +9,7 @@ use milp_core::clock;
 use milp_exact::value;
 
 use crate::bound::{self, tests};
-use crate::model::column;
+use crate::model::{column, row};
 use crate::{session, slot, solve};
 
 // LPs whose columns mostly have no upper side, at costs that keep them bounded, so a basic
@@ -83,7 +83,16 @@ fn check(lp: &super::Lp) -> bool {
     if let Some(corrected) = corrected {
         let corrected = corrected.value().approximate();
         let given = cert.safe_bound().value().approximate();
-        assert!((corrected - given).abs() <= 1e-6 * (1.0 + corrected.abs()));
+        // Both stepped and corrected bounds move scaled duals by a few ULPs, so include the cost
+        // scale when large cost terms cancel to a bound near zero.
+        let cost_scale = lp
+            .costs
+            .iter()
+            .fold(0.0_f64, |most, &cost| most.max((cost as f64).abs()));
+        assert!(
+            (corrected - given).abs() <= 1e-6 * (1.0 + corrected.abs()) + 1e-11 * cost_scale,
+            "corrected={corrected} given={given} cost_scale={cost_scale}"
+        );
     }
     true
 }
@@ -131,4 +140,83 @@ fn a_column_free_on_both_sides_is_still_corrected() {
     assert_eq!(stepped, corrected);
     assert!(stepped.0.is_some() && stepped.1 > 0);
     assert_ne!(stepped.0.unwrap().sign(), Ordering::Greater);
+}
+
+// Large cost terms cancel to an exact optimum of zero, so the small ULP difference between the
+// stepped and corrected bounds exceeds a tolerance scaled only by the bound itself.
+#[test]
+fn a_cancelled_scaled_optimum_agrees_with_its_corrected_bound() {
+    let steering = column::Steering::of(column::SideRole::Owned, column::SideRole::Steering);
+    let below = column::Steering::of(column::SideRole::Steering, column::SideRole::Owned);
+    let lp = super::Lp {
+        columns: vec![
+            super::Column {
+                lower: 1,
+                upper: super::OPEN,
+                open: steering,
+            },
+            super::Column {
+                lower: -super::OPEN,
+                upper: -5,
+                open: below,
+            },
+            super::Column {
+                lower: -3,
+                upper: super::OPEN,
+                open: steering,
+            },
+            super::Column {
+                lower: 4,
+                upper: super::OPEN,
+                open: steering,
+            },
+            super::Column {
+                lower: -super::OPEN,
+                upper: -1,
+                open: below,
+            },
+            super::Column {
+                lower: 0,
+                upper: super::OPEN,
+                open: steering,
+            },
+            super::Column {
+                lower: 2,
+                upper: super::OPEN,
+                open: steering,
+            },
+            super::Column {
+                lower: -super::OPEN,
+                upper: 0,
+                open: below,
+            },
+        ],
+        rows: vec![
+            (vec![0, 0, 0, 0, 0, 0, 0, 0], row::Range::AtLeast(0)),
+            (vec![0, 0, 3, 0, -5, 0, 0, 0], row::Range::AtMost(3)),
+            (vec![0, 0, 0, 2, 0, 0, 0, 0], row::Range::AtLeast(8)),
+            (vec![1, 1, 3, 1, 2, -2, 2, 0], row::Range::Equal(10)),
+            (vec![0, 0, 3, 0, 3, 0, 0, 0], row::Range::AtLeast(-7)),
+            (vec![-2, 0, -3, -4, -2, 2, 2, 0], row::Range::AtLeast(3)),
+            (vec![1, -2, -1, 0, -3, 4, 2, -1], row::Range::AtMost(36)),
+            (vec![-2, 2, -1, -4, 3, -5, -2, 1], row::Range::AtMost(-53)),
+            (vec![-4, -1, -3, 4, 3, -3, -1, 0], row::Range::Equal(2)),
+            (vec![0, 0, 1, -2, 0, 2, 0, 0], row::Range::AtLeast(-8)),
+            (vec![-1, -2, 0, 0, -3, 1, -5, 0], row::Range::Equal(-28)),
+            (vec![0, 0, 0, 0, 0, 0, 0, 0], row::Range::AtLeast(0)),
+        ],
+        costs: vec![
+            67_108_864,
+            134_217_728,
+            117_440_512,
+            83_886_080,
+            83_886_080,
+            0,
+            50_331_648,
+            0,
+        ],
+        tightened: Vec::new(),
+        witness: vec![2, -5, -1, 4, -1, 1, 8, 0],
+    };
+    assert!(check(&lp));
 }
