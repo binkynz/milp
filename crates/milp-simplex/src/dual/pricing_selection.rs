@@ -283,7 +283,7 @@ impl Selection {
         }
 
         #[cfg(debug_assertions)]
-        if (self.candidates.rows() <= 2048 || self.tally.listed.total().is_multiple_of(64))
+        if (self.candidates.rows() <= 2048 || self.tally.scans().is_multiple_of(64))
             && chosen
                 != self
                     .best_choice(state, weights, allowance, &excluded)?

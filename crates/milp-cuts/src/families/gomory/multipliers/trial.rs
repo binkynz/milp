@@ -183,6 +183,10 @@ impl<'a> RoundedRow<'a> {
             return None;
         }
         let rounding = exact::MirRounding::new(k_upper, inp.divisor)?;
+        let expanded: usize = inp.activities.values().map(|a| a.terms.len()).sum();
+        let bounded = inp.shifted_terms.len();
+        let substituted = inp.vub_slacks.len().saturating_mul(2);
+        let capacity = expanded.saturating_add(bounded).saturating_add(substituted);
 
         Some(Self {
             ctx,
@@ -190,8 +194,8 @@ impl<'a> RoundedRow<'a> {
             k,
             rounding,
             rhs: rounding.rhs()?,
-            x_terms: Vec::new(),
-            col_premises: Vec::new(),
+            x_terms: Vec::with_capacity(capacity),
+            col_premises: Vec::with_capacity(bounded),
             dropped_rows: Vec::with_capacity(inp.multipliers.len()),
             rounded_rows: Vec::new(),
             row_restored: BTreeMap::new(),
@@ -303,16 +307,16 @@ impl<'a> RoundedRow<'a> {
     ) -> Option<()> {
         let act = self.inp.activities.get(&origin)?;
         let div = match origin {
-            gomory_tableau::TableauRowOrigin::Problem(_) => i128::from(act.divisor),
+            gomory_tableau::TableauRowOrigin::Problem(_) => act.divisor,
             gomory_tableau::TableauRowOrigin::Cut(_) => 1,
         };
         act.terms
             .try_for_each(|col, coeff| {
-                let coeff = i128::from(coeff);
-                if coeff.rem_euclid(div) != 0 {
+                if coeff.checked_rem(div) != Some(0) {
                     return Err(());
                 }
-                let term = restored.checked_mul(coeff / div).ok_or(())?;
+                let quotient = coeff.checked_div(div).ok_or(())?;
+                let term = restored.checked_mul(i128::from(quotient)).ok_or(())?;
                 self.x_terms.push((col, term));
                 Ok(())
             })
@@ -455,7 +459,7 @@ fn finalize_trial(
     let proof = match round_mode {
         Some(mode) => cut_proof::CutProof::combined(
             guard,
-            cut_proof::CombinedProof::new(rows.clone(), cols.clone(), inp.divisor, mode),
+            cut_proof::CombinedProof::new(rows, cols, inp.divisor, mode),
         ),
         None => cut_proof::CutProof::uncertified(guard),
     };
@@ -468,8 +472,8 @@ fn finalize_trial(
     );
     if found.as_ref().is_some_and(|c| !fits_range(ctx, c)) {
         let mut repair_work = 0_u64;
-        let repaired = match round_mode {
-            Some(round_mode) => separate::finalize_repaired(
+        let repaired = match proof.as_combined() {
+            Some(combined) => separate::finalize_repaired(
                 &deriv,
                 cut::SeparatorSlot::Gomory,
                 ctx.env,
@@ -478,10 +482,10 @@ fn finalize_trial(
                     bases: separate::BaseSlices::default(),
                     max_dynamism: ctx.limits.max_range,
                     validity: inp.joined_validity,
-                    row_premises: rows,
-                    col_premises: cols,
-                    divisor: inp.divisor,
-                    round_mode,
+                    row_premises: combined.rows.clone(),
+                    col_premises: combined.columns.clone(),
+                    divisor: combined.divisor,
+                    round_mode: combined.round,
                 },
                 &mut repair_work,
             ),

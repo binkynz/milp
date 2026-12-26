@@ -58,15 +58,18 @@ pub(super) fn derive_gmi_cut_from_multipliers(
     }
 
     let mut pending = 0_u64;
-    let aggregated = aggregate_rows(ctx, &multipliers, &mut pending, meter);
+    let aggregated = aggregate_rows(ctx, &multipliers, raw_terms, &mut pending, meter);
     meter.charge(mem::take(&mut pending));
-    let mut row = match aggregated {
+    let row = match aggregated {
         Ok(row) => row,
         Err(stop) => return stop,
     };
-    row.terms.retain(|_, v| *v != 0);
 
-    let own_coeff = row.terms.get(&cand.var).copied().unwrap_or(0);
+    let own_term = row.terms.binary_search_by_key(&cand.var, |&(var, _)| var);
+    let own_coeff = own_term
+        .ok()
+        .and_then(|at| row.terms.get(at))
+        .map_or(0, |&(_, coeff)| coeff);
     let Some(divisor) = own_coeff.checked_abs().filter(|&d| d != 0) else {
         return super::DeriveOutcome::NoCut;
     };
@@ -110,7 +113,8 @@ pub(super) fn derive_gmi_cut_from_multipliers(
 
 /// Integer combination of tableau rows over structural columns and row slacks.
 struct AggregatedRow<'a> {
-    terms: BTreeMap<gomory_tableau::TableauVar, i128>,
+    /// Nonzero coefficients in ascending variable order.
+    terms: Vec<(gomory_tableau::TableauVar, i128)>,
     activities: BTreeMap<gomory_tableau::TableauRowOrigin, gomory_tableau::RowActivityInfo<'a>>,
     validity: validity::Validity,
 }
@@ -136,11 +140,15 @@ fn pass_validity(ctx: &gomory_tableau::GomoryContext<'_>) -> Option<validity::Va
 fn aggregate_rows<'a>(
     ctx: &gomory_tableau::GomoryContext<'a>,
     multipliers: &[(gomory_tableau::TableauRowOrigin, i64)],
+    raw_terms: u64,
     pending: &mut u64,
     meter: &mut super::GomoryMeter<'_>,
 ) -> Result<AggregatedRow<'a>, super::DeriveOutcome> {
+    // Every product, in row order: merging them once at the end beats keeping the sum sorted.
+    let mut columns = Vec::with_capacity(usize::try_from(raw_terms).unwrap_or(0));
+    let mut slacks = BTreeMap::new();
     let mut row = AggregatedRow {
-        terms: BTreeMap::new(),
+        terms: Vec::new(),
         activities: BTreeMap::new(),
         validity: pass_validity(ctx).ok_or(super::DeriveOutcome::NoCut)?,
     };
@@ -159,9 +167,8 @@ fn aggregate_rows<'a>(
             .ok_or(super::DeriveOutcome::NoCut)?;
         let mult = i128::from(mult);
         info.terms.try_for_each(|col, coeff| {
-            let var = gomory_tableau::TableauVar::Column(col);
-            add_product(&mut row.terms, var, mult, i128::from(coeff))
-                .ok_or(super::DeriveOutcome::NoCut)?;
+            let product = mult.checked_mul(i128::from(coeff));
+            columns.push((col, product.ok_or(super::DeriveOutcome::NoCut)?));
             *pending = pending.saturating_add(1);
             if *pending >= CHECK_STRIDE && check_step(ctx, meter, pending) {
                 return Err(super::DeriveOutcome::Stopped);
@@ -174,7 +181,7 @@ fn aggregate_rows<'a>(
             }
             gomory_tableau::TableauRowOrigin::Cut(rref) => gomory_tableau::TableauVar::CutRow(rref),
         };
-        add_product(&mut row.terms, row_var, mult, -i128::from(info.divisor))
+        add_product(&mut slacks, row_var, mult, -i128::from(info.divisor))
             .ok_or(super::DeriveOutcome::NoCut)?;
         row.activities.insert(origin, info);
         // Charge the incremental ordered-map merge delta per row so StopFrame aborts promptly.
@@ -185,6 +192,15 @@ fn aggregate_rows<'a>(
     if check_step(ctx, meter, pending) {
         return Err(super::DeriveOutcome::Stopped);
     }
+    let columns = exact::merge_sorted_terms(columns).ok_or(super::DeriveOutcome::NoCut)?;
+    // Every slack orders after every column.
+    row.terms
+        .reserve(columns.len().saturating_add(slacks.len()));
+    let columns = columns.into_iter();
+    row.terms
+        .extend(columns.map(|(col, sum)| (gomory_tableau::TableauVar::Column(col), sum)));
+    row.terms
+        .extend(slacks.into_iter().filter(|&(_, sum)| sum != 0));
 
     Ok(row)
 }
@@ -203,7 +219,8 @@ fn add_product<K: Ord>(
 
 /// Aggregated row after replacing continuous columns by their variable bounds.
 struct SubstitutedRow {
-    terms: BoundedTerms,
+    /// Signed coefficients with the simple bound each variable shifts to, in ascending order.
+    terms: ShiftedTerms,
     /// Coefficients the substituted variable bounds add to their binaries.
     binary_deltas: BTreeMap<column::Id, i128>,
     slacks: Vec<trial::VubSlackTerm>,
@@ -221,13 +238,13 @@ fn substitute_bounds(
     meter: &mut super::GomoryMeter<'_>,
 ) -> Result<SubstitutedRow, super::DeriveOutcome> {
     let mut out = SubstitutedRow {
-        terms: BTreeMap::new(),
+        terms: Vec::with_capacity(row.terms.len()),
         binary_deltas: BTreeMap::new(),
         slacks: Vec::new(),
         upper: 0,
         validity: row.validity,
     };
-    for (&var, &coeff) in &row.terms {
+    for &(var, coeff) in &row.terms {
         let row_extra = match var {
             gomory_tableau::TableauVar::ProblemRow(cid) => row
                 .activities
@@ -250,7 +267,7 @@ fn substitute_bounds(
         .ok_or(super::DeriveOutcome::NoCut)?;
         match shift {
             gomory_tableau::VarShift::Bound(shift) => {
-                out.terms.insert(var, (signed_coeff, shift));
+                out.terms.push((var, signed_coeff, shift));
             }
             gomory_tableau::VarShift::Vub(sub) => out
                 .substitute(ctx, signed_coeff, sub)
@@ -294,10 +311,7 @@ impl SubstitutedRow {
     }
 }
 
-/// Signed coefficients with the simple bound each variable shifts to.
-type BoundedTerms = BTreeMap<gomory_tableau::TableauVar, (i128, exact::Shift)>;
-
-/// Row terms rewritten as nonnegative distances from their bounds.
+/// Coefficients paired with the bound their variable is measured from.
 type ShiftedTerms = Vec<(gomory_tableau::TableauVar, i128, exact::Shift)>;
 
 /// Merges `binary_deltas` into `terms` and moves every term to its bound, returning the shifted
@@ -305,33 +319,36 @@ type ShiftedTerms = Vec<(gomory_tableau::TableauVar, i128, exact::Shift)>;
 fn shift_to_bounds(
     ctx: &gomory_tableau::GomoryContext<'_>,
     activities: &BTreeMap<gomory_tableau::TableauRowOrigin, gomory_tableau::RowActivityInfo<'_>>,
-    mut terms: BoundedTerms,
+    mut terms: ShiftedTerms,
     binary_deltas: BTreeMap<column::Id, i128>,
     mut upper: i128,
 ) -> Option<(ShiftedTerms, i128)> {
     for (bin_col, delta) in binary_deltas {
         let var = gomory_tableau::TableauVar::Column(bin_col);
-        if let Some((coeff, _)) = terms.get_mut(&var) {
-            *coeff = coeff.checked_add(delta)?;
-        } else {
-            let shift = gomory_tableau::determine_bound_shift(
-                ctx,
-                activities,
-                var,
-                super::BOUND_MAGNITUDE_LIMIT,
-            )?;
-            terms.insert(var, (delta, shift));
+        match terms.binary_search_by_key(&var, |&(at, _, _)| at) {
+            Ok(at) => {
+                let (_, coeff, _) = terms.get_mut(at)?;
+                *coeff = coeff.checked_add(delta)?;
+            }
+            Err(at) => {
+                let shift = gomory_tableau::determine_bound_shift(
+                    ctx,
+                    activities,
+                    var,
+                    super::BOUND_MAGNITUDE_LIMIT,
+                )?;
+                terms.insert(at, (var, delta, shift));
+            }
         }
     }
 
-    let mut shifted = Vec::with_capacity(terms.len());
-    for (var, (signed_coeff, shift)) in terms {
-        let (coeff, constant) = shift.apply(signed_coeff)?;
+    for (_, coeff, shift) in &mut terms {
+        let (shifted, constant) = shift.apply(*coeff)?;
         upper = upper.checked_sub(constant)?;
-        shifted.push((var, coeff, shift));
+        *coeff = shifted;
     }
 
-    Some((shifted, upper))
+    Some((terms, upper))
 }
 
 #[cfg(test)]

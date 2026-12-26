@@ -101,6 +101,8 @@ struct LeavingTally {
     refresh: u64,
     low: u64,
     high: u64,
+    // The errors `error` holds.
+    refreshed: u64,
     error: counter::Histogram,
 }
 
@@ -128,6 +130,7 @@ impl Tally {
             .refresh
             .saturating_add(u64::try_from(entries).unwrap_or(u64::MAX));
         self.leaving.error.record((carried - exact).abs() / exact);
+        self.leaving.refreshed = self.leaving.refreshed.saturating_add(1);
         match estimate {
             Estimate::Low => self.leaving.low = self.leaving.low.saturating_add(1),
             Estimate::Close => {}
@@ -174,43 +177,36 @@ impl Tally {
     }
 
     pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
-        let tally = std::mem::take(self);
+        let dse = std::mem::take(&mut self.dse);
+        let devex = std::mem::take(&mut self.devex);
         let add = |total: &mut u64, part: u64| *total = total.saturating_add(part);
-        add(&mut diagnostics.pricing.dse_update, tally.dse.updated);
-        add(&mut diagnostics.pricing.floor_binds, tally.dse.floor_binds);
-        add(&mut diagnostics.pricing.nan_weights, tally.dse.nan);
-        add(
-            &mut diagnostics.pricing.infinite_weights,
-            tally.dse.infinite,
-        );
-        add(
-            &mut diagnostics.pricing.above_ceiling,
-            tally.dse.above_ceiling,
-        );
-        add(&mut diagnostics.pricing.refresh, tally.leaving.refresh);
-        add(&mut diagnostics.pricing.clamped, tally.dse.clamped);
+        add(&mut diagnostics.pricing.dse_update, dse.updated);
+        add(&mut diagnostics.pricing.floor_binds, dse.floor_binds);
+        add(&mut diagnostics.pricing.nan_weights, dse.nan);
+        add(&mut diagnostics.pricing.infinite_weights, dse.infinite);
+        add(&mut diagnostics.pricing.above_ceiling, dse.above_ceiling);
+        add(&mut diagnostics.pricing.refresh, self.leaving.refresh);
+        add(&mut diagnostics.pricing.clamped, dse.clamped);
         add(
             &mut diagnostics.pricing.non_finite_reset,
-            tally.dse.non_finite_reset,
+            dse.non_finite_reset,
         );
-        add(&mut diagnostics.devex.leaving_low, tally.leaving.low);
-        add(&mut diagnostics.devex.leaving_high, tally.leaving.high);
-        add(&mut diagnostics.devex.devex, tally.devex.reads);
-        add(&mut diagnostics.devex.devex_pivots, tally.devex.pivots);
+        add(&mut diagnostics.devex.leaving_low, self.leaving.low);
+        add(&mut diagnostics.devex.leaving_high, self.leaving.high);
+        add(&mut diagnostics.devex.devex, devex.reads);
+        add(&mut diagnostics.devex.devex_pivots, devex.pivots);
         add(
             &mut diagnostics.devex.framework_starts,
-            tally.devex.framework_starts,
+            devex.framework_starts,
         );
-        add(
-            &mut diagnostics.devex.devex_switches,
-            tally.devex.devex_switches,
-        );
-        add(
-            &mut diagnostics.devex.dse_switches,
-            tally.devex.dse_switches,
-        );
-        add(&mut diagnostics.devex.devex_recalls, tally.devex.recalls);
-        diagnostics.trace.leaving_error.absorb(&tally.leaving.error);
+        add(&mut diagnostics.devex.devex_switches, devex.devex_switches);
+        add(&mut diagnostics.devex.dse_switches, devex.dse_switches);
+        add(&mut diagnostics.devex.devex_recalls, devex.recalls);
+        // The rest of the leaving measurements come with an error each.
+        if self.leaving.refreshed != 0 {
+            diagnostics.trace.leaving_error.absorb(&self.leaving.error);
+            self.leaving = LeavingTally::default();
+        }
     }
 
     // A finite weight the clamp moved to the floor or the ceiling.

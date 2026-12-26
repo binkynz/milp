@@ -290,13 +290,21 @@ pub(super) enum Order {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Tally {
     ties: u64,
-    pub(super) listed: counter::Histogram,
+    // The lengths `listed` holds.
+    scans: u64,
+    listed: counter::Histogram,
 }
 
 impl Tally {
     // The infeasibility list's length at one CHUZR.
     pub(super) fn listed(&mut self, listed: u64) {
         self.listed.record(listed as f64);
+        self.scans = self.scans.saturating_add(1);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) const fn scans(&self) -> u64 {
+        self.scans
     }
 
     // How one CHUZR decision was made: counted once per decision, by whichever scan made it.
@@ -305,6 +313,9 @@ impl Tally {
     }
 
     pub(super) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
+        if self.scans == 0 && self.ties == 0 {
+            return;
+        }
         let tally = std::mem::take(self);
         diagnostics.search.chuzr_ties = diagnostics.search.chuzr_ties.saturating_add(tally.ties);
         diagnostics.trace.infeasible.absorb(&tally.listed);

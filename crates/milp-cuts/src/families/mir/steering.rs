@@ -122,7 +122,7 @@ impl MirSteering {
         let mut viol = -(q_0 as f64) - (self.sigma / delta) / one_minus_f0;
         let denom_cont = delta * one_minus_f0;
         let mut norm_sq = self.slack_norm_sq / (denom_cont * denom_cont);
-        let rem_comp_f64 = rem_comp as f64;
+        let rounding = CoeffRounding::new(divisor, r_0, rem_comp as f64);
 
         for (i, term) in self.ints.iter().enumerate() {
             let (s_coeff, x_tilde) = if Some(i) == rescue_idx {
@@ -133,13 +133,7 @@ impl MirSteering {
             } else {
                 (term.s_coeff, term.x_tilde)
             };
-            let q_j = s_coeff.div_euclid(divisor);
-            let r_j = s_coeff.rem_euclid(divisor);
-            let alpha = if r_j > r_0 {
-                (q_j as f64) + ((r_j - r_0) as f64) / rem_comp_f64
-            } else {
-                q_j as f64
-            };
+            let alpha = rounding.apply(s_coeff);
             norm_sq += alpha * alpha;
             if x_tilde > 0.0 {
                 viol += alpha * x_tilde;
@@ -167,6 +161,49 @@ impl MirSteering {
         term.x_tilde = ((term.span as f64) - term.x_tilde).max(0.0);
 
         Some(term.col)
+    }
+}
+
+/// Floating-point value of an integer coefficient after rounding by one divisor.
+struct CoeffRounding {
+    divisor: i128,
+    remainder: i128,
+    /// `divisor` and `remainder` where both fit.
+    narrow: Option<(i64, i64)>,
+    rem_comp: f64,
+}
+
+impl CoeffRounding {
+    /// `divisor` is positive and `remainder` the right-hand side's own, `rem_comp` short of it.
+    fn new(divisor: i128, remainder: i128, rem_comp: f64) -> Self {
+        Self {
+            divisor,
+            remainder,
+            narrow: i64::try_from(divisor)
+                .ok()
+                .zip(i64::try_from(remainder).ok()),
+            rem_comp,
+        }
+    }
+
+    fn apply(&self, coeff: i128) -> f64 {
+        let (quotient, over) = match (i64::try_from(coeff), self.narrow) {
+            (Ok(coeff), Some((divisor, remainder))) => {
+                let quotient = coeff.div_euclid(divisor);
+                // No smaller than zero and below `divisor`, so neither step leaves `i64`.
+                let left = coeff.wrapping_sub(quotient.wrapping_mul(divisor));
+                (quotient as f64, (left - remainder) as f64)
+            }
+            _ => (
+                coeff.div_euclid(self.divisor) as f64,
+                (coeff.rem_euclid(self.divisor) - self.remainder) as f64,
+            ),
+        };
+        if over > 0.0 {
+            quotient + over / self.rem_comp
+        } else {
+            quotient
+        }
     }
 }
 

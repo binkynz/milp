@@ -49,7 +49,7 @@ impl CoarsenSpec {
 }
 
 pub(super) fn update_proof_for_coarsening(
-    proof: &pf::CutProof,
+    proof: pf::CutProof,
     div: i128,
     spec: CoarsenSpec,
     extra_rows: &[(pf::RowPremise, i128)],
@@ -58,14 +58,14 @@ pub(super) fn update_proof_for_coarsening(
 ) -> Option<pf::CutProof> {
     let is_vipr = matches!(certified, policy::CertifiedMode::Vipr);
     if matches!(proof.evidence, pf::ProofEvidence::Uncertified) {
-        return if is_vipr { None } else { Some(proof.clone()) };
+        return (!is_vipr).then_some(proof);
     }
     if div == 1 && extra_rows.is_empty() && extra_cols.is_empty() {
-        return Some(proof.clone());
+        return Some(proof);
     }
     let rounded_step = spec.step == CoarsenStep::Rounded;
     let all_scaled_int = spec.target == TargetIntegrality::AllInteger;
-    let mut updated = proof.clone();
+    let mut updated = proof;
     if let pf::ProofEvidence::Combined(ref mut comb) = updated.evidence {
         let fresh = comb.divisor == 1 && comb.round == pf::RoundMode::Exact;
         let existing = extra_rows.is_empty()
@@ -397,7 +397,7 @@ mod tests {
         };
         assert!(
             super::update_proof_for_coarsening(
-                &proof,
+                proof.clone(),
                 1,
                 exact_int,
                 &[],
@@ -407,8 +407,9 @@ mod tests {
             .is_none()
         );
         for mode in [policy::CertifiedMode::Off, policy::CertifiedMode::Checked] {
-            let kept = super::update_proof_for_coarsening(&proof, 1, exact_int, &[], &[], mode)
-                .expect("non-VIPR mode preserves uncertified proof");
+            let kept =
+                super::update_proof_for_coarsening(proof.clone(), 1, exact_int, &[], &[], mode)
+                    .expect("non-VIPR mode preserves uncertified proof");
             assert!(matches!(kept.evidence, pf::ProofEvidence::Uncertified));
         }
     }
@@ -435,7 +436,7 @@ mod tests {
         // No-op returns identical proof.
         assert_eq!(
             super::update_proof_for_coarsening(
-                &comb_proof,
+                comb_proof.clone(),
                 1,
                 exact_int,
                 &[],
@@ -446,7 +447,7 @@ mod tests {
         );
         // Exact divisor scales combined proof divisor in place.
         let scaled = super::update_proof_for_coarsening(
-            &comb_proof,
+            comb_proof.clone(),
             3,
             rounded_int,
             &[],
@@ -466,7 +467,7 @@ mod tests {
         );
         assert!(
             super::update_proof_for_coarsening(
-                &near_max,
+                near_max.clone(),
                 3,
                 exact_int,
                 &[],
@@ -478,7 +479,7 @@ mod tests {
         // Non-integer scaling falls back to Relaxed in non-VIPR mode and None in VIPR mode.
         assert!(
             super::update_proof_for_coarsening(
-                &comb_proof,
+                comb_proof.clone(),
                 2,
                 exact_mixed,
                 &[],
@@ -488,7 +489,7 @@ mod tests {
             .is_none()
         );
         let relaxed = super::update_proof_for_coarsening(
-            &comb_proof,
+            comb_proof.clone(),
             2,
             exact_mixed,
             &[],
@@ -511,7 +512,7 @@ mod tests {
             ),
         );
         let split_scaled = super::update_proof_for_coarsening(
-            &split_proof,
+            split_proof.clone(),
             3,
             exact_int,
             &[],
@@ -529,7 +530,7 @@ mod tests {
         // Rounded step on split proof is rejected in VIPR and wrapped in Checked.
         assert!(
             super::update_proof_for_coarsening(
-                &split_proof,
+                split_proof.clone(),
                 2,
                 rounded_int,
                 &[],
@@ -539,7 +540,7 @@ mod tests {
             .is_none()
         );
         let split_relaxed = super::update_proof_for_coarsening(
-            &split_proof,
+            split_proof.clone(),
             2,
             rounded_int,
             &[],

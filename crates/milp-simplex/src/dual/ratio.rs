@@ -251,6 +251,10 @@ impl Tally {
     }
 
     fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
+        // Every other measurement follows a counted test.
+        if self.tests == 0 {
+            return;
+        }
         let tally = std::mem::take(self);
         let add = |total: &mut u64, part: u64| *total = total.saturating_add(part);
         add(&mut diagnostics.algebra.chuzc, tally.work);

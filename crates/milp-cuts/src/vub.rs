@@ -23,10 +23,11 @@ fn ranked_var_bounds_of_col<'a>(
     level: objective::LevelId,
     lineage: Option<&space_node::Lineage>,
     side: domain::Side,
+    keep: impl Fn(&structure::VubEntry) -> bool,
 ) -> Vec<&'a structure::VubEntry> {
     let is_vlb = side == domain::Side::Lower;
     let x_val = point.get(col.slot()).copied().unwrap_or(0.0);
-    let mut ranked: Vec<_> = bounds
+    let mut ranked: Vec<(u8, f64, usize, &structure::VubEntry)> = bounds
         .entries_of(col)
         .iter()
         .enumerate()
@@ -35,6 +36,7 @@ fn ranked_var_bounds_of_col<'a>(
                 && v.binary != col
                 && v.factor != 0
                 && structure::is_valid_at(v.validity, level, lineage)
+                && keep(v)
         })
         .map(|(idx, v)| {
             let y_val = point.get(v.binary.slot()).copied().unwrap_or(0.0);
@@ -47,28 +49,35 @@ fn ranked_var_bounds_of_col<'a>(
             } else {
                 (0_u8, slack.max(0.0))
             };
-            (
-                tier,
-                key_slack,
-                v.binary,
-                v.factor.unsigned_abs(),
-                v.offset,
-                idx,
-                v,
-            )
+            (tier, key_slack, idx, v)
         })
         .collect();
-    ranked.sort_by(|l, r| {
+    // The index sets every two entries apart.
+    ranked.sort_unstable_by(|l, r| {
         l.0.cmp(&r.0)
             .then_with(|| l.1.total_cmp(&r.1))
+            .then_with(|| l.3.binary.cmp(&r.3.binary))
+            .then_with(|| l.3.factor.unsigned_abs().cmp(&r.3.factor.unsigned_abs()))
+            .then_with(|| l.3.offset.cmp(&r.3.offset))
             .then_with(|| l.2.cmp(&r.2))
-            .then_with(|| l.3.cmp(&r.3))
-            .then_with(|| l.4.cmp(&r.4))
-            .then_with(|| l.5.cmp(&r.5))
     });
 
-    ranked.into_iter().map(|entry| entry.6).collect()
+    ranked.into_iter().map(|entry| entry.3).collect()
 }
+
+/// Entries for `col` on `side` that `keep` accepts, ordered by ascending LP slack.
+#[must_use]
+pub(crate) fn ranked_bounds_where<'a>(
+    bounds: &'a structure::VubTable,
+    col: column::Id,
+    point: &[f64],
+    scope: &env::SeparationScope<'_>,
+    side: domain::Side,
+    keep: impl Fn(&structure::VubEntry) -> bool,
+) -> Vec<&'a structure::VubEntry> {
+    ranked_var_bounds_of_col(bounds, col, point, scope.level, scope.lineage, side, keep)
+}
+
 /// Finds the tightest static valid VUB entry `variable <= factor * binary + offset` for
 /// `col` in [`structure::VubTable`] (minimum `|factor|`, tie-breaking by offset, binary, and
 /// insertion order).
@@ -109,7 +118,8 @@ pub(crate) fn ranked_vubs_of_col<'a>(
     level: objective::LevelId,
     lineage: Option<&space_node::Lineage>,
 ) -> Vec<&'a structure::VubEntry> {
-    ranked_var_bounds_of_col(vubs, col, point, level, lineage, domain::Side::Upper)
+    let side = domain::Side::Upper;
+    ranked_var_bounds_of_col(vubs, col, point, level, lineage, side, |_| true)
 }
 
 /// Returns all valid VLB entries `variable >= factor * binary + offset` for `col` ordered
@@ -122,7 +132,8 @@ pub(crate) fn ranked_vlbs_of_col<'a>(
     level: objective::LevelId,
     lineage: Option<&space_node::Lineage>,
 ) -> Vec<&'a structure::VubEntry> {
-    ranked_var_bounds_of_col(vlbs, col, point, level, lineage, domain::Side::Lower)
+    let side = domain::Side::Lower;
+    ranked_var_bounds_of_col(vlbs, col, point, level, lineage, side, |_| true)
 }
 
 /// Iterates all valid [`structure::VubEntry`] items registered across problem columns.

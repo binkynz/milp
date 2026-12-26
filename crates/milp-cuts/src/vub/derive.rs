@@ -17,7 +17,8 @@ type DerivedVubPremise = (Vec<(cp::RowPremise, i128)>, validity::Validity);
 type DerivedVubMap = BTreeMap<DerivedVubKey, DerivedVubPremise>;
 type EntriesByPair = BTreeMap<(column::Id, column::Id), Vec<structure::VubEntry>>;
 type ScopedKey = (DerivedVubKey, (u8, u32, validity::Region));
-type DerivedImpPremiseMap = BTreeMap<DerivedVubKey, (cp::ColumnPremise, validity::Validity)>;
+type DerivedImpPremise = (cp::ColumnPremise, validity::Validity);
+type DerivedImpPremiseMap = BTreeMap<DerivedVubKey, DerivedImpPremise>;
 
 /// Work budget, mutable spend accumulator, and cancellation token for deriving VUB indices.
 #[non_exhaustive]
@@ -300,8 +301,7 @@ impl DerivedVubIndex {
         mut meter: DerivedWorkMeter<'_>,
     ) -> Option<u64> {
         let problem = model.problem;
-        let mut seen_vubs = scoped_keys(problem, &self.table);
-        let mut seen_vlbs = scoped_keys(problem, &self.vlb_table);
+        let mut implied = Vec::new();
         let mut ops = 0_u64;
         for (idx, edge) in model.structure.implications.edges().iter().enumerate() {
             if !meter.tick(idx, 4)? {
@@ -311,23 +311,52 @@ impl DerivedVubIndex {
             let Some((entry, global)) = implied_bound(problem, col_sides, scope, edge) else {
                 continue;
             };
-            let side = edge.implied.side;
-            let (table, seen) = match side {
-                domain::Side::Upper => (&mut self.table, &mut seen_vubs),
-                domain::Side::Lower => (&mut self.vlb_table, &mut seen_vlbs),
-            };
-            if seen.insert(scoped_key(&entry)) {
-                table.insert(entry);
-            }
-            if side == domain::Side::Upper {
-                self.imp_premises.entry(key_of(&entry)).or_insert((
-                    cp::ColumnPremise::new(entry.variable, side, global),
-                    edge.validity,
-                ));
-            }
+            let premise = cp::ColumnPremise::new(entry.variable, edge.implied.side, global);
+            implied.push((edge.implied.side, entry, (premise, edge.validity)));
         }
+        self.insert_implied(problem, &implied);
 
         Some(ops.div_ceil(4))
+    }
+
+    /// Adds the first of every distinct entry not yet held to the table of its side, in order, and
+    /// the first premise of every distinct upper bound.
+    fn insert_implied(
+        &mut self,
+        problem: &problem::Problem,
+        implied: &[(domain::Side, structure::VubEntry, DerivedImpPremise)],
+    ) {
+        for (side, table) in [
+            (domain::Side::Upper, &mut self.table),
+            (domain::Side::Lower, &mut self.vlb_table),
+        ] {
+            let mut keys: Vec<(ScopedKey, Option<usize>)> = super::iter_all_vubs(problem, table)
+                .map(|entry| (scoped_key(entry), None))
+                .collect();
+            let own = implied.iter().enumerate().filter(|(_, own)| own.0 == side);
+            keys.extend(own.map(|(idx, (_, entry, _))| (scoped_key(entry), Some(idx))));
+            // An entry held already sorts before every implied one, then the earliest.
+            keys.sort_unstable();
+            keys.dedup_by(|next, kept| next.0 == kept.0);
+            let mut fresh: Vec<usize> = keys.into_iter().filter_map(|(_, idx)| idx).collect();
+            fresh.sort_unstable();
+            for (_, entry, _) in fresh.into_iter().filter_map(|idx| implied.get(idx)) {
+                table.insert(*entry);
+            }
+        }
+        let uppers = implied.iter().filter(|own| own.0 == domain::Side::Upper);
+        let mut premises: Vec<_> = uppers
+            .map(|(_, entry, premise)| (key_of(entry), *premise))
+            .collect();
+        premises.sort_by_key(|&(key, _)| key);
+        premises.dedup_by(|next, kept| next.0 == kept.0);
+        if self.imp_premises.is_empty() {
+            self.imp_premises = premises.into_iter().collect();
+        } else {
+            for (key, premise) in premises {
+                self.imp_premises.entry(key).or_insert(premise);
+            }
+        }
     }
 
     /// Returns `true` when either the VUB or VLB derived table contains at least one entry.
@@ -461,12 +490,6 @@ fn scoped_key(entry: &structure::VubEntry) -> ScopedKey {
     };
 
     (key_of(entry), (kind, level, entry.validity.region()))
-}
-
-fn scoped_keys(problem: &problem::Problem, table: &structure::VubTable) -> BTreeSet<ScopedKey> {
-    super::iter_all_vubs(problem, table)
-        .map(scoped_key)
-        .collect()
 }
 
 #[cfg(test)]

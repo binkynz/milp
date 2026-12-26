@@ -47,8 +47,9 @@ pub(super) struct FlowGroup<'a> {
     links: Vec<LinkUse<'a>>,
 }
 
-impl FlowGroup<'_> {
-    const fn empty(literal: structure::BinaryLiteral, y_star: f64) -> Self {
+impl<'a> FlowGroup<'a> {
+    /// Empty group of `literal`.
+    fn at(env: &separate::SeparationEnv<'_>, literal: structure::BinaryLiteral) -> Self {
         Self {
             literal,
             terms: Vec::new(),
@@ -57,12 +58,44 @@ impl FlowGroup<'_> {
             vlb_jump: 0,
             u0_shift: 0,
             l0_shift: Some(0),
-            y_star,
+            y_star: separate::literal_value(literal, env.relaxation.point),
             from_u0_star: 0.0,
             from_l0_star: Some(0.0),
             lower_premises: Vec::new(),
             links: Vec::new(),
         }
+    }
+
+    /// Adds `arc`, whose column is at `x_star`.
+    fn add_arc(&mut self, arc: &PendingArc<'a>, x_star: f64) -> Option<()> {
+        self.terms.push((arc.col, arc.mag));
+        self.links.extend(arc.link);
+        self.capacity = self.capacity.checked_add(arc.capacity)?;
+        self.offset_gap = self.offset_gap.checked_add(arc.offset_gap)?;
+        self.vlb_jump = self.vlb_jump.checked_add(arc.vlb_jump)?;
+        self.u0_shift = self.u0_shift.checked_add(arc.u0_shift)?;
+        self.from_u0_star += (arc.mag as f64) * x_star - (arc.u0_shift as f64);
+        self.l0_shift = match (self.l0_shift, arc.l0_shift) {
+            (Some(acc), Some(shift)) => Some(acc.checked_add(shift)?),
+            _ => None,
+        };
+        self.from_l0_star = match (self.from_l0_star, arc.l0_shift) {
+            (Some(acc), Some(shift)) => Some(acc + (arc.mag as f64) * x_star - (shift as f64)),
+            _ => None,
+        };
+        self.lower_premises.extend(arc.lower_premise);
+        Some(())
+    }
+
+    /// Adds `mag` times the literal itself.
+    fn add_direct(&mut self, mag: i128) -> Option<()> {
+        self.terms.push((self.literal.column, mag));
+        self.capacity = self.capacity.checked_add(mag)?;
+        self.vlb_jump = self.vlb_jump.checked_add(mag)?;
+        let term_star = (mag as f64) * self.y_star;
+        self.from_u0_star += term_star;
+        self.from_l0_star = self.from_l0_star.map(|acc| acc + term_star);
+        Some(())
     }
 }
 
@@ -537,15 +570,23 @@ fn clamp_vub(sides: &exact::BoundSides, u0: i128, u1: i128, certified: bool) -> 
     }
 }
 
-/// `(literal, sign)` keys carried by at least two same-sign terms of one base, sorted for binary
-/// search; both buffers are reused across the bases of one separation call.
+/// Packed `(literal, sign)` keys carried by at least two same-sign terms of one base, sorted for
+/// binary search; both buffers are reused across the bases of one separation call.
 #[derive(Default)]
 pub(super) struct SharedLiterals {
-    keys: Vec<(structure::BinaryLiteral, TermSign)>,
-    shared: Vec<(structure::BinaryLiteral, TermSign)>,
+    keys: Vec<u64>,
+    shared: Vec<u64>,
 }
 
 impl SharedLiterals {
+    /// One integer per literal and sign.
+    fn key(literal: structure::BinaryLiteral, sign: TermSign) -> u64 {
+        let is_one = literal.polarity == structure::BinaryPolarity::One;
+        (u64::from(literal.column.get()) << 2)
+            | (u64::from(is_one) << 1)
+            | u64::from(sign == TermSign::Positive)
+    }
+
     fn collect(
         &mut self,
         env: &separate::SeparationEnv<'_>,
@@ -564,15 +605,14 @@ impl SharedLiterals {
                     .filter(|link| {
                         structure::is_valid_at(link.validity, env.scope.level, env.scope.lineage)
                     })
-                    .map(|link| (link.literal, sign)),
+                    .map(|link| Self::key(link.literal, sign)),
             );
             if separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
                 let lit = structure::BinaryLiteral::new(col, structure::BinaryPolarity::One);
-                self.keys.push((lit, sign));
+                self.keys.push(Self::key(lit, sign));
             }
         }
-        // Links ascend by literal, so each term adds presorted runs that the stable sort merges.
-        self.keys.sort();
+        self.keys.sort_unstable();
         self.shared.clear();
         self.shared.extend(
             self.keys
@@ -584,7 +624,7 @@ impl SharedLiterals {
 
     /// Whether at least two terms of `sign` carry `literal`.
     fn is_shared(&self, literal: structure::BinaryLiteral, sign: TermSign) -> bool {
-        self.shared.binary_search(&(literal, sign)).is_ok()
+        self.shared.binary_search(&Self::key(literal, sign)).is_ok()
     }
 }
 
@@ -669,59 +709,41 @@ fn select_bound_link<'a>(
     best.map(|(_, _, _, link)| link)
 }
 
+/// Groups `arcs` and `direct` terms by literal, ascending, arcs first within a group.
 fn build_groups<'a>(
     env: &separate::SeparationEnv<'_>,
-    arcs: Vec<PendingArc<'a>>,
+    mut arcs: Vec<PendingArc<'a>>,
     direct: BTreeMap<structure::BinaryLiteral, i128>,
 ) -> Option<Vec<FlowGroup<'a>>> {
-    let mut merged: BTreeMap<structure::BinaryLiteral, FlowGroup<'a>> = BTreeMap::new();
-    for arc in arcs {
-        if arc.capacity <= 0 {
+    arcs.retain(|arc| arc.capacity > 0);
+    // Stable, so that the arcs of a literal keep their order.
+    arcs.sort_by_key(|arc| arc.literal);
+    let mut direct = direct.into_iter().filter(|&(_, mag)| mag > 0).peekable();
+    let mut groups = Vec::new();
+    for run in arcs.chunk_by(|l, r| l.literal == r.literal) {
+        let Some(literal) = run.first().map(|arc| arc.literal) else {
             continue;
-        }
-        let x_star = env.relaxation.value(arc.col);
-        let y_star = separate::literal_value(arc.literal, env.relaxation.point);
-        let group = merged
-            .entry(arc.literal)
-            .or_insert_with(|| FlowGroup::empty(arc.literal, y_star));
-        group.terms.push((arc.col, arc.mag));
-        group.links.extend(arc.link);
-        group.capacity = group.capacity.checked_add(arc.capacity)?;
-        group.offset_gap = group.offset_gap.checked_add(arc.offset_gap)?;
-        group.vlb_jump = group.vlb_jump.checked_add(arc.vlb_jump)?;
-        group.u0_shift = group.u0_shift.checked_add(arc.u0_shift)?;
-        group.from_u0_star += (arc.mag as f64) * x_star - (arc.u0_shift as f64);
-        group.l0_shift = match (group.l0_shift, arc.l0_shift) {
-            (Some(acc), Some(shift)) => Some(acc.checked_add(shift)?),
-            _ => None,
         };
-        group.from_l0_star = match (group.from_l0_star, arc.l0_shift) {
-            (Some(acc), Some(shift)) => Some(acc + (arc.mag as f64) * x_star - (shift as f64)),
-            _ => None,
-        };
-        if let Some(prem) = arc.lower_premise {
-            group.lower_premises.push(prem);
+        while let Some((alone, mag)) = direct.next_if(|&(at, _)| at < literal) {
+            let mut group = FlowGroup::at(env, alone);
+            group.add_direct(mag)?;
+            groups.push(group);
         }
-    }
-
-    for (literal, mag) in direct {
-        if mag <= 0 {
-            continue;
+        let mut group = FlowGroup::at(env, literal);
+        group.terms.reserve(run.len());
+        for arc in run {
+            group.add_arc(arc, env.relaxation.value(arc.col))?;
         }
-        let y_star = separate::literal_value(literal, env.relaxation.point);
-        let group = merged
-            .entry(literal)
-            .or_insert_with(|| FlowGroup::empty(literal, y_star));
-        group.terms.push((literal.column, mag));
-        group.capacity = group.capacity.checked_add(mag)?;
-        group.vlb_jump = group.vlb_jump.checked_add(mag)?;
-        let term_star = (mag as f64) * y_star;
-        group.from_u0_star += term_star;
-        group.from_l0_star = group.from_l0_star.map(|acc| acc + term_star);
+        if let Some((_, mag)) = direct.next_if(|&(at, _)| at == literal) {
+            group.add_direct(mag)?;
+        }
+        groups.push(group);
     }
-
-    let mut groups: Vec<FlowGroup<'a>> = merged.into_values().filter(|g| g.capacity > 0).collect();
-    groups.sort_by_key(|g| g.literal);
+    for (alone, mag) in direct {
+        let mut group = FlowGroup::at(env, alone);
+        group.add_direct(mag)?;
+        groups.push(group);
+    }
 
     Some(groups)
 }

@@ -1,5 +1,6 @@
 //! Power-of-two dynamism relaxation and unbounded-remainder substitution for [`super::Derivation`].
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use milp_core::domain;
@@ -124,7 +125,7 @@ impl super::Derivation {
         if max_dynamism == 0 || self.terms.is_empty() {
             return None;
         }
-        let (reduced, gcd_proof) = self.gcd_reduce_with_proof(&ctx, &proof)?;
+        let (reduced, gcd_proof) = self.gcd_reduce_with_proof(&ctx, proof)?;
         let built =
             reduced.relax_until_bounded(slot, &ctx, &gcd_proof, max_dynamism, &mut fallback)?;
 
@@ -141,10 +142,31 @@ impl super::Derivation {
         max_dynamism: u128,
         fallback: &mut impl FnMut(column::Id, domain::Side) -> Option<super::RemainderSub>,
     ) -> Option<cut::Cut> {
-        (0..=MAX_RELAX_SHIFT).find_map(|shift| {
+        (self.least_shift(ctx.bound_sides)..=MAX_RELAX_SHIFT).find_map(|shift| {
             self.relax_by_divisor(slot, ctx, proof, 1_i128 << shift, fallback)
                 .filter(|cut| cut.dynamism().is_some_and(|d| d <= max_dynamism))
         })
+    }
+
+    /// A shift below which every relaxation leaves some coefficient too large for the LP engine.
+    ///
+    /// Rounding moves a quotient by at most one, unless a column without bounds makes the
+    /// relaxation substitute another relation first, which can change any coefficient.
+    fn least_shift(&self, bound_sides: &[super::BoundSides]) -> u32 {
+        let largest = self.terms.iter().map(|&(_, c)| c.unsigned_abs()).max();
+        let excess = largest.unwrap_or(0) / (super::MAX_ENGINE_COEFF + 2);
+        if excess == 0 {
+            return 0;
+        }
+        let is_free = |sides: &super::BoundSides| {
+            sides.exact_lower().is_none() && sides.exact_upper().is_none()
+        };
+        let substitutes = self
+            .terms
+            .iter()
+            .any(|&(col, _)| bound_sides.get(col.slot()).is_none_or(is_free));
+
+        if substitutes { 0 } else { excess.ilog2() }
     }
 
     /// Divides every coefficient by `div`, moving remainders into the right-hand side.
@@ -183,7 +205,7 @@ impl super::Derivation {
         let guard = step_guard(ctx, proof, sub.validity, &premises)?;
         let step_proof = proof.clone().narrow_validity(guard, ctx.lineage)?;
         let relaxed_proof = coarsen::update_proof_for_coarsening(
-            &step_proof,
+            step_proof,
             div,
             coarsen::CoarsenSpec::new(has_remainder && all_integer, all_integer),
             &sub.extra_rows,
@@ -202,6 +224,9 @@ impl super::Derivation {
         div: i128,
         premises: &mut Vec<(pf::ColumnPremise, i128)>,
     ) -> Option<Self> {
+        if div == 1 {
+            return (!self.terms.is_empty()).then(|| self.clone());
+        }
         let mut terms = Vec::with_capacity(self.terms.len());
         let mut upper = self.upper;
         for &(col, coeff) in &self.terms {
@@ -237,7 +262,7 @@ impl super::Derivation {
         proof: &pf::CutProof,
         lineage: Option<&space_node::Lineage>,
         fallback: &mut impl FnMut(column::Id, domain::Side) -> Option<super::RemainderSub>,
-    ) -> Option<super::SubstitutedRemainders> {
+    ) -> Option<super::SubstitutedRemainders<'_>> {
         let needs_sub = divisor > 1
             && self.terms.iter().any(|&(col, coeff)| {
                 coeff.rem_euclid(divisor) != 0
@@ -247,7 +272,7 @@ impl super::Derivation {
             });
         if !needs_sub {
             return Some(super::SubstitutedRemainders {
-                deriv: self.clone(),
+                deriv: Cow::Borrowed(self),
                 extra_rows: Vec::new(),
                 extra_cols: Vec::new(),
                 validity: Some(proof.validity()),
@@ -325,7 +350,7 @@ impl super::Derivation {
         let deriv = Self::raw_exact(raw, working_upper)?;
 
         Some(super::SubstitutedRemainders {
-            deriv,
+            deriv: Cow::Owned(deriv),
             extra_rows,
             extra_cols,
             validity: Some(joined_validity),
@@ -446,5 +471,62 @@ mod tests {
             .expect("coarsened local cut");
         assert_eq!(cut.validity(), local_val);
         assert_ne!(cut.validity().region(), validity::Region::Global);
+    }
+
+    #[test]
+    fn shifts_below_the_least_leave_a_coefficient_too_large() {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 1).expect("x0");
+        let x1 = b.add_integer(0, 1).expect("x1");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let sides = exact::read_col_bound_sides(&prob);
+        let free = [exact::BoundSides::new(
+            domain::Bounds::new(0, 1).expect("bounds"),
+            exact::SideAuthority::Steering,
+            exact::SideAuthority::Steering,
+        ); 2];
+        let context = exact::FallbackContext {
+            problem: &prob,
+            bound_sides: &sides,
+            lineage: None,
+            node_validity: None,
+            certified: policy::CertifiedMode::Off,
+        };
+        let guard = validity::ValidityGuard::global();
+        let proof = pf::CutProof::uncertified(guard);
+        for bits in [0, 39, 40, 41, 42, 43, 60, 100] {
+            for offset in [-3, -1, 0, 1, 2, 3] {
+                for sign in [-1, 1] {
+                    let coeff = sign * ((1_i128 << bits) + offset);
+                    let raw = vec![(x0, coeff), (x1, 1)];
+                    let Some(deriv) = exact::Derivation::raw_exact(raw, 1) else {
+                        continue;
+                    };
+                    let fits = |shift: u32| {
+                        let div = 1_i128 << shift;
+                        deriv
+                            .relax_by_divisor(
+                                cut::SeparatorSlot::Mir,
+                                &context,
+                                &proof,
+                                div,
+                                &mut |_, _| None,
+                            )
+                            .is_some()
+                    };
+                    let first = (0..=super::MAX_RELAX_SHIFT).find(|&shift| fits(shift));
+                    let least = deriv.least_shift(&sides);
+                    assert!(first.is_some_and(|first| least <= first && first <= least + 2));
+                    assert_eq!(deriv.least_shift(&free), 0);
+                }
+            }
+        }
     }
 }

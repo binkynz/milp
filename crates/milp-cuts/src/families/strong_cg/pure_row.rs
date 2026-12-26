@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use milp_core::domain;
 use milp_core::problem::column;
@@ -19,9 +20,15 @@ pub(super) struct PureRow {
     upper: i128,
     /// `upper` over the shifted columns, or `None` where it leaves `i128`.
     shifted_upper: Option<i128>,
-    row_premises: Vec<(cp::RowPremise, i128)>,
-    bound_premises: Vec<(cp::ColumnPremise, i128)>,
+    premises: Rc<RowPremises>,
     validity: validity::Validity,
+}
+
+/// What proves a [`PureRow`], shared by its complemented forms.
+#[derive(Debug)]
+struct RowPremises {
+    rows: Vec<(cp::RowPremise, i128)>,
+    bounds: Vec<(cp::ColumnPremise, i128)>,
 }
 
 impl PureRow {
@@ -78,8 +85,10 @@ impl PureRow {
             shifted_upper: shifted_upper(&integers, upper),
             integers,
             upper,
-            row_premises,
-            bound_premises,
+            premises: Rc::new(RowPremises {
+                rows: row_premises,
+                bounds: bound_premises,
+            }),
             validity,
         })
     }
@@ -123,8 +132,7 @@ impl PureRow {
             shifted_upper: shifted_upper(&integers, self.upper),
             integers,
             upper: self.upper,
-            row_premises: self.row_premises.clone(),
-            bound_premises: self.bound_premises.clone(),
+            premises: Rc::clone(&self.premises),
             validity: self.validity,
         })
     }
@@ -154,21 +162,22 @@ impl PureRow {
 
         let deriv = exact::Derivation::raw_exact(restored_terms, final_upper)?;
         let guard = env.scope.guard(self.validity);
-        let accepted = |cut: &cut::Cut| {
-            let eff = cut.efficacy(env.relaxation.point);
-            cut.dynamism().is_some_and(|d| d <= max_dyn) && eff.is_finite() && eff > min_eff
+        let accepted = |eff: f64, dynamism: Option<u128>| {
+            dynamism.is_some_and(|d| d <= max_dyn) && eff.is_finite() && eff > min_eff
         };
         // Most rows separate too little: those are turned down before their proof is assembled.
         // One that must be coarsened first is judged as built.
-        let unproved = deriv.unproved_cut(cut::SeparatorSlot::StrongCg, env.model.problem, guard);
-        if unproved.is_some_and(|cut| !accepted(&cut)) {
+        let point = env.relaxation.point;
+        if let Some(preview) = deriv.preview(env.model.problem, point)
+            && !accepted(preview.efficacy, Some(preview.dynamism))
+        {
             return None;
         }
 
         let proof = cp::CutProof::combined(
             guard,
             cp::CombinedProof::new(
-                self.row_premises.clone(),
+                self.premises.rows.clone(),
                 self.premises(env, &rounding)?,
                 divisor,
                 cp::RoundMode::IntegerRounded,
@@ -182,7 +191,7 @@ impl PureRow {
             bases,
             proof,
         )
-        .filter(accepted)
+        .filter(|cut| accepted(cut.efficacy(point), cut.dynamism()))
     }
 
     /// Column premises of the row's derivation under `rounding`.
@@ -191,7 +200,7 @@ impl PureRow {
         env: &separate::SeparationEnv<'_>,
         rounding: &Rounding,
     ) -> Option<Vec<(cp::ColumnPremise, i128)>> {
-        let mut premises = self.bound_premises.clone();
+        let mut premises = self.premises.bounds.clone();
         for v in &self.integers {
             let shifted = v.shifted_coeff()?;
             let rounded = rounding.coeff(shifted)?;

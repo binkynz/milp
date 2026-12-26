@@ -43,40 +43,30 @@ impl Resolver<'_> {
         side: domain::Side,
         validity: validity::Validity,
     ) -> Option<ResolvedBound> {
-        let point = self.env.relaxation.point;
-        let scope = &self.env.scope;
-        let ranked = match side {
-            domain::Side::Upper => vub::ranked_vubs_of_col(
-                self.env.vubs(),
-                term.col,
-                point,
-                scope.level,
-                scope.lineage,
-            ),
-            domain::Side::Lower => vub::ranked_vlbs_of_col(
-                self.env.vlbs()?,
-                term.col,
-                point,
-                scope.level,
-                scope.lineage,
-            ),
+        let table = match side {
+            domain::Side::Upper => self.env.vubs(),
+            domain::Side::Lower => self.env.vlbs()?,
         };
+        let ranked = vub::ranked_bounds_where(
+            table,
+            term.col,
+            self.env.relaxation.point,
+            &self.env.scope,
+            side,
+            |entry| self.is_closer(term, side, entry),
+        );
 
         ranked
             .into_iter()
             .find_map(|&entry| self.resolve_entry(term, side, validity, entry))
     }
 
-    fn resolve_entry(
-        &self,
-        term: &Term,
-        side: domain::Side,
-        validity: validity::Validity,
-        entry: structure::VubEntry,
-    ) -> Option<ResolvedBound> {
+    /// Whether `entry` is bound to a binary and lies closer to the relaxation point than the
+    /// constant bounds.
+    fn is_closer(&self, term: &Term, side: domain::Side, entry: &structure::VubEntry) -> bool {
         let env = self.env;
         if !env.is_binary(entry.binary) {
-            return None;
+            return false;
         }
         // Works uniformly for both `factor > 0` (`y`) and `factor < 0` (`1 - y`).
         let bound =
@@ -85,9 +75,18 @@ impl Resolver<'_> {
             domain::Side::Upper => (bound - term.val, bound - term.val),
             domain::Side::Lower => (term.val - bound, (term.val - bound).max(0.0)),
         };
-        if !room.is_finite() || room < -1e-6 || reach >= term.bound_room {
-            return None;
-        }
+        room.is_finite() && room >= -1e-6 && reach < term.bound_room
+    }
+
+    /// Substitution of `term` by `entry`, one [`Self::is_closer`] accepts.
+    fn resolve_entry(
+        &self,
+        term: &Term,
+        side: domain::Side,
+        validity: validity::Validity,
+        entry: structure::VubEntry,
+    ) -> Option<ResolvedBound> {
+        let env = self.env;
         let mut resolved = ResolvedBound {
             entry,
             validity: separate::join_validity(validity, entry.validity, env.scope.lineage)?,

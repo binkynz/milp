@@ -10,7 +10,7 @@
 mod dp;
 mod lift;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use milp_core::space::validity;
 use milp_model::kernel::cut;
@@ -135,44 +135,50 @@ pub(super) fn separate_gub_knapsack(
     lift_modes(&all_groups, &[], capacity);
 }
 
-fn build_gub_groups(
+/// Cliques that hold at least two of `weights` and may join them at the active node, each with the
+/// number of its items, their LP values summed, its index, and the items ascending.
+fn rank_overlaps(
     env: &separate::SeparationEnv<'_>,
     knapsack_validity: validity::Validity,
     weights: &[(structure::BinaryLiteral, i128)],
-) -> Option<Vec<GubGroup>> {
-    if weights.len() < 2 || env.model.structure.cliques.records().is_empty() {
-        return None;
-    }
-    let lit_to_idx: BTreeMap<structure::BinaryLiteral, usize> = weights
+) -> Vec<(usize, f64, usize, Vec<usize>)> {
+    let cliques = &env.model.structure.cliques;
+    let mut items: Vec<(structure::BinaryLiteral, usize)> = weights
         .iter()
         .enumerate()
         .map(|(idx, &(lit, _))| (lit, idx))
         .collect();
-    let mut cand_cliques: BTreeSet<usize> = BTreeSet::new();
-    for &(lit, _) in weights {
-        for &cid in env.model.structure.cliques.cliques_of(lit.column) {
-            cand_cliques.insert(cid);
-        }
-    }
-    if cand_cliques.is_empty() {
-        return None;
-    }
+    items.sort_unstable();
+    // A literal listed twice counts as its last item.
+    let item_of = |member: structure::BinaryLiteral| {
+        let end = items.partition_point(|&(lit, _)| lit <= member);
+        let &(lit, idx) = items.get(end.checked_sub(1)?)?;
+        (lit == member).then_some(idx)
+    };
+    let mut touched: Vec<usize> = weights
+        .iter()
+        .flat_map(|&(lit, _)| cliques.cliques_of(lit.column).iter().copied())
+        .collect();
+    touched.sort_unstable();
 
-    let mut ranked: Vec<(usize, f64, usize, Vec<usize>)> = Vec::new();
-    for cid in cand_cliques {
-        let Some(rec) = env.model.structure.cliques.records().get(cid) else {
+    let mut ranked = Vec::new();
+    // A clique two items share is listed by the columns of both.
+    for run in touched.chunk_by(|l, r| l == r).filter(|run| run.len() >= 2) {
+        let Some((&cid, rec)) = run
+            .first()
+            .and_then(|cid| Some((cid, cliques.records().get(*cid)?)))
+        else {
             continue;
         };
-        if !structure::is_valid_at(rec.validity, env.scope.level, env.scope.lineage) {
-            continue;
-        }
-        if separate::join_validity(knapsack_validity, rec.validity, env.scope.lineage).is_none() {
+        if !env.is_active(rec.validity)
+            || separate::join_validity(knapsack_validity, rec.validity, env.scope.lineage).is_none()
+        {
             continue;
         }
         let mut overlap = Vec::new();
         let mut lp_sum = 0.0_f64;
         for &member in &rec.members {
-            if let Some(&idx) = lit_to_idx.get(&member) {
+            if let Some(idx) = item_of(member) {
                 overlap.push(idx);
                 lp_sum += separate::literal_value(member, env.relaxation.point);
             }
@@ -183,6 +189,19 @@ fn build_gub_groups(
             ranked.push((overlap.len(), lp_sum, cid, overlap));
         }
     }
+
+    ranked
+}
+
+fn build_gub_groups(
+    env: &separate::SeparationEnv<'_>,
+    knapsack_validity: validity::Validity,
+    weights: &[(structure::BinaryLiteral, i128)],
+) -> Option<Vec<GubGroup>> {
+    if weights.len() < 2 || env.model.structure.cliques.records().is_empty() {
+        return None;
+    }
+    let mut ranked = rank_overlaps(env, knapsack_validity, weights);
     if ranked.is_empty() {
         return None;
     }

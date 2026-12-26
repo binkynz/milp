@@ -191,6 +191,9 @@ impl Sample {
     }
 
     pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
+        if self.sampled == 0 {
+            return;
+        }
         diagnostics.search.sampled = diagnostics.search.sampled.saturating_add(self.sampled);
         diagnostics.search.sample = diagnostics.search.sample.saturating_add(self.summed);
         diagnostics.trace.sample_error.absorb(&self.error);

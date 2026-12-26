@@ -99,16 +99,18 @@ fn record_bound(
     if rec.hi <= rec.lo || rec.col == rec.lit.column {
         return;
     }
-    let link = raw.entry((rec.col, rec.lit)).or_insert(VarBoundLink {
-        literal: rec.lit,
-        vub: None,
-        vlb: None,
-        vub_rows: Vec::new(),
-        vub_cols: Vec::new(),
-        vlb_rows: Vec::new(),
-        vlb_cols: Vec::new(),
-        validity: rec.scope,
-    });
+    let link = raw
+        .entry((rec.col, rec.lit))
+        .or_insert_with(|| VarBoundLink {
+            literal: rec.lit,
+            vub: None,
+            vlb: None,
+            vub_rows: Vec::new(),
+            vub_cols: Vec::new(),
+            vlb_rows: Vec::new(),
+            vlb_cols: Vec::new(),
+            validity: rec.scope,
+        });
     let Some(joined) = separate::join_validity(link.validity, rec.scope, env.scope.lineage) else {
         return;
     };

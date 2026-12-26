@@ -182,8 +182,22 @@ pub fn collect_base_inequalities(
             (Some(_), None) => None,
             (None, orig) => orig,
         };
+        let valid_lo = match (sides.exact_lower(), orig_lo) {
+            (Some(lo), Some(orig)) if lo > orig => Some(orig),
+            (Some(lo), Some(_)) => Some(lo),
+            (Some(_), None) => None,
+            (None, orig) => orig,
+        };
+
+        // Only a row with both sides needs its terms twice.
+        let negated: Option<Vec<(column::Id, i128)>> = valid_lo.and_then(|_| {
+            terms
+                .iter()
+                .map(|&(c, v)| v.checked_neg().map(|nv| (c, nv)))
+                .collect()
+        });
         if let Some(hi) = valid_hi
-            && let Some(deriv) = exact::Derivation::raw_exact(terms.clone(), i128::from(hi))
+            && let Some(deriv) = exact::Derivation::raw_exact(terms, i128::from(hi))
         {
             bases.push(BaseInequality {
                 derivation: deriv,
@@ -191,29 +205,15 @@ pub fn collect_base_inequalities(
                 validity: problem_validity,
             });
         }
-
-        let valid_lo = match (sides.exact_lower(), orig_lo) {
-            (Some(lo), Some(orig)) if lo > orig => Some(orig),
-            (Some(lo), Some(_)) => Some(lo),
-            (Some(_), None) => None,
-            (None, orig) => orig,
-        };
-        if let Some(lo) = valid_lo
+        if let (Some(lo), Some(negated)) = (valid_lo, negated)
             && let Some(neg_rhs) = i128::from(lo).checked_neg()
+            && let Some(deriv) = exact::Derivation::raw_exact(negated, neg_rhs)
         {
-            let neg_terms: Option<Vec<(column::Id, i128)>> = terms
-                .iter()
-                .map(|&(c, v)| v.checked_neg().map(|nv| (c, nv)))
-                .collect();
-            if let Some(nt) = neg_terms
-                && let Some(deriv) = exact::Derivation::raw_exact(nt, neg_rhs)
-            {
-                bases.push(BaseInequality {
-                    derivation: deriv,
-                    rows: vec![(cp::RowPremise::problem(cid, domain::Side::Lower, 1, lo), 1)],
-                    validity: problem_validity,
-                });
-            }
+            bases.push(BaseInequality {
+                derivation: deriv,
+                rows: vec![(cp::RowPremise::problem(cid, domain::Side::Lower, 1, lo), 1)],
+                validity: problem_validity,
+            });
         }
     }
 

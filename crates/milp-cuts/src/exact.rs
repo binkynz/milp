@@ -17,6 +17,7 @@ mod dynamism;
 mod mir;
 pub(crate) mod shifted;
 
+use std::borrow::Cow;
 use std::iter;
 
 use milp_core::domain;
@@ -71,8 +72,8 @@ pub(crate) struct RemainderSub {
     pub(crate) validity: validity::Validity,
 }
 
-pub(super) struct SubstitutedRemainders {
-    pub(super) deriv: Derivation,
+pub(super) struct SubstitutedRemainders<'a> {
+    pub(super) deriv: Cow<'a, Derivation>,
     pub(super) extra_rows: Vec<(pf::RowPremise, i128)>,
     pub(super) extra_cols: Vec<(pf::ColumnPremise, i128)>,
     pub(super) validity: Option<validity::Validity>,
@@ -113,32 +114,43 @@ pub fn merge_ops(len: usize) -> u64 {
     )
 }
 
-// Sorts `raw_terms` by column (stable, so duplicate columns accumulate in input order and
-// overflow behaves exactly like an ordered map fold), merges adjacent duplicates with checked
-// addition, and drops zero coefficients. Input in strictly ascending column order, as most is, has
-// nothing to merge and is handed back in place. Returns `None` on coefficient overflow.
-fn merge_sorted_terms(mut raw_terms: Vec<(column::Id, i128)>) -> Option<Vec<(column::Id, i128)>> {
+// Orders `raw_terms` by column (duplicate columns accumulate in input order, so overflow behaves
+// exactly like an ordered map fold), merges duplicates with checked addition, and drops zero
+// coefficients. Input in strictly ascending column order, as most is, has nothing to merge and is
+// handed back in place. Returns `None` on coefficient overflow.
+pub(crate) fn merge_sorted_terms(
+    mut raw_terms: Vec<(column::Id, i128)>,
+) -> Option<Vec<(column::Id, i128)>> {
     raw_terms.retain(|&(_, c)| c != 0);
     if raw_terms.is_sorted_by(|l, r| l.0 < r.0) {
         return Some(raw_terms);
     }
-    raw_terms.sort_by_key(|&(col, _)| col);
-    let mut overflowed = false;
-    raw_terms.dedup_by(|next, kept| {
-        if next.0 != kept.0 {
-            return false;
+    // The column over the input position: four times smaller than a term, and never equal.
+    let mut order: Vec<u64> = raw_terms
+        .iter()
+        .zip(0_u32..)
+        .map(|(&(col, _), at)| (u64::from(col.get()) << 32) | u64::from(at))
+        .collect();
+    order.sort_unstable();
+
+    let mut merged: Vec<(column::Id, i128)> = Vec::with_capacity(raw_terms.len());
+    for key in order {
+        let &(col, coeff) = raw_terms.get(usize::try_from(key & u64::from(u32::MAX)).ok()?)?;
+        match merged.last_mut() {
+            Some((at, held)) if *at == col => *held = held.checked_add(coeff)?,
+            _ => merged.push((col, coeff)),
         }
-        match kept.1.checked_add(next.1) {
-            Some(sum) => kept.1 = sum,
-            None => overflowed = true,
-        }
-        true
-    });
-    if overflowed {
-        return None;
     }
-    raw_terms.retain(|&(_, c)| c != 0);
-    Some(raw_terms)
+    merged.retain(|&(_, c)| c != 0);
+
+    Some(merged)
+}
+
+/// Quality of a cut that has not been built.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CutPreview {
+    pub(crate) efficacy: f64,
+    pub(crate) dynamism: u128,
 }
 
 /// Canonicalized sparse integer linear inequality `sum_j a_j x_j <= upper` ready for proof/cut assembly.
@@ -317,16 +329,16 @@ impl Derivation {
     pub(crate) fn gcd_reduce(
         &self,
         problem: &problem::Problem,
-    ) -> Option<(Self, i128, pf::RoundMode)> {
+    ) -> Option<(Cow<'_, Self>, i128, pf::RoundMode)> {
         if self.terms.is_empty() {
             return None;
         }
         let (divisor, mode) = self.gcd_step(problem);
         if divisor == 1 {
-            return Some((self.clone(), 1, mode));
+            return Some((Cow::Borrowed(self), 1, mode));
         }
 
-        Some((self.divided(divisor), divisor, mode))
+        Some((Cow::Owned(self.divided(divisor)), divisor, mode))
     }
 
     // The divisor `gcd_reduce` takes, `1` where it leaves the row as it is, and how it rounds.
@@ -350,20 +362,42 @@ impl Derivation {
         }
     }
 
-    /// The cut [`Self::build_cut_with_fallback`] would build, without a proof, or `None` where its
-    /// row must first be coarsened. Lets a separator turn down a weak row before it assembles one.
-    pub(crate) fn unproved_cut(
-        &self,
-        slot: cut::SeparatorSlot,
-        problem: &problem::Problem,
-        guard: validity::ValidityGuard,
-    ) -> Option<cut::Cut> {
-        let (terms, upper) = match self.gcd_step(problem) {
-            (1, _) => self.engine_row()?,
-            (divisor, _) => self.divided(divisor).engine_row()?,
-        };
+    /// [`cut::Cut::efficacy`] and [`cut::Cut::dynamism`] of the cut
+    /// [`Self::build_cut_with_fallback`] would build, or `None` where its row must first be
+    /// coarsened. Lets a separator turn down a weak row before it assembles one, so the
+    /// floating-point operations are those of the cut, in its order.
+    pub(crate) fn preview(&self, problem: &problem::Problem, point: &[f64]) -> Option<CutPreview> {
+        let (divisor, _) = self.gcd_step(problem);
+        let upper = self.upper.div_euclid(divisor);
+        let sizes = self.terms.iter().map(|&(_, coeff)| coeff.unsigned_abs());
+        let (least, largest) = sizes.fold((u128::MAX, 0_u128), |(least, largest), size| {
+            (least.min(size), largest.max(size))
+        });
+        if largest == 0
+            || largest / divisor.unsigned_abs() > MAX_ENGINE_COEFF
+            || upper.unsigned_abs() > u128::from(domain::BOUND_LIMIT.unsigned_abs())
+        {
+            return None;
+        }
 
-        cut::Cut::new(slot, terms, upper, pf::CutProof::uncertified(guard))
+        let narrow_divisor = i64::try_from(divisor).ok();
+        let value = |coeff: i128| match (i64::try_from(coeff), narrow_divisor) {
+            (Ok(coeff), Some(divisor)) => (coeff / divisor) as f64,
+            _ => (coeff / divisor) as f64,
+        };
+        let terms = self.terms.iter().map(|&(col, coeff)| (col, value(coeff)));
+        let norm = terms.clone().map(|(_, v)| v * v).sum::<f64>().sqrt();
+        let activity: f64 = terms
+            .map(|(col, v)| v * point.get(col.slot()).copied().unwrap_or(0.0))
+            .sum();
+        let violation = activity - (upper as f64);
+        let is_measured = norm.is_finite() && norm > 0.0 && violation.is_finite();
+
+        Some(CutPreview {
+            efficacy: if is_measured { violation / norm } else { 0.0 },
+            // Dividing every size by a common factor leaves their ratio.
+            dynamism: largest / least,
+        })
     }
 
     pub(super) fn all_integer(&self, problem: &problem::Problem) -> bool {
@@ -404,9 +438,9 @@ impl Derivation {
         proof: pf::CutProof,
         mut fallback: impl FnMut(column::Id, domain::Side) -> Option<RemainderSub>,
     ) -> Option<cut::Cut> {
-        let (reduced, gcd_proof) = self.gcd_reduce_with_proof(&ctx, &proof)?;
-        let built = match reduced.try_build_cut(slot, &gcd_proof) {
-            Some(cut) => cut,
+        let (reduced, gcd_proof) = self.gcd_reduce_with_proof(&ctx, proof)?;
+        let built = match reduced.engine_row() {
+            Some((terms, upper)) => cut::Cut::new(slot, terms, upper, gcd_proof)?,
             // Exact power-of-two upward relaxation when coefficients exceed LP solver limits.
             None => reduced.relax_until_bounded(
                 slot,
@@ -424,8 +458,8 @@ impl Derivation {
     fn gcd_reduce_with_proof(
         &self,
         ctx: &FallbackContext<'_>,
-        proof: &pf::CutProof,
-    ) -> Option<(Self, pf::CutProof)> {
+        proof: pf::CutProof,
+    ) -> Option<(Cow<'_, Self>, pf::CutProof)> {
         let (reduced, divisor, mode) = self.gcd_reduce(ctx.problem)?;
         let spec = coarsen::CoarsenSpec::new(
             mode == pf::RoundMode::IntegerRounded,
@@ -435,12 +469,6 @@ impl Derivation {
             coarsen::update_proof_for_coarsening(proof, divisor, spec, &[], &[], ctx.certified)?;
 
         Some((reduced, reduced_proof))
-    }
-
-    fn try_build_cut(&self, slot: cut::SeparatorSlot, proof: &pf::CutProof) -> Option<cut::Cut> {
-        let (terms, upper) = self.engine_row()?;
-
-        cut::Cut::new(slot, terms, upper, proof.clone())
     }
 
     /// Narrows this inequality to the `i64` row the LP engine accepts, or `None` when a
@@ -607,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unproved_cut_is_the_built_one_without_its_proof() {
+    fn a_preview_measures_the_built_cut() {
         let mut mb = builder::Builder::new();
         let x = mb.add_integer(0, 10).expect("x");
         let y = mb.add_integer(0, 10).expect("y");
@@ -618,6 +646,7 @@ mod tests {
         let guard = validity::ValidityGuard::from_authorized(structure::global_validity(), false);
         let slot = cut::SeparatorSlot::StrongCg;
         let huge = 1_i128 << 50;
+        let point = [0.3, 0.7, 2.6];
         for (terms, upper, is_direct) in [
             (vec![(x, 2), (y, 3)], 7, true),
             // Divided and rounded, divided exactly, and kept because `z` is continuous.
@@ -625,6 +654,7 @@ mod tests {
             (vec![(x, 4), (z, 6)], 8, true),
             (vec![(x, 4), (z, 6)], 7, true),
             (vec![(x, huge), (y, 3)], huge, false),
+            (vec![(x, huge * huge), (y, -3 * huge * huge)], 0, true),
         ] {
             let deriv = exact::Derivation::raw_exact(terms, upper).expect("terms");
             let proof = cut_proof::CutProof::combined(
@@ -637,12 +667,13 @@ mod tests {
                 ),
             );
             let built = deriv.into_cut(slot, &problem, &sides, proof);
-            let unproved = deriv.unproved_cut(slot, &problem, guard);
-            assert_eq!(unproved.is_some(), is_direct);
-            if let Some(unproved) = unproved {
+            let preview = deriv.preview(&problem, &point);
+            assert_eq!(preview.is_some(), is_direct);
+            if let Some(preview) = preview {
                 let built = built.expect("cut");
-                assert_eq!(unproved.terms(), built.terms());
-                assert_eq!(unproved.upper(), built.upper());
+                let efficacy = built.efficacy(&point);
+                assert_eq!(preview.efficacy.to_bits(), efficacy.to_bits());
+                assert_eq!(Some(preview.dynamism), built.dynamism());
             }
         }
     }
