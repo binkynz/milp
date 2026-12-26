@@ -7,7 +7,6 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Exact symmetry detection, orbitope packing, and orbital propagation for milp"
-readme = "README.md"
 keywords = ["milp", "mip", "symmetry", "optimization", "exact-arithmetic"]
 categories = ["algorithms", "mathematics", "science"]
 

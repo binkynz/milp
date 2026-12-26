@@ -5,6 +5,17 @@
 //! independent `ProofStepId` commitment, gridded cutoff discharge, and explicit-stack iterative
 //! two-pass VIPR 1.0 emission.
 //!
+//! # Crate Invariants
+//!
+//! - **Dependencies.** `milp-format` is used with only its `vipr` feature, so neither gzip nor MPS
+//!   parsing enters the certification dependency graph.
+//! - **Scoped, exact steps.** Every derivation step is anchored to a canonical [`dag::StepScope`] and
+//!   keeps its exact rational assumptions when closing a disjunction or combining a gridded cutoff.
+//! - **Bounded memory.** The proof DAG respects the `proof_cap` byte budget. Traversal and emission
+//!   use explicit stacks, so deep trees cannot overflow the call stack.
+//! - **Independent checking.** Every certified cut, leaf, and stitched tree must pass the standalone
+//!   VIPR checker, with no silent fallback or unverified premise.
+//!
 //! # References
 //!
 //! - Kevin K. H. Cheung, Ambros Gleixner, Daniel E. Steffy (2017). Verifying integer programming

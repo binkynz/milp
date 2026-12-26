@@ -25,6 +25,18 @@
 //!   [`solve::Outcome::Unsolved`]; `Err(solve::Error::Invariant(_))` signals an internal
 //!   invariant violation, after which [`session::Session::renew`] restores a sound engine state.
 //!
+//! # Crate Invariants
+//!
+//! - **Dependency ceiling.** The crate depends only on default-feature `milp-exact` and `milp-core`,
+//!   never on arbitrary-precision or file-format crates.
+//! - **Unforgeable proofs.** [`cert::Farkas`], [`cert::DualBound`], [`cert::Cutoff`], [`cert::Ray`],
+//!   [`cert::Reduced`], [`cert::PrimalDual`], [`cert::Binding`], and [`bound::Safe`] are built only by
+//!   private checked constructors. Downstream crates use them directly instead of wrapping them.
+//! - **Fixed floating-point order.** Pricing, residual, and factor-solve kernels keep their exact
+//!   accumulation order. Ties break by `f64::total_cmp`, then canonical index.
+//! - **Loud faults.** Internal faults surface as [`session::InvariantError`], never as a silent
+//!   fallback or a panic.
+//!
 //! # Module Tour
 //!
 //! | Module | Purpose |
@@ -110,7 +122,3 @@ pub(crate) mod sifting;
 pub(crate) mod slot;
 pub(crate) mod sparse;
 pub(crate) mod state;
-
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct CrateReadme;

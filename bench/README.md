@@ -7,13 +7,18 @@ Standalone workspace benchmark harness (`publish = false`) for `milp`.
 - **`netlib` (`--suite netlib`):** 109 Netlib + Kennington LPs pinned by SHA-256 in
   `bench/manifests/netlib.tsv` and checked against 32-digit published optima (`--scale equilibrated|none`).
 - **`miplib` (`--suite miplib`):** 185 MIPLIB 2017 instances pinned by SHA-256 in
-  `bench/manifests/miplib.tsv` with panel filters (`tight-gap`, `no-inc`, `proven`, `near-opt`) and exact MPS checks.
+  `bench/manifests/miplib.tsv` and checked exactly against the original MPS. `--only` takes instance names or
+  panels: `dev-core` (45), `cut-dev` (26), `feas-dev` (20), `tight-gap`, `no-inc`, `proven`, `near-opt`.
 - **`multilevel` (`--suite multilevel`):** 22 deterministically generated multi-objective OR models
   across 6 families (2–8 lexicographic levels, no fetch required).
 - **`canary` (`--suite canary`):** Curated deterministic Tier-1 subset (5 multilevel models, plus
   10 MIPLIB with `--data` and 10 Netlib with `--netlib-data`).
 
+Fetched instances are cached in `$MILP_BENCH_CACHE` and verified by SHA-256. Never commit them.
+
 ## Commands
+
+`just canary` runs the canary suite and compares it with the published baseline.
 
 ```sh
 cargo run --release -p milp-bench -- fetch --suite miplib --only tight-gap,proven
@@ -53,6 +58,41 @@ Paired `diff` gates (`--gate-netlib`, `--gate-miplib`, `--gate-panel`, `--gate-l
 `--gate-dev`, with optional `--max-inc-drop`, `--budget`, and `--raw-work-limit`) enforce zero
 soundness regressions and non-regressing gap/work.
 
+## Comparing Changes
+
+- Build with a separate `CARGO_TARGET_DIR`, and do not compile or run tests during a timed sweep.
+- `--gate-dev` needs at least three `--permutations`, because one ordering is mostly noise.
+- `work`, `nodes`, and `pivots` must match across repeated runs without `--timeout`. Use `--timeout`
+  only as a safety net.
+- Any `wrong` or `error` verdict fails, on every panel.
+
+```sh
+cargo run --release -p milp-bench -- run --suite miplib --only cut-dev \
+  --budget 16 --workers 4 --permutations 3 --out cand.tsv
+cargo run --release -p milp-bench -- diff base.tsv cand.tsv --gate-dev
+```
+
+## Diagnosing a Regression
+
+1. Compare `--phases-out` files to find the phase that grew or lost progress. The phases are
+   `presolve`, `root_lp`, `root_cuts`, `root_heuristics`, `node_lp`, `strong_branching`, `tree_cuts`,
+   `propagation_conflict`, `tree_heuristics`, `sub_mip`, `restart_lex_handoff`, and `node_overhead`.
+2. Turn components off with `--settings` before editing solver code. Effort is per mille: `1000` is
+   the default and `0` is off. Unknown fields are rejected.
+
+   ```json
+   {"ablation": {"disabled": ["<component>"], "effort_per_mille": {"<component>": 500}}}
+   ```
+
+3. Rerun with more permutations to rule out ordering noise.
+4. Profile on an idle machine:
+
+   ```sh
+   CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release -p milp-cli
+   perf record --call-graph dwarf -F 997 -- target/release/milp solve model.mps.gz --budget 16
+   perf report --stdio --no-children --percent-limit 1.0
+   ```
+
 ## Published Baselines
 
 Snapshot baselines in `bench/baselines/` (128 KB total, zero `.mps`/`.mps.gz` fixtures) were
@@ -90,4 +130,4 @@ cargo run --release -p milp-bench -- diff bench/baselines/canary.tsv canary.tsv
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE), at your option.

@@ -7,8 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Exact-certified, deterministic bounded-variable dual simplex LP engine over integer data"
-readme = "README.md"
-include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**", "examples/**"]
 keywords = ["simplex", "linear-programming", "lp", "optimization", "exact"]
 categories = ["algorithms", "mathematics", "science"]
 

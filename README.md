@@ -81,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `milp-testkit` | Dev-only exact oracle, PRNG, `test_model!`, and `contract_suite!` *(unpublished)* |
 | `milp-bench` | Benchmark runner, manifests, panels, and diff gates (`bench/`) *(unpublished)* |
 
-See [ARCHITECTURE.md](https://github.com/binkynz/milp/blob/main/ARCHITECTURE.md) for crate boundaries, `DetClock` invariants, and `bench/` suites.
+See [ARCHITECTURE.md](https://github.com/binkynz/milp/blob/main/ARCHITECTURE.md) for crate boundaries, data layers, and invariants.
 
 ## Benchmarks
 
@@ -106,12 +106,14 @@ cargo run -p milp --example multi_objective
 cargo run -p milp --features vipr --example vipr_proof
 ```
 
-Run verification tiers (`--fast` inner loop, full CI mirror, or TLA+ model checking):
+Run the checks with [`just`](https://just.systems). See
+[CONTRIBUTING.md](https://github.com/binkynz/milp/blob/main/CONTRIBUTING.md) for the development
+guide.
 
 ```sh
-./scripts/ci.sh --fast
-./scripts/ci.sh
-./scripts/ci.sh --with-tla
+just fast   # hygiene, format, clippy, and tests
+just ci     # everything CI runs except TLA+, MSRV, and Nix
+just tla    # model-check the TLA+ specs
 ```
 
 ## License

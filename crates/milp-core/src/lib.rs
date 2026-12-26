@@ -41,6 +41,27 @@
            - `proof` *(requires `bigint` feature)*: exact Farkas certificates, VIPR DAGs, and recession rays.\n\
            - `check` *(requires `bigint` feature)*: independent exact rational feasibility and objective verifier."
 )]
+//!
+//! # Example
+//!
+//! ```
+//! use milp_core::{clock, exec};
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let weights = clock::FamilyWeights::uniform();
+//!     let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(exec::WorkerCount::new(2)?))?;
+//!     let solve = pool.next_solve_id();
+//!     let totals = pool.execute_epoch(solve, exec::WorkerCount::new(2)?, None, move |worker| {
+//!         let mut local = clock::DetClock::new(worker, weights);
+//!         let mut frame = local.push_frame(clock::QuantizedCap::from_ticks(1_000));
+//!         frame.record(clock::CounterFamily::Engine, 16);
+//!         let _ = frame.finish();
+//!         local.spent_sub_ticks()
+//!     })?;
+//!     assert_eq!(totals, vec![16 * 1_024, 16 * 1_024]);
+//!     Ok(())
+//! }
+//! ```
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -70,7 +91,3 @@ pub mod scale;
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 pub mod space;
-
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;

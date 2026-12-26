@@ -7,8 +7,8 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Exact, deterministic linear and mixed-integer linear programming solver with incremental LP, lexicographic objectives, lazy constraints, MPS loading, and verifiable VIPR proofs"
-readme = "README.md"
-include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+readme = "../../README.md"
+include = ["src/**", "examples/**"]
 keywords = ["milp", "mip", "lp", "optimization", "exact"]
 categories = ["algorithms", "mathematics", "science"]
 

@@ -7,7 +7,6 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Exact cutting-plane separators, cut pool synchronization, and scheduling for milp"
-readme = "README.md"
 keywords = ["milp", "mip", "cutting-planes", "optimization", "exact-arithmetic"]
 categories = ["algorithms", "mathematics", "science"]
 

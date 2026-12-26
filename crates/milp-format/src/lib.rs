@@ -21,6 +21,35 @@
     not(feature = "vipr"),
     doc = "\nEnable the `vipr` feature to access `vipr` proof export and verification."
 )]
+#![cfg_attr(
+    feature = "mps",
+    doc = r#"
+# Example
+
+```
+use milp_format::mps;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let text = "\
+NAME          TINY
+ROWS
+ N  OBJ
+ L  R0
+COLUMNS
+    x0        OBJ       1
+    x0        R0        1
+RHS
+    rhs       R0        4
+ENDATA
+";
+    let parsed = mps::Mps::parse(text)?;
+    let problem = mps::to_problem(&parsed)?;
+    assert_eq!(problem.columns().len(), 1);
+    assert_eq!(problem.constraints().linear_count(), 1);
+    Ok(())
+}
+```"#
+)]
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -73,7 +102,3 @@ mod tests {
         assert!(super::decode_gzip_with_limit(&gz, 127).is_err());
     }
 }
-
-#[cfg(all(doctest, feature = "mps"))]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;

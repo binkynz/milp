@@ -7,7 +7,6 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Exact proof DAG stitching, leaf dual/Farkas derivation, and VIPR 1.0 certificate emission for milp"
-readme = "README.md"
 keywords = ["milp", "mip", "vipr", "verification", "exact-arithmetic"]
 categories = ["algorithms", "mathematics", "science"]
 

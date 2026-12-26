@@ -7,8 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Exact fixed-width integer, rational, decimal, and Dixon p-adic linear system arithmetic for milp"
-readme = "README.md"
-include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**", "examples/**"]
 keywords = ["exact-arithmetic", "dixon", "linear-programming", "milp", "rational"]
 categories = ["algorithms", "mathematics"]
 

@@ -7,8 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Core exact MIP domain types, problem representation, coordinate spaces, deterministic work clocks, and scaling"
-readme = "README.md"
-include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**", "examples/**"]
 keywords = ["milp", "mip", "optimization", "exact-arithmetic", "scaling"]
 categories = ["algorithms", "mathematics", "science"]
 

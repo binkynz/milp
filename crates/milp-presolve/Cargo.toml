@@ -7,7 +7,6 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Exact, deterministic MIP presolve reductions and lossless postsolve replay for milp"
-readme = "README.md"
 keywords = ["milp", "mip", "presolve", "optimization", "exact-arithmetic"]
 categories = ["algorithms", "mathematics", "science"]
 

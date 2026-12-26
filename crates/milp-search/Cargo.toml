@@ -7,7 +7,6 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Deterministic branch-and-bound, branching rules, node selection, and lexicographic search orchestration for milp"
-readme = "README.md"
 keywords = ["milp", "mip", "branch-and-cut", "optimization", "exact-arithmetic"]
 categories = ["algorithms", "mathematics", "science"]
 

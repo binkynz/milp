@@ -8,7 +8,6 @@ repository.workspace = true
 homepage.workspace = true
 publish = false
 description = "Internal dev-only exact oracle, deterministic PRNG, proptest configuration, and contract macros for milp"
-readme = "README.md"
 
 [dependencies]
 milp-core = { workspace = true, features = ["bigint"] }

@@ -14,6 +14,20 @@
     not(feature = "bigint"),
     doc = "Enabling the `bigint` feature adds canonical inline-or-boxed rationals (`number::Rational`), arbitrary-precision decimal arithmetic (`decimal::Decimal`), exact dyadic/rational scaling helpers (`rational`), a p-adic Dixon linear system solver (`dixon`), and a unified Dixon-plus-Markowitz exact sparse linear solver (`linear`)."
 )]
+//!
+//! # Example
+//!
+//! ```
+//! use milp_exact::{value, wide};
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let val = value::Value::fraction(wide::Wide::from_i128(14), 0, wide::Wide::from_i128(3))
+//!         .ok_or("invalid fraction")?;
+//!     assert_eq!(val.floor(), Some(4));
+//!     assert_eq!(val.ceil(), Some(5));
+//!     Ok(())
+//! }
+//! ```
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -37,7 +51,3 @@ pub mod number;
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 pub mod rational;
-
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;

@@ -77,7 +77,7 @@ pub mod options;
 pub mod outcome;
 
 #[cfg(doctest)]
-#[doc = include_str!("../README.md")]
+#[doc = include_str!("../../../README.md")]
 struct ReadmeDoctests;
 
 /// Builds a linear or indicator constraint from infix syntax (`<=`, `>=`, `==`, or
