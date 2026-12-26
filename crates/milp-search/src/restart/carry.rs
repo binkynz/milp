@@ -7,6 +7,7 @@ use milp_cuts::pool;
 use milp_model::kernel::cert_policy;
 use milp_model::policy;
 use milp_presolve::record;
+use milp_sym::propagate;
 
 use crate::branch::state;
 use crate::cut_carry;
@@ -21,16 +22,19 @@ pub(super) struct RestartMap(cut_carry::Images);
 impl RestartMap {
     /// Builds the map, or returns `None` when a cut of `old` may cut off a point of `new`.
     ///
-    /// Cuts of `old` may rest on its symmetry breaking, which `new` need not repeat, and lose the
-    /// proofs a certified solve needs. They may also rest on objective-based reductions, which are
-    /// harmless only if `new` enforces the same ones.
+    /// Cuts of `old` may rest on its static symmetry breaking, which `new` need not repeat, and
+    /// lose the proofs a certified solve needs. They may also rest on objective-based reductions,
+    /// which are harmless only if `new` enforces the same ones.
     pub(super) fn between(
         old: &state::LevelContext,
         new: &state::LevelContext,
-        cert_pol: cert_policy::CertificationPolicy,
+        mip_policy: &policy::MipPolicy,
         clk: &mut clock::DetClock,
     ) -> Option<Self> {
-        if old.symmetry.is_some() || cert_pol.require_certified_cuts {
+        let broken = old.symmetry.as_deref();
+        if broken.is_some_and(|sym| breaks_statically(sym, &mip_policy.symmetry))
+            || cert_policy::CertificationPolicy::from_policy(mip_policy.cert).require_certified_cuts
+        {
             return None;
         }
         let after = &new.problems.postsolve;
@@ -39,16 +43,26 @@ impl RestartMap {
         } else {
             cut_carry::lowered_images(after, clk)
         };
-        let records = old.problems.postsolve.records();
-        clk.record_scan(records.len());
-        let kept = |rec| {
-            cut_carry::keeps_every_feasible_point(rec)
-                || enforced(rec, &lowered, &new.problems.problem)
-        };
-        if !records.iter().all(kept) {
-            return None;
-        }
         let before = &old.problems.postsolve;
+        let records = before.records();
+        clk.record_scan(records.len());
+        let mut bounding = records
+            .iter()
+            .filter(|&rec| !cut_carry::keeps_every_feasible_point(rec))
+            .peekable();
+        if bounding.peek().is_some() {
+            let repeated = |rec| enforced(rec, &lowered, &new.problems.problem);
+            if !bounding.clone().all(repeated) {
+                return None;
+            }
+            // Such a record on a merged column bounds the sum of its run, which `new` does not show.
+            let merged = cut_carry::merged_columns(before, lowered.len(), clk);
+            let on_run =
+                |rec| bounded_column(rec).is_none_or(|col| merged.get(col.slot()) != Some(&false));
+            if bounding.any(on_run) {
+                return None;
+            }
+        }
         let lifted = if before.is_identity() {
             unmoved(old.problems.problem.columns().len())
         } else {
@@ -99,9 +113,8 @@ pub(super) fn across(
     clk: &mut clock::DetClock,
 ) -> (pool::CutPool, u64) {
     let capacity = mip_policy.cuts.pool_capacity.as_usize();
-    let cert_pol = cert_policy::CertificationPolicy::from_policy(mip_policy.cert);
     if !cuts.is_empty()
-        && let Some(map) = RestartMap::between(old, new, cert_pol, clk)
+        && let Some(map) = RestartMap::between(old, new, mip_policy, clk)
     {
         let carried = map.cuts(cuts, capacity, clk);
         if !carried.is_empty() {
@@ -111,6 +124,30 @@ pub(super) fn across(
     }
 
     (pool::CutPool::with_capacity(capacity), 0)
+}
+
+/// Original column whose bounds `rec` narrows.
+const fn bounded_column(rec: &record::Record) -> Option<column::Id> {
+    match *rec {
+        record::Record::ColumnFixed { column, .. }
+        | record::Record::ColumnDominated { column, .. }
+        | record::Record::BoundTightened { column, .. } => Some(column),
+        _ => None,
+    }
+}
+
+/// Whether `sym` cuts off points before any branching, so that global cuts may rest on it.
+///
+/// Orbital fixing alone cannot: it needs an explored sibling, so it acts strictly below a branching,
+/// where every cut that uses a node bound is local. The root stage applies no dynamic orbital
+/// fixing (only static breaking, which this function rejects).
+fn breaks_statically(sym: &propagate::SymmetryPropagator, pol: &policy::SymmetryPolicy) -> bool {
+    if pol.enabled.is_off() {
+        return false;
+    }
+    !sym.enforced_lex_pairs(pol).is_empty()
+        || (pol.orbitopal.is_on() && !sym.orbitopes.is_empty())
+        || (pol.lex == policy::LexMode::Full && !sym.structure.lex_factors.is_empty())
 }
 
 /// Whether every point of `reduced` satisfies the bounds `rec` imposed on its original column.

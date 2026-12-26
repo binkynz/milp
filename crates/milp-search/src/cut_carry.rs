@@ -8,7 +8,7 @@ use milp_presolve::{postsolve, record};
 use crate::{coordinator, holds, merged_runs};
 
 /// Whether `rec` keeps every feasible point: each feasible original point still has a reduced
-/// image with the same surviving column values.
+/// image with the same surviving column values, except that a merged column holds its run's sum.
 pub(crate) const fn keeps_every_feasible_point(rec: &record::Record) -> bool {
     match rec {
         record::Record::ColumnFixed { fixing, .. }
@@ -22,6 +22,11 @@ pub(crate) const fn keeps_every_feasible_point(rec: &record::Record) -> bool {
                 | record::Fixing::Implication
         ),
         record::Record::Substituted { .. }
+        | record::Record::ScaledSubstituted { .. }
+        | record::Record::BoundSubstituted { .. }
+        | record::Record::ImpliedInteger { .. }
+        | record::Record::ShadowMaterialized { .. }
+        | record::Record::ColumnsMerged { .. }
         | record::Record::CoefficientTightened { .. }
         | record::Record::RowRemoved { .. }
         | record::Record::RowMerged { .. }
@@ -31,9 +36,12 @@ pub(crate) const fn keeps_every_feasible_point(rec: &record::Record) -> bool {
         | record::Record::BinaryEquivalent { .. }
         | record::Record::ProbingAggregated { .. }
         | record::Record::SyntheticRowMerged { .. } => true,
-        record::Record::SyntheticSubstituted { kind, .. } => {
-            matches!(kind, record::SyntheticSubstitutionKind::Equality)
-        }
+        record::Record::SyntheticSubstituted { kind, .. } => matches!(
+            kind,
+            record::SyntheticSubstitutionKind::Equality
+                | record::SyntheticSubstitutionKind::ScaledEquality { .. }
+                | record::SyntheticSubstitutionKind::BoundSingleton
+        ),
         _ => false,
     }
 }
@@ -49,7 +57,11 @@ pub(crate) enum Target {
 pub(crate) type Images = Vec<Option<Target>>;
 
 /// [`merged_runs::representatives`], charged to `clk`.
-fn merged_columns(ps: &postsolve::Postsolve, width: usize, clk: &mut clock::DetClock) -> Vec<bool> {
+pub(crate) fn merged_columns(
+    ps: &postsolve::Postsolve,
+    width: usize,
+    clk: &mut clock::DetClock,
+) -> Vec<bool> {
     clk.record_scan(
         width
             .saturating_add(ps.runs().len())
@@ -297,7 +309,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every feasible point of a small bounded all-integer problem, or `None` when it is not one.
+    /// Test points hold every value in halves, so continuous columns can take fractional ones.
+    const HALVES: i64 = 2;
+
+    pub(crate) fn rational_point(point: &[i64]) -> Vec<number::Rational> {
+        point
+            .iter()
+            .map(|&v| number::Rational::new(i128::from(v), i128::from(HALVES)).expect("half"))
+            .collect()
+    }
+
+    /// Every feasible point, in halves, of a small bounded problem, or `None` when it is too large.
     pub(crate) fn feasible_points(prob: &problem::Problem) -> Option<Vec<Vec<i64>>> {
         let mut points = vec![Vec::new()];
         for (_, col) in prob.columns().iter() {
@@ -305,27 +327,50 @@ pub(crate) mod tests {
             else {
                 return None;
             };
-            if col.integrality() != column::Integrality::Integer {
-                return None;
-            }
-            let width = usize::try_from(hi.checked_sub(lo)?).ok()?.checked_add(1)?;
+            let (lo, hi) = (lo.checked_mul(HALVES)?, hi.checked_mul(HALVES)?);
+            let step = match col.integrality() {
+                column::Integrality::Integer => HALVES,
+                _ => 1,
+            };
+            let width = usize::try_from(hi.checked_sub(lo)? / step)
+                .ok()?
+                .checked_add(1)?;
             if points.len().checked_mul(width)? > BOX_LIMIT {
                 return None;
             }
             points = points
                 .iter()
                 .flat_map(|head: &Vec<i64>| {
-                    (lo..=hi).map(move |v| head.iter().copied().chain([v]).collect())
+                    (0_i64..)
+                        .take(width)
+                        .map(move |k| head.iter().copied().chain([lo + k * step]).collect())
                 })
                 .collect();
         }
         points.retain(|pt| {
-            let exact: Vec<_> = pt.iter().map(|&v| number::Rational::from(v)).collect();
-            check::check_problem(prob, &exact, check::CheckMode::Integral).is_ok()
+            check::check_problem(prob, &rational_point(pt), check::CheckMode::Integral).is_ok()
         });
         Some(points)
     }
 
+    /// Original point of the reduced `point`, or `None` when it has values other than halves.
+    ///
+    /// Tight cuts only hold on the points enumerated, so other points say nothing about them.
+    pub(crate) fn lifted_point(
+        ps: &postsolve::Postsolve,
+        point: &[i64],
+    ) -> Option<Vec<number::Rational>> {
+        let original = ps
+            .uncrush_rational(&rational_point(point))
+            .expect("uncrush");
+        let halves = number::Rational::from(HALVES);
+        original
+            .iter()
+            .all(|v| (v * &halves).is_integer())
+            .then_some(original)
+    }
+
+    /// Activity in halves.
     pub(crate) fn activity(terms: &[(column::Id, i64)], point: &[i64]) -> i128 {
         terms
             .iter()
@@ -333,7 +378,12 @@ pub(crate) mod tests {
             .sum()
     }
 
-    /// Random inequalities, each tight on `points`, over the columns of `prob`.
+    pub(crate) fn cuts_off(c: &cut::Cut, point: &[i64]) -> bool {
+        activity(c.terms(), point) > i128::from(c.upper()) * i128::from(HALVES)
+    }
+
+    /// Random inequalities, each as tight on `points` as an integer bound allows, over the columns
+    /// of `prob`.
     pub(crate) fn tight_cuts(
         prob: &problem::Problem,
         points: &[Vec<i64>],
@@ -347,11 +397,11 @@ pub(crate) mod tests {
                     terms.push((col, rng.range_i64(-4, 4)));
                 }
             }
-            let Some(upper) = points.iter().map(|pt| activity(&terms, pt)).max() else {
+            let Some(most) = points.iter().map(|pt| activity(&terms, pt)).max() else {
                 continue;
             };
             let proof = cut_proof::CutProof::uncertified(prob.validity());
-            let upper = i64::try_from(upper).expect("small");
+            let upper = i64::try_from((most + 1).div_euclid(i128::from(HALVES))).expect("small");
             if let Some(c) = cut::Cut::new(cut::SeparatorSlot::Cglp, terms, upper, proof) {
                 let _ = out.insert(c);
             }
@@ -364,8 +414,8 @@ pub(crate) mod tests {
             let c = entry.cut();
             for pt in points {
                 assert!(
-                    activity(c.terms(), pt) <= i128::from(c.upper()),
-                    "{what} cut {:?} <= {} cuts off {pt:?}",
+                    !cuts_off(c, pt),
+                    "{what} cut {:?} <= {} cuts off {pt:?} halves",
                     c.terms(),
                     c.upper()
                 );
@@ -404,7 +454,7 @@ pub(crate) mod tests {
         let (Some(original), Some(reduced)) = (feasible_points(&prob), reduce(&prob)) else {
             return (0, 0);
         };
-        let Some(small) = feasible_points(&reduced.problem) else {
+        let Some(mut small) = feasible_points(&reduced.problem) else {
             return (0, 0);
         };
         let mut rng = prng::SplitMix64::new(seed);
@@ -415,8 +465,110 @@ pub(crate) mod tests {
         assert_none_cut_off(&lifted, &original, "lifted");
         let above = tight_cuts(&prob, &original, &mut rng);
         let lowered = super::lower(&above, ps, 64, &mut test_clock());
+        small.retain(|pt| lifted_point(ps, pt).is_some());
         assert_none_cut_off(&lowered, &small, "lowered");
         (lifted.len(), lowered.len())
+    }
+
+    /// A small mixed model aimed at implied integers, scaled and bound substitutions, merged
+    /// columns and indicator shadow rows.
+    pub(crate) fn mixed_spec(rng: &mut prng::SplitMix64) -> oracle::SmallMilp {
+        let mut spec = random_spec(rng);
+        spec.columns.truncate(4);
+        let ints = spec.columns.len();
+        for col in &mut spec.columns {
+            if rng.coin(1, 2) {
+                (col.lower, col.upper) = (0, 1);
+            }
+        }
+        spec.rows.truncate(rng.range_usize(0, 2));
+        for row in &mut spec.rows {
+            row.terms.retain(|&(c, _)| c < ints);
+        }
+        spec.rows.retain(|row| !row.terms.is_empty());
+        spec.cardinalities.clear();
+        spec.indicators.clear();
+        for _ in 0..rng.range_usize(1, 2) {
+            let slack = spec.columns.len();
+            let lower = rng.range_i64(-1, 0);
+            spec.columns.push(oracle::ColumnSpec {
+                lower,
+                upper: lower + rng.range_i64(1, 2),
+                kind: column::Integrality::Continuous,
+            });
+            let mut terms = vec![(slack, rng.range_i64(1, 2))];
+            for c in 0..slack {
+                if rng.coin(1, 2) {
+                    let size = rng.range_i64(1, 2);
+                    terms.push((c, if rng.coin(1, 2) { size } else { -size }));
+                }
+            }
+            let rhs = rng.range_i64(-1, 3);
+            let range = match rng.range_usize(0, 3) {
+                0 => domain::Range::AtMost(rhs),
+                _ => domain::Range::Equal(rhs),
+            };
+            spec.rows.push(oracle::RowSpec { terms, range });
+        }
+        let width = spec.columns.len();
+        let binary = (0..ints).find(|&c| {
+            spec.columns
+                .get(c)
+                .is_some_and(|s| (s.lower, s.upper) == (0, 1))
+        });
+        if let Some(literal) = binary
+            && rng.coin(1, 2)
+        {
+            let payload = (1..=2).map(|k| ((literal + k) % width, 1)).collect();
+            spec.indicators.push(oracle::IndicatorSpec {
+                literal,
+                active_on: constraint::ActiveOn::One,
+                mode: constraint::IndicatorMode::If,
+                terms: payload,
+                range: domain::Range::AtMost(rng.range_i64(0, 1)),
+            });
+        }
+        for objective in &mut spec.objectives {
+            objective.terms = (0..width).map(|c| (c, rng.range_i64(-1, 2))).collect();
+            objective.terms.retain(|_| rng.coin(1, 2));
+        }
+        if rng.coin(1, 2) {
+            let twin = rng.range_usize(0, width - 1);
+            let copy = |terms: &mut Vec<(usize, i64)>| {
+                let found = terms.iter().find(|t| t.0 == twin).copied();
+                terms.extend(found.map(|(_, a)| (width, a)));
+            };
+            spec.columns.extend(spec.columns.get(twin).copied());
+            spec.rows.iter_mut().for_each(|row| copy(&mut row.terms));
+            let objectives = spec.objectives.iter_mut();
+            objectives.for_each(|objective| copy(&mut objective.terms));
+        }
+        spec
+    }
+
+    /// Names of the reductions that remove or reinterpret columns yet keep every feasible point.
+    pub(crate) fn projections(
+        records: &[record::Record],
+    ) -> std::collections::BTreeSet<&'static str> {
+        records
+            .iter()
+            .filter_map(|rec| match rec {
+                record::Record::ImpliedInteger { .. } => Some("implied integer"),
+                record::Record::ScaledSubstituted { .. }
+                | record::Record::SyntheticSubstituted {
+                    kind: record::SyntheticSubstitutionKind::ScaledEquality { .. },
+                    ..
+                } => Some("scaled substitution"),
+                record::Record::BoundSubstituted { .. }
+                | record::Record::SyntheticSubstituted {
+                    kind: record::SyntheticSubstitutionKind::BoundSingleton,
+                    ..
+                } => Some("bound substitution"),
+                record::Record::ShadowMaterialized { .. } => Some("shadow row"),
+                record::Record::ColumnsMerged { .. } => Some("merged columns"),
+                _ => None,
+            })
+            .collect()
     }
 
     /// A small all-integer model whose loose rows leave presolve something to do.
@@ -514,6 +666,7 @@ pub(crate) mod tests {
         #[test]
         fn carried_cuts_keep_every_feasible_point(seed in any::<u64>(), arch in 0_usize..6) {
             let _ = check_carry(&random_spec(&mut prng::SplitMix64::new(seed)), seed);
+            let _ = check_carry(&mixed_spec(&mut prng::SplitMix64::new(seed)), seed);
             let archetype = diverse::DiverseArchetype::from_index(arch);
             let _ = check_carry(&diverse::build_diverse_spec(archetype, seed).0, seed);
         }
