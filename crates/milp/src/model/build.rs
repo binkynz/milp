@@ -16,9 +16,29 @@ pub(crate) fn build_model(builder: model::Model) -> Result<model::BuiltModel, mo
 
     let mut pb = core_builder::Builder::new();
     let num_vars = builder.vars.len();
-    let mut names = Vec::with_capacity(num_vars);
+    let names = add_model_vars(&mut pb, &builder.vars)?;
+    let user_row_count = add_model_constraints(&mut pb, builder.constraints, num_vars)?;
+    let senses = add_model_levels(&mut pb, builder.levels, num_vars)?;
+    add_model_ties(&mut pb, builder.ties, num_vars)?;
+    let lazy_callbacks = register_lazy_callbacks(builder.lazy, num_vars)?;
 
-    for spec in &builder.vars {
+    let base_problem = Arc::new(pb.build().map_err(map_builder_err)?);
+
+    Ok(model::BuiltModel {
+        problem: base_problem,
+        user_row_count,
+        senses,
+        names,
+        lazy: lazy_callbacks,
+    })
+}
+
+fn add_model_vars(
+    pb: &mut core_builder::Builder,
+    vars: &[model::VarSpec],
+) -> Result<Vec<Option<String>>, model::BuildError> {
+    let mut names = Vec::with_capacity(vars.len());
+    for spec in vars {
         let kind = match spec.kind {
             model::VarKind::Integer => column::Integrality::Integer,
             model::VarKind::Continuous => column::Integrality::Continuous,
@@ -28,8 +48,16 @@ pub(crate) fn build_model(builder: model::Model) -> Result<model::BuiltModel, mo
         names.push(spec.name.clone());
     }
 
+    Ok(names)
+}
+
+fn add_model_constraints(
+    pb: &mut core_builder::Builder,
+    constraints: Vec<model::PendingConstraint>,
+    num_vars: usize,
+) -> Result<usize, model::BuildError> {
     let mut user_row_count = 0_usize;
-    for (slot, row_spec) in builder.constraints.into_iter().enumerate() {
+    for (slot, row_spec) in constraints.into_iter().enumerate() {
         let tag_u32 = u32::try_from(slot).map_err(|_| model::BuildError::Overflow)?;
         let origin = constraint::Origin::Model(constraint::Tag::new(tag_u32));
         match row_spec {
@@ -39,14 +67,10 @@ pub(crate) fn build_model(builder: model::Model) -> Result<model::BuiltModel, mo
                 upper,
             } => {
                 validate_vars(&terms, num_vars)?;
-                let rat_terms: Vec<(column::Id, number::Rational)> = terms
-                    .into_iter()
-                    .map(|(v, c)| (v.to_column(), c.into_number()))
-                    .collect();
+                let rat_terms = to_rat_terms(terms);
                 let range = linear_range_from_rats(lower, upper)?;
                 pb.add_linear(rat_terms, range, origin)
                     .map_err(map_builder_err)?;
-                user_row_count = user_row_count.saturating_add(1);
             }
             model::PendingConstraint::Indicator {
                 literal,
@@ -60,10 +84,7 @@ pub(crate) fn build_model(builder: model::Model) -> Result<model::BuiltModel, mo
                     return Err(model::BuildError::UnknownVar(literal));
                 }
                 validate_vars(&terms, num_vars)?;
-                let rat_terms: Vec<(column::Id, number::Rational)> = terms
-                    .into_iter()
-                    .map(|(v, c)| (v.to_column(), c.into_number()))
-                    .collect();
+                let rat_terms = to_rat_terms(terms);
                 let range = linear_range_from_rats(lower, upper)?;
                 pb.add_indicator(
                     literal.to_column(),
@@ -74,7 +95,6 @@ pub(crate) fn build_model(builder: model::Model) -> Result<model::BuiltModel, mo
                     origin,
                 )
                 .map_err(map_builder_err)?;
-                user_row_count = user_row_count.saturating_add(1);
             }
             model::PendingConstraint::Cardinality { vars, sense, rhs } => {
                 for &v in &vars {
@@ -85,19 +105,23 @@ pub(crate) fn build_model(builder: model::Model) -> Result<model::BuiltModel, mo
                 let cols: Vec<column::Id> = vars.into_iter().map(model::Var::to_column).collect();
                 pb.add_cardinality(cols, sense.to_core(), rhs, origin)
                     .map_err(map_builder_err)?;
-                user_row_count = user_row_count.saturating_add(1);
             }
         }
+        user_row_count = user_row_count.saturating_add(1);
     }
 
-    let mut senses = Vec::with_capacity(builder.levels.len());
-    for lvl in builder.levels {
+    Ok(user_row_count)
+}
+
+fn add_model_levels(
+    pb: &mut core_builder::Builder,
+    levels: Vec<model::PendingLevel>,
+    num_vars: usize,
+) -> Result<Vec<model::Sense>, model::BuildError> {
+    let mut senses = Vec::with_capacity(levels.len());
+    for lvl in levels {
         validate_vars(&lvl.terms, num_vars)?;
-        let rat_terms: Vec<(column::Id, number::Rational)> = lvl
-            .terms
-            .into_iter()
-            .map(|(v, c)| (v.to_column(), c.into_number()))
-            .collect();
+        let rat_terms = to_rat_terms(lvl.terms);
         let core_rule = lvl
             .rule
             .to_core()
@@ -112,7 +136,15 @@ pub(crate) fn build_model(builder: model::Model) -> Result<model::BuiltModel, mo
         senses.push(lvl.sense);
     }
 
-    for (idx, tie) in builder.ties.into_iter().enumerate() {
+    Ok(senses)
+}
+
+fn add_model_ties(
+    pb: &mut core_builder::Builder,
+    ties: Vec<model::PendingTie>,
+    num_vars: usize,
+) -> Result<(), model::BuildError> {
+    for (idx, tie) in ties.into_iter().enumerate() {
         if tie.var.index() >= num_vars {
             return Err(model::BuildError::UnknownVar(tie.var));
         }
@@ -129,8 +161,15 @@ pub(crate) fn build_model(builder: model::Model) -> Result<model::BuiltModel, mo
         .map_err(map_builder_err)?;
     }
 
-    let mut lazy_callbacks = Vec::with_capacity(builder.lazy.len());
-    for (idx, cb) in builder.lazy.into_iter().enumerate() {
+    Ok(())
+}
+
+fn register_lazy_callbacks(
+    lazy: Vec<std::sync::Arc<dyn crate::lazy::LazyCallback>>,
+    num_vars: usize,
+) -> Result<Vec<model::RegisteredLazy>, model::BuildError> {
+    let mut lazy_callbacks = Vec::with_capacity(lazy.len());
+    for (idx, cb) in lazy.into_iter().enumerate() {
         let mut support_set = BTreeSet::new();
         for &v in cb.support() {
             if v.index() >= num_vars {
@@ -152,15 +191,14 @@ pub(crate) fn build_model(builder: model::Model) -> Result<model::BuiltModel, mo
         lazy_callbacks.push(model::RegisteredLazy { id, callback: cb });
     }
 
-    let base_problem = Arc::new(pb.build().map_err(map_builder_err)?);
+    Ok(lazy_callbacks)
+}
 
-    Ok(model::BuiltModel {
-        problem: base_problem,
-        user_row_count,
-        senses,
-        names,
-        lazy: lazy_callbacks,
-    })
+fn to_rat_terms(terms: Vec<(model::Var, exact::Rational)>) -> Vec<(column::Id, number::Rational)> {
+    terms
+        .into_iter()
+        .map(|(v, c)| (v.to_column(), c.into_number()))
+        .collect()
 }
 
 fn validate_vars(

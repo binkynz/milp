@@ -217,80 +217,17 @@ pub(super) fn evaluate_diff_impl(
 
     let base_counts = super::SummaryCounts::tally(&acc.paired_base);
     let cand_counts = super::SummaryCounts::tally(&acc.paired_cand);
-    let geomean_wall_ratio = if acc.wall_pairs > 0 {
-        (acc.wall_log_sum / (acc.wall_pairs as f64)).exp()
-    } else {
-        1.0
-    };
-    let common_exact_geomean_ratio = if acc.common_exact_count > 0 {
-        (acc.common_exact_log_sum / (acc.common_exact_count as f64)).exp()
-    } else {
-        1.0
-    };
-    let gap = if acc.gap_pairs > 0 {
-        let n = acc.gap_pairs as f64;
-        super::GapComparison {
-            common: acc.gap_pairs,
-            mean_base_gap: acc.base_gap_sum / n,
-            mean_cand_gap: acc.cand_gap_sum / n,
-            geomean_gap_ratio: (acc.gap_log_sum / n).exp(),
-        }
-    } else {
-        super::GapComparison {
-            common: 0,
-            mean_base_gap: 0.0,
-            mean_cand_gap: 0.0,
-            geomean_gap_ratio: 1.0,
-        }
-    };
-
-    let published_dual_gap = if acc.dual_gap_pairs > 0 {
-        let n = acc.dual_gap_pairs as f64;
-        super::DualGapComparison {
-            common: acc.dual_gap_pairs,
-            mean_base_gap: acc.base_dual_gap_sum / n,
-            mean_cand_gap: acc.cand_dual_gap_sum / n,
-            geomean_ratio: (acc.dual_gap_log_sum / n).exp(),
-        }
-    } else {
-        super::DualGapComparison {
-            common: 0,
-            mean_base_gap: 0.0,
-            mean_cand_gap: 0.0,
-            geomean_ratio: 1.0,
-        }
-    };
-
+    let geomean_wall_ratio = exp_mean(acc.wall_log_sum, acc.wall_pairs);
+    let common_exact_geomean_ratio = exp_mean(acc.common_exact_log_sum, acc.common_exact_count);
+    let gap = build_gap_comparison(&acc);
+    let published_dual_gap = build_dual_gap_comparison(&acc);
     let has_multi_perm = acc.saw_perm_suffix || acc.perm_groups.values().any(|g| g.len() > 1);
     let permutation_summary = if has_multi_perm {
         build_permutation_summary(&acc.perm_groups)
     } else {
         Vec::new()
     };
-
-    let anytime = super::AnytimeComparison {
-        base_work: acc.base_work_sum,
-        cand_work: acc.cand_work_sum,
-        geomean_work_ratio: if acc.work_pairs > 0 {
-            (acc.work_log_sum / (acc.work_pairs as f64)).exp()
-        } else {
-            1.0
-        },
-        level_gap_common: acc.level_gap_pairs,
-        level_adjusted_gap_ratio: if acc.level_gap_pairs > 0 {
-            (acc.level_gap_log_sum / (acc.level_gap_pairs as f64)).exp()
-        } else {
-            1.0
-        },
-        cand_mean_root_heur_pct: (acc.cand_root_heur_count > 0)
-            .then(|| acc.cand_root_heur_sum / (acc.cand_root_heur_count as f64)),
-        cand_mean_root_lp_pct: (acc.cand_root_lp_count > 0)
-            .then(|| acc.cand_root_lp_sum / (acc.cand_root_lp_count as f64)),
-        gap_integral: acc.gap_integral.finish(),
-        primal_integral: acc.primal_integral.finish(),
-        tree_estimate: acc.tree_acc.finish(),
-    };
-
+    let anytime = build_anytime_comparison(&acc);
     let budget_overruns = collect_budget_overruns(
         &acc.paired_labels,
         &acc.paired_base,
@@ -343,6 +280,67 @@ pub(super) fn evaluate_diff_impl(
     })
 }
 
+fn exp_mean(log_sum: f64, count: usize) -> f64 {
+    if count > 0 {
+        (log_sum / (count as f64)).exp()
+    } else {
+        1.0
+    }
+}
+
+fn build_gap_comparison(acc: &PairAccumulator<'_>) -> super::GapComparison {
+    if acc.gap_pairs == 0 {
+        return super::GapComparison {
+            common: 0,
+            mean_base_gap: 0.0,
+            mean_cand_gap: 0.0,
+            geomean_gap_ratio: 1.0,
+        };
+    }
+    let n = acc.gap_pairs as f64;
+    super::GapComparison {
+        common: acc.gap_pairs,
+        mean_base_gap: acc.base_gap_sum / n,
+        mean_cand_gap: acc.cand_gap_sum / n,
+        geomean_gap_ratio: (acc.gap_log_sum / n).exp(),
+    }
+}
+
+fn build_dual_gap_comparison(acc: &PairAccumulator<'_>) -> super::DualGapComparison {
+    if acc.dual_gap_pairs == 0 {
+        return super::DualGapComparison {
+            common: 0,
+            mean_base_gap: 0.0,
+            mean_cand_gap: 0.0,
+            geomean_ratio: 1.0,
+        };
+    }
+    let n = acc.dual_gap_pairs as f64;
+    super::DualGapComparison {
+        common: acc.dual_gap_pairs,
+        mean_base_gap: acc.base_dual_gap_sum / n,
+        mean_cand_gap: acc.cand_dual_gap_sum / n,
+        geomean_ratio: (acc.dual_gap_log_sum / n).exp(),
+    }
+}
+
+fn build_anytime_comparison(acc: &PairAccumulator<'_>) -> super::AnytimeComparison {
+    super::AnytimeComparison {
+        base_work: acc.base_work_sum,
+        cand_work: acc.cand_work_sum,
+        geomean_work_ratio: exp_mean(acc.work_log_sum, acc.work_pairs),
+        level_gap_common: acc.level_gap_pairs,
+        level_adjusted_gap_ratio: exp_mean(acc.level_gap_log_sum, acc.level_gap_pairs),
+        cand_mean_root_heur_pct: (acc.cand_root_heur_count > 0)
+            .then(|| acc.cand_root_heur_sum / (acc.cand_root_heur_count as f64)),
+        cand_mean_root_lp_pct: (acc.cand_root_lp_count > 0)
+            .then(|| acc.cand_root_lp_sum / (acc.cand_root_lp_count as f64)),
+        gap_integral: acc.gap_integral.finish(),
+        primal_integral: acc.primal_integral.finish(),
+        tree_estimate: acc.tree_acc.finish(),
+    }
+}
+
 pub(super) fn compute_relative_gap_str(obj_str: &str, bnd_str: &str) -> Option<f64> {
     let obj = parse_row_number(obj_str)?;
     let bnd = parse_row_number(bnd_str)?;
@@ -364,9 +362,13 @@ impl<'a> PairAccumulator<'a> {
             .or_default()
             .push((b, c));
 
-        let b_ms = (b.stats.wall_ms as f64) + 10.0;
-        let c_ms = (c.stats.wall_ms as f64) + 10.0;
-        let ratio_ln = (c_ms / b_ms).ln();
+        self.record_wall_and_bounds(b, c);
+        self.record_anytime(b, c);
+        self.record_rank_change(label, b, c);
+    }
+
+    fn record_wall_and_bounds(&mut self, b: &crate::BenchRow, c: &crate::BenchRow) {
+        let ratio_ln = (((c.stats.wall_ms as f64) + 10.0) / ((b.stats.wall_ms as f64) + 10.0)).ln();
         self.wall_log_sum += ratio_ln;
         self.wall_pairs += 1;
 
@@ -419,7 +421,9 @@ impl<'a> PairAccumulator<'a> {
             self.cand_gap_sum += c_gap;
             self.gap_log_sum += ((c_gap + 0.01) / (b_gap + 0.01)).ln();
         }
+    }
 
+    fn record_anytime(&mut self, b: &crate::BenchRow, c: &crate::BenchRow) {
         self.base_work_sum = self.base_work_sum.saturating_add(u128::from(b.stats.work));
         self.cand_work_sum = self.cand_work_sum.saturating_add(u128::from(c.stats.work));
         let b_work_s = (b.stats.work as f64) + 1000.0;
@@ -444,7 +448,9 @@ impl<'a> PairAccumulator<'a> {
         self.primal_integral
             .record(b.anytime.primal_integral, c.anytime.primal_integral);
         self.tree_acc.record(b, c);
+    }
 
+    fn record_rank_change(&mut self, label: &str, b: &crate::BenchRow, c: &crate::BenchRow) {
         if let Some(flip_msg) = detect_flip(label, b, c) {
             self.flips.push(flip_msg);
         }

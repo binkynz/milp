@@ -157,39 +157,7 @@ fn run_solve(
     observer: Option<&mut dyn outcome::Observer>,
 ) -> Result<outcome::Outcome, outcome::SolveError> {
     let prob_arc = input.built.core_problem();
-    let num_vars = input.built.num_vars();
-
-    let mut scaled_starts: Vec<Vec<number::Rational>> = Vec::with_capacity(input.warm_starts.len());
-    for ws in input.warm_starts {
-        let vals = ws.values();
-        if vals.len() != num_vars {
-            return Err(outcome::SolveError::InvalidWarmStart {
-                expected: num_vars,
-                actual: vals.len(),
-            });
-        }
-        let raw_rats: Vec<number::Rational> = vals
-            .iter()
-            .cloned()
-            .map(crate::exact::Rational::into_number)
-            .collect();
-        let start = match prob_arc.rescale() {
-            Some(rs) => {
-                let mut full = rs.scale_primal(&raw_rats).map_err(|_| {
-                    outcome::SolveError::InvalidWarmStart {
-                        expected: num_vars,
-                        actual: vals.len(),
-                    }
-                })?;
-                if prob_arc.columns().len() > full.len() {
-                    full.resize(prob_arc.columns().len(), number::Rational::from(0_i128));
-                }
-                full
-            }
-            None => raw_rats,
-        };
-        scaled_starts.push(start);
-    }
+    let scaled_starts = scale_warm_starts(prob_arc, input.built.num_vars(), input.warm_starts)?;
 
     let mut external_tokens = Vec::with_capacity(2);
     if let Some(tok) = input.cancel_param {
@@ -214,23 +182,12 @@ fn run_solve(
     let internal_cancel = watchdog.token().clone();
     let fault = Arc::new(Mutex::new(None::<String>));
 
-    let problem_owned = if input.built.lazy_callbacks().is_empty() {
-        None
-    } else {
-        let rescale_arc = prob_arc.rescale().cloned().map(Arc::new);
-        let families = lazy_adapter::build_families(
-            input.built.lazy_callbacks(),
-            rescale_arc,
-            &fault,
-            internal_cancel.clone(),
-        );
-        let with_fam = (**prob_arc).clone().with_families(families).map_err(|_| {
-            outcome::SolveError::InvalidOptions {
-                detail: String::from("lazy callback column validation failed"),
-            }
-        })?;
-        Some(with_fam)
-    };
+    let problem_owned = build_problem_with_lazy(
+        prob_arc,
+        input.built.lazy_callbacks(),
+        &fault,
+        internal_cancel.clone(),
+    )?;
     let prob_ref = problem_owned.as_ref().unwrap_or(prob_arc.as_ref());
 
     if let Some(route) = input.pure_lp {
@@ -257,8 +214,6 @@ fn run_solve(
         req = req.with_ablation(ablation.clone());
     }
 
-    let rescale_opt = prob_ref.rescale();
-    let senses = input.built.senses();
     let level_to_objective: Vec<usize> = prob_ref
         .objectives()
         .levels()
@@ -266,8 +221,8 @@ fn run_solve(
         .collect();
     let mut bridge = ObserverBridge {
         inner: observer,
-        rescale: rescale_opt,
-        senses,
+        rescale: prob_ref.rescale(),
+        senses: input.built.senses(),
         level_to_objective: &level_to_objective,
         translation_error: None,
     };
@@ -282,24 +237,89 @@ fn run_solve(
     {
         return Err(outcome::SolveError::InvalidLazyCut { reason });
     }
-
     if let Some(err) = bridge.translation_error {
         return Err(err);
     }
 
-    let external_cancelled = external_tokens.iter().any(clock::CancelToken::is_cancelled);
-    let timeout_state = if !external_cancelled && deadline.is_some_and(|dl| Instant::now() >= dl) {
-        translate::TimeoutState::Fired
-    } else {
-        translate::TimeoutState::NotFired
-    };
-
+    let timeout_state = current_timeout_state(&external_tokens, deadline);
     translate::translate_outcome(
         input.built,
         &raw_outcome,
         timeout_state,
         input.cert_cap_bytes,
     )
+}
+
+fn scale_warm_starts(
+    prob: &milp_core::problem::Problem,
+    num_vars: usize,
+    warm_starts: &[outcome::WarmStart],
+) -> Result<Vec<Vec<number::Rational>>, outcome::SolveError> {
+    let mut scaled_starts = Vec::with_capacity(warm_starts.len());
+    for ws in warm_starts {
+        let vals = ws.values();
+        if vals.len() != num_vars {
+            return Err(outcome::SolveError::InvalidWarmStart {
+                expected: num_vars,
+                actual: vals.len(),
+            });
+        }
+        let raw_rats: Vec<number::Rational> = vals
+            .iter()
+            .cloned()
+            .map(crate::exact::Rational::into_number)
+            .collect();
+        let start = match prob.rescale() {
+            Some(rs) => {
+                let mut full = rs.scale_primal(&raw_rats).map_err(|_| {
+                    outcome::SolveError::InvalidWarmStart {
+                        expected: num_vars,
+                        actual: vals.len(),
+                    }
+                })?;
+                if prob.columns().len() > full.len() {
+                    full.resize(prob.columns().len(), number::Rational::from(0_i128));
+                }
+                full
+            }
+            None => raw_rats,
+        };
+        scaled_starts.push(start);
+    }
+
+    Ok(scaled_starts)
+}
+
+fn build_problem_with_lazy(
+    prob_arc: &Arc<milp_core::problem::Problem>,
+    lazy_callbacks: &[model::RegisteredLazy],
+    fault: &Arc<Mutex<Option<String>>>,
+    cancel: clock::CancelToken,
+) -> Result<Option<milp_core::problem::Problem>, outcome::SolveError> {
+    if lazy_callbacks.is_empty() {
+        return Ok(None);
+    }
+    let rescale_arc = prob_arc.rescale().cloned().map(Arc::new);
+    let families = lazy_adapter::build_families(lazy_callbacks, rescale_arc, fault, cancel);
+    let with_fam = (**prob_arc).clone().with_families(families).map_err(|_| {
+        outcome::SolveError::InvalidOptions {
+            detail: String::from("lazy callback column validation failed"),
+        }
+    })?;
+
+    Ok(Some(with_fam))
+}
+
+fn current_timeout_state(
+    external_tokens: &[clock::CancelToken],
+    deadline: Option<Instant>,
+) -> translate::TimeoutState {
+    let external_cancelled = external_tokens.iter().any(clock::CancelToken::is_cancelled);
+    if !external_cancelled && deadline.is_some_and(|dl| Instant::now() >= dl) {
+        translate::TimeoutState::Fired
+    } else {
+        translate::TimeoutState::NotFired
+    }
 }
 
 struct ObserverBridge<'obs, 'prob> {

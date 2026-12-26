@@ -5,6 +5,13 @@ pub(super) fn print_diff_summary(
     base_total: usize,
     cand_total: usize,
 ) {
+    print_counts_and_ratios(summary, base_total, cand_total);
+    print_anytime(&summary.anytime);
+    print_permutation_summary(&summary.permutation_summary);
+    print_findings(&summary.findings);
+}
+
+fn print_counts_and_ratios(summary: &super::DiffSummary, base_total: usize, cand_total: usize) {
     println!(
         "paired: {} instances (base={}, cand={})",
         summary.paired, base_total, cand_total
@@ -76,25 +83,26 @@ pub(super) fn print_diff_summary(
             summary.published_dual_gap.mean_cand_gap
         );
     }
-    let root_heur_str = summary
-        .anytime
+}
+
+fn print_anytime(anytime: &super::AnytimeComparison) {
+    let root_heur_str = anytime
         .cand_mean_root_heur_pct
         .map_or_else(|| "-".to_owned(), |v| format!("{v:.2}%"));
-    let root_lp_str = summary
-        .anytime
+    let root_lp_str = anytime
         .cand_mean_root_lp_pct
         .map_or_else(|| "-".to_owned(), |v| format!("{v:.2}%"));
     println!(
         "anytime: geomean_work_ratio={:.4}x level_gap_ratio={:.4}x (n={}) cand_root_heur_pct={} cand_root_lp_pct={}",
-        summary.anytime.geomean_work_ratio,
-        summary.anytime.level_adjusted_gap_ratio,
-        summary.anytime.level_gap_common,
+        anytime.geomean_work_ratio,
+        anytime.level_adjusted_gap_ratio,
+        anytime.level_gap_common,
         root_heur_str,
         root_lp_str,
     );
-    print_integral_line("gap_integral", &summary.anytime.gap_integral);
-    print_integral_line("primal_integral", &summary.anytime.primal_integral);
-    let te = &summary.anytime.tree_estimate;
+    print_integral_line("gap_integral", &anytime.gap_integral);
+    print_integral_line("primal_integral", &anytime.primal_integral);
+    let te = &anytime.tree_estimate;
     if te.progress_common > 0 {
         println!(
             "tree_progress_final: n={} mean_base={:.4} mean_cand={:.4}",
@@ -112,79 +120,63 @@ pub(super) fn print_diff_summary(
             te.error_worse
         );
     }
+}
 
-    if !summary.permutation_summary.is_empty() {
-        let n_inst = summary.permutation_summary.len();
-        let total_rows: usize = summary.permutation_summary.iter().map(|p| p.count).sum();
-        let base_proven: usize = summary
-            .permutation_summary
-            .iter()
-            .map(|p| p.base_proven)
-            .sum();
-        let cand_proven: usize = summary
-            .permutation_summary
-            .iter()
-            .map(|p| p.cand_proven)
-            .sum();
-        println!(
-            "per_instance (multi-perm, instances={n_inst}, rows={total_rows}, proven={base_proven}/{total_rows}->{cand_proven}/{total_rows}):"
-        );
-        for inst in &summary.permutation_summary {
-            let base_gap_str = inst
-                .base_mean_gap
-                .map_or_else(|| "-".to_owned(), |g| format!("{g:.4}"));
-            let cand_gap_str = inst
-                .cand_mean_gap
-                .map_or_else(|| "-".to_owned(), |g| format!("{g:.4}"));
-            println!(
-                "  {}/{}: n={} proven={}/{}->{}/{} inc={}/{}->{}/{} bnd={}/{}->{}/{} mean_wall_ms={:.1}->{:.1} mean_gap={}->{}",
-                inst.suite,
-                inst.instance,
-                inst.count,
-                inst.base_proven,
-                inst.count,
-                inst.cand_proven,
-                inst.count,
-                inst.base_inc,
-                inst.count,
-                inst.cand_inc,
-                inst.count,
-                inst.base_bnd,
-                inst.count,
-                inst.cand_bnd,
-                inst.count,
-                inst.base_mean_wall_ms,
-                inst.cand_mean_wall_ms,
-                base_gap_str,
-                cand_gap_str,
-            );
-        }
+fn print_permutation_summary(permutation_summary: &[super::PermutationInstanceAggregate]) {
+    if permutation_summary.is_empty() {
+        return;
     }
+    let n_inst = permutation_summary.len();
+    let total_rows: usize = permutation_summary.iter().map(|p| p.count).sum();
+    let base_proven: usize = permutation_summary.iter().map(|p| p.base_proven).sum();
+    let cand_proven: usize = permutation_summary.iter().map(|p| p.cand_proven).sum();
+    println!(
+        "per_instance (multi-perm, instances={n_inst}, rows={total_rows}, proven={base_proven}/{total_rows}->{cand_proven}/{total_rows}):"
+    );
+    for inst in permutation_summary {
+        let base_gap_str = inst
+            .base_mean_gap
+            .map_or_else(|| "-".to_owned(), |g| format!("{g:.4}"));
+        let cand_gap_str = inst
+            .cand_mean_gap
+            .map_or_else(|| "-".to_owned(), |g| format!("{g:.4}"));
+        println!(
+            "  {}/{}: n={} proven={}/{}->{}/{} inc={}/{}->{}/{} bnd={}/{}->{}/{} mean_wall_ms={:.1}->{:.1} mean_gap={}->{}",
+            inst.suite,
+            inst.instance,
+            inst.count,
+            inst.base_proven,
+            inst.count,
+            inst.cand_proven,
+            inst.count,
+            inst.base_inc,
+            inst.count,
+            inst.cand_inc,
+            inst.count,
+            inst.base_bnd,
+            inst.count,
+            inst.cand_bnd,
+            inst.count,
+            inst.base_mean_wall_ms,
+            inst.cand_mean_wall_ms,
+            base_gap_str,
+            cand_gap_str,
+        );
+    }
+}
 
-    if !summary.findings.gains.is_empty() {
-        println!("gains ({}):", summary.findings.gains.len());
-        for line in &summary.findings.gains {
-            println!("{line}");
+fn print_findings(findings: &super::DiffFindings) {
+    for (label, lines) in [
+        ("gains", &findings.gains),
+        ("losses", &findings.losses),
+        ("flips", &findings.flips),
+        ("budget_overruns", &findings.budget_overruns),
+    ] {
+        if lines.is_empty() {
+            continue;
         }
-    }
-    if !summary.findings.losses.is_empty() {
-        println!("losses ({}):", summary.findings.losses.len());
-        for line in &summary.findings.losses {
-            println!("{line}");
-        }
-    }
-    if !summary.findings.flips.is_empty() {
-        println!("flips ({}):", summary.findings.flips.len());
-        for line in &summary.findings.flips {
-            println!("{line}");
-        }
-    }
-    if !summary.findings.budget_overruns.is_empty() {
-        println!(
-            "budget_overruns ({}):",
-            summary.findings.budget_overruns.len()
-        );
-        for line in &summary.findings.budget_overruns {
+        println!("{label} ({}):", lines.len());
+        for line in lines {
             println!("{line}");
         }
     }

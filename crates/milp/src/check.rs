@@ -227,89 +227,12 @@ fn check_ray_with_held_levels(
     held_levels: proof::HeldLevels<'_>,
 ) -> Result<(), Violation> {
     let prob = built.core_problem();
-    let num_vars = built.num_vars();
     let lvl = ray.level().to_core();
+    let core_ray = proof::Ray::new(scale_ray_entries(prob, built.num_vars(), ray)?);
 
-    let scaled_entries: Vec<(problem::column::Id, i128)> = match prob.rescale() {
-        Some(rs) => {
-            for &(var, step) in ray.entries() {
-                if var.index() >= num_vars && step != 0 {
-                    return Err(Violation::InvalidRay {
-                        detail: format!(
-                            "ray entry references out-of-range variable index {} (model has {num_vars})",
-                            var.index()
-                        ),
-                    });
-                }
-            }
-            let mut scaled_rats = Vec::with_capacity(num_vars);
-            for slot in 0..num_vars {
-                let var = u32::try_from(slot)
-                    .map(model::Var::from_slot)
-                    .map_err(|_| Violation::InvalidInput {
-                        detail: String::from("column index overflowed u32"),
-                    })?;
-                let step = ray.step(var);
-                let col_scale =
-                    rs.column_scales()
-                        .get(slot)
-                        .ok_or_else(|| Violation::InvalidInput {
-                            detail: String::from("missing column scale during ray check"),
-                        })?;
-                scaled_rats.push((number::Rational::from(step) * col_scale).into_big_rational());
-            }
-            let lcm = milp_exact::rational::Rational::common_denom(scaled_rats.iter());
-            let mut entries = Vec::new();
-            for (slot, rat) in scaled_rats.into_iter().enumerate() {
-                let scaled_big: num_bigint::BigInt =
-                    milp_exact::rational::Rational::scale_to(&rat, &lcm);
-                if !scaled_big.is_zero() {
-                    let s128 = i128::try_from(&scaled_big).map_err(|_| Violation::InvalidRay {
-                        detail: String::from("scaled ray entry overflowed i128"),
-                    })?;
-                    let col = u32::try_from(slot)
-                        .map(problem::column::Id::new)
-                        .map_err(|_| Violation::InvalidInput {
-                            detail: String::from("column index overflowed u32"),
-                        })?;
-                    entries.push((col, s128));
-                }
-            }
-            entries
-        }
-        None => ray
-            .entries()
-            .iter()
-            .filter(|(_, s)| *s != 0)
-            .map(|&(v, s)| (v.to_column(), s))
-            .collect(),
-    };
-
-    let core_ray = proof::Ray::new(scaled_entries);
     if let Some(sol) = base {
         let _ = check_point(built, sol.values(), CheckMode::Integral)?;
-        let raw_rats: Vec<number::Rational> = sol
-            .values()
-            .iter()
-            .cloned()
-            .map(exact::Rational::into_number)
-            .collect();
-        let scaled_base = match prob.rescale() {
-            Some(rs) => {
-                let mut scaled =
-                    rs.scale_primal(&raw_rats)
-                        .map_err(|_| Violation::InvalidInput {
-                            detail: String::from(
-                                "base point failed problem rescaling during ray check",
-                            ),
-                        })?;
-                if prob.columns().len() > scaled.len() {
-                    scaled.resize(prob.columns().len(), number::Rational::zero());
-                }
-                scaled
-            }
-            None => raw_rats,
-        };
+        let scaled_base = scale_base_point(prob, sol.values())?;
         core_ray
             .check_at_rationals_with_held_levels(
                 prob,
@@ -334,6 +257,94 @@ fn check_ray_with_held_levels(
         })?;
 
     Ok(())
+}
+
+fn scale_ray_entries(
+    prob: &problem::Problem,
+    num_vars: usize,
+    ray: &outcome::Ray,
+) -> Result<Vec<(problem::column::Id, i128)>, Violation> {
+    let Some(rs) = prob.rescale() else {
+        return Ok(ray
+            .entries()
+            .iter()
+            .filter(|(_, s)| *s != 0)
+            .map(|&(v, s)| (v.to_column(), s))
+            .collect());
+    };
+
+    for &(var, step) in ray.entries() {
+        if var.index() >= num_vars && step != 0 {
+            return Err(Violation::InvalidRay {
+                detail: format!(
+                    "ray entry references out-of-range variable index {} (model has {num_vars})",
+                    var.index()
+                ),
+            });
+        }
+    }
+
+    let mut scaled_rats = Vec::with_capacity(num_vars);
+    for slot in 0..num_vars {
+        let var = u32::try_from(slot)
+            .map(model::Var::from_slot)
+            .map_err(|_| Violation::InvalidInput {
+                detail: String::from("column index overflowed u32"),
+            })?;
+        let step = ray.step(var);
+        let col_scale = rs
+            .column_scales()
+            .get(slot)
+            .ok_or_else(|| Violation::InvalidInput {
+                detail: String::from("missing column scale during ray check"),
+            })?;
+        scaled_rats.push((number::Rational::from(step) * col_scale).into_big_rational());
+    }
+
+    let lcm = milp_exact::rational::Rational::common_denom(scaled_rats.iter());
+    let mut entries = Vec::new();
+    for (slot, rat) in scaled_rats.into_iter().enumerate() {
+        let scaled_big: num_bigint::BigInt = milp_exact::rational::Rational::scale_to(&rat, &lcm);
+        if scaled_big.is_zero() {
+            continue;
+        }
+        let s128 = i128::try_from(&scaled_big).map_err(|_| Violation::InvalidRay {
+            detail: String::from("scaled ray entry overflowed i128"),
+        })?;
+        let col = u32::try_from(slot)
+            .map(problem::column::Id::new)
+            .map_err(|_| Violation::InvalidInput {
+                detail: String::from("column index overflowed u32"),
+            })?;
+        entries.push((col, s128));
+    }
+
+    Ok(entries)
+}
+
+fn scale_base_point(
+    prob: &problem::Problem,
+    values: &[exact::Rational],
+) -> Result<Vec<number::Rational>, Violation> {
+    let raw_rats: Vec<number::Rational> = values
+        .iter()
+        .cloned()
+        .map(exact::Rational::into_number)
+        .collect();
+    let Some(rs) = prob.rescale() else {
+        return Ok(raw_rats);
+    };
+
+    let mut scaled = rs
+        .scale_primal(&raw_rats)
+        .map_err(|_| Violation::InvalidInput {
+            detail: String::from("base point failed problem rescaling during ray check"),
+        })?;
+    if prob.columns().len() > scaled.len() {
+        scaled.resize(prob.columns().len(), number::Rational::zero());
+    }
+
+    Ok(scaled)
 }
 
 /// Independently verifies every primal claim, objective vector, and recession ray in `out`

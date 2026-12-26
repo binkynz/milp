@@ -15,6 +15,252 @@ pub(super) struct GateInputs<'a> {
 }
 
 pub(super) fn evaluate_gate(gate: super::Gate, inputs: &GateInputs<'_>) -> Vec<String> {
+    let mut gate_failures = Vec::new();
+    if gate != super::Gate::None {
+        for flip in &inputs.acc.flips {
+            gate_failures.push(format!("status/objective flip detected: {}", flip.trim()));
+        }
+    }
+
+    match gate {
+        super::Gate::None => {}
+        super::Gate::Netlib => check_netlib_gate(inputs, &mut gate_failures),
+        super::Gate::Miplib => check_miplib_counts(
+            &mut gate_failures,
+            "miplib gate",
+            inputs.all_cand_wrong,
+            inputs.base_counts,
+            inputs.cand_counts,
+            0,
+        ),
+        super::Gate::MiplibWithIncDrop { max_inc_drop } => check_miplib_counts(
+            &mut gate_failures,
+            "miplib gate",
+            inputs.all_cand_wrong,
+            inputs.base_counts,
+            inputs.cand_counts,
+            max_inc_drop,
+        ),
+        super::Gate::Panel { max_inc_drop } => {
+            check_panel_gate(inputs, max_inc_drop, &mut gate_failures);
+        }
+        super::Gate::LowBudget => check_low_budget_gate(inputs, &mut gate_failures),
+        super::Gate::Dev { max_inc_drop } => {
+            check_dev_gate(inputs, max_inc_drop, &mut gate_failures);
+        }
+    }
+
+    gate_failures
+}
+
+fn check_netlib_gate(inputs: &GateInputs<'_>, gate_failures: &mut Vec<String>) {
+    if inputs.all_cand_wrong > 0 {
+        gate_failures.push(format!(
+            "netlib gate: candidate has {} wrong/error rows",
+            inputs.all_cand_wrong
+        ));
+    }
+    if inputs.cand_counts.exact < inputs.base_counts.exact {
+        gate_failures.push(format!(
+            "netlib gate: exact count regressed {} -> {}",
+            inputs.base_counts.exact, inputs.cand_counts.exact
+        ));
+    }
+    for (b, c) in inputs.acc.paired_base.iter().zip(&inputs.acc.paired_cand) {
+        if b.outcome.verdict == "exact" && c.outcome.verdict != "exact" {
+            gate_failures.push(format!(
+                "netlib gate: {}/{} lost exact verdict ({} -> {})",
+                b.id.suite, b.id.instance, b.outcome.verdict, c.outcome.verdict
+            ));
+        } else if !matches!(b.outcome.verdict.as_str(), "unsolved" | "unrepresentable")
+            && c.outcome.verdict == "unsolved"
+        {
+            gate_failures.push(format!(
+                "netlib gate: {}/{} regressed to unsolved ({} -> {})",
+                b.id.suite, b.id.instance, b.outcome.verdict, c.outcome.verdict
+            ));
+        }
+    }
+}
+
+fn check_panel_gate(inputs: &GateInputs<'_>, max_inc_drop: usize, gate_failures: &mut Vec<String>) {
+    check_miplib_counts(
+        gate_failures,
+        "panel gate",
+        inputs.all_cand_wrong,
+        inputs.base_counts,
+        inputs.cand_counts,
+        max_inc_drop,
+    );
+    let inc_drop = inputs
+        .base_counts
+        .inc
+        .saturating_sub(inputs.cand_counts.inc);
+    if inc_drop > 0 && inc_drop <= max_inc_drop {
+        let proven_increased = inputs.cand_counts.proven > inputs.base_counts.proven;
+        let dual_and_gap_improved = inputs.acc.dual_wl.wins > inputs.acc.dual_wl.losses
+            && inputs.gap.geomean_gap_ratio < 0.99;
+        if !proven_increased && !dual_and_gap_improved {
+            gate_failures.push(format!(
+                "panel gate: incumbent count dropped {} -> {} without compensating improvement (proven {} -> {}, Dual W/L={}/{}, geomean_gap_ratio={:.4}x)",
+                inputs.base_counts.inc,
+                inputs.cand_counts.inc,
+                inputs.base_counts.proven,
+                inputs.cand_counts.proven,
+                inputs.acc.dual_wl.wins,
+                inputs.acc.dual_wl.losses,
+                inputs.gap.geomean_gap_ratio,
+            ));
+        }
+    }
+}
+
+fn check_low_budget_gate(inputs: &GateInputs<'_>, gate_failures: &mut Vec<String>) {
+    let GateInputs {
+        base_counts,
+        cand_counts,
+        anytime,
+        all_cand_wrong,
+        all_cand_timeout,
+        ..
+    } = *inputs;
+    if all_cand_wrong > 0 {
+        gate_failures.push(format!(
+            "low-budget gate: candidate has {all_cand_wrong} wrong/error rows"
+        ));
+    }
+    if all_cand_timeout > 0 {
+        gate_failures.push(format!(
+            "low-budget gate: candidate has {all_cand_timeout} timeout rows"
+        ));
+    }
+    if cand_counts.inc < base_counts.inc {
+        gate_failures.push(format!(
+            "low-budget gate: aggregate has_incumbent dropped {} -> {}",
+            base_counts.inc, cand_counts.inc
+        ));
+    }
+    if cand_counts.levels_done < base_counts.levels_done {
+        gate_failures.push(format!(
+            "low-budget gate: aggregate levels_done dropped {} -> {}",
+            base_counts.levels_done, cand_counts.levels_done
+        ));
+    }
+    if anytime.level_gap_common > 0 && exceeds(anytime.level_adjusted_gap_ratio, 1.01) {
+        gate_failures.push(format!(
+            "low-budget gate: aggregate optimality gap regressed (level_adjusted_gap_ratio={:.4}x > 1.01x)",
+            anytime.level_adjusted_gap_ratio
+        ));
+    }
+    let improved_progress = cand_counts.levels_done > base_counts.levels_done
+        || (anytime.level_gap_common > 0 && anytime.level_adjusted_gap_ratio < 0.99);
+    if exceeds(anytime.geomean_work_ratio, 1.02) && !improved_progress {
+        gate_failures.push(format!(
+            "low-budget gate: aggregate deterministic work regressed (geomean_work_ratio={:.4}x > 1.02x)",
+            anytime.geomean_work_ratio
+        ));
+    }
+}
+
+fn check_dev_gate(
+    inputs: &GateInputs<'_>,
+    max_inc_drop: Option<usize>,
+    gate_failures: &mut Vec<String>,
+) {
+    let GateInputs {
+        base_counts,
+        cand_counts,
+        gap,
+        anytime,
+        all_cand_wrong,
+        ..
+    } = *inputs;
+    if all_cand_wrong > 0 {
+        gate_failures.push(format!(
+            "dev gate: candidate has {all_cand_wrong} wrong/error rows"
+        ));
+    }
+    if cand_counts.bnd < base_counts.bnd {
+        gate_failures.push(format!(
+            "dev gate: bounded count regressed {} -> {}",
+            base_counts.bnd, cand_counts.bnd
+        ));
+    }
+    let proven_drop = base_counts.proven.saturating_sub(cand_counts.proven);
+    if proven_drop > 0 {
+        check_dev_proven_drop(proven_drop, inputs, gate_failures);
+    }
+    let allowed_inc_drop = max_inc_drop.unwrap_or_else(|| (base_counts.inc / 100).max(1));
+    let inc_drop = base_counts.inc.saturating_sub(cand_counts.inc);
+    if inc_drop > allowed_inc_drop {
+        gate_failures.push(format!(
+            "dev gate: incumbent count regressed {} -> {} (drop {inc_drop} > max {allowed_inc_drop})",
+            base_counts.inc, cand_counts.inc
+        ));
+    } else if inc_drop > 0 {
+        check_dev_inc_drop(inputs, gate_failures);
+    }
+    if anytime.gap_integral.common > 0
+        && exceeds(anytime.gap_integral.geomean_ratio, 1.015)
+        && gap.common > 0
+        && exceeds(gap.geomean_gap_ratio, 1.015)
+    {
+        gate_failures.push(format!(
+            "dev gate: aggregate gap regressed (gap_integral={:.4}x > 1.015x and geomean_gap_ratio={:.4}x > 1.015x)",
+            anytime.gap_integral.geomean_ratio, gap.geomean_gap_ratio,
+        ));
+    } else if gap.common > 0 && exceeds(gap.geomean_gap_ratio, 1.05) {
+        gate_failures.push(format!(
+            "dev gate: terminal gap regressed (geomean_gap_ratio={:.4}x > 1.05x, gap_integral={:.4}x)",
+            gap.geomean_gap_ratio, anytime.gap_integral.geomean_ratio,
+        ));
+    }
+    if anytime.gap_integral.common > 0 && !anytime.gap_integral.geomean_ratio.is_finite() {
+        gate_failures.push(format!(
+            "dev gate: aggregate gap_integral ratio is non-finite ({:.4}x)",
+            anytime.gap_integral.geomean_ratio,
+        ));
+    }
+}
+
+fn check_dev_proven_drop(
+    proven_drop: usize,
+    inputs: &GateInputs<'_>,
+    gate_failures: &mut Vec<String>,
+) {
+    let GateInputs {
+        base_counts,
+        cand_counts,
+        gap,
+        anytime,
+        has_multi_perm,
+        ..
+    } = *inputs;
+    let gap_compensated = anytime.gap_integral.common > 0
+        && anytime.gap_integral.geomean_ratio <= 0.99
+        && gap.common > 0
+        && gap.geomean_gap_ratio <= 0.99;
+    let primal_compensated = anytime.primal_integral.common > 0
+        && anytime.primal_integral.geomean_ratio <= 0.99
+        && anytime.gap_integral.common > 0
+        && anytime.gap_integral.geomean_ratio <= 0.995
+        && gap.common > 0
+        && gap.geomean_gap_ratio <= 1.005;
+    let single_multi_perm_compensated =
+        proven_drop == 1 && has_multi_perm && (gap_compensated || primal_compensated);
+    if !single_multi_perm_compensated {
+        gate_failures.push(format!(
+            "dev gate: proven count regressed {} -> {} (multi_perm={has_multi_perm}, gap_integral={:.4}x, primal_integral={:.4}x, geomean_gap_ratio={:.4}x)",
+            base_counts.proven,
+            cand_counts.proven,
+            anytime.gap_integral.geomean_ratio,
+            anytime.primal_integral.geomean_ratio,
+            gap.geomean_gap_ratio,
+        ));
+    }
+}
+
+fn check_dev_inc_drop(inputs: &GateInputs<'_>, gate_failures: &mut Vec<String>) {
     let GateInputs {
         acc,
         base_counts,
@@ -22,230 +268,37 @@ pub(super) fn evaluate_gate(gate: super::Gate, inputs: &GateInputs<'_>) -> Vec<S
         gap,
         published_dual_gap,
         anytime,
-        has_multi_perm,
-        all_cand_wrong,
-        all_cand_timeout,
+        ..
     } = *inputs;
-    let mut gate_failures = Vec::new();
-    for flip in &acc.flips {
-        if gate != super::Gate::None {
-            gate_failures.push(format!("status/objective flip detected: {}", flip.trim()));
-        }
+    let proven_increased = cand_counts.proven > base_counts.proven;
+    let gap_integral_improved =
+        anytime.gap_integral.common > 0 && anytime.gap_integral.geomean_ratio < 0.99;
+    let primal_integral_improved =
+        anytime.primal_integral.common > 0 && anytime.primal_integral.geomean_ratio < 0.99;
+    let dual_and_gap_improved =
+        acc.dual_wl.wins > acc.dual_wl.losses && gap.common > 0 && gap.geomean_gap_ratio < 0.99;
+    let dual_gap_improved =
+        published_dual_gap.common > 0 && published_dual_gap.geomean_ratio < 0.98;
+    if !proven_increased
+        && !gap_integral_improved
+        && !primal_integral_improved
+        && !dual_and_gap_improved
+        && !dual_gap_improved
+    {
+        gate_failures.push(format!(
+            "dev gate: incumbent count dropped {} -> {} without compensating improvement (proven {} -> {}, gap_integral={:.4}x, primal_integral={:.4}x, Dual W/L={}/{}, geomean_gap_ratio={:.4}x, dual_gap_to_opt={:.4}x)",
+            base_counts.inc,
+            cand_counts.inc,
+            base_counts.proven,
+            cand_counts.proven,
+            anytime.gap_integral.geomean_ratio,
+            anytime.primal_integral.geomean_ratio,
+            acc.dual_wl.wins,
+            acc.dual_wl.losses,
+            gap.geomean_gap_ratio,
+            published_dual_gap.geomean_ratio,
+        ));
     }
-
-    match gate {
-        super::Gate::None => {}
-        super::Gate::Netlib => {
-            if all_cand_wrong > 0 {
-                gate_failures.push(format!(
-                    "netlib gate: candidate has {all_cand_wrong} wrong/error rows"
-                ));
-            }
-            if cand_counts.exact < base_counts.exact {
-                gate_failures.push(format!(
-                    "netlib gate: exact count regressed {} -> {}",
-                    base_counts.exact, cand_counts.exact
-                ));
-            }
-            for (b, c) in acc.paired_base.iter().zip(&acc.paired_cand) {
-                if b.outcome.verdict == "exact" && c.outcome.verdict != "exact" {
-                    gate_failures.push(format!(
-                        "netlib gate: {}/{} lost exact verdict ({} -> {})",
-                        b.id.suite, b.id.instance, b.outcome.verdict, c.outcome.verdict
-                    ));
-                } else if !matches!(b.outcome.verdict.as_str(), "unsolved" | "unrepresentable")
-                    && c.outcome.verdict == "unsolved"
-                {
-                    gate_failures.push(format!(
-                        "netlib gate: {}/{} regressed to unsolved ({} -> {})",
-                        b.id.suite, b.id.instance, b.outcome.verdict, c.outcome.verdict
-                    ));
-                }
-            }
-        }
-        super::Gate::Miplib => check_miplib_counts(
-            &mut gate_failures,
-            "miplib gate",
-            all_cand_wrong,
-            base_counts,
-            cand_counts,
-            0,
-        ),
-        super::Gate::MiplibWithIncDrop { max_inc_drop } => check_miplib_counts(
-            &mut gate_failures,
-            "miplib gate",
-            all_cand_wrong,
-            base_counts,
-            cand_counts,
-            max_inc_drop,
-        ),
-        super::Gate::Panel { max_inc_drop } => {
-            check_miplib_counts(
-                &mut gate_failures,
-                "panel gate",
-                all_cand_wrong,
-                base_counts,
-                cand_counts,
-                max_inc_drop,
-            );
-            let inc_drop = base_counts.inc.saturating_sub(cand_counts.inc);
-            if inc_drop > 0 && inc_drop <= max_inc_drop {
-                let proven_increased = cand_counts.proven > base_counts.proven;
-                let dual_and_gap_improved =
-                    acc.dual_wl.wins > acc.dual_wl.losses && gap.geomean_gap_ratio < 0.99;
-                if !proven_increased && !dual_and_gap_improved {
-                    gate_failures.push(format!(
-                        "panel gate: incumbent count dropped {} -> {} without compensating improvement (proven {} -> {}, Dual W/L={}/{}, geomean_gap_ratio={:.4}x)",
-                        base_counts.inc,
-                        cand_counts.inc,
-                        base_counts.proven,
-                        cand_counts.proven,
-                        acc.dual_wl.wins,
-                        acc.dual_wl.losses,
-                        gap.geomean_gap_ratio,
-                    ));
-                }
-            }
-        }
-        super::Gate::LowBudget => {
-            if all_cand_wrong > 0 {
-                gate_failures.push(format!(
-                    "low-budget gate: candidate has {all_cand_wrong} wrong/error rows"
-                ));
-            }
-            if all_cand_timeout > 0 {
-                gate_failures.push(format!(
-                    "low-budget gate: candidate has {all_cand_timeout} timeout rows"
-                ));
-            }
-            if cand_counts.inc < base_counts.inc {
-                gate_failures.push(format!(
-                    "low-budget gate: aggregate has_incumbent dropped {} -> {}",
-                    base_counts.inc, cand_counts.inc
-                ));
-            }
-            if cand_counts.levels_done < base_counts.levels_done {
-                gate_failures.push(format!(
-                    "low-budget gate: aggregate levels_done dropped {} -> {}",
-                    base_counts.levels_done, cand_counts.levels_done
-                ));
-            }
-            if anytime.level_gap_common > 0 && exceeds(anytime.level_adjusted_gap_ratio, 1.01) {
-                gate_failures.push(format!(
-                    "low-budget gate: aggregate optimality gap regressed (level_adjusted_gap_ratio={:.4}x > 1.01x)",
-                    anytime.level_adjusted_gap_ratio
-                ));
-            }
-            let improved_progress = cand_counts.levels_done > base_counts.levels_done
-                || (anytime.level_gap_common > 0 && anytime.level_adjusted_gap_ratio < 0.99);
-            if exceeds(anytime.geomean_work_ratio, 1.02) && !improved_progress {
-                gate_failures.push(format!(
-                    "low-budget gate: aggregate deterministic work regressed (geomean_work_ratio={:.4}x > 1.02x)",
-                    anytime.geomean_work_ratio
-                ));
-            }
-        }
-        super::Gate::Dev { max_inc_drop } => {
-            if all_cand_wrong > 0 {
-                gate_failures.push(format!(
-                    "dev gate: candidate has {all_cand_wrong} wrong/error rows"
-                ));
-            }
-            if cand_counts.bnd < base_counts.bnd {
-                gate_failures.push(format!(
-                    "dev gate: bounded count regressed {} -> {}",
-                    base_counts.bnd, cand_counts.bnd
-                ));
-            }
-            let proven_drop = base_counts.proven.saturating_sub(cand_counts.proven);
-            if proven_drop > 0 {
-                let gap_compensated = anytime.gap_integral.common > 0
-                    && anytime.gap_integral.geomean_ratio <= 0.99
-                    && gap.common > 0
-                    && gap.geomean_gap_ratio <= 0.99;
-                let primal_compensated = anytime.primal_integral.common > 0
-                    && anytime.primal_integral.geomean_ratio <= 0.99
-                    && anytime.gap_integral.common > 0
-                    && anytime.gap_integral.geomean_ratio <= 0.995
-                    && gap.common > 0
-                    && gap.geomean_gap_ratio <= 1.005;
-                let single_multi_perm_compensated =
-                    proven_drop == 1 && has_multi_perm && (gap_compensated || primal_compensated);
-                if !single_multi_perm_compensated {
-                    gate_failures.push(format!(
-                        "dev gate: proven count regressed {} -> {} (multi_perm={has_multi_perm}, gap_integral={:.4}x, primal_integral={:.4}x, geomean_gap_ratio={:.4}x)",
-                        base_counts.proven,
-                        cand_counts.proven,
-                        anytime.gap_integral.geomean_ratio,
-                        anytime.primal_integral.geomean_ratio,
-                        gap.geomean_gap_ratio,
-                    ));
-                }
-            }
-            let allowed_inc_drop = max_inc_drop.unwrap_or_else(|| (base_counts.inc / 100).max(1));
-            let inc_drop = base_counts.inc.saturating_sub(cand_counts.inc);
-            if inc_drop > allowed_inc_drop {
-                gate_failures.push(format!(
-                    "dev gate: incumbent count regressed {} -> {} (drop {inc_drop} > max {allowed_inc_drop})",
-                    base_counts.inc, cand_counts.inc
-                ));
-            } else if inc_drop > 0 {
-                let proven_increased = cand_counts.proven > base_counts.proven;
-                let gap_integral_improved =
-                    anytime.gap_integral.common > 0 && anytime.gap_integral.geomean_ratio < 0.99;
-                let primal_integral_improved = anytime.primal_integral.common > 0
-                    && anytime.primal_integral.geomean_ratio < 0.99;
-                let dual_and_gap_improved = acc.dual_wl.wins > acc.dual_wl.losses
-                    && gap.common > 0
-                    && gap.geomean_gap_ratio < 0.99;
-                let dual_gap_improved =
-                    published_dual_gap.common > 0 && published_dual_gap.geomean_ratio < 0.98;
-                if !proven_increased
-                    && !gap_integral_improved
-                    && !primal_integral_improved
-                    && !dual_and_gap_improved
-                    && !dual_gap_improved
-                {
-                    gate_failures.push(format!(
-                        "dev gate: incumbent count dropped {} -> {} without compensating improvement (proven {} -> {}, gap_integral={:.4}x, primal_integral={:.4}x, Dual W/L={}/{}, geomean_gap_ratio={:.4}x, dual_gap_to_opt={:.4}x)",
-                        base_counts.inc,
-                        cand_counts.inc,
-                        base_counts.proven,
-                        cand_counts.proven,
-                        anytime.gap_integral.geomean_ratio,
-                        anytime.primal_integral.geomean_ratio,
-                        acc.dual_wl.wins,
-                        acc.dual_wl.losses,
-                        gap.geomean_gap_ratio,
-                        published_dual_gap.geomean_ratio,
-                    ));
-                }
-            }
-            if anytime.gap_integral.common > 0
-                && exceeds(anytime.gap_integral.geomean_ratio, 1.015)
-                && gap.common > 0
-                && exceeds(gap.geomean_gap_ratio, 1.015)
-            {
-                gate_failures.push(format!(
-                    "dev gate: aggregate gap regressed (gap_integral={:.4}x > 1.015x and geomean_gap_ratio={:.4}x > 1.015x)",
-                    anytime.gap_integral.geomean_ratio, gap.geomean_gap_ratio,
-                ));
-            } else if gap.common > 0 && exceeds(gap.geomean_gap_ratio, 1.05) {
-                gate_failures.push(format!(
-                    "dev gate: terminal gap regressed (geomean_gap_ratio={:.4}x > 1.05x, gap_integral={:.4}x)",
-                    gap.geomean_gap_ratio, anytime.gap_integral.geomean_ratio,
-                ));
-            }
-            if anytime.gap_integral.common > 0 && !anytime.gap_integral.geomean_ratio.is_finite() {
-                gate_failures.push(format!(
-                    "dev gate: aggregate gap_integral ratio is non-finite ({:.4}x)",
-                    anytime.gap_integral.geomean_ratio,
-                ));
-            }
-        }
-    }
-
-    gate_failures
 }
 
 fn exceeds(ratio: f64, threshold: f64) -> bool {

@@ -642,308 +642,64 @@ impl BenchRow {
     /// 29-column rows).
     pub fn parse_tsv_line(line: &str, line_num: usize) -> Result<Self, BenchError> {
         let all: Vec<&str> = line.split('\t').collect();
-        let (parts, integral_cols, tree_cols, sparsity_cols) = match all.split_at_checked(25) {
-            Some((head, [gap, primal])) => (head, Some((*gap, *primal)), None, None),
-            Some((head, [gap, primal, weight, error])) => {
-                (head, Some((*gap, *primal)), Some((*weight, *error)), None)
-            }
-            Some((head, [gap, primal, weight, error, nnz, max_col_nnz])) => (
-                head,
-                Some((*gap, *primal)),
-                Some((*weight, *error)),
-                Some((*nnz, *max_col_nnz)),
-            ),
-            _ => (all.as_slice(), None, None, None),
-        };
-        let (
-            suite,
-            instance,
-            group,
-            rows,
-            cols,
-            status,
-            verdict,
-            objective,
-            bound,
-            published,
-            check,
-            work,
-            nodes,
-            pivots,
-            wall_ms,
-            detail,
-            extra,
-            trail_cols,
-        ) = match parts {
-            [
-                suite,
-                instance,
-                group,
-                rows,
-                cols,
-                status,
-                verdict,
-                objective,
-                bound,
-                published,
-                check,
-                work,
-                nodes,
-                pivots,
-                wall_ms,
-                detail,
-            ] => (
-                *suite, *instance, *group, *rows, *cols, *status, *verdict, *objective, *bound,
-                *published, *check, *work, *nodes, *pivots, *wall_ms, *detail, None, None,
-            ),
-            [
-                suite,
-                instance,
-                group,
-                rows,
-                cols,
-                status,
-                verdict,
-                objective,
-                bound,
-                published,
-                check,
-                work,
-                nodes,
-                pivots,
-                wall_ms,
-                detail,
-                levels_done,
-                has_incumbent,
-                root_heur_pct,
-                root_lp_pct,
-                rel_gap,
-            ] => (
-                *suite,
-                *instance,
-                *group,
-                *rows,
-                *cols,
-                *status,
-                *verdict,
-                *objective,
-                *bound,
-                *published,
-                *check,
-                *work,
-                *nodes,
-                *pivots,
-                *wall_ms,
-                *detail,
-                Some((
-                    *levels_done,
-                    *has_incumbent,
-                    *root_heur_pct,
-                    *root_lp_pct,
-                    *rel_gap,
-                )),
-                None,
-            ),
-            [
-                suite,
-                instance,
-                group,
-                rows,
-                cols,
-                status,
-                verdict,
-                objective,
-                bound,
-                published,
-                check,
-                work,
-                nodes,
-                pivots,
-                wall_ms,
-                detail,
-                levels_done,
-                has_incumbent,
-                root_heur_pct,
-                root_lp_pct,
-                rel_gap,
-                first_inc_source,
-                first_inc_stage,
-                first_inc_work,
-                final_inc_source,
-            ] => (
-                *suite,
-                *instance,
-                *group,
-                *rows,
-                *cols,
-                *status,
-                *verdict,
-                *objective,
-                *bound,
-                *published,
-                *check,
-                *work,
-                *nodes,
-                *pivots,
-                *wall_ms,
-                *detail,
-                Some((
-                    *levels_done,
-                    *has_incumbent,
-                    *root_heur_pct,
-                    *root_lp_pct,
-                    *rel_gap,
-                )),
-                Some((
-                    *first_inc_source,
-                    *first_inc_stage,
-                    *first_inc_work,
-                    *final_inc_source,
-                )),
-            ),
-            _ => {
-                return Err(BenchError::Ledger(format!(
-                    "line {line_num}: expected 16, 21, 25, 27, 29, or 31 tab-separated fields, found {}",
-                    all.len()
-                )));
-            }
-        };
+        let (parts, tails) = split_tsv_tail(&all);
+        let parsed = parse_tsv_parts(parts, all.len(), line_num)?;
+        let fp = TsvFieldParser { line_num };
 
-        let parse_usize = |s: &str, f: &str| {
-            s.parse::<usize>()
-                .map_err(|_| BenchError::Ledger(format!("line {line_num}: invalid {f} '{s}'")))
-        };
-        let parse_u64 = |s: &str, f: &str| {
-            s.parse::<u64>()
-                .map_err(|_| BenchError::Ledger(format!("line {line_num}: invalid {f} '{s}'")))
-        };
-        let parse_u128 = |s: &str, f: &str| {
-            s.parse::<u128>()
-                .map_err(|_| BenchError::Ledger(format!("line {line_num}: invalid {f} '{s}'")))
-        };
-        let parse_opt_f64 = |s: &str, f: &str| -> Result<Option<f64>, BenchError> {
-            let trimmed = s.trim();
-            if trimmed.is_empty() || trimmed == "-" {
-                return Ok(None);
-            }
-            let val = trimmed
-                .parse::<f64>()
-                .map_err(|_| BenchError::Ledger(format!("line {line_num}: invalid {f} '{s}'")))?;
-            if !val.is_finite() {
-                return Err(BenchError::Ledger(format!(
-                    "line {line_num}: non-finite {f} '{s}'"
-                )));
-            }
-            Ok(Some(val))
-        };
-
-        let parse_label = |s: &str| {
-            let trimmed = s.trim();
-            (!trimmed.is_empty() && trimmed != "-").then(|| trimmed.to_owned())
-        };
-        let incumbent_trail = match trail_cols {
-            Some((src_s, stage_s, work_s, final_s)) => BenchIncumbentTrail {
-                first_inc_source: parse_label(src_s),
-                first_inc_stage: parse_label(stage_s),
-                first_inc_work: match work_s.trim() {
-                    "" | "-" => None,
-                    w => Some(parse_u64(w, "first_inc_work")?),
-                },
-                final_inc_source: parse_label(final_s),
-            },
-            None => BenchIncumbentTrail::default(),
-        };
-
-        let (gap_integral, primal_integral) = match integral_cols {
+        let incumbent_trail = parse_incumbent_trail(parsed.trail_cols, &fp)?;
+        let (gap_integral, primal_integral) = match tails.integral {
             Some((gap_s, primal_s)) => (
-                parse_opt_f64(gap_s, "gap_integral")?,
-                parse_opt_f64(primal_s, "primal_integral")?,
+                fp.opt_f64(gap_s, "gap_integral")?,
+                fp.opt_f64(primal_s, "primal_integral")?,
             ),
             None => (None, None),
         };
-        let (tree_progress_final, tree_estimate_error) = match tree_cols {
+        let (tree_progress_final, tree_estimate_error) = match tails.tree {
             Some((progress_s, error_s)) => (
-                parse_opt_f64(progress_s, "tree_progress_final")?,
-                parse_opt_f64(error_s, "tree_estimate_error")?,
+                fp.opt_f64(progress_s, "tree_progress_final")?,
+                fp.opt_f64(error_s, "tree_estimate_error")?,
             ),
             None => (None, None),
         };
-        let parse_opt_usize = |s: &str, f: &str| -> Result<Option<usize>, BenchError> {
-            let trimmed = s.trim();
-            if trimmed.is_empty() || trimmed == "-" {
-                return Ok(None);
-            }
-            parse_usize(trimmed, f).map(Some)
-        };
-        let (nnz, max_col_nnz) = match sparsity_cols {
+        let (nnz, max_col_nnz) = match tails.sparsity {
             Some((nnz_s, max_col_s)) => (
-                parse_opt_usize(nnz_s, "nnz")?,
-                parse_opt_usize(max_col_s, "max_col_nnz")?,
+                fp.opt_usize(nnz_s, "nnz")?,
+                fp.opt_usize(max_col_s, "max_col_nnz")?,
             ),
             None => (None, None),
         };
-        let anytime = match extra {
-            Some((levels_s, inc_s, heur_s, lp_s, gap_s)) => {
-                let has_incumbent = match inc_s.trim() {
-                    "1" | "true" => true,
-                    "0" | "false" => false,
-                    _ => {
-                        return Err(BenchError::Ledger(format!(
-                            "line {line_num}: invalid has_incumbent '{inc_s}'"
-                        )));
-                    }
-                };
-                BenchAnytime {
-                    levels_done: parse_usize(levels_s, "levels_done")?,
-                    has_incumbent,
-                    root_heur_pct: parse_opt_f64(heur_s, "root_heur_pct")?,
-                    root_lp_pct: parse_opt_f64(lp_s, "root_lp_pct")?,
-                    rel_gap: parse_opt_f64(gap_s, "rel_gap")?,
-                    incumbent_trail,
-                    gap_integral,
-                    primal_integral,
-                    tree_progress_final,
-                    tree_estimate_error,
-                }
-            }
-            None => BenchAnytime {
-                levels_done: usize::from(matches!(status, "optimal" | "infeasible" | "unbounded")),
-                has_incumbent: objective != "-" && !objective.is_empty(),
-                root_heur_pct: None,
-                root_lp_pct: None,
-                rel_gap: diff::compute_relative_gap_str(objective, bound),
-                incumbent_trail,
-                gap_integral,
-                primal_integral,
-                tree_progress_final,
-                tree_estimate_error,
-            },
-        };
+        let anytime = parse_anytime_fields(
+            &parsed,
+            &fp,
+            incumbent_trail,
+            (gap_integral, primal_integral),
+            (tree_progress_final, tree_estimate_error),
+        )?;
 
         Ok(Self {
             id: BenchIdentity {
-                suite: suite.to_owned(),
-                instance: instance.to_owned(),
-                group: group.to_owned(),
-                rows: parse_usize(rows, "rows")?,
-                cols: parse_usize(cols, "cols")?,
+                suite: parsed.suite.to_owned(),
+                instance: parsed.instance.to_owned(),
+                group: parsed.group.to_owned(),
+                rows: fp.usize(parsed.rows, "rows")?,
+                cols: fp.usize(parsed.cols, "cols")?,
                 nnz,
                 max_col_nnz,
             },
             outcome: BenchOutcome {
-                status: status.to_owned(),
-                verdict: verdict.to_owned(),
-                objective: objective.to_owned(),
-                bound: bound.to_owned(),
-                published: published.to_owned(),
-                check: check.to_owned(),
-                detail: detail.to_owned(),
+                status: parsed.status.to_owned(),
+                verdict: parsed.verdict.to_owned(),
+                objective: parsed.objective.to_owned(),
+                bound: parsed.bound.to_owned(),
+                published: parsed.published.to_owned(),
+                check: parsed.check.to_owned(),
+                detail: parsed.detail.to_owned(),
             },
             stats: BenchStats {
-                work: parse_u64(work, "work")?,
-                nodes: parse_u64(nodes, "nodes")?,
-                pivots: parse_u64(pivots, "pivots")?,
-                wall_ms: parse_u128(wall_ms, "wall_ms")?,
+                work: fp.u64(parsed.work, "work")?,
+                nodes: fp.u64(parsed.nodes, "nodes")?,
+                pivots: fp.u64(parsed.pivots, "pivots")?,
+                wall_ms: fp.u128(parsed.wall_ms, "wall_ms")?,
             },
             anytime,
             phases: None,
@@ -955,6 +711,291 @@ impl BenchRow {
     pub fn is_wrong(&self) -> bool {
         matches!(self.outcome.verdict.as_str(), "wrong" | "error")
     }
+}
+
+struct TsvTails<'a> {
+    integral: Option<(&'a str, &'a str)>,
+    tree: Option<(&'a str, &'a str)>,
+    sparsity: Option<(&'a str, &'a str)>,
+}
+
+struct ParsedTsvParts<'a> {
+    suite: &'a str,
+    instance: &'a str,
+    group: &'a str,
+    rows: &'a str,
+    cols: &'a str,
+    status: &'a str,
+    verdict: &'a str,
+    objective: &'a str,
+    bound: &'a str,
+    published: &'a str,
+    check: &'a str,
+    work: &'a str,
+    nodes: &'a str,
+    pivots: &'a str,
+    wall_ms: &'a str,
+    detail: &'a str,
+    extra: Option<(&'a str, &'a str, &'a str, &'a str, &'a str)>,
+    trail_cols: Option<(&'a str, &'a str, &'a str, &'a str)>,
+}
+
+struct TsvFieldParser {
+    line_num: usize,
+}
+
+impl TsvFieldParser {
+    fn usize(&self, s: &str, f: &str) -> Result<usize, BenchError> {
+        s.parse::<usize>()
+            .map_err(|_| BenchError::Ledger(format!("line {}: invalid {f} '{s}'", self.line_num)))
+    }
+
+    fn u64(&self, s: &str, f: &str) -> Result<u64, BenchError> {
+        s.parse::<u64>()
+            .map_err(|_| BenchError::Ledger(format!("line {}: invalid {f} '{s}'", self.line_num)))
+    }
+
+    fn u128(&self, s: &str, f: &str) -> Result<u128, BenchError> {
+        s.parse::<u128>()
+            .map_err(|_| BenchError::Ledger(format!("line {}: invalid {f} '{s}'", self.line_num)))
+    }
+
+    fn opt_usize(&self, s: &str, f: &str) -> Result<Option<usize>, BenchError> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed == "-" {
+            return Ok(None);
+        }
+        self.usize(trimmed, f).map(Some)
+    }
+
+    fn opt_f64(&self, s: &str, f: &str) -> Result<Option<f64>, BenchError> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed == "-" {
+            return Ok(None);
+        }
+        let val = trimmed.parse::<f64>().map_err(|_| {
+            BenchError::Ledger(format!("line {}: invalid {f} '{s}'", self.line_num))
+        })?;
+        if !val.is_finite() {
+            return Err(BenchError::Ledger(format!(
+                "line {}: non-finite {f} '{s}'",
+                self.line_num
+            )));
+        }
+        Ok(Some(val))
+    }
+}
+
+fn split_tsv_tail<'a>(all: &'a [&'a str]) -> (&'a [&'a str], TsvTails<'a>) {
+    match all.split_at_checked(25) {
+        Some((head, [gap, primal])) => (
+            head,
+            TsvTails {
+                integral: Some((*gap, *primal)),
+                tree: None,
+                sparsity: None,
+            },
+        ),
+        Some((head, [gap, primal, weight, error])) => (
+            head,
+            TsvTails {
+                integral: Some((*gap, *primal)),
+                tree: Some((*weight, *error)),
+                sparsity: None,
+            },
+        ),
+        Some((head, [gap, primal, weight, error, nnz, max_col_nnz])) => (
+            head,
+            TsvTails {
+                integral: Some((*gap, *primal)),
+                tree: Some((*weight, *error)),
+                sparsity: Some((*nnz, *max_col_nnz)),
+            },
+        ),
+        _ => (
+            all,
+            TsvTails {
+                integral: None,
+                tree: None,
+                sparsity: None,
+            },
+        ),
+    }
+}
+
+fn parse_tsv_parts<'a>(
+    parts: &[&'a str],
+    total_fields: usize,
+    line_num: usize,
+) -> Result<ParsedTsvParts<'a>, BenchError> {
+    let Some((core, rest)) = parts.split_at_checked(16) else {
+        return Err(BenchError::Ledger(format!(
+            "line {line_num}: expected 16, 21, 25, 27, 29, or 31 tab-separated fields, found {total_fields}"
+        )));
+    };
+    let [
+        suite,
+        instance,
+        group,
+        rows,
+        cols,
+        status,
+        verdict,
+        objective,
+        bound,
+        published,
+        check,
+        work,
+        nodes,
+        pivots,
+        wall_ms,
+        detail,
+    ] = core
+    else {
+        return Err(BenchError::Ledger(format!(
+            "line {line_num}: expected 16, 21, 25, 27, 29, or 31 tab-separated fields, found {total_fields}"
+        )));
+    };
+    let (extra, trail_cols) = match rest {
+        [] => (None, None),
+        [
+            levels_done,
+            has_incumbent,
+            root_heur_pct,
+            root_lp_pct,
+            rel_gap,
+        ] => (
+            Some((
+                *levels_done,
+                *has_incumbent,
+                *root_heur_pct,
+                *root_lp_pct,
+                *rel_gap,
+            )),
+            None,
+        ),
+        [
+            levels_done,
+            has_incumbent,
+            root_heur_pct,
+            root_lp_pct,
+            rel_gap,
+            first_inc_source,
+            first_inc_stage,
+            first_inc_work,
+            final_inc_source,
+        ] => (
+            Some((
+                *levels_done,
+                *has_incumbent,
+                *root_heur_pct,
+                *root_lp_pct,
+                *rel_gap,
+            )),
+            Some((
+                *first_inc_source,
+                *first_inc_stage,
+                *first_inc_work,
+                *final_inc_source,
+            )),
+        ),
+        _ => {
+            return Err(BenchError::Ledger(format!(
+                "line {line_num}: expected 16, 21, 25, 27, 29, or 31 tab-separated fields, found {total_fields}"
+            )));
+        }
+    };
+
+    Ok(ParsedTsvParts {
+        suite,
+        instance,
+        group,
+        rows,
+        cols,
+        status,
+        verdict,
+        objective,
+        bound,
+        published,
+        check,
+        work,
+        nodes,
+        pivots,
+        wall_ms,
+        detail,
+        extra,
+        trail_cols,
+    })
+}
+
+fn parse_incumbent_trail(
+    trail_cols: Option<(&str, &str, &str, &str)>,
+    fp: &TsvFieldParser,
+) -> Result<BenchIncumbentTrail, BenchError> {
+    let Some((src_s, stage_s, work_s, final_s)) = trail_cols else {
+        return Ok(BenchIncumbentTrail::default());
+    };
+    let parse_label = |s: &str| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty() && trimmed != "-").then(|| trimmed.to_owned())
+    };
+    Ok(BenchIncumbentTrail {
+        first_inc_source: parse_label(src_s),
+        first_inc_stage: parse_label(stage_s),
+        first_inc_work: match work_s.trim() {
+            "" | "-" => None,
+            w => Some(fp.u64(w, "first_inc_work")?),
+        },
+        final_inc_source: parse_label(final_s),
+    })
+}
+
+fn parse_anytime_fields(
+    parsed: &ParsedTsvParts<'_>,
+    fp: &TsvFieldParser,
+    incumbent_trail: BenchIncumbentTrail,
+    (gap_integral, primal_integral): (Option<f64>, Option<f64>),
+    (tree_progress_final, tree_estimate_error): (Option<f64>, Option<f64>),
+) -> Result<BenchAnytime, BenchError> {
+    let Some((levels_s, inc_s, heur_s, lp_s, gap_s)) = parsed.extra else {
+        return Ok(BenchAnytime {
+            levels_done: usize::from(matches!(
+                parsed.status,
+                "optimal" | "infeasible" | "unbounded"
+            )),
+            has_incumbent: parsed.objective != "-" && !parsed.objective.is_empty(),
+            root_heur_pct: None,
+            root_lp_pct: None,
+            rel_gap: diff::compute_relative_gap_str(parsed.objective, parsed.bound),
+            incumbent_trail,
+            gap_integral,
+            primal_integral,
+            tree_progress_final,
+            tree_estimate_error,
+        });
+    };
+    let has_incumbent = match inc_s.trim() {
+        "1" | "true" => true,
+        "0" | "false" => false,
+        _ => {
+            return Err(BenchError::Ledger(format!(
+                "line {}: invalid has_incumbent '{inc_s}'",
+                fp.line_num
+            )));
+        }
+    };
+    Ok(BenchAnytime {
+        levels_done: fp.usize(levels_s, "levels_done")?,
+        has_incumbent,
+        root_heur_pct: fp.opt_f64(heur_s, "root_heur_pct")?,
+        root_lp_pct: fp.opt_f64(lp_s, "root_lp_pct")?,
+        rel_gap: fp.opt_f64(gap_s, "rel_gap")?,
+        incumbent_trail,
+        gap_integral,
+        primal_integral,
+        tree_progress_final,
+        tree_estimate_error,
+    })
 }
 
 /// Binary entrypoint called by `src/main.rs`.

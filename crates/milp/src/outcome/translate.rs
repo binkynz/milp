@@ -12,7 +12,7 @@ use milp_exact::number;
 use milp_model::kernel::metrics as mip_metrics;
 use milp_search as mip_search;
 
-use crate::{exact, model, outcome};
+use crate::{certificate, exact, model, outcome};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TimeoutState {
@@ -137,6 +137,15 @@ pub(crate) fn translate_event(
     }
 }
 
+struct TranslatedOutcomeParts {
+    levels: Vec<outcome::LevelOutcome>,
+    stats: outcome::Stats,
+    certificate: Option<certificate::Certificate>,
+    stop_reason: outcome::StopReason,
+    solution: Option<outcome::Solution>,
+    incumbent_objs: Option<Vec<exact::Rational>>,
+}
+
 pub(crate) fn translate_outcome(
     built: &model::BuiltModel,
     raw_outcome: &mip_search::SolveOutcome,
@@ -151,7 +160,6 @@ pub(crate) fn translate_outcome(
         .levels()
         .map(|(_, lvl)| lvl.objective().slot())
         .collect();
-    let num_vars = built.num_vars();
 
     let stats = translate_stats(raw_outcome);
     let levels: Vec<outcome::LevelOutcome> = raw_outcome
@@ -160,35 +168,73 @@ pub(crate) fn translate_outcome(
         .map(|lvl| translate_level_outcome(lvl, senses, rescale, &level_to_objective))
         .collect::<Result<Vec<_>, _>>()?;
     let certificate = cert::build_certificate(raw_outcome, built.num_levels(), cert_cap_bytes);
-
     let stop_reason = map_stop_reason(&raw_outcome.status, timeout);
+    let (solution, incumbent_objs) = translate_incumbent(
+        raw_outcome.incumbent.as_ref(),
+        built.num_vars(),
+        senses,
+        rescale,
+        &level_to_objective,
+    )?;
 
-    let solution = raw_outcome
-        .incumbent
-        .as_ref()
-        .map(|inc| unscale_solution(&inc.point.values, num_vars, rescale))
-        .transpose()?;
-    let incumbent_objs = raw_outcome
-        .incumbent
-        .as_ref()
-        .map(|inc| {
-            inc.rank_objectives
-                .iter()
-                .enumerate()
-                .map(|(idx, val)| unscale_objective(val, idx, senses, rescale, &level_to_objective))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()?;
+    assemble_outcome(
+        raw_outcome,
+        prob,
+        TranslatedOutcomeParts {
+            levels,
+            stats,
+            certificate,
+            stop_reason,
+            solution,
+            incumbent_objs,
+        },
+    )
+}
+
+fn translate_incumbent(
+    incumbent: Option<&mip_search::IncumbentRecord>,
+    num_vars: usize,
+    senses: &[model::Sense],
+    rescale: Option<&scale::Rescale>,
+    level_to_objective: &[usize],
+) -> Result<(Option<outcome::Solution>, Option<Vec<exact::Rational>>), outcome::SolveError> {
+    let Some(inc) = incumbent else {
+        return Ok((None, None));
+    };
+    let solution = unscale_solution(&inc.point.values, num_vars, rescale)?;
+    let objectives = inc
+        .rank_objectives
+        .iter()
+        .enumerate()
+        .map(|(idx, val)| unscale_objective(val, idx, senses, rescale, level_to_objective))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok((Some(solution), Some(objectives)))
+}
+
+fn assemble_outcome(
+    raw_outcome: &mip_search::SolveOutcome,
+    prob: &problem::Problem,
+    parts: TranslatedOutcomeParts,
+) -> Result<outcome::Outcome, outcome::SolveError> {
+    let TranslatedOutcomeParts {
+        levels,
+        stats,
+        certificate,
+        stop_reason,
+        solution,
+        incumbent_objs,
+    } = parts;
+    let first_dual = || levels.first().and_then(|l| l.dual_bound.clone());
+    let ray_ref = raw_outcome.witnesses.infeasibility_ray.as_ref();
 
     match raw_outcome.status {
         mip_search::SolveStatus::Optimal => {
             let sol = solution.ok_or_else(|| outcome::SolveError::InvalidOptions {
                 detail: String::from("optimal solve returned no primal incumbent"),
             })?;
-            let objectives = incumbent_objs.unwrap_or_default();
-
             Ok(outcome::Outcome::Optimal(outcome::Optimal {
-                objectives,
+                objectives: incumbent_objs.unwrap_or_default(),
                 solution: sol,
                 levels,
                 stats,
@@ -200,12 +246,7 @@ pub(crate) fn translate_outcome(
                 .iter()
                 .find(|l| l.status == outcome::LevelStatus::Infeasible)
                 .map(|l| l.level);
-            let ray = translate_ray(
-                raw_outcome.witnesses.infeasibility_ray.as_ref(),
-                prob,
-                level,
-            )?;
-
+            let ray = translate_ray(ray_ref, prob, level)?;
             Ok(outcome::Outcome::Infeasible(outcome::Infeasible {
                 level,
                 ray,
@@ -219,12 +260,7 @@ pub(crate) fn translate_outcome(
                 .iter()
                 .find(|l| l.status == outcome::LevelStatus::Unbounded)
                 .map(|l| l.level);
-            let ray = translate_ray(
-                raw_outcome.witnesses.infeasibility_ray.as_ref(),
-                prob,
-                level,
-            )?;
-
+            let ray = translate_ray(ray_ref, prob, level)?;
             Ok(outcome::Outcome::Unbounded(outcome::Unbounded {
                 level,
                 ray,
@@ -235,13 +271,11 @@ pub(crate) fn translate_outcome(
             }))
         }
         mip_search::SolveStatus::FeasibleStopped { .. } => {
+            let dual_bound = first_dual();
             if let Some(sol) = solution {
-                let objectives = incumbent_objs.unwrap_or_default();
-                let dual_bound = levels.first().and_then(|l| l.dual_bound.clone());
-
                 Ok(outcome::Outcome::Feasible(outcome::Feasible {
                     reason: stop_reason,
-                    objectives,
+                    objectives: incumbent_objs.unwrap_or_default(),
                     dual_bound,
                     solution: sol,
                     levels,
@@ -249,8 +283,6 @@ pub(crate) fn translate_outcome(
                     certificate,
                 }))
             } else {
-                let dual_bound = levels.first().and_then(|l| l.dual_bound.clone());
-
                 Ok(outcome::Outcome::Unknown(outcome::Unknown {
                     reason: stop_reason,
                     dual_bound,
@@ -263,40 +295,20 @@ pub(crate) fn translate_outcome(
         }
         mip_search::SolveStatus::InfeasibleOrUnbounded => {
             let level = levels.last().map(|l| l.level);
-            let dual_bound = levels.first().and_then(|l| l.dual_bound.clone());
-            let ray = translate_ray(
-                raw_outcome.witnesses.infeasibility_ray.as_ref(),
-                prob,
-                level,
-            )?;
-
+            let ray = translate_ray(ray_ref, prob, level)?;
             Ok(outcome::Outcome::Unknown(outcome::Unknown {
                 reason: outcome::StopReason::InfeasibleOrUnbounded,
-                dual_bound,
+                dual_bound: first_dual(),
                 ray,
                 levels,
                 stats,
                 certificate,
             }))
         }
-        mip_search::SolveStatus::UnsettledStopped { .. } => {
-            let dual_bound = levels.first().and_then(|l| l.dual_bound.clone());
-
+        mip_search::SolveStatus::UnsettledStopped { .. } | _ => {
             Ok(outcome::Outcome::Unknown(outcome::Unknown {
                 reason: stop_reason,
-                dual_bound,
-                ray: None,
-                levels,
-                stats,
-                certificate,
-            }))
-        }
-        _ => {
-            let dual_bound = levels.first().and_then(|l| l.dual_bound.clone());
-
-            Ok(outcome::Outcome::Unknown(outcome::Unknown {
-                reason: stop_reason,
-                dual_bound,
+                dual_bound: first_dual(),
                 ray: None,
                 levels,
                 stats,

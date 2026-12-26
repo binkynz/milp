@@ -117,151 +117,9 @@ impl MilpChecker {
             });
         }
 
-        for ((id, col), value) in prob.columns().iter().zip(values) {
-            if let Some(lower) = col.lower().finite() {
-                let lo = num_rational::BigRational::from_integer(num_bigint::BigInt::from(lower));
-                if *value < lo {
-                    return Err(Rejection::Column {
-                        column: format!("c{}", id.slot()),
-                        value: value.to_string(),
-                        reason: format!("below lower bound {lo}"),
-                    });
-                }
-            }
-            if let Some(upper) = col.upper().finite() {
-                let hi = num_rational::BigRational::from_integer(num_bigint::BigInt::from(upper));
-                if *value > hi {
-                    return Err(Rejection::Column {
-                        column: format!("c{}", id.slot()),
-                        value: value.to_string(),
-                        reason: format!("above upper bound {hi}"),
-                    });
-                }
-            }
-            if col.integrality() == core_column::Integrality::Integer && !value.is_integer() {
-                return Err(Rejection::Column {
-                    column: format!("c{}", id.slot()),
-                    value: value.to_string(),
-                    reason: "not whole on an integer column".to_owned(),
-                });
-            }
-        }
-
-        for (id, constraint) in prob.constraints().iter() {
-            match constraint.kind() {
-                core_constraint::ConstraintKind::Linear(row) => {
-                    let activity = eval_linear_terms(
-                        row.terms().iter().map(|&(col, coeff)| (col.slot(), coeff)),
-                        values,
-                    );
-                    check_domain_range(id.slot(), activity, row.range())?;
-                }
-                core_constraint::ConstraintKind::Cardinality(card) => {
-                    let activity = eval_linear_terms(
-                        card.columns().iter().map(|&col| (col.slot(), 1_i64)),
-                        values,
-                    );
-                    check_domain_range(id.slot(), activity, card.range())?;
-                }
-                core_constraint::ConstraintKind::Indicator(ind) => {
-                    let lit_slot = ind.literal().slot();
-                    let lit_val = values.get(lit_slot).ok_or_else(|| Rejection::Column {
-                        column: format!("c{lit_slot}"),
-                        value: "-".to_owned(),
-                        reason: format!(
-                            "indicator literal slot {lit_slot} out of range for {} columns",
-                            values.len()
-                        ),
-                    })?;
-                    let target = num_rational::BigRational::from_integer(num_bigint::BigInt::from(
-                        ind.active_on().value(),
-                    ));
-                    let lit_active = *lit_val == target;
-                    let activity = eval_linear_terms(
-                        ind.terms().iter().map(|&(col, coeff)| (col.slot(), coeff)),
-                        values,
-                    );
-                    let in_range = check_domain_range(id.slot(), activity, ind.range());
-                    if ind.mode().includes_if() && lit_active {
-                        in_range?;
-                    } else if ind.mode().includes_only_if() && in_range.is_ok() && !lit_active {
-                        return Err(Rejection::Row {
-                            row: format!("r{}", id.slot()),
-                            activity: lit_val.to_string(),
-                            reason: "indicator reverse implication violated".to_owned(),
-                        });
-                    }
-                }
-                &_ => {
-                    return Err(Rejection::Certificate {
-                        certificate: format!("constraint r{}", id.slot()),
-                        reason: "unsupported constraint kind".to_owned(),
-                    });
-                }
-            }
-        }
-
-        let levels: Vec<_> = prob.objectives().levels().collect();
-        if claimed_objectives.len() > levels.len() {
-            return Err(Rejection::Certificate {
-                certificate: "objectives".to_owned(),
-                reason: format!(
-                    "{} claimed objectives provided for {} levels",
-                    claimed_objectives.len(),
-                    levels.len()
-                ),
-            });
-        }
-        if proven_bounds.len() > levels.len() {
-            return Err(Rejection::Certificate {
-                certificate: "objectives".to_owned(),
-                reason: format!(
-                    "{} proven bounds provided for {} levels",
-                    proven_bounds.len(),
-                    levels.len()
-                ),
-            });
-        }
-
-        let mut level_values = Vec::with_capacity(levels.len());
-        for (lvl_idx, (_, lvl)) in levels.into_iter().enumerate() {
-            let Some(obj_def) = prob.objectives().objective(lvl.objective()) else {
-                return Err(Rejection::Certificate {
-                    certificate: format!("objective level {lvl_idx}"),
-                    reason: format!("unknown objective id {}", lvl.objective().slot()),
-                });
-            };
-            let obj =
-                eval_linear_terms(
-                    obj_def
-                        .terms()
-                        .iter()
-                        .map(|&(col, coeff)| (col.slot(), coeff)),
-                    values,
-                ) + num_rational::BigRational::from_integer(num_bigint::BigInt::from(lvl.offset()));
-
-            if let Some(claimed) = claimed_objectives.get(lvl_idx)
-                && obj != *claimed
-            {
-                return Err(Rejection::Value {
-                    claimed: claimed.to_string(),
-                    recomputed: obj.to_string(),
-                });
-            }
-            if let Some(Some(bound)) = proven_bounds.get(lvl_idx)
-                && *bound > obj
-            {
-                return Err(Rejection::Duality {
-                    bound: bound.to_string(),
-                    objective: obj.to_string(),
-                    sense: "min",
-                });
-            }
-
-            level_values.push(obj);
-        }
-
-        Ok(level_values)
+        check_problem_columns(prob, values)?;
+        check_problem_constraints(prob, values)?;
+        evaluate_problem_levels(prob, values, claimed_objectives, proven_bounds)
     }
 
     /// Verifies exact feasibility, integrality, objective value, and optional dual bound on a
@@ -390,6 +248,173 @@ impl MilpChecker {
             reason: "Farkas multipliers do not prove empty feasible region".to_owned(),
         })
     }
+}
+
+fn check_problem_columns(
+    prob: &problem::Problem,
+    values: &[num_rational::BigRational],
+) -> Result<(), Rejection> {
+    for ((id, col), value) in prob.columns().iter().zip(values) {
+        if let Some(lower) = col.lower().finite() {
+            let lo = num_rational::BigRational::from_integer(num_bigint::BigInt::from(lower));
+            if *value < lo {
+                return Err(Rejection::Column {
+                    column: format!("c{}", id.slot()),
+                    value: value.to_string(),
+                    reason: format!("below lower bound {lo}"),
+                });
+            }
+        }
+        if let Some(upper) = col.upper().finite() {
+            let hi = num_rational::BigRational::from_integer(num_bigint::BigInt::from(upper));
+            if *value > hi {
+                return Err(Rejection::Column {
+                    column: format!("c{}", id.slot()),
+                    value: value.to_string(),
+                    reason: format!("above upper bound {hi}"),
+                });
+            }
+        }
+        if col.integrality() == core_column::Integrality::Integer && !value.is_integer() {
+            return Err(Rejection::Column {
+                column: format!("c{}", id.slot()),
+                value: value.to_string(),
+                reason: "not whole on an integer column".to_owned(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn check_problem_constraints(
+    prob: &problem::Problem,
+    values: &[num_rational::BigRational],
+) -> Result<(), Rejection> {
+    for (id, constraint) in prob.constraints().iter() {
+        match constraint.kind() {
+            core_constraint::ConstraintKind::Linear(row) => {
+                let activity = eval_linear_terms(
+                    row.terms().iter().map(|&(col, coeff)| (col.slot(), coeff)),
+                    values,
+                );
+                check_domain_range(id.slot(), activity, row.range())?;
+            }
+            core_constraint::ConstraintKind::Cardinality(card) => {
+                let activity = eval_linear_terms(
+                    card.columns().iter().map(|&col| (col.slot(), 1_i64)),
+                    values,
+                );
+                check_domain_range(id.slot(), activity, card.range())?;
+            }
+            core_constraint::ConstraintKind::Indicator(ind) => {
+                let lit_slot = ind.literal().slot();
+                let lit_val = values.get(lit_slot).ok_or_else(|| Rejection::Column {
+                    column: format!("c{lit_slot}"),
+                    value: "-".to_owned(),
+                    reason: format!(
+                        "indicator literal slot {lit_slot} out of range for {} columns",
+                        values.len()
+                    ),
+                })?;
+                let target = num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                    ind.active_on().value(),
+                ));
+                let lit_active = *lit_val == target;
+                let activity = eval_linear_terms(
+                    ind.terms().iter().map(|&(col, coeff)| (col.slot(), coeff)),
+                    values,
+                );
+                let in_range = check_domain_range(id.slot(), activity, ind.range());
+                if ind.mode().includes_if() && lit_active {
+                    in_range?;
+                } else if ind.mode().includes_only_if() && in_range.is_ok() && !lit_active {
+                    return Err(Rejection::Row {
+                        row: format!("r{}", id.slot()),
+                        activity: lit_val.to_string(),
+                        reason: "indicator reverse implication violated".to_owned(),
+                    });
+                }
+            }
+            &_ => {
+                return Err(Rejection::Certificate {
+                    certificate: format!("constraint r{}", id.slot()),
+                    reason: "unsupported constraint kind".to_owned(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn evaluate_problem_levels(
+    prob: &problem::Problem,
+    values: &[num_rational::BigRational],
+    claimed_objectives: &[num_rational::BigRational],
+    proven_bounds: &[Option<num_rational::BigRational>],
+) -> Result<Vec<num_rational::BigRational>, Rejection> {
+    let levels: Vec<_> = prob.objectives().levels().collect();
+    if claimed_objectives.len() > levels.len() {
+        return Err(Rejection::Certificate {
+            certificate: "objectives".to_owned(),
+            reason: format!(
+                "{} claimed objectives provided for {} levels",
+                claimed_objectives.len(),
+                levels.len()
+            ),
+        });
+    }
+    if proven_bounds.len() > levels.len() {
+        return Err(Rejection::Certificate {
+            certificate: "objectives".to_owned(),
+            reason: format!(
+                "{} proven bounds provided for {} levels",
+                proven_bounds.len(),
+                levels.len()
+            ),
+        });
+    }
+
+    let mut level_values = Vec::with_capacity(levels.len());
+    for (lvl_idx, (_, lvl)) in levels.into_iter().enumerate() {
+        let Some(obj_def) = prob.objectives().objective(lvl.objective()) else {
+            return Err(Rejection::Certificate {
+                certificate: format!("objective level {lvl_idx}"),
+                reason: format!("unknown objective id {}", lvl.objective().slot()),
+            });
+        };
+        let obj =
+            eval_linear_terms(
+                obj_def
+                    .terms()
+                    .iter()
+                    .map(|&(col, coeff)| (col.slot(), coeff)),
+                values,
+            ) + num_rational::BigRational::from_integer(num_bigint::BigInt::from(lvl.offset()));
+
+        if let Some(claimed) = claimed_objectives.get(lvl_idx)
+            && obj != *claimed
+        {
+            return Err(Rejection::Value {
+                claimed: claimed.to_string(),
+                recomputed: obj.to_string(),
+            });
+        }
+        if let Some(Some(bound)) = proven_bounds.get(lvl_idx)
+            && *bound > obj
+        {
+            return Err(Rejection::Duality {
+                bound: bound.to_string(),
+                objective: obj.to_string(),
+                sense: "min",
+            });
+        }
+
+        level_values.push(obj);
+    }
+
+    Ok(level_values)
 }
 
 fn check_domain_range(

@@ -107,14 +107,9 @@ pub(crate) fn solve(
     Ok(out)
 }
 
-fn map_solution(
-    num_vars: usize,
-    sol: &lp::LpSolution,
-    timed_out: impl Fn() -> bool,
-) -> Result<outcome::Outcome, outcome::SolveError> {
-    let level = model::LevelId::from_slot(0);
+fn lp_stats(sol: &lp::LpSolution) -> outcome::Stats {
     let work_units = sol.work_units();
-    let stats = outcome::Stats {
+    outcome::Stats {
         lp_solves: 1,
         simplex_pivots: sol.pivots(),
         work_units,
@@ -130,7 +125,17 @@ fn map_solution(
             ..outcome::PhaseWork::default()
         },
         ..outcome::Stats::default()
-    };
+    }
+}
+
+fn map_solution(
+    num_vars: usize,
+    sol: &lp::LpSolution,
+    timed_out: impl Fn() -> bool,
+) -> Result<outcome::Outcome, outcome::SolveError> {
+    let level = model::LevelId::from_slot(0);
+    let work_units = sol.work_units();
+    let stats = lp_stats(sol);
     let level_outcome =
         |status, objective: Option<&exact::Rational>, dual_bound| outcome::LevelOutcome {
             level,

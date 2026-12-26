@@ -17,32 +17,60 @@ pub(super) fn run_instance(
         Some(p) if p > 0 => super::permute_instance(inst, p),
         _ => inst.clone(),
     };
-    let rows = permuted.spec.rows.len();
-    let cols = permuted.spec.cols.len();
-    let (nnz, max_col_nnz) = spec_matrix_sparsity(&permuted.spec);
+    let shape = (permuted.spec.rows.len(), permuted.spec.cols.len());
+    let sparsity = spec_matrix_sparsity(&permuted.spec);
     let total_levels = permuted.spec.levels.len();
 
     let (built, level_ids) = match build_spec_model(&permuted.spec) {
         Ok(res) => res,
-        Err(err) => {
-            return error_row(&permuted, (rows, cols), started, err);
-        }
+        Err(err) => return error_row(&permuted, shape, started, err),
+    };
+    let (opts, work_budget_for_detail) =
+        match build_multilevel_options(&permuted.spec, &level_ids, req) {
+            Ok(pair) => pair,
+            Err(err) => return error_row(&permuted, shape, started, err),
+        };
+
+    let cancel = exec::CancelToken::new();
+    let timed = runner::run_with_timeout(req.timeout, &cancel, || match req.ablation.as_ref() {
+        Some(ablation) => built.solve_with_ablation(&opts, ablation, Some(&cancel), None),
+        None => built.solve_with(&opts, &[], Some(&cancel), None),
+    });
+    let timed_out = timed.outcome == runner::TimeoutOutcome::TimedOut;
+    let out = match timed.value {
+        Ok(out) => out,
+        Err(err) => return error_row(&permuted, shape, started, err.to_string()),
     };
 
+    build_multilevel_row(
+        inst,
+        &built,
+        &out,
+        timed_out,
+        MultilevelRowMeta {
+            shape,
+            sparsity,
+            total_levels,
+            work_budget_for_detail,
+            node_limit: req.node_limit,
+            started,
+        },
+    )
+}
+
+fn build_multilevel_options(
+    spec: &super::SpecModel,
+    level_ids: &[model::LevelId],
+    req: &super::MultilevelRunRequest,
+) -> Result<(options::Options, u64), String> {
     let (limits, work_budget_for_detail) = if let Some(nodes) = req.node_limit {
         let mut limits = req.options.limits;
         limits.work = None;
         limits.nodes = Some(nodes);
         (limits, 0_u64)
     } else {
-        let Ok(work_units) = options::WorkUnits::new(req.work_limit.max(1)) else {
-            return error_row(
-                &permuted,
-                (rows, cols),
-                started,
-                format!("invalid work limit {}", req.work_limit),
-            );
-        };
+        let work_units = options::WorkUnits::new(req.work_limit.max(1))
+            .map_err(|_| format!("invalid work limit {}", req.work_limit))?;
         let mut limits = req.options.limits;
         limits.nodes = None;
         limits.work = Some(work_units);
@@ -51,14 +79,8 @@ pub(super) fn run_instance(
     let execution = if req.threads <= 1 {
         exec::Execution::Inline
     } else {
-        let Ok(wc) = exec::WorkerCount::new(req.threads) else {
-            return error_row(
-                &permuted,
-                (rows, cols),
-                started,
-                format!("invalid thread count {}", req.threads),
-            );
-        };
+        let wc = exec::WorkerCount::new(req.threads)
+            .map_err(|_| format!("invalid thread count {}", req.threads))?;
         exec::Execution::Dedicated(wc)
     };
 
@@ -68,7 +90,7 @@ pub(super) fn run_instance(
         .with_limits(limits)
         .with_execution(execution);
 
-    for (spec_lvl, &lid) in permuted.spec.levels.iter().zip(&level_ids) {
+    for (spec_lvl, &lid) in spec.levels.iter().zip(level_ids) {
         let apply_lvl_work = req.node_limit.is_none() && spec_lvl.work_limit.is_some();
         if apply_lvl_work || spec_lvl.drop_hold_unsettled {
             let mut ov = options::LevelOptions::new();
@@ -85,20 +107,27 @@ pub(super) fn run_instance(
         }
     }
 
-    let cancel = exec::CancelToken::new();
-    let timed = runner::run_with_timeout(req.timeout, &cancel, || match req.ablation.as_ref() {
-        Some(ablation) => built.solve_with_ablation(&opts, ablation, Some(&cancel), None),
-        None => built.solve_with(&opts, &[], Some(&cancel), None),
-    });
-    let timed_out = timed.outcome == runner::TimeoutOutcome::TimedOut;
+    Ok((opts, work_budget_for_detail))
+}
 
-    let out = match timed.value {
-        Ok(out) => out,
-        Err(err) => return error_row(&permuted, (rows, cols), started, err.to_string()),
-    };
+struct MultilevelRowMeta {
+    shape: (usize, usize),
+    sparsity: (usize, usize),
+    total_levels: usize,
+    work_budget_for_detail: u64,
+    node_limit: Option<std::num::NonZeroU64>,
+    started: Instant,
+}
 
-    let status = runner::outcome_status_str(&out, timed_out);
-    let check_err = verify_multilevel_outcome(&built, status, &out, total_levels);
+fn build_multilevel_row(
+    inst: &super::MultilevelInstance,
+    built: &model::BuiltModel,
+    out: &outcome::Outcome,
+    timed_out: bool,
+    meta: MultilevelRowMeta,
+) -> crate::BenchRow {
+    let status = runner::outcome_status_str(out, timed_out);
+    let check_err = verify_multilevel_outcome(built, status, out, meta.total_levels);
     let check_str = match &check_err {
         Some(err) => format!("rejected: {err}"),
         None if out.solution().is_some() => "met".to_owned(),
@@ -127,7 +156,86 @@ pub(super) fn run_instance(
             )
         })
         .count();
-    let (obj, bound) = match status {
+    let (obj, bound) = active_level_obj_and_bound(status, out);
+    let rel_gap = compute_multilevel_rel_gap(status, out, levels_done, meta.total_levels);
+    let stats = out.stats();
+    let clock_work = out
+        .levels()
+        .iter()
+        .map(|l| l.work_units)
+        .fold(0_u64, u64::saturating_add)
+        .max(stats.work_units);
+    let detail = if detail == "-" {
+        let base_detail = runner::stop_detail(
+            out,
+            status,
+            timed_out,
+            clock_work,
+            meta.work_budget_for_detail,
+        );
+        if let Some(nodes) = meta.node_limit
+            && matches!(status, "feasible" | "unknown")
+            && (base_detail == "-" || base_detail == "node_limit")
+        {
+            format!("node_limit:{}", nodes.get())
+        } else {
+            base_detail
+        }
+    } else {
+        detail
+    };
+    let phases = crate::BenchPhases::from_stats(stats);
+    let (root_heur_pct, root_lp_pct) = phases.root_shares_pct(clock_work);
+
+    crate::BenchRow {
+        id: crate::BenchIdentity {
+            suite: "multilevel".to_owned(),
+            instance: inst.name.clone(),
+            group: inst.family.to_owned(),
+            rows: meta.shape.0,
+            cols: meta.shape.1,
+            nnz: Some(meta.sparsity.0),
+            max_col_nnz: Some(meta.sparsity.1),
+        },
+        outcome: crate::BenchOutcome {
+            status: status.to_owned(),
+            verdict,
+            objective: crate::fmt_big_rat(obj.as_ref()),
+            bound: crate::fmt_big_rat(bound.as_ref()),
+            published: "feas".to_owned(),
+            check: check_str,
+            detail,
+        },
+        stats: crate::BenchStats {
+            work: clock_work,
+            nodes: stats.nodes,
+            pivots: stats.simplex_pivots,
+            wall_ms: meta.started.elapsed().as_millis(),
+        },
+        anytime: crate::BenchAnytime {
+            levels_done,
+            has_incumbent: out.solution().is_some(),
+            root_heur_pct,
+            root_lp_pct,
+            rel_gap,
+            incumbent_trail: crate::BenchIncumbentTrail::from_stats(stats),
+            gap_integral: None,
+            primal_integral: None,
+            tree_progress_final: None,
+            tree_estimate_error: None,
+        },
+        phases: Some(phases),
+    }
+}
+
+fn active_level_obj_and_bound(
+    status: &str,
+    out: &outcome::Outcome,
+) -> (
+    Option<num_rational::BigRational>,
+    Option<num_rational::BigRational>,
+) {
+    match status {
         "infeasible" | "unbounded" => (out.objective().map(|r| r.to_big()), None),
         "optimal" | "infeasible-or-unbounded" => (
             out.objective().map(|r| r.to_big()),
@@ -147,70 +255,6 @@ pub(super) fn run_instance(
                 out.dual_bound().map(|r| r.to_big()),
             ),
         },
-    };
-    let rel_gap = compute_multilevel_rel_gap(status, &out, levels_done, total_levels);
-    let stats = out.stats();
-    let clock_work = out
-        .levels()
-        .iter()
-        .map(|l| l.work_units)
-        .fold(0_u64, u64::saturating_add)
-        .max(stats.work_units);
-    let detail = if detail == "-" {
-        let base_detail =
-            runner::stop_detail(&out, status, timed_out, clock_work, work_budget_for_detail);
-        if let Some(nodes) = req.node_limit
-            && matches!(status, "feasible" | "unknown")
-            && (base_detail == "-" || base_detail == "node_limit")
-        {
-            format!("node_limit:{}", nodes.get())
-        } else {
-            base_detail
-        }
-    } else {
-        detail
-    };
-    let phases = crate::BenchPhases::from_stats(stats);
-    let (root_heur_pct, root_lp_pct) = phases.root_shares_pct(clock_work);
-
-    crate::BenchRow {
-        id: crate::BenchIdentity {
-            suite: "multilevel".to_owned(),
-            instance: inst.name.clone(),
-            group: inst.family.to_owned(),
-            rows,
-            cols,
-            nnz: Some(nnz),
-            max_col_nnz: Some(max_col_nnz),
-        },
-        outcome: crate::BenchOutcome {
-            status: status.to_owned(),
-            verdict,
-            objective: crate::fmt_big_rat(obj.as_ref()),
-            bound: crate::fmt_big_rat(bound.as_ref()),
-            published: "feas".to_owned(),
-            check: check_str,
-            detail,
-        },
-        stats: crate::BenchStats {
-            work: clock_work,
-            nodes: stats.nodes,
-            pivots: stats.simplex_pivots,
-            wall_ms: started.elapsed().as_millis(),
-        },
-        anytime: crate::BenchAnytime {
-            levels_done,
-            has_incumbent: out.solution().is_some(),
-            root_heur_pct,
-            root_lp_pct,
-            rel_gap,
-            incumbent_trail: crate::BenchIncumbentTrail::from_stats(stats),
-            gap_integral: None,
-            primal_integral: None,
-            tree_progress_final: None,
-            tree_estimate_error: None,
-        },
-        phases: Some(phases),
     }
 }
 

@@ -198,6 +198,22 @@ pub(crate) fn select_multilevel_instances(
 }
 
 pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchError> {
+    let ctx = validate_run_args(&args)?;
+    let rows = execute_suite(&args, &ctx)?;
+    write_bench_outputs(&args, &rows, ctx.permutations)
+}
+
+struct RunContext {
+    work_limit: u64,
+    node_limit: Option<std::num::NonZeroU64>,
+    workers: usize,
+    permutations: u32,
+    timeout: Option<Duration>,
+    base_options: options::Options,
+    ablation: Option<milp_model::ablation::AblationOverrides>,
+}
+
+fn validate_run_args(args: &crate::RunArgs) -> Result<RunContext, crate::BenchError> {
     let work_limit = crate::resolve_work_limit(&args.exec)?;
     let node_limit = crate::resolve_node_limit(&args.exec)?;
     if node_limit.is_some() && args.target.suite == crate::SuiteKind::Netlib {
@@ -210,7 +226,6 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
             "--settings is not supported with --suite netlib".to_owned(),
         ));
     }
-    let workers = args.exec.workers.max(1);
     if args.exec.threads == 0 {
         return Err(crate::BenchError::InvalidArg(
             "--threads must be at least 1".to_owned(),
@@ -228,7 +243,6 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
             "--permutations must be at least 1".to_owned(),
         ));
     }
-    let permutations = args.exec.permutations;
     let timeout = match args.exec.timeout {
         Some(secs) => {
             if !secs.is_finite() || secs <= 0.0 {
@@ -240,7 +254,6 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
         }
         None => None,
     };
-
     let (base_options, ablation) = match args.exec.settings.as_deref() {
         Some(path) => {
             let settings = crate::load_settings_json(path)?;
@@ -250,151 +263,25 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
         None => (options::Options::default(), None),
     };
 
-    let rows: Vec<crate::BenchRow> = match args.target.suite {
-        crate::SuiteKind::Netlib => {
-            let manifest_path =
-                crate::resolve_manifest_path(args.target.suite, args.target.manifest.as_deref())?;
-            let data_dir = match &args.target.data {
-                Some(dir) => dir.clone(),
-                None => crate::resolve_cache_dir(None)?.join("netlib"),
-            };
-            let filter = parse_filter(args.target.only.as_deref());
-            let entries = manifest::load_netlib(&manifest_path)?;
-            let selected: Vec<manifest::NetlibEntry> = entries
-                .into_iter()
-                .filter(|e| {
-                    filter
-                        .as_ref()
-                        .is_none_or(|f| f.contains(&e.name) || f.contains(&e.group))
-                })
-                .collect();
-            if selected.is_empty() {
-                return Err(crate::BenchError::InvalidArg(
-                    "no Netlib instances matched the filter".to_owned(),
-                ));
-            }
-            let scale = args.exec.scale;
-            let method = args.exec.method;
-            if permutations == 1 {
-                run_parallel(&selected, workers, |entry| {
-                    netlib::run_instance(entry, &data_dir, (scale, method), timeout, None)
-                })
-            } else {
-                let tasks: Vec<(&manifest::NetlibEntry, u32)> = selected
-                    .iter()
-                    .flat_map(|entry| (0..permutations).map(move |perm_idx| (entry, perm_idx)))
-                    .collect();
-                run_parallel(&tasks, workers, |(entry, perm_idx)| {
-                    let mut row = netlib::run_instance(
-                        entry,
-                        &data_dir,
-                        (scale, method),
-                        timeout,
-                        Some(*perm_idx),
-                    );
-                    row.id.instance = format!("{}#p{perm_idx}", entry.name);
-                    row
-                })
-            }
-        }
-        crate::SuiteKind::Miplib => {
-            let manifest_path =
-                crate::resolve_manifest_path(args.target.suite, args.target.manifest.as_deref())?;
-            let data_dir = match &args.target.data {
-                Some(dir) => dir.clone(),
-                None => crate::resolve_cache_dir(None)?.join("miplib"),
-            };
-            let entries = manifest::load_miplib(&manifest_path)?;
-            let selected = select_miplib_entries(entries, args.target.only.as_deref());
-            if selected.is_empty() {
-                return Err(crate::BenchError::InvalidArg(
-                    "no MIPLIB instances matched the filter".to_owned(),
-                ));
-            }
-            let budget = args.exec.budget.max(1);
-            let raw_work_limit = args.exec.raw_work_limit;
-            let threads = args.exec.threads;
-            if permutations == 1 {
-                run_parallel(&selected, workers, |entry| {
-                    let req = miplib::MiplibRunRequest {
-                        data_dir: &data_dir,
-                        budget_multiple: budget,
-                        raw_work_limit,
-                        node_limit,
-                        threads,
-                        options: base_options.clone(),
-                        timeout,
-                        permutation: None,
-                        ablation: ablation.as_ref(),
-                    };
-                    miplib::run_instance(entry, &req)
-                })
-            } else {
-                let tasks: Vec<(&manifest::MiplibEntry, u32)> = selected
-                    .iter()
-                    .flat_map(|entry| (0..permutations).map(move |perm_idx| (entry, perm_idx)))
-                    .collect();
-                run_parallel(&tasks, workers, |(entry, perm_idx)| {
-                    let req = miplib::MiplibRunRequest {
-                        data_dir: &data_dir,
-                        budget_multiple: budget,
-                        raw_work_limit,
-                        node_limit,
-                        threads,
-                        options: base_options.clone(),
-                        timeout,
-                        permutation: Some(*perm_idx),
-                        ablation: ablation.as_ref(),
-                    };
-                    let mut row = miplib::run_instance(entry, &req);
-                    row.id.instance = format!("{}#p{perm_idx}", entry.name);
-                    row
-                })
-            }
-        }
-        crate::SuiteKind::Multilevel => {
-            let entries = multilevel::generate_suite();
-            let selected = select_multilevel_instances(entries, args.target.only.as_deref());
-            if selected.is_empty() {
-                return Err(crate::BenchError::InvalidArg(
-                    "no multilevel instances matched the filter".to_owned(),
-                ));
-            }
-            let threads = args.exec.threads;
-            if permutations == 1 {
-                run_parallel(&selected, workers, |inst| {
-                    let req = multilevel::MultilevelRunRequest {
-                        work_limit,
-                        node_limit,
-                        threads,
-                        options: base_options.clone(),
-                        timeout,
-                        permutation: None,
-                        ablation: ablation.clone(),
-                    };
-                    multilevel::run_instance(inst, &req)
-                })
-            } else {
-                let tasks: Vec<(&multilevel::MultilevelInstance, u32)> = selected
-                    .iter()
-                    .flat_map(|inst| (0..permutations).map(move |perm_idx| (inst, perm_idx)))
-                    .collect();
-                run_parallel(&tasks, workers, |(inst, perm_idx)| {
-                    let req = multilevel::MultilevelRunRequest {
-                        work_limit,
-                        node_limit,
-                        threads,
-                        options: base_options.clone(),
-                        timeout,
-                        permutation: Some(*perm_idx),
-                        ablation: ablation.clone(),
-                    };
-                    let mut row = multilevel::run_instance(inst, &req);
-                    row.id.instance = format!("{}#p{perm_idx}", inst.name);
-                    row
-                })
-            }
-        }
+    Ok(RunContext {
+        work_limit,
+        node_limit,
+        workers: args.exec.workers.max(1),
+        permutations: args.exec.permutations,
+        timeout,
+        base_options,
+        ablation,
+    })
+}
+
+fn execute_suite(
+    args: &crate::RunArgs,
+    ctx: &RunContext,
+) -> Result<Vec<crate::BenchRow>, crate::BenchError> {
+    match args.target.suite {
+        crate::SuiteKind::Netlib => run_netlib_suite(args, ctx),
+        crate::SuiteKind::Miplib => run_miplib_suite(args, ctx),
+        crate::SuiteKind::Multilevel => run_multilevel_suite(args, ctx),
         crate::SuiteKind::Canary => {
             if args.target.manifest.is_some() {
                 return Err(crate::BenchError::InvalidArg(
@@ -405,23 +292,159 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
                 data: args.target.data.as_deref(),
                 netlib_data: args.target.netlib_data.as_deref(),
                 only: args.target.only.as_deref(),
-                work_limit,
+                work_limit: ctx.work_limit,
                 budget_multiple: args.exec.budget.max(1),
                 raw_work_limit: args.exec.raw_work_limit,
-                node_limit,
-                workers,
+                node_limit: ctx.node_limit,
+                workers: ctx.workers,
                 threads: args.exec.threads,
                 scale: args.exec.scale,
                 method: args.exec.method,
-                options: base_options,
-                timeout,
-                permutations,
-                ablation: ablation.as_ref(),
+                options: ctx.base_options.clone(),
+                timeout: ctx.timeout,
+                permutations: ctx.permutations,
+                ablation: ctx.ablation.as_ref(),
             };
-            canary::run_canary(&req)?
+            canary::run_canary(&req)
         }
-    };
+    }
+}
 
+fn run_netlib_suite(
+    args: &crate::RunArgs,
+    ctx: &RunContext,
+) -> Result<Vec<crate::BenchRow>, crate::BenchError> {
+    let manifest_path =
+        crate::resolve_manifest_path(args.target.suite, args.target.manifest.as_deref())?;
+    let data_dir = match &args.target.data {
+        Some(dir) => dir.clone(),
+        None => crate::resolve_cache_dir(None)?.join("netlib"),
+    };
+    let filter = parse_filter(args.target.only.as_deref());
+    let selected: Vec<manifest::NetlibEntry> = manifest::load_netlib(&manifest_path)?
+        .into_iter()
+        .filter(|e| {
+            filter
+                .as_ref()
+                .is_none_or(|f| f.contains(&e.name) || f.contains(&e.group))
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err(crate::BenchError::InvalidArg(
+            "no Netlib instances matched the filter".to_owned(),
+        ));
+    }
+    let scale = args.exec.scale;
+    let method = args.exec.method;
+    Ok(run_with_permutations(
+        &selected,
+        ctx.workers,
+        ctx.permutations,
+        |entry| entry.name.as_str(),
+        |entry, perm| netlib::run_instance(entry, &data_dir, (scale, method), ctx.timeout, perm),
+    ))
+}
+
+fn run_miplib_suite(
+    args: &crate::RunArgs,
+    ctx: &RunContext,
+) -> Result<Vec<crate::BenchRow>, crate::BenchError> {
+    let manifest_path =
+        crate::resolve_manifest_path(args.target.suite, args.target.manifest.as_deref())?;
+    let data_dir = match &args.target.data {
+        Some(dir) => dir.clone(),
+        None => crate::resolve_cache_dir(None)?.join("miplib"),
+    };
+    let entries = manifest::load_miplib(&manifest_path)?;
+    let selected = select_miplib_entries(entries, args.target.only.as_deref());
+    if selected.is_empty() {
+        return Err(crate::BenchError::InvalidArg(
+            "no MIPLIB instances matched the filter".to_owned(),
+        ));
+    }
+    let budget = args.exec.budget.max(1);
+    let raw_work_limit = args.exec.raw_work_limit;
+    let threads = args.exec.threads;
+    Ok(run_with_permutations(
+        &selected,
+        ctx.workers,
+        ctx.permutations,
+        |entry| entry.name.as_str(),
+        |entry, permutation| {
+            let req = miplib::MiplibRunRequest {
+                data_dir: &data_dir,
+                budget_multiple: budget,
+                raw_work_limit,
+                node_limit: ctx.node_limit,
+                threads,
+                options: ctx.base_options.clone(),
+                timeout: ctx.timeout,
+                permutation,
+                ablation: ctx.ablation.as_ref(),
+            };
+            miplib::run_instance(entry, &req)
+        },
+    ))
+}
+
+fn run_multilevel_suite(
+    args: &crate::RunArgs,
+    ctx: &RunContext,
+) -> Result<Vec<crate::BenchRow>, crate::BenchError> {
+    let selected =
+        select_multilevel_instances(multilevel::generate_suite(), args.target.only.as_deref());
+    if selected.is_empty() {
+        return Err(crate::BenchError::InvalidArg(
+            "no multilevel instances matched the filter".to_owned(),
+        ));
+    }
+    let threads = args.exec.threads;
+    Ok(run_with_permutations(
+        &selected,
+        ctx.workers,
+        ctx.permutations,
+        |inst| inst.name.as_str(),
+        |inst, permutation| {
+            let req = multilevel::MultilevelRunRequest {
+                work_limit: ctx.work_limit,
+                node_limit: ctx.node_limit,
+                threads,
+                options: ctx.base_options.clone(),
+                timeout: ctx.timeout,
+                permutation,
+                ablation: ctx.ablation.clone(),
+            };
+            multilevel::run_instance(inst, &req)
+        },
+    ))
+}
+
+fn run_with_permutations<T: Sync>(
+    items: &[T],
+    workers: usize,
+    permutations: u32,
+    name_of: impl Fn(&T) -> &str + Sync,
+    run_one: impl Fn(&T, Option<u32>) -> crate::BenchRow + Sync,
+) -> Vec<crate::BenchRow> {
+    if permutations == 1 {
+        return run_parallel(items, workers, |item| run_one(item, None));
+    }
+    let tasks: Vec<(&T, u32)> = items
+        .iter()
+        .flat_map(|item| (0..permutations).map(move |perm_idx| (item, perm_idx)))
+        .collect();
+    run_parallel(&tasks, workers, |(item, perm_idx)| {
+        let mut row = run_one(item, Some(*perm_idx));
+        row.id.instance = format!("{}#p{perm_idx}", name_of(item));
+        row
+    })
+}
+
+fn write_bench_outputs(
+    args: &crate::RunArgs,
+    rows: &[crate::BenchRow],
+    permutations: u32,
+) -> Result<ExitCode, crate::BenchError> {
     let phase_rows: Vec<phases::PhaseRow> = args
         .phases_out
         .as_ref()
@@ -431,7 +454,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
     let mut tsv_out = String::new();
     tsv_out.push_str(crate::BenchRow::HEADER);
     tsv_out.push('\n');
-    for row in &rows {
+    for row in rows {
         tsv_out.push_str(&row.to_tsv_line());
         tsv_out.push('\n');
     }
@@ -439,12 +462,12 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
     print!("{tsv_out}");
 
     if permutations > 1 {
-        report_permutation_summary(&rows, permutations);
+        report_permutation_summary(rows, permutations);
     }
 
     if let Some(out_path) = &args.out {
         if out_path.extension().and_then(|e| e.to_str()) == Some("json") {
-            let json = serde_json::to_string_pretty(&rows)
+            let json = serde_json::to_string_pretty(rows)
                 .map_err(|e| crate::BenchError::Ledger(e.to_string()))?;
             fs::write(out_path, format!("{json}\n")).map_err(|source| crate::BenchError::Io {
                 path: out_path.display().to_string(),

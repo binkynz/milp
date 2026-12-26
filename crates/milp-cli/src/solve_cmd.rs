@@ -109,25 +109,40 @@ pub fn run(args: crate::SolveArgs) -> Result<ExitCode, crate::CliError> {
         solve_standard_mps(&args, &loaded, &opts, effective_mode, started)?
     };
 
-    let mut sol_file_out = None;
-    if let Some(sol_path) = &args.output.solution {
-        if let Some(assignments) = &summary.verdict.solution {
-            write_solution_file(
-                sol_path,
-                &summary.verdict.status,
-                summary.verdict.objective.as_ref(),
-                assignments,
-            )?;
-            sol_file_out = Some(sol_path.display().to_string());
-        } else {
-            let note = "no feasible solution available to write";
-            summary.artifacts.detail = Some(match summary.artifacts.detail.take() {
-                Some(prev) => format!("{prev}; {note}"),
-                None => note.to_owned(),
-            });
-        }
+    let sol_file_out = write_requested_solution(&args, &mut summary)?;
+    emit_solve_output(&args, summary, sol_file_out)
+}
+
+fn write_requested_solution(
+    args: &crate::SolveArgs,
+    summary: &mut SolveSummary,
+) -> Result<Option<String>, crate::CliError> {
+    let Some(sol_path) = &args.output.solution else {
+        return Ok(None);
+    };
+    if let Some(assignments) = &summary.verdict.solution {
+        write_solution_file(
+            sol_path,
+            &summary.verdict.status,
+            summary.verdict.objective.as_ref(),
+            assignments,
+        )?;
+        return Ok(Some(sol_path.display().to_string()));
     }
 
+    let note = "no feasible solution available to write";
+    summary.artifacts.detail = Some(match summary.artifacts.detail.take() {
+        Some(prev) => format!("{prev}; {note}"),
+        None => note.to_owned(),
+    });
+    Ok(None)
+}
+
+fn emit_solve_output(
+    args: &crate::SolveArgs,
+    summary: SolveSummary,
+    sol_file_out: Option<String>,
+) -> Result<ExitCode, crate::CliError> {
     if args.output.json {
         let doc = serde_json::json!({
             "file": summary.target.file,

@@ -3,21 +3,29 @@
 
 use std::collections::BTreeSet;
 
+struct BapVariant {
+    name: &'static str,
+    blocks: usize,
+    tasks: usize,
+    resources: usize,
+    levels: usize,
+    with_setup: bool,
+    coupled: bool,
+}
+
+struct BapBlocks {
+    x: Vec<Vec<Vec<usize>>>,
+    y: Vec<Vec<usize>>,
+    planted_assign: Vec<Vec<usize>>,
+    w: Vec<Vec<Vec<i64>>>,
+}
+
 pub(super) fn gen_block_assign_part(
     rng: &mut super::SplitMix64,
     variant: usize,
 ) -> super::MultilevelInstance {
-    struct Variant {
-        name: &'static str,
-        blocks: usize,
-        tasks: usize,
-        resources: usize,
-        levels: usize,
-        with_setup: bool,
-        coupled: bool,
-    }
     let cfg = match variant {
-        0 => Variant {
+        0 => BapVariant {
             name: "bap_01_disjoint_4l",
             blocks: 14,
             tasks: 8,
@@ -26,7 +34,7 @@ pub(super) fn gen_block_assign_part(
             with_setup: false,
             coupled: false,
         },
-        1 => Variant {
+        1 => BapVariant {
             name: "bap_02_setup_6l",
             blocks: 16,
             tasks: 9,
@@ -35,7 +43,7 @@ pub(super) fn gen_block_assign_part(
             with_setup: true,
             coupled: false,
         },
-        2 => Variant {
+        2 => BapVariant {
             name: "bap_03_coupled_5l",
             blocks: 24,
             tasks: 10,
@@ -44,7 +52,7 @@ pub(super) fn gen_block_assign_part(
             with_setup: true,
             coupled: true,
         },
-        _ => Variant {
+        _ => BapVariant {
             name: "bap_04_balance_8l",
             blocks: 36,
             tasks: 10,
@@ -56,10 +64,35 @@ pub(super) fn gen_block_assign_part(
     };
 
     let mut spec = super::SpecModel::new();
-    let mut block_x: Vec<Vec<Vec<usize>>> = Vec::with_capacity(cfg.blocks);
-    let mut block_y: Vec<Vec<usize>> = Vec::with_capacity(cfg.blocks);
-    let mut planted_assign: Vec<Vec<usize>> = Vec::with_capacity(cfg.blocks);
-    let mut block_w: Vec<Vec<Vec<i64>>> = Vec::with_capacity(cfg.blocks);
+    let blocks = add_bap_blocks(rng, &mut spec, &cfg);
+    if cfg.coupled {
+        add_bap_coupling_rows(rng, &mut spec, &cfg, &blocks);
+    }
+    add_bap_levels(rng, &mut spec, &cfg, &blocks);
+
+    if let Some(first_block) = blocks.x.first() {
+        for (pos, &cid) in first_block.iter().flatten().take(4).enumerate() {
+            let sign = if pos.is_multiple_of(2) { 1 } else { -1 };
+            spec.ties.push((cid, sign));
+        }
+    }
+
+    super::MultilevelInstance {
+        name: cfg.name.to_owned(),
+        family: "block_assign_part",
+        spec,
+    }
+}
+
+fn add_bap_blocks(
+    rng: &mut super::SplitMix64,
+    spec: &mut super::SpecModel,
+    cfg: &BapVariant,
+) -> BapBlocks {
+    let mut x = Vec::with_capacity(cfg.blocks);
+    let mut y = Vec::with_capacity(cfg.blocks);
+    let mut planted_assign = Vec::with_capacity(cfg.blocks);
+    let mut w = Vec::with_capacity(cfg.blocks);
 
     for _b in 0..cfg.blocks {
         let mut tasks_cols = Vec::with_capacity(cfg.tasks);
@@ -91,11 +124,11 @@ pub(super) fn gen_block_assign_part(
         for j in 0..cfg.resources {
             let mut cap_terms = Vec::with_capacity(cfg.tasks);
             for i in 0..cfg.tasks {
-                if let (Some(c), Some(w)) = (
+                if let (Some(c), Some(wt)) = (
                     tasks_cols.get(i).and_then(|v| v.get(j)).copied(),
                     tasks_w.get(i).and_then(|v| v.get(j)).copied(),
                 ) {
-                    cap_terms.push((c, w));
+                    cap_terms.push((c, wt));
                 }
             }
             let base = used_cap.get(j).copied().unwrap_or(0);
@@ -106,53 +139,74 @@ pub(super) fn gen_block_assign_part(
         let mut setup_cols = Vec::new();
         if cfg.with_setup {
             for j in 0..cfg.resources {
-                let y = spec.push_bin();
-                setup_cols.push(y);
+                let y_col = spec.push_bin();
+                setup_cols.push(y_col);
                 for row_cols in &tasks_cols {
-                    if let Some(&x) = row_cols.get(j) {
-                        spec.push_row(vec![(x, 1), (y, -1)], super::SpecRange::AtMost(0));
+                    if let Some(&x_col) = row_cols.get(j) {
+                        spec.push_row(vec![(x_col, 1), (y_col, -1)], super::SpecRange::AtMost(0));
                     }
                 }
             }
         }
 
-        block_x.push(tasks_cols);
-        block_y.push(setup_cols);
+        x.push(tasks_cols);
+        y.push(setup_cols);
         planted_assign.push(ref_res);
-        block_w.push(tasks_w);
+        w.push(tasks_w);
     }
 
-    if cfg.coupled {
-        for pair in (0..cfg.blocks).collect::<Vec<_>>().chunks(2) {
-            if let [b0, b1] = pair {
-                let mut terms = Vec::new();
-                let mut rhs = 0_i64;
-                for &b in &[b0, b1] {
-                    if let (Some(cols_b), Some(ref_b), Some(w_b)) =
-                        (block_x.get(*b), planted_assign.get(*b), block_w.get(*b))
-                    {
-                        for i in 0..cfg.tasks.min(4) {
-                            let j = i % cfg.resources;
-                            if let Some(&c) = cols_b.get(i).and_then(|v| v.get(j)) {
-                                let wt = w_b.get(i).and_then(|v| v.get(j)).copied().unwrap_or(3);
-                                terms.push((c, wt));
-                                if ref_b.get(i).copied() == Some(j) {
-                                    rhs += wt;
-                                }
-                            }
-                        }
+    BapBlocks {
+        x,
+        y,
+        planted_assign,
+        w,
+    }
+}
+
+fn add_bap_coupling_rows(
+    rng: &mut super::SplitMix64,
+    spec: &mut super::SpecModel,
+    cfg: &BapVariant,
+    blocks: &BapBlocks,
+) {
+    for pair in (0..cfg.blocks).collect::<Vec<_>>().chunks(2) {
+        let [b0, b1] = pair else { continue };
+        let mut terms = Vec::new();
+        let mut rhs = 0_i64;
+        for &b in &[b0, b1] {
+            let (Some(cols_b), Some(ref_b), Some(w_b)) = (
+                blocks.x.get(*b),
+                blocks.planted_assign.get(*b),
+                blocks.w.get(*b),
+            ) else {
+                continue;
+            };
+            for i in 0..cfg.tasks.min(4) {
+                let j = i % cfg.resources;
+                if let Some(&c) = cols_b.get(i).and_then(|v| v.get(j)) {
+                    let wt = w_b.get(i).and_then(|v| v.get(j)).copied().unwrap_or(3);
+                    terms.push((c, wt));
+                    if ref_b.get(i).copied() == Some(j) {
+                        rhs += wt;
                     }
                 }
-                let slack = rng.range_i64(0, 4);
-                spec.push_row(terms, super::SpecRange::AtMost(rhs + slack));
             }
         }
+        let slack = rng.range_i64(0, 4);
+        spec.push_row(terms, super::SpecRange::AtMost(rhs + slack));
     }
+}
 
+fn add_bap_levels(
+    rng: &mut super::SplitMix64,
+    spec: &mut super::SpecModel,
+    cfg: &BapVariant,
+    blocks: &BapBlocks,
+) {
     for lvl_slot in 0..cfg.levels {
         let mut obj_terms = Vec::new();
         for b in 0..cfg.blocks {
-            let Some(cols_b) = block_x.get(b) else {
+            let Some(cols_b) = blocks.x.get(b) else {
                 continue;
             };
             for (i, row_cols) in cols_b.iter().enumerate() {
@@ -171,7 +225,7 @@ pub(super) fn gen_block_assign_part(
                     obj_terms.push((cid, coeff));
                 }
             }
-            if let Some(y_b) = block_y.get(b) {
+            if let Some(y_b) = blocks.y.get(b) {
                 for (j, &yid) in y_b.iter().enumerate() {
                     let w = match lvl_slot {
                         0 => 4,
@@ -191,36 +245,24 @@ pub(super) fn gen_block_assign_part(
             drop_hold_unsettled: false,
         });
     }
+}
 
-    if let Some(first_block) = block_x.first() {
-        for (pos, &cid) in first_block.iter().flatten().take(4).enumerate() {
-            let sign = if pos.is_multiple_of(2) { 1 } else { -1 };
-            spec.ties.push((cid, sign));
-        }
-    }
-
-    super::MultilevelInstance {
-        name: cfg.name.to_owned(),
-        family: "block_assign_part",
-        spec,
-    }
+struct FcmVariant {
+    name: &'static str,
+    sites: usize,
+    customers: usize,
+    degree: usize,
+    capacitated: bool,
+    cont_flow: bool,
+    tol_epigraph: bool,
 }
 
 pub(super) fn gen_fac_cap_minmax(
     rng: &mut super::SplitMix64,
     variant: usize,
 ) -> super::MultilevelInstance {
-    struct Variant {
-        name: &'static str,
-        sites: usize,
-        customers: usize,
-        degree: usize,
-        capacitated: bool,
-        cont_flow: bool,
-        tol_epigraph: bool,
-    }
     let cfg = match variant {
-        0 => Variant {
+        0 => FcmVariant {
             name: "fcm_01_binary_3l",
             sites: 20,
             customers: 110,
@@ -229,7 +271,7 @@ pub(super) fn gen_fac_cap_minmax(
             cont_flow: false,
             tol_epigraph: false,
         },
-        1 => Variant {
+        1 => FcmVariant {
             name: "fcm_02_cap_3l",
             sites: 28,
             customers: 180,
@@ -238,7 +280,7 @@ pub(super) fn gen_fac_cap_minmax(
             cont_flow: true,
             tol_epigraph: false,
         },
-        2 => Variant {
+        2 => FcmVariant {
             name: "fcm_03_epigraph_3l",
             sites: 36,
             customers: 300,
@@ -247,7 +289,7 @@ pub(super) fn gen_fac_cap_minmax(
             cont_flow: false,
             tol_epigraph: true,
         },
-        _ => Variant {
+        _ => FcmVariant {
             name: "fcm_04_large_3l",
             sites: 44,
             customers: 450,
@@ -260,7 +302,6 @@ pub(super) fn gen_fac_cap_minmax(
 
     let mut spec = super::SpecModel::new();
     let open_vars: Vec<usize> = (0..cfg.sites).map(|_| spec.push_bin()).collect();
-
     let k_max = (cfg.sites * 45 / 100).max(3);
     let mut site_perm: Vec<usize> = (0..cfg.sites).collect();
     rng.shuffle(&mut site_perm);
@@ -278,7 +319,50 @@ pub(super) fn gen_fac_cap_minmax(
     } else {
         spec.push_int(0, 10_000)
     };
+    let routing_terms = add_fcm_customer_rows(rng, &mut spec, &cfg, &open_vars, &open_list, z_col);
 
+    let open_cost_terms = open_vars
+        .iter()
+        .map(|&u| (u, rng.range_i64(20, 90)))
+        .collect();
+    spec.push_level(super::SpecLevel {
+        terms: open_cost_terms,
+        hold: super::SpecHold::Exact,
+        work_limit: None,
+        drop_hold_unsettled: false,
+    });
+    spec.push_level(super::SpecLevel {
+        terms: vec![(z_col, 1)],
+        hold: if cfg.tol_epigraph {
+            super::SpecHold::Relative(1, 10)
+        } else {
+            super::SpecHold::Exact
+        },
+        work_limit: None,
+        drop_hold_unsettled: false,
+    });
+    spec.push_level(super::SpecLevel {
+        terms: routing_terms,
+        hold: super::SpecHold::Exact,
+        work_limit: None,
+        drop_hold_unsettled: false,
+    });
+
+    super::MultilevelInstance {
+        name: cfg.name.to_owned(),
+        family: "fac_cap_minmax",
+        spec,
+    }
+}
+
+fn add_fcm_customer_rows(
+    rng: &mut super::SplitMix64,
+    spec: &mut super::SpecModel,
+    cfg: &FcmVariant,
+    open_vars: &[usize],
+    open_list: &[usize],
+    z_col: usize,
+) -> Vec<(usize, i64)> {
     let mut site_demands = vec![0_i64; cfg.sites];
     let mut site_arcs: Vec<Vec<(usize, i64)>> = vec![Vec::new(); cfg.sites];
     let mut routing_terms: Vec<(usize, i64)> = Vec::new();
@@ -345,55 +429,25 @@ pub(super) fn gen_fac_cap_minmax(
         }
     }
 
-    let open_cost_terms = open_vars
-        .iter()
-        .map(|&u| (u, rng.range_i64(20, 90)))
-        .collect();
-    spec.push_level(super::SpecLevel {
-        terms: open_cost_terms,
-        hold: super::SpecHold::Exact,
-        work_limit: None,
-        drop_hold_unsettled: false,
-    });
-    spec.push_level(super::SpecLevel {
-        terms: vec![(z_col, 1)],
-        hold: if cfg.tol_epigraph {
-            super::SpecHold::Relative(1, 10)
-        } else {
-            super::SpecHold::Exact
-        },
-        work_limit: None,
-        drop_hold_unsettled: false,
-    });
-    spec.push_level(super::SpecLevel {
-        terms: routing_terms,
-        hold: super::SpecHold::Exact,
-        work_limit: None,
-        drop_hold_unsettled: false,
-    });
+    routing_terms
+}
 
-    super::MultilevelInstance {
-        name: cfg.name.to_owned(),
-        family: "fac_cap_minmax",
-        spec,
-    }
+struct SbsVariant {
+    name: &'static str,
+    vars: usize,
+    levels: usize,
+    zero_pct: u64,
+    cliques: usize,
+    knapsacks: usize,
+    covers: usize,
 }
 
 pub(super) fn gen_sparse_bundle_setpack(
     rng: &mut super::SplitMix64,
     variant: usize,
 ) -> super::MultilevelInstance {
-    struct Variant {
-        name: &'static str,
-        vars: usize,
-        levels: usize,
-        zero_pct: u64,
-        cliques: usize,
-        knapsacks: usize,
-        covers: usize,
-    }
     let cfg = match variant {
-        0 => Variant {
+        0 => SbsVariant {
             name: "sbs_01_pack_2l",
             vars: 560,
             levels: 2,
@@ -402,7 +456,7 @@ pub(super) fn gen_sparse_bundle_setpack(
             knapsacks: 28,
             covers: 65,
         },
-        1 => Variant {
+        1 => SbsVariant {
             name: "sbs_02_cover_3l",
             vars: 1_100,
             levels: 3,
@@ -411,7 +465,7 @@ pub(super) fn gen_sparse_bundle_setpack(
             knapsacks: 48,
             covers: 130,
         },
-        2 => Variant {
+        2 => SbsVariant {
             name: "sbs_03_bundle_2l",
             vars: 2_000,
             levels: 2,
@@ -420,7 +474,7 @@ pub(super) fn gen_sparse_bundle_setpack(
             knapsacks: 72,
             covers: 220,
         },
-        _ => Variant {
+        _ => SbsVariant {
             name: "sbs_04_dense_3l",
             vars: 3_600,
             levels: 3,
@@ -433,10 +487,24 @@ pub(super) fn gen_sparse_bundle_setpack(
 
     let mut spec = super::SpecModel::new();
     let cols: Vec<usize> = (0..cfg.vars).map(|_| spec.push_bin()).collect();
+    let (planted, ones, zeros) = sample_sbs_planted(rng, cfg.vars);
+    add_sbs_rows(rng, &mut spec, &cfg, &cols, &planted, &ones, &zeros);
+    add_sbs_levels(rng, &mut spec, &cfg, &cols);
 
+    super::MultilevelInstance {
+        name: cfg.name.to_owned(),
+        family: "sparse_bundle_setpack",
+        spec,
+    }
+}
+
+fn sample_sbs_planted(
+    rng: &mut super::SplitMix64,
+    vars: usize,
+) -> (Vec<bool>, Vec<usize>, Vec<usize>) {
     let mut ones = Vec::new();
     let mut zeros = Vec::new();
-    let mut planted = vec![false; cfg.vars];
+    let mut planted = vec![false; vars];
     for (idx, flag) in planted.iter_mut().enumerate() {
         if rng.coin(3, 10) {
             *flag = true;
@@ -452,6 +520,18 @@ pub(super) fn gen_sparse_bundle_setpack(
         ones.push(0);
     }
 
+    (planted, ones, zeros)
+}
+
+fn add_sbs_rows(
+    rng: &mut super::SplitMix64,
+    spec: &mut super::SpecModel,
+    cfg: &SbsVariant,
+    cols: &[usize],
+    planted: &[bool],
+    ones: &[usize],
+    zeros: &[usize],
+) {
     for r in 0..cfg.cliques {
         let sz = rng.range_usize(4, 8);
         let mut chosen = BTreeSet::new();
@@ -518,7 +598,14 @@ pub(super) fn gen_sparse_bundle_setpack(
         }
         spec.push_row(terms, super::SpecRange::AtLeast(rhs_max.clamp(1, 3)));
     }
+}
 
+fn add_sbs_levels(
+    rng: &mut super::SplitMix64,
+    spec: &mut super::SpecModel,
+    cfg: &SbsVariant,
+    cols: &[usize],
+) {
     let mut lvl0_terms = Vec::new();
     for (idx, &cid) in cols.iter().enumerate() {
         if !rng.coin(cfg.zero_pct, 100) || idx < 8 {
@@ -542,7 +629,7 @@ pub(super) fn gen_sparse_bundle_setpack(
 
     for _lvl_slot in 1..cfg.levels {
         let mut terms = Vec::with_capacity(cfg.vars);
-        for &cid in &cols {
+        for &cid in cols {
             let w = rng.range_i64(-15, 15);
             if w != 0 {
                 terms.push((cid, w));
@@ -554,11 +641,5 @@ pub(super) fn gen_sparse_bundle_setpack(
             work_limit: None,
             drop_hold_unsettled: false,
         });
-    }
-
-    super::MultilevelInstance {
-        name: cfg.name.to_owned(),
-        family: "sparse_bundle_setpack",
-        spec,
     }
 }

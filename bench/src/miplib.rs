@@ -198,73 +198,23 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         None => entry.status.clone(),
     };
 
-    let path = match entry.verified_path(req.data_dir) {
-        Ok(p) => p,
-        Err(err) => {
+    let (parsed, raw_model) = match load_miplib_instance(entry, req) {
+        Ok(pair) => pair,
+        Err((shape, detail)) => {
             return error_row(
                 entry,
                 &group,
-                (0, 0),
+                shape,
                 ("refused", "refused"),
                 &published_str,
                 started,
-                err.to_string(),
+                detail,
             );
         }
-    };
-
-    let raw_parsed = match fmt_mps::Mps::read(&path) {
-        Ok(m) => m,
-        Err(err) => {
-            return error_row(
-                entry,
-                &group,
-                (0, 0),
-                ("refused", "refused"),
-                &published_str,
-                started,
-                err.to_string(),
-            );
-        }
-    };
-    let parsed = match req.permutation {
-        Some(perm_idx) if perm_idx > 0 => {
-            let seed =
-                fmt_mps::PermuteSeed::new(perm_idx, fmt_mps::PermuteSeed::hash_name(&entry.name));
-            raw_parsed.permute(seed)
-        }
-        _ => raw_parsed,
     };
     let rows = parsed.rows().len();
     let cols = parsed.columns().len();
     let sense = parsed.sense();
-
-    let mut raw_model = match fmt_mps::to_raw(&parsed) {
-        Ok(m) => m,
-        Err(err) => {
-            return error_row(
-                entry,
-                &group,
-                (rows, cols),
-                ("refused", "refused"),
-                &published_str,
-                started,
-                err.to_string(),
-            );
-        }
-    };
-    if raw_model.objectives.is_empty() {
-        let raw_sense = match sense {
-            fmt_mps::Sense::Minimise => raw::RawSense::Minimize,
-            fmt_mps::Sense::Maximise => raw::RawSense::Maximize,
-        };
-        raw_model.objectives.push(raw::RawObjective::new(
-            "",
-            raw_sense,
-            Vec::new(),
-            decimal::Decimal::integer(0),
-        ));
-    }
 
     let loaded = match mps::load_parsed(parsed) {
         Ok(m) => m,
@@ -289,16 +239,9 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         return row;
     };
 
-    let (limits, work_budget_for_metrics) = if let Some(nodes) = req.node_limit {
-        let mut limits = req.options.limits;
-        limits.work = None;
-        limits.nodes = Some(nodes);
-        (limits, 0_u64)
-    } else {
-        let work_limit = req
-            .raw_work_limit
-            .unwrap_or_else(|| crate::work_unit_budget(req.budget_multiple));
-        let Ok(work_units) = options::WorkUnits::new(work_limit) else {
+    let (opts, work_budget_for_metrics) = match build_miplib_options(req) {
+        Ok(pair) => pair,
+        Err(detail) => {
             return error_row(
                 entry,
                 &group,
@@ -306,68 +249,25 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
                 ("error", "error"),
                 &published_str,
                 started,
-                format!("invalid zero work limit {work_limit}"),
-            );
-        };
-        let mut limits = req.options.limits;
-        limits.nodes = None;
-        limits.work = Some(work_units);
-        (limits, work_limit)
-    };
-    let execution = if req.threads <= 1 {
-        exec::Execution::Inline
-    } else {
-        let Ok(wc) = exec::WorkerCount::new(req.threads) else {
-            return error_row(
-                entry,
-                &group,
-                (rows, cols),
-                ("error", "error"),
-                &published_str,
-                started,
-                format!("invalid thread count {}", req.threads),
-            );
-        };
-        exec::Execution::Dedicated(wc)
-    };
-
-    let opts = req
-        .options
-        .clone()
-        .with_limits(limits)
-        .with_execution(execution);
-
-    let mut recorder = RunRecorder {
-        gap: integral::GapRecorder::new(
-            reference_bound(entry, sense),
-            integral::Horizon::from_budget(work_budget_for_metrics),
-        ),
-        tree: estimate::TreeRecorder::new(),
-        last_event_work: 0,
-    };
-    let cancel = exec::CancelToken::new();
-    let timed = runner::run_with_timeout(req.timeout, &cancel, || match req.ablation {
-        Some(ablation) => {
-            built.solve_with_ablation(&opts, ablation, Some(&cancel), Some(&mut recorder))
-        }
-        None => built.solve_with(&opts, &[], Some(&cancel), Some(&mut recorder)),
-    });
-    let timed_out = timed.outcome == runner::TimeoutOutcome::TimedOut;
-
-    let out = match timed.value {
-        Ok(out) => out,
-        Err(err) => {
-            return error_row(
-                entry,
-                &group,
-                (rows, cols),
-                ("error", "wrong"),
-                &published_str,
-                started,
-                err.to_string(),
+                detail,
             );
         }
     };
+    let (out, timed_out, recorder) =
+        match solve_built_miplib(entry, sense, built, &opts, work_budget_for_metrics, req) {
+            Ok(res) => res,
+            Err(detail) => {
+                return error_row(
+                    entry,
+                    &group,
+                    (rows, cols),
+                    ("error", "wrong"),
+                    &published_str,
+                    started,
+                    detail,
+                );
+            }
+        };
 
     evaluate_miplib_outcome(
         &MiplibEvalContext {
@@ -386,6 +286,107 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         recorder,
         started,
     )
+}
+
+fn solve_built_miplib(
+    entry: &manifest::MiplibEntry,
+    sense: fmt_mps::Sense,
+    built: &milp::model::BuiltModel,
+    opts: &options::Options,
+    work_budget_for_metrics: u64,
+    req: &MiplibRunRequest<'_>,
+) -> Result<(outcome::Outcome, bool, RunRecorder), String> {
+    let mut recorder = RunRecorder {
+        gap: integral::GapRecorder::new(
+            reference_bound(entry, sense),
+            integral::Horizon::from_budget(work_budget_for_metrics),
+        ),
+        tree: estimate::TreeRecorder::new(),
+        last_event_work: 0,
+    };
+    let cancel = exec::CancelToken::new();
+    let timed = runner::run_with_timeout(req.timeout, &cancel, || match req.ablation {
+        Some(ablation) => {
+            built.solve_with_ablation(opts, ablation, Some(&cancel), Some(&mut recorder))
+        }
+        None => built.solve_with(opts, &[], Some(&cancel), Some(&mut recorder)),
+    });
+    let timed_out = timed.outcome == runner::TimeoutOutcome::TimedOut;
+    let out = timed.value.map_err(|e| e.to_string())?;
+    Ok((out, timed_out, recorder))
+}
+
+fn build_miplib_options(req: &MiplibRunRequest<'_>) -> Result<(options::Options, u64), String> {
+    let (limits, work_budget_for_metrics) = resolve_miplib_limits(req)?;
+    let execution = resolve_execution(req.threads)?;
+    let opts = req
+        .options
+        .clone()
+        .with_limits(limits)
+        .with_execution(execution);
+    Ok((opts, work_budget_for_metrics))
+}
+
+fn load_miplib_instance(
+    entry: &manifest::MiplibEntry,
+    req: &MiplibRunRequest<'_>,
+) -> Result<(fmt_mps::Mps, raw::RawModel), ((usize, usize), String)> {
+    let path = entry
+        .verified_path(req.data_dir)
+        .map_err(|e| ((0, 0), e.to_string()))?;
+    let raw_parsed = fmt_mps::Mps::read(&path).map_err(|e| ((0, 0), e.to_string()))?;
+    let parsed = match req.permutation {
+        Some(perm_idx) if perm_idx > 0 => {
+            let seed =
+                fmt_mps::PermuteSeed::new(perm_idx, fmt_mps::PermuteSeed::hash_name(&entry.name));
+            raw_parsed.permute(seed)
+        }
+        _ => raw_parsed,
+    };
+    let shape = (parsed.rows().len(), parsed.columns().len());
+    let sense = parsed.sense();
+    let mut raw_model = fmt_mps::to_raw(&parsed).map_err(|e| (shape, e.to_string()))?;
+    if raw_model.objectives.is_empty() {
+        let raw_sense = match sense {
+            fmt_mps::Sense::Minimise => raw::RawSense::Minimize,
+            fmt_mps::Sense::Maximise => raw::RawSense::Maximize,
+        };
+        raw_model.objectives.push(raw::RawObjective::new(
+            "",
+            raw_sense,
+            Vec::new(),
+            decimal::Decimal::integer(0),
+        ));
+    }
+
+    Ok((parsed, raw_model))
+}
+
+fn resolve_miplib_limits(req: &MiplibRunRequest<'_>) -> Result<(options::Limits, u64), String> {
+    if let Some(nodes) = req.node_limit {
+        let mut limits = req.options.limits;
+        limits.work = None;
+        limits.nodes = Some(nodes);
+        return Ok((limits, 0_u64));
+    }
+    let work_limit = req
+        .raw_work_limit
+        .unwrap_or_else(|| crate::work_unit_budget(req.budget_multiple));
+    let work_units = options::WorkUnits::new(work_limit)
+        .map_err(|_| format!("invalid zero work limit {work_limit}"))?;
+    let mut limits = req.options.limits;
+    limits.nodes = None;
+    limits.work = Some(work_units);
+    Ok((limits, work_limit))
+}
+
+fn resolve_execution(threads: u16) -> Result<exec::Execution, String> {
+    if threads <= 1 {
+        return Ok(exec::Execution::Inline);
+    }
+    let wc =
+        exec::WorkerCount::new(threads).map_err(|_| format!("invalid thread count {threads}"))?;
+    Ok(exec::Execution::Dedicated(wc))
 }
 
 /// Observer feeding both the gap integrals and the tree-estimate accuracy of one run.
@@ -479,75 +480,22 @@ fn evaluate_miplib_outcome(
         .solution()
         .map(|sol| sol.values().iter().map(|r| r.to_big()).collect());
 
-    let (check_str, check_err) = match (check::check_mps(loaded, out), &solution_vals, &objective) {
-        (Err(viol), _, _) => (format!("rejected: {viol}"), Some(viol.to_string())),
-        (Ok(()), Some(primals), Some(claimed_obj)) => {
-            match checker::MilpChecker::check_raw_model(
-                raw_model,
-                primals,
-                Some(claimed_obj),
-                bound.as_ref(),
-            ) {
-                Ok(_) => ("met".to_owned(), None),
-                Err(rej) => (format!("rejected: {rej}"), Some(rej.to_string())),
-            }
-        }
-        (Ok(()), None, Some(_)) => (
-            "missing".to_owned(),
-            Some("objective claimed with no primal solution".to_owned()),
-        ),
-        (Ok(()), _, None) => ("none".to_owned(), None),
-    };
-
-    let (verdict, detail) = if let Some(err) = check_err {
-        ("wrong".to_owned(), err)
-    } else if status == "timeout" {
-        ("timeout".to_owned(), "wall-clock timeout".to_owned())
-    } else if let Some(pub_bound) = entry.published_bound() {
-        match pub_bound.judge(sense, status, objective.as_ref(), bound.as_ref()) {
-            manifest::published::MiplibVerdict::Pass => ("pass".to_owned(), "-".to_owned()),
-            manifest::published::MiplibVerdict::Open => ("open".to_owned(), "-".to_owned()),
-            manifest::published::MiplibVerdict::Refused => ("refused".to_owned(), "-".to_owned()),
-            manifest::published::MiplibVerdict::Wrong(reason) => ("wrong".to_owned(), reason),
-        }
-    } else {
-        (
-            if matches!(status, "optimal" | "infeasible" | "unbounded") {
-                "pass".to_owned()
-            } else {
-                "open".to_owned()
-            },
-            "-".to_owned(),
-        )
-    };
-
-    let levels_done = out
-        .levels()
-        .iter()
-        .filter(|lvl| {
-            matches!(
-                lvl.status,
-                outcome::LevelStatus::Optimal
-                    | outcome::LevelStatus::Infeasible
-                    | outcome::LevelStatus::Unbounded
-            )
-        })
-        .count();
-    let rel_gap = if status == "optimal" {
-        Some(0.0)
-    } else if matches!(
+    let (check_str, check_err) = verify_miplib_solution(
+        loaded,
+        out,
+        raw_model,
+        solution_vals.as_deref(),
+        objective.as_ref(),
+        bound.as_ref(),
+    );
+    let (verdict, detail) = judge_miplib_verdict(
+        entry,
+        sense,
         status,
-        "infeasible" | "unbounded" | "infeasible-or-unbounded"
-    ) {
-        None
-    } else if let (Some(obj), Some(bnd)) = (&objective, &bound) {
-        let diff = (obj - bnd).abs();
-        let one = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1));
-        let denom = obj.abs().max(one);
-        (diff / denom).to_f64().filter(|g| g.is_finite())
-    } else {
-        None
-    };
+        check_err,
+        objective.as_ref(),
+        bound.as_ref(),
+    );
 
     let stats = out.stats();
     let clock_work = out
@@ -556,34 +504,18 @@ fn evaluate_miplib_outcome(
         .map_or(stats.work_units, |lvl| lvl.work_units)
         .max(stats.work_units)
         .max(recorder.last_event_work);
-    let detail = if detail == "-" {
-        let base_detail = runner::stop_detail(out, status, timed_out, clock_work, budget);
-        if let Some(nodes) = node_limit
-            && matches!(status, "feasible" | "unknown")
-            && (base_detail == "-" || base_detail == "node_limit")
-        {
-            format!("node_limit:{}", nodes.get())
-        } else {
-            base_detail
-        }
-    } else {
-        detail
-    };
-    let closure = closure_for_status(status);
-    let tree = recorder.tree.finish(stats.tree.ppm, clock_work);
-    let tree_estimate_error = if closure == integral::Closure::Proven {
-        tree.error
-    } else {
-        None
-    };
-    let integrals = recorder.gap.finish(&integral::Terminal {
-        objective: objective.as_ref(),
-        bound: bound.as_ref(),
-        closure,
-        work_used: clock_work,
-    });
+    let detail = miplib_detail(
+        out, status, timed_out, clock_work, budget, node_limit, detail,
+    );
     let phases = crate::BenchPhases::from_stats(stats);
-    let (root_heur_pct, root_lp_pct) = phases.root_shares_pct(clock_work);
+    let anytime = build_miplib_anytime(
+        status,
+        (objective.as_ref(), bound.as_ref(), solution_vals.is_some()),
+        out,
+        recorder,
+        clock_work,
+        &phases,
+    );
     let (nnz, max_col_nnz) = crate::raw_matrix_sparsity(raw_model);
     crate::BenchRow {
         id: crate::BenchIdentity {
@@ -610,20 +542,168 @@ fn evaluate_miplib_outcome(
             pivots: stats.simplex_pivots,
             wall_ms: started.elapsed().as_millis(),
         },
-        anytime: crate::BenchAnytime {
-            levels_done,
-            has_incumbent: solution_vals.is_some(),
-            root_heur_pct,
-            root_lp_pct,
-            rel_gap,
-            incumbent_trail: crate::BenchIncumbentTrail::from_stats(stats),
-            gap_integral: Some(integrals.gap),
-            primal_integral: integrals.primal,
-            tree_progress_final: tree.progress_final,
-            tree_estimate_error,
-        },
+        anytime,
         phases: Some(phases),
     }
+}
+
+fn build_miplib_anytime(
+    status: &str,
+    (objective, bound, has_incumbent): (
+        Option<&num_rational::BigRational>,
+        Option<&num_rational::BigRational>,
+        bool,
+    ),
+    out: &outcome::Outcome,
+    recorder: RunRecorder,
+    clock_work: u64,
+    phases: &crate::BenchPhases,
+) -> crate::BenchAnytime {
+    let levels_done = out
+        .levels()
+        .iter()
+        .filter(|lvl| {
+            matches!(
+                lvl.status,
+                outcome::LevelStatus::Optimal
+                    | outcome::LevelStatus::Infeasible
+                    | outcome::LevelStatus::Unbounded
+            )
+        })
+        .count();
+    let rel_gap = compute_miplib_rel_gap(status, objective, bound);
+    let stats = out.stats();
+    let closure = closure_for_status(status);
+    let tree = recorder.tree.finish(stats.tree.ppm, clock_work);
+    let tree_estimate_error = if closure == integral::Closure::Proven {
+        tree.error
+    } else {
+        None
+    };
+    let integrals = recorder.gap.finish(&integral::Terminal {
+        objective,
+        bound,
+        closure,
+        work_used: clock_work,
+    });
+    let (root_heur_pct, root_lp_pct) = phases.root_shares_pct(clock_work);
+
+    crate::BenchAnytime {
+        levels_done,
+        has_incumbent,
+        root_heur_pct,
+        root_lp_pct,
+        rel_gap,
+        incumbent_trail: crate::BenchIncumbentTrail::from_stats(stats),
+        gap_integral: Some(integrals.gap),
+        primal_integral: integrals.primal,
+        tree_progress_final: tree.progress_final,
+        tree_estimate_error,
+    }
+}
+
+fn miplib_detail(
+    out: &outcome::Outcome,
+    status: &str,
+    timed_out: bool,
+    clock_work: u64,
+    budget: u64,
+    node_limit: Option<NonZeroU64>,
+    detail: String,
+) -> String {
+    if detail != "-" {
+        return detail;
+    }
+    let base_detail = runner::stop_detail(out, status, timed_out, clock_work, budget);
+    if let Some(nodes) = node_limit
+        && matches!(status, "feasible" | "unknown")
+        && (base_detail == "-" || base_detail == "node_limit")
+    {
+        return format!("node_limit:{}", nodes.get());
+    }
+    base_detail
+}
+
+fn verify_miplib_solution(
+    loaded: &mps::LoadedMps,
+    out: &outcome::Outcome,
+    raw_model: &raw::RawModel,
+    solution_vals: Option<&[num_rational::BigRational]>,
+    objective: Option<&num_rational::BigRational>,
+    bound: Option<&num_rational::BigRational>,
+) -> (String, Option<String>) {
+    match (check::check_mps(loaded, out), solution_vals, objective) {
+        (Err(viol), _, _) => (format!("rejected: {viol}"), Some(viol.to_string())),
+        (Ok(()), Some(primals), Some(claimed_obj)) => {
+            match checker::MilpChecker::check_raw_model(
+                raw_model,
+                primals,
+                Some(claimed_obj),
+                bound,
+            ) {
+                Ok(_) => ("met".to_owned(), None),
+                Err(rej) => (format!("rejected: {rej}"), Some(rej.to_string())),
+            }
+        }
+        (Ok(()), None, Some(_)) => (
+            "missing".to_owned(),
+            Some("objective claimed with no primal solution".to_owned()),
+        ),
+        (Ok(()), _, None) => ("none".to_owned(), None),
+    }
+}
+
+fn judge_miplib_verdict(
+    entry: &manifest::MiplibEntry,
+    sense: fmt_mps::Sense,
+    status: &str,
+    check_err: Option<String>,
+    objective: Option<&num_rational::BigRational>,
+    bound: Option<&num_rational::BigRational>,
+) -> (String, String) {
+    if let Some(err) = check_err {
+        return ("wrong".to_owned(), err);
+    }
+    if status == "timeout" {
+        return ("timeout".to_owned(), "wall-clock timeout".to_owned());
+    }
+    let Some(pub_bound) = entry.published_bound() else {
+        let verdict = if matches!(status, "optimal" | "infeasible" | "unbounded") {
+            "pass"
+        } else {
+            "open"
+        };
+        return (verdict.to_owned(), "-".to_owned());
+    };
+    match pub_bound.judge(sense, status, objective, bound) {
+        manifest::published::MiplibVerdict::Pass => ("pass".to_owned(), "-".to_owned()),
+        manifest::published::MiplibVerdict::Open => ("open".to_owned(), "-".to_owned()),
+        manifest::published::MiplibVerdict::Refused => ("refused".to_owned(), "-".to_owned()),
+        manifest::published::MiplibVerdict::Wrong(reason) => ("wrong".to_owned(), reason),
+    }
+}
+
+fn compute_miplib_rel_gap(
+    status: &str,
+    objective: Option<&num_rational::BigRational>,
+    bound: Option<&num_rational::BigRational>,
+) -> Option<f64> {
+    if status == "optimal" {
+        return Some(0.0);
+    }
+    if matches!(
+        status,
+        "infeasible" | "unbounded" | "infeasible-or-unbounded"
+    ) {
+        return None;
+    }
+    let (Some(obj), Some(bnd)) = (objective, bound) else {
+        return None;
+    };
+    let diff = (obj - bnd).abs();
+    let one = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1));
+    let denom = obj.abs().max(one);
+    (diff / denom).to_f64().filter(|g| g.is_finite())
 }
 
 fn judge_trivial_infeasible(
