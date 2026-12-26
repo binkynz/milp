@@ -99,6 +99,9 @@ fn try_factor(
     accumulated?;
     poll(ctx, meter)?;
     let net = row.into_net(meter)?;
+    if surely_too_dense(ctx, &net.deriv) {
+        return Err(TrialEnd::TooDense);
+    }
     let cut = finalize_trial(ctx, inp, net, meter)?;
     if cut.support() > ctx.limits.max_support {
         return Err(TrialEnd::TooDense);
@@ -109,6 +112,24 @@ fn try_factor(
     }
 
     Ok((eff, cut))
+}
+
+/// Whether more terms than the support limit are too large for range repair to remove.
+///
+/// Repair only drops coefficients more than `max_range` below the largest one, so this
+/// heuristically skips rows that range repair alone cannot trim below `max_support`.
+fn surely_too_dense(ctx: &gomory_tableau::GomoryContext<'_>, deriv: &exact::Derivation) -> bool {
+    if deriv.len() <= ctx.limits.max_support {
+        return false;
+    }
+    let largest = deriv.terms().map(|(_, c)| c.unsigned_abs()).max();
+    let removable = largest.unwrap_or(0) / ctx.limits.max_range.max(1);
+
+    deriv
+        .terms()
+        .filter(|(_, c)| c.unsigned_abs() > removable)
+        .count()
+        > ctx.limits.max_support
 }
 
 fn poll(
@@ -492,4 +513,64 @@ fn finalize_trial(
     }
 
     found.ok_or(TrialEnd::Skip)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{column, objective};
+    use milp_model::kernel::structure;
+
+    use crate::env as separate;
+    use crate::exact;
+    use crate::families::gomory::tableau as gomory_tableau;
+
+    #[test]
+    fn only_terms_that_repair_cannot_remove_count_as_dense() {
+        let prob = milp_testkit::test_model! {
+            vars: { x0: int(0, 9), x1: int(0, 9), x2: int(0, 9) },
+            rows: [[(x0, 1), (x1, 1), (x2, 1)] <= 9],
+            obj: max [(x0, 1)],
+        };
+        let st = structure::Structure::new();
+        let sides = exact::read_col_bound_sides(&prob);
+        let rows = exact::read_row_bound_sides(&prob);
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&sides, &rows, &[0.5; 3]),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let is_dense = |coeffs: [i128; 3], max_support: usize| {
+            let ctx = gomory_tableau::GomoryContext {
+                env: &env,
+                statuses: gomory_tableau::TableauStatuses {
+                    active_cuts: &std::collections::BTreeMap::new(),
+                    col_statuses: &[],
+                    row_statuses: &[],
+                },
+                limits: gomory_tableau::GomoryLimits {
+                    away_rhs: 0.01,
+                    min_eff: 0.0,
+                    max_support,
+                    max_range: 100,
+                },
+            };
+            let terms = (0_u32..).map(column::Id::new).zip(coeffs).collect();
+            let deriv = exact::Derivation::raw_exact(terms, 9).expect("row");
+            let dense = super::surely_too_dense(&ctx, &deriv);
+            if dense {
+                // What the check rejects, repair must indeed leave over the limit.
+                let left = deriv
+                    .relax_tiny_terms(&sides, ctx.limits.max_range)
+                    .map_or(deriv.len(), |(repaired, _)| repaired.len());
+                assert!(left > max_support, "{coeffs:?}");
+            }
+            dense
+        };
+
+        assert!(is_dense([1_000, 900, -800], 2));
+        assert!(!is_dense([1_000, 900, -800], 3));
+        // Repair drops the coefficient 3, so this row may still end within the limit.
+        assert!(!is_dense([1_000, 900, 3], 2));
+        assert!(is_dense([1_000, 900, 3], 1));
+    }
 }

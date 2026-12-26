@@ -229,8 +229,9 @@ pub(crate) fn separate_session_clocked(
         BTreeMap::new();
     let mut dynamic_to_cut: BTreeMap<basis::DynamicRowId, row_origin::RowRef> = BTreeMap::new();
     for (dyn_id, snap) in &mapping.active_cut_rows {
-        dynamic_to_cut.insert(*dyn_id, snap.row_ref);
+        // A multiplier on a cut outside the pass's scope would void its whole tableau row.
         if admits_cut_row(env, snap.validity) {
+            dynamic_to_cut.insert(*dyn_id, snap.row_ref);
             active_cuts.insert(snap.row_ref, snap.clone());
         }
     }

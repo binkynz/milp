@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use milp_core::problem::{self, builder, constraint, objective};
-use milp_core::{clock, domain};
+use milp_core::space::{node, validity};
+use milp_core::{clock, domain, row_origin};
 use milp_exact::number;
-use milp_model::kernel::{cut, structure};
+use milp_model::kernel::{cut, cut_proof, structure};
 use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
@@ -1201,4 +1202,52 @@ fn budget_sweep_keeps_every_cut_valid_and_every_slice_within_its_cap() {
         );
         assert_eq!(compared, 0);
     }
+}
+
+#[test]
+fn level_pass_leaves_out_a_local_cut_without_losing_the_row_it_binds() {
+    let prob = milp_testkit::test_model! {
+        vars: { v: int(0, 10), w: int(0, 10) },
+        rows: [[(v, 2), (w, 1)] <= 5],
+        obj: max [(v, 1), (w, 10)],
+    };
+    let cols: Vec<_> = prob.columns().iter().map(|(id, _)| id).collect();
+    let [v, w]: [_; 2] = cols.try_into().expect("two columns");
+    let lp_pol = policy::LpBridgePolicy::default();
+    let req = session::LpRequest::from_policy(&lp_pol);
+    let mut lp = session::LpSession::from_problem(&prob, lp_pol).expect("lp");
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    lp.solve(req, None, &mut clk).expect("solve");
+
+    // A node-local `w <= 0` pushes the optimum to `v = 2.5`, so the tableau row of `v` uses it.
+    let ids = lp
+        .append_integer_rows(&[(&[(w, 1)], domain::Range::AtMost(0))])
+        .expect("append");
+    let row_id = ids.into_iter().flatten().next().expect("accepted row");
+    let session::LpOutcome::Optimal { primal, .. } = lp.solve(req, None, &mut clk).expect("solve")
+    else {
+        panic!("the restricted relaxation is feasible and bounded");
+    };
+    assert_eq!(primal, [2.5, 0.0]);
+    let local = validity::Validity::below(node::NodeId::new(0, 7));
+    let proof =
+        cut_proof::CutProof::uncertified(validity::ValidityGuard::from_authorized(local, false));
+    let cut_obj = cut::Cut::new(cut::SeparatorSlot::Mir, vec![(w, 1)], 0, proof).expect("cut");
+    let row_ref = row_origin::RowRef::Pool(row_origin::PoolRef::new(0));
+    let snapshot =
+        separate::ActiveCutSnapshot::new(row_ref, Some(&cut_obj), Some(cut_obj.proof()), local);
+    let mapping = gomory::TableauRowMapping::new(vec![(row_id, snapshot)]);
+
+    let st = structure::Structure::new();
+    let col_sides = exact::read_session_col_bound_sides(&prob, &lp);
+    let row_sides = exact::read_session_row_bound_sides(&prob, &lp);
+    let relaxation = separate::RelaxationState::new(&col_sides, &row_sides, &primal);
+    let env = odd_cycle_env(&prob, &st, relaxation, settings::GomoryScope::Level);
+    let res = gomory::separate_session_clocked(&mut lp, &mapping, &env, None);
+
+    // The model row alone still gives `v <= 2`, which holds outside the node as well.
+    let [found] = res.cuts.as_slice() else {
+        panic!("expected one cut, got {:?}", res.cuts);
+    };
+    assert_eq!((found.terms(), found.upper()), ([(v, 1)].as_slice(), 2));
 }
