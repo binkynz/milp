@@ -322,7 +322,7 @@ proptest! {
             let mut clk1 =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
             let mut budget1 = separator::CutPassBudget::new(4, 24, work_cap);
-            let mut sink1 = separator::CandidateSink::new(policy::CertifiedMode::Off);
+            let mut sink1 = separator::CandidateSink::new(policy::CertifiedMode::Off, env.scope.validity);
             let mut view1 = separator::SeparatorView::new(&env, separate::BaseSlices::new(&bases));
             let out1 = sep
                 .separate(&mut view1, &mut budget1, &mut sink1, &mut clk1)
@@ -348,7 +348,7 @@ proptest! {
             let mut clk2 =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
             let mut budget2 = separator::CutPassBudget::new(4, 24, work_cap);
-            let mut sink2 = separator::CandidateSink::new(policy::CertifiedMode::Off);
+            let mut sink2 = separator::CandidateSink::new(policy::CertifiedMode::Off, env.scope.validity);
             let mut view2 = separator::SeparatorView::new(&env, separate::BaseSlices::new(&bases));
             let out2 = sep
                 .separate(&mut view2, &mut budget2, &mut sink2, &mut clk2)
@@ -362,7 +362,7 @@ proptest! {
             let mut clk0 =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
             let mut zero_work = separator::CutPassBudget::new(4, 24, 0);
-            let mut sink0 = separator::CandidateSink::new(policy::CertifiedMode::Off);
+            let mut sink0 = separator::CandidateSink::new(policy::CertifiedMode::Off, env.scope.validity);
             let mut view0 = separator::SeparatorView::new(&env, separate::BaseSlices::new(&bases));
             let out0 = sep
                 .separate(&mut view0, &mut zero_work, &mut sink0, &mut clk0)
@@ -371,7 +371,7 @@ proptest! {
             prop_assert_eq!(sink0.accepted_count(), 0);
 
             let mut zero_cuts = separator::CutPassBudget::new(0, 24, work_cap);
-            let mut sink_zc = separator::CandidateSink::new(policy::CertifiedMode::Off);
+            let mut sink_zc = separator::CandidateSink::new(policy::CertifiedMode::Off, env.scope.validity);
             let mut view_zc = separator::SeparatorView::new(&env, separate::BaseSlices::new(&bases));
             let out_zc = sep
                 .separate(&mut view_zc, &mut zero_cuts, &mut sink_zc, &mut clk0)
@@ -591,7 +591,7 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
                         clock::FamilyWeights::default(),
                     );
                     let mut budget = separator::CutPassBudget::new(8, 64, work_cap);
-                    let mut sink = separator::CandidateSink::new(mode);
+                    let mut sink = separator::CandidateSink::new(mode, env.scope.validity);
                     let mut view =
                         separator::SeparatorView::new(&env, separate::BaseSlices::new(&bases));
                     let out = sep
@@ -752,7 +752,7 @@ proptest! {
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
             let mut budget = separator::CutPassBudget::new(8, 64, work_cap);
-            let mut sink = separator::CandidateSink::new(policy::CertifiedMode::Vipr);
+            let mut sink = separator::CandidateSink::new(policy::CertifiedMode::Vipr, env.scope.validity);
             let mut view = separator::SeparatorView::new(&env, separate::BaseSlices::new(&bases));
             let out = sep
                 .separate(&mut view, &mut budget, &mut sink, &mut clk)

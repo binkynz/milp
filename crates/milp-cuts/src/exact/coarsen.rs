@@ -459,7 +459,10 @@ mod tests {
 
     #[test]
     fn update_proof_for_coarsening_rejects_uncertified_noop_in_vipr_mode() {
-        let proof = pf::CutProof::uncertified(validity::Validity::below(node::NodeId::new(0, 0)));
+        let proof = pf::CutProof::uncertified(validity::ValidityGuard::from_authorized(
+            validity::Validity::below(node::NodeId::new(0, 0)),
+            false,
+        ));
         let exact_int = super::CoarsenSpec {
             step: super::CoarsenStep::Exact,
             target: super::TargetIntegrality::AllInteger,
@@ -498,7 +501,7 @@ mod tests {
             target: super::TargetIntegrality::Mixed,
         };
         let comb_proof = pf::CutProof::combined(
-            global,
+            validity::ValidityGuard::from_authorized(global, false),
             pf::CombinedProof::new(Vec::new(), Vec::new(), 1, pf::RoundMode::Exact),
         );
         // No-op returns identical proof.
@@ -530,7 +533,7 @@ mod tests {
         ));
         // Overflow in divisor multiplication returns None.
         let near_max = pf::CutProof::combined(
-            global,
+            validity::ValidityGuard::from_authorized(global, false),
             pf::CombinedProof::new(Vec::new(), Vec::new(), i128::MAX / 2, pf::RoundMode::Exact),
         );
         assert!(
@@ -569,7 +572,7 @@ mod tests {
 
         // Split proof scales all arm divisors when unrounded and integer-scaled.
         let split_proof = pf::CutProof::split(
-            global,
+            validity::ValidityGuard::from_authorized(global, false),
             pf::SplitProof::new(
                 Vec::new(),
                 0,

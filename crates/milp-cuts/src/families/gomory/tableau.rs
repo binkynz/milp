@@ -718,7 +718,7 @@ mod tests {
         );
         let cut_ref = row_origin::RowRef::Pool(row_origin::PoolRef::new(0));
         let proof = cut_proof::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             cut_proof::CombinedProof::new(
                 vec![(
                     cut_proof::RowPremise::problem(r0, domain::Side::Upper, 2, 5),

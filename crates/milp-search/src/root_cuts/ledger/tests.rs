@@ -1,4 +1,5 @@
 use milp_core::problem::{self, builder, column, constraint, objective};
+use milp_core::space::validity;
 use milp_core::{clock, domain, row_origin};
 use milp_cuts::pool;
 use milp_model::kernel::{cut, cut_proof};
@@ -9,7 +10,7 @@ use super::super::aging;
 
 fn upper_cut(prob: &problem::Problem, col: column::Id, upper: i64) -> cut::Cut {
     let proof = cut_proof::CutProof::combined(
-        prob.validity(),
+        validity::ValidityGuard::from_authorized(prob.validity(), false),
         cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
     );
     cut::Cut::new(cut::SeparatorSlot::Mir, vec![(col, 1)], upper, proof).expect("cut")

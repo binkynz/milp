@@ -377,7 +377,7 @@ fn emit_upper_gub_form(
                 &mut cols,
             );
             let proof = pf::CutProof::combined(
-                validity_scope,
+                env.scope.guard(validity_scope),
                 pf::CombinedProof::new(rows.to_vec(), cols, 1, pf::RoundMode::IntegerRounded),
             );
             found.extend(super::finalize_cut(env, &deriv, proof, min_viol, min_eff));
@@ -462,7 +462,7 @@ fn emit_upper_gub_form(
         pf::RoundMode::Exact
     };
     let proof = pf::CutProof::combined(
-        validity_scope,
+        env.scope.guard(validity_scope),
         pf::CombinedProof::new(rows.to_vec(), cols, 1, round_mode),
     );
     found.extend(super::finalize_cut(env, &deriv, proof, min_viol, min_eff));

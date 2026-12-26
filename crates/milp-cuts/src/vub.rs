@@ -326,6 +326,7 @@ fn scale_vub_rows(
 mod tests {
     use milp_core::domain;
     use milp_core::problem::{builder, column, constraint, objective};
+    use milp_core::space::validity;
     use milp_model::kernel::structure;
 
     use crate::{env, exact, vub};
@@ -454,7 +455,7 @@ mod tests {
         assert_eq!(sub.offset, 10);
 
         let proof = milp_model::kernel::cut_proof::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             milp_model::kernel::cut_proof::CombinedProof::new(
                 vec![(
                     milp_model::kernel::cut_proof::RowPremise::problem(

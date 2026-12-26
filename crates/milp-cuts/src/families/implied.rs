@@ -165,7 +165,7 @@ fn direct_bound_cut(
     finalize_cut(
         env,
         &deriv,
-        rel.to_cut_proof(validity),
+        rel.to_cut_proof(env.scope.guard(validity)),
         f64::NEG_INFINITY,
         min_eff,
     )

@@ -488,7 +488,7 @@ pub(super) fn rationalize_and_strengthen(
             cut_proof::SplitArm::new(1, w1),
         ],
     );
-    let proof = cut_proof::CutProof::split(arms.joined_validity, split_proof);
+    let proof = cut_proof::CutProof::split(env.scope.guard(arms.joined_validity), split_proof);
     let cut = separate::finalize_cut_with_fallback(
         &deriv,
         cut::SeparatorSlot::Cglp,

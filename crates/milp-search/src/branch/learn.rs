@@ -23,8 +23,8 @@ pub struct LearnedClauseRecord {
     pub literals: Vec<kernel_trail::Literal>,
     /// Literal Block Distance (`>= 1`).
     pub lbd: u16,
-    /// Conservative reach/region validity scope guaranteeing soundness across workers.
-    pub validity: validity::Validity,
+    /// Conservative scope and symmetry taint guaranteeing soundness across workers.
+    pub guard: validity::ValidityGuard,
 }
 
 impl LearnedClauseRecord {
@@ -33,12 +33,12 @@ impl LearnedClauseRecord {
     pub fn new(
         literals: Vec<kernel_trail::Literal>,
         lbd: u16,
-        validity: validity::Validity,
+        guard: validity::ValidityGuard,
     ) -> Self {
         Self {
             literals: kernel_trail::normalize_disjunction(&literals),
             lbd: lbd.max(1),
-            validity,
+            guard,
         }
     }
 }
@@ -242,45 +242,27 @@ impl ConflictAnalyzer {
         conflict_columns.dedup();
 
         // Compose validity from resolved premise clauses and symmetry taint before storing/exporting.
-        let mut clause_validity = ctx.base_validity;
-        let mut validity_ok = true;
-        for cid in resolved_clauses {
-            let Some(v) = store.clause_validity(cid) else {
-                validity_ok = false;
-                break;
-            };
-            let Some(joined) = join_validity(clause_validity, v, ctx.lineage) else {
-                validity_ok = false;
-                break;
-            };
-            clause_validity = joined;
-        }
-        if validity_ok && any_taint {
-            if let Some(joined) = join_validity(
-                clause_validity,
-                validity::Validity::below(ctx.node_id),
-                ctx.lineage,
-            ) {
-                clause_validity = joined;
-            } else {
-                validity_ok = false;
-            }
-        }
+        let base = validity::ValidityGuard::from_authorized(ctx.base_validity, any_taint);
+        let clause_guard = resolved_clauses
+            .into_iter()
+            .try_fold(base, |guard, cid| {
+                let premise =
+                    validity::ValidityGuard::from_authorized(store.clause_validity(cid)?, false);
+                guard.join(premise, ctx.lineage)
+            })
+            .and_then(|guard| confine_taint(guard, &ctx));
 
         let is_certified =
             cert_policy::CertificationPolicy::from_mode(ctx.certified).emit_vipr_certificate;
         let (mut clause_id, mut delta_clause) = (None, None);
-        if validity_ok && !is_certified && ctx.clauses_enabled.is_on() {
-            clause_id = store.insert_with_lbd(
-                &norm_lits,
-                clause_validity,
-                lbd,
-                ctx.active_level,
-                ctx.lineage,
-                clock,
-            );
-            let record = LearnedClauseRecord::new(norm_lits, lbd, clause_validity);
-            if clause_validity.region() == validity::Region::Global {
+        if let Some(guard) = clause_guard
+            && !is_certified
+            && ctx.clauses_enabled.is_on()
+        {
+            clause_id =
+                store.insert_with_lbd(&norm_lits, guard, lbd, ctx.active_level, ctx.lineage, clock);
+            let record = LearnedClauseRecord::new(norm_lits, lbd, guard);
+            if guard.can_emit_globally() {
                 pending_delta_clauses.push(record.clone());
             }
             delta_clause = Some(record);
@@ -381,30 +363,18 @@ impl ConflictAnalyzer {
             return LearnSummary::default();
         }
 
-        if any_taint {
-            let Some(j) = join_validity(
-                clause_validity,
-                validity::Validity::below(ctx.node_id),
-                ctx.lineage,
-            ) else {
-                return LearnSummary::default();
-            };
-            clause_validity = j;
-        }
+        let guard = validity::ValidityGuard::from_authorized(clause_validity, any_taint);
+        let Some(guard) = confine_taint(guard, &ctx) else {
+            return LearnSummary::default();
+        };
         let mut conflict_columns: Vec<column::Id> = norm.iter().map(|l| l.column).collect();
         conflict_columns.sort_unstable();
         conflict_columns.dedup();
         let lbd = u16::try_from(norm.len().clamp(1, usize::from(u16::MAX))).unwrap_or(u16::MAX);
-        let clause_id = store.insert_with_lbd(
-            &norm,
-            clause_validity,
-            lbd,
-            ctx.active_level,
-            ctx.lineage,
-            clock,
-        );
-        let record = LearnedClauseRecord::new(norm, lbd, clause_validity);
-        if clause_validity.region() == validity::Region::Global {
+        let clause_id =
+            store.insert_with_lbd(&norm, guard, lbd, ctx.active_level, ctx.lineage, clock);
+        let record = LearnedClauseRecord::new(norm, lbd, guard);
+        if guard.can_emit_globally() {
             pending_delta_clauses.push(record.clone());
         }
 
@@ -427,13 +397,13 @@ impl ConflictAnalyzer {
     ) -> usize {
         let mut applied = 0_usize;
         for rec in incoming {
-            if !rec.validity.reach().holds_at(active_level) {
+            if !rec.guard.validity().reach().holds_at(active_level) {
                 continue;
             }
             if store
                 .insert_with_lbd(
                     &rec.literals,
-                    rec.validity,
+                    rec.guard,
                     rec.lbd,
                     active_level,
                     lineage,
@@ -446,6 +416,18 @@ impl ConflictAnalyzer {
         }
 
         applied
+    }
+}
+
+/// Restricts a symmetry-tainted clause to the current node, where its premises were derived.
+fn confine_taint(
+    guard: validity::ValidityGuard,
+    ctx: &LearnContext<'_>,
+) -> Option<validity::ValidityGuard> {
+    if guard.is_sym_tainted() {
+        guard.mark_node_local(ctx.node_id, ctx.lineage)
+    } else {
+        Some(guard)
     }
 }
 
@@ -493,7 +475,7 @@ mod tests {
     use milp_core::clock;
     use milp_core::domain;
     use milp_core::problem::{builder, column, constraint, objective};
-    use milp_core::space::node as space_node;
+    use milp_core::space::{node as space_node, validity};
     use milp_model::kernel::{conflict, model, structure, trail as kernel_trail};
     use milp_model::lp_bridge::session;
     use milp_model::policy;
@@ -533,7 +515,7 @@ mod tests {
                     kernel_trail::Literal::upper(x1, 0),
                     kernel_trail::Literal::lower(x2, 1),
                 ],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 1,
                 level0,
                 None,
@@ -546,7 +528,7 @@ mod tests {
                     kernel_trail::Literal::upper(x1, 0),
                     kernel_trail::Literal::lower(x3, 1),
                 ],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 1,
                 level0,
                 None,
@@ -620,7 +602,7 @@ mod tests {
                 kernel_trail::Literal::upper(x1, 0),
             ]
         );
-        assert_eq!(exported.validity, global);
+        assert_eq!(exported.guard.validity(), global);
 
         // Delta-sync replay onto a peer worker's empty store succeeds identically.
         let mut peer_store = conflict::ConflictStore::with_limits(64, 16);
@@ -1234,7 +1216,7 @@ mod tests {
                     kernel_trail::Literal::upper(y, 0),
                     kernel_trail::Literal::lower(x, 3),
                 ],
-                validity::Validity::below(node_id),
+                validity::ValidityGuard::from_authorized(validity::Validity::below(node_id), false),
                 2,
                 objective::LevelId::new(0),
                 Some(&node1.tree.lineage),
@@ -1356,7 +1338,7 @@ mod tests {
                     kernel_trail::Literal::upper(yl, 0),
                     kernel_trail::Literal::lower(xl, 3),
                 ],
-                level0_val,
+                validity::ValidityGuard::from_authorized(level0_val, false),
                 2,
                 objective::LevelId::new(0),
                 None,
@@ -1415,7 +1397,7 @@ mod tests {
         );
         assert_eq!(exported2.len(), 1);
         assert_eq!(
-            exported2.first().unwrap().validity.reach(),
+            exported2.first().unwrap().guard.validity().reach(),
             validity::Reach::Level(objective::LevelId::new(0))
         );
     }

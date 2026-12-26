@@ -3,8 +3,9 @@
 use std::sync::{Arc, Weak};
 
 use milp_core::clock;
+use milp_core::invariant;
 use milp_core::problem;
-use milp_core::space::{self, validity};
+use milp_core::space;
 use milp_core::util;
 use milp_cuts::control::{self as scheduler, round};
 use milp_cuts::env as separate;
@@ -77,8 +78,12 @@ pub(crate) fn run_node_cut_round_with_controller(
         }
         let col_sides = &scratch.col_sides;
         let row_sides = &scratch.row_sides;
-        let node_val = eval::node_validity(req.ctx, req.node);
-        let scope = separate::SeparationScope::root(node_val, req.ctx.objective.active_level)
+        let node_guard = eval::node_guard(req.ctx, req.node, trail).ok_or_else(|| {
+            branch::BranchError::Invariant(invariant::Error::new(
+                &"branch::tree_cuts::round::node_guard",
+            ))
+        })?;
+        let scope = separate::SeparationScope::guarded(node_guard, req.ctx.objective.active_level)
             .with_lineage(Some(&req.node.tree.lineage));
 
         let mut pool_scanned: u64 = 0;
@@ -174,6 +179,20 @@ pub(crate) fn run_node_cut_round_with_controller(
             )
         };
         let (round_out, pass_nnz_cap) = round_out;
+        if let Some(err) = round_out.error {
+            let site = match err {
+                milp_cuts::separator::CutError::UnknownFamily { .. } => {
+                    &"branch::tree_cuts::round::unknown_family"
+                }
+                milp_cuts::separator::CutError::InvalidCut(_) => {
+                    &"branch::tree_cuts::round::invalid_cut"
+                }
+                milp_cuts::separator::CutError::SinkRejected(_) => {
+                    &"branch::tree_cuts::round::sink_rejected"
+                }
+            };
+            return Err(branch::BranchError::Invariant(invariant::Error::new(site)));
+        }
         scratch.active_entries.clear();
         let sep_delta = clock.spent_sub_ticks().saturating_sub(sep_before);
         metrics_delta.add_phase_sub_ticks(metrics::Phase::TreeCuts, sep_delta);
@@ -228,7 +247,9 @@ pub(crate) fn run_node_cut_round_with_controller(
                 }
                 if item.is_new {
                     newly_applied = newly_applied.saturating_add(1);
-                    if cut_ref.validity().region() == validity::Region::Global {
+                    if item.cut.proof().guard().can_emit_globally()
+                        && node_guard.validity().covers(item.cut.validity())
+                    {
                         out.emitted_cuts.push(item.cut);
                     }
                 }
@@ -279,7 +300,11 @@ pub(crate) fn run_node_cut_round_with_controller(
                         stats.applied_total = stats.applied_total.saturating_add(appended_rows);
                     }
                     out.applied_cut_refs.extend(applied_refs);
-                    out.emitted_cuts.extend(newly_minted_cuts);
+                    out.emitted_cuts.extend(
+                        newly_minted_cuts
+                            .into_iter()
+                            .filter(|cut| cut.proof().guard().can_emit_globally()),
+                    );
                 }
                 candidate_lazy::LazyCutApplyOutcome::Unrepresentable => {}
             }

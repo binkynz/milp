@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use milp_core::domain;
 use milp_core::problem::{self, column};
-use milp_core::space::node as space_node;
+use milp_core::space::{node as space_node, validity};
 use milp_model::kernel::{cut, cut_proof as pf};
 use milp_model::policy;
 
@@ -240,9 +240,13 @@ impl super::Derivation {
             if terms_i64.len() != cand.terms.len() {
                 continue;
             }
-            let mut step_proof = proof.clone();
+            let mut step_guard = proof.guard();
             if let Some(val) = sub_res.validity {
-                step_proof.validity = val;
+                let val = validity::ValidityGuard::from_authorized(val, false);
+                let Some(joined) = step_guard.join(val, ctx.lineage) else {
+                    continue;
+                };
+                step_guard = joined;
             }
             let uses_local_bound = extra_cols.iter().any(|&(col_prem, weight)| {
                 weight != 0
@@ -257,12 +261,15 @@ impl super::Derivation {
                 let Some(node_val) = ctx.node_validity else {
                     continue;
                 };
-                let Some(joined) = cut::join_validity(step_proof.validity, node_val, ctx.lineage)
-                else {
+                let node_val = validity::ValidityGuard::from_authorized(node_val, false);
+                let Some(joined) = step_guard.join(node_val, ctx.lineage) else {
                     continue;
                 };
-                step_proof.validity = joined;
+                step_guard = joined;
             }
+            let Some(step_proof) = proof.clone().narrow_validity(step_guard, ctx.lineage) else {
+                continue;
+            };
             let Some(updated_proof) = coarsen::update_proof_for_coarsening(
                 &step_proof,
                 div,
@@ -314,7 +321,7 @@ impl super::Derivation {
                 deriv: self.clone(),
                 extra_rows: Vec::new(),
                 extra_cols: Vec::new(),
-                validity: Some(proof.validity),
+                validity: Some(proof.validity()),
             });
         }
 
@@ -322,7 +329,7 @@ impl super::Derivation {
         let mut working_upper = self.upper;
         let mut extra_rows = Vec::new();
         let mut extra_cols = Vec::new();
-        let mut joined_validity = proof.validity;
+        let mut joined_validity = proof.validity();
 
         for &(col, coeff) in &self.terms {
             let sides = bound_sides.get(col.slot())?;
@@ -446,7 +453,7 @@ mod tests {
         let deriv =
             exact::Derivation::raw_exact(vec![(x1, huge_coeff), (x0, 1)], huge_coeff).expect("d");
         let global_proof = pf::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             pf::CombinedProof::new(
                 vec![(pf::RowPremise::problem(r0, domain::Side::Upper, 1, 10), 1)],
                 Vec::new(),

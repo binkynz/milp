@@ -1,6 +1,6 @@
 //! Cut separation, pool application, fractional lazy callbacks, and root fixing promotion.
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, invariant, problem, space};
 use milp_cuts::control::{self as scheduler, round};
 use milp_cuts::{env as separate, settings};
 use milp_model::ablation;
@@ -56,7 +56,23 @@ pub(super) fn separate_and_apply_round(
     let row_sides = milp_cuts::exact::read_session_row_bound_sides(prob, muts.lp);
     let model_ctx = separate::ModelContext::new(prob, &lctx.ctx.problems.structure);
     let relax_state = separate::RelaxationState::new(&col_sides, &row_sides, lp_primals);
-    let scope = separate::SeparationScope::root(lctx.ctx.objective.base_validity, active_level);
+    let mut root_guard = space::validity::ValidityGuard::from_authorized(
+        lctx.ctx.objective.base_validity,
+        muts.root_trail.has_sym_taint(),
+    );
+    if muts.root_trail.has_cutoff_bound() {
+        let cutoff = space::validity::ValidityGuard::from_authorized(
+            lctx.ctx.objective.cutoff_validity(),
+            false,
+        );
+        root_guard =
+            root_guard
+                .join(cutoff, None)
+                .ok_or_else(|| search::SearchError::Invariant {
+                    detail: invariant::Error::new(&"root_cuts::separate_step::cutoff_join"),
+                })?;
+    }
+    let scope = separate::SeparationScope::guarded(root_guard, active_level);
 
     let active_pair_entries = state.ledger.live_entries(muts.cut_pool);
     let active_snaps = cut_apply::active_snapshots_from_pairs(&active_pair_entries);
@@ -95,6 +111,22 @@ pub(super) fn separate_and_apply_round(
             )
         })
         .value;
+    if let Some(err) = round_out.error {
+        let site = match err {
+            milp_cuts::separator::CutError::UnknownFamily { .. } => {
+                &"root_cuts::separate_step::unknown_family"
+            }
+            milp_cuts::separator::CutError::InvalidCut(_) => {
+                &"root_cuts::separate_step::invalid_cut"
+            }
+            milp_cuts::separator::CutError::SinkRejected(_) => {
+                &"root_cuts::separate_step::sink_rejected"
+            }
+        };
+        return Err(search::SearchError::Invariant {
+            detail: invariant::Error::new(site),
+        });
+    }
     muts.delta
         .record_phase_elapsed(metrics::Phase::RootCuts, t_cut, muts.det_clock);
     if let clock::CheckOutcome::Stop(reason) = purge::flush_clock_and_check(

@@ -63,7 +63,8 @@ pub(super) fn derive_gmi_cut_from_multipliers(
         gomory_tableau::RowActivityInfo<'_>,
     > = BTreeMap::new();
     let mut joined_validity = match cfg.scope {
-        settings::GomoryScope::Level => ctx.env.scope.validity.unscoped(),
+        // Model-wide bounds hold everywhere, but the claim never leaves the scope it was made in.
+        settings::GomoryScope::Level => ctx.env.scope.validity,
         settings::GomoryScope::Node => {
             if let Some(node) = ctx.env.scope.lineage.and_then(space_node::Lineage::node) {
                 let Some(val) = separate::join_validity(
@@ -290,9 +291,9 @@ mod tests {
     use milp_model::policy;
 
     use crate::env as separate;
-    use crate::exact;
     use crate::families::gomory;
     use crate::families::gomory::tableau as gomory_tableau;
+    use crate::{exact, settings};
 
     #[test]
     fn finalize_repaired_vipr_preserves_divisor_and_round_mode_when_rem_comp_unscaled() {
@@ -395,7 +396,7 @@ mod tests {
             assert!(exact::coarsen::is_combined_proof_certifiable(
                 &prob,
                 &col_sides,
-                cut.proof().validity,
+                cut.proof().validity(),
                 &terms_i128,
                 i128::from(cut.upper()),
                 comb,
@@ -406,7 +407,7 @@ mod tests {
             assert!(!exact::coarsen::is_combined_proof_certifiable(
                 &prob,
                 &col_sides,
-                cut.proof().validity,
+                cut.proof().validity(),
                 &terms_i128,
                 i128::from(cut.upper()),
                 &wrong_div,
@@ -574,6 +575,25 @@ mod tests {
             comb.columns
                 .contains(&(cut_proof::ColumnPremise::new(x1, domain::Side::Lower, 1), 1))
         );
+
+        // Model-wide premises must not lift the cut out of the node scope it was separated in.
+        let mut cfg = settings::CutSettings::default();
+        cfg.gomory.scope = settings::GomoryScope::Level;
+        let level_env = env.with_control(separate::PassControl::new(cfg, u64::MAX, None));
+        let level_ctx = gomory_tableau::GomoryContext {
+            env: &level_env,
+            ..ctx
+        };
+        let gomory::DeriveOutcome::Cut(level_cut) = super::derive_gmi_cut_from_multipliers(
+            &level_ctx,
+            cand,
+            vec![(gomory_tableau::TableauRowOrigin::Problem(r0), 1)],
+            &exact::read_col_bound_sides(&prob),
+            &mut meter,
+        ) else {
+            panic!("level-scoped GMI cut must be derived");
+        };
+        assert_eq!(level_cut.validity(), local_val);
     }
 
     #[test]
@@ -832,7 +852,7 @@ mod tests {
         assert!(exact::coarsen::is_combined_proof_certifiable(
             &prob,
             &col_sides,
-            cut.proof().validity,
+            cut.proof().validity(),
             &terms_i128,
             i128::from(cut.upper()),
             comb,
@@ -948,7 +968,7 @@ mod tests {
         assert!(exact::coarsen::is_combined_proof_certifiable(
             &prob2,
             &col_sides2,
-            cut2.proof().validity,
+            cut2.proof().validity(),
             &terms2_i128,
             i128::from(cut2.upper()),
             comb2,

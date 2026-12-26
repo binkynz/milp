@@ -578,6 +578,7 @@ mod tests {
     use std::sync::Arc;
 
     use milp_core::problem::{builder, constraint, objective};
+    use milp_core::space::validity;
     use milp_core::{clock, domain, exec, util};
     use milp_model::lp_bridge::direct;
     use milp_model::policy;
@@ -734,7 +735,7 @@ mod tests {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let mut cpool = pool::CutPool::with_capacity(16);
         let proof = cut_proof::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
         );
         let root_cut =

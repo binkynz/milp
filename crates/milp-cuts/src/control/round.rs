@@ -277,6 +277,7 @@ pub fn is_active_cut_slack(
 #[cfg(test)]
 mod tests {
     use milp_core::problem::{builder, constraint, objective};
+    use milp_core::space::validity;
     use milp_core::{clock, domain};
     use milp_model::kernel::{model, structure};
     use milp_model::policy;
@@ -685,15 +686,15 @@ mod tests {
         // Active rank-1 cut `5*x0 + 5*x1 <= 4` has slack 0.20 at `[0.38, 0.38]`.
         // Combined with `_r1` (`x0 + x1 <= 1`, slack 0.24), ZeroHalf yields a rank-2 cut
         // (`3*x0 + 3*x1 <= 2`, simplified to `x0 + x1 <= 0`), whereas Mir must not see it.
-        let rank1_proof = cp::CutProof {
-            validity: prob.validity(),
-            evidence: cp::ProofEvidence::Combined(cp::CombinedProof {
+        let rank1_proof = cp::CutProof::combined(
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
+            cp::CombinedProof {
                 rows: vec![(cp::RowPremise::problem(r0, domain::Side::Upper, 2, 5), 1)],
                 columns: Vec::new(),
                 divisor: 1,
                 round: cp::RoundMode::Exact,
-            }),
-        };
+            },
+        );
         let active_cut = cut::Cut::new(
             cut::SeparatorSlot::Gomory,
             vec![(x0, 5), (x1, 5)],

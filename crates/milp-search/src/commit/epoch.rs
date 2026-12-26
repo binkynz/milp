@@ -399,6 +399,7 @@ mod tests {
     use std::sync::Arc;
 
     use milp_core::problem::{self, builder, objective};
+    use milp_core::space::validity;
     use milp_core::{clock, domain, space};
     use milp_cuts::pool;
     use milp_exact::number;
@@ -515,7 +516,7 @@ mod tests {
         let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mip = policy::MipPolicy::default();
         let proof = cut_proof::CutProof::combined(
-            ctx.objective.base_validity,
+            validity::ValidityGuard::from_authorized(ctx.objective.base_validity, false),
             cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
         );
         let make = |upper| {
@@ -573,7 +574,7 @@ mod tests {
 
         // High-dynamism non-binary heuristic cut (ratio 1000 > 2^4 = 16).
         let heur_proof = cut_proof::CutProof::combined(
-            ctx.objective.base_validity,
+            validity::ValidityGuard::from_authorized(ctx.objective.base_validity, false),
             cut_proof::CombinedProof::new(
                 Vec::new(),
                 Vec::new(),

@@ -191,7 +191,7 @@ impl Cut {
     /// Returns the exact validity scope carried by the underlying [`cut_proof::CutProof`].
     #[must_use]
     pub const fn validity(&self) -> validity::Validity {
-        self.proof.validity
+        self.proof.validity()
     }
 
     /// Borrows the complete exact derivation witness.

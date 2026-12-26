@@ -269,7 +269,7 @@ pub(super) fn build_triangle_clique_cut(
 
     let deriv = exact::Derivation::raw_exact(raw_terms, upper)?;
     let proof = cp::CutProof::combined(
-        validity,
+        env.scope.guard(validity),
         cp::CombinedProof::new(row_premises, col_premises, 2, cp::RoundMode::IntegerRounded),
     );
     let cut_obj = separate::finalize_cut_with_fallback(
@@ -334,7 +334,7 @@ pub(super) fn build_clique_cut(
 
     let deriv = exact::Derivation::raw_exact(raw_terms, upper)?;
     let proof = cp::CutProof::combined(
-        proof_spec.validity,
+        env.scope.guard(proof_spec.validity),
         cp::CombinedProof::new(
             proof_spec.rows.to_vec(),
             col_premises,
@@ -390,7 +390,7 @@ fn build_odd_cycle_cut(
     }
     let deriv = exact::Derivation::raw_exact(restored, upper)?;
     let proof = cp::CutProof::combined(
-        scope,
+        env.scope.guard(scope),
         cp::CombinedProof::new(row_premises, col_premises, 2, cp::RoundMode::IntegerRounded),
     );
     let cut_obj = separate::finalize_cut_with_fallback(

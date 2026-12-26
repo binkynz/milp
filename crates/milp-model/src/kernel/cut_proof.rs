@@ -12,7 +12,7 @@
 //! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, TU Berlin.
 
 use milp_core::problem::{column, constraint};
-use milp_core::space::validity;
+use milp_core::space::{node, validity};
 use milp_core::{domain, row_origin};
 
 /// Exact row inequality consumed as a linear proof premise.
@@ -231,6 +231,8 @@ pub enum ProofEvidence {
     Split(SplitProof),
     /// Post-derivation coarsened or mixed-integer relaxed witness.
     Relaxed(Box<RelaxedProof>),
+    /// Row returned by a user lazy constraint: part of the model, so it has no derivation premises.
+    Lazy,
     /// Uncertified cut emitted only outside VIPR mode when no explicit derivation premises are
     /// available.
     Uncertified,
@@ -257,62 +259,87 @@ impl ProofEvidence {
                         .iter()
                         .all(|(rp, _)| !matches!(rp, RowPremise::Cut { .. }))
             }
-            Self::Uncertified => false,
+            Self::Lazy | Self::Uncertified => false,
         }
     }
 }
 
 /// Complete exact mathematical validity witness and scope attached to every cutting plane.
+///
+/// The scope is private and can only narrow:
+///
+/// ```compile_fail,E0616
+/// use milp_core::space::validity::ValidityGuard;
+/// use milp_model::kernel::cut_proof::CutProof;
+///
+/// let mut proof = CutProof::lazy(ValidityGuard::global());
+/// proof.guard = ValidityGuard::global();
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CutProof {
     /// Level and search-tree subtree scope where the cut holds.
-    pub validity: validity::Validity,
+    guard: validity::ValidityGuard,
     /// Underlying exact combination or split witness.
     pub evidence: ProofEvidence,
 }
 
 impl CutProof {
-    /// Wraps a [`CombinedProof`] with explicit scope `validity`.
+    /// Wraps a [`CombinedProof`] with explicit scope `guard`.
     #[must_use]
-    pub const fn combined(validity: validity::Validity, proof: CombinedProof) -> Self {
+    pub const fn combined(guard: validity::ValidityGuard, proof: CombinedProof) -> Self {
         Self {
-            validity,
+            guard,
             evidence: ProofEvidence::Combined(proof),
         }
     }
 
-    /// Wraps a [`SplitProof`] with explicit scope `validity`.
+    /// Wraps a [`SplitProof`] with explicit scope `guard`.
     #[must_use]
-    pub const fn split(validity: validity::Validity, proof: SplitProof) -> Self {
+    pub const fn split(guard: validity::ValidityGuard, proof: SplitProof) -> Self {
         Self {
-            validity,
+            guard,
             evidence: ProofEvidence::Split(proof),
         }
     }
 
-    /// Wraps a [`RelaxedProof`] with explicit scope `validity`.
+    /// Wraps a [`RelaxedProof`] with explicit scope `guard`.
     #[must_use]
-    pub fn relaxed(validity: validity::Validity, proof: RelaxedProof) -> Self {
+    pub fn relaxed(guard: validity::ValidityGuard, proof: RelaxedProof) -> Self {
         Self {
-            validity,
+            guard,
             evidence: ProofEvidence::Relaxed(Box::new(proof)),
         }
     }
 
-    /// Constructs an uncertified [`CutProof`] with explicit scope `validity` for cuts emitted
+    /// Constructs an uncertified [`CutProof`] with explicit scope `guard` for cuts emitted
     /// outside VIPR mode when no explicit derivation premises are available.
     #[must_use]
-    pub const fn uncertified(validity: validity::Validity) -> Self {
+    pub const fn uncertified(guard: validity::ValidityGuard) -> Self {
         Self {
-            validity,
+            guard,
             evidence: ProofEvidence::Uncertified,
+        }
+    }
+
+    /// Constructs the [`CutProof`] of a user lazy row holding under `guard`.
+    #[must_use]
+    pub const fn lazy(guard: validity::ValidityGuard) -> Self {
+        Self {
+            guard,
+            evidence: ProofEvidence::Lazy,
         }
     }
 
     /// Returns the cut's validity scope.
     #[must_use]
     pub const fn validity(&self) -> validity::Validity {
-        self.validity
+        self.guard.validity()
+    }
+
+    /// Returns the cut's scope together with its symmetry taint.
+    #[must_use]
+    pub const fn guard(&self) -> validity::ValidityGuard {
+        self.guard
     }
 
     /// Borrows [`CombinedProof`] when this is a linear/rounded derivation.
@@ -320,9 +347,10 @@ impl CutProof {
     pub const fn as_combined(&self) -> Option<&CombinedProof> {
         match &self.evidence {
             ProofEvidence::Combined(c) => Some(c),
-            ProofEvidence::Split(_) | ProofEvidence::Relaxed(_) | ProofEvidence::Uncertified => {
-                None
-            }
+            ProofEvidence::Split(_)
+            | ProofEvidence::Relaxed(_)
+            | ProofEvidence::Lazy
+            | ProofEvidence::Uncertified => None,
         }
     }
 
@@ -331,9 +359,10 @@ impl CutProof {
     pub const fn as_split(&self) -> Option<&SplitProof> {
         match &self.evidence {
             ProofEvidence::Split(s) => Some(s),
-            ProofEvidence::Combined(_) | ProofEvidence::Relaxed(_) | ProofEvidence::Uncertified => {
-                None
-            }
+            ProofEvidence::Combined(_)
+            | ProofEvidence::Relaxed(_)
+            | ProofEvidence::Lazy
+            | ProofEvidence::Uncertified => None,
         }
     }
 
@@ -344,13 +373,16 @@ impl CutProof {
         self.evidence.is_rank_one()
     }
 
-    /// Returns a cloned copy upgraded to target validity when joining scopes.
+    /// Narrows the scope to its intersection with `guard`, or returns `None` when they are disjoint.
     #[must_use]
-    pub fn with_validity(&self, validity: validity::Validity) -> Self {
-        Self {
-            validity,
-            evidence: self.evidence.clone(),
-        }
+    pub fn narrow_validity(
+        mut self,
+        guard: validity::ValidityGuard,
+        lineage: Option<&node::Lineage>,
+    ) -> Option<Self> {
+        self.guard = self.guard.join(guard, lineage)?;
+
+        Some(self)
     }
 }
 
@@ -413,7 +445,7 @@ impl ViprCutMetadata {
                 arms: split.arms.clone(),
             },
             ProofEvidence::Relaxed(_) => ViprDerivationKind::Relaxed,
-            ProofEvidence::Uncertified => ViprDerivationKind::Uncertified,
+            ProofEvidence::Lazy | ProofEvidence::Uncertified => ViprDerivationKind::Uncertified,
         };
 
         Self {
@@ -422,5 +454,44 @@ impl ViprCutMetadata {
             is_rank_one,
             kind,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::space::{node, validity};
+
+    use crate::kernel::cut_proof;
+
+    #[test]
+    fn lazy_evidence_is_neither_rank_one_nor_a_derivation() {
+        let proof = cut_proof::CutProof::lazy(validity::ValidityGuard::global());
+
+        assert!(!proof.is_rank_one());
+        assert_eq!(proof.as_combined(), None);
+        assert_eq!(proof.as_split(), None);
+        let meta = cut_proof::ViprCutMetadata::from_cut(Vec::new(), 0, &proof);
+        assert_eq!(meta.kind, cut_proof::ViprDerivationKind::Uncertified);
+    }
+
+    #[test]
+    fn narrowing_a_proof_never_widens_it() {
+        let node_id = node::NodeId::new(0, 3);
+        let global = validity::ValidityGuard::global();
+        let local = global
+            .mark_sym_tainted()
+            .mark_node_local(node_id, None)
+            .unwrap();
+        let narrowed = cut_proof::CutProof::uncertified(global)
+            .narrow_validity(local, None)
+            .unwrap();
+
+        assert_eq!(narrowed.guard(), local);
+        let kept = narrowed.narrow_validity(global, None).unwrap();
+        assert_eq!(kept.guard(), local);
+        let sibling = global
+            .mark_node_local(node::NodeId::new(0, 4), None)
+            .unwrap();
+        assert_eq!(kept.narrow_validity(sibling, None), None);
     }
 }

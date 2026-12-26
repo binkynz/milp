@@ -461,7 +461,9 @@ fn fixed_columns_fold_into_carried_cuts_and_local_cuts_stay_behind() {
     let mut cuts = pool::CutPool::with_capacity(4);
     for (upper, valid) in [(3, global), (2, local)] {
         let terms = vec![(col(0), 2), (col(1), 1), (col(2), 1)];
-        let proof = cut_proof::CutProof::uncertified(valid);
+        let proof = cut_proof::CutProof::uncertified(validity::ValidityGuard::from_authorized(
+            valid, false,
+        ));
         let cut = cut::Cut::new(cut::SeparatorSlot::Cglp, terms, upper, proof).expect("cut");
         let _ = cuts.insert(cut).expect("insert");
     }
@@ -501,7 +503,8 @@ fn a_restarted_root_loads_a_carried_cut_it_violates() {
         cols.iter().skip(5).map(fix).collect()
     });
     let terms: Vec<_> = cycle.iter().map(|&c| (c, -1)).collect();
-    let proof = cut_proof::CutProof::uncertified(valid);
+    let proof =
+        cut_proof::CutProof::uncertified(validity::ValidityGuard::from_authorized(valid, false));
     let odd = cut::Cut::new(cut::SeparatorSlot::ZeroHalf, terms, -3, proof).expect("cut");
     let _ = Arc::make_mut(&mut fx.coord.tables.cuts.table)
         .insert(odd)

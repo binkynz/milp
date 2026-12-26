@@ -154,8 +154,12 @@ pub(in crate::control::round) fn select_and_insert_cuts(
         input.budget.nnz_remaining,
         input.budget.work_remaining,
     );
-    let mut pool_sink =
-        separator::PoolCutSink::new(cut_pool, &mut pool_budget, selected.accepted.len());
+    let mut pool_sink = separator::PoolCutSink::new(
+        cut_pool,
+        &mut pool_budget,
+        selected.accepted.len(),
+        input.scope.validity,
+    );
     if round_error.is_none() {
         for c in selected.accepted {
             if let Err(err) =

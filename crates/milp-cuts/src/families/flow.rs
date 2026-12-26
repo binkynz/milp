@@ -461,7 +461,7 @@ fn separate_cover(
         return (dyn_ok && env.relaxation.is_separated_by(&found, min_eff)).then_some(found);
     }
     let proof = cut_proof::CutProof::combined(
-        row.validity,
+        env.scope.guard(row.validity),
         cut_proof::CombinedProof::new(
             row.row_premises.clone(),
             col_premises,
@@ -500,7 +500,7 @@ fn prove_cover(
         cut::SeparatorSlot::Flow,
         env,
         separate::BaseSlices::default(),
-        cut_proof::CutProof::split(scope, proof),
+        cut_proof::CutProof::split(env.scope.guard(scope), proof),
     )
 }
 

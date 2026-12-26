@@ -237,7 +237,10 @@ mod tests {
         let premise =
             cut_proof::RowPremise::problem(constraint::Id::new(0), domain::Side::Upper, 1, 1);
         let proof = cut_proof::CutProof::combined(
-            validity::Validity::below(node::NodeId::new(0, 0)),
+            validity::ValidityGuard::from_authorized(
+                validity::Validity::below(node::NodeId::new(0, 0)),
+                false,
+            ),
             cut_proof::CombinedProof::new(
                 vec![(premise, 1)],
                 Vec::new(),

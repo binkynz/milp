@@ -362,7 +362,10 @@ mod tests {
     #[test]
     fn scratch_dot_matches_merge_and_cut_parallelism() {
         let proof = cut_proof::CutProof::combined(
-            validity::Validity::below(node::NodeId::new(0, 0)),
+            validity::ValidityGuard::from_authorized(
+                validity::Validity::below(node::NodeId::new(0, 0)),
+                false,
+            ),
             cut_proof::CombinedProof::new(
                 vec![(
                     cut_proof::RowPremise::problem(
@@ -419,7 +422,10 @@ mod tests {
     #[test]
     fn scratch_handles_out_of_range_fallback_resize_and_stamp_wrap() {
         let proof = cut_proof::CutProof::combined(
-            validity::Validity::below(node::NodeId::new(0, 0)),
+            validity::ValidityGuard::from_authorized(
+                validity::Validity::below(node::NodeId::new(0, 0)),
+                false,
+            ),
             cut_proof::CombinedProof::new(
                 vec![(
                     cut_proof::RowPremise::problem(

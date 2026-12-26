@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use milp_core::space::validity;
 use milp_core::{clock, domain, exec, problem, space};
 use milp_exact::number;
 use milp_heur as heur;
@@ -595,7 +596,10 @@ fn identity_setup_drops_cuts_that_are_not_in_working_space() {
             cut::SeparatorSlot::Cglp,
             vec![(problem::column::Id::new(0), 1)],
             1,
-            cut_proof::CutProof::uncertified(prob.validity()),
+            cut_proof::CutProof::uncertified(validity::ValidityGuard::from_authorized(
+                prob.validity(),
+                false,
+            )),
         );
         let _ = clone_state.carried_cuts.insert(c.unwrap()).unwrap();
         clone_state.cuts_in_working_space = in_working_space;

@@ -625,7 +625,10 @@ mod tests {
 
     fn gomory_cut(first_col: u64, len: u64) -> cut::Cut {
         let proof = cut_proof::CutProof::combined(
-            validity::Validity::below(node::NodeId::new(0, 0)),
+            validity::ValidityGuard::from_authorized(
+                validity::Validity::below(node::NodeId::new(0, 0)),
+                false,
+            ),
             cut_proof::CombinedProof::new(
                 vec![(
                     cut_proof::RowPremise::problem(

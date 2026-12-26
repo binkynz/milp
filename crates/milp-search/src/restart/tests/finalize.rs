@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use milp_core::space::validity;
 use milp_core::{clock, domain, problem};
 use milp_cuts::pool;
 use milp_exact::number;
@@ -481,7 +482,7 @@ fn finalize_tree_search_with_identity_and_orig_fixings_discards_reduced_tables()
     let mip = policy::MipPolicy::default();
     let mut cut_pool = pool::CutPool::with_capacity(8);
     let cut_proof = milp_model::kernel::cut_proof::CutProof::combined(
-        ctx.objective.base_validity,
+        validity::ValidityGuard::from_authorized(ctx.objective.base_validity, false),
         milp_model::kernel::cut_proof::CombinedProof::new(
             Vec::new(),
             Vec::new(),

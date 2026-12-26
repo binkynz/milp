@@ -380,7 +380,7 @@ impl Structure {
 /// Returns universal root [`validity::Validity`] (`AllLevels`, `Global`).
 #[must_use]
 pub fn global_validity() -> validity::Validity {
-    validity::Validity::below(space_node::NodeId::new(0, 0)).unscoped()
+    validity::ValidityGuard::global().validity()
 }
 
 /// Returns `true` iff `v` holds at lexicographic `level` and search `lineage`.

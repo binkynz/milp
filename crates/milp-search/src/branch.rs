@@ -487,7 +487,7 @@ mod tests {
     use std::sync::Arc;
 
     use milp_core::problem::{builder, column, constraint, objective};
-    use milp_core::space::node as space_node;
+    use milp_core::space::{node as space_node, validity};
     use milp_core::{clock, domain};
     use milp_cuts::pool;
     use milp_exact::number;
@@ -638,7 +638,7 @@ mod tests {
                     kernel_trail::Literal::upper(x0, 0),
                     kernel_trail::Literal::upper(x1, 0),
                 ],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 1,
                 level0,
                 None,

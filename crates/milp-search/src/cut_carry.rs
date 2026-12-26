@@ -122,7 +122,7 @@ fn moved(c: &cut::Cut, images: &[Option<Target>]) -> Option<cut::Cut> {
         c.slot(),
         terms,
         i64::try_from(upper).ok()?,
-        cut_proof::CutProof::uncertified(c.validity()),
+        cut_proof::CutProof::uncertified(c.proof().guard()),
     )
 }
 
@@ -273,6 +273,7 @@ pub(crate) mod tests {
     use proptest::prelude::*;
 
     use milp_core::problem::{column, constraint, objective};
+    use milp_core::space::validity;
     use milp_core::{check, clock, domain, problem, space};
     use milp_cuts::pool;
     use milp_exact::number;
@@ -400,7 +401,10 @@ pub(crate) mod tests {
             let Some(most) = points.iter().map(|pt| activity(&terms, pt)).max() else {
                 continue;
             };
-            let proof = cut_proof::CutProof::uncertified(prob.validity());
+            let proof = cut_proof::CutProof::uncertified(validity::ValidityGuard::from_authorized(
+                prob.validity(),
+                false,
+            ));
             let upper = i64::try_from((most + 1).div_euclid(i128::from(HALVES))).expect("small");
             if let Some(c) = cut::Cut::new(cut::SeparatorSlot::Cglp, terms, upper, proof) {
                 let _ = out.insert(c);
@@ -737,7 +741,10 @@ pub(crate) mod tests {
             )
         };
         let mut src = pool::CutPool::with_capacity(4);
-        let proof = cut_proof::CutProof::uncertified(problem::Problem::default().validity());
+        let proof = cut_proof::CutProof::uncertified(validity::ValidityGuard::from_authorized(
+            problem::Problem::default().validity(),
+            false,
+        ));
         let _ = src
             .insert(cut::Cut::new(cut::SeparatorSlot::Cglp, vec![(x, 1)], 1, proof).expect("cut"));
 
@@ -775,7 +782,10 @@ pub(crate) mod tests {
 
     /// `2 x + 3 y <= upper` over the two original columns.
     fn sample_cut(upper: i64) -> cut::Cut {
-        let proof = cut_proof::CutProof::uncertified(problem::Problem::default().validity());
+        let proof = cut_proof::CutProof::uncertified(validity::ValidityGuard::from_authorized(
+            problem::Problem::default().validity(),
+            false,
+        ));
         let terms = vec![(column::Id::new(0), 2), (column::Id::new(1), 3)];
         cut::Cut::new(cut::SeparatorSlot::Cglp, terms, upper, proof).expect("cut")
     }
@@ -897,7 +907,10 @@ pub(crate) mod tests {
     /// `2 x + 3 y <= 4` and `x + 3 y <= 3` both lower to `3 y <= 2` under `x = 1`.
     #[test]
     fn cuts_that_collapse_into_one_are_still_retired() {
-        let proof = cut_proof::CutProof::uncertified(problem::Problem::default().validity());
+        let proof = cut_proof::CutProof::uncertified(validity::ValidityGuard::from_authorized(
+            problem::Problem::default().validity(),
+            false,
+        ));
         let terms = vec![(column::Id::new(0), 1), (column::Id::new(1), 3)];
         let twin = cut::Cut::new(cut::SeparatorSlot::Cglp, terms, 3, proof).expect("cut");
         let mut working = working_with([sample_cut(4), twin]);

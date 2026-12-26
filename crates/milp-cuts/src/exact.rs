@@ -473,7 +473,7 @@ pub(super) fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Opt
             let fixed = coarsen::certifiable_combined_proof(
                 ctx.problem,
                 ctx.bound_sides,
-                built.proof().validity,
+                built.proof().validity(),
                 &terms_i128,
                 upper_i128,
                 comb,
@@ -485,7 +485,7 @@ pub(super) fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Opt
                     built.slot(),
                     built.terms().to_vec(),
                     built.upper(),
-                    pf::CutProof::combined(built.proof().validity, fixed),
+                    pf::CutProof::combined(built.proof().guard(), fixed),
                 )
             }
         }
@@ -532,6 +532,7 @@ pub(super) fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Opt
 #[cfg(test)]
 mod tests {
     use milp_core::problem::{self, builder, column, constraint, objective};
+    use milp_core::space::validity;
     use milp_core::{domain, util};
 
     use crate::exact;
@@ -705,7 +706,7 @@ mod tests {
         let prob = mb.build().expect("prob");
         let col_sides = exact::read_col_bound_sides(&prob);
         let proof = milp_model::kernel::cut_proof::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             milp_model::kernel::cut_proof::CombinedProof::new(
                 vec![(
                     milp_model::kernel::cut_proof::RowPremise::problem(

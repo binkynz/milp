@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use milp_core::space::validity;
 use milp_core::{clock, domain, problem, space};
 use milp_heur as heur;
 use milp_model::kernel::{cert_policy, cut, cut_proof, metrics, trail};
@@ -524,7 +525,7 @@ pub(super) fn emit_static_lex_cuts_into_coord(
     }
 
     let proof = cut_proof::CutProof::combined(
-        ctx.objective.base_validity,
+        validity::ValidityGuard::from_authorized(ctx.objective.base_validity, false),
         cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
     );
     let mut inserted_cuts = 0_u64;
@@ -566,7 +567,7 @@ pub(super) fn emit_static_lex_cuts_into_coord(
             if clauses_mut
                 .insert_with_lbd(
                     &lits,
-                    ctx.objective.base_validity,
+                    validity::ValidityGuard::from_authorized(ctx.objective.base_validity, false),
                     1,
                     ctx.objective.active_level,
                     None,

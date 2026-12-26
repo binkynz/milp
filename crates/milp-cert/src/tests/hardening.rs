@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use milp_core::problem::{self, builder, column, constraint, metadata, objective, scalar};
-use milp_core::space::node as space_node;
+use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain, row_origin};
 use milp_model::kernel::{cut, cut_proof};
 
@@ -1996,7 +1996,7 @@ fn global_cut_uses_global_axioms_instead_of_local_branch_assumptions() {
         vec![(x1, 1)],
         2,
         cut_proof::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             cut_proof::CombinedProof::new(vec![(rp, 1)], vec![], 1, cut_proof::RoundMode::Exact),
         ),
     )
@@ -2022,7 +2022,7 @@ fn global_cut_uses_global_axioms_instead_of_local_branch_assumptions() {
         vec![(x0, 2), (x1, 1)],
         2,
         cut_proof::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             cut_proof::CombinedProof::new(vec![(rp, 1)], vec![], 1, cut_proof::RoundMode::Exact),
         ),
     )
@@ -2155,7 +2155,7 @@ fn fragment_builder_global_disjunctive_unsplit_uses_global_axiom_bounds() {
         vec![(x0, 2), (x1, 1)],
         3,
         cut_proof::CutProof::split(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             cut_proof::SplitProof::new(vec![(x0, 1)], 0, [arm0.clone(), arm1.clone()]),
         ),
     )
@@ -2172,7 +2172,7 @@ fn fragment_builder_global_disjunctive_unsplit_uses_global_axiom_bounds() {
         vec![(x0, 2), (x1, 1)],
         2,
         cut_proof::CutProof::split(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             cut_proof::SplitProof::new(vec![(x0, 1)], 0, [arm0, arm1]),
         ),
     )

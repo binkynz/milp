@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use milp_core::space::validity;
 use milp_core::{clock, domain, exec, problem};
 use milp_cuts::pool;
 use milp_exact::number;
@@ -117,7 +118,7 @@ fn worker_cut_sync_detects_pool_eviction_and_generation_reuse_cleanly() {
     let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
     let mut shared_pool = pool::CutPool::with_capacity(16);
     let proof = cut_proof::CutProof::combined(
-        prob.validity(),
+        validity::ValidityGuard::from_authorized(prob.validity(), false),
         cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
     );
     let c1 = cut::Cut::new(
@@ -524,7 +525,7 @@ fn worker_cut_sync_retains_root_cuts_in_generation_order_before_tree_cuts() {
     // Base cap = base_rows.div_ceil(2).max(32) = 32; 32 active root cuts remain retained.
     let mut shared_pool = pool::CutPool::with_capacity(128);
     let proof = cut_proof::CutProof::combined(
-        prob.validity(),
+        validity::ValidityGuard::from_authorized(prob.validity(), false),
         cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
     );
 
@@ -665,7 +666,7 @@ fn worker_cut_sync_scales_past_256_active_root_cuts_without_thrashing() {
 
     let mut shared_pool = pool::CutPool::with_capacity(512);
     let proof = cut_proof::CutProof::combined(
-        prob.validity(),
+        validity::ValidityGuard::from_authorized(prob.validity(), false),
         cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
     );
     for k in 0..300_i64 {
@@ -1594,7 +1595,7 @@ fn worker_assignment_prunes_dead_below_clauses_and_preserves_global_clauses() {
         .local_clauses
         .insert_with_lbd(
             &[trail::Literal::upper(x1, 0), trail::Literal::lower(x2, 1)],
-            global,
+            validity::ValidityGuard::from_authorized(global, false),
             2,
             level0,
             None,
@@ -1605,7 +1606,7 @@ fn worker_assignment_prunes_dead_below_clauses_and_preserves_global_clauses() {
         .local_clauses
         .insert_with_lbd(
             &[trail::Literal::lower(x2, 1)],
-            validity::Validity::below(stale_node),
+            validity::ValidityGuard::from_authorized(validity::Validity::below(stale_node), false),
             1,
             level0,
             Some(&stale_lin),
@@ -1616,7 +1617,7 @@ fn worker_assignment_prunes_dead_below_clauses_and_preserves_global_clauses() {
         .local_clauses
         .insert_with_lbd(
             &[trail::Literal::upper(x0, 0), trail::Literal::lower(x1, 1)],
-            validity::Validity::below(node_id),
+            validity::ValidityGuard::from_authorized(validity::Validity::below(node_id), false),
             2,
             level0,
             Some(&node_lin),
@@ -1747,7 +1748,7 @@ fn cut_sync_skips_diverged_local_pool_when_table_is_none_and_syncs_coord_pool() 
     let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 1).expect("slot");
 
     let proof = cut_proof::CutProof::combined(
-        ctx.objective.base_validity,
+        validity::ValidityGuard::from_authorized(ctx.objective.base_validity, false),
         cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
     );
     let local_cut =

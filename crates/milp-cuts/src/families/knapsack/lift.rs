@@ -301,7 +301,7 @@ pub(super) fn build_knapsack_cut(
 
     let deriv = exact::Derivation::raw_exact(restored_terms, final_upper)?;
     let proof = cp::CutProof::combined(
-        joined_validity,
+        env.scope.guard(joined_validity),
         cp::CombinedProof::new(
             row_premises.to_vec(),
             extra_premises,

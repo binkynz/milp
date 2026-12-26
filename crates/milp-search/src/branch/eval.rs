@@ -54,17 +54,45 @@ pub(crate) fn is_node_bound_dominated(
             && is_bound_dominated(prob, position, node_lb, incumbent_bound))
 }
 
-/// Computes node validity scope given `ctx` and `node` (`Global` at root, `Below(node.id)` below).
+/// Computes node validity scope given `ctx` and `node` (`Global` at root, `Below(node.id)` below),
+/// or `None` when the level's base validity does not hold at `node`.
 #[must_use]
-pub fn node_validity(ctx: &state::LevelContext, node: &store::StoredNode) -> validity::Validity {
+pub fn node_validity(
+    ctx: &state::LevelContext,
+    node: &store::StoredNode,
+) -> Option<validity::Validity> {
+    let base = ctx.objective.base_validity;
     if node.tree.depth == 0 {
-        ctx.objective.base_validity
+        Some(base)
     } else {
-        ctx.objective
-            .base_validity
-            .join(validity::Validity::below(node.id))
-            .unwrap_or_else(|| validity::Validity::below(node.id))
+        base.join_along(validity::Validity::below(node.id), &node.tree.lineage)
     }
+}
+
+/// Computes the scope of claims derived at `node` from the bounds on `trail`: the node's validity,
+/// narrowed to this level when a bound rests on the objective cutoff, and to the node itself when
+/// a bound rests on a symmetry-breaking step.
+#[must_use]
+pub(super) fn node_guard(
+    ctx: &state::LevelContext,
+    node: &store::StoredNode,
+    trail: &trail::BranchTrail,
+) -> Option<validity::ValidityGuard> {
+    let lineage = Some(&node.tree.lineage);
+    let mut guard =
+        validity::ValidityGuard::from_authorized(node_validity(ctx, node)?, trail.has_sym_taint());
+    if trail.has_cutoff_bound() {
+        let cutoff = ctx.objective.cutoff_validity();
+        guard = guard.join(
+            validity::ValidityGuard::from_authorized(cutoff, false),
+            lineage,
+        )?;
+    }
+    if guard.is_sym_tainted() {
+        guard = guard.mark_node_local(node.id, lineage)?;
+    }
+
+    Some(guard)
 }
 
 /// Returns total LP primal integrality gap scaled in parts-per-million (`0` when integral).

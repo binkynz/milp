@@ -434,7 +434,10 @@ mod tests {
 
     fn dummy_cut(slot: cut::SeparatorSlot, col: column::Id, upper: i64) -> cut::Cut {
         let proof = cut_proof::CutProof::combined(
-            validity::Validity::below(node::NodeId::new(0, 0)),
+            validity::ValidityGuard::from_authorized(
+                validity::Validity::below(node::NodeId::new(0, 0)),
+                false,
+            ),
             cut_proof::CombinedProof::new(
                 vec![(
                     cut_proof::RowPremise::problem(
@@ -542,7 +545,10 @@ mod tests {
         // update_in_place preserves state and updates NNZ + digest cleanly.
         let wider = {
             let proof = cut_proof::CutProof::combined(
-                validity::Validity::below(node::NodeId::new(0, 0)),
+                validity::ValidityGuard::from_authorized(
+                    validity::Validity::below(node::NodeId::new(0, 0)),
+                    false,
+                ),
                 cut_proof::CombinedProof::new(
                     Vec::new(),
                     Vec::new(),

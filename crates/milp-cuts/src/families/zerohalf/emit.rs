@@ -189,7 +189,7 @@ pub(super) fn emit_combined_half_cut(
     let rounded_rhs = final_rhs.div_euclid(2);
     let deriv = exact::Derivation::raw_exact(final_terms, rounded_rhs)?;
     let proof = cut_proof::CutProof::combined(
-        validity,
+        env.scope.guard(validity),
         cut_proof::CombinedProof::new(
             std::mem::take(&mut scratch.row_premises),
             std::mem::take(&mut scratch.col_premises),

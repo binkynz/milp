@@ -2,11 +2,12 @@
 
 use std::sync::{Arc, Mutex};
 
+use milp_core::space::validity;
 use milp_core::{clock, domain, exec, problem, util};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur::scheduler;
-use milp_model::kernel::{conflict, metrics, regime, structure, trail};
+use milp_model::kernel::{conflict, metrics, regime, trail};
 use milp_model::policy;
 
 use crate::SolveDriver as _;
@@ -93,7 +94,7 @@ impl Fixture {
                         trail::Literal::lower(col(i + gap + 7), 1),
                     ],
                     2,
-                    structure::global_validity(),
+                    validity::ValidityGuard::global(),
                 )
             })
             .collect()

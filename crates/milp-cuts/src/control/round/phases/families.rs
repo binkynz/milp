@@ -576,7 +576,10 @@ mod tests {
 
     fn knapsack_cut(len: u32) -> cut::Cut {
         let proof = cut_proof::CutProof::combined(
-            validity::Validity::below(node::NodeId::new(0, 0)),
+            validity::ValidityGuard::from_authorized(
+                validity::Validity::below(node::NodeId::new(0, 0)),
+                false,
+            ),
             cut_proof::CombinedProof::new(
                 vec![(
                     cut_proof::RowPremise::problem(

@@ -273,7 +273,7 @@ impl PureRow {
 
         let deriv = exact::Derivation::raw_exact(restored_terms, final_upper)?;
         let proof = cp::CutProof::combined(
-            self.validity,
+            env.scope.guard(self.validity),
             cp::CombinedProof::new(
                 self.row_premises.clone(),
                 col_premises,

@@ -55,14 +55,45 @@ fn node_validity_scopes_non_root_nodes_below_self() {
         state::LevelContext::new(state::ProblemBundle::unreduced(prob).unwrap(), 0, None).unwrap();
 
     let root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
-    assert_eq!(eval::node_validity(&ctx, &root), expected_global);
+    assert_eq!(eval::node_validity(&ctx, &root), Some(expected_global));
 
     let mut child = store::StoredNode::root(space_node::NodeId::new(0, 7), 0);
     child.tree.depth = 1;
     assert_eq!(
         eval::node_validity(&ctx, &child),
-        validity::Validity::below(space_node::NodeId::new(0, 7))
+        Some(validity::Validity::below(space_node::NodeId::new(0, 7)))
     );
+}
+
+#[test]
+fn node_validity_refuses_a_foreign_base_scope_instead_of_widening_its_reach() {
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_binary().unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x0, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    let mut ctx =
+        state::LevelContext::new(state::ProblemBundle::unreduced(prob).unwrap(), 0, None).unwrap();
+    let cutoff = ctx.objective.cutoff_validity();
+    let mut child = store::StoredNode::root(space_node::NodeId::new(0, 7), 0);
+    child.tree.depth = 1;
+
+    ctx.objective.base_validity = cutoff;
+    let scoped = eval::node_validity(&ctx, &child).expect("a global base joins every node");
+    assert_eq!(scoped.reach(), cutoff.reach());
+    assert_eq!(
+        scoped.region(),
+        validity::Region::Below(space_node::NodeId::new(0, 7))
+    );
+
+    let foreign = validity::Validity::below(space_node::NodeId::new(0, 3));
+    ctx.objective.base_validity = cutoff.join(foreign).unwrap();
+    assert_eq!(eval::node_validity(&ctx, &child), None);
 }
 
 #[test]

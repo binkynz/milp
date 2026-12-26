@@ -384,19 +384,11 @@ pub fn apply_lazy_rows_to_lp(
     })
 }
 
-/// Returns `true` when `c` carries the exact empty-premise marker emitted for crushed lazy
-/// constraints so heuristic cut dynamism filters do not drop exact lazy rows.
+/// Returns `true` when `c` is a crushed lazy constraint, so heuristic cut dynamism filters do not
+/// drop exact lazy rows.
 #[must_use]
 pub(crate) fn is_exact_lazy_cut(c: &cut::Cut) -> bool {
-    c.slot() == cut::SeparatorSlot::Cglp
-        && matches!(
-            c.proof().evidence,
-            cut_proof::ProofEvidence::Combined(ref comb)
-                if comb.rows.is_empty()
-                    && comb.columns.is_empty()
-                    && comb.divisor == 1
-                    && comb.round == cut_proof::RoundMode::Exact
-        )
+    matches!(c.proof().evidence, cut_proof::ProofEvidence::Lazy)
 }
 
 fn push_range_as_cuts(
@@ -447,10 +439,8 @@ fn build_single_upper_cut(
     upper: i64,
     validity: validity::Validity,
 ) -> Option<cut::Cut> {
-    let proof = cut_proof::CutProof::combined(
-        validity,
-        cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
-    );
+    let guard = validity::ValidityGuard::from_authorized(validity, false);
+    let proof = cut_proof::CutProof::lazy(guard);
 
     cut::Cut::new(cut::SeparatorSlot::Cglp, terms.to_vec(), upper, proof)
 }
@@ -478,6 +468,20 @@ mod tests {
     use milp_presolve::{postsolve, record};
 
     use crate::branch::{candidate_lazy, state, store, worker};
+
+    #[test]
+    fn lazy_cuts_never_claim_to_be_rank_one() {
+        let cut = super::build_single_upper_cut(
+            &[(column::Id::new(0), 1)],
+            1,
+            milp_model::kernel::structure::global_validity(),
+        )
+        .expect("cut");
+
+        assert!(!cut.proof().is_rank_one());
+        assert!(!cut.vipr_metadata().is_rank_one);
+        assert!(candidate_lazy::is_exact_lazy_cut(&cut));
+    }
 
     struct RejectGreaterThanOne {
         x: column::Id,

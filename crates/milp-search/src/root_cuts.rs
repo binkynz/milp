@@ -398,6 +398,7 @@ pub(crate) fn run_root_cut_loop(
 #[cfg(test)]
 mod tests {
     use milp_core::problem::{builder, constraint, objective};
+    use milp_core::space::validity;
     use milp_core::{clock, domain};
     use milp_cuts::pool;
     use milp_model::kernel::{cut, cut_proof};
@@ -415,7 +416,7 @@ mod tests {
         upper: i64,
     ) -> cut::Cut {
         let proof = cut_proof::CutProof::combined(
-            prob_val,
+            validity::ValidityGuard::from_authorized(prob_val, false),
             cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
         );
         cut::Cut::new(cut::SeparatorSlot::Mir, terms, upper, proof).expect("cut")
@@ -469,7 +470,7 @@ mod tests {
         assert!((eff_floor - 1e-4).abs() < 1e-12);
 
         let proof = cut_proof::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             cut_proof::CombinedProof::new(
                 vec![(
                     cut_proof::RowPremise::problem(r0, domain::Side::Lower, 1, 1),

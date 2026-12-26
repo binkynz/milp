@@ -263,6 +263,25 @@ impl BranchTrail {
         }
     }
 
+    /// Returns `true` if any active bound was tightened via a symmetry-breaking rule.
+    #[must_use]
+    pub(crate) fn has_sym_taint(&self) -> bool {
+        self.col_meta
+            .iter()
+            .any(|meta| meta.lower.sym_tainted || meta.upper.sym_tainted)
+    }
+
+    /// Returns `true` if any active bound was tightened by an objective cutoff.
+    #[must_use]
+    pub(crate) fn has_cutoff_bound(&self) -> bool {
+        self.inner.entries().iter().any(|entry| {
+            matches!(
+                entry.reason,
+                kernel_trail::TrailReason::ObjectiveCutoff { .. }
+            )
+        })
+    }
+
     /// Captures a rollback checkpoint synchronizing kernel and metadata stacks.
     #[must_use]
     pub fn mark(&self) -> BranchTrailMark {

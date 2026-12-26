@@ -226,7 +226,7 @@ fn end_to_end_kernel_and_lp_bridge_workflow_honors_contracts() {
     let level0 = objective::LevelId::new(0);
     let _ = store.insert_with_lbd(
         &[trail::Literal::lower(x0, 1)],
-        validity::Validity::below(node_id),
+        validity::ValidityGuard::from_authorized(validity::Validity::below(node_id), false),
         1,
         level0,
         Some(&lin),
@@ -234,7 +234,7 @@ fn end_to_end_kernel_and_lp_bridge_workflow_honors_contracts() {
     );
     let _ = store.insert_with_lbd(
         &[trail::Literal::lower(x0, 1)],
-        structure::global_validity(),
+        validity::ValidityGuard::global(),
         1,
         level0,
         Some(&lin),

@@ -1449,7 +1449,7 @@ mod tests {
             clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let mut budget =
             separator::CutPassBudget::new(16, 4_096, 100_000_u64.saturating_mul(cut_rate));
-        let mut sink = separator::CandidateSink::new(policy::CertifiedMode::Off);
+        let mut sink = separator::CandidateSink::new(policy::CertifiedMode::Off, prob.validity());
         let mut tab = crate::control::round::TableauInput {
             session: &mut lp,
             mapping: &mapping,
@@ -1476,7 +1476,8 @@ mod tests {
         let mut mid_frame = mid_clk.push_stop_frame_sub_ticks(mid_limit);
         let mut mid_budget =
             separator::CutPassBudget::new(16, 4_096, 100_000_u64.saturating_mul(cut_rate));
-        let mut mid_sink = separator::CandidateSink::new(policy::CertifiedMode::Off);
+        let mut mid_sink =
+            separator::CandidateSink::new(policy::CertifiedMode::Off, prob.validity());
         let mut mid_tab = crate::control::round::TableauInput {
             session: &mut lp,
             mapping: &mapping,

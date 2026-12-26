@@ -339,7 +339,7 @@ pub fn derive_cut_with<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     sink: &mut S,
 ) -> Result<S::Ref, cert::ViprError> {
     let meta = cut_obj.vipr_metadata();
-    let is_global = cut_obj.proof().validity.region() == validity::Region::Global;
+    let is_global = cut_obj.proof().validity().region() == validity::Region::Global;
 
     match &meta.kind {
         cut_proof::ViprDerivationKind::LinearOrRounded {

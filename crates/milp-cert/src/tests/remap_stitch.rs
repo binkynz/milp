@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::space::node as space_node;
+use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain};
 use milp_model::kernel::{cut, cut_proof};
 
@@ -917,7 +917,7 @@ fn remap_rejects_global_and_mismatched_assumption_scopes_and_defaults_safe() {
         vec![(x0, -1), (x1, -1)],
         -1,
         cut_proof::CutProof::split(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             cut_proof::SplitProof::new(vec![(x0, 1)], 0, [arm0, arm1]),
         ),
     )

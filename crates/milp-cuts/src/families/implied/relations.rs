@@ -21,12 +21,12 @@ pub(super) struct VarBoundRelation {
 }
 
 impl VarBoundRelation {
-    pub(super) fn to_cut_proof(&self, validity: validity::Validity) -> pf::CutProof {
+    pub(super) fn to_cut_proof(&self, guard: validity::ValidityGuard) -> pf::CutProof {
         if self.rows.is_empty() {
-            pf::CutProof::uncertified(validity)
+            pf::CutProof::uncertified(guard)
         } else {
             pf::CutProof::combined(
-                validity,
+                guard,
                 pf::CombinedProof::new(
                     self.rows.clone(),
                     self.cols.clone(),

@@ -478,6 +478,7 @@ pub(crate) fn rational_to_core_value(
 
 #[cfg(test)]
 mod tests {
+    use milp_core::space::validity;
     use milp_core::{clock, problem};
     use milp_exact::number;
     use milp_model::policy;
@@ -621,11 +622,25 @@ mod tests {
         let global_lit = trail::Literal::new(y, domain::Side::Upper, 0);
         let _ = clone
             .carried_clauses
-            .insert_with_lbd(&[dropped_lit], dropped_val, 1, l1, None, &mut clk)
+            .insert_with_lbd(
+                &[dropped_lit],
+                validity::ValidityGuard::from_authorized(dropped_val, false),
+                1,
+                l1,
+                None,
+                &mut clk,
+            )
             .expect("insert dropped");
         let _ = clone
             .carried_clauses
-            .insert_with_lbd(&[global_lit], global_val, 1, l1, None, &mut clk)
+            .insert_with_lbd(
+                &[global_lit],
+                validity::ValidityGuard::from_authorized(global_val, false),
+                1,
+                l1,
+                None,
+                &mut clk,
+            )
             .expect("insert global");
         assert_eq!(clone.carried_clauses.unit_count(), 2);
 
@@ -662,7 +677,7 @@ mod tests {
             .carried_clauses
             .insert_with_lbd(
                 &[trail::Literal::new(x, domain::Side::Lower, 1)],
-                global_val,
+                validity::ValidityGuard::from_authorized(global_val, false),
                 1,
                 l0,
                 None,

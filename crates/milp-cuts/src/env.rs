@@ -106,17 +106,35 @@ pub struct SeparationScope<'a> {
     pub level: objective::LevelId,
     /// Optional search-tree ancestry lineage for checking ancestor-owned cuts/facts.
     pub lineage: Option<&'a space_node::Lineage>,
+    /// Whether the relaxation bounds rest on a symmetry-breaking step.
+    sym_tainted: bool,
 }
 
 impl<'a> SeparationScope<'a> {
     /// Creates a scope with explicit `validity` and `level` (`lineage = None`).
     #[must_use]
     pub const fn root(validity: validity::Validity, level: objective::LevelId) -> Self {
+        Self::guarded(
+            validity::ValidityGuard::from_authorized(validity, false),
+            level,
+        )
+    }
+
+    /// Creates a scope whose cuts inherit the symmetry taint of `guard` (`lineage = None`).
+    #[must_use]
+    pub const fn guarded(guard: validity::ValidityGuard, level: objective::LevelId) -> Self {
         Self {
-            validity,
+            validity: guard.validity(),
             level,
             lineage: None,
+            sym_tainted: guard.is_sym_tainted(),
         }
+    }
+
+    /// Guards a `validity` derived inside this scope, carrying over the scope's symmetry taint.
+    #[must_use]
+    pub const fn guard(&self, validity: validity::Validity) -> validity::ValidityGuard {
+        validity::ValidityGuard::from_authorized(validity, self.sym_tainted)
     }
 
     /// Attaches node ancestry lineage to this scope.
@@ -505,7 +523,7 @@ pub fn finalize_repaired(
         repaired_cols.push((col_prem, scaled));
     }
     let repaired_proof = cp::CutProof::combined(
-        validity,
+        env.scope.guard(validity),
         cp::CombinedProof::new(
             repair.row_premises,
             repaired_cols,
@@ -544,7 +562,7 @@ pub(crate) fn finalize_repaired_uncertified(
             validity = join_validity(validity, env.scope.validity, env.scope.lineage)?;
         }
     }
-    let repaired_proof = cp::CutProof::uncertified(validity);
+    let repaired_proof = cp::CutProof::uncertified(env.scope.guard(validity));
     finalize_cut_with_fallback(
         &repaired_deriv,
         slot,

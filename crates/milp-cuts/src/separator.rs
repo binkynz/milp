@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use milp_core::space::validity;
 use milp_core::{clock, row_origin};
 use milp_model::ablation;
 use milp_model::kernel::{cut, cut_proof as cp};
@@ -207,7 +208,8 @@ pub trait CutSink {
     /// Submits a candidate valid inequality together with its exact proof metadata.
     ///
     /// Returns `Ok(true)` when accepted, `Ok(false)` when filtered (for example under strict
-    /// certification mode), or `Err(CutError)` on a hard invariant violation.
+    /// certification mode), or `Err(CutError)` on a hard invariant violation, such as a cut
+    /// claiming to hold beyond the separation scope.
     fn push_cut(&mut self, candidate: cut::Cut) -> Result<bool, CutError>;
 
     /// Returns the number of cuts accepted by this sink so far.
@@ -217,23 +219,38 @@ pub trait CutSink {
     fn accepted_nnz(&self) -> usize;
 }
 
+fn check_candidate(candidate: &cut::Cut, scope: validity::Validity) -> Result<usize, CutError> {
+    let nnz = candidate.support();
+    if nnz == 0 {
+        return Err(CutError::InvalidCut("empty cut support"));
+    }
+    if !scope.covers(candidate.validity()) {
+        return Err(CutError::SinkRejected("cut is wider than its scope"));
+    }
+
+    Ok(nnz)
+}
+
 /// Collecting [`CutSink`] that buffers accepted candidates for cross-family pool selection.
 #[derive(Clone, Debug)]
 pub struct CandidateSink {
     cuts: Vec<cut::Cut>,
     accepted_nnz: usize,
     certified: policy::CertifiedMode,
+    scope: validity::Validity,
     limits: Option<(usize, usize)>,
 }
 
 impl CandidateSink {
-    /// Creates an empty [`CandidateSink`] honoring `certified` proof filtering.
+    /// Creates an empty [`CandidateSink`] honoring `certified` proof filtering and rejecting cuts
+    /// not covered by `scope`.
     #[must_use]
-    pub const fn new(certified: policy::CertifiedMode) -> Self {
+    pub const fn new(certified: policy::CertifiedMode, scope: validity::Validity) -> Self {
         Self {
             cuts: Vec::new(),
             accepted_nnz: 0,
             certified,
+            scope,
             limits: None,
         }
     }
@@ -266,14 +283,13 @@ impl CandidateSink {
 
 impl CutSink for CandidateSink {
     fn push_cut(&mut self, candidate: cut::Cut) -> Result<bool, CutError> {
-        let nnz = candidate.support();
-        if nnz == 0 {
-            return Err(CutError::InvalidCut("empty cut support"));
-        }
+        let nnz = check_candidate(&candidate, self.scope)?;
         if matches!(self.certified, policy::CertifiedMode::Vipr)
             && matches!(
                 candidate.proof().evidence,
-                cp::ProofEvidence::Relaxed(_) | cp::ProofEvidence::Uncertified
+                cp::ProofEvidence::Relaxed(_)
+                    | cp::ProofEvidence::Lazy
+                    | cp::ProofEvidence::Uncertified
             )
         {
             return Ok(false);
@@ -304,6 +320,7 @@ pub(super) struct PoolCutSink<'a> {
     accepted: Vec<cut::Cut>,
     pool_refs: Vec<row_origin::StampedPoolRef>,
     accepted_rrefs: BTreeSet<row_origin::RowRef>,
+    scope: validity::Validity,
 }
 
 impl<'a> PoolCutSink<'a> {
@@ -311,6 +328,7 @@ impl<'a> PoolCutSink<'a> {
         cut_pool: &'a mut pool::CutPool,
         budget: &'a mut CutPassBudget,
         capacity: usize,
+        scope: validity::Validity,
     ) -> Self {
         Self {
             cut_pool,
@@ -318,6 +336,7 @@ impl<'a> PoolCutSink<'a> {
             accepted: Vec::with_capacity(capacity),
             pool_refs: Vec::with_capacity(capacity),
             accepted_rrefs: BTreeSet::new(),
+            scope,
         }
     }
 
@@ -334,10 +353,7 @@ impl<'a> PoolCutSink<'a> {
 
 impl CutSink for PoolCutSink<'_> {
     fn push_cut(&mut self, candidate: cut::Cut) -> Result<bool, CutError> {
-        let nnz = candidate.support();
-        if nnz == 0 {
-            return Err(CutError::InvalidCut("empty cut support"));
-        }
+        let nnz = check_candidate(&candidate, self.scope)?;
         if !self.budget.can_accept_cut(nnz) {
             return Ok(false);
         }
@@ -431,7 +447,7 @@ pub trait CutSeparator {
 
 #[cfg(test)]
 mod tests {
-    use milp_core::problem::column;
+    use milp_core::problem::{column, objective};
     use milp_core::space::{node, validity};
     use milp_model::kernel::{cut, cut_proof as cp};
     use milp_model::policy;
@@ -439,13 +455,17 @@ mod tests {
     use super::CutSink;
     use crate::pool;
 
+    fn sample_scope() -> validity::Validity {
+        validity::Validity::below(node::NodeId::new(0, 0))
+    }
+
     fn sample_cut(col_indices: &[u32], upper: i64) -> cut::Cut {
         let terms: Vec<_> = col_indices
             .iter()
             .map(|&idx| (column::Id::new(idx), 1_i64))
             .collect();
         let proof = cp::CutProof::combined(
-            validity::Validity::below(node::NodeId::new(0, 0)),
+            validity::ValidityGuard::from_authorized(sample_scope(), false),
             cp::CombinedProof::new(Vec::new(), Vec::new(), 1, cp::RoundMode::Exact),
         );
         cut::Cut::new(cut::SeparatorSlot::Knapsack, terms, upper, proof).expect("cut")
@@ -453,7 +473,8 @@ mod tests {
 
     #[test]
     fn candidate_sink_enforces_cut_and_nnz_limits() {
-        let mut sink = super::CandidateSink::new(policy::CertifiedMode::Off).with_limits(2, 3);
+        let mut sink =
+            super::CandidateSink::new(policy::CertifiedMode::Off, sample_scope()).with_limits(2, 3);
         assert_eq!(sink.push_cut(sample_cut(&[0, 1], 1)), Ok(true));
         assert_eq!(sink.accepted_count(), 1);
         assert_eq!(sink.accepted_nnz(), 2);
@@ -479,7 +500,7 @@ mod tests {
         let mut budget = super::CutPassBudget::new(1, 2, 100);
 
         {
-            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4);
+            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4, sample_scope());
             // Oversized cut must be rejected without entering the pool.
             assert_eq!(sink.push_cut(sample_cut(&[0, 1, 2], 1)), Ok(false));
             assert_eq!(sink.accepted_count(), 0);
@@ -489,7 +510,7 @@ mod tests {
         assert_eq!(cut_pool.len(), 0);
 
         {
-            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4);
+            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4, sample_scope());
             // Cut fitting within budget is accepted and charged.
             assert_eq!(sink.push_cut(sample_cut(&[0, 1], 1)), Ok(true));
             assert_eq!(sink.accepted_count(), 1);
@@ -500,11 +521,34 @@ mod tests {
         assert_eq!(cut_pool.len(), 1);
 
         {
-            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4);
+            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4, sample_scope());
             // Subsequent cut exceeds remaining cut count and must not enter the pool.
             assert_eq!(sink.push_cut(sample_cut(&[2], 1)), Ok(false));
             assert_eq!(sink.accepted_count(), 0);
         }
         assert_eq!(cut_pool.len(), 1);
+    }
+
+    #[test]
+    fn sinks_reject_cuts_wider_than_their_scope() {
+        let sibling = validity::Validity::below(node::NodeId::new(0, 1));
+        let level =
+            objective::View::new(objective::LevelId::new(0), objective::Position::Last).at_cutoff();
+        let global = validity::ValidityGuard::global().validity();
+        let widened = Err(super::CutError::SinkRejected("cut is wider than its scope"));
+
+        for scope in [sibling, level, sample_scope().join(level).expect("scope")] {
+            let mut sink = super::CandidateSink::new(policy::CertifiedMode::Off, scope);
+            assert_eq!(sink.push_cut(sample_cut(&[0, 1], 1)), widened);
+            assert_eq!(sink.accepted_count(), 0);
+
+            let mut cut_pool = pool::CutPool::with_capacity(8);
+            let mut budget = super::CutPassBudget::new(4, 8, 100);
+            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4, scope);
+            assert_eq!(sink.push_cut(sample_cut(&[0, 1], 1)), widened);
+            assert_eq!(cut_pool.len(), 0);
+        }
+        let mut sink = super::CandidateSink::new(policy::CertifiedMode::Off, global);
+        assert_eq!(sink.push_cut(sample_cut(&[0, 1], 1)), Ok(true));
     }
 }

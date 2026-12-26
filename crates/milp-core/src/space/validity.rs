@@ -40,15 +40,6 @@ impl Validity {
         self.region
     }
 
-    /// Returns the same [`Reach`] widened to [`Region::Global`] for rows boxed globally by the
-    /// engine over problem bounds.
-    pub fn unscoped(self) -> Validity {
-        Validity {
-            region: Region::Global,
-            ..self
-        }
-    }
-
     /// Computes the intersection of `self` and `other` without tree ancestry, returning `None` if
     /// their reaches are disjoint or they depend on two distinct nodes.
     pub fn join(self, other: Validity) -> Option<Validity> {
@@ -99,6 +90,116 @@ impl Validity {
             Region::Global => true,
             Region::Below(node) => lineage.holds(node),
         }
+    }
+
+    /// Returns `true` iff `self` holds at every level and node where `other` holds, treating
+    /// distinct [`Region::Below`] nodes as unrelated.
+    pub fn covers(self, other: Validity) -> bool {
+        self.reach.covers(other.reach)
+            && (self.region == Region::Global || self.region == other.region)
+    }
+}
+
+/// Sealed scope token carried by cuts and learned clauses: a [`Validity`] plus whether any premise
+/// came from a symmetry-breaking step.
+///
+/// Every operation narrows. The taint only ever turns on, and nothing widens the scope back, so a
+/// claim that depends on a node, a cutoff, or a symmetry step cannot be exported as global.
+///
+/// ```compile_fail,E0451
+/// use milp_core::space::validity;
+///
+/// let validity = validity::ValidityGuard::global().validity();
+/// let forged = validity::ValidityGuard { validity, sym_tainted: false };
+/// ```
+///
+/// Node-local scopes cannot be stripped back to [`Region::Global`]:
+///
+/// ```compile_fail,E0599
+/// use milp_core::space::{node, validity};
+///
+/// let widened = validity::Validity::below(node::NodeId::new(0, 1)).unscoped();
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ValidityGuard {
+    validity: Validity,
+    sym_tainted: bool,
+}
+
+impl ValidityGuard {
+    /// Guard for claims derived from the original model alone.
+    #[must_use]
+    pub fn global() -> ValidityGuard {
+        ValidityGuard::from_authorized(Validity::new(Reach::AllLevels), false)
+    }
+
+    /// Guards a `validity` obtained from its premises, tainted when any of them was.
+    #[must_use]
+    pub const fn from_authorized(validity: Validity, sym_tainted: bool) -> ValidityGuard {
+        ValidityGuard {
+            validity,
+            sym_tainted,
+        }
+    }
+
+    /// Returns the guarded scope.
+    #[must_use]
+    pub const fn validity(&self) -> Validity {
+        self.validity
+    }
+
+    /// Returns `true` when a premise came from a symmetry-breaking step.
+    #[must_use]
+    pub const fn is_sym_tainted(&self) -> bool {
+        self.sym_tainted
+    }
+
+    /// Intersects both scopes (along `lineage` when given) and keeps either taint, or returns
+    /// `None` when the scopes share no level or node.
+    #[must_use]
+    pub fn join(
+        self,
+        other: ValidityGuard,
+        lineage: Option<&node::Lineage>,
+    ) -> Option<ValidityGuard> {
+        let validity = match lineage {
+            Some(lineage) => self.validity.join_along(other.validity, lineage)?,
+            None => self.validity.join(other.validity)?,
+        };
+
+        Some(ValidityGuard {
+            validity,
+            sym_tainted: self.sym_tainted || other.sym_tainted,
+        })
+    }
+
+    /// Marks the claim as resting on a symmetry-breaking step.
+    #[must_use]
+    pub const fn mark_sym_tainted(self) -> ValidityGuard {
+        ValidityGuard {
+            sym_tainted: true,
+            ..self
+        }
+    }
+
+    /// Restricts the claim to `node` and its descendants, or returns `None` when it does not hold
+    /// there.
+    #[must_use]
+    pub fn mark_node_local(
+        self,
+        node: node::NodeId,
+        lineage: Option<&node::Lineage>,
+    ) -> Option<ValidityGuard> {
+        self.join(
+            ValidityGuard::from_authorized(Validity::below(node), false),
+            lineage,
+        )
+    }
+
+    /// Returns `true` when the claim holds across the whole tree and may leave its node.
+    #[must_use]
+    pub fn can_emit_globally(&self) -> bool {
+        self.validity.region == Region::Global && !self.sym_tainted
     }
 }
 
@@ -240,7 +341,6 @@ mod tests {
         );
         assert_eq!(both.region(), validity::Region::Below(nid(3)));
         assert_eq!(both.join(at(2)), None);
-        assert_eq!(both.unscoped(), at(1));
     }
 
     #[test]
@@ -270,6 +370,49 @@ mod tests {
         assert!(!root.holds_along(&node::Lineage::default()));
         assert_eq!(lineage.node(), Some(nid(5)));
         assert_eq!(lineage.depth(nid(2)), Some(1));
+    }
+
+    #[test]
+    fn a_scope_covers_only_equal_or_narrower_scopes() {
+        let every = validity::ValidityGuard::global().validity();
+        let below = validity::Validity::below(nid(3));
+        let both = at(1).join(below).unwrap();
+
+        assert!(every.covers(both));
+        assert!(below.covers(both));
+        assert!(at(1).covers(both));
+        assert!(both.covers(both));
+        assert!(!both.covers(below));
+        assert!(!both.covers(at(1)));
+        assert!(!below.covers(every));
+        assert!(!below.covers(validity::Validity::below(nid(4))));
+    }
+
+    #[test]
+    fn a_guard_never_loses_its_taint_or_its_scope() {
+        let lineage = node::Lineage::root(nid(0)).child(nid(2));
+        let clean = validity::ValidityGuard::global();
+        let tainted = clean.mark_sym_tainted();
+
+        assert_eq!(clean.validity(), problem::Problem::default().validity());
+        assert!(clean.can_emit_globally());
+        assert!(!tainted.can_emit_globally());
+        for joined in [clean.join(tainted, None), tainted.join(clean, None)] {
+            assert_eq!(joined, Some(tainted));
+        }
+
+        let local = tainted.mark_node_local(nid(2), Some(&lineage)).unwrap();
+        assert_eq!(local.validity(), validity::Validity::below(nid(2)));
+        assert!(local.is_sym_tainted());
+        assert_eq!(local.join(clean, Some(&lineage)), Some(local));
+        assert_eq!(local.mark_node_local(nid(0), Some(&lineage)), Some(local));
+
+        let untainted = clean.mark_node_local(nid(2), Some(&lineage)).unwrap();
+        assert!(!untainted.can_emit_globally());
+        assert_eq!(untainted.mark_node_local(nid(5), Some(&lineage)), None);
+        let level = validity::ValidityGuard::from_authorized(at(1), false);
+        let other = validity::ValidityGuard::from_authorized(at(2), false);
+        assert_eq!(level.join(other, None), None);
     }
 
     #[test]

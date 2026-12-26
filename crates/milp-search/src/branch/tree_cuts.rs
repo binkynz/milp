@@ -401,7 +401,7 @@ mod tests {
     use std::sync::Arc;
 
     use milp_core::problem::{builder, constraint, objective};
-    use milp_core::space::node as space_node;
+    use milp_core::space::{node as space_node, validity};
     use milp_core::{clock, domain};
     use milp_cuts::control as scheduler;
     use milp_cuts::pool;
@@ -439,7 +439,7 @@ mod tests {
             crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).expect("trail");
 
         let proof = cut_proof::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             cut_proof::CombinedProof::new(
                 vec![(
                     cut_proof::RowPremise::problem(r0, domain::Side::Lower, 1, 3),
@@ -592,7 +592,7 @@ mod tests {
         };
 
         let proof = cut_proof::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             cut_proof::CombinedProof::new(
                 vec![(
                     cut_proof::RowPremise::problem(r0, domain::Side::Lower, 1, 3),

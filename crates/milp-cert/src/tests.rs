@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use milp_core::problem::{builder, column, constraint, objective, scalar};
-use milp_core::space::node as space_node;
+use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain, raw, scale};
 use milp_exact::number;
 use milp_format::vipr as format_vipr;
-use milp_model::kernel::{cut, cut_proof, structure};
+use milp_model::kernel::{cut, cut_proof};
 use milp_model::lp_bridge::basis as lp_basis;
 use milp_model::policy;
 
@@ -131,7 +131,7 @@ fn simple_infeasible_box_problem() -> (
 }
 
 fn global_combined_cut_proof(combined: cut_proof::CombinedProof) -> cut_proof::CutProof {
-    cut_proof::CutProof::combined(structure::global_validity(), combined)
+    cut_proof::CutProof::combined(validity::ValidityGuard::global(), combined)
 }
 
 #[test]

@@ -247,15 +247,22 @@ impl ConflictStore {
     ///   matching units to [`validity::Region::Global`] when applicable.
     /// - Eviction of expired local subtree units when the unit store reaches
     ///   `max_clauses`, preserving active/global units.
+    ///
+    /// Returns `None` for a symmetry-tainted clause that is not restricted to a node: it may cut
+    /// off symmetric solutions elsewhere in the tree.
     pub fn insert_with_lbd(
         &mut self,
         literals: &[trail::Literal],
-        validity: validity::Validity,
+        guard: validity::ValidityGuard,
         lbd: u16,
         level: objective::LevelId,
         current_lineage: Option<&space_node::Lineage>,
         clock: &mut clock::DetClock,
     ) -> Option<trail::ClauseId> {
+        let validity = guard.validity();
+        if guard.is_sym_tainted() && validity.region() == validity::Region::Global {
+            return None;
+        }
         let norm = trail::normalize_disjunction(literals);
         if norm.is_empty() {
             return None;
@@ -596,6 +603,30 @@ mod tests {
     use crate::kernel::{conflict, model, structure, trail};
 
     #[test]
+    fn a_tainted_clause_is_stored_only_below_its_node() {
+        let node_id = space_node::NodeId::new(0, 3);
+        let lineage = space_node::Lineage::root(node_id);
+        let level = objective::LevelId::new(0);
+        let lits = [trail::Literal::upper(column::Id::new(0), 0)];
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut store = conflict::ConflictStore::with_limits(8, 4);
+        let tainted = validity::ValidityGuard::global().mark_sym_tainted();
+
+        let refused = store.insert_with_lbd(&lits, tainted, 1, level, Some(&lineage), &mut clk);
+        assert_eq!(refused, None);
+        assert_eq!(store.unit_count(), 0);
+
+        let local = tainted.mark_node_local(node_id, Some(&lineage)).unwrap();
+        let id = store
+            .insert_with_lbd(&lits, local, 1, level, Some(&lineage), &mut clk)
+            .unwrap();
+        assert_eq!(
+            store.clause_validity(id),
+            Some(validity::Validity::below(node_id))
+        );
+    }
+
+    #[test]
     fn duplicate_unit_clause_promotes_local_to_global_and_evicts_expired_locals() {
         let mut store = conflict::ConflictStore::with_limits(2, 16);
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
@@ -615,7 +646,7 @@ mod tests {
         let id0 = store
             .insert_with_lbd(
                 &[trail::Literal::lower(x0, 1)],
-                validity::Validity::below(node_a),
+                validity::ValidityGuard::from_authorized(validity::Validity::below(node_a), false),
                 2,
                 level0,
                 Some(&lin_a),
@@ -625,7 +656,7 @@ mod tests {
         let id0_dup = store
             .insert_with_lbd(
                 &[trail::Literal::lower(x0, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 1,
                 level0,
                 Some(&lin_a),
@@ -640,7 +671,10 @@ mod tests {
             store
                 .insert_with_lbd(
                     &[trail::Literal::upper(x1, 0)],
-                    validity::Validity::below(node_b),
+                    validity::ValidityGuard::from_authorized(
+                        validity::Validity::below(node_b),
+                        false
+                    ),
                     1,
                     level0,
                     Some(&lin_a),
@@ -654,7 +688,7 @@ mod tests {
         let id2 = store
             .insert_with_lbd(
                 &[trail::Literal::lower(x2, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 1,
                 level0,
                 Some(&lin_c),
@@ -697,7 +731,7 @@ mod tests {
                 };
                 if let Some(id) = store.insert_with_lbd(
                     &[trail::Literal::lower(col, 1)],
-                    scope,
+                    validity::ValidityGuard::from_authorized(scope, false),
                     1,
                     level0,
                     None,
@@ -711,7 +745,14 @@ mod tests {
                         trail::Literal::upper(column::Id::new(raw + 20 + offset), 0)
                     })
                     .collect();
-                if let Some(id) = store.insert_with_lbd(&wide, global, 2, level0, None, &mut clk) {
+                if let Some(id) = store.insert_with_lbd(
+                    &wide,
+                    validity::ValidityGuard::from_authorized(global, false),
+                    2,
+                    level0,
+                    None,
+                    &mut clk,
+                ) {
                     issued.push(id);
                 }
             }
@@ -842,7 +883,7 @@ mod tests {
                     trail::Literal::lower(x1, 1),
                     trail::Literal::lower(x2, 1),
                 ],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 2,
                 level0,
                 None,
@@ -852,7 +893,7 @@ mod tests {
         store
             .insert_with_lbd(
                 &[trail::Literal::upper(x2, 0), trail::Literal::lower(x3, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 2,
                 level0,
                 None,
@@ -998,7 +1039,7 @@ mod tests {
         let cid = store
             .insert_with_lbd(
                 &[trail::Literal::upper(x1, 3), trail::Literal::upper(x2, 5)],
-                validity::Validity::below(node_id),
+                validity::ValidityGuard::from_authorized(validity::Validity::below(node_id), false),
                 2,
                 objective::LevelId::new(0),
                 Some(&lineage),
@@ -1082,7 +1123,7 @@ mod tests {
         let unit_id = store
             .insert_with_lbd(
                 &[trail::Literal::upper(x0, 0)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 1,
                 level0,
                 None,
@@ -1096,7 +1137,7 @@ mod tests {
                     trail::Literal::upper(x2, 0),
                     trail::Literal::lower(x3, 1),
                 ],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 2,
                 level0,
                 None,
@@ -1201,7 +1242,7 @@ mod tests {
         let _ = store
             .insert_with_lbd(
                 &[trail::Literal::lower(x0, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 1,
                 level0,
                 None,
@@ -1211,7 +1252,7 @@ mod tests {
         let _ = store
             .insert_with_lbd(
                 &[trail::Literal::upper(x1, 0), trail::Literal::lower(x2, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 2,
                 level0,
                 None,
@@ -1232,7 +1273,7 @@ mod tests {
         let _ = store
             .insert_with_lbd(
                 &[trail::Literal::lower(x3, 1)],
-                validity::Validity::below(node_a),
+                validity::ValidityGuard::from_authorized(validity::Validity::below(node_a), false),
                 1,
                 level0,
                 Some(&lin_a),
@@ -1242,7 +1283,7 @@ mod tests {
         let _ = store
             .insert_with_lbd(
                 &[trail::Literal::upper(x0, 0), trail::Literal::lower(x3, 1)],
-                validity::Validity::below(node_a),
+                validity::ValidityGuard::from_authorized(validity::Validity::below(node_a), false),
                 2,
                 level0,
                 Some(&lin_a),
@@ -1256,7 +1297,7 @@ mod tests {
         let _ = store
             .insert_with_lbd(
                 &[trail::Literal::lower(x3, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 1,
                 level0,
                 Some(&lin_a),
@@ -1266,7 +1307,7 @@ mod tests {
         let _ = store
             .insert_with_lbd(
                 &[trail::Literal::upper(x0, 0), trail::Literal::lower(x3, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 2,
                 level0,
                 Some(&lin_a),
@@ -1324,7 +1365,7 @@ mod tests {
         let g_unit = store
             .insert_with_lbd(
                 &[trail::Literal::lower(x0, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 1,
                 level0,
                 None,
@@ -1334,7 +1375,7 @@ mod tests {
         let g_multi = store
             .insert_with_lbd(
                 &[trail::Literal::upper(x1, 0), trail::Literal::lower(x2, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 2,
                 level0,
                 None,
@@ -1344,7 +1385,7 @@ mod tests {
         let r_unit = store
             .insert_with_lbd(
                 &[trail::Literal::lower(x3, 1)],
-                validity::Validity::below(root),
+                validity::ValidityGuard::from_authorized(validity::Validity::below(root), false),
                 1,
                 level0,
                 Some(&lin_root),
@@ -1354,7 +1395,7 @@ mod tests {
         let l_unit = store
             .insert_with_lbd(
                 &[trail::Literal::upper(x4, 0)],
-                validity::Validity::below(left),
+                validity::ValidityGuard::from_authorized(validity::Validity::below(left), false),
                 1,
                 level0,
                 Some(&lin_left),
@@ -1364,7 +1405,7 @@ mod tests {
         let l_multi = store
             .insert_with_lbd(
                 &[trail::Literal::upper(x0, 0), trail::Literal::upper(x3, 0)],
-                validity::Validity::below(left),
+                validity::ValidityGuard::from_authorized(validity::Validity::below(left), false),
                 2,
                 level0,
                 Some(&lin_left),
@@ -1374,7 +1415,7 @@ mod tests {
         let ri_multi = store
             .insert_with_lbd(
                 &[trail::Literal::lower(x1, 1), trail::Literal::upper(x4, 0)],
-                validity::Validity::below(right),
+                validity::ValidityGuard::from_authorized(validity::Validity::below(right), false),
                 2,
                 level0,
                 Some(&lin_right),
@@ -1443,7 +1484,7 @@ mod tests {
             let id = store
                 .insert_with_lbd(
                     &[trail::Literal::upper(c0, 0), trail::Literal::upper(c1, 0)],
-                    global,
+                    validity::ValidityGuard::from_authorized(global, false),
                     8,
                     level0,
                     None,
@@ -1461,7 +1502,10 @@ mod tests {
             let id = store
                 .insert_with_lbd(
                     &[trail::Literal::upper(c0, 0), trail::Literal::upper(c1, 0)],
-                    validity::Validity::below(node_a),
+                    validity::ValidityGuard::from_authorized(
+                        validity::Validity::below(node_a),
+                        false,
+                    ),
                     1,
                     level0,
                     Some(&lin_a),
@@ -1481,7 +1525,7 @@ mod tests {
                     trail::Literal::upper(column::Id::new(10), 0),
                     trail::Literal::upper(column::Id::new(11), 0),
                 ],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 5,
                 level0,
                 None,
@@ -1521,7 +1565,7 @@ mod tests {
         let _ = unit_store
             .insert_with_lbd(
                 &[trail::Literal::lower(invalid, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 1,
                 level0,
                 None,
@@ -1543,7 +1587,7 @@ mod tests {
                     trail::Literal::upper(x0, 0),
                     trail::Literal::lower(invalid, 1),
                 ],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 2,
                 level0,
                 None,
@@ -1604,7 +1648,7 @@ mod tests {
         let _ = inc
             .insert_with_lbd(
                 &[trail::Literal::upper(x0, 0), trail::Literal::lower(x1, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 2,
                 level0,
                 None,
@@ -1614,7 +1658,7 @@ mod tests {
         let _ = inc
             .insert_with_lbd(
                 &[trail::Literal::upper(x1, 0), trail::Literal::lower(x2, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 2,
                 level0,
                 None,
@@ -1625,7 +1669,7 @@ mod tests {
         let _ = inc
             .insert_with_lbd(
                 &[trail::Literal::upper(x0, 0), trail::Literal::lower(x3, 1)],
-                validity::Validity::below(child_a),
+                validity::ValidityGuard::from_authorized(validity::Validity::below(child_a), false),
                 2,
                 level0,
                 Some(&lin_a),
@@ -1636,7 +1680,7 @@ mod tests {
         let _ = inc
             .insert_with_lbd(
                 &[trail::Literal::upper(x0, 0), trail::Literal::lower(x4, 1)],
-                level1_validity,
+                validity::ValidityGuard::from_authorized(level1_validity, false),
                 2,
                 level1,
                 None,
@@ -1681,7 +1725,7 @@ mod tests {
         let _ = inc
             .insert_with_lbd(
                 &[trail::Literal::upper(x0, 0), trail::Literal::lower(x3, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 2,
                 level0,
                 Some(&lin_b),
@@ -1699,7 +1743,7 @@ mod tests {
         let _ = inc
             .insert_with_lbd(
                 &[trail::Literal::lower(x5, 1)],
-                global,
+                validity::ValidityGuard::from_authorized(global, false),
                 1,
                 level1,
                 Some(&lin_b),
@@ -1740,7 +1784,7 @@ mod tests {
                         trail::Literal::upper(x1, 0),
                         trail::Literal::lower(other, 1),
                     ],
-                    global,
+                    validity::ValidityGuard::from_authorized(global, false),
                     2,
                     level0,
                     None,

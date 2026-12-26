@@ -150,7 +150,7 @@ impl super::CutRound {
                 .saturating_mul(super::CANDIDATE_SURPLUS),
             input.budget.work_remaining,
         );
-        let mut cand_sink = separator::CandidateSink::new(input.certified)
+        let mut cand_sink = separator::CandidateSink::new(input.certified, input.scope.validity)
             .with_limits(pass_budget.remaining_cuts(), pass_budget.remaining_nnz());
 
         // Active rank-1 cuts are fed only to ZeroHalf so cut rows never flood MIR/Flow/Implied/Cglp

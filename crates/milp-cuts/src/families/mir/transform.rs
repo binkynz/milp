@@ -549,7 +549,7 @@ impl MirTransformed {
             cut_proof::RoundMode::Exact
         };
         let proof = cut_proof::CutProof::combined(
-            self.validity,
+            env.scope.guard(self.validity),
             cut_proof::CombinedProof::new(
                 row_premises.clone(),
                 col_premises.clone(),
@@ -701,7 +701,7 @@ mod tests {
         assert!(exact::coarsen::is_combined_proof_certifiable(
             &prob,
             &col_sides,
-            cut.proof().validity,
+            cut.proof().validity(),
             &terms_i128,
             i128::from(cut.upper()),
             comb,

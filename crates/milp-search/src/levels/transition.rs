@@ -350,6 +350,7 @@ pub(super) fn advance_blocks_to_next_level(
 #[cfg(test)]
 mod tests {
     use milp_core::problem::{builder, objective};
+    use milp_core::space::validity;
     use milp_core::{clock, domain, problem};
     use milp_exact::number;
     use milp_heur as heur;
@@ -593,7 +594,7 @@ mod tests {
 
         let mut cut_pool = pool::CutPool::with_capacity(8);
         let proof = cut_proof::CutProof::combined(
-            ctx.objective.base_validity,
+            validity::ValidityGuard::from_authorized(ctx.objective.base_validity, false),
             cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
         );
         let c = cut::Cut::new(cut::SeparatorSlot::Cglp, vec![(x, 1)], 0, proof).expect("cut");
@@ -625,7 +626,7 @@ mod tests {
         let _ = Arc::make_mut(&mut coord.tables.clauses.table)
             .insert_with_lbd(
                 &[trail::Literal::upper(x, 0)],
-                ctx.objective.base_validity,
+                validity::ValidityGuard::from_authorized(ctx.objective.base_validity, false),
                 1,
                 l0,
                 None,
@@ -830,7 +831,10 @@ mod tests {
             cut::SeparatorSlot::Implied,
             vec![(y, 1), (x, -1)],
             0,
-            cut_proof::CutProof::uncertified(prob.validity()),
+            cut_proof::CutProof::uncertified(validity::ValidityGuard::from_authorized(
+                prob.validity(),
+                false,
+            )),
         );
         let _ = working
             .carried_cuts
@@ -847,7 +851,7 @@ mod tests {
             .carried_clauses
             .insert_with_lbd(
                 &[trail::Literal::upper(y, 0), trail::Literal::lower(x, 1)],
-                prob.validity(),
+                validity::ValidityGuard::from_authorized(prob.validity(), false),
                 1,
                 l0,
                 None,

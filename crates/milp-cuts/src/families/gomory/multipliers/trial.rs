@@ -388,7 +388,7 @@ pub(super) fn search_best_k_cut(
                 cut_proof::RoundMode::Exact
             };
             cut_proof::CutProof::combined(
-                inp.joined_validity,
+                ctx.env.scope.guard(inp.joined_validity),
                 cut_proof::CombinedProof::new(
                     local_row_premises.clone(),
                     col_premises.clone(),
@@ -397,7 +397,7 @@ pub(super) fn search_best_k_cut(
                 ),
             )
         } else {
-            cut_proof::CutProof::uncertified(inp.joined_validity)
+            cut_proof::CutProof::uncertified(ctx.env.scope.guard(inp.joined_validity))
         };
         let mut cut_opt = separate::finalize_cut_with_fallback(
             &deriv,

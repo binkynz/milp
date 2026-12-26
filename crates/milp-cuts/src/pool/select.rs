@@ -299,6 +299,7 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
 mod tests {
     use milp_core::domain;
     use milp_core::problem::{builder, constraint, objective};
+    use milp_core::space::validity;
     use milp_model::kernel::{cut, cut_proof};
     use milp_model::policy;
 
@@ -344,9 +345,9 @@ mod tests {
             if let Some(p) = point.get_mut(2) {
                 *p = 1.0;
             }
-            let proof = cut_proof::CutProof {
-                validity: prob.validity(),
-                evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+            let proof = cut_proof::CutProof::combined(
+                validity::ValidityGuard::from_authorized(prob.validity(), false),
+                cut_proof::CombinedProof {
                     rows: vec![(
                         cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 10),
                         1,
@@ -354,8 +355,8 @@ mod tests {
                     columns: Vec::new(),
                     divisor: 1,
                     round: cut_proof::RoundMode::Exact,
-                }),
-            };
+                },
+            );
             let c1 = cut::Cut::new(
                 cut::SeparatorSlot::Mir,
                 vec![(x0, 10), (x1, 10)],
@@ -405,9 +406,9 @@ mod tests {
         let prob = b.build().expect("prob");
         let col_sides = exact::read_col_bound_sides(&prob);
         let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
-        let proof = cut_proof::CutProof {
-            validity: prob.validity(),
-            evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+        let proof = cut_proof::CutProof::combined(
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
+            cut_proof::CombinedProof {
                 rows: vec![(
                     cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 10),
                     1,
@@ -415,8 +416,8 @@ mod tests {
                 columns: Vec::new(),
                 divisor: 1,
                 round: cut_proof::RoundMode::Exact,
-            }),
-        };
+            },
+        );
 
         // Both cuts have identical efficacy (0.5) at `point = [2.5, 2.5]`, `int_ratio = 1.0`,
         // and `obj_parallelism = 1/sqrt(2)`, but `near_inc` is tight at `incumbent = [2.0, 0.0]`
@@ -472,9 +473,9 @@ mod tests {
         let col_sides = exact::read_col_bound_sides(&prob);
         let point = [1.5_f64, 0.5_f64, 0.5_f64];
         let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
-        let proof = cut_proof::CutProof {
-            validity: prob.validity(),
-            evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+        let proof = cut_proof::CutProof::combined(
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
+            cut_proof::CombinedProof {
                 rows: vec![(
                     cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 20_000),
                     1,
@@ -482,8 +483,8 @@ mod tests {
                 columns: Vec::new(),
                 divisor: 1,
                 round: cut_proof::RoundMode::Exact,
-            }),
-        };
+            },
+        );
 
         // Cut with max_abs_coeff = 20_000 >= 10_000 and dynamism = 20_000 <= 100_000 must NOT be crushed to 1_000.
         let high_coeff = cut::Cut::new(
@@ -564,9 +565,9 @@ mod tests {
         let col_sides = exact::read_col_bound_sides(&prob);
         let point = [0.6_f64, 0.6_f64, 0.6_f64, 0.6_f64];
         let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
-        let proof = cut_proof::CutProof {
-            validity: prob.validity(),
-            evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+        let proof = cut_proof::CutProof::combined(
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
+            cut_proof::CombinedProof {
                 rows: vec![(
                     cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 100),
                     1,
@@ -574,8 +575,8 @@ mod tests {
                 columns: Vec::new(),
                 divisor: 1,
                 round: cut_proof::RoundMode::Exact,
-            }),
-        };
+            },
+        );
 
         let pooled_cut = cut::Cut::new(
             cut::SeparatorSlot::Mir,
@@ -682,9 +683,9 @@ mod tests {
         let prob = b.build().expect("prob");
         let col_sides = exact::read_col_bound_sides(&prob);
         let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
-        let proof = cut_proof::CutProof {
-            validity: prob.validity(),
-            evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+        let proof = cut_proof::CutProof::combined(
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
+            cut_proof::CombinedProof {
                 rows: vec![(
                     cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 10),
                     1,
@@ -692,8 +693,8 @@ mod tests {
                 columns: Vec::new(),
                 divisor: 1,
                 round: cut_proof::RoundMode::Exact,
-            }),
-        };
+            },
+        );
 
         // Round-0 cut `x0 + x1 <= 2`, which is satisfied at `[1.0, 1.0]` (`efficacy == 0.0`)
         // and still violated at `[1.5, 1.5]` (`efficacy > 1e-6`).
@@ -790,9 +791,9 @@ mod tests {
             let col_sides = exact::read_col_bound_sides(&prob);
             let point = vec![2.0_f64; n_cols];
             let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
-            let proof = cut_proof::CutProof {
-                validity: prob.validity(),
-                evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+            let proof = cut_proof::CutProof::combined(
+                validity::ValidityGuard::from_authorized(prob.validity(), false),
+                cut_proof::CombinedProof {
                     rows: vec![(
                         cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 20),
                         1,
@@ -800,8 +801,8 @@ mod tests {
                     columns: Vec::new(),
                     divisor: 1,
                     round: cut_proof::RoundMode::Exact,
-                }),
-            };
+                },
+            );
 
             // Seed one Dormant cut in the pool that will be tightened in place by candidate 0.
             let mut cpool = crate::pool::CutPool::with_capacity(32);
@@ -938,7 +939,7 @@ mod tests {
         cfg.policy.numeric.tighten_pass_trigger_coeff = policy::PositiveU64::const_new(1_000);
         cfg.policy.numeric.wide_dynamism_guard = policy::PositiveU64::const_new(16);
         let proof = cut_proof::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             cut_proof::CombinedProof::new(
                 vec![(
                     cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 100_001),
@@ -996,7 +997,7 @@ mod tests {
 
     #[test]
     fn select_cuts_tightening_with_local_bound_never_leaks_global_validity() {
-        use milp_core::space::{node as space_node, validity};
+        use milp_core::space::node as space_node;
         use milp_model::kernel::cut_proof;
 
         let mut b = builder::Builder::new();
@@ -1037,7 +1038,7 @@ mod tests {
         cfg.policy.numeric.tighten_pass_trigger_coeff = policy::PositiveU64::const_new(1_000);
         cfg.policy.numeric.wide_dynamism_guard = policy::PositiveU64::const_new(16);
         let proof = cut_proof::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             cut_proof::CombinedProof::new(
                 vec![(
                     cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 65_536),
@@ -1135,9 +1136,9 @@ mod tests {
         let prob = b.build().expect("prob");
         let col_sides = exact::read_col_bound_sides(&prob);
         let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
-        let proof = cut_proof::CutProof {
-            validity: prob.validity(),
-            evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+        let proof = cut_proof::CutProof::combined(
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
+            cut_proof::CombinedProof {
                 rows: vec![(
                     cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 10),
                     1,
@@ -1145,8 +1146,8 @@ mod tests {
                 columns: Vec::new(),
                 divisor: 1,
                 round: cut_proof::RoundMode::Exact,
-            }),
-        };
+            },
+        );
 
         // Violated active cut `x0 + x1 <= 0` at `point = [4.0, 0.0, 4.0]`.
         let active_cut = cut::Cut::new(
@@ -1242,9 +1243,9 @@ mod tests {
         let prob = b.build().expect("prob");
         let col_sides = exact::read_col_bound_sides(&prob);
         let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
-        let proof = cut_proof::CutProof {
-            validity: prob.validity(),
-            evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+        let proof = cut_proof::CutProof::combined(
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
+            cut_proof::CombinedProof {
                 rows: vec![(
                     cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 10),
                     1,
@@ -1252,8 +1253,8 @@ mod tests {
                 columns: Vec::new(),
                 divisor: 1,
                 round: cut_proof::RoundMode::Exact,
-            }),
-        };
+            },
+        );
 
         // Violated active cut on x2 (disjoint from accepted x0, overlapping with cand on x2).
         let active_cut =
@@ -1342,7 +1343,7 @@ mod tests {
 
         fn cut(&self, coeffs: [i64; 3], upper: i64) -> cut::Cut {
             let proof = cut_proof::CutProof::combined(
-                self.prob.validity(),
+                validity::ValidityGuard::from_authorized(self.prob.validity(), false),
                 cut_proof::CombinedProof::new(
                     vec![(
                         cut_proof::RowPremise::problem(

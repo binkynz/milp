@@ -370,6 +370,7 @@ mod tests {
     use milp_core::clock;
     use milp_core::domain;
     use milp_core::problem::{builder, column, constraint, objective};
+    use milp_core::space::validity;
     use milp_cuts::control as scheduler;
     use milp_cuts::pool;
     use milp_model::kernel::metrics;
@@ -642,7 +643,7 @@ mod tests {
         let root_node = store::StoredNode::root(node_allocator.next_id(), 0);
         let mut ledger_state = ledger::RootCutLedger::default();
         let proof = milp_model::kernel::cut_proof::CutProof::combined(
-            prob.validity(),
+            validity::ValidityGuard::from_authorized(prob.validity(), false),
             milp_model::kernel::cut_proof::CombinedProof::new(
                 Vec::new(),
                 Vec::new(),

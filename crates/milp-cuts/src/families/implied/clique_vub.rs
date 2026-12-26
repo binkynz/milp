@@ -135,13 +135,13 @@ pub(super) fn emit_lower_anchored_clique_vub(
         else {
             return;
         };
-        rel_a.to_cut_proof(val)
+        rel_a.to_cut_proof(env.scope.guard(val))
     } else if cap_b == 0 {
         let Some(val) = separate::join_validity(target.base_val, rel_b.validity, env.scope.lineage)
         else {
             return;
         };
-        rel_b.to_cut_proof(val)
+        rel_b.to_cut_proof(env.scope.guard(val))
     } else if cap_a > 0 && cap_b > 0 {
         let Some(val) = separate::join_validity(target.base_val, rel_a.validity, env.scope.lineage)
             .and_then(|v| separate::join_validity(v, rel_b.validity, env.scope.lineage))
@@ -201,7 +201,7 @@ pub(super) fn emit_lower_anchored_clique_vub(
             }
         };
         pf::CutProof::split(
-            val,
+            env.scope.guard(val),
             pf::SplitProof::new(vec![(rel_a.lit.column, 1)], 0, arms),
         )
     } else {
@@ -270,7 +270,7 @@ pub(super) fn emit_upper_anchored_clique_vub(
         }
         if ok && let Some(deriv) = exact::Derivation::raw_exact(raw_terms, upper) {
             let proof = if all_rows.is_empty() && all_cols.is_empty() {
-                pf::CutProof::uncertified(val)
+                pf::CutProof::uncertified(env.scope.guard(val))
             } else {
                 let base_ev = pf::ProofEvidence::Combined(pf::CombinedProof::new(
                     all_rows,
@@ -279,7 +279,7 @@ pub(super) fn emit_upper_anchored_clique_vub(
                     pf::RoundMode::Exact,
                 ));
                 pf::CutProof::relaxed(
-                    val,
+                    env.scope.guard(val),
                     pf::RelaxedProof::new(
                         Box::new(base_ev),
                         1,
@@ -414,7 +414,10 @@ fn emit_upper_pair_split_cut(
             pf::SplitArm::new(1, prems_lit_zero),
         ],
     };
-    let proof = pf::CutProof::split(val, pf::SplitProof::new(vec![(lit_a.column, 1)], 0, arms));
+    let proof = pf::CutProof::split(
+        env.scope.guard(val),
+        pf::SplitProof::new(vec![(lit_a.column, 1)], 0, arms),
+    );
     ctx.cuts.extend(super::finalize_cut(
         env,
         &deriv,

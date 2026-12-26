@@ -307,7 +307,10 @@ mod tests {
 
     fn make_cut(slot: cut::SeparatorSlot, terms: Vec<(column::Id, i64)>, upper: i64) -> cut::Cut {
         let proof = cut_proof::CutProof::combined(
-            validity::Validity::below(node::NodeId::new(0, 0)),
+            validity::ValidityGuard::from_authorized(
+                validity::Validity::below(node::NodeId::new(0, 0)),
+                false,
+            ),
             cut_proof::CombinedProof::new(
                 vec![(
                     cut_proof::RowPremise::problem(

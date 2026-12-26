@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use milp_core::space::validity;
 use milp_core::{clock, domain, exec, problem, space};
 use milp_cuts::pool;
 use milp_exact::number;
@@ -150,7 +151,7 @@ fn clean_frontier_restart_preserves_tables_and_requires_high_or_eq_fixings() {
 
     let mut pool = pool::CutPool::with_capacity(8);
     let cut_proof = cut_proof::CutProof::combined(
-        prob.validity(),
+        validity::ValidityGuard::from_authorized(prob.validity(), false),
         cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
     );
     let dummy_cut = cut::Cut::new(

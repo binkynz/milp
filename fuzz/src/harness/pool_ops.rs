@@ -170,7 +170,7 @@ impl Script<'_> {
             .map(|&(col, coeff)| (column::Id::new(col), coeff))
             .collect();
         let proof = cut_proof::CutProof::combined(
-            region,
+            validity::ValidityGuard::from_authorized(region, false),
             cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
         );
         cut::Cut::new(family, terms, upper, proof).ok_or_else(|| "cut rejected".to_owned())

@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use milp_core::domain;
 use milp_core::problem::{builder, constraint, objective};
-use milp_core::space::node as space_node;
+use milp_core::space::{node as space_node, validity};
 use milp_exact::number;
 
-use crate::branch::{eval, state, store, tree_cuts};
+use crate::branch::{eval, state, store, trail, tree_cuts};
 
 #[test]
 fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share() {
@@ -757,4 +757,108 @@ fn dominated_and_disabled_nodes_pay_zero_tree_cut_scan_ticks() {
         0,
         "policy-disabled node must pay zero TreeCuts scan ticks"
     );
+}
+
+/// Runs one cut round at a depth-0 node over `2x + 2y + 2z >= 3` after `shape` moved `z`'s upper
+/// bound to `0`, which is what makes `x + y >= 2` separable.
+fn root_node_round_with_fixed_z(
+    reason: milp_model::kernel::trail::TrailReason,
+    sym_taint: bool,
+) -> tree_cuts::NodeCutRoundResult {
+    use milp_core::clock;
+    use milp_cuts::pool;
+    use milp_model::lp_bridge::session;
+    use milp_model::policy;
+
+    let mut b = builder::Builder::new();
+    let x = b.add_binary().unwrap();
+    let y = b.add_binary().unwrap();
+    let z = b.add_binary().unwrap();
+    b.add_linear_domain(
+        vec![(x, 2), (y, 2), (z, 2)],
+        domain::Range::AtLeast(3),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    b.add_level(
+        objective::Sense::Minimize,
+        vec![(x, 3), (y, 5), (z, 4)],
+        0_i64,
+        objective::HoldRule::Exact,
+    )
+    .unwrap();
+    let prob = Arc::new(b.build().unwrap());
+    let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
+    let mip = policy::MipPolicy::default();
+    let mut tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
+    let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
+    tr.tighten(
+        z,
+        domain::Side::Upper,
+        0,
+        reason,
+        trail::BoxOrigin::Exact,
+        sym_taint,
+    )
+    .unwrap();
+    let _ = lp.tighten_column(z, domain::Side::Upper, 0).unwrap();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let session::LpOutcome::Optimal { primal, .. } = lp
+        .solve(
+            session::LpRequest::from_policy(&mip.lp_bridge),
+            None,
+            &mut clk,
+        )
+        .unwrap()
+    else {
+        panic!("relaxation is feasible and bounded");
+    };
+    let node = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
+    let mut cpool = pool::CutPool::with_capacity(16);
+    let mut md = milp_model::kernel::metrics::MetricsDelta::default();
+    let res = crate::branch::test_helpers::run_node_cut_round(
+        tree_cuts::NodeCutRoundRequest {
+            ctx: &ctx,
+            node: &node,
+            primals: &primal,
+            cuts_policy: mip.cuts,
+            lp_cutoff: None,
+            cancel: None,
+        },
+        &tr,
+        &mut lp,
+        &mut cpool,
+        &mut md,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(res.cuts_applied_count > 0, "the round must separate a cut");
+    res
+}
+
+#[test]
+fn cuts_from_cutoff_fixed_root_bounds_never_outlive_their_level() {
+    use milp_model::kernel::trail as kernel_trail;
+
+    let active = objective::LevelId::new(0);
+    let plain = root_node_round_with_fixed_z(kernel_trail::TrailReason::Root, false);
+    assert!(!plain.emitted_cuts.is_empty());
+
+    let cutoff = root_node_round_with_fixed_z(
+        kernel_trail::TrailReason::ObjectiveCutoff { level: active },
+        false,
+    );
+    assert!(!cutoff.emitted_cuts.is_empty());
+    for cut in &cutoff.emitted_cuts {
+        assert_eq!(cut.validity().reach(), validity::Reach::Level(active));
+    }
+}
+
+#[test]
+fn cuts_from_symmetry_tainted_root_bounds_are_never_promoted() {
+    use milp_model::kernel::trail as kernel_trail;
+
+    let tainted = root_node_round_with_fixed_z(kernel_trail::TrailReason::Symmetry, true);
+    assert!(tainted.emitted_cuts.is_empty());
 }

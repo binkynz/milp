@@ -10,7 +10,7 @@ use std::sync::Arc;
 use milp_cert::{self as cert, dag, leaf as cert_leaf};
 use milp_core::problem::{self, builder, column, constraint, objective};
 #[cfg(feature = "vipr")]
-use milp_core::space::node as space_node;
+use milp_core::space::{node as space_node, validity};
 use milp_core::{check, clock, domain, row_origin};
 use milp_cuts::control as scheduler;
 use milp_cuts::control::round;
@@ -711,7 +711,7 @@ fn collect_cut_bases_rejects_missing_proof_cuts_and_keeps_rank_one() {
     let cid = constraint::Id::new(0);
     let c0 = column::Id::new(0);
     let proof_rank1 = cut_proof::CutProof::combined(
-        val,
+        validity::ValidityGuard::from_authorized(val, false),
         cut_proof::CombinedProof::new(
             vec![(
                 cut_proof::RowPremise::problem(cid, domain::Side::Upper, 1, 2),
@@ -733,7 +733,7 @@ fn collect_cut_bases_rejects_missing_proof_cuts_and_keeps_rank_one() {
         cut::Cut::new(cut::SeparatorSlot::Mir, vec![(c0, 2)], 3, proof_rank1).unwrap();
 
     let rank2_proof = cut_proof::CutProof::combined(
-        val,
+        validity::ValidityGuard::from_authorized(val, false),
         cut_proof::CombinedProof::new(
             vec![(
                 cut_proof::RowPremise::cut(
@@ -788,7 +788,7 @@ fn cut_pool_delta_sync_forgets_deactivated_and_catches_generation_mismatch() {
             vec![(col, 1)],
             rhs,
             cut_proof::CutProof::combined(
-                val,
+                validity::ValidityGuard::from_authorized(val, false),
                 cut_proof::CombinedProof::new(
                     vec![(
                         cut_proof::RowPremise::problem(cid, domain::Side::Upper, 1, rhs),
