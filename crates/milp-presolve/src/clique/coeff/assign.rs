@@ -110,31 +110,11 @@ pub(super) fn assign_row_clique_groups_into(
     // Stable sort: equal `(clique, term)` keys keep column-entry order, so the first entry wins.
     hits.sort_by_key(|&(c_idx, t_idx, _)| (c_idx, t_idx));
 
-    // One `(start, end)` run per clique hit at least twice by this row.
     let runs = &mut scratch.runs;
-    runs.clear();
-    let mut start = 0_usize;
-    while let Some(&(c_idx, _, _)) = hits.get(start) {
-        let len = hits
-            .get(start..)
-            .map_or(0, |tail| {
-                tail.iter().take_while(|hit| hit.0 == c_idx).count()
-            })
-            .max(1);
-        let end = start.saturating_add(len);
-        if len >= 2 {
-            runs.push((start, end));
-        }
-        start = end;
-    }
+    collect_runs(hits, runs);
     if runs.is_empty() {
         return true;
     }
-    // Larger hit count first; runs start in ascending clique order, so ties break toward the
-    // smaller clique index (larger clique).
-    runs.sort_by_key(|&(run_start, run_end)| {
-        (Reverse(run_end.saturating_sub(run_start)), run_start)
-    });
 
     let term_assigned = &mut scratch.term_assigned;
     term_assigned.resize(terms.len(), false);
@@ -151,33 +131,11 @@ pub(super) fn assign_row_clique_groups_into(
         };
         let mut selected = scratch.term_vec_pool.pop().unwrap_or_default();
         selected.clear();
-        let mut const_offset = 0_i128;
-        let mut prev_term: Option<usize> = None;
-
-        for &(_, t_idx, pol) in run {
-            if prev_term == Some(t_idx) {
-                continue;
-            }
-            prev_term = Some(t_idx);
-            if term_assigned.get(t_idx).copied().unwrap_or(true) {
-                continue;
-            }
-            let Some(&(slot, a)) = terms.get(t_idx) else {
-                continue;
-            };
-            let Some((offset, lit_w)) = tighten::literal_weight(a, pol) else {
-                selected.clear();
-                scratch.term_vec_pool.push(selected);
-                return false;
-            };
-            let Some(next_offset) = const_offset.checked_add(offset) else {
-                selected.clear();
-                scratch.term_vec_pool.push(selected);
-                return false;
-            };
-            const_offset = next_offset;
-            selected.push((t_idx, slot, pol, lit_w));
-        }
+        let Some(const_offset) = claim_terms(run, terms, term_assigned, &mut selected) else {
+            selected.clear();
+            scratch.term_vec_pool.push(selected);
+            return false;
+        };
 
         if selected.len() < 2 {
             selected.clear();
@@ -196,4 +154,55 @@ pub(super) fn assign_row_clique_groups_into(
     }
 
     true
+}
+
+/// Collects one `(start, end)` run per clique hit at least twice, by descending hit count.
+///
+/// Runs start in ascending clique order, so ties break toward the smaller clique index (larger
+/// clique).
+fn collect_runs(
+    hits: &[(usize, usize, kernel::structure::BinaryPolarity)],
+    runs: &mut Vec<(usize, usize)>,
+) {
+    runs.clear();
+    let mut start = 0_usize;
+    for run in hits.chunk_by(|a, b| a.0 == b.0) {
+        let end = start.saturating_add(run.len());
+        if run.len() >= 2 {
+            runs.push((start, end));
+        }
+        start = end;
+    }
+    runs.sort_by_key(|&(run_start, run_end)| {
+        (Reverse(run_end.saturating_sub(run_start)), run_start)
+    });
+}
+
+/// Moves the unassigned terms of `run` into `selected` with their literal weights and returns
+/// their accumulated constant offset, or `None` on overflow.
+fn claim_terms(
+    run: &[(usize, usize, kernel::structure::BinaryPolarity)],
+    terms: &[(u32, i64)],
+    term_assigned: &[bool],
+    selected: &mut super::GroupTermVec,
+) -> Option<i128> {
+    let mut const_offset = 0_i128;
+    let mut prev_term: Option<usize> = None;
+
+    for &(_, t_idx, pol) in run {
+        if prev_term == Some(t_idx) {
+            continue;
+        }
+        prev_term = Some(t_idx);
+        if term_assigned.get(t_idx).copied().unwrap_or(true) {
+            continue;
+        }
+        let Some(&(slot, a)) = terms.get(t_idx) else {
+            continue;
+        };
+        let (offset, lit_w) = tighten::literal_weight(a, pol)?;
+        const_offset = const_offset.checked_add(offset)?;
+        selected.push((t_idx, slot, pol, lit_w));
+    }
+    Some(const_offset)
 }

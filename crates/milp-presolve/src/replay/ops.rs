@@ -75,11 +75,7 @@ pub(super) fn replay_row_merged_step(
                     _ => false,
                 };
                 if matched {
-                    return Ok(Some(replay::ReplayReport {
-                        records_checked: idx.saturating_add(1),
-                        minimal_dependency: extract_dependency(records, idx.saturating_add(1), c),
-                        contradiction_confirmed: true,
-                    }));
+                    return Ok(Some(replay::ReplayReport::confirmed(records, idx, c)));
                 }
                 return Err(replay::ReplayError::UnconfirmedContradiction(c.clone()));
             }

@@ -4,6 +4,32 @@ use milp_core::{clock, problem};
 
 use super::super::{indicator, indicator_shadow, math, working};
 
+/// Position of the live indicator that came from `constraint`.
+fn live_indicator(ws: &working::Working, constraint: problem::constraint::Id) -> Option<usize> {
+    ws.form
+        .indicators
+        .iter()
+        .position(|ind| ind.live && ind.orig_id == Some(constraint))
+}
+
+fn retire(ws: &mut working::Working, i_idx: usize) {
+    indicator::retire::retire_indicator_and_shadow_with_log(
+        ws,
+        i_idx,
+        working::RecordLog::Suppress,
+    );
+}
+
+fn linearize_single_var(ws: &mut working::Working, i_idx: usize) -> bool {
+    indicator_shadow::try_linearize_single_var_if(
+        ws,
+        i_idx,
+        i128::from(u64::MAX),
+        working::RecordLog::Suppress,
+    )
+}
+
+/// Replays an `IndicatorReduced` record with the first reduction that applies.
 pub(super) fn replay_indicator_reduced_step(
     ws: &mut working::Working,
     orig_problem: &problem::Problem,
@@ -12,125 +38,119 @@ pub(super) fn replay_indicator_reduced_step(
     idx: usize,
     clock: &mut clock::DetClock,
 ) -> Result<(), super::ReplayError> {
-    let Some(i_idx) = ws
-        .form
-        .indicators
-        .iter()
-        .position(|ind| ind.live && ind.orig_id == Some(constraint))
-    else {
-        return Err(super::ReplayError::InvalidRecord { index: idx });
+    let invalid = super::ReplayError::InvalidRecord { index: idx };
+    let Some(i_idx) = live_indicator(ws, constraint) else {
+        return Err(invalid);
     };
     let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {
-        return Err(super::ReplayError::InvalidRecord { index: idx });
+        return Err(invalid);
     };
 
-    if prev_ind_witness == Some((ind.literal, constraint))
-        && let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens)
-    {
-        let lit_val = ws.fixed_value(ind.literal);
-        let always_ok = span.always_satisfied(ind.lower, ind.upper)
-            && ind.mode.includes_only_if()
-            && lit_val == Some(ind.active_on.value());
-        let infeas_ok = span.is_infeasible(ind.lower, ind.upper)
-            && ind.mode.includes_if()
-            && lit_val == Some(ind.active_on.other().value());
-        if always_ok || infeas_ok {
-            indicator::retire::retire_indicator_and_shadow_with_log(
+    let applied = (prev_ind_witness == Some((ind.literal, constraint))
+        && retire_after_trigger_fixing(ws, i_idx, &ind))
+        || match ws.fixed_value(ind.literal) {
+            Some(lit_val) => indicator::apply_fixed_trigger_indicator(
                 ws,
                 i_idx,
+                lit_val,
                 working::RecordLog::Suppress,
-            );
-            return Ok(());
-        }
+            )
+            .map_err(|_| invalid.clone())?,
+            None => false,
+        };
+    if applied {
+        return Ok(());
     }
-
-    if let Some(lit_val) = ws.fixed_value(ind.literal) {
-        match indicator::apply_fixed_trigger_indicator(
+    if let Some(applied) = settle_by_activity(ws, i_idx, &ind) {
+        return if applied { Ok(()) } else { Err(invalid) };
+    }
+    let reduced = indicator::fold_indicator_payload_in_place(ws, i_idx)
+        == working::BoundUpdate::Updated
+        || indicator::try_compress_iff_equivalence(ws, i_idx, working::RecordLog::Suppress)
+        || indicator::retire::try_drop_non_binding_indicator_side(
             ws,
             i_idx,
-            lit_val,
             working::RecordLog::Suppress,
-        ) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(_) => return Err(super::ReplayError::InvalidRecord { index: idx }),
-        }
-    }
+        )
+        || weaken_iff(ws, orig_problem, i_idx, &ind, clock)
+        || linearize_single_var(ws, i_idx);
+    if reduced { Ok(()) } else { Err(invalid) }
+}
 
-    if let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens) {
-        let always = span.always_satisfied(ind.lower, ind.upper);
-        let infeasible = span.is_infeasible(ind.lower, ind.upper);
-        if (always && !ind.mode.includes_only_if()) || (infeasible && !ind.mode.includes_if()) {
-            indicator::retire::retire_indicator_and_shadow_with_log(
-                ws,
-                i_idx,
-                working::RecordLog::Suppress,
-            );
-            return Ok(());
-        }
-        // Without a preceding witness fixing the trigger literal (handled above),
-        // retiring a tautological `OnlyIf`/`Iff` would drop its implied fixing, and
-        // `try_linearize_single_var_if` only accepts `If`.
-        if always && ind.mode.includes_only_if() {
-            return Err(super::ReplayError::InvalidRecord { index: idx });
-        }
-        // Likewise, an infeasible `If`/`Iff` can only retire via single-var `If`
-        // linearization, which preserves the implied fixing of the trigger literal.
-        if infeasible && ind.mode.includes_if() {
-            return if indicator_shadow::try_linearize_single_var_if(
-                ws,
-                i_idx,
-                i128::from(u64::MAX),
-                working::RecordLog::Suppress,
-            ) {
-                Ok(())
-            } else {
-                Err(super::ReplayError::InvalidRecord { index: idx })
-            };
-        }
+/// Retires an indicator whose preceding record fixed the trigger its payload implies.
+fn retire_after_trigger_fixing(
+    ws: &mut working::Working,
+    i_idx: usize,
+    ind: &working::WorkingIndicator,
+) -> bool {
+    let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens) else {
+        return false;
+    };
+    let lit_val = ws.fixed_value(ind.literal);
+    let always_ok = span.always_satisfied(ind.lower, ind.upper)
+        && ind.mode.includes_only_if()
+        && lit_val == Some(ind.active_on.value());
+    let infeas_ok = span.is_infeasible(ind.lower, ind.upper)
+        && ind.mode.includes_if()
+        && lit_val == Some(ind.active_on.other().value());
+    if always_ok || infeas_ok {
+        retire(ws, i_idx);
     }
+    always_ok || infeas_ok
+}
 
-    if indicator::fold_indicator_payload_in_place(ws, i_idx) == working::BoundUpdate::Updated {
-        return Ok(());
+/// Reduces an indicator whose payload always or never holds. `Some(false)` means that no sound
+/// reduction exists, `None` that the payload can go either way.
+fn settle_by_activity(
+    ws: &mut working::Working,
+    i_idx: usize,
+    ind: &working::WorkingIndicator,
+) -> Option<bool> {
+    let span = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens)?;
+    let always = span.always_satisfied(ind.lower, ind.upper);
+    let infeasible = span.is_infeasible(ind.lower, ind.upper);
+    if (always && !ind.mode.includes_only_if()) || (infeasible && !ind.mode.includes_if()) {
+        retire(ws, i_idx);
+        return Some(true);
     }
-
-    if indicator::try_compress_iff_equivalence(ws, i_idx, working::RecordLog::Suppress) {
-        return Ok(());
+    // Without a preceding witness fixing the trigger literal (handled above),
+    // retiring a tautological `OnlyIf`/`Iff` would drop its implied fixing, and
+    // `try_linearize_single_var_if` only accepts `If`.
+    if always && ind.mode.includes_only_if() {
+        return Some(false);
     }
-
-    if indicator::retire::try_drop_non_binding_indicator_side(
-        ws,
-        i_idx,
-        working::RecordLog::Suppress,
-    ) {
-        return Ok(());
+    // Likewise, an infeasible `If`/`Iff` can only retire via single-var `If`
+    // linearization, which preserves the implied fixing of the trigger literal.
+    if infeasible && ind.mode.includes_if() {
+        return Some(linearize_single_var(ws, i_idx));
     }
+    None
+}
 
-    if matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
-        && indicator::retire::can_weaken_iff_to_if_preconditions(ws, &ind)
+/// Weakens an `Iff` whose only lock against the inactive trigger value is its own.
+fn weaken_iff(
+    ws: &mut working::Working,
+    orig_problem: &problem::Problem,
+    i_idx: usize,
+    ind: &working::WorkingIndicator,
+    clock: &mut clock::DetClock,
+) -> bool {
+    if !matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
+        || !indicator::retire::can_weaken_iff_to_if_preconditions(ws, ind)
     {
-        ws.recompute_locks(orig_problem, clock);
-        let locks = ws.lock_counts(ind.literal);
-        let push_off_safe = match ind.active_on {
-            problem::constraint::ActiveOn::One => locks.up <= 1,
-            problem::constraint::ActiveOn::Zero => locks.down <= 1,
-        };
-        if push_off_safe && let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
-            ind_mut.mode = problem::constraint::IndicatorMode::If;
-            return Ok(());
-        }
+        return false;
     }
-
-    if indicator_shadow::try_linearize_single_var_if(
-        ws,
-        i_idx,
-        i128::from(u64::MAX),
-        working::RecordLog::Suppress,
-    ) {
-        return Ok(());
+    ws.recompute_locks(orig_problem, clock);
+    let locks = ws.lock_counts(ind.literal);
+    let push_off_safe = match ind.active_on {
+        problem::constraint::ActiveOn::One => locks.up <= 1,
+        problem::constraint::ActiveOn::Zero => locks.down <= 1,
+    };
+    if push_off_safe && let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
+        ind_mut.mode = problem::constraint::IndicatorMode::If;
+        return true;
     }
-
-    Err(super::ReplayError::InvalidRecord { index: idx })
+    false
 }
 
 /// Replays a `ShadowMaterialized` record by reconstructing the exact Big-M shadow row
@@ -140,12 +160,7 @@ pub(super) fn replay_shadow_materialized(
     indicator_id: problem::constraint::Id,
     big_m: i64,
 ) -> bool {
-    let Some(i_idx) = ws
-        .form
-        .indicators
-        .iter()
-        .position(|ind| ind.live && ind.orig_id == Some(indicator_id))
-    else {
+    let Some(i_idx) = live_indicator(ws, indicator_id) else {
         return false;
     };
     let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {

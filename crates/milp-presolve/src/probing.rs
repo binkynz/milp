@@ -20,7 +20,7 @@ use milp_core::{clock, problem, space};
 use milp_model::kernel;
 use milp_model::policy;
 
-use super::{cover, disjunctive, math, probing_rank, record, working};
+use super::{cover, disjunctive, math, pacer, probing_rank, record, working};
 
 const MIN_WARMUP_PROBES: u64 = 24;
 const MIN_WARMUP_WORK_UNITS: u64 = 1_024;
@@ -76,7 +76,7 @@ pub(crate) fn run_with_policy(
 
     if !ind_triggers.is_empty() {
         let mut slice_frame = clock.push_frame_sub_ticks(slice_cap_sub);
-        let _slice_red = probe_candidate_slice(
+        let _reductions = probe_candidate_slice(
             ws,
             &mut engine,
             implications,
@@ -123,7 +123,7 @@ pub(crate) fn run_with_policy(
 
     if !rest_candidates.is_empty() {
         let mut slice_frame = clock.push_frame_sub_ticks(slice_cap_sub);
-        let _slice_red = probe_candidate_slice(
+        let _reductions = probe_candidate_slice(
             ws,
             &mut engine,
             implications,
@@ -176,6 +176,8 @@ impl ProbeLoopState {
     }
 }
 
+/// Probes `candidates` in order until the slice is interrupted or stops paying off, and counts the
+/// reductions found.
 fn probe_candidate_slice(
     ws: &mut working::Working,
     engine: &mut disjunctive::SparseBranchEngine,
@@ -187,13 +189,20 @@ fn probe_candidate_slice(
 ) -> Result<u64, record::Contradiction> {
     let cancel = opts.cancel;
     let slice_start_sub = clock.spent_sub_ticks();
-    let mut fruitless_rem = cover::fruitless_allowance(clock);
     let mut slice_probes = 0_u64;
-    let mut slice_reductions = 0_u64;
+    let mut slice = SliceProber {
+        ws,
+        engine,
+        implications,
+        opts,
+        state,
+        fruitless_rem: cover::fruitless_allowance(clock),
+        reductions: 0,
+    };
 
     for &col_slot in candidates {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(slice_reductions);
+        if pacer::interrupted(cancel, clock) {
+            return Ok(slice.reductions);
         }
         let spent_wu = clock::DetClock::sub_ticks_to_work_units(
             clock.spent_sub_ticks().saturating_sub(slice_start_sub),
@@ -201,210 +210,223 @@ fn probe_candidate_slice(
         if opts.probing_roi.is_on()
             && slice_probes >= MIN_WARMUP_PROBES
             && spent_wu >= MIN_WARMUP_WORK_UNITS
-            && slice_reductions.saturating_mul(1_000)
+            && slice.reductions.saturating_mul(1_000)
                 < spent_wu.saturating_mul(MIN_REDUCTIONS_PER_K_WU)
         {
             break;
         }
-        if !ws.is_binary(col_slot) {
+        if !slice.ws.is_binary(col_slot) {
             continue;
         }
-        if !opts.probing_roi.is_on() || slice_reductions > 0 {
-            fruitless_rem = u64::MAX;
+        if !opts.probing_roi.is_on() || slice.reductions > 0 {
+            slice.fruitless_rem = u64::MAX;
         }
-        if fruitless_rem == 0 || !state.cost.fits(1, clock) {
-            return Ok(slice_reductions);
+        if slice.fruitless_rem == 0 || !slice.state.cost.fits(1, clock) {
+            return Ok(slice.reductions);
         }
-        ws.log.counts.columns_probed = ws.log.counts.columns_probed.saturating_add(1);
+        let probed = &mut slice.ws.log.counts.columns_probed;
+        *probed = probed.saturating_add(1);
         slice_probes = slice_probes.saturating_add(1);
 
         let probe_start = clock.spent_sub_ticks();
-        let mut out_0 = {
-            let mut frame = clock.push_frame_sub_ticks(fruitless_rem);
-            engine.probe_branch(ws, implications, col_slot, 0, cancel, frame.clock_mut())
-        };
-        fruitless_rem =
-            fruitless_rem.saturating_sub(clock.spent_sub_ticks().saturating_sub(probe_start));
-        maybe_refute_branch(
-            &mut RefuteEnv {
-                ws,
-                engine,
-                implications,
-                cancel,
-                clock,
-            },
-            (col_slot, 0),
-            &mut out_0,
-            state,
-        )?;
-        let high_start = clock.spent_sub_ticks();
-        let mut out_1 = {
-            let mut frame = clock.push_frame_sub_ticks(fruitless_rem);
-            engine.probe_branch(ws, implications, col_slot, 1, cancel, frame.clock_mut())
-        };
-        fruitless_rem =
-            fruitless_rem.saturating_sub(clock.spent_sub_ticks().saturating_sub(high_start));
-        maybe_refute_branch(
-            &mut RefuteEnv {
-                ws,
-                engine,
-                implications,
-                cancel,
-                clock,
-            },
-            (col_slot, 1),
-            &mut out_1,
-            state,
-        )?;
+        let low = slice.probe_branch(col_slot, 0, clock)?;
+        let high = slice.probe_branch(col_slot, 1, clock)?;
+        if !slice.settle(col_slot, low, high, clock)? {
+            return Ok(slice.reductions);
+        }
+        // A finished candidate, harvest and refresh included, is the unit `fits` projects.
+        let spent = clock.spent_sub_ticks().saturating_sub(probe_start);
+        slice.state.cost.record(spent);
+    }
+    Ok(slice.reductions)
+}
 
-        match (out_0, out_1) {
+/// Working references and running totals of one candidate slice.
+struct SliceProber<'a> {
+    ws: &'a mut working::Working,
+    engine: &'a mut disjunctive::SparseBranchEngine,
+    implications: &'a mut kernel::structure::ImplicationTable,
+    opts: ProbeLoopOpts<'a>,
+    state: &'a mut ProbeLoopState,
+    /// Work left for branches before the first reduction of the slice.
+    fruitless_rem: u64,
+    reductions: u64,
+}
+
+impl SliceProber<'_> {
+    /// Propagates `col_slot = value` and checks the covering groups it reveals.
+    fn probe_branch(
+        &mut self,
+        col_slot: u32,
+        value: i64,
+        clock: &mut clock::DetClock,
+    ) -> Result<disjunctive::BranchOutcome, record::Contradiction> {
+        let start = clock.spent_sub_ticks();
+        let mut outcome = {
+            let mut frame = clock.push_frame_sub_ticks(self.fruitless_rem);
+            self.engine.probe_branch(
+                self.ws,
+                self.implications,
+                col_slot,
+                value,
+                self.opts.cancel,
+                frame.clock_mut(),
+            )
+        };
+        let spent = clock.spent_sub_ticks().saturating_sub(start);
+        self.fruitless_rem = self.fruitless_rem.saturating_sub(spent);
+        self.refute_branch((col_slot, value), &mut outcome, clock)?;
+        Ok(outcome)
+    }
+
+    /// Applies what both branches of `col_slot` prove; `false` when either was interrupted.
+    fn settle(
+        &mut self,
+        col_slot: u32,
+        low: disjunctive::BranchOutcome,
+        high: disjunctive::BranchOutcome,
+        clock: &mut clock::DetClock,
+    ) -> Result<bool, record::Contradiction> {
+        let (fixed_val, witness, changes) = match (low, high) {
             (disjunctive::BranchOutcome::Interrupted, _)
-            | (_, disjunctive::BranchOutcome::Interrupted) => return Ok(slice_reductions),
+            | (_, disjunctive::BranchOutcome::Interrupted) => return Ok(false),
             (
                 disjunctive::BranchOutcome::Infeasible { witness: w0 },
                 disjunctive::BranchOutcome::Infeasible { witness: w1 },
             ) => {
-                let c = record::Contradiction::ProbeBothInfeasible {
+                return Err(self.ws.reject(record::Contradiction::ProbeBothInfeasible {
                     column: problem::column::Id::new(col_slot),
                     low_witness: w0,
                     high_witness: w1,
-                };
-                ws.record_contradiction(c.clone());
-                return Err(c);
+                }));
             }
             (
                 disjunctive::BranchOutcome::Infeasible { witness },
                 disjunctive::BranchOutcome::Feasible { changes },
-            ) => {
-                let fix_out =
-                    harvest::apply_implied_branch_fixing(ws, col_slot, 1, 0, witness, &changes)?;
-                if fix_out.reductions > 0 {
-                    slice_reductions = slice_reductions.saturating_add(fix_out.reductions);
-                    state.progress = true;
-                    state.mark_cond_prober_dirty();
-                    engine.refresh_changed_cols(ws, &fix_out.changed_cols, clock);
-                }
-            }
+            ) => (1, witness, changes),
             (
                 disjunctive::BranchOutcome::Feasible { changes },
                 disjunctive::BranchOutcome::Infeasible { witness },
-            ) => {
-                let fix_out =
-                    harvest::apply_implied_branch_fixing(ws, col_slot, 0, 1, witness, &changes)?;
-                if fix_out.reductions > 0 {
-                    slice_reductions = slice_reductions.saturating_add(fix_out.reductions);
-                    state.progress = true;
-                    state.mark_cond_prober_dirty();
-                    engine.refresh_changed_cols(ws, &fix_out.changed_cols, clock);
-                }
-            }
+            ) => (0, witness, changes),
             (
                 disjunctive::BranchOutcome::Feasible { changes: c0 },
                 disjunctive::BranchOutcome::Feasible { changes: c1 },
             ) => {
-                let _obs0 = harvest::record_feasible_probe(
-                    ws,
-                    implications,
-                    col_slot,
-                    0,
-                    &c0,
-                    opts.root_val,
-                );
-                let _obs1 = harvest::record_feasible_probe(
-                    ws,
-                    implications,
-                    col_slot,
-                    1,
-                    &c1,
-                    opts.root_val,
-                );
+                self.harvest_feasible(col_slot, &c0, &c1, clock)?;
+                return Ok(true);
+            }
+        };
+        let fix_out = harvest::apply_implied_branch_fixing(
+            self.ws,
+            col_slot,
+            fixed_val,
+            1 - fixed_val,
+            witness,
+            &changes,
+        )?;
+        if fix_out.reductions > 0 {
+            self.note_reductions(fix_out.reductions);
+            self.engine
+                .refresh_changed_cols(self.ws, &fix_out.changed_cols, clock);
+        }
+        Ok(true)
+    }
 
-                let harvest_out = harvest::harvest_common_and_equiv(
-                    ws,
-                    col_slot,
-                    &c0,
-                    &c1,
-                    opts.acceptance,
-                    &mut state.harvest,
-                    clock,
-                )?;
-                if harvest_out.reductions > 0 {
-                    slice_reductions = slice_reductions.saturating_add(harvest_out.reductions);
-                    state.progress = true;
-                    state.mark_cond_prober_dirty();
-                    engine.refresh_incremental(
-                        ws,
-                        &harvest_out.changed_cols,
-                        &harvest_out.rewritten_cols,
-                        clock,
-                    );
-                }
+    /// Records both feasible branches as implications and applies what they have in common.
+    fn harvest_feasible(
+        &mut self,
+        col_slot: u32,
+        c0: &[disjunctive::BranchChange],
+        c1: &[disjunctive::BranchChange],
+        clock: &mut clock::DetClock,
+    ) -> Result<(), record::Contradiction> {
+        for (value, changes) in [(0, c0), (1, c1)] {
+            harvest::record_feasible_probe(
+                self.ws,
+                self.implications,
+                col_slot,
+                value,
+                changes,
+                self.opts.root_val,
+            );
+        }
+        let harvest_out = harvest::harvest_common_and_equiv(
+            self.ws,
+            col_slot,
+            c0,
+            c1,
+            self.opts.acceptance,
+            &mut self.state.harvest,
+            clock,
+        )?;
+        if harvest_out.reductions > 0 {
+            self.note_reductions(harvest_out.reductions);
+            self.engine.refresh_incremental(
+                self.ws,
+                &harvest_out.changed_cols,
+                &harvest_out.rewritten_cols,
+                clock,
+            );
+        }
+        Ok(())
+    }
+
+    fn note_reductions(&mut self, reductions: u64) {
+        self.reductions = self.reductions.saturating_add(reductions);
+        self.state.progress = true;
+        self.state.mark_cond_prober_dirty();
+    }
+
+    /// Turns a feasible branch infeasible when a covering group it reveals has no solution.
+    fn refute_branch(
+        &mut self,
+        (col_slot, probe_val): (u32, i64),
+        outcome: &mut disjunctive::BranchOutcome,
+        clock: &mut clock::DetClock,
+    ) -> Result<(), record::Contradiction> {
+        let disjunctive::BranchOutcome::Feasible { ref changes } = *outcome else {
+            return Ok(());
+        };
+        let state = &mut *self.state;
+        if state.cond_cover_rem == 0
+            || !changes
+                .iter()
+                .any(|ch| ch.col != col_slot && ch.lower == ch.upper)
+        {
+            return Ok(());
+        }
+        let before = clock.spent_sub_ticks();
+        let witness = {
+            let mut ref_frame = clock.push_frame_sub_ticks(state.cond_cover_rem);
+            cover::conditional::check_conditional_covering_refutation_with_prober(
+                self.ws,
+                self.engine,
+                self.implications,
+                cover::conditional::ProbeRefutationContext {
+                    probe_col: col_slot,
+                    probe_val,
+                    changes,
+                },
+                &mut state.cond_prober,
+                self.opts.cancel,
+                ref_frame.clock_mut(),
+            )?
+        };
+        let spent = clock.spent_sub_ticks().saturating_sub(before);
+        if let Some(wit) = witness {
+            state.cond_cover_fruitless_streak = 0;
+            state.cond_cover_rem = state.cond_cover_rem.max(state.cond_cover_base / 2);
+            *outcome = disjunctive::BranchOutcome::Infeasible { witness: wit };
+        } else {
+            state.cond_cover_rem = state.cond_cover_rem.saturating_sub(spent);
+            state.cond_cover_fruitless_streak = state.cond_cover_fruitless_streak.saturating_add(1);
+            if state.cond_cover_fruitless_streak >= 3 {
+                state.cond_cover_rem /= 2;
             }
         }
-        // A finished candidate, harvest and refresh included, is the unit `fits` projects.
-        state
-            .cost
-            .record(clock.spent_sub_ticks().saturating_sub(probe_start));
+
+        Ok(())
     }
-
-    Ok(slice_reductions)
-}
-
-struct RefuteEnv<'a> {
-    ws: &'a working::Working,
-    engine: &'a mut disjunctive::SparseBranchEngine,
-    implications: &'a kernel::structure::ImplicationTable,
-    cancel: Option<&'a clock::CancelToken>,
-    clock: &'a mut clock::DetClock,
-}
-
-fn maybe_refute_branch(
-    env: &mut RefuteEnv<'_>,
-    (col_slot, probe_val): (u32, i64),
-    outcome: &mut disjunctive::BranchOutcome,
-    state: &mut ProbeLoopState,
-) -> Result<(), record::Contradiction> {
-    let disjunctive::BranchOutcome::Feasible { ref changes } = *outcome else {
-        return Ok(());
-    };
-    if state.cond_cover_rem == 0
-        || !changes
-            .iter()
-            .any(|ch| ch.col != col_slot && ch.lower == ch.upper)
-    {
-        return Ok(());
-    }
-    let before = env.clock.spent_sub_ticks();
-    let witness = {
-        let mut ref_frame = env.clock.push_frame_sub_ticks(state.cond_cover_rem);
-        cover::conditional::check_conditional_covering_refutation_with_prober(
-            env.ws,
-            env.engine,
-            env.implications,
-            cover::conditional::ProbeRefutationContext {
-                probe_col: col_slot,
-                probe_val,
-                changes,
-            },
-            &mut state.cond_prober,
-            env.cancel,
-            ref_frame.clock_mut(),
-        )?
-    };
-    let spent = env.clock.spent_sub_ticks().saturating_sub(before);
-    if let Some(wit) = witness {
-        state.cond_cover_fruitless_streak = 0;
-        state.cond_cover_rem = state.cond_cover_rem.max(state.cond_cover_base / 2);
-        *outcome = disjunctive::BranchOutcome::Infeasible { witness: wit };
-    } else {
-        state.cond_cover_rem = state.cond_cover_rem.saturating_sub(spent);
-        state.cond_cover_fruitless_streak = state.cond_cover_fruitless_streak.saturating_add(1);
-        if state.cond_cover_fruitless_streak >= 3 {
-            state.cond_cover_rem /= 2;
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

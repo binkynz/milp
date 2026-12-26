@@ -2,7 +2,8 @@
 
 use milp_core::{clock, domain, problem};
 
-use crate::working;
+use super::margins_cached;
+use crate::{pacer, working};
 
 /// Collects all cardinality switch budgets `sum_{i} y_i <= K` (`K >= 1`) from BOTH
 /// native cardinalities (`AtMost`, `AtLeast`, `Equal`) and normalized linear binary rows.
@@ -26,71 +27,9 @@ pub(crate) fn extract_covering_groups(
         }
         clock.record(
             clock::CounterFamily::Detection,
-            u64::try_from(card.columns.len().div_ceil(8).max(1)).unwrap_or(1),
+            pacer::scan_units(card.columns.len()),
         );
-        literals_buf.clear();
-        let lit_trig = match card.sense {
-            problem::constraint::CardinalitySense::AtMost
-            | problem::constraint::CardinalitySense::Equal => 1_i64,
-            problem::constraint::CardinalitySense::AtLeast => 0_i64,
-        };
-        let mut fixed_ones = 0_u32;
-        let mut fixed_zeros = 0_u32;
-        let mut valid = true;
-        for &s in &card.columns {
-            if ws.is_binary(s) {
-                literals_buf.push((s, lit_trig));
-            } else if ws.fixed_value(s) == Some(1) {
-                fixed_ones = fixed_ones.saturating_add(1);
-            } else if ws.fixed_value(s) == Some(0) {
-                fixed_zeros = fixed_zeros.saturating_add(1);
-            } else {
-                valid = false;
-                break;
-            }
-        }
-        let eff_rhs = card.rhs.saturating_sub(fixed_ones);
-        let min_lits = if fixed_ones > 0 || fixed_zeros > 0 {
-            2
-        } else {
-            3
-        };
-        if valid
-            && eff_rhs >= 1
-            && let Ok(rhs_usize) = usize::try_from(eff_rhs)
-            && literals_buf.len() >= min_lits
-            && literals_buf.len() > rhs_usize
-        {
-            match card.sense {
-                problem::constraint::CardinalitySense::AtMost
-                | problem::constraint::CardinalitySense::Equal => {
-                    let sense =
-                        if matches!(card.sense, problem::constraint::CardinalitySense::Equal)
-                            && eff_rhs == 1
-                        {
-                            super::GroupSense::ExactlyOne
-                        } else {
-                            super::GroupSense::AtMost
-                        };
-                    groups.push(super::CoveringGroup {
-                        literals: literals_buf.clone(),
-                        budget_k: eff_rhs,
-                        sense,
-                        source: card.orig_id,
-                    });
-                }
-                problem::constraint::CardinalitySense::AtLeast => {
-                    if let Ok(budget_k) = u32::try_from(literals_buf.len() - rhs_usize) {
-                        groups.push(super::CoveringGroup {
-                            literals: literals_buf.clone(),
-                            budget_k,
-                            sense: super::GroupSense::AtMost,
-                            source: card.orig_id,
-                        });
-                    }
-                }
-            }
-        }
+        groups.extend(cardinality_group(ws, card, &mut literals_buf));
     }
 
     for row in &ws.form.rows {
@@ -102,7 +41,7 @@ pub(crate) fn extract_covering_groups(
         }
         clock.record(
             clock::CounterFamily::Detection,
-            u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+            pacer::scan_units(row.terms.len()),
         );
         if let Some(group) =
             extract_linear_covering_group_with_min_nz(ws, row, None, 3, &mut literals_buf)
@@ -120,6 +59,56 @@ pub(crate) fn extract_covering_groups(
     });
 
     groups
+}
+
+/// Reads the switch budget of a cardinality after folding its fixed members.
+fn cardinality_group(
+    ws: &working::Working,
+    card: &working::WorkingCardinality,
+    literals_buf: &mut Vec<(u32, i64)>,
+) -> Option<super::CoveringGroup> {
+    literals_buf.clear();
+    let lit_trig = match card.sense {
+        problem::constraint::CardinalitySense::AtMost
+        | problem::constraint::CardinalitySense::Equal => 1_i64,
+        problem::constraint::CardinalitySense::AtLeast => 0_i64,
+    };
+    let mut fixed_ones = 0_u32;
+    let mut min_lits = 3;
+    for &s in &card.columns {
+        if ws.is_binary(s) {
+            literals_buf.push((s, lit_trig));
+            continue;
+        }
+        match ws.fixed_value(s) {
+            Some(1) => fixed_ones = fixed_ones.saturating_add(1),
+            Some(0) => {}
+            _ => return None,
+        }
+        min_lits = 2;
+    }
+    let eff_rhs = card.rhs.saturating_sub(fixed_ones);
+    let rhs_usize = usize::try_from(eff_rhs).ok()?;
+    if eff_rhs == 0 || literals_buf.len() < min_lits || literals_buf.len() <= rhs_usize {
+        return None;
+    }
+    let (budget_k, sense) = match card.sense {
+        problem::constraint::CardinalitySense::Equal if eff_rhs == 1 => {
+            (eff_rhs, super::GroupSense::ExactlyOne)
+        }
+        problem::constraint::CardinalitySense::AtMost
+        | problem::constraint::CardinalitySense::Equal => (eff_rhs, super::GroupSense::AtMost),
+        problem::constraint::CardinalitySense::AtLeast => (
+            u32::try_from(literals_buf.len() - rhs_usize).ok()?,
+            super::GroupSense::AtMost,
+        ),
+    };
+    Some(super::CoveringGroup {
+        literals: literals_buf.clone(),
+        budget_k,
+        sense,
+        source: card.orig_id,
+    })
 }
 
 pub(super) fn extract_linear_covering_group_with_buf(
@@ -193,14 +182,8 @@ fn extract_linear_covering_side(
         let b = ws.cols.boxes.get(idx)?;
         let o = ws.cols.opens.get(idx)?;
         let ov_b = overrides.and_then(|mp| super::sorted_bounds_get(mp, s));
-        let (eff_lo, eff_hi, closed) = match ov_b {
-            Some((ol, oh)) => {
-                let lo = if o.lower_open { ol } else { b.lower().max(ol) };
-                let hi = if o.upper_open { oh } else { b.upper().min(oh) };
-                (lo, hi, true)
-            }
-            None => (b.lower(), b.upper(), o.both_bounded()),
-        };
+        let (eff_lo, eff_hi, lo_open, hi_open) = margins_cached::effective_col_box(*b, *o, ov_b);
+        let closed = !lo_open && !hi_open;
         let eff_a = if negate {
             i128::from(a).checked_neg()?
         } else {

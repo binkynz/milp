@@ -16,63 +16,9 @@ pub(super) fn eliminate_trivial_columns(
     let mut progress = false;
     let n = ws.cols.boxes.len();
     clock.record_scan(n.div_ceil(8).max(1));
-    let mut col_touched = vec![false; n];
-    for (r_idx, row) in ws.form.rows.iter().enumerate() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(false);
-        }
-        if row.live {
-            clock.record_scan(row.terms.len().div_ceil(8).max(1));
-            for &(s, a) in &row.terms {
-                if a != 0
-                    && let Some(f) = col_touched.get_mut(s as usize)
-                {
-                    *f = true;
-                }
-            }
-        } else if r_idx.is_multiple_of(8) {
-            clock.record(clock::CounterFamily::Scan, 1);
-        }
-    }
-    for (i_idx, ind) in ws.form.indicators.iter().enumerate() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(false);
-        }
-        if ind.live {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(ind.terms.len().saturating_add(1).div_ceil(8).max(1))
-                    .unwrap_or(u64::MAX),
-            );
-            if let Some(f) = col_touched.get_mut(ind.literal as usize) {
-                *f = true;
-            }
-            for &(s, a) in &ind.terms {
-                if a != 0
-                    && let Some(f) = col_touched.get_mut(s as usize)
-                {
-                    *f = true;
-                }
-            }
-        } else if i_idx.is_multiple_of(8) {
-            clock.record(clock::CounterFamily::Scan, 1);
-        }
-    }
-    for (k_idx, card) in ws.form.cardinalities.iter().enumerate() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(false);
-        }
-        if card.live {
-            clock.record_scan(card.columns.len().div_ceil(8).max(1));
-            for &s in &card.columns {
-                if let Some(f) = col_touched.get_mut(s as usize) {
-                    *f = true;
-                }
-            }
-        } else if k_idx.is_multiple_of(8) {
-            clock.record(clock::CounterFamily::Scan, 1);
-        }
-    }
+    let Some(col_touched) = referenced_columns(ws, cancel, clock) else {
+        return Ok(false);
+    };
 
     for slot in 0..n {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -124,6 +70,72 @@ pub(super) fn eliminate_trivial_columns(
     Ok(progress)
 }
 
+/// Flags every column referenced by a live row, indicator, or cardinality, or returns `None` when
+/// interrupted.
+fn referenced_columns(
+    ws: &working::Working,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<Vec<bool>> {
+    let mut col_touched = vec![false; ws.cols.boxes.len()];
+    for (r_idx, row) in ws.form.rows.iter().enumerate() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return None;
+        }
+        if row.live {
+            clock.record_scan(row.terms.len().div_ceil(8).max(1));
+            for &(s, a) in &row.terms {
+                if a != 0
+                    && let Some(f) = col_touched.get_mut(s as usize)
+                {
+                    *f = true;
+                }
+            }
+        } else if r_idx.is_multiple_of(8) {
+            clock.record(clock::CounterFamily::Scan, 1);
+        }
+    }
+    for (i_idx, ind) in ws.form.indicators.iter().enumerate() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return None;
+        }
+        if ind.live {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(ind.terms.len().saturating_add(1).div_ceil(8).max(1))
+                    .unwrap_or(u64::MAX),
+            );
+            if let Some(f) = col_touched.get_mut(ind.literal as usize) {
+                *f = true;
+            }
+            for &(s, a) in &ind.terms {
+                if a != 0
+                    && let Some(f) = col_touched.get_mut(s as usize)
+                {
+                    *f = true;
+                }
+            }
+        } else if i_idx.is_multiple_of(8) {
+            clock.record(clock::CounterFamily::Scan, 1);
+        }
+    }
+    for (k_idx, card) in ws.form.cardinalities.iter().enumerate() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return None;
+        }
+        if card.live {
+            clock.record_scan(card.columns.len().div_ceil(8).max(1));
+            for &s in &card.columns {
+                if let Some(f) = col_touched.get_mut(s as usize) {
+                    *f = true;
+                }
+            }
+        } else if k_idx.is_multiple_of(8) {
+            clock.record(clock::CounterFamily::Scan, 1);
+        }
+    }
+    Some(col_touched)
+}
 fn record_trivial_fix_outcome(
     ws: &mut working::Working,
     slot: usize,
@@ -169,6 +181,17 @@ pub(super) fn contradiction_for_row(
         )));
 
     record::Contradiction::Row { row, least, most }
+}
+
+/// Records and returns the contradiction of row `r_idx` over activity `[least, most]`.
+pub(super) fn reject_row(
+    ws: &mut working::Working,
+    r_idx: usize,
+    least: i128,
+    most: i128,
+) -> record::Contradiction {
+    let contradiction = contradiction_for_row(ws, r_idx, least, most);
+    ws.reject(contradiction)
 }
 
 #[cfg(test)]

@@ -21,6 +21,25 @@ const DEFAULT_MIN_WORK_FOR_YIELD_SUB_TICKS: u64 = 4_194_304;
 /// expensive passes are gated for the following round (`150` = 15%).
 const DEFAULT_EXPENSIVE_GATE_PER_MILLE: u64 = 150;
 
+/// Returns `true` once a cancellation token fired or the active budget frame expired.
+pub(super) fn interrupted(cancel: Option<&clock::CancelToken>, clock: &clock::DetClock) -> bool {
+    clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired()
+}
+
+/// Charges one detection unit at every `stride`-th index and returns whether the frame then expired.
+pub(super) fn tick_expired(idx: usize, stride: usize, clock: &mut clock::DetClock) -> bool {
+    if !idx.is_multiple_of(stride) {
+        return false;
+    }
+    clock.record(clock::CounterFamily::Detection, 1);
+    clock.is_frame_expired()
+}
+
+/// Work units charged for scanning `len` packed entries: one per eight, and at least one.
+pub(super) fn scan_units(len: usize) -> u64 {
+    u64::try_from(len.div_ceil(8).max(1)).unwrap_or(1)
+}
+
 /// Configuration governing [`PresolvePacer`] stopping and expensive-pass gating thresholds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PacerConfig {

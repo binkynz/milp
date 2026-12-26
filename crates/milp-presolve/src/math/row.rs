@@ -48,6 +48,17 @@ pub struct ImpliedBound {
     pub value: i64,
 }
 
+/// Outcome of [`RowMath::bound_from_side`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideBound {
+    /// Removing the column's own contribution overflowed.
+    Overflow,
+    /// The side implies nothing beyond the current box.
+    Nothing,
+    /// The side implies a strictly tighter bound.
+    Tighter(domain::Side, i64),
+}
+
 /// Intermediate state emitted by integer coefficient tightening.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TightenStep {
@@ -172,19 +183,8 @@ impl RowMath {
             return ScaleResult::Unchanged;
         }
 
-        let new_lower = match folded.lower {
-            Some(v) => match util::ceil_div_i128(v, d_i128) {
-                Some(d) => Some(d),
-                None => return ScaleResult::Invalid,
-            },
-            None => None,
-        };
-        let new_upper = match folded.upper {
-            Some(v) => match util::floor_div_i128(v, d_i128) {
-                Some(d) => Some(d),
-                None => return ScaleResult::Invalid,
-            },
-            None => None,
+        let Some((new_lower, new_upper)) = divide_sides(folded, d_i128) else {
+            return ScaleResult::Invalid;
         };
         if let (Some(lo), Some(hi)) = (new_lower, new_upper)
             && lo > hi
@@ -249,6 +249,51 @@ impl RowMath {
         }
     }
 
+    /// Bound that row side `row_side` with value `rhs` implies on one column with nonzero
+    /// coefficient `a` and current box `column` (`(lower, upper, lower open, upper open)`), given
+    /// the row's activity `span` under that box.
+    #[inline]
+    #[must_use]
+    pub fn bound_from_side(
+        a: i64,
+        column: (i64, i64, bool, bool),
+        kind: problem::column::Integrality,
+        row_side: domain::Side,
+        rhs: i128,
+        span: math::Span,
+    ) -> SideBound {
+        let (lo, hi, lo_open, hi_open) = column;
+        let (extreme, open_terms) = match row_side {
+            domain::Side::Upper => (span.least, span.open_least),
+            domain::Side::Lower => (span.most, span.open_most),
+        };
+        // The column's own end inside `extreme` bounds its opposite end.
+        let own_lower = (a > 0) == matches!(row_side, domain::Side::Upper);
+        let (own_end, own_open, target) = if own_lower {
+            (lo, lo_open, domain::Side::Upper)
+        } else {
+            (hi, hi_open, domain::Side::Lower)
+        };
+        if open_terms > usize::from(own_open) {
+            return SideBound::Nothing;
+        }
+        let coeff = i128::from(a);
+        let rest = if own_open {
+            extreme
+        } else {
+            let own = coeff.checked_mul(i128::from(own_end));
+            let Some(rest) = own.and_then(|own| extreme.checked_sub(own)) else {
+                return SideBound::Overflow;
+            };
+            rest
+        };
+        rhs.checked_sub(rest)
+            .and_then(|rem| improving_endpoint(rem, coeff, kind, target, column))
+            .map_or(SideBound::Nothing, |value| {
+                SideBound::Tighter(target, value)
+            })
+    }
+
     /// Derives exact implied column bounds over a row given its current `span`.
     pub fn collect_implied_bounds(
         terms: &[(u32, i64)],
@@ -275,128 +320,24 @@ impl RowMath {
             if open.both_bounded() && bounds.is_fixed() {
                 continue;
             }
-            let coeff = i128::from(a);
-
-            if let Some(u) = upper {
-                if a > 0 && (span.open_least == 0 || (span.open_least == 1 && open.lower_open)) {
-                    let min_rest = if open.lower_open {
-                        span.least
-                    } else {
-                        let Some(diff) = coeff
-                            .checked_mul(i128::from(bounds.lower()))
-                            .and_then(|c| span.least.checked_sub(c))
-                        else {
-                            continue;
-                        };
-                        diff
-                    };
-                    if let Some(rem) = u.checked_sub(min_rest)
-                        && let Some(clamped) = clamp_implied_endpoint(
-                            rem,
-                            coeff,
-                            kind,
-                            domain::Side::Upper,
-                            bounds,
-                            open,
-                        )
-                    {
-                        out.push(ImpliedBound {
-                            col: slot,
-                            side: domain::Side::Upper,
-                            value: clamped,
-                        });
-                    }
-                } else if a < 0
-                    && (span.open_least == 0 || (span.open_least == 1 && open.upper_open))
-                {
-                    let min_rest = if open.upper_open {
-                        span.least
-                    } else {
-                        let Some(diff) = coeff
-                            .checked_mul(i128::from(bounds.upper()))
-                            .and_then(|c| span.least.checked_sub(c))
-                        else {
-                            continue;
-                        };
-                        diff
-                    };
-                    if let Some(rem) = u.checked_sub(min_rest)
-                        && let Some(clamped) = clamp_implied_endpoint(
-                            rem,
-                            coeff,
-                            kind,
-                            domain::Side::Lower,
-                            bounds,
-                            open,
-                        )
-                    {
-                        out.push(ImpliedBound {
-                            col: slot,
-                            side: domain::Side::Lower,
-                            value: clamped,
-                        });
-                    }
-                }
-            }
-
-            if let Some(l) = lower {
-                if a > 0 && (span.open_most == 0 || (span.open_most == 1 && open.upper_open)) {
-                    let max_rest = if open.upper_open {
-                        span.most
-                    } else {
-                        let Some(diff) = coeff
-                            .checked_mul(i128::from(bounds.upper()))
-                            .and_then(|c| span.most.checked_sub(c))
-                        else {
-                            continue;
-                        };
-                        diff
-                    };
-                    if let Some(rem) = l.checked_sub(max_rest)
-                        && let Some(clamped) = clamp_implied_endpoint(
-                            rem,
-                            coeff,
-                            kind,
-                            domain::Side::Lower,
-                            bounds,
-                            open,
-                        )
-                    {
-                        out.push(ImpliedBound {
-                            col: slot,
-                            side: domain::Side::Lower,
-                            value: clamped,
-                        });
-                    }
-                } else if a < 0 && (span.open_most == 0 || (span.open_most == 1 && open.lower_open))
-                {
-                    let max_rest = if open.lower_open {
-                        span.most
-                    } else {
-                        let Some(diff) = coeff
-                            .checked_mul(i128::from(bounds.lower()))
-                            .and_then(|c| span.most.checked_sub(c))
-                        else {
-                            continue;
-                        };
-                        diff
-                    };
-                    if let Some(rem) = l.checked_sub(max_rest)
-                        && let Some(clamped) = clamp_implied_endpoint(
-                            rem,
-                            coeff,
-                            kind,
-                            domain::Side::Upper,
-                            bounds,
-                            open,
-                        )
-                    {
-                        out.push(ImpliedBound {
-                            col: slot,
-                            side: domain::Side::Upper,
-                            value: clamped,
-                        });
-                    }
+            let column = (
+                bounds.lower(),
+                bounds.upper(),
+                open.lower_open,
+                open.upper_open,
+            );
+            for (row_side, rhs) in [(domain::Side::Upper, upper), (domain::Side::Lower, lower)] {
+                let Some(rhs) = rhs else {
+                    continue;
+                };
+                match Self::bound_from_side(a, column, kind, row_side, rhs, span) {
+                    SideBound::Overflow => break,
+                    SideBound::Nothing => {}
+                    SideBound::Tighter(side, value) => out.push(ImpliedBound {
+                        col: slot,
+                        side,
+                        value,
+                    }),
                 }
             }
         }
@@ -619,13 +560,26 @@ fn fold_sides_from_sum(
     })
 }
 
-fn clamp_implied_endpoint(
+/// Divides both sides by `divisor`, rounding inward; `None` on overflow.
+fn divide_sides(sides: FoldedSides, divisor: i128) -> Option<(Option<i128>, Option<i128>)> {
+    let lower = match sides.lower {
+        Some(lo) => Some(util::ceil_div_i128(lo, divisor)?),
+        None => None,
+    };
+    let upper = match sides.upper {
+        Some(hi) => Some(util::floor_div_i128(hi, divisor)?),
+        None => None,
+    };
+    Some((lower, upper))
+}
+
+/// Rounds `rem / coeff` to a bound on `side`, kept when finite and strictly inside `column`.
+fn improving_endpoint(
     rem: i128,
     coeff: i128,
     kind: problem::column::Integrality,
     side: domain::Side,
-    cur: domain::Bounds,
-    open: math::Open,
+    (lo, hi, lo_open, hi_open): (i64, i64, bool, bool),
 ) -> Option<i64> {
     let raw = RowMath::round_implied_div(rem, coeff, kind, side)?;
     let val = i64::try_from(raw).ok()?;
@@ -633,8 +587,8 @@ fn clamp_implied_endpoint(
         return None;
     }
     match side {
-        domain::Side::Lower => (open.lower_open || val > cur.lower()).then_some(val),
-        domain::Side::Upper => (open.upper_open || val < cur.upper()).then_some(val),
+        domain::Side::Lower => (lo_open || val > lo).then_some(val),
+        domain::Side::Upper => (hi_open || val < hi).then_some(val),
     }
 }
 

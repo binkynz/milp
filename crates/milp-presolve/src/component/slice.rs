@@ -6,41 +6,42 @@ use milp_core::{clock, domain, index, problem};
 
 use crate::{emit_structure, math, working};
 
-pub(super) enum AnalyzeOutcome {
-    Ok,
+/// Why folding ended the decomposition before any slice was built.
+pub(super) enum Halt {
+    /// Some fixed assignment violates a constraint.
     Infeasible,
-    Overflow,
+    /// An exact sum overflowed or a constraint form is not projectable.
+    Bypassed,
 }
 
-pub(super) fn fixed_box_value(
-    boxes: &[domain::Bounds],
-    opens: &[math::Open],
-    slot: u32,
-) -> Option<i64> {
+fn fixed_box_value(boxes: &[domain::Bounds], opens: &[math::Open], slot: u32) -> Option<i64> {
     let idx = slot as usize;
     let b = boxes.get(idx)?;
     let open = opens.get(idx)?;
     (!open.lower_open && !open.upper_open && b.is_fixed()).then_some(b.lower())
 }
 
-pub(super) struct FoldedTerms {
-    pub(super) kept: Vec<(u32, i64)>,
-    pub(super) adj_lo: Option<i128>,
-    pub(super) adj_hi: Option<i128>,
+struct FoldedTerms {
+    kept: Vec<(u32, i64)>,
+    adj_lo: Option<i128>,
+    adj_hi: Option<i128>,
 }
 
-pub(super) enum FoldTerms {
-    Ok(FoldedTerms),
-    Overflow,
+impl FoldedTerms {
+    /// Whether the adjusted sides admit an empty body.
+    fn admits_zero(&self) -> bool {
+        self.adj_lo.is_none_or(|l| 0 >= l) && self.adj_hi.is_none_or(|u| 0 <= u)
+    }
 }
 
-pub(super) fn fold_fixed_terms(
+/// Moves fixed columns of `terms` into its sides; `None` on overflow.
+fn fold_fixed_terms(
     terms: &[(u32, i64)],
     lower: Option<i128>,
     upper: Option<i128>,
     boxes: &[domain::Bounds],
     opens: &[math::Open],
-) -> FoldTerms {
+) -> Option<FoldedTerms> {
     let mut fixed_sum = 0_i128;
     let mut kept = Vec::with_capacity(terms.len());
     for &(slot, coeff) in terms {
@@ -48,80 +49,53 @@ pub(super) fn fold_fixed_terms(
             continue;
         }
         let idx = slot as usize;
-        let Some(b) = boxes.get(idx) else {
-            return FoldTerms::Overflow;
-        };
-        let Some(open) = opens.get(idx) else {
-            return FoldTerms::Overflow;
-        };
+        let (b, open) = (boxes.get(idx)?, opens.get(idx)?);
         if !open.lower_open && !open.upper_open && b.is_fixed() {
-            let Some(prod) = i128::from(coeff).checked_mul(i128::from(b.lower())) else {
-                return FoldTerms::Overflow;
-            };
-            let Some(next) = fixed_sum.checked_add(prod) else {
-                return FoldTerms::Overflow;
-            };
-            fixed_sum = next;
+            let prod = i128::from(coeff).checked_mul(i128::from(b.lower()))?;
+            fixed_sum = fixed_sum.checked_add(prod)?;
         } else {
             kept.push((slot, coeff));
         }
     }
-
-    let adj_lo = match lower {
-        Some(l) => match l.checked_sub(fixed_sum) {
-            Some(v) => Some(v),
-            None => return FoldTerms::Overflow,
-        },
-        None => None,
+    let shift = |side: Option<i128>| match side {
+        Some(value) => value.checked_sub(fixed_sum).map(Some),
+        None => Some(None),
     };
-    let adj_hi = match upper {
-        Some(u) => match u.checked_sub(fixed_sum) {
-            Some(v) => Some(v),
-            None => return FoldTerms::Overflow,
-        },
-        None => None,
-    };
-
-    FoldTerms::Ok(FoldedTerms {
+    Some(FoldedTerms {
         kept,
-        adj_lo,
-        adj_hi,
+        adj_lo: shift(lower)?,
+        adj_hi: shift(upper)?,
     })
 }
 
+/// Folds fixed columns out of a live row, retiring it once its sides are redundant.
 pub(super) fn analyze_row(
     row: &mut working::WorkingRow,
     boxes: &[domain::Bounds],
     opens: &[math::Open],
     clock: &mut clock::DetClock,
-) -> AnalyzeOutcome {
+) -> Result<(), Halt> {
     if !row.live {
-        return AnalyzeOutcome::Ok;
+        return Ok(());
     }
     clock.record_scan(row.terms.len());
-    let fold = match fold_fixed_terms(&row.terms, row.lower, row.upper, boxes, opens) {
-        FoldTerms::Ok(f) => f,
-        FoldTerms::Overflow => return AnalyzeOutcome::Overflow,
-    };
+    let fold =
+        fold_fixed_terms(&row.terms, row.lower, row.upper, boxes, opens).ok_or(Halt::Bypassed)?;
 
     if fold.kept.is_empty() {
-        let feasible = fold.adj_lo.is_none_or(|l| 0 >= l) && fold.adj_hi.is_none_or(|u| 0 <= u);
         row.live = false;
-        return if feasible {
-            AnalyzeOutcome::Ok
+        return if fold.admits_zero() {
+            Ok(())
         } else {
-            AnalyzeOutcome::Infeasible
+            Err(Halt::Infeasible)
         };
     }
 
-    let Some(span) = math::Span::over(&fold.kept, boxes, opens) else {
-        return AnalyzeOutcome::Overflow;
-    };
-    if span.open_least == 0 && fold.adj_hi.is_some_and(|u| span.least > u) {
-        return AnalyzeOutcome::Infeasible;
-    }
-    if span.open_most == 0 && fold.adj_lo.is_some_and(|l| span.most < l) {
-        return AnalyzeOutcome::Infeasible;
+    let span = math::Span::over(&fold.kept, boxes, opens).ok_or(Halt::Bypassed)?;
+    if (span.open_least == 0 && fold.adj_hi.is_some_and(|u| span.least > u))
+        || (span.open_most == 0 && fold.adj_lo.is_some_and(|l| span.most < l))
+    {
+        return Err(Halt::Infeasible);
     }
 
     let lower_redundant = fold
@@ -130,16 +104,231 @@ pub(super) fn analyze_row(
     let upper_redundant = fold
         .adj_hi
         .is_none_or(|u| span.open_most == 0 && span.most <= u);
-    if lower_redundant && upper_redundant {
-        row.live = false;
-        return AnalyzeOutcome::Ok;
+    row.live = !(lower_redundant && upper_redundant);
+    if row.live {
+        row.terms = fold.kept;
+        row.lower = fold.adj_lo;
+        row.upper = fold.adj_hi;
+    }
+    Ok(())
+}
+
+/// Folds fixed columns out of a live indicator, retiring it once its literal or body is decided.
+/// Returns the row that a triggered `If` indicator turns into.
+pub(super) fn fold_indicator(
+    ind: &mut working::WorkingIndicator,
+    boxes: &[domain::Bounds],
+    opens: &[math::Open],
+    clock: &mut clock::DetClock,
+) -> Result<Option<working::WorkingRow>, Halt> {
+    if !ind.live {
+        return Ok(None);
+    }
+    let fold =
+        fold_fixed_terms(&ind.terms, ind.lower, ind.upper, boxes, opens).ok_or(Halt::Bypassed)?;
+    let Some(lit_val) = fixed_box_value(boxes, opens, ind.literal) else {
+        replace_body(ind, fold);
+        return Ok(None);
+    };
+    let triggered = ind.active_on.matches_i64(lit_val);
+    match ind.mode {
+        problem::constraint::IndicatorMode::If => {
+            ind.live = false;
+            if !triggered {
+                return Ok(None);
+            }
+            let mut promoted = working::WorkingRow {
+                terms: fold.kept,
+                lower: fold.adj_lo,
+                upper: fold.adj_hi,
+                live: true,
+                guard: working::Guard::Open,
+                origin: ind.origin,
+                orig_id: ind.orig_id,
+                shadow_of_indicator: None,
+            };
+            analyze_row(&mut promoted, boxes, opens, clock)?;
+            return Ok(promoted.live.then_some(promoted));
+        }
+        problem::constraint::IndicatorMode::OnlyIf if triggered => ind.live = false,
+        problem::constraint::IndicatorMode::OnlyIf | problem::constraint::IndicatorMode::Iff => {
+            if !fold.kept.is_empty() {
+                replace_body(ind, fold);
+            } else if fold.admits_zero() == triggered {
+                ind.live = false;
+            } else {
+                return Err(Halt::Infeasible);
+            }
+        }
+        _ => return Err(Halt::Bypassed),
+    }
+    Ok(None)
+}
+
+fn replace_body(ind: &mut working::WorkingIndicator, fold: FoldedTerms) {
+    ind.terms = fold.kept;
+    ind.lower = fold.adj_lo;
+    ind.upper = fold.adj_hi;
+}
+
+/// Folds fixed members out of a live cardinality, retiring it once it always holds.
+pub(super) fn fold_cardinality(
+    card: &mut working::WorkingCardinality,
+    boxes: &[domain::Bounds],
+    opens: &[math::Open],
+) -> Result<(), Halt> {
+    if !card.live {
+        return Ok(());
+    }
+    let mut fixed_ones = 0_i64;
+    let mut kept_cols = Vec::with_capacity(card.columns.len());
+    for &col in &card.columns {
+        match fixed_box_value(boxes, opens, col) {
+            None => kept_cols.push(col),
+            Some(0) => {}
+            Some(1) => fixed_ones = fixed_ones.saturating_add(1),
+            Some(_) => return Err(Halt::Infeasible),
+        }
+    }
+    let rhs = i64::from(card.rhs) - fixed_ones;
+    let len = i64::try_from(kept_cols.len()).unwrap_or(i64::MAX);
+    let (infeasible, redundant) = match card.sense {
+        problem::constraint::CardinalitySense::AtMost => (rhs < 0, rhs >= len),
+        problem::constraint::CardinalitySense::AtLeast => (rhs > len, rhs <= 0),
+        problem::constraint::CardinalitySense::Equal => (rhs < 0 || rhs > len, len == 0),
+    };
+    if infeasible {
+        return Err(Halt::Infeasible);
+    }
+    if redundant {
+        card.live = false;
+        return Ok(());
+    }
+    card.rhs = u32::try_from(rhs).map_err(|_| Halt::Bypassed)?;
+    card.columns = kept_cols;
+    Ok(())
+}
+
+/// Constraints of one slice, renumbered onto its own columns.
+struct SliceRows {
+    /// Slice column of each parent column.
+    parent_to_slice: Vec<Option<problem::column::Id>>,
+    constraints: Vec<problem::constraint::Constraint>,
+    /// Parent slots of the kept original constraints.
+    active_rows: Vec<usize>,
+    /// Slice constraint of each kept parent slot.
+    orig_cid_to_slice: BTreeMap<usize, problem::constraint::Id>,
+}
+
+impl SliceRows {
+    fn column(&self, parent: u32) -> Option<problem::column::Id> {
+        self.parent_to_slice.get(parent as usize).copied().flatten()
     }
 
-    row.terms = fold.kept;
-    row.lower = fold.adj_lo;
-    row.upper = fold.adj_hi;
+    fn terms(&self, terms: &[(u32, i64)]) -> Option<Vec<(problem::column::Id, i64)>> {
+        let nonzero = terms.iter().filter(|&&(_, coeff)| coeff != 0);
+        nonzero
+            .map(|&(parent, coeff)| Some((self.column(parent)?, coeff)))
+            .collect()
+    }
 
-    AnalyzeOutcome::Ok
+    fn push(
+        &mut self,
+        orig_id: Option<problem::constraint::Id>,
+        constraint: problem::constraint::Constraint,
+    ) -> Option<()> {
+        let id = problem::constraint::Id::new(u32::try_from(self.constraints.len()).ok()?);
+        if let Some(orig) = orig_id {
+            self.active_rows.push(orig.slot());
+            self.orig_cid_to_slice.insert(orig.slot(), id);
+        }
+        self.constraints.push(constraint);
+        Some(())
+    }
+
+    fn push_row(&mut self, row: &working::WorkingRow) -> Option<()> {
+        if !row.live || (row.lower.is_none() && row.upper.is_none()) {
+            return Some(());
+        }
+        let range = range_from_opt_i128(row.lower, row.upper)?;
+        let linear = problem::constraint::LinearConstraint::new(self.terms(&row.terms)?, range);
+        self.push(
+            row.orig_id,
+            problem::constraint::Constraint::linear(linear, row.origin),
+        )
+    }
+
+    fn push_indicator(&mut self, ind: &working::WorkingIndicator) -> Option<()> {
+        if !ind.live {
+            return Some(());
+        }
+        if ind.lower.is_none() && ind.upper.is_none() {
+            return (!ind.mode.includes_only_if()).then_some(());
+        }
+        let range = range_from_opt_i128(ind.lower, ind.upper)?;
+        let indicator = problem::constraint::IndicatorConstraint::with_mode(
+            self.column(ind.literal)?,
+            ind.active_on,
+            ind.mode,
+            self.terms(&ind.terms)?,
+            range,
+        );
+        self.push(
+            ind.orig_id,
+            problem::constraint::Constraint::indicator(indicator, ind.origin),
+        )
+    }
+
+    fn push_cardinality(&mut self, card: &working::WorkingCardinality) -> Option<()> {
+        if !card.live {
+            return Some(());
+        }
+        let cols = card.columns.iter().map(|&col| self.column(col));
+        let cardinality = problem::constraint::CardinalityConstraint::new(
+            cols.collect::<Option<Vec<_>>>()?,
+            card.sense,
+            card.rhs,
+        );
+        self.push(
+            card.orig_id,
+            problem::constraint::Constraint::cardinality(cardinality, card.origin),
+        )
+    }
+
+    /// Projects the parent objectives and levels, giving each level its entry of `offsets`.
+    fn objectives(
+        &self,
+        parent: &problem::Problem,
+        offsets: &[i128],
+        total_slices: usize,
+    ) -> problem::objective::Objectives {
+        let parent = parent.objectives();
+        let project = |obj: &problem::objective::Objective| {
+            let terms = obj.terms().iter().filter_map(|&(col, coeff)| {
+                let col = self.parent_to_slice.get(col.slot()).copied().flatten()?;
+                Some((col, coeff))
+            });
+            problem::objective::Objective::new(terms.collect::<Vec<_>>())
+        };
+        let levels = parent.levels().zip(offsets).map(|((_, lvl), &offset)| {
+            let mapped_row = lvl
+                .row()
+                .and_then(|cid| self.orig_cid_to_slice.get(&cid.slot()).copied());
+            let grid = if total_slices == 1 { lvl.grid() } else { None };
+            problem::objective::Level::new(
+                lvl.objective(),
+                offset,
+                grid,
+                lvl.rule(),
+                mapped_row,
+                lvl.position(),
+            )
+        });
+        problem::objective::Objectives::new(
+            parent.objectives().iter().map(project).collect::<Vec<_>>(),
+            levels.collect::<Vec<_>>(),
+        )
+    }
 }
 
 pub(super) fn build_problem_slice(
@@ -151,8 +340,7 @@ pub(super) fn build_problem_slice(
     parent_fixed_offsets: &[i128],
 ) -> Option<super::ProblemSlice> {
     let min_col = comp.cols.first().copied().unwrap_or(0);
-    let n_parent_cols = parent.columns().len();
-    let mut parent_to_slice = vec![None; n_parent_cols];
+    let mut parent_to_slice = vec![None; parent.columns().len()];
     let mut orig_cols = index::Vec::with_capacity(comp.cols.len());
     let mut slice_cols = Vec::with_capacity(comp.cols.len());
     let mut kept_orig_slots = Vec::with_capacity(comp.cols.len());
@@ -168,143 +356,37 @@ pub(super) fn build_problem_slice(
         slice_cols.push(*col);
     }
 
-    let mut constraints = Vec::new();
-    let mut active_rows = Vec::new();
-    let mut orig_cid_to_slice = BTreeMap::new();
-
+    let mut rows = SliceRows {
+        parent_to_slice,
+        constraints: Vec::new(),
+        active_rows: Vec::new(),
+        orig_cid_to_slice: BTreeMap::new(),
+    };
     for &r_idx in &comp.rows {
-        let row = ws.form.rows.get(r_idx)?;
-        if !row.live {
-            continue;
-        }
-        if row.lower.is_none() && row.upper.is_none() {
-            continue;
-        }
-        let range = range_from_opt_i128(row.lower, row.upper)?;
-        let mut terms = Vec::with_capacity(row.terms.len());
-        for &(orig_u32, coeff) in &row.terms {
-            if coeff == 0 {
-                continue;
-            }
-            let slice_col = parent_to_slice.get(orig_u32 as usize).copied().flatten()?;
-            terms.push((slice_col, coeff));
-        }
-        let new_cid = problem::constraint::Id::new(u32::try_from(constraints.len()).ok()?);
-        if let Some(orig_cid) = row.orig_id {
-            active_rows.push(orig_cid.slot());
-            orig_cid_to_slice.insert(orig_cid.slot(), new_cid);
-        }
-        constraints.push(problem::constraint::Constraint::linear(
-            problem::constraint::LinearConstraint::new(terms, range),
-            row.origin,
-        ));
+        rows.push_row(ws.form.rows.get(r_idx)?)?;
     }
-
     for &i_idx in &comp.indicators {
-        let ind = ws.form.indicators.get(i_idx)?;
-        if !ind.live {
-            continue;
-        }
-        if ind.lower.is_none() && ind.upper.is_none() {
-            if ind.mode.includes_only_if() {
-                return None;
-            }
-            continue;
-        }
-        let range = range_from_opt_i128(ind.lower, ind.upper)?;
-        let lit = parent_to_slice
-            .get(ind.literal as usize)
-            .copied()
-            .flatten()?;
-        let mut terms = Vec::with_capacity(ind.terms.len());
-        for &(orig_u32, coeff) in &ind.terms {
-            if coeff == 0 {
-                continue;
-            }
-            let slice_col = parent_to_slice.get(orig_u32 as usize).copied().flatten()?;
-            terms.push((slice_col, coeff));
-        }
-        let new_cid = problem::constraint::Id::new(u32::try_from(constraints.len()).ok()?);
-        if let Some(orig_cid) = ind.orig_id {
-            active_rows.push(orig_cid.slot());
-            orig_cid_to_slice.insert(orig_cid.slot(), new_cid);
-        }
-        constraints.push(problem::constraint::Constraint::indicator(
-            problem::constraint::IndicatorConstraint::with_mode(
-                lit,
-                ind.active_on,
-                ind.mode,
-                terms,
-                range,
-            ),
-            ind.origin,
-        ));
+        rows.push_indicator(ws.form.indicators.get(i_idx)?)?;
     }
-
     for &k_idx in &comp.cardinalities {
-        let card = ws.form.cardinalities.get(k_idx)?;
-        if !card.live {
-            continue;
-        }
-        let mut cols = Vec::with_capacity(card.columns.len());
-        for &orig_u32 in &card.columns {
-            let slice_col = parent_to_slice.get(orig_u32 as usize).copied().flatten()?;
-            cols.push(slice_col);
-        }
-        let new_cid = problem::constraint::Id::new(u32::try_from(constraints.len()).ok()?);
-        if let Some(orig_cid) = card.orig_id {
-            active_rows.push(orig_cid.slot());
-            orig_cid_to_slice.insert(orig_cid.slot(), new_cid);
-        }
-        constraints.push(problem::constraint::Constraint::cardinality(
-            problem::constraint::CardinalityConstraint::new(cols, card.sense, card.rhs),
-            card.origin,
-        ));
+        rows.push_cardinality(ws.form.cardinalities.get(k_idx)?)?;
     }
 
-    let mut slice_objs = Vec::with_capacity(parent.objectives().objectives().len());
-    for obj in parent.objectives().objectives() {
-        let terms: Vec<_> = obj
-            .terms()
-            .iter()
-            .filter_map(|&(orig_c, coeff)| {
-                let slice_c = parent_to_slice.get(orig_c.slot()).copied().flatten()?;
-                Some((slice_c, coeff))
-            })
-            .collect();
-        slice_objs.push(problem::objective::Objective::new(terms));
+    let mut fixed_obj_offsets = vec![0; parent.objectives().levels().count()];
+    if comp_idx == 0 {
+        for (offset, &fixed) in fixed_obj_offsets.iter_mut().zip(parent_fixed_offsets) {
+            *offset = fixed;
+        }
     }
-
-    let mut slice_levels = Vec::with_capacity(parent.objectives().levels().count());
-    let mut slice_offsets = Vec::with_capacity(parent.objectives().levels().count());
-    for (slot, (_, lvl)) in parent.objectives().levels().enumerate() {
-        let offset = if comp_idx == 0 {
-            parent_fixed_offsets.get(slot).copied().unwrap_or(0)
-        } else {
-            0
-        };
-        slice_offsets.push(offset);
-        let mapped_row = lvl
-            .row()
-            .and_then(|cid| orig_cid_to_slice.get(&cid.slot()).copied());
-        let grid = if total_slices == 1 { lvl.grid() } else { None };
-        slice_levels.push(problem::objective::Level::new(
-            lvl.objective(),
-            offset,
-            grid,
-            lvl.rule(),
-            mapped_row,
-            lvl.position(),
-        ));
-    }
+    let objectives = rows.objectives(parent, &fixed_obj_offsets, total_slices);
 
     let col_map = emit_structure::ColumnMap {
-        orig_to_red: &parent_to_slice,
+        orig_to_red: &rows.parent_to_slice,
         kept_orig_slots: &kept_orig_slots,
     };
     let con_map = emit_structure::ConstraintMap {
-        count: constraints.len(),
-        orig_to_red: &orig_cid_to_slice,
+        count: rows.constraints.len(),
+        orig_to_red: &rows.orig_cid_to_slice,
     };
     let tie = emit_structure::remap_tie(parent.tie(), col_map);
     let priorities = emit_structure::remap_priorities(parent.priorities(), col_map);
@@ -313,8 +395,8 @@ pub(super) fn build_problem_slice(
 
     let base = problem::Problem::new(
         problem::column::Columns::new(slice_cols),
-        problem::constraint::Constraints::new(constraints),
-        problem::objective::Objectives::new(slice_objs, slice_levels),
+        problem::constraint::Constraints::new(rows.constraints),
+        objectives,
         tie,
         priorities,
         annotations,
@@ -324,8 +406,8 @@ pub(super) fn build_problem_slice(
     Some(super::ProblemSlice {
         problem: prob,
         orig_cols,
-        active_rows,
-        fixed_obj_offsets: slice_offsets,
+        active_rows: rows.active_rows,
+        fixed_obj_offsets,
         min_col,
     })
 }

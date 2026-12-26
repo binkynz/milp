@@ -1,10 +1,10 @@
 //! Clique-group fixings, non-clique implied bounds, and literal helpers.
 
-use milp_core::{domain, problem, util};
+use milp_core::{domain, problem};
 use milp_model::kernel;
 
 use super::tighten;
-use crate::{record, working};
+use crate::{math, record, working};
 
 /// Borrowed view of the row fields read during clique-group fixing and bound tightening.
 #[derive(Clone, Copy)]
@@ -63,9 +63,7 @@ pub(super) fn apply_clique_group_fixings(
                     kernel::structure::BinaryPolarity::One => 0,
                     kernel::structure::BinaryPolarity::Zero => 1,
                 };
-                if fix_clique_column(ws, slot, val, row.orig_id)? {
-                    progress = true;
-                }
+                progress |= ws.try_fix(slot, val, record::Fixing::Implication, row.orig_id)?;
                 continue;
             }
 
@@ -101,9 +99,7 @@ pub(super) fn apply_clique_group_fixings(
                     kernel::structure::BinaryPolarity::One => 1,
                     kernel::structure::BinaryPolarity::Zero => 0,
                 };
-                if fix_clique_column(ws, slot, val, row.orig_id)? {
-                    progress = true;
-                }
+                progress |= ws.try_fix(slot, val, record::Fixing::Implication, row.orig_id)?;
             }
         }
     }
@@ -139,6 +135,7 @@ pub(super) fn leave_one_out((first, second): TwoExtremes, pos: usize) -> Option<
     }
 }
 
+/// Tightens every integer column outside the clique groups against both row sides.
 pub(super) fn apply_non_clique_implied_bounds(
     ws: &mut working::Working,
     row: RowView<'_>,
@@ -148,149 +145,43 @@ pub(super) fn apply_non_clique_implied_bounds(
     clique_most: i128,
     open_most: usize,
 ) -> Result<bool, record::Contradiction> {
+    let span = math::Span {
+        least: clique_least,
+        most: clique_most,
+        open_least,
+        open_most,
+    };
+    let kind = problem::column::Integrality::Integer;
     let mut progress = false;
     for (t_idx, &(slot, a)) in row.terms.iter().enumerate() {
         if term_group.get(t_idx).copied().flatten().is_some() || a == 0 {
             continue;
         }
         let idx = slot as usize;
-        if !ws
-            .cols
-            .kinds
-            .get(idx)
-            .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
-        {
+        if ws.cols.kinds.get(idx) != Some(&kind) {
             continue;
         }
-        let (Some(b), Some(o)) = (
-            ws.cols.boxes.get(idx).copied(),
-            ws.cols.opens.get(idx).copied(),
-        ) else {
-            continue;
-        };
-        let coeff = i128::from(a);
-
-        // Upper row side: a^T x <= U
-        if let Some(u) = row.upper {
-            if a > 0 && (open_least == 0 || (open_least == 1 && o.lower_open)) {
-                let min_rest = if o.lower_open {
-                    Some(clique_least)
-                } else {
-                    coeff
-                        .checked_mul(i128::from(b.lower()))
-                        .and_then(|c| clique_least.checked_sub(c))
-                };
-                if let Some(rest) = min_rest
-                    && let Some(rem) = u.checked_sub(rest)
-                    && let Some(raw_ub) = util::floor_div_i128(rem, coeff)
-                    && let Ok(val) = i64::try_from(raw_ub)
-                    && domain::Bounds::admits(i128::from(val))
-                    && (o.upper_open || val < b.upper())
-                    && tighten_clique_column(ws, slot, domain::Side::Upper, val, row.orig_id)?
-                {
-                    progress = true;
-                }
-            } else if a < 0 && (open_least == 0 || (open_least == 1 && o.upper_open)) {
-                let min_rest = if o.upper_open {
-                    Some(clique_least)
-                } else {
-                    coeff
-                        .checked_mul(i128::from(b.upper()))
-                        .and_then(|c| clique_least.checked_sub(c))
-                };
-                if let Some(rest) = min_rest
-                    && let Some(rem) = u.checked_sub(rest)
-                    && let Some(raw_lb) = util::ceil_div_i128(rem, coeff)
-                    && let Ok(val) = i64::try_from(raw_lb)
-                    && domain::Bounds::admits(i128::from(val))
-                    && (o.lower_open || val > b.lower())
-                    && tighten_clique_column(ws, slot, domain::Side::Lower, val, row.orig_id)?
-                {
-                    progress = true;
-                }
-            }
-        }
-
-        // Refresh box/open in case upper-side check tightened this column.
-        let (Some(b2), Some(o2)) = (
-            ws.cols.boxes.get(idx).copied(),
-            ws.cols.opens.get(idx).copied(),
-        ) else {
-            continue;
-        };
-        if let Some(l) = row.lower {
-            if a > 0 && (open_most == 0 || (open_most == 1 && o2.upper_open)) {
-                let max_rest = if o2.upper_open {
-                    Some(clique_most)
-                } else {
-                    coeff
-                        .checked_mul(i128::from(b2.upper()))
-                        .and_then(|c| clique_most.checked_sub(c))
-                };
-                if let Some(rest) = max_rest
-                    && let Some(rem) = l.checked_sub(rest)
-                    && let Some(raw_lb) = util::ceil_div_i128(rem, coeff)
-                    && let Ok(val) = i64::try_from(raw_lb)
-                    && domain::Bounds::admits(i128::from(val))
-                    && (o2.lower_open || val > b2.lower())
-                    && tighten_clique_column(ws, slot, domain::Side::Lower, val, row.orig_id)?
-                {
-                    progress = true;
-                }
-            } else if a < 0 && (open_most == 0 || (open_most == 1 && o2.lower_open)) {
-                let max_rest = if o2.lower_open {
-                    Some(clique_most)
-                } else {
-                    coeff
-                        .checked_mul(i128::from(b2.lower()))
-                        .and_then(|c| clique_most.checked_sub(c))
-                };
-                if let Some(rest) = max_rest
-                    && let Some(rem) = l.checked_sub(rest)
-                    && let Some(raw_ub) = util::floor_div_i128(rem, coeff)
-                    && let Ok(val) = i64::try_from(raw_ub)
-                    && domain::Bounds::admits(i128::from(val))
-                    && (o2.upper_open || val < b2.upper())
-                    && tighten_clique_column(ws, slot, domain::Side::Upper, val, row.orig_id)?
-                {
-                    progress = true;
-                }
+        for (row_side, rhs) in [
+            (domain::Side::Upper, row.upper),
+            (domain::Side::Lower, row.lower),
+        ] {
+            // Re-read the box: the upper side may just have tightened this column.
+            let (Some(b), Some(o), Some(rhs)) =
+                (ws.cols.boxes.get(idx), ws.cols.opens.get(idx), rhs)
+            else {
+                continue;
+            };
+            let column = (b.lower(), b.upper(), o.lower_open, o.upper_open);
+            if let math::SideBound::Tighter(side, value) =
+                math::RowMath::bound_from_side(a, column, kind, row_side, rhs, span)
+            {
+                let fixing = record::Fixing::Implication;
+                progress |= ws.try_tighten(slot, side, value, fixing, row.orig_id)?;
             }
         }
     }
 
     Ok(progress)
-}
-
-pub(super) fn fix_clique_column(
-    ws: &mut working::Working,
-    slot: u32,
-    value: i64,
-    witness: Option<problem::constraint::Id>,
-) -> Result<bool, record::Contradiction> {
-    match ws.fix_column(slot, value, record::Fixing::Implication, witness) {
-        working::BoundUpdate::Infeasible => {
-            Err(ws.take_conflict(problem::column::Id::new(slot), witness))
-        }
-        working::BoundUpdate::Updated => Ok(true),
-        working::BoundUpdate::Unchanged => Ok(false),
-    }
-}
-
-pub(super) fn tighten_clique_column(
-    ws: &mut working::Working,
-    slot: u32,
-    side: domain::Side,
-    value: i64,
-    witness: Option<problem::constraint::Id>,
-) -> Result<bool, record::Contradiction> {
-    match ws.tighten_bound(slot, side, value, record::Fixing::Implication, witness) {
-        working::BoundUpdate::Infeasible => {
-            Err(ws.take_conflict(problem::column::Id::new(slot), witness))
-        }
-        working::BoundUpdate::Updated => Ok(true),
-        working::BoundUpdate::Unchanged => Ok(false),
-    }
 }
 
 pub(super) const fn literal_node_id(lit: kernel::structure::BinaryLiteral) -> u32 {

@@ -36,31 +36,31 @@ pub(super) fn tighten_row_by_groups(
         && let Some(hi) = row.upper
         && clique_least > hi
     {
-        let c =
-            record::Contradiction::Row {
-                row: ws.row_ref(r_idx).unwrap_or(record::RowRef::Synthetic(
-                    record::SyntheticRow::new(u32::MAX),
-                )),
-                least: clique_least,
-                most: if open_most == 0 { clique_most } else { 0 },
-            };
-        ws.record_contradiction(c.clone());
-        return Err(c);
+        let row =
+            ws.row_ref(r_idx)
+                .unwrap_or(record::RowRef::Synthetic(record::SyntheticRow::new(
+                    u32::MAX,
+                )));
+        return Err(ws.reject(record::Contradiction::Row {
+            row,
+            least: clique_least,
+            most: if open_most == 0 { clique_most } else { 0 },
+        }));
     }
     if open_most == 0
         && let Some(lo) = row.lower
         && clique_most < lo
     {
-        let c =
-            record::Contradiction::Row {
-                row: ws.row_ref(r_idx).unwrap_or(record::RowRef::Synthetic(
-                    record::SyntheticRow::new(u32::MAX),
-                )),
-                least: if open_least == 0 { clique_least } else { 0 },
-                most: clique_most,
-            };
-        ws.record_contradiction(c.clone());
-        return Err(c);
+        let row =
+            ws.row_ref(r_idx)
+                .unwrap_or(record::RowRef::Synthetic(record::SyntheticRow::new(
+                    u32::MAX,
+                )));
+        return Err(ws.reject(record::Contradiction::Row {
+            row,
+            least: if open_least == 0 { clique_least } else { 0 },
+            most: clique_most,
+        }));
     }
 
     // Tighten clique literals and non-clique integer columns using clique-tightened bounds.
@@ -110,18 +110,13 @@ pub(super) fn finish_clique_group(
 ) -> Option<super::CliqueRowGroup> {
     let all_members_present = selected.len() == rec.members.len()
         && matches!(rec.sense, kernel::structure::CliqueSense::ExactlyOne);
-    let mut min_lit = if all_members_present { i128::MAX } else { 0 };
-    let mut max_lit = if all_members_present { i128::MIN } else { 0 };
-    for &(_, _, _, w) in &selected {
-        min_lit = min_lit.min(w);
-        max_lit = max_lit.max(w);
-    }
+    let (min_contrib, max_contrib) = contribution(&selected, all_members_present, const_offset)?;
     Some(super::CliqueRowGroup {
         c_idx,
         all_members_present,
         const_offset,
-        min_contrib: const_offset.checked_add(min_lit)?,
-        max_contrib: const_offset.checked_add(max_lit)?,
+        min_contrib,
+        max_contrib,
         terms: selected,
     })
 }
@@ -206,109 +201,80 @@ pub(super) fn update_tightened_clique_state(
     clique_least: &mut i128,
     clique_most: &mut i128,
 ) -> bool {
-    let old_w = i128::from(step.old_a);
-    let new_w = i128::from(step.new_a);
-    let Some(delta_w) = new_w.checked_sub(old_w) else {
+    let (old_w, new_w) = (i128::from(step.old_a), i128::from(step.new_a));
+    let ranges = if let Some(g_idx) = term_group.get(step.pos).copied().flatten() {
+        groups
+            .get_mut(g_idx)
+            .and_then(|grp| reweight_group_term(grp, step.pos, old_w, new_w))
+    } else {
+        let lower = i128::from(step.col_lower);
+        unit_span_range(old_w, lower).zip(unit_span_range(new_w, lower))
+    };
+    let Some(((old_min, old_max), (new_min, new_max))) = ranges else {
         return false;
     };
+    let (Some(new_least), Some(new_most)) = (
+        clique_least
+            .checked_sub(old_min)
+            .and_then(|v| v.checked_add(new_min)),
+        clique_most
+            .checked_sub(old_max)
+            .and_then(|v| v.checked_add(new_max)),
+    ) else {
+        return false;
+    };
+    *clique_least = new_least;
+    *clique_most = new_most;
+    true
+}
 
-    if let Some(g_idx) = term_group.get(step.pos).copied().flatten() {
-        let Some(grp) = groups.get_mut(g_idx) else {
-            return false;
-        };
-        let Some(term_entry) = grp.terms.iter_mut().find(|entry| entry.0 == step.pos) else {
-            return false;
-        };
-        match term_entry.2 {
-            kernel::structure::BinaryPolarity::One => {
-                term_entry.3 = new_w;
-            }
-            kernel::structure::BinaryPolarity::Zero => {
-                let (Some(next_const), Some(neg_new)) =
-                    (grp.const_offset.checked_add(delta_w), new_w.checked_neg())
-                else {
-                    return false;
-                };
-                grp.const_offset = next_const;
-                term_entry.3 = neg_new;
-            }
+/// Activity range `(least, most)`.
+type Range = (i128, i128);
+
+/// Range of `w * x` over `x` in `[lower, lower + 1]`; `None` on overflow.
+fn unit_span_range(w: i128, lower: i128) -> Option<Range> {
+    let at_lower = w.checked_mul(lower)?;
+    let at_upper = w.checked_mul(lower.checked_add(1)?)?;
+    Some((at_lower.min(at_upper), at_lower.max(at_upper)))
+}
+
+/// Replaces weight `old_w` by `new_w` on the member of `grp` at row position `pos` and returns the
+/// group's contribution before and after; `None` on overflow, leaving `grp` unusable.
+fn reweight_group_term(
+    grp: &mut super::CliqueRowGroup,
+    pos: usize,
+    old_w: i128,
+    new_w: i128,
+) -> Option<(Range, Range)> {
+    let term = grp.terms.iter_mut().find(|entry| entry.0 == pos)?;
+    match term.2 {
+        kernel::structure::BinaryPolarity::One => term.3 = new_w,
+        kernel::structure::BinaryPolarity::Zero => {
+            grp.const_offset = grp.const_offset.checked_add(new_w.checked_sub(old_w)?)?;
+            term.3 = new_w.checked_neg()?;
         }
-        let mut min_lit = if grp.all_members_present {
-            i128::MAX
-        } else {
-            0
-        };
-        let mut max_lit = if grp.all_members_present {
-            i128::MIN
-        } else {
-            0
-        };
-        for &(_, _, _, w) in &grp.terms {
-            min_lit = min_lit.min(w);
-            max_lit = max_lit.max(w);
-        }
-        let (Some(next_min), Some(next_max)) = (
-            grp.const_offset.checked_add(min_lit),
-            grp.const_offset.checked_add(max_lit),
-        ) else {
-            return false;
-        };
-        let (Some(new_least), Some(new_most)) = (
-            clique_least
-                .checked_sub(grp.min_contrib)
-                .and_then(|v| v.checked_add(next_min)),
-            clique_most
-                .checked_sub(grp.max_contrib)
-                .and_then(|v| v.checked_add(next_max)),
-        ) else {
-            return false;
-        };
-        grp.min_contrib = next_min;
-        grp.max_contrib = next_max;
-        *clique_least = new_least;
-        *clique_most = new_most;
-
-        true
-    } else {
-        let l = i128::from(step.col_lower);
-        let Some(lp1) = l.checked_add(1) else {
-            return false;
-        };
-        let (old_min, old_max) = if step.old_a >= 0 {
-            let (Some(mn), Some(mx)) = (old_w.checked_mul(l), old_w.checked_mul(lp1)) else {
-                return false;
-            };
-            (mn, mx)
-        } else {
-            let (Some(mn), Some(mx)) = (old_w.checked_mul(lp1), old_w.checked_mul(l)) else {
-                return false;
-            };
-            (mn, mx)
-        };
-        let (new_min, new_max) = if step.new_a >= 0 {
-            let (Some(mn), Some(mx)) = (new_w.checked_mul(l), new_w.checked_mul(lp1)) else {
-                return false;
-            };
-            (mn, mx)
-        } else {
-            let (Some(mn), Some(mx)) = (new_w.checked_mul(lp1), new_w.checked_mul(l)) else {
-                return false;
-            };
-            (mn, mx)
-        };
-        let (Some(new_least), Some(new_most)) = (
-            clique_least
-                .checked_sub(old_min)
-                .and_then(|v| v.checked_add(new_min)),
-            clique_most
-                .checked_sub(old_max)
-                .and_then(|v| v.checked_add(new_max)),
-        ) else {
-            return false;
-        };
-        *clique_least = new_least;
-        *clique_most = new_most;
-
-        true
     }
+    let old = (grp.min_contrib, grp.max_contrib);
+    let new = contribution(&grp.terms, grp.all_members_present, grp.const_offset)?;
+    (grp.min_contrib, grp.max_contrib) = new;
+    Some((old, new))
+}
+
+/// Contribution range of a clique group whose members sum to one exactly when `exactly_one`, and to
+/// at most one otherwise.
+fn contribution(
+    terms: &[(usize, u32, kernel::structure::BinaryPolarity, i128)],
+    exactly_one: bool,
+    const_offset: i128,
+) -> Option<Range> {
+    let mut min_lit = if exactly_one { i128::MAX } else { 0 };
+    let mut max_lit = if exactly_one { i128::MIN } else { 0 };
+    for &(_, _, _, w) in terms {
+        min_lit = min_lit.min(w);
+        max_lit = max_lit.max(w);
+    }
+    Some((
+        const_offset.checked_add(min_lit)?,
+        const_offset.checked_add(max_lit)?,
+    ))
 }

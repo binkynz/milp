@@ -16,7 +16,7 @@
 mod doubleton;
 mod pivot;
 
-use milp_core::{clock, space};
+use milp_core::{clock, problem, space};
 use milp_model::policy;
 
 use super::{record, reduce, working};
@@ -69,6 +69,85 @@ pub fn substitute_equalities_with_policy(
     Ok(progress)
 }
 
+/// Equality row whose pivot column is being substituted out.
+#[derive(Clone, Copy)]
+struct PivotRowRef {
+    index: usize,
+    orig_id: Option<problem::constraint::Id>,
+    rhs: i128,
+}
+
+/// What applying one pivot choice changed.
+struct PivotApplication {
+    substituted: bool,
+    /// A doubleton projection tightened the surviving column.
+    projected_bound: bool,
+}
+
+/// Applies the substitution selected for `row`, updating cumulative fill and cached row spans.
+fn apply_pivot_choice(
+    ws: &mut working::Working,
+    row: PivotRowRef,
+    choice: RoundPivotChoice,
+    ctx: &mut RoundSweepCtx<'_>,
+    terms_buf: &mut Vec<(u32, i64)>,
+    row_edits: &mut reduce::subst::edit::RowEdits,
+    clock: &mut clock::DetClock,
+) -> Result<PivotApplication, record::Contradiction> {
+    let (r_idx, orig_id) = (row.index, row.orig_id);
+    let mut projected_bound = false;
+    let substituted = match choice {
+        RoundPivotChoice::Implied(formula, net_fill) => {
+            let ok = reduce::subst::apply::apply_formula_substitution_tracking(
+                ws,
+                r_idx,
+                orig_id,
+                formula,
+                reduce::subst::SubstitutionRecordKind::Equality,
+                row_edits,
+                clock,
+            )?;
+            if ok {
+                ctx.cum_net_fill = ctx.cum_net_fill.saturating_add(net_fill);
+            }
+            ok
+        }
+        RoundPivotChoice::SingletonBound(formula) => {
+            terms_buf.clear();
+            if let Some(row_now) = ws.form.rows.get(r_idx) {
+                terms_buf.extend_from_slice(&row_now.terms);
+            }
+            let ok = reduce::subst::apply_singleton_bound_substitution(
+                ws, r_idx, orig_id, terms_buf, row.rhs, formula, clock,
+            )?;
+            if ok {
+                row_edits.log_changed(r_idx);
+            }
+            ok
+        }
+        RoundPivotChoice::Doubleton(formula) => {
+            let outcome = doubleton::apply_doubleton_substitution(
+                ws, r_idx, orig_id, &formula, row_edits, clock,
+            )?;
+            if matches!(
+                outcome.bound_projection,
+                doubleton::BoundProjectionStatus::Updated
+            ) {
+                projected_bound = true;
+                if let Some(inc) = ws.inc.row_inc.get(outcome.q_slot as usize) {
+                    for &row in inc {
+                        ctx.row_spans.forget(row);
+                    }
+                }
+            }
+            matches!(outcome.substitution, doubleton::SubstitutionStatus::Applied)
+        }
+    };
+    Ok(PivotApplication {
+        substituted,
+        projected_bound,
+    })
+}
 /// Substitutes along each equality row once, leaving holes in `row_edits` to compact.
 fn sweep_equalities(
     ws: &mut working::Working,
@@ -122,7 +201,7 @@ fn sweep_equalities(
             clock.record(clock::CounterFamily::Scan, 1);
             skip_batch = 0;
         }
-        let Some(lo) = row_ref.lower else {
+        let Some(rhs) = row_ref.lower else {
             continue;
         };
         let orig_id = row_ref.orig_id;
@@ -130,7 +209,7 @@ fn sweep_equalities(
 
         let Some(choice) = pivot::select_pivot_candidate_with_policy(
             ws,
-            (r_idx, lo),
+            (r_idx, rhs),
             &row_ref.terms,
             &mut ctx,
             row_edits,
@@ -144,53 +223,15 @@ fn sweep_equalities(
         }
 
         row_edits.rewrites.clear();
-        let applied = match choice {
-            RoundPivotChoice::Implied(formula, net_fill) => {
-                let ok = reduce::subst::apply::apply_formula_substitution_tracking(
-                    ws,
-                    r_idx,
-                    orig_id,
-                    formula,
-                    reduce::subst::SubstitutionRecordKind::Equality,
-                    row_edits,
-                    clock,
-                )?;
-                if ok {
-                    ctx.cum_net_fill = ctx.cum_net_fill.saturating_add(net_fill);
-                }
-                ok
-            }
-            RoundPivotChoice::SingletonBound(formula) => {
-                terms_buf.clear();
-                if let Some(row_now) = ws.form.rows.get(r_idx) {
-                    terms_buf.extend_from_slice(&row_now.terms);
-                }
-                let ok = reduce::subst::apply_singleton_bound_substitution(
-                    ws, r_idx, orig_id, &terms_buf, lo, formula, clock,
-                )?;
-                if ok {
-                    row_edits.log_changed(r_idx);
-                }
-                ok
-            }
-            RoundPivotChoice::Doubleton(formula) => {
-                let outcome = doubleton::apply_doubleton_substitution(
-                    ws, r_idx, orig_id, &formula, row_edits, clock,
-                )?;
-                if matches!(
-                    outcome.bound_projection,
-                    doubleton::BoundProjectionStatus::Updated
-                ) {
-                    progress = true;
-                    if let Some(inc) = ws.inc.row_inc.get(outcome.q_slot as usize) {
-                        for &row in inc {
-                            ctx.row_spans.forget(row);
-                        }
-                    }
-                }
-                matches!(outcome.substitution, doubleton::SubstitutionStatus::Applied)
-            }
+        let row = PivotRowRef {
+            index: r_idx,
+            orig_id,
+            rhs,
         };
+        let applied =
+            apply_pivot_choice(ws, row, choice, &mut ctx, &mut terms_buf, row_edits, clock)?;
+        progress |= applied.projected_bound;
+        let applied = applied.substituted;
         if applied {
             progress = true;
             if let Some(working::Transform::Substitute(f)) = ws.xform.transforms.last() {

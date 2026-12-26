@@ -15,7 +15,6 @@ use std::collections::BTreeMap;
 use milp_core::{domain, problem};
 
 mod build;
-mod conflict;
 pub(crate) mod edit;
 mod revision;
 mod rows;
@@ -136,6 +135,20 @@ pub struct WorkingCardinality {
     pub orig_id: Option<problem::constraint::Id>,
 }
 
+impl WorkingCardinality {
+    /// Returns whether no member sum in `[min_sum, max_sum]` satisfies this constraint.
+    #[must_use]
+    pub(crate) const fn is_violated(&self, min_sum: u32, max_sum: u32) -> bool {
+        match self.sense {
+            problem::constraint::CardinalitySense::AtMost => min_sum > self.rhs,
+            problem::constraint::CardinalitySense::AtLeast => max_sum < self.rhs,
+            problem::constraint::CardinalitySense::Equal => {
+                min_sum > self.rhs || max_sum < self.rhs
+            }
+        }
+    }
+}
+
 /// Mutable sparse linear objective form matching original `ObjectiveId`.
 #[derive(Clone, Debug, Default)]
 pub struct WorkingObjective {
@@ -207,6 +220,117 @@ pub struct Working {
 }
 
 impl Working {
+    /// Returns the first recorded contradiction, or falls back to a column contradiction
+    /// attributed to `(column, row)`.
+    #[must_use]
+    pub(crate) fn take_conflict(
+        &self,
+        column: problem::column::Id,
+        row: Option<problem::constraint::Id>,
+    ) -> record::Contradiction {
+        debug_assert!(
+            self.log.contradiction.is_some(),
+            "infeasible bound update without a recorded contradiction"
+        );
+        self.log
+            .contradiction
+            .clone()
+            .unwrap_or(record::Contradiction::Column { column, row })
+    }
+
+    /// Records `contradiction` and hands it back for returning as an error.
+    pub(crate) fn reject(&mut self, contradiction: record::Contradiction) -> record::Contradiction {
+        self.record_contradiction(contradiction.clone());
+        contradiction
+    }
+
+    /// Converts a bound update on `slot` into whether it narrowed the box, or its contradiction.
+    fn update_result(
+        &self,
+        update: BoundUpdate,
+        slot: u32,
+        row: Option<problem::constraint::Id>,
+    ) -> Result<bool, record::Contradiction> {
+        match update {
+            BoundUpdate::Unchanged => Ok(false),
+            BoundUpdate::Updated => Ok(true),
+            BoundUpdate::Infeasible => Err(self.take_conflict(problem::column::Id::new(slot), row)),
+        }
+    }
+
+    /// Tightens one side of `slot` and returns whether its box narrowed, or the contradiction.
+    pub(crate) fn try_tighten(
+        &mut self,
+        slot: u32,
+        side: domain::Side,
+        value: i64,
+        fixing: record::Fixing,
+        row: Option<problem::constraint::Id>,
+    ) -> Result<bool, record::Contradiction> {
+        let update = self.tighten_bound(slot, side, value, fixing, row);
+        self.update_result(update, slot, row)
+    }
+
+    /// Fixes `slot = value` and returns whether its box narrowed, or the contradiction.
+    pub(crate) fn try_fix(
+        &mut self,
+        slot: u32,
+        value: i64,
+        fixing: record::Fixing,
+        row: Option<problem::constraint::Id>,
+    ) -> Result<bool, record::Contradiction> {
+        let update = self.fix_column(slot, value, fixing, row);
+        self.update_result(update, slot, row)
+    }
+
+    /// Fixes a probed column, counting the fixing, and returns whether its box narrowed.
+    pub(crate) fn try_fix_probed(
+        &mut self,
+        slot: u32,
+        value: i64,
+        row: Option<problem::constraint::Id>,
+    ) -> Result<bool, record::Contradiction> {
+        let changed = self.try_fix(slot, value, record::Fixing::Probed, row)?;
+        let fixings = &mut self.log.counts.probing_fixings;
+        *fixings = fixings.saturating_add(usize::from(changed));
+        Ok(changed)
+    }
+
+    /// Tightens a probed column to `[lo, hi]`, counting each side, and returns how many narrowed.
+    pub(crate) fn try_tighten_probed(
+        &mut self,
+        slot: u32,
+        (lo, hi): (i64, i64),
+        row: Option<problem::constraint::Id>,
+    ) -> Result<u64, record::Contradiction> {
+        let mut narrowed = 0_u64;
+        for (side, value) in [(domain::Side::Lower, lo), (domain::Side::Upper, hi)] {
+            if self.try_tighten(slot, side, value, record::Fixing::Probed, row)? {
+                let fixings = &mut self.log.counts.probing_fixings;
+                *fixings = fixings.saturating_add(1);
+                narrowed = narrowed.saturating_add(1);
+            }
+        }
+        Ok(narrowed)
+    }
+
+    /// Counts an indicator reduction and, under [`RecordLog::Emit`], records it for replay.
+    pub(crate) fn note_indicator_reduced(
+        &mut self,
+        constraint: Option<problem::constraint::Id>,
+        log: RecordLog,
+    ) {
+        let reduced = &mut self.log.counts.special.indicators_reduced;
+        *reduced = reduced.saturating_add(1);
+        if matches!(log, RecordLog::Emit)
+            && let Some(constraint) = constraint
+        {
+            self.log
+                .records
+                .push(record::Record::IndicatorReduced { constraint });
+        }
+    }
+
     /// Returns whether column `slot` is binary (`Integer`, bounded `[0, 1]`).
     #[must_use]
     pub fn is_binary(&self, slot: u32) -> bool {

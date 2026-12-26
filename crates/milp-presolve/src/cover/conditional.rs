@@ -1,6 +1,7 @@
 //! Conditional cardinality-cover refutation checks during probing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map};
+use std::ops::ControlFlow;
 
 use milp_core::{clock, problem};
 use milp_model::kernel;
@@ -8,8 +9,9 @@ use milp_model::kernel;
 use super::extract;
 use super::margins;
 use super::margins_cached;
+use super::probe;
 use super::prober;
-use crate::{disjunctive, record, working};
+use crate::{disjunctive, pacer, record, working};
 
 /// Probe branch state inspected against conditional cardinality covering groups.
 #[derive(Clone, Copy, Debug)]
@@ -92,7 +94,7 @@ pub(crate) fn check_conditional_covering_refutation_with_prober(
     let mut synced = false;
 
     for r_idx in candidate_rows {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        if pacer::interrupted(cancel, clock) {
             return Ok(None);
         }
         let Some(row) = ws.form.rows.get(r_idx) else {
@@ -149,311 +151,304 @@ pub(super) fn evaluate_covering_group_conditional(
     clock: &mut clock::DetClock,
 ) -> GroupEvalOutcome {
     let k = group.literals.len();
-    let mut budget = group.budget_k as usize;
-    if k < 2 || budget == 0 || budget >= k {
+    if k < 2 || group.budget_k == 0 || group.budget_k as usize >= k {
         return GroupEvalOutcome::NoRefutation;
     }
-
-    let mut off_maps: Vec<super::SortedBounds> = vec![Vec::new(); k];
-    let mut on_maps: Vec<super::SortedBounds> = vec![Vec::new(); k];
-    let mut active_switches = Vec::with_capacity(k);
-
-    for (s_idx, &(col, trig)) in group.literals.iter().enumerate() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return GroupEvalOutcome::NoRefutation;
-        }
-        if !ws.is_binary(col) {
-            continue;
-        }
-        let off_val = 1 - trig;
-        let off_res = prober.probe_branch(ws, implications, col, off_val, cancel, clock);
-        let on_res = prober.probe_branch(ws, implications, col, trig, cancel, clock);
-
-        match (off_res, on_res) {
-            (disjunctive::BranchOutcome::Interrupted, _)
-            | (_, disjunctive::BranchOutcome::Interrupted) => {
-                return GroupEvalOutcome::NoRefutation;
-            }
-            (
-                disjunctive::BranchOutcome::Infeasible { witness },
-                disjunctive::BranchOutcome::Infeasible { .. },
-            ) => return GroupEvalOutcome::Refuted(witness.or(group.source)),
-            (
-                disjunctive::BranchOutcome::Infeasible { witness },
-                disjunctive::BranchOutcome::Feasible { .. },
-            ) => {
-                if budget == 0 {
-                    return GroupEvalOutcome::Refuted(witness.or(group.source));
-                }
-                budget -= 1;
-            }
-            (
-                disjunctive::BranchOutcome::Feasible { .. },
-                disjunctive::BranchOutcome::Infeasible { .. },
-            ) => {}
-            (
-                disjunctive::BranchOutcome::Feasible { changes: c_off },
-                disjunctive::BranchOutcome::Feasible { changes: c_on },
-            ) => {
-                let map_off = super::sorted_bounds_from_iter(
-                    c_off.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
-                );
-                let map_on = super::sorted_bounds_from_iter(
-                    c_on.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
-                );
-                if let Some(dst) = off_maps.get_mut(s_idx) {
-                    *dst = map_off;
-                }
-                if let Some(dst) = on_maps.get_mut(s_idx) {
-                    *dst = map_on;
-                }
-                active_switches.push((s_idx, col, trig));
-            }
-        }
-    }
-
-    if active_switches.is_empty() || active_switches.len() <= budget {
+    let probed = probe_switches(ws, prober, implications, group, cancel, clock);
+    let switches = match probed {
+        ControlFlow::Continue(switches) => switches,
+        ControlFlow::Break(outcome) => return outcome,
+    };
+    if switches.active.is_empty() || switches.active.len() <= switches.budget {
         return GroupEvalOutcome::NoRefutation;
     }
-
-    let (col_effects, mut eval_rows, setup_ops) =
-        margins_cached::build_col_switch_effects(ws, &active_switches, &off_maps, &on_maps);
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(setup_ops.div_ceil(8).max(1)).unwrap_or(1),
-    );
-
-    let mut local_overrides: BTreeMap<u32, (i64, i64)> = overrides.iter().copied().collect();
-    let mut frozen_overrides: super::SortedBounds = overrides.to_vec();
-    let mut surviving = active_switches;
-    let mut surviving_pos: Vec<Option<usize>> = vec![None; k];
-    for (pos, &(s_idx, _, _)) in surviving.iter().enumerate() {
-        if let Some(slot) = surviving_pos.get_mut(s_idx) {
-            *slot = Some(pos);
-        }
-    }
-    let mut budget_rem = budget;
-    let mut row_cache: BTreeMap<usize, margins_cached::CachedCoverRow> = BTreeMap::new();
-    let mut margin_scratch = margins::MarginScratch::default();
-    let mut force_on = Vec::with_capacity(surviving.len());
-    let mut force_off = Vec::with_capacity(surviving.len());
-
+    let (mut refuter, mut rows) = Refuter::new(ws, group, switches, overrides, clock);
     loop {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return GroupEvalOutcome::NoRefutation;
+        match refuter.round(&rows, cancel, clock) {
+            ControlFlow::Continue(next_rows) => rows = next_rows,
+            ControlFlow::Break(outcome) => return outcome,
         }
-        force_on.clear();
-        force_on.resize(surviving.len(), false);
-        force_off.clear();
-        force_off.resize(surviving.len(), false);
-        let switch_table = margins::CoverSwitchTable {
-            budget_k: budget_rem,
-            active_switches: &surviving,
-            off_maps: &off_maps,
-            on_maps: &on_maps,
-            cover_source: group.source,
-        };
+    }
+}
 
-        for &r_idx in &eval_rows {
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                return GroupEvalOutcome::NoRefutation;
+/// Probes both branches of every binary switch, breaking once they settle the group.
+fn probe_switches(
+    ws: &working::Working,
+    prober: &mut prober::SwitchProber,
+    implications: &kernel::structure::ImplicationTable,
+    group: &super::CoveringGroup,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> ControlFlow<GroupEvalOutcome, margins::ProbedSwitches> {
+    let mut switches = margins::ProbedSwitches::new(group);
+    for (s_idx, &(col, trig)) in group.literals.iter().enumerate() {
+        if pacer::interrupted(cancel, clock) {
+            return ControlFlow::Break(GroupEvalOutcome::NoRefutation);
+        }
+        let target = probe::SwitchProbeTarget {
+            col,
+            trig,
+            sense: super::GroupSense::AtMost,
+            track_non_group: false,
+        };
+        let (outcome, _) =
+            probe::probe_switch_entry(ws, implications, prober, target, cancel, clock);
+        match outcome {
+            probe::SwitchOutcome::Interrupted => {
+                return ControlFlow::Break(GroupEvalOutcome::NoRefutation);
             }
-            let Some(row) = ws.form.rows.get(r_idx) else {
+            probe::SwitchOutcome::BothInfeasible { witness, .. } => {
+                return ControlFlow::Break(GroupEvalOutcome::Refuted(witness.or(group.source)));
+            }
+            probe::SwitchOutcome::OffInfeasible { witness, .. } => {
+                if !switches.spend() {
+                    return ControlFlow::Break(GroupEvalOutcome::Refuted(witness.or(group.source)));
+                }
+            }
+            probe::SwitchOutcome::BothFeasible {
+                map_off, map_on, ..
+            } => switches.push((s_idx, col, trig), map_off, map_on),
+            probe::SwitchOutcome::Skip
+            | probe::SwitchOutcome::Incomplete
+            | probe::SwitchOutcome::NonBinaryActive { .. }
+            | probe::SwitchOutcome::OnInfeasible { .. } => {}
+        }
+    }
+    ControlFlow::Continue(switches)
+}
+
+/// Forcing rounds over the undecided switches of one covering group.
+struct Refuter<'a> {
+    ws: &'a working::Working,
+    source: Option<problem::constraint::Id>,
+    /// Undecided switches and the budget left for them.
+    switches: margins::ProbedSwitches,
+    /// Position in `switches.active` of each literal index.
+    positions: Vec<Option<usize>>,
+    col_effects: margins_cached::ColSwitchEffects,
+    /// Column bounds implied by the probe and by every switch forced so far.
+    bounds: BTreeMap<u32, (i64, i64)>,
+    /// Sorted copy of `bounds` read while evaluating rows.
+    frozen: super::SortedBounds,
+    row_cache: BTreeMap<usize, margins_cached::CachedCoverRow>,
+    scratch: margins::MarginScratch,
+    force_on: Vec<bool>,
+    force_off: Vec<bool>,
+}
+
+impl<'a> Refuter<'a> {
+    /// Indexes the switch effects and returns the rows to evaluate first.
+    fn new(
+        ws: &'a working::Working,
+        group: &super::CoveringGroup,
+        switches: margins::ProbedSwitches,
+        overrides: &[(u32, (i64, i64))],
+        clock: &mut clock::DetClock,
+    ) -> (Self, Vec<usize>) {
+        let (col_effects, rows, setup_ops) = margins_cached::build_col_switch_effects(
+            ws,
+            &switches.active,
+            &switches.off_maps,
+            &switches.on_maps,
+        );
+        clock.record(clock::CounterFamily::Scan, pacer::scan_units(setup_ops));
+        let refuter = Self {
+            ws,
+            source: group.source,
+            positions: margins::switch_positions(group.literals.len(), &switches.active),
+            switches,
+            col_effects,
+            bounds: overrides.iter().copied().collect(),
+            frozen: overrides.to_vec(),
+            row_cache: BTreeMap::new(),
+            scratch: margins::MarginScratch::default(),
+            force_on: Vec::new(),
+            force_off: Vec::new(),
+        };
+        (refuter, rows)
+    }
+
+    /// Evaluates `rows`, applies the switches they force, and returns the rows this affects.
+    fn round(
+        &mut self,
+        rows: &[usize],
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> ControlFlow<GroupEvalOutcome, Vec<usize>> {
+        if pacer::interrupted(cancel, clock) {
+            return ControlFlow::Break(GroupEvalOutcome::NoRefutation);
+        }
+        for forced in [&mut self.force_on, &mut self.force_off] {
+            forced.clear();
+            forced.resize(self.switches.active.len(), false);
+        }
+        for &r_idx in rows {
+            if pacer::interrupted(cancel, clock) {
+                return ControlFlow::Break(GroupEvalOutcome::NoRefutation);
+            }
+            self.evaluate_row(r_idx, clock)?;
+        }
+        if !self.force_on.contains(&true) && !self.force_off.contains(&true) {
+            return ControlFlow::Break(GroupEvalOutcome::NoRefutation);
+        }
+        self.apply_forced()
+    }
+
+    /// Marks the switches that row `r_idx` forces, breaking when the row is out of reach.
+    fn evaluate_row(
+        &mut self,
+        r_idx: usize,
+        clock: &mut clock::DetClock,
+    ) -> ControlFlow<GroupEvalOutcome> {
+        let Some(row) = self.ws.form.rows.get(r_idx).filter(|row| row.live) else {
+            return ControlFlow::Continue(());
+        };
+        if let btree_map::Entry::Vacant(entry) = self.row_cache.entry(r_idx) {
+            let units = pacer::scan_units(row.terms.len());
+            clock.record(clock::CounterFamily::Propagation, units);
+            if let Some(built) = margins_cached::build_cached_cover_row(
+                self.ws,
+                row,
+                &self.col_effects,
+                &self.frozen,
+            ) {
+                entry.insert(built);
+            }
+        }
+        if let Some(cached) = self.row_cache.get_mut(&r_idx) {
+            cached.dirty = false;
+        }
+
+        for goal in margins::row_goals(row) {
+            if let Some(cached) = self.row_cache.get(&r_idx) {
+                if margins_cached::span_always_satisfies(cached.span, goal) {
+                    continue;
+                }
+                if margins_cached::span_is_violated(cached.span, goal) {
+                    return self.refuted_by(row);
+                }
+                if self.switches.active.is_empty() || cached.affected_terms.is_empty() {
+                    continue;
+                }
+            }
+            let Some(stats) = self.row_margins(r_idx, row, goal, clock) else {
                 continue;
             };
-            if !row.live {
+            if margins::is_violated(stats.overall_reachable, goal) || self.mark_forced(stats, goal)
+            {
+                return self.refuted_by(row);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn refuted_by(&self, row: &working::WorkingRow) -> ControlFlow<GroupEvalOutcome> {
+        ControlFlow::Break(GroupEvalOutcome::Refuted(row.orig_id.or(self.source)))
+    }
+
+    /// Computes the margins of one row side, from its cached span when that did not overflow.
+    fn row_margins(
+        &mut self,
+        r_idx: usize,
+        row: &working::WorkingRow,
+        goal: margins::SideGoal,
+        clock: &mut clock::DetClock,
+    ) -> Option<margins::MarginStats> {
+        let surviving_len = self.switches.active.len();
+        if let Some(cached) = self.row_cache.get(&r_idx) {
+            let (stats, ops) = margins_cached::compute_cover_margins_cached(
+                self.ws,
+                cached,
+                &margins_cached::CachedMarginCtx {
+                    col_effects: &self.col_effects,
+                    surviving_pos: &self.positions,
+                    surviving_len,
+                    budget_k: self.switches.budget,
+                    overrides: &self.frozen,
+                },
+                goal,
+                &mut self.scratch,
+            );
+            clock.record(clock::CounterFamily::Propagation, pacer::scan_units(ops));
+            return stats;
+        }
+        let units = pacer::scan_units(row.terms.len().saturating_add(surviving_len));
+        clock.record(clock::CounterFamily::Propagation, units);
+        margins::compute_cover_margins_into(
+            self.ws,
+            row,
+            &self.switches.table(self.source),
+            None,
+            Some(&self.frozen),
+            goal,
+            &mut self.scratch,
+        )
+    }
+
+    /// Records the switches forced by one row side; `true` when one is forced both ways.
+    fn mark_forced(&mut self, stats: margins::MarginStats, goal: margins::SideGoal) -> bool {
+        self.scratch.fill_rank_of_pos(self.switches.active.len());
+        for (pos, (on, off)) in self
+            .force_on
+            .iter_mut()
+            .zip(&mut self.force_off)
+            .enumerate()
+        {
+            let (need_on, need_off) =
+                stats.check_switch_forcing_bounds(&self.scratch, pos, self.switches.budget, goal);
+            *on |= need_on;
+            *off |= need_off;
+            if *on && *off {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Fixes every forced switch with the bounds it implies and returns the rows to revisit.
+    fn apply_forced(&mut self) -> ControlFlow<GroupEvalOutcome, Vec<usize>> {
+        let prev_budget = self.switches.budget;
+        let mut rows = Vec::new();
+        let active = std::mem::take(&mut self.switches.active);
+        let forced = self.force_on.iter().zip(&self.force_off);
+        for ((s_idx, col, trig), (&on, &off)) in active.into_iter().zip(forced) {
+            if !on && !off {
+                self.switches.active.push((s_idx, col, trig));
                 continue;
             }
-            if let std::collections::btree_map::Entry::Vacant(entry) = row_cache.entry(r_idx) {
-                clock.record(
-                    clock::CounterFamily::Propagation,
-                    u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
-                );
-                if let Some(built) =
-                    margins_cached::build_cached_cover_row(ws, row, &col_effects, &frozen_overrides)
-                {
-                    entry.insert(built);
-                }
+            if on && (off || !self.switches.spend()) {
+                return ControlFlow::Break(GroupEvalOutcome::Refuted(self.source));
             }
-
-            if let Some(cached) = row_cache.get_mut(&r_idx) {
-                cached.dirty = false;
-            }
-
-            for goal_opt in [
-                row.lower.map(margins::SideGoal::AtLeast),
-                row.upper.map(margins::SideGoal::AtMost),
-            ] {
-                let Some(goal) = goal_opt else {
-                    continue;
-                };
-                let summary_opt = if let Some(cached) = row_cache.get(&r_idx) {
-                    if margins_cached::span_always_satisfies(cached.span, goal) {
-                        continue;
-                    }
-                    if margins_cached::span_is_violated(cached.span, goal) {
-                        return GroupEvalOutcome::Refuted(row.orig_id.or(group.source));
-                    }
-                    if surviving.is_empty() || cached.affected_terms.is_empty() {
-                        continue;
-                    }
-                    let (summary, ops) = margins_cached::compute_cover_margins_cached(
-                        ws,
-                        cached,
-                        &margins_cached::CachedMarginCtx {
-                            col_effects: &col_effects,
-                            surviving_pos: &surviving_pos,
-                            surviving_len: surviving.len(),
-                            budget_k: budget_rem,
-                            overrides: &frozen_overrides,
-                        },
-                        goal,
-                        &mut margin_scratch,
-                    );
-                    clock.record(
-                        clock::CounterFamily::Propagation,
-                        u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
-                    );
-                    summary
-                } else {
-                    clock.record(
-                        clock::CounterFamily::Propagation,
-                        u64::try_from(
-                            row.terms
-                                .len()
-                                .saturating_add(surviving.len())
-                                .div_ceil(8)
-                                .max(1),
-                        )
-                        .unwrap_or(1),
-                    );
-                    margins::compute_cover_margins_into(
-                        ws,
-                        row,
-                        &switch_table,
-                        None,
-                        Some(&frozen_overrides),
-                        goal,
-                        &mut margin_scratch,
-                    )
-                };
-
-                let Some(stats) = summary_opt else {
-                    continue;
-                };
-                if margins::is_violated(stats.overall_reachable, goal) {
-                    return GroupEvalOutcome::Refuted(row.orig_id.or(group.source));
-                }
-                margin_scratch.fill_rank_of_pos(surviving.len());
-                for pos in 0..surviving.len() {
-                    let (need_on, need_off) =
-                        stats.check_switch_forcing_bounds(&margin_scratch, pos, budget_rem, goal);
-                    if need_on && let Some(slot) = force_on.get_mut(pos) {
-                        *slot = true;
-                    }
-                    if need_off && let Some(slot) = force_off.get_mut(pos) {
-                        *slot = true;
-                    }
-                    if force_on.get(pos).copied().unwrap_or(false)
-                        && force_off.get(pos).copied().unwrap_or(false)
-                    {
-                        return GroupEvalOutcome::Refuted(row.orig_id.or(group.source));
-                    }
-                }
-            }
-        }
-
-        let any_forced = force_on.iter().any(|&b| b) || force_off.iter().any(|&b| b);
-        if !any_forced {
-            return GroupEvalOutcome::NoRefutation;
-        }
-
-        let prev_budget = budget_rem;
-        let mut next_surviving = Vec::with_capacity(surviving.len());
-        let mut pending_rows = Vec::new();
-        for (pos, &(s_idx, col, trig)) in surviving.iter().enumerate() {
-            let f_on = force_on.get(pos).copied().unwrap_or(false);
-            let f_off = force_off.get(pos).copied().unwrap_or(false);
-            if f_on && f_off {
-                return GroupEvalOutcome::Refuted(group.source);
-            }
-            if f_on {
-                if budget_rem == 0 {
-                    return GroupEvalOutcome::Refuted(group.source);
-                }
-                budget_rem -= 1;
-                if !margins_cached::merge_override_and_touch(
-                    ws,
-                    &mut local_overrides,
-                    &mut row_cache,
-                    &mut pending_rows,
-                    (col, trig, trig),
-                ) {
-                    return GroupEvalOutcome::Refuted(group.source);
-                }
-                if let Some(mp) = on_maps.get(s_idx) {
-                    for &(m_col, (m_lo, m_hi)) in mp {
-                        if !margins_cached::merge_override_and_touch(
-                            ws,
-                            &mut local_overrides,
-                            &mut row_cache,
-                            &mut pending_rows,
-                            (m_col, m_lo, m_hi),
-                        ) {
-                            return GroupEvalOutcome::Refuted(group.source);
-                        }
-                    }
-                }
-            } else if f_off {
-                let off_val = 1 - trig;
-                if !margins_cached::merge_override_and_touch(
-                    ws,
-                    &mut local_overrides,
-                    &mut row_cache,
-                    &mut pending_rows,
-                    (col, off_val, off_val),
-                ) {
-                    return GroupEvalOutcome::Refuted(group.source);
-                }
-                if let Some(mp) = off_maps.get(s_idx) {
-                    for &(m_col, (m_lo, m_hi)) in mp {
-                        if !margins_cached::merge_override_and_touch(
-                            ws,
-                            &mut local_overrides,
-                            &mut row_cache,
-                            &mut pending_rows,
-                            (m_col, m_lo, m_hi),
-                        ) {
-                            return GroupEvalOutcome::Refuted(group.source);
-                        }
-                    }
-                }
+            let (value, maps) = if on {
+                (trig, &self.switches.on_maps)
             } else {
-                next_surviving.push((s_idx, col, trig));
+                (1 - trig, &self.switches.off_maps)
+            };
+            let implied = maps.get(s_idx).into_iter().flatten().copied();
+            for (col, (lo, hi)) in std::iter::once((col, (value, value))).chain(implied) {
+                if !margins_cached::merge_override_and_touch(
+                    self.ws,
+                    &mut self.bounds,
+                    &mut self.row_cache,
+                    &mut rows,
+                    (col, lo, hi),
+                ) {
+                    return ControlFlow::Break(GroupEvalOutcome::Refuted(self.source));
+                }
             }
         }
 
-        frozen_overrides = local_overrides.iter().map(|(&c, &b)| (c, b)).collect();
-
-        surviving_pos.fill(None);
-        for (new_pos, &(s_idx, _, _)) in next_surviving.iter().enumerate() {
-            if let Some(slot) = surviving_pos.get_mut(s_idx) {
-                *slot = Some(new_pos);
+        self.frozen = self.bounds.iter().map(|(&c, &b)| (c, b)).collect();
+        self.positions = margins::switch_positions(self.positions.len(), &self.switches.active);
+        let recheck_margins =
+            !self.switches.active.is_empty() && self.switches.budget < prev_budget;
+        for (&r_idx, cached) in &self.row_cache {
+            if cached.dirty || (recheck_margins && !cached.affected_terms.is_empty()) {
+                rows.push(r_idx);
             }
         }
-        surviving = next_surviving;
-
-        let budget_shrank = budget_rem < prev_budget;
-        eval_rows.clear();
-        eval_rows.extend(pending_rows);
-        for (&r_idx, cached) in &row_cache {
-            if cached.dirty
-                || (!surviving.is_empty() && budget_shrank && !cached.affected_terms.is_empty())
-            {
-                eval_rows.push(r_idx);
-            }
-        }
-        eval_rows.sort_unstable();
-        eval_rows.dedup();
+        rows.sort_unstable();
+        rows.dedup();
+        ControlFlow::Continue(rows)
     }
 }

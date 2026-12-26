@@ -141,6 +141,310 @@ enum RowChange {
     Rebuild(Vec<(u32, i64)>),
 }
 
+/// Planned substitution into one row.
+struct RowRewrite {
+    row: usize,
+    change: RowChange,
+    lower: Option<i128>,
+    upper: Option<i128>,
+}
+
+/// Planned substitution into one objective: `factor * formula` and the constant it adds.
+struct ObjectiveRewrite {
+    objective: usize,
+    factor: i128,
+    constant: i128,
+}
+
+/// Some row or objective cannot take the formula, or the frame expired.
+struct Unsubstitutable;
+
+/// Pivot coefficient of row `r_idx`, counting its deferred insertions.
+fn pivot_coeff(
+    row_edits: &super::edit::RowEdits,
+    r_idx: usize,
+    terms: &[(u32, i64)],
+    pivot: u32,
+    searchable: bool,
+) -> Option<i64> {
+    if searchable {
+        return Some(row_edits.coeff(r_idx, terms, pivot));
+    }
+    terms
+        .iter()
+        .chain(row_edits.pending_of(r_idx))
+        .find(|&&(s, _)| s == pivot)
+        .map(|t| t.1)
+}
+
+/// Multipliers of the row and the formula that cancel pivot coefficient `a_piv`.
+fn cancelling_scales(a_piv: i128, denom: i128) -> (i128, i128) {
+    if a_piv % denom == 0 {
+        return (1, a_piv / denom);
+    }
+    let g = i128::try_from(milp_exact::integer::gcd_u128(
+        denom.unsigned_abs(),
+        a_piv.unsigned_abs(),
+    ))
+    .unwrap_or(1);
+    (denom / g, a_piv / g)
+}
+
+/// Merges sorted `terms` and `pending`, dropping zeros.
+fn merge_pending(terms: &[(u32, i64)], pending: &[(u32, i64)]) -> Vec<(u32, i64)> {
+    let mut merged = Vec::with_capacity(terms.len().saturating_add(pending.len()));
+    let (mut i, mut j) = (0_usize, 0_usize);
+    loop {
+        let next = match (terms.get(i), pending.get(j)) {
+            (Some(&t), p) if p.is_none_or(|p| t.0 <= p.0) => {
+                i = i.saturating_add(1);
+                t
+            }
+            (_, Some(&p)) => {
+                j = j.saturating_add(1);
+                p
+            }
+            (_, None) => return merged,
+        };
+        if next.1 != 0 {
+            merged.push(next);
+        }
+    }
+}
+
+/// `scale * side - shift`, when it fits a row side.
+fn shift_side(
+    side: Option<i128>,
+    scale: i128,
+    shift: i128,
+) -> Result<Option<i128>, Unsubstitutable> {
+    side.map(|v| {
+        v.checked_mul(scale)
+            .and_then(|scaled| scaled.checked_sub(shift))
+            .filter(|&shifted| math::side_fits(shifted))
+            .ok_or(Unsubstitutable)
+    })
+    .transpose()
+}
+
+/// Plans the new terms of row `r_idx`, whose pivot coefficient is `a_piv`.
+fn plan_row_terms(
+    (r_idx, terms): (usize, &[(u32, i64)]),
+    formula: &working::Formula,
+    (a_piv, scale_row, scale_form): (i64, i128, i128),
+    row_edits: &super::edit::RowEdits,
+    searchable: bool,
+    clock: &mut clock::DetClock,
+) -> Result<RowChange, Unsubstitutable> {
+    let pivot = formula.column;
+    let plan = if searchable && scale_row == 1 {
+        row_edits.plan_for_row(r_idx, terms, (pivot, a_piv), &formula.terms, scale_form)
+    } else {
+        super::edit::EditPlan::Rebuild
+    };
+    match plan {
+        super::edit::EditPlan::OutOfRange => Err(Unsubstitutable),
+        super::edit::EditPlan::Edit(edits) => {
+            let steps = super::edit::search_steps(terms.len());
+            super::edit::record_eighths(clock, edits.len().saturating_mul(steps));
+            Ok(RowChange::Edit(edits))
+        }
+        super::edit::EditPlan::Rebuild => {
+            if searchable {
+                let rebuild_len = terms.len().saturating_add(formula.terms.len());
+                super::edit::record_eighths(clock, rebuild_len);
+            }
+            let pending = row_edits.pending_of(r_idx);
+            let merged = if pending.is_empty() {
+                merge_substituted_terms(terms, pivot, scale_row, &formula.terms, scale_form)
+            } else {
+                let combined = merge_pending(terms, pending);
+                merge_substituted_terms(&combined, pivot, scale_row, &formula.terms, scale_form)
+            };
+            merged.map(RowChange::Rebuild).ok_or(Unsubstitutable)
+        }
+    }
+}
+
+/// Plans the substitution into row `r_idx`, or `None` when it does not hold the pivot.
+fn plan_row_rewrite(
+    ws: &working::Working,
+    r_idx: usize,
+    formula: &working::Formula,
+    row_edits: &mut super::edit::RowEdits,
+    clock: &mut clock::DetClock,
+) -> Result<Option<RowRewrite>, Unsubstitutable> {
+    let Some(row) = ws.form.rows.get(r_idx).filter(|row| row.live) else {
+        return Ok(None);
+    };
+    if clock.is_frame_expired() {
+        return Err(Unsubstitutable);
+    }
+    let searchable = row_edits.is_searchable(r_idx, &row.terms, formula.terms.len(), clock);
+    super::edit::record_eighths(
+        clock,
+        if searchable {
+            super::edit::search_steps(row.terms.len())
+        } else {
+            row.terms.len().saturating_add(formula.terms.len())
+        },
+    );
+    if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
+        return Err(Unsubstitutable);
+    }
+    let found = pivot_coeff(row_edits, r_idx, &row.terms, formula.column, searchable);
+    let Some(a_piv) = found.filter(|&a| a != 0) else {
+        return Ok(None);
+    };
+    let (scale_row, scale_form) = cancelling_scales(i128::from(a_piv), i128::from(formula.denom));
+    let change = plan_row_terms(
+        (r_idx, &row.terms),
+        formula,
+        (a_piv, scale_row, scale_form),
+        row_edits,
+        searchable,
+        clock,
+    )?;
+    let shift = formula.rhs.checked_mul(scale_form).ok_or(Unsubstitutable)?;
+    Ok(Some(RowRewrite {
+        row: r_idx,
+        change,
+        lower: shift_side(row.lower, scale_row, shift)?,
+        upper: shift_side(row.upper, scale_row, shift)?,
+    }))
+}
+
+/// Checks that `formula` keeps every coefficient of `obj` integral and in range.
+fn plan_objective_rewrite(
+    objective: usize,
+    obj: &working::WorkingObjective,
+    formula: &working::Formula,
+) -> Result<Option<ObjectiveRewrite>, Unsubstitutable> {
+    let c_piv = obj.coeff(formula.column);
+    let denom = i128::from(formula.denom);
+    if c_piv == 0 {
+        return Ok(None);
+    }
+    if c_piv % denom != 0 {
+        return Err(Unsubstitutable);
+    }
+    let factor = c_piv / denom;
+    let constant = formula
+        .rhs
+        .checked_mul(factor)
+        .filter(|&delta| obj.constant.checked_add(delta).is_some())
+        .ok_or(Unsubstitutable)?;
+    let fits = formula.terms.iter().all(|&(fs, fc)| {
+        i128::from(fc)
+            .checked_mul(factor)
+            .and_then(|add| obj.coeff(fs).checked_add(add))
+            .is_some_and(|next| next == 0 || domain::Coefficient::admits(next))
+    });
+    if !fits {
+        return Err(Unsubstitutable);
+    }
+    Ok(Some(ObjectiveRewrite {
+        objective,
+        factor,
+        constant,
+    }))
+}
+
+/// Plans the substitution into every row but the pivot row, and into every objective.
+fn plan_substitution(
+    ws: &working::Working,
+    pivot_row_idx: usize,
+    formula: &working::Formula,
+    row_edits: &mut super::edit::RowEdits,
+    clock: &mut clock::DetClock,
+) -> Result<(Vec<RowRewrite>, Vec<ObjectiveRewrite>), Unsubstitutable> {
+    let inc_rows: &[usize] = ws
+        .inc
+        .row_inc
+        .get(formula.column as usize)
+        .map_or(&[], Vec::as_slice);
+    let mut rows = Vec::new();
+    for &r_idx in inc_rows {
+        if r_idx != pivot_row_idx {
+            rows.extend(plan_row_rewrite(ws, r_idx, formula, row_edits, clock)?);
+        }
+    }
+    let mut objectives = Vec::new();
+    for (o_idx, obj) in ws.form.objectives.iter().enumerate() {
+        objectives.extend(plan_objective_rewrite(o_idx, obj, formula)?);
+    }
+    Ok((rows, objectives))
+}
+
+fn apply_objective_rewrite(
+    ws: &mut working::Working,
+    formula: &working::Formula,
+    rewrite: &ObjectiveRewrite,
+) {
+    let Some(obj) = ws.form.objectives.get_mut(rewrite.objective) else {
+        return;
+    };
+    obj.terms.remove(&formula.column);
+    if let Some(next_const) = obj.constant.checked_add(rewrite.constant) {
+        obj.constant = next_const;
+    }
+    for &(fs, fc) in &formula.terms {
+        if let Some(add) = i128::from(fc).checked_mul(rewrite.factor) {
+            let e = obj.terms.entry(fs).or_insert(0);
+            if let Some(next_e) = e.checked_add(add) {
+                *e = next_e;
+            }
+            if *e == 0 {
+                obj.terms.remove(&fs);
+            }
+        }
+    }
+}
+
+/// Logs the substitution under the original or synthetic name of the pivot row.
+fn log_substitution(
+    ws: &mut working::Working,
+    (pivot_row_idx, pivot_row_id): (usize, Option<problem::constraint::Id>),
+    formula: &working::Formula,
+    record_kind: super::SubstitutionRecordKind,
+) {
+    let column = problem::column::Id::new(formula.column);
+    let denom = formula.denom;
+    let rec = if let Some(row) = pivot_row_id {
+        match record_kind {
+            super::SubstitutionRecordKind::Equality if denom > 1 => {
+                record::Record::ScaledSubstituted { column, row, denom }
+            }
+            super::SubstitutionRecordKind::Equality => record::Record::Substituted { column, row },
+            super::SubstitutionRecordKind::SlackFold => record::Record::SlackFolded { column, row },
+            super::SubstitutionRecordKind::BoundSingleton => {
+                record::Record::BoundSubstituted { column, row }
+            }
+        }
+    } else if let Some(&synthetic_row) = ws.form.row_to_synthetic.get(&pivot_row_idx) {
+        let kind = match record_kind {
+            super::SubstitutionRecordKind::Equality if denom > 1 => {
+                record::SyntheticSubstitutionKind::ScaledEquality { denom }
+            }
+            super::SubstitutionRecordKind::Equality => record::SyntheticSubstitutionKind::Equality,
+            super::SubstitutionRecordKind::SlackFold => {
+                record::SyntheticSubstitutionKind::SlackFold
+            }
+            super::SubstitutionRecordKind::BoundSingleton => {
+                record::SyntheticSubstitutionKind::BoundSingleton
+            }
+        };
+        record::Record::SyntheticSubstituted {
+            column,
+            synthetic_row,
+            kind,
+        }
+    } else {
+        return;
+    };
+    ws.log.records.push(rec);
+}
+
 /// Substitutes `formula` into every row and objective, or changes nothing and returns `false`.
 /// Rewritten rows are logged in `row_edits`.
 pub(crate) fn apply_formula_substitution_tracking(
@@ -152,298 +456,36 @@ pub(crate) fn apply_formula_substitution_tracking(
     row_edits: &mut super::edit::RowEdits,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    let pivot = formula.column;
-    let denom_i = i128::from(formula.denom);
-
-    let inc_rows: &[usize] = ws
-        .inc
-        .row_inc
-        .get(pivot as usize)
-        .map_or(&[], Vec::as_slice);
-    let mut pending_rewrites = Vec::new();
-    for &r_idx in inc_rows {
-        if r_idx == pivot_row_idx {
-            continue;
+    let Ok((rows, objectives)) = plan_substitution(ws, pivot_row_idx, &formula, row_edits, clock)
+    else {
+        return Ok(false);
+    };
+    for rewrite in rows {
+        if let Some(row_mut) = ws.form.rows.get_mut(rewrite.row) {
+            row_mut.lower = rewrite.lower;
+            row_mut.upper = rewrite.upper;
         }
-        let Some(row) = ws.form.rows.get(r_idx) else {
-            continue;
-        };
-        if !row.live {
-            continue;
-        }
-        if clock.is_frame_expired() {
-            return Ok(false);
-        }
-        let rebuild_len = row.terms.len().saturating_add(formula.terms.len());
-        let searchable = row_edits.is_searchable(r_idx, &row.terms, formula.terms.len(), clock);
-        super::edit::record_eighths(
-            clock,
-            if searchable {
-                super::edit::search_steps(row.terms.len())
-            } else {
-                rebuild_len
-            },
-        );
-        if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
-            return Ok(false);
-        }
-        let found = if searchable {
-            Some(row_edits.coeff(r_idx, &row.terms, pivot))
-        } else {
-            let in_row = row.terms.iter().find(|&&(s, _)| s == pivot).map(|t| t.1);
-            in_row.or_else(|| {
-                let p = row_edits.pending_of(r_idx);
-                (!p.is_empty())
-                    .then(|| p.iter().find(|&&(s, _)| s == pivot).map(|t| t.1))
-                    .flatten()
-            })
-        };
-        let Some(a_piv) = found.filter(|&a| a != 0) else {
-            continue;
-        };
-        let a_piv_i = i128::from(a_piv);
-        let (scale_row, scale_form) = if a_piv_i % denom_i == 0 {
-            (1_i128, a_piv_i / denom_i)
-        } else {
-            let g = i128::try_from(milp_exact::integer::gcd_u128(
-                denom_i.unsigned_abs(),
-                a_piv_i.unsigned_abs(),
-            ))
-            .unwrap_or(1);
-            (denom_i / g, a_piv_i / g)
-        };
-        let plan = if searchable && scale_row == 1 {
-            row_edits.plan_for_row(
-                r_idx,
-                &row.terms,
-                (pivot, a_piv),
-                &formula.terms,
-                scale_form,
-            )
-        } else {
-            super::edit::EditPlan::Rebuild
-        };
-        let change = match plan {
-            super::edit::EditPlan::OutOfRange => return Ok(false),
-            super::edit::EditPlan::Edit(edits) => {
-                let steps = super::edit::search_steps(row.terms.len());
-                super::edit::record_eighths(clock, edits.len().saturating_mul(steps));
-                RowChange::Edit(edits)
-            }
-            super::edit::EditPlan::Rebuild => {
-                if searchable {
-                    super::edit::record_eighths(clock, rebuild_len);
-                }
-                let pending = row_edits.pending_of(r_idx);
-                let terms_opt = if pending.is_empty() {
-                    merge_substituted_terms(
-                        &row.terms,
-                        pivot,
-                        scale_row,
-                        &formula.terms,
-                        scale_form,
-                    )
-                } else {
-                    let mut combined =
-                        Vec::with_capacity(row.terms.len().saturating_add(pending.len()));
-                    let (mut i, mut j) = (0_usize, 0_usize);
-                    while i < row.terms.len() || j < pending.len() {
-                        match (row.terms.get(i), pending.get(j)) {
-                            (Some(&(rs, rc)), Some(&(ps, pc))) => {
-                                if rs <= ps {
-                                    if rc != 0 {
-                                        combined.push((rs, rc));
-                                    }
-                                    i = i.saturating_add(1);
-                                } else {
-                                    if pc != 0 {
-                                        combined.push((ps, pc));
-                                    }
-                                    j = j.saturating_add(1);
-                                }
-                            }
-                            (Some(&(rs, rc)), None) => {
-                                if rc != 0 {
-                                    combined.push((rs, rc));
-                                }
-                                i = i.saturating_add(1);
-                            }
-                            (None, Some(&(ps, pc))) => {
-                                if pc != 0 {
-                                    combined.push((ps, pc));
-                                }
-                                j = j.saturating_add(1);
-                            }
-                            (None, None) => break,
-                        }
-                    }
-                    merge_substituted_terms(&combined, pivot, scale_row, &formula.terms, scale_form)
-                };
-                let Some(terms) = terms_opt else {
-                    return Ok(false);
-                };
-                RowChange::Rebuild(terms)
-            }
-        };
-        let Some(shift) = formula.rhs.checked_mul(scale_form) else {
-            return Ok(false);
-        };
-        let new_lo = match row.lower {
-            Some(l) => {
-                let Some(scaled) = l.checked_mul(scale_row) else {
-                    return Ok(false);
-                };
-                let Some(nl) = scaled.checked_sub(shift) else {
-                    return Ok(false);
-                };
-                if !math::side_fits(nl) {
-                    return Ok(false);
-                }
-                Some(nl)
-            }
-            None => None,
-        };
-        let new_hi = match row.upper {
-            Some(u) => {
-                let Some(scaled) = u.checked_mul(scale_row) else {
-                    return Ok(false);
-                };
-                let Some(nu) = scaled.checked_sub(shift) else {
-                    return Ok(false);
-                };
-                if !math::side_fits(nu) {
-                    return Ok(false);
-                }
-                Some(nu)
-            }
-            None => None,
-        };
-        pending_rewrites.push((r_idx, change, new_lo, new_hi));
-    }
-
-    let mut pending_obj_updates: Vec<(usize, i128, i128)> = Vec::new();
-    for (o_idx, obj) in ws.form.objectives.iter().enumerate() {
-        let c_piv = obj.coeff(pivot);
-        if c_piv != 0 {
-            if c_piv % denom_i != 0 {
-                return Ok(false);
-            }
-            let factor = c_piv / denom_i;
-            let Some(const_delta) = formula.rhs.checked_mul(factor) else {
-                return Ok(false);
-            };
-            if obj.constant.checked_add(const_delta).is_none() {
-                return Ok(false);
-            }
-            for &(fs, fc) in &formula.terms {
-                let Some(add) = i128::from(fc).checked_mul(factor) else {
-                    return Ok(false);
-                };
-                let cur = obj.coeff(fs);
-                let Some(next_val) = cur.checked_add(add) else {
-                    return Ok(false);
-                };
-                if next_val != 0 && !domain::Coefficient::admits(next_val) {
-                    return Ok(false);
-                }
-            }
-            pending_obj_updates.push((o_idx, factor, const_delta));
-        }
-    }
-
-    for (r_idx, change, new_lo, new_hi) in pending_rewrites {
-        if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
-            row_mut.lower = new_lo;
-            row_mut.upper = new_hi;
-        }
-        match change {
-            RowChange::Edit(edits) => row_edits.apply(ws, r_idx, edits, clock),
+        match rewrite.change {
+            RowChange::Edit(edits) => row_edits.apply(ws, rewrite.row, edits, clock),
             RowChange::Rebuild(terms) => {
-                row_edits.log_rebuilt(ws, r_idx);
-                ws.replace_row_terms(r_idx, terms);
+                row_edits.log_rebuilt(ws, rewrite.row);
+                ws.replace_row_terms(rewrite.row, terms);
             }
         }
     }
-    for (o_idx, factor, const_delta) in pending_obj_updates {
-        if let Some(obj) = ws.form.objectives.get_mut(o_idx) {
-            let _ = obj.terms.remove(&pivot);
-            if let Some(next_const) = obj.constant.checked_add(const_delta) {
-                obj.constant = next_const;
-            }
-            for &(fs, fc) in &formula.terms {
-                if let Some(add) = i128::from(fc).checked_mul(factor) {
-                    let e = obj.terms.entry(fs).or_insert(0);
-                    if let Some(next_e) = e.checked_add(add) {
-                        *e = next_e;
-                    }
-                    if *e == 0 {
-                        obj.terms.remove(&fs);
-                    }
-                }
-            }
-        }
+    for rewrite in &objectives {
+        apply_objective_rewrite(ws, &formula, rewrite);
     }
 
     row_edits.log_changed(pivot_row_idx);
     if ws.retire_row(pivot_row_idx) {
         ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
     }
-    if let Some(elim) = ws.cols.eliminated.get_mut(pivot as usize) {
+    if let Some(elim) = ws.cols.eliminated.get_mut(formula.column as usize) {
         *elim = true;
         ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
     }
-    if let Some(id) = pivot_row_id {
-        let column = problem::column::Id::new(pivot);
-        match record_kind {
-            super::SubstitutionRecordKind::Equality => {
-                if formula.denom > 1 {
-                    ws.log.records.push(record::Record::ScaledSubstituted {
-                        column,
-                        row: id,
-                        denom: formula.denom,
-                    });
-                } else {
-                    ws.log
-                        .records
-                        .push(record::Record::Substituted { column, row: id });
-                }
-            }
-            super::SubstitutionRecordKind::SlackFold => {
-                ws.log
-                    .records
-                    .push(record::Record::SlackFolded { column, row: id });
-            }
-            super::SubstitutionRecordKind::BoundSingleton => {
-                ws.log
-                    .records
-                    .push(record::Record::BoundSubstituted { column, row: id });
-            }
-        }
-    } else if let Some(&synthetic_row) = ws.form.row_to_synthetic.get(&pivot_row_idx) {
-        let column = problem::column::Id::new(pivot);
-        let kind = match record_kind {
-            super::SubstitutionRecordKind::Equality => {
-                if formula.denom > 1 {
-                    record::SyntheticSubstitutionKind::ScaledEquality {
-                        denom: formula.denom,
-                    }
-                } else {
-                    record::SyntheticSubstitutionKind::Equality
-                }
-            }
-            super::SubstitutionRecordKind::SlackFold => {
-                record::SyntheticSubstitutionKind::SlackFold
-            }
-            super::SubstitutionRecordKind::BoundSingleton => {
-                record::SyntheticSubstitutionKind::BoundSingleton
-            }
-        };
-        ws.log.records.push(record::Record::SyntheticSubstituted {
-            column,
-            synthetic_row,
-            kind,
-        });
-    }
+    log_substitution(ws, (pivot_row_idx, pivot_row_id), &formula, record_kind);
     ws.xform.push_substitute(formula);
 
     Ok(true)

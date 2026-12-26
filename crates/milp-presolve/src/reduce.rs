@@ -23,7 +23,7 @@ pub(crate) mod witness;
 
 use milp_core::{clock, problem};
 
-use super::{math, record, working};
+use super::{math, pacer, record, working};
 
 /// Runs Savelsbergh general-integer coefficient tightening on open linear constraints
 /// to fixpoint per row under `DetClock` and cancellation.
@@ -35,111 +35,117 @@ pub fn tighten_coefficients(
     let mut progress = false;
 
     for r_idx in 0..ws.form.rows.len() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        if pacer::interrupted(cancel, clock) {
             return Ok(progress);
         }
-        let Some(row_ref) = ws.form.rows.get(r_idx) else {
-            continue;
-        };
-        if !row_ref.live
-            || row_ref.guard == working::Guard::Protected
-            || row_ref.shadow_of_indicator.is_some()
-            || row_ref.terms.len() < 2
-            || matches!((row_ref.lower, row_ref.upper), (Some(_), Some(_)))
-        {
-            continue;
-        }
-        let Some(mut span) = math::Span::over(&row_ref.terms, &ws.cols.boxes, &ws.cols.opens)
-        else {
-            continue;
-        };
-
-        let mut lo = row_ref.lower;
-        let mut hi = row_ref.upper;
-        let terms_len = row_ref.terms.len();
-        let mut owned_terms: Option<Vec<(u32, i64)>> = None;
-        let mut changed = false;
-
-        loop {
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                break;
-            }
-            clock.record_scan(terms_len);
-            let mut sweep_changed = false;
-
-            for pos in 0..terms_len {
-                let term_opt = match (&owned_terms, ws.form.rows.get(r_idx)) {
-                    (Some(t), _) => t.get(pos).copied(),
-                    (None, Some(r)) => r.terms.get(pos).copied(),
-                    (None, None) => None,
-                };
-                let Some((slot, coeff)) = term_opt else {
-                    continue;
-                };
-                if ws.cols.kinds.get(slot as usize).copied()
-                    != Some(problem::column::Integrality::Integer)
-                {
-                    continue;
-                }
-                let (Some(&bounds), Some(&open)) = (
-                    ws.cols.boxes.get(slot as usize),
-                    ws.cols.opens.get(slot as usize),
-                ) else {
-                    continue;
-                };
-                if let Some(step) =
-                    math::RowMath::try_step_int_tighten((lo, hi), span, bounds, open, coeff)
-                {
-                    let terms_mut = match owned_terms {
-                        Some(ref mut t) => t,
-                        None => {
-                            let Some(cloned) = ws.form.rows.get(r_idx).map(|r| r.terms.clone())
-                            else {
-                                break;
-                            };
-                            owned_terms.insert(cloned)
-                        }
-                    };
-                    if let Some(e) = terms_mut.get_mut(pos) {
-                        e.1 = step.new_coeff;
-                    }
-                    lo = step.next_lower;
-                    hi = step.next_upper;
-                    if !span.adjust_term_coeff(coeff, step.new_coeff, bounds, open)
-                        && let Some(next_span) =
-                            math::Span::over(terms_mut, &ws.cols.boxes, &ws.cols.opens)
-                    {
-                        span = next_span;
-                    }
-                    debug_assert_eq!(
-                        math::Span::over(terms_mut, &ws.cols.boxes, &ws.cols.opens),
-                        Some(span)
-                    );
-                    sweep_changed = true;
-                    changed = true;
-                    ws.log.counts.coeffs_tightened =
-                        ws.log.counts.coeffs_tightened.saturating_add(1);
-                    ws.log_coefficient_tightened(r_idx, slot, step.new_coeff);
-                }
-            }
-
-            if !sweep_changed {
-                break;
-            }
-        }
-
-        if changed && let Some(terms) = owned_terms {
-            if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
-                row_mut.terms = terms;
-                row_mut.lower = lo;
-                row_mut.upper = hi;
-            }
-            ws.mark_row_dirty(r_idx);
-            progress = true;
-        }
+        progress |= tighten_row_coefficients(ws, r_idx, cancel, clock);
     }
 
     Ok(progress)
+}
+
+/// One-sided row under integer coefficient tightening.
+struct RowTightening {
+    r_idx: usize,
+    span: math::Span,
+    /// Current `(lower, upper)` sides.
+    sides: (Option<i128>, Option<i128>),
+    /// Tightened copy of the row terms, present once any coefficient changed.
+    terms: Option<Vec<(u32, i64)>>,
+}
+
+impl RowTightening {
+    /// Tightens the term at `pos`, returning whether its coefficient changed.
+    fn try_term(&mut self, ws: &mut working::Working, pos: usize) -> bool {
+        let Some(row) = ws.form.rows.get(self.r_idx) else {
+            return false;
+        };
+        let current = self.terms.as_ref().unwrap_or(&row.terms);
+        let Some(&(slot, coeff)) = current.get(pos) else {
+            return false;
+        };
+        let idx = slot as usize;
+        if ws.cols.kinds.get(idx).copied() != Some(problem::column::Integrality::Integer) {
+            return false;
+        }
+        let (Some(&bounds), Some(&open)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
+            return false;
+        };
+        let Some(step) =
+            math::RowMath::try_step_int_tighten(self.sides, self.span, bounds, open, coeff)
+        else {
+            return false;
+        };
+        let terms = self.terms.get_or_insert_with(|| row.terms.clone());
+        if let Some(entry) = terms.get_mut(pos) {
+            entry.1 = step.new_coeff;
+        }
+        self.sides = (step.next_lower, step.next_upper);
+        if !self
+            .span
+            .adjust_term_coeff(coeff, step.new_coeff, bounds, open)
+            && let Some(next_span) = math::Span::over(terms, &ws.cols.boxes, &ws.cols.opens)
+        {
+            self.span = next_span;
+        }
+        debug_assert_eq!(
+            math::Span::over(terms, &ws.cols.boxes, &ws.cols.opens),
+            Some(self.span)
+        );
+        ws.log.counts.coeffs_tightened = ws.log.counts.coeffs_tightened.saturating_add(1);
+        ws.log_coefficient_tightened(self.r_idx, slot, step.new_coeff);
+        true
+    }
+}
+
+/// Tightens one open one-sided row to fixpoint, returning whether it changed.
+fn tighten_row_coefficients(
+    ws: &mut working::Working,
+    r_idx: usize,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let Some(row_ref) = ws.form.rows.get(r_idx) else {
+        return false;
+    };
+    if !row_ref.live
+        || row_ref.guard == working::Guard::Protected
+        || row_ref.shadow_of_indicator.is_some()
+        || row_ref.terms.len() < 2
+        || matches!((row_ref.lower, row_ref.upper), (Some(_), Some(_)))
+    {
+        return false;
+    }
+    let Some(span) = math::Span::over(&row_ref.terms, &ws.cols.boxes, &ws.cols.opens) else {
+        return false;
+    };
+    let terms_len = row_ref.terms.len();
+    let mut tightening = RowTightening {
+        r_idx,
+        span,
+        sides: (row_ref.lower, row_ref.upper),
+        terms: None,
+    };
+    while !pacer::interrupted(cancel, clock) {
+        clock.record_scan(terms_len);
+        let mut sweep_changed = false;
+        for pos in 0..terms_len {
+            sweep_changed |= tightening.try_term(ws, pos);
+        }
+        if !sweep_changed {
+            break;
+        }
+    }
+
+    let Some(terms) = tightening.terms else {
+        return false;
+    };
+    if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
+        row_mut.terms = terms;
+        (row_mut.lower, row_mut.upper) = tightening.sides;
+    }
+    ws.mark_row_dirty(r_idx);
+    true
 }
 
 pub(super) fn has_live_indicator_or_card(ws: &working::Working, idx: usize) -> bool {

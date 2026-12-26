@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 use milp_core::{domain, problem};
 use milp_model::kernel;
 
+use super::scc;
+
 /// One un-deduplicated directed binary-to-binary implication edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BinImpEdge {
@@ -59,9 +61,7 @@ impl BinImpBuffer {
     ) {
         let edges = self.edges;
         if edges.is_empty() {
-            for &edge in extra.edges() {
-                let _ = out.insert(edge);
-            }
+            append_edges(extra.edges(), out);
             return;
         }
 
@@ -72,66 +72,18 @@ impl BinImpBuffer {
             .unwrap_or(0) as usize;
         let node_bound = lit_count.max(max_node.saturating_add(1));
         let dense_limit = edges.len().saturating_mul(4).max(1_048_576);
-        if node_bound > dense_limit || node_bound == usize::MAX {
+        // Edge indices are stored as `u32`, so larger inputs also take the sparse path.
+        if node_bound > dense_limit
+            || node_bound == usize::MAX
+            || u32::try_from(edges.len().saturating_sub(1)).is_err()
+        {
             flush_sparse_fallback(edges, extra, out);
             return;
         }
 
-        let mut offsets = vec![0_usize; node_bound.saturating_add(1)];
-        for e in &edges {
-            if let Some(count) = offsets.get_mut((e.trigger as usize).saturating_add(1)) {
-                *count = count.saturating_add(1);
-            }
-        }
-        let mut running = 0_usize;
-        for slot in &mut offsets {
-            running = running.saturating_add(*slot);
-            *slot = running;
-        }
-        let mut cursor = offsets.clone();
-        let mut flat: Vec<(u32, u32)> = vec![(0, 0); edges.len()];
-        for (orig_idx, e) in edges.iter().enumerate() {
-            let Ok(idx_u32) = u32::try_from(orig_idx) else {
-                flush_sparse_fallback(edges, extra, out);
-                return;
-            };
-            if let Some(pos) = cursor.get_mut(e.trigger as usize) {
-                if let Some(dst) = flat.get_mut(*pos) {
-                    *dst = (e.implied, idx_u32);
-                }
-                *pos = pos.saturating_add(1);
-            }
-        }
-        drop(cursor);
-
-        // Scatter preserves ascending `orig_idx` within each trigger bucket, so
-        // the first time a target is seen inside a bucket is its first global occurrence.
-        let mut keep = vec![false; edges.len()];
-        let mut stamp = vec![0_u32; node_bound];
-        let mut cur_stamp = 0_u32;
-        for u in 0..node_bound {
-            let (Some(&start), Some(&end)) = (offsets.get(u), offsets.get(u.saturating_add(1)))
-            else {
-                continue;
-            };
-            if start == end {
-                continue;
-            }
-            cur_stamp = bump_stamp(&mut stamp, cur_stamp);
-            if let Some(bucket) = flat.get(start..end) {
-                for &(implied, orig_idx) in bucket {
-                    if let Some(st) = stamp.get_mut(implied as usize)
-                        && *st != cur_stamp
-                    {
-                        *st = cur_stamp;
-                        if let Some(flag) = keep.get_mut(orig_idx as usize) {
-                            *flag = true;
-                        }
-                    }
-                }
-            }
-        }
-
+        let buckets = TriggerBuckets::scatter(&edges, node_bound);
+        let mut seen = NodeStamps::new(node_bound);
+        let keep = buckets.first_occurrences(edges.len(), &mut seen);
         let root_val = kernel::structure::global_validity();
         for (e, kept) in edges.iter().zip(keep.iter().copied()) {
             if kept {
@@ -147,50 +99,7 @@ impl BinImpBuffer {
         if extra.edges().is_empty() {
             return;
         }
-        // Only the small `extra` table needs membership checks against `self`.
-        // Group `extra` binary edges by trigger so each trigger bucket is stamped once.
-        let mut extra_keep = vec![true; extra.edges().len()];
-        let mut extra_by_trig: Vec<(u32, u32, usize)> = Vec::new();
-        for (e_idx, edge) in extra.edges().iter().enumerate() {
-            if let (Some(trig), Some(imp)) = (
-                trail_to_binary_node(edge.trigger),
-                trail_to_binary_node(edge.implied),
-            ) && (trig as usize) < node_bound
-                && (imp as usize) < node_bound
-                && offsets.get(trig as usize) != offsets.get((trig as usize).saturating_add(1))
-            {
-                extra_by_trig.push((trig, imp, e_idx));
-            }
-        }
-        extra_by_trig.sort_unstable();
-        let mut pos = 0_usize;
-        while let Some(&(trig, _, _)) = extra_by_trig.get(pos) {
-            let group_start = pos;
-            while extra_by_trig.get(pos).is_some_and(|&(t, _, _)| t == trig) {
-                pos = pos.saturating_add(1);
-            }
-            cur_stamp = bump_stamp(&mut stamp, cur_stamp);
-            let u = trig as usize;
-            if let (Some(&start), Some(&end)) = (offsets.get(u), offsets.get(u.saturating_add(1)))
-                && let Some(bucket) = flat.get(start..end)
-            {
-                for &(implied, _) in bucket {
-                    if let Some(st) = stamp.get_mut(implied as usize) {
-                        *st = cur_stamp;
-                    }
-                }
-            }
-            if let Some(group) = extra_by_trig.get(group_start..pos) {
-                for &(_, imp, e_idx) in group {
-                    if stamp.get(imp as usize).copied() == Some(cur_stamp)
-                        && let Some(flag) = extra_keep.get_mut(e_idx)
-                    {
-                        *flag = false;
-                    }
-                }
-            }
-        }
-
+        let extra_keep = buckets.unseen_extra(extra.edges(), &mut seen);
         for (&edge, kept) in extra.edges().iter().zip(extra_keep) {
             if kept {
                 let _ = out.insert(edge);
@@ -199,12 +108,152 @@ impl BinImpBuffer {
     }
 }
 
-fn bump_stamp(stamp: &mut [u32], cur: u32) -> u32 {
-    if cur == u32::MAX {
-        stamp.fill(0);
-        1
-    } else {
-        cur.saturating_add(1)
+fn append_edges(
+    edges: &[kernel::structure::ImplicationEdge],
+    out: &mut kernel::structure::ImplicationTable,
+) {
+    for &edge in edges {
+        let _ = out.insert(edge);
+    }
+}
+
+/// Resettable node membership set.
+struct NodeStamps {
+    stamp: Vec<u32>,
+    cur: u32,
+}
+
+impl NodeStamps {
+    fn new(node_bound: usize) -> Self {
+        Self {
+            stamp: vec![0; node_bound],
+            cur: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.cur == u32::MAX {
+            self.stamp.fill(0);
+            self.cur = 1;
+        } else {
+            self.cur = self.cur.saturating_add(1);
+        }
+    }
+
+    /// Adds `node`, returning whether it is in range and was absent.
+    fn insert(&mut self, node: u32) -> bool {
+        match self.stamp.get_mut(node as usize) {
+            Some(st) if *st != self.cur => {
+                *st = self.cur;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn contains(&self, node: u32) -> bool {
+        self.stamp.get(node as usize).copied() == Some(self.cur)
+    }
+}
+
+/// Edges scattered into one bucket per trigger node, in ascending edge order within a bucket.
+struct TriggerBuckets {
+    offsets: Vec<usize>,
+    /// `(implied node, edge index)` entries.
+    flat: Vec<(u32, u32)>,
+    node_bound: usize,
+}
+
+impl TriggerBuckets {
+    /// Counting-sorts `edges` by trigger; every edge index must fit `u32`.
+    fn scatter(edges: &[BinImpEdge], node_bound: usize) -> Self {
+        let offsets = scc::bucket_offsets(node_bound, edges.iter().map(|e| e.trigger));
+        let mut cursor = offsets.clone();
+        let mut flat: Vec<(u32, u32)> = vec![(0, 0); edges.len()];
+        for (e, orig_idx) in edges.iter().zip(0_u32..) {
+            if let Some(pos) = cursor.get_mut(e.trigger as usize) {
+                if let Some(dst) = flat.get_mut(*pos) {
+                    *dst = (e.implied, orig_idx);
+                }
+                *pos = pos.saturating_add(1);
+            }
+        }
+        Self {
+            offsets,
+            flat,
+            node_bound,
+        }
+    }
+
+    fn bucket(&self, trigger: usize) -> &[(u32, u32)] {
+        match (
+            self.offsets.get(trigger),
+            self.offsets.get(trigger.saturating_add(1)),
+        ) {
+            (Some(&start), Some(&end)) => self.flat.get(start..end).unwrap_or(&[]),
+            _ => &[],
+        }
+    }
+
+    /// Flags the edges that are the first of their `(trigger, implied)` pair.
+    ///
+    /// Scattering preserves ascending edge order within a bucket, so the first sighting of a
+    /// target inside its bucket is its first global occurrence.
+    fn first_occurrences(&self, num_edges: usize, seen: &mut NodeStamps) -> Vec<bool> {
+        let mut keep = vec![false; num_edges];
+        for trigger in 0..self.node_bound {
+            let bucket = self.bucket(trigger);
+            if bucket.is_empty() {
+                continue;
+            }
+            seen.clear();
+            for &(implied, orig_idx) in bucket {
+                if seen.insert(implied)
+                    && let Some(flag) = keep.get_mut(orig_idx as usize)
+                {
+                    *flag = true;
+                }
+            }
+        }
+        keep
+    }
+
+    /// Flags the edges of the small `extra` table that no bucket already contains, grouping them
+    /// by trigger so each bucket is stamped once.
+    fn unseen_extra(
+        &self,
+        extra: &[kernel::structure::ImplicationEdge],
+        seen: &mut NodeStamps,
+    ) -> Vec<bool> {
+        let mut keep = vec![true; extra.len()];
+        let mut by_trigger: Vec<(u32, u32, usize)> = Vec::new();
+        for (e_idx, edge) in extra.iter().enumerate() {
+            if let (Some(trig), Some(imp)) = (
+                trail_to_binary_node(edge.trigger),
+                trail_to_binary_node(edge.implied),
+            ) && !self.bucket(trig as usize).is_empty()
+            {
+                by_trigger.push((trig, imp, e_idx));
+            }
+        }
+        by_trigger.sort_unstable();
+        for group in by_trigger.chunk_by(|a, b| a.0 == b.0) {
+            let Some(&(trig, _, _)) = group.first() else {
+                continue;
+            };
+            seen.clear();
+            for &(implied, _) in self.bucket(trig as usize) {
+                seen.insert(implied);
+            }
+            for &(_, imp, e_idx) in group {
+                if seen.contains(imp)
+                    && let Some(flag) = keep.get_mut(e_idx)
+                {
+                    *flag = false;
+                }
+            }
+        }
+        keep
     }
 }
 
@@ -250,7 +299,7 @@ fn flush_sparse_fallback(
     }
 }
 
-fn node_to_trail(node: u32) -> kernel::trail::Literal {
+pub(super) fn node_to_trail(node: u32) -> kernel::trail::Literal {
     let col = problem::column::Id::new(node / 2);
     if (node & 1) == 0 {
         kernel::trail::Literal::lower(col, 1)

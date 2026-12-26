@@ -1,9 +1,9 @@
 //! Residual linear-activity propagation and pairwise Farkas checks for branch probing.
 
-use milp_core::{clock, domain, problem, util};
+use milp_core::{clock, domain};
 use milp_exact::integer;
 
-use super::{math, working};
+use super::{math, pacer, working};
 
 /// Read-only view of stamped branch overrides overlaid onto global working domains.
 #[derive(Clone, Copy)]
@@ -153,7 +153,7 @@ pub(super) fn collect_row_implied(
     }
     clock.record(
         clock::CounterFamily::Propagation,
-        u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+        pacer::scan_units(row.terms.len()),
     );
 
     let mut max_step = 0_i128;
@@ -164,117 +164,26 @@ pub(super) fn collect_row_implied(
         let Some(&kind) = boxes.ws.cols.kinds.get(slot as usize) else {
             continue;
         };
-        let is_int = matches!(kind, problem::column::Integrality::Integer);
-        let Some((lo, hi, lo_open, hi_open)) = boxes.cur_box(slot) else {
+        let Some(column) = boxes.cur_box(slot) else {
             continue;
         };
+        let (lo, hi, lo_open, hi_open) = column;
         if !lo_open && !hi_open && lo == hi {
             continue;
         }
-        max_step = max_step.max(term_step(a, (lo, hi, lo_open, hi_open)));
-        let coeff = i128::from(a);
+        max_step = max_step.max(term_step(a, column));
 
-        if let Some(u) = row.upper {
-            if a > 0 && (span.open_least == 0 || (span.open_least == 1 && lo_open)) {
-                let min_rest = if lo_open {
-                    span.least
-                } else {
-                    let Some(d) = coeff
-                        .checked_mul(i128::from(lo))
-                        .and_then(|c| span.least.checked_sub(c))
-                    else {
-                        continue;
-                    };
-                    d
-                };
-                if let Some(rem) = u.checked_sub(min_rest)
-                    && let Some(raw_ub) = if is_int {
-                        util::floor_div_i128(rem, coeff)
-                    } else {
-                        util::ceil_div_i128(rem, coeff)
-                    }
-                    && let Ok(v64) = i64::try_from(raw_ub)
-                    && domain::Bounds::admits(i128::from(v64))
-                    && (hi_open || v64 < hi)
-                {
-                    implied_buf.push((slot, domain::Side::Upper, v64));
-                }
-            } else if a < 0 && (span.open_least == 0 || (span.open_least == 1 && hi_open)) {
-                let min_rest = if hi_open {
-                    span.least
-                } else {
-                    let Some(d) = coeff
-                        .checked_mul(i128::from(hi))
-                        .and_then(|c| span.least.checked_sub(c))
-                    else {
-                        continue;
-                    };
-                    d
-                };
-                if let Some(rem) = u.checked_sub(min_rest)
-                    && let Some(raw_lb) = if is_int {
-                        util::ceil_div_i128(rem, coeff)
-                    } else {
-                        util::floor_div_i128(rem, coeff)
-                    }
-                    && let Ok(v64) = i64::try_from(raw_lb)
-                    && domain::Bounds::admits(i128::from(v64))
-                    && (lo_open || v64 > lo)
-                {
-                    implied_buf.push((slot, domain::Side::Lower, v64));
-                }
-            }
-        }
-
-        if let Some(l) = row.lower {
-            if a > 0 && (span.open_most == 0 || (span.open_most == 1 && hi_open)) {
-                let max_rest = if hi_open {
-                    span.most
-                } else {
-                    let Some(d) = coeff
-                        .checked_mul(i128::from(hi))
-                        .and_then(|c| span.most.checked_sub(c))
-                    else {
-                        continue;
-                    };
-                    d
-                };
-                if let Some(rem) = l.checked_sub(max_rest)
-                    && let Some(raw_lb) = if is_int {
-                        util::ceil_div_i128(rem, coeff)
-                    } else {
-                        util::floor_div_i128(rem, coeff)
-                    }
-                    && let Ok(v64) = i64::try_from(raw_lb)
-                    && domain::Bounds::admits(i128::from(v64))
-                    && (lo_open || v64 > lo)
-                {
-                    implied_buf.push((slot, domain::Side::Lower, v64));
-                }
-            } else if a < 0 && (span.open_most == 0 || (span.open_most == 1 && lo_open)) {
-                let max_rest = if lo_open {
-                    span.most
-                } else {
-                    let Some(d) = coeff
-                        .checked_mul(i128::from(lo))
-                        .and_then(|c| span.most.checked_sub(c))
-                    else {
-                        continue;
-                    };
-                    d
-                };
-                if let Some(rem) = l.checked_sub(max_rest)
-                    && let Some(raw_ub) = if is_int {
-                        util::floor_div_i128(rem, coeff)
-                    } else {
-                        util::ceil_div_i128(rem, coeff)
-                    }
-                    && let Ok(v64) = i64::try_from(raw_ub)
-                    && domain::Bounds::admits(i128::from(v64))
-                    && (hi_open || v64 < hi)
-                {
-                    implied_buf.push((slot, domain::Side::Upper, v64));
-                }
+        for (row_side, rhs) in [
+            (domain::Side::Upper, row.upper),
+            (domain::Side::Lower, row.lower),
+        ] {
+            let Some(rhs) = rhs else {
+                continue;
+            };
+            match math::RowMath::bound_from_side(a, column, kind, row_side, rhs, span) {
+                math::SideBound::Overflow => break,
+                math::SideBound::Nothing => {}
+                math::SideBound::Tighter(side, value) => implied_buf.push((slot, side, value)),
             }
         }
     }

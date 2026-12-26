@@ -202,91 +202,95 @@ fn score_rows(ws: &working::Working, candidates: &[u32], meter: &mut ScanMeter<'
     scores
 }
 
+/// Unfixed-term statistics that decide which binary switches a row's big-M structure.
+#[derive(Default)]
+struct SwitchTally {
+    total_unfixed: usize,
+    has_non_binary: bool,
+    has_wide_span: bool,
+    /// Largest binary coefficient magnitude, its column, and the runner-up magnitude.
+    top_abs: u128,
+    top_slot: u32,
+    second_abs: u128,
+    /// Count and last column of positive unit-span terms.
+    pos_units: (usize, u32),
+    /// Count and last column of negative unit-span terms.
+    neg_units: (usize, u32),
+}
+
+impl SwitchTally {
+    /// Tallies `terms`; `None` when one refers to an eliminated or unknown column.
+    fn over(ws: &working::Working, terms: &[(u32, i64)]) -> Option<Self> {
+        let mut tally = Self::default();
+        for &(slot, coeff) in terms {
+            if coeff == 0 {
+                continue;
+            }
+            let idx = usize::try_from(slot).ok()?;
+            let (&b, &o) = (ws.cols.boxes.get(idx)?, ws.cols.opens.get(idx)?);
+            if o.both_bounded() && b.is_fixed() {
+                continue;
+            }
+            if ws.cols.eliminated.get(idx).copied().unwrap_or(true) {
+                return None;
+            }
+            tally.total_unfixed = tally.total_unfixed.saturating_add(1);
+            if ws.is_binary(slot) {
+                let mag = i128::from(coeff).unsigned_abs();
+                if mag > tally.top_abs {
+                    tally.second_abs = tally.top_abs;
+                    tally.top_abs = mag;
+                    tally.top_slot = slot;
+                } else if mag > tally.second_abs {
+                    tally.second_abs = mag;
+                }
+            } else {
+                tally.has_non_binary = true;
+            }
+            if math::RowMath::is_unit_span_integer(
+                idx,
+                &ws.cols.boxes,
+                &ws.cols.opens,
+                &ws.cols.kinds,
+            ) {
+                let units = if coeff > 0 {
+                    &mut tally.pos_units
+                } else {
+                    &mut tally.neg_units
+                };
+                *units = (units.0.saturating_add(1), slot);
+            } else {
+                tally.has_wide_span = true;
+            }
+        }
+        Some(tally)
+    }
+
+    /// Binary standing alone with its sign against at least two others in an all-unit-span row.
+    fn lone_opposite_sign(&self, ws: &working::Working) -> Option<u32> {
+        if self.has_wide_span {
+            return None;
+        }
+        let lone = |(count, slot): (usize, u32), others: usize| {
+            (count == 1 && others >= 2 && ws.is_binary(slot)).then_some(slot)
+        };
+        lone(self.neg_units, self.pos_units.0).or_else(|| lone(self.pos_units, self.neg_units.0))
+    }
+}
+
 fn detect_row_big_m_switch(
     ws: &working::Working,
     row: &working::WorkingRow,
 ) -> Option<(u32, usize)> {
-    let mut total_unfixed = 0_usize;
-    let mut all_unit_span = true;
-    let mut has_non_binary = false;
-    let mut top1_bin_slot = 0_u32;
-    let mut top1_bin_abs = 0_u128;
-    let mut second_bin_abs = 0_u128;
-    let mut pos_unit_count = 0_usize;
-    let mut pos_unit_slot = 0_u32;
-    let mut neg_unit_count = 0_usize;
-    let mut neg_unit_slot = 0_u32;
-
-    for &(slot, coeff) in &row.terms {
-        if coeff == 0 {
-            continue;
-        }
-        let idx = usize::try_from(slot).ok()?;
-        let (&b, &o) = (ws.cols.boxes.get(idx)?, ws.cols.opens.get(idx)?);
-        if o.both_bounded() && b.is_fixed() {
-            continue;
-        }
-        if ws.cols.eliminated.get(idx).copied().unwrap_or(true) {
-            return None;
-        }
-        total_unfixed = total_unfixed.saturating_add(1);
-        let is_unit = math::RowMath::is_unit_span_integer(
-            idx,
-            &ws.cols.boxes,
-            &ws.cols.opens,
-            &ws.cols.kinds,
-        );
-        if !is_unit {
-            all_unit_span = false;
-        }
-        let is_bin = ws.is_binary(slot);
-        if !is_bin {
-            has_non_binary = true;
-        }
-        let mag = i128::from(coeff).unsigned_abs();
-        if is_bin {
-            if mag > top1_bin_abs {
-                second_bin_abs = top1_bin_abs;
-                top1_bin_abs = mag;
-                top1_bin_slot = slot;
-            } else if mag > second_bin_abs {
-                second_bin_abs = mag;
-            }
-        }
-        if is_unit {
-            if coeff > 0 {
-                pos_unit_count = pos_unit_count.saturating_add(1);
-                pos_unit_slot = slot;
-            } else {
-                neg_unit_count = neg_unit_count.saturating_add(1);
-                neg_unit_slot = slot;
-            }
-        }
-    }
-
-    if total_unfixed < 3 && !(total_unfixed == 2 && has_non_binary) {
+    let tally = SwitchTally::over(ws, &row.terms)?;
+    if tally.total_unfixed < 3 && !(tally.total_unfixed == 2 && tally.has_non_binary) {
         return None;
     }
-
-    let unique_opposite_sign = all_unit_span
-        && ((neg_unit_count == 1 && pos_unit_count >= 2 && ws.is_binary(neg_unit_slot))
-            || (pos_unit_count == 1 && neg_unit_count >= 2 && ws.is_binary(pos_unit_slot)));
-    let cand_slot = if top1_bin_abs > second_bin_abs {
-        top1_bin_slot
-    } else if all_unit_span
-        && neg_unit_count == 1
-        && pos_unit_count >= 2
-        && ws.is_binary(neg_unit_slot)
-    {
-        neg_unit_slot
-    } else if all_unit_span
-        && pos_unit_count == 1
-        && neg_unit_count >= 2
-        && ws.is_binary(pos_unit_slot)
-    {
-        pos_unit_slot
+    let lone = tally.lone_opposite_sign(ws);
+    let cand_slot = if tally.top_abs > tally.second_abs {
+        tally.top_slot
     } else {
-        return None;
+        lone?
     };
 
     let (rest_span, cand_coeff, cand_hits) =
@@ -319,10 +323,10 @@ fn detect_row_big_m_switch(
     }
 
     let active_val = if red_0 { 1_i128 } else { 0_i128 };
-    let is_switch = has_non_binary
-        || unique_opposite_sign
-        || top1_bin_abs >= second_bin_abs.saturating_mul(2)
-        || (all_unit_span
+    let is_switch = tally.has_non_binary
+        || lone.is_some()
+        || tally.top_abs >= tally.second_abs.saturating_mul(2)
+        || (!tally.has_wide_span
             && residual_unit_amo(
                 ws, &row.terms, cand_slot, cand_coeff, active_val, row.lower, row.upper,
             ));
@@ -330,7 +334,7 @@ fn detect_row_big_m_switch(
         return None;
     }
 
-    Some((cand_slot, total_unfixed))
+    Some((cand_slot, tally.total_unfixed))
 }
 
 fn span_without_candidate(

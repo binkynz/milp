@@ -47,6 +47,10 @@ pub(super) fn confirm_contradiction(
     confirmed
 }
 
+/// Working row of original constraint `id`.
+fn original_row(ws: &working::Working, id: problem::constraint::Id) -> Option<usize> {
+    ws.form.orig_row_map.get(id.slot()).copied().flatten()
+}
 fn column_touches_constraint(
     ws: &working::Working,
     constraint: problem::constraint::Id,
@@ -161,6 +165,75 @@ fn single_row_contradicts_column(ws: &working::Working, r_idx: usize, col_idx: u
     matches!((imp_lo, imp_hi), (Some(lo), Some(hi)) if lo > hi)
 }
 
+fn clean_pass(
+    ws: &mut working::Working,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    clean::run(ws, space::Acceptance::Every, None, clock)
+}
+
+fn clique_pass(
+    ws: &mut working::Working,
+    clock: &mut clock::DetClock,
+) -> Result<clique::CliqueAnalysis, record::Contradiction> {
+    clique::run(ws, space::Acceptance::Every, None, clock)
+}
+
+/// Inputs of the passes that need more than the working copy.
+struct Passes<'a> {
+    orig_problem: &'a problem::Problem,
+    big_m_limit: Option<u64>,
+}
+
+impl Passes<'_> {
+    fn indicator(
+        &self,
+        ws: &mut working::Working,
+        clock: &mut clock::DetClock,
+    ) -> Result<bool, record::Contradiction> {
+        indicator::run(
+            ws,
+            self.orig_problem,
+            policy::IndicatorPresolveMode::SixPhase,
+            self.big_m_limit,
+            space::Acceptance::Every,
+            None,
+            clock,
+        )
+    }
+
+    fn solve_blocks(
+        &self,
+        ws: &mut working::Working,
+        blocks: &component::Decomposition,
+        clock: &mut clock::DetClock,
+    ) -> Result<record::ComponentReport, record::Contradiction> {
+        trivial::solve_trivial_components(
+            ws,
+            self.orig_problem,
+            blocks,
+            space::Acceptance::Every,
+            None,
+            clock,
+        )
+    }
+
+    /// Runs one round of the passes, with parallel row merging when `merge` is set, and returns
+    /// whether it changed `ws`.
+    fn round(
+        &self,
+        ws: &mut working::Working,
+        merge: bool,
+        clock: &mut clock::DetClock,
+    ) -> Result<bool, record::Contradiction> {
+        let mut changed = self.indicator(ws, clock)?;
+        changed |= clean_pass(ws, clock)?;
+        changed |= merge && reduce::parallel_rows::merge_parallel_rows(ws, None, clock)?;
+        changed |= clique_pass(ws, clock)?.modified;
+        Ok(changed)
+    }
+}
+
 fn confirm_contradiction_inner(
     ws: &mut working::Working,
     orig_problem: &problem::Problem,
@@ -168,289 +241,20 @@ fn confirm_contradiction_inner(
     big_m_limit: Option<u64>,
     clock: &mut clock::DetClock,
 ) -> bool {
-    match c {
+    let passes = Passes {
+        orig_problem,
+        big_m_limit,
+    };
+    match *c {
         record::Contradiction::Column { column, row } => {
-            let idx = column.slot();
-            if let (Some(b), Some(o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx))
-                && !o.lower_open
-                && !o.upper_open
-                && b.lower() > b.upper()
-            {
-                return true;
-            }
-            let col_touches_witness = row.is_some_and(|w| column_touches_constraint(ws, w, idx));
-            if let Some(w_id) = row
-                && col_touches_witness
-                && let Some(Some(r_idx)) = ws.form.orig_row_map.get(w_id.slot()).copied()
-                && single_row_contradicts_column(ws, r_idx, idx)
-            {
-                return true;
-            }
-            // A conflict on a synthesized or shadow row has no original constraint to name.
-            if row.is_none()
-                && ws.inc.row_inc.get(idx).is_some_and(|inc| {
-                    inc.iter().any(|&r_idx| {
-                        ws.form
-                            .rows
-                            .get(r_idx)
-                            .is_some_and(|rw| rw.orig_id.is_none())
-                            && row_holds_column(ws, r_idx, idx)
-                            && single_row_contradicts_column(ws, r_idx, idx)
-                    })
-                })
-            {
-                return true;
-            }
-            let matches_col =
-                |base_ws: &working::Working, deduced: &record::Contradiction| match deduced {
-                    record::Contradiction::Column {
-                        column: d_col,
-                        row: d_row,
-                    } => match row {
-                        Some(w) => {
-                            *d_row == Some(*w)
-                                && (d_col.slot() == column.slot() || col_touches_witness)
-                        }
-                        None => d_col.slot() == column.slot(),
-                    },
-                    record::Contradiction::Row { row: d_row, .. } => match (row, d_row) {
-                        (Some(w), record::RowRef::Original(d_orig)) => {
-                            w == d_orig && col_touches_witness
-                        }
-                        (None, record::RowRef::Original(d_orig)) => {
-                            base_ws.form.indicators.iter().any(|ind| {
-                                ind.orig_id == Some(*d_orig)
-                                    && ind.literal as usize == column.slot()
-                            })
-                        }
-                        (_, record::RowRef::Synthetic(_)) => false,
-                    },
-                    _ => false,
-                };
-            // Probe isolated passes on cloned workspaces first so an unrelated contradiction
-            // found earlier by another pass cannot preempt confirming the witnessed conflict.
-            {
-                let mut snap = probes::clone_working(ws);
-                if let Err(ref deduced) =
-                    clique::run(&mut snap, space::Acceptance::Every, None, clock)
-                    && matches_col(&snap, deduced)
-                {
-                    return true;
-                }
-            }
-            if probes::has_unfolded_live_row(ws, clock) {
-                // `clean::run` may silently fold fixed columns out of live rows before `clique::run`
-                // extracts binary conflicts; replay folds those rows on a clone so an earlier
-                // unrelated row contradiction inside `clean::run` does not preempt `clique::run`.
-                let mut snap = probes::clone_working(ws);
-                if probes::fold_live_rows(&mut snap, clock)
-                    && let Err(ref deduced) =
-                        clique::run(&mut snap, space::Acceptance::Every, None, clock)
-                    && matches_col(&snap, deduced)
-                {
-                    return true;
-                }
-            }
-            {
-                let mut snap = probes::clone_working(ws);
-                if let Err(ref deduced) =
-                    clean::run(&mut snap, space::Acceptance::Every, None, clock)
-                    && matches_col(&snap, deduced)
-                {
-                    return true;
-                }
-            }
-            {
-                let mut snap = probes::clone_working(ws);
-                match indicator::run(
-                    &mut snap,
-                    orig_problem,
-                    policy::IndicatorPresolveMode::SixPhase,
-                    big_m_limit,
-                    space::Acceptance::Every,
-                    None,
-                    clock,
-                ) {
-                    Err(ref deduced) if matches_col(&snap, deduced) => return true,
-                    Ok(_) => match clique::run(&mut snap, space::Acceptance::Every, None, clock) {
-                        Err(ref deduced) if matches_col(&snap, deduced) => return true,
-                        Ok(_) => {
-                            if probes::has_unfolded_live_row(&snap, clock)
-                                && probes::fold_live_rows(&mut snap, clock)
-                                && let Err(ref deduced) =
-                                    clique::run(&mut snap, space::Acceptance::Every, None, clock)
-                                && matches_col(&snap, deduced)
-                            {
-                                return true;
-                            }
-                        }
-                        Err(_) => {}
-                    },
-                    Err(_) => {}
-                }
-            }
-            for _ in 0..2 {
-                let ind_changed = match indicator::run(
-                    ws,
-                    orig_problem,
-                    policy::IndicatorPresolveMode::SixPhase,
-                    big_m_limit,
-                    space::Acceptance::Every,
-                    None,
-                    clock,
-                ) {
-                    Ok(changed) => changed,
-                    Err(ref deduced) => return matches_col(ws, deduced),
-                };
-                let clean_changed = match clean::run(ws, space::Acceptance::Every, None, clock) {
-                    Ok(changed) => changed,
-                    Err(ref deduced) => return matches_col(ws, deduced),
-                };
-                let clique_analysis = match clique::run(ws, space::Acceptance::Every, None, clock) {
-                    Ok(analysis) => analysis,
-                    Err(ref deduced) => return matches_col(ws, deduced),
-                };
-                if let Some(w_id) = row
-                    && column_touches_constraint(ws, *w_id, idx)
-                    && let Some(Some(r_idx)) = ws.form.orig_row_map.get(w_id.slot()).copied()
-                    && let Some(rw) = ws.form.rows.get(r_idx)
-                    && rw.live
-                    && let Some(span) = math::Span::over(&rw.terms, &ws.cols.boxes, &ws.cols.opens)
-                    && span.is_infeasible(rw.lower, rw.upper)
-                {
-                    return true;
-                }
-                if !(ind_changed || clean_changed || clique_analysis.modified) {
-                    break;
-                }
-            }
-            false
-        }
-        record::Contradiction::Row { row, .. } => {
-            if probes::row_directly_infeasible(ws, *row)
-                || probes::settled_indicator_infeasible(ws, *row)
-            {
-                return true;
-            }
-            let matches_row = |deduced: &record::Contradiction| matches!(deduced, record::Contradiction::Row { row: d_row, .. } if d_row == row);
-            let initial_decomp = component::decompose(ws, clock);
-            let target_only = component::Decomposition {
-                components: initial_decomp
-                    .components
-                    .into_iter()
-                    .filter(|comp| {
-                        comp.rows.iter().any(|&r| ws.row_ref(r) == Some(*row))
-                            || comp.indicators.iter().any(|&i| {
-                                matches!(row, record::RowRef::Original(id)
-                                    if ws.form.indicators.get(i).and_then(|ind| ind.orig_id) == Some(*id))
-                            })
-                            || comp.cardinalities.iter().any(|&k| {
-                                matches!(row, record::RowRef::Original(id)
-                                    if ws.form.cardinalities.get(k).and_then(|cd| cd.orig_id) == Some(*id))
-                            })
-                    })
-                    .collect(),
+            let witness = ColumnWitness {
+                column,
+                row,
+                touches_row: row.is_some_and(|w| column_touches_constraint(ws, w, column.slot())),
             };
-            // Probe isolated passes on cloned workspaces first so an unrelated contradiction
-            // found earlier by another pass cannot preempt confirming the witnessed conflict.
-            {
-                let mut snap = probes::clone_working(ws);
-                if matches!(
-                    clean::run(&mut snap, space::Acceptance::Every, None, clock),
-                    Err(ref deduced) if matches_row(deduced)
-                ) {
-                    return true;
-                }
-            }
-            if probes::probe_fold_and_merge_row(ws, *row, clock) {
-                return true;
-            }
-            {
-                let mut snap = probes::clone_working(ws);
-                match clique::run(&mut snap, space::Acceptance::Every, None, clock) {
-                    Err(ref deduced) if matches_row(deduced) => return true,
-                    Ok(_) if probes::row_directly_infeasible(&snap, *row) => return true,
-                    _ => {}
-                }
-            }
-            if probes::has_unfolded_live_row(ws, clock) {
-                let mut snap = probes::clone_working(ws);
-                if probes::fold_live_rows(&mut snap, clock) {
-                    match clique::run(&mut snap, space::Acceptance::Every, None, clock) {
-                        Err(ref deduced) if matches_row(deduced) => return true,
-                        Ok(_) if probes::row_directly_infeasible(&snap, *row) => return true,
-                        _ => {}
-                    }
-                }
-            }
-            // The block solver names the first row of a block without a point. A block it solved
-            // before retired its rows unlogged; here those rows stay live with no free column.
-            let free_only = probes::without_settled_constraints(ws, &target_only);
-            for blocks in [&target_only, &free_only] {
-                let mut snap = probes::clone_working(ws);
-                if matches!(
-                    trivial::solve_trivial_components(
-                        &mut snap,
-                        orig_problem,
-                        blocks,
-                        space::Acceptance::Every,
-                        None,
-                        clock,
-                    ),
-                    Err(ref deduced) if matches_row(deduced)
-                ) {
-                    return true;
-                }
-            }
-            let max_iters = ws
-                .cols
-                .boxes
-                .len()
-                .saturating_add(ws.form.indicators.len())
-                .saturating_add(4);
-            for _ in 0..max_iters {
-                let ind_changed = match indicator::run(
-                    ws,
-                    orig_problem,
-                    policy::IndicatorPresolveMode::SixPhase,
-                    big_m_limit,
-                    space::Acceptance::Every,
-                    None,
-                    clock,
-                ) {
-                    Ok(changed) => changed,
-                    Err(ref deduced) => return matches_row(deduced),
-                };
-                let clean_changed = match clean::run(ws, space::Acceptance::Every, None, clock) {
-                    Ok(changed) => changed,
-                    Err(ref deduced) => return matches_row(deduced),
-                };
-                let merge_changed =
-                    match reduce::parallel_rows::merge_parallel_rows(ws, None, clock) {
-                        Ok(changed) => changed,
-                        Err(ref deduced) => return matches_row(deduced),
-                    };
-                let clique_analysis = match clique::run(ws, space::Acceptance::Every, None, clock) {
-                    Ok(analysis) => analysis,
-                    Err(ref deduced) => return matches_row(deduced),
-                };
-                if !(ind_changed || clean_changed || merge_changed || clique_analysis.modified) {
-                    break;
-                }
-            }
-            let decomp = component::decompose(ws, clock);
-            matches!(
-                trivial::solve_trivial_components(
-                    ws,
-                    orig_problem,
-                    &decomp,
-                    space::Acceptance::Every,
-                    None,
-                    clock,
-                ),
-                Err(ref deduced) if matches_row(deduced)
-            )
+            witness.confirm(ws, &passes, clock)
         }
+        record::Contradiction::Row { row, .. } => confirm_row(ws, &passes, row, clock),
         record::Contradiction::Cardinality {
             constraint,
             min_sum,
@@ -460,7 +264,7 @@ fn confirm_contradiction_inner(
             .form
             .cardinalities
             .iter()
-            .filter(|card| card.live && card.orig_id == Some(*constraint))
+            .filter(|card| card.live && card.orig_id == Some(constraint))
             .any(|card| {
                 let mut fixed_ones = 0_u32;
                 let mut max_ones = 0_u32;
@@ -474,59 +278,242 @@ fn confirm_contradiction_inner(
                         _ => max_ones = max_ones.saturating_add(1),
                     }
                 }
-                let violated = match card.sense {
-                    problem::constraint::CardinalitySense::AtMost => fixed_ones > card.rhs,
-                    problem::constraint::CardinalitySense::AtLeast => max_ones < card.rhs,
-                    problem::constraint::CardinalitySense::Equal => {
-                        fixed_ones > card.rhs || max_ones < card.rhs
-                    }
-                };
-                violated && fixed_ones == *min_sum && max_ones == *max_sum && card.rhs == *rhs
+                card.is_violated(fixed_ones, max_ones)
+                    && fixed_ones == min_sum
+                    && max_ones == max_sum
+                    && card.rhs == rhs
             }),
         record::Contradiction::ProbeBothInfeasible { column, .. } => {
-            confirm_probe_both_infeasible(ws, *column, clock)
+            confirm_probe_both_infeasible(ws, column, clock)
         }
         record::Contradiction::DisjunctiveCover { row, budget_k, .. } => {
-            // Fixings logged while the group was probed can leave no switch that moves `row`; then
-            // the row fails on its own.
-            if probes::row_directly_infeasible(ws, record::RowRef::Original(*row)) {
-                return true;
-            }
-            let empty_imp = kernel::structure::ImplicationTable::new();
-            if cover::refute::verify_disjunctive_cover(ws, &empty_imp, *row, *budget_k, clock) {
-                return true;
-            }
-            {
-                let mut snap = probes::clone_working(ws);
-                if let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock)
-                    && (!ca.implications.edges().is_empty() || ca.modified)
-                    && cover::refute::verify_disjunctive_cover(
-                        &snap,
-                        &ca.implications,
-                        *row,
-                        *budget_k,
-                        clock,
-                    )
-                {
-                    return true;
-                }
-            }
-            if !probes::has_unfolded_live_row(ws, clock) {
-                return false;
-            }
-            let mut snap = probes::clone_working(ws);
-            if !probes::fold_live_rows(&mut snap, clock) {
-                return false;
-            }
-            let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock) else {
-                return false;
-            };
-            if ca.implications.edges().is_empty() && !ca.modified {
-                return false;
-            }
-            cover::refute::verify_disjunctive_cover(&snap, &ca.implications, *row, *budget_k, clock)
+            confirm_disjunctive_cover(ws, row, budget_k, clock)
         }
     }
+}
+
+/// Witnessed conflict on a column, blamed on `row` when a constraint is known.
+struct ColumnWitness {
+    column: problem::column::Id,
+    row: Option<problem::constraint::Id>,
+    /// Whether `row` holds the column in the replayed state.
+    touches_row: bool,
+}
+
+impl ColumnWitness {
+    fn confirm(
+        &self,
+        ws: &mut working::Working,
+        passes: &Passes<'_>,
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        if self.holds_directly(ws) || self.deduced_by_isolated_pass(ws, passes, clock) {
+            return true;
+        }
+        for _ in 0..2 {
+            match passes.round(ws, false, clock) {
+                Err(deduced) => return self.matches(ws, &deduced),
+                Ok(_) if self.row_infeasible(ws) => return true,
+                Ok(true) => {}
+                Ok(false) => break,
+            }
+        }
+        false
+    }
+
+    /// Whether the column's box is empty, or one row alone empties it.
+    fn holds_directly(&self, ws: &working::Working) -> bool {
+        let idx = self.column.slot();
+        if let (Some(b), Some(o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx))
+            && !o.lower_open
+            && !o.upper_open
+            && b.lower() > b.upper()
+        {
+            return true;
+        }
+        if let Some(w) = self.row {
+            return self.touches_row
+                && original_row(ws, w).is_some_and(|r| single_row_contradicts_column(ws, r, idx));
+        }
+        // A conflict on a synthesized or shadow row has no original constraint to name.
+        ws.inc.row_inc.get(idx).is_some_and(|inc| {
+            inc.iter().any(|&r_idx| {
+                ws.form
+                    .rows
+                    .get(r_idx)
+                    .is_some_and(|rw| rw.orig_id.is_none())
+                    && row_holds_column(ws, r_idx, idx)
+                    && single_row_contradicts_column(ws, r_idx, idx)
+            })
+        })
+    }
+
+    /// Whether the witnessed row still holds the column and its activity misses its sides.
+    fn row_infeasible(&self, ws: &working::Working) -> bool {
+        self.row.is_some_and(|w| {
+            column_touches_constraint(ws, w, self.column.slot())
+                && original_row(ws, w)
+                    .and_then(|r_idx| ws.form.rows.get(r_idx))
+                    .filter(|rw| rw.live)
+                    .is_some_and(|rw| {
+                        math::Span::over(&rw.terms, &ws.cols.boxes, &ws.cols.opens)
+                            .is_some_and(|span| span.is_infeasible(rw.lower, rw.upper))
+                    })
+        })
+    }
+
+    /// Whether `deduced`, found on `ws`, is the witnessed conflict.
+    fn matches(&self, ws: &working::Working, deduced: &record::Contradiction) -> bool {
+        match *deduced {
+            record::Contradiction::Column { column, row } => match self.row {
+                Some(w) => row == Some(w) && (column == self.column || self.touches_row),
+                None => column == self.column,
+            },
+            record::Contradiction::Row {
+                row: record::RowRef::Original(row),
+                ..
+            } => match self.row {
+                Some(w) => w == row && self.touches_row,
+                None => ws.form.indicators.iter().any(|ind| {
+                    ind.orig_id == Some(row) && ind.literal as usize == self.column.slot()
+                }),
+            },
+            _ => false,
+        }
+    }
+
+    /// Probes passes on cloned workspaces, so that an unrelated contradiction found earlier by
+    /// another pass cannot preempt confirming the witnessed conflict.
+    fn deduced_by_isolated_pass(
+        &self,
+        ws: &working::Working,
+        passes: &Passes<'_>,
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        let mut snap = probes::clone_working(ws);
+        if clique_pass(&mut snap, clock).is_err_and(|c| self.matches(&snap, &c)) {
+            return true;
+        }
+        // `clean::run` may silently fold fixed columns out of live rows before `clique::run`
+        // extracts binary conflicts; replay folds those rows on a clone so an earlier
+        // unrelated row contradiction inside `clean::run` does not preempt `clique::run`.
+        if let Some(mut snap) = probes::folded_clone(ws, clock)
+            && clique_pass(&mut snap, clock).is_err_and(|c| self.matches(&snap, &c))
+        {
+            return true;
+        }
+        let mut snap = probes::clone_working(ws);
+        if clean_pass(&mut snap, clock).is_err_and(|c| self.matches(&snap, &c)) {
+            return true;
+        }
+        let mut snap = probes::clone_working(ws);
+        if let Err(c) = passes.indicator(&mut snap, clock) {
+            return self.matches(&snap, &c);
+        }
+        if let Err(c) = clique_pass(&mut snap, clock) {
+            return self.matches(&snap, &c);
+        }
+        probes::has_unfolded_live_row(&snap, clock)
+            && probes::fold_live_rows(&mut snap, clock)
+            && clique_pass(&mut snap, clock).is_err_and(|c| self.matches(&snap, &c))
+    }
+}
+
+fn names_row(c: &record::Contradiction, row: record::RowRef) -> bool {
+    matches!(c, record::Contradiction::Row { row: named, .. } if *named == row)
+}
+
+/// Blocks of `ws` holding a constraint named `row`.
+fn blocks_with_row(
+    ws: &working::Working,
+    row: record::RowRef,
+    clock: &mut clock::DetClock,
+) -> component::Decomposition {
+    let named = |orig_id: Option<problem::constraint::Id>| {
+        orig_id.map(record::RowRef::Original) == Some(row)
+    };
+    let mut blocks = component::decompose(ws, clock);
+    blocks.components.retain(|comp| {
+        comp.rows.iter().any(|&r| ws.row_ref(r) == Some(row))
+            || comp.indicators.iter().any(|&i| {
+                ws.form
+                    .indicators
+                    .get(i)
+                    .is_some_and(|ind| named(ind.orig_id))
+            })
+            || comp.cardinalities.iter().any(|&k| {
+                ws.form
+                    .cardinalities
+                    .get(k)
+                    .is_some_and(|card| named(card.orig_id))
+            })
+    });
+    blocks
+}
+
+fn confirm_row(
+    ws: &mut working::Working,
+    passes: &Passes<'_>,
+    row: record::RowRef,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let matches = |deduced: &record::Contradiction| names_row(deduced, row);
+    if probes::row_directly_infeasible(ws, row)
+        || probes::settled_indicator_infeasible(ws, row)
+        || row_deduced_by_isolated_pass(ws, passes, row, clock)
+    {
+        return true;
+    }
+    let max_iters = ws
+        .cols
+        .boxes
+        .len()
+        .saturating_add(ws.form.indicators.len())
+        .saturating_add(4);
+    for _ in 0..max_iters {
+        match passes.round(ws, true, clock) {
+            Err(deduced) => return matches(&deduced),
+            Ok(true) => {}
+            Ok(false) => break,
+        }
+    }
+    let blocks = component::decompose(ws, clock);
+    passes
+        .solve_blocks(ws, &blocks, clock)
+        .is_err_and(|deduced| matches(&deduced))
+}
+
+/// Probes passes on cloned workspaces, so that an unrelated contradiction found earlier by
+/// another pass cannot preempt confirming the conflict on `row`.
+fn row_deduced_by_isolated_pass(
+    ws: &working::Working,
+    passes: &Passes<'_>,
+    row: record::RowRef,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let matches = |deduced: &record::Contradiction| names_row(deduced, row);
+    let clique_refutes = |mut snap: working::Working, clock: &mut clock::DetClock| match clique_pass(
+        &mut snap, clock,
+    ) {
+        Err(deduced) => matches(&deduced),
+        Ok(_) => probes::row_directly_infeasible(&snap, row),
+    };
+    let target_only = blocks_with_row(ws, row, clock);
+    if clean_pass(&mut probes::clone_working(ws), clock).is_err_and(|c| matches(&c))
+        || probes::probe_fold_and_merge_row(ws, row, clock)
+        || clique_refutes(probes::clone_working(ws), clock)
+        || probes::folded_clone(ws, clock).is_some_and(|snap| clique_refutes(snap, clock))
+    {
+        return true;
+    }
+    // The block solver names the first row of a block without a point. A block it solved
+    // before retired its rows unlogged; here those rows stay live with no free column.
+    let free_only = probes::without_settled_constraints(ws, &target_only);
+    [target_only, free_only].iter().any(|blocks| {
+        passes
+            .solve_blocks(&mut probes::clone_working(ws), blocks, clock)
+            .is_err_and(|c| matches(&c))
+    })
 }
 
 fn branch_refuted(
@@ -584,6 +571,27 @@ fn binary_slot(ws: &working::Working, column: problem::column::Id) -> Option<u32
     (integer && binary).then_some(slot)
 }
 
+/// Whether `refutes` accepts `ws` with the implications a clique pass extracts from it, either
+/// as is or with fixed columns folded out of its rows.
+fn refuted_by_extraction(
+    ws: &working::Working,
+    clock: &mut clock::DetClock,
+    refutes: impl Fn(
+        &working::Working,
+        &kernel::structure::ImplicationTable,
+        &mut clock::DetClock,
+    ) -> bool,
+) -> bool {
+    let extract_and_refute = |mut snap: working::Working, clock: &mut clock::DetClock| {
+        clique_pass(&mut snap, clock).is_ok_and(|ca| {
+            (!ca.implications.edges().is_empty() || ca.modified)
+                && refutes(&snap, &ca.implications, clock)
+        })
+    };
+    extract_and_refute(probes::clone_working(ws), clock)
+        || probes::folded_clone(ws, clock).is_some_and(|snap| extract_and_refute(snap, clock))
+}
+
 fn confirm_probe_both_infeasible(
     ws: &working::Working,
     column: problem::column::Id,
@@ -595,29 +603,28 @@ fn confirm_probe_both_infeasible(
     {
         return true;
     }
-    {
-        let mut snap = probes::clone_working(ws);
-        if let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock)
-            && (!ca.implications.edges().is_empty() || ca.modified)
-            && both_branches_refuted(&snap, &ca.implications, column, clock)
-        {
-            return true;
-        }
+    refuted_by_extraction(ws, clock, |snap, implications, clock| {
+        both_branches_refuted(snap, implications, column, clock)
+    })
+}
+
+/// Confirms the covering conflict on `row` under switch budget `budget_k`.
+fn confirm_disjunctive_cover(
+    ws: &working::Working,
+    row: problem::constraint::Id,
+    budget_k: u32,
+    clock: &mut clock::DetClock,
+) -> bool {
+    // Fixings logged while the group was probed can leave no switch that moves `row`; then
+    // the row fails on its own.
+    if probes::row_directly_infeasible(ws, record::RowRef::Original(row)) {
+        return true;
     }
-    if !probes::has_unfolded_live_row(ws, clock) {
-        return false;
-    }
-    let mut snap = probes::clone_working(ws);
-    if !probes::fold_live_rows(&mut snap, clock) {
-        return false;
-    }
-    let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock) else {
-        return false;
-    };
-    if ca.implications.edges().is_empty() && !ca.modified {
-        return false;
-    }
-    both_branches_refuted(&snap, &ca.implications, column, clock)
+    let empty_imp = kernel::structure::ImplicationTable::new();
+    cover::refute::verify_disjunctive_cover(ws, &empty_imp, row, budget_k, clock)
+        || refuted_by_extraction(ws, clock, |snap, implications, clock| {
+            cover::refute::verify_disjunctive_cover(snap, implications, row, budget_k, clock)
+        })
 }
 
 pub(super) fn is_same_contradiction_column(

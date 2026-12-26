@@ -4,7 +4,7 @@ use std::{cmp, collections::BTreeSet};
 
 use milp_core::{clock, domain, problem, space, util};
 
-use crate::{record, working};
+use crate::{pacer, record, working};
 
 /// Merges identical/parallel unfixed integer or continuous columns (same integrality)
 /// with compatible zero-based domains `[0, u]` and identical objective profiles across all levels.
@@ -14,31 +14,56 @@ pub(crate) fn merge_parallel_cols(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    if matches!(acceptance, space::Acceptance::Refusing)
-        || clock::CancelToken::any_cancelled(cancel)
-        || clock.is_frame_expired()
-    {
+    if matches!(acceptance, space::Acceptance::Refusing) || pacer::interrupted(cancel, clock) {
         return Ok(false);
     }
 
     let n = ws.cols.boxes.len();
-    // Eligible columns by profile fingerprint: only columns sharing one are compared in full.
-    let mut eligible: Vec<(u64, u32)> = Vec::new();
-    let transpose_wu = u64::try_from(
-        ws.total_live_nnz()
-            .saturating_add(ws.form.rows.len())
-            .div_ceil(8)
-            .max(1),
-    )
-    .unwrap_or(1);
-    clock.record(clock::CounterFamily::Detection, transpose_wu);
-    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+    let transposed = ws.total_live_nnz().saturating_add(ws.form.rows.len());
+    clock.record(
+        clock::CounterFamily::Detection,
+        pacer::scan_units(transposed),
+    );
+    if pacer::interrupted(cancel, clock) {
         return Ok(false);
     }
     let live_by_col = live_row_coefficients_by_column(ws, n);
 
-    for idx in 0..n {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+    let eligible = eligible_columns(ws, &live_by_col, cancel, clock);
+    let sig_groups = parallel_groups(ws, &live_by_col, eligible);
+
+    let mut absorbed_slots = Vec::new();
+    let mut invalidated_probe_cols = BTreeSet::new();
+    for cols in sig_groups {
+        if let Some((&rep, others)) = cols.split_first() {
+            let absorbed = merge_group(ws, rep, others);
+            if !absorbed.is_empty() {
+                invalidated_probe_cols.insert(rep);
+                invalidated_probe_cols.extend(&absorbed);
+                absorbed_slots.extend(absorbed);
+            }
+        }
+    }
+    if absorbed_slots.is_empty() {
+        return Ok(false);
+    }
+    // Absorbed columns leave the linear rows in one batch; each `rep` now represents its sum.
+    ws.remove_columns_from_rows(&absorbed_slots);
+    drop_stale_probes(ws, &invalidated_probe_cols);
+    Ok(true)
+}
+
+/// Lists mergeable columns with their profile fingerprint; only columns sharing one are compared
+/// in full.
+fn eligible_columns(
+    ws: &working::Working,
+    live_by_col: &LiveColumns,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Vec<(u64, u32)> {
+    let mut eligible = Vec::new();
+    for idx in 0..ws.cols.boxes.len() {
+        if pacer::interrupted(cancel, clock) {
             break;
         }
         if idx.is_multiple_of(8) {
@@ -81,103 +106,78 @@ pub(crate) fn merge_parallel_cols(
         );
         eligible.push((fingerprint(is_int, entries), slot));
     }
-    let sig_groups = parallel_groups(ws, &live_by_col, eligible);
+    eligible
+}
 
-    let mut progress = false;
-    let mut invalidated_probe_cols = BTreeSet::new();
-    let mut absorbed_slots = Vec::new();
-    for cols in sig_groups {
-        let Some(&rep) = cols.first() else {
+/// Widens `rep` to the sum of itself and each parallel column of `others` while the box stays
+/// admissible, and returns the columns it absorbed.
+fn merge_group(ws: &mut working::Working, rep: u32, others: &[u32]) -> Vec<u32> {
+    let Some(&rep_box) = ws.cols.boxes.get(rep as usize) else {
+        return Vec::new();
+    };
+    let mut combined = rep_box;
+    let mut merges = Vec::new();
+    for &absorbed in others {
+        let Some(&other_box) = ws.cols.boxes.get(absorbed as usize) else {
             continue;
         };
-        let Some(&rep_box) = ws.cols.boxes.get(rep as usize) else {
-            continue;
+        let (Some(lower), Some(upper)) = (
+            combined.lower().checked_add(other_box.lower()),
+            combined.upper().checked_add(other_box.upper()),
+        ) else {
+            break;
         };
-        let mut combined_lo = i128::from(rep_box.lower());
-        let mut combined_hi = i128::from(rep_box.upper());
-        let mut absorbed_list = Vec::new();
-        for &other in cols.iter().skip(1) {
-            let Some(&other_box) = ws.cols.boxes.get(other as usize) else {
-                continue;
-            };
-            let other_lo = other_box.lower();
-            let other_hi = other_box.upper();
-            let (Some(next_lo), Some(next_hi)) = (
-                combined_lo.checked_add(i128::from(other_lo)),
-                combined_hi.checked_add(i128::from(other_hi)),
-            ) else {
-                break;
-            };
-            if !domain::Bounds::admits(next_lo) || !domain::Bounds::admits(next_hi) {
-                break;
-            }
-            let Ok(step_rep_lo) = i64::try_from(combined_lo) else {
-                break;
-            };
-            combined_lo = next_lo;
-            combined_hi = next_hi;
-            absorbed_list.push((other, other_lo, other_hi, step_rep_lo));
-        }
-        if absorbed_list.is_empty() {
-            continue;
-        }
-        let (Ok(rep_lo64), Ok(rep_hi64)) = (i64::try_from(combined_lo), i64::try_from(combined_hi))
-        else {
-            continue;
+        let Ok(next) = domain::Bounds::new(lower, upper) else {
+            break;
         };
-        let Ok(new_rep_box) = domain::Bounds::new(rep_lo64, rep_hi64) else {
-            continue;
-        };
-        if let Some(b) = ws.cols.boxes.get_mut(rep as usize) {
-            *b = new_rep_box;
-        }
-        ws.dirty.binary_dirty = true;
-
-        for (absorbed, absorbed_lower, absorbed_upper, rep_lower) in absorbed_list {
-            // Collect absorbed columns to strip from linear rows in one batch (`rep` represents sum).
-            absorbed_slots.push(absorbed);
-            for obj in &mut ws.form.objectives {
-                obj.terms.remove(&absorbed);
-            }
-            if let Some(elim) = ws.cols.eliminated.get_mut(absorbed as usize) {
-                *elim = true;
-                ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
-            }
-            let merge = working::ParallelMerge {
-                absorbed,
-                rep,
-                absorbed_lower,
-                absorbed_upper,
-                rep_lower,
-            };
-            ws.xform.push_merge(merge);
-            invalidated_probe_cols.insert(rep);
-            invalidated_probe_cols.insert(absorbed);
-            ws.log.records.push(record::Record::ColumnsMerged {
-                into: problem::column::Id::new(rep),
-                absorbed: problem::column::Id::new(absorbed),
-            });
-            progress = true;
-        }
-        ws.mark_col_rows_dirty(rep);
-    }
-    if !absorbed_slots.is_empty() {
-        ws.remove_columns_from_rows(&absorbed_slots);
-    }
-    if !invalidated_probe_cols.is_empty() && !ws.log.probe_observations.is_empty() {
-        ws.log
-            .probe_observations
-            .retain(|obs| !invalidated_probe_cols.contains(&obs.column));
-        for obs in &mut ws.log.probe_observations {
-            obs.implied
-                .retain(|&(col, _, _)| !invalidated_probe_cols.contains(&col));
-        }
-        ws.log.probe_observations.retain(|obs| {
-            !obs.implied.is_empty() || !matches!(obs.verdict, record::ProbeVerdict::Feasible)
+        merges.push(working::ParallelMerge {
+            absorbed,
+            rep,
+            absorbed_lower: other_box.lower(),
+            absorbed_upper: other_box.upper(),
+            rep_lower: combined.lower(),
         });
+        combined = next;
     }
+    if merges.is_empty() {
+        return Vec::new();
+    }
+    if let Some(b) = ws.cols.boxes.get_mut(rep as usize) {
+        *b = combined;
+    }
+    ws.dirty.binary_dirty = true;
 
-    Ok(progress)
+    let mut absorbed_cols = Vec::with_capacity(merges.len());
+    for merge in merges {
+        let absorbed = merge.absorbed;
+        for obj in &mut ws.form.objectives {
+            obj.terms.remove(&absorbed);
+        }
+        if let Some(elim) = ws.cols.eliminated.get_mut(absorbed as usize) {
+            *elim = true;
+            ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
+        }
+        ws.xform.push_merge(merge);
+        ws.log.records.push(record::Record::ColumnsMerged {
+            into: problem::column::Id::new(rep),
+            absorbed: problem::column::Id::new(absorbed),
+        });
+        absorbed_cols.push(absorbed);
+    }
+    ws.mark_col_rows_dirty(rep);
+    absorbed_cols
+}
+
+/// Forgets probe observations about columns whose meaning a merge changed.
+fn drop_stale_probes(ws: &mut working::Working, stale: &BTreeSet<u32>) {
+    let observations = &mut ws.log.probe_observations;
+    observations.retain(|obs| !stale.contains(&obs.column));
+    for obs in observations.iter_mut() {
+        obs.implied.retain(|&(col, _, _)| !stale.contains(&col));
+    }
+    observations.retain(|obs| {
+        !obs.implied.is_empty() || !matches!(obs.verdict, record::ProbeVerdict::Feasible)
+    });
 }
 
 /// Mixes a column's integrality and live row entries into one word.

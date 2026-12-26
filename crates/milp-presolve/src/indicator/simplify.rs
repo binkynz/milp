@@ -2,7 +2,7 @@
 
 use milp_core::{clock, problem, space, util};
 
-use super::super::{math, record, working};
+use super::super::{math, pacer, record, working};
 use super::retire;
 
 pub(super) fn normalize_indicator_payloads(
@@ -13,7 +13,7 @@ pub(super) fn normalize_indicator_payloads(
     let mut progress = false;
 
     for i_idx in 0..ws.form.indicators.len() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        if pacer::interrupted(cancel, clock) {
             return Ok(progress);
         }
         let Some(ind_snap) = ws.form.indicators.get(i_idx) else {
@@ -35,126 +35,167 @@ pub(super) fn normalize_indicator_payloads(
         }
 
         if super::fold_indicator_payload_in_place(ws, i_idx) == working::BoundUpdate::Updated {
-            if let Some(id) = orig_id {
-                ws.log
-                    .records
-                    .push(record::Record::IndicatorReduced { constraint: id });
-            }
-            ws.log.counts.special.indicators_reduced =
-                ws.log.counts.special.indicators_reduced.saturating_add(1);
+            ws.note_indicator_reduced(orig_id, working::RecordLog::Emit);
             progress = true;
         }
-
-        // Exact GCD scaling & conditional unit-span coefficient tightening inside payload row.
-        let Some(ind_now) = ws.form.indicators.get(i_idx).cloned() else {
-            continue;
-        };
-        let scale = math::RowMath::scale_row(
-            &ind_now.terms,
-            ind_now.lower,
-            ind_now.upper,
-            &ws.cols.boxes,
-            &ws.cols.opens,
-            &ws.cols.kinds,
-        );
-        if let math::ScaleResult::Scaled {
-            terms,
-            lower,
-            upper,
-            gcd,
-        } = scale
-            && let Some(ind_mut) = ws.form.indicators.get_mut(i_idx)
-        {
-            ind_mut.lower = lower;
-            ind_mut.upper = upper;
-            ws.replace_indicator_terms(i_idx, terms);
-            if let Some(id) = ind_now.orig_id {
-                ws.log
-                    .records
-                    .push(record::Record::RowScaled { row: id, gcd });
-            }
-            ws.log.counts.special.indicators_reduced =
-                ws.log.counts.special.indicators_reduced.saturating_add(1);
-            progress = true;
-        }
-
-        // Conditional coefficient tightening inside the payload when `If` / `Iff` one-sided:
-        // Safe for `If`: points with `lit != active_on` ignore payload entirely, while points with
-        // `lit == active_on` must satisfy the payload over the active box!
-        let Some(ind_now) = ws.form.indicators.get(i_idx).cloned() else {
-            continue;
-        };
-        if matches!(ind_now.mode, problem::constraint::IndicatorMode::If)
-            && let Some(mut span) = math::Span::over(&ind_now.terms, &ws.cols.boxes, &ws.cols.opens)
-        {
-            let mut cur_lo = ind_now.lower;
-            let mut cur_hi = ind_now.upper;
-            let mut updated_terms = ind_now.terms;
-            let mut coeff_changed = false;
-
-            for pos in 0..updated_terms.len() {
-                let Some(&(slot, a)) = updated_terms.get(pos) else {
-                    continue;
-                };
-                if !math::RowMath::is_unit_span_integer(
-                    slot as usize,
-                    &ws.cols.boxes,
-                    &ws.cols.opens,
-                    &ws.cols.kinds,
-                ) {
-                    continue;
-                }
-                let (Some(&bounds), Some(&open)) = (
-                    ws.cols.boxes.get(slot as usize),
-                    ws.cols.opens.get(slot as usize),
-                ) else {
-                    continue;
-                };
-                if let Some(step) = math::RowMath::try_step_unit_span_tighten(
-                    (cur_lo, cur_hi),
-                    span,
-                    bounds.lower(),
-                    a,
-                ) {
-                    if let Some(entry) = updated_terms.get_mut(pos) {
-                        entry.1 = step.new_coeff;
-                    }
-                    cur_lo = step.next_lower;
-                    cur_hi = step.next_upper;
-                    if !span.adjust_term_coeff(a, step.new_coeff, bounds, open) {
-                        if let Some(next_span) =
-                            math::Span::over(&updated_terms, &ws.cols.boxes, &ws.cols.opens)
-                        {
-                            span = next_span;
-                        } else {
-                            break;
-                        }
-                    }
-                    coeff_changed = true;
-                    ws.log.counts.coeffs_tightened =
-                        ws.log.counts.coeffs_tightened.saturating_add(1);
-                    if let Some(id) = ind_now.orig_id {
-                        ws.log.records.push(record::Record::CoefficientTightened {
-                            row: id,
-                            column: problem::column::Id::new(slot),
-                            coeff: step.new_coeff,
-                        });
-                    }
-                }
-            }
-            if coeff_changed {
-                updated_terms.retain(|&(_, c)| c != 0);
-                if let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
-                    ind_mut.lower = cur_lo;
-                    ind_mut.upper = cur_hi;
-                    ws.replace_indicator_terms(i_idx, updated_terms);
-                    progress = true;
-                }
-            }
-        }
+        progress |= scale_payload(ws, i_idx);
+        progress |= tighten_payload_coefficients(ws, i_idx);
     }
 
     Ok(progress)
+}
+
+/// Divides an indicator payload by its GCD, returning whether it changed.
+fn scale_payload(ws: &mut working::Working, i_idx: usize) -> bool {
+    let Some(ind) = ws.form.indicators.get(i_idx) else {
+        return false;
+    };
+    let orig_id = ind.orig_id;
+    let math::ScaleResult::Scaled {
+        terms,
+        lower,
+        upper,
+        gcd,
+    } = math::RowMath::scale_row(
+        &ind.terms,
+        ind.lower,
+        ind.upper,
+        &ws.cols.boxes,
+        &ws.cols.opens,
+        &ws.cols.kinds,
+    )
+    else {
+        return false;
+    };
+    if let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
+        ind_mut.lower = lower;
+        ind_mut.upper = upper;
+    }
+    ws.replace_indicator_terms(i_idx, terms);
+    if let Some(id) = orig_id {
+        ws.log
+            .records
+            .push(record::Record::RowScaled { row: id, gcd });
+    }
+    ws.log.counts.special.indicators_reduced =
+        ws.log.counts.special.indicators_reduced.saturating_add(1);
+    true
+}
+
+/// Tightens unit-span coefficients inside a one-sided `If` payload, returning whether any changed.
+///
+/// Safe for `If`: points with `lit != active_on` ignore payload entirely, while points with
+/// `lit == active_on` must satisfy the payload over the active box!
+fn tighten_payload_coefficients(ws: &mut working::Working, i_idx: usize) -> bool {
+    let Some(ind) = ws.form.indicators.get(i_idx) else {
+        return false;
+    };
+    if !matches!(ind.mode, problem::constraint::IndicatorMode::If) {
+        return false;
+    }
+    let Some(mut span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens) else {
+        return false;
+    };
+    let orig_id = ind.orig_id;
+    let mut sides = (ind.lower, ind.upper);
+    let mut updated_terms = ind.terms.clone();
+    let mut coeff_changed = false;
+    for pos in 0..updated_terms.len() {
+        let Some(&(slot, a)) = updated_terms.get(pos) else {
+            continue;
+        };
+        if !math::RowMath::is_unit_span_integer(
+            slot as usize,
+            &ws.cols.boxes,
+            &ws.cols.opens,
+            &ws.cols.kinds,
+        ) {
+            continue;
+        }
+        let (Some(&bounds), Some(&open)) = (
+            ws.cols.boxes.get(slot as usize),
+            ws.cols.opens.get(slot as usize),
+        ) else {
+            continue;
+        };
+        let Some(step) = math::RowMath::try_step_unit_span_tighten(sides, span, bounds.lower(), a)
+        else {
+            continue;
+        };
+        if let Some(entry) = updated_terms.get_mut(pos) {
+            entry.1 = step.new_coeff;
+        }
+        sides = (step.next_lower, step.next_upper);
+        if !span.adjust_term_coeff(a, step.new_coeff, bounds, open) {
+            if let Some(next_span) =
+                math::Span::over(&updated_terms, &ws.cols.boxes, &ws.cols.opens)
+            {
+                span = next_span;
+            } else {
+                break;
+            }
+        }
+        coeff_changed = true;
+        ws.log.counts.coeffs_tightened = ws.log.counts.coeffs_tightened.saturating_add(1);
+        if let Some(id) = orig_id {
+            ws.log.records.push(record::Record::CoefficientTightened {
+                row: id,
+                column: problem::column::Id::new(slot),
+                coeff: step.new_coeff,
+            });
+        }
+    }
+    if !coeff_changed {
+        return false;
+    }
+    updated_terms.retain(|&(_, c)| c != 0);
+    if let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
+        (ind_mut.lower, ind_mut.upper) = sides;
+    }
+    ws.replace_indicator_terms(i_idx, updated_terms);
+    true
+}
+
+/// Retires an indicator whose payload is decided, first fixing its literal to `fixing`.
+fn retire_decided(
+    ws: &mut working::Working,
+    i_idx: usize,
+    ind: &working::WorkingIndicator,
+    fixing: Option<i64>,
+) -> Result<(), record::Contradiction> {
+    if let Some(value) = fixing {
+        let kind = record::Fixing::IndicatorOrCardinality;
+        ws.try_fix(ind.literal, value, kind, ind.orig_id)?;
+    }
+    retire::retire_indicator_and_shadow(ws, i_idx);
+    Ok(())
+}
+
+/// Weakens `Iff` to `If` when the objective pushes the literal toward `active_on` and no other
+/// lock opposes that direction, returning whether it did.
+fn weaken_iff(ws: &mut working::Working, i_idx: usize) -> bool {
+    let Some(ind) = ws.form.indicators.get(i_idx) else {
+        return false;
+    };
+    if !retire::can_weaken_iff_to_if_preconditions(ws, ind) {
+        return false;
+    }
+    let orig_id = ind.orig_id;
+    let locks = ws.lock_counts(ind.literal);
+    let push_off_safe = match ind.active_on {
+        problem::constraint::ActiveOn::One => locks.up <= 1,
+        problem::constraint::ActiveOn::Zero => locks.down <= 1,
+    };
+    // Mutable access alone moves the revision rule gates compare.
+    if !push_off_safe {
+        return false;
+    }
+    let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) else {
+        return false;
+    };
+    ind_mut.mode = problem::constraint::IndicatorMode::If;
+    ws.note_indicator_reduced(orig_id, working::RecordLog::Emit);
+    true
 }
 
 pub(super) fn simplify_spans_and_dual_locks(
@@ -166,7 +207,7 @@ pub(super) fn simplify_spans_and_dual_locks(
     let mut progress = false;
 
     for i_idx in 0..ws.form.indicators.len() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        if pacer::interrupted(cancel, clock) {
             return Ok(progress);
         }
         let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {
@@ -190,47 +231,19 @@ pub(super) fn simplify_spans_and_dual_locks(
         clock.record_scan(ind.terms.len().max(1));
 
         if span.always_satisfied(ind.lower, ind.upper) {
-            if ind.mode.includes_only_if() {
-                // Payload always holds and `payload => lit == active_on` -> fix `lit = active_on`!
-                let val = ind.active_on.value();
-                match ws.fix_column(
-                    ind.literal,
-                    val,
-                    record::Fixing::IndicatorOrCardinality,
-                    ind.orig_id,
-                ) {
-                    working::BoundUpdate::Infeasible => {
-                        return Err(
-                            ws.take_conflict(problem::column::Id::new(ind.literal), ind.orig_id)
-                        );
-                    }
-                    working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
-                }
-            }
-            retire::retire_indicator_and_shadow(ws, i_idx);
+            // Payload always holds and `payload => lit == active_on` -> fix `lit = active_on`!
+            let fixing = ind.mode.includes_only_if().then(|| ind.active_on.value());
+            retire_decided(ws, i_idx, &ind, fixing)?;
             progress = true;
             continue;
         }
-
         if span.is_infeasible(ind.lower, ind.upper) {
-            if ind.mode.includes_if() {
-                // Payload impossible under current bounds -> trigger MUST stay off!
-                let off_val = ind.active_on.other().value();
-                match ws.fix_column(
-                    ind.literal,
-                    off_val,
-                    record::Fixing::IndicatorOrCardinality,
-                    ind.orig_id,
-                ) {
-                    working::BoundUpdate::Infeasible => {
-                        return Err(
-                            ws.take_conflict(problem::column::Id::new(ind.literal), ind.orig_id)
-                        );
-                    }
-                    working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
-                }
-            }
-            retire::retire_indicator_and_shadow(ws, i_idx);
+            // Payload impossible under current bounds -> trigger MUST stay off!
+            let fixing = ind
+                .mode
+                .includes_if()
+                .then(|| ind.active_on.other().value());
+            retire_decided(ws, i_idx, &ind, fixing)?;
             progress = true;
             continue;
         }
@@ -238,13 +251,7 @@ pub(super) fn simplify_spans_and_dual_locks(
         // Fold any payload terms fixed earlier in this sweep, then check `Iff` compression
         // before dropping a non-binding side or weakening `Iff -> If`, matching replay order.
         if super::fold_indicator_payload_in_place(ws, i_idx) == working::BoundUpdate::Updated {
-            if let Some(id) = ind.orig_id {
-                ws.log
-                    .records
-                    .push(record::Record::IndicatorReduced { constraint: id });
-            }
-            ws.log.counts.special.indicators_reduced =
-                ws.log.counts.special.indicators_reduced.saturating_add(1);
+            ws.note_indicator_reduced(ind.orig_id, working::RecordLog::Emit);
             progress = true;
         }
         if super::try_compress_iff_equivalence(ws, i_idx, working::RecordLog::Emit) {
@@ -259,29 +266,7 @@ pub(super) fn simplify_spans_and_dual_locks(
 
         // Dual-lock sense simplification for `Iff` -> `If` when objective pushes `literal` toward
         // `active_on` and zero locks oppose moving in that direction!
-        if !matches!(acceptance, space::Acceptance::Refusing)
-            && let Some(ind_now) = ws.form.indicators.get(i_idx)
-            && retire::can_weaken_iff_to_if_preconditions(ws, ind_now)
-        {
-            let orig_id = ind_now.orig_id;
-            let lit_slot = ind_now.literal;
-            let locks = ws.lock_counts(lit_slot);
-            let push_off_safe = match ind_now.active_on {
-                problem::constraint::ActiveOn::One => locks.up <= 1,
-                problem::constraint::ActiveOn::Zero => locks.down <= 1,
-            };
-            if push_off_safe && let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
-                ind_mut.mode = problem::constraint::IndicatorMode::If;
-                ws.log.counts.special.indicators_reduced =
-                    ws.log.counts.special.indicators_reduced.saturating_add(1);
-                if let Some(id) = orig_id {
-                    ws.log
-                        .records
-                        .push(record::Record::IndicatorReduced { constraint: id });
-                }
-                progress = true;
-            }
-        }
+        progress |= !matches!(acceptance, space::Acceptance::Refusing) && weaken_iff(ws, i_idx);
     }
 
     Ok(progress)

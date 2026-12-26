@@ -143,6 +143,18 @@ pub(super) fn fold_live_rows(ws: &mut working::Working, clock: &mut clock::DetCl
     folded
 }
 
+/// Clone of `ws` with fixed columns folded out of its live rows, when any row holds one.
+pub(super) fn folded_clone(
+    ws: &working::Working,
+    clock: &mut clock::DetClock,
+) -> Option<working::Working> {
+    if !has_unfolded_live_row(ws, clock) {
+        return None;
+    }
+    let mut snap = clone_working(ws);
+    fold_live_rows(&mut snap, clock).then_some(snap)
+}
+
 pub(super) fn probe_fold_and_merge_row(
     ws: &working::Working,
     row: record::RowRef,

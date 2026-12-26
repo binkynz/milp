@@ -231,7 +231,7 @@ pub(super) fn compute_cover_margins_cached(
         };
         let (eff_lo, eff_hi, _, _) =
             effective_col_box(b, o, super::sorted_bounds_get(ctx.overrides, col));
-        let Some(global_extreme) = margins::term_bound(a, (eff_lo, eff_hi), goal) else {
+        let Some(term) = margins::SwitchedTerm::new(a, (eff_lo, eff_hi), goal) else {
             return (None, ops);
         };
 
@@ -244,68 +244,20 @@ pub(super) fn compute_cover_margins_cached(
                 continue;
             };
             ops = ops.saturating_add(1);
-            let off_b = eff
-                .off_bounds
-                .map(|(lo, hi)| (lo.max(eff_lo), hi.min(eff_hi)))
-                .unwrap_or((eff_lo, eff_hi));
-            let on_b = eff
-                .on_bounds
-                .map(|(lo, hi)| (lo.max(eff_lo), hi.min(eff_hi)))
-                .unwrap_or((eff_lo, eff_hi));
-            let (Some(off_val), Some(on_val)) = (
-                margins::term_bound(a, off_b, goal),
-                margins::term_bound(a, on_b, goal),
-            ) else {
+            if scratch
+                .offer_switch(&term, pos, eff.off_bounds, eff.on_bounds)
+                .is_none()
+            {
                 return (None, ops);
-            };
-            if margins::strictly_tighter(off_val, global_extreme, goal) {
-                scratch.tight_off_list.push((pos, off_val, on_val));
             }
         }
-
-        if scratch.tight_off_list.is_empty() {
-            continue;
-        }
-        if scratch.tight_off_list.len() == 1 {
-            let (pos, off_val, on_val) =
-                scratch.tight_off_list.first().copied().unwrap_or((0, 0, 0));
-            let Some(next_base) = shift_bound(base_bound, global_extreme, off_val) else {
-                return (None, ops);
-            };
-            base_bound = next_base;
-            let Some(gain) = margins::beneficial_delta(off_val, on_val, goal) else {
-                return (None, ops);
-            };
-            if let Some(sd) = scratch.switch_deltas.get_mut(pos) {
-                let Some(next_sd) = (*sd).checked_add(gain) else {
-                    return (None, ops);
-                };
-                *sd = next_sd;
-            }
-        } else if scratch.tight_off_list.len() > ctx.budget_k {
-            scratch.offs.clear();
-            scratch
-                .offs
-                .extend(scratch.tight_off_list.iter().map(|&(_, off_v, _)| off_v));
-            match goal {
-                margins::SideGoal::AtLeast(_) => scratch.offs.sort_unstable_by(|x, y| y.cmp(x)),
-                margins::SideGoal::AtMost(_) => scratch.offs.sort_unstable(),
-            }
-            let safe_idx = scratch
-                .offs
-                .len()
-                .saturating_sub(1)
-                .saturating_sub(ctx.budget_k);
-            let kth_safe = scratch
-                .offs
-                .get(safe_idx)
-                .copied()
-                .unwrap_or(global_extreme);
-            let Some(next_base) = shift_bound(base_bound, global_extreme, kth_safe) else {
-                return (None, ops);
-            };
-            base_bound = next_base;
-        }
+        let Some(next_base) = scratch
+            .settle_term(&term, ctx.budget_k)
+            .and_then(|settled| shift_bound(base_bound, term.extreme(), settled))
+        else {
+            return (None, ops);
+        };
+        base_bound = next_base;
     }
 
     (
@@ -409,18 +361,11 @@ pub(super) fn collect_candidate_rows(
 ) -> Vec<usize> {
     let mut candidate_rows = Vec::new();
     for &(s_idx, _, _) in active_switches {
-        if let Some(off_m) = off_maps.get(s_idx) {
-            for &(col, _) in off_m {
-                if let Some(r_inc) = ws.inc.row_inc.get(col as usize) {
-                    candidate_rows.extend_from_slice(r_inc);
-                }
-            }
-        }
-        if let Some(on_m) = on_maps.get(s_idx) {
-            for &(col, _) in on_m {
-                if let Some(r_inc) = ws.inc.row_inc.get(col as usize) {
-                    candidate_rows.extend_from_slice(r_inc);
-                }
+        let off = off_maps.get(s_idx).into_iter().flatten();
+        let on = on_maps.get(s_idx).into_iter().flatten();
+        for &(col, _) in off.chain(on) {
+            if let Some(r_inc) = ws.inc.row_inc.get(col as usize) {
+                candidate_rows.extend_from_slice(r_inc);
             }
         }
     }

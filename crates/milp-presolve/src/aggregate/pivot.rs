@@ -1,10 +1,10 @@
 //! Equality row summarization and policy-bounded pivot candidate selection.
 
-use milp_core::{clock, problem};
+use milp_core::{clock, domain, problem};
 use milp_exact::integer;
 use milp_model::policy;
 
-use super::super::{math, reduce, working};
+use super::super::{math, pacer, reduce, working};
 use super::doubleton;
 
 struct RowSummary {
@@ -120,71 +120,70 @@ fn objective_divisible(ws: &working::Working, slot: u32, denom: i64) -> bool {
     })
 }
 
-pub(super) fn select_pivot_candidate_with_policy(
-    ws: &working::Working,
-    (pivot_row_idx, rhs_eq): (usize, i128),
-    terms: &[(u32, i64)],
-    ctx: &mut super::RoundSweepCtx<'_>,
-    row_edits: &reduce::subst::edit::RowEdits,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Option<super::RoundPivotChoice> {
-    let summary = summarize_row(ws, terms, ctx.prefix_gcd, ctx.suffix_gcd);
-    ctx.row_spans.insert(pivot_row_idx, summary.row_span);
+/// Equality row under pivot selection.
+struct PivotRow<'a> {
+    index: usize,
+    rhs: i128,
+    terms: &'a [(u32, i64)],
+    summary: RowSummary,
+}
 
-    let mut best_implied: Option<(bool, i64, usize, i128, working::Formula)> = None;
-    let mut best_singleton: Option<(bool, i64, working::Formula)> = None;
-    let mut best_doubleton: Option<(bool, i64, usize, working::Formula)> = None;
-    let is_doubleton_row = terms.len() == 2;
+/// Admissible pivot column with its reduced substitution denominator.
+struct Candidate {
+    idx: usize,
+    slot: u32,
+    coeff: i64,
+    denom: i64,
+    bounds: domain::Bounds,
+    open: math::Open,
+    kind: problem::column::Integrality,
+}
 
-    for (pos, &(slot, a_k)) in terms.iter().enumerate() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            break;
-        }
+impl Candidate {
+    /// Checks term `pos` against protection, integrality, dynamism, and denominator limits.
+    fn admit(
+        ws: &working::Working,
+        row: &PivotRow<'_>,
+        ctx: &super::RoundSweepCtx<'_>,
+        pos: usize,
+        (slot, a_k): (u32, i64),
+    ) -> Option<Self> {
         if a_k == 0 {
-            continue;
+            return None;
         }
-        let Ok(idx) = usize::try_from(slot) else {
-            continue;
-        };
+        let idx = usize::try_from(slot).ok()?;
         if ws.cols.eliminated.get(idx).copied().unwrap_or(true)
             || ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
             || ws.cols.is_level_col(idx)
             || reduce::has_live_indicator_or_card(ws, idx)
         {
-            continue;
+            return None;
         }
-        let (Some(&bounds), Some(&open), Some(kind)) = (
-            ws.cols.boxes.get(idx),
-            ws.cols.opens.get(idx),
-            ws.cols.kinds.get(idx),
-        ) else {
-            continue;
-        };
+        let (&bounds, &open, &kind) = (
+            ws.cols.boxes.get(idx)?,
+            ws.cols.opens.get(idx)?,
+            ws.cols.kinds.get(idx)?,
+        );
         if open.both_bounded() && bounds.is_fixed() {
-            continue;
+            return None;
         }
+        let summary = &row.summary;
         let is_int = matches!(kind, problem::column::Integrality::Integer);
         let rest_all_int = summary.non_int_count == 0
             || (summary.non_int_count == 1 && summary.first_non_int_slot == Some(slot));
         if is_int && !rest_all_int {
-            continue;
+            return None;
         }
-        if !passes_dynamism_fast(&summary, a_k, ctx.max_dynamism) {
-            continue;
+        if !passes_dynamism_fast(summary, a_k, ctx.max_dynamism) {
+            return None;
         }
 
-        let (Some(&pre_g), Some(&suf_g)) = (ctx.prefix_gcd.get(pos), ctx.suffix_gcd.get(pos))
-        else {
-            continue;
-        };
+        let (&pre_g, &suf_g) = (ctx.prefix_gcd.get(pos)?, ctx.suffix_gcd.get(pos)?);
         let denom_abs = u128::from(a_k.unsigned_abs());
-        let Some(rhs_num) = (if a_k > 0 {
-            Some(rhs_eq)
+        let rhs_num = if a_k > 0 {
+            row.rhs
         } else {
-            rhs_eq.checked_neg()
-        }) else {
-            continue;
+            row.rhs.checked_neg()?
         };
         let g = if denom_abs == 1 {
             1
@@ -206,30 +205,180 @@ pub(super) fn select_pivot_candidate_with_policy(
             }
         };
         if g == 0 {
-            continue;
+            return None;
         }
-        let Ok(denom) = i64::try_from(denom_abs / g) else {
+        let denom = i64::try_from(denom_abs / g).ok()?;
+        if denom < 1 || (denom > 1 && (is_int || denom > reduce::subst::MAX_PIVOT_DENOM)) {
+            return None;
+        }
+        objective_divisible(ws, slot, denom).then_some(Self {
+            idx,
+            slot,
+            coeff: a_k,
+            denom,
+            bounds,
+            open,
+            kind,
+        })
+    }
+
+    fn formula(&self, ws: &working::Working, row: &PivotRow<'_>) -> Option<working::Formula> {
+        reduce::subst::build_formula(ws, self.slot, self.coeff, row.rhs, row.terms, self.kind)
+    }
+
+    /// Returns whether the pivot row and other incident rows imply both bounds of the column.
+    fn is_implied_free(
+        &self,
+        ws: &working::Working,
+        row: &PivotRow<'_>,
+        ctx: &mut super::RoundSweepCtx<'_>,
+        row_edits: &reduce::subst::edit::RowEdits,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        // Admission requires every other column of an integer pivot's row to be integer.
+        let integrality = if matches!(self.kind, problem::column::Integrality::Integer) {
+            reduce::witness::PivotRowIntegrality::AllInteger
+        } else {
+            reduce::witness::PivotRowIntegrality::HasContinuous
+        };
+        let (lo_piv, hi_piv) = row
+            .summary
+            .row_span
+            .and_then(|sp| sp.without_term(self.coeff, self.bounds, self.open))
+            .map_or((false, false), |rest_sp| {
+                reduce::witness::pivot_implied_free_sides_from_rest_span(
+                    self.bounds,
+                    self.open,
+                    self.coeff,
+                    row.rhs,
+                    rest_sp,
+                    integrality,
+                )
+            });
+        (lo_piv && hi_piv)
+            || reduce::witness::has_incident_witnesses_with_edits(
+                &mut reduce::witness::WitnessView {
+                    ws,
+                    row_spans: ctx.row_spans,
+                    row_edits,
+                },
+                row.index,
+                self.slot,
+                (lo_piv, hi_piv),
+                cancel,
+                clock,
+            )
+    }
+}
+
+/// Best candidate of each substitution kind, ordered by `(scaled, denom, degree, column)`.
+#[derive(Default)]
+struct BestPivots {
+    implied: Option<(bool, i64, usize, i128, working::Formula)>,
+    singleton: Option<(bool, i64, working::Formula)>,
+    doubleton: Option<(bool, i64, usize, working::Formula)>,
+}
+
+impl BestPivots {
+    fn admits_implied(&self, key: (bool, i64, usize, u32)) -> bool {
+        self.implied
+            .as_ref()
+            .is_none_or(|b| (b.0, b.1, b.2, b.4.column) > key)
+    }
+
+    /// Records `cand` as a singleton-bound pivot, returning whether it was taken.
+    fn offer_singleton(
+        &mut self,
+        ws: &working::Working,
+        row: &PivotRow<'_>,
+        cand: &Candidate,
+    ) -> bool {
+        let scaled = cand.denom > 1;
+        if self.implied.is_none()
+            && reduce::subst::is_zero_cost(ws, cand.slot)
+            && self
+                .singleton
+                .as_ref()
+                .is_none_or(|b| (b.0, b.1, b.2.column) > (scaled, cand.denom, cand.slot))
+            && let Some(formula) = cand.formula(ws, row)
+        {
+            self.singleton = Some((scaled, formula.denom, formula));
+            return true;
+        }
+        false
+    }
+
+    /// Records `cand` as a doubleton pivot when its box projects exactly onto the other column.
+    fn offer_doubleton(
+        &mut self,
+        ws: &working::Working,
+        row: &PivotRow<'_>,
+        cand: &Candidate,
+        deg: usize,
+    ) {
+        let scaled = cand.denom > 1;
+        if self.implied.is_none()
+            && self.singleton.is_none()
+            && self
+                .doubleton
+                .as_ref()
+                .is_none_or(|b| (b.0, b.1, b.2, b.3.column) > (scaled, cand.denom, deg, cand.slot))
+            && let Some(formula) = cand.formula(ws, row)
+            && doubleton::doubleton_box_projection(ws, &formula).is_some()
+        {
+            self.doubleton = Some((scaled, formula.denom, deg, formula));
+        }
+    }
+
+    fn into_choice(self) -> Option<super::RoundPivotChoice> {
+        let Self {
+            implied,
+            singleton,
+            doubleton,
+        } = self;
+        implied
+            .map(|(_, _, _, fill, f)| super::RoundPivotChoice::Implied(f, fill))
+            .or_else(|| singleton.map(|(_, _, f)| super::RoundPivotChoice::SingletonBound(f)))
+            .or_else(|| doubleton.map(|(_, _, _, f)| super::RoundPivotChoice::Doubleton(f)))
+    }
+}
+
+pub(super) fn select_pivot_candidate_with_policy(
+    ws: &working::Working,
+    (pivot_row_idx, rhs_eq): (usize, i128),
+    terms: &[(u32, i64)],
+    ctx: &mut super::RoundSweepCtx<'_>,
+    row_edits: &reduce::subst::edit::RowEdits,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<super::RoundPivotChoice> {
+    let row = PivotRow {
+        index: pivot_row_idx,
+        rhs: rhs_eq,
+        terms,
+        summary: summarize_row(ws, terms, ctx.prefix_gcd, ctx.suffix_gcd),
+    };
+    ctx.row_spans.insert(pivot_row_idx, row.summary.row_span);
+
+    let mut best = BestPivots::default();
+    for (pos, &term) in terms.iter().enumerate() {
+        if pacer::interrupted(cancel, clock) {
+            break;
+        }
+        let Some(cand) = Candidate::admit(ws, &row, ctx, pos, term) else {
             continue;
         };
-        if denom < 1 || (denom > 1 && (is_int || denom > reduce::subst::MAX_PIVOT_DENOM)) {
-            continue;
-        }
-        if !objective_divisible(ws, slot, denom) {
-            continue;
-        }
-
-        let inc_len = ws.inc.row_inc.get(idx).map_or(0, Vec::len);
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
-        );
-        let deg = ctx.degrees.degree_with_edits(ws, row_edits, idx, slot);
+        let inc_len = ws.inc.row_inc.get(cand.idx).map_or(0, Vec::len);
+        clock.record(clock::CounterFamily::Detection, pacer::scan_units(inc_len));
+        let deg = ctx
+            .degrees
+            .degree_with_edits(ws, row_edits, cand.idx, cand.slot);
         if deg == 0 {
             continue;
         }
 
-        let scaled = denom > 1;
-        let max_fill = if a_k.unsigned_abs() == 1 {
+        let max_fill = if cand.coeff.unsigned_abs() == 1 {
             reduce::subst::MAX_SUBSTITUTE_FILL
         } else {
             reduce::subst::MAX_SCALED_SUBSTITUTE_FILL
@@ -239,79 +388,21 @@ pub(super) fn select_pivot_candidate_with_policy(
             || (ctx.max_cum_fill > 0
                 && net_fill <= max_fill
                 && ctx.cum_net_fill.saturating_add(net_fill) <= ctx.max_cum_fill);
-
-        let imp_key = (scaled, denom, deg, slot);
+        let scaled = cand.denom > 1;
         if fill_ok
-            && best_implied
-                .as_ref()
-                .is_none_or(|b| (b.0, b.1, b.2, b.4.column) > imp_key)
+            && best.admits_implied((scaled, cand.denom, deg, cand.slot))
+            && cand.is_implied_free(ws, &row, ctx, row_edits, cancel, clock)
+            && let Some(formula) = cand.formula(ws, &row)
         {
-            let (lo_piv, hi_piv) = summary
-                .row_span
-                .and_then(|sp| sp.without_term(a_k, bounds, open))
-                .map_or((false, false), |rest_sp| {
-                    reduce::witness::pivot_implied_free_sides_from_rest_span(
-                        bounds,
-                        open,
-                        a_k,
-                        rhs_eq,
-                        rest_sp,
-                        if is_int && rest_all_int {
-                            reduce::witness::PivotRowIntegrality::AllInteger
-                        } else {
-                            reduce::witness::PivotRowIntegrality::HasContinuous
-                        },
-                    )
-                });
-            if ((lo_piv && hi_piv)
-                || reduce::witness::has_incident_witnesses_with_edits(
-                    &mut reduce::witness::WitnessView {
-                        ws,
-                        row_spans: ctx.row_spans,
-                        row_edits,
-                    },
-                    pivot_row_idx,
-                    slot,
-                    (lo_piv, hi_piv),
-                    cancel,
-                    clock,
-                ))
-                && let Some(formula) =
-                    reduce::subst::build_formula(ws, slot, a_k, rhs_eq, terms, *kind)
-            {
-                best_implied = Some((scaled, formula.denom, deg, net_fill, formula));
-                continue;
-            }
-        }
-
-        if best_implied.is_none()
-            && deg == 1
-            && reduce::subst::is_zero_cost(ws, slot)
-            && best_singleton
-                .as_ref()
-                .is_none_or(|b| (b.0, b.1, b.2.column) > (scaled, denom, slot))
-            && let Some(formula) = reduce::subst::build_formula(ws, slot, a_k, rhs_eq, terms, *kind)
-        {
-            best_singleton = Some((scaled, formula.denom, formula));
+            best.implied = Some((scaled, formula.denom, deg, net_fill, formula));
             continue;
         }
-
-        if best_implied.is_none()
-            && best_singleton.is_none()
-            && is_doubleton_row
-            && fill_ok
-            && best_doubleton
-                .as_ref()
-                .is_none_or(|b| (b.0, b.1, b.2, b.3.column) > (scaled, denom, deg, slot))
-            && let Some(formula) = reduce::subst::build_formula(ws, slot, a_k, rhs_eq, terms, *kind)
-            && doubleton::doubleton_box_projection(ws, &formula).is_some()
-        {
-            best_doubleton = Some((scaled, formula.denom, deg, formula));
+        if deg == 1 && best.offer_singleton(ws, &row, &cand) {
+            continue;
+        }
+        if terms.len() == 2 && fill_ok {
+            best.offer_doubleton(ws, &row, &cand, deg);
         }
     }
-
-    best_implied
-        .map(|(_, _, _, fill, f)| super::RoundPivotChoice::Implied(f, fill))
-        .or_else(|| best_singleton.map(|(_, _, f)| super::RoundPivotChoice::SingletonBound(f)))
-        .or_else(|| best_doubleton.map(|(_, _, _, f)| super::RoundPivotChoice::Doubleton(f)))
+    best.into_choice()
 }

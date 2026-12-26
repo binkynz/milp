@@ -1,9 +1,542 @@
-//! Branch propagation loop and row-bound implied tightening for [`super::SparseBranchEngine`].
+//! Branch propagation kernel shared by [`super::SparseBranchEngine`] and
+//! [`crate::cover::prober::SwitchProber`].
+//!
+//! Both probers drain the same column queue through the same implication, row, indicator, and
+//! cardinality steps. A [`RowSchedule`] supplies what differs: where base row spans come from, and
+//! whether a changed row propagates at once or after the current wave of columns.
 
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 
-use super::super::{disjunctive_eval, math, working};
+use super::stamp;
+use crate::{disjunctive_eval, math, pacer, working};
+
+/// Reason a branch stopped before its propagation fixpoint.
+pub(crate) enum BranchStop {
+    /// A conflict proved the branch infeasible, with its witness constraint when one is known.
+    Infeasible(Option<problem::constraint::Id>),
+    /// The budget frame expired or a cancellation token fired.
+    Interrupted,
+}
+
+/// Outcome of one propagation step.
+pub(crate) type Step = Result<(), BranchStop>;
+
+/// Read-only inputs of one branch propagation run.
+#[derive(Clone, Copy)]
+pub(crate) struct ProbeContext<'a> {
+    pub(crate) ws: &'a working::Working,
+    pub(crate) implications: &'a kernel::structure::ImplicationTable,
+    pub(crate) cancel: Option<&'a clock::CancelToken>,
+}
+
+impl ProbeContext<'_> {
+    /// Stops the branch once the budget frame expires or a cancellation token fires.
+    pub(crate) fn poll(&self, clock: &clock::DetClock) -> Step {
+        if pacer::interrupted(self.cancel, clock) {
+            return Err(BranchStop::Interrupted);
+        }
+        Ok(())
+    }
+}
+
+/// Buffers reused across propagation steps to avoid per-row allocation.
+#[derive(Default)]
+pub(crate) struct StepBuffers {
+    implied: Vec<(u32, domain::Side, i64)>,
+    free_cols: Vec<u32>,
+}
+
+/// Mutable branch state every [`RowSchedule`] owns.
+pub(crate) struct BranchParts<'a> {
+    pub(crate) cols: &'a mut stamp::StampedColBounds,
+    pub(crate) rows: &'a mut stamp::StampedRowSpans,
+    pub(crate) buffers: &'a mut StepBuffers,
+}
+
+/// Row span source and row propagation order of a branch prober.
+pub(crate) trait RowSchedule {
+    /// Resets stamped branch state for a new branch.
+    fn begin_branch(&mut self);
+
+    /// Borrows the stamped column bounds, row spans, and scratch buffers.
+    fn parts(&mut self) -> BranchParts<'_>;
+
+    /// Returns the residual span of row `r_idx` in the current branch, or `None` when it is
+    /// unavailable or overflowed.
+    fn row_span(
+        &mut self,
+        ws: &working::Working,
+        r_idx: usize,
+        clock: &mut clock::DetClock,
+    ) -> Option<math::Span>;
+
+    /// Starts a wave covering every column queued so far.
+    fn begin_wave(&mut self) {}
+
+    /// Handles row `r_idx` after its span changed to the feasible `span`.
+    fn row_changed(
+        &mut self,
+        ctx: ProbeContext<'_>,
+        r_idx: usize,
+        span: math::Span,
+        clock: &mut clock::DetClock,
+    ) -> Step;
+
+    /// Finishes the current wave after all of its columns were flushed.
+    fn end_wave(&mut self, _ctx: ProbeContext<'_>, _clock: &mut clock::DetClock) -> Step {
+        Ok(())
+    }
+}
+
+/// Probes the tentative assumption `col = val` to its propagation fixpoint across linear rows of
+/// any length, native indicators, native cardinalities, and implication edges.
+pub(crate) fn probe_branch<S: RowSchedule>(
+    state: &mut S,
+    ctx: ProbeContext<'_>,
+    col: u32,
+    val: i64,
+    clock: &mut clock::DetClock,
+) -> super::BranchOutcome {
+    match run_branch(state, ctx, col, val, clock) {
+        Ok(()) => super::BranchOutcome::Feasible {
+            changes: branch_changes(state.parts().cols, ctx.ws),
+        },
+        Err(BranchStop::Infeasible(witness)) => super::BranchOutcome::Infeasible { witness },
+        Err(BranchStop::Interrupted) => super::BranchOutcome::Interrupted,
+    }
+}
+
+fn run_branch<S: RowSchedule>(
+    state: &mut S,
+    ctx: ProbeContext<'_>,
+    col: u32,
+    val: i64,
+    clock: &mut clock::DetClock,
+) -> Step {
+    state.begin_branch();
+    fix(state, ctx.ws, col, val, None)?;
+
+    let mut head = 0_usize;
+    loop {
+        let wave_end = state.parts().cols.queue.len();
+        if head >= wave_end {
+            return Ok(());
+        }
+        state.begin_wave();
+        while head < wave_end {
+            let Some(&c_slot) = state.parts().cols.queue.get(head) else {
+                break;
+            };
+            head = head.saturating_add(1);
+            ctx.poll(clock)?;
+            propagate_col(state, ctx, c_slot, clock)?;
+        }
+        state.end_wave(ctx, clock)?;
+    }
+}
+
+/// Collects every finite column box tightened during the current branch.
+fn branch_changes(
+    cols: &stamp::StampedColBounds,
+    ws: &working::Working,
+) -> Vec<super::BranchChange> {
+    cols.touched_cols
+        .iter()
+        .filter_map(|&slot| {
+            let (lo, hi, false, false) = cols.cur_box(ws, slot)? else {
+                return None;
+            };
+            Some(super::BranchChange {
+                col: slot,
+                lower: lo,
+                upper: hi,
+            })
+        })
+        .collect()
+}
+
+/// Tightens one side of `col`, reporting `witness` when its domain empties.
+fn tighten<S: RowSchedule>(
+    state: &mut S,
+    ws: &working::Working,
+    (col, side, val): (u32, domain::Side, i64),
+    witness: Option<problem::constraint::Id>,
+) -> Step {
+    match state.parts().cols.tighten_branch_col(ws, col, side, val) {
+        Some(_) => Ok(()),
+        None => Err(BranchStop::Infeasible(witness)),
+    }
+}
+
+/// Fixes `col = val`, reporting `witness` when its domain empties.
+fn fix<S: RowSchedule>(
+    state: &mut S,
+    ws: &working::Working,
+    col: u32,
+    val: i64,
+    witness: Option<problem::constraint::Id>,
+) -> Step {
+    tighten(state, ws, (col, domain::Side::Lower, val), witness)?;
+    tighten(state, ws, (col, domain::Side::Upper, val), witness)
+}
+
+/// Flushes the queued bounds of `c_slot` and propagates them through every incident structure.
+fn propagate_col<S: RowSchedule>(
+    state: &mut S,
+    ctx: ProbeContext<'_>,
+    c_slot: u32,
+    clock: &mut clock::DetClock,
+) -> Step {
+    let Some((old_box, new_box)) = state.parts().cols.flush_col(ctx.ws, c_slot) else {
+        return Ok(());
+    };
+    let (lo, hi, lo_open, hi_open) = new_box.as_tuple();
+    let fixed = (!lo_open && !hi_open && lo == hi).then_some(lo);
+
+    if let Some(value) = fixed {
+        propagate_implications(state, ctx, c_slot, value, clock)?;
+    }
+    propagate_rows(state, ctx, c_slot, (old_box, new_box), clock)?;
+    if let Some(value) = fixed {
+        propagate_triggers(state, ctx, c_slot, value, clock)?;
+    }
+    propagate_payloads(state, ctx, c_slot, clock)?;
+    propagate_cardinalities(state, ctx, c_slot, clock)
+}
+
+/// Follows the binary implication edges triggered by `c_slot = value`.
+fn propagate_implications<S: RowSchedule>(
+    state: &mut S,
+    ctx: ProbeContext<'_>,
+    c_slot: u32,
+    value: i64,
+    clock: &mut clock::DetClock,
+) -> Step {
+    for &edge_idx in ctx.implications.edges_of(problem::column::Id::new(c_slot)) {
+        ctx.poll(clock)?;
+        let Some(edge) = ctx.implications.edges().get(edge_idx) else {
+            continue;
+        };
+        if edge.trigger.value == value {
+            clock.record(clock::CounterFamily::Propagation, 1);
+            let implied = &edge.implied;
+            let bound = (implied.column.get(), implied.side, implied.value);
+            tighten(state, ctx.ws, bound, edge.support)?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies the bound change of `c_slot` to the residual span of each incident linear row.
+fn propagate_rows<S: RowSchedule>(
+    state: &mut S,
+    ctx: ProbeContext<'_>,
+    c_slot: u32,
+    (old_box, new_box): (stamp::TentativeBound, stamp::TentativeBound),
+    clock: &mut clock::DetClock,
+) -> Step {
+    let Some(inc_rows) = ctx.ws.inc.row_inc.get(c_slot as usize) else {
+        return Ok(());
+    };
+    for &r_idx in inc_rows {
+        ctx.poll(clock)?;
+        let Some(row) = ctx.ws.form.rows.get(r_idx).filter(|row| row.live) else {
+            continue;
+        };
+        let Some(coeff) = row
+            .terms
+            .binary_search_by_key(&c_slot, |&(s, _)| s)
+            .ok()
+            .and_then(|pos| row.terms.get(pos))
+            .map(|&(_, a)| a)
+        else {
+            continue;
+        };
+        let Some(mut span) = state.row_span(ctx.ws, r_idx, clock) else {
+            continue;
+        };
+        match disjunctive_eval::apply_coeff_delta(
+            &mut span,
+            coeff,
+            old_box.as_tuple(),
+            new_box.as_tuple(),
+        ) {
+            disjunctive_eval::DeltaOutcome::Updated => {}
+            disjunctive_eval::DeltaOutcome::Unchanged => continue,
+            disjunctive_eval::DeltaOutcome::Overflow => {
+                // Skip eager recomputation here because `boxes_view` includes queued, unflushed
+                // overrides whose deltas would be applied a second time when popped later in
+                // this branch.
+                state.parts().rows.mark_overflowed(r_idx);
+                continue;
+            }
+        }
+        state.parts().rows.update(r_idx, span);
+        clock.record(clock::CounterFamily::Propagation, 1);
+        if span.is_infeasible(row.lower, row.upper) {
+            return Err(BranchStop::Infeasible(row.orig_id));
+        }
+        state.row_changed(ctx, r_idx, span, clock)?;
+    }
+    Ok(())
+}
+
+/// Propagates native indicators whose literal `c_slot` was just fixed to `value`.
+fn propagate_triggers<S: RowSchedule>(
+    state: &mut S,
+    ctx: ProbeContext<'_>,
+    c_slot: u32,
+    value: i64,
+    clock: &mut clock::DetClock,
+) -> Step {
+    let Some(lit_inds) = ctx.ws.inc.ind_lit_inc.get(c_slot as usize) else {
+        return Ok(());
+    };
+    for &i_idx in lit_inds {
+        ctx.poll(clock)?;
+        let Some(ind) = ctx.ws.form.indicators.get(i_idx).filter(|ind| ind.live) else {
+            continue;
+        };
+        let active = ind.active_on.matches_i64(value);
+        let relevant = if active {
+            ind.mode.includes_if()
+        } else {
+            ind.mode.includes_only_if()
+        };
+        if !relevant {
+            continue;
+        }
+        let cols = state.parts().cols;
+        let Some(span) = cols.boxes_view(ctx.ws).compute_branch_span(&ind.terms) else {
+            continue;
+        };
+        if active {
+            clock.record(
+                clock::CounterFamily::Propagation,
+                pacer::scan_units(ind.terms.len()),
+            );
+            activate_indicator(state, ctx, ind, span, clock)?;
+        } else if span.always_satisfied(ind.lower, ind.upper) {
+            return Err(BranchStop::Infeasible(ind.orig_id));
+        }
+    }
+    Ok(())
+}
+
+/// Propagates indicators whose payload contains `c_slot`: an impossible payload forces the
+/// literal off, a satisfied one forces it on, and an active one propagates like a row.
+fn propagate_payloads<S: RowSchedule>(
+    state: &mut S,
+    ctx: ProbeContext<'_>,
+    c_slot: u32,
+    clock: &mut clock::DetClock,
+) -> Step {
+    let Some(pay_inds) = ctx.ws.inc.ind_pay_inc.get(c_slot as usize) else {
+        return Ok(());
+    };
+    for &i_idx in pay_inds {
+        ctx.poll(clock)?;
+        let Some(ind) = ctx.ws.form.indicators.get(i_idx).filter(|ind| ind.live) else {
+            continue;
+        };
+        let cols = state.parts().cols;
+        let Some(span) = cols.boxes_view(ctx.ws).compute_branch_span(&ind.terms) else {
+            continue;
+        };
+        clock.record(
+            clock::CounterFamily::Propagation,
+            pacer::scan_units(ind.terms.len()),
+        );
+        if span.is_infeasible(ind.lower, ind.upper) && ind.mode.includes_if() {
+            let off = ind.active_on.other().value();
+            fix(state, ctx.ws, ind.literal, off, ind.orig_id)?;
+        } else if span.always_satisfied(ind.lower, ind.upper) && ind.mode.includes_only_if() {
+            let on = ind.active_on.value();
+            fix(state, ctx.ws, ind.literal, on, ind.orig_id)?;
+        } else if let Some((lit_lo, lit_hi, false, false)) =
+            state.parts().cols.cur_box(ctx.ws, ind.literal)
+            && lit_lo == lit_hi
+            && ind.active_on.matches_i64(lit_lo)
+            && ind.mode.includes_if()
+        {
+            activate_indicator(state, ctx, ind, span, clock)?;
+        }
+    }
+    Ok(())
+}
+
+/// Propagates the payload of an active indicator and checks it against rows sharing a column.
+fn activate_indicator<S: RowSchedule>(
+    state: &mut S,
+    ctx: ProbeContext<'_>,
+    ind: &working::WorkingIndicator,
+    span: math::Span,
+    clock: &mut clock::DetClock,
+) -> Step {
+    let payload = disjunctive_eval::RowSpec {
+        terms: &ind.terms,
+        lower: ind.lower,
+        upper: ind.upper,
+    };
+    let feasible = !span.is_infeasible(ind.lower, ind.upper)
+        && queue_row_implied(state, ctx.ws, None, payload, span, clock)
+        && disjunctive_eval::check_activated_indicator_against_rows(
+            state.parts().cols.boxes_view(ctx.ws),
+            payload,
+            ctx.cancel,
+            clock,
+        );
+    if feasible {
+        Ok(())
+    } else {
+        Err(BranchStop::Infeasible(ind.orig_id))
+    }
+}
+
+/// Propagates native cardinality constraints (`AtMost`, `AtLeast`, `Equal`) containing `c_slot`.
+fn propagate_cardinalities<S: RowSchedule>(
+    state: &mut S,
+    ctx: ProbeContext<'_>,
+    c_slot: u32,
+    clock: &mut clock::DetClock,
+) -> Step {
+    let Some(cards) = ctx.ws.inc.card_inc.get(c_slot as usize) else {
+        return Ok(());
+    };
+    for &k_idx in cards {
+        ctx.poll(clock)?;
+        let Some(card) = ctx.ws.form.cardinalities.get(k_idx).filter(|c| c.live) else {
+            continue;
+        };
+        clock.record(
+            clock::CounterFamily::Propagation,
+            pacer::scan_units(card.columns.len()),
+        );
+        let mut free_cols = std::mem::take(&mut state.parts().buffers.free_cols);
+        let step = propagate_cardinality(state, ctx.ws, card, &mut free_cols);
+        state.parts().buffers.free_cols = free_cols;
+        step?;
+    }
+    Ok(())
+}
+
+fn propagate_cardinality<S: RowSchedule>(
+    state: &mut S,
+    ws: &working::Working,
+    card: &working::WorkingCardinality,
+    free_cols: &mut Vec<u32>,
+) -> Step {
+    free_cols.clear();
+    let mut ones = 0_u32;
+    for &member in &card.columns {
+        match state.parts().cols.cur_box(ws, member) {
+            Some((1, 1, false, false)) => ones = ones.saturating_add(1),
+            Some((0, 1, false, false)) => free_cols.push(member),
+            _ => {}
+        }
+    }
+    let reachable = ones.saturating_add(u32::try_from(free_cols.len()).unwrap_or(u32::MAX));
+    let (capped, floored) = match card.sense {
+        problem::constraint::CardinalitySense::AtMost => (true, false),
+        problem::constraint::CardinalitySense::AtLeast => (false, true),
+        problem::constraint::CardinalitySense::Equal => (true, true),
+    };
+    if (capped && ones > card.rhs) || (floored && reachable < card.rhs) {
+        return Err(BranchStop::Infeasible(card.orig_id));
+    }
+    let (side, val) = if capped && ones == card.rhs {
+        (domain::Side::Upper, 0)
+    } else if floored && reachable == card.rhs {
+        (domain::Side::Lower, 1)
+    } else {
+        return Ok(());
+    };
+    for &member in free_cols.iter() {
+        tighten(state, ws, (member, side, val), card.orig_id)?;
+    }
+    Ok(())
+}
+
+/// Queues bounds implied by `row`, skipping the term scan when the step bound kept for
+/// `linear_row` shows that no term can tighten. Returns `false` when a column domain empties.
+pub(crate) fn queue_row_implied<S: RowSchedule>(
+    state: &mut S,
+    ws: &working::Working,
+    linear_row: Option<usize>,
+    row: disjunctive_eval::RowSpec<'_>,
+    span: math::Span,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let BranchParts {
+        cols,
+        rows,
+        buffers,
+    } = state.parts();
+    if linear_row.is_some_and(|r| row.slack_covers(span, rows.max_step(r))) {
+        return true;
+    }
+    let max_step = disjunctive_eval::collect_row_implied(
+        cols.boxes_view(ws),
+        row,
+        span,
+        &mut buffers.implied,
+        clock,
+    );
+    if let Some(r) = linear_row {
+        rows.set_max_step(r, max_step);
+    }
+    buffers
+        .implied
+        .iter()
+        .all(|&(col, side, val)| cols.tighten_branch_col(ws, col, side, val).is_some())
+}
+
+impl RowSchedule for super::SparseBranchEngine {
+    fn begin_branch(&mut self) {
+        Self::begin_branch(self);
+    }
+
+    fn parts(&mut self) -> BranchParts<'_> {
+        BranchParts {
+            cols: &mut self.cols,
+            rows: &mut self.rows,
+            buffers: &mut self.buffers,
+        }
+    }
+
+    fn row_span(
+        &mut self,
+        _ws: &working::Working,
+        r_idx: usize,
+        _clock: &mut clock::DetClock,
+    ) -> Option<math::Span> {
+        self.ensure_row_span(r_idx)
+    }
+
+    /// Propagates the row at once, so its implied bounds join the current queue in FIFO order.
+    fn row_changed(
+        &mut self,
+        ctx: ProbeContext<'_>,
+        r_idx: usize,
+        span: math::Span,
+        clock: &mut clock::DetClock,
+    ) -> Step {
+        let Some(row) = ctx.ws.form.rows.get(r_idx) else {
+            return Ok(());
+        };
+        let spec = disjunctive_eval::RowSpec {
+            terms: &row.terms,
+            lower: row.lower,
+            upper: row.upper,
+        };
+        if queue_row_implied(self, ctx.ws, Some(r_idx), spec, span, clock) {
+            Ok(())
+        } else {
+            Err(BranchStop::Infeasible(row.orig_id))
+        }
+    }
+}
 
 impl super::SparseBranchEngine {
     /// Probes tentative assumption `col = val` using `O(deg)` watched/residual propagation
@@ -18,434 +551,12 @@ impl super::SparseBranchEngine {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> super::BranchOutcome {
-        self.begin_branch();
-        if self
-            .cols
-            .tighten_branch_col(ws, col, domain::Side::Lower, val)
-            .is_none()
-            || self
-                .cols
-                .tighten_branch_col(ws, col, domain::Side::Upper, val)
-                .is_none()
-        {
-            return super::BranchOutcome::Infeasible { witness: None };
-        }
-
-        let mut head = 0_usize;
-        while let Some(&c_slot) = self.cols.queue.get(head) {
-            head = head.saturating_add(1);
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                return super::BranchOutcome::Interrupted;
-            }
-            let c_idx = c_slot as usize;
-            let Some((old_box, new_box)) = self.cols.flush_col(ws, c_slot) else {
-                continue;
-            };
-            let (new_lo, new_hi, new_lo_o, new_hi_o) = new_box.as_tuple();
-
-            // 1. Direct binary implication edges.
-            if !new_lo_o && !new_hi_o && new_lo == new_hi {
-                let cid = problem::column::Id::new(c_slot);
-                for &edge_idx in implications.edges_of(cid) {
-                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                        return super::BranchOutcome::Interrupted;
-                    }
-                    let Some(edge) = implications.edges().get(edge_idx) else {
-                        continue;
-                    };
-                    if edge.trigger.value == new_lo {
-                        clock.record(clock::CounterFamily::Propagation, 1);
-                        if self
-                            .cols
-                            .tighten_branch_col(
-                                ws,
-                                edge.implied.column.get(),
-                                edge.implied.side,
-                                edge.implied.value,
-                            )
-                            .is_none()
-                        {
-                            return super::BranchOutcome::Infeasible {
-                                witness: edge.support,
-                            };
-                        }
-                    }
-                }
-            }
-
-            // 2. O(deg) incremental residual activity updates on incident linear rows (NO row length cap!).
-            if let Some(inc_rows) = ws.inc.row_inc.get(c_idx) {
-                for &r_idx in inc_rows {
-                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                        return super::BranchOutcome::Interrupted;
-                    }
-                    let Some(row) = ws.form.rows.get(r_idx) else {
-                        continue;
-                    };
-                    if !row.live {
-                        continue;
-                    }
-                    let Some(coeff) = row
-                        .terms
-                        .binary_search_by_key(&c_slot, |&(s, _)| s)
-                        .ok()
-                        .and_then(|pos| row.terms.get(pos))
-                        .map(|&(_, a)| a)
-                    else {
-                        continue;
-                    };
-                    let Some(mut span) = self.ensure_row_span(r_idx) else {
-                        continue;
-                    };
-                    match disjunctive_eval::apply_coeff_delta(
-                        &mut span,
-                        coeff,
-                        old_box.as_tuple(),
-                        new_box.as_tuple(),
-                    ) {
-                        disjunctive_eval::DeltaOutcome::Updated => {}
-                        disjunctive_eval::DeltaOutcome::Unchanged => continue,
-                        disjunctive_eval::DeltaOutcome::Overflow => {
-                            // Skip eager recomputation here because `self.cols.boxes_view(ws)`
-                            // includes queued, unflushed overrides whose deltas would be
-                            // applied a second time when popped later in this branch.
-                            self.rows.mark_overflowed(r_idx);
-                            continue;
-                        }
-                    }
-                    self.rows.update(r_idx, span);
-                    clock.record(clock::CounterFamily::Propagation, 1);
-
-                    if span.is_infeasible(row.lower, row.upper) {
-                        return super::BranchOutcome::Infeasible {
-                            witness: row.orig_id,
-                        };
-                    }
-
-                    // Propagate tight slacks across arbitrary row lengths!
-                    if !self.propagate_row_bounds(
-                        ws,
-                        Some(r_idx),
-                        disjunctive_eval::RowSpec {
-                            terms: row.terms.as_slice(),
-                            lower: row.lower,
-                            upper: row.upper,
-                        },
-                        span,
-                        clock,
-                    ) {
-                        return super::BranchOutcome::Infeasible {
-                            witness: row.orig_id,
-                        };
-                    }
-                }
-            }
-
-            // 3. Native indicator triggers & payload contrapositives across arbitrary row lengths!
-            if !new_lo_o
-                && !new_hi_o
-                && new_lo == new_hi
-                && let Some(lit_inds) = ws.inc.ind_lit_inc.get(c_idx)
-            {
-                for &i_idx in lit_inds {
-                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                        return super::BranchOutcome::Interrupted;
-                    }
-                    let Some(ind) = ws.form.indicators.get(i_idx) else {
-                        continue;
-                    };
-                    if !ind.live {
-                        continue;
-                    }
-                    let row_spec = disjunctive_eval::RowSpec {
-                        terms: &ind.terms,
-                        lower: ind.lower,
-                        upper: ind.upper,
-                    };
-                    if ind.active_on.matches_i64(new_lo) && ind.mode.includes_if() {
-                        if let Some(span) = self.cols.boxes_view(ws).compute_branch_span(&ind.terms)
-                        {
-                            clock.record(
-                                clock::CounterFamily::Propagation,
-                                u64::try_from(ind.terms.len().div_ceil(8).max(1)).unwrap_or(1),
-                            );
-                            if span.is_infeasible(ind.lower, ind.upper) {
-                                return super::BranchOutcome::Infeasible {
-                                    witness: ind.orig_id,
-                                };
-                            }
-                            if !self.propagate_row_bounds(ws, None, row_spec, span, clock)
-                                || !disjunctive_eval::check_activated_indicator_against_rows(
-                                    self.cols.boxes_view(ws),
-                                    row_spec,
-                                    cancel,
-                                    clock,
-                                )
-                            {
-                                return super::BranchOutcome::Infeasible {
-                                    witness: ind.orig_id,
-                                };
-                            }
-                        }
-                    } else if !ind.active_on.matches_i64(new_lo)
-                        && ind.mode.includes_only_if()
-                        && let Some(span) = self.cols.boxes_view(ws).compute_branch_span(&ind.terms)
-                        && span.always_satisfied(ind.lower, ind.upper)
-                    {
-                        return super::BranchOutcome::Infeasible {
-                            witness: ind.orig_id,
-                        };
-                    }
-                }
-            }
-
-            if let Some(pay_inds) = ws.inc.ind_pay_inc.get(c_idx) {
-                for &i_idx in pay_inds {
-                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                        return super::BranchOutcome::Interrupted;
-                    }
-                    let Some(ind) = ws.form.indicators.get(i_idx) else {
-                        continue;
-                    };
-                    if !ind.live {
-                        continue;
-                    }
-                    let row_spec = disjunctive_eval::RowSpec {
-                        terms: &ind.terms,
-                        lower: ind.lower,
-                        upper: ind.upper,
-                    };
-                    let Some(span) = self.cols.boxes_view(ws).compute_branch_span(&ind.terms)
-                    else {
-                        continue;
-                    };
-                    clock.record(
-                        clock::CounterFamily::Propagation,
-                        u64::try_from(ind.terms.len().div_ceil(8).max(1)).unwrap_or(1),
-                    );
-                    if span.is_infeasible(ind.lower, ind.upper) && ind.mode.includes_if() {
-                        // Active payload impossible -> force literal OFF!
-                        let off = ind.active_on.other().value();
-                        if self
-                            .cols
-                            .tighten_branch_col(ws, ind.literal, domain::Side::Lower, off)
-                            .is_none()
-                            || self
-                                .cols
-                                .tighten_branch_col(ws, ind.literal, domain::Side::Upper, off)
-                                .is_none()
-                        {
-                            return super::BranchOutcome::Infeasible {
-                                witness: ind.orig_id,
-                            };
-                        }
-                    } else if span.always_satisfied(ind.lower, ind.upper)
-                        && ind.mode.includes_only_if()
-                    {
-                        let on = ind.active_on.value();
-                        if self
-                            .cols
-                            .tighten_branch_col(ws, ind.literal, domain::Side::Lower, on)
-                            .is_none()
-                            || self
-                                .cols
-                                .tighten_branch_col(ws, ind.literal, domain::Side::Upper, on)
-                                .is_none()
-                        {
-                            return super::BranchOutcome::Infeasible {
-                                witness: ind.orig_id,
-                            };
-                        }
-                    } else if let Some((lit_lo, lit_hi, false, false)) =
-                        self.cols.cur_box(ws, ind.literal)
-                        && lit_lo == lit_hi
-                        && ind.active_on.matches_i64(lit_lo)
-                        && ind.mode.includes_if()
-                    {
-                        if span.is_infeasible(ind.lower, ind.upper) {
-                            return super::BranchOutcome::Infeasible {
-                                witness: ind.orig_id,
-                            };
-                        }
-                        if !self.propagate_row_bounds(ws, None, row_spec, span, clock)
-                            || !disjunctive_eval::check_activated_indicator_against_rows(
-                                self.cols.boxes_view(ws),
-                                row_spec,
-                                cancel,
-                                clock,
-                            )
-                        {
-                            return super::BranchOutcome::Infeasible {
-                                witness: ind.orig_id,
-                            };
-                        }
-                    }
-                }
-            }
-
-            // 4. Native cardinality constraint propagation (`AtMost`, `AtLeast`, `Equal`).
-            if let Some(cards) = ws.inc.card_inc.get(c_idx) {
-                for &k_idx in cards {
-                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                        return super::BranchOutcome::Interrupted;
-                    }
-                    let Some(card) = ws.form.cardinalities.get(k_idx) else {
-                        continue;
-                    };
-                    if !card.live {
-                        continue;
-                    }
-                    clock.record(
-                        clock::CounterFamily::Propagation,
-                        u64::try_from(card.columns.len().div_ceil(8).max(1)).unwrap_or(1),
-                    );
-                    let mut ones = 0_u32;
-                    let mut free_cols = Vec::new();
-                    for &member in &card.columns {
-                        if let Some((mlo, mhi, false, false)) = self.cols.cur_box(ws, member) {
-                            if mlo == 1 && mhi == 1 {
-                                ones = ones.saturating_add(1);
-                            } else if mlo == 0 && mhi == 1 {
-                                free_cols.push(member);
-                            }
-                        }
-                    }
-                    let free_u32 = u32::try_from(free_cols.len()).unwrap_or(u32::MAX);
-                    match card.sense {
-                        problem::constraint::CardinalitySense::AtMost => {
-                            if ones > card.rhs {
-                                return super::BranchOutcome::Infeasible {
-                                    witness: card.orig_id,
-                                };
-                            }
-                            if ones == card.rhs && !free_cols.is_empty() {
-                                for m in free_cols {
-                                    if self
-                                        .cols
-                                        .tighten_branch_col(ws, m, domain::Side::Upper, 0)
-                                        .is_none()
-                                    {
-                                        return super::BranchOutcome::Infeasible {
-                                            witness: card.orig_id,
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                        problem::constraint::CardinalitySense::AtLeast => {
-                            if ones.saturating_add(free_u32) < card.rhs {
-                                return super::BranchOutcome::Infeasible {
-                                    witness: card.orig_id,
-                                };
-                            }
-                            if ones.saturating_add(free_u32) == card.rhs && !free_cols.is_empty() {
-                                for m in free_cols {
-                                    if self
-                                        .cols
-                                        .tighten_branch_col(ws, m, domain::Side::Lower, 1)
-                                        .is_none()
-                                    {
-                                        return super::BranchOutcome::Infeasible {
-                                            witness: card.orig_id,
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                        problem::constraint::CardinalitySense::Equal => {
-                            if ones > card.rhs || ones.saturating_add(free_u32) < card.rhs {
-                                return super::BranchOutcome::Infeasible {
-                                    witness: card.orig_id,
-                                };
-                            }
-                            if ones == card.rhs && !free_cols.is_empty() {
-                                for m in free_cols {
-                                    if self
-                                        .cols
-                                        .tighten_branch_col(ws, m, domain::Side::Upper, 0)
-                                        .is_none()
-                                    {
-                                        return super::BranchOutcome::Infeasible {
-                                            witness: card.orig_id,
-                                        };
-                                    }
-                                }
-                            } else if ones.saturating_add(free_u32) == card.rhs
-                                && !free_cols.is_empty()
-                            {
-                                for m in free_cols {
-                                    if self
-                                        .cols
-                                        .tighten_branch_col(ws, m, domain::Side::Lower, 1)
-                                        .is_none()
-                                    {
-                                        return super::BranchOutcome::Infeasible {
-                                            witness: card.orig_id,
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let changes: Vec<super::BranchChange> = self
-            .cols
-            .touched_cols
-            .iter()
-            .filter_map(|&slot| {
-                let (lo, hi, false, false) = self.cols.cur_box(ws, slot)? else {
-                    return None;
-                };
-                Some(super::BranchChange {
-                    col: slot,
-                    lower: lo,
-                    upper: hi,
-                })
-            })
-            .collect();
-
-        super::BranchOutcome::Feasible { changes }
-    }
-
-    /// Queues bounds implied by `row`, skipping the term scan when the step bound kept for
-    /// `linear_row` shows that no term can tighten.
-    fn propagate_row_bounds(
-        &mut self,
-        ws: &working::Working,
-        linear_row: Option<usize>,
-        row: disjunctive_eval::RowSpec<'_>,
-        span: math::Span,
-        clock: &mut clock::DetClock,
-    ) -> bool {
-        if linear_row.is_some_and(|r| row.slack_covers(span, self.rows.max_step(r))) {
-            return true;
-        }
-        let mut implied = std::mem::take(&mut self.refresh.implied_buf);
-        let max_step = disjunctive_eval::collect_row_implied(
-            self.cols.boxes_view(ws),
-            row,
-            span,
-            &mut implied,
-            clock,
-        );
-        if let Some(r) = linear_row {
-            self.rows.set_max_step(r, max_step);
-        }
-        let mut ok = true;
-        for i in 0..implied.len() {
-            let Some(&(col, side, val)) = implied.get(i) else {
-                continue;
-            };
-            if self.cols.tighten_branch_col(ws, col, side, val).is_none() {
-                ok = false;
-                break;
-            }
-        }
-        self.refresh.implied_buf = implied;
-        ok
+        let ctx = ProbeContext {
+            ws,
+            implications,
+            cancel,
+        };
+        probe_branch(self, ctx, col, val, clock)
     }
 }
 

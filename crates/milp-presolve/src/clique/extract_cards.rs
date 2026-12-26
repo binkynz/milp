@@ -22,6 +22,71 @@ pub(super) struct CliqueSink<'a> {
     pub(super) star_budget: &'a mut usize,
 }
 
+impl CliqueSink<'_> {
+    /// Appends an at-most-one clique over `members` unless fewer than two distinct ones remain.
+    fn push(
+        &mut self,
+        meta: &KnapsackRowMeta,
+        mut members: Vec<kernel::structure::BinaryLiteral>,
+        family: Option<cover::FamilyTag>,
+    ) {
+        members.sort_unstable();
+        members.dedup();
+        if members.len() < 2 {
+            return;
+        }
+        self.raw.push(super::RawClique {
+            members,
+            sense: kernel::structure::CliqueSense::AtMostOne,
+            orig_id: meta.orig_id,
+            linear_row_idx: Some(meta.linear_row_idx),
+            pure_at_most_one: false,
+            family,
+        });
+    }
+
+    /// Takes the star cliques of the tail past `cutoff` out of the star budget, or returns `false`
+    /// and leaves it intact when they do not fit.
+    ///
+    /// Bounding total knapsack star expansion as a pure function of `Working` keeps dense hub rows
+    /// from crowding out compact rows or exhausting the clique frame before Tarjan SCC runs. A row
+    /// that does not fit keeps only its primary clique.
+    fn reserve_stars(&mut self, weights: &[WeightedLiteral], cutoff: usize, cap: u128) -> bool {
+        let first_w = weights.first().map_or(0, |&(_, w)| w);
+        let mut star_count = 0_usize;
+        if let Some(tail) = weights.get(cutoff.saturating_add(1)..) {
+            for &(_, w_k) in tail {
+                if first_w.saturating_add(w_k) <= cap {
+                    break;
+                }
+                star_count = star_count.saturating_add(1);
+                if star_count > *self.star_budget {
+                    break;
+                }
+            }
+        }
+        if star_count > *self.star_budget {
+            return false;
+        }
+        *self.star_budget = self.star_budget.saturating_sub(star_count);
+        true
+    }
+}
+
+/// Knapsack literal with its positive weight.
+type WeightedLiteral = (kernel::structure::BinaryLiteral, u128);
+
+/// Literal of binary column `slot`, or its complement when `positive` is false.
+pub(super) const fn signed_literal(slot: u32, positive: bool) -> kernel::structure::BinaryLiteral {
+    kernel::structure::BinaryLiteral {
+        column: problem::column::Id::new(slot),
+        polarity: if positive {
+            kernel::structure::BinaryPolarity::One
+        } else {
+            kernel::structure::BinaryPolarity::Zero
+        },
+    }
+}
 pub(super) fn emit_knapsack_cliques(
     bin_terms: &[(u32, i64)],
     norm_rhs: i128,
@@ -36,22 +101,11 @@ pub(super) fn emit_knapsack_cliques(
     if cap_u128 == 0 {
         return;
     }
-    let mut bin_weights: Vec<(kernel::structure::BinaryLiteral, u128)> = bin_terms
+    let mut bin_weights: Vec<WeightedLiteral> = bin_terms
         .iter()
         .filter_map(|&(s, a)| {
             let abs_a = i128::from(a).unsigned_abs();
-            (abs_a > 0).then(|| {
-                let positive = if meta.flip_polarity { a < 0 } else { a > 0 };
-                let lit = kernel::structure::BinaryLiteral {
-                    column: problem::column::Id::new(s),
-                    polarity: if positive {
-                        kernel::structure::BinaryPolarity::One
-                    } else {
-                        kernel::structure::BinaryPolarity::Zero
-                    },
-                };
-                (lit, abs_a)
-            })
+            (abs_a > 0).then(|| (signed_literal(s, (a > 0) != meta.flip_polarity), abs_a))
         })
         .collect();
     if bin_weights.len() < 2 {
@@ -67,58 +121,16 @@ pub(super) fn emit_knapsack_cliques(
     };
     if bin_weights.iter().all(|&(_, w)| w == first_w) {
         if first_w > 0 && cap_u128 / first_w == 1 {
-            let mut lits: Vec<_> = bin_weights.into_iter().map(|(lit, _)| lit).collect();
-            lits.sort_unstable();
-            lits.dedup();
-            if lits.len() >= 2 {
-                sink.raw.push(super::RawClique {
-                    members: lits,
-                    sense: kernel::structure::CliqueSense::AtMostOne,
-                    orig_id: meta.orig_id,
-                    linear_row_idx: Some(meta.linear_row_idx),
-                    pure_at_most_one: false,
-                    family: None,
-                });
-            }
+            let lits = bin_weights.into_iter().map(|(lit, _)| lit).collect();
+            sink.push(&meta, lits, None);
         }
         return;
     }
-    let mut cutoff = 0_usize;
-    for idx in 1..bin_weights.len() {
-        let (Some(&(_, prev)), Some(&(_, curr))) =
-            (bin_weights.get(idx.saturating_sub(1)), bin_weights.get(idx))
-        else {
-            return;
-        };
-        if prev.saturating_add(curr) > cap_u128 {
-            cutoff = idx;
-        } else {
-            break;
-        }
-    }
+    let cutoff = conflict_prefix(&bin_weights, cap_u128);
     if cutoff == 0 {
         return;
     }
-    // Bound total knapsack star expansion as a pure function of `Working` so dense hub rows
-    // never crowd out compact rows or exhaust the clique frame before Tarjan SCC runs; when a
-    // row's tail exceeds the remaining budget, keep its primary clique as a plain record and
-    // leave the budget intact for smaller rows.
-    let mut star_count = 0_usize;
-    if let Some(tail) = bin_weights.get(cutoff.saturating_add(1)..) {
-        for &(_, w_k) in tail {
-            if first_w.saturating_add(w_k) <= cap_u128 {
-                break;
-            }
-            star_count = star_count.saturating_add(1);
-            if star_count > *sink.star_budget {
-                break;
-            }
-        }
-    }
-    let expand_stars = star_count <= *sink.star_budget;
-    if expand_stars {
-        *sink.star_budget = sink.star_budget.saturating_sub(star_count);
-    }
+    let expand_stars = sink.reserve_stars(&bin_weights, cutoff, cap_u128);
 
     // Row terms are sorted by column, so strictly increasing slots mean distinct columns.
     let distinct = bin_terms
@@ -128,28 +140,17 @@ pub(super) fn emit_knapsack_cliques(
     let family = (distinct && expand_stars)
         .then(|| u32::try_from(sink.index.families.len()).ok())
         .flatten();
-    let tag = |member| family.map(|family| cover::FamilyTag { family, member });
-    let mut reach: Vec<usize> = Vec::new();
-    let mut primary: Vec<_> = bin_weights
+    let primary = bin_weights
         .iter()
         .take(cutoff.saturating_add(1))
         .map(|&(lit, _)| lit)
         .collect();
-    primary.sort_unstable();
-    primary.dedup();
-    if primary.len() >= 2 {
-        sink.raw.push(super::RawClique {
-            members: primary,
-            sense: kernel::structure::CliqueSense::AtMostOne,
-            orig_id: meta.orig_id,
-            linear_row_idx: Some(meta.linear_row_idx),
-            pure_at_most_one: false,
-            family: tag(cover::FamilyMember::Primary),
-        });
-    }
+    let tag = |member| family.map(|family| cover::FamilyTag { family, member });
+    sink.push(&meta, primary, tag(cover::FamilyMember::Primary));
     if !expand_stars {
         return;
     }
+    let mut reach: Vec<usize> = Vec::new();
     let mut m = cutoff;
     for &(lit_k, w_k) in bin_weights.iter().skip(cutoff.saturating_add(1)) {
         if clock::CancelToken::any_cancelled(cancel)
@@ -182,18 +183,8 @@ pub(super) fn emit_knapsack_cliques(
             .map(|&(lit, _)| lit)
             .collect();
         star.push(lit_k);
-        star.sort_unstable();
-        star.dedup();
-        if star.len() >= 2 {
-            sink.raw.push(super::RawClique {
-                members: star,
-                sense: kernel::structure::CliqueSense::AtMostOne,
-                orig_id: meta.orig_id,
-                linear_row_idx: Some(meta.linear_row_idx),
-                pure_at_most_one: false,
-                family: tag(cover::FamilyMember::Star(reach.len())),
-            });
-        }
+        let member = cover::FamilyMember::Star(reach.len());
+        sink.push(&meta, star, tag(member));
         reach.push(m);
     }
     if family.is_some() {
@@ -204,6 +195,16 @@ pub(super) fn emit_knapsack_cliques(
         sink.index
             .add_family(meta.orig_id, cutoff, reach, lits, clock);
     }
+}
+
+/// Returns the last index of the descending-weight prefix whose adjacent pairs all exceed `cap`,
+/// or `0` when no two literals conflict.
+fn conflict_prefix(weights: &[WeightedLiteral], cap: u128) -> usize {
+    weights
+        .iter()
+        .zip(weights.iter().skip(1))
+        .take_while(|&(&(_, prev), &(_, curr))| prev.saturating_add(curr) > cap)
+        .count()
 }
 
 pub(super) fn extract_cardinality_cliques(
@@ -236,10 +237,7 @@ pub(super) fn extract_cardinality_cliques(
         let mut skip = false;
         for &s in &card.columns {
             if ws.is_binary(s) {
-                members.push(kernel::structure::BinaryLiteral {
-                    column: problem::column::Id::new(s),
-                    polarity: kernel::structure::BinaryPolarity::One,
-                });
+                members.push(signed_literal(s, true));
             } else if ws.fixed_value(s) != Some(0) {
                 // Dropping a fixed-1 (or non-binary) member without lowering `rhs`
                 // would turn `x0 + x2 + x3 = 1` into the unsound `x2 + x3 = 1`.

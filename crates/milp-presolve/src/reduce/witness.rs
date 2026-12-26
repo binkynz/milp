@@ -9,7 +9,7 @@
 use milp_core::{clock, domain, util};
 
 use super as reduce;
-use super::super::{math, working};
+use super::super::{math, pacer, working};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PivotRowIntegrality {
@@ -144,34 +144,27 @@ pub(crate) fn has_incident_witnesses_with_edits(
     };
 
     for (pos, &w_idx) in inc.iter().enumerate() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        if pacer::interrupted(cancel, clock) {
             return false;
         }
-        if w_idx == pivot_row_idx {
-            if pos.is_multiple_of(8) {
-                clock.record(clock::CounterFamily::Detection, 1);
-            }
-            continue;
-        }
-        let Some(row) = ws.form.rows.get(w_idx) else {
+        let holding = ws
+            .form
+            .rows
+            .get(w_idx)
+            .filter(|row| {
+                w_idx != pivot_row_idx
+                    && row.live
+                    && row.guard == working::Guard::Open
+                    && row.shadow_of_indicator.is_none()
+            })
+            .map(|row| (row, row_edits.coeff(w_idx, &row.terms, col_slot)))
+            .filter(|&(_, coeff)| coeff != 0);
+        let Some((row, coeff)) = holding else {
             if pos.is_multiple_of(8) {
                 clock.record(clock::CounterFamily::Detection, 1);
             }
             continue;
         };
-        if !row.live || row.guard != working::Guard::Open || row.shadow_of_indicator.is_some() {
-            if pos.is_multiple_of(8) {
-                clock.record(clock::CounterFamily::Detection, 1);
-            }
-            continue;
-        }
-        let coeff = row_edits.coeff(w_idx, &row.terms, col_slot);
-        if coeff == 0 {
-            if pos.is_multiple_of(8) {
-                clock.record(clock::CounterFamily::Detection, 1);
-            }
-            continue;
-        }
 
         // Each single witness row must close all missing sides alongside the pivot row's own
         // implied sides (`init_sides`), without combining one side from row A and one from row B.
@@ -205,14 +198,7 @@ pub(crate) fn has_incident_witnesses_with_edits(
                 hi_ok = true;
             }
         } else {
-            let scan_wu = u64::try_from(
-                row.terms
-                    .len()
-                    .saturating_add(pending.len())
-                    .div_ceil(8)
-                    .max(1),
-            )
-            .unwrap_or(1);
+            let scan_wu = pacer::scan_units(row.terms.len().saturating_add(pending.len()));
             if !lo_ok {
                 clock.record(clock::CounterFamily::Detection, scan_wu);
                 if row_implies_column_side_with_pending(

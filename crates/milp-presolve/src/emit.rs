@@ -46,11 +46,108 @@ pub fn emit_reduced(
     clique_structure: Option<&super::clique::CliqueAnalysis>,
     clock: &mut clock::DetClock,
 ) -> Result<EmittedReduction, record::PresolveError> {
-    let n = ws.cols.num_orig_cols;
+    let referenced = mark_referenced(ws, clock);
+    let plan = ColumnPlan::build(ws, &referenced)?;
+    let (red_columns, mut col_fates) = plan.reduced_columns(ws)?;
+    let mut obj_offsets: Vec<i128> = ws.form.objectives.iter().map(|o| o.constant).collect();
+    plan.settle_eliminated(ws, &mut col_fates, &mut obj_offsets)?;
+    let runs = merged_runs(ws, orig, &plan.orig_to_red);
 
-    // 1. Identify which original columns MUST survive in the reduced problem.
-    // Any column referenced by a live row, indicator (trigger or payload), cardinality,
-    // protected level row, or tie order CANNOT be dropped even if fixed on partial crush!
+    let mut rows = RowEmitter::new(ws, &plan.orig_to_red);
+    rows.emit_linear()?;
+    rows.emit_indicators()?;
+    rows.emit_cardinalities()?;
+    rows.join_merged_rows();
+    let RowEmitter {
+        constraints,
+        row_fates,
+        orig_cid_to_red,
+        ..
+    } = rows;
+
+    let objectives = problem::objective::Objectives::new(
+        reduced_objectives(ws, &plan.orig_to_red)?,
+        reduced_levels(orig, &obj_offsets, &orig_cid_to_red)?,
+    );
+    let col_map = emit_structure::ColumnMap {
+        orig_to_red: &plan.orig_to_red,
+        kept_orig_slots: &plan.kept_orig_slots,
+    };
+    let con_map = emit_structure::ConstraintMap {
+        count: constraints.len(),
+        orig_to_red: &orig_cid_to_red,
+    };
+    let red_keys = emit_structure::remap_keys(orig.keys(), col_map, con_map);
+    let mut red_problem = problem::Problem::new(
+        problem::column::Columns::new(red_columns),
+        problem::constraint::Constraints::new(constraints),
+        objectives,
+        emit_structure::remap_tie(orig.tie(), col_map),
+        emit_structure::remap_priorities(orig.priorities(), col_map),
+        emit_structure::remap_annotations(orig.annotations(), col_map, con_map),
+    );
+    if !red_keys.is_empty() {
+        red_problem = red_problem.keyed(red_keys)?;
+    }
+
+    // Compile structural metadata for the reduced model and preserve clique, GUB, implication, and
+    // probe hints.
+    let km = kernel::model::Model::from_problem(&red_problem)
+        .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+    let mut structure = kernel::structure::Structure::extract_from_model(&km, clock);
+    emit_structure::merge_preserved_structure(
+        &mut structure,
+        &emit_structure::MergeContext {
+            km: &km,
+            ws,
+            clique_structure,
+            orig_to_red: &plan.orig_to_red,
+            orig_cid_to_red: &orig_cid_to_red,
+        },
+        clock,
+    );
+
+    let reduced_to_orig: Vec<coord::OrigCol> = plan
+        .kept_orig_slots
+        .iter()
+        .filter_map(|&s| u32::try_from(s).ok().map(coord::OrigCol::new))
+        .collect();
+
+    let postsolve = postsolve::Postsolve::from_map(
+        postsolve::PostsolveMap {
+            orig_cols: ws.cols.num_orig_cols,
+            reduced_cols: plan.kept_orig_slots.len(),
+            col_fates,
+            row_fates,
+            reduced_to_orig,
+            substitutions: ws.xform.substitutions_vec(),
+            transforms: ws.xform.transforms.clone(),
+            obj_offsets,
+            runs,
+        },
+        ws.log
+            .records
+            .iter()
+            .filter(|rec| !rec.is_bookkeeping())
+            .cloned()
+            .collect(),
+    )
+    .with_reduced(&red_problem);
+
+    Ok(EmittedReduction {
+        problem: red_problem,
+        postsolve,
+        structure,
+        probe_observations: ws.log.probe_observations.clone(),
+    })
+}
+
+/// Flags original columns that must survive in the reduced problem.
+///
+/// A column referenced by a live row, indicator (trigger or payload), or cardinality cannot be
+/// dropped even if fixed on a partial crush.
+fn mark_referenced(ws: &working::Working, clock: &mut clock::DetClock) -> Vec<bool> {
+    let n = ws.cols.num_orig_cols;
     let mut referenced = vec![false; n];
     let mut scan_ops = 0_u64;
     for row in &ws.form.rows {
@@ -99,154 +196,211 @@ pub fn emit_reduced(
             .div_ceil(8)
             .max(1),
     );
+    referenced
+}
 
-    // First substitution formula eliminating each original slot.
-    let mut subst_of: Vec<Option<u32>> = vec![None; n];
-    for (idx, f) in ws.xform.substitutions().enumerate() {
-        if let Some(first @ None) = subst_of.get_mut(f.column as usize) {
-            *first =
-                Some(u32::try_from(idx).map_err(|_| record::PresolveError::ArithmeticOverflow)?);
-        }
-    }
-    let mut merged_info: Vec<Option<(u32, i64)>> = vec![None; n];
-    for m in ws.xform.merges() {
-        if let Some(slot) = merged_info.get_mut(m.absorbed as usize) {
-            *slot = Some((m.rep, m.absorbed_upper));
-        }
-    }
+/// Column survival decisions and the original-to-reduced column map.
+struct ColumnPlan {
+    /// First substitution formula eliminating each original slot.
+    subst_of: Vec<Option<u32>>,
+    /// Representative and absorbed upper bound of each merged original slot.
+    merged_info: Vec<Option<(u32, i64)>>,
+    kept_orig_slots: Vec<usize>,
+    orig_to_red: Vec<Option<problem::column::Id>>,
+}
 
-    let mut kept_orig_slots: Vec<usize> = Vec::new();
-    let mut orig_to_red: Vec<Option<problem::column::Id>> = vec![None; n];
-
-    for slot in 0..n {
-        if subst_of.get(slot).copied().flatten().is_some()
-            || merged_info.get(slot).copied().flatten().is_some()
-        {
-            continue;
-        }
-        let elim = ws.cols.eliminated.get(slot).copied().unwrap_or(false);
-        let is_referenced = referenced.get(slot).copied().unwrap_or(false);
-        if elim && is_referenced {
-            return Err(inv(&"emit::referenced_eliminated_col"));
-        }
-        let slot_u32 =
-            u32::try_from(slot).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
-        let is_fixed_open = ws.fixed_value(slot_u32).is_some()
-            && !is_referenced
-            && ws.cols.col_guards.get(slot).copied() == Some(working::Guard::Open)
-            && !ws.cols.is_level_col(slot);
-
-        if elim || is_fixed_open {
-            continue;
-        }
-        let red_id = problem::column::Id::new(
-            u32::try_from(kept_orig_slots.len())
-                .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
-        );
-        if let Some(m) = orig_to_red.get_mut(slot) {
-            *m = Some(red_id);
-        }
-        kept_orig_slots.push(slot);
-    }
-
-    // Build reduced columns and objective offsets for fixed-eliminated columns.
-    let mut red_columns = Vec::with_capacity(kept_orig_slots.len());
-    let mut col_fates = vec![
-        postsolve::Fate::Fixed {
-            value: 0,
-            fixing: record::Fixing::FixedInitially
-        };
-        n
-    ];
-    let mut obj_offsets: Vec<i128> = ws.form.objectives.iter().map(|o| o.constant).collect();
-
-    for (red_idx, &orig_slot) in kept_orig_slots.iter().enumerate() {
-        let (Some(&b), Some(&o), Some(&k)) = (
-            ws.cols.boxes.get(orig_slot),
-            ws.cols.opens.get(orig_slot),
-            ws.cols.kinds.get(orig_slot),
-        ) else {
-            continue;
-        };
-        let lo_side = if o.lower_open {
-            problem::column::Side::Free
-        } else {
-            problem::column::Side::Finite(b.lower())
-        };
-        let hi_side = if o.upper_open {
-            problem::column::Side::Free
-        } else {
-            problem::column::Side::Finite(b.upper())
-        };
-        let col = problem::column::Column::sided(lo_side, hi_side, k)
-            .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
-        red_columns.push(col);
-        let red_id = problem::column::Id::new(
-            u32::try_from(red_idx).map_err(|_| record::PresolveError::ArithmeticOverflow)?,
-        );
-        if let Some(f) = col_fates.get_mut(orig_slot) {
-            *f = postsolve::Fate::Kept(red_id.into());
-        }
-    }
-
-    for slot in 0..n {
-        if orig_to_red.get(slot).copied().flatten().is_some() {
-            continue;
-        }
-        if let Some((orig_rep, upper)) = merged_info.get(slot).copied().flatten() {
-            if let Some(f) = col_fates.get_mut(slot) {
-                *f = if let Some(red_rep) = orig_to_red.get(orig_rep as usize).copied().flatten() {
-                    postsolve::Fate::Merged {
-                        into: red_rep.into(),
-                        upper,
-                    }
-                } else {
-                    postsolve::Fate::MergedEliminated {
-                        rep: coord::OrigCol::new(orig_rep),
-                        upper,
-                    }
-                };
+impl ColumnPlan {
+    fn build(ws: &working::Working, referenced: &[bool]) -> Result<Self, record::PresolveError> {
+        let n = ws.cols.num_orig_cols;
+        let mut subst_of: Vec<Option<u32>> = vec![None; n];
+        for (idx, f) in ws.xform.substitutions().enumerate() {
+            if let Some(first @ None) = subst_of.get_mut(f.column as usize) {
+                *first = Some(
+                    u32::try_from(idx).map_err(|_| record::PresolveError::ArithmeticOverflow)?,
+                );
             }
-            continue;
         }
-        if let Some(sub_idx) = subst_of.get(slot).copied().flatten() {
-            if let Some(f) = col_fates.get_mut(slot) {
-                *f = postsolve::Fate::Substituted(sub_idx);
+        let mut merged_info: Vec<Option<(u32, i64)>> = vec![None; n];
+        for m in ws.xform.merges() {
+            if let Some(slot) = merged_info.get_mut(m.absorbed as usize) {
+                *slot = Some((m.rep, m.absorbed_upper));
             }
-            continue;
         }
-        let slot_u32 =
-            u32::try_from(slot).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
-        let val = ws
-            .fixed_value(slot_u32)
-            .ok_or_else(|| inv(&"emit::unfixed_eliminated_col"))?;
-        let fixing = ws
-            .xform
-            .col_fixings
-            .get(slot)
-            .copied()
-            .flatten()
-            .ok_or_else(|| inv(&"emit::missing_eliminated_col_fixing"))?;
-        if let Some(f) = col_fates.get_mut(slot) {
-            *f = postsolve::Fate::Fixed { value: val, fixing };
-        }
-        for (obj_i, obj) in ws.form.objectives.iter().enumerate() {
-            let c = obj.coeff(slot_u32);
-            if c != 0
-                && let Some(off) = obj_offsets.get_mut(obj_i)
+
+        let mut kept_orig_slots: Vec<usize> = Vec::new();
+        let mut orig_to_red: Vec<Option<problem::column::Id>> = vec![None; n];
+
+        for slot in 0..n {
+            if subst_of.get(slot).copied().flatten().is_some()
+                || merged_info.get(slot).copied().flatten().is_some()
             {
-                let add = c
-                    .checked_mul(i128::from(val))
-                    .ok_or(record::PresolveError::ArithmeticOverflow)?;
-                *off = (*off)
-                    .checked_add(add)
-                    .ok_or(record::PresolveError::ArithmeticOverflow)?;
+                continue;
             }
+            let elim = ws.cols.eliminated.get(slot).copied().unwrap_or(false);
+            let is_referenced = referenced.get(slot).copied().unwrap_or(false);
+            if elim && is_referenced {
+                return Err(inv(&"emit::referenced_eliminated_col"));
+            }
+            let slot_u32 =
+                u32::try_from(slot).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+            let is_fixed_open = ws.fixed_value(slot_u32).is_some()
+                && !is_referenced
+                && ws.cols.col_guards.get(slot).copied() == Some(working::Guard::Open)
+                && !ws.cols.is_level_col(slot);
+
+            if elim || is_fixed_open {
+                continue;
+            }
+            let red_id = problem::column::Id::new(
+                u32::try_from(kept_orig_slots.len())
+                    .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
+            );
+            if let Some(m) = orig_to_red.get_mut(slot) {
+                *m = Some(red_id);
+            }
+            kept_orig_slots.push(slot);
         }
+
+        Ok(Self {
+            subst_of,
+            merged_info,
+            kept_orig_slots,
+            orig_to_red,
+        })
     }
 
-    // Build flattened transitive merged runs grouped by surviving root representative column.
-    // Bounds come directly from `orig.columns()` so post-merge tightening cannot invert or drop runs.
+    /// Builds surviving reduced columns, with placeholder fates for every eliminated column.
+    fn reduced_columns(
+        &self,
+        ws: &working::Working,
+    ) -> Result<(Vec<problem::column::Column>, Vec<postsolve::Fate>), record::PresolveError> {
+        let mut red_columns = Vec::with_capacity(self.kept_orig_slots.len());
+        let mut col_fates = vec![
+            postsolve::Fate::Fixed {
+                value: 0,
+                fixing: record::Fixing::FixedInitially
+            };
+            ws.cols.num_orig_cols
+        ];
+        for (red_idx, &orig_slot) in self.kept_orig_slots.iter().enumerate() {
+            let (Some(&b), Some(&o), Some(&k)) = (
+                ws.cols.boxes.get(orig_slot),
+                ws.cols.opens.get(orig_slot),
+                ws.cols.kinds.get(orig_slot),
+            ) else {
+                continue;
+            };
+            let lo_side = if o.lower_open {
+                problem::column::Side::Free
+            } else {
+                problem::column::Side::Finite(b.lower())
+            };
+            let hi_side = if o.upper_open {
+                problem::column::Side::Free
+            } else {
+                problem::column::Side::Finite(b.upper())
+            };
+            let col = problem::column::Column::sided(lo_side, hi_side, k)
+                .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+            red_columns.push(col);
+            let red_id = problem::column::Id::new(
+                u32::try_from(red_idx).map_err(|_| record::PresolveError::ArithmeticOverflow)?,
+            );
+            if let Some(f) = col_fates.get_mut(orig_slot) {
+                *f = postsolve::Fate::Kept(red_id.into());
+            }
+        }
+
+        Ok((red_columns, col_fates))
+    }
+
+    /// Resolves the fate of every eliminated column and folds fixed ones into `obj_offsets`.
+    fn settle_eliminated(
+        &self,
+        ws: &working::Working,
+        col_fates: &mut [postsolve::Fate],
+        obj_offsets: &mut [i128],
+    ) -> Result<(), record::PresolveError> {
+        for slot in 0..ws.cols.num_orig_cols {
+            if self.orig_to_red.get(slot).copied().flatten().is_some() {
+                continue;
+            }
+            if let Some((orig_rep, upper)) = self.merged_info.get(slot).copied().flatten() {
+                if let Some(f) = col_fates.get_mut(slot) {
+                    *f = if let Some(red_rep) =
+                        self.orig_to_red.get(orig_rep as usize).copied().flatten()
+                    {
+                        postsolve::Fate::Merged {
+                            into: red_rep.into(),
+                            upper,
+                        }
+                    } else {
+                        postsolve::Fate::MergedEliminated {
+                            rep: coord::OrigCol::new(orig_rep),
+                            upper,
+                        }
+                    };
+                }
+                continue;
+            }
+            if let Some(sub_idx) = self.subst_of.get(slot).copied().flatten() {
+                if let Some(f) = col_fates.get_mut(slot) {
+                    *f = postsolve::Fate::Substituted(sub_idx);
+                }
+                continue;
+            }
+            let slot_u32 =
+                u32::try_from(slot).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+            let val = ws
+                .fixed_value(slot_u32)
+                .ok_or_else(|| inv(&"emit::unfixed_eliminated_col"))?;
+            let fixing = ws
+                .xform
+                .col_fixings
+                .get(slot)
+                .copied()
+                .flatten()
+                .ok_or_else(|| inv(&"emit::missing_eliminated_col_fixing"))?;
+            if let Some(f) = col_fates.get_mut(slot) {
+                *f = postsolve::Fate::Fixed { value: val, fixing };
+            }
+            for (obj_i, obj) in ws.form.objectives.iter().enumerate() {
+                let c = obj.coeff(slot_u32);
+                if c != 0
+                    && let Some(off) = obj_offsets.get_mut(obj_i)
+                {
+                    let add = c
+                        .checked_mul(i128::from(val))
+                        .ok_or(record::PresolveError::ArithmeticOverflow)?;
+                    *off = (*off)
+                        .checked_add(add)
+                        .ok_or(record::PresolveError::ArithmeticOverflow)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Returns the original finite box of `col`, or `None` when a side is open or the box is empty.
+fn finite_orig_box(orig: &problem::Problem, col: problem::column::Id) -> Option<(i64, i64)> {
+    let c = orig.columns().get(col)?;
+    let (Some(lo), Some(hi)) = (c.lower().finite(), c.upper().finite()) else {
+        return None;
+    };
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// Builds flattened transitive merged runs grouped by surviving root representative column.
+///
+/// Bounds come directly from `orig.columns()` so post-merge tightening cannot invert or drop runs.
+fn merged_runs(
+    ws: &working::Working,
+    orig: &problem::Problem,
+    orig_to_red: &[Option<problem::column::Id>],
+) -> Vec<postsolve::RunSplit> {
+    let n = ws.cols.num_orig_cols;
     let mut direct_rep: Vec<Option<u32>> = vec![None; n];
     let mut absorbed_cols: Vec<u32> = Vec::with_capacity(ws.xform.merge_count());
     for m in ws.xform.merges() {
@@ -274,12 +428,7 @@ pub fn emit_reduced(
             continue;
         }
         let abs_id = problem::column::Id::new(absorbed);
-        let Some((lo, hi)) = orig.columns().get(abs_id).and_then(|c| {
-            let (Some(lo), Some(hi)) = (c.lower().finite(), c.upper().finite()) else {
-                return None;
-            };
-            (lo <= hi).then_some((lo, hi))
-        }) else {
+        let Some((lo, hi)) = finite_orig_box(orig, abs_id) else {
             invalid_roots.insert(root, true);
             continue;
         };
@@ -295,12 +444,7 @@ pub fn emit_reduced(
         }
         let rep_id = problem::column::Id::new(rep_slot);
         if let Some(red_rep) = orig_to_red.get(rep_slot as usize).copied().flatten()
-            && let Some((rep_lo64, rep_hi64)) = orig.columns().get(rep_id).and_then(|c| {
-                let (Some(lo), Some(hi)) = (c.lower().finite(), c.upper().finite()) else {
-                    return None;
-                };
-                (lo <= hi).then_some((lo, hi))
-            })
+            && let Some((rep_lo64, rep_hi64)) = finite_orig_box(orig, rep_id)
         {
             members.sort_unstable_by_key(|&(id, _, _)| id);
             runs.push(postsolve::RunSplit {
@@ -313,123 +457,151 @@ pub fn emit_reduced(
         }
     }
 
-    // 2. Emit live constraints: linear rows (including synchronized Big-M shadows),
-    // surviving native indicators, and surviving native cardinalities.
-    let mut red_constraints = Vec::new();
-    let mut row_fates = vec![postsolve::RowFate::Removed; ws.form.num_orig_constraints];
-    let mut orig_cid_to_red: BTreeMap<usize, problem::constraint::Id> = BTreeMap::new();
+    runs
+}
 
-    for row in &ws.form.rows {
-        if !row.live {
-            continue;
-        }
-        let (terms, constant_shift) = fold::remap_and_fold_terms(&row.terms, &orig_to_red, ws)?;
-        let rem_lo = match row.lower {
-            Some(l) => Some(
-                l.checked_sub(constant_shift)
-                    .ok_or(record::PresolveError::ArithmeticOverflow)?,
-            ),
-            None => None,
-        };
-        let rem_hi = match row.upper {
-            Some(u) => Some(
-                u.checked_sub(constant_shift)
-                    .ok_or(record::PresolveError::ArithmeticOverflow)?,
-            ),
-            None => None,
-        };
-        let empty_infeasible =
-            terms.is_empty() && (rem_lo.is_some_and(|l| l > 0) || rem_hi.is_some_and(|u| u < 0));
-        if (terms.is_empty() && !empty_infeasible) || (rem_lo.is_none() && rem_hi.is_none()) {
-            continue;
-        }
-        let range = fold::range_from_opt_i128(rem_lo, rem_hi)?;
-        let red_cid = problem::constraint::Id::new(
-            u32::try_from(red_constraints.len())
-                .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
-        );
-        red_constraints.push(problem::constraint::Constraint::linear(
-            problem::constraint::LinearConstraint::new(terms, range),
-            row.origin,
-        ));
-        if let Some(orig_cid) = row.orig_id {
-            orig_cid_to_red.insert(orig_cid.slot(), red_cid);
-            if let Some(rf) = row_fates.get_mut(orig_cid.slot()) {
-                *rf = postsolve::RowFate::Kept {
-                    constraint: red_cid.into(),
-                    constant: constant_shift,
-                };
-            }
+/// Accumulates reduced constraints together with original row fates and the constraint map.
+struct RowEmitter<'a> {
+    ws: &'a working::Working,
+    orig_to_red: &'a [Option<problem::column::Id>],
+    constraints: Vec<problem::constraint::Constraint>,
+    row_fates: Vec<postsolve::RowFate>,
+    orig_cid_to_red: BTreeMap<usize, problem::constraint::Id>,
+}
+
+impl<'a> RowEmitter<'a> {
+    fn new(ws: &'a working::Working, orig_to_red: &'a [Option<problem::column::Id>]) -> Self {
+        Self {
+            ws,
+            orig_to_red,
+            constraints: Vec::new(),
+            row_fates: vec![postsolve::RowFate::Removed; ws.form.num_orig_constraints],
+            orig_cid_to_red: BTreeMap::new(),
         }
     }
 
-    for ind in &ws.form.indicators {
-        if !ind.live {
-            continue;
-        }
-        let red_lit = orig_to_red
-            .get(ind.literal as usize)
-            .copied()
-            .flatten()
-            .ok_or_else(|| inv(&"emit::indicator_unmapped_literal"))?;
-        let (terms, constant_shift) = fold::remap_and_fold_terms(&ind.terms, &orig_to_red, ws)?;
-        let rem_lo = match ind.lower {
-            Some(l) => Some(
-                l.checked_sub(constant_shift)
-                    .ok_or(record::PresolveError::ArithmeticOverflow)?,
-            ),
-            None => None,
-        };
-        let rem_hi = match ind.upper {
-            Some(u) => Some(
-                u.checked_sub(constant_shift)
-                    .ok_or(record::PresolveError::ArithmeticOverflow)?,
-            ),
-            None => None,
-        };
-        if rem_lo.is_none() && rem_hi.is_none() && !ind.mode.includes_only_if() {
-            continue;
-        }
-        let range = fold::range_from_opt_i128(rem_lo, rem_hi)?;
+    /// Appends `constraint`, recording original row `orig_id` as kept with `constant` folded out.
+    fn push(
+        &mut self,
+        constraint: problem::constraint::Constraint,
+        orig_id: Option<problem::constraint::Id>,
+        constant: i128,
+    ) -> Result<(), record::PresolveError> {
         let red_cid = problem::constraint::Id::new(
-            u32::try_from(red_constraints.len())
+            u32::try_from(self.constraints.len())
                 .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
         );
-        red_constraints.push(problem::constraint::Constraint::indicator(
-            problem::constraint::IndicatorConstraint::with_mode(
-                red_lit,
-                ind.active_on,
-                ind.mode,
-                terms,
-                range,
-            ),
-            ind.origin,
-        ));
-        if let Some(orig_cid) = ind.orig_id {
-            orig_cid_to_red.insert(orig_cid.slot(), red_cid);
-            if let Some(rf) = row_fates.get_mut(orig_cid.slot()) {
+        self.constraints.push(constraint);
+        if let Some(orig_cid) = orig_id {
+            self.orig_cid_to_red.insert(orig_cid.slot(), red_cid);
+            if let Some(rf) = self.row_fates.get_mut(orig_cid.slot()) {
                 *rf = postsolve::RowFate::Kept {
                     constraint: red_cid.into(),
-                    constant: constant_shift,
+                    constant,
                 };
             }
         }
+        Ok(())
     }
 
-    for card in &ws.form.cardinalities {
-        if !card.live {
-            continue;
+    /// Emits live linear rows, including synchronized Big-M shadows.
+    fn emit_linear(&mut self) -> Result<(), record::PresolveError> {
+        let ws = self.ws;
+        for row in &ws.form.rows {
+            if !row.live {
+                continue;
+            }
+            let (terms, constant_shift) =
+                fold::remap_and_fold_terms(&row.terms, self.orig_to_red, ws)?;
+            let rem_lo = fold::shift_bound(row.lower, constant_shift)?;
+            let rem_hi = fold::shift_bound(row.upper, constant_shift)?;
+            let empty_infeasible = terms.is_empty()
+                && (rem_lo.is_some_and(|l| l > 0) || rem_hi.is_some_and(|u| u < 0));
+            if (terms.is_empty() && !empty_infeasible) || (rem_lo.is_none() && rem_hi.is_none()) {
+                continue;
+            }
+            let range = fold::range_from_opt_i128(rem_lo, rem_hi)?;
+            let constraint = problem::constraint::Constraint::linear(
+                problem::constraint::LinearConstraint::new(terms, range),
+                row.origin,
+            );
+            self.push(constraint, row.orig_id, constant_shift)?;
         }
+        Ok(())
+    }
+
+    /// Emits surviving native indicators.
+    fn emit_indicators(&mut self) -> Result<(), record::PresolveError> {
+        let ws = self.ws;
+        for ind in &ws.form.indicators {
+            if !ind.live {
+                continue;
+            }
+            let red_lit = self
+                .orig_to_red
+                .get(ind.literal as usize)
+                .copied()
+                .flatten()
+                .ok_or_else(|| inv(&"emit::indicator_unmapped_literal"))?;
+            let (terms, constant_shift) =
+                fold::remap_and_fold_terms(&ind.terms, self.orig_to_red, ws)?;
+            let rem_lo = fold::shift_bound(ind.lower, constant_shift)?;
+            let rem_hi = fold::shift_bound(ind.upper, constant_shift)?;
+            if rem_lo.is_none() && rem_hi.is_none() && !ind.mode.includes_only_if() {
+                continue;
+            }
+            let range = fold::range_from_opt_i128(rem_lo, rem_hi)?;
+            let constraint = problem::constraint::Constraint::indicator(
+                problem::constraint::IndicatorConstraint::with_mode(
+                    red_lit,
+                    ind.active_on,
+                    ind.mode,
+                    terms,
+                    range,
+                ),
+                ind.origin,
+            );
+            self.push(constraint, ind.orig_id, constant_shift)?;
+        }
+        Ok(())
+    }
+
+    /// Emits surviving native cardinalities with fixed-one members folded into the right side.
+    fn emit_cardinalities(&mut self) -> Result<(), record::PresolveError> {
+        let ws = self.ws;
+        for card in ws.form.cardinalities.iter().filter(|card| card.live) {
+            let Some((red_cols, fixed_ones)) = self.fold_cardinality(card)? else {
+                continue;
+            };
+            let rem_rhs = card
+                .rhs
+                .checked_sub(fixed_ones)
+                .ok_or(record::PresolveError::ArithmeticOverflow)?;
+            let constraint = problem::constraint::Constraint::cardinality(
+                problem::constraint::CardinalityConstraint::new(red_cols, card.sense, rem_rhs),
+                card.origin,
+            );
+            self.push(constraint, card.orig_id, i128::from(fixed_ones))?;
+        }
+        Ok(())
+    }
+
+    /// Maps the members of `card` to reduced columns and counts its dropped fixed-one members.
+    /// Returns `None` when the constraint became redundant.
+    fn fold_cardinality(
+        &self,
+        card: &working::WorkingCardinality,
+    ) -> Result<Option<(Vec<problem::column::Id>, u32)>, record::PresolveError> {
         let mut red_cols = Vec::with_capacity(card.columns.len());
         let mut fixed_ones = 0_u32;
         let mut total_fixed_ones = 0_u32;
         let mut total_free = 0_u32;
         for &orig_col in &card.columns {
-            let kept = orig_to_red.get(orig_col as usize).copied().flatten();
+            let kept = self.orig_to_red.get(orig_col as usize).copied().flatten();
             if let Some(rc) = kept {
                 red_cols.push(rc);
             }
-            match ws.fixed_value(orig_col) {
+            match self.ws.fixed_value(orig_col) {
                 Some(1) => {
                     total_fixed_ones = total_fixed_ones
                         .checked_add(1)
@@ -457,76 +629,59 @@ pub fn emit_reduced(
         let max_sum = total_fixed_ones
             .checked_add(total_free)
             .ok_or(record::PresolveError::ArithmeticOverflow)?;
-        let violated = match card.sense {
-            problem::constraint::CardinalitySense::AtMost => total_fixed_ones > card.rhs,
-            problem::constraint::CardinalitySense::AtLeast => max_sum < card.rhs,
-            problem::constraint::CardinalitySense::Equal => {
-                total_fixed_ones > card.rhs || max_sum < card.rhs
-            }
-        };
-        if violated {
+        if card.is_violated(total_fixed_ones, max_sum) {
             return Err(inv(&"emit::cardinality_infeasible"));
         }
         if red_cols.is_empty()
             || (matches!(card.sense, problem::constraint::CardinalitySense::AtLeast)
                 && fixed_ones >= card.rhs)
         {
-            continue;
+            return Ok(None);
         }
-        let rem_rhs = card
-            .rhs
-            .checked_sub(fixed_ones)
-            .ok_or(record::PresolveError::ArithmeticOverflow)?;
-        let red_cid = problem::constraint::Id::new(
-            u32::try_from(red_constraints.len())
-                .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
-        );
-        red_constraints.push(problem::constraint::Constraint::cardinality(
-            problem::constraint::CardinalityConstraint::new(red_cols, card.sense, rem_rhs),
-            card.origin,
-        ));
-        if let Some(orig_cid) = card.orig_id {
-            orig_cid_to_red.insert(orig_cid.slot(), red_cid);
-            if let Some(rf) = row_fates.get_mut(orig_cid.slot()) {
-                *rf = postsolve::RowFate::Kept {
-                    constraint: red_cid.into(),
-                    constant: i128::from(fixed_ones),
+        Ok(Some((red_cols, fixed_ones)))
+    }
+
+    /// Follows `RowMerged` chains (e.g. C -> B -> A) to the surviving root and joins row fates.
+    fn join_merged_rows(&mut self) {
+        let ws = self.ws;
+        let mut row_merged_into: BTreeMap<usize, usize> = BTreeMap::new();
+        for rec in &ws.log.records {
+            if let record::Record::RowMerged { into, absorbed } = rec {
+                row_merged_into.insert(absorbed.slot(), into.slot());
+            }
+        }
+        let max_hops = ws.form.num_orig_constraints;
+        for (&absorbed_slot, &direct_into) in &row_merged_into {
+            let mut root = direct_into;
+            let mut hops = 0_usize;
+            let mut acyclic = true;
+            while let Some(&next) = row_merged_into.get(&root) {
+                hops = hops.saturating_add(1);
+                if hops > max_hops {
+                    acyclic = false;
+                    break;
+                }
+                root = next;
+            }
+            if acyclic
+                && let (Some(&red_into), Some(rf)) = (
+                    self.orig_cid_to_red.get(&root),
+                    self.row_fates.get_mut(absorbed_slot),
+                )
+            {
+                *rf = postsolve::RowFate::Joined {
+                    into: red_into.into(),
                 };
             }
         }
     }
+}
 
-    // Follow RowMerged chains (e.g. C -> B -> A) to the surviving root before resolving row_fates.
-    let mut row_merged_into: BTreeMap<usize, usize> = BTreeMap::new();
-    for rec in &ws.log.records {
-        if let record::Record::RowMerged { into, absorbed } = rec {
-            row_merged_into.insert(absorbed.slot(), into.slot());
-        }
-    }
-    let max_hops = ws.form.num_orig_constraints;
-    for (&absorbed_slot, &direct_into) in &row_merged_into {
-        let mut root = direct_into;
-        let mut hops = 0_usize;
-        let mut acyclic = true;
-        while let Some(&next) = row_merged_into.get(&root) {
-            hops = hops.saturating_add(1);
-            if hops > max_hops {
-                acyclic = false;
-                break;
-            }
-            root = next;
-        }
-        if acyclic
-            && let (Some(&red_into), Some(rf)) =
-                (orig_cid_to_red.get(&root), row_fates.get_mut(absorbed_slot))
-        {
-            *rf = postsolve::RowFate::Joined {
-                into: red_into.into(),
-            };
-        }
-    }
-
-    // 3. Remap objectives, levels, tie order, priorities, annotations, and keys.
+/// Remaps every objective onto surviving columns.
+fn reduced_objectives(
+    ws: &working::Working,
+    orig_to_red: &[Option<problem::column::Id>],
+) -> Result<Vec<problem::objective::Objective>, record::PresolveError> {
     let mut red_objs = Vec::with_capacity(ws.form.objectives.len());
     for obj in &ws.form.objectives {
         let mut terms = Vec::new();
@@ -542,6 +697,15 @@ pub fn emit_reduced(
         red_objs.push(problem::objective::Objective::new(terms));
     }
 
+    Ok(red_objs)
+}
+
+/// Remaps objective levels, folding eliminated-column contributions into their offsets.
+fn reduced_levels(
+    orig: &problem::Problem,
+    obj_offsets: &[i128],
+    orig_cid_to_red: &BTreeMap<usize, problem::constraint::Id>,
+) -> Result<Vec<problem::objective::Level>, record::PresolveError> {
     let mut red_levels = Vec::with_capacity(orig.objectives().levels().count());
     for (_, lvl) in orig.objectives().levels() {
         let obj_idx = lvl.objective().slot();
@@ -563,79 +727,7 @@ pub fn emit_reduced(
         ));
     }
 
-    let col_map = emit_structure::ColumnMap {
-        orig_to_red: &orig_to_red,
-        kept_orig_slots: &kept_orig_slots,
-    };
-    let con_map = emit_structure::ConstraintMap {
-        count: red_constraints.len(),
-        orig_to_red: &orig_cid_to_red,
-    };
-    let red_tie = emit_structure::remap_tie(orig.tie(), col_map);
-    let red_priorities = emit_structure::remap_priorities(orig.priorities(), col_map);
-    let red_annotations = emit_structure::remap_annotations(orig.annotations(), col_map, con_map);
-    let red_keys = emit_structure::remap_keys(orig.keys(), col_map, con_map);
-
-    let mut red_problem = problem::Problem::new(
-        problem::column::Columns::new(red_columns),
-        problem::constraint::Constraints::new(red_constraints),
-        problem::objective::Objectives::new(red_objs, red_levels),
-        red_tie,
-        red_priorities,
-        red_annotations,
-    );
-    if !red_keys.is_empty() {
-        red_problem = red_problem.keyed(red_keys)?;
-    }
-
-    // 4. Compile structural metadata for the reduced model + preserve clique/GUB/implication/probe hints.
-    let km = kernel::model::Model::from_problem(&red_problem)
-        .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
-    let mut structure = kernel::structure::Structure::extract_from_model(&km, clock);
-    emit_structure::merge_preserved_structure(
-        &mut structure,
-        &emit_structure::MergeContext {
-            km: &km,
-            ws,
-            clique_structure,
-            orig_to_red: &orig_to_red,
-            orig_cid_to_red: &orig_cid_to_red,
-        },
-        clock,
-    );
-
-    let reduced_to_orig: Vec<coord::OrigCol> = kept_orig_slots
-        .iter()
-        .filter_map(|&s| u32::try_from(s).ok().map(coord::OrigCol::new))
-        .collect();
-
-    let postsolve = postsolve::Postsolve::from_map(
-        postsolve::PostsolveMap {
-            orig_cols: n,
-            reduced_cols: kept_orig_slots.len(),
-            col_fates,
-            row_fates,
-            reduced_to_orig,
-            substitutions: ws.xform.substitutions_vec(),
-            transforms: ws.xform.transforms.clone(),
-            obj_offsets,
-            runs,
-        },
-        ws.log
-            .records
-            .iter()
-            .filter(|rec| !rec.is_bookkeeping())
-            .cloned()
-            .collect(),
-    )
-    .with_reduced(&red_problem);
-
-    Ok(EmittedReduction {
-        problem: red_problem,
-        postsolve,
-        structure,
-        probe_observations: ws.log.probe_observations.clone(),
-    })
+    Ok(red_levels)
 }
 
 #[cfg(test)]

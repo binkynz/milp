@@ -3,7 +3,7 @@
 use milp_core::problem;
 
 use super::super::{record, working};
-use super::{contradiction, ops};
+use super::contradiction;
 
 fn matches_cardinality_contradiction(
     c: &record::Contradiction,
@@ -62,15 +62,7 @@ pub(super) fn replay_cardinality_reduced_step(
                 if let Some(c) = contradiction
                     && contradiction::is_same_contradiction_column(c, col_id)
                 {
-                    return Ok(Some(super::ReplayReport {
-                        records_checked: idx.saturating_add(1),
-                        minimal_dependency: ops::extract_dependency(
-                            records,
-                            idx.saturating_add(1),
-                            c,
-                        ),
-                        contradiction_confirmed: true,
-                    }));
+                    return Ok(Some(super::ReplayReport::confirmed(records, idx, c)));
                 }
                 return Err(super::ReplayError::InvalidRecord { index: idx });
             }
@@ -79,44 +71,22 @@ pub(super) fn replay_cardinality_reduced_step(
     }
     let free_u32 = u32::try_from(free_cols.len()).unwrap_or(u32::MAX);
     let max_sum = fixed_ones.saturating_add(free_u32);
-    if fixed_ones > rhs
-        && matches!(
-            sense,
-            problem::constraint::CardinalitySense::AtMost
-                | problem::constraint::CardinalitySense::Equal
-        )
-    {
-        if let Some(c) = contradiction {
-            if matches_cardinality_contradiction(c, constraint, fixed_ones, max_sum, rhs) {
-                return Ok(Some(super::ReplayReport {
-                    records_checked: idx.saturating_add(1),
-                    minimal_dependency: ops::extract_dependency(records, idx.saturating_add(1), c),
-                    contradiction_confirmed: true,
-                }));
-            }
-            return Err(super::ReplayError::UnconfirmedContradiction(c.clone()));
-        }
-        return Err(super::ReplayError::InvalidRecord { index: idx });
-    }
     let next_rhs = rhs.saturating_sub(fixed_ones);
-    if free_u32 < next_rhs
-        && matches!(
-            sense,
-            problem::constraint::CardinalitySense::AtLeast
-                | problem::constraint::CardinalitySense::Equal
-        )
+    if ws
+        .form
+        .cardinalities
+        .get(k_idx)
+        .is_some_and(|card| card.is_violated(fixed_ones, max_sum))
     {
-        if let Some(c) = contradiction {
-            if matches_cardinality_contradiction(c, constraint, fixed_ones, max_sum, rhs) {
-                return Ok(Some(super::ReplayReport {
-                    records_checked: idx.saturating_add(1),
-                    minimal_dependency: ops::extract_dependency(records, idx.saturating_add(1), c),
-                    contradiction_confirmed: true,
-                }));
+        return match contradiction {
+            Some(c)
+                if matches_cardinality_contradiction(c, constraint, fixed_ones, max_sum, rhs) =>
+            {
+                Ok(Some(super::ReplayReport::confirmed(records, idx, c)))
             }
-            return Err(super::ReplayError::UnconfirmedContradiction(c.clone()));
-        }
-        return Err(super::ReplayError::InvalidRecord { index: idx });
+            Some(c) => Err(super::ReplayError::UnconfirmedContradiction(c.clone())),
+            None => Err(super::ReplayError::InvalidRecord { index: idx }),
+        };
     }
     let is_forcing = match sense {
         problem::constraint::CardinalitySense::AtMost => next_rhs == 0 && free_u32 > 0,

@@ -12,7 +12,7 @@ mod shift;
 use milp_core::{clock, problem, space};
 use milp_model::policy;
 
-use super::super::{math, record, working};
+use super::super::{math, pacer, record, working};
 use super::{self as reduce};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,21 +22,40 @@ enum DomStep {
     Stop,
 }
 
-struct DomPacing<'a> {
-    eligible: &'a mut [Option<bool>],
-    row_spans: &'a mut reduce::spans::SpanCache,
-    row_stamp: &'a mut Vec<u32>,
-    cur_stamp: &'a mut u32,
-    lock_terms: &'a mut Vec<(u32, i64)>,
-    dom_base_wu: u64,
-    dom_yield_credit: u64,
+struct DomPacing {
+    eligible: Vec<Option<bool>>,
+    row_spans: reduce::spans::SpanCache,
+    row_stamp: Vec<u32>,
+    cur_stamp: u32,
+    lock_terms: Vec<(u32, i64)>,
+    /// Candidate work not charged yet.
+    cand_work: usize,
+    base_wu: u64,
+    yield_credit: u64,
     last_yield_wu: u64,
     start_sub: u64,
     probing_roi: policy::Switch,
     open_only: bool,
 }
 
-impl DomPacing<'_> {
+impl DomPacing {
+    fn spent_wu(&self, clock: &clock::DetClock) -> u64 {
+        clock::DetClock::sub_ticks_to_work_units(
+            clock.spent_sub_ticks().saturating_sub(self.start_sub),
+        )
+    }
+
+    /// Whether the work spent so far is still covered by the base budget and the yield.
+    fn allows_more(&self, clock: &clock::DetClock) -> bool {
+        math::roi_budget_allows(
+            self.spent_wu(clock),
+            self.base_wu,
+            self.yield_credit,
+            self.last_yield_wu,
+            self.probing_roi,
+        )
+    }
+
     fn is_eligible(
         &mut self,
         ws: &working::Working,
@@ -46,9 +65,7 @@ impl DomPacing<'_> {
         if let Some(Some(flag)) = self.eligible.get(idx).copied() {
             return flag;
         }
-        let inc_work = ws.inc.ind_lit_inc.get(idx).map_or(0, Vec::len)
-            + ws.inc.ind_pay_inc.get(idx).map_or(0, Vec::len)
-            + ws.inc.card_inc.get(idx).map_or(0, Vec::len);
+        let inc_work = guard_incidence(ws, idx);
         clock.record(
             clock::CounterFamily::Detection,
             u64::try_from(inc_work.saturating_add(1).div_ceil(8)).unwrap_or(1),
@@ -59,6 +76,49 @@ impl DomPacing<'_> {
         }
         flag
     }
+}
+
+/// Constraints other than linear rows holding column `idx`.
+fn guard_incidence(ws: &working::Working, idx: usize) -> usize {
+    ws.inc.ind_lit_inc.get(idx).map_or(0, Vec::len)
+        + ws.inc.ind_pay_inc.get(idx).map_or(0, Vec::len)
+        + ws.inc.card_inc.get(idx).map_or(0, Vec::len)
+}
+
+/// Whether some eligible column is open on a side, caching the eligibility of the ones scanned.
+/// An interrupted scan finds none.
+fn any_open_dominator(
+    ws: &working::Working,
+    eligible: &mut [Option<bool>],
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let mut found = false;
+    let mut scan_work = 0_usize;
+    for (idx, cached) in eligible.iter_mut().enumerate() {
+        if pacer::interrupted(cancel, clock) {
+            break;
+        }
+        scan_work = scan_work.saturating_add(1);
+        if ws
+            .cols
+            .opens
+            .get(idx)
+            .is_some_and(|o| o.upper_open || o.lower_open)
+        {
+            scan_work = scan_work.saturating_add(guard_incidence(ws, idx));
+            found = is_col_eligible_for_dominance(ws, idx);
+            *cached = Some(found);
+            if found {
+                break;
+            }
+        }
+        if scan_work >= 64 {
+            flush_dom_cand_work(&mut scan_work, clock);
+        }
+    }
+    flush_dom_cand_work(&mut scan_work, clock);
+    found
 }
 
 /// Fixes columns dominated by another column under the supplied ROI pacing policy.
@@ -78,154 +138,88 @@ pub(crate) fn fix_dominated_cols_with_policy(
     }
     let num_cols = ws.cols.boxes.len();
     let mut eligible = vec![None; num_cols];
-    if open_only {
-        let mut any_open_dom = false;
-        let mut scan_work = 0_usize;
-        for idx in 0..num_cols {
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                if scan_work > 0 {
-                    clock.record(
-                        clock::CounterFamily::Detection,
-                        u64::try_from(scan_work.div_ceil(8)).unwrap_or(1),
-                    );
-                }
-                return Ok(false);
-            }
-            let open_any = ws
-                .cols
-                .opens
-                .get(idx)
-                .is_some_and(|o| o.upper_open || o.lower_open);
-            scan_work = scan_work.saturating_add(1);
-            if open_any {
-                let inc_work = ws.inc.ind_lit_inc.get(idx).map_or(0, Vec::len)
-                    + ws.inc.ind_pay_inc.get(idx).map_or(0, Vec::len)
-                    + ws.inc.card_inc.get(idx).map_or(0, Vec::len);
-                scan_work = scan_work.saturating_add(inc_work);
-                let flag = is_col_eligible_for_dominance(ws, idx);
-                if let Some(slot) = eligible.get_mut(idx) {
-                    *slot = Some(flag);
-                }
-                if flag {
-                    any_open_dom = true;
-                    break;
-                }
-            }
-            if scan_work >= 64 {
-                clock.record(
-                    clock::CounterFamily::Detection,
-                    u64::try_from(scan_work.div_ceil(8)).unwrap_or(1),
-                );
-                scan_work = 0;
-            }
-        }
-        if scan_work > 0 {
-            clock.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(scan_work.div_ceil(8)).unwrap_or(1),
-            );
-        }
-        if !any_open_dom {
-            return Ok(false);
-        }
+    if open_only && !any_open_dominator(ws, &mut eligible, cancel, clock) {
+        return Ok(false);
     }
-    let dom_base_wu =
-        1_024_u64.saturating_add(math::effective_presolve_nnz(ws.total_live_nnz()) / 32);
-    let start_sub = clock.spent_sub_ticks();
-    let mut progress = false;
-
-    let mut row_stamp = vec![0_u32; ws.form.rows.len()];
-    let mut cur_stamp = 0_u32;
-    let mut lock_terms = Vec::new();
-    let mut row_spans = reduce::spans::SpanCache::new(ws.form.rows.len());
     let mut pacing = DomPacing {
-        eligible: &mut eligible,
-        row_spans: &mut row_spans,
-        row_stamp: &mut row_stamp,
-        cur_stamp: &mut cur_stamp,
-        lock_terms: &mut lock_terms,
-        dom_base_wu,
-        dom_yield_credit: 0,
+        eligible,
+        row_spans: reduce::spans::SpanCache::new(ws.form.rows.len()),
+        row_stamp: vec![0; ws.form.rows.len()],
+        cur_stamp: 0,
+        lock_terms: Vec::new(),
+        cand_work: 0,
+        base_wu: 1_024_u64.saturating_add(math::effective_presolve_nnz(ws.total_live_nnz()) / 32),
+        yield_credit: 0,
         last_yield_wu: 0,
-        start_sub,
+        start_sub: clock.spent_sub_ticks(),
         probing_roi,
         open_only,
     };
-
+    let mut progress = false;
     for c_i in 0..num_cols {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(progress);
-        }
-        let spent_wu = clock::DetClock::sub_ticks_to_work_units(
-            clock.spent_sub_ticks().saturating_sub(pacing.start_sub),
-        );
-        if !math::roi_budget_allows(
-            spent_wu,
-            pacing.dom_base_wu,
-            pacing.dom_yield_credit,
-            pacing.last_yield_wu,
-            pacing.probing_roi,
-        ) {
-            return Ok(progress);
-        }
-        let Ok(col_i) = u32::try_from(c_i) else {
+        if pacer::interrupted(cancel, clock) || !pacing.allows_more(clock) {
             break;
-        };
-        if !pacing.is_eligible(ws, c_i, clock) {
-            continue;
         }
-        let (Some(&b_i), Some(&o_i), Some(&k_i)) = (
-            ws.cols.boxes.get(c_i),
-            ws.cols.opens.get(c_i),
-            ws.cols.kinds.get(c_i),
-        ) else {
-            continue;
-        };
-        if o_i.lower_open && o_i.upper_open {
-            continue;
-        }
-
-        let Some(locking) =
-            headroom::find_shortest_locking_rows_metered(ws, c_i, col_i, cancel, clock)
-        else {
-            return Ok(progress);
-        };
-
-        for (shift, target_opt, lock_opt) in [
-            (
-                DominanceShift::DecreaseFirst,
-                (!o_i.lower_open).then_some(b_i.lower()),
-                locking.down,
-            ),
-            (
-                DominanceShift::IncreaseFirst,
-                (!o_i.upper_open).then_some(b_i.upper()),
-                locking.up,
-            ),
-        ] {
-            let (Some(target), Some(lock)) = (target_opt, lock_opt) else {
-                continue;
-            };
-            match try_dominate_direction(
-                ws,
-                (col_i, target, k_i),
-                shift,
-                lock,
-                &mut pacing,
-                cancel,
-                clock,
-            )? {
-                DomStep::Fixed => {
-                    progress = true;
-                    break;
-                }
-                DomStep::Stop => return Ok(progress),
-                DomStep::NoFix => {}
-            }
+        match dominate_column(ws, c_i, &mut pacing, cancel, clock)? {
+            DomStep::Fixed => progress = true,
+            DomStep::Stop => break,
+            DomStep::NoFix => {}
         }
     }
 
     Ok(progress)
+}
+
+/// Tries to fix column `c_i` at either bound through its shortest locking rows.
+fn dominate_column(
+    ws: &mut working::Working,
+    c_i: usize,
+    pacing: &mut DomPacing,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<DomStep, record::Contradiction> {
+    let Ok(col_i) = u32::try_from(c_i) else {
+        return Ok(DomStep::Stop);
+    };
+    if !pacing.is_eligible(ws, c_i, clock) {
+        return Ok(DomStep::NoFix);
+    }
+    let (Some(&b_i), Some(&o_i), Some(&k_i)) = (
+        ws.cols.boxes.get(c_i),
+        ws.cols.opens.get(c_i),
+        ws.cols.kinds.get(c_i),
+    ) else {
+        return Ok(DomStep::NoFix);
+    };
+    if o_i.lower_open && o_i.upper_open {
+        return Ok(DomStep::NoFix);
+    }
+    let Some(locking) = headroom::find_shortest_locking_rows_metered(ws, c_i, col_i, cancel, clock)
+    else {
+        return Ok(DomStep::Stop);
+    };
+    for (shift, target_opt, lock_opt) in [
+        (
+            DominanceShift::DecreaseFirst,
+            (!o_i.lower_open).then_some(b_i.lower()),
+            locking.down,
+        ),
+        (
+            DominanceShift::IncreaseFirst,
+            (!o_i.upper_open).then_some(b_i.upper()),
+            locking.up,
+        ),
+    ] {
+        let (Some(target), Some(lock)) = (target_opt, lock_opt) else {
+            continue;
+        };
+        let step =
+            try_dominate_direction(ws, (col_i, target, k_i), shift, lock, pacing, cancel, clock)?;
+        if step != DomStep::NoFix {
+            return Ok(step);
+        }
+    }
+    Ok(DomStep::NoFix)
 }
 
 pub(super) fn flush_dom_cand_work(cand_work: &mut usize, clock: &mut clock::DetClock) {
@@ -238,144 +232,160 @@ pub(super) fn flush_dom_cand_work(cand_work: &mut usize, clock: &mut clock::DetC
     }
 }
 
+/// Column that may be fixed at `target` once another one dominates it.
+struct Dominated {
+    col: u32,
+    target: i64,
+    kind: problem::column::Integrality,
+    shift: DominanceShift,
+    /// Coefficient of `col` in the locking row, whose sides and guard follow.
+    coeff: i64,
+    lower: Option<i128>,
+    upper: Option<i128>,
+    guard: working::Guard,
+}
+
+/// Tries the columns of locking row `lock_r` as dominators of `(column, target, kind)`.
 fn try_dominate_direction(
     ws: &mut working::Working,
-    col_info: (u32, i64, problem::column::Integrality),
+    (col, target, kind): (u32, i64, problem::column::Integrality),
     shift: DominanceShift,
-    lock: (usize, i64),
-    pacing: &mut DomPacing<'_>,
+    (lock_r, coeff): (usize, i64),
+    pacing: &mut DomPacing,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<DomStep, record::Contradiction> {
-    let (col_i, target, k_i) = col_info;
-    let c_i = col_i as usize;
-    let (lock_r, a_i) = lock;
-    let Some(row_ref) = ws.form.rows.get(lock_r) else {
+    let Some(row) = ws.form.rows.get(lock_r) else {
         return Ok(DomStep::NoFix);
     };
-    let mut lock_terms = std::mem::take(pacing.lock_terms);
+    let mut lock_terms = std::mem::take(&mut pacing.lock_terms);
     lock_terms.clear();
-    lock_terms.extend_from_slice(&row_ref.terms);
-    let r_lo = row_ref.lower;
-    let r_hi = row_ref.upper;
-    let r_guard = shift::row_guard(row_ref);
+    lock_terms.extend_from_slice(&row.terms);
+    let dominated = Dominated {
+        col,
+        target,
+        kind,
+        shift,
+        coeff,
+        lower: row.lower,
+        upper: row.upper,
+        guard: shift::row_guard(row),
+    };
     clock.record(
         clock::CounterFamily::Detection,
         u64::try_from(lock_terms.len().div_ceil(8).max(1)).unwrap_or(1),
     );
-    let obj_cost = ws.form.objectives.len().max(1);
-    let mut cand_work = 0_usize;
-    let mut outcome = DomStep::NoFix;
+    let found = has_dominator(ws, &dominated, &lock_terms, pacing, cancel, clock);
+    flush_dom_cand_work(&mut pacing.cand_work, clock);
+    pacing.lock_terms = lock_terms;
+    match found {
+        None => Ok(DomStep::Stop),
+        Some(false) => Ok(DomStep::NoFix),
+        Some(true) => fix_dominated(ws, &dominated, pacing, clock),
+    }
+}
 
+/// Whether some column of `lock_terms` dominates; `None` once interrupted or out of budget.
+fn has_dominator(
+    ws: &working::Working,
+    dominated: &Dominated,
+    lock_terms: &[(u32, i64)],
+    pacing: &mut DomPacing,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<bool> {
     for (term_idx, &(col_j, a_j)) in lock_terms.iter().enumerate() {
-        cand_work = cand_work.saturating_add(1);
-        if term_idx.is_multiple_of(8) || cand_work >= 16 {
-            flush_dom_cand_work(&mut cand_work, clock);
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                outcome = DomStep::Stop;
-                break;
-            }
-            let spent_wu = clock::DetClock::sub_ticks_to_work_units(
-                clock.spent_sub_ticks().saturating_sub(pacing.start_sub),
-            );
-            if !math::roi_budget_allows(
-                spent_wu,
-                pacing.dom_base_wu,
-                pacing.dom_yield_credit,
-                pacing.last_yield_wu,
-                pacing.probing_roi,
-            ) {
-                outcome = DomStep::Stop;
-                break;
+        pacing.cand_work = pacing.cand_work.saturating_add(1);
+        if term_idx.is_multiple_of(8) || pacing.cand_work >= 16 {
+            flush_dom_cand_work(&mut pacing.cand_work, clock);
+            if pacer::interrupted(cancel, clock) || !pacing.allows_more(clock) {
+                return None;
             }
         }
-        if col_j == col_i || a_j == 0 {
-            continue;
-        }
-        let c_j = col_j as usize;
-        if !pacing.is_eligible(ws, c_j, clock) {
-            continue;
-        }
-        let Some(&k_j) = ws.cols.kinds.get(c_j) else {
-            continue;
-        };
-        if matches!(k_i, problem::column::Integrality::Continuous)
-            && matches!(k_j, problem::column::Integrality::Integer)
+        if col_j != dominated.col
+            && a_j != 0
+            && dominates(ws, dominated, (col_j, a_j), pacing, cancel, clock)?
         {
-            continue;
-        }
-        if !shift::row_delta_compatible(r_lo, r_hi, r_guard, a_i, a_j, shift) {
-            continue;
-        }
-        cand_work = cand_work.saturating_add(obj_cost);
-        let obj_ok = match shift {
-            DominanceShift::DecreaseFirst => dominates_all_objectives(ws, col_j, col_i),
-            DominanceShift::IncreaseFirst => dominates_all_objectives(ws, col_i, col_j),
-        };
-        if !obj_ok {
-            continue;
-        }
-        flush_dom_cand_work(&mut cand_work, clock);
-        match headroom::dominator_headroom_ok(
-            ws,
-            shift,
-            (col_i, col_j),
-            pacing.open_only,
-            pacing.row_spans,
-            cancel,
-            clock,
-        ) {
-            None => {
-                outcome = DomStep::Stop;
-                break;
-            }
-            Some(false) => continue,
-            Some(true) => {}
-        }
-        let mut stamp_pair = (&mut *pacing.row_stamp, &mut *pacing.cur_stamp);
-        match shift::shift_dominates(ws, col_i, col_j, shift, &mut stamp_pair, cancel, clock) {
-            None => {
-                outcome = DomStep::Stop;
-                break;
-            }
-            Some(false) => continue,
-            Some(true) => {}
-        }
-
-        match ws.fix_column(col_i, target, record::Fixing::Dual, None) {
-            working::BoundUpdate::Infeasible => {
-                *pacing.lock_terms = lock_terms;
-                return Err(ws.take_conflict(problem::column::Id::new(col_i), None));
-            }
-            working::BoundUpdate::Updated => {
-                invalidate_incident_row_spans(ws, c_i, pacing.row_spans);
-                if let Some(flag) = pacing.eligible.get_mut(c_i) {
-                    *flag = Some(false);
-                }
-                ws.xform.dominated.push((col_i, target));
-                ws.log.records.push(record::Record::ColumnDominated {
-                    column: problem::column::Id::new(col_i),
-                    value: target,
-                });
-                pacing.dom_yield_credit = pacing.dom_yield_credit.saturating_add(512);
-                pacing.last_yield_wu = clock::DetClock::sub_ticks_to_work_units(
-                    clock.spent_sub_ticks().saturating_sub(pacing.start_sub),
-                );
-                outcome = DomStep::Fixed;
-                break;
-            }
-            working::BoundUpdate::Unchanged => {
-                outcome = DomStep::NoFix;
-                break;
-            }
+            return Some(true);
         }
     }
-    if !matches!(outcome, DomStep::Fixed | DomStep::Stop) {
-        flush_dom_cand_work(&mut cand_work, clock);
-    }
-    *pacing.lock_terms = lock_terms;
+    Some(false)
+}
 
-    Ok(outcome)
+/// Whether column `col_j`, with coefficient `a_j` in the locking row, dominates.
+fn dominates(
+    ws: &working::Working,
+    dominated: &Dominated,
+    (col_j, a_j): (u32, i64),
+    pacing: &mut DomPacing,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<bool> {
+    let (col_i, shift) = (dominated.col, dominated.shift);
+    let c_j = col_j as usize;
+    if !pacing.is_eligible(ws, c_j, clock) {
+        return Some(false);
+    }
+    let Some(&k_j) = ws.cols.kinds.get(c_j) else {
+        return Some(false);
+    };
+    if matches!(dominated.kind, problem::column::Integrality::Continuous)
+        && matches!(k_j, problem::column::Integrality::Integer)
+    {
+        return Some(false);
+    }
+    let (lower, upper, guard) = (dominated.lower, dominated.upper, dominated.guard);
+    if !shift::row_delta_compatible(lower, upper, guard, dominated.coeff, a_j, shift) {
+        return Some(false);
+    }
+    let obj_cost = ws.form.objectives.len().max(1);
+    pacing.cand_work = pacing.cand_work.saturating_add(obj_cost);
+    let obj_ok = match shift {
+        DominanceShift::DecreaseFirst => dominates_all_objectives(ws, col_j, col_i),
+        DominanceShift::IncreaseFirst => dominates_all_objectives(ws, col_i, col_j),
+    };
+    if !obj_ok {
+        return Some(false);
+    }
+    flush_dom_cand_work(&mut pacing.cand_work, clock);
+    if !headroom::dominator_headroom_ok(
+        ws,
+        shift,
+        (col_i, col_j),
+        pacing.open_only,
+        &mut pacing.row_spans,
+        cancel,
+        clock,
+    )? {
+        return Some(false);
+    }
+    let mut stamps = (&mut pacing.row_stamp, &mut pacing.cur_stamp);
+    shift::shift_dominates(ws, col_i, col_j, shift, &mut stamps, cancel, clock)
+}
+
+/// Fixes a dominated column at its target and credits the yield.
+fn fix_dominated(
+    ws: &mut working::Working,
+    &Dominated { col, target, .. }: &Dominated,
+    pacing: &mut DomPacing,
+    clock: &clock::DetClock,
+) -> Result<DomStep, record::Contradiction> {
+    if !ws.try_fix(col, target, record::Fixing::Dual, None)? {
+        return Ok(DomStep::NoFix);
+    }
+    let c_i = col as usize;
+    invalidate_incident_row_spans(ws, c_i, &mut pacing.row_spans);
+    if let Some(flag) = pacing.eligible.get_mut(c_i) {
+        *flag = Some(false);
+    }
+    ws.xform.dominated.push((col, target));
+    ws.log.records.push(record::Record::ColumnDominated {
+        column: problem::column::Id::new(col),
+        value: target,
+    });
+    pacing.yield_credit = pacing.yield_credit.saturating_add(512);
+    pacing.last_yield_wu = pacing.spent_wu(clock);
+    Ok(DomStep::Fixed)
 }
 
 fn invalidate_incident_row_spans(

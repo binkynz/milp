@@ -13,10 +13,10 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-mod propagate;
+pub(crate) mod propagate;
 pub(crate) mod stamp;
 
-use milp_core::{clock, domain, problem, util};
+use milp_core::{clock, problem, util};
 
 use super::{disjunctive_eval, math, working};
 
@@ -48,12 +48,31 @@ pub enum BranchOutcome {
     Interrupted,
 }
 
-/// Scratch state for incremental row-span refreshes and local implication collection.
+/// Per-refresh row deduplication stamps for incremental base span updates.
 struct RowRefreshState {
-    touched_rows: Vec<usize>,
     refresh_row_stamp: Vec<u32>,
     cur_refresh_stamp: u32,
-    implied_buf: Vec<(u32, domain::Side, i64)>,
+}
+
+impl RowRefreshState {
+    /// Starts a refresh with no row marked.
+    fn begin(&mut self) {
+        if self.cur_refresh_stamp >= u32::MAX - 2 {
+            self.refresh_row_stamp.fill(0);
+            self.cur_refresh_stamp = 0;
+        }
+        self.cur_refresh_stamp = self.cur_refresh_stamp.saturating_add(1);
+    }
+
+    fn is_marked(&self, r_idx: usize) -> bool {
+        self.refresh_row_stamp.get(r_idx).copied() == Some(self.cur_refresh_stamp)
+    }
+
+    fn mark(&mut self, r_idx: usize) {
+        if let Some(stamp) = self.refresh_row_stamp.get_mut(r_idx) {
+            *stamp = self.cur_refresh_stamp;
+        }
+    }
 }
 
 /// Reusable sparse incremental workspace supporting O(deg) branch propagation.
@@ -66,10 +85,35 @@ pub struct SparseBranchEngine {
     cols: stamp::StampedColBounds,
     /// Incremental row residual spans under the current branch.
     rows: stamp::StampedRowSpans,
-    /// Row-refresh deduplication and local implied-bound scratch buffers.
     refresh: RowRefreshState,
+    /// Scratch buffers reused by branch propagation steps.
+    buffers: propagate::StepBuffers,
     /// Global working bounds snapshot synchronized with `base_row_spans`.
     base_bounds: stamp::ColBoundSnapshot,
+}
+
+/// Column box `(lower, upper, lower open, upper open)`.
+type BoxTuple = (i64, i64, bool, bool);
+
+/// Appends the base span and term-step bound of each row and returns the terms scanned.
+fn push_base_rows(
+    ws: &working::Working,
+    rows: &[working::WorkingRow],
+    spans: &mut Vec<Option<math::Span>>,
+    max_steps: &mut Vec<i128>,
+) -> u64 {
+    let mut scan_ops = 0_u64;
+    for row in rows {
+        if row.live {
+            scan_ops = scan_ops.saturating_add(u64::try_from(row.terms.len()).unwrap_or(0));
+            spans.push(math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens));
+            max_steps.push(disjunctive_eval::base_max_step(ws, &row.terms));
+        } else {
+            spans.push(None);
+            max_steps.push(i128::MAX);
+        }
+    }
+    scan_ops
 }
 
 impl SparseBranchEngine {
@@ -79,17 +123,12 @@ impl SparseBranchEngine {
         let num_rows = ws.form.rows.len();
         let mut base_row_spans = Vec::with_capacity(num_rows);
         let mut base_max_steps = Vec::with_capacity(num_rows);
-        let mut scan_ops = util::sat_u64(num_cols);
-        for row in &ws.form.rows {
-            if row.live {
-                scan_ops = scan_ops.saturating_add(u64::try_from(row.terms.len()).unwrap_or(0));
-                base_row_spans.push(math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens));
-                base_max_steps.push(disjunctive_eval::base_max_step(ws, &row.terms));
-            } else {
-                base_row_spans.push(None);
-                base_max_steps.push(i128::MAX);
-            }
-        }
+        let scan_ops = util::sat_u64(num_cols).saturating_add(push_base_rows(
+            ws,
+            &ws.form.rows,
+            &mut base_row_spans,
+            &mut base_max_steps,
+        ));
         clock.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
 
         let flushed = stamp::ColBoundSnapshot::from_working(ws);
@@ -102,11 +141,10 @@ impl SparseBranchEngine {
             cols: stamp::StampedColBounds::new(num_cols, flushed),
             rows: stamp::StampedRowSpans::new(num_rows),
             refresh: RowRefreshState {
-                touched_rows: Vec::new(),
                 refresh_row_stamp: vec![0; num_rows],
                 cur_refresh_stamp: 0,
-                implied_buf: Vec::new(),
             },
+            buffers: propagate::StepBuffers::default(),
             base_bounds,
         }
     }
@@ -133,22 +171,12 @@ impl SparseBranchEngine {
         self.ensure_col_capacity(ws);
         self.base_row_spans.clear();
         self.base_max_steps.clear();
-        let mut scan_ops = 0_u64;
-        for row in &ws.form.rows {
-            if row.live {
-                scan_ops = scan_ops.saturating_add(u64::try_from(row.terms.len()).unwrap_or(0));
-                self.base_row_spans.push(math::Span::over(
-                    &row.terms,
-                    &ws.cols.boxes,
-                    &ws.cols.opens,
-                ));
-                self.base_max_steps
-                    .push(disjunctive_eval::base_max_step(ws, &row.terms));
-            } else {
-                self.base_row_spans.push(None);
-                self.base_max_steps.push(i128::MAX);
-            }
-        }
+        let scan_ops = push_base_rows(
+            ws,
+            &ws.form.rows,
+            &mut self.base_row_spans,
+            &mut self.base_max_steps,
+        );
         self.base_bounds.sync_from_working(ws);
         clock.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
         self.ensure_row_capacity(ws.form.rows.len());
@@ -179,57 +207,38 @@ impl SparseBranchEngine {
         let cur_rows = ws.form.rows.len();
         self.ensure_row_capacity(cur_rows);
 
-        if self.refresh.cur_refresh_stamp >= u32::MAX - 2 {
-            self.refresh.refresh_row_stamp.fill(0);
-            self.refresh.cur_refresh_stamp = 0;
-        }
-        self.refresh.cur_refresh_stamp = self.refresh.cur_refresh_stamp.saturating_add(1);
-        let cur_refresh = self.refresh.cur_refresh_stamp;
-
-        let mut scan_ops = 0_u64;
+        self.refresh.begin();
 
         // 1. Compute base spans for any newly appended rows (e.g., binary equivalences).
-        if cur_rows > prev_rows {
-            for (offset, row) in ws
-                .form
-                .rows
-                .get(prev_rows..cur_rows)
-                .unwrap_or(&[])
-                .iter()
-                .enumerate()
-            {
-                let r_idx = prev_rows.saturating_add(offset);
-                if let Some(st) = self.refresh.refresh_row_stamp.get_mut(r_idx) {
-                    *st = cur_refresh;
-                }
-                if row.live {
-                    scan_ops = scan_ops.saturating_add(u64::try_from(row.terms.len()).unwrap_or(0));
-                    self.base_row_spans.push(math::Span::over(
-                        &row.terms,
-                        &ws.cols.boxes,
-                        &ws.cols.opens,
-                    ));
-                    self.base_max_steps
-                        .push(disjunctive_eval::base_max_step(ws, &row.terms));
-                } else {
-                    self.base_row_spans.push(None);
-                    self.base_max_steps.push(i128::MAX);
-                }
-            }
+        for r_idx in prev_rows..cur_rows {
+            self.refresh.mark(r_idx);
         }
+        let mut scan_ops = push_base_rows(
+            ws,
+            ws.form.rows.get(prev_rows..).unwrap_or_default(),
+            &mut self.base_row_spans,
+            &mut self.base_max_steps,
+        );
+        scan_ops = scan_ops.saturating_add(self.respan_rewritten_rows(ws, rewritten_cols));
+        scan_ops = scan_ops.saturating_add(self.shift_changed_rows(ws, changed_cols));
+        if scan_ops > 0 || cur_rows > prev_rows {
+            clock.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
+        }
+    }
 
-        // 2. Recompute base spans once per unique row rewritten by affine column substitution.
+    /// Recomputes base spans once per unique row rewritten by affine column substitution and
+    /// returns the terms scanned.
+    fn respan_rewritten_rows(&mut self, ws: &working::Working, rewritten_cols: &[u32]) -> u64 {
+        let mut scan_ops = 0_u64;
         for &agg_slot in rewritten_cols {
             let Some(inc_rows) = ws.inc.row_inc.get(agg_slot as usize) else {
                 continue;
             };
             for &r_idx in inc_rows {
-                if self.refresh.refresh_row_stamp.get(r_idx).copied() == Some(cur_refresh) {
+                if self.refresh.is_marked(r_idx) {
                     continue;
                 }
-                if let Some(st) = self.refresh.refresh_row_stamp.get_mut(r_idx) {
-                    *st = cur_refresh;
-                }
+                self.refresh.mark(r_idx);
                 let Some(row) = ws.form.rows.get(r_idx) else {
                     continue;
                 };
@@ -247,8 +256,13 @@ impl SparseBranchEngine {
                 }
             }
         }
+        scan_ops
+    }
 
-        // 3. Apply O(deg(c)) coefficient deltas across incident rows for bound-changed columns.
+    /// Applies `O(deg(c))` coefficient deltas across incident rows for bound-changed columns and
+    /// returns the terms scanned.
+    fn shift_changed_rows(&mut self, ws: &working::Working, changed_cols: &[u32]) -> u64 {
+        let mut scan_ops = 0_u64;
         for &c_slot in changed_cols {
             let c_idx = c_slot as usize;
             let (Some(&b), Some(&o)) = (ws.cols.boxes.get(c_idx), ws.cols.opens.get(c_idx)) else {
@@ -268,58 +282,58 @@ impl SparseBranchEngine {
             }
             self.base_bounds.set(c_idx, new_box);
 
-            if let Some(inc_rows) = ws.inc.row_inc.get(c_idx) {
-                for &r_idx in inc_rows {
-                    if self.refresh.refresh_row_stamp.get(r_idx).copied() == Some(cur_refresh) {
-                        continue;
-                    }
-                    let Some(row) = ws.form.rows.get(r_idx) else {
-                        continue;
-                    };
-                    if !row.live {
-                        if let Some(slot_span) = self.base_row_spans.get_mut(r_idx) {
-                            *slot_span = None;
-                        }
-                        continue;
-                    }
-                    scan_ops = scan_ops.saturating_add(1);
-                    let Some(coeff) = row
-                        .terms
-                        .binary_search_by_key(&c_slot, |&(s, _)| s)
-                        .ok()
-                        .and_then(|pos| row.terms.get(pos))
-                        .map(|&(_, a)| a)
-                    else {
-                        continue;
-                    };
-                    if let Some(slot_span) = self.base_row_spans.get_mut(r_idx)
-                        && let Some(span) = slot_span.as_mut()
-                        && disjunctive_eval::apply_coeff_delta(
-                            span,
-                            coeff,
-                            old_box.as_tuple(),
-                            new_box.as_tuple(),
-                        ) == disjunctive_eval::DeltaOutcome::Overflow
-                    {
-                        scan_ops = scan_ops.saturating_add(util::sat_u64(row.terms.len()));
-                        *slot_span = math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens);
-                        if let Some(st) = self.refresh.refresh_row_stamp.get_mut(r_idx) {
-                            *st = cur_refresh;
-                        }
-                    }
+            for &r_idx in ws.inc.row_inc.get(c_idx).into_iter().flatten() {
+                if !self.refresh.is_marked(r_idx) {
+                    let boxes = (old_box.as_tuple(), new_box.as_tuple());
+                    scan_ops = scan_ops.saturating_add(self.shift_row(ws, r_idx, c_slot, boxes));
                 }
             }
         }
+        scan_ops
+    }
 
-        if scan_ops > 0 || cur_rows > prev_rows {
-            clock.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
+    /// Shifts the base span of row `r_idx` by one column's box change, recomputing it on overflow,
+    /// and returns the terms scanned.
+    fn shift_row(
+        &mut self,
+        ws: &working::Working,
+        r_idx: usize,
+        c_slot: u32,
+        (old_box, new_box): (BoxTuple, BoxTuple),
+    ) -> u64 {
+        let Some(row) = ws.form.rows.get(r_idx) else {
+            return 0;
+        };
+        let base = self.base_row_spans.get_mut(r_idx);
+        if !row.live {
+            if let Some(slot_span) = base {
+                *slot_span = None;
+            }
+            return 0;
         }
+        let position = row.terms.binary_search_by_key(&c_slot, |&(s, _)| s);
+        let Some(&(_, coeff)) = position.ok().and_then(|pos| row.terms.get(pos)) else {
+            return 1;
+        };
+        let Some(slot_span) = base else {
+            return 1;
+        };
+        let Some(span) = slot_span.as_mut() else {
+            return 1;
+        };
+        if disjunctive_eval::apply_coeff_delta(span, coeff, old_box, new_box)
+            != disjunctive_eval::DeltaOutcome::Overflow
+        {
+            return 1;
+        }
+        *slot_span = math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens);
+        self.refresh.mark(r_idx);
+        util::sat_u64(row.terms.len()).saturating_add(1)
     }
 
     fn begin_branch(&mut self) {
         self.cols.begin_branch();
         self.rows.begin_branch();
-        self.refresh.touched_rows.clear();
     }
 
     fn ensure_row_span(&mut self, r_idx: usize) -> Option<math::Span> {
@@ -332,8 +346,6 @@ impl SparseBranchEngine {
         let base = (*self.base_row_spans.get(r_idx)?)?;
         let max_step = self.base_max_steps.get(r_idx).copied();
         self.rows.store(r_idx, base, max_step.unwrap_or(i128::MAX));
-        self.refresh.touched_rows.push(r_idx);
-
         Some(base)
     }
 }

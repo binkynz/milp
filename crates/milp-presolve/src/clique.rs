@@ -21,7 +21,7 @@
 
 use std::collections::BTreeSet;
 
-use milp_core::{clock, domain, problem, space};
+use milp_core::{clock, problem, space};
 use milp_model::kernel;
 
 use super::{record, working};
@@ -106,20 +106,7 @@ fn extract_dedup_cliques(
         };
     }
 
-    // Subsumption filter: keep maximal packing/partitioning cliques deterministically,
-    // breaking same-length ties in favor of `ExactlyOne` over `AtMostOne`.
-    // `find_subsuming_clique` relies on this non-increasing length order for early exit.
-    raw_cliques.sort_by(|a, b| {
-        b.members
-            .len()
-            .cmp(&a.members.len())
-            .then_with(|| {
-                let a_eq = matches!(a.sense, kernel::structure::CliqueSense::ExactlyOne);
-                let b_eq = matches!(b.sense, kernel::structure::CliqueSense::ExactlyOne);
-                b_eq.cmp(&a_eq)
-            })
-            .then_with(|| a.members.cmp(&b.members))
-    });
+    sort_for_subsumption(&mut raw_cliques);
     let lit_count = ws.cols.boxes.len().saturating_mul(2);
     let mut lit_to_kept: Vec<Vec<usize>> = vec![Vec::new(); lit_count];
     let mut kept_masks: Vec<u64> = Vec::new();
@@ -174,22 +161,7 @@ fn extract_dedup_cliques(
         );
         if let Some(inserted) = inserted {
             cover.register(clique_idx, &inserted.members, family);
-            for &m in &inserted.members {
-                let node_id = fix::literal_node_id(m) as usize;
-                debug_assert!(
-                    node_id < lit_to_kept.len(),
-                    "clique literal node id must fit within lit_to_kept"
-                );
-                if let Some(list) = lit_to_kept.get_mut(node_id) {
-                    debug_assert!(
-                        list.last()
-                            .and_then(|&prev_idx| cliques.records().get(prev_idx))
-                            .is_none_or(|prev| prev.members.len() >= inserted.members.len()),
-                        "lit_to_kept must stay ordered by non-increasing clique length"
-                    );
-                    list.push(clique_idx);
-                }
-            }
+            index_kept_clique(cliques.records(), clique_idx, inserted, &mut lit_to_kept);
         }
         kept_masks.push(cand_mask);
         if matches!(sense, kernel::structure::CliqueSense::ExactlyOne)
@@ -212,6 +184,48 @@ fn extract_dedup_cliques(
     }
 }
 
+/// Orders candidates by non-increasing length, breaking ties in favor of `ExactlyOne` over
+/// `AtMostOne` and then by members, so subsumption keeps maximal cliques deterministically.
+///
+/// `find_subsuming_clique` relies on the length order for early exit.
+fn sort_for_subsumption(raw_cliques: &mut [RawClique]) {
+    raw_cliques.sort_by(|a, b| {
+        b.members
+            .len()
+            .cmp(&a.members.len())
+            .then_with(|| {
+                let a_eq = matches!(a.sense, kernel::structure::CliqueSense::ExactlyOne);
+                let b_eq = matches!(b.sense, kernel::structure::CliqueSense::ExactlyOne);
+                b_eq.cmp(&a_eq)
+            })
+            .then_with(|| a.members.cmp(&b.members))
+    });
+}
+
+/// Appends the kept clique at `clique_idx` to the list of each of its literals.
+fn index_kept_clique(
+    records: &[kernel::structure::CliqueRecord],
+    clique_idx: usize,
+    inserted: &kernel::structure::CliqueRecord,
+    lit_to_kept: &mut [Vec<usize>],
+) {
+    for &m in &inserted.members {
+        let node_id = fix::literal_node_id(m) as usize;
+        debug_assert!(
+            node_id < lit_to_kept.len(),
+            "clique literal node id must fit within lit_to_kept"
+        );
+        if let Some(list) = lit_to_kept.get_mut(node_id) {
+            debug_assert!(
+                list.last()
+                    .and_then(|&prev_idx| records.get(prev_idx))
+                    .is_none_or(|prev| prev.members.len() >= inserted.members.len()),
+                "lit_to_kept must stay ordered by non-increasing clique length"
+            );
+            list.push(clique_idx);
+        }
+    }
+}
 /// Runs clique/GUB detection, binary implication closure, Tarjan SCC equivalence
 /// extraction, and clique-partitioned activity tightening without losing partial progress.
 pub(super) fn run(
@@ -227,22 +241,7 @@ pub(super) fn run(
         mut cover,
         retired_rows,
     } = extract_dedup_cliques(ws, can_retire_rows, cancel, clock);
-    let mut implications = kernel::structure::ImplicationTable::new();
-    let root_val = kernel::structure::global_validity();
-    let mut subsumption_modified = false;
-
-    for r_idx in retired_rows {
-        // Only retire pure `AtMostOne` linear rows (open lower bound, open guard, non-shadow):
-        // a kept superset clique (`>=` length) already enforces every conflict inside it.
-        if ws.form.rows.get(r_idx).is_some_and(|row| {
-            row.live
-                && matches!(row.guard, working::Guard::Open)
-                && row.shadow_of_indicator.is_none()
-        }) && ws.retire_row_logged(r_idx)
-        {
-            subsumption_modified = true;
-        }
-    }
+    let subsumption_modified = retire_subsumed_rows(ws, retired_rows);
     ws.log.counts.cliques_extracted = ws
         .log
         .counts
@@ -251,197 +250,23 @@ pub(super) fn run(
 
     cover.seal(clock);
 
-    // Build directed binary implication graph (`lit -> target`) with an O(|C|) prefix/suffix
-    // gadget for cliques of size >= 3, avoiding O(|C|^2) pairwise edge expansion.
-    let mut adj: Vec<(u32, u32)> = Vec::new();
-    let mut seen_imps: BTreeSet<(u32, domain::Side, i64, u32, domain::Side, i64)> = BTreeSet::new();
     let lit_count = ws.cols.boxes.len().saturating_mul(2);
-    let mut next_aux_node = u32::try_from(lit_count).unwrap_or(u32::MAX);
-    let mut adj_cap = 0_usize;
-    let mut bin_cap = 0_usize;
-    for rec in cliques.records() {
-        let deg = rec.members.len();
-        if deg == 2 {
-            let edges = if matches!(rec.sense, kernel::structure::CliqueSense::ExactlyOne) {
-                4_usize
-            } else {
-                2_usize
-            };
-            adj_cap = adj_cap.saturating_add(edges);
-            bin_cap = bin_cap.saturating_add(edges);
-        } else if deg >= 3 {
-            adj_cap = adj_cap.saturating_add(deg.saturating_mul(6));
-        }
-    }
-    adj.reserve(adj_cap);
-    let mut bin_buf = bin_imps::BinImpBuffer::with_capacity(bin_cap);
-    for rec in cliques.records() {
-        let members = &rec.members;
-        let sense = rec.sense;
-        let orig_id = rec.support;
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            break;
-        }
-        let deg = members.len();
-        if deg < 2 {
-            continue;
-        }
-        if deg == 2 {
-            let (Some(&lit_a), Some(&lit_b)) = (members.first(), members.get(1)) else {
-                continue;
-            };
-            clock.record(clock::CounterFamily::Detection, 1);
-            let trig_a = fix::literal_node_id(lit_a);
-            let trig_b = fix::literal_node_id(lit_b);
-            adj.push((trig_a, trig_b ^ 1));
-            adj.push((trig_b, trig_a ^ 1));
-            bin_buf.push(trig_a, trig_b ^ 1, orig_id);
-            bin_buf.push(trig_b, trig_a ^ 1, orig_id);
-            if matches!(sense, kernel::structure::CliqueSense::ExactlyOne) {
-                adj.push((trig_a ^ 1, trig_b));
-                adj.push((trig_b ^ 1, trig_a));
-                bin_buf.push(trig_a ^ 1, trig_b, orig_id);
-                bin_buf.push(trig_b ^ 1, trig_a, orig_id);
-            }
-            continue;
-        }
+    let (mut adj, bin_buf) = clique_implication_edges(&cliques, lit_count, cancel, clock);
 
-        // O(|C|) prefix/suffix implication gadget for cliques of arbitrary width `deg >= 3`:
-        // `p_i -> !l_i`, `p_i -> p_{i-1}`, `l_i -> p_{i-1}`, `s_i -> !l_i`, `s_i -> s_{i+1}`, `l_i -> s_{i+1}`.
-        let Some(deg_u32) = u32::try_from(deg).ok() else {
-            continue;
-        };
-        let Some(aux_end) = deg_u32
-            .checked_mul(2)
-            .and_then(|span| next_aux_node.checked_add(span))
-        else {
-            break;
-        };
-        let p_base = next_aux_node;
-        let s_base = next_aux_node.saturating_add(deg_u32);
-        next_aux_node = aux_end;
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(deg.div_ceil(4).max(1)).unwrap_or(1),
-        );
-        for (i, &lit_i) in members.iter().enumerate() {
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                break;
-            }
-            let Ok(i_u32) = u32::try_from(i) else {
-                break;
-            };
-            let node_i = fix::literal_node_id(lit_i);
-            let neg_i = node_i ^ 1;
-            let p_i = p_base.saturating_add(i_u32);
-            let s_i = s_base.saturating_add(i_u32);
-            adj.push((p_i, neg_i));
-            adj.push((s_i, neg_i));
-            if i_u32 > 0 {
-                let p_prev = p_base.saturating_add(i_u32.saturating_sub(1));
-                adj.push((p_i, p_prev));
-                adj.push((node_i, p_prev));
-            }
-            if i_u32.saturating_add(1) < deg_u32 {
-                let s_next = s_base.saturating_add(i_u32.saturating_add(1));
-                adj.push((s_i, s_next));
-                adj.push((node_i, s_next));
-            }
-        }
-    }
-
-    // 2-variable linear binary-binary and VUB/VLB implications for probing & Tarjan SCC.
+    // Binary-binary and VUB/VLB implications of two-variable rows and unit indicators, for
+    // probing and Tarjan SCC.
+    let mut seen_imps = BTreeSet::new();
     let mut extra_imps = kernel::structure::ImplicationTable::new();
     let mut imp_ctx = extract::LinearImplicationCtx {
         adj: &mut adj,
         implications: &mut extra_imps,
         seen_imps: &mut seen_imps,
-        root_val,
+        root_val: kernel::structure::global_validity(),
     };
     extract::populate_two_var_linear_implications(ws, &mut imp_ctx, cancel, clock);
+    extract::populate_indicator_implications(ws, &mut imp_ctx, cancel, clock);
 
-    // Native binary indicator unit implications: `(lit == active) => x_j bound/value`.
-    for ind in &ws.form.indicators {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            break;
-        }
-        if !ind.live || !ind.mode.includes_if() || !ws.is_binary(ind.literal) {
-            continue;
-        }
-        clock.record(clock::CounterFamily::Detection, 1);
-        if ind.terms.len() == 1 {
-            let Some(&(target, a)) = ind.terms.first() else {
-                continue;
-            };
-            if a == 0 {
-                continue;
-            }
-            let trig = match ind.active_on {
-                problem::constraint::ActiveOn::One => ind.literal.saturating_mul(2),
-                problem::constraint::ActiveOn::Zero => ind.literal.saturating_mul(2) | 1,
-            };
-            let trig_lit = kernel::trail::Literal::from_indicator(
-                problem::column::Id::new(ind.literal),
-                ind.active_on,
-            );
-            if ws.is_binary(target) {
-                if let (Some(lo), Some(hi)) = (ind.lower, ind.upper) {
-                    let zero_ok = 0 >= lo && 0 <= hi;
-                    let one_ok = i128::from(a) >= lo && i128::from(a) <= hi;
-                    if zero_ok && !one_ok {
-                        let dst = target.saturating_mul(2) | 1;
-                        adj.push((trig, dst));
-                        adj.push((dst ^ 1, trig ^ 1));
-                        cover_index::push_unique_implication(
-                            &mut extra_imps,
-                            &mut seen_imps,
-                            kernel::structure::ImplicationEdge {
-                                trigger: trig_lit,
-                                implied: kernel::trail::Literal::upper(
-                                    problem::column::Id::new(target),
-                                    0,
-                                ),
-                                support: ind.orig_id,
-                                validity: root_val,
-                            },
-                        );
-                    } else if one_ok && !zero_ok {
-                        let dst = target.saturating_mul(2);
-                        adj.push((trig, dst));
-                        adj.push((dst ^ 1, trig ^ 1));
-                        cover_index::push_unique_implication(
-                            &mut extra_imps,
-                            &mut seen_imps,
-                            kernel::structure::ImplicationEdge {
-                                trigger: trig_lit,
-                                implied: kernel::trail::Literal::lower(
-                                    problem::column::Id::new(target),
-                                    1,
-                                ),
-                                support: ind.orig_id,
-                                validity: root_val,
-                            },
-                        );
-                    }
-                }
-            } else {
-                extract::record_scalar_bound_implications(
-                    ws,
-                    &mut extra_imps,
-                    &mut seen_imps,
-                    extract::ScalarBoundEdgeSpec {
-                        trigger: trig_lit,
-                        var: target,
-                        a_var: a,
-                        bounds: (ind.lower, ind.upper),
-                        support: ind.orig_id,
-                        validity: root_val,
-                    },
-                );
-            }
-        }
-    }
-
+    let mut implications = kernel::structure::ImplicationTable::new();
     bin_buf.flush_with_extra(lit_count, &extra_imps, &mut implications);
 
     let graph = scc::ImplicationGraph::from_edges(adj);
@@ -481,6 +306,152 @@ pub(super) fn run(
     })
 }
 
+/// Retires linear rows subsumed by a kept clique, returning whether any was retired.
+fn retire_subsumed_rows(ws: &mut working::Working, rows: Vec<usize>) -> bool {
+    let mut modified = false;
+    for r_idx in rows {
+        // Only retire pure `AtMostOne` linear rows (open lower bound, open guard, non-shadow):
+        // a kept superset clique (`>=` length) already enforces every conflict inside it.
+        if ws.form.rows.get(r_idx).is_some_and(|row| {
+            row.live
+                && matches!(row.guard, working::Guard::Open)
+                && row.shadow_of_indicator.is_none()
+        }) && ws.retire_row_logged(r_idx)
+        {
+            modified = true;
+        }
+    }
+    modified
+}
+
+/// Builds the directed binary implication edges (`lit -> target`) of `cliques`.
+///
+/// Pairs expand directly into both outputs; wider cliques use an `O(|C|)` prefix/suffix gadget
+/// over auxiliary nodes past `lit_count`, avoiding `O(|C|^2)` pairwise edges.
+fn clique_implication_edges(
+    cliques: &kernel::structure::CliqueTable,
+    lit_count: usize,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> (Vec<(u32, u32)>, bin_imps::BinImpBuffer) {
+    let mut next_aux_node = u32::try_from(lit_count).unwrap_or(u32::MAX);
+    let mut adj_cap = 0_usize;
+    let mut bin_cap = 0_usize;
+    for rec in cliques.records() {
+        let deg = rec.members.len();
+        if deg == 2 {
+            let edges = if matches!(rec.sense, kernel::structure::CliqueSense::ExactlyOne) {
+                4_usize
+            } else {
+                2_usize
+            };
+            adj_cap = adj_cap.saturating_add(edges);
+            bin_cap = bin_cap.saturating_add(edges);
+        } else if deg >= 3 {
+            adj_cap = adj_cap.saturating_add(deg.saturating_mul(6));
+        }
+    }
+    let mut adj: Vec<(u32, u32)> = Vec::with_capacity(adj_cap);
+    let mut bin_buf = bin_imps::BinImpBuffer::with_capacity(bin_cap);
+    for rec in cliques.records() {
+        let members = &rec.members;
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
+        let deg = members.len();
+        if deg < 2 {
+            continue;
+        }
+        if deg == 2 {
+            let (Some(&lit_a), Some(&lit_b)) = (members.first(), members.get(1)) else {
+                continue;
+            };
+            clock.record(clock::CounterFamily::Detection, 1);
+            push_pair_edges(&mut adj, &mut bin_buf, rec, (lit_a, lit_b));
+            continue;
+        }
+
+        let Some(deg_u32) = u32::try_from(deg).ok() else {
+            continue;
+        };
+        let Some(aux_end) = deg_u32
+            .checked_mul(2)
+            .and_then(|span| next_aux_node.checked_add(span))
+        else {
+            break;
+        };
+        let p_base = next_aux_node;
+        let s_base = next_aux_node.saturating_add(deg_u32);
+        next_aux_node = aux_end;
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(deg.div_ceil(4).max(1)).unwrap_or(1),
+        );
+        push_wide_clique_edges(&mut adj, members, (p_base, s_base), cancel, clock);
+    }
+    (adj, bin_buf)
+}
+
+/// Appends the edges of a two-literal clique, including `!a -> b` for `ExactlyOne`.
+fn push_pair_edges(
+    adj: &mut Vec<(u32, u32)>,
+    bin_buf: &mut bin_imps::BinImpBuffer,
+    rec: &kernel::structure::CliqueRecord,
+    (lit_a, lit_b): (
+        kernel::structure::BinaryLiteral,
+        kernel::structure::BinaryLiteral,
+    ),
+) {
+    let (a, b) = (fix::literal_node_id(lit_a), fix::literal_node_id(lit_b));
+    let edges = [(a, b ^ 1), (b, a ^ 1), (a ^ 1, b), (b ^ 1, a)];
+    let count = if matches!(rec.sense, kernel::structure::CliqueSense::ExactlyOne) {
+        4
+    } else {
+        2
+    };
+    for &(trigger, implied) in edges.iter().take(count) {
+        adj.push((trigger, implied));
+        bin_buf.push(trigger, implied, rec.support);
+    }
+}
+
+/// Appends the prefix/suffix gadget of a clique with at least three members, using auxiliary
+/// prefix nodes from `p_base` and suffix nodes from `s_base`:
+/// `p_i -> !l_i`, `p_i -> p_{i-1}`, `l_i -> p_{i-1}`, `s_i -> !l_i`, `s_i -> s_{i+1}`,
+/// `l_i -> s_{i+1}`.
+fn push_wide_clique_edges(
+    adj: &mut Vec<(u32, u32)>,
+    members: &[kernel::structure::BinaryLiteral],
+    (p_base, s_base): (u32, u32),
+    cancel: Option<&clock::CancelToken>,
+    clock: &clock::DetClock,
+) {
+    let deg_u32 = u32::try_from(members.len()).unwrap_or(u32::MAX);
+    for (i, &lit_i) in members.iter().enumerate() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
+        let Ok(i_u32) = u32::try_from(i) else {
+            break;
+        };
+        let node_i = fix::literal_node_id(lit_i);
+        let neg_i = node_i ^ 1;
+        let p_i = p_base.saturating_add(i_u32);
+        let s_i = s_base.saturating_add(i_u32);
+        adj.push((p_i, neg_i));
+        adj.push((s_i, neg_i));
+        if i_u32 > 0 {
+            let p_prev = p_base.saturating_add(i_u32.saturating_sub(1));
+            adj.push((p_i, p_prev));
+            adj.push((node_i, p_prev));
+        }
+        if i_u32.saturating_add(1) < deg_u32 {
+            let s_next = s_base.saturating_add(i_u32.saturating_add(1));
+            adj.push((s_i, s_next));
+            adj.push((node_i, s_next));
+        }
+    }
+}
 /// Harvests SCC equivalences over `analysis.implications`, or returns at once when neither the
 /// table nor the model changed since the last finished pass.
 pub(super) fn settle_scc(

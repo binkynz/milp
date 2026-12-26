@@ -13,7 +13,7 @@ mod row;
 use milp_core::{domain, util};
 use milp_model::policy;
 
-pub use self::row::{ColumnDomains, ImpliedBound, RowMath, ScaleResult};
+pub use self::row::{ColumnDomains, ImpliedBound, RowMath, ScaleResult, SideBound};
 
 /// Side boundedness tracking open lower/upper infinity counts on columns and spans.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

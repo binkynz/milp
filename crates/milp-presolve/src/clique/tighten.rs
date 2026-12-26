@@ -8,7 +8,7 @@ use milp_model::kernel;
 use super::coeff;
 use super::cover;
 use super::fix;
-use crate::{record, working};
+use crate::{pacer, record, working};
 
 pub(super) struct CliqueRowGroup {
     pub(super) c_idx: usize,
@@ -156,6 +156,49 @@ pub(super) fn index_clique_columns(
     Some((col_cliques, coverage))
 }
 
+/// Retires a redundant row, or drops its one redundant side, and returns whether it did.
+///
+/// Every supporting clique must come from another live row that keeps its sides: a clique derived
+/// from a row this rule already weakened (or from no row) is not implied by the reduced rows, so
+/// two rows could otherwise drop each other's side and the reduced model would admit points the
+/// original rejects.
+fn weaken_redundant_row(
+    ws: &mut working::Working,
+    r_idx: usize,
+    row: fix::RowView<'_>,
+    (clique_least, open_least, clique_most, open_most): CliqueRowSpan,
+    groups: &[CliqueRowGroup],
+    cliques: &kernel::structure::CliqueTable,
+    backing: &mut Vec<usize>,
+) -> bool {
+    if row.orig_id.is_none()
+        || ws.cliques.backing_rows.contains(&r_idx)
+        || !clique_backing_rows_into(ws, cliques, groups, row.orig_id, backing)
+    {
+        return false;
+    }
+    let upper_redundant = row
+        .upper
+        .is_none_or(|hi| open_most == 0 && clique_most <= hi);
+    let lower_redundant = row
+        .lower
+        .is_none_or(|lo| open_least == 0 && clique_least >= lo);
+    let weakened = if upper_redundant && lower_redundant {
+        ws.retire_row_logged(r_idx)
+    } else {
+        let side = if upper_redundant && row.upper.is_some() {
+            Some(domain::Side::Upper)
+        } else {
+            (lower_redundant && row.lower.is_some()).then_some(domain::Side::Lower)
+        };
+        side.is_some_and(|side| drop_side_logged(ws, r_idx, side, groups, cliques))
+    };
+    if weakened {
+        ws.cliques.weakened_rows.insert(r_idx);
+        ws.cliques.backing_rows.extend(backing.iter().copied());
+    }
+    weakened
+}
 pub(super) fn tighten_with_cliques(
     ws: &mut working::Working,
     cliques: &kernel::structure::CliqueTable,
@@ -179,7 +222,7 @@ pub(super) fn tighten_with_cliques(
     let mut row_terms_buf: Vec<(u32, i64)> = Vec::new();
     let mut backing_buf: Vec<usize> = Vec::new();
     for r_idx in 0..ws.form.rows.len() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        if pacer::interrupted(cancel, clock) {
             break;
         }
         let Some(row_ref) = ws.form.rows.get(r_idx) else {
@@ -230,7 +273,6 @@ pub(super) fn tighten_with_cliques(
         else {
             continue;
         };
-        let (clique_least, open_least, clique_most, open_most) = span;
         progress |= row_progress;
         // Tightened bounds or fixings can invalidate the extracted clique table
         // (e.g. reducing a knapsack RHS to zero or fixing a cardinality member to 1),
@@ -239,37 +281,23 @@ pub(super) fn tighten_with_cliques(
             cliques_stale = true;
         }
 
-        // Retire redundant open rows (or drop one redundant side) only when every supporting
-        // clique comes from another live row that keeps its sides: a clique derived from a row
-        // this rule already weakened (or from no row) is not implied by the reduced rows, so
-        // two rows could otherwise drop each other's side and the reduced model would admit
-        // points the original rejects.
-        let has_backing = row_orig_id.is_some()
-            && matches!(row_guard, working::Guard::Open)
-            && !matches!(acceptance, space::Acceptance::Refusing)
-            && !ws.cliques.backing_rows.contains(&r_idx)
-            && clique_backing_rows_into(ws, cliques, &groups_buf, row_orig_id, &mut backing_buf);
-        if has_backing {
-            let upper_redundant = row_upper.is_none_or(|hi| open_most == 0 && clique_most <= hi);
-            let lower_redundant = row_lower.is_none_or(|lo| open_least == 0 && clique_least >= lo);
-            let weakened = if upper_redundant && lower_redundant {
-                ws.retire_row_logged(r_idx)
-            } else {
-                let side = if upper_redundant && row_upper.is_some() {
-                    Some(domain::Side::Upper)
-                } else {
-                    (lower_redundant && row_lower.is_some()).then_some(domain::Side::Lower)
-                };
-                side.is_some_and(|side| drop_side_logged(ws, r_idx, side, &groups_buf, cliques))
-            };
-            if weakened {
-                ws.cliques.weakened_rows.insert(r_idx);
-                ws.cliques.backing_rows.extend(backing_buf.iter().copied());
-                progress = true;
-                // Mark `cliques` stale before attempting coefficient tightening on this row,
-                // since retiring or dropping a side changes the workspace clique extraction.
-                cliques_stale = true;
-            }
+        let may_weaken = matches!(row_guard, working::Guard::Open)
+            && !matches!(acceptance, space::Acceptance::Refusing);
+        if may_weaken
+            && weaken_redundant_row(
+                ws,
+                r_idx,
+                row_meta,
+                span,
+                &groups_buf,
+                cliques,
+                &mut backing_buf,
+            )
+        {
+            progress = true;
+            // Mark `cliques` stale before attempting coefficient tightening on this row,
+            // since retiring or dropping a side changes the workspace clique extraction.
+            cliques_stale = true;
         }
 
         // Tighten one-sided open linear row coefficients using clique-partitioned activity spans.
@@ -277,8 +305,7 @@ pub(super) fn tighten_with_cliques(
         // reproduces the exact clique justification and step size; any mutation to this row
         // marks `cliques` stale for subsequent rows.
         if !cliques_stale
-            && !clock::CancelToken::any_cancelled(cancel)
-            && !clock.is_frame_expired()
+            && !pacer::interrupted(cancel, clock)
             && coeff::tighten_row_coefficients_reusing_groups(
                 ws,
                 r_idx,

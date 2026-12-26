@@ -1,10 +1,11 @@
 //! Independent verification of disjunctive cardinality-covering contradiction witnesses.
 
+use std::ops::ControlFlow;
+
 use milp_core::{clock, problem};
 use milp_model::kernel;
 
 use super::super as cover;
-use super::probe;
 use crate::working;
 
 fn card_directly_violated(ws: &working::Working, card: &working::WorkingCardinality) -> bool {
@@ -21,13 +22,7 @@ fn card_directly_violated(ws: &working::Working, card: &working::WorkingCardinal
             None => max_ones = max_ones.saturating_add(1),
         }
     }
-    match card.sense {
-        problem::constraint::CardinalitySense::AtMost => fixed_ones > card.rhs,
-        problem::constraint::CardinalitySense::AtLeast => max_ones < card.rhs,
-        problem::constraint::CardinalitySense::Equal => {
-            fixed_ones > card.rhs || max_ones < card.rhs
-        }
-    }
+    card.is_violated(fixed_ones, max_ones)
 }
 
 /// Independently re-verifies a [`crate::record::Contradiction::DisjunctiveCover`] witness
@@ -64,152 +59,154 @@ pub(super) fn verify_disjunctive_cover(
     if groups.is_empty() {
         return false;
     }
-    let mut sp = cover::prober::SwitchProber::new(ws);
-    for group in groups {
-        if clock.is_frame_expired() {
-            return false;
+    let mut verifier = Verifier {
+        ws,
+        implications,
+        prober: cover::prober::SwitchProber::new(ws),
+        target_row,
+        budget_k,
+    };
+    for group in &groups {
+        if let ControlFlow::Break(verified) = verifier.check_group(group, clock) {
+            return verified;
         }
-        if group.budget_k < budget_k {
-            continue;
+    }
+    false
+}
+
+/// Replays covering groups against one claimed witness.
+struct Verifier<'a> {
+    ws: &'a working::Working,
+    implications: &'a kernel::structure::ImplicationTable,
+    prober: cover::prober::SwitchProber,
+    target_row: problem::constraint::Id,
+    budget_k: u32,
+}
+
+impl Verifier<'_> {
+    /// Breaks with `true` when `group` proves the witness and with `false` when out of budget.
+    fn check_group(
+        &mut self,
+        group: &cover::CoveringGroup,
+        clock: &mut clock::DetClock,
+    ) -> ControlFlow<bool> {
+        if clock.is_frame_expired() {
+            return ControlFlow::Break(false);
         }
         let k = group.literals.len();
-        let mut budget = group.budget_k as usize;
-        if k < 2 || budget == 0 || budget >= k {
-            continue;
+        if group.budget_k < self.budget_k
+            || k < 2
+            || group.budget_k == 0
+            || group.budget_k as usize >= k
+        {
+            return ControlFlow::Continue(());
         }
-        if group.sense == cover::GroupSense::ExactlyOne {
-            sp.begin_group(&group.literals);
+        let Some(switches) = self.probe_switches(group, clock)? else {
+            return ControlFlow::Continue(());
+        };
+        if group.sense == cover::GroupSense::ExactlyOne
+            && switches.budget == 1
+            && switches.active.is_empty()
+            && group.source == Some(self.target_row)
+        {
+            return ControlFlow::Break(true);
         }
-        let mut off_maps: Vec<cover::SortedBounds> = vec![Vec::new(); k];
-        let mut on_maps: Vec<cover::SortedBounds> = vec![Vec::new(); k];
-        let mut active_switches = Vec::with_capacity(k);
-        let mut complete = true;
+        if !switches.is_binding() || switches.budget != self.budget_k as usize {
+            return ControlFlow::Continue(());
+        }
+        self.check_rows(group, &switches, clock)
+    }
 
+    /// Probes every switch of `group`; `None` when some switch stays unsettled.
+    fn probe_switches(
+        &mut self,
+        group: &cover::CoveringGroup,
+        clock: &mut clock::DetClock,
+    ) -> ControlFlow<bool, Option<cover::margins::ProbedSwitches>> {
+        if group.sense == cover::GroupSense::ExactlyOne {
+            self.prober.begin_group(&group.literals);
+        }
+        let mut switches = cover::margins::ProbedSwitches::new(group);
+        let mut complete = true;
         for (s_idx, &(col, trig)) in group.literals.iter().enumerate() {
             if clock.is_frame_expired() {
-                return false;
+                return ControlFlow::Break(false);
             }
-            let target = probe::SwitchProbeTarget {
+            let target = cover::probe::SwitchProbeTarget {
                 col,
                 trig,
                 sense: group.sense,
                 track_non_group: false,
             };
-            let (outcome, _) =
-                probe::probe_switch_entry(ws, implications, &mut sp, target, None, clock);
-            match outcome {
-                probe::SwitchOutcome::Interrupted => return false,
-                probe::SwitchOutcome::Skip => {}
-                probe::SwitchOutcome::Incomplete => {
+            let (outcome, _) = cover::probe::probe_switch_entry(
+                self.ws,
+                self.implications,
+                &mut self.prober,
+                target,
+                None,
+                clock,
+            );
+            let refuted = match outcome {
+                cover::probe::SwitchOutcome::Interrupted => return ControlFlow::Break(false),
+                cover::probe::SwitchOutcome::Incomplete => {
                     complete = false;
+                    false
                 }
-                probe::SwitchOutcome::NonBinaryActive { .. }
-                | probe::SwitchOutcome::OffInfeasible { .. } => {
-                    if budget == 0 {
-                        if group.source == Some(target_row) {
-                            return true;
-                        }
-                        complete = false;
-                        break;
-                    }
-                    budget -= 1;
-                }
-                probe::SwitchOutcome::BothInfeasible { .. } => {
-                    if group.source == Some(target_row) {
-                        return true;
-                    }
-                    complete = false;
-                    break;
-                }
-                probe::SwitchOutcome::OnInfeasible { .. } => {}
-                probe::SwitchOutcome::BothFeasible {
+                cover::probe::SwitchOutcome::Skip
+                | cover::probe::SwitchOutcome::OnInfeasible { .. } => false,
+                cover::probe::SwitchOutcome::NonBinaryActive { .. }
+                | cover::probe::SwitchOutcome::OffInfeasible { .. } => !switches.spend(),
+                cover::probe::SwitchOutcome::BothInfeasible { .. } => true,
+                cover::probe::SwitchOutcome::BothFeasible {
                     map_off, map_on, ..
                 } => {
-                    if let Some(dst) = off_maps.get_mut(s_idx) {
-                        *dst = map_off;
-                    }
-                    if let Some(dst) = on_maps.get_mut(s_idx) {
-                        *dst = map_on;
-                    }
-                    active_switches.push((s_idx, col, trig));
+                    switches.push((s_idx, col, trig), map_off, map_on);
+                    false
+                }
+            };
+            if refuted {
+                return if group.source == Some(self.target_row) {
+                    ControlFlow::Break(true)
+                } else {
+                    ControlFlow::Continue(None)
+                };
+            }
+        }
+        ControlFlow::Continue(complete.then_some(switches))
+    }
+
+    /// Looks for a target row side out of reach under the remaining budget.
+    fn check_rows(
+        &self,
+        group: &cover::CoveringGroup,
+        switches: &cover::margins::ProbedSwitches,
+        clock: &clock::DetClock,
+    ) -> ControlFlow<bool> {
+        let table = switches.table(group.source);
+        let candidate_rows = cover::margins_cached::collect_candidate_rows(
+            self.ws,
+            &switches.active,
+            &switches.off_maps,
+            &switches.on_maps,
+        );
+        for r_idx in candidate_rows {
+            if clock.is_frame_expired() {
+                return ControlFlow::Break(false);
+            }
+            let Some(row) = self.ws.form.rows.get(r_idx).filter(|row| row.live) else {
+                continue;
+            };
+            if row.orig_id.or(group.source) != Some(self.target_row) {
+                continue;
+            }
+            for goal in cover::margins::row_goals(row) {
+                let margins =
+                    cover::margins::compute_cover_margins(self.ws, row, &table, None, goal);
+                if margins.is_some_and(|m| cover::margins::is_violated(m.overall_reachable, goal)) {
+                    return ControlFlow::Break(true);
                 }
             }
         }
-
-        if complete
-            && group.sense == cover::GroupSense::ExactlyOne
-            && budget == 1
-            && active_switches.is_empty()
-            && group.source == Some(target_row)
-        {
-            return true;
-        }
-        if !complete
-            || budget == 0
-            || active_switches.len() <= budget
-            || budget != budget_k as usize
-        {
-            continue;
-        }
-        let candidate_rows = cover::margins_cached::collect_candidate_rows(
-            ws,
-            &active_switches,
-            &off_maps,
-            &on_maps,
-        );
-        let switch_table = cover::margins::CoverSwitchTable {
-            budget_k: budget,
-            active_switches: &active_switches,
-            off_maps: &off_maps,
-            on_maps: &on_maps,
-            cover_source: group.source,
-        };
-        for r_idx in candidate_rows {
-            if clock.is_frame_expired() {
-                return false;
-            }
-            let Some(row) = ws.form.rows.get(r_idx) else {
-                continue;
-            };
-            if !row.live || row.orig_id.or(group.source) != Some(target_row) {
-                continue;
-            }
-            if let Some(lo_target) = row.lower
-                && cover::margins::compute_cover_margins(
-                    ws,
-                    row,
-                    &switch_table,
-                    None,
-                    cover::margins::SideGoal::AtLeast(lo_target),
-                )
-                .is_some_and(|s| {
-                    cover::margins::is_violated(
-                        s.overall_reachable,
-                        cover::margins::SideGoal::AtLeast(lo_target),
-                    )
-                })
-            {
-                return true;
-            }
-            if let Some(hi_target) = row.upper
-                && cover::margins::compute_cover_margins(
-                    ws,
-                    row,
-                    &switch_table,
-                    None,
-                    cover::margins::SideGoal::AtMost(hi_target),
-                )
-                .is_some_and(|s| {
-                    cover::margins::is_violated(
-                        s.overall_reachable,
-                        cover::margins::SideGoal::AtMost(hi_target),
-                    )
-                })
-            {
-                return true;
-            }
-        }
+        ControlFlow::Continue(())
     }
-
-    false
 }

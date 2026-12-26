@@ -291,6 +291,195 @@ fn shares_single_objective(
     true
 }
 
+/// What one term contributes to a marginal row.
+enum TermRole {
+    /// Stays at its worst activity, the given one.
+    Rest(i128),
+    /// May be fixed at its cheapest bound.
+    Candidate(MarginalCandidate, problem::column::Integrality),
+}
+
+/// Terms of a marginal row split by role.
+struct MarginalSplit {
+    /// Summed worst activity of the terms that are not fixed.
+    rest_worst: i128,
+    continuous: Vec<MarginalCandidate>,
+    integers: Vec<MarginalCandidate>,
+}
+
+impl MarginalSplit {
+    /// Splits `terms`, or returns `None` when an activity overflows or is unbounded.
+    fn of(
+        ws: &working::Working,
+        ctx: &MarginalContext<'_>,
+        terms: &[(u32, i64)],
+        side: MarginalRowSide,
+    ) -> Option<Self> {
+        let mut split = Self {
+            rest_worst: 0,
+            continuous: Vec::new(),
+            integers: Vec::new(),
+        };
+        for &(col_slot, coeff) in terms {
+            if coeff == 0 {
+                continue;
+            }
+            match term_role(ws, ctx, (col_slot, coeff), side)? {
+                TermRole::Rest(worst) => split.keep(worst)?,
+                TermRole::Candidate(cand, problem::column::Integrality::Continuous) => {
+                    split.continuous.push(cand);
+                }
+                TermRole::Candidate(cand, problem::column::Integrality::Integer) => {
+                    split.integers.push(cand);
+                }
+            }
+        }
+        Some(split)
+    }
+
+    /// Adds a term of worst activity `worst` to the rest.
+    fn keep(&mut self, worst: i128) -> Option<()> {
+        self.rest_worst = self.rest_worst.checked_add(worst)?;
+        Some(())
+    }
+
+    /// Orders the candidates to fix, moving the ones left out into the rest.
+    fn into_plan(
+        mut self,
+        objectives: &[working::WorkingObjective],
+        level_order: &[LevelSpec],
+        side: MarginalRowSide,
+    ) -> Option<(Vec<MarginalCandidate>, i128)> {
+        let by_ratio = |lhs: &MarginalCandidate, rhs: &MarginalCandidate| {
+            cmp_candidate_order(lhs, rhs, objectives, level_order)
+        };
+        let mut continuous = std::mem::take(&mut self.continuous);
+        let mut integers = std::mem::take(&mut self.integers);
+        continuous.sort_by(by_ratio);
+        integers.sort_by(by_ratio);
+
+        let mut plan = Vec::with_capacity(continuous.len().saturating_add(integers.len()));
+        if let Some(first_cont) = continuous.first() {
+            // Only the best integer candidate may precede the divisible ones.
+            for (rank, cand) in integers.into_iter().enumerate() {
+                if rank == 0
+                    && cmp_ratio_desc(&cand, first_cont, objectives, level_order)
+                        != Ordering::Greater
+                {
+                    plan.push(cand);
+                } else {
+                    self.keep(worst_act(&cand, side))?;
+                }
+            }
+            plan.extend_from_slice(&continuous);
+        } else if let Some(weight) = integers.first().map(|top| top.abs_coeff) {
+            for cand in integers {
+                if cand.abs_coeff == weight {
+                    plan.push(cand);
+                } else {
+                    self.keep(worst_act(&cand, side))?;
+                }
+            }
+        }
+        Some((plan, self.rest_worst))
+    }
+}
+
+/// Whether `col_slot` appears in one live row only and nothing else pins it.
+fn is_open_singleton(ws: &working::Working, ctx: &MarginalContext<'_>, col_slot: u32) -> bool {
+    let col_idx = col_slot as usize;
+    ctx.live_degrees.get(col_idx).copied() == Some(1)
+        && !ws.cols.eliminated.get(col_idx).copied().unwrap_or(true)
+        && !ctx.is_merged_head.get(col_idx).copied().unwrap_or(false)
+        && ws.cols.col_guards.get(col_idx).copied() == Some(working::Guard::Open)
+        && !ws.cols.is_level_col(col_idx)
+        && !super::super::has_live_indicator_or_card(ws, col_idx)
+        && !touches_pinned_objective(ws, ctx.pinned_objs, col_slot)
+}
+
+fn term_role(
+    ws: &working::Working,
+    ctx: &MarginalContext<'_>,
+    (col_slot, coeff): (u32, i64),
+    side: MarginalRowSide,
+) -> Option<TermRole> {
+    let col_idx = col_slot as usize;
+    let bounds = ws.cols.boxes.get(col_idx).copied()?;
+    let open = ws.cols.opens.get(col_idx).copied()?;
+    let kind = ws.cols.kinds.get(col_idx).copied()?;
+    let (min_opt, max_opt) = term_activity(coeff, bounds, open)?;
+    let rest = || {
+        match side {
+            MarginalRowSide::Upper => max_opt,
+            MarginalRowSide::Lower => min_opt,
+        }
+        .map(TermRole::Rest)
+    };
+    if !is_open_singleton(ws, ctx, col_slot)
+        || !open.both_bounded()
+        || bounds.lower() >= bounds.upper()
+    {
+        return rest();
+    }
+    let cost = column_cost_profile(ws, col_slot);
+    // The bound that uses up the row; worth fixing at only when it does not cost.
+    let at_upper = (coeff > 0) == (side == MarginalRowSide::Upper);
+    if matches!(cost, LexCostProfile::Mixed)
+        || (!cost.is_zero() && at_upper == cost.is_nonnegative())
+    {
+        return rest();
+    }
+    let (min_act, max_act) = (min_opt?, max_opt?);
+    let abs_cost = match cost.single_coeff() {
+        Some((_, val)) => val.unsigned_abs(),
+        None if cost.is_zero() => 0,
+        None => 1,
+    };
+    let candidate = MarginalCandidate {
+        col_slot,
+        target: if at_upper {
+            bounds.upper()
+        } else {
+            bounds.lower()
+        },
+        abs_cost,
+        abs_coeff: coeff.unsigned_abs(),
+        cost_profile: cost,
+        min_act,
+        max_act,
+        delta_act: max_act.checked_sub(min_act)?,
+    };
+    Some(TermRole::Candidate(candidate, kind))
+}
+
+/// Plans the fixings of one row side, in order, with the activity they may use up.
+fn plan_marginal_side(
+    ws: &working::Working,
+    ctx: &MarginalContext<'_>,
+    terms: &[(u32, i64)],
+    side: MarginalRowSide,
+    rhs: i128,
+) -> Option<(Vec<MarginalCandidate>, i128)> {
+    let split = MarginalSplit::of(ws, ctx, terms, side)?;
+    let total_cands = split.continuous.len().saturating_add(split.integers.len());
+    if ws.form.objectives.len() > 1
+        && total_cands > 1
+        && !shares_single_objective(&split.continuous, &split.integers)
+        && ctx.has_tol_before_last
+    {
+        return None;
+    }
+    let (plan, rest_worst) = split.into_plan(&ws.form.objectives, ctx.level_order, side)?;
+    let relaxed = plan
+        .iter()
+        .try_fold(0_i128, |acc, cand| acc.checked_add(relax_act(cand, side)))?;
+    let capacity = match side {
+        MarginalRowSide::Upper => rhs.checked_sub(rest_worst)?.checked_sub(relaxed)?,
+        MarginalRowSide::Lower => rest_worst.checked_add(relaxed)?.checked_sub(rhs)?,
+    };
+    Some((plan, capacity))
+}
+
 pub(super) fn fix_marginal_side(
     ws: &mut working::Working,
     ctx: &MarginalContext<'_>,
@@ -298,216 +487,17 @@ pub(super) fn fix_marginal_side(
     side: MarginalRowSide,
     rhs: i128,
 ) -> Result<bool, record::Contradiction> {
-    let mut rest_worst = 0_i128;
-    let mut continuous = Vec::new();
-    let mut integers = Vec::new();
-
-    for &(col_slot, coeff) in terms {
-        if coeff == 0 {
-            continue;
-        }
-        let Ok(col_idx) = usize::try_from(col_slot) else {
-            return Ok(false);
-        };
-        let (Some(&bounds), Some(&open), Some(&kind), Some(&deg)) = (
-            ws.cols.boxes.get(col_idx),
-            ws.cols.opens.get(col_idx),
-            ws.cols.kinds.get(col_idx),
-            ctx.live_degrees.get(col_idx),
-        ) else {
-            return Ok(false);
-        };
-        let Some((min_opt, max_opt)) = term_activity(coeff, bounds, open) else {
-            return Ok(false);
-        };
-        let term_worst = match side {
-            MarginalRowSide::Upper => max_opt,
-            MarginalRowSide::Lower => min_opt,
-        };
-        let add_to_rest = |acc: i128| -> Option<i128> { acc.checked_add(term_worst?) };
-
-        let open_singleton = deg == 1
-            && !ws.cols.eliminated.get(col_idx).copied().unwrap_or(true)
-            && !ctx.is_merged_head.get(col_idx).copied().unwrap_or(false)
-            && ws.cols.col_guards.get(col_idx).copied() == Some(working::Guard::Open)
-            && !ws.cols.is_level_col(col_idx)
-            && !super::super::has_live_indicator_or_card(ws, col_idx)
-            && !touches_pinned_objective(ws, ctx.pinned_objs, col_slot)
-            && open.both_bounded()
-            && bounds.lower() < bounds.upper();
-        if !open_singleton {
-            let Some(next) = add_to_rest(rest_worst) else {
-                return Ok(false);
-            };
-            rest_worst = next;
-            continue;
-        }
-
-        let cost = column_cost_profile(ws, col_slot);
-        if matches!(cost, LexCostProfile::Mixed) {
-            let Some(next) = add_to_rest(rest_worst) else {
-                return Ok(false);
-            };
-            rest_worst = next;
-            continue;
-        }
-
-        let profitable = if cost.is_zero() {
-            true
-        } else {
-            let cost_nonneg = cost.is_nonnegative();
-            match side {
-                MarginalRowSide::Upper => (coeff > 0 && !cost_nonneg) || (coeff < 0 && cost_nonneg),
-                MarginalRowSide::Lower => (coeff > 0 && cost_nonneg) || (coeff < 0 && !cost_nonneg),
-            }
-        };
-        if !profitable {
-            let Some(next) = add_to_rest(rest_worst) else {
-                return Ok(false);
-            };
-            rest_worst = next;
-            continue;
-        }
-
-        let (Some(min_act), Some(max_act)) = (min_opt, max_opt) else {
-            return Ok(false);
-        };
-        let Some(delta_act) = max_act.checked_sub(min_act) else {
-            return Ok(false);
-        };
-        let target = match side {
-            MarginalRowSide::Upper => {
-                if coeff > 0 {
-                    bounds.upper()
-                } else {
-                    bounds.lower()
-                }
-            }
-            MarginalRowSide::Lower => {
-                if coeff > 0 {
-                    bounds.lower()
-                } else {
-                    bounds.upper()
-                }
-            }
-        };
-        let abs_cost = match cost.single_coeff() {
-            Some((_, val)) => val.unsigned_abs(),
-            None if cost.is_zero() => 0,
-            None => 1,
-        };
-        let candidate = MarginalCandidate {
-            col_slot,
-            target,
-            abs_cost,
-            abs_coeff: coeff.unsigned_abs(),
-            cost_profile: cost,
-            min_act,
-            max_act,
-            delta_act,
-        };
-        match kind {
-            problem::column::Integrality::Continuous => continuous.push(candidate),
-            problem::column::Integrality::Integer => integers.push(candidate),
-        }
-    }
-
-    if continuous.is_empty() && integers.is_empty() {
-        return Ok(false);
-    }
-    let total_cands = continuous.len().saturating_add(integers.len());
-    if ws.form.objectives.len() > 1
-        && total_cands > 1
-        && !shares_single_objective(&continuous, &integers)
-        && ctx.has_tol_before_last
-    {
-        return Ok(false);
-    }
-
-    let objectives = &ws.form.objectives;
-    let level_order = ctx.level_order;
-    continuous.sort_by(|lhs, rhs| cmp_candidate_order(lhs, rhs, objectives, level_order));
-    integers.sort_by(|lhs, rhs| cmp_candidate_order(lhs, rhs, objectives, level_order));
-
-    let mut plan = Vec::with_capacity(total_cands);
-    if let Some(first_cont) = continuous.first() {
-        let mut int_iter = integers.iter();
-        if let Some(top_int) = int_iter.next() {
-            if cmp_ratio_desc(top_int, first_cont, objectives, level_order) != Ordering::Greater {
-                plan.push(*top_int);
-            } else {
-                let Some(next) = rest_worst.checked_add(worst_act(top_int, side)) else {
-                    return Ok(false);
-                };
-                rest_worst = next;
-            }
-            for rem in int_iter {
-                let Some(next) = rest_worst.checked_add(worst_act(rem, side)) else {
-                    return Ok(false);
-                };
-                rest_worst = next;
-            }
-        }
-        plan.extend_from_slice(&continuous);
-    } else if let Some(top_int) = integers.first() {
-        let weight = top_int.abs_coeff;
-        for item in integers {
-            if item.abs_coeff == weight {
-                plan.push(item);
-            } else {
-                let Some(next) = rest_worst.checked_add(worst_act(&item, side)) else {
-                    return Ok(false);
-                };
-                rest_worst = next;
-            }
-        }
-    }
-
-    if plan.is_empty() {
-        return Ok(false);
-    }
-
-    let mut plan_relax = 0_i128;
-    for cand in &plan {
-        let Some(next) = plan_relax.checked_add(relax_act(cand, side)) else {
-            return Ok(false);
-        };
-        plan_relax = next;
-    }
-
-    let capacity = match side {
-        MarginalRowSide::Upper => rhs
-            .checked_sub(rest_worst)
-            .and_then(|v| v.checked_sub(plan_relax)),
-        MarginalRowSide::Lower => rest_worst
-            .checked_add(plan_relax)
-            .and_then(|v| v.checked_sub(rhs)),
-    };
-    let Some(mut remaining) = capacity else {
+    let Some((plan, mut remaining)) = plan_marginal_side(ws, ctx, terms, side, rhs) else {
         return Ok(false);
     };
-    if remaining < 0 {
-        return Ok(false);
-    }
-
     let mut progress = false;
     for cand in plan {
+        // Every candidate moves the activity, so a negative capacity stops at the first.
         if remaining < cand.delta_act {
             break;
         }
-        match ws.fix_column(cand.col_slot, cand.target, record::Fixing::Dual, None) {
-            working::BoundUpdate::Updated => {
-                remaining = remaining.saturating_sub(cand.delta_act);
-                progress = true;
-            }
-            working::BoundUpdate::Unchanged => {
-                remaining = remaining.saturating_sub(cand.delta_act);
-            }
-            working::BoundUpdate::Infeasible => {
-                return Err(ws.take_conflict(problem::column::Id::new(cand.col_slot), None));
-            }
-        }
+        progress |= ws.try_fix(cand.col_slot, cand.target, record::Fixing::Dual, None)?;
+        remaining = remaining.saturating_sub(cand.delta_act);
     }
-
     Ok(progress)
 }

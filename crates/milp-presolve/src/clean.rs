@@ -13,7 +13,7 @@ mod trivial;
 use milp_core::{clock, domain, problem, space};
 
 pub use self::cardinality::reduce_cardinalities;
-use super::{math, record, working};
+use super::{math, pacer, record, working};
 
 /// Runs one fixpoint round of sparse dirty-queue cleanup, GCD scaling, implied integer
 /// detection, empty column elimination, and native cardinality propagation.
@@ -87,195 +87,172 @@ fn process_dirty_rows(
         if let Some(f) = ws.dirty.row_in_queue.get_mut(r_idx) {
             *f = false;
         }
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        if pacer::interrupted(cancel, clock) {
             return Ok(false);
         }
-
-        let Some(row_ref) = ws.form.rows.get(r_idx) else {
-            continue;
-        };
-        if !row_ref.live {
-            continue;
-        }
-        clock.record_scan(row_ref.terms.len().max(1));
-
-        match ws.fold_linear_row_logged(r_idx) {
-            Some(working::BoundUpdate::Updated) => progress = true,
-            Some(working::BoundUpdate::Infeasible) => {
-                return Err(trivial::contradiction_for_row(ws, r_idx, 0, 0));
-            }
-            Some(working::BoundUpdate::Unchanged) => {}
-            None => {}
-        }
-
-        let Some(row_ref) = ws.form.rows.get(r_idx) else {
-            continue;
-        };
-        if !row_ref.live {
-            continue;
-        }
-        let is_open_guard = row_ref.guard == working::Guard::Open;
-
-        if row_ref.terms.is_empty() {
-            let lo_bad = row_ref.lower.is_some_and(|lo| lo > 0);
-            let hi_bad = row_ref.upper.is_some_and(|hi| hi < 0);
-            if lo_bad || hi_bad {
-                let c = trivial::contradiction_for_row(ws, r_idx, 0, 0);
-                ws.record_contradiction(c.clone());
-                return Err(c);
-            }
-            if is_open_guard && ws.retire_row_logged(r_idx) {
-                progress = true;
-            }
-            continue;
-        }
-
-        if row_ref.terms.len() == 1 {
-            let (slot, coeff) = row_ref.terms.first().copied().unwrap_or((0, 0));
-            let lower = row_ref.lower;
-            let upper = row_ref.upper;
-            if simplify_singleton_row(ws, r_idx, slot, coeff, lower, upper, is_open_guard)? {
-                progress = true;
-            }
-            continue;
-        }
-
-        // Exact GCD scaling.
-        let scale_res = {
-            let Some(row_ref) = ws.form.rows.get(r_idx) else {
-                continue;
-            };
-            math::RowMath::scale_row(
-                &row_ref.terms,
-                row_ref.lower,
-                row_ref.upper,
-                &ws.cols.boxes,
-                &ws.cols.opens,
-                &ws.cols.kinds,
-            )
-        };
-        match scale_res {
-            math::ScaleResult::Infeasible => {
-                let c = trivial::contradiction_for_row(ws, r_idx, 0, 0);
-                ws.record_contradiction(c.clone());
-                return Err(c);
-            }
-            math::ScaleResult::Tautological => {
-                if is_open_guard && ws.retire_row_logged(r_idx) {
-                    progress = true;
-                    continue;
-                }
-            }
-            math::ScaleResult::Scaled {
-                terms,
-                lower,
-                upper,
-                gcd,
-            } => {
-                if let Some(r) = ws.form.rows.get_mut(r_idx) {
-                    r.lower = lower;
-                    r.upper = upper;
-                }
-                ws.replace_row_terms(r_idx, terms);
-                ws.log_row_scaled(r_idx, gcd);
-                progress = true;
-            }
-            math::ScaleResult::Unchanged | math::ScaleResult::Invalid => {}
-        }
-
-        let Some(row_ref) = ws.form.rows.get(r_idx) else {
-            continue;
-        };
-        let Some(span) = math::Span::over(&row_ref.terms, &ws.cols.boxes, &ws.cols.opens) else {
-            continue;
-        };
-        let (lo_side, hi_side) = (row_ref.lower, row_ref.upper);
-        let orig_id = row_ref.orig_id;
-
-        if span.is_infeasible(lo_side, hi_side) {
-            let c = trivial::contradiction_for_row(ws, r_idx, span.least, span.most);
-            ws.record_contradiction(c.clone());
-            return Err(c);
-        }
-
-        if is_open_guard && span.always_satisfied(lo_side, hi_side) {
-            ws.retire_row_logged(r_idx);
-            progress = true;
-            continue;
-        }
-
-        // Check exact forcing rows: least == upper (all non-fixed vars forced to their upper/lower minimizing endpoint)
-        // or most == lower (all vars forced to their maximizing endpoint).
-        let mut forced = false;
-        if let Some(hi) = hi_side
-            && span.open_least == 0
-            && span.least == hi
-        {
-            let terms_copy = row_ref.terms.clone();
-            if force_all_terms_at_extreme(ws, &terms_copy, true, orig_id)? {
-                progress = true;
-                forced = true;
-            }
-        }
-        if let Some(lo) = lo_side
-            && span.open_most == 0
-            && span.most == lo
-        {
-            let Some(row_ref) = ws.form.rows.get(r_idx) else {
-                continue;
-            };
-            let terms_copy = row_ref.terms.clone();
-            if force_all_terms_at_extreme(ws, &terms_copy, false, orig_id)? {
-                progress = true;
-                forced = true;
-            }
-        }
-
-        // Standard exact implied bounds propagation over row activity slack.
-        let Some(row_ref) = ws.form.rows.get(r_idx) else {
-            continue;
-        };
-        if !row_ref.live {
-            continue;
-        }
-        let span = if forced {
-            let Some(next) = math::Span::over(&row_ref.terms, &ws.cols.boxes, &ws.cols.opens)
-            else {
-                continue;
-            };
-            next
-        } else {
-            span
-        };
-        math::RowMath::collect_implied_bounds(
-            &row_ref.terms,
-            row_ref.lower,
-            row_ref.upper,
-            span,
-            math::ColumnDomains {
-                boxes: &ws.cols.boxes,
-                opens: &ws.cols.opens,
-                kinds: &ws.cols.kinds,
-            },
-            implied_buf,
-        );
-        for imp in implied_buf.iter() {
-            match ws.tighten_bound(
-                imp.col,
-                imp.side,
-                imp.value,
-                record::Fixing::Activity,
-                orig_id,
-            ) {
-                working::BoundUpdate::Infeasible => {
-                    return Err(ws.take_conflict(problem::column::Id::new(imp.col), orig_id));
-                }
-                working::BoundUpdate::Updated => progress = true,
-                working::BoundUpdate::Unchanged => {}
-            }
-        }
+        progress |= process_row(ws, r_idx, implied_buf, clock)?;
     }
 
+    Ok(progress)
+}
+
+/// Folds, scales, and propagates one dirty row, returning whether anything changed.
+fn process_row(
+    ws: &mut working::Working,
+    r_idx: usize,
+    implied_buf: &mut Vec<math::ImpliedBound>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    let Some(row_ref) = ws.form.rows.get(r_idx).filter(|row| row.live) else {
+        return Ok(false);
+    };
+    clock.record_scan(row_ref.terms.len().max(1));
+
+    let mut progress = false;
+    match ws.fold_linear_row_logged(r_idx) {
+        Some(working::BoundUpdate::Updated) => progress = true,
+        Some(working::BoundUpdate::Infeasible) => {
+            return Err(trivial::contradiction_for_row(ws, r_idx, 0, 0));
+        }
+        Some(working::BoundUpdate::Unchanged) => {}
+        None => {}
+    }
+
+    let Some(row_ref) = ws.form.rows.get(r_idx).filter(|row| row.live) else {
+        return Ok(progress);
+    };
+    let is_open_guard = row_ref.guard == working::Guard::Open;
+
+    if row_ref.terms.is_empty() {
+        let lo_bad = row_ref.lower.is_some_and(|lo| lo > 0);
+        let hi_bad = row_ref.upper.is_some_and(|hi| hi < 0);
+        if lo_bad || hi_bad {
+            return Err(trivial::reject_row(ws, r_idx, 0, 0));
+        }
+        return Ok((is_open_guard && ws.retire_row_logged(r_idx)) || progress);
+    }
+
+    if row_ref.terms.len() == 1 {
+        let (slot, coeff) = row_ref.terms.first().copied().unwrap_or((0, 0));
+        let lower = row_ref.lower;
+        let upper = row_ref.upper;
+        let simplified =
+            simplify_singleton_row(ws, r_idx, slot, coeff, lower, upper, is_open_guard)?;
+        return Ok(simplified || progress);
+    }
+
+    // Exact GCD scaling.
+    match math::RowMath::scale_row(
+        &row_ref.terms,
+        row_ref.lower,
+        row_ref.upper,
+        &ws.cols.boxes,
+        &ws.cols.opens,
+        &ws.cols.kinds,
+    ) {
+        math::ScaleResult::Infeasible => {
+            return Err(trivial::reject_row(ws, r_idx, 0, 0));
+        }
+        math::ScaleResult::Tautological => {
+            if is_open_guard && ws.retire_row_logged(r_idx) {
+                return Ok(true);
+            }
+        }
+        math::ScaleResult::Scaled {
+            terms,
+            lower,
+            upper,
+            gcd,
+        } => {
+            if let Some(r) = ws.form.rows.get_mut(r_idx) {
+                r.lower = lower;
+                r.upper = upper;
+            }
+            ws.replace_row_terms(r_idx, terms);
+            ws.log_row_scaled(r_idx, gcd);
+            progress = true;
+        }
+        math::ScaleResult::Unchanged | math::ScaleResult::Invalid => {}
+    }
+
+    Ok(propagate_row(ws, r_idx, is_open_guard, implied_buf)? || progress)
+}
+
+/// Retires row `r_idx` when it is redundant; otherwise forces extreme activities and propagates
+/// implied bounds over its slack.
+fn propagate_row(
+    ws: &mut working::Working,
+    r_idx: usize,
+    is_open_guard: bool,
+    implied_buf: &mut Vec<math::ImpliedBound>,
+) -> Result<bool, record::Contradiction> {
+    let Some(row_ref) = ws.form.rows.get(r_idx) else {
+        return Ok(false);
+    };
+    let Some(span) = math::Span::over(&row_ref.terms, &ws.cols.boxes, &ws.cols.opens) else {
+        return Ok(false);
+    };
+    let (lo_side, hi_side) = (row_ref.lower, row_ref.upper);
+    let orig_id = row_ref.orig_id;
+
+    if span.is_infeasible(lo_side, hi_side) {
+        return Err(trivial::reject_row(ws, r_idx, span.least, span.most));
+    }
+    if is_open_guard && span.always_satisfied(lo_side, hi_side) {
+        ws.retire_row_logged(r_idx);
+        return Ok(true);
+    }
+
+    // Forcing rows: `least == upper` pins every free column to its minimizing endpoint, and
+    // `most == lower` pins every one to its maximizing endpoint.
+    let mut forced = false;
+    if let Some(hi) = hi_side
+        && span.open_least == 0
+        && span.least == hi
+    {
+        let terms_copy = row_ref.terms.clone();
+        forced |= force_all_terms_at_extreme(ws, &terms_copy, true, orig_id)?;
+    }
+    if let Some(lo) = lo_side
+        && span.open_most == 0
+        && span.most == lo
+    {
+        let Some(row_ref) = ws.form.rows.get(r_idx) else {
+            return Ok(forced);
+        };
+        let terms_copy = row_ref.terms.clone();
+        forced |= force_all_terms_at_extreme(ws, &terms_copy, false, orig_id)?;
+    }
+
+    // Standard exact implied bounds propagation over row activity slack.
+    let Some(row_ref) = ws.form.rows.get(r_idx).filter(|row| row.live) else {
+        return Ok(forced);
+    };
+    let span = if forced {
+        let Some(next) = math::Span::over(&row_ref.terms, &ws.cols.boxes, &ws.cols.opens) else {
+            return Ok(forced);
+        };
+        next
+    } else {
+        span
+    };
+    math::RowMath::collect_implied_bounds(
+        &row_ref.terms,
+        row_ref.lower,
+        row_ref.upper,
+        span,
+        math::ColumnDomains {
+            boxes: &ws.cols.boxes,
+            opens: &ws.cols.opens,
+            kinds: &ws.cols.kinds,
+        },
+        implied_buf,
+    );
+    let mut progress = forced;
+    for imp in implied_buf.iter() {
+        let fixing = record::Fixing::Activity;
+        progress |= ws.try_tighten(imp.col, imp.side, imp.value, fixing, orig_id)?;
+    }
     Ok(progress)
 }
 
@@ -290,16 +267,10 @@ fn simplify_singleton_row(
 ) -> Result<bool, record::Contradiction> {
     let witness = ws.form.rows.get(r_idx).and_then(|r| r.orig_id);
     if coeff == 0 {
-        let bad = lower.is_some_and(|lo| lo > 0) || upper.is_some_and(|hi| hi < 0);
-        if bad {
-            let c = trivial::contradiction_for_row(ws, r_idx, 0, 0);
-            ws.record_contradiction(c.clone());
-            return Err(c);
+        if lower.is_some_and(|lo| lo > 0) || upper.is_some_and(|hi| hi < 0) {
+            return Err(trivial::reject_row(ws, r_idx, 0, 0));
         }
-        if is_open_guard && ws.retire_row_logged(r_idx) {
-            return Ok(true);
-        }
-        return Ok(false);
+        return Ok(is_open_guard && ws.retire_row_logged(r_idx));
     }
 
     let Some(kind) = usize::try_from(slot)
@@ -317,50 +288,23 @@ fn simplify_singleton_row(
         (upper, lower)
     };
 
-    if let Some(num) = eff_lo_raw
-        && let Some(val) = math::RowMath::round_implied_div(num, coeff_w, kind, domain::Side::Lower)
-        && let Ok(v64) = i64::try_from(val)
-        && domain::Bounds::admits(i128::from(v64))
-    {
-        match ws.tighten_bound(
-            slot,
-            domain::Side::Lower,
-            v64,
-            record::Fixing::SingletonRow,
-            witness,
-        ) {
-            working::BoundUpdate::Infeasible => {
-                return Err(ws.take_conflict(problem::column::Id::new(slot), witness));
-            }
-            working::BoundUpdate::Updated => updated = true,
-            working::BoundUpdate::Unchanged => {}
-        }
-    }
-    if let Some(num) = eff_hi_raw
-        && let Some(val) = math::RowMath::round_implied_div(num, coeff_w, kind, domain::Side::Upper)
-        && let Ok(v64) = i64::try_from(val)
-        && domain::Bounds::admits(i128::from(v64))
-    {
-        match ws.tighten_bound(
-            slot,
-            domain::Side::Upper,
-            v64,
-            record::Fixing::SingletonRow,
-            witness,
-        ) {
-            working::BoundUpdate::Infeasible => {
-                return Err(ws.take_conflict(problem::column::Id::new(slot), witness));
-            }
-            working::BoundUpdate::Updated => updated = true,
-            working::BoundUpdate::Unchanged => {}
+    for (side, raw) in [
+        (domain::Side::Lower, eff_lo_raw),
+        (domain::Side::Upper, eff_hi_raw),
+    ] {
+        if let Some(num) = raw
+            && let Some(val) = math::RowMath::round_implied_div(num, coeff_w, kind, side)
+            && let Ok(v64) = i64::try_from(val)
+            && domain::Bounds::admits(i128::from(v64))
+        {
+            let fixing = record::Fixing::SingletonRow;
+            updated |= ws.try_tighten(slot, side, v64, fixing, witness)?;
         }
     }
 
     if let Some(span) = math::Span::over(&[(slot, coeff)], &ws.cols.boxes, &ws.cols.opens) {
         if span.is_infeasible(lower, upper) {
-            let c = trivial::contradiction_for_row(ws, r_idx, span.least, span.most);
-            ws.record_contradiction(c.clone());
-            return Err(c);
+            return Err(trivial::reject_row(ws, r_idx, span.least, span.most));
         }
         if is_open_guard && span.always_satisfied(lower, upper) && ws.retire_row_logged(r_idx) {
             updated = true;
@@ -399,13 +343,7 @@ fn force_all_terms_at_extreme(
         } else {
             bounds.lower()
         };
-        match ws.fix_column(slot, target, record::Fixing::Activity, witness) {
-            working::BoundUpdate::Infeasible => {
-                return Err(ws.take_conflict(problem::column::Id::new(slot), witness));
-            }
-            working::BoundUpdate::Updated => progress = true,
-            working::BoundUpdate::Unchanged => {}
-        }
+        progress |= ws.try_fix(slot, target, record::Fixing::Activity, witness)?;
     }
 
     Ok(progress)
@@ -430,39 +368,11 @@ fn infer_implied_integers(
         return false;
     }
 
+    let Some((mut queue, mut in_queue)) = equality_rows(ws, cancel, clock) else {
+        return false;
+    };
     let mut progress = false;
-    let mut queue = Vec::new();
-    let mut in_queue = vec![false; ws.form.rows.len()];
     let mut scan_batch = 0_usize;
-
-    for r_idx in 0..ws.form.rows.len() {
-        scan_batch = scan_batch.saturating_add(1);
-        if scan_batch >= 8 {
-            clock.record(clock::CounterFamily::Scan, 1);
-            scan_batch = 0;
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                return progress;
-            }
-        }
-        let Some(row) = ws.form.rows.get(r_idx) else {
-            continue;
-        };
-        if row.live
-            && let (Some(lo), Some(hi)) = (row.lower, row.upper)
-            && lo == hi
-            && !row.terms.is_empty()
-        {
-            if let Some(flag) = in_queue.get_mut(r_idx) {
-                *flag = true;
-            }
-            queue.push(r_idx);
-        }
-    }
-    if scan_batch > 0 {
-        clock.record(clock::CounterFamily::Scan, 1);
-        scan_batch = 0;
-    }
-
     let mut head = 0_usize;
     while let Some(&r_idx) = queue.get(head) {
         head = head.saturating_add(1);
@@ -483,10 +393,7 @@ fn infer_implied_integers(
             }
             continue;
         }
-        let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
-            continue;
-        };
-        if lo != hi || row.terms.is_empty() {
+        if !is_equality(row) {
             continue;
         }
         clock.record_scan(row.terms.len());
@@ -494,48 +401,84 @@ fn infer_implied_integers(
         let Some(target) = implied_integer_candidate(ws, row) else {
             continue;
         };
-        if let Some(kind) = ws.cols.kinds.get_mut(target as usize) {
-            *kind = problem::column::Integrality::Integer;
-            if let (Some(&b), Some(&o)) = (
-                ws.cols.boxes.get(target as usize),
-                ws.cols.opens.get(target as usize),
-            ) && o.both_bounded()
-                && b.lower() >= 0
-                && b.upper() <= 1
+        if !promote_to_integer(ws, target) {
+            continue;
+        }
+        progress = true;
+        let Some(inc) = ws.inc.row_inc.get(target as usize) else {
+            continue;
+        };
+        clock.record(clock::CounterFamily::Scan, pacer::scan_units(inc.len()));
+        for &inc_r in inc {
+            if inc_r != r_idx
+                && in_queue.get(inc_r) == Some(&false)
+                && ws.form.rows.get(inc_r).is_some_and(is_equality)
             {
-                ws.dirty.binary_dirty = true;
-            }
-            ws.log.records.push(record::Record::ImpliedInteger {
-                column: problem::column::Id::new(target),
-            });
-            ws.mark_col_rows_dirty(target);
-            progress = true;
-            if let Some(inc) = ws.inc.row_inc.get(target as usize) {
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(inc.len().div_ceil(8).max(1)).unwrap_or(1),
-                );
-                for &inc_r in inc {
-                    if inc_r != r_idx
-                        && in_queue.get(inc_r) == Some(&false)
-                        && ws.form.rows.get(inc_r).is_some_and(|rw| {
-                            rw.live
-                                && rw.lower.is_some()
-                                && rw.lower == rw.upper
-                                && !rw.terms.is_empty()
-                        })
-                    {
-                        if let Some(flag) = in_queue.get_mut(inc_r) {
-                            *flag = true;
-                        }
-                        queue.push(inc_r);
-                    }
+                if let Some(flag) = in_queue.get_mut(inc_r) {
+                    *flag = true;
                 }
+                queue.push(inc_r);
             }
         }
     }
 
     progress
+}
+
+/// Returns whether `row` is a live nonempty equality.
+fn is_equality(row: &working::WorkingRow) -> bool {
+    row.live && row.lower.is_some() && row.lower == row.upper && !row.terms.is_empty()
+}
+
+/// Queues every live equality row and flags it as queued, or returns `None` when interrupted.
+fn equality_rows(
+    ws: &working::Working,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<(Vec<usize>, Vec<bool>)> {
+    let mut queue = Vec::new();
+    let mut in_queue = vec![false; ws.form.rows.len()];
+    let mut scan_batch = 0_usize;
+    for (r_idx, (row, flag)) in ws.form.rows.iter().zip(&mut in_queue).enumerate() {
+        scan_batch = scan_batch.saturating_add(1);
+        if scan_batch >= 8 {
+            clock.record(clock::CounterFamily::Scan, 1);
+            scan_batch = 0;
+            if pacer::interrupted(cancel, clock) {
+                return None;
+            }
+        }
+        if is_equality(row) {
+            *flag = true;
+            queue.push(r_idx);
+        }
+    }
+    if scan_batch > 0 {
+        clock.record(clock::CounterFamily::Scan, 1);
+    }
+    Some((queue, in_queue))
+}
+
+/// Marks column `target` integer and requeues its rows, returning whether the column exists.
+fn promote_to_integer(ws: &mut working::Working, target: u32) -> bool {
+    let Some(kind) = ws.cols.kinds.get_mut(target as usize) else {
+        return false;
+    };
+    *kind = problem::column::Integrality::Integer;
+    if let (Some(&b), Some(&o)) = (
+        ws.cols.boxes.get(target as usize),
+        ws.cols.opens.get(target as usize),
+    ) && o.both_bounded()
+        && b.lower() >= 0
+        && b.upper() <= 1
+    {
+        ws.dirty.binary_dirty = true;
+    }
+    ws.log.records.push(record::Record::ImpliedInteger {
+        column: problem::column::Id::new(target),
+    });
+    ws.mark_col_rows_dirty(target);
+    true
 }
 
 pub(super) fn implied_integer_candidate(

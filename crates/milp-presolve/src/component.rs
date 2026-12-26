@@ -94,109 +94,96 @@ enum BfsNode {
     Card(usize),
 }
 
-/// Decomposes live unfixed columns and active constraints into disjoint connected blocks
-/// in exact `O(N + M + nnz)` time and space.
-#[must_use]
-pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decomposition {
-    let n_cols = ws.cols.boxes.len();
-    let n_rows = ws.form.rows.len();
-    let n_inds = ws.form.indicators.len();
-    let n_cards = ws.form.cardinalities.len();
+/// Breadth-first search over the bipartite incidence graph of live constraints and unfixed columns.
+struct Explorer<'a> {
+    ws: &'a working::Working,
+    seen_cols: Vec<bool>,
+    seen_rows: Vec<bool>,
+    seen_inds: Vec<bool>,
+    seen_cards: Vec<bool>,
+    queue: Vec<BfsNode>,
+}
 
-    let mut vis_col = vec![false; n_cols];
-    let mut vis_row = vec![false; n_rows];
-    let mut vis_ind = vec![false; n_inds];
-    let mut vis_card = vec![false; n_cards];
-
-    let mut queue = Vec::new();
-    let mut components = Vec::new();
-
-    for start_col in 0..n_cols {
-        if vis_col.get(start_col).copied().unwrap_or(true)
-            || ws.cols.eliminated.get(start_col).copied().unwrap_or(true)
-        {
-            continue;
+/// Marks `idx` as seen and returns whether it was in range and unseen.
+fn claim(seen: &mut [bool], idx: usize) -> bool {
+    match seen.get_mut(idx) {
+        Some(flag) if !*flag => {
+            *flag = true;
+            true
         }
-        let Ok(_) = u32::try_from(start_col) else {
-            break;
-        };
-        if ws
-            .fixed_value(u32::try_from(start_col).unwrap_or(u32::MAX))
-            .is_some()
+        _ => false,
+    }
+}
+
+impl<'a> Explorer<'a> {
+    fn new(ws: &'a working::Working) -> Self {
+        Self {
+            ws,
+            seen_cols: vec![false; ws.cols.boxes.len()],
+            seen_rows: vec![false; ws.form.rows.len()],
+            seen_inds: vec![false; ws.form.indicators.len()],
+            seen_cards: vec![false; ws.form.cardinalities.len()],
+            queue: Vec::new(),
+        }
+    }
+
+    /// Queues an unseen, uneliminated, unfixed column.
+    fn enqueue_col(&mut self, c_idx: usize) {
+        if self.ws.cols.eliminated.get(c_idx).copied().unwrap_or(true)
+            || !claim(&mut self.seen_cols, c_idx)
         {
-            if let Some(f) = vis_col.get_mut(start_col) {
-                *f = true;
+            return;
+        }
+        let fixed = u32::try_from(c_idx).is_ok_and(|c| self.ws.fixed_value(c).is_some());
+        if !fixed {
+            self.queue.push(BfsNode::Col(c_idx));
+        }
+    }
+
+    /// Queues every unseen live constraint containing column `c_idx`.
+    fn enqueue_constraints(&mut self, c_idx: usize) {
+        let ws = self.ws;
+        for &r_idx in ws.inc.row_inc.get(c_idx).into_iter().flatten() {
+            if ws.form.rows.get(r_idx).is_some_and(|r| r.live) && claim(&mut self.seen_rows, r_idx)
+            {
+                self.queue.push(BfsNode::Row(r_idx));
             }
-            continue;
         }
-
-        if let Some(f) = vis_col.get_mut(start_col) {
-            *f = true;
+        let literals = ws.inc.ind_lit_inc.get(c_idx).into_iter().flatten();
+        let payloads = ws.inc.ind_pay_inc.get(c_idx).into_iter().flatten();
+        for &i_idx in literals.chain(payloads) {
+            if ws.form.indicators.get(i_idx).is_some_and(|i| i.live)
+                && claim(&mut self.seen_inds, i_idx)
+            {
+                self.queue.push(BfsNode::Ind(i_idx));
+            }
         }
-        queue.clear();
-        queue.push(BfsNode::Col(start_col));
+        for &k_idx in ws.inc.card_inc.get(c_idx).into_iter().flatten() {
+            if ws.form.cardinalities.get(k_idx).is_some_and(|k| k.live)
+                && claim(&mut self.seen_cards, k_idx)
+            {
+                self.queue.push(BfsNode::Card(k_idx));
+            }
+        }
+    }
 
+    /// Drains the queue and returns the sorted block it reaches.
+    fn drain(&mut self, clock: &mut clock::DetClock) -> Component {
+        let ws = self.ws;
         let mut cols = Vec::new();
         let mut rows = Vec::new();
         let mut indicators = Vec::new();
         let mut cardinalities = Vec::new();
         let mut head = 0_usize;
 
-        while let Some(&node) = queue.get(head) {
+        while let Some(&node) = self.queue.get(head) {
             head = head.saturating_add(1);
             match node {
                 BfsNode::Col(c_idx) => {
                     if let Ok(c_u32) = u32::try_from(c_idx) {
                         cols.push(c_u32);
                     }
-                    if let Some(inc) = ws.inc.row_inc.get(c_idx) {
-                        for &r_idx in inc {
-                            if !vis_row.get(r_idx).copied().unwrap_or(true)
-                                && ws.form.rows.get(r_idx).is_some_and(|r| r.live)
-                            {
-                                if let Some(f) = vis_row.get_mut(r_idx) {
-                                    *f = true;
-                                }
-                                queue.push(BfsNode::Row(r_idx));
-                            }
-                        }
-                    }
-                    if let Some(inc) = ws.inc.ind_lit_inc.get(c_idx) {
-                        for &i_idx in inc {
-                            if !vis_ind.get(i_idx).copied().unwrap_or(true)
-                                && ws.form.indicators.get(i_idx).is_some_and(|i| i.live)
-                            {
-                                if let Some(f) = vis_ind.get_mut(i_idx) {
-                                    *f = true;
-                                }
-                                queue.push(BfsNode::Ind(i_idx));
-                            }
-                        }
-                    }
-                    if let Some(inc) = ws.inc.ind_pay_inc.get(c_idx) {
-                        for &i_idx in inc {
-                            if !vis_ind.get(i_idx).copied().unwrap_or(true)
-                                && ws.form.indicators.get(i_idx).is_some_and(|i| i.live)
-                            {
-                                if let Some(f) = vis_ind.get_mut(i_idx) {
-                                    *f = true;
-                                }
-                                queue.push(BfsNode::Ind(i_idx));
-                            }
-                        }
-                    }
-                    if let Some(inc) = ws.inc.card_inc.get(c_idx) {
-                        for &k_idx in inc {
-                            if !vis_card.get(k_idx).copied().unwrap_or(true)
-                                && ws.form.cardinalities.get(k_idx).is_some_and(|k| k.live)
-                            {
-                                if let Some(f) = vis_card.get_mut(k_idx) {
-                                    *f = true;
-                                }
-                                queue.push(BfsNode::Card(k_idx));
-                            }
-                        }
-                    }
+                    self.enqueue_constraints(c_idx);
                 }
                 BfsNode::Row(r_idx) => {
                     rows.push(r_idx);
@@ -206,7 +193,7 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                             util::sat_u64(row.terms.len()),
                         );
                         for &(s, _) in &row.terms {
-                            enqueue_col(ws, s as usize, &mut vis_col, &mut queue);
+                            self.enqueue_col(s as usize);
                         }
                     }
                 }
@@ -217,9 +204,9 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                             clock::CounterFamily::Detection,
                             util::sat_u64(ind.terms.len().saturating_add(1)),
                         );
-                        enqueue_col(ws, ind.literal as usize, &mut vis_col, &mut queue);
+                        self.enqueue_col(ind.literal as usize);
                         for &(s, _) in &ind.terms {
-                            enqueue_col(ws, s as usize, &mut vis_col, &mut queue);
+                            self.enqueue_col(s as usize);
                         }
                     }
                 }
@@ -231,51 +218,39 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                             util::sat_u64(card.columns.len()),
                         );
                         for &s in &card.columns {
-                            enqueue_col(ws, s as usize, &mut vis_col, &mut queue);
+                            self.enqueue_col(s as usize);
                         }
                     }
                 }
             }
         }
-
+        self.queue.clear();
         cols.sort_unstable();
         rows.sort_unstable();
         indicators.sort_unstable();
         cardinalities.sort_unstable();
-        components.push(Component {
+        Component {
             cols,
             rows,
             indicators,
             cardinalities,
-        });
+        }
     }
-
-    Decomposition { components }
 }
 
-fn enqueue_col(
-    ws: &working::Working,
-    c_idx: usize,
-    vis_col: &mut [bool],
-    queue: &mut Vec<BfsNode>,
-) {
-    if vis_col.get(c_idx).copied().unwrap_or(true)
-        || ws.cols.eliminated.get(c_idx).copied().unwrap_or(true)
-    {
-        return;
-    }
-    if let Ok(c_u32) = u32::try_from(c_idx)
-        && ws.fixed_value(c_u32).is_some()
-    {
-        if let Some(f) = vis_col.get_mut(c_idx) {
-            *f = true;
+/// Decomposes live unfixed columns and active constraints into disjoint connected blocks
+/// in exact `O(N + M + nnz)` time and space.
+#[must_use]
+pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decomposition {
+    let mut explorer = Explorer::new(ws);
+    let mut components = Vec::new();
+    for start_col in 0..ws.cols.boxes.len() {
+        explorer.enqueue_col(start_col);
+        if !explorer.queue.is_empty() {
+            components.push(explorer.drain(clock));
         }
-        return;
     }
-    if let Some(f) = vis_col.get_mut(c_idx) {
-        *f = true;
-    }
-    queue.push(BfsNode::Col(c_idx));
+    Decomposition { components }
 }
 
 /// Folds fixed variables out of constraints, retires satisfied or box-redundant constraints,
@@ -304,148 +279,37 @@ fn decompose_with_policy(
     coalesce_trivial: bool,
     clock: &mut clock::DetClock,
 ) -> ProblemDecomposition {
+    match partition(problem, coalesce_trivial, clock) {
+        Ok(decomposition) => decomposition,
+        Err(slice::Halt::Infeasible) => ProblemDecomposition::Infeasible,
+        Err(slice::Halt::Bypassed) => ProblemDecomposition::Bypassed,
+    }
+}
+
+fn partition(
+    problem: &problem::Problem,
+    coalesce_trivial: bool,
+    clock: &mut clock::DetClock,
+) -> Result<ProblemDecomposition, slice::Halt> {
     if !problem.families().is_empty() || problem.objectives().levels().count() == 0 {
-        return ProblemDecomposition::Bypassed;
+        return Err(slice::Halt::Bypassed);
     }
-
     let Ok(mut ws) = working::Working::from_problem(problem, None, clock) else {
-        return ProblemDecomposition::Bypassed;
+        return Err(slice::Halt::Bypassed);
     };
+    let fixed = fixed_columns(&ws)?;
+    let fixed_obj_offsets = fixed_objective_offsets(problem, &ws).ok_or(slice::Halt::Bypassed)?;
 
-    let mut fixed = Vec::new();
-    for (slot, b) in ws.cols.boxes.iter().enumerate() {
-        let Some(open) = ws.cols.opens.get(slot) else {
-            return ProblemDecomposition::Bypassed;
-        };
-        if !open.lower_open && !open.upper_open && b.lower() > b.upper() {
-            return ProblemDecomposition::Infeasible;
-        }
-        let Ok(c_u32) = u32::try_from(slot) else {
-            return ProblemDecomposition::Bypassed;
-        };
-        if let Some(val) = ws.fixed_value(c_u32) {
-            fixed.push(FixedColumn {
-                column: problem::column::Id::new(c_u32),
-                value: val,
-            });
-        }
+    let (boxes, opens) = (&ws.cols.boxes, &ws.cols.opens);
+    for row in &mut ws.form.rows {
+        slice::analyze_row(row, boxes, opens, clock)?;
     }
-
-    let mut fixed_obj_offsets = Vec::new();
-    for (_, lvl) in problem.objectives().levels() {
-        let mut total = lvl.offset();
-        if let Some(obj) = problem.objectives().objective(lvl.objective()) {
-            for &(col_id, coeff) in obj.terms() {
-                if coeff == 0 {
-                    continue;
-                }
-                let Ok(col_u32) = u32::try_from(col_id.slot()) else {
-                    return ProblemDecomposition::Bypassed;
-                };
-                if let Some(val) = ws.fixed_value(col_u32) {
-                    let Some(prod) = i128::from(coeff).checked_mul(i128::from(val)) else {
-                        return ProblemDecomposition::Bypassed;
-                    };
-                    let Some(next) = total.checked_add(prod) else {
-                        return ProblemDecomposition::Bypassed;
-                    };
-                    total = next;
-                }
-            }
-        }
-        fixed_obj_offsets.push(total);
-    }
-
-    for r_idx in 0..ws.form.rows.len() {
-        let Some(row) = ws.form.rows.get_mut(r_idx) else {
-            continue;
-        };
-        match slice::analyze_row(row, &ws.cols.boxes, &ws.cols.opens, clock) {
-            slice::AnalyzeOutcome::Ok => {}
-            slice::AnalyzeOutcome::Infeasible => return ProblemDecomposition::Infeasible,
-            slice::AnalyzeOutcome::Overflow => return ProblemDecomposition::Bypassed,
-        }
-    }
-
     let mut promoted_rows = Vec::new();
-    let boxes = &ws.cols.boxes;
-    let opens = &ws.cols.opens;
     for ind in &mut ws.form.indicators {
-        if !ind.live {
-            continue;
-        }
-        let fold = match slice::fold_fixed_terms(&ind.terms, ind.lower, ind.upper, boxes, opens) {
-            slice::FoldTerms::Ok(f) => f,
-            slice::FoldTerms::Overflow => return ProblemDecomposition::Bypassed,
-        };
-        if let Some(lit_val) = slice::fixed_box_value(boxes, opens, ind.literal) {
-            let triggered = ind.active_on.matches_i64(lit_val);
-            match ind.mode {
-                problem::constraint::IndicatorMode::If => {
-                    ind.live = false;
-                    if triggered {
-                        let mut promoted = working::WorkingRow {
-                            terms: fold.kept,
-                            lower: fold.adj_lo,
-                            upper: fold.adj_hi,
-                            live: true,
-                            guard: working::Guard::Open,
-                            origin: ind.origin,
-                            orig_id: ind.orig_id,
-                            shadow_of_indicator: None,
-                        };
-                        match slice::analyze_row(&mut promoted, boxes, opens, clock) {
-                            slice::AnalyzeOutcome::Ok => {
-                                if promoted.live {
-                                    promoted_rows.push(promoted);
-                                }
-                            }
-                            slice::AnalyzeOutcome::Infeasible => {
-                                return ProblemDecomposition::Infeasible;
-                            }
-                            slice::AnalyzeOutcome::Overflow => {
-                                return ProblemDecomposition::Bypassed;
-                            }
-                        }
-                    }
-                }
-                problem::constraint::IndicatorMode::OnlyIf => {
-                    if triggered {
-                        ind.live = false;
-                    } else if fold.kept.is_empty() {
-                        let inside = fold.adj_lo.is_none_or(|l| 0 >= l)
-                            && fold.adj_hi.is_none_or(|u| 0 <= u);
-                        if inside {
-                            return ProblemDecomposition::Infeasible;
-                        }
-                        ind.live = false;
-                    } else {
-                        ind.terms = fold.kept;
-                        ind.lower = fold.adj_lo;
-                        ind.upper = fold.adj_hi;
-                    }
-                }
-                problem::constraint::IndicatorMode::Iff => {
-                    if fold.kept.is_empty() {
-                        let inside = fold.adj_lo.is_none_or(|l| 0 >= l)
-                            && fold.adj_hi.is_none_or(|u| 0 <= u);
-                        if inside != triggered {
-                            return ProblemDecomposition::Infeasible;
-                        }
-                        ind.live = false;
-                    } else {
-                        ind.terms = fold.kept;
-                        ind.lower = fold.adj_lo;
-                        ind.upper = fold.adj_hi;
-                    }
-                }
-                _ => return ProblemDecomposition::Bypassed,
-            }
-        } else {
-            ind.terms = fold.kept;
-            ind.lower = fold.adj_lo;
-            ind.upper = fold.adj_hi;
-        }
+        promoted_rows.extend(slice::fold_indicator(ind, boxes, opens, clock)?);
+    }
+    for card in &mut ws.form.cardinalities {
+        slice::fold_cardinality(card, boxes, opens)?;
     }
     for row in promoted_rows {
         let r_idx = ws.form.rows.len();
@@ -457,69 +321,12 @@ fn decompose_with_policy(
         ws.form.rows.push(row);
     }
 
-    let boxes = &ws.cols.boxes;
-    let opens = &ws.cols.opens;
-    for card in &mut ws.form.cardinalities {
-        if !card.live {
-            continue;
-        }
-        let mut fixed_ones = 0_i64;
-        let mut kept_cols = Vec::with_capacity(card.columns.len());
-        for &c_u32 in &card.columns {
-            if let Some(v) = slice::fixed_box_value(boxes, opens, c_u32) {
-                if v == 1 {
-                    fixed_ones = fixed_ones.saturating_add(1);
-                } else if v != 0 {
-                    return ProblemDecomposition::Infeasible;
-                }
-            } else {
-                kept_cols.push(c_u32);
-            }
-        }
-        let adj_rhs = i64::from(card.rhs) - fixed_ones;
-        let rem_len = i64::try_from(kept_cols.len()).unwrap_or(i64::MAX);
-        match card.sense {
-            problem::constraint::CardinalitySense::AtMost => {
-                if adj_rhs < 0 {
-                    return ProblemDecomposition::Infeasible;
-                }
-                if adj_rhs >= rem_len {
-                    card.live = false;
-                    continue;
-                }
-            }
-            problem::constraint::CardinalitySense::AtLeast => {
-                if adj_rhs > rem_len {
-                    return ProblemDecomposition::Infeasible;
-                }
-                if adj_rhs <= 0 {
-                    card.live = false;
-                    continue;
-                }
-            }
-            problem::constraint::CardinalitySense::Equal => {
-                if adj_rhs < 0 || adj_rhs > rem_len {
-                    return ProblemDecomposition::Infeasible;
-                }
-                if rem_len == 0 {
-                    card.live = false;
-                    continue;
-                }
-            }
-        }
-        let Ok(rhs_u32) = u32::try_from(adj_rhs) else {
-            return ProblemDecomposition::Bypassed;
-        };
-        card.columns = kept_cols;
-        card.rhs = rhs_u32;
-    }
-
     let decomp = decompose(&ws, clock);
     if decomp.components.is_empty() {
-        return ProblemDecomposition::AllFixed {
+        return Ok(ProblemDecomposition::AllFixed {
             fixed,
             fixed_obj_offsets,
-        };
+        });
     }
 
     let components = if coalesce_trivial {
@@ -530,24 +337,67 @@ fn decompose_with_policy(
     let num_slices = components.len();
     let mut slices = Vec::with_capacity(num_slices);
     for (comp_idx, comp) in components.iter().enumerate() {
-        let Some(slice) = slice::build_problem_slice(
+        let slice = slice::build_problem_slice(
             problem,
             &ws,
             comp,
             comp_idx,
             num_slices,
             &fixed_obj_offsets,
-        ) else {
-            return ProblemDecomposition::Bypassed;
-        };
+        )
+        .ok_or(slice::Halt::Bypassed)?;
         slices.push(slice);
     }
 
-    ProblemDecomposition::Components {
+    Ok(ProblemDecomposition::Components {
         slices,
         fixed,
         fixed_obj_offsets,
+    })
+}
+
+/// Collects every fixed column, halting on an empty box.
+fn fixed_columns(ws: &working::Working) -> Result<Vec<FixedColumn>, slice::Halt> {
+    let mut fixed = Vec::new();
+    for (slot, b) in ws.cols.boxes.iter().enumerate() {
+        let Some(open) = ws.cols.opens.get(slot) else {
+            return Err(slice::Halt::Bypassed);
+        };
+        if !open.lower_open && !open.upper_open && b.lower() > b.upper() {
+            return Err(slice::Halt::Infeasible);
+        }
+        let Ok(c_u32) = u32::try_from(slot) else {
+            return Err(slice::Halt::Bypassed);
+        };
+        if let Some(val) = ws.fixed_value(c_u32) {
+            fixed.push(FixedColumn {
+                column: problem::column::Id::new(c_u32),
+                value: val,
+            });
+        }
     }
+    Ok(fixed)
+}
+
+/// Folds fixed columns into each objective level's constant offset; `None` on overflow.
+fn fixed_objective_offsets(problem: &problem::Problem, ws: &working::Working) -> Option<Vec<i128>> {
+    let mut fixed_obj_offsets = Vec::new();
+    for (_, lvl) in problem.objectives().levels() {
+        let mut total = lvl.offset();
+        if let Some(obj) = problem.objectives().objective(lvl.objective()) {
+            for &(col_id, coeff) in obj.terms() {
+                if coeff == 0 {
+                    continue;
+                }
+                let col = u32::try_from(col_id.slot()).ok()?;
+                if let Some(val) = ws.fixed_value(col) {
+                    total = total.checked_add(i128::from(coeff).checked_mul(i128::from(val))?)?;
+                }
+            }
+        }
+        fixed_obj_offsets.push(total);
+    }
+    Some(fixed_obj_offsets)
 }
 
 fn merge_component_list(list: Vec<Component>) -> Option<Component> {

@@ -2,7 +2,7 @@
 
 use milp_core::problem;
 
-use super::super::{math, record, working};
+use super::super::{math, working};
 
 pub(crate) fn can_weaken_iff_to_if_preconditions(
     ws: &working::Working,
@@ -65,15 +65,7 @@ pub(crate) fn try_drop_non_binding_indicator_side(
         if drop_hi {
             ind_mut.upper = None;
         }
-        ws.log.counts.special.indicators_reduced =
-            ws.log.counts.special.indicators_reduced.saturating_add(1);
-        if matches!(log, working::RecordLog::Emit)
-            && let Some(id) = orig_id
-        {
-            ws.log
-                .records
-                .push(record::Record::IndicatorReduced { constraint: id });
-        }
+        ws.note_indicator_reduced(orig_id, log);
         return true;
     }
     false
@@ -96,13 +88,5 @@ pub(crate) fn retire_indicator_and_shadow_with_log(
     if let Some(sr) = shadow_row {
         ws.retire_row(sr);
     }
-    ws.log.counts.special.indicators_reduced =
-        ws.log.counts.special.indicators_reduced.saturating_add(1);
-    if matches!(log, working::RecordLog::Emit)
-        && let Some(id) = orig_id
-    {
-        ws.log
-            .records
-            .push(record::Record::IndicatorReduced { constraint: id });
-    }
+    ws.note_indicator_reduced(orig_id, log);
 }

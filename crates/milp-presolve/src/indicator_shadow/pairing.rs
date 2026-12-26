@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem, util};
 
-use super::super::{record, working};
+use super::super::{pacer, record, working};
 use super::implications;
 
 fn bound_pair_infeasible(
@@ -50,6 +50,27 @@ pub(crate) fn pair_complementary_branches(
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let mut progress = false;
+    let Some(by_lit) = bucket_branches(ws, cancel, clock) else {
+        return Ok(false);
+    };
+    for (lit, bucket) in by_lit {
+        if pacer::interrupted(cancel, clock) {
+            return Ok(progress);
+        }
+        if ws.is_binary(lit) {
+            progress |= pair_bucket(ws, lit, &bucket, clock)?;
+        }
+    }
+    Ok(progress)
+}
+
+/// Groups live `If` indicators and two-variable rows by the binary literal they branch on; `None`
+/// when interrupted.
+fn bucket_branches(
+    ws: &working::Working,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<BTreeMap<u32, LiteralBranchBucket>> {
     let mut by_lit: BTreeMap<u32, LiteralBranchBucket> = BTreeMap::new();
 
     for (i_idx, ind) in ws.form.indicators.iter().enumerate() {
@@ -65,11 +86,11 @@ pub(crate) fn pair_complementary_branches(
 
     clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(ws.form.rows.len().div_ceil(8).max(1)).unwrap_or(1),
+        pacer::scan_units(ws.form.rows.len()),
     );
     for (r_idx, row) in ws.form.rows.iter().enumerate() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(progress);
+        if pacer::interrupted(cancel, clock) {
+            return None;
         }
         if !row.live || row.shadow_of_indicator.is_some() || row.terms.len() != 2 {
             continue;
@@ -87,141 +108,91 @@ pub(crate) fn pair_complementary_branches(
             by_lit.entry(c1).or_default().linear_rows.push(r_idx);
         }
     }
+    Some(by_lit)
+}
 
-    for (lit, bucket) in by_lit {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(progress);
-        }
-        if !ws.is_binary(lit) {
-            continue;
-        }
-        let one_count = bucket.ones.len().saturating_add(bucket.linear_rows.len());
-        let zero_count = bucket.zeros.len().saturating_add(bucket.linear_rows.len());
-        if one_count == 0
-            || zero_count == 0
-            || (bucket.ones.is_empty() && bucket.zeros.is_empty() && bucket.linear_rows.len() < 2)
-        {
-            continue;
-        }
-        // Without native indicators, a linear-only bucket can tighten or refute `lit` beyond
-        // single-row activity only when two rows share the same partner column, or a single
-        // two-sided row has a non-unit integer partner coefficient.
-        if bucket.ones.is_empty()
-            && bucket.zeros.is_empty()
-            && !linear_bucket_needs_pairing(ws, lit, &bucket.linear_rows, clock)
-        {
-            continue;
-        }
-        clock.record(
-            clock::CounterFamily::Propagation,
-            util::sat_u64(one_count.saturating_add(zero_count)),
-        );
+/// Fixes `lit` when one of its branches is infeasible, or applies the bounds both branches imply.
+fn pair_bucket(
+    ws: &mut working::Working,
+    lit: u32,
+    bucket: &LiteralBranchBucket,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    let one_count = bucket.ones.len().saturating_add(bucket.linear_rows.len());
+    let zero_count = bucket.zeros.len().saturating_add(bucket.linear_rows.len());
+    if one_count == 0
+        || zero_count == 0
+        || (bucket.ones.is_empty() && bucket.zeros.is_empty() && bucket.linear_rows.len() < 2)
+    {
+        return Ok(false);
+    }
+    // Without native indicators, a linear-only bucket can tighten or refute `lit` beyond
+    // single-row activity only when two rows share the same partner column, or a single
+    // two-sided row has a non-unit integer partner coefficient.
+    if bucket.ones.is_empty()
+        && bucket.zeros.is_empty()
+        && !linear_bucket_needs_pairing(ws, lit, &bucket.linear_rows, clock)
+    {
+        return Ok(false);
+    }
+    clock.record(
+        clock::CounterFamily::Propagation,
+        util::sat_u64(one_count.saturating_add(zero_count)),
+    );
 
-        let mut one_bounds = implications::collect_singleton_implications(ws, &bucket.ones);
-        let mut zero_bounds = implications::collect_singleton_implications(ws, &bucket.zeros);
-        implications::collect_linear_two_var_implications(
-            ws,
-            lit,
-            &bucket.linear_rows,
-            1,
-            &mut one_bounds,
-        );
-        implications::collect_linear_two_var_implications(
-            ws,
-            lit,
-            &bucket.linear_rows,
-            0,
-            &mut zero_bounds,
-        );
+    let mut one_bounds = implications::collect_singleton_implications(ws, &bucket.ones);
+    let mut zero_bounds = implications::collect_singleton_implications(ws, &bucket.zeros);
+    implications::collect_linear_two_var_implications(
+        ws,
+        lit,
+        &bucket.linear_rows,
+        1,
+        &mut one_bounds,
+    );
+    implications::collect_linear_two_var_implications(
+        ws,
+        lit,
+        &bucket.linear_rows,
+        0,
+        &mut zero_bounds,
+    );
 
-        let one_infeasible = one_bounds
-            .iter()
-            .any(|(&col, &(lo1, hi1))| bound_pair_infeasible(ws, col, lo1, hi1));
-        let zero_infeasible = zero_bounds
-            .iter()
-            .any(|(&col, &(lo0, hi0))| bound_pair_infeasible(ws, col, lo0, hi0));
-        if one_infeasible && zero_infeasible {
-            let c = record::Contradiction::ProbeBothInfeasible {
+    let one_infeasible = one_bounds
+        .iter()
+        .any(|(&col, &(lo1, hi1))| bound_pair_infeasible(ws, col, lo1, hi1));
+    let zero_infeasible = zero_bounds
+        .iter()
+        .any(|(&col, &(lo0, hi0))| bound_pair_infeasible(ws, col, lo0, hi0));
+    let fixing = record::Fixing::IndicatorOrCardinality;
+    match (one_infeasible, zero_infeasible) {
+        (true, true) => {
+            return Err(ws.reject(record::Contradiction::ProbeBothInfeasible {
                 column: problem::column::Id::new(lit),
                 low_witness: None,
                 high_witness: None,
-            };
-            ws.record_contradiction(c.clone());
-            return Err(c);
+            }));
         }
-        let mut fixed_lit: Option<i64> = None;
-        if one_infeasible {
-            match ws.fix_column(lit, 0, record::Fixing::IndicatorOrCardinality, None) {
-                working::BoundUpdate::Infeasible => {
-                    return Err(ws.take_conflict(problem::column::Id::new(lit), None));
-                }
-                working::BoundUpdate::Updated => {
-                    progress = true;
-                    fixed_lit = Some(0);
-                }
-                working::BoundUpdate::Unchanged => fixed_lit = Some(0),
-            }
-        }
-        if zero_infeasible {
-            match ws.fix_column(lit, 1, record::Fixing::IndicatorOrCardinality, None) {
-                working::BoundUpdate::Infeasible => {
-                    return Err(ws.take_conflict(problem::column::Id::new(lit), None));
-                }
-                working::BoundUpdate::Updated => {
-                    progress = true;
-                    fixed_lit = Some(1);
-                }
-                working::BoundUpdate::Unchanged => fixed_lit = Some(1),
-            }
-        }
-        if fixed_lit.is_some() {
-            continue;
-        }
+        (true, false) => return ws.try_fix(lit, 0, fixing, None),
+        (false, true) => return ws.try_fix(lit, 1, fixing, None),
+        (false, false) => {}
+    }
 
-        for (&col, &(lo1, hi1)) in &one_bounds {
-            if let Some(&(lo0, hi0)) = zero_bounds.get(&col) {
-                let common_lo = match (lo1, lo0) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    _ => None,
-                };
-                let common_hi = match (hi1, hi0) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    _ => None,
-                };
-                if let Some(lo) = common_lo {
-                    match ws.tighten_bound(
-                        col,
-                        domain::Side::Lower,
-                        lo,
-                        record::Fixing::IndicatorOrCardinality,
-                        None,
-                    ) {
-                        working::BoundUpdate::Infeasible => {
-                            return Err(ws.take_conflict(problem::column::Id::new(col), None));
-                        }
-                        working::BoundUpdate::Updated => progress = true,
-                        working::BoundUpdate::Unchanged => {}
-                    }
-                }
-                if let Some(hi) = common_hi {
-                    match ws.tighten_bound(
-                        col,
-                        domain::Side::Upper,
-                        hi,
-                        record::Fixing::IndicatorOrCardinality,
-                        None,
-                    ) {
-                        working::BoundUpdate::Infeasible => {
-                            return Err(ws.take_conflict(problem::column::Id::new(col), None));
-                        }
-                        working::BoundUpdate::Updated => progress = true,
-                        working::BoundUpdate::Unchanged => {}
-                    }
-                }
+    let mut progress = false;
+    for (&col, &(lo1, hi1)) in &one_bounds {
+        let Some(&(lo0, hi0)) = zero_bounds.get(&col) else {
+            continue;
+        };
+        let common_lo = lo1.zip(lo0).map(|(a, b)| a.min(b));
+        let common_hi = hi1.zip(hi0).map(|(a, b)| a.max(b));
+        for (side, common) in [
+            (domain::Side::Lower, common_lo),
+            (domain::Side::Upper, common_hi),
+        ] {
+            if let Some(value) = common {
+                progress |= ws.try_tighten(col, side, value, fixing, None)?;
             }
         }
     }
-
     Ok(progress)
 }
 

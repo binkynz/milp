@@ -191,18 +191,7 @@ fn solve_zero_constraint_component(
             0
         };
 
-        match ws.fix_column(slot, target, record::Fixing::TrivialBlock, None) {
-            working::BoundUpdate::Infeasible => {
-                return Err(ws.take_conflict(problem::column::Id::new(slot), None));
-            }
-            working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
-        }
-        if let Some(elim) = ws.cols.eliminated.get_mut(idx)
-            && !*elim
-        {
-            *elim = true;
-            ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
-        }
+        fix_and_eliminate(ws, slot, target)?;
     }
 
     Ok(comp.cols.iter().all(|&s| ws.fixed_value(s).is_some()))
@@ -263,57 +252,63 @@ fn solve_tiny_integer_component(
     }
 
     let Some(opt_point) = best_point else {
-        let witness = comp
-            .rows
-            .iter()
-            .find_map(|&r| {
-                ws.form
-                    .rows
-                    .get(r)
-                    .and_then(|rw| rw.orig_id)
-                    .map(record::RowRef::Original)
-            })
-            .or_else(|| {
-                comp.indicators
-                    .first()
-                    .and_then(|&i| ws.form.indicators.get(i).and_then(|ind| ind.orig_id))
-                    .map(record::RowRef::Original)
-            })
-            .or_else(|| {
-                comp.cardinalities
-                    .first()
-                    .and_then(|&k| ws.form.cardinalities.get(k).and_then(|c| c.orig_id))
-                    .map(record::RowRef::Original)
-            })
-            .or_else(|| comp.rows.first().and_then(|&r| ws.row_ref(r)))
-            .unwrap_or(record::RowRef::Synthetic(record::SyntheticRow::new(
-                u32::MAX,
-            )));
-        let c = record::Contradiction::Row {
-            row: witness,
+        let row = block_witness(ws, comp);
+        return Err(ws.reject(record::Contradiction::Row {
+            row,
             least: 0,
             most: 0,
-        };
-        ws.record_contradiction(c.clone());
-        return Err(c);
+        }));
     };
 
     for (pos, &(slot, _, _)) in ranges.iter().enumerate() {
-        let val = opt_point.get(pos).copied().unwrap_or(0);
-        match ws.fix_column(slot, val, record::Fixing::TrivialBlock, None) {
-            working::BoundUpdate::Infeasible => {
-                return Err(ws.take_conflict(problem::column::Id::new(slot), None));
-            }
-            working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
-        }
-        if let Some(elim) = ws.cols.eliminated.get_mut(slot as usize)
-            && !*elim
-        {
-            *elim = true;
-            ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
-        }
+        fix_and_eliminate(ws, slot, opt_point.get(pos).copied().unwrap_or(0))?;
     }
+    retire_constraints(ws, comp);
 
+    Ok(true)
+}
+
+/// Picks the row reference blamed for an infeasible block.
+fn block_witness(ws: &working::Working, comp: &component::Component) -> record::RowRef {
+    let row = comp
+        .rows
+        .iter()
+        .find_map(|&r| ws.form.rows.get(r).and_then(|rw| rw.orig_id));
+    let indicator = || {
+        let first = comp.indicators.first();
+        first.and_then(|&i| ws.form.indicators.get(i).and_then(|ind| ind.orig_id))
+    };
+    let cardinality = || {
+        let first = comp.cardinalities.first();
+        first.and_then(|&k| ws.form.cardinalities.get(k).and_then(|c| c.orig_id))
+    };
+    row.or_else(indicator)
+        .or_else(cardinality)
+        .map(record::RowRef::Original)
+        .or_else(|| comp.rows.first().and_then(|&r| ws.row_ref(r)))
+        .unwrap_or(record::RowRef::Synthetic(record::SyntheticRow::new(
+            u32::MAX,
+        )))
+}
+
+/// Fixes `slot` to its block-optimal `value` and eliminates it.
+fn fix_and_eliminate(
+    ws: &mut working::Working,
+    slot: u32,
+    value: i64,
+) -> Result<(), record::Contradiction> {
+    ws.try_fix(slot, value, record::Fixing::TrivialBlock, None)?;
+    if let Some(elim) = ws.cols.eliminated.get_mut(slot as usize)
+        && !*elim
+    {
+        *elim = true;
+        ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// Retires and counts every constraint of a solved block.
+fn retire_constraints(ws: &mut working::Working, comp: &component::Component) {
     for &r_idx in &comp.rows {
         if ws.retire_row(r_idx) {
             ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
@@ -335,8 +330,6 @@ fn solve_tiny_integer_component(
                 .saturating_add(1);
         }
     }
-
-    Ok(true)
 }
 
 #[derive(Clone, Copy, Debug)]

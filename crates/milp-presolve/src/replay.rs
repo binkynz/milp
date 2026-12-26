@@ -89,6 +89,18 @@ pub struct ReplayReport {
     pub contradiction_confirmed: bool,
 }
 
+impl ReplayReport {
+    /// Report of a replay that ends at record `idx`, which proves contradiction `c`.
+    fn confirmed(records: &[record::Record], idx: usize, c: &record::Contradiction) -> Self {
+        let records_checked = idx.saturating_add(1);
+        Self {
+            records_checked,
+            minimal_dependency: extract_dependency(records, records_checked, c),
+            contradiction_confirmed: true,
+        }
+    }
+}
+
 /// Replays every record in `records` against a fresh working copy of `orig_problem`,
 /// and confirms `contradiction` when supplied.
 ///
@@ -158,9 +170,14 @@ fn verify_replay_with_config_inner(
     config: ReplayConfig,
     clock: &mut clock::DetClock,
 ) -> Result<ReplayReport, ReplayError> {
-    let mut ws = working::Working::from_problem(orig_problem, None, clock)?;
-    let mut checked = 0_usize;
-    let mut last_ind_witness: Option<(u32, problem::constraint::Id)> = None;
+    let mut replayer = Replayer {
+        ws: working::Working::from_problem(orig_problem, None, clock)?,
+        orig_problem,
+        records,
+        contradiction,
+        trigger_fixing: None,
+        pass_cliques: pass_cliques::PassCliques::Outside,
+    };
     let clique_start_idx = match contradiction {
         None | Some(record::Contradiction::Cardinality { .. }) => None,
         Some(_) => records
@@ -168,286 +185,273 @@ fn verify_replay_with_config_inner(
             .rposition(|rec| matches!(rec, record::Record::CliquePassStarted)),
     };
     let mut clique_start = None;
-    let mut pass_cliques = pass_cliques::PassCliques::Outside;
-
     for (idx, rec) in records.iter().enumerate() {
         clock.record(clock::CounterFamily::Scan, 1);
         if clique_start_idx == Some(idx) {
-            clique_start = Some(contradiction::CliquePassStart::capture(&ws));
+            clique_start = Some(contradiction::CliquePassStart::capture(&replayer.ws));
         }
-        pass_cliques = pass_cliques.advance(rec, &ws, clock);
-        let prev_ind_witness = last_ind_witness.take();
-        match rec {
-            record::Record::ColumnFixed {
-                column,
-                value,
-                fixing,
-                witness,
-            } => {
-                if let Some(report) = steps::replay_fix_column_step(
-                    &mut ws,
-                    *column,
-                    *value,
-                    (*fixing, *witness),
-                    records,
-                    idx,
-                    contradiction,
-                )? {
-                    return Ok(report);
-                }
-                if matches!(fixing, record::Fixing::IndicatorOrCardinality)
-                    && let Some(w) = witness
-                    && let Ok(slot) = u32::try_from(column.slot())
-                {
-                    last_ind_witness = Some((slot, *w));
-                }
-            }
-            record::Record::BoundTightened {
-                column,
-                lower,
-                upper,
-                fixing,
-            } => {
-                if let Some(report) = steps::replay_bound_tightened_step(
-                    &mut ws,
-                    (*column, *lower, *upper, *fixing),
-                    records,
-                    idx,
-                    contradiction,
-                )? {
-                    return Ok(report);
-                }
-            }
-            record::Record::RowScaled { row, gcd } => {
-                ops::coeff::replay_row_scaled_step(&mut ws, *row, *gcd, idx)?;
-            }
-            record::Record::ProbingAggregated {
-                column,
-                binary,
-                at_zero,
-                at_one,
-            } => {
-                if let Some(report) = steps::replay_probing_aggregated_step(
-                    &mut ws,
-                    (*column, *binary, *at_zero, *at_one),
-                    records,
-                    idx,
-                    contradiction,
-                    clock,
-                )? {
-                    return Ok(report);
-                }
-            }
-            record::Record::CoefficientTightened { row, column, coeff } => {
-                steps::replay_coefficient_tightened_step(
-                    &mut ws,
-                    *row,
-                    *column,
-                    *coeff,
-                    pass_cliques.cliques(),
-                    idx,
-                    clock,
-                )?;
-            }
-            record::Record::ColumnsMerged { into, absorbed } => {
-                ops::merge::replay_columns_merged(&mut ws, *into, *absorbed, idx)?;
-            }
-            record::Record::Substituted { column, row } => {
-                ops::replay_equality_substitution(&mut ws, *column, *row, Some(1), clock, idx)?;
-            }
-            record::Record::ScaledSubstituted { column, row, denom } => {
-                if *denom <= 1 {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                }
-                ops::replay_equality_substitution(
-                    &mut ws,
-                    *column,
-                    *row,
-                    Some(*denom),
-                    clock,
-                    idx,
-                )?;
-            }
-            record::Record::SlackFolded { column, row } => {
-                ops::replay_slack_fold(&mut ws, *column, *row, clock, idx)?;
-            }
-            record::Record::BoundSubstituted { column, row } => {
-                ops::replay_bound_substituted(&mut ws, *column, *row, clock, idx)?;
-            }
-            record::Record::RowRemoved { row } => {
-                let Some(&r_idx) = ws
-                    .form
-                    .orig_row_map
-                    .get(row.slot())
-                    .and_then(|o| o.as_ref())
-                else {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                };
-                if !ws.retire_row(r_idx) {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                }
-            }
-            record::Record::CliquePassStarted => {}
-            record::Record::SyntheticRowChanged {
-                synthetic_row,
-                change,
-            } => {
-                steps::replay_synthetic_row_changed_step(
-                    &mut ws,
-                    *synthetic_row,
-                    *change,
-                    pass_cliques.cliques(),
-                    idx,
-                    clock,
-                )?;
-            }
-            record::Record::RowFolded { row } => {
-                steps::replay_row_folded_step(&mut ws, *row, idx)?;
-            }
-            record::Record::RowSideDropped { row, side, cliques } => {
-                ops::side::replay_row_side_dropped(&mut ws, *row, *side, cliques, idx, clock)?;
-            }
-            record::Record::RowMerged { into, absorbed } => {
-                let (Some(&k_idx), Some(&o_idx)) = (
-                    ws.form
-                        .orig_row_map
-                        .get(into.slot())
-                        .and_then(|o| o.as_ref()),
-                    ws.form
-                        .orig_row_map
-                        .get(absorbed.slot())
-                        .and_then(|o| o.as_ref()),
-                ) else {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                };
-                if k_idx == o_idx {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                }
-                if let Some(report) = ops::replay_row_merged_step(
-                    &mut ws,
-                    (k_idx, o_idx),
-                    (
-                        record::RowRef::Original(*into),
-                        record::RowRef::Original(*absorbed),
-                    ),
-                    records,
-                    idx,
-                    contradiction,
-                )? {
-                    return Ok(report);
-                }
-            }
-            record::Record::SyntheticSubstituted {
-                column,
-                synthetic_row,
-                kind,
-            } => {
-                steps::replay_synthetic_substituted_step(
-                    &mut ws,
-                    *column,
-                    *synthetic_row,
-                    *kind,
-                    idx,
-                    clock,
-                )?;
-            }
-            record::Record::SyntheticRowMerged { into, absorbed } => {
-                let (Some(k_idx), Some(o_idx)) = (
-                    steps::resolve_row_ref(&ws, *into),
-                    steps::resolve_row_ref(&ws, *absorbed),
-                ) else {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                };
-                if k_idx == o_idx {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                }
-                if let Some(report) = ops::replay_row_merged_step(
-                    &mut ws,
-                    (k_idx, o_idx),
-                    (*into, *absorbed),
-                    records,
-                    idx,
-                    contradiction,
-                )? {
-                    return Ok(report);
-                }
-            }
-            record::Record::BinaryEquivalent {
-                target,
-                source,
-                relation,
-            } => {
-                steps::replay_binary_equivalent_step(&mut ws, *target, *source, *relation, idx)?;
-            }
-            record::Record::ColumnDominated { column, value } => {
-                if let Some(report) = steps::replay_fix_column_step(
-                    &mut ws,
-                    *column,
-                    *value,
-                    (record::Fixing::Dual, None),
-                    records,
-                    idx,
-                    contradiction,
-                )? {
-                    return Ok(report);
-                }
-            }
-            record::Record::ImpliedInteger { column } => {
-                steps::replay_implied_integer_step(&mut ws, *column, idx)?;
-            }
-            record::Record::IndicatorReduced { constraint } => {
-                indicator::replay_indicator_reduced_step(
-                    &mut ws,
-                    orig_problem,
-                    *constraint,
-                    prev_ind_witness,
-                    idx,
-                    clock,
-                )?;
-            }
-            record::Record::CardinalityReduced { constraint } => {
-                if let Some(report) = cardinality::replay_cardinality_reduced_step(
-                    &mut ws,
-                    *constraint,
-                    records,
-                    idx,
-                    contradiction,
-                )? {
-                    return Ok(report);
-                }
-            }
-            record::Record::ShadowMaterialized { indicator, big_m } => {
-                if !indicator::replay_shadow_materialized(&mut ws, *indicator, *big_m) {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                }
-            }
+        if let Some(report) = replayer.step(idx, rec, clock)? {
+            return Ok(report);
         }
-        checked = checked.saturating_add(1);
     }
 
-    let mut contradiction_confirmed = false;
     let mut minimal_dependency = Vec::new();
     if let Some(c) = contradiction {
+        let ws = &mut replayer.ws;
         // `confirm_contradiction` reduces `ws` further, so the pass start is tried first.
-        contradiction_confirmed = clique_start.is_some_and(|start| start.confirm(&ws, c, clock))
-            || contradiction::confirm_contradiction(
-                &mut ws,
-                orig_problem,
-                c,
-                config.big_m_limit,
-                clock,
-            );
-        if !contradiction_confirmed {
+        let confirmed = clique_start.is_some_and(|start| start.confirm(ws, c, clock))
+            || contradiction::confirm_contradiction(ws, orig_problem, c, config.big_m_limit, clock);
+        if !confirmed {
             return Err(ReplayError::UnconfirmedContradiction(c.clone()));
         }
         minimal_dependency = extract_dependency(records, records.len(), c);
     }
 
     Ok(ReplayReport {
-        records_checked: checked,
+        records_checked: records.len(),
         minimal_dependency,
-        contradiction_confirmed,
+        contradiction_confirmed: contradiction.is_some(),
     })
+}
+
+/// Working copy of the original problem that records are replayed on.
+struct Replayer<'a> {
+    ws: working::Working,
+    orig_problem: &'a problem::Problem,
+    records: &'a [record::Record],
+    contradiction: Option<&'a record::Contradiction>,
+    /// Trigger column and indicator of the preceding record, when it fixed that trigger.
+    trigger_fixing: Option<(u32, problem::constraint::Id)>,
+    pass_cliques: pass_cliques::PassCliques,
+}
+
+impl Replayer<'_> {
+    /// Replays record `idx`; a report ends the replay at the witnessed contradiction.
+    fn step(
+        &mut self,
+        idx: usize,
+        rec: &record::Record,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<ReplayReport>, ReplayError> {
+        let outside = pass_cliques::PassCliques::Outside;
+        self.pass_cliques =
+            std::mem::replace(&mut self.pass_cliques, outside).advance(rec, &self.ws, clock);
+        let trigger_fixing = self.trigger_fixing.take();
+        let (records, contradiction) = (self.records, self.contradiction);
+        match *rec {
+            record::Record::ColumnFixed {
+                column,
+                value,
+                fixing,
+                witness,
+            } => {
+                let report = self.fix_column(column, value, (fixing, witness), idx)?;
+                if fixing == record::Fixing::IndicatorOrCardinality
+                    && let Some(w) = witness
+                    && let Ok(slot) = u32::try_from(column.slot())
+                {
+                    self.trigger_fixing = Some((slot, w));
+                }
+                Ok(report)
+            }
+            record::Record::ColumnDominated { column, value } => {
+                self.fix_column(column, value, (record::Fixing::Dual, None), idx)
+            }
+            record::Record::BoundTightened {
+                column,
+                lower,
+                upper,
+                fixing,
+            } => steps::replay_bound_tightened_step(
+                &mut self.ws,
+                (column, lower, upper, fixing),
+                records,
+                idx,
+                contradiction,
+            ),
+            record::Record::ProbingAggregated {
+                column,
+                binary,
+                at_zero,
+                at_one,
+            } => steps::replay_probing_aggregated_step(
+                &mut self.ws,
+                (column, binary, at_zero, at_one),
+                records,
+                idx,
+                contradiction,
+                clock,
+            ),
+            record::Record::RowMerged { into, absorbed } => self.merge_rows(
+                record::RowRef::Original(into),
+                record::RowRef::Original(absorbed),
+                idx,
+            ),
+            record::Record::SyntheticRowMerged { into, absorbed } => {
+                self.merge_rows(into, absorbed, idx)
+            }
+            record::Record::CardinalityReduced { constraint } => {
+                cardinality::replay_cardinality_reduced_step(
+                    &mut self.ws,
+                    constraint,
+                    records,
+                    idx,
+                    contradiction,
+                )
+            }
+            record::Record::IndicatorReduced { constraint } => {
+                indicator::replay_indicator_reduced_step(
+                    &mut self.ws,
+                    self.orig_problem,
+                    constraint,
+                    trigger_fixing,
+                    idx,
+                    clock,
+                )?;
+                Ok(None)
+            }
+            _ => {
+                self.rewrite(idx, rec, clock)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn fix_column(
+        &mut self,
+        column: problem::column::Id,
+        value: i64,
+        reason: (record::Fixing, Option<problem::constraint::Id>),
+        idx: usize,
+    ) -> Result<Option<ReplayReport>, ReplayError> {
+        let (records, contradiction) = (self.records, self.contradiction);
+        let ws = &mut self.ws;
+        steps::replay_fix_column_step(ws, column, value, reason, records, idx, contradiction)
+    }
+
+    fn merge_rows(
+        &mut self,
+        into: record::RowRef,
+        absorbed: record::RowRef,
+        idx: usize,
+    ) -> Result<Option<ReplayReport>, ReplayError> {
+        let kept = self.row_index(into, idx)?;
+        let dropped = self.row_index(absorbed, idx)?;
+        if kept == dropped {
+            return Err(ReplayError::InvalidRecord { index: idx });
+        }
+        ops::replay_row_merged_step(
+            &mut self.ws,
+            (kept, dropped),
+            (into, absorbed),
+            self.records,
+            idx,
+            self.contradiction,
+        )
+    }
+
+    fn row_index(&self, row: record::RowRef, idx: usize) -> Result<usize, ReplayError> {
+        steps::resolve_row_ref(&self.ws, row).ok_or(ReplayError::InvalidRecord { index: idx })
+    }
+
+    /// Replays a record that can prove no contradiction by itself.
+    fn rewrite(
+        &mut self,
+        idx: usize,
+        rec: &record::Record,
+        clock: &mut clock::DetClock,
+    ) -> Result<(), ReplayError> {
+        let invalid = ReplayError::InvalidRecord { index: idx };
+        let cliques = self.pass_cliques.cliques();
+        let ws = &mut self.ws;
+        match *rec {
+            record::Record::CliquePassStarted => Ok(()),
+            record::Record::RowScaled { row, gcd } => {
+                ops::coeff::replay_row_scaled_step(ws, row, gcd, idx)
+            }
+            record::Record::CoefficientTightened { row, column, coeff } => {
+                steps::replay_coefficient_tightened_step(
+                    ws, row, column, coeff, cliques, idx, clock,
+                )
+            }
+            record::Record::ColumnsMerged { into, absorbed } => {
+                ops::merge::replay_columns_merged(ws, into, absorbed, idx)
+            }
+            record::Record::Substituted { column, row } => {
+                ops::replay_equality_substitution(ws, column, row, Some(1), clock, idx)
+            }
+            record::Record::ScaledSubstituted { column, row, denom } if denom > 1 => {
+                ops::replay_equality_substitution(ws, column, row, Some(denom), clock, idx)
+            }
+            record::Record::SlackFolded { column, row } => {
+                ops::replay_slack_fold(ws, column, row, clock, idx)
+            }
+            record::Record::BoundSubstituted { column, row } => {
+                ops::replay_bound_substituted(ws, column, row, clock, idx)
+            }
+            record::Record::RowRemoved { row } => {
+                let r_idx = self.row_index(record::RowRef::Original(row), idx)?;
+                if self.ws.retire_row(r_idx) {
+                    Ok(())
+                } else {
+                    Err(invalid)
+                }
+            }
+            record::Record::SyntheticRowChanged {
+                synthetic_row,
+                change,
+            } => steps::replay_synthetic_row_changed_step(
+                ws,
+                synthetic_row,
+                change,
+                cliques,
+                idx,
+                clock,
+            ),
+            record::Record::RowFolded { row } => steps::replay_row_folded_step(ws, row, idx),
+            record::Record::RowSideDropped {
+                row,
+                side,
+                ref cliques,
+            } => ops::side::replay_row_side_dropped(ws, row, side, cliques, idx, clock),
+            record::Record::SyntheticSubstituted {
+                column,
+                synthetic_row,
+                kind,
+            } => steps::replay_synthetic_substituted_step(
+                ws,
+                column,
+                synthetic_row,
+                kind,
+                idx,
+                clock,
+            ),
+            record::Record::BinaryEquivalent {
+                target,
+                source,
+                relation,
+            } => steps::replay_binary_equivalent_step(ws, target, source, relation, idx),
+            record::Record::ImpliedInteger { column } => {
+                steps::replay_implied_integer_step(ws, column, idx)
+            }
+            record::Record::ShadowMaterialized { indicator, big_m }
+                if indicator::replay_shadow_materialized(ws, indicator, big_m) =>
+            {
+                Ok(())
+            }
+            // A failed guard above, or a record `step` replays itself.
+            record::Record::ScaledSubstituted { .. }
+            | record::Record::ShadowMaterialized { .. }
+            | record::Record::ColumnFixed { .. }
+            | record::Record::ColumnDominated { .. }
+            | record::Record::BoundTightened { .. }
+            | record::Record::ProbingAggregated { .. }
+            | record::Record::RowMerged { .. }
+            | record::Record::SyntheticRowMerged { .. }
+            | record::Record::CardinalityReduced { .. }
+            | record::Record::IndicatorReduced { .. } => Err(invalid),
+        }
+    }
 }
 
 #[cfg(test)]

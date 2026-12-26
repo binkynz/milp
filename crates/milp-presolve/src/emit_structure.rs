@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 
-use super::{clique, record, working};
+use super::{clique, pacer, record, working};
 
 /// Column-index remapping from original slots to reduced column identifiers.
 #[derive(Clone, Copy)]
@@ -139,76 +139,36 @@ type ImplicationKey = (
     i64,
 );
 
-pub(super) struct MergeContext<'a> {
-    pub(super) km: &'a kernel::model::Model,
-    pub(super) ws: &'a working::Working,
-    pub(super) clique_structure: Option<&'a clique::CliqueAnalysis>,
-    pub(super) orig_to_red: &'a [Option<problem::column::Id>],
-    pub(super) orig_cid_to_red: &'a BTreeMap<usize, problem::constraint::Id>,
+/// First member, last member, length, and sense bucketing cliques before an exact comparison.
+type CliqueKey = (
+    kernel::structure::BinaryLiteral,
+    kernel::structure::BinaryLiteral,
+    usize,
+    kernel::structure::CliqueSense,
+);
+
+fn clique_key(rec: &kernel::structure::CliqueRecord) -> Option<CliqueKey> {
+    let (&first, &last) = (rec.members.first()?, rec.members.last()?);
+    Some((first, last, rec.members.len(), rec.sense))
 }
 
-pub(super) fn merge_preserved_structure(
-    structure: &mut kernel::structure::Structure,
-    ctx: &MergeContext<'_>,
-    clock: &mut clock::DetClock,
-) {
-    let ws = ctx.ws;
-    let km = ctx.km;
-    let orig_to_red = ctx.orig_to_red;
-    let orig_cid_to_red = ctx.orig_cid_to_red;
+/// Index of recorded cliques by exact member list and sense.
+#[derive(Default)]
+struct CliqueLookup {
+    /// Record indices sharing a key, sorted by member list.
+    buckets: BTreeMap<CliqueKey, Vec<usize>>,
+}
 
-    if (ctx.clique_structure.is_none() && ws.log.probe_observations.is_empty())
-        || clock.is_frame_expired()
-    {
-        return;
-    }
-
-    let root_val = kernel::structure::global_validity();
-    let cols = km.columns();
-    let mut merged_reps = vec![false; ws.cols.boxes.len()];
-    let mut any_merged_rep = false;
-    for m in ws.xform.merges() {
-        if let Some(flag) = merged_reps.get_mut(m.rep as usize) {
-            *flag = true;
-            any_merged_rep = true;
-        }
-    }
-
-    let clique_key = |members: &[kernel::structure::BinaryLiteral],
-                      sense: kernel::structure::CliqueSense|
-     -> Option<(
-        kernel::structure::BinaryLiteral,
-        kernel::structure::BinaryLiteral,
-        usize,
-        kernel::structure::CliqueSense,
-    )> {
-        let (&first, &last) = (members.first()?, members.last()?);
-        Some((first, last, members.len(), sense))
-    };
-    let records = structure.cliques.records();
-    let bucket_lookup = |bucket: &[usize],
-                         recs: &[kernel::structure::CliqueRecord],
-                         target: &[kernel::structure::BinaryLiteral]|
-     -> Result<usize, usize> {
-        bucket.binary_search_by(|&idx| {
-            recs.get(idx).map_or(std::cmp::Ordering::Less, |r| {
-                r.members.as_slice().cmp(target)
-            })
-        })
-    };
-    let mut seen_cliques: BTreeMap<
-        (
-            kernel::structure::BinaryLiteral,
-            kernel::structure::BinaryLiteral,
-            usize,
-            kernel::structure::CliqueSense,
-        ),
-        Vec<usize>,
-    > = BTreeMap::new();
-    for (idx, rec) in records.iter().enumerate() {
-        if let Some(key) = clique_key(&rec.members, rec.sense) {
-            let bucket = seen_cliques.entry(key).or_default();
-            match bucket_lookup(bucket, records, &rec.members) {
+impl CliqueLookup {
+    fn from_table(table: &kernel::structure::CliqueTable) -> Self {
+        let mut index = Self::default();
+        let records = table.records();
+        for (idx, rec) in records.iter().enumerate() {
+            let Some(key) = clique_key(rec) else {
+                continue;
+            };
+            let bucket = index.buckets.entry(key).or_default();
+            match Self::find(bucket, records, &rec.members) {
                 Ok(pos) => {
                     if let Some(slot) = bucket.get_mut(pos) {
                         *slot = idx;
@@ -217,17 +177,59 @@ pub(super) fn merge_preserved_structure(
                 Err(pos) => bucket.insert(pos, idx),
             }
         }
+        index
     }
 
-    let mut seen_gubs: BTreeSet<(problem::column::Id, kernel::structure::CliqueId)> = structure
-        .gubs
-        .links()
-        .iter()
-        .map(|link| (link.target, link.clique_index))
-        .collect();
+    fn find(
+        bucket: &[usize],
+        records: &[kernel::structure::CliqueRecord],
+        target: &[kernel::structure::BinaryLiteral],
+    ) -> Result<usize, usize> {
+        bucket.binary_search_by(|&idx| {
+            records.get(idx).map_or(std::cmp::Ordering::Less, |r| {
+                r.members.as_slice().cmp(target)
+            })
+        })
+    }
 
-    let mut seen_imps: Option<BTreeSet<ImplicationKey>> = None;
+    /// Returns the index of the clique equal to `rec`, inserting `rec` when it is new.
+    fn intern(
+        &mut self,
+        table: &mut kernel::structure::CliqueTable,
+        rec: kernel::structure::CliqueRecord,
+    ) -> Option<usize> {
+        let bucket = self.buckets.entry(clique_key(&rec)?).or_default();
+        match Self::find(bucket, table.records(), &rec.members) {
+            Ok(pos) => bucket.get(pos).copied(),
+            Err(pos) => {
+                let inserted = table.insert(rec);
+                bucket.insert(pos, inserted);
+                Some(inserted)
+            }
+        }
+    }
+}
 
+pub(super) struct MergeContext<'a> {
+    pub(super) km: &'a kernel::model::Model,
+    pub(super) ws: &'a working::Working,
+    pub(super) clique_structure: Option<&'a clique::CliqueAnalysis>,
+    pub(super) orig_to_red: &'a [Option<problem::column::Id>],
+    pub(super) orig_cid_to_red: &'a BTreeMap<usize, problem::constraint::Id>,
+}
+
+/// Merges surviving cliques, GUB links, and implications found by clique analysis and probing into
+/// `structure`, stopping early when the budget frame expires.
+pub(super) fn merge_preserved_structure(
+    structure: &mut kernel::structure::Structure,
+    ctx: &MergeContext<'_>,
+    clock: &mut clock::DetClock,
+) {
+    if (ctx.clique_structure.is_none() && ctx.ws.log.probe_observations.is_empty())
+        || clock.is_frame_expired()
+    {
+        return;
+    }
     let seed_ops = structure
         .cliques
         .records()
@@ -241,298 +243,330 @@ pub(super) fn merge_preserved_structure(
         );
     }
 
-    if let Some(ca) = ctx.clique_structure {
-        let mut ca_clique_to_red = vec![None; ca.cliques.records().len()];
-        for (ca_idx, rec) in ca.cliques.records().iter().enumerate() {
-            if clock.is_frame_expired() {
-                return;
-            }
-            clock.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(rec.members.len().div_ceil(8).max(1)).unwrap_or(1),
-            );
-            let mut mapped_members = Vec::with_capacity(rec.members.len());
-            let mut all_dropped_falsified = true;
-            for m in &rec.members {
-                let is_merged_rep =
-                    any_merged_rep && merged_reps.get(m.column.slot()).copied().unwrap_or(false);
-                if !is_merged_rep
-                    && let Some(red_c) = orig_to_red.get(m.column.slot()).copied().flatten()
-                    && cols.get(red_c.slot()).is_some_and(|c| c.binary)
-                {
-                    mapped_members.push(kernel::structure::BinaryLiteral {
-                        column: red_c,
-                        polarity: m.polarity,
-                    });
-                } else {
-                    let fixed = if is_merged_rep {
-                        None
-                    } else {
-                        u32::try_from(m.column.slot())
-                            .ok()
-                            .and_then(|s| ws.fixed_value(s))
-                    };
-                    let is_falsified = fixed.is_some_and(|v| match m.polarity {
-                        kernel::structure::BinaryPolarity::One => v == 0,
-                        kernel::structure::BinaryPolarity::Zero => v == 1,
-                    });
-                    if !is_falsified {
-                        all_dropped_falsified = false;
-                    }
-                }
-            }
-            mapped_members.sort();
-            mapped_members.dedup();
-            if mapped_members.len() < 2 {
-                continue;
-            }
-            let sense = if matches!(rec.sense, kernel::structure::CliqueSense::ExactlyOne)
-                && all_dropped_falsified
-            {
-                kernel::structure::CliqueSense::ExactlyOne
-            } else {
-                kernel::structure::CliqueSense::AtMostOne
-            };
-            let Some(key) = clique_key(&mapped_members, sense) else {
-                continue;
-            };
-            let lookup = seen_cliques
-                .get(&key)
-                .map(|bucket| bucket_lookup(bucket, structure.cliques.records(), &mapped_members));
-            let red_c_idx = if let Some(Ok(pos)) = lookup
-                && let Some(idx) = seen_cliques
-                    .get(&key)
-                    .and_then(|bucket| bucket.get(pos).copied())
-            {
-                idx
-            } else {
-                let inserted = structure.cliques.insert(kernel::structure::CliqueRecord {
-                    members: mapped_members,
-                    sense,
-                    support: rec
-                        .support
-                        .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied()),
-                    validity: root_val,
-                });
-                let bucket = seen_cliques.entry(key).or_default();
-                if let Some(Err(pos)) = lookup {
-                    bucket.insert(pos, inserted);
-                } else {
-                    bucket.push(inserted);
-                }
-                inserted
-            };
-            if let Some(slot) = ca_clique_to_red.get_mut(ca_idx) {
-                *slot = Some(red_c_idx);
-            }
-        }
+    let mut merger = StructureMerger::new(structure, ctx);
+    let completed = ctx
+        .clique_structure
+        .is_none_or(|ca| merger.merge_analysis(ca, clock));
+    if completed {
+        merger.merge_probe_observations(clock);
+    }
+}
 
-        for (l_idx, link) in ca.gubs.links().iter().enumerate() {
-            if l_idx.is_multiple_of(8) {
-                clock.record(clock::CounterFamily::Detection, 1);
-                if clock.is_frame_expired() {
-                    return;
-                }
-            }
-            if any_merged_rep
-                && merged_reps
-                    .get(link.target.slot())
-                    .copied()
-                    .unwrap_or(false)
-            {
-                continue;
-            }
-            if let Some(red_target) = orig_to_red.get(link.target.slot()).copied().flatten()
-                && let Some(red_clique_idx) = ca_clique_to_red
-                    .get(link.clique_index.slot())
-                    .copied()
-                    .flatten()
-                && seen_gubs.insert((red_target, kernel::structure::CliqueId::new(red_clique_idx)))
-            {
-                structure.gubs.insert(kernel::structure::GubLink {
-                    target: red_target,
-                    clique_index: kernel::structure::CliqueId::new(red_clique_idx),
-                    support: link
-                        .support
-                        .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied()),
-                    validity: root_val,
-                });
-            }
-        }
+/// Merge state remapping original-space structure onto the reduced model. Every merge step returns
+/// `false` once the budget frame expires.
+struct StructureMerger<'a> {
+    structure: &'a mut kernel::structure::Structure,
+    ctx: &'a MergeContext<'a>,
+    cols: &'a [kernel::model::ColumnSpec],
+    /// Columns representing a parallel merge; their domain changed, so old structure is stale.
+    merged_reps: Vec<bool>,
+    /// Known implications, seeded on first use.
+    seen_imps: Option<BTreeSet<ImplicationKey>>,
+}
 
-        let mut clique_supports: Vec<bool> = Vec::new();
-        for rec in structure.cliques.records() {
-            if let Some(cid) = rec.support {
-                if cid.slot() >= clique_supports.len()
-                    && let Some(len) = cid.slot().checked_add(1)
-                {
-                    clique_supports.resize(len, false);
-                }
-                if let Some(flag) = clique_supports.get_mut(cid.slot()) {
-                    *flag = true;
-                }
+impl<'a> StructureMerger<'a> {
+    fn new(structure: &'a mut kernel::structure::Structure, ctx: &'a MergeContext<'a>) -> Self {
+        let mut merged_reps = vec![false; ctx.ws.cols.boxes.len()];
+        for m in ctx.ws.xform.merges() {
+            if let Some(flag) = merged_reps.get_mut(m.rep as usize) {
+                *flag = true;
             }
         }
-        let mut vub_pairs: Option<BTreeSet<(problem::column::Id, problem::column::Id)>> = None;
-        for col_slot in 0..km.num_cols() {
-            if col_slot.is_multiple_of(16) {
-                clock.record(clock::CounterFamily::Detection, 1);
-                if clock.is_frame_expired() {
-                    return;
-                }
-            }
-        }
-
-        for (e_idx, edge) in ca.implications.edges().iter().enumerate() {
-            if e_idx.is_multiple_of(8) {
-                clock.record(clock::CounterFamily::Detection, 1);
-                if clock.is_frame_expired() {
-                    return;
-                }
-            }
-            let red_support = edge
-                .support
-                .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied());
-            if red_support
-                .is_some_and(|rc| clique_supports.get(rc.slot()).copied().unwrap_or(false))
-            {
-                continue;
-            }
-            if any_merged_rep
-                && (merged_reps
-                    .get(edge.trigger.column.slot())
-                    .copied()
-                    .unwrap_or(false)
-                    || merged_reps
-                        .get(edge.implied.column.slot())
-                        .copied()
-                        .unwrap_or(false))
-            {
-                continue;
-            }
-            let Some(red_trig) = orig_to_red
-                .get(edge.trigger.column.slot())
-                .copied()
-                .flatten()
-            else {
-                continue;
-            };
-            let Some(red_imp) = orig_to_red
-                .get(edge.implied.column.slot())
-                .copied()
-                .flatten()
-            else {
-                continue;
-            };
-            if red_trig == red_imp || !cols.get(red_trig.slot()).is_some_and(|c| c.binary) {
-                continue;
-            }
-            if !is_non_trivial_literal(cols, red_imp, edge.implied.side, edge.implied.value) {
-                continue;
-            }
-            let imp_is_bin = cols.get(red_imp.slot()).is_some_and(|c| c.binary);
-            if !imp_is_bin && matches!(edge.implied.side, domain::Side::Upper) {
-                let pairs = vub_pairs.get_or_insert_with(|| {
-                    let mut set = BTreeSet::new();
-                    for col_slot in 0..km.num_cols() {
-                        if let Ok(slot_u32) = u32::try_from(col_slot) {
-                            let col_id = problem::column::Id::new(slot_u32);
-                            for vub in structure.vubs.entries_of(col_id) {
-                                set.insert((vub.variable, vub.binary));
-                            }
-                        }
-                    }
-                    set
-                });
-                if pairs.contains(&(red_imp, red_trig)) {
-                    continue;
-                }
-            }
-            let key = (
-                red_trig,
-                edge.trigger.side,
-                edge.trigger.value,
-                red_imp,
-                edge.implied.side,
-                edge.implied.value,
-            );
-            let seen = seen_imps.get_or_insert_with(|| seed_seen_imps(&structure.implications));
-            if seen.insert(key) {
-                let _ = structure
-                    .implications
-                    .insert(kernel::structure::ImplicationEdge {
-                        trigger: kernel::trail::Literal::new(
-                            red_trig,
-                            edge.trigger.side,
-                            edge.trigger.value,
-                        ),
-                        implied: kernel::trail::Literal::new(
-                            red_imp,
-                            edge.implied.side,
-                            edge.implied.value,
-                        ),
-                        support: red_support,
-                        validity: root_val,
-                    });
-            }
+        Self {
+            structure,
+            ctx,
+            cols: ctx.km.columns(),
+            merged_reps,
+            seen_imps: None,
         }
     }
 
-    let mut imp_scan = 0_usize;
-    for obs in &ws.log.probe_observations {
-        if clock.is_frame_expired() {
-            return;
+    /// Maps an original column slot to its reduced column unless it represents a parallel merge.
+    fn reduced_col(&self, slot: usize) -> Option<problem::column::Id> {
+        if self.merged_reps.get(slot).copied().unwrap_or(false) {
+            return None;
         }
-        if !matches!(obs.verdict, record::ProbeVerdict::Feasible)
-            || (any_merged_rep
-                && merged_reps
-                    .get(obs.column as usize)
-                    .copied()
-                    .unwrap_or(false))
-        {
-            continue;
-        }
-        let Some(red_trig) = orig_to_red.get(obs.column as usize).copied().flatten() else {
-            continue;
+        self.ctx.orig_to_red.get(slot).copied().flatten()
+    }
+
+    fn reduced_support(
+        &self,
+        support: Option<problem::constraint::Id>,
+    ) -> Option<problem::constraint::Id> {
+        support.and_then(|cid| self.ctx.orig_cid_to_red.get(&cid.slot()).copied())
+    }
+
+    fn is_binary(&self, col: problem::column::Id) -> bool {
+        self.cols.get(col.slot()).is_some_and(|c| c.binary)
+    }
+
+    fn merge_analysis(&mut self, ca: &clique::CliqueAnalysis, clock: &mut clock::DetClock) -> bool {
+        let Some(clique_map) = self.merge_cliques(ca, clock) else {
+            return false;
         };
-        if !cols.get(red_trig.slot()).is_some_and(|c| c.binary) {
-            continue;
+        self.merge_gubs(ca, &clique_map, clock) && self.merge_implications(ca, clock)
+    }
+
+    /// Merges analyzed cliques and returns the reduced index of each, or `None` on expiry.
+    fn merge_cliques(
+        &mut self,
+        ca: &clique::CliqueAnalysis,
+        clock: &mut clock::DetClock,
+    ) -> Option<Vec<Option<usize>>> {
+        let mut index = CliqueLookup::from_table(&self.structure.cliques);
+        let mut clique_map = vec![None; ca.cliques.records().len()];
+        for (rec, slot) in ca.cliques.records().iter().zip(&mut clique_map) {
+            if clock.is_frame_expired() {
+                return None;
+            }
+            clock.record(
+                clock::CounterFamily::Detection,
+                pacer::scan_units(rec.members.len()),
+            );
+            if let Some(reduced) = self.reduced_clique(rec) {
+                *slot = index.intern(&mut self.structure.cliques, reduced);
+            }
         }
-        let trigger = if obs.value == 1 {
-            kernel::trail::Literal::lower(red_trig, 1)
-        } else if obs.value == 0 {
-            kernel::trail::Literal::upper(red_trig, 0)
-        } else {
-            continue;
-        };
-        for &(imp_col, side, value) in &obs.implied {
-            imp_scan = imp_scan.saturating_add(1);
-            if imp_scan.is_multiple_of(8) {
-                clock.record(clock::CounterFamily::Detection, 1);
-                if clock.is_frame_expired() {
-                    return;
-                }
+        Some(clique_map)
+    }
+
+    /// Restricts `rec` to surviving binary members, or `None` when fewer than two remain.
+    /// `ExactlyOne` survives only if every dropped member is fixed false.
+    fn reduced_clique(
+        &self,
+        rec: &kernel::structure::CliqueRecord,
+    ) -> Option<kernel::structure::CliqueRecord> {
+        let mut members = Vec::with_capacity(rec.members.len());
+        let mut all_dropped_falsified = true;
+        for m in &rec.members {
+            if let Some(red_c) = self.reduced_col(m.column.slot())
+                && self.is_binary(red_c)
+            {
+                members.push(kernel::structure::BinaryLiteral {
+                    column: red_c,
+                    polarity: m.polarity,
+                });
+            } else if !self.is_falsified(m) {
+                all_dropped_falsified = false;
             }
-            if any_merged_rep && merged_reps.get(imp_col as usize).copied().unwrap_or(false) {
-                continue;
+        }
+        members.sort();
+        members.dedup();
+        if members.len() < 2 {
+            return None;
+        }
+        let exact = matches!(rec.sense, kernel::structure::CliqueSense::ExactlyOne);
+        Some(kernel::structure::CliqueRecord {
+            members,
+            sense: if exact && all_dropped_falsified {
+                kernel::structure::CliqueSense::ExactlyOne
+            } else {
+                kernel::structure::CliqueSense::AtMostOne
+            },
+            support: self.reduced_support(rec.support),
+            validity: kernel::structure::global_validity(),
+        })
+    }
+
+    /// Returns whether `lit` is false at the fixed value of its unmerged column.
+    fn is_falsified(&self, lit: &kernel::structure::BinaryLiteral) -> bool {
+        let slot = lit.column.slot();
+        if self.merged_reps.get(slot).copied().unwrap_or(false) {
+            return false;
+        }
+        u32::try_from(slot)
+            .ok()
+            .and_then(|s| self.ctx.ws.fixed_value(s))
+            .is_some_and(|v| match lit.polarity {
+                kernel::structure::BinaryPolarity::One => v == 0,
+                kernel::structure::BinaryPolarity::Zero => v == 1,
+            })
+    }
+
+    fn merge_gubs(
+        &mut self,
+        ca: &clique::CliqueAnalysis,
+        clique_map: &[Option<usize>],
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        let mut seen: BTreeSet<(problem::column::Id, kernel::structure::CliqueId)> = self
+            .structure
+            .gubs
+            .links()
+            .iter()
+            .map(|link| (link.target, link.clique_index))
+            .collect();
+        for (l_idx, link) in ca.gubs.links().iter().enumerate() {
+            if pacer::tick_expired(l_idx, 8, clock) {
+                return false;
             }
-            let Some(red_imp) = orig_to_red.get(imp_col as usize).copied().flatten() else {
+            let Some(target) = self.reduced_col(link.target.slot()) else {
                 continue;
             };
-            if red_imp == red_trig || !is_non_trivial_literal(cols, red_imp, side, value) {
+            let Some(clique) = clique_map.get(link.clique_index.slot()).copied().flatten() else {
+                continue;
+            };
+            let clique_index = kernel::structure::CliqueId::new(clique);
+            if seen.insert((target, clique_index)) {
+                let support = self.reduced_support(link.support);
+                self.structure.gubs.insert(kernel::structure::GubLink {
+                    target,
+                    clique_index,
+                    support,
+                    validity: kernel::structure::global_validity(),
+                });
+            }
+        }
+        true
+    }
+
+    /// Merges analyzed implications not already expressed by a clique or variable upper bound.
+    fn merge_implications(
+        &mut self,
+        ca: &clique::CliqueAnalysis,
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        let clique_supports = self.clique_supports();
+        for col_slot in 0..self.ctx.km.num_cols() {
+            if pacer::tick_expired(col_slot, 16, clock) {
+                return false;
+            }
+        }
+        let mut vub_pairs: Option<BTreeSet<(problem::column::Id, problem::column::Id)>> = None;
+        for (e_idx, edge) in ca.implications.edges().iter().enumerate() {
+            if pacer::tick_expired(e_idx, 8, clock) {
+                return false;
+            }
+            let support = self.reduced_support(edge.support);
+            if support.is_some_and(|rc| clique_supports.get(rc.slot()).copied().unwrap_or(false)) {
                 continue;
             }
-            let key = (red_trig, trigger.side, trigger.value, red_imp, side, value);
-            let seen = seen_imps.get_or_insert_with(|| seed_seen_imps(&structure.implications));
-            if seen.insert(key) {
-                let _ = structure
-                    .implications
-                    .insert(kernel::structure::ImplicationEdge {
-                        trigger,
-                        implied: kernel::trail::Literal::new(red_imp, side, value),
-                        support: None,
-                        validity: root_val,
-                    });
+            let (Some(trig), Some(imp)) = (
+                self.reduced_col(edge.trigger.column.slot()),
+                self.reduced_col(edge.implied.column.slot()),
+            ) else {
+                continue;
+            };
+            let (side, value) = (edge.implied.side, edge.implied.value);
+            if trig == imp
+                || !self.is_binary(trig)
+                || !is_non_trivial_literal(self.cols, imp, side, value)
+            {
+                continue;
+            }
+            if !self.is_binary(imp)
+                && matches!(side, domain::Side::Upper)
+                && vub_pairs
+                    .get_or_insert_with(|| self.vub_pairs())
+                    .contains(&(imp, trig))
+            {
+                continue;
+            }
+            self.insert_implication(
+                kernel::trail::Literal::new(trig, edge.trigger.side, edge.trigger.value),
+                kernel::trail::Literal::new(imp, side, value),
+                support,
+            );
+        }
+        true
+    }
+
+    /// Flags reduced constraints already supporting a clique.
+    fn clique_supports(&self) -> Vec<bool> {
+        let mut supports: Vec<bool> = Vec::new();
+        for cid in self
+            .structure
+            .cliques
+            .records()
+            .iter()
+            .filter_map(|rec| rec.support)
+        {
+            if cid.slot() >= supports.len()
+                && let Some(len) = cid.slot().checked_add(1)
+            {
+                supports.resize(len, false);
+            }
+            if let Some(flag) = supports.get_mut(cid.slot()) {
+                *flag = true;
+            }
+        }
+        supports
+    }
+
+    /// Collects every `(variable, binary)` pair already linked by a variable upper bound.
+    fn vub_pairs(&self) -> BTreeSet<(problem::column::Id, problem::column::Id)> {
+        (0..self.ctx.km.num_cols())
+            .filter_map(|slot| u32::try_from(slot).ok())
+            .flat_map(|slot| {
+                self.structure
+                    .vubs
+                    .entries_of(problem::column::Id::new(slot))
+            })
+            .map(|vub| (vub.variable, vub.binary))
+            .collect()
+    }
+
+    fn insert_implication(
+        &mut self,
+        trigger: kernel::trail::Literal,
+        implied: kernel::trail::Literal,
+        support: Option<problem::constraint::Id>,
+    ) {
+        let key = (
+            trigger.column,
+            trigger.side,
+            trigger.value,
+            implied.column,
+            implied.side,
+            implied.value,
+        );
+        let table = &mut self.structure.implications;
+        let seen = self.seen_imps.get_or_insert_with(|| seed_seen_imps(table));
+        if seen.insert(key) {
+            let _ = table.insert(kernel::structure::ImplicationEdge {
+                trigger,
+                implied,
+                support,
+                validity: kernel::structure::global_validity(),
+            });
+        }
+    }
+
+    /// Merges bounds implied by feasible probes as implications of the probed literal.
+    fn merge_probe_observations(&mut self, clock: &mut clock::DetClock) {
+        let ws = self.ctx.ws;
+        let mut imp_scan = 0_usize;
+        for obs in &ws.log.probe_observations {
+            if clock.is_frame_expired() {
+                return;
+            }
+            if !matches!(obs.verdict, record::ProbeVerdict::Feasible) {
+                continue;
+            }
+            let Some(trig) = self.reduced_col(obs.column as usize) else {
+                continue;
+            };
+            if !self.is_binary(trig) {
+                continue;
+            }
+            let trigger = match obs.value {
+                0 => kernel::trail::Literal::upper(trig, 0),
+                1 => kernel::trail::Literal::lower(trig, 1),
+                _ => continue,
+            };
+            for &(imp_col, side, value) in &obs.implied {
+                imp_scan = imp_scan.saturating_add(1);
+                if pacer::tick_expired(imp_scan, 8, clock) {
+                    return;
+                }
+                let Some(imp) = self.reduced_col(imp_col as usize) else {
+                    continue;
+                };
+                if imp == trig || !is_non_trivial_literal(self.cols, imp, side, value) {
+                    continue;
+                }
+                let implied = kernel::trail::Literal::new(imp, side, value);
+                self.insert_implication(trigger, implied, None);
             }
         }
     }

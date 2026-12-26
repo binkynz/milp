@@ -34,16 +34,9 @@ pub(super) fn apply_implied_branch_fixing(
     });
     let mut reductions = 0_u64;
     let mut changed_cols = Vec::new();
-    match ws.fix_column(col_slot, fixed_val, record::Fixing::Probed, witness) {
-        working::BoundUpdate::Infeasible => {
-            return Err(ws.take_conflict(problem::column::Id::new(col_slot), witness));
-        }
-        working::BoundUpdate::Updated => {
-            ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
-            reductions = reductions.saturating_add(1);
-            changed_cols.push(col_slot);
-        }
-        working::BoundUpdate::Unchanged => {}
+    if ws.try_fix_probed(col_slot, fixed_val, witness)? {
+        reductions = reductions.saturating_add(1);
+        changed_cols.push(col_slot);
     }
     for ch in changes {
         if ch.col == col_slot {
@@ -54,15 +47,9 @@ pub(super) fn apply_implied_branch_fixing(
             (domain::Side::Lower, ch.lower),
             (domain::Side::Upper, ch.upper),
         ] {
-            match ws.tighten_bound(ch.col, side, val, record::Fixing::Probed, witness) {
-                working::BoundUpdate::Infeasible => {
-                    return Err(ws.take_conflict(problem::column::Id::new(ch.col), witness));
-                }
-                working::BoundUpdate::Updated => {
-                    reductions = reductions.saturating_add(1);
-                    col_changed = true;
-                }
-                working::BoundUpdate::Unchanged => {}
+            if ws.try_tighten(ch.col, side, val, record::Fixing::Probed, witness)? {
+                reductions = reductions.saturating_add(1);
+                col_changed = true;
             }
         }
         if col_changed {
@@ -203,7 +190,6 @@ pub(super) fn harvest_common_and_equiv(
     state: &mut HarvestState,
     clock: &mut clock::DetClock,
 ) -> Result<HarvestOutcome, record::Contradiction> {
-    let emitted_equiv_pairs = &mut state.emitted_equiv_pairs;
     let scratch = &mut state.common_scratch;
     let stamp = scratch.prepare(ws.cols.boxes.len());
     for ch in c0 {
@@ -221,45 +207,10 @@ pub(super) fn harvest_common_and_equiv(
             continue;
         };
         // Common tightening valid in BOTH feasible branches: [min(lo0, lo1), max(hi0, hi1)].
-        let common_lo = lo0.min(ch1.lower);
-        let common_hi = hi0.max(ch1.upper);
-
-        let mut col_changed = false;
-        match ws.tighten_bound(
-            ch1.col,
-            domain::Side::Lower,
-            common_lo,
-            record::Fixing::Probed,
-            None,
-        ) {
-            working::BoundUpdate::Infeasible => {
-                return Err(ws.take_conflict(problem::column::Id::new(ch1.col), None));
-            }
-            working::BoundUpdate::Updated => {
-                ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
-                reductions = reductions.saturating_add(1);
-                col_changed = true;
-            }
-            working::BoundUpdate::Unchanged => {}
-        }
-        match ws.tighten_bound(
-            ch1.col,
-            domain::Side::Upper,
-            common_hi,
-            record::Fixing::Probed,
-            None,
-        ) {
-            working::BoundUpdate::Infeasible => {
-                return Err(ws.take_conflict(problem::column::Id::new(ch1.col), None));
-            }
-            working::BoundUpdate::Updated => {
-                ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
-                reductions = reductions.saturating_add(1);
-                col_changed = true;
-            }
-            working::BoundUpdate::Unchanged => {}
-        }
-        if col_changed {
+        let common = (lo0.min(ch1.lower), hi0.max(ch1.upper));
+        let narrowed = ws.try_tighten_probed(ch1.col, common, None)?;
+        if narrowed > 0 {
+            reductions = reductions.saturating_add(narrowed);
             changed_cols.push(ch1.col);
         }
 
@@ -273,49 +224,8 @@ pub(super) fn harvest_common_and_equiv(
 
         // Binary equivalence harvesting (`x_target == probe_col` or `1 - probe_col`).
         if ws.is_binary(ch1.col) {
-            let ch1_open =
-                ws.cols.col_guards.get(ch1.col as usize).copied() == Some(working::Guard::Open);
-            let probe_open =
-                ws.cols.col_guards.get(probe_col as usize).copied() == Some(working::Guard::Open);
-            let pair = (probe_col.min(ch1.col), probe_col.max(ch1.col));
-            if ch1.col != probe_col && (ch1_open || probe_open) && emitted_equiv_pairs.insert(pair)
-            {
-                let (target_col, source_col) = if ch1_open {
-                    (ch1.col, probe_col)
-                } else {
-                    (probe_col, ch1.col)
-                };
-                let same = lo0 == 0 && ch1.lower == 1;
-                let (source_coeff, rhs_val) = if same {
-                    (-1_i64, 0_i128)
-                } else {
-                    (1_i64, 1_i128)
-                };
-                let terms = if target_col < source_col {
-                    vec![(target_col, 1_i64), (source_col, source_coeff)]
-                } else {
-                    vec![(source_col, source_coeff), (target_col, 1_i64)]
-                };
-                let eq_row = working::WorkingRow {
-                    terms,
-                    lower: Some(rhs_val),
-                    upper: Some(rhs_val),
-                    live: true,
-                    guard: working::Guard::Open,
-                    origin: problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-                    orig_id: None,
-                    shadow_of_indicator: None,
-                };
-                ws.push_linear_row(eq_row);
-                ws.log.records.push(record::Record::BinaryEquivalent {
-                    target: problem::column::Id::new(target_col),
-                    source: problem::column::Id::new(source_col),
-                    relation: if same {
-                        record::Relation::Equal
-                    } else {
-                        record::Relation::Complement
-                    },
-                });
+            let same = lo0 == 0 && ch1.lower == 1;
+            if link_equivalent(ws, &mut state.emitted_equiv_pairs, probe_col, ch1.col, same) {
                 reductions = reductions.saturating_add(1);
             }
             continue;
@@ -333,6 +243,60 @@ pub(super) fn harvest_common_and_equiv(
         changed_cols,
         rewritten_cols,
     })
+}
+
+/// Appends the equality tying binary `other` to `probe_col` (or its complement unless `same`),
+/// once per pair and only when one of them may be substituted. Returns whether it did.
+fn link_equivalent(
+    ws: &mut working::Working,
+    emitted_equiv_pairs: &mut BTreeSet<(u32, u32)>,
+    probe_col: u32,
+    other: u32,
+    same: bool,
+) -> bool {
+    let is_open =
+        |col: u32| ws.cols.col_guards.get(col as usize).copied() == Some(working::Guard::Open);
+    let other_open = is_open(other);
+    let pair = (probe_col.min(other), probe_col.max(other));
+    if !(other_open || is_open(probe_col)) || !emitted_equiv_pairs.insert(pair) {
+        return false;
+    }
+    let (target_col, source_col) = if other_open {
+        (other, probe_col)
+    } else {
+        (probe_col, other)
+    };
+    let (source_coeff, rhs_val) = if same {
+        (-1_i64, 0_i128)
+    } else {
+        (1_i64, 1_i128)
+    };
+    let terms = if target_col < source_col {
+        vec![(target_col, 1_i64), (source_col, source_coeff)]
+    } else {
+        vec![(source_col, source_coeff), (target_col, 1_i64)]
+    };
+    let eq_row = working::WorkingRow {
+        terms,
+        lower: Some(rhs_val),
+        upper: Some(rhs_val),
+        live: true,
+        guard: working::Guard::Open,
+        origin: problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        orig_id: None,
+        shadow_of_indicator: None,
+    };
+    ws.push_linear_row(eq_row);
+    ws.log.records.push(record::Record::BinaryEquivalent {
+        target: problem::column::Id::new(target_col),
+        source: problem::column::Id::new(source_col),
+        relation: if same {
+            record::Relation::Equal
+        } else {
+            record::Relation::Complement
+        },
+    });
+    true
 }
 
 fn apply_probing_aggregation(

@@ -25,20 +25,8 @@ pub(crate) fn first_empty_row_contradiction(
         if !terms.is_empty() {
             continue;
         }
-        let rem_lo = match row.lower {
-            Some(l) => Some(
-                l.checked_sub(constant_shift)
-                    .ok_or(record::PresolveError::ArithmeticOverflow)?,
-            ),
-            None => None,
-        };
-        let rem_hi = match row.upper {
-            Some(u) => Some(
-                u.checked_sub(constant_shift)
-                    .ok_or(record::PresolveError::ArithmeticOverflow)?,
-            ),
-            None => None,
-        };
+        let rem_lo = shift_bound(row.lower, constant_shift)?;
+        let rem_hi = shift_bound(row.upper, constant_shift)?;
         if rem_lo.is_some_and(|l| l > 0) || rem_hi.is_some_and(|u| u < 0) {
             return Ok(Some(record::Contradiction::Row {
                 row: ws.row_ref(r_idx).unwrap_or(record::RowRef::Synthetic(
@@ -80,14 +68,7 @@ pub(crate) fn first_empty_row_contradiction(
         let max_sum = fixed_ones
             .checked_add(free_count)
             .ok_or(record::PresolveError::ArithmeticOverflow)?;
-        let violated = match card.sense {
-            problem::constraint::CardinalitySense::AtMost => fixed_ones > card.rhs,
-            problem::constraint::CardinalitySense::AtLeast => max_sum < card.rhs,
-            problem::constraint::CardinalitySense::Equal => {
-                fixed_ones > card.rhs || max_sum < card.rhs
-            }
-        };
-        if violated {
+        if card.is_violated(fixed_ones, max_sum) {
             let constraint = card
                 .orig_id
                 .unwrap_or_else(|| problem::constraint::Id::new(u32::try_from(k_idx).unwrap_or(0)));
@@ -101,6 +82,18 @@ pub(crate) fn first_empty_row_contradiction(
     }
 
     Ok(None)
+}
+
+/// Subtracts the folded constant `shift` from an optional row side.
+pub(super) fn shift_bound(
+    side: Option<i128>,
+    shift: i128,
+) -> Result<Option<i128>, record::PresolveError> {
+    side.map(|v| {
+        v.checked_sub(shift)
+            .ok_or(record::PresolveError::ArithmeticOverflow)
+    })
+    .transpose()
 }
 
 pub(super) fn remap_and_fold_terms(

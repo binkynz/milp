@@ -65,11 +65,7 @@ pub(super) fn replay_bound_tightened_step(
         if let Some(c) = contradiction
             && replay::contradiction::is_same_contradiction_column(c, column)
         {
-            return Ok(Some(replay::ReplayReport {
-                records_checked: idx.saturating_add(1),
-                minimal_dependency: replay::extract_dependency(records, idx.saturating_add(1), c),
-                contradiction_confirmed: true,
-            }));
+            return Ok(Some(replay::ReplayReport::confirmed(records, idx, c)));
         }
         return Err(replay::ReplayError::InconsistentBound {
             index: idx,
@@ -329,11 +325,7 @@ pub(super) fn replay_probing_aggregated_step(
         if let Some(c) = contradiction
             && replay::contradiction::is_same_contradiction_column(c, column)
         {
-            return Ok(Some(replay::ReplayReport {
-                records_checked: idx.saturating_add(1),
-                minimal_dependency: replay::extract_dependency(records, idx.saturating_add(1), c),
-                contradiction_confirmed: true,
-            }));
+            return Ok(Some(replay::ReplayReport::confirmed(records, idx, c)));
         }
         return Err(replay::ReplayError::InconsistentBound {
             index: idx,
@@ -384,15 +376,7 @@ pub(super) fn replay_fix_column_step(
             if let Some(c) = contradiction
                 && replay::contradiction::is_same_contradiction_column(c, column)
             {
-                return Ok(Some(replay::ReplayReport {
-                    records_checked: idx.saturating_add(1),
-                    minimal_dependency: replay::extract_dependency(
-                        records,
-                        idx.saturating_add(1),
-                        c,
-                    ),
-                    contradiction_confirmed: true,
-                }));
+                return Ok(Some(replay::ReplayReport::confirmed(records, idx, c)));
             }
             Err(replay::ReplayError::InconsistentBound {
                 index: idx,

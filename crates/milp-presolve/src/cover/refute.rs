@@ -1,15 +1,15 @@
 //! Generalized conditional cardinality-covering refutation and switch fixing pass.
 
-mod probe;
 mod verify;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, problem};
 use milp_model::{kernel, policy};
 
 use super::margins;
 use super::margins_cached;
+use super::probe;
 use super::prober;
-use crate::{record, working};
+use crate::{pacer, record, working};
 
 /// Independently re-verifies a [`record::Contradiction::DisjunctiveCover`] witness
 /// against the live working state and implication table.
@@ -21,24 +21,6 @@ pub(crate) fn verify_disjunctive_cover(
     clock: &mut clock::DetClock,
 ) -> bool {
     verify::verify_disjunctive_cover(ws, implications, target_row, budget_k, clock)
-}
-
-fn fix_probed_column(
-    ws: &mut working::Working,
-    col: u32,
-    val: i64,
-    witness: Option<problem::constraint::Id>,
-) -> Result<bool, record::Contradiction> {
-    match ws.fix_column(col, val, record::Fixing::Probed, witness) {
-        working::BoundUpdate::Infeasible => {
-            Err(ws.take_conflict(problem::column::Id::new(col), witness))
-        }
-        working::BoundUpdate::Updated => {
-            ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
-            Ok(true)
-        }
-        working::BoundUpdate::Unchanged => Ok(false),
-    }
 }
 
 /// Evaluates generalized conditional cardinality covering refutations (`sum y_s <= K`, `K >= 1`)
@@ -59,7 +41,7 @@ pub(crate) fn run_cardinality_covering_refutations(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    if groups.is_empty() || clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+    if groups.is_empty() || pacer::interrupted(cancel, clock) {
         return Ok(false);
     }
 
@@ -67,31 +49,34 @@ pub(crate) fn run_cardinality_covering_refutations(
     const MIN_WARMUP_WORK_UNITS: u64 = 1_024;
     const MIN_REDUCTIONS_PER_K_WU: u64 = 2;
 
-    let mut progress = false;
-    let mut prober = prober::SwitchProber::new(ws);
-    let mut margin_scratch = margins::MarginScratch::default();
     let start_sub = clock.spent_sub_ticks();
     let fruitless_allowance = super::fruitless_allowance(clock);
     let start_fixings = ws.log.counts.probing_fixings;
-    let mut switches_probed = 0_u64;
+    let mut pass = CoverPass {
+        prober: prober::SwitchProber::new(ws),
+        scratch: margins::MarginScratch::default(),
+        ws,
+        implications,
+        cancel,
+        progress: false,
+        switches_probed: 0,
+    };
 
     for group in groups {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(progress);
+        if pacer::interrupted(cancel, clock) {
+            break;
         }
         let spent_sub = clock.spent_sub_ticks().saturating_sub(start_sub);
         let spent_wu = clock::DetClock::sub_ticks_to_work_units(spent_sub);
-        let reductions =
-            u64::try_from(ws.log.counts.probing_fixings.saturating_sub(start_fixings)).unwrap_or(0);
+        let fixings = pass.ws.log.counts.probing_fixings;
+        let reductions = u64::try_from(fixings.saturating_sub(start_fixings)).unwrap_or(0);
         if probing_roi.is_on()
-            && switches_probed >= MIN_WARMUP_SWITCHES
+            && pass.switches_probed >= MIN_WARMUP_SWITCHES
             && spent_wu >= MIN_WARMUP_WORK_UNITS
             && reductions.saturating_mul(1_000) < spent_wu.saturating_mul(MIN_REDUCTIONS_PER_K_WU)
         {
             break;
         }
-        let k = group.literals.len();
-        let mut budget = group.budget_k as usize;
         let group_cap = if probing_roi.is_on() && reductions == 0 {
             fruitless_allowance.saturating_sub(spent_sub)
         } else {
@@ -102,31 +87,95 @@ pub(crate) fn run_cardinality_covering_refutations(
         if clock.is_frame_expired() {
             break;
         }
-        if k < 2 || budget == 0 || budget >= k || !cost.fits(k, clock) {
+        let k = group.literals.len();
+        if k < 2 || group.budget_k == 0 || group.budget_k as usize >= k || !cost.fits(k, clock) {
             continue;
         }
-
-        // Probe inactive (`1 - trigger_val`) and active (`trigger_val`) branches for all switches.
-        if group.sense == super::GroupSense::ExactlyOne {
-            prober.begin_group(&group.literals);
+        let Some(probe) = pass.probe_group(group, cost, clock)? else {
+            break;
+        };
+        if !probe.complete {
+            continue;
         }
-        let mut off_maps: Vec<super::SortedBounds> = vec![Vec::new(); k];
-        let mut on_maps: Vec<super::SortedBounds> = vec![Vec::new(); k];
-        let mut non_group_on_counts: Vec<usize> = vec![0; k];
-        let mut active_switches = Vec::with_capacity(k);
-        let mut complete = true;
+        if group.sense == super::GroupSense::ExactlyOne && probe.switches.budget == 1 {
+            pass.settle_exactly_one(group, &probe, clock)?;
+        }
+        if probe.switches.is_binding() && !pass.check_rows(group, &probe.switches, clock)? {
+            break;
+        }
+    }
 
+    Ok(pass.progress)
+}
+
+/// Switches probed for one covering group.
+struct GroupProbe {
+    switches: margins::ProbedSwitches,
+    /// Columns outside the group that turning each literal on tightens, by literal index.
+    non_group_on: Vec<usize>,
+    /// Whether every literal was settled; the refutation needs all of them.
+    complete: bool,
+}
+
+/// State carried across the covering groups of one refutation pass.
+struct CoverPass<'a> {
+    ws: &'a mut working::Working,
+    implications: &'a kernel::structure::ImplicationTable,
+    prober: prober::SwitchProber,
+    scratch: margins::MarginScratch,
+    cancel: Option<&'a clock::CancelToken>,
+    progress: bool,
+    switches_probed: u64,
+}
+
+impl CoverPass<'_> {
+    /// Notes a reduction made by this pass, which outdates the prober's row spans.
+    fn note_change(&mut self, changed: bool) {
+        if changed {
+            self.progress = true;
+            self.prober.invalidate_base_spans(self.ws);
+        }
+    }
+
+    fn fix(
+        &mut self,
+        col: u32,
+        value: i64,
+        witness: Option<problem::constraint::Id>,
+    ) -> Result<(), record::Contradiction> {
+        let changed = self.ws.try_fix_probed(col, value, witness)?;
+        self.note_change(changed);
+        Ok(())
+    }
+
+    /// Probes both branches of every switch and applies the fixings they imply; `None` when
+    /// interrupted.
+    fn probe_group(
+        &mut self,
+        group: &super::CoveringGroup,
+        cost: &mut super::ProbeCost,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<GroupProbe>, record::Contradiction> {
+        let k = group.literals.len();
+        if group.sense == super::GroupSense::ExactlyOne {
+            self.prober.begin_group(&group.literals);
+        }
+        let mut probe = GroupProbe {
+            switches: margins::ProbedSwitches::new(group),
+            non_group_on: vec![0; k],
+            complete: true,
+        };
         for (s_idx, &(col, trig)) in group.literals.iter().enumerate() {
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                return Ok(progress);
+            if pacer::interrupted(self.cancel, clock) {
+                return Ok(None);
             }
-            if ws.is_binary(col) {
-                // The refutation needs every switch; abandon a group that cannot finish.
+            if self.ws.is_binary(col) {
+                // Abandon a group that cannot finish.
                 if !cost.fits(k.saturating_sub(s_idx), clock) {
-                    complete = false;
+                    probe.complete = false;
                     break;
                 }
-                switches_probed = switches_probed.saturating_add(1);
+                self.switches_probed = self.switches_probed.saturating_add(1);
             }
             let target = probe::SwitchProbeTarget {
                 col,
@@ -134,243 +183,194 @@ pub(crate) fn run_cardinality_covering_refutations(
                 sense: group.sense,
                 track_non_group: true,
             };
-            let (outcome, elapsed) =
-                probe::probe_switch_entry(ws, implications, &mut prober, target, cancel, clock);
+            let (outcome, elapsed) = probe::probe_switch_entry(
+                self.ws,
+                self.implications,
+                &mut self.prober,
+                target,
+                self.cancel,
+                clock,
+            );
             if let Some(sub_ticks) = elapsed {
                 cost.record(sub_ticks);
             }
-
-            match outcome {
-                probe::SwitchOutcome::Interrupted => return Ok(progress),
-                probe::SwitchOutcome::Skip => continue,
-                probe::SwitchOutcome::Incomplete => {
-                    complete = false;
-                    continue;
-                }
-                probe::SwitchOutcome::NonBinaryActive { col } => {
-                    if budget == 0 {
-                        let c = record::Contradiction::Column {
-                            column: problem::column::Id::new(col),
-                            row: group.source,
-                        };
-                        ws.record_contradiction(c.clone());
-                        return Err(c);
-                    }
-                    budget -= 1;
-                }
-                probe::SwitchOutcome::BothInfeasible { col, witness } => {
-                    let c = record::Contradiction::ProbeBothInfeasible {
-                        column: problem::column::Id::new(col),
-                        low_witness: witness,
-                        high_witness: witness,
-                    };
-                    ws.record_contradiction(c.clone());
-                    return Err(c);
-                }
-                probe::SwitchOutcome::OffInfeasible {
-                    col,
-                    trig,
-                    witness,
-                    on_changes,
-                } => {
-                    if budget == 0 {
-                        let c = record::Contradiction::Column {
-                            column: problem::column::Id::new(col),
-                            row: witness.or(group.source),
-                        };
-                        ws.record_contradiction(c.clone());
-                        return Err(c);
-                    }
-                    budget -= 1;
-                    if fix_probed_column(ws, col, trig, witness)? {
-                        progress = true;
-                        prober.invalidate_base_spans(ws);
-                    }
-                    if group.sense == super::GroupSense::ExactlyOne && !on_changes.is_empty() {
-                        clock.record(
-                            clock::CounterFamily::Propagation,
-                            u64::try_from(on_changes.len().div_ceil(8).max(1)).unwrap_or(1),
-                        );
-                        let mut applied = false;
-                        for ch in on_changes {
-                            if ch.col == col {
-                                continue;
-                            }
-                            if tighten_column_interval(
-                                ws,
-                                ch.col,
-                                ch.lower,
-                                ch.upper,
-                                witness.or(group.source),
-                            )? {
-                                progress = true;
-                                applied = true;
-                            }
-                        }
-                        if applied {
-                            prober.invalidate_base_spans(ws);
-                        }
-                    }
-                }
-                probe::SwitchOutcome::OnInfeasible {
-                    col,
-                    off_val,
-                    witness,
-                } => {
-                    if fix_probed_column(ws, col, off_val, witness)? {
-                        progress = true;
-                        prober.invalidate_base_spans(ws);
-                    }
-                }
-                probe::SwitchOutcome::BothFeasible {
-                    map_off,
-                    map_on,
-                    non_group_on,
-                } => {
-                    if let Some(dst) = off_maps.get_mut(s_idx) {
-                        *dst = map_off;
-                    }
-                    if let Some(dst) = on_maps.get_mut(s_idx) {
-                        *dst = map_on;
-                    }
-                    if let Some(cnt) = non_group_on_counts.get_mut(s_idx) {
-                        *cnt = non_group_on;
-                    }
-                    active_switches.push((s_idx, col, trig));
-                }
+            if matches!(outcome, probe::SwitchOutcome::Interrupted) {
+                return Ok(None);
             }
+            self.settle_switch(group, &mut probe, (s_idx, col, trig), outcome, clock)?;
         }
-
-        if complete && group.sense == super::GroupSense::ExactlyOne && budget == 1 {
-            if active_switches.is_empty() {
-                if let Some(row) = group.source {
-                    let c = record::Contradiction::DisjunctiveCover {
-                        row,
-                        budget_k: 1,
-                        reachable_bound: 0,
-                    };
-                    ws.record_contradiction(c.clone());
-                    return Err(c);
-                }
-                continue;
-            }
-            if let [(_, sole_col, sole_trig)] = active_switches.as_slice()
-                && fix_probed_column(ws, *sole_col, *sole_trig, group.source)?
-            {
-                progress = true;
-                prober.invalidate_base_spans(ws);
-            }
-            if harvest_exactly_one_bounds(
-                ws,
-                &prober,
-                &active_switches,
-                &on_maps,
-                &non_group_on_counts,
-                group.source,
-                clock,
-            )? {
-                progress = true;
-                prober.invalidate_base_spans(ws);
-            }
-        }
-
-        if !complete || budget == 0 || active_switches.len() <= budget {
-            continue;
-        }
-
-        // Collect all candidate linear rows and index per-column switch effects once per group.
-        let (col_effects, candidate_rows, _) =
-            margins_cached::build_col_switch_effects(ws, &active_switches, &off_maps, &on_maps);
-        let mut surviving_pos: Vec<Option<usize>> = vec![None; k];
-        for (pos, &(s_idx, _, _)) in active_switches.iter().enumerate() {
-            if let Some(slot) = surviving_pos.get_mut(s_idx) {
-                *slot = Some(pos);
-            }
-        }
-
-        let switch_table = margins::CoverSwitchTable {
-            budget_k: budget,
-            active_switches: &active_switches,
-            off_maps: &off_maps,
-            on_maps: &on_maps,
-            cover_source: group.source,
-        };
-        let mut group_progress = false;
-        // Evaluate every candidate linear row in exact `i128` `O(k log k)` (zero row-length cutoff!).
-        for r_idx in candidate_rows {
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                return Ok(progress || group_progress);
-            }
-            let (row_len, lo_opt, hi_opt) = {
-                let Some(row) = ws.form.rows.get(r_idx) else {
-                    continue;
-                };
-                if !row.live {
-                    continue;
-                }
-                (row.terms.len(), row.lower, row.upper)
-            };
-            clock.record(
-                clock::CounterFamily::Propagation,
-                u64::try_from(
-                    row_len
-                        .saturating_add(active_switches.len())
-                        .div_ceil(8)
-                        .max(1),
-                )
-                .unwrap_or(1),
-            );
-
-            // Check `lower` side (`a^T x >= L` via maximizing contributions) and `upper` side (`<= U`).
-            if let Some(lo_target) = lo_opt {
-                group_progress |= margins::evaluate_cover_side_indexed(
-                    ws,
-                    r_idx,
-                    &switch_table,
-                    margins::IndexedSwitchEffects {
-                        col_effects: &col_effects,
-                        surviving_pos: &surviving_pos,
-                    },
-                    margins::SideGoal::AtLeast(lo_target),
-                    &mut margin_scratch,
-                )?;
-            }
-            if let Some(hi_target) = hi_opt {
-                group_progress |= margins::evaluate_cover_side_indexed(
-                    ws,
-                    r_idx,
-                    &switch_table,
-                    margins::IndexedSwitchEffects {
-                        col_effects: &col_effects,
-                        surviving_pos: &surviving_pos,
-                    },
-                    margins::SideGoal::AtMost(hi_target),
-                    &mut margin_scratch,
-                )?;
-            }
-        }
-
-        if group_progress {
-            progress = true;
-            prober.invalidate_base_spans(ws);
-        }
+        Ok(Some(probe))
     }
 
-    Ok(progress)
+    /// Applies one completed switch probe to the model and to `probe`.
+    fn settle_switch(
+        &mut self,
+        group: &super::CoveringGroup,
+        probe: &mut GroupProbe,
+        switch: (usize, u32, i64),
+        outcome: probe::SwitchOutcome,
+        clock: &mut clock::DetClock,
+    ) -> Result<(), record::Contradiction> {
+        match outcome {
+            probe::SwitchOutcome::Interrupted | probe::SwitchOutcome::Incomplete => {
+                probe.complete = false;
+            }
+            probe::SwitchOutcome::Skip => {}
+            probe::SwitchOutcome::NonBinaryActive { col } => {
+                self.spend(&mut probe.switches, col, group.source)?;
+            }
+            probe::SwitchOutcome::BothInfeasible { col, witness } => {
+                return Err(self.ws.reject(record::Contradiction::ProbeBothInfeasible {
+                    column: problem::column::Id::new(col),
+                    low_witness: witness,
+                    high_witness: witness,
+                }));
+            }
+            probe::SwitchOutcome::OffInfeasible {
+                col,
+                trig,
+                witness,
+                on_changes,
+            } => {
+                self.spend(&mut probe.switches, col, witness.or(group.source))?;
+                self.fix(col, trig, witness)?;
+                if group.sense == super::GroupSense::ExactlyOne && !on_changes.is_empty() {
+                    let units = pacer::scan_units(on_changes.len());
+                    clock.record(clock::CounterFamily::Propagation, units);
+                    let mut applied = false;
+                    for ch in on_changes.iter().filter(|ch| ch.col != col) {
+                        let interval = (ch.lower, ch.upper);
+                        let source = witness.or(group.source);
+                        applied |= self.ws.try_tighten_probed(ch.col, interval, source)? > 0;
+                    }
+                    self.note_change(applied);
+                }
+            }
+            probe::SwitchOutcome::OnInfeasible {
+                col,
+                off_val,
+                witness,
+            } => self.fix(col, off_val, witness)?,
+            probe::SwitchOutcome::BothFeasible {
+                map_off,
+                map_on,
+                non_group_on,
+            } => {
+                probe.switches.push(switch, map_off, map_on);
+                if let Some(count) = probe.non_group_on.get_mut(switch.0) {
+                    *count = non_group_on;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Spends budget on `col` being active, rejecting the model when none is left.
+    fn spend(
+        &mut self,
+        switches: &mut margins::ProbedSwitches,
+        col: u32,
+        row: Option<problem::constraint::Id>,
+    ) -> Result<(), record::Contradiction> {
+        if switches.spend() {
+            return Ok(());
+        }
+        Err(self.ws.reject(record::Contradiction::Column {
+            column: problem::column::Id::new(col),
+            row,
+        }))
+    }
+
+    /// Uses that exactly one remaining switch is on: none refutes the model, a sole one is fixed,
+    /// and bounds common to all are applied.
+    fn settle_exactly_one(
+        &mut self,
+        group: &super::CoveringGroup,
+        probe: &GroupProbe,
+        clock: &mut clock::DetClock,
+    ) -> Result<(), record::Contradiction> {
+        let active = probe.switches.active.as_slice();
+        if active.is_empty()
+            && let Some(row) = group.source
+        {
+            return Err(self.ws.reject(record::Contradiction::DisjunctiveCover {
+                row,
+                budget_k: 1,
+                reachable_bound: 0,
+            }));
+        }
+        if let [(_, col, trig)] = *active {
+            self.fix(col, trig, group.source)?;
+        }
+        let harvested =
+            harvest_exactly_one_bounds(self.ws, &self.prober, probe, group.source, clock)?;
+        self.note_change(harvested);
+        Ok(())
+    }
+
+    /// Checks every live linear row touched by `switches` in exact `i128` `O(k log k)` (zero
+    /// row-length cutoff!); `false` when interrupted.
+    fn check_rows(
+        &mut self,
+        group: &super::CoveringGroup,
+        switches: &margins::ProbedSwitches,
+        clock: &mut clock::DetClock,
+    ) -> Result<bool, record::Contradiction> {
+        let (col_effects, candidate_rows, _) = margins_cached::build_col_switch_effects(
+            self.ws,
+            &switches.active,
+            &switches.off_maps,
+            &switches.on_maps,
+        );
+        let positions = margins::switch_positions(group.literals.len(), &switches.active);
+        let table = switches.table(group.source);
+        let indexed = margins::IndexedSwitchEffects {
+            col_effects: &col_effects,
+            surviving_pos: &positions,
+        };
+        let mut progress = false;
+        let mut finished = true;
+        for r_idx in candidate_rows {
+            if pacer::interrupted(self.cancel, clock) {
+                finished = false;
+                break;
+            }
+            let Some(row) = self.ws.form.rows.get(r_idx).filter(|row| row.live) else {
+                continue;
+            };
+            let scanned = row.terms.len().saturating_add(switches.active.len());
+            let units = pacer::scan_units(scanned);
+            clock.record(clock::CounterFamily::Propagation, units);
+            for goal in margins::row_goals(row) {
+                progress |= margins::evaluate_cover_side_indexed(
+                    self.ws,
+                    r_idx,
+                    &table,
+                    indexed,
+                    goal,
+                    &mut self.scratch,
+                )?;
+            }
+        }
+        self.note_change(progress);
+        Ok(finished)
+    }
 }
 
+/// Applies the bounds outside the group that every active switch implies when on.
 fn harvest_exactly_one_bounds(
     ws: &mut working::Working,
     prober: &prober::SwitchProber,
-    active_switches: &[(usize, u32, i64)],
-    on_maps: &[super::SortedBounds],
-    non_group_on_counts: &[usize],
+    probe: &GroupProbe,
     witness: Option<problem::constraint::Id>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
+    let active_switches = probe.switches.active.as_slice();
+    let on_maps = probe.switches.on_maps.as_slice();
+
     let Some((min_s_idx, min_non_group)) = active_switches
         .iter()
-        .filter_map(|&(s_idx, _, _)| non_group_on_counts.get(s_idx).map(|&cnt| (s_idx, cnt)))
+        .filter_map(|&(s_idx, _, _)| probe.non_group_on.get(s_idx).map(|&cnt| (s_idx, cnt)))
         .min_by_key(|&(_, cnt)| cnt)
     else {
         return Ok(false);
@@ -423,40 +423,11 @@ fn harvest_exactly_one_bounds(
         if !present_in_all {
             continue;
         }
-        if tighten_column_interval(ws, col, common_lo, common_hi, witness)? {
-            progress = true;
-        }
+        progress |= ws.try_tighten_probed(col, (common_lo, common_hi), witness)? > 0;
     }
     if ops > 0 {
-        clock.record(
-            clock::CounterFamily::Propagation,
-            u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
-        );
+        clock.record(clock::CounterFamily::Propagation, pacer::scan_units(ops));
     }
 
     Ok(progress)
-}
-
-pub(super) fn tighten_column_interval(
-    ws: &mut working::Working,
-    col: u32,
-    lo: i64,
-    hi: i64,
-    witness: Option<problem::constraint::Id>,
-) -> Result<bool, record::Contradiction> {
-    let mut updated = false;
-    for (side, val) in [(domain::Side::Lower, lo), (domain::Side::Upper, hi)] {
-        match ws.tighten_bound(col, side, val, record::Fixing::Probed, witness) {
-            working::BoundUpdate::Infeasible => {
-                return Err(ws.take_conflict(problem::column::Id::new(col), witness));
-            }
-            working::BoundUpdate::Updated => {
-                ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
-                updated = true;
-            }
-            working::BoundUpdate::Unchanged => {}
-        }
-    }
-
-    Ok(updated)
 }

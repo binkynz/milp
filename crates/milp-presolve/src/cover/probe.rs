@@ -1,9 +1,9 @@
-//! Single-switch binary probing helper shared by covering refutation and witness verification.
+//! Single-switch binary probing helper shared by covering refutations and witness verification.
 
 use milp_core::{clock, problem};
 use milp_model::kernel;
 
-use super::super as cover;
+use super as cover;
 use crate::{disjunctive, working};
 
 pub(super) struct SwitchProbeTarget {
