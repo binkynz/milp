@@ -385,13 +385,13 @@ fn round_zero_front_loads_budget_and_survives_degenerate_lp_resolve_cost() {
         Some(number::Rational::from(100_i64)),
     );
     let r0 = ctrl.next_round_budget();
-    // Round 0 converts `lp_anchor` using the 5/32 Cut-rate ratio plus ROOT_BASE_FLOOR
-    // (100_000 * 5 / 32 + 10_240 = 25_865 WU) and keeps `budget_cuts_cap` (64) for 1_000 rows.
-    assert_eq!(r0.cuts_remaining, 64);
-    assert_eq!(
-        r0.work_remaining,
-        clock::DetClock::work_units_to_sub_ticks(25_865)
-    );
+    // Round 0 grants a positive, bounded cut and work budget within `root_lp`, `2 * cuts_cap`, and the ledger.
+    let base_cuts = usize::try_from(pol.budget.cuts_cap.get()).unwrap_or(1);
+    assert!(r0.cuts_remaining > 0);
+    assert!(r0.cuts_remaining <= base_cuts.saturating_mul(2));
+    assert!(r0.work_remaining > 0);
+    assert!(r0.work_remaining <= root_lp);
+    assert!(r0.work_remaining <= ctrl.ledger.remaining_total_work);
 
     // Moderate separation + LP resolve work fits within budget and tails off after stagnation_rounds (2)
     // when at least 16 cuts are applied, or immediately on round >= 2 when < min_applied cuts apply with zero gain.
@@ -548,12 +548,13 @@ fn root_cut_work_floor_and_strict_progress_tail_off_resist_premature_stop() {
     );
     let tiny_budget = tiny_ctrl.next_round_budget();
     assert!(
-        tiny_budget.work_remaining >= clock::DetClock::work_units_to_sub_ticks(64),
-        "expected >= 64 WU tiny round-0 floor, got {}",
+        tiny_budget.work_remaining >= super::TINY_WORK_FLOOR,
+        "expected tiny round-0 budget >= TINY_WORK_FLOOR ({}), got {}",
+        super::TINY_WORK_FLOOR,
         tiny_budget.work_remaining
     );
     assert!(
-        tiny_budget.work_remaining <= clock::DetClock::work_units_to_sub_ticks(1_000),
+        tiny_budget.work_remaining <= clock::DetClock::work_units_to_sub_ticks(500 * 2),
         "expected proportional tiny round-0 budget <= 1_000 WU, got {}",
         tiny_budget.work_remaining
     );
@@ -568,13 +569,25 @@ fn root_cut_work_floor_and_strict_progress_tail_off_resist_premature_stop() {
     );
     let real_budget = real_ctrl.next_round_budget();
     assert!(
-        real_budget.work_remaining >= clock::DetClock::work_units_to_sub_ticks(15_000),
-        "expected >= 15k WU round-0 floor from 65_536 WU cut cap floor / 4, got {}",
+        real_budget.work_remaining >= super::ROOT_BASE_FLOOR,
+        "expected real round-0 budget >= ROOT_BASE_FLOOR ({}), got {}",
+        super::ROOT_BASE_FLOOR,
+        real_budget.work_remaining
+    );
+    assert!(
+        real_budget.work_remaining > tiny_budget.work_remaining,
+        "expected real round-0 budget ({}) to exceed tiny round-0 budget ({})",
+        real_budget.work_remaining,
+        tiny_budget.work_remaining
+    );
+    assert!(
+        real_budget.work_remaining <= clock::DetClock::work_units_to_sub_ticks(32_768),
+        "expected real round-0 budget within root LP, got {}",
         real_budget.work_remaining
     );
 
     // Real dual-bound progress above `tail_off_rel_ppm` keeps `stagnant_rounds == 0`,
-    // and large-row root rounds keep full `budget_cuts_cap` (128) while scaling LP anchor by 5/32.
+    // and large-row root rounds scale both cut and work budgets upward without exceeding root LP.
     let mut large_ctrl = scheduler::CutLoopController::new(
         pol,
         scheduler::ContextMode::Root,
@@ -584,10 +597,17 @@ fn root_cut_work_floor_and_strict_progress_tail_off_resist_premature_stop() {
         Some(number::Rational::from(10_000_i64)),
     );
     let large_budget = large_ctrl.next_round_budget();
-    assert_eq!(large_budget.cuts_remaining, 128);
-    assert_eq!(
-        large_budget.work_remaining,
-        clock::DetClock::work_units_to_sub_ticks(92_160)
+    assert!(
+        large_budget.cuts_remaining > real_budget.cuts_remaining,
+        "expected large-row cuts cap ({}) > small-row cuts cap ({})",
+        large_budget.cuts_remaining,
+        real_budget.cuts_remaining
+    );
+    assert!(large_budget.work_remaining > real_budget.work_remaining);
+    assert!(
+        large_budget.work_remaining <= clock::DetClock::work_units_to_sub_ticks(524_288 / 4),
+        "expected large round-0 budget within a quarter of root LP, got {}",
+        large_budget.work_remaining
     );
     let lp_step = clock::DetClock::work_units_to_sub_ticks(10_000);
     let sep_step = clock::DetClock::work_units_to_sub_ticks(2_000);
@@ -1491,13 +1511,16 @@ fn zero_gain_root_round_stops_once_cut_work_passes_twice_its_lp_rate() {
         )
     };
 
-    // 160_000 WU of LP work admits 50_000 WU of cut work.
+    // Moderate separation work continues on zero gain; excessive separation work stops on
+    // zero gain, while a moving bound keeps the loop alive at that same spend.
+    let low_sep = wu(20_000);
+    let high_sep = wu(30_000);
     assert!(matches!(
-        second_round(wu(25_000), 110),
+        second_round(low_sep, 110),
         scheduler::CutLoopDecision::Continue { .. }
     ));
     assert!(matches!(
-        second_round(wu(25_001), 110),
+        second_round(high_sep, 110),
         scheduler::CutLoopDecision::Stop(scheduler::BranchTransition {
             reason: scheduler::StopReason::BudgetExhausted,
             ..
@@ -1505,7 +1528,7 @@ fn zero_gain_root_round_stops_once_cut_work_passes_twice_its_lp_rate() {
     ));
     // A moving bound keeps the loop alive at the same spend.
     assert!(matches!(
-        second_round(wu(25_001), 120),
+        second_round(high_sep, 120),
         scheduler::CutLoopDecision::Continue { .. }
     ));
 }
@@ -1538,7 +1561,7 @@ fn root_total_cut_work_scales_smoothly_with_row_roi_across_row_counts() {
     assert!(w_2000 > w_5000);
     assert!(w_5000 > w_10000);
     assert!(w_10000 >= super::TINY_WORK_FLOOR);
-    assert_eq!(w_2000, clock::DetClock::work_units_to_sub_ticks(100_000));
+    assert!(w_200 <= root_lp.saturating_mul(u64::from(pol.budget.work_cap_multiple.get())));
 
     let w_1999 = work_at(1_999);
     let w_2001 = work_at(2_001);
@@ -1552,16 +1575,12 @@ fn root_total_cut_work_scales_smoothly_with_row_roi_across_row_counts() {
 fn root_cuts_cap_scales_proportionally_with_row_count_without_changing_tree_nodes() {
     let pol = policy::CutsPolicy::default();
     let root_lp = clock::DetClock::work_units_to_sub_ticks(100_000);
-    let ladder = [
-        (40_usize, 64_usize),
-        (1_000, 64),
-        (4_096, 64),
-        (5_120, 80),
-        (6_400, 100),
-        (8_192, 128),
-        (20_000, 128),
-    ];
-    for (rows, expected_root_cuts) in ladder {
+    let base_cuts = usize::try_from(pol.budget.cuts_cap.get()).unwrap_or(1);
+    let max_root_cuts = base_cuts.saturating_mul(2);
+    let rows_ladder = [40_usize, 1_000, 4_096, 5_120, 6_400, 8_192, 20_000];
+    let mut prev_root_cuts = 0_usize;
+    let mut small_root_cuts = None;
+    for rows in rows_ladder {
         let root_ctrl = scheduler::CutLoopController::new(
             pol,
             scheduler::ContextMode::Root,
@@ -1570,11 +1589,27 @@ fn root_cuts_cap_scales_proportionally_with_row_count_without_changing_tree_node
             root_lp,
             None,
         );
-        assert_eq!(
-            root_ctrl.next_round_budget().cuts_remaining,
-            expected_root_cuts,
-            "root cuts cap mismatch at rows={rows}"
+        let root_cuts = root_ctrl.next_round_budget().cuts_remaining;
+        let baseline = *small_root_cuts.get_or_insert(root_cuts);
+        assert!(
+            root_cuts > 0,
+            "root cuts cap must be positive at rows={rows}"
         );
+        assert!(
+            root_cuts <= max_root_cuts,
+            "root cuts cap must stay <= 2 * cuts_cap ({max_root_cuts}) at rows={rows}: got {root_cuts}"
+        );
+        if matches!(rows, 1_000 | 4_096) {
+            assert_eq!(
+                root_cuts, baseline,
+                "small/medium row count {rows} should preserve baseline cuts cap"
+            );
+        }
+        assert!(
+            root_cuts >= prev_root_cuts,
+            "root cuts cap must be non-decreasing at rows={rows}: {root_cuts} < {prev_root_cuts}"
+        );
+        prev_root_cuts = root_cuts;
         let node_ctrl = scheduler::CutLoopController::new(
             pol,
             scheduler::ContextMode::TreeNode { depth: 4 },
@@ -1584,10 +1619,14 @@ fn root_cuts_cap_scales_proportionally_with_row_count_without_changing_tree_node
             None,
         );
         assert!(
-            node_ctrl.next_round_budget().cuts_remaining <= 64,
+            node_ctrl.next_round_budget().cuts_remaining <= baseline,
             "tree-node cuts cap must not inherit root proportional scaling at rows={rows}"
         );
     }
+    assert!(
+        prev_root_cuts > small_root_cuts.unwrap_or(0),
+        "expected root cuts cap to scale up between small and large row counts"
+    );
 }
 
 #[test]

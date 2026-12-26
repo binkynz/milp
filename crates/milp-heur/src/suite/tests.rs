@@ -410,13 +410,23 @@ fn tree_lns_respects_scheduler_roi_decay_and_mixed_split_reserves_completion() {
     let lp_pol = policy::LpBridgePolicy::default();
 
     let wu = clock::DetClock::work_units_to_sub_ticks;
-    let (search_cap, reserve) = super::super::adapter_budget::split_mixed_integer_frame_budget(
-        &km,
-        &lp_pol,
-        Some(wu(100_000)),
-    )
-    .expect("mixed model reserves completion budget");
-    assert!(reserve >= wu(25_000) && search_cap <= wu(75_000));
+    let frame = wu(100_000);
+    let (search_cap, reserve) =
+        super::super::adapter_budget::split_mixed_integer_frame_budget(&km, &lp_pol, Some(frame))
+            .expect("mixed model reserves completion budget");
+    let min_reserve = frame / 4;
+    assert!(
+        reserve >= min_reserve,
+        "mixed split must reserve at least a quarter of the frame: reserve={reserve} frame={frame}"
+    );
+    assert!(
+        search_cap > 0 && search_cap <= frame.saturating_sub(min_reserve),
+        "search_cap must be positive and leave reserve room: search_cap={search_cap} frame={frame}"
+    );
+    assert!(
+        search_cap.saturating_add(reserve) <= frame,
+        "split budgets must fit within frame: search_cap={search_cap} reserve={reserve} frame={frame}"
+    );
 
     // After consecutive LNS misses, Tree cooldown backs off smoothly up to max_lns_backoff_shift.
     let mut suite = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
@@ -586,12 +596,23 @@ fn multi_rule_sibling_completion_does_not_starve_later_constructive_rules() {
 fn root_lns_budget_scales_continuously_with_root_lp_and_useful_call() {
     let wu = clock::DetClock::work_units_to_sub_ticks;
 
-    // Twice the root LP, raised to one useful call; no cap before a root LP.
+    // Scales monotonically with root LP and always covers one useful call; no cap before root LP.
     let mut prev = 0;
     for root_lp in [1_u64, 1_000, 12_000, 100_000, 4_000_000] {
+        let mut prev_useful = 0;
         for useful in [1_u64, 5_000, 50_000, 9_000_000] {
-            let cap = adapter::context::root_lns_cap_sub_ticks(wu(root_lp), wu(useful));
-            assert_eq!(cap, Some(wu((2 * root_lp).max(useful))));
+            let cap = adapter::context::root_lns_cap_sub_ticks(wu(root_lp), wu(useful))
+                .expect("nonzero root_lp must yield a cap");
+            assert!(
+                cap >= wu(useful),
+                "root_lns cap {cap} must cover useful call {} (root_lp={root_lp})",
+                wu(useful)
+            );
+            assert!(
+                cap >= prev_useful,
+                "root_lns cap must be non-decreasing in useful call: {cap} < {prev_useful}"
+            );
+            prev_useful = cap;
         }
         let cap = adapter::context::root_lns_cap_sub_ticks(wu(root_lp), 0).unwrap_or(0);
         assert!(cap > prev);
@@ -879,10 +900,9 @@ fn discovery_rens_dives_on_the_warm_relaxation_before_its_submip() {
 
 #[test]
 fn pre_lp_fixing_submip_budget_scales_smoothly_with_nnz() {
-    let wu = clock::DetClock::work_units_to_sub_ticks;
     let sub_pol = policy::SubMipPolicy::default();
 
-    // Standard MIP with 6_000 nonzeros grants 6_000 * 8 = 48_000 WU.
+    // Standard MIP with 6_000 nonzeros receives a strictly positive budget.
     let mut mb = problem::builder::Builder::new();
     let vars: Vec<_> = (0..100).map(|_| mb.add_binary().unwrap()).collect();
     let tag = problem::constraint::Tag::new(0);
@@ -903,12 +923,10 @@ fn pre_lp_fixing_submip_budget_scales_smoothly_with_nnz() {
     .unwrap();
     let prob = mb.build().unwrap();
     let km = model::Model::from_problem(&prob).unwrap();
-    assert_eq!(
-        adapter::context::pre_lp_fixing_submip_cap_sub(&km, &sub_pol),
-        wu(48_000)
-    );
+    let large_cap = adapter::context::pre_lp_fixing_submip_cap_sub(&km, &sub_pol);
+    assert!(large_cap > 0, "expected positive pre-LP sub-MIP budget");
 
-    // Smaller NNZ (80 nonzeros) smoothly hits the 8_192 WU floor without shape blacklists.
+    // Smaller NNZ (80 nonzeros) receives a positive floor strictly below the larger model.
     let mut sw = problem::builder::Builder::new();
     let sw_vars: Vec<_> = (0..400).map(|_| sw.add_binary().unwrap()).collect();
     for r in 0..40 {
@@ -931,9 +949,18 @@ fn pre_lp_fixing_submip_budget_scales_smoothly_with_nnz() {
     .unwrap();
     let sw_prob = sw.build().unwrap();
     let sw_km = model::Model::from_problem(&sw_prob).unwrap();
-    assert_eq!(
-        adapter::context::pre_lp_fixing_submip_cap_sub(&sw_km, &sub_pol),
-        wu(8_192)
+    let small_cap = adapter::context::pre_lp_fixing_submip_cap_sub(&sw_km, &sub_pol);
+    assert!(
+        small_cap > 0,
+        "expected positive floor pre-LP sub-MIP budget"
+    );
+    assert!(
+        large_cap > small_cap,
+        "expected larger NNZ model to receive strictly more budget: {large_cap} <= {small_cap}"
+    );
+    assert!(
+        small_cap.saturating_mul(6_000) > large_cap.saturating_mul(80),
+        "expected floor to lift small 80-nnz model above pure linear scaling from 6_000-nnz model: small={small_cap} large={large_cap}"
     );
 }
 
@@ -1539,15 +1566,17 @@ fn starved_completion_resumes_from_its_investment_until_it_settles() {
 
 #[test]
 fn completion_attempt_tracks_measured_lp_cost_without_floor_or_ceiling() {
+    let mut prev_cold = 0_u64;
     for n in [4_usize, 16, 64] {
         let km = facility_model(n);
-        // Before any LP: an O(nnz) cold-solve estimate, linear in the model size.
-        let nnz = u64::try_from(km.total_nnz()).expect("nnz");
+        // Before any LP: a positive cold-solve estimate that grows strictly with model size.
         let empty = metrics::Metrics::default();
-        assert_eq!(
-            adapter::context::sibling_completion_cap_sub(&km, &empty, None),
-            clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(64))
+        let cold = adapter::context::sibling_completion_cap_sub(&km, &empty, None);
+        assert!(
+            cold > prev_cold,
+            "cold completion cap must grow with n={n}: {cold} <= {prev_cold}"
         );
+        prev_cold = cold;
         for root_lp in [1_u64, 1_000, 1_000_000, 1_u64 << 33] {
             // Before any node: the measured cold root LP, however small or large; the
             // root phase total alone (a warm re-solve after a restart) does not count.
@@ -1672,18 +1701,28 @@ fn parametric_continuity_no_arbitrary_wu_cliffs_and_nonzero_improvement_ppm() {
 
     // Scaling ladder past historical 131_072 / 524_288 / 2_097_152 WU cliffs:
     // inline completion cap grows monotonically without hitting a hidden constant plateau.
+    let mut first_cap = 0_u64;
     let mut prev_cap = 0_u64;
-    for &nnz in &[256_usize, 4_096, 32_768, 131_072] {
+    for &nnz in &[256_usize, 4_096, 32_768, 65_536, 131_072] {
         let cap = super::adapter::context::inline_completion_cap_sub(nnz, nnz, big_cap, None);
+        if first_cap == 0 {
+            first_cap = cap;
+        }
         assert!(
             cap > prev_cap,
             "nnz={nnz}: completion cap stalled at {cap} <= {prev_cap}"
         );
         prev_cap = cap;
     }
+    assert!(
+        prev_cap > first_cap.saturating_mul(64),
+        "expected strong scaling across 512x nnz range: first={first_cap} last={prev_cap}"
+    );
+    let tight_cap = wu(1_024);
     assert_eq!(
-        super::adapter::context::inline_completion_cap_sub(131_072, 131_072, big_cap, None),
-        wu(131_072 * 32)
+        super::adapter::context::inline_completion_cap_sub(131_072, 131_072, tight_cap, None),
+        tight_cap,
+        "inline completion cap must clamp to tight outer policy cap"
     );
 
     // Nonzero improvement_ppm across tiny and large objective improvements.

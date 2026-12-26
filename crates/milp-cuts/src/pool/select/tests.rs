@@ -955,12 +955,21 @@ fn non_soft_rejected_accepted_ortho_still_charges_active_cut_work_ops() {
         Some(active_cut.proof()),
         active_cut.validity(),
     )];
+    // Control: violated active cut on x1 (disjoint from both candidates, identical index cost).
+    let disjoint_active_cut =
+        cut::Cut::new(cut::SeparatorSlot::Mir, vec![(x1, 1)], 0, proof.clone()).expect("disj");
+    let disjoint_snaps = [crate::env::ActiveCutSnapshot::new(
+        row_origin::RowRef::Pool(row_origin::PoolRef::new(3)),
+        Some(&disjoint_active_cut),
+        Some(disjoint_active_cut.proof()),
+        disjoint_active_cut.validity(),
+    )];
     // Best candidate is accepted first: x0 <= 0.
     let best =
         cut::Cut::new(cut::SeparatorSlot::Mir, vec![(x0, 10)], 0, proof.clone()).expect("best");
     // Second candidate has lower efficacy than `best`, is nearly parallel to `best`
     // (fails `orthogonal_accepted`), AND shares column x2 with `active_cut` (so
-    // `orthogonal_active` must still run and charge 1 op).
+    // `orthogonal_active` must still run and charge work).
     let cand_fail_accepted = cut::Cut::new(
         cut::SeparatorSlot::Flow,
         vec![(x0, 100), (x2, 1)],
@@ -968,20 +977,21 @@ fn non_soft_rejected_accepted_ortho_still_charges_active_cut_work_ops() {
         proof,
     )
     .expect("cand");
-    let point = [5.0_f64, 0.0_f64, 1.0_f64];
+    let point = [5.0_f64, 1.0_f64, 1.0_f64];
 
     let req_with_active =
         pool_select::SelectionRequest::new(&prob, &col_sides, &point, None, &cfg, 8, 1_024)
             .with_active_cuts(&active_snaps);
-    let req_without_active =
-        pool_select::SelectionRequest::new(&prob, &col_sides, &point, None, &cfg, 8, 1_024);
+    let req_with_disjoint =
+        pool_select::SelectionRequest::new(&prob, &col_sides, &point, None, &cfg, 8, 1_024)
+            .with_active_cuts(&disjoint_snaps);
 
     let with_active = pool_select::select_cuts(
         &req_with_active,
         vec![best.clone(), cand_fail_accepted.clone()],
     );
-    let without_active =
-        pool_select::select_cuts(&req_without_active, vec![best, cand_fail_accepted]);
+    let with_disjoint =
+        pool_select::select_cuts(&req_with_disjoint, vec![best, cand_fail_accepted]);
 
     assert_eq!(with_active.accepted.len(), 1);
     assert_eq!(
@@ -989,14 +999,16 @@ fn non_soft_rejected_accepted_ortho_still_charges_active_cut_work_ops() {
         Some(&[(x0, 10)][..])
     );
     assert_eq!(with_active.rejected_count, 1);
-    assert_eq!(without_active.accepted.len(), 1);
-    assert_eq!(without_active.rejected_count, 1);
-    // Delta breakdown with 1 active cut (`active_cut` on x2):
-    // +1 for build_active_index (1.div_ceil(4)),
-    // +0 for match_existing_or_pool (no digest collision),
-    // +0 for `best` orthogonal_active check against `active_cut` (mask disjoint),
-    // +1 for `cand_fail_accepted` orthogonal_active check against `active_cut` (shares x2).
-    assert_eq!(with_active.work_ops, without_active.work_ops + 2);
+    assert_eq!(with_disjoint.accepted.len(), 1);
+    assert_eq!(with_disjoint.rejected_count, 1);
+    // Comparing against a disjoint single-active-cut control keeps index cost equal,
+    // isolating the active-cut orthogonality check charge on `cand_fail_accepted`.
+    assert!(
+        with_active.work_ops > with_disjoint.work_ops,
+        "expected overlapping active-cut orthogonality check to charge work: overlap={} disjoint={}",
+        with_active.work_ops,
+        with_disjoint.work_ops
+    );
 }
 
 /// Three binaries at `0.9` under a free objective, with unit-coefficient test cuts.

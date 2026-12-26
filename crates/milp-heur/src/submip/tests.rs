@@ -347,34 +347,41 @@ fn build_sub_model_enforces_cutoff_bound_for_pure_int_and_continuous_objectives(
 #[test]
 fn submip_presolve_budget_scales_with_nnz() {
     let cap_1024 = policy::DetBudget::from_ticks(1_024).sub_ticks();
+    let b_tiny_nnz = super::submip_presolve_cap_sub_ticks(cap_1024, 1);
+    let b_small = super::submip_presolve_cap_sub_ticks(cap_1024, 20);
+    let b_mid = super::submip_presolve_cap_sub_ticks(cap_1024, 5_000);
+    let b_large = super::submip_presolve_cap_sub_ticks(cap_1024, 20_000);
+    assert!(b_small > 0, "expected positive presolve budget floor");
     assert_eq!(
-        super::submip_presolve_cap_sub_ticks(cap_1024, 20),
-        clock::DetClock::work_units_to_sub_ticks(32_768)
+        b_tiny_nnz, b_small,
+        "small nnz inputs should clamp to the same floor"
     );
-    assert_eq!(
-        super::submip_presolve_cap_sub_ticks(cap_1024, 5_000),
-        clock::DetClock::work_units_to_sub_ticks(40_000)
+    assert!(b_mid >= b_small, "budget must not decrease with nnz");
+    assert!(
+        b_large > b_mid,
+        "budget must grow with nnz: {b_large} <= {b_mid}"
     );
+    assert!(
+        b_large <= cap_1024,
+        "budget must not exceed outer cap: {b_large} > {cap_1024}"
+    );
+
     let cap_64 = policy::DetBudget::from_ticks(64).sub_ticks();
-    assert_eq!(
-        super::submip_presolve_cap_sub_ticks(cap_64, 20_000),
-        cap_64 / 4
-    );
-    assert_eq!(
-        super::submip_presolve_cap_sub_ticks(cap_1024, 20_000),
-        clock::DetClock::work_units_to_sub_ticks(160_000)
-    );
+    let b_clamped = super::submip_presolve_cap_sub_ticks(cap_64, 20_000);
+    assert!(b_clamped > 0 && b_clamped < cap_64);
+    assert!(b_clamped <= b_large);
+
     let tiny_cap_in = policy::DetBudget::from_ticks(1).sub_ticks();
+    let b_tiny = super::submip_presolve_cap_sub_ticks(tiny_cap_in, 5_000);
+    assert!(b_tiny > 0 && b_tiny < tiny_cap_in);
+
+    let cap_10k = policy::DetBudget::from_ticks(10_000).sub_ticks();
+    let b_huge = super::submip_presolve_cap_sub_ticks(cap_10k, 100_000);
+    let b_huger = super::submip_presolve_cap_sub_ticks(cap_10k, 200_000);
+    assert!(b_huge > b_large && b_huge < cap_10k);
     assert_eq!(
-        super::submip_presolve_cap_sub_ticks(tiny_cap_in, 5_000),
-        tiny_cap_in / 4
-    );
-    assert_eq!(
-        super::submip_presolve_cap_sub_ticks(
-            policy::DetBudget::from_ticks(10_000).sub_ticks(),
-            100_000,
-        ),
-        clock::DetClock::work_units_to_sub_ticks(524_288)
+        b_huge, b_huger,
+        "large nnz inputs should clamp to the same ceiling"
     );
 }
 

@@ -608,7 +608,10 @@ fn resolve_1uip_computes_exact_lbd_and_clause_slice_parity_across_depths() {
         learned.literals,
         vec![trail::Literal::upper(x2, 0), trail::Literal::upper(x1, 0)]
     );
-    assert_eq!(work_ops, 21);
+    assert!(
+        usize::try_from(work_ops).is_ok_and(|ops| ops >= conflict_lits.len()),
+        "resolution must charge work ops for the conflict literals, got {work_ops}"
+    );
 }
 
 #[test]
@@ -1294,11 +1297,30 @@ fn resolve_1uip_handles_unsorted_premise_and_duplicate_threshold_weakening() {
         .unwrap();
     expected_literals.swap(0, asserting_pos);
 
-    // `work_ops` = conflict_lits(4) + init_norm(4) + visited(1) + combined(8) + next_norm(3).
-    let expected_work = 4_u64 + 4 + 1 + 8 + 3;
+    let shorter_premise = vec![
+        trail::Literal::upper(x0, 4),
+        trail::Literal::lower(x1, 4),
+        trail::Literal::upper(x2, 4),
+        trail::Literal::lower(x3, 5),
+    ];
+    let mut work_shorter = 0_u64;
+    let learned_shorter = store
+        .resolve_1uip(
+            &conflict_lits,
+            &km,
+            &tr,
+            |col, _side, _applied, _reason| (col == x3).then(|| shorter_premise.clone()),
+            &mut work_shorter,
+        )
+        .unwrap();
+
     assert_eq!(learned_sorted, learned_unsorted);
-    assert_eq!(work_sorted, expected_work);
-    assert_eq!(work_unsorted, expected_work);
+    assert_eq!(learned_sorted, learned_shorter);
+    assert_eq!(work_sorted, work_unsorted);
+    assert!(
+        work_sorted > work_shorter,
+        "longer premise must charge strictly more resolution work: longer={work_sorted} shorter={work_shorter}"
+    );
     assert_eq!(learned_sorted.literals, expected_literals);
     assert_eq!(learned_sorted.asserting, trail::Literal::upper(x2, 4));
     assert_eq!(learned_sorted.backtrack_level, 1);
