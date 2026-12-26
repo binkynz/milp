@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 
+#[cfg(feature = "bigint")]
 use crate::problem::column::{self, Side};
 use crate::{clock, util};
 
@@ -371,6 +372,7 @@ fn lock_unpoisoned_recovers_the_value_left_by_a_panicking_holder() {
     assert_eq!(*util::lock_unpoisoned(&mutex), 3);
 }
 
+#[cfg(feature = "bigint")]
 #[test]
 fn checked_max_activity_needs_the_active_bound_and_the_i64_domain() {
     let integer =

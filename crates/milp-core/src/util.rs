@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::{io, iter};
 
+#[cfg(feature = "bigint")]
 use crate::problem::column;
 use crate::{clock, domain};
 
@@ -110,6 +111,7 @@ pub const fn ceil_div_i128(a: i128, b: i128) -> Option<i128> {
 
 /// Returns the largest value of `terms` over the bounds of `columns`, or `None` when a needed bound
 /// is missing or the activity leaves [`domain::Bounds`] range.
+#[cfg(feature = "bigint")]
 #[must_use]
 pub fn checked_max_activity(
     columns: &[column::Column],
