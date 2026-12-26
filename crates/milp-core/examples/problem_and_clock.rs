@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use milp_core::{check, clock, exec, problem, proof, raw, scale};
 use milp_exact::{decimal, number};
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn clock_epoch_example() -> Result<(), Box<dyn Error>> {
     // 1. Worker-local DetClock with nested QuantizedCap frame and RAII DummyClockGuard isolation.
     let weights = clock::FamilyWeights::default();
     let pool = exec::ThreadPool::new(
@@ -54,7 +54,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             None
         ),
     );
+    Ok(())
+}
 
+fn canonical_problem_example() -> Result<(), Box<dyn Error>> {
     // 2. Build an immutable Problem with linear, indicator, and cardinality constraints.
     let mut builder = problem::builder::Builder::new();
     let s = builder.add_binary()?;
@@ -99,7 +102,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     let proved_lb = dual.verify(&prob)?;
     println!("Verified Farkas dual lower bound: {proved_lb}");
+    Ok(())
+}
 
+fn raw_scaling_example() -> Result<(), Box<dyn Error>> {
     // 3. Exact decimal RawModel -> ExactScaler round-trip check.
     let cols = vec![
         raw::RawColumn::new(
@@ -139,6 +145,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(format!("round-trip mismatch: {candidate:?} != {roundtrip:?}").into());
     }
     println!("Verified RawModel objective values: {raw_vals:?}");
+    Ok(())
+}
 
+fn main() -> Result<(), Box<dyn Error>> {
+    clock_epoch_example()?;
+    canonical_problem_example()?;
+    raw_scaling_example()?;
     Ok(())
 }

@@ -62,9 +62,10 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
-# Lint every target with warnings denied
+# Lint every target with warnings denied, and deny >100-line prod/bin/example functions
 clippy:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo clippy --workspace --lib --bins --examples --all-features -- -D clippy::too_many_lines
 
 # Build rustdoc with warnings denied
 doc:

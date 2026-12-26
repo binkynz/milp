@@ -20,7 +20,7 @@ fn core_rat(numer: i128, denom: i128) -> Result<number::Rational, Box<dyn Error>
     Ok(number::Rational::new(numer, denom)?)
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn manual_vipr_example() -> Result<(), Box<dyn Error>> {
     // 1. Manual VIPR 1.0 construction: min x s.t. x >= 0, 2x >= 1, x in Z => x* = 1.
     let problem = vipr::writer::Problem::new(
         vec![String::from("x")],
@@ -69,7 +69,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(format!("manual VIPR verification failed: {verdict:?}").into());
     }
     println!("Manual VIPR 1.0 certificate accepted (sha256={digest})");
+    Ok(())
+}
 
+fn exported_proof_example() -> Result<(), Box<dyn Error>> {
     // 2. Direct export from milp_core::problem::Problem + ProofDag.
     let mut b = builder::Builder::new();
     let x = b.add_integer(0, 10)?;
@@ -130,6 +133,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let exported_digest = vipr::hex_digest(&vipr::sha256(exported_text.as_bytes()));
     println!("Exported ProofDag VIPR 1.0 certificate accepted (sha256={exported_digest})");
     print!("{exported_text}");
+    Ok(())
+}
 
+fn main() -> Result<(), Box<dyn Error>> {
+    manual_vipr_example()?;
+    exported_proof_example()?;
     Ok(())
 }
