@@ -10,6 +10,7 @@ use milp_core::{check, clock, invariant};
 use milp_exact::number;
 use milp_model::lp_bridge::{completion, verify};
 use milp_model::policy;
+use milp_presolve::postsolve;
 
 use crate::branch::{self, candidate_lazy, state};
 
@@ -155,165 +156,39 @@ impl CandidateEvaluator {
         let prob = &req.ctx.problems.problem;
         let orig_prob = &req.ctx.problems.original_problem;
         let km = &req.ctx.problems.kernel_model;
-        let mut completion_used = false;
-
-        let (red_point, red_rationals, orig_rationals) = match cand {
-            CandidatePoint::ReducedIntegral(pt) => {
-                if pt.values().len() != prob.columns().len() {
-                    return Ok(rejected(
-                        RejectionReason::PostsolveFailed,
-                        Vec::new(),
-                        false,
-                        0,
-                    ));
-                }
-                let has_continuous = prob
-                    .columns()
-                    .iter()
-                    .any(|(_, c)| c.integrality() == column::Integrality::Continuous);
-
-                let rationals = if has_continuous {
-                    completion_used = true;
-                    let fixed: Vec<(column::Id, i64)> = prob
-                        .columns()
-                        .iter()
-                        .filter(|(_, c)| c.integrality() == column::Integrality::Integer)
-                        .filter_map(|(id, _)| pt.value(id).map(|v| (id, v)))
-                        .collect();
-                    let comp_req = completion::CompletionRequest::new(km, &fixed, req.lp_policy)
-                        .with_objective(req.ctx.objective.active_slot);
-                    let budget = completion::CompletionBudget {
-                        work_cap: req.lp_policy.node_work_cap.as_cap(),
-                        pivot_cap: req.lp_policy.max_node_pivots.get(),
-                    };
-                    match completion::try_solve_exact_completion_resumable(
-                        &comp_req, budget, None, cancel, clock,
-                    )?
-                    .status
-                    {
-                        completion::CompletionStatus::OptimalExact { values } => values,
-                        other => {
-                            return Ok(rejected(
-                                RejectionReason::Completion(other),
-                                Vec::new(),
-                                true,
-                                0,
-                            ));
-                        }
-                    }
-                } else {
-                    pt.values()
-                        .iter()
-                        .map(|&v| number::Rational::from(i128::from(v)))
-                        .collect()
-                };
-
-                if let Err(err) = verify::verify_exact_rational_candidate(km, &rationals, clock) {
-                    return Ok(rejected(
-                        RejectionReason::VerificationFailed(err),
-                        Vec::new(),
-                        completion_used,
-                        0,
-                    ));
-                }
-
-                let Ok(orig_rats) = req.ctx.problems.postsolve.uncrush_rational(&rationals) else {
-                    return Ok(rejected(
-                        RejectionReason::PostsolveFailed,
-                        Vec::new(),
-                        completion_used,
-                        0,
-                    ));
-                };
-
-                (Some(pt), Some(rationals), orig_rats)
-            }
-            CandidatePoint::ReducedRational(rationals) => {
-                if rationals.len() != prob.columns().len() {
-                    return Ok(rejected(
-                        RejectionReason::PostsolveFailed,
-                        Vec::new(),
-                        false,
-                        0,
-                    ));
-                }
-                if let Err(err) = verify::verify_exact_rational_candidate(km, &rationals, clock) {
-                    return Ok(rejected(
-                        RejectionReason::VerificationFailed(err),
-                        Vec::new(),
-                        false,
-                        0,
-                    ));
-                }
-                let Some(red_pt) = rationals_to_point(prob, &rationals) else {
-                    return Ok(rejected(
-                        RejectionReason::PostsolveFailed,
-                        Vec::new(),
-                        false,
-                        0,
-                    ));
-                };
-                let Ok(orig_rats) = req.ctx.problems.postsolve.uncrush_rational(&rationals) else {
-                    return Ok(rejected(
-                        RejectionReason::PostsolveFailed,
-                        Vec::new(),
-                        false,
-                        0,
-                    ));
-                };
-
-                (Some(red_pt), Some(rationals), orig_rats)
-            }
-            CandidatePoint::OriginalRational(orig_rats) => (None, None, orig_rats),
+        let lifted = match cand {
+            CandidatePoint::ReducedIntegral(pt) => lift_integral(&req, pt, cancel, clock),
+            CandidatePoint::ReducedRational(rationals) => lift_rational(&req, rationals, clock),
+            CandidatePoint::OriginalRational(original) => Ok(LiftedCandidate {
+                point: None,
+                rationals: None,
+                original,
+                completion_used: false,
+            }),
         };
+        let lifted = match lifted {
+            Ok(lifted) => lifted,
+            Err(LiftFailure::Rejected {
+                reason,
+                completion_used,
+            }) => return Ok(rejected(reason, Vec::new(), completion_used, 0)),
+            Err(LiftFailure::Fault(err)) => return Err(err),
+        };
+        let completion_used = lifted.completion_used;
         clock.record_scan(
-            orig_rationals
+            lifted
+                .original
                 .len()
                 .saturating_add(km.num_cols())
                 .saturating_add(km.total_nnz())
                 .max(1),
         );
 
-        let orig_levels =
-            match check::check_problem(orig_prob, &orig_rationals, check::CheckMode::Integral) {
-                Ok(lvls) => lvls,
-                Err(violation) => {
-                    return Ok(rejected(
-                        RejectionReason::ProblemViolation(violation.to_string()),
-                        Vec::new(),
-                        completion_used,
-                        0,
-                    ));
-                }
+        let (orig_levels, orig_point) =
+            match check_original(orig_prob, &lifted.original, req.held_limits) {
+                Ok(checked) => checked,
+                Err(reason) => return Ok(rejected(reason, Vec::new(), completion_used, 0)),
             };
-
-        for (lvl_idx, held_max) in req.held_limits.iter().enumerate() {
-            let Some(val) = orig_levels.get(lvl_idx) else {
-                return Ok(rejected(
-                    RejectionReason::HeldLevelViolated { level: lvl_idx },
-                    Vec::new(),
-                    completion_used,
-                    0,
-                ));
-            };
-            if val > held_max {
-                return Ok(rejected(
-                    RejectionReason::HeldLevelViolated { level: lvl_idx },
-                    Vec::new(),
-                    completion_used,
-                    0,
-                ));
-            }
-        }
-
-        let Some(orig_point) = rationals_to_point(orig_prob, &orig_rationals) else {
-            return Ok(rejected(
-                RejectionReason::PostsolveFailed,
-                Vec::new(),
-                completion_used,
-                0,
-            ));
-        };
 
         // Check registered integral lazy constraints; their reported work is charged to `clock`.
         let lazy_verdict =
@@ -332,36 +207,16 @@ impl CandidateEvaluator {
             .get(req.ctx.objective.active_slot)
             .cloned()
             .unwrap_or_else(number::Rational::zero);
-        let active_red_val = red_rationals
+        let active_value = lifted
+            .rationals
             .as_deref()
             .and_then(|rv| compute_reduced_objective(prob, req.ctx.objective.active_slot, rv))
             .unwrap_or_else(|| active_orig_val.clone());
 
-        let cand_tie = build_exact_tie_sums(orig_prob, &orig_rationals);
-        let cand_rank = build_original_rank(&orig_levels, &cand_tie);
-        let cand_exact_rank = state::ExactRank::new(orig_levels, cand_tie);
-
-        let dominated = if let Some(inc_exact) = req.incumbent_exact_rank {
-            let ord = cand_exact_rank.cmp_rank(inc_exact);
-            match req.cutoff_rule {
-                CutoffRule::AtMost => ord == std::cmp::Ordering::Greater,
-                CutoffRule::StrictlyLess => ord != std::cmp::Ordering::Less,
-            }
-        } else if let Some(inc_rank) = req.incumbent_rank {
-            let ord = compare_exact_rank(&cand_exact_rank, inc_rank);
-            match req.cutoff_rule {
-                CutoffRule::AtMost => ord == std::cmp::Ordering::Greater,
-                CutoffRule::StrictlyLess => ord != std::cmp::Ordering::Less,
-            }
-        } else if let Some(inc_bound) = req.incumbent_bound {
-            match req.cutoff_rule {
-                CutoffRule::AtMost => &active_red_val > inc_bound,
-                CutoffRule::StrictlyLess => &active_red_val >= inc_bound,
-            }
-        } else {
-            false
-        };
-        if dominated {
+        let cand_tie = build_exact_tie_sums(orig_prob, &lifted.original);
+        let rank = build_original_rank(&orig_levels, &cand_tie);
+        let exact_rank = state::ExactRank::new(orig_levels, cand_tie);
+        if is_dominated(&req, &exact_rank, &active_value) {
             return Ok(rejected(
                 RejectionReason::Cutoff,
                 Vec::new(),
@@ -370,39 +225,21 @@ impl CandidateEvaluator {
             ));
         }
 
-        let red_pt = red_point.unwrap_or_else(|| {
-            req.ctx
-                .problems
-                .postsolve
-                .crush(&orig_point)
-                .unwrap_or_else(|_| orig_point.clone())
-        });
-        let red_vals = red_rationals.unwrap_or_else(|| {
-            if req.ctx.problems.postsolve.is_identity() {
-                orig_rationals.clone()
-            } else {
-                red_pt
-                    .values()
-                    .iter()
-                    .map(|&v| number::Rational::from(i128::from(v)))
-                    .collect()
-            }
-        });
-
-        let inc_cand = state::IncumbentCandidate {
-            point: red_pt,
-            original_point: orig_point,
-            rational_values: red_vals,
-            original_rational_values: orig_rationals,
-            active_value: active_red_val,
-            rank: cand_rank,
-            exact_rank: cand_exact_rank,
-            source: req.source,
-        };
+        let (point, rational_values, original_rational_values) =
+            lifted.into_coordinates(&req.ctx.problems.postsolve, &orig_point);
 
         Ok(CandidateCheckResult {
             incumbent: Some(state::IncumbentState {
-                candidate: inc_cand,
+                candidate: state::IncumbentCandidate {
+                    point,
+                    original_point: orig_point,
+                    rational_values,
+                    original_rational_values,
+                    active_value,
+                    rank,
+                    exact_rank,
+                    source: req.source,
+                },
                 exact_proven: true,
             }),
             lazy_rows: Vec::new(),
@@ -410,6 +247,199 @@ impl CandidateEvaluator {
             completion_used,
             lazy_spent_units: lazy_verdict.spent_units,
         })
+    }
+}
+
+/// A candidate in original coordinates, with the reduced ones it was lifted from, if any.
+struct LiftedCandidate {
+    point: Option<space::Point>,
+    rationals: Option<Vec<number::Rational>>,
+    original: Vec<number::Rational>,
+    completion_used: bool,
+}
+
+impl LiftedCandidate {
+    /// Returns the reduced point, reduced rationals, and original rationals, crushing
+    /// `orig_point` when the candidate never had reduced coordinates.
+    fn into_coordinates(
+        self,
+        postsolve: &postsolve::Postsolve,
+        orig_point: &space::Point,
+    ) -> (space::Point, Vec<number::Rational>, Vec<number::Rational>) {
+        let point = self.point.unwrap_or_else(|| {
+            postsolve
+                .crush(orig_point)
+                .unwrap_or_else(|_| orig_point.clone())
+        });
+        let rationals = self.rationals.unwrap_or_else(|| {
+            if postsolve.is_identity() {
+                self.original.clone()
+            } else {
+                integral_rationals(&point)
+            }
+        });
+
+        (point, rationals, self.original)
+    }
+}
+
+/// Why a reduced candidate has no original-space counterpart to check.
+enum LiftFailure {
+    Rejected {
+        reason: RejectionReason,
+        completion_used: bool,
+    },
+    Fault(invariant::Error),
+}
+
+fn integral_rationals(point: &space::Point) -> Vec<number::Rational> {
+    point
+        .values()
+        .iter()
+        .map(|&v| number::Rational::from(i128::from(v)))
+        .collect()
+}
+
+/// Completes the continuous columns of a reduced integral point, verifies it, and uncrushes it.
+fn lift_integral(
+    req: &EvalRequest<'_>,
+    pt: space::Point,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<LiftedCandidate, LiftFailure> {
+    let prob = &req.ctx.problems.problem;
+    let km = &req.ctx.problems.kernel_model;
+    if pt.values().len() != prob.columns().len() {
+        return Err(LiftFailure::Rejected {
+            reason: RejectionReason::PostsolveFailed,
+            completion_used: false,
+        });
+    }
+    let completion_used = prob
+        .columns()
+        .iter()
+        .any(|(_, c)| c.integrality() == column::Integrality::Continuous);
+    let reject = |reason| LiftFailure::Rejected {
+        reason,
+        completion_used,
+    };
+
+    let rationals = if completion_used {
+        let fixed: Vec<(column::Id, i64)> = prob
+            .columns()
+            .iter()
+            .filter(|(_, c)| c.integrality() == column::Integrality::Integer)
+            .filter_map(|(id, _)| pt.value(id).map(|v| (id, v)))
+            .collect();
+        let comp_req = completion::CompletionRequest::new(km, &fixed, req.lp_policy)
+            .with_objective(req.ctx.objective.active_slot);
+        let budget = completion::CompletionBudget {
+            work_cap: req.lp_policy.node_work_cap.as_cap(),
+            pivot_cap: req.lp_policy.max_node_pivots.get(),
+        };
+        match completion::try_solve_exact_completion_resumable(
+            &comp_req, budget, None, cancel, clock,
+        )
+        .map_err(LiftFailure::Fault)?
+        .status
+        {
+            completion::CompletionStatus::OptimalExact { values } => values,
+            other => return Err(reject(RejectionReason::Completion(other))),
+        }
+    } else {
+        integral_rationals(&pt)
+    };
+
+    verify::verify_exact_rational_candidate(km, &rationals, clock)
+        .map_err(|err| reject(RejectionReason::VerificationFailed(err)))?;
+    let original = req
+        .ctx
+        .problems
+        .postsolve
+        .uncrush_rational(&rationals)
+        .map_err(|_| reject(RejectionReason::PostsolveFailed))?;
+
+    Ok(LiftedCandidate {
+        point: Some(pt),
+        rationals: Some(rationals),
+        original,
+        completion_used,
+    })
+}
+
+/// Verifies and uncrushes a reduced rational vector whose continuous columns are complete.
+fn lift_rational(
+    req: &EvalRequest<'_>,
+    rationals: Vec<number::Rational>,
+    clock: &mut clock::DetClock,
+) -> Result<LiftedCandidate, LiftFailure> {
+    let prob = &req.ctx.problems.problem;
+    let reject = |reason| LiftFailure::Rejected {
+        reason,
+        completion_used: false,
+    };
+    if rationals.len() != prob.columns().len() {
+        return Err(reject(RejectionReason::PostsolveFailed));
+    }
+    verify::verify_exact_rational_candidate(&req.ctx.problems.kernel_model, &rationals, clock)
+        .map_err(|err| reject(RejectionReason::VerificationFailed(err)))?;
+    let point = rationals_to_point(prob, &rationals)
+        .ok_or_else(|| reject(RejectionReason::PostsolveFailed))?;
+    let original = req
+        .ctx
+        .problems
+        .postsolve
+        .uncrush_rational(&rationals)
+        .map_err(|_| reject(RejectionReason::PostsolveFailed))?;
+
+    Ok(LiftedCandidate {
+        point: Some(point),
+        rationals: Some(rationals),
+        original,
+        completion_used: false,
+    })
+}
+
+/// Checks the original problem and held levels exactly, returning the level values and point.
+fn check_original(
+    orig_prob: &problem::Problem,
+    orig_rationals: &[number::Rational],
+    held_limits: &[number::Rational],
+) -> Result<(Vec<number::Rational>, space::Point), RejectionReason> {
+    let orig_levels =
+        check::check_problem(orig_prob, orig_rationals, check::CheckMode::Integral)
+            .map_err(|violation| RejectionReason::ProblemViolation(violation.to_string()))?;
+    for (level, held_max) in held_limits.iter().enumerate() {
+        if orig_levels.get(level).is_none_or(|val| val > held_max) {
+            return Err(RejectionReason::HeldLevelViolated { level });
+        }
+    }
+    let orig_point =
+        rationals_to_point(orig_prob, orig_rationals).ok_or(RejectionReason::PostsolveFailed)?;
+
+    Ok((orig_levels, orig_point))
+}
+
+/// Whether the incumbent rules the candidate out under the request's cutoff rule, comparing
+/// the most exact reference available.
+fn is_dominated(
+    req: &EvalRequest<'_>,
+    exact_rank: &state::ExactRank,
+    active_value: &number::Rational,
+) -> bool {
+    let ord = if let Some(inc_exact) = req.incumbent_exact_rank {
+        exact_rank.cmp_rank(inc_exact)
+    } else if let Some(inc_rank) = req.incumbent_rank {
+        compare_exact_rank(exact_rank, inc_rank)
+    } else if let Some(inc_bound) = req.incumbent_bound {
+        active_value.cmp(inc_bound)
+    } else {
+        return false;
+    };
+
+    match req.cutoff_rule {
+        CutoffRule::AtMost => ord == std::cmp::Ordering::Greater,
+        CutoffRule::StrictlyLess => ord != std::cmp::Ordering::Less,
     }
 }
 

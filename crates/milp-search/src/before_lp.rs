@@ -155,6 +155,46 @@ pub(crate) struct PreLpPlan {
     pub(crate) race_workers: usize,
 }
 
+impl PreLpPlan {
+    /// Work reserved for the stages after `stage_idx`, counting only the floor of the walk.
+    fn reserved_after(&self, stage_idx: usize) -> u64 {
+        let walk_floor_sub_ticks = self
+            .total_cap_sub_ticks
+            .saturating_sub(early_stage_cap_sub_ticks(self.total_cap_sub_ticks));
+        self.stages
+            .get(stage_idx.saturating_add(1)..)
+            .map_or(0, |rest| {
+                rest.iter()
+                    .map(|s| match s.stage {
+                        PreLpStage::WalkRepair => s.limit_sub_ticks.min(walk_floor_sub_ticks),
+                        _ => s.limit_sub_ticks,
+                    })
+                    .fold(0_u64, u64::saturating_add)
+            })
+    }
+
+    /// Walk left for after the root LP, bounded by the unused outer cap.
+    fn deferred_walk(
+        &self,
+        outer_cap_sub_ticks: Option<u64>,
+        pipeline_spent: u64,
+    ) -> Option<DeferredWalkPlan> {
+        let remaining_slack_sub_ticks =
+            stage::outer_remaining(outer_cap_sub_ticks, pipeline_spent).unwrap_or(0);
+        if remaining_slack_sub_ticks == 0 {
+            return None;
+        }
+        self.stages
+            .iter()
+            .copied()
+            .find(|s| s.stage == PreLpStage::WalkRepair)
+            .map(|stage_plan| DeferredWalkPlan {
+                stage_plan,
+                remaining_slack_sub_ticks,
+            })
+    }
+}
+
 /// Execution mode for [`BeforeLpGate`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BeforeLpMode {
@@ -241,14 +281,13 @@ pub(crate) struct BeforeLpOutcome {
 
 impl BeforeLpOutcome {
     fn empty(
-        heur_delta: scheduler::SchedulerDelta,
-        delta: metrics::MetricsDelta,
+        accounts: job::PipelineAccounts,
         implied_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
     ) -> Self {
         Self {
             best_candidate: None,
-            heur_delta,
-            delta,
+            heur_delta: accounts.heur_delta,
+            delta: accounts.delta,
             implied_fixings,
             proved_infeasible: false,
             pre_lp_seed: None,
@@ -284,6 +323,21 @@ pub(crate) struct DeferredWalkExecRequest<'a> {
     pub(crate) ablation: &'a ablation::AblationOverrides,
     pub(crate) outer_cap_sub_ticks: Option<u64>,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
+}
+
+/// Settled root propagation of the pre-LP pipeline.
+struct RootPropagation {
+    implied_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
+    /// `None` when the propagation budget ran out before a fixpoint.
+    snapshot: Option<Arc<heur::RootPropagationSnapshot>>,
+    spent_sub_ticks: u64,
+}
+
+/// How far the stages got: a verified point, or the last partial point and why they ended.
+struct StagesOutcome {
+    incumbent: Option<search::IncumbentRecord>,
+    seed: Option<Arc<[i64]>>,
+    stopped_by_limit: bool,
 }
 
 /// Deterministic controller deciding and executing the pre-LP primal pipeline.
@@ -406,21 +460,78 @@ impl BeforeLpGate {
         mode: BeforeLpMode,
         global_clock: &mut clock::GlobalClock,
     ) -> Result<BeforeLpOutcome, search::SearchError> {
-        let mip_policy = req.mip_policy;
-        let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
-        heur_scheduler.set_ablation_overrides(req.ablation.clone());
-        let mut heur_delta = scheduler::SchedulerDelta::new();
-        let mut delta = metrics::MetricsDelta::new();
-        let km = &req.ctx.problems.kernel_model;
-        let structure = &req.ctx.problems.structure;
-        let cancel = req.cancel;
+        let mut accounts = job::PipelineAccounts::new(req.mip_policy, req.ablation);
         let GateDecision::Run(plan) = req.decision else {
-            return Ok(BeforeLpOutcome::empty(heur_delta, delta, Vec::new()));
+            return Ok(BeforeLpOutcome::empty(accounts, Vec::new()));
         };
-        if clock::CancelToken::any_cancelled(cancel) {
-            return Ok(BeforeLpOutcome::empty(heur_delta, delta, Vec::new()));
+        if clock::CancelToken::any_cancelled(req.cancel) {
+            return Ok(BeforeLpOutcome::empty(accounts, Vec::new()));
         }
 
+        let outer_cap = Some(
+            req.outer_cap_sub_ticks
+                .map_or(plan.total_cap_sub_ticks, |cap| {
+                    cap.min(plan.total_cap_sub_ticks)
+                }),
+        );
+        let Some(root) =
+            Self::propagate_root(&req, &plan, outer_cap, &mut accounts.delta, global_clock)?
+        else {
+            return Ok(BeforeLpOutcome {
+                proved_infeasible: true,
+                ..BeforeLpOutcome::empty(accounts, Vec::new())
+            });
+        };
+        if req.mip_policy.heur.enabled.is_off() {
+            return Ok(BeforeLpOutcome {
+                root_prop: root.snapshot,
+                ..BeforeLpOutcome::empty(accounts, root.implied_fixings)
+            });
+        }
+
+        accounts.spent_sub_ticks = root.spent_sub_ticks;
+        accounts.gate_clk.charge_sub_ticks(root.spent_sub_ticks);
+        let stages = Self::run_stages(
+            &req,
+            mode,
+            &plan,
+            root.snapshot.as_ref(),
+            outer_cap,
+            global_clock,
+            &mut accounts,
+        )?;
+        if stages.incumbent.is_some() {
+            return Ok(BeforeLpOutcome {
+                best_candidate: stages.incumbent,
+                root_prop: root.snapshot,
+                ..BeforeLpOutcome::empty(accounts, root.implied_fixings)
+            });
+        }
+        let deferred_walk = if mode == BeforeLpMode::EarlyOnly && !stages.stopped_by_limit {
+            plan.deferred_walk(outer_cap, accounts.spent_sub_ticks)
+        } else {
+            None
+        };
+
+        Ok(BeforeLpOutcome {
+            pre_lp_seed: stages.seed.map(|s| s.to_vec()),
+            root_prop: root.snapshot,
+            deferred_walk,
+            ..BeforeLpOutcome::empty(accounts, root.implied_fixings)
+        })
+    }
+
+    /// Propagates the root domains within the plan's budget and collects the integer bounds they
+    /// imply. Returns `None` when they prove the problem infeasible.
+    fn propagate_root(
+        req: &BeforeLpExecRequest<'_>,
+        plan: &PreLpPlan,
+        outer_cap_sub_ticks: Option<u64>,
+        delta: &mut metrics::MetricsDelta,
+        global_clock: &mut clock::GlobalClock,
+    ) -> Result<Option<RootPropagation>, search::SearchError> {
+        let mip_policy = req.mip_policy;
+        let km = &req.ctx.problems.kernel_model;
         let mut main_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
         let t0 = main_clk.spent_sub_ticks();
@@ -431,108 +542,88 @@ impl BeforeLpGate {
             prop.setup_ops()
                 .saturating_add(heur::verify::trail_setup_ops(km, None)),
         );
-        let effective_outer_cap = Some(
-            req.outer_cap_sub_ticks
-                .map_or(plan.total_cap_sub_ticks, |cap| {
-                    cap.min(plan.total_cap_sub_ticks)
-                }),
-        );
         let prop_cap = stage::clip_to_budget(
             plan.propagation_sub_ticks,
-            stage::outer_remaining(effective_outer_cap, main_clk.spent_sub_ticks()),
+            stage::outer_remaining(outer_cap_sub_ticks, main_clk.spent_sub_ticks()),
         );
-        let (prop_res, implied_fixings) = {
-            let mut frame = main_clk.push_bounded_frame_sub_ticks(
-                prop_cap,
-                search::remaining_work_sub_ticks(mip_policy, global_clock),
-            );
-            let out = prop.propagate(
-                &mut root_trail,
-                structure,
-                req.ctx.objective.active_level,
-                None,
-                frame.clock_mut(),
-            );
-            let _ = frame.finish();
-            let mut fixings = Vec::new();
-            match out {
-                propagation::PropagateOutcome::Consistent { .. }
-                | propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    let entries = root_trail.entries();
-                    main_clk.record_scan(entries.len());
-                    for entry in entries {
-                        if let Some(col_spec) = km.columns().get(entry.column.slot())
-                            && col_spec.integrality == problem::column::Integrality::Integer
-                        {
-                            fixings.push((entry.column, entry.side, entry.applied));
-                        }
-                    }
+        let mut frame = main_clk.push_bounded_frame_sub_ticks(
+            prop_cap,
+            search::remaining_work_sub_ticks(mip_policy, global_clock),
+        );
+        let out = prop.propagate(
+            &mut root_trail,
+            &req.ctx.problems.structure,
+            req.ctx.objective.active_level,
+            None,
+            frame.clock_mut(),
+        );
+        let _ = frame.finish();
+        let mut implied_fixings = Vec::new();
+        if matches!(
+            out,
+            propagation::PropagateOutcome::Consistent { .. }
+                | propagation::PropagateOutcome::BudgetExpired { .. }
+        ) {
+            let entries = root_trail.entries();
+            main_clk.record_scan(entries.len());
+            for entry in entries {
+                if let Some(col_spec) = km.columns().get(entry.column.slot())
+                    && col_spec.integrality == problem::column::Integrality::Integer
+                {
+                    implied_fixings.push((entry.column, entry.side, entry.applied));
                 }
-                propagation::PropagateOutcome::Conflict { .. } => {}
-                propagation::PropagateOutcome::Invariant(_) => {}
             }
-            delta.record_phase_elapsed(metrics::Phase::PropagationConflict, t0, &main_clk);
-            (out, fixings)
-        };
-        let mut pipeline_spent = main_clk.spent_sub_ticks();
+        }
+        delta.record_phase_elapsed(metrics::Phase::PropagationConflict, t0, &main_clk);
+        let spent_sub_ticks = main_clk.spent_sub_ticks();
         global_clock.absorb(&mut main_clk);
-        let root_prop = match prop_res {
+        let snapshot = match out {
             propagation::PropagateOutcome::Invariant(err) => {
                 return Err(search::SearchError::Invariant { detail: err });
             }
-            propagation::PropagateOutcome::Conflict { .. } => {
-                return Ok(BeforeLpOutcome {
-                    proved_infeasible: true,
-                    ..BeforeLpOutcome::empty(heur_delta, delta, Vec::new())
-                });
-            }
+            propagation::PropagateOutcome::Conflict { .. } => return Ok(None),
             propagation::PropagateOutcome::Consistent { .. } => Some(Arc::new(
                 heur::RootPropagationSnapshot::new(root_trail, prop, req.ctx.objective.active_slot),
             )),
             propagation::PropagateOutcome::BudgetExpired { .. } => None,
         };
-        if mip_policy.heur.enabled.is_off() {
-            return Ok(BeforeLpOutcome {
-                root_prop,
-                ..BeforeLpOutcome::empty(heur_delta, delta, implied_fixings)
-            });
-        }
 
-        let mut seed: Option<Arc<[i64]>> = None;
-        let mut heur_manager = heur::manager::HeurManager::from_heur_policy(&mip_policy.heur);
-        let mut gate_clk =
-            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-        gate_clk.charge_sub_ticks(pipeline_spent);
-        let walk_floor_sub_ticks = plan
-            .total_cap_sub_ticks
-            .saturating_sub(early_stage_cap_sub_ticks(plan.total_cap_sub_ticks));
-        let mut stopped_by_limit = false;
+        Ok(Some(RootPropagation {
+            implied_fixings,
+            snapshot,
+            spent_sub_ticks,
+        }))
+    }
+
+    /// Runs the planned stages in order until one verifies a point or the work runs out.
+    fn run_stages(
+        req: &BeforeLpExecRequest<'_>,
+        mode: BeforeLpMode,
+        plan: &PreLpPlan,
+        root_prop: Option<&Arc<heur::RootPropagationSnapshot>>,
+        outer_cap_sub_ticks: Option<u64>,
+        global_clock: &mut clock::GlobalClock,
+        accounts: &mut job::PipelineAccounts,
+    ) -> Result<StagesOutcome, search::SearchError> {
+        let mip_policy = req.mip_policy;
+        let mut out = StagesOutcome {
+            incumbent: None,
+            seed: None,
+            stopped_by_limit: false,
+        };
         for (stage_idx, stage_plan) in plan.stages.into_iter().enumerate() {
             if mode == BeforeLpMode::EarlyOnly && stage_plan.stage == PreLpStage::WalkRepair {
                 continue;
             }
             if let clock::CheckOutcome::Stop(_) =
-                search::check_budget(mip_policy, global_clock, cancel)
+                search::check_budget(mip_policy, global_clock, req.cancel)
             {
-                stopped_by_limit = true;
+                out.stopped_by_limit = true;
                 break;
             }
-            if stage::outer_remaining(effective_outer_cap, pipeline_spent) == Some(0) {
+            if stage::outer_remaining(outer_cap_sub_ticks, accounts.spent_sub_ticks) == Some(0) {
                 break;
             }
-            let later_reserved_sub_ticks =
-                plan.stages
-                    .get(stage_idx.saturating_add(1)..)
-                    .map_or(0, |rest| {
-                        rest.iter()
-                            .map(|s| match s.stage {
-                                PreLpStage::WalkRepair => {
-                                    s.limit_sub_ticks.min(walk_floor_sub_ticks)
-                                }
-                                _ => s.limit_sub_ticks,
-                            })
-                            .fold(0_u64, u64::saturating_add)
-                    });
             let stage_req = stage::StageRunRequest {
                 ctx: req.ctx,
                 early_scope: plan.early_scope,
@@ -540,68 +631,30 @@ impl BeforeLpGate {
                 execution: req.execution,
                 race_workers: plan.race_workers,
                 stage_plan,
-                later_reserved_sub_ticks,
-                seed: seed.clone(),
-                root_prop: root_prop.as_ref(),
-                outer_cap_sub_ticks: effective_outer_cap,
+                later_reserved_sub_ticks: plan.reserved_after(stage_idx),
+                seed: out.seed.clone(),
+                root_prop,
+                outer_cap_sub_ticks,
                 exact_held: req.exact_held,
-                cancel,
+                cancel: req.cancel,
             };
-            let stage_out = stage::run_stage(
-                stage_req,
-                global_clock,
-                (
-                    &mut heur_scheduler,
-                    &mut heur_manager,
-                    &mut gate_clk,
-                    &mut heur_delta,
-                    &mut delta,
-                    &mut pipeline_spent,
-                ),
-            )?;
+            let stage_out = stage::run_stage(stage_req, global_clock, accounts)?;
             if stage_out.seed.is_some() {
-                seed = stage_out.seed;
+                out.seed = stage_out.seed;
             }
-            if let Some(best) = stage_out.incumbent {
-                return Ok(BeforeLpOutcome {
-                    best_candidate: Some(best),
-                    root_prop,
-                    ..BeforeLpOutcome::empty(heur_delta, delta, implied_fixings)
-                });
+            if stage_out.incumbent.is_some() {
+                out.incumbent = stage_out.incumbent;
+                break;
             }
             if let clock::CheckOutcome::Stop(_) =
-                search::check_budget(mip_policy, global_clock, cancel)
+                search::check_budget(mip_policy, global_clock, req.cancel)
             {
-                stopped_by_limit = true;
+                out.stopped_by_limit = true;
                 break;
             }
         }
 
-        let deferred_walk = if mode == BeforeLpMode::EarlyOnly && !stopped_by_limit {
-            let remaining_slack =
-                stage::outer_remaining(effective_outer_cap, pipeline_spent).unwrap_or(0);
-            if remaining_slack > 0 {
-                plan.stages
-                    .iter()
-                    .copied()
-                    .find(|s| s.stage == PreLpStage::WalkRepair)
-                    .map(|walk_plan| DeferredWalkPlan {
-                        stage_plan: walk_plan,
-                        remaining_slack_sub_ticks: remaining_slack,
-                    })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        Ok(BeforeLpOutcome {
-            pre_lp_seed: seed.map(|s| s.to_vec()),
-            root_prop,
-            deferred_walk,
-            ..BeforeLpOutcome::empty(heur_delta, delta, implied_fixings)
-        })
+        Ok(out)
     }
 
     /// Executes a deferred [`PreLpStage::WalkRepair`] stage plan after the root LP has
@@ -612,25 +665,15 @@ impl BeforeLpGate {
         global_clock: &mut clock::GlobalClock,
     ) -> Result<BeforeLpOutcome, search::SearchError> {
         let mip_policy = req.mip_policy;
-        let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
-        heur_scheduler.set_ablation_overrides(req.ablation.clone());
-        let mut heur_delta = scheduler::SchedulerDelta::new();
-        let mut delta = metrics::MetricsDelta::new();
+        let mut accounts = job::PipelineAccounts::new(mip_policy, req.ablation);
         if mip_policy.heur.enabled.is_off()
             || clock::CancelToken::any_cancelled(req.cancel)
             || req.outer_cap_sub_ticks == Some(0)
             || req.deferred.remaining_slack_sub_ticks == 0
         {
-            return Ok(BeforeLpOutcome::empty(heur_delta, delta, Vec::new()));
+            return Ok(BeforeLpOutcome::empty(accounts, Vec::new()));
         }
         let budget = req.deferred.budget_sub_ticks();
-        let effective_outer_cap = Some(req.outer_cap_sub_ticks.map_or(budget, |c| c.min(budget)));
-        let stage_plan = req.deferred.stage_plan;
-        let seed_arc = req.pre_lp_seed.map(Arc::from);
-        let mut heur_manager = heur::manager::HeurManager::from_heur_policy(&mip_policy.heur);
-        let mut gate_clk =
-            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-        let mut pipeline_spent = 0_u64;
         let stage_out = stage::run_stage(
             stage::StageRunRequest {
                 ctx: req.ctx,
@@ -638,28 +681,23 @@ impl BeforeLpGate {
                 mip_policy,
                 execution: req.execution,
                 race_workers: 1,
-                stage_plan,
+                stage_plan: req.deferred.stage_plan,
                 later_reserved_sub_ticks: 0,
-                seed: seed_arc,
+                seed: req.pre_lp_seed.map(Arc::from),
                 root_prop: req.root_prop,
-                outer_cap_sub_ticks: effective_outer_cap,
+                outer_cap_sub_ticks: Some(
+                    req.outer_cap_sub_ticks.map_or(budget, |c| c.min(budget)),
+                ),
                 exact_held: req.exact_held,
                 cancel: req.cancel,
             },
             global_clock,
-            (
-                &mut heur_scheduler,
-                &mut heur_manager,
-                &mut gate_clk,
-                &mut heur_delta,
-                &mut delta,
-                &mut pipeline_spent,
-            ),
+            &mut accounts,
         )?;
         Ok(BeforeLpOutcome {
             best_candidate: stage_out.incumbent,
             pre_lp_seed: stage_out.seed.map(|s| s.to_vec()),
-            ..BeforeLpOutcome::empty(heur_delta, delta, Vec::new())
+            ..BeforeLpOutcome::empty(accounts, Vec::new())
         })
     }
 }

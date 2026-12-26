@@ -5,7 +5,6 @@ use std::sync::Arc;
 use milp_core::{clock, domain, problem};
 use milp_heur as heur;
 
-use super::budgets;
 use super::parallel;
 use crate::{self as search, before_lp};
 
@@ -83,45 +82,24 @@ pub(super) fn run_stage_before_lp(
                 clock::CheckOutcome::Continue
             )
         {
-            budgets::record_verified_incumbent(rmut.verified_incumbents, inc.clone());
-            if budgets::is_better_incumbent(rctx.ctx, &inc, rmut.best_incumbent.as_ref()) {
-                rmut.observer
-                    .on_event(&search::SearchEvent::IncumbentAccepted {
-                        level: active_level,
-                        objective: inc.point.objective.clone(),
-                        source: inc.point.source,
-                        cumulative_sub_ticks: rmut.global_clock.cumulative_sub_ticks(),
-                    });
-                search::adopt_incumbent(rmut.best_incumbent, inc);
-            }
+            rmut.accept_incumbent(rctx.ctx, inc);
         }
     }
 
     if let clock::CheckOutcome::Stop(reason) =
         search::check_budget(rctx.mip_policy, rmut.global_clock, rctx.cancel)
     {
-        let suspended = Some(Box::new(super::SuspendedRootStage {
-            point: super::types::RootResumePoint::ParRoot {
-                before_lp_fixings: blf,
-                lowered: None,
-                root_basis: None,
-                root_lb: None,
-                root_heur_spent: blf_heur_spent,
-                deferred_walk: blf_deferred_walk,
-            },
-            incumbent: rmut.best_incumbent.clone(),
-            completion: std::mem::take(rmut.resumed_completion),
-            candidate_ray: rmut.candidate_ray.clone(),
-        }));
+        let point = super::types::RootResumePoint::ParRoot {
+            before_lp_fixings: blf,
+            lowered: None,
+            root_basis: None,
+            root_lb: None,
+            root_heur_spent: blf_heur_spent,
+            deferred_walk: blf_deferred_walk,
+        };
+        let completion = std::mem::take(rmut.resumed_completion);
         return Ok(BeforeLpStageOutcome::EarlyReturn(Box::new(
-            super::RootStageOutcome::Stopped {
-                reason,
-                best_dual_bound: None,
-                incumbent: rmut.best_incumbent.clone(),
-                root_reduced_costs: None,
-                suspended,
-                candidate_ray: rmut.candidate_ray.clone(),
-            },
+            rmut.suspend(reason, None, None, point, completion),
         )));
     }
 

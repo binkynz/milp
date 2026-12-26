@@ -243,7 +243,17 @@ fn pure_linear_recession_settle(
         col_ids: &[],
     };
     let verdict = settle_mirror(&mirror, mip_policy, cancel, clock)?;
-    Ok(Some(match verdict {
+    checked_verdict(problem, active_level, held_levels, verdict).map(Some)
+}
+
+/// Maps the engine's `verdict` onto `problem`, keeping a ray only when it verifies exactly.
+fn checked_verdict(
+    problem: &problem::Problem,
+    active_level: problem::objective::LevelId,
+    held_levels: proof::HeldLevels<'_>,
+    verdict: lp_recession::RecessionVerdict,
+) -> Result<Recession, search::SearchError> {
+    Ok(match verdict {
         lp_recession::RecessionVerdict::Ray(lp_ray) => {
             let entries = lp_ray
                 .entries()
@@ -282,7 +292,7 @@ fn pure_linear_recession_settle(
             };
             Recession::Undecided { reason: mapped }
         }
-    }))
+    })
 }
 
 /// Solves the recession LP of `mirror` within the policy node budget, reporting a refused model as

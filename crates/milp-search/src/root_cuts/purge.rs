@@ -132,30 +132,39 @@ pub(super) fn handle_cutoff_outcome(
     has_frac_lazy: bool,
     safe_bound: milp_simplex::bound::Safe,
 ) -> Option<super::RootCutLoopOutcome> {
+    raise_node_lower(ctx, node, safe_bound);
+    let (incumbent, dual_bound) = closing_incumbent(node, initial_incumbent, has_frac_lazy)?;
+    Some(super::RootCutLoopOutcome::Optimal {
+        incumbent,
+        dual_bound,
+        reduced_costs: None,
+    })
+}
+
+/// Raises the exact lower bound of `node` when the safe LP bound improves on it.
+pub(super) fn raise_node_lower(
+    ctx: &state::LevelContext,
+    node: &mut store::StoredNode,
+    safe_bound: milp_simplex::bound::Safe,
+) {
     let exact_lb = ctx.objective.bound_from_safe(safe_bound.value());
     if node.bound.lower.as_ref().is_none_or(|old| exact_lb > *old) {
         node.bound.lower = Some(exact_lb);
     }
-    if !has_frac_lazy
-        && let Some(inc) = initial_incumbent
-        && node
-            .bound
-            .lower
-            .as_ref()
-            .is_some_and(|b| *b >= inc.point.objective)
-    {
-        return Some(super::RootCutLoopOutcome::Optimal {
-            incumbent: inc.clone(),
-            dual_bound: node
-                .bound
-                .lower
-                .clone()
-                .unwrap_or_else(|| inc.point.objective.clone()),
-            reduced_costs: None,
-        });
-    }
+}
 
-    None
+/// Returns the incumbent and the node bound that proves it optimal, if it does.
+pub(super) fn closing_incumbent(
+    node: &store::StoredNode,
+    initial_incumbent: Option<&search::IncumbentRecord>,
+    has_frac_lazy: bool,
+) -> Option<(search::IncumbentRecord, number::Rational)> {
+    if has_frac_lazy {
+        return None;
+    }
+    let inc = initial_incumbent?;
+    let lower = node.bound.lower.as_ref()?;
+    (*lower >= inc.point.objective).then(|| (inc.clone(), lower.clone()))
 }
 
 pub(super) fn handle_unsolved_outcome(
@@ -166,10 +175,7 @@ pub(super) fn handle_unsolved_outcome(
     global_check: clock::CheckOutcome,
 ) -> Option<super::RootCutLoopOutcome> {
     if let Some(sb) = bound {
-        let exact_lb = ctx.objective.bound_from_safe(sb.value());
-        if node.bound.lower.as_ref().is_none_or(|old| exact_lb > *old) {
-            node.bound.lower = Some(exact_lb);
-        }
+        raise_node_lower(ctx, node, sb);
     }
     if cause == milp_simplex::solve::Cause::Cancelled {
         return Some(super::RootCutLoopOutcome::Stopped {
@@ -235,19 +241,12 @@ pub(super) fn resolve_after_purge(
             },
         ));
     }
-    let t_before = det_clock.spent_sub_ticks();
-    let rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-    let req = root_lp_request(mip_policy, ctx.problems.problem.constraints().len(), None);
-    let outcome = det_clock
-        .run_with_stop(rem, clock::ZeroStop::FloorToOne, |active_clk| {
-            lp.solve(req, cancel, active_clk)
-        })
-        .value?;
-    delta.lp_solves = delta.lp_solves.saturating_add(1);
-    delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
-    let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_before);
-    delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
-    delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
+    let (outcome, lp_delta) = solve_root_lp(
+        ctx,
+        mip_policy,
+        lp,
+        (det_clock, global_clock, delta, cancel),
+    )?;
     let check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
 
     match outcome {
@@ -264,42 +263,24 @@ pub(super) fn resolve_after_purge(
             safe_bound, primal, ..
         } => {
             if let Some(sb) = safe_bound {
-                let exact_lb = ctx.objective.bound_from_safe(sb.value());
-                if node.bound.lower.as_ref().is_none_or(|old| exact_lb > *old) {
-                    node.bound.lower = Some(exact_lb);
-                }
+                raise_node_lower(ctx, node, sb);
             }
-            if eval::polish::should_polish_dual_bound(
-                mip_policy.cert.mode,
+            polish_root_lp_dual_bound(
+                ctx,
+                mip_policy,
+                lp,
                 initial_incumbent.map(|i| &i.point.objective),
-                node.bound.lower.as_ref(),
-            ) {
-                polish_root_lp_dual_bound(
-                    ctx,
-                    mip_policy,
-                    lp,
-                    initial_incumbent.map(|i| &i.point.objective),
-                    &mut node.bound.lower,
-                    (det_clock, global_clock, delta),
-                    cancel,
-                );
-            }
-            if !has_frac_lazy
-                && let Some(inc) = initial_incumbent
-                && node
-                    .bound
-                    .lower
-                    .as_ref()
-                    .is_some_and(|lb| *lb >= inc.point.objective)
+                &mut node.bound.lower,
+                (det_clock, global_clock, delta),
+                cancel,
+            );
+            if let Some((incumbent, dual_bound)) =
+                closing_incumbent(node, initial_incumbent, has_frac_lazy)
             {
                 return Ok(PurgeResolveResult::StopOrClose(
                     super::RootCutLoopOutcome::Optimal {
-                        incumbent: inc.clone(),
-                        dual_bound: node
-                            .bound
-                            .lower
-                            .clone()
-                            .unwrap_or_else(|| inc.point.objective.clone()),
+                        incumbent,
+                        dual_bound,
                         reduced_costs: lp.take_reduced_costs().map(Box::new),
                     },
                 ));
@@ -318,6 +299,38 @@ pub(super) fn resolve_after_purge(
     }
 }
 
+/// Solves the root LP within the remaining global work, charges the solve to `delta`, and returns
+/// its outcome with the work it took. Merging the clocks is left to the caller.
+pub(super) fn solve_root_lp(
+    ctx: &state::LevelContext,
+    mip_policy: &policy::MipPolicy,
+    lp: &mut session::LpSession,
+    clock_ctx: (
+        &mut clock::DetClock,
+        &clock::GlobalClock,
+        &mut metrics::MetricsDelta,
+        Option<&clock::CancelToken>,
+    ),
+) -> Result<(session::LpOutcome, u64), search::SearchError> {
+    let (det_clock, global_clock, delta, cancel) = clock_ctx;
+    let t_before = det_clock.spent_sub_ticks();
+    let rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
+    let req = root_lp_request(mip_policy, ctx.problems.problem.constraints().len(), None);
+    let outcome = det_clock
+        .run_with_stop(rem, clock::ZeroStop::FloorToOne, |active_clk| {
+            lp.solve(req, cancel, active_clk)
+        })
+        .value?;
+    delta.lp_solves = delta.lp_solves.saturating_add(1);
+    delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
+    let lp_work = det_clock.spent_sub_ticks().saturating_sub(t_before);
+    delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_work);
+    delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_work);
+
+    Ok((outcome, lp_work))
+}
+
+/// Polishes the root dual bound within the remaining global work when it can still close the gap.
 pub(crate) fn polish_root_lp_dual_bound(
     ctx: &state::LevelContext,
     mip_policy: &policy::MipPolicy,

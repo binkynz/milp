@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use milp_core::space::validity;
-use milp_core::{clock, domain, problem, space};
+use milp_core::{clock, domain, problem};
+use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::{cert_policy, cut, cut_proof, metrics, trail};
 use milp_model::lp_bridge::session;
@@ -14,9 +15,7 @@ use milp_simplex::bound;
 use super::records;
 use super::slice_policy;
 use super::tree_loop;
-use crate::branch::{close_reason, eval, pseudocost, reduced_costs, state};
-#[cfg(feature = "vipr")]
-use crate::vipr_bridge;
+use crate::branch::{eval, pseudocost, reduced_costs, state};
 use crate::{self as search, clock_merge, commit, holds, restart, root};
 
 /// Restarts the root on the committed global fixings, or resumes the restarted root stage a
@@ -27,73 +26,31 @@ pub(super) fn run_root_restart(
     env: &tree_loop::TreeResumeEnv<'_>,
     accounting: super::SearchAccounting<'_>,
 ) -> Result<slice_policy::RestartStep, search::SearchError> {
-    let cut_schedule = if env.mode == super::SolvePhaseMode::TreeQuantum {
-        root::RootCutSchedule::RunInStage3Resumable
-    } else {
-        root::RootCutSchedule::RunInStage3
-    };
     let fresh = resume.is_none();
     let formulation = slice_policy::Formulation::of(&tree.ctx_arc, &tree.root.initial_postsolve);
-    let outcome = match resume {
-        None => restart::root_restart::apply_root_restart(
-            &mut tree.coord,
-            &mut tree.ctx_arc,
-            &mut tree.barrier_runner,
-            env.mip_policy,
-            env.cancel,
-            super::SearchAccounting {
-                global_clock: accounting.global_clock,
-                global_metrics: accounting.global_metrics,
-                heur_scheduler: accounting.heur_scheduler,
-                heur_delta: accounting.heur_delta,
-                observer: accounting.observer,
-            },
-            restart::root_restart::RestartLaunch {
-                root_basis: tree.root.basis.as_ref(),
-                cut_schedule,
-            },
-        )?,
-        Some(pending) => restart::root_restart::run_restarted_root(
-            &mut tree.coord,
-            &mut tree.ctx_arc,
-            &mut tree.barrier_runner,
-            env.mip_policy,
-            env.cancel,
-            super::SearchAccounting {
-                global_clock: accounting.global_clock,
-                global_metrics: accounting.global_metrics,
-                heur_scheduler: accounting.heur_scheduler,
-                heur_delta: accounting.heur_delta,
-                observer: accounting.observer,
-            },
-            restart::RestartRootResume::Suspended {
-                pending,
-                cut_schedule,
-            },
-        )?,
-    };
-    let global_clock = &mut *accounting.global_clock;
-    let global_metrics = &mut *accounting.global_metrics;
-    let observer = &mut *accounting.observer;
+    let super::SearchAccounting {
+        global_clock,
+        global_metrics,
+        heur_scheduler,
+        heur_delta,
+        observer,
+    } = accounting;
+    let outcome = launch_root_restart(
+        tree,
+        resume,
+        env,
+        super::SearchAccounting {
+            global_clock: &mut *global_clock,
+            global_metrics: &mut *global_metrics,
+            heur_scheduler,
+            heur_delta,
+            observer: &mut *observer,
+        },
+    )?;
     let (restarted, sym_status, stopped_reason) = match outcome {
         restart::root_restart::RootRestartOutcome::Skipped
         | restart::root_restart::RootRestartOutcome::Closed => {
-            if matches!(
-                search::check_budget(env.mip_policy, global_clock, env.cancel),
-                clock::CheckOutcome::Continue
-            ) {
-                search::report_dual_bound(
-                    observer,
-                    env.active_level,
-                    tree.coord.primal_dual.best_dual_bound.as_ref(),
-                    tree.coord
-                        .primal_dual
-                        .incumbent
-                        .as_ref()
-                        .map(|i| &i.point.objective),
-                    global_clock.cumulative_sub_ticks(),
-                );
-            }
+            report_tree_bound(tree, env, global_clock, observer);
             return Ok(slice_policy::RestartStep::Continue);
         }
         restart::root_restart::RootRestartOutcome::Infeasible => {
@@ -105,22 +62,7 @@ pub(super) fn run_root_restart(
             return Ok(slice_policy::RestartStep::Unbounded);
         }
         restart::root_restart::RootRestartOutcome::Restarted(restarted) => {
-            if matches!(
-                search::check_budget(env.mip_policy, global_clock, env.cancel),
-                clock::CheckOutcome::Continue
-            ) {
-                search::report_dual_bound(
-                    observer,
-                    env.active_level,
-                    tree.coord.primal_dual.best_dual_bound.as_ref(),
-                    tree.coord
-                        .primal_dual
-                        .incumbent
-                        .as_ref()
-                        .map(|i| &i.point.objective),
-                    global_clock.cumulative_sub_ticks(),
-                );
-            }
+            report_tree_bound(tree, env, global_clock, observer);
             let sym_status = restarted.symmetry_status;
             (Some(restarted), sym_status, None)
         }
@@ -132,27 +74,106 @@ pub(super) fn run_root_restart(
             if !matches!(
                 reason,
                 clock::StopReason::WorkLimit | clock::StopReason::Cancelled
-            ) && matches!(
-                search::check_budget(env.mip_policy, global_clock, env.cancel),
-                clock::CheckOutcome::Continue
             ) {
-                search::report_dual_bound(
-                    observer,
-                    env.active_level,
-                    tree.coord.primal_dual.best_dual_bound.as_ref(),
-                    tree.coord
-                        .primal_dual
-                        .incumbent
-                        .as_ref()
-                        .map(|i| &i.point.objective),
-                    global_clock.cumulative_sub_ticks(),
-                );
+                report_tree_bound(tree, env, global_clock, observer);
             }
             tree.restart.pending_root = suspended;
             (None, symmetry_status, Some(reason))
         }
     };
 
+    let sym_checked = matches!(sym_status, restart::SymmetryDetectionStatus::Checked);
+    note_root_restart(tree, env.mip_policy, global_metrics, fresh, sym_checked);
+    let has_restarted = restarted.is_some();
+    reset_root_state(tree, restarted, formulation);
+    if has_restarted {
+        tree.symmetry.lex_cuts = super::StaticLexEmission::Pending;
+        if sym_checked && tree.ctx_arc.symmetry.is_some() {
+            emit_restart_lex_cuts(tree, env.mip_policy, global_clock, global_metrics);
+        }
+    }
+
+    Ok(stopped_reason.map_or(
+        slice_policy::RestartStep::Continue,
+        slice_policy::RestartStep::Stopped,
+    ))
+}
+
+/// Runs a fresh root restart, or resumes `resume` where its slice budget stopped it.
+fn launch_root_restart(
+    tree: &mut super::ResumableTreeState,
+    resume: Option<restart::root_restart::SuspendedRestartRoot>,
+    env: &tree_loop::TreeResumeEnv<'_>,
+    accounting: super::SearchAccounting<'_>,
+) -> Result<restart::root_restart::RootRestartOutcome, search::SearchError> {
+    let cut_schedule = if env.mode == super::SolvePhaseMode::TreeQuantum {
+        root::RootCutSchedule::RunInStage3Resumable
+    } else {
+        root::RootCutSchedule::RunInStage3
+    };
+    match resume {
+        None => restart::root_restart::apply_root_restart(
+            &mut tree.coord,
+            &mut tree.ctx_arc,
+            &mut tree.barrier_runner,
+            env.mip_policy,
+            env.cancel,
+            accounting,
+            restart::root_restart::RestartLaunch {
+                root_basis: tree.root.basis.as_ref(),
+                cut_schedule,
+            },
+        ),
+        Some(pending) => restart::root_restart::run_restarted_root(
+            &mut tree.coord,
+            &mut tree.ctx_arc,
+            &mut tree.barrier_runner,
+            env.mip_policy,
+            env.cancel,
+            accounting,
+            restart::RestartRootResume::Suspended {
+                pending,
+                cut_schedule,
+            },
+        ),
+    }
+}
+
+/// Reports the tree's dual bound unless the budget has already run out.
+fn report_tree_bound(
+    tree: &super::ResumableTreeState,
+    env: &tree_loop::TreeResumeEnv<'_>,
+    global_clock: &clock::GlobalClock,
+    observer: &mut dyn search::SearchObserver,
+) {
+    if !matches!(
+        search::check_budget(env.mip_policy, global_clock, env.cancel),
+        clock::CheckOutcome::Continue
+    ) {
+        return;
+    }
+    search::report_dual_bound(
+        observer,
+        env.active_level,
+        tree.coord.primal_dual.best_dual_bound.as_ref(),
+        tree.coord
+            .primal_dual
+            .incumbent
+            .as_ref()
+            .map(|i| &i.point.objective),
+        global_clock.cumulative_sub_ticks(),
+    );
+}
+
+/// Rebases the restart triggers and the periodic symmetry schedule on the work done so far. Only
+/// a fresh restart counts; a resumed one was counted when it launched.
+fn note_root_restart(
+    tree: &mut super::ResumableTreeState,
+    mip_policy: &policy::MipPolicy,
+    global_metrics: &metrics::Metrics,
+    fresh: bool,
+    sym_checked: bool,
+) {
     let nodes = tree
         .prior
         .metrics
@@ -163,12 +184,11 @@ pub(super) fn run_root_restart(
         .metrics
         .phase_sub_ticks(metrics::Phase::NodeLp)
         .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::NodeLp));
-    let sym_checked = matches!(sym_status, restart::SymmetryDetectionStatus::Checked);
     tree.symmetry.first_branch_done = sym_checked;
     if fresh {
         tree.restart.restarts_done = tree.restart.restarts_done.saturating_add(1);
         tree.symmetry.next_periodic_nodes = if sym_checked {
-            nodes.saturating_add(u64::from(env.mip_policy.symmetry.detection_nodes.get()))
+            nodes.saturating_add(u64::from(mip_policy.symmetry.detection_nodes.get()))
         } else {
             nodes
         };
@@ -180,6 +200,15 @@ pub(super) fn run_root_restart(
     }
     tree.coord.restart.nodes_processed_at_restart = nodes;
     tree.coord.restart.node_lp_at_restart = node_lp_now;
+}
+
+/// Replaces the tree's root-derived state with that of `restarted`, dropping what the previous
+/// formulation left when the restarted root stopped early.
+fn reset_root_state(
+    tree: &mut super::ResumableTreeState,
+    restarted: Option<Box<restart::root_restart::RestartedRoot>>,
+    formulation: slice_policy::Formulation,
+) {
     tree.root.initial_root_dual = tree.coord.primal_dual.best_dual_bound.clone();
     tree.root.basis = None;
     tree.root.deferred_polish = None;
@@ -188,7 +217,6 @@ pub(super) fn run_root_restart(
         tree.rc_handoff.root.take(),
         tree.rc_handoff.entry.take(),
     );
-    let has_restarted = restarted.is_some();
     if let Some(r) = restarted {
         tree.root.basis = r.root_basis;
         tree.rc_handoff.root = r.root_reduced_costs;
@@ -199,29 +227,26 @@ pub(super) fn run_root_restart(
     tree.barrier_runner.sync_steering(&mut tree.steering);
     tree.barrier_runner
         .sync_symmetry(tree.ctx_arc.symmetry.as_ref());
-    if has_restarted {
-        tree.symmetry.lex_cuts = super::StaticLexEmission::Pending;
-        if sym_checked && tree.ctx_arc.symmetry.is_some() {
-            let mut restart_sym_clk = clock::DetClock::new(
-                clock::WorkerId::MAIN,
-                env.mip_policy.execution.family_weights(),
-            );
-            emit_static_lex_cuts_into_coord(
-                &mut tree.coord,
-                &tree.ctx_arc,
-                env.mip_policy,
-                &mut restart_sym_clk,
-            );
-            let spent = clock_merge::merge_pending(&mut restart_sym_clk, global_clock);
-            global_metrics.record_phase(metrics::Phase::PropagationConflict, spent);
-            tree.symmetry.lex_cuts = super::StaticLexEmission::Emitted;
-        }
-    }
+}
 
-    Ok(stopped_reason.map_or(
-        slice_policy::RestartStep::Continue,
-        slice_policy::RestartStep::Stopped,
-    ))
+/// Emits the static lex cuts of the restarted formulation, charged to conflict propagation.
+fn emit_restart_lex_cuts(
+    tree: &mut super::ResumableTreeState,
+    mip_policy: &policy::MipPolicy,
+    global_clock: &mut clock::GlobalClock,
+    global_metrics: &mut metrics::Metrics,
+) {
+    let mut restart_sym_clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+    emit_static_lex_cuts_into_coord(
+        &mut tree.coord,
+        &tree.ctx_arc,
+        mip_policy,
+        &mut restart_sym_clk,
+    );
+    let spent = clock_merge::merge_pending(&mut restart_sym_clk, global_clock);
+    global_metrics.record_phase(metrics::Phase::PropagationConflict, spent);
+    tree.symmetry.lex_cuts = super::StaticLexEmission::Emitted;
 }
 
 pub(super) fn maybe_polish_deferred_root_dual_bound(
@@ -231,34 +256,9 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
     global_clock: &mut clock::GlobalClock,
     global_metrics: &mut metrics::Metrics,
 ) -> Result<(), search::SearchError> {
-    if cert_policy::CertificationPolicy::from_policy(mip_policy.cert).emit_vipr_certificate {
-        return Ok(());
-    }
-    let Some(inc_obj) = tree
-        .coord
-        .primal_dual
-        .incumbent
-        .as_ref()
-        .map(|inc| inc.point.objective.clone())
-    else {
+    let Some(inc_obj) = polishable_incumbent(tree, mip_policy) else {
         return Ok(());
     };
-    let should_run = tree
-        .coord
-        .primal_dual
-        .best_dual_bound
-        .as_ref()
-        .is_some_and(|db| {
-            tree.root.initial_root_dual.as_ref() == Some(db)
-                && eval::polish::should_polish_dual_bound(
-                    mip_policy.cert.mode,
-                    Some(&inc_obj),
-                    Some(db),
-                )
-        });
-    if !should_run {
-        return Ok(());
-    }
     let Some(rem) = search::remaining_work_sub_ticks(mip_policy, global_clock)
         .map_or(Some(u64::MAX / 2), |r| (r > 0).then_some(r))
     else {
@@ -272,36 +272,7 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
     let mut frame = main_clk.push_stop_frame_sub_ticks(rem);
 
-    let mut lp = session::LpSession::from_lowered(rp.lowered, mip_policy.lp_bridge);
-    let mut ready = search::SearchError::recoverable(
-        lp.activate_objective(tree.ctx_arc.objective.active_slot),
-    )?
-    .is_some();
-    for &(col, side, val) in &rp.deltas {
-        ready = ready
-            && matches!(
-                search::SearchError::recoverable(lp.tighten_column(col, side, val))?,
-                Some(bound::Tightened::Applied | bound::Tightened::Unchanged)
-            );
-    }
-    if ready {
-        if !rp.cuts.is_empty() {
-            let batch_rows: Vec<(&[(problem::column::Id, i64)], domain::Range)> = rp
-                .cuts
-                .iter()
-                .map(|(_, c)| (c.terms(), domain::Range::AtMost(c.upper())))
-                .collect();
-            if let Some(appended) =
-                search::SearchError::recoverable(lp.append_global_integer_rows(&batch_rows))?
-            {
-                for (maybe_id, (sref, _)) in appended.into_iter().zip(rp.cuts.iter()) {
-                    if let Some(row_id) = maybe_id {
-                        lp.set_dynamic_cut_ref(row_id, *sref);
-                    }
-                }
-            }
-        }
-        let _ = search::load_basis_or_cold(&mut lp, &rp.basis)?;
+    if let Some(mut lp) = rebuild_root_lp(rp, tree.ctx_arc.objective.active_slot, mip_policy)? {
         let req = session::LpRequest::from_policy(&mip_policy.lp_bridge)
             .with_capture_primal(policy::Switch::Off);
         let polished = lp.solve(req, cancel, frame.clock_mut());
@@ -343,6 +314,62 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
     Ok(())
 }
 
+/// Incumbent objective worth polishing the root bound against: the tree still rests on the root's
+/// own bound, and exact polishing could close the gap to the incumbent.
+fn polishable_incumbent(
+    tree: &super::ResumableTreeState,
+    mip_policy: &policy::MipPolicy,
+) -> Option<number::Rational> {
+    if cert_policy::CertificationPolicy::from_policy(mip_policy.cert).emit_vipr_certificate {
+        return None;
+    }
+    let inc_obj = &tree.coord.primal_dual.incumbent.as_ref()?.point.objective;
+    let bound = tree.coord.primal_dual.best_dual_bound.as_ref()?;
+    let should_run = tree.root.initial_root_dual.as_ref() == Some(bound)
+        && eval::polish::should_polish_dual_bound(mip_policy.cert.mode, Some(inc_obj), Some(bound));
+    should_run.then(|| inc_obj.clone())
+}
+
+/// Rebuilds the final root LP with its deltas, cuts, and basis, or `None` when a recoverable
+/// numerical failure leaves a delta unapplied.
+fn rebuild_root_lp(
+    polish: super::DeferredRootPolish,
+    active_slot: usize,
+    mip_policy: &policy::MipPolicy,
+) -> Result<Option<session::LpSession>, search::SearchError> {
+    let mut lp = session::LpSession::from_lowered(polish.lowered, mip_policy.lp_bridge);
+    let mut ready = search::SearchError::recoverable(lp.activate_objective(active_slot))?.is_some();
+    for &(col, side, val) in &polish.deltas {
+        ready = ready
+            && matches!(
+                search::SearchError::recoverable(lp.tighten_column(col, side, val))?,
+                Some(bound::Tightened::Applied | bound::Tightened::Unchanged)
+            );
+    }
+    if !ready {
+        return Ok(None);
+    }
+    if !polish.cuts.is_empty() {
+        let batch_rows: Vec<(&[(problem::column::Id, i64)], domain::Range)> = polish
+            .cuts
+            .iter()
+            .map(|(_, c)| (c.terms(), domain::Range::AtMost(c.upper())))
+            .collect();
+        if let Some(appended) =
+            search::SearchError::recoverable(lp.append_global_integer_rows(&batch_rows))?
+        {
+            for (maybe_id, (sref, _)) in appended.into_iter().zip(polish.cuts.iter()) {
+                if let Some(row_id) = maybe_id {
+                    lp.set_dynamic_cut_ref(row_id, *sref);
+                }
+            }
+        }
+    }
+    let _ = search::load_basis_or_cold(&mut lp, &polish.basis)?;
+
+    Ok(Some(lp))
+}
+
 pub(super) struct RootStopPayload<'a> {
     pub(super) active_level: problem::objective::LevelId,
     pub(super) outcome: records::RootStopOutcomeState,
@@ -358,150 +385,81 @@ pub(super) struct RootStopAccounting {
 }
 
 pub(super) fn finalize_root_stop_result(
-    mut payload: RootStopPayload<'_>,
+    payload: RootStopPayload<'_>,
     ctx_arc: Arc<state::LevelContext>,
     clone_state: holds::LexWorkingClone,
     fixings_table: &reduced_costs::GlobalFixingTable,
-    #[cfg(feature = "vipr")] mut accounting: RootStopAccounting,
-    #[cfg(not(feature = "vipr"))] accounting: RootStopAccounting,
+    mut accounting: RootStopAccounting,
 ) -> Result<super::ControlledSliceResult, search::SearchError> {
-    let root_lazy_frac = ctx_arc
-        .problems
-        .original_problem
-        .families()
-        .iter()
-        .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
-    let gap_closed = !root_lazy_frac
-        && match (&payload.outcome.best_dual_bound, &payload.outcome.final_inc) {
-            (Some(lb), Some(inc)) => *lb >= inc.point.objective,
-            _ => false,
-        };
+    let active_level = payload.active_level;
+    let outcome = payload.outcome;
+    let gap_closed = records::gap_closed(
+        &ctx_arc.problems.original_problem,
+        outcome.best_dual_bound.as_ref(),
+        outcome.final_inc.as_ref(),
+    );
     let status = if gap_closed {
         search::SolveStatus::Optimal
-    } else if payload.outcome.final_inc.is_none()
-        && payload.outcome.infeasible_or_unbounded_ray.is_some()
-    {
+    } else if outcome.final_inc.is_none() && outcome.infeasible_or_unbounded_ray.is_some() {
         search::SolveStatus::InfeasibleOrUnbounded
     } else {
-        commit::strict_anytime_stop_status(
-            payload.outcome.final_inc.as_ref(),
-            payload.outcome.reason,
-        )
+        commit::strict_anytime_stop_status(outcome.final_inc.as_ref(), outcome.reason)
     };
-    let opt_w = if gap_closed && let Some(ref inc) = payload.outcome.final_inc {
-        commit::verify::build_opt_witness(
-            &ctx_arc.problems.original_problem,
-            inc,
-            payload.active_level,
-        )
+    let optimality = if gap_closed && let Some(ref inc) = outcome.final_inc {
+        commit::verify::build_opt_witness(&ctx_arc.problems.original_problem, inc, active_level)
     } else {
         None
     };
-    let inc_obj = payload
-        .outcome
+    let inc_obj = outcome
         .final_inc
         .as_ref()
         .map(|i| i.point.objective.clone());
     let final_dual = if gap_closed {
-        inc_obj.clone().or(payload.outcome.best_dual_bound)
+        inc_obj.clone().or(outcome.best_dual_bound)
     } else {
-        payload.outcome.best_dual_bound
+        outcome.best_dual_bound
     };
-    #[cfg(feature = "vipr")]
-    let (vipr_proof, vipr_status) = if gap_closed {
-        vipr_bridge::emit_root_vipr_opt(
-            payload.cert.vipr_recorder,
-            payload.cert.prob,
-            payload.active_level,
-            payload.cert.mip_policy,
-            payload.outcome.final_inc.as_ref(),
+    let cert = if gap_closed {
+        payload.cert.emit(
+            active_level,
+            outcome.final_inc.as_ref(),
             &mut accounting.global_clock,
         )?
     } else {
-        (
-            None,
-            if payload.cert.cert_pol.emit_vipr_certificate {
-                crate::ViprStatus::NotProven
-            } else {
-                crate::ViprStatus::NotRequested
-            },
-        )
+        records::LevelCertResult::unproven(payload.cert.cert_pol)
     };
-    #[cfg(not(feature = "vipr"))]
-    let vipr_status = if payload.cert.cert_pol.emit_vipr_certificate {
-        crate::ViprStatus::NotProven
+    let mut carryover =
+        payload
+            .carryover
+            .into_level_carryover(ctx_arc, clone_state, fixings_table, active_level);
+    if gap_closed {
+        carryover.root_reduced_costs = outcome.root_reduced_costs;
     } else {
-        crate::ViprStatus::NotRequested
-    };
-    let keep_reduced = slice_policy::retain_tables(
-        payload.carryover.table_retention,
-        &ctx_arc,
-        &payload.carryover.carried_orig_fixings,
-    );
-    let surviving = records::select_surviving_tables(
-        keep_reduced,
-        clone_state,
-        fixings_table,
-        payload.active_level,
-    );
-    let cached_reduced = Some(super::CachedReducedState {
-        ctx: ctx_arc,
-        pseudocost_table: keep_reduced
-            .then_some(payload.carryover.carried_pseudocost_table)
-            .flatten(),
-        orig_fixings: if keep_reduced {
-            payload.carryover.carried_orig_fixings
-        } else {
-            Vec::new()
-        },
-    });
-
-    let resumable = payload.resumable.take();
+        carryover.root_postsolve = None;
+    }
 
     Ok(super::ControlledSliceResult {
         result: super::SingleLevelResult {
-            outcome: search::LevelOutcome {
-                level: payload.active_level,
+            outcome: records::unheld_outcome(
+                active_level,
                 status,
-                best_dual_bound: final_dual,
-                best_incumbent: inc_obj,
-                hold_state: search::HoldState::None,
-                nodes_explored: accounting.global_metrics.nodes_processed().max(1),
-                work_spent_sub_ticks: accounting.global_clock.level_sub_ticks(),
-                incumbent_trail: search::IncumbentTrail::default(),
-            },
-            incumbent: payload.outcome.final_inc,
-            ray: payload.outcome.infeasible_or_unbounded_ray,
-            optimality: opt_w,
-            carryover: records::LevelCarryover {
-                final_basis: surviving.final_basis,
-                surviving_cuts: surviving.surviving_cuts,
-                carried_below: surviving.carried_below,
-                surviving_clauses: surviving.surviving_clauses,
-                surviving_fixings: surviving.surviving_fixings,
-                surviving_pseudocosts: surviving.surviving_pseudocosts,
-                root_postsolve: gap_closed.then_some(payload.carryover.initial_postsolve),
-                root_reduced_costs: if gap_closed {
-                    payload.outcome.root_reduced_costs
-                } else {
-                    None
-                },
-                cached_reduced,
-            },
+                final_dual,
+                inc_obj,
+                accounting.global_metrics.nodes_processed().max(1),
+                &accounting.global_clock,
+            ),
+            incumbent: outcome.final_inc,
+            ray: outcome.infeasible_or_unbounded_ray,
+            optimality,
+            carryover,
             heur_delta: accounting.heur_delta,
-            telemetry: records::LevelTelemetry {
-                metrics: accounting.global_metrics,
-                closes: close_reason::CloseCounts::default(),
-                cumulative_sub_ticks: accounting.global_clock.cumulative_sub_ticks(),
-                cumulative_stats: accounting.global_clock.cumulative_stats(),
-            },
-            cert: records::LevelCertResult {
-                vipr_status,
-                #[cfg(feature = "vipr")]
-                vipr_proof,
-            },
+            telemetry: records::LevelTelemetry::without_closes(
+                accounting.global_metrics,
+                &accounting.global_clock,
+            ),
+            cert,
         },
-        resumable,
+        resumable: payload.resumable,
     })
 }
 

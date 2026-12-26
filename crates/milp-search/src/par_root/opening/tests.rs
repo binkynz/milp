@@ -10,7 +10,6 @@ use milp_model::lp_bridge::{direct, session};
 use milp_model::{ablation, policy};
 use milp_presolve::record as presolve_record;
 
-use super::lp_presolve;
 use crate::branch::{reduced_costs, state};
 use crate::{self as search, restart};
 
@@ -129,7 +128,7 @@ fn an_lp_presolve_is_spent_only_after_a_linear_pass_that_left_few_singletons() {
             ] {
                 let mut clk =
                     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-                let spent = lp_presolve::is_spent(&context(&prob, linear), &mut clk);
+                let spent = super::lp_presolve_is_spent(&context(&prob, linear), &mut clk);
                 assert_eq!(
                     spent,
                     linear == state::LinearPresolve::Complete && left_few,

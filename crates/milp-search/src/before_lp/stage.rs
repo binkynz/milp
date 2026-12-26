@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use milp_core::{clock, exec};
 use milp_exact::number;
-use milp_heur::{self as heur, adapter, scheduler, suite};
+use milp_heur::{self as heur, adapter, suite};
 use milp_model::kernel::{metrics, regime};
 use milp_model::{ablation, policy};
 
@@ -42,6 +42,7 @@ pub(super) struct StageRunRequest<'a> {
     pub(super) cancel: Option<&'a clock::CancelToken>,
 }
 
+#[derive(Default)]
 pub(super) struct StageRunOutput {
     pub(super) incumbent: Option<search::IncumbentRecord>,
     pub(super) seed: Option<Arc<[i64]>>,
@@ -60,178 +61,215 @@ pub(super) fn race_executor(
     Ok(execution.sub_executor(workers))
 }
 
+/// Budgets every job of one stage from the stage plan.
+///
+/// Every job's budget frame is fixed at stage start from the stage plan and the stage's
+/// allocation of the remaining outer pipeline cap, so sequential execution never under-sizes
+/// early stages against late fallback limits while `total_cap_sub_ticks` strictly bounds total
+/// pipeline spend. Neither input depends on the global work limit: that limit only enters as a
+/// stop frame (invisible to every planning decision inside the job) and as the check after each
+/// job, so what a job does before the limit is identical under any larger limit.
+struct JobPlanner {
+    stage_plan: super::PreLpStagePlan,
+    /// LP completion work a job may add for its integer points, `None` without continuous columns.
+    sibling_cap: Option<u64>,
+    /// The stage's part of the remaining outer cap.
+    outer_share: Option<u64>,
+    ablation: ablation::AblationOverrides,
+}
+
+impl JobPlanner {
+    fn new(req: &StageRunRequest<'_>, accounts: &job::PipelineAccounts) -> Self {
+        let km = &req.ctx.problems.kernel_model;
+        let stage_plan = req.stage_plan;
+        let sibling_cap = if km.has_continuous_columns() {
+            Some(adapter::sibling_completion_cap_for_policy(
+                km,
+                &metrics::Metrics::new(),
+                &req.mip_policy.lp_bridge,
+                None,
+            ))
+        } else {
+            None
+        };
+        let outer_share =
+            outer_remaining(req.outer_cap_sub_ticks, accounts.spent_sub_ticks).map(|rem| {
+                let rem_limits = stage_plan
+                    .limit_sub_ticks
+                    .saturating_add(req.later_reserved_sub_ticks);
+                if rem >= rem_limits {
+                    rem.saturating_sub(req.later_reserved_sub_ticks)
+                } else {
+                    u64::try_from(
+                        u128::from(rem).saturating_mul(u128::from(stage_plan.limit_sub_ticks))
+                            / u128::from(rem_limits.max(1)),
+                    )
+                    .unwrap_or(rem)
+                    .max(1)
+                }
+            });
+
+        Self {
+            stage_plan,
+            sibling_cap,
+            outer_share,
+            ablation: accounts.heur_scheduler.ablation_overrides().clone(),
+        }
+    }
+
+    fn job_spec(&self, rule: heur::RuleFamily) -> job::JobSpec {
+        let job_budget = self
+            .ablation
+            .apply_to_budget(rule.component_id(), self.stage_plan.job_budget_for_index())
+            .max(1);
+        let sibling_floor =
+            clock::DetClock::work_units_to_sub_ticks(adapter::SIBLING_COMPLETION_MIN_WU);
+        let completion_headroom = self
+            .sibling_cap
+            .map_or(0, |cap| cap.min(job_budget.max(sibling_floor)));
+        job::JobSpec {
+            stage: self.stage_plan.stage,
+            budget_sub_ticks: job_budget,
+            frame_sub_ticks: job_budget.saturating_add(completion_headroom),
+        }
+    }
+
+    fn frame_cap(&self, job_spec: job::JobSpec, rule: heur::RuleFamily) -> u64 {
+        let (num, den) = self.stage_plan.job_weight_fraction();
+        let share = self.outer_share.map(|rem| {
+            let base_share = (rem.saturating_mul(num) / den).max(1);
+            self.ablation
+                .apply_to_budget(rule.component_id(), base_share)
+                .max(1)
+        });
+        clip_to_budget(job_spec.frame_sub_ticks, share)
+    }
+}
+
 /// Runs the jobs of one stage, sequentially (stopping at the first verified incumbent) or
 /// concurrently (merging at a barrier in canonical job order).
 pub(super) fn run_stage(
     req: StageRunRequest<'_>,
     global_clock: &mut clock::GlobalClock,
-    accounting: (
-        &mut scheduler::HeurScheduler,
-        &mut heur::manager::HeurManager,
-        &mut clock::DetClock,
-        &mut scheduler::SchedulerDelta,
-        &mut metrics::MetricsDelta,
-        &mut u64,
-    ),
+    accounts: &mut job::PipelineAccounts,
 ) -> Result<StageRunOutput, search::SearchError> {
-    let (heur_scheduler, heur_manager, gate_clk, heur_delta, delta, pipeline_spent) = accounting;
-    let km = &req.ctx.problems.kernel_model;
-    let jobs = req.stage_plan.stage.jobs();
-    let stage_plan = req.stage_plan;
-    let has_cont = km.has_continuous_columns();
-    let sibling_floor =
-        clock::DetClock::work_units_to_sub_ticks(adapter::SIBLING_COMPLETION_MIN_WU);
-    let sibling_cap = if has_cont {
-        Some(adapter::sibling_completion_cap_for_policy(
-            km,
-            &metrics::Metrics::new(),
-            &req.mip_policy.lp_bridge,
-            None,
-        ))
-    } else {
-        None
-    };
-    let ablation_arc: Arc<ablation::AblationOverrides> =
-        Arc::new(heur_scheduler.ablation_overrides().clone());
-    let ablation_for_spec = Arc::clone(&ablation_arc);
-    let job_spec_for = move |rule: heur::RuleFamily| {
-        let base_budget = stage_plan.job_budget_for_index();
-        let job_budget = ablation_for_spec
-            .apply_to_budget(rule.component_id(), base_budget)
-            .max(1);
-        let completion_headroom =
-            sibling_cap.map_or(0, |cap| cap.min(job_budget.max(sibling_floor)));
-        job::JobSpec {
-            stage: stage_plan.stage,
-            budget_sub_ticks: job_budget,
-            frame_sub_ticks: job_budget.saturating_add(completion_headroom),
-        }
-    };
-    let mut out = StageRunOutput {
-        incumbent: None,
-        seed: None,
-    };
-
-    // Every job's budget frame is fixed at stage start from the stage plan and the stage's
-    // allocation of the remaining outer pipeline cap, so sequential execution never under-sizes
-    // early stages against late fallback limits while `total_cap_sub_ticks` strictly bounds total
-    // pipeline spend. Neither input depends on the global work limit: that limit only enters as a
-    // stop frame (invisible to every planning decision inside the job) and as the post-job check
-    // below, so what a job does before the limit is identical under any larger limit.
-    let stage_outer_rem = outer_remaining(req.outer_cap_sub_ticks, *pipeline_spent).map(|rem| {
-        let rem_limits = stage_plan
-            .limit_sub_ticks
-            .saturating_add(req.later_reserved_sub_ticks);
-        if rem >= rem_limits {
-            rem.saturating_sub(req.later_reserved_sub_ticks)
-        } else {
-            u64::try_from(
-                u128::from(rem).saturating_mul(u128::from(stage_plan.limit_sub_ticks))
-                    / u128::from(rem_limits.max(1)),
-            )
-            .unwrap_or(rem)
-            .max(1)
-        }
-    });
-    let ablation_for_cap = Arc::clone(&ablation_arc);
-    let frame_cap_for = move |job_spec: job::JobSpec, rule: heur::RuleFamily| {
-        let (num, den) = stage_plan.job_weight_fraction();
-        let share = stage_outer_rem.map(|rem| {
-            let base_share = (rem.saturating_mul(num) / den).max(1);
-            ablation_for_cap
-                .apply_to_budget(rule.component_id(), base_share)
-                .max(1)
-        });
-        clip_to_budget(job_spec.frame_sub_ticks, share)
-    };
-
+    let planner = JobPlanner::new(&req, accounts);
     let granted = race_executor(req.execution, req.race_workers)?.workers();
-    if granted == exec::WorkerCount::ONE || jobs.len() <= 1 {
-        for (job_index, &rule) in jobs.iter().enumerate() {
-            if clock::CancelToken::any_cancelled(req.cancel) {
-                break;
-            }
-            let view = gate_clk.view();
-            if !req.early_scope.admits(rule)
-                || !heur_scheduler.is_rule_enabled(rule)
-                || !heur_manager.can_run(rule, &view)
-            {
-                continue;
-            }
-            heur_manager.begin_call(rule, &view);
-            let job_spec = job_spec_for(rule);
-            let job_out = run_pre_lp_job(job::JobRequest {
-                job_index,
-                spec: job_spec,
-                frame_cap_sub_ticks: frame_cap_for(job_spec, rule),
-                stop_sub_ticks: search::remaining_work_sub_ticks(req.mip_policy, global_clock),
-                km,
-                structure: &req.ctx.problems.structure,
-                active_slot: req.ctx.objective.active_slot,
-                mip_policy: req.mip_policy,
-                ablation: heur_scheduler.ablation_overrides(),
-                root_prop: req.root_prop,
-                seed: req.seed.as_deref(),
-                cancel: req.cancel,
-            })?;
-            let job_spent = job_out.spent_sub_ticks;
-            let candidates = job::absorb_job(
-                job_out,
-                req.seed.as_deref(),
-                (heur_scheduler, heur_delta, delta, pipeline_spent),
-                &mut out.seed,
-                global_clock,
-            );
-            gate_clk.charge_sub_ticks(job_spent);
-            if limit_reached(&req, global_clock) {
-                heur_manager.finish_call(rule, job_spent, false, &gate_clk.view());
-                break;
-            }
-            out.incumbent = verify_first(&req, candidates, delta, global_clock);
-            heur_manager.finish_call(rule, job_spent, out.incumbent.is_some(), &gate_clk.view());
-            if out.incumbent.is_some() {
-                break;
-            }
+    if granted == exec::WorkerCount::ONE || req.stage_plan.stage.jobs().len() <= 1 {
+        run_jobs_in_order(&req, &planner, global_clock, accounts)
+    } else {
+        let Some(job_outs) = race_jobs(&req, planner, global_clock, accounts)? else {
+            return Ok(StageRunOutput::default());
+        };
+        Ok(merge_race(&req, job_outs, global_clock, accounts))
+    }
+}
+
+/// Whether the plan, the scheduler, and the manager all let `rule` run now.
+fn is_eligible(
+    req: &StageRunRequest<'_>,
+    accounts: &job::PipelineAccounts,
+    rule: heur::RuleFamily,
+    view: &clock::ClockView<'_>,
+) -> bool {
+    req.early_scope.admits(rule)
+        && accounts.heur_scheduler.is_rule_enabled(rule)
+        && accounts.heur_manager.can_run(rule, view)
+}
+
+fn run_jobs_in_order(
+    req: &StageRunRequest<'_>,
+    planner: &JobPlanner,
+    global_clock: &mut clock::GlobalClock,
+    accounts: &mut job::PipelineAccounts,
+) -> Result<StageRunOutput, search::SearchError> {
+    let mut out = StageRunOutput::default();
+    for (job_index, &rule) in req.stage_plan.stage.jobs().iter().enumerate() {
+        if clock::CancelToken::any_cancelled(req.cancel) {
+            break;
         }
-        return Ok(out);
+        let view = accounts.gate_clk.view();
+        if !is_eligible(req, accounts, rule, &view) {
+            continue;
+        }
+        accounts.heur_manager.begin_call(rule, &view);
+        let job_spec = planner.job_spec(rule);
+        let job_out = run_pre_lp_job(job::JobRequest {
+            job_index,
+            spec: job_spec,
+            frame_cap_sub_ticks: planner.frame_cap(job_spec, rule),
+            stop_sub_ticks: search::remaining_work_sub_ticks(req.mip_policy, global_clock),
+            km: &req.ctx.problems.kernel_model,
+            structure: &req.ctx.problems.structure,
+            active_slot: req.ctx.objective.active_slot,
+            mip_policy: req.mip_policy,
+            ablation: accounts.heur_scheduler.ablation_overrides(),
+            root_prop: req.root_prop,
+            seed: req.seed.as_deref(),
+            cancel: req.cancel,
+        })?;
+        let job_spent = job_out.spent_sub_ticks;
+        let candidates = job::absorb_job(
+            job_out,
+            req.seed.as_deref(),
+            accounts,
+            &mut out.seed,
+            global_clock,
+        );
+        let past_limit = limit_reached(req, global_clock);
+        if !past_limit {
+            out.incumbent = verify_first(req, candidates, &mut accounts.delta, global_clock);
+        }
+        let found = out.incumbent.is_some();
+        accounts
+            .heur_manager
+            .finish_call(rule, job_spent, found, &accounts.gate_clk.view());
+        if past_limit || found {
+            break;
+        }
     }
 
-    let eligible_indices: Vec<usize> = {
-        let stage_view = gate_clk.view();
-        jobs.iter()
-            .enumerate()
-            .filter_map(|(idx, &rule)| {
-                (req.early_scope.admits(rule)
-                    && heur_scheduler.is_rule_enabled(rule)
-                    && heur_manager.can_run(rule, &stage_view))
-                .then_some(idx)
-            })
-            .collect()
-    };
-    if eligible_indices.is_empty() {
-        return Ok(out);
+    Ok(out)
+}
+
+/// Runs the eligible jobs of one stage concurrently and returns their outputs in canonical job
+/// order, or `None` when no job is eligible.
+fn race_jobs(
+    req: &StageRunRequest<'_>,
+    planner: JobPlanner,
+    global_clock: &clock::GlobalClock,
+    accounts: &job::PipelineAccounts,
+) -> Result<Option<Vec<job::JobOutput>>, search::SearchError> {
+    let jobs = req.stage_plan.stage.jobs();
+    let stage_view = accounts.gate_clk.view();
+    let eligible: Vec<usize> = jobs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &rule)| is_eligible(req, accounts, rule, &stage_view).then_some(idx))
+        .collect();
+    if eligible.is_empty() {
+        return Ok(None);
     }
 
-    let race_exec = race_executor(req.execution, req.race_workers.min(eligible_indices.len()))?;
+    let race_exec = race_executor(req.execution, req.race_workers.min(eligible.len()))?;
     // Each worker strides over the jobs, so the stride is the count the executor granted.
     let workers = usize::from(race_exec.workers().get());
-    let (km_arc, struct_arc, active_slot, policy_copy) = (
-        Arc::clone(km),
+    let (km, structure, active_slot, mip_policy) = (
+        Arc::clone(&req.ctx.problems.kernel_model),
         Arc::clone(&req.ctx.problems.structure),
         req.ctx.objective.active_slot,
         *req.mip_policy,
     );
-    let (cancel_owned, seed_arc, root_prop_arc) = (
+    let (cancel, seed, root_prop) = (
         req.cancel.cloned(),
         req.seed.clone(),
         req.root_prop.cloned(),
     );
     let stop_sub_ticks = search::remaining_work_sub_ticks(req.mip_policy, global_clock);
-    let eligible_arc = Arc::new(eligible_indices);
     let raw_res = race_exec.execute_epoch(race_exec.next_solve_id(), req.cancel, move |wid| {
         let mut outs = Vec::new();
         let mut worker_spent = 0_u64;
-        for &job_index in eligible_arc.iter().skip(wid.index()).step_by(workers) {
+        for &job_index in eligible.iter().skip(wid.index()).step_by(workers) {
             let Some(&rule) = jobs.get(job_index) else {
                 continue;
             };
@@ -239,20 +277,20 @@ pub(super) fn run_stage(
             if job_stop == Some(0) {
                 break;
             }
-            let job_spec = job_spec_for(rule);
+            let job_spec = planner.job_spec(rule);
             let job_out = run_pre_lp_job(job::JobRequest {
                 job_index,
                 spec: job_spec,
-                frame_cap_sub_ticks: frame_cap_for(job_spec, rule),
+                frame_cap_sub_ticks: planner.frame_cap(job_spec, rule),
                 stop_sub_ticks: job_stop,
-                km: &km_arc,
-                structure: &struct_arc,
+                km: &km,
+                structure: &structure,
                 active_slot,
-                mip_policy: &policy_copy,
-                ablation: &ablation_arc,
-                root_prop: root_prop_arc.as_ref(),
-                seed: seed_arc.as_deref(),
-                cancel: cancel_owned.as_ref(),
+                mip_policy: &mip_policy,
+                ablation: &planner.ablation,
+                root_prop: root_prop.as_ref(),
+                seed: seed.as_deref(),
+                cancel: cancel.as_ref(),
             })?;
             worker_spent = worker_spent.saturating_add(job_out.spent_sub_ticks);
             outs.push(job_out);
@@ -272,45 +310,53 @@ pub(super) fn run_stage(
     };
     job_outs.sort_by_key(|j| j.job_index);
 
-    // Absorb and verify in canonical job order exactly as the sequential schedule would, so a
-    // candidate is checked at the same cumulative work (and against the same global limit) as
-    // there. Every job's work is charged, but once the cumulative work reaches the global limit
-    // no later candidate is verified: it was discovered past the limit.
+    Ok(Some(job_outs))
+}
+
+/// Absorbs and verifies raced jobs in canonical job order exactly as the sequential schedule
+/// would, so a candidate is checked at the same cumulative work (and against the same global
+/// limit) as there. Every job's work is charged, but once the cumulative work reaches the global
+/// limit no later candidate is verified: it was discovered past the limit.
+fn merge_race(
+    req: &StageRunRequest<'_>,
+    job_outs: Vec<job::JobOutput>,
+    global_clock: &mut clock::GlobalClock,
+    accounts: &mut job::PipelineAccounts,
+) -> StageRunOutput {
+    let jobs = req.stage_plan.stage.jobs();
+    let mut out = StageRunOutput::default();
     let mut past_limit = false;
     for job_out in job_outs {
         let rule = jobs.get(job_out.job_index).copied();
         let job_spent = job_out.spent_sub_ticks;
         if let Some(r) = rule {
-            heur_manager.begin_call(r, &gate_clk.view());
+            accounts
+                .heur_manager
+                .begin_call(r, &accounts.gate_clk.view());
         }
         let candidates = job::absorb_job(
             job_out,
             req.seed.as_deref(),
-            (heur_scheduler, heur_delta, delta, pipeline_spent),
+            accounts,
             &mut out.seed,
             global_clock,
         );
-        gate_clk.charge_sub_ticks(job_spent);
-        if out.incumbent.is_some() || past_limit {
-            if let Some(r) = rule {
-                heur_manager.finish_call(r, job_spent, false, &gate_clk.view());
+        let mut found = false;
+        if out.incumbent.is_none() && !past_limit {
+            past_limit = limit_reached(req, global_clock);
+            if !past_limit {
+                out.incumbent = verify_first(req, candidates, &mut accounts.delta, global_clock);
+                found = out.incumbent.is_some();
             }
-            continue;
         }
-        if limit_reached(&req, global_clock) {
-            past_limit = true;
-            if let Some(r) = rule {
-                heur_manager.finish_call(r, job_spent, false, &gate_clk.view());
-            }
-            continue;
-        }
-        out.incumbent = verify_first(&req, candidates, delta, global_clock);
         if let Some(r) = rule {
-            heur_manager.finish_call(r, job_spent, out.incumbent.is_some(), &gate_clk.view());
+            accounts
+                .heur_manager
+                .finish_call(r, job_spent, found, &accounts.gate_clk.view());
         }
     }
 
-    Ok(out)
+    out
 }
 
 /// Returns `true` once the cumulative work has reached the global work limit (or the solve

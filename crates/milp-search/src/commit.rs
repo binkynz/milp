@@ -10,7 +10,6 @@ use milp_heur::{self as heur, verify as heur_verify};
 use milp_model::kernel::{conflict, estimate};
 use milp_model::policy;
 
-mod cache;
 pub(crate) mod clause_log;
 pub(crate) mod epoch;
 pub(crate) mod open_work;
@@ -106,7 +105,7 @@ impl CoordinatorState {
         }
 
         let slice = Arc::new(self.fixings.table.shared().active_slice(active_level, None));
-        *guard = Some(cache::ActiveGlobalFixingsCache {
+        *guard = Some(records::ActiveGlobalFixingsCache {
             level: active_level,
             rev: self.fixings.table.rev(),
             generation: self.restart.generation,

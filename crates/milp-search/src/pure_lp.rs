@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use milp_core::{clock, exec, problem, proof};
+use milp_exact::number;
 use milp_model::kernel::{metrics, model};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
@@ -22,6 +23,32 @@ pub(crate) struct PureLpResult {
 }
 
 impl PureLpResult {
+    /// A one-node level result with `status` and neither an incumbent nor a proof.
+    fn without_incumbent(
+        level: problem::objective::LevelId,
+        status: search::SolveStatus,
+        basis: Option<basis::BasisState>,
+        work_spent_sub_ticks: u64,
+    ) -> Self {
+        Self {
+            outcome: search::LevelOutcome {
+                level,
+                status,
+                best_dual_bound: None,
+                best_incumbent: None,
+                hold_state: search::HoldState::None,
+                nodes_explored: 1,
+                work_spent_sub_ticks,
+                incumbent_trail: search::IncumbentTrail::default(),
+            },
+            incumbent: None,
+            ray: None,
+            optimality: None,
+            basis,
+            reduced_costs: None,
+        }
+    }
+
     /// Stop reason of an unproven result, `None` when the level is settled.
     fn stop_reason(&self) -> Option<clock::StopReason> {
         match self.outcome.status {
@@ -59,6 +86,18 @@ impl PureLpResult {
             (Some(_), None) => true,
             (None, _) => false,
         }
+    }
+
+    /// Keeps the better of `self` and the unproven `next`, with the stronger dual bound of both.
+    fn absorb_unproven(&mut self, next: Self) {
+        let merged_dual = match (&self.outcome.best_dual_bound, &next.outcome.best_dual_bound) {
+            (Some(a), Some(b)) => Some(if b > a { b.clone() } else { a.clone() }),
+            (a, b) => a.clone().or_else(|| b.clone()),
+        };
+        if next.improves_on(self) {
+            *self = next;
+        }
+        self.outcome.best_dual_bound = merged_dual;
     }
 
     /// Restates a stopped result with `reason` and the level work spent so far.
@@ -167,11 +206,24 @@ pub(crate) fn solve_pure_lp_with_held_levels(
         allowance,
     };
     let lp_outcome = run_lp(&dispatch, &mut lp, req, global_clock, global_metrics)?;
-    // A numerical stop or an optimal basis that does not verify exactly is re-solved along the
-    // polish ladder within the same allowance, keeping the most informative unproven result.
+    let first = settle::settle(&dispatch, &mut lp, lp_outcome, global_clock)?;
+
+    climb_polish_ladder(&dispatch, &mut lp, req, first, global_clock, global_metrics)
+}
+
+/// Re-solves a numerical stop, or an optimal basis that does not verify exactly, along the polish
+/// ladder within the same allowance, keeping the most informative unproven result.
+fn climb_polish_ladder(
+    dispatch: &Dispatch<'_>,
+    lp: &mut session::LpSession,
+    mut req: session::LpRequest,
+    mut best: PureLpResult,
+    global_clock: &mut clock::GlobalClock,
+    global_metrics: &mut metrics::Metrics,
+) -> Result<PureLpResult, search::SearchError> {
+    let allowance = dispatch.allowance;
     // Capture the initial basis snapshot once before the ladder so every Warm pass starts from it.
     let mut ladder = simplex_policy::Polish::LADDER.into_iter();
-    let mut best = settle::settle(&dispatch, &mut lp, lp_outcome, global_clock)?;
     let initial_snapshot =
         (best.stop_reason() == Some(clock::StopReason::Fault)).then(|| lp.snapshot());
     while best.stop_reason() == Some(clock::StopReason::Fault) {
@@ -186,31 +238,25 @@ pub(crate) fn solve_pure_lp_with_held_levels(
         };
         if !reseated
             || allowance.exhausted(global_clock)
-            || !matches!(
-                search::check_budget(mip_policy, global_clock, cancel),
-                clock::CheckOutcome::Continue
-            )
+            || dispatch.stop_reason(global_clock).is_some()
         {
             best.restate_stop(
-                allowance.unverified_stop_reason(mip_policy, global_clock, cancel),
+                allowance.unverified_stop_reason(
+                    dispatch.mip_policy,
+                    global_clock,
+                    dispatch.cancel,
+                ),
                 global_clock.level_sub_ticks(),
             );
             break;
         }
         req.work = allowance.left(global_clock);
-        let lp_outcome = run_lp(&dispatch, &mut lp, req, global_clock, global_metrics)?;
-        let next = settle::settle(&dispatch, &mut lp, lp_outcome, global_clock)?;
+        let lp_outcome = run_lp(dispatch, lp, req, global_clock, global_metrics)?;
+        let next = settle::settle(dispatch, lp, lp_outcome, global_clock)?;
         let Some(reason) = next.stop_reason() else {
             return Ok(next);
         };
-        let merged_dual = match (&best.outcome.best_dual_bound, &next.outcome.best_dual_bound) {
-            (Some(a), Some(b)) => Some(if b > a { b.clone() } else { a.clone() }),
-            (a, b) => a.clone().or_else(|| b.clone()),
-        };
-        if next.improves_on(&best) {
-            best = next;
-        }
-        best.outcome.best_dual_bound = merged_dual;
+        best.absorb_unproven(next);
         if let Some(ref inc) = best.incumbent
             && best
                 .outcome
@@ -221,7 +267,11 @@ pub(crate) fn solve_pure_lp_with_held_levels(
             best.outcome.status = search::SolveStatus::Optimal;
             best.outcome.best_dual_bound = Some(inc.point.objective.clone());
             best.outcome.work_spent_sub_ticks = global_clock.level_sub_ticks();
-            best.optimality = super::commit::verify::build_opt_witness(problem, inc, active_level);
+            best.optimality = super::commit::verify::build_opt_witness(
+                dispatch.problem,
+                inc,
+                dispatch.active_level,
+            );
             return Ok(best);
         }
         best.restate_stop(reason, global_clock.level_sub_ticks());
@@ -240,6 +290,55 @@ struct Dispatch<'a> {
     execution: &'a exec::Execution,
     cancel: Option<&'a clock::CancelToken>,
     allowance: helpers::Allowance,
+}
+
+impl Dispatch<'_> {
+    /// Why the global budget or cancellation ends the solve now, if either does.
+    fn stop_reason(&self, global_clock: &clock::GlobalClock) -> Option<clock::StopReason> {
+        if let clock::CheckOutcome::Stop(reason) =
+            search::check_budget(self.mip_policy, global_clock, self.cancel)
+        {
+            Some(reason)
+        } else {
+            None
+        }
+    }
+
+    /// The level stopped for `reason` with `dual` proven so far.
+    fn stopped(
+        &self,
+        reason: clock::StopReason,
+        dual: Option<number::Rational>,
+        basis: Option<basis::BasisState>,
+        global_clock: &clock::GlobalClock,
+    ) -> PureLpResult {
+        helpers::stopped_result(
+            self.active_level,
+            reason,
+            dual,
+            basis,
+            global_clock.level_sub_ticks(),
+        )
+    }
+
+    /// The level closed with `status`, which carries no incumbent.
+    fn closed(
+        &self,
+        status: search::SolveStatus,
+        ray: Option<proof::Ray>,
+        basis: Option<basis::BasisState>,
+        global_clock: &clock::GlobalClock,
+    ) -> PureLpResult {
+        PureLpResult {
+            ray,
+            ..PureLpResult::without_incumbent(
+                self.active_level,
+                status,
+                basis,
+                global_clock.level_sub_ticks(),
+            )
+        }
+    }
 }
 
 /// Solves `lp` under `req` and charges the work to `global_clock`.

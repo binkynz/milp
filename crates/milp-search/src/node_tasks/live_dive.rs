@@ -6,12 +6,13 @@ use milp_core::problem::objective;
 use milp_core::{clock, invariant};
 use milp_exact::number;
 use milp_heur::{self as heur, scheduler, suite, verify};
+use milp_model::kernel::dive::DiveArm;
 use milp_model::kernel::{metrics, regime};
 
 use super::gating;
 use super::tree_heur_ctx;
-use crate::branch::{dive_runner::NodeDiveRunner, learn, store, worker};
-use crate::commit::{self, clause_log};
+use crate::branch::{learn, state, store, worker};
+use crate::commit::clause_log;
 use crate::{self as search, epoch};
 
 pub(super) struct TreeHeurOutput {
@@ -126,29 +127,9 @@ pub(super) fn maybe_run_live_node_dive(
         );
     }
 
-    if let Some(inc_state) = dive_res.candidate
-        && let Some(rec) = super::incumbent_from_eval_candidate(
-            &view.ctx,
-            &inc_state.candidate,
-            heur::CandidateSource::Diving,
-            Some(heur::RuleFamily::Dive(grant.arm)),
-            view.bounds.nodes_explored,
-            view.clock_ctx.level_sub_ticks_at_epoch_start,
-            search::Discovery::new(
-                heur::ExecutionStage::Tree,
-                metrics::Phase::TreeHeuristics,
-                view.clock_ctx.cumulative_sub_ticks_at_epoch_start,
-            )
-            .refined_for_rule(Some(heur::RuleFamily::Dive(grant.arm))),
-        )
-    {
-        if let Some(crushed) = commit::crush_incumbent_for_pool(&view.ctx, &rec) {
-            let _ = slot
-                .heur_suite
-                .pool
-                .insert(&view.ctx.problems.kernel_model, crushed);
-        }
-        out.candidates.push(rec);
+    if let Some(inc_state) = dive_res.candidate {
+        out.candidates
+            .extend(record_dive_candidate(slot, view, &inc_state, grant.arm));
     }
 
     let inc_outcome = scheduler::IncumbentOutcome::from_option(out.candidates.first());
@@ -179,6 +160,33 @@ pub(super) fn maybe_run_live_node_dive(
         .record_live_dive_work(dive_res.spent_sub_ticks);
 
     Ok(out)
+}
+
+/// Records a live dive's verified point as an incumbent and offers it to the worker's pool.
+fn record_dive_candidate(
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
+    inc_state: &state::IncumbentState,
+    arm: DiveArm,
+) -> Option<search::IncumbentRecord> {
+    let rule = Some(heur::RuleFamily::Dive(arm));
+    let rec = super::incumbent_from_eval_candidate(
+        &view.ctx,
+        &inc_state.candidate,
+        heur::CandidateSource::Diving,
+        rule,
+        view.bounds.nodes_explored,
+        view.clock_ctx.level_sub_ticks_at_epoch_start,
+        search::Discovery::new(
+            heur::ExecutionStage::Tree,
+            metrics::Phase::TreeHeuristics,
+            view.clock_ctx.cumulative_sub_ticks_at_epoch_start,
+        )
+        .refined_for_rule(rule),
+    )?;
+    slot.offer_to_suite_pool(view, &rec);
+
+    Some(rec)
 }
 
 /// Copies the epoch's heuristic scheduler into the worker suite, which only

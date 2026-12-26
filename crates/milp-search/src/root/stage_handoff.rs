@@ -2,6 +2,7 @@
 
 use milp_core::{domain, problem, row_origin, space};
 use milp_cuts::pool;
+use milp_model::kernel::cut;
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
@@ -16,8 +17,6 @@ pub(super) fn run_stage_handoff(
     entry: stage_cuts::Stage4Entry,
 ) -> Result<super::RootStageOutcome, search::SearchError> {
     let ctx = rctx.ctx;
-    let mip_policy = rctx.mip_policy;
-    let active_level = ctx.objective.active_level;
 
     let stage_cuts::Stage4Entry {
         before_lp_fixings,
@@ -34,39 +33,13 @@ pub(super) fn run_stage_handoff(
         resume: _,
     } = entry;
 
-    if let Some(ref inc) = *rmut.best_incumbent
-        && let Some(ref ray) = *rmut.candidate_ray
-        && let Some(orig_ray) = heur_pass::try_certify_unbounded_at_incumbent(
-            ctx,
-            active_level,
-            Some(ray),
-            inc,
-            rctx.held_levels,
-            (mip_policy, rctx.cancel),
-            (rmut.main_clk, rmut.global_clock),
-        )?
-    {
-        return Ok(super::RootStageOutcome::Unbounded {
-            ray: Some(orig_ray),
-            incumbent: Some(inc.clone()),
-        });
-    }
-
-    // Check root gap closure after root heuristics without clearing wide-gap carried incumbents.
-    if let (Some(lb), Some(inc)) = (&root_lb, rmut.best_incumbent.as_ref())
-        && *lb >= inc.point.objective
-        && !rctx.has_frac_lazy
-    {
-        return Ok(super::RootStageOutcome::Optimal {
-            dual_bound: inc.point.objective.clone(),
-            incumbent: inc.clone(),
-            root_reduced_costs: heur_pass::build_safe_reduced_cost_table(
-                ctx,
-                root_rc_raw.as_ref(),
-                rmut.fixings,
-                &before_lp_fixings,
-            ),
-        });
+    if let Some(out) = rmut.settle(
+        rctx,
+        root_lb.as_ref(),
+        root_rc_raw.as_ref(),
+        &before_lp_fixings,
+    )? {
+        return Ok(out);
     }
 
     let safe_rc_table = heur_pass::build_safe_reduced_cost_table(
@@ -78,18 +51,7 @@ pub(super) fn run_stage_handoff(
 
     final_root_node.bound.lower = root_lb.clone();
     final_root_node.payload.basis = root_basis.clone();
-    for &(column, side, value) in &before_lp_fixings {
-        final_root_node.payload.deltas.push(
-            trail::PendingBoundDelta::new(column, side, value, trail::BoxOrigin::Exact)
-                .with_depth(0),
-        );
-    }
-    let root_deltas: Vec<(problem::column::Id, domain::Side, i64)> = final_root_node
-        .payload
-        .deltas
-        .iter()
-        .map(|d| (d.column, d.side, d.value))
-        .collect();
+    let root_deltas = push_fixings(&mut final_root_node, &before_lp_fixings);
     if rmut.cut_pool.is_empty() && !before_lp_fixings.is_empty() {
         let promoted: Vec<reduced_costs::GlobalFixing> = before_lp_fixings
             .into_iter()
@@ -100,7 +62,7 @@ pub(super) fn run_stage_handoff(
         let _ = rmut.fixings.merge_fixings(&promoted);
     }
 
-    let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+    let mut frontier = store::FrontierQueue::new(rctx.mip_policy.branch.node_selection);
     frontier.set_incumbent_present(if rmut.best_incumbent.is_some() {
         policy::Switch::On
     } else {
@@ -113,25 +75,10 @@ pub(super) fn run_stage_handoff(
         (lp, worker_cuts)
     });
 
-    let root_cuts: Vec<(row_origin::StampedPoolRef, milp_model::kernel::cut::Cut)> =
-        initial_worker0_lp
-            .as_ref()
-            .map(|(_, recs)| {
-                recs.iter()
-                    .filter(|r| !r.deactivated)
-                    .filter_map(|r| {
-                        rmut.cut_pool
-                            .entry(r.stamped.row_ref)
-                            .filter(|e| {
-                                e.generation() == r.stamped.generation
-                                    && e.cut().validity().region()
-                                        == space::validity::Region::Global
-                            })
-                            .map(|e| (r.stamped, e.cut().clone()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+    let root_cuts = initial_worker0_lp
+        .as_ref()
+        .map(|(_, recs)| active_global_cuts(recs, rmut.cut_pool))
+        .unwrap_or_default();
 
     Ok(super::RootStageOutcome::ReadyForTree(Box::new(
         super::RootReadyState {
@@ -157,6 +104,45 @@ pub(super) fn run_stage_handoff(
             completion: suite_driver.take_completion_account(),
         },
     )))
+}
+
+/// Adds the implied fixings to the root node's deltas and returns every delta it now carries.
+fn push_fixings(
+    node: &mut store::StoredNode,
+    before_lp_fixings: &[(problem::column::Id, domain::Side, i64)],
+) -> Vec<(problem::column::Id, domain::Side, i64)> {
+    for &(column, side, value) in before_lp_fixings {
+        node.payload.deltas.push(
+            trail::PendingBoundDelta::new(column, side, value, trail::BoxOrigin::Exact)
+                .with_depth(0),
+        );
+    }
+
+    node.payload
+        .deltas
+        .iter()
+        .map(|d| (d.column, d.side, d.value))
+        .collect()
+}
+
+/// Clones the still-active, globally valid pool cuts that `records` stamps.
+fn active_global_cuts(
+    records: &[pool::WorkerCutRecord],
+    cut_pool: &pool::CutPool,
+) -> Vec<(row_origin::StampedPoolRef, cut::Cut)> {
+    records
+        .iter()
+        .filter(|r| !r.deactivated)
+        .filter_map(|r| {
+            cut_pool
+                .entry(r.stamped.row_ref)
+                .filter(|e| {
+                    e.generation() == r.stamped.generation
+                        && e.cut().validity().region() == space::validity::Region::Global
+                })
+                .map(|e| (r.stamped, e.cut().clone()))
+        })
+        .collect()
 }
 
 /// Records each pooled cut row of `lp` whose pool entry is still the one it was built from.

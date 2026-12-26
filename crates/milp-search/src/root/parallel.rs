@@ -6,7 +6,7 @@ use std::sync::Arc;
 use milp_core::{clock, exec, space};
 use milp_exact::number;
 use milp_heur::{self as heur, scheduler, suite};
-use milp_model::kernel::metrics;
+use milp_model::kernel::{metrics, regime};
 use milp_model::lp_bridge::{basis, direct};
 use milp_model::policy;
 
@@ -107,20 +107,221 @@ impl candidates::VerifyHost for WorkerVerifyHost<'_> {
     }
 }
 
+/// Snapshot every worker of the batch reads, so the split into waves never changes a result.
+struct WorkerSnapshot {
+    ctx: Arc<state::LevelContext>,
+    mip_policy: policy::MipPolicy,
+    lowered: Arc<direct::LoweredModel>,
+    root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
+    pre_lp_seed: Option<Arc<[i64]>>,
+    warm_basis: Option<basis::BasisState>,
+    final_primals: Option<Vec<f64>>,
+    root_lb: Option<number::Rational>,
+    inc_bound: Option<number::Rational>,
+    exact_held: Arc<[number::Rational]>,
+    pool_entries: Arc<[heur::PrimalCandidate]>,
+    metrics: metrics::Metrics,
+    regime: regime::SearchRegime,
+    scheduler: scheduler::HeurScheduler,
+    roles: Arc<[schedule::Stage4WorkerRole]>,
+    workers: usize,
+    w_ref: u64,
+    no_root_stage_cap: bool,
+    comp_headroom: u64,
+    found_work_sub_ticks: u64,
+    discovery: search::Discovery,
+    cancel: Option<clock::CancelToken>,
+}
+
+/// What the roles of one worker found and spent so far.
+#[derive(Default)]
+struct WorkerTally {
+    candidates: Vec<heur::PrimalCandidate>,
+    heur_delta: scheduler::SchedulerDelta,
+    spent: u64,
+    comp_spent: u64,
+    sub_mip: u64,
+    heur_lp: u64,
+    stopped_by_stop_frame: bool,
+}
+
+impl WorkerSnapshot {
+    /// Runs the roles of worker `wid` in order, then verifies their candidates, all on the
+    /// worker's own clock.
+    fn run_worker(
+        &self,
+        wid: clock::WorkerId,
+        worker_stop: Option<u64>,
+    ) -> Result<Stage4WorkerOutput, search::SearchError> {
+        let weights = self.mip_policy.execution.family_weights();
+        let mut clk = clock::DetClock::new(wid, weights);
+        let mut worker_suite = self.build_suite();
+        let relaxed = self
+            .final_primals
+            .as_ref()
+            .map(|prims| space::Relaxed::new(prims.clone()));
+
+        let mut tally = WorkerTally::default();
+        for role_idx in schedule::stage4_worker_role_indices(wid, self.workers, self.roles.len()) {
+            let Some(role) = self.roles.get(role_idx).copied() else {
+                continue;
+            };
+            // Per-worker stop frame of this wave, never a role budget.
+            let stop_cap = worker_stop.map(|ws| ws.saturating_sub(tally.spent));
+            let relaxation = relaxed.as_ref();
+            let flow = self.run_role(
+                role,
+                stop_cap,
+                relaxation,
+                &mut worker_suite,
+                &mut clk,
+                &mut tally,
+            )?;
+            if flow.is_break() {
+                break;
+            }
+        }
+        let root_heur_sub_ticks = tally.spent.saturating_sub(tally.sub_mip);
+
+        let verify_t0 = clk.spent_sub_ticks();
+        let cancel = self.cancel.as_ref();
+        let mut host = WorkerVerifyHost {
+            ctx: &self.ctx,
+            mip_policy: &self.mip_policy,
+            exact_held: &self.exact_held,
+            discovery: self.discovery,
+            found_work_sub_ticks: self.found_work_sub_ticks,
+            stop_at: worker_stop,
+            cancel,
+            bound: self.inc_bound.clone(),
+            verified: Vec::new(),
+        };
+        if !tally.stopped_by_stop_frame {
+            let cands = tally.candidates;
+            let end = candidates::verify_candidates_bounded(&mut clk, cands, cancel, &mut host);
+            tally.stopped_by_stop_frame = end == candidates::VerifyEnd::Expired;
+        }
+        let verify_spent = clk.spent_sub_ticks().saturating_sub(verify_t0);
+
+        Ok(Stage4WorkerOutput {
+            worker: wid,
+            candidates: host.verified,
+            heur_delta: tally.heur_delta,
+            total_spent_sub_ticks: tally.spent.saturating_add(verify_spent),
+            comp_spent_sub_ticks: tally.comp_spent,
+            root_heur_sub_ticks: root_heur_sub_ticks.saturating_add(verify_spent),
+            sub_mip_sub_ticks: tally.sub_mip,
+            heur_lp_sub_ticks: tally.heur_lp,
+            clock_delta: clk.take_delta(),
+            stopped_by_stop_frame: tally.stopped_by_stop_frame,
+        })
+    }
+
+    fn build_suite(&self) -> Box<suite::HeurSuite> {
+        let km = &self.ctx.problems.kernel_model;
+        let mut worker_suite =
+            suite::HeurSuite::new_boxed(self.mip_policy.heur, self.mip_policy.lp_bridge);
+        worker_suite.scheduler = self.scheduler.clone();
+        worker_suite.set_shared_model(Some(Arc::clone(km)));
+        worker_suite.set_root_propagation(self.root_prop.clone());
+        worker_suite.set_pre_lp_seed(self.pre_lp_seed.as_deref().map(<[i64]>::to_vec));
+        worker_suite.set_lowered_model(Some(Arc::clone(&self.lowered)));
+        worker_suite.set_warm_basis(self.warm_basis.clone());
+        worker_suite.set_root_point(self.final_primals.clone());
+        worker_suite.set_lp_cost_hint_sub_ticks(self.w_ref);
+        worker_suite.set_dual_bound(
+            self.root_lb
+                .as_ref()
+                .map(number::Rational::to_f64_lossy)
+                .filter(|v| v.is_finite()),
+        );
+        for cand in self.pool_entries.iter() {
+            worker_suite.pool.insert(km, cand.clone());
+        }
+
+        worker_suite
+    }
+
+    /// Runs one role into `tally`, breaking once the worker's stop frame or a cancellation ends it.
+    fn run_role(
+        &self,
+        role: schedule::Stage4WorkerRole,
+        stop_cap: Option<u64>,
+        relaxation: Option<&space::Relaxed>,
+        worker_suite: &mut suite::HeurSuite,
+        clk: &mut clock::DetClock,
+        tally: &mut WorkerTally,
+    ) -> Result<ControlFlow<()>, search::SearchError> {
+        let search_budget = role.budget_sub_ticks.max(1);
+        let worker_comp = worker_budget::stage4_role_worker_comp(
+            role.uses_completion_headroom(),
+            self.no_root_stage_cap,
+            self.comp_headroom,
+        );
+        let unclipped_frame_cap = search_budget.saturating_add(worker_comp);
+        if unclipped_frame_cap == 0 {
+            return Ok(ControlFlow::Break(()));
+        }
+        if stop_cap == Some(0) {
+            tally.stopped_by_stop_frame = true;
+            return Ok(ControlFlow::Break(()));
+        }
+        if clock::CancelToken::any_cancelled(self.cancel.as_ref()) {
+            return Ok(ControlFlow::Break(()));
+        }
+        let t0 = clk.spent_sub_ticks();
+        let mut frame = clk.push_bounded_frame_sub_ticks(unclipped_frame_cap, stop_cap);
+        let sub_solver =
+            crate::sub_solve::SUB_SOLVER.with_ablation(self.scheduler.ablation_overrides());
+        let req = suite::SuiteStageRequest {
+            stage: heur::ExecutionStage::Root,
+            model: &self.ctx.problems.kernel_model,
+            active_slot: self.ctx.objective.active_slot,
+            relaxation,
+            structure: Some(&self.ctx.problems.structure),
+            regime: self.regime,
+            metrics: &self.metrics,
+            stage_budget_sub_ticks: Some(search_budget),
+            cancel: self.cancel.as_ref(),
+            selected_rules: Some(role.rules),
+            sub_presolver: None,
+            sub_solver: Some(&sub_solver),
+        };
+        tally
+            .candidates
+            .extend(worker_suite.run_stage(req, frame.clock_mut())?);
+        let frame_expired = frame.is_expired();
+        let _ = frame.finish();
+        tally.heur_delta.merge(&worker_suite.take_last_delta());
+        let role_spent = clk.spent_sub_ticks().saturating_sub(t0);
+        let sw = worker_suite.last_stage_work();
+        tally.spent = tally.spent.saturating_add(role_spent);
+        tally.comp_spent = tally
+            .comp_spent
+            .saturating_add(role_spent.saturating_sub(search_budget));
+        tally.sub_mip = tally
+            .sub_mip
+            .saturating_add(sw.sub_mip_sub_ticks.min(role_spent));
+        tally.heur_lp = tally.heur_lp.saturating_add(sw.heur_lp_sub_ticks);
+        if worker_budget::frame_stopped_by_stop_cap(
+            unclipped_frame_cap,
+            stop_cap,
+            frame_expired,
+            true,
+        ) {
+            tally.stopped_by_stop_frame = true;
+            return Ok(ControlFlow::Break(()));
+        }
+
+        Ok(ControlFlow::Continue(()))
+    }
+}
+
 pub(super) fn run_parallel_stage4_workers(
     par: Stage4ParallelContext<'_>,
     targets: heur_pass::RootIncumbentTargets<'_>,
     (global_clock, global_metrics): (&mut clock::GlobalClock, &mut metrics::Metrics),
 ) -> Result<Stage4ParallelSpend, search::SearchError> {
-    let heur_pass::RootIncumbentTargets {
-        suite: suite_driver,
-        heur_scheduler,
-        heur_delta,
-        best: best_incumbent,
-        verified: verified_pool,
-        observer,
-    } = targets;
-    let num_workers = usize::from(par.execution.workers().get()).max(1);
     if par.plan.roles.is_empty() || clock::CancelToken::any_cancelled(par.cancel) {
         return Ok(Stage4ParallelSpend::default());
     }
@@ -129,244 +330,141 @@ pub(super) fn run_parallel_stage4_workers(
         return Ok(Stage4ParallelSpend::default());
     }
 
-    let has_continuous = heur::verify::has_continuous_columns(&par.ctx.problems.kernel_model);
-    let sibling_cap = if par.plan.remaining_root_cap.is_none() && has_continuous {
+    let pre_lp_seed = targets.suite.take_pre_lp_seed();
+    let snapshot = snapshot_for_workers(
+        &par,
+        &targets,
+        pre_lp_seed.as_deref(),
+        (global_clock, global_metrics),
+    );
+    let planned_caps = planned_worker_caps(&snapshot);
+    let wave_batch = run_stage4_waves(
+        par.execution,
+        par.cancel,
+        &planned_caps,
+        global_rem,
+        Arc::new(move |wid: clock::WorkerId, stop: Option<u64>| snapshot.run_worker(wid, stop)),
+        |w| (w.worker, w.clock_delta.sub_ticks(), w.stopped_by_stop_frame),
+    );
+    targets.suite.set_pre_lp_seed(pre_lp_seed);
+
+    Ok(merge_worker_outputs(
+        &par,
+        targets,
+        wave_batch?,
+        global_rem,
+        (global_clock, global_metrics),
+    ))
+}
+
+/// Completion headroom of each completion-using role of the batch.
+fn role_completion_headroom(par: &Stage4ParallelContext<'_>, metrics: &metrics::Metrics) -> u64 {
+    let km = &par.ctx.problems.kernel_model;
+    let no_root_stage_cap = par.plan.remaining_root_cap.is_none();
+    let has_continuous = heur::verify::has_continuous_columns(km);
+    let sibling_cap = if no_root_stage_cap && has_continuous {
         milp_heur::adapter::sibling_completion_cap_for_policy(
-            &par.ctx.problems.kernel_model,
-            global_metrics,
+            km,
+            metrics,
             &par.mip_policy.lp_bridge,
             Some(par.plan.w_ref),
         )
     } else {
         0
     };
-    let comp_headroom = budgets::parallel_stage4_per_role_comp(
+
+    budgets::parallel_stage4_per_role_comp(
         par.plan.roles,
         sibling_cap,
         par.plan.rem_stage4_comp,
         has_continuous,
-        par.plan.remaining_root_cap.is_none(),
-    );
+        no_root_stage_cap,
+    )
+}
 
-    let ctx_arc = Arc::clone(par.ctx);
-    let root_prop = suite_driver.root_propagation();
-    let pre_lp_seed_vec = suite_driver.take_pre_lp_seed();
-    let pre_lp_seed: Option<Arc<[i64]>> = pre_lp_seed_vec.as_deref().map(Arc::from);
-    let lowered_arc = Arc::clone(par.relax.lowered);
-    let warm_basis = par.relax.warm_basis.cloned();
-    let final_primals = par.relax.final_primals.cloned();
-    let exact_held: Arc<[number::Rational]> = Arc::from(par.exact_held);
-    let inc_bound = par.relax.best_incumbent.map(|i| i.point.objective.clone());
-    let root_lb = par.relax.root_lb.cloned();
-    let pool_entries: Arc<[heur::PrimalCandidate]> = Arc::from(par.plan.pool_entries);
-    let mip_policy = *par.mip_policy;
-    let metrics_snap = global_metrics.clone();
-    let cancel_owned = par.cancel.cloned();
-    let search_regime = budgets::root_heur_regime(
-        par.relax.root_lb,
-        par.relax.best_incumbent,
-        global_metrics,
-        heur_scheduler,
-    );
-    let base_scheduler = heur_scheduler.clone();
-    let roles: Arc<[schedule::Stage4WorkerRole]> = Arc::from(par.plan.roles);
-    let workers = num_workers.min(roles.len()).max(1);
-    let w_ref = par.plan.w_ref;
-    let no_root_stage_cap = par.plan.remaining_root_cap.is_none();
-    let role_budgets: Vec<(u64, bool)> = roles
+fn snapshot_for_workers(
+    par: &Stage4ParallelContext<'_>,
+    targets: &heur_pass::RootIncumbentTargets<'_>,
+    pre_lp_seed: Option<&[i64]>,
+    (global_clock, global_metrics): (&clock::GlobalClock, &metrics::Metrics),
+) -> WorkerSnapshot {
+    let num_workers = usize::from(par.execution.workers().get()).max(1);
+
+    WorkerSnapshot {
+        ctx: Arc::clone(par.ctx),
+        mip_policy: *par.mip_policy,
+        lowered: Arc::clone(par.relax.lowered),
+        root_prop: targets.suite.root_propagation(),
+        pre_lp_seed: pre_lp_seed.map(Arc::from),
+        warm_basis: par.relax.warm_basis.cloned(),
+        final_primals: par.relax.final_primals.cloned(),
+        root_lb: par.relax.root_lb.cloned(),
+        inc_bound: par.relax.best_incumbent.map(|i| i.point.objective.clone()),
+        exact_held: Arc::from(par.exact_held),
+        pool_entries: Arc::from(par.plan.pool_entries),
+        metrics: global_metrics.clone(),
+        regime: budgets::root_heur_regime(
+            par.relax.root_lb,
+            par.relax.best_incumbent,
+            global_metrics,
+            targets.heur_scheduler,
+        ),
+        scheduler: targets.heur_scheduler.clone(),
+        roles: Arc::from(par.plan.roles),
+        workers: num_workers.min(par.plan.roles.len()).max(1),
+        w_ref: par.plan.w_ref,
+        no_root_stage_cap: par.plan.remaining_root_cap.is_none(),
+        comp_headroom: role_completion_headroom(par, global_metrics),
+        found_work_sub_ticks: global_clock.level_sub_ticks(),
+        discovery: search::Discovery::new(
+            heur::ExecutionStage::Root,
+            metrics::Phase::RootHeuristics,
+            global_clock.cumulative_sub_ticks(),
+        ),
+        cancel: par.cancel.cloned(),
+    }
+}
+
+fn planned_worker_caps(snapshot: &WorkerSnapshot) -> Vec<u64> {
+    let role_budgets: Vec<(u64, bool)> = snapshot
+        .roles
         .iter()
         .map(|r| (r.budget_sub_ticks, r.uses_completion_headroom()))
         .collect();
     let verify_reserve = worker_budget::stage4_verify_reserve_sub_ticks(
-        &mip_policy.execution.family_weights(),
-        &par.ctx.problems.kernel_model,
+        &snapshot.mip_policy.execution.family_weights(),
+        &snapshot.ctx.problems.kernel_model,
     );
-    let planned_caps = worker_budget::stage4_worker_planned_caps(
-        workers,
+
+    worker_budget::stage4_worker_planned_caps(
+        snapshot.workers,
         &role_budgets,
-        no_root_stage_cap,
-        comp_headroom,
+        snapshot.no_root_stage_cap,
+        snapshot.comp_headroom,
         verify_reserve,
-    );
-    let found_work_sub_ticks = global_clock.level_sub_ticks();
-    let discovery = search::Discovery::new(
-        heur::ExecutionStage::Root,
-        metrics::Phase::RootHeuristics,
-        global_clock.cumulative_sub_ticks(),
-    );
+    )
+}
 
-    let run_worker = Arc::new(
-        move |wid: clock::WorkerId,
-              worker_stop: Option<u64>|
-              -> Result<Stage4WorkerOutput, search::SearchError> {
-            let mut clk = clock::DetClock::new(wid, mip_policy.execution.family_weights());
-            let mut worker_suite =
-                suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
-            worker_suite.scheduler = base_scheduler.clone();
-            worker_suite.set_shared_model(Some(Arc::clone(&ctx_arc.problems.kernel_model)));
-            worker_suite.set_root_propagation(root_prop.clone());
-            worker_suite.set_pre_lp_seed(pre_lp_seed.as_deref().map(<[i64]>::to_vec));
-            worker_suite.set_lowered_model(Some(Arc::clone(&lowered_arc)));
-            worker_suite.set_warm_basis(warm_basis.clone());
-            worker_suite.set_root_point(final_primals.clone());
-            worker_suite.set_lp_cost_hint_sub_ticks(w_ref);
-            worker_suite.set_dual_bound(
-                root_lb
-                    .as_ref()
-                    .map(number::Rational::to_f64_lossy)
-                    .filter(|v| v.is_finite()),
-            );
-            for cand in pool_entries.iter() {
-                worker_suite
-                    .pool
-                    .insert(&ctx_arc.problems.kernel_model, cand.clone());
-            }
-            let relaxed = final_primals
-                .as_ref()
-                .map(|prims| space::Relaxed::new(prims.clone()));
-
-            let mut cands = Vec::new();
-            let mut worker_delta = scheduler::SchedulerDelta::new();
-            let mut spent = 0_u64;
-            let mut comp_spent_sub_ticks = 0_u64;
-            let mut sub_mip_sub_ticks = 0_u64;
-            let mut heur_lp_sub_ticks = 0_u64;
-            let mut stopped_by_stop_frame = false;
-            for role_idx in schedule::stage4_worker_role_indices(wid, workers, roles.len()) {
-                let Some(role) = roles.get(role_idx).copied() else {
-                    continue;
-                };
-                let search_budget = role.budget_sub_ticks.max(1);
-                let worker_comp = worker_budget::stage4_role_worker_comp(
-                    role.uses_completion_headroom(),
-                    no_root_stage_cap,
-                    comp_headroom,
-                );
-                let unclipped_frame_cap = search_budget.saturating_add(worker_comp);
-                // Per-worker stop frame of this wave, never a role budget.
-                let stop_cap = worker_stop.map(|ws| ws.saturating_sub(spent));
-                if unclipped_frame_cap == 0 {
-                    break;
-                }
-                if stop_cap == Some(0) {
-                    stopped_by_stop_frame = true;
-                    break;
-                }
-                if clock::CancelToken::any_cancelled(cancel_owned.as_ref()) {
-                    break;
-                }
-                let t0 = clk.spent_sub_ticks();
-                let mut frame = clk.push_bounded_frame_sub_ticks(unclipped_frame_cap, stop_cap);
-                let sub_solver =
-                    crate::sub_solve::SUB_SOLVER.with_ablation(base_scheduler.ablation_overrides());
-                let req = suite::SuiteStageRequest {
-                    stage: heur::ExecutionStage::Root,
-                    model: &ctx_arc.problems.kernel_model,
-                    active_slot: ctx_arc.objective.active_slot,
-                    relaxation: relaxed.as_ref(),
-                    structure: Some(&ctx_arc.problems.structure),
-                    regime: search_regime,
-                    metrics: &metrics_snap,
-                    stage_budget_sub_ticks: Some(search_budget),
-                    cancel: cancel_owned.as_ref(),
-                    selected_rules: Some(role.rules),
-                    sub_presolver: None,
-                    sub_solver: Some(&sub_solver),
-                };
-                cands.extend(worker_suite.run_stage(req, frame.clock_mut())?);
-                let frame_expired = frame.is_expired();
-                let _ = frame.finish();
-                worker_delta.merge(&worker_suite.take_last_delta());
-                let role_spent = clk.spent_sub_ticks().saturating_sub(t0);
-                let sw = worker_suite.last_stage_work();
-                spent = spent.saturating_add(role_spent);
-                comp_spent_sub_ticks =
-                    comp_spent_sub_ticks.saturating_add(role_spent.saturating_sub(search_budget));
-                sub_mip_sub_ticks =
-                    sub_mip_sub_ticks.saturating_add(sw.sub_mip_sub_ticks.min(role_spent));
-                heur_lp_sub_ticks = heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
-                if worker_budget::frame_stopped_by_stop_cap(
-                    unclipped_frame_cap,
-                    stop_cap,
-                    frame_expired,
-                    true,
-                ) {
-                    stopped_by_stop_frame = true;
-                    break;
-                }
-            }
-            let root_heur_sub_ticks = spent.saturating_sub(sub_mip_sub_ticks);
-
-            let verify_t0 = clk.spent_sub_ticks();
-            let mut host = WorkerVerifyHost {
-                ctx: &ctx_arc,
-                mip_policy: &mip_policy,
-                exact_held: &exact_held,
-                discovery,
-                found_work_sub_ticks,
-                stop_at: worker_stop,
-                cancel: cancel_owned.as_ref(),
-                bound: inc_bound.clone(),
-                verified: Vec::new(),
-            };
-            if !stopped_by_stop_frame {
-                let cancel = cancel_owned.as_ref();
-                let end = candidates::verify_candidates_bounded(&mut clk, cands, cancel, &mut host);
-                stopped_by_stop_frame = end == candidates::VerifyEnd::Expired;
-            }
-            let verify_spent = clk.spent_sub_ticks().saturating_sub(verify_t0);
-            let total_spent_sub_ticks = spent.saturating_add(verify_spent);
-            let root_heur_sub_ticks = root_heur_sub_ticks.saturating_add(verify_spent);
-
-            Ok(Stage4WorkerOutput {
-                worker: wid,
-                candidates: host.verified,
-                heur_delta: worker_delta,
-                total_spent_sub_ticks,
-                comp_spent_sub_ticks,
-                root_heur_sub_ticks,
-                sub_mip_sub_ticks,
-                heur_lp_sub_ticks,
-                clock_delta: clk.take_delta(),
-                stopped_by_stop_frame,
-            })
-        },
-    );
-
-    // The roles read one shared snapshot, so the split into waves never changes a result.
-    let wave_batch = run_stage4_waves(
-        par.execution,
-        par.cancel,
-        &planned_caps,
-        global_rem,
-        run_worker,
-        |w| (w.worker, w.clock_delta.sub_ticks(), w.stopped_by_stop_frame),
-    );
-    let wave_batch = match wave_batch {
-        Ok(batch) => batch,
-        Err(err) => {
-            suite_driver.set_pre_lp_seed(pre_lp_seed_vec);
-            return Err(err);
-        }
-    };
-    let sorted = wave_batch.outputs;
-    let all_ran = wave_batch.all_ran;
-    suite_driver.set_pre_lp_seed(pre_lp_seed_vec);
-
-    let hit_global_stop = !all_ran || sorted.iter().any(|w| w.stopped_by_stop_frame);
-    let batch_start_sub_ticks = global_clock.cumulative_sub_ticks();
-    let clk_deltas: Vec<clock::ClockDelta> = sorted.iter().map(|w| w.clock_delta).collect();
-    global_clock.merge_deltas(clk_deltas);
-    let cancelled = clock::CancelToken::any_cancelled(par.cancel);
+/// Merges the batch in `WorkerId` order into the clock, metrics, scheduler, and incumbents.
+fn merge_worker_outputs(
+    par: &Stage4ParallelContext<'_>,
+    targets: heur_pass::RootIncumbentTargets<'_>,
+    batch: WaveBatch<Stage4WorkerOutput>,
+    global_rem: Option<u64>,
+    (global_clock, global_metrics): (&mut clock::GlobalClock, &mut metrics::Metrics),
+) -> Stage4ParallelSpend {
+    let sorted = batch.outputs;
     // Canonical time stamp of the batch: workers count one after the other in `WorkerId` order.
-    let mut stamp_sub_ticks = batch_start_sub_ticks;
+    let mut stamp_sub_ticks = global_clock.cumulative_sub_ticks();
+    global_clock.merge_deltas(sorted.iter().map(|w| w.clock_delta).collect::<Vec<_>>());
+    let cancelled = clock::CancelToken::any_cancelled(par.cancel);
     let mut batch_elapsed = 0_u64;
     let mut stopped = false;
 
     let mut par_spend = Stage4ParallelSpend {
         total_spent_sub_ticks: 0,
         comp_spent_sub_ticks: 0,
-        hit_global_stop,
+        hit_global_stop: !batch.all_ran || sorted.iter().any(|w| w.stopped_by_stop_frame),
         ran_roles: true,
     };
     for w in sorted {
@@ -383,8 +481,8 @@ pub(super) fn run_parallel_stage4_workers(
         if w.heur_lp_sub_ticks > 0 {
             global_metrics.record_heur_lp(w.heur_lp_sub_ticks);
         }
-        heur_scheduler.merge_delta(&w.heur_delta);
-        heur_delta.merge(&w.heur_delta);
+        targets.heur_scheduler.merge_delta(&w.heur_delta);
+        targets.heur_delta.merge(&w.heur_delta);
         // A worker that ran to its end does not depend on the work limit, so its points stand as
         // long as no worker stamped before it was stopped. Later points would reach a larger
         // limit at another time stamp.
@@ -393,29 +491,31 @@ pub(super) fn run_parallel_stage4_workers(
         stamp_sub_ticks = stamp_sub_ticks.saturating_add(w_sub_ticks);
         batch_elapsed = batch_elapsed.saturating_add(w_sub_ticks);
         let within_limit = global_rem.is_none_or(|rem| batch_elapsed < rem);
-        if !stopped && !cancelled && within_limit {
-            for rec in w.candidates {
-                budgets::record_verified_incumbent(verified_pool, rec.clone());
-                if let Some(crushed) = commit::crush_incumbent_for_pool(par.ctx, &rec) {
-                    suite_driver
-                        .pool
-                        .insert(&par.ctx.problems.kernel_model, crushed);
-                }
-                if budgets::is_better_incumbent(par.ctx, &rec, best_incumbent.as_ref()) {
-                    commit::announce_incumbent(
-                        observer,
-                        par.ctx.objective.active_level,
-                        &rec,
-                        stamp_sub_ticks,
-                    );
-                    search::adopt_incumbent(best_incumbent, rec);
-                }
+        if stopped || cancelled || !within_limit {
+            continue;
+        }
+        for rec in w.candidates {
+            budgets::record_verified_incumbent(targets.verified, rec.clone());
+            if let Some(crushed) = commit::crush_incumbent_for_pool(par.ctx, &rec) {
+                targets
+                    .suite
+                    .pool
+                    .insert(&par.ctx.problems.kernel_model, crushed);
+            }
+            if budgets::is_better_incumbent(par.ctx, &rec, targets.best.as_ref()) {
+                commit::announce_incumbent(
+                    targets.observer,
+                    par.ctx.objective.active_level,
+                    &rec,
+                    stamp_sub_ticks,
+                );
+                search::adopt_incumbent(targets.best, rec);
             }
         }
     }
-    suite_driver.scheduler = heur_scheduler.clone();
+    targets.suite.scheduler = targets.heur_scheduler.clone();
 
-    Ok(par_spend)
+    par_spend
 }
 
 pub(super) struct WaveBatch<T> {

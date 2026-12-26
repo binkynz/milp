@@ -2,7 +2,7 @@
 
 use milp_core::problem::column;
 use milp_core::{clock, domain, invariant, util};
-use milp_model::kernel::{dive, trail as kernel_trail};
+use milp_model::kernel::{dive, model, trail as kernel_trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 use milp_simplex::bound;
@@ -37,7 +37,7 @@ pub struct LiveNodeDiveRequest<'a> {
     pub cancel: Option<&'a clock::CancelToken>,
 }
 
-/// Outcome returned by [`branch::dive_runner::NodeDiveRunner::run_live_node_dive`].
+/// Outcome returned by [`super::WorkerState::run_live_node_dive`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct LiveNodeDiveResult {
@@ -80,7 +80,7 @@ impl super::WorkerState {
     /// Executes a short `DetClock`-bounded guided dive directly on the worker's already-factored
     /// warm [`session::LpSession`] and [`trail::BranchTrail`], restoring both trail and hot basis
     /// cleanly before returning.
-    pub(crate) fn run_live_node_dive_core(
+    pub fn run_live_node_dive(
         &mut self,
         req: LiveNodeDiveRequest<'_>,
     ) -> Result<LiveNodeDiveResult, branch::BranchError> {
@@ -203,351 +203,388 @@ impl super::WorkerState {
         Ok(candidate)
     }
 
-    pub(super) fn run_live_node_dive_inner(
+    fn run_live_node_dive_inner(
         &mut self,
         req: &LiveNodeDiveRequest<'_>,
         replay_mode: NodeReplayMode,
     ) -> Result<Option<state::IncumbentState>, branch::BranchError> {
         let km = &req.spec.ctx.problems.kernel_model;
-        let st = &req.spec.ctx.problems.structure;
-        let level_id = req.spec.ctx.objective.active_level;
         let active_slot = req.spec.ctx.objective.active_slot;
-        let ncols = km.num_cols();
-
         let mut frame = self
             .runtime
             .clock
             .push_bounded_frame_sub_ticks(req.budget_sub_ticks, req.stop_sub_ticks);
-        let mut local_synced_len = self.active_path.lp_trail_synced_len;
+        let mut synced_len = self.active_path.lp_trail_synced_len;
         if replay_mode == NodeReplayMode::ReplayFromRoot {
             let start_delta = self
                 .active_path
                 .deltas
                 .len()
                 .min(req.node.payload.deltas.len());
-            let mut replay_pending = super::PendingWorkerOutput::default();
-            let prop_ok =
-                if start_delta == 0 {
-                    let mut prop_st = sync::build_propagate_state(
-                        req.spec,
-                        req.node,
-                        &mut self.relaxation,
-                        self.policies.mip,
-                        &mut replay_pending,
-                        None,
-                    );
-                    explain::tighten_and_propagate_node(&mut prop_st, frame.clock_mut())?
-                } else {
-                    let node_depth = req.node.tree.depth;
-                    let mut prev_depth = 0_u32;
-                    let mut delta_ok = true;
-                    for (idx, &delta) in req.node.payload.deltas.iter().enumerate() {
-                        let target_depth = delta.resolved_depth(idx, prev_depth, node_depth);
-                        prev_depth = target_depth;
-                        if idx < start_delta {
-                            continue;
-                        }
-                        if target_depth > self.relaxation.trail.depth() {
-                            let lit =
-                                kernel_trail::Literal::new(delta.column, delta.side, delta.value);
-                            let out = self
-                                .relaxation
-                                .trail
-                                .push_decision(lit, delta.origin)
-                                .map_err(|_| branch::BranchError::InvalidDomainBound {
-                                    col: delta.column,
-                                    lower: delta.value,
-                                    upper: delta.value,
-                                })?;
-                            if out == kernel_trail::TightenOutcome::Conflict {
-                                delta_ok = false;
-                                break;
-                            }
-                            if out == kernel_trail::TightenOutcome::Tightened {
-                                if self.relaxation.lp.column_bounds(delta.column).is_some_and(
-                                    |cur| match delta.side {
-                                        domain::Side::Lower => delta.value > cur.upper(),
-                                        domain::Side::Upper => delta.value < cur.lower(),
-                                    },
-                                ) {
-                                    delta_ok = false;
-                                    break;
-                                }
-                                match self
-                                    .relaxation
-                                    .lp
-                                    .tighten_column(delta.column, delta.side, delta.value)
-                                    .map_err(branch::BranchError::Session)?
-                                {
-                                    bound::Tightened::Applied | bound::Tightened::Unchanged => {}
-                                    bound::Tightened::Empty => {
-                                        return Err(branch::BranchError::Invariant(
-                                            invariant::Error::new(
-                                                &"branch::worker::live_dive::lp_box_desync",
-                                            ),
-                                        ));
-                                    }
-                                }
-                            }
-                        } else if !trail::tighten_trail_and_lp(
-                            &mut self.relaxation.trail,
-                            &mut self.relaxation.lp,
-                            &mut replay_pending.metrics.tightenings,
-                            (delta.column, delta.side, delta.value),
-                            kernel_trail::TrailReason::Decision,
-                            delta.origin,
-                        )? {
-                            delta_ok = false;
-                            break;
-                        }
-                    }
-                    if !delta_ok {
-                        false
-                    } else {
-                        let mut prop_st = sync::build_propagate_state(
-                            req.spec,
-                            req.node,
-                            &mut self.relaxation,
-                            self.policies.mip,
-                            &mut replay_pending,
-                            None,
-                        );
-                        explain::propagate_remaining_fixpoints(&mut prop_st, frame.clock_mut())?
-                    }
-                };
-            if !prop_ok {
+            if !replay_node(
+                req,
+                start_delta,
+                &mut self.relaxation,
+                self.policies.mip,
+                frame.clock_mut(),
+            )? {
                 let _ = frame.finish();
                 return Ok(None);
             }
-            local_synced_len = self.relaxation.trail.kernel().len();
+            synced_len = self.relaxation.trail.kernel().len();
         }
 
         let obj_coeffs = dive::objective_coeffs_f64_at(km, active_slot);
         frame.record(
             clock::CounterFamily::Scan,
             dive::objective_coeffs_ops(km, active_slot)
-                .saturating_add(util::sat_u64(ncols.saturating_mul(2))),
+                .saturating_add(util::sat_u64(km.num_cols().saturating_mul(2))),
         );
-        let mut cur_primal = req.initial_primals.to_vec();
-        let mut open_int_cols: Vec<usize> = km
-            .columns()
-            .iter()
-            .enumerate()
-            .filter(|(_, col_spec)| {
-                col_spec.integrality == column::Integrality::Integer
-                    && self
-                        .relaxation
-                        .trail
-                        .bounds(col_spec.id)
-                        .is_some_and(|b| b.lower() < b.upper())
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-
-        let reserve_sub = if km.has_continuous_columns() {
-            (req.budget_sub_ticks / 6).max(1)
-        } else {
-            0
+        let open_int_cols = open_integer_columns(km, &self.relaxation.trail);
+        let dive = LiveDive {
+            req,
+            step_params: speculative_step_params(req, &self.policies.mip.lp_bridge),
+            pc_table: self.policies.branch_selector.table(),
+            relax: &mut self.relaxation,
+            obj_coeffs,
+            primal: req.initial_primals.to_vec(),
+            open_int_cols,
+            synced_len,
+            backtracks_left: 2,
         };
-        let search_cap_sub = req.budget_sub_ticks.saturating_sub(reserve_sub).max(1);
-        let lp_cutoff = req.spec.incumbent_bound.and_then(|inc| {
-            req.spec
-                .ctx
-                .objective
-                .safe_lp_cutoff(&req.spec.ctx.problems.problem, inc)
-        });
-        let dive_pivots = u32::try_from(ncols).unwrap_or(u32::MAX).clamp(256, 2_048);
-        let lp_policy = &self.policies.mip.lp_bridge;
-        let base_lp_req = session::LpRequest::from_policy(lp_policy)
-            .with_bound_mode(policy::BoundEvalMode::SteeringOnly)
-            .with_cutoff(lp_cutoff);
-
-        let mut backtracks_left = 2_usize;
-        let mut found_candidate: Option<state::IncumbentState> = None;
         let mut choices = std::mem::take(&mut self.scratch.live_dive_choices);
-        let mut batch_decisions = std::mem::take(&mut self.scratch.live_dive_decisions);
-        let mut step_err: Option<branch::BranchError> = None;
+        let mut decisions = std::mem::take(&mut self.scratch.live_dive_decisions);
+        let res = dive.run(&mut frame, &mut choices, &mut decisions);
+        choices.clear();
+        decisions.clear();
+        self.scratch.live_dive_choices = choices;
+        self.scratch.live_dive_decisions = decisions;
 
+        let _ = frame.finish();
+        res
+    }
+}
+
+/// Replays the node's deltas from `start_delta` on and propagates to a fixpoint; returns `false`
+/// when the node domain is empty.
+fn replay_node(
+    req: &LiveNodeDiveRequest<'_>,
+    start_delta: usize,
+    relax: &mut super::WorkerRelaxation,
+    mip: policy::MipPolicy,
+    clock: &mut clock::DetClock,
+) -> Result<bool, branch::BranchError> {
+    let mut pending = super::PendingWorkerOutput::default();
+    if start_delta > 0 {
+        let node_depth = req.node.tree.depth;
+        let mut prev_depth = 0_u32;
+        for (idx, &delta) in req.node.payload.deltas.iter().enumerate() {
+            let target_depth = delta.resolved_depth(idx, prev_depth, node_depth);
+            prev_depth = target_depth;
+            if idx < start_delta {
+                continue;
+            }
+            let delta_ok = if target_depth > relax.trail.depth() {
+                replay_decision(relax, delta)?
+            } else {
+                trail::tighten_trail_and_lp(
+                    &mut relax.trail,
+                    &mut relax.lp,
+                    &mut pending.metrics.tightenings,
+                    (delta.column, delta.side, delta.value),
+                    kernel_trail::TrailReason::Decision,
+                    delta.origin,
+                )?
+            };
+            if !delta_ok {
+                return Ok(false);
+            }
+        }
+    }
+
+    let mut prop_st =
+        sync::build_propagate_state(req.spec, req.node, relax, mip, &mut pending, None);
+    if start_delta == 0 {
+        explain::tighten_and_propagate_node(&mut prop_st, clock)
+    } else {
+        explain::propagate_remaining_fixpoints(&mut prop_st, clock)
+    }
+}
+
+/// Opens a decision level for `delta` and mirrors it onto the LP bounds; returns `false` on a
+/// conflict with the current box.
+fn replay_decision(
+    relax: &mut super::WorkerRelaxation,
+    delta: trail::PendingBoundDelta,
+) -> Result<bool, branch::BranchError> {
+    let lit = kernel_trail::Literal::new(delta.column, delta.side, delta.value);
+    let out = relax.trail.push_decision(lit, delta.origin).map_err(|_| {
+        branch::BranchError::InvalidDomainBound {
+            col: delta.column,
+            lower: delta.value,
+            upper: delta.value,
+        }
+    })?;
+    if out == kernel_trail::TightenOutcome::Conflict {
+        return Ok(false);
+    }
+    if out != kernel_trail::TightenOutcome::Tightened {
+        return Ok(true);
+    }
+    if relax
+        .lp
+        .column_bounds(delta.column)
+        .is_some_and(|cur| match delta.side {
+            domain::Side::Lower => delta.value > cur.upper(),
+            domain::Side::Upper => delta.value < cur.lower(),
+        })
+    {
+        return Ok(false);
+    }
+
+    match relax
+        .lp
+        .tighten_column(delta.column, delta.side, delta.value)
+        .map_err(branch::BranchError::Session)?
+    {
+        bound::Tightened::Applied | bound::Tightened::Unchanged => Ok(true),
+        bound::Tightened::Empty => Err(branch::BranchError::Invariant(invariant::Error::new(
+            &"branch::worker::live_dive::lp_box_desync",
+        ))),
+    }
+}
+
+/// Slots of the integer columns that `branch_trail` leaves unfixed.
+fn open_integer_columns(km: &model::Model, branch_trail: &trail::BranchTrail) -> Vec<usize> {
+    km.columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, col_spec)| {
+            col_spec.integrality == column::Integrality::Integer
+                && branch_trail
+                    .bounds(col_spec.id)
+                    .is_some_and(|b| b.lower() < b.upper())
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// LP request and caps shared by every step, reserving budget to certify the final point when the
+/// model has continuous columns.
+fn speculative_step_params<'a>(
+    req: &LiveNodeDiveRequest<'a>,
+    lp_policy: &'a policy::LpBridgePolicy,
+) -> live_dive_ops::SpeculativeStepParams<'a> {
+    let ctx = req.spec.ctx;
+    let km = &ctx.problems.kernel_model;
+    let reserve_sub = if km.has_continuous_columns() {
+        (req.budget_sub_ticks / 6).max(1)
+    } else {
+        0
+    };
+    let lp_cutoff = req
+        .spec
+        .incumbent_bound
+        .and_then(|inc| ctx.objective.safe_lp_cutoff(&ctx.problems.problem, inc));
+
+    live_dive_ops::SpeculativeStepParams {
+        st: &ctx.problems.structure,
+        level_id: ctx.objective.active_level,
+        search_cap_sub: req.budget_sub_ticks.saturating_sub(reserve_sub).max(1),
+        dive_pivots: u32::try_from(km.num_cols())
+            .unwrap_or(u32::MAX)
+            .clamp(256, 2_048),
+        lp_policy,
+        base_lp_req: session::LpRequest::from_policy(lp_policy)
+            .with_bound_mode(policy::BoundEvalMode::SteeringOnly)
+            .with_cutoff(lp_cutoff),
+        cancel: req.cancel,
+    }
+}
+
+/// One dive in progress on the worker's relaxation.
+struct LiveDive<'a> {
+    req: &'a LiveNodeDiveRequest<'a>,
+    step_params: live_dive_ops::SpeculativeStepParams<'a>,
+    pc_table: &'a branch::PseudocostTable,
+    relax: &'a mut super::WorkerRelaxation,
+    obj_coeffs: Vec<f64>,
+    primal: Vec<f64>,
+    open_int_cols: Vec<usize>,
+    synced_len: usize,
+    backtracks_left: usize,
+}
+
+impl LiveDive<'_> {
+    /// Fixes columns step by step until the point is integral or the dive runs out of budget or
+    /// decisions, returning the verified candidate.
+    fn run(
+        mut self,
+        frame: &mut clock::ClockFrame<'_>,
+        choices: &mut Vec<LiveDiveChoice>,
+        decisions: &mut Vec<(column::Id, domain::Side, i64)>,
+    ) -> Result<Option<state::IncumbentState>, branch::BranchError> {
         for depth in 0_usize.. {
-            if clock::CancelToken::any_cancelled(req.cancel) {
+            if clock::CancelToken::any_cancelled(self.req.cancel) {
                 break;
             }
             if frame.is_expired() {
-                // The last step may have spent the budget on an integral point. Certifying it takes
-                // no LP on a pure-integer model; past an outer stop it lies beyond the work limit.
-                let past_outer_stop = req
-                    .stop_sub_ticks
-                    .is_some_and(|stop| frame.elapsed_sub_ticks() >= stop);
-                if depth > 0
-                    && !past_outer_stop
-                    && !km.has_continuous_columns()
-                    && live_dive_ops::is_live_dive_integral(
-                        km,
-                        &self.relaxation.trail,
-                        &cur_primal,
-                        &open_int_cols,
-                        frame.clock_mut(),
-                    )
-                {
-                    match live_dive_ops::verify_live_dive_integral(
-                        req.spec,
-                        &self.policies.mip.lp_bridge,
-                        &self.relaxation.trail,
-                        &cur_primal,
-                        req.cancel,
-                        frame.clock_mut(),
-                    ) {
-                        Ok(cand) => found_candidate = cand,
-                        Err(err) => step_err = Some(err),
-                    }
-                }
-                break;
+                return self.certify_at_expiry(depth, frame);
             }
 
-            {
-                let choice_ctx = LiveDiveChoiceContext {
-                    spec: req.spec,
-                    branch_trail: &self.relaxation.trail,
-                    primal: &cur_primal,
-                    obj_coeffs: &obj_coeffs,
-                    root_point: req.root_point,
-                    incumbent_f64: req.incumbent_f64,
-                    pc_table: self.policies.branch_selector.table(),
-                    arm: req.arm,
-                };
-                live_dive_ops::fill_live_dive_choices(
-                    &choice_ctx,
-                    &mut open_int_cols,
-                    frame.clock_mut(),
-                    &mut choices,
-                );
-            }
-
+            live_dive_ops::fill_live_dive_choices(
+                &LiveDiveChoiceContext {
+                    spec: self.req.spec,
+                    branch_trail: &self.relax.trail,
+                    primal: &self.primal,
+                    obj_coeffs: &self.obj_coeffs,
+                    root_point: self.req.root_point,
+                    incumbent_f64: self.req.incumbent_f64,
+                    pc_table: self.pc_table,
+                    arm: self.req.arm,
+                },
+                &mut self.open_int_cols,
+                frame.clock_mut(),
+                choices,
+            );
             if choices.is_empty() {
-                match live_dive_ops::verify_live_dive_integral(
-                    req.spec,
-                    &self.policies.mip.lp_bridge,
-                    &self.relaxation.trail,
-                    &cur_primal,
-                    req.cancel,
-                    frame.clock_mut(),
-                ) {
-                    Ok(cand) => found_candidate = cand,
-                    Err(err) => step_err = Some(err),
-                }
-                break;
+                return self.certify(frame);
             }
-
-            if frame.is_expired() || frame.elapsed_sub_ticks() >= search_cap_sub {
-                break;
-            }
-
-            let mut batch_size = if choices.len() <= 1 {
-                1
-            } else {
-                (choices.len() / 8).clamp(1, 8).min(choices.len())
-            };
-            let mut step_ok = false;
-
-            loop {
-                if frame.is_expired()
-                    || frame.elapsed_sub_ticks() >= search_cap_sub
-                    || clock::CancelToken::any_cancelled(req.cancel)
-                {
-                    break;
-                }
-
-                let step_params = live_dive_ops::SpeculativeStepParams {
-                    st,
-                    level_id,
-                    search_cap_sub,
-                    dive_pivots,
-                    lp_policy,
-                    base_lp_req,
-                    cancel: req.cancel,
-                };
-                batch_decisions.clear();
-                let mut batch_valid = true;
-                for choice in choices.iter().take(batch_size) {
-                    let Some(col_spec) = km.columns().get(choice.col) else {
-                        batch_valid = false;
-                        break;
-                    };
-                    batch_decisions.push((col_spec.id, choice.primary_side, choice.primary_val));
-                }
-                if batch_valid {
-                    match live_dive_ops::run_speculative_dive_step(
-                        &mut self.relaxation,
-                        &mut local_synced_len,
-                        &batch_decisions,
-                        &step_params,
-                        &mut frame,
-                    ) {
-                        Ok(Some(primal)) => {
-                            cur_primal = primal;
-                            step_ok = true;
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            step_err = Some(err);
-                            break;
-                        }
-                    }
-                }
-
-                if batch_size > 1 {
-                    batch_size = (batch_size / 2).max(1);
-                    continue;
-                }
-                if backtracks_left == 0 || frame.elapsed_sub_ticks() >= search_cap_sub {
-                    break;
-                }
-                let Some(top) = choices.first().copied() else {
-                    break;
-                };
-                if top.alt_side == top.primary_side && top.alt_val == top.primary_val {
-                    break;
-                }
-                let Some(col_spec) = km.columns().get(top.col) else {
-                    break;
-                };
-                backtracks_left = backtracks_left.saturating_sub(1);
-
-                let alt_decision = [(col_spec.id, top.alt_side, top.alt_val)];
-                match live_dive_ops::run_speculative_dive_step(
-                    &mut self.relaxation,
-                    &mut local_synced_len,
-                    &alt_decision,
-                    &step_params,
-                    &mut frame,
-                ) {
-                    Ok(Some(primal)) => {
-                        cur_primal = primal;
-                        step_ok = true;
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        step_err = Some(err);
-                    }
-                }
-                break;
-            }
-
-            if step_err.is_some() || !step_ok {
+            if self.is_spent(frame) || !self.advance(frame, choices, decisions)? {
                 break;
             }
         }
 
-        choices.clear();
-        batch_decisions.clear();
-        self.scratch.live_dive_choices = choices;
-        self.scratch.live_dive_decisions = batch_decisions;
+        Ok(None)
+    }
 
-        let _ = frame.finish();
-        if let Some(err) = step_err {
-            return Err(err);
+    fn is_spent(&self, frame: &clock::ClockFrame<'_>) -> bool {
+        frame.is_expired() || frame.elapsed_sub_ticks() >= self.step_params.search_cap_sub
+    }
+
+    fn certify(
+        &self,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Result<Option<state::IncumbentState>, branch::BranchError> {
+        live_dive_ops::verify_live_dive_integral(
+            self.req.spec,
+            self.step_params.lp_policy,
+            &self.relax.trail,
+            &self.primal,
+            self.req.cancel,
+            frame.clock_mut(),
+        )
+    }
+
+    /// The last step may have spent the budget on an integral point. Certifying it takes no LP on
+    /// a pure-integer model; past an outer stop it lies beyond the work limit.
+    fn certify_at_expiry(
+        &self,
+        depth: usize,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Result<Option<state::IncumbentState>, branch::BranchError> {
+        let km = &self.req.spec.ctx.problems.kernel_model;
+        let past_outer_stop = self
+            .req
+            .stop_sub_ticks
+            .is_some_and(|stop| frame.elapsed_sub_ticks() >= stop);
+        if depth > 0
+            && !past_outer_stop
+            && !km.has_continuous_columns()
+            && live_dive_ops::is_live_dive_integral(
+                km,
+                &self.relax.trail,
+                &self.primal,
+                &self.open_int_cols,
+                frame.clock_mut(),
+            )
+        {
+            return self.certify(frame);
         }
-        Ok(found_candidate)
+
+        Ok(None)
+    }
+
+    /// Applies the best choices as one batch, halving it on failure down to a single decision and
+    /// then its alternative; returns `false` when no step succeeded.
+    fn advance(
+        &mut self,
+        frame: &mut clock::ClockFrame<'_>,
+        choices: &[LiveDiveChoice],
+        decisions: &mut Vec<(column::Id, domain::Side, i64)>,
+    ) -> Result<bool, branch::BranchError> {
+        let columns = self.req.spec.ctx.problems.kernel_model.columns();
+        let mut batch_size = if choices.len() <= 1 {
+            1
+        } else {
+            (choices.len() / 8).clamp(1, 8).min(choices.len())
+        };
+        loop {
+            if self.is_spent(frame) || clock::CancelToken::any_cancelled(self.req.cancel) {
+                return Ok(false);
+            }
+            decisions.clear();
+            let mut batch_valid = true;
+            for choice in choices.iter().take(batch_size) {
+                let Some(col_spec) = columns.get(choice.col) else {
+                    batch_valid = false;
+                    break;
+                };
+                decisions.push((col_spec.id, choice.primary_side, choice.primary_val));
+            }
+            if batch_valid && self.try_step(frame, decisions)? {
+                return Ok(true);
+            }
+            if batch_size == 1 {
+                return self.try_alternative(frame, choices);
+            }
+            batch_size = (batch_size / 2).max(1);
+        }
+    }
+
+    /// Backtracks to the opposite side of the top choice while backtracks and budget remain.
+    fn try_alternative(
+        &mut self,
+        frame: &mut clock::ClockFrame<'_>,
+        choices: &[LiveDiveChoice],
+    ) -> Result<bool, branch::BranchError> {
+        if self.backtracks_left == 0 || frame.elapsed_sub_ticks() >= self.step_params.search_cap_sub
+        {
+            return Ok(false);
+        }
+        let Some(top) = choices.first() else {
+            return Ok(false);
+        };
+        if top.alt_side == top.primary_side && top.alt_val == top.primary_val {
+            return Ok(false);
+        }
+        let columns = self.req.spec.ctx.problems.kernel_model.columns();
+        let Some(col_spec) = columns.get(top.col) else {
+            return Ok(false);
+        };
+        self.backtracks_left = self.backtracks_left.saturating_sub(1);
+
+        self.try_step(frame, &[(col_spec.id, top.alt_side, top.alt_val)])
+    }
+
+    /// Speculatively applies `decisions`, moving to the new LP point when it stays feasible.
+    fn try_step(
+        &mut self,
+        frame: &mut clock::ClockFrame<'_>,
+        decisions: &[(column::Id, domain::Side, i64)],
+    ) -> Result<bool, branch::BranchError> {
+        let Some(primal) = live_dive_ops::run_speculative_dive_step(
+            self.relax,
+            &mut self.synced_len,
+            decisions,
+            &self.step_params,
+            frame,
+        )?
+        else {
+            return Ok(false);
+        };
+        self.primal = primal;
+
+        Ok(true)
     }
 }

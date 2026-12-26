@@ -2,13 +2,14 @@
 //! heuristics, and pass-2 LP resume) executed before parallel root rounds.
 
 use milp_core::clock;
+use milp_core::problem::column;
 use milp_exact::value;
 use milp_model::lp_bridge::session;
 
 use super::root_lp;
+use crate::branch::state;
 use crate::{self as search, clock_merge};
 
-mod lp_presolve;
 mod pass1;
 mod pass2;
 mod pauses;
@@ -16,6 +17,11 @@ mod resume;
 
 #[cfg(test)]
 mod tests;
+
+/// Fewest singleton columns worth an LP presolve, as one in this many of the rows or columns:
+/// the reduction [`session::LpSession::presolve_warm_start`] asks for before it solves the
+/// reduced LP.
+const SINGLETON_SHARE: usize = 20;
 
 pub(super) enum OpeningOutcome {
     Done(super::ParRootOutcome),
@@ -57,6 +63,27 @@ pub(super) fn run_opening_pass2(
     pass2::run_opening_pass2(req_in, targets, pre_lp_seed, acc)
 }
 
+/// Returns `true` when presolve has left the LP presolve nothing worth its several passes over
+/// the matrix, charging the column scan to `clock`.
+///
+/// Both apply the same row, bound, and parallel reductions, so a problem that completed them
+/// keeps only what integrality forbade: substituting singleton columns out of the relaxation.
+fn lp_presolve_is_spent(ctx: &state::LevelContext, clock: &mut clock::DetClock) -> bool {
+    if ctx.linear_presolve == state::LinearPresolve::Partial {
+        return false;
+    }
+    let model = &ctx.problems.kernel_model;
+    let cols = model.num_cols();
+    clock.record_scan(cols);
+    let singletons = (0..cols)
+        .filter_map(|slot| u32::try_from(slot).ok())
+        .filter(|&slot| model.col_linear_entries(column::Id::new(slot)).len() == 1)
+        .count()
+        .saturating_mul(SINGLETON_SHARE);
+
+    singletons < cols && singletons < model.num_linear()
+}
+
 /// Why the opening has to end now: the work limit or a cancellation.
 fn stop_reason(
     req_in: &super::ParRootRequest<'_>,
@@ -88,7 +115,7 @@ fn report_dual_bound_if_allowed(
 }
 
 /// Keeps `raw_bound` when it beats the best bound so far, and reports it when `allow_report`.
-fn raise_dual_bound(
+pub(super) fn raise_dual_bound(
     req_in: &super::ParRootRequest<'_>,
     targets: &mut super::ParRootTargets<'_>,
     acc: &mut super::ParRootState,

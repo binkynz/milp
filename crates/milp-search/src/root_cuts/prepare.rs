@@ -2,14 +2,12 @@
 
 use milp_core::clock;
 use milp_cuts::pool::select as pool_select;
-use milp_model::kernel::metrics;
 use milp_model::lp_bridge::session;
 
 use super::aging;
 use super::phase;
 use super::purge;
 use crate as search;
-use crate::branch::eval;
 
 pub(super) enum StepFlow {
     Continue,
@@ -36,7 +34,6 @@ pub(super) fn deferred_purge_step(
         return Ok(StepFlow::Continue);
     }
 
-    let prob = &lctx.ctx.problems.problem;
     state.sync_phase = phase::RootCutSyncPhase::Steady;
     let (_, dyn_nnz_now, dyn_slots_now) = muts.lp.dynamic_cut_footprint();
     if dyn_slots_now > 0 {
@@ -48,6 +45,39 @@ pub(super) fn deferred_purge_step(
     } else {
         None
     };
+    match purge_stale_cuts(lctx, muts, state, lp_age_override)? {
+        None => {}
+        Some(purge::PurgeResolveResult::StopOrClose(outcome)) => {
+            return Ok(StepFlow::Return(outcome));
+        }
+        Some(purge::PurgeResolveResult::StopCutting) => return Ok(StepFlow::Break),
+        Some(purge::PurgeResolveResult::Resolved { primals, lp_work }) => {
+            let new_work = state
+                .sync_phase
+                .pending_purge_lp_work()
+                .saturating_add(lp_work);
+            if primals.is_some() {
+                state.last_primals = primals;
+            }
+            state.sync_phase = if new_work > 0 {
+                phase::RootCutSyncPhase::PendingPurge { lp_work: new_work }
+            } else {
+                phase::RootCutSyncPhase::Steady
+            };
+        }
+    }
+
+    Ok(StepFlow::Continue)
+}
+
+/// Deactivates stale cuts, ages the pool, and re-solves the LP when that dropped any row; `None`
+/// when it kept them all.
+pub(super) fn purge_stale_cuts(
+    lctx: &super::CutLoopCtx<'_>,
+    muts: &mut super::CutLoopMut<'_>,
+    state: &mut super::ResumableRootCutLoopState,
+    lp_age_override: Option<u32>,
+) -> Result<Option<purge::PurgeResolveResult>, search::SearchError> {
     let deactivation = aging::deactivate_stale_cuts_and_age_pool(
         lctx.mip_policy,
         muts.lp,
@@ -57,57 +87,45 @@ pub(super) fn deferred_purge_step(
         muts.det_clock,
     )?;
     if deactivation.compacted {
-        aging::reapply_trail_fixings_to_lp(prob, muts.root_trail, muts.lp)?;
+        aging::reapply_trail_fixings_to_lp(&lctx.ctx.problems.problem, muts.root_trail, muts.lp)?;
         state
             .ledger
             .resync_after_compaction(muts.lp, muts.cut_pool, muts.det_clock);
     }
-    if deactivation.dropped > 0 {
-        state.last_primals = None;
-        match purge::resolve_after_purge(
-            purge::PurgeResolveEnv {
-                ctx: lctx.ctx,
-                mip_policy: lctx.mip_policy,
-                initial_incumbent: lctx.initial_incumbent,
-                has_frac_lazy: lctx.has_frac_lazy,
-            },
-            muts.lp,
-            &mut state.root_node,
-            (muts.det_clock, muts.global_clock, muts.delta, lctx.cancel),
-        )? {
-            purge::PurgeResolveResult::StopOrClose(super::RootCutLoopOutcome::Stopped {
-                reason,
-                best_dual_bound,
-                ..
-            }) => {
-                return Ok(StepFlow::Return(super::RootCutLoopOutcome::Stopped {
-                    reason,
-                    best_dual_bound,
-                    state: None,
-                }));
-            }
-            purge::PurgeResolveResult::StopOrClose(outcome) => {
-                return Ok(StepFlow::Return(outcome));
-            }
-            purge::PurgeResolveResult::StopCutting => return Ok(StepFlow::Break),
-            purge::PurgeResolveResult::Resolved { primals, lp_work } => {
-                let new_work = state
-                    .sync_phase
-                    .pending_purge_lp_work()
-                    .saturating_add(lp_work);
-                if primals.is_some() {
-                    state.last_primals = primals;
-                }
-                state.sync_phase = if new_work > 0 {
-                    phase::RootCutSyncPhase::PendingPurge { lp_work: new_work }
-                } else {
-                    phase::RootCutSyncPhase::Steady
-                };
-            }
-        }
+    if deactivation.dropped == 0 {
+        return Ok(None);
     }
 
-    Ok(StepFlow::Continue)
+    state.last_primals = None;
+    purge::resolve_after_purge(
+        lctx.purge_env(),
+        muts.lp,
+        &mut state.root_node,
+        (muts.det_clock, muts.global_clock, muts.delta, lctx.cancel),
+    )
+    .map(Some)
+}
+
+/// Merges the pending work and returns the stop outcome once the budget is spent.
+pub(super) fn stop_if_exhausted(
+    lctx: &super::CutLoopCtx<'_>,
+    muts: &mut super::CutLoopMut<'_>,
+    state: &super::ResumableRootCutLoopState,
+) -> Option<super::RootCutLoopOutcome> {
+    let clock::CheckOutcome::Stop(reason) = purge::flush_clock_and_check(
+        muts.det_clock,
+        muts.global_clock,
+        lctx.mip_policy,
+        lctx.cancel,
+    ) else {
+        return None;
+    };
+
+    Some(super::RootCutLoopOutcome::Stopped {
+        reason,
+        best_dual_bound: state.root_node.bound.lower.clone(),
+        state: None,
+    })
 }
 
 pub(super) fn ensure_lp_primals_step(
@@ -119,38 +137,15 @@ pub(super) fn ensure_lp_primals_step(
         return Ok(StepFlow::Continue);
     }
 
-    let prob = &lctx.ctx.problems.problem;
-    if let clock::CheckOutcome::Stop(reason) = purge::flush_clock_and_check(
-        muts.det_clock,
-        muts.global_clock,
-        lctx.mip_policy,
-        lctx.cancel,
-    ) {
-        let best_dual_bound = state.root_node.bound.lower.clone();
-        return Ok(StepFlow::Return(super::RootCutLoopOutcome::Stopped {
-            reason,
-            best_dual_bound,
-            state: None,
-        }));
+    if let Some(stopped) = stop_if_exhausted(lctx, muts, state) {
+        return Ok(StepFlow::Return(stopped));
     }
-    let t_init = muts.det_clock.spent_sub_ticks();
-    let rem_init = search::remaining_work_sub_ticks(lctx.mip_policy, muts.global_clock);
-    let req = purge::root_lp_request(lctx.mip_policy, prob.constraints().len(), None);
-    let out = muts
-        .det_clock
-        .run_with_stop(rem_init, clock::ZeroStop::FloorToOne, |active_clk| {
-            muts.lp.solve(req, lctx.cancel, active_clk)
-        })
-        .value?;
-    muts.delta.lp_solves = muts.delta.lp_solves.saturating_add(1);
-    muts.delta.simplex_pivots = muts
-        .delta
-        .simplex_pivots
-        .saturating_add(muts.lp.last_solve_pivots());
-    let lp_delta = muts.det_clock.spent_sub_ticks().saturating_sub(t_init);
-    muts.delta
-        .add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
-    muts.delta.node_lp_sub_ticks = muts.delta.node_lp_sub_ticks.saturating_add(lp_delta);
+    let (out, lp_delta) = purge::solve_root_lp(
+        lctx.ctx,
+        lctx.mip_policy,
+        muts.lp,
+        (muts.det_clock, muts.global_clock, muts.delta, lctx.cancel),
+    )?;
     if matches!(
         state.sync_phase,
         phase::RootCutSyncPhase::NeedsInitialReseed
@@ -190,68 +185,7 @@ pub(super) fn ensure_lp_primals_step(
         }
         session::LpOutcome::Optimal {
             safe_bound, primal, ..
-        } => {
-            if let Some(sb) = safe_bound {
-                let lb = lctx.ctx.objective.bound_from_safe(sb.value());
-                if state
-                    .root_node
-                    .bound
-                    .lower
-                    .as_ref()
-                    .is_none_or(|old| lb > *old)
-                {
-                    state.root_node.bound.lower = Some(lb);
-                }
-            }
-            if let Some(rc) = muts.lp.take_reduced_costs() {
-                state.best_reduced_costs = Some(rc);
-            }
-            if eval::polish::should_polish_dual_bound(
-                lctx.mip_policy.cert.mode,
-                lctx.initial_incumbent.map(|i| &i.point.objective),
-                state.root_node.bound.lower.as_ref(),
-            ) {
-                purge::polish_root_lp_dual_bound(
-                    lctx.ctx,
-                    lctx.mip_policy,
-                    muts.lp,
-                    lctx.initial_incumbent.map(|i| &i.point.objective),
-                    &mut state.root_node.bound.lower,
-                    (muts.det_clock, muts.global_clock, muts.delta),
-                    lctx.cancel,
-                );
-            }
-            if !lctx.has_frac_lazy
-                && let Some(inc) = lctx.initial_incumbent
-                && state
-                    .root_node
-                    .bound
-                    .lower
-                    .as_ref()
-                    .is_some_and(|lb| *lb >= inc.point.objective)
-            {
-                return Ok(StepFlow::Return(super::RootCutLoopOutcome::Optimal {
-                    incumbent: inc.clone(),
-                    dual_bound: state
-                        .root_node
-                        .bound
-                        .lower
-                        .clone()
-                        .unwrap_or_else(|| inc.point.objective.clone()),
-                    reduced_costs: state.best_reduced_costs.take().map(Box::new),
-                }));
-            }
-            state.last_primals = Some(primal);
-            if let clock::CheckOutcome::Stop(reason) = check {
-                let best_dual_bound = state.root_node.bound.lower.clone();
-                return Ok(StepFlow::Return(super::RootCutLoopOutcome::Stopped {
-                    reason,
-                    best_dual_bound,
-                    state: None,
-                }));
-            }
-            Ok(StepFlow::Continue)
-        }
+        } => Ok(adopt_optimal(lctx, muts, state, safe_bound, primal, check)),
         session::LpOutcome::Unsolved { cause, bound } => {
             if state.last_primals.is_none() {
                 state.last_primals = muts.lp.primal_iterate();
@@ -264,4 +198,50 @@ pub(super) fn ensure_lp_primals_step(
             Ok(StepFlow::Break)
         }
     }
+}
+
+/// Takes over the bound, reduced costs, and point of an optimal root LP, ending the loop when the
+/// incumbent is proven optimal or the budget is spent.
+fn adopt_optimal(
+    lctx: &super::CutLoopCtx<'_>,
+    muts: &mut super::CutLoopMut<'_>,
+    state: &mut super::ResumableRootCutLoopState,
+    safe_bound: Option<milp_simplex::bound::Safe>,
+    primal: Vec<f64>,
+    check: clock::CheckOutcome,
+) -> StepFlow {
+    if let Some(sb) = safe_bound {
+        purge::raise_node_lower(lctx.ctx, &mut state.root_node, sb);
+    }
+    if let Some(rc) = muts.lp.take_reduced_costs() {
+        state.best_reduced_costs = Some(rc);
+    }
+    purge::polish_root_lp_dual_bound(
+        lctx.ctx,
+        lctx.mip_policy,
+        muts.lp,
+        lctx.initial_incumbent.map(|i| &i.point.objective),
+        &mut state.root_node.bound.lower,
+        (muts.det_clock, muts.global_clock, muts.delta),
+        lctx.cancel,
+    );
+    if let Some((incumbent, dual_bound)) =
+        purge::closing_incumbent(&state.root_node, lctx.initial_incumbent, lctx.has_frac_lazy)
+    {
+        return StepFlow::Return(super::RootCutLoopOutcome::Optimal {
+            incumbent,
+            dual_bound,
+            reduced_costs: state.best_reduced_costs.take().map(Box::new),
+        });
+    }
+    state.last_primals = Some(primal);
+    if let clock::CheckOutcome::Stop(reason) = check {
+        return StepFlow::Return(super::RootCutLoopOutcome::Stopped {
+            reason,
+            best_dual_bound: state.root_node.bound.lower.clone(),
+            state: None,
+        });
+    }
+
+    StepFlow::Continue
 }

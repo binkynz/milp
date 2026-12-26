@@ -124,6 +124,21 @@ impl NodeStepKind {
             Self::LazyReenqueue { .. } | Self::Branched { .. } | Self::Paused { .. } => None,
         }
     }
+
+    /// Whether open children continue below this node.
+    fn spawns_children(&self) -> bool {
+        match self {
+            Self::Branched { .. } | Self::LazyReenqueue { .. } => true,
+            Self::IntegralAccepted { children, .. } => !children.is_empty(),
+            Self::DomainCrossed
+            | Self::Narrowed
+            | Self::ClosedInfeasible
+            | Self::ClosedCutoff
+            | Self::ClosedDominated
+            | Self::IntegralRejected { .. }
+            | Self::Paused { .. } => false,
+        }
+    }
 }
 
 /// Complete return value of [`run_node_step`].
@@ -222,14 +237,9 @@ pub(super) fn finish_node_step_cleanup(
     Ok(step_res)
 }
 
-pub(super) fn run_node_step_inner(
-    spec: &NodeRunSpec<'_>,
-    incoming_global: &[(column::Id, domain::Side, i64)],
-    dyn_mark: usize,
-    node: &mut store::StoredNode,
-    worker: &mut super::WorkerState,
-    tables: &mut NodeStepTables<'_>,
-) -> Result<NodeStepResult, branch::BranchError> {
+/// Mirrors trail entries replayed for this node onto the LP bounds; returns `false` when they
+/// empty a column box.
+fn sync_replayed_trail(worker: &mut super::WorkerState) -> Result<bool, branch::BranchError> {
     let trail_len = worker.relaxation.trail.kernel().len();
     if trail_len > worker.active_path.lp_trail_synced_len {
         let mut replayed_tightenings = 0_u64;
@@ -239,28 +249,53 @@ pub(super) fn run_node_step_inner(
             &mut worker.relaxation.lp,
             &mut replayed_tightenings,
         )? {
-            worker.pending.metrics.nodes_processed =
-                worker.pending.metrics.nodes_processed.saturating_add(1);
-            if let Some(clauses) = tables.clauses.as_deref_mut() {
-                clauses.prune_closed_node(node.id);
-            }
-            worker
-                .pending
-                .closes
-                .nodes
-                .record(close_reason::CloseReason::Propagated);
-            let kind = if node.tree.depth == 0 {
-                NodeStepKind::DomainCrossed
-            } else {
-                NodeStepKind::Narrowed
-            };
-            return Ok(NodeStepResult {
-                kind,
-                emitted_cuts: Vec::new(),
-                last_primals: None,
-            });
+            return Ok(false);
         }
         worker.active_path.lp_trail_synced_len = trail_len;
+    }
+
+    Ok(true)
+}
+
+/// Accounts for a node whose domain emptied before any relaxation was solved.
+fn close_propagated(
+    node: &store::StoredNode,
+    worker: &mut super::WorkerState,
+    tables: &mut NodeStepTables<'_>,
+) -> NodeStepResult {
+    worker.pending.metrics.nodes_processed =
+        worker.pending.metrics.nodes_processed.saturating_add(1);
+    if let Some(clauses) = tables.clauses.as_deref_mut() {
+        clauses.prune_closed_node(node.id);
+    }
+    worker
+        .pending
+        .closes
+        .nodes
+        .record(close_reason::CloseReason::Propagated);
+    let kind = if node.tree.depth == 0 {
+        NodeStepKind::DomainCrossed
+    } else {
+        NodeStepKind::Narrowed
+    };
+
+    NodeStepResult {
+        kind,
+        emitted_cuts: Vec::new(),
+        last_primals: None,
+    }
+}
+
+pub(super) fn run_node_step_inner(
+    spec: &NodeRunSpec<'_>,
+    incoming_global: &[(column::Id, domain::Side, i64)],
+    dyn_mark: usize,
+    node: &mut store::StoredNode,
+    worker: &mut super::WorkerState,
+    tables: &mut NodeStepTables<'_>,
+) -> Result<NodeStepResult, branch::BranchError> {
+    if !sync_replayed_trail(worker)? {
+        return Ok(close_propagated(node, worker, tables));
     }
 
     let step_start_sub = worker.runtime.clock.spent_sub_ticks();
@@ -282,26 +317,7 @@ pub(super) fn run_node_step_inner(
         prop_stop,
     )?;
     if !propagated_ok {
-        worker.pending.metrics.nodes_processed =
-            worker.pending.metrics.nodes_processed.saturating_add(1);
-        if let Some(clauses) = tables.clauses.as_deref_mut() {
-            clauses.prune_closed_node(node.id);
-        }
-        worker
-            .pending
-            .closes
-            .nodes
-            .record(close_reason::CloseReason::Propagated);
-        let kind = if node.tree.depth == 0 {
-            NodeStepKind::DomainCrossed
-        } else {
-            NodeStepKind::Narrowed
-        };
-        return Ok(NodeStepResult {
-            kind,
-            emitted_cuts: Vec::new(),
-            last_primals: None,
-        });
+        return Ok(close_propagated(node, worker, tables));
     }
     let inferred = learning::record_trail_inference_bumps(
         &worker.relaxation.trail,
@@ -350,13 +366,7 @@ pub(super) fn run_node_step_inner(
         &mut artifacts,
     )?;
 
-    let spawns_children = matches!(
-        kind,
-        NodeStepKind::Branched { .. } | NodeStepKind::LazyReenqueue { .. }
-    ) || matches!(
-        kind,
-        NodeStepKind::IntegralAccepted { ref children, .. } if !children.is_empty()
-    );
+    let spawns_children = kind.spawns_children();
     if spawns_children && let Some(checkpoint) = cached_checkpoint {
         worker
             .active_path

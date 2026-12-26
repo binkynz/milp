@@ -10,7 +10,6 @@ use milp_model::policy;
 use milp_presolve::postsolve;
 
 use super::records;
-use super::slice_policy;
 use crate::branch::{self, reduced_costs, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
@@ -59,60 +58,56 @@ pub(super) struct RootStoppedFields {
     pub(super) candidate_ray: Option<proof::Ray>,
 }
 
+impl<'a> RootOutcomeEnv<'a> {
+    /// Certification context of this level, writing into `vipr_recorder` while it is active.
+    fn root_cert<'b>(
+        &self,
+        #[cfg(feature = "vipr")] vipr_recorder: &'b mut Option<vipr_bridge::TreeViprState>,
+    ) -> records::RootStopCert<'b>
+    where
+        'a: 'b,
+    {
+        records::RootStopCert {
+            cert_pol: self.cert_pol,
+            #[cfg(feature = "vipr")]
+            prob: self.prob,
+            #[cfg(feature = "vipr")]
+            mip_policy: self.mip_policy,
+            #[cfg(feature = "vipr")]
+            vipr_recorder: vipr_recorder
+                .as_mut()
+                .and_then(vipr_bridge::TreeViprState::as_active_mut),
+            #[cfg(not(feature = "vipr"))]
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
 pub(super) fn handle_root_infeasible(
     env: RootOutcomeEnv<'_>,
     st: RootOutcomeState,
-    acct: RootOutcomeAccounting,
+    mut acct: RootOutcomeAccounting,
 ) -> Result<super::ControlledSliceResult, search::SearchError> {
-    let RootOutcomeEnv {
-        #[cfg(feature = "vipr")]
-        prob,
-        active_level,
-        #[cfg(feature = "vipr")]
-        mip_policy,
-        cert_pol,
-        ..
-    } = env;
-    let input = st.input;
-    let global_metrics = acct.global_metrics;
-    let heur_delta = acct.heur_delta;
-    #[cfg(feature = "vipr")]
-    let (mut vipr_recorder, mut global_clock) = (acct.vipr_recorder, acct.global_clock);
-    #[cfg(not(feature = "vipr"))]
-    let global_clock = acct.global_clock;
-    #[cfg(feature = "vipr")]
-    let (vipr_proof, vipr_status) = vipr_bridge::emit_root_vipr_opt(
-        vipr_recorder
-            .as_mut()
-            .and_then(vipr_bridge::TreeViprState::as_active_mut),
-        prob,
-        active_level,
-        mip_policy,
-        None,
-        &mut global_clock,
-    )?;
-    #[cfg(not(feature = "vipr"))]
-    let vipr_status = if cert_pol.emit_vipr_certificate {
-        crate::ViprStatus::NotProven
-    } else {
-        crate::ViprStatus::NotRequested
-    };
-    let mut res = restart::finalize::finalize_early_result(
+    let active_level = env.active_level;
+    let cert = env
+        .root_cert(
+            #[cfg(feature = "vipr")]
+            &mut acct.vipr_recorder,
+        )
+        .emit(active_level, None, &mut acct.global_clock)?;
+    let mut result = restart::finalize::finalize_early_result(
         active_level,
         search::SolveStatus::Infeasible,
-        input,
-        heur_delta,
-        global_metrics,
-        &global_clock,
-        cert_pol,
+        st.input,
+        acct.heur_delta,
+        acct.global_metrics,
+        &acct.global_clock,
+        env.cert_pol,
     );
-    res.cert.vipr_status = vipr_status;
-    #[cfg(feature = "vipr")]
-    {
-        res.cert.vipr_proof = vipr_proof;
-    }
+    result.cert = cert;
+
     Ok(super::ControlledSliceResult {
-        result: res,
+        result,
         resumable: None,
     })
 }
@@ -172,16 +167,14 @@ pub(super) fn handle_root_unbounded(
     };
     Ok(super::ControlledSliceResult {
         result: super::SingleLevelResult {
-            outcome: search::LevelOutcome {
-                level: active_level,
+            outcome: records::unheld_outcome(
+                active_level,
                 status,
-                best_dual_bound: None,
-                best_incumbent: final_inc.as_ref().map(|i| i.point.objective.clone()),
-                hold_state: search::HoldState::None,
-                nodes_explored: global_metrics.nodes_processed().max(1),
-                work_spent_sub_ticks: global_clock.level_sub_ticks(),
-                incumbent_trail: search::IncumbentTrail::default(),
-            },
+                None,
+                final_inc.as_ref().map(|i| i.point.objective.clone()),
+                global_metrics.nodes_processed().max(1),
+                global_clock,
+            ),
             incumbent: final_inc,
             ray: verified_ray,
             optimality: None,
@@ -197,21 +190,8 @@ pub(super) fn handle_root_unbounded(
                 cached_reduced: None,
             },
             heur_delta,
-            telemetry: records::LevelTelemetry {
-                metrics: global_metrics,
-                closes: branch::close_reason::CloseCounts::default(),
-                cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-                cumulative_stats: global_clock.cumulative_stats(),
-            },
-            cert: records::LevelCertResult {
-                vipr_status: if cert_pol.emit_vipr_certificate {
-                    crate::ViprStatus::NotProven
-                } else {
-                    crate::ViprStatus::NotRequested
-                },
-                #[cfg(feature = "vipr")]
-                vipr_proof: None,
-            },
+            telemetry: records::LevelTelemetry::without_closes(global_metrics, global_clock),
+            cert: records::LevelCertResult::unproven(cert_pol),
         },
         resumable: None,
     })
@@ -226,34 +206,8 @@ pub(super) fn handle_root_optimal(
     root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     observer: &mut dyn search::SearchObserver,
 ) -> Result<super::ControlledSliceResult, search::SearchError> {
-    let RootOutcomeEnv {
-        #[cfg(feature = "vipr")]
-        prob,
-        active_level,
-        table_retention,
-        #[cfg(feature = "vipr")]
-        mip_policy,
-        root_policy,
-        #[cfg(not(feature = "vipr"))]
-        cert_pol,
-        cancel,
-        ..
-    } = env;
-    let RootOutcomeState {
-        ctx_arc,
-        input,
-        fixings_table,
-        initial_postsolve,
-        carried_pseudocost_table,
-        carried_orig_fixings,
-        ..
-    } = st;
+    let active_level = env.active_level;
     let global_clock = &mut acct.global_clock;
-    let global_metrics = &mut acct.global_metrics;
-    let heur_scheduler = &mut acct.heur_scheduler;
-    let heur_delta = &mut acct.heur_delta;
-    #[cfg(feature = "vipr")]
-    let mut vipr_recorder = acct.vipr_recorder;
     search::report_dual_bound(
         observer,
         active_level,
@@ -262,95 +216,60 @@ pub(super) fn handle_root_optimal(
         global_clock.cumulative_sub_ticks(),
     );
     let final_inc = commit::polish::maybe_run_polish(commit::polish::PolishCallContext {
-        ctx: &ctx_arc,
-        mip_policy: root_policy,
+        ctx: &st.ctx_arc,
+        mip_policy: env.root_policy,
         current_incumbent: Some(incumbent),
-        held_limits: &input.exact_held,
+        held_limits: &st.input.exact_held,
         best_dual: Some(&dual_bound),
-        global_metrics,
+        global_metrics: &mut acct.global_metrics,
         solutions_found: 1,
         global_clock,
-        heur_scheduler,
-        heur_delta,
-        cancel,
+        heur_scheduler: &mut acct.heur_scheduler,
+        heur_delta: &mut acct.heur_delta,
+        cancel: env.cancel,
         observer,
     })?;
-    let opt_w = final_inc.as_ref().and_then(|inc| {
-        commit::verify::build_opt_witness(&ctx_arc.problems.original_problem, inc, active_level)
+    let optimality = final_inc.as_ref().and_then(|inc| {
+        commit::verify::build_opt_witness(&st.ctx_arc.problems.original_problem, inc, active_level)
     });
-    #[cfg(feature = "vipr")]
-    let (vipr_proof, vipr_status) = vipr_bridge::emit_root_vipr_opt(
-        vipr_recorder
-            .as_mut()
-            .and_then(vipr_bridge::TreeViprState::as_active_mut),
-        prob,
-        active_level,
-        mip_policy,
-        final_inc.as_ref(),
-        &mut *global_clock,
-    )?;
-    #[cfg(not(feature = "vipr"))]
-    let vipr_status = if cert_pol.emit_vipr_certificate {
-        crate::ViprStatus::NotProven
-    } else {
-        crate::ViprStatus::NotRequested
-    };
+    let cert = env
+        .root_cert(
+            #[cfg(feature = "vipr")]
+            &mut acct.vipr_recorder,
+        )
+        .emit(active_level, final_inc.as_ref(), global_clock)?;
     let inc_obj = final_inc.as_ref().map(|i| i.point.objective.clone());
-    let keep_reduced =
-        slice_policy::retain_tables(table_retention, &ctx_arc, &carried_orig_fixings);
-    let surviving = records::select_surviving_tables(
-        keep_reduced,
-        input.clone_state,
-        &fixings_table,
+    let mut carryover = records::RootStopCarryover {
+        initial_postsolve: st.initial_postsolve,
+        table_retention: env.table_retention,
+        carried_pseudocost_table: st.carried_pseudocost_table,
+        carried_orig_fixings: st.carried_orig_fixings,
+    }
+    .into_level_carryover(
+        st.ctx_arc,
+        st.input.clone_state,
+        &st.fixings_table,
         active_level,
     );
-    let cached_reduced = Some(super::CachedReducedState {
-        ctx: ctx_arc,
-        pseudocost_table: keep_reduced.then_some(carried_pseudocost_table).flatten(),
-        orig_fixings: if keep_reduced {
-            carried_orig_fixings
-        } else {
-            Vec::new()
-        },
-    });
+    carryover.root_reduced_costs = root_reduced_costs;
+
     Ok(super::ControlledSliceResult {
         result: super::SingleLevelResult {
-            outcome: search::LevelOutcome {
-                level: active_level,
-                status: search::SolveStatus::Optimal,
-                best_dual_bound: inc_obj.clone().or(Some(dual_bound)),
-                best_incumbent: inc_obj,
-                hold_state: search::HoldState::None,
-                nodes_explored: global_metrics.nodes_processed().max(1),
-                work_spent_sub_ticks: global_clock.level_sub_ticks(),
-                incumbent_trail: search::IncumbentTrail::default(),
-            },
+            outcome: records::unheld_outcome(
+                active_level,
+                search::SolveStatus::Optimal,
+                inc_obj.clone().or(Some(dual_bound)),
+                inc_obj,
+                acct.global_metrics.nodes_processed().max(1),
+                global_clock,
+            ),
             incumbent: final_inc,
             ray: None,
-            optimality: opt_w,
-            carryover: records::LevelCarryover {
-                final_basis: surviving.final_basis,
-                surviving_cuts: surviving.surviving_cuts,
-                carried_below: surviving.carried_below,
-                surviving_clauses: surviving.surviving_clauses,
-                surviving_fixings: surviving.surviving_fixings,
-                surviving_pseudocosts: surviving.surviving_pseudocosts,
-                root_postsolve: Some(initial_postsolve),
-                root_reduced_costs,
-                cached_reduced,
-            },
+            optimality,
+            carryover,
             heur_delta: acct.heur_delta,
-            telemetry: records::LevelTelemetry {
-                cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-                cumulative_stats: global_clock.cumulative_stats(),
-                metrics: acct.global_metrics,
-                closes: branch::close_reason::CloseCounts::default(),
-            },
-            cert: records::LevelCertResult {
-                vipr_status,
-                #[cfg(feature = "vipr")]
-                vipr_proof,
-            },
+            telemetry: records::LevelTelemetry::without_closes(acct.global_metrics, global_clock),
+            cert,
         },
         resumable: None,
     })

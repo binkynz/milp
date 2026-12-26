@@ -382,12 +382,21 @@ impl ReliabilitySelector {
     fn record_sb_closure(&mut self, col: column::Id, sb_backoff: policy::SbBackoffPolicy) {
         self.steering.record_closure(col);
         self.steering_delta.closures.push(col);
-        self.zero_gain_streak = 0;
-        self.table
-            .note_sb_round_outcome(branch::SbRoundOutcome::ImprovedBoundOrCutoff, sb_backoff);
-        self.pending
-            .sb_rounds
-            .push(branch::SbRoundOutcome::ImprovedBoundOrCutoff);
+        self.note_sb_round(branch::SbRoundOutcome::ImprovedBoundOrCutoff, sb_backoff);
+    }
+
+    /// Records a finished strong-branching round, extending or resetting the zero-gain streak.
+    fn note_sb_round(
+        &mut self,
+        outcome: branch::SbRoundOutcome,
+        sb_backoff: policy::SbBackoffPolicy,
+    ) {
+        self.zero_gain_streak = match outcome {
+            branch::SbRoundOutcome::ImprovedBoundOrCutoff => 0,
+            branch::SbRoundOutcome::ZeroGain => self.zero_gain_streak.saturating_add(1),
+        };
+        self.table.note_sb_round_outcome(outcome, sb_backoff);
+        self.pending.sb_rounds.push(outcome);
     }
 
     fn record_probe_observations(

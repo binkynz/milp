@@ -5,11 +5,11 @@ use std::sync::{Arc, Weak};
 use milp_core::clock;
 use milp_core::invariant;
 use milp_core::problem;
-use milp_core::space;
+use milp_core::space::{self, validity};
 use milp_core::util;
 use milp_cuts::control::{self as scheduler, round};
 use milp_cuts::env as separate;
-use milp_cuts::{exact, pool, settings};
+use milp_cuts::{exact, pool, separator, settings};
 use milp_exact::{number, value};
 use milp_model::kernel::{cut, metrics, structure};
 use milp_model::lp_bridge::{basis, session};
@@ -28,6 +28,46 @@ pub(crate) struct NodeCutScratch {
     active_entries: Vec<pool::PoolEntry>,
 }
 
+impl NodeCutScratch {
+    /// Fills the node's column sides, and the row sides unless they already belong to `prob`.
+    fn refresh_sides(&mut self, prob: &Arc<problem::Problem>, trail: &trail::BranchTrail) {
+        eval::fill_column_sides(prob, trail, &mut self.col_sides);
+        let row_sides_cached =
+            self.row_sides_prob.as_ref().is_some_and(|w| {
+                w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(prob))
+            }) && self.row_sides.len() == prob.constraints().len();
+        if !row_sides_cached {
+            eval::fill_linear_row_sides(prob, &mut self.row_sides);
+            self.row_sides_prob = Some(Arc::downgrade(prob));
+        }
+    }
+
+    /// Clones the active pool entries valid at `req.node`, returning how many were tested.
+    fn collect_active(
+        &mut self,
+        cut_pool: &pool::CutPool,
+        req: &super::NodeCutRoundRequest<'_>,
+    ) -> u64 {
+        let mut pool_scanned: u64 = 0;
+        self.active_entries.clear();
+        self.active_entries.extend(
+            cut_pool
+                .active_iter()
+                .filter(|entry| {
+                    pool_scanned = pool_scanned.saturating_add(1);
+                    structure::is_valid_at(
+                        entry.cut().validity(),
+                        req.ctx.objective.active_level,
+                        Some(&req.node.tree.lineage),
+                    )
+                })
+                .cloned(),
+        );
+
+        pool_scanned
+    }
+}
+
 pub(crate) struct NodeCutRoundRuntime<'a> {
     pub(crate) cut_pool: &'a mut pool::CutPool,
     pub(crate) controller: &'a mut scheduler::CutLoopController,
@@ -37,6 +77,15 @@ pub(crate) struct NodeCutRoundRuntime<'a> {
     pub(crate) rc_raw_cutoff: Option<number::Rational>,
     pub(crate) ablation: Option<&'a ablation::AblationOverrides>,
     pub(crate) scratch: &'a mut NodeCutScratch,
+}
+
+/// What one node round has produced so far.
+#[derive(Default)]
+struct RoundProgress {
+    out: super::NodeCutRoundResult,
+    stats: super::NodeCutRoundStats,
+    pre_cut_basis: Option<basis::BasisState>,
+    applied_any: bool,
 }
 
 pub(crate) fn run_node_cut_round_with_controller(
@@ -52,164 +101,163 @@ pub(crate) fn run_node_cut_round_with_controller(
     ),
     branch::BranchError,
 > {
-    let cut_pool = &mut *rt.cut_pool;
-    let controller = &mut *rt.controller;
-    let budget = rt.budget;
-    let metrics_delta = &mut *rt.metrics_delta;
-    let clock = &mut *rt.clock;
-    let rc_raw_cutoff = rt.rc_raw_cutoff.as_ref();
-    let mut out = super::NodeCutRoundResult::default();
-    let mut stats = super::NodeCutRoundStats::default();
-    let mut pre_cut_basis: Option<basis::BasisState> = None;
-    let mut round_applied_any = false;
-    let prob = &req.ctx.problems.problem;
+    let mut round = RoundProgress::default();
 
-    if !budget.exhausted() && !clock::CancelToken::any_cancelled(req.cancel) {
-        let sep_before = clock.spent_sub_ticks();
-        let scratch = &mut *rt.scratch;
-        eval::fill_column_sides(prob, trail, &mut scratch.col_sides);
-        let row_sides_cached =
-            scratch.row_sides_prob.as_ref().is_some_and(|w| {
-                w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(prob))
-            }) && scratch.row_sides.len() == prob.constraints().len();
-        if !row_sides_cached {
-            eval::fill_linear_row_sides(prob, &mut scratch.row_sides);
-            scratch.row_sides_prob = Some(Arc::downgrade(prob));
-        }
-        let col_sides = &scratch.col_sides;
-        let row_sides = &scratch.row_sides;
+    if !rt.budget.exhausted() && !clock::CancelToken::any_cancelled(req.cancel) {
+        round.separate_and_apply(&req, trail, lp, rt)?;
+    }
+
+    if candidate_lazy::LazyEvaluator::has_fractional_families(&req.ctx.problems.original_problem) {
+        round.apply_fractional_lazy(&req, lp, rt)?;
+    }
+
+    // Lazy rows that already proved the node infeasible leave nothing to re-solve.
+    if round.applied_any && round.out.resolved_lp.is_none() {
+        round.resolve(&req, lp, rt)?;
+    }
+
+    Ok((round.out, round.stats, round.pre_cut_basis))
+}
+
+/// Separates cuts at the node's LP point over the active pool entries valid there, returning the
+/// outcome with the nonzero cap it ran under.
+fn separate(
+    req: &super::NodeCutRoundRequest<'_>,
+    lp: &mut session::LpSession,
+    rt: &mut NodeCutRoundRuntime<'_>,
+    node_guard: validity::ValidityGuard,
+    sep_before: u64,
+    stats: &mut super::NodeCutRoundStats,
+) -> (round::CutRoundOutcome, usize) {
+    let prob = &req.ctx.problems.problem;
+    let scope = separate::SeparationScope::guarded(node_guard, req.ctx.objective.active_level)
+        .with_lineage(Some(&req.node.tree.lineage));
+
+    let pool_scanned = rt.scratch.collect_active(rt.cut_pool, req);
+    let active_entries = &rt.scratch.active_entries;
+    let col_sides = &rt.scratch.col_sides;
+    let row_sides = &rt.scratch.row_sides;
+    let (_, _, dyn_total_slots) = lp.dynamic_cut_footprint();
+    let active_dyn_rows = lp.active_dynamic_cut_rows();
+    let dyn_rows_count = active_dyn_rows.len();
+    let dyn_rows_nnz: usize = active_dyn_rows
+        .iter()
+        .map(|r| r.terms.len())
+        .fold(0_usize, usize::saturating_add);
+    stats.added_rows = dyn_rows_count;
+    stats.added_nnz = dyn_rows_nnz;
+    let initial_rows = prob.constraints().linear_count().max(1);
+    let initial_nnz = req.ctx.problems.kernel_model.total_nnz().max(1);
+    rt.controller.set_density_baseline(
+        initial_rows,
+        initial_nnz,
+        initial_rows.saturating_add(dyn_rows_count),
+        initial_nnz.saturating_add(dyn_rows_nnz),
+    );
+    // The column and row sides built above, every pool entry tested for validity, each
+    // active entry cloned with its terms, all dynamic cut slots, and active dynamic cut nnz.
+    let cloned_terms = active_entries
+        .iter()
+        .map(|entry| util::sat_u64(entry.cut().terms().len()))
+        .fold(0_u64, u64::saturating_add);
+    let setup_scanned = [
+        util::sat_u64(col_sides.len()),
+        util::sat_u64(row_sides.len()),
+        pool_scanned,
+        util::sat_u64(active_entries.len()),
+        cloned_terms,
+        util::sat_u64(dyn_total_slots),
+        util::sat_u64(dyn_rows_nnz),
+    ]
+    .into_iter()
+    .fold(0_u64, u64::saturating_add);
+    if setup_scanned > 0 {
+        rt.clock.record(clock::CounterFamily::Scan, setup_scanned);
+    }
+
+    let active_snaps = cut_apply::active_snapshots(active_entries);
+    let mapping = cut_apply::tableau_mapping_by_signature(active_entries, active_dyn_rows);
+    let mut round_budget = rt.budget;
+    round_budget.work_remaining = round_budget
+        .work_remaining
+        .saturating_sub(rt.clock.spent_sub_ticks().saturating_sub(sep_before));
+    round_budget.nnz_remaining = round_budget
+        .nnz_remaining
+        .min(cut_apply::hard_nnz_headroom(initial_nnz, dyn_rows_nnz));
+
+    let round_input = round::CutRoundInput::new(
+        separate::ModelContext::new(prob, &req.ctx.problems.structure),
+        separate::RelaxationState::new(col_sides, row_sides, req.primals),
+        scope,
+        round_budget,
+        settings::CutSettings::from_policy(req.cuts_policy),
+    )
+    .with_certified(policy::CertifiedMode::Off)
+    .with_ablation(rt.ablation)
+    .with_lp_footprint(initial_nnz, dyn_rows_nnz);
+    let round_out = round::CutRound::new(req.cuts_policy).run_with_controller(
+        round_input,
+        &active_snaps,
+        Some(round::TableauInput {
+            session: lp,
+            mapping: &mapping,
+        }),
+        rt.cut_pool,
+        rt.controller,
+        rt.clock,
+    );
+
+    (round_out, round_budget.nnz_remaining)
+}
+
+fn separation_fault(err: &separator::CutError) -> branch::BranchError {
+    let site = match err {
+        separator::CutError::UnknownFamily { .. } => &"branch::tree_cuts::round::unknown_family",
+        separator::CutError::InvalidCut(_) => &"branch::tree_cuts::round::invalid_cut",
+        separator::CutError::SinkRejected(_) => &"branch::tree_cuts::round::sink_rejected",
+    };
+
+    branch::BranchError::Invariant(invariant::Error::new(site))
+}
+
+impl RoundProgress {
+    fn separate_and_apply(
+        &mut self,
+        req: &super::NodeCutRoundRequest<'_>,
+        trail: &trail::BranchTrail,
+        lp: &mut session::LpSession,
+        rt: &mut NodeCutRoundRuntime<'_>,
+    ) -> Result<(), branch::BranchError> {
+        let sep_before = rt.clock.spent_sub_ticks();
+        rt.scratch.refresh_sides(&req.ctx.problems.problem, trail);
         let node_guard = eval::node_guard(req.ctx, req.node, trail).ok_or_else(|| {
             branch::BranchError::Invariant(invariant::Error::new(
                 &"branch::tree_cuts::round::node_guard",
             ))
         })?;
-        let scope = separate::SeparationScope::guarded(node_guard, req.ctx.objective.active_level)
-            .with_lineage(Some(&req.node.tree.lineage));
-
-        let mut pool_scanned: u64 = 0;
-        scratch.active_entries.clear();
-        scratch.active_entries.extend(
-            cut_pool
-                .active_iter()
-                .filter(|entry| {
-                    pool_scanned = pool_scanned.saturating_add(1);
-                    structure::is_valid_at(
-                        entry.cut().validity(),
-                        req.ctx.objective.active_level,
-                        Some(&req.node.tree.lineage),
-                    )
-                })
-                .cloned(),
-        );
-        let active_entries = &scratch.active_entries;
-        let (_, _, dyn_total_slots) = lp.dynamic_cut_footprint();
-        let active_dyn_rows = lp.active_dynamic_cut_rows();
-        let dyn_rows_count = active_dyn_rows.len();
-        let dyn_rows_nnz: usize = active_dyn_rows
-            .iter()
-            .map(|r| r.terms.len())
-            .fold(0_usize, usize::saturating_add);
-        stats.added_rows = dyn_rows_count;
-        stats.added_nnz = dyn_rows_nnz;
-        let initial_rows = prob.constraints().linear_count().max(1);
-        let initial_nnz = req.ctx.problems.kernel_model.total_nnz().max(1);
-        controller.set_density_baseline(
-            initial_rows,
-            initial_nnz,
-            initial_rows.saturating_add(dyn_rows_count),
-            initial_nnz.saturating_add(dyn_rows_nnz),
-        );
-        // The column and row sides built above, every pool entry tested for validity, each
-        // active entry cloned with its terms, all dynamic cut slots, and active dynamic cut nnz.
-        let cloned_terms = active_entries
-            .iter()
-            .map(|entry| util::sat_u64(entry.cut().terms().len()))
-            .fold(0_u64, u64::saturating_add);
-        let setup_scanned = [
-            util::sat_u64(col_sides.len()),
-            util::sat_u64(row_sides.len()),
-            pool_scanned,
-            util::sat_u64(active_entries.len()),
-            cloned_terms,
-            util::sat_u64(dyn_total_slots),
-            util::sat_u64(dyn_rows_nnz),
-        ]
-        .into_iter()
-        .fold(0_u64, u64::saturating_add);
-        if setup_scanned > 0 {
-            clock.record(clock::CounterFamily::Scan, setup_scanned);
-        }
-        let round_out = {
-            let active_snaps = cut_apply::active_snapshots(active_entries);
-            let mapping = cut_apply::tableau_mapping_by_signature(active_entries, active_dyn_rows);
-
-            let pass_nnz_cap = budget
-                .nnz_remaining
-                .min(cut_apply::hard_nnz_headroom(initial_nnz, dyn_rows_nnz));
-            let mut round_budget = budget;
-            round_budget.work_remaining = round_budget
-                .work_remaining
-                .saturating_sub(clock.spent_sub_ticks().saturating_sub(sep_before));
-            round_budget.nnz_remaining = pass_nnz_cap;
-
-            let round_input = round::CutRoundInput::new(
-                separate::ModelContext::new(prob, &req.ctx.problems.structure),
-                separate::RelaxationState::new(col_sides, row_sides, req.primals),
-                scope,
-                round_budget,
-                settings::CutSettings::from_policy(req.cuts_policy),
-            )
-            .with_certified(policy::CertifiedMode::Off)
-            .with_ablation(rt.ablation)
-            .with_lp_footprint(initial_nnz, dyn_rows_nnz);
-
-            (
-                round::CutRound::new(req.cuts_policy).run_with_controller(
-                    round_input,
-                    &active_snaps,
-                    Some(round::TableauInput {
-                        session: lp,
-                        mapping: &mapping,
-                    }),
-                    cut_pool,
-                    controller,
-                    clock,
-                ),
-                pass_nnz_cap,
-            )
-        };
-        let (round_out, pass_nnz_cap) = round_out;
+        let (round_out, pass_nnz_cap) =
+            separate(req, lp, rt, node_guard, sep_before, &mut self.stats);
         if let Some(err) = round_out.error {
-            let site = match err {
-                milp_cuts::separator::CutError::UnknownFamily { .. } => {
-                    &"branch::tree_cuts::round::unknown_family"
-                }
-                milp_cuts::separator::CutError::InvalidCut(_) => {
-                    &"branch::tree_cuts::round::invalid_cut"
-                }
-                milp_cuts::separator::CutError::SinkRejected(_) => {
-                    &"branch::tree_cuts::round::sink_rejected"
-                }
-            };
-            return Err(branch::BranchError::Invariant(invariant::Error::new(site)));
+            return Err(separation_fault(&err));
         }
-        scratch.active_entries.clear();
-        let sep_delta = clock.spent_sub_ticks().saturating_sub(sep_before);
-        metrics_delta.add_phase_sub_ticks(metrics::Phase::TreeCuts, sep_delta);
-        stats.sep_work = sep_delta;
-        stats.structural_skipped_mask = round_out.structural_skipped_mask;
+        rt.scratch.active_entries.clear();
+        let sep_delta = rt.clock.spent_sub_ticks().saturating_sub(sep_before);
+        rt.metrics_delta
+            .add_phase_sub_ticks(metrics::Phase::TreeCuts, sep_delta);
+        self.stats.sep_work = sep_delta;
+        self.stats.structural_skipped_mask = round_out.structural_skipped_mask;
 
         for (slot, count) in cut::SeparatorSlot::ALL
             .into_iter()
             .zip(round_out.generated_by_family)
         {
             if count.is_some() {
-                stats.ran_family_mask |= 1_u32 << slot.bit();
+                self.stats.ran_family_mask |= 1_u32 << slot.bit();
             }
         }
 
         let batch = cut_apply::collect_bounded_batch(
-            cut_pool,
+            rt.cut_pool,
             &round_out.pool_hits,
             &round_out.accepted,
             &round_out.pool_refs,
@@ -217,48 +265,71 @@ pub(crate) fn run_node_cut_round_with_controller(
             false,
             |_| true,
         );
-
-        let mut newly_applied = 0_u64;
         if !batch.is_empty() && !clock::CancelToken::any_cancelled(req.cancel) {
-            if pre_cut_basis.is_none() {
-                pre_cut_basis = Some(lp.capture_basis(basis::CaptureWeights::Include));
-            }
-            let applied = cut_apply::append_and_bind(lp, cut_pool, batch)
+            self.capture_basis_once(lp);
+            let applied = cut_apply::append_and_bind(lp, rt.cut_pool, batch)
                 .map_err(branch::BranchError::Session)?;
-            for item in applied {
-                let Some(stamped) = item.stamped else {
-                    continue;
-                };
-                let cut_ref = &item.cut;
-                out.applied_cut_refs.push(stamped.row_ref);
-                round_applied_any = true;
-                stats.applied_total = stats.applied_total.saturating_add(1);
-                stats.nnz_applied = stats.nnz_applied.saturating_add(cut_ref.support());
-                let slot_idx = cut_ref.slot().bit() as usize;
-                if let Some(dst) = stats.applied_by_slot.get_mut(slot_idx) {
-                    *dst = dst.saturating_add(1);
-                }
-                let eff = cut_ref.efficacy(req.primals);
-                if eff.is_finite()
-                    && eff >= 0.0
-                    && let Some(dst_eff) = stats.efficacy_sum_by_slot.get_mut(slot_idx)
+            self.record_applied(applied, node_guard, req.primals);
+        }
+
+        Ok(())
+    }
+
+    /// Keeps the basis from before the first row this round appends.
+    fn capture_basis_once(&mut self, lp: &mut session::LpSession) {
+        if self.pre_cut_basis.is_none() {
+            self.pre_cut_basis = Some(lp.capture_basis(basis::CaptureWeights::Include));
+        }
+    }
+
+    fn record_applied(
+        &mut self,
+        applied: Vec<cut_apply::AppliedCut>,
+        node_guard: validity::ValidityGuard,
+        primals: &[f64],
+    ) {
+        let stats = &mut self.stats;
+        let mut newly_applied = 0_u64;
+        for item in applied {
+            let Some(stamped) = item.stamped else {
+                continue;
+            };
+            let cut_ref = &item.cut;
+            self.out.applied_cut_refs.push(stamped.row_ref);
+            self.applied_any = true;
+            stats.applied_total = stats.applied_total.saturating_add(1);
+            stats.nnz_applied = stats.nnz_applied.saturating_add(cut_ref.support());
+            let slot_idx = cut_ref.slot().bit() as usize;
+            if let Some(dst) = stats.applied_by_slot.get_mut(slot_idx) {
+                *dst = dst.saturating_add(1);
+            }
+            let eff = cut_ref.efficacy(primals);
+            if eff.is_finite()
+                && eff >= 0.0
+                && let Some(dst_eff) = stats.efficacy_sum_by_slot.get_mut(slot_idx)
+            {
+                *dst_eff += eff;
+            }
+            if item.is_new {
+                newly_applied = newly_applied.saturating_add(1);
+                if item.cut.proof().guard().can_emit_globally()
+                    && node_guard.validity().covers(item.cut.validity())
                 {
-                    *dst_eff += eff;
-                }
-                if item.is_new {
-                    newly_applied = newly_applied.saturating_add(1);
-                    if item.cut.proof().guard().can_emit_globally()
-                        && node_guard.validity().covers(item.cut.validity())
-                    {
-                        out.emitted_cuts.push(item.cut);
-                    }
+                    self.out.emitted_cuts.push(item.cut);
                 }
             }
         }
-        out.cuts_applied_count = newly_applied;
+        self.out.cuts_applied_count = newly_applied;
     }
 
-    if candidate_lazy::LazyEvaluator::has_fractional_families(&req.ctx.problems.original_problem) {
+    /// Separates the original problem's fractional lazy rows, settling `out.resolved_lp` when
+    /// they prove the node infeasible.
+    fn apply_fractional_lazy(
+        &mut self,
+        req: &super::NodeCutRoundRequest<'_>,
+        lp: &mut session::LpSession,
+        rt: &mut NodeCutRoundRuntime<'_>,
+    ) -> Result<(), branch::BranchError> {
         let relaxed_orig = req
             .ctx
             .problems
@@ -268,56 +339,65 @@ pub(crate) fn run_node_cut_round_with_controller(
         let sep_lazy = candidate_lazy::LazyEvaluator::separate_fractional(
             &req.ctx.problems.original_problem,
             &relaxed_orig,
-            clock,
+            rt.clock,
         );
-        if !sep_lazy.rows.is_empty() {
-            if pre_cut_basis.is_none() {
-                pre_cut_basis = Some(lp.capture_basis(basis::CaptureWeights::Include));
-            }
-            match candidate_lazy::apply_lazy_rows_to_lp(
-                &sep_lazy.rows,
-                req.ctx,
-                cut_pool,
-                lp,
-                req.node.tree.generation,
-                clock,
-            )? {
-                candidate_lazy::LazyCutApplyOutcome::ProvedInfeasible => {
-                    out.resolved_lp = Some(session::LpOutcome::Infeasible {
-                        verified: true,
-                        margin: value::Value::from_i128(1),
-                    });
-                    return Ok((out, stats, pre_cut_basis));
-                }
-                candidate_lazy::LazyCutApplyOutcome::Applied {
-                    applied_refs,
-                    newly_minted_cuts,
-                    appended_rows,
-                    ..
-                } => {
-                    if appended_rows > 0 {
-                        round_applied_any = true;
-                        stats.applied_total = stats.applied_total.saturating_add(appended_rows);
-                    }
-                    out.applied_cut_refs.extend(applied_refs);
-                    out.emitted_cuts.extend(
-                        newly_minted_cuts
-                            .into_iter()
-                            .filter(|cut| cut.proof().guard().can_emit_globally()),
-                    );
-                }
-                candidate_lazy::LazyCutApplyOutcome::Unrepresentable => {}
-            }
+        if sep_lazy.rows.is_empty() {
+            return Ok(());
         }
+        self.capture_basis_once(lp);
+        match candidate_lazy::apply_lazy_rows_to_lp(
+            &sep_lazy.rows,
+            req.ctx,
+            rt.cut_pool,
+            lp,
+            req.node.tree.generation,
+            rt.clock,
+        )? {
+            candidate_lazy::LazyCutApplyOutcome::ProvedInfeasible => {
+                self.out.resolved_lp = Some(session::LpOutcome::Infeasible {
+                    verified: true,
+                    margin: value::Value::from_i128(1),
+                });
+            }
+            candidate_lazy::LazyCutApplyOutcome::Applied {
+                applied_refs,
+                newly_minted_cuts,
+                appended_rows,
+                ..
+            } => {
+                if appended_rows > 0 {
+                    self.applied_any = true;
+                    self.stats.applied_total =
+                        self.stats.applied_total.saturating_add(appended_rows);
+                }
+                self.out.applied_cut_refs.extend(applied_refs);
+                self.out.emitted_cuts.extend(
+                    newly_minted_cuts
+                        .into_iter()
+                        .filter(|cut| cut.proof().guard().can_emit_globally()),
+                );
+            }
+            candidate_lazy::LazyCutApplyOutcome::Unrepresentable => {}
+        }
+
+        Ok(())
     }
 
-    if round_applied_any {
+    /// Re-solves the relaxation over the appended rows within the remaining frame.
+    fn resolve(
+        &mut self,
+        req: &super::NodeCutRoundRequest<'_>,
+        lp: &mut session::LpSession,
+        rt: &mut NodeCutRoundRuntime<'_>,
+    ) -> Result<(), branch::BranchError> {
+        let clock = &mut *rt.clock;
+        let rc_raw_cutoff = rt.rc_raw_cutoff.as_ref();
         if clock.is_frame_expired() || clock.frame_budget_remaining_sub_ticks() == Some(0) {
-            out.resolved_lp = Some(session::LpOutcome::Unsolved {
+            self.out.resolved_lp = Some(session::LpOutcome::Unsolved {
                 cause: simplex_solve::Cause::Budget,
                 bound: None,
             });
-            return Ok((out, stats, pre_cut_basis));
+            return Ok(());
         }
         let lp_pol = lp.policy();
         let remaining_frame = clock.frame_budget_remaining_sub_ticks();
@@ -345,15 +425,16 @@ pub(crate) fn run_node_cut_round_with_controller(
                 .map_err(branch::BranchError::Session)?
         };
         let lp_delta = clock.spent_sub_ticks().saturating_sub(lp_before);
+        let metrics_delta = &mut *rt.metrics_delta;
         metrics_delta.lp_solves = metrics_delta.lp_solves.saturating_add(1);
         metrics_delta.simplex_pivots = metrics_delta
             .simplex_pivots
             .saturating_add(lp.last_solve_pivots());
         metrics_delta.add_phase_sub_ticks(metrics::Phase::NodeLp, lp_delta);
         metrics_delta.node_lp_sub_ticks = metrics_delta.node_lp_sub_ticks.saturating_add(lp_delta);
-        stats.lp_resolve_work = lp_delta;
-        out.resolved_lp = Some(next_outcome);
-    }
+        self.stats.lp_resolve_work = lp_delta;
+        self.out.resolved_lp = Some(next_outcome);
 
-    Ok((out, stats, pre_cut_basis))
+        Ok(())
+    }
 }

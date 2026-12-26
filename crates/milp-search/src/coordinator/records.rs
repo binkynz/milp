@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "vipr")]
 use milp_cert as cert;
-use milp_core::{clock, problem, proof};
+use milp_core::{clock, problem, proof, space};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur as heur;
@@ -15,6 +15,7 @@ use milp_model::lp_bridge::basis;
 use milp_model::policy;
 use milp_presolve::postsolve;
 
+use super::slice_policy;
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
 use crate::{self as search, branch, restart};
@@ -92,11 +93,59 @@ pub(crate) struct LevelTelemetry {
     pub(crate) cumulative_stats: clock::UnweightedStats,
 }
 
+impl LevelTelemetry {
+    /// Telemetry of a level left before the tree closed any node.
+    pub(super) fn without_closes(metrics: metrics::Metrics, clk: &clock::GlobalClock) -> Self {
+        Self {
+            metrics,
+            closes: branch::close_reason::CloseCounts::default(),
+            cumulative_sub_ticks: clk.cumulative_sub_ticks(),
+            cumulative_stats: clk.cumulative_stats(),
+        }
+    }
+}
+
 /// Certification status and optional emitted VIPR proof artifact for one level.
 pub(crate) struct LevelCertResult {
     pub(crate) vipr_status: crate::ViprStatus,
     #[cfg(feature = "vipr")]
     pub(crate) vipr_proof: Option<cert::EmittedProof>,
+}
+
+impl LevelCertResult {
+    /// Result of a level that emitted no proof.
+    pub(super) const fn unproven(cert_pol: cert_policy::CertificationPolicy) -> Self {
+        Self {
+            vipr_status: if cert_pol.emit_vipr_certificate {
+                crate::ViprStatus::NotProven
+            } else {
+                crate::ViprStatus::NotRequested
+            },
+            #[cfg(feature = "vipr")]
+            vipr_proof: None,
+        }
+    }
+}
+
+/// Outcome of a level that has not been held yet, charged with the level work of `clk`.
+pub(super) fn unheld_outcome(
+    level: problem::objective::LevelId,
+    status: search::SolveStatus,
+    best_dual_bound: Option<number::Rational>,
+    best_incumbent: Option<number::Rational>,
+    nodes_explored: u64,
+    clk: &clock::GlobalClock,
+) -> search::LevelOutcome {
+    search::LevelOutcome {
+        level,
+        status,
+        best_dual_bound,
+        best_incumbent,
+        hold_state: search::HoldState::None,
+        nodes_explored,
+        work_spent_sub_ticks: clk.level_sub_ticks(),
+        incumbent_trail: search::IncumbentTrail::default(),
+    }
 }
 
 /// Outcome fields finalized when returning early from Node 0.
@@ -116,7 +165,45 @@ pub(super) struct RootStopCarryover {
     pub(super) carried_orig_fixings: Vec<branch::reduced_costs::GlobalFixing>,
 }
 
-/// Certification context used when finalizing a Node 0 stop.
+impl RootStopCarryover {
+    /// Carryover of a level left at Node 0, with its working tables and reduced-space cache kept
+    /// only when the retention mode allows it.
+    pub(super) fn into_level_carryover(
+        self,
+        ctx: Arc<branch::state::LevelContext>,
+        clone_state: crate::holds::LexWorkingClone,
+        fixings_table: &branch::reduced_costs::GlobalFixingTable,
+        active_level: problem::objective::LevelId,
+    ) -> LevelCarryover {
+        let keep_reduced =
+            slice_policy::retain_tables(self.table_retention, &ctx, &self.carried_orig_fixings);
+        let surviving =
+            select_surviving_tables(keep_reduced, clone_state, fixings_table, active_level);
+        LevelCarryover {
+            final_basis: surviving.final_basis,
+            surviving_cuts: surviving.surviving_cuts,
+            carried_below: surviving.carried_below,
+            surviving_clauses: surviving.surviving_clauses,
+            surviving_fixings: surviving.surviving_fixings,
+            surviving_pseudocosts: surviving.surviving_pseudocosts,
+            root_postsolve: Some(self.initial_postsolve),
+            root_reduced_costs: None,
+            cached_reduced: Some(super::CachedReducedState {
+                ctx,
+                pseudocost_table: keep_reduced
+                    .then_some(self.carried_pseudocost_table)
+                    .flatten(),
+                orig_fixings: if keep_reduced {
+                    self.carried_orig_fixings
+                } else {
+                    Vec::new()
+                },
+            }),
+        }
+    }
+}
+
+/// Certification context used when settling a level at Node 0.
 pub(super) struct RootStopCert<'a> {
     pub(super) cert_pol: cert_policy::CertificationPolicy,
     #[cfg(feature = "vipr")]
@@ -129,17 +216,53 @@ pub(super) struct RootStopCert<'a> {
     pub(super) _marker: std::marker::PhantomData<&'a ()>,
 }
 
-/// Surviving working tables selected at single-level exit.
-pub(super) struct SurvivingTables {
-    pub(super) final_basis: Option<basis::BasisState>,
-    pub(super) surviving_cuts: pool::CutPool,
-    pub(super) carried_below: u64,
-    pub(super) surviving_clauses: conflict::ConflictStore,
-    pub(super) surviving_fixings: Vec<branch::reduced_costs::GlobalFixing>,
-    pub(super) surviving_pseudocosts: Option<branch::pseudocost::PendingPseudocostUpdates>,
+impl RootStopCert<'_> {
+    /// Emits the claim that `incumbent` is optimal, or that the level is infeasible without one.
+    #[cfg(feature = "vipr")]
+    pub(super) fn emit(
+        self,
+        active_level: problem::objective::LevelId,
+        incumbent: Option<&search::IncumbentRecord>,
+        global_clock: &mut clock::GlobalClock,
+    ) -> Result<LevelCertResult, search::SearchError> {
+        let (vipr_proof, vipr_status) = vipr_bridge::emit_root_vipr_opt(
+            self.vipr_recorder,
+            self.prob,
+            active_level,
+            self.mip_policy,
+            incumbent,
+            global_clock,
+        )?;
+
+        Ok(LevelCertResult {
+            vipr_status,
+            vipr_proof,
+        })
+    }
+
+    /// Reports the proof as missing: this build has no certificate writer.
+    #[cfg(not(feature = "vipr"))]
+    pub(super) fn emit(
+        self,
+        _active_level: problem::objective::LevelId,
+        _incumbent: Option<&search::IncumbentRecord>,
+        _global_clock: &mut clock::GlobalClock,
+    ) -> Result<LevelCertResult, search::SearchError> {
+        Ok(LevelCertResult::unproven(self.cert_pol))
+    }
 }
 
-pub(super) fn select_surviving_tables(
+/// Surviving working tables selected at single-level exit.
+struct SurvivingTables {
+    final_basis: Option<basis::BasisState>,
+    surviving_cuts: pool::CutPool,
+    carried_below: u64,
+    surviving_clauses: conflict::ConflictStore,
+    surviving_fixings: Vec<branch::reduced_costs::GlobalFixing>,
+    surviving_pseudocosts: Option<branch::pseudocost::PendingPseudocostUpdates>,
+}
+
+fn select_surviving_tables(
     keep_reduced: bool,
     clone_state: crate::holds::LexWorkingClone,
     fixings_table: &branch::reduced_costs::GlobalFixingTable,
@@ -186,6 +309,28 @@ pub(crate) fn run_bounded_symmetry(
         .value?;
 
     Ok(det)
+}
+
+/// Whether a lazy family may still reject a fractional point, so that a relaxation bound meeting
+/// the incumbent does not settle the level.
+pub(super) fn has_fractional_family(problem: &problem::Problem) -> bool {
+    problem
+        .families()
+        .iter()
+        .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional)
+}
+
+/// Whether `bound` meets the incumbent of `problem` and settles the level.
+pub(super) fn gap_closed(
+    problem: &problem::Problem,
+    bound: Option<&number::Rational>,
+    incumbent: Option<&search::IncumbentRecord>,
+) -> bool {
+    !has_fractional_family(problem)
+        && match (bound, incumbent) {
+            (Some(lb), Some(inc)) => *lb >= inc.point.objective,
+            _ => false,
+        }
 }
 
 pub(crate) fn is_column_identity(ps: &postsolve::Postsolve) -> bool {

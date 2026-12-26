@@ -78,6 +78,39 @@ impl ParRootEnv {
     }
 }
 
+/// Output of a task that ended before its solve, charging whatever `clk` already holds.
+fn unsolved_output(
+    worker_id: clock::WorkerId,
+    role: search::RootTaskRole,
+    mut clk: clock::DetClock,
+    delta: metrics::MetricsDelta,
+    stopped_by_stop_frame: bool,
+) -> RootTaskOutput {
+    RootTaskOutput {
+        worker_id,
+        role,
+        lp: RootLpResult::default(),
+        artifacts: RootTaskArtifacts::default(),
+        metrics_delta: delta,
+        clock_delta: clk.take_delta(),
+        stopped_by_stop_frame,
+    }
+}
+
+/// Records one LP solve and its work since `start_sub_ticks`.
+fn record_lp_solve(
+    delta: &mut metrics::MetricsDelta,
+    pivots: u64,
+    clk: &clock::DetClock,
+    start_sub_ticks: u64,
+) {
+    delta.lp_solves = delta.lp_solves.saturating_add(1);
+    delta.simplex_pivots = delta.simplex_pivots.saturating_add(pivots);
+    let lp_delta = clk.spent_sub_ticks().saturating_sub(start_sub_ticks);
+    delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
+    delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
+}
+
 /// Executes the assigned [`search::RootTaskRole`] for `worker_id`, metering setup and solve cleanly.
 ///
 /// `stop_cap` ends the task's frame without entering its planning budget.
@@ -88,170 +121,150 @@ pub(crate) fn run_root_worker_task(
     stop_cap: Option<u64>,
     cancel: Option<&clock::CancelToken>,
 ) -> Result<RootTaskOutput, search::SearchError> {
-    let mut clk = clock::DetClock::new(worker_id, env.mip_policy.execution.family_weights());
-    let mut delta = metrics::MetricsDelta::new();
-    let prob = &env.ctx.problems.problem;
-    let active_level = env.ctx.objective.active_level;
+    let clk = clock::DetClock::new(worker_id, env.mip_policy.execution.family_weights());
+    let delta = metrics::MetricsDelta::new();
+    let slot = (worker_id, stop_cap);
 
     match role {
-        search::RootTaskRole::CutLoop => {
-            let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec());
-            if stop_cap == Some(0) {
-                return Ok(RootTaskOutput {
-                    worker_id,
-                    role,
-                    lp: RootLpResult::default(),
-                    artifacts: RootTaskArtifacts::default(),
-                    metrics_delta: delta,
-                    clock_delta: clk.take_delta(),
-                    stopped_by_stop_frame: true,
-                });
-            }
-            let mut lp = session::LpSession::from_lowered(
-                Arc::clone(&env.lowered),
-                env.mip_policy.lp_bridge,
-            );
-            if active_level.slot() > 0 {
-                lp.activate_objective(active_level.slot())?;
-            }
-            if let Some(ref bas) = env.initial_basis {
-                let _ = crate::load_basis_or_cold(&mut lp, bas)?;
-            }
-
-            let t_lp = clk.spent_sub_ticks();
-            let mut frame = clk.push_bounded_frame_sub_ticks(frame_cap, stop_cap);
-            let req = crate::root_cuts::purge::root_lp_request(
-                &env.mip_policy,
-                prob.constraints().len(),
-                Some(frame_cap),
-            );
-            let out = lp.solve(req, cancel, frame.clock_mut())?;
-            let frame_expired = frame.is_expired();
-            let _ = frame.finish();
-            let stopped_by_stop_frame = worker_budget::frame_stopped_by_stop_cap(
-                frame_cap,
-                stop_cap,
-                frame_expired,
-                worker_budget::lp_outcome_may_be_stop_affected(&out),
-            );
-            delta.lp_solves = delta.lp_solves.saturating_add(1);
-            delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
-            let lp_delta = clk.spent_sub_ticks().saturating_sub(t_lp);
-            delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
-            delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
-
-            let rc_bundle = lp.take_reduced_costs();
-            let bas = Some(lp.capture_basis(basis::CaptureWeights::from(
-                env.mip_policy.search.lex_hold.carry_warm_basis,
-            )));
-            let mut primals = lp.primal_iterate();
-            let separated_cuts = Vec::new();
-            let fixings = Vec::new();
-
-            if let session::LpOutcome::Optimal {
-                primal: ref opt_p, ..
-            } = out
-            {
-                primals = Some(opt_p.clone());
-            }
-
-            let clk_delta = clk.take_delta();
-            Ok(RootTaskOutput {
-                worker_id,
-                role,
-                lp: RootLpResult {
-                    lp_outcome: Some(out),
-                    aux_settlement: None,
-                    primals,
-                    basis: bas,
-                    reduced_costs: rc_bundle,
-                    lp_session: Some(Box::new(lp)),
-                },
-                artifacts: RootTaskArtifacts {
-                    separated_cuts,
-                    fixings,
-                    ..RootTaskArtifacts::default()
-                },
-                metrics_delta: delta,
-                clock_delta: clk_delta,
-                stopped_by_stop_frame,
-            })
-        }
-        search::RootTaskRole::AuxLp => {
-            // Meter auxiliary LP creation and solve strictly with DetClock frames without dimension blacklists.
-            let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec());
-            if stop_cap == Some(0) {
-                return Ok(RootTaskOutput {
-                    worker_id,
-                    role,
-                    lp: RootLpResult::default(),
-                    artifacts: RootTaskArtifacts::default(),
-                    metrics_delta: delta,
-                    clock_delta: clk.take_delta(),
-                    stopped_by_stop_frame: true,
-                });
-            }
-            let t_setup = clk.spent_sub_ticks();
-            let mut frame = clk.push_bounded_frame_sub_ticks(frame_cap, stop_cap);
-            let mut aux = session::LpSession::from_lowered(
-                Arc::clone(&env.lowered),
-                alternate_aux_lp_policy(env.mip_policy.lp_bridge, env.round_index),
-            );
-            if active_level.slot() > 0 {
-                aux.activate_objective(active_level.slot())?;
-            }
-            let mut req = session::LpRequest::from_policy(&env.mip_policy.lp_bridge)
-                .with_reduced_costs(policy::Switch::On);
-            let cap = clock::QuantizedCap::from_sub_ticks(frame_cap);
-            req.work = policy::DetBudget::from_sub_ticks(cap.sub_ticks().max(1));
-            let out = aux.solve(req, cancel, frame.clock_mut())?;
-            let frame_expired = frame.is_expired();
-            let _ = frame.finish();
-            let stopped_by_stop_frame = worker_budget::frame_stopped_by_stop_cap(
-                frame_cap,
-                stop_cap,
-                frame_expired,
-                worker_budget::lp_outcome_may_be_stop_affected(&out),
-            );
-            delta.lp_solves = delta.lp_solves.saturating_add(1);
-            delta.simplex_pivots = delta.simplex_pivots.saturating_add(aux.last_solve_pivots());
-            let total_spent = clk.spent_sub_ticks();
-            let aux_rc = aux.take_reduced_costs();
-            let settlement = aux.build_aux_settlement(&out, total_spent);
-            let lp_delta = clk.spent_sub_ticks().saturating_sub(t_setup);
-            delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
-            delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
-            let primals = if let session::LpOutcome::Optimal { primal: ref p, .. } = out {
-                Some(p.clone())
-            } else {
-                None
-            };
-            let bas = Some(aux.capture_basis(basis::CaptureWeights::from(
-                env.mip_policy.search.lex_hold.carry_warm_basis,
-            )));
-
-            let clk_delta = clk.take_delta();
-            Ok(RootTaskOutput {
-                worker_id,
-                role,
-                lp: RootLpResult {
-                    lp_outcome: Some(out),
-                    aux_settlement: settlement,
-                    primals,
-                    basis: bas,
-                    reduced_costs: aux_rc,
-                    lp_session: None,
-                },
-                artifacts: RootTaskArtifacts::default(),
-                metrics_delta: delta,
-                clock_delta: clk_delta,
-                stopped_by_stop_frame,
-            })
-        }
-        search::RootTaskRole::DiveWorker => {
-            run_dive_worker_task((worker_id, stop_cap), env, cancel, clk, delta)
-        }
+        search::RootTaskRole::CutLoop => run_cut_loop_task(slot, env, cancel, clk, delta),
+        search::RootTaskRole::AuxLp => run_aux_lp_task(slot, env, cancel, clk, delta),
+        search::RootTaskRole::DiveWorker => run_dive_worker_task(slot, env, cancel, clk, delta),
     }
+}
+
+/// Goes on with the root LP from the shared basis under the primary LP policy.
+fn run_cut_loop_task(
+    (worker_id, stop_cap): (clock::WorkerId, Option<u64>),
+    env: &ParRootEnv,
+    cancel: Option<&clock::CancelToken>,
+    mut clk: clock::DetClock,
+    mut delta: metrics::MetricsDelta,
+) -> Result<RootTaskOutput, search::SearchError> {
+    let role = search::RootTaskRole::CutLoop;
+    if stop_cap == Some(0) {
+        return Ok(unsolved_output(worker_id, role, clk, delta, true));
+    }
+    let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec());
+    let active_slot = env.ctx.objective.active_level.slot();
+    let mut lp =
+        session::LpSession::from_lowered(Arc::clone(&env.lowered), env.mip_policy.lp_bridge);
+    if active_slot > 0 {
+        lp.activate_objective(active_slot)?;
+    }
+    if let Some(ref bas) = env.initial_basis {
+        let _ = crate::load_basis_or_cold(&mut lp, bas)?;
+    }
+
+    let t_lp = clk.spent_sub_ticks();
+    let mut frame = clk.push_bounded_frame_sub_ticks(frame_cap, stop_cap);
+    let req = crate::root_cuts::purge::root_lp_request(
+        &env.mip_policy,
+        env.ctx.problems.problem.constraints().len(),
+        Some(frame_cap),
+    );
+    let out = lp.solve(req, cancel, frame.clock_mut())?;
+    let frame_expired = frame.is_expired();
+    let _ = frame.finish();
+    let stopped_by_stop_frame = worker_budget::frame_stopped_by_stop_cap(
+        frame_cap,
+        stop_cap,
+        frame_expired,
+        worker_budget::lp_outcome_may_be_stop_affected(&out),
+    );
+    record_lp_solve(&mut delta, lp.last_solve_pivots(), &clk, t_lp);
+
+    let reduced_costs = lp.take_reduced_costs();
+    let basis = Some(lp.capture_basis(basis::CaptureWeights::from(
+        env.mip_policy.search.lex_hold.carry_warm_basis,
+    )));
+    let mut primals = lp.primal_iterate();
+    if let session::LpOutcome::Optimal { ref primal, .. } = out {
+        primals = Some(primal.clone());
+    }
+
+    Ok(RootTaskOutput {
+        worker_id,
+        role,
+        lp: RootLpResult {
+            lp_outcome: Some(out),
+            aux_settlement: None,
+            primals,
+            basis,
+            reduced_costs,
+            lp_session: Some(Box::new(lp)),
+        },
+        artifacts: RootTaskArtifacts::default(),
+        metrics_delta: delta,
+        clock_delta: clk.take_delta(),
+        stopped_by_stop_frame,
+    })
+}
+
+/// Solves the root LP from scratch under an alternate LP policy.
+fn run_aux_lp_task(
+    (worker_id, stop_cap): (clock::WorkerId, Option<u64>),
+    env: &ParRootEnv,
+    cancel: Option<&clock::CancelToken>,
+    mut clk: clock::DetClock,
+    mut delta: metrics::MetricsDelta,
+) -> Result<RootTaskOutput, search::SearchError> {
+    let role = search::RootTaskRole::AuxLp;
+    if stop_cap == Some(0) {
+        return Ok(unsolved_output(worker_id, role, clk, delta, true));
+    }
+    // Meter auxiliary LP creation and solve strictly with DetClock frames without dimension blacklists.
+    let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec());
+    let active_slot = env.ctx.objective.active_level.slot();
+    let t_setup = clk.spent_sub_ticks();
+    let mut frame = clk.push_bounded_frame_sub_ticks(frame_cap, stop_cap);
+    let mut aux = session::LpSession::from_lowered(
+        Arc::clone(&env.lowered),
+        alternate_aux_lp_policy(env.mip_policy.lp_bridge, env.round_index),
+    );
+    if active_slot > 0 {
+        aux.activate_objective(active_slot)?;
+    }
+    let mut req = session::LpRequest::from_policy(&env.mip_policy.lp_bridge)
+        .with_reduced_costs(policy::Switch::On);
+    let cap = clock::QuantizedCap::from_sub_ticks(frame_cap);
+    req.work = policy::DetBudget::from_sub_ticks(cap.sub_ticks().max(1));
+    let out = aux.solve(req, cancel, frame.clock_mut())?;
+    let frame_expired = frame.is_expired();
+    let _ = frame.finish();
+    let stopped_by_stop_frame = worker_budget::frame_stopped_by_stop_cap(
+        frame_cap,
+        stop_cap,
+        frame_expired,
+        worker_budget::lp_outcome_may_be_stop_affected(&out),
+    );
+    let reduced_costs = aux.take_reduced_costs();
+    let aux_settlement = aux.build_aux_settlement(&out, clk.spent_sub_ticks());
+    record_lp_solve(&mut delta, aux.last_solve_pivots(), &clk, t_setup);
+    let primals = if let session::LpOutcome::Optimal { ref primal, .. } = out {
+        Some(primal.clone())
+    } else {
+        None
+    };
+    let basis = Some(aux.capture_basis(basis::CaptureWeights::from(
+        env.mip_policy.search.lex_hold.carry_warm_basis,
+    )));
+
+    Ok(RootTaskOutput {
+        worker_id,
+        role,
+        lp: RootLpResult {
+            lp_outcome: Some(out),
+            aux_settlement,
+            primals,
+            basis,
+            reduced_costs,
+            lp_session: None,
+        },
+        artifacts: RootTaskArtifacts::default(),
+        metrics_delta: delta,
+        clock_delta: clk.take_delta(),
+        stopped_by_stop_frame,
+    })
 }
 
 #[inline(never)]
@@ -262,32 +275,14 @@ fn run_dive_worker_task(
     mut clk: clock::DetClock,
     mut delta: metrics::MetricsDelta,
 ) -> Result<RootTaskOutput, search::SearchError> {
+    let role = search::RootTaskRole::DiveWorker;
     let t_heur = clk.spent_sub_ticks();
-    let stage_cap = worker_budget::par_root_worker_planned_cap(
-        search::RootTaskRole::DiveWorker,
-        env.cap_spec(),
-    );
+    let stage_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec());
     if stage_cap == 0 {
-        return Ok(RootTaskOutput {
-            worker_id,
-            role: search::RootTaskRole::DiveWorker,
-            lp: RootLpResult::default(),
-            artifacts: RootTaskArtifacts::default(),
-            metrics_delta: delta,
-            clock_delta: clk.take_delta(),
-            stopped_by_stop_frame: false,
-        });
+        return Ok(unsolved_output(worker_id, role, clk, delta, false));
     }
     if stop_cap == Some(0) {
-        return Ok(RootTaskOutput {
-            worker_id,
-            role: search::RootTaskRole::DiveWorker,
-            lp: RootLpResult::default(),
-            artifacts: RootTaskArtifacts::default(),
-            metrics_delta: delta,
-            clock_delta: clk.take_delta(),
-            stopped_by_stop_frame: true,
-        });
+        return Ok(unsolved_output(worker_id, role, clk, delta, true));
     }
     let mut frame = clk.push_bounded_frame_sub_ticks(stage_cap, stop_cap);
     // Shared with the serial root so workers see the carried incumbent through the pool.
@@ -303,23 +298,7 @@ fn run_dive_worker_task(
             root_prop: env.root_prop.clone(),
         },
     );
-    let explicit_rules = root_worker_rules(
-        worker_id,
-        env.round_index,
-        WorkerRuleState {
-            incumbent: if env.incumbent.is_some() {
-                IncumbentPresence::Present
-            } else {
-                IncumbentPresence::Absent
-            },
-            lp: if env.relaxation.is_some() {
-                LpPresence::Available
-            } else {
-                LpPresence::Unavailable
-            },
-        },
-        &env.heur_scheduler,
-    );
+    let explicit_rules = dive_rules(worker_id, env);
     let mut m_snap = metrics::Metrics::new();
     m_snap.record_phase(metrics::Phase::RootLp, env.root_lp_sub_ticks);
     let reg = regime::SearchRegime::from_bounds_and_metrics(
@@ -362,10 +341,9 @@ fn run_dive_worker_task(
     delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
     let heur_delta = suite_driver.take_last_delta();
 
-    let clk_delta = clk.take_delta();
     Ok(RootTaskOutput {
         worker_id,
-        role: search::RootTaskRole::DiveWorker,
+        role,
         lp: RootLpResult::default(),
         artifacts: RootTaskArtifacts {
             candidates,
@@ -373,9 +351,30 @@ fn run_dive_worker_task(
             ..RootTaskArtifacts::default()
         },
         metrics_delta: delta,
-        clock_delta: clk_delta,
+        clock_delta: clk.take_delta(),
         stopped_by_stop_frame,
     })
+}
+
+/// Rules `worker_id` runs in this round, given what the round knows already.
+fn dive_rules(worker_id: clock::WorkerId, env: &ParRootEnv) -> Vec<heur::RuleFamily> {
+    root_worker_rules(
+        worker_id,
+        env.round_index,
+        WorkerRuleState {
+            incumbent: if env.incumbent.is_some() {
+                IncumbentPresence::Present
+            } else {
+                IncumbentPresence::Absent
+            },
+            lp: if env.relaxation.is_some() {
+                LpPresence::Available
+            } else {
+                LpPresence::Unavailable
+            },
+        },
+        &env.heur_scheduler,
+    )
 }
 
 /// Checks the non-binary coefficient dynamism cut guard (`nonbin_cut_guard`, `nonbin_cut_max_shift`).

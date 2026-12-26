@@ -7,7 +7,7 @@ use milp_model::policy;
 use milp_presolve::component;
 
 use super::project;
-use crate::holds;
+use crate::{self as search, holds};
 
 pub(super) fn policy_for_level<'a>(
     base: &'a policy::MipPolicy,
@@ -61,119 +61,152 @@ pub(super) fn can_auto_split_from(
     true
 }
 
+/// Returns `true` when a decomposition kept the whole problem as its only slice.
+fn is_unchanged_single(
+    slices: &[component::ProblemSlice],
+    fixed: &[component::FixedColumn],
+    num_cols: usize,
+    num_cons: usize,
+) -> bool {
+    slices.len() == 1
+        && fixed.is_empty()
+        && slices.first().is_some_and(|s| {
+            s.orig_cols.len() == num_cols && s.problem.constraints().len() == num_cons
+        })
+}
+
+/// Fixed columns and constant level offsets that a decomposition took out of the blocks.
+struct FoldedColumns {
+    fixed_parent_cols: Vec<Option<i64>>,
+    obj_offsets: Vec<i128>,
+}
+
+/// Bundles decomposed `blocks` with the preparation work spent on `prep_clk`.
+fn ready_blocks(
+    blocks: Vec<super::ActiveBlock>,
+    folded: FoldedColumns,
+    mip_policy: &policy::MipPolicy,
+    prep_clk: &mut clock::DetClock,
+) -> super::InitialBlocks {
+    let delta = prep_clk.take_delta();
+    let mut gc = clock::GlobalClock::new(mip_policy.execution.family_weights());
+    gc.merge_deltas([delta]);
+    super::InitialBlocks::Ready {
+        blocks,
+        fixed_parent_cols: folded.fixed_parent_cols,
+        all_fixed_obj_offsets: folded.obj_offsets,
+        prep_sub_ticks: gc.cumulative_sub_ticks(),
+        prep_stats: gc.cumulative_stats(),
+    }
+}
+
+/// Builds one block per slice, folding slices without constraints into `folded`.
+fn blocks_from_slices(
+    slices: Vec<component::ProblemSlice>,
+    mip_policy: &policy::MipPolicy,
+    warm_starts: &[Vec<number::Rational>],
+    folded: &mut FoldedColumns,
+) -> Result<Vec<super::ActiveBlock>, invariant::Error> {
+    let mut blocks = Vec::new();
+    for slice in slices {
+        if project::try_fold_unconstrained_slice(
+            &slice,
+            0,
+            None,
+            &mut folded.fixed_parent_cols,
+            &mut folded.obj_offsets,
+        )? {
+            continue;
+        }
+        let child_ws = project::project_warm_starts(warm_starts, &slice.orig_cols);
+        blocks.push(super::ActiveBlock::new(
+            Some(slice.orig_cols),
+            holds::LexWorkingClone::new(slice.problem, mip_policy),
+            child_ws,
+            Vec::new(),
+        ));
+    }
+
+    Ok(blocks)
+}
+
+/// Decomposes `problem` before its first level, or returns `None` when it stays whole.
+fn decompose_initial(
+    problem: &problem::Problem,
+    num_levels: usize,
+    mip_policy: &policy::MipPolicy,
+    warm_starts: &[Vec<number::Rational>],
+) -> Result<Option<super::InitialBlocks>, invariant::Error> {
+    let n_orig = problem.columns().len();
+    let mut prep_clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+    let (blocks, folded) = match component::decompose_macro_problem(problem, &mut prep_clk) {
+        component::ProblemDecomposition::Infeasible => {
+            return Ok(Some(super::InitialBlocks::Infeasible));
+        }
+        component::ProblemDecomposition::Bypassed => return Ok(None),
+        component::ProblemDecomposition::AllFixed {
+            fixed,
+            fixed_obj_offsets,
+        } => {
+            let mut folded = FoldedColumns {
+                fixed_parent_cols: vec![None; n_orig],
+                obj_offsets: fixed_obj_offsets,
+            };
+            project::record_fixed_columns(None, &fixed, &mut folded.fixed_parent_cols);
+            (Vec::new(), folded)
+        }
+        component::ProblemDecomposition::Components {
+            slices,
+            fixed,
+            fixed_obj_offsets: _,
+        } => {
+            if slices.is_empty()
+                || is_unchanged_single(&slices, &fixed, n_orig, problem.constraints().len())
+            {
+                return Ok(None);
+            }
+            let mut folded = FoldedColumns {
+                fixed_parent_cols: vec![None; n_orig],
+                obj_offsets: vec![0_i128; num_levels],
+            };
+            project::record_fixed_columns(None, &fixed, &mut folded.fixed_parent_cols);
+            let blocks = blocks_from_slices(slices, mip_policy, warm_starts, &mut folded)?;
+            (blocks, folded)
+        }
+    };
+
+    Ok(Some(ready_blocks(
+        blocks,
+        folded,
+        mip_policy,
+        &mut prep_clk,
+    )))
+}
+
 pub(super) fn build_initial_blocks(
     problem: &problem::Problem,
     level_defs: &[(problem::objective::LevelId, problem::objective::Level)],
     mip_policy: &policy::MipPolicy,
     warm_starts: &[Vec<number::Rational>],
 ) -> Result<super::InitialBlocks, invariant::Error> {
-    let n_orig = problem.columns().len();
     let num_levels = level_defs.len();
-    let mut fixed_parent_cols = vec![None; n_orig];
-    let mut prep_clk =
-        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-
-    if can_auto_split_from(problem, level_defs, mip_policy, 0) {
-        match component::decompose_macro_problem(problem, &mut prep_clk) {
-            component::ProblemDecomposition::Infeasible => {
-                return Ok(super::InitialBlocks::Infeasible);
-            }
-            component::ProblemDecomposition::AllFixed {
-                fixed,
-                fixed_obj_offsets,
-            } => {
-                for fc in fixed {
-                    if let Some(dst) = fixed_parent_cols.get_mut(fc.column.slot()) {
-                        *dst = Some(fc.value);
-                    }
-                }
-                let delta = prep_clk.take_delta();
-                let mut gc = clock::GlobalClock::new(mip_policy.execution.family_weights());
-                gc.merge_deltas([delta]);
-                return Ok(super::InitialBlocks::Ready {
-                    blocks: Vec::new(),
-                    fixed_parent_cols,
-                    all_fixed_obj_offsets: fixed_obj_offsets,
-                    prep_sub_ticks: gc.cumulative_sub_ticks(),
-                    prep_stats: gc.cumulative_stats(),
-                });
-            }
-            component::ProblemDecomposition::Components {
-                slices,
-                fixed,
-                fixed_obj_offsets: _,
-            } => {
-                let unchanged_single = slices.len() == 1
-                    && fixed.is_empty()
-                    && slices.first().is_some_and(|s| {
-                        s.orig_cols.len() == n_orig
-                            && s.problem.constraints().len() == problem.constraints().len()
-                    });
-                if !unchanged_single && !slices.is_empty() {
-                    let mut cand_fixed = fixed_parent_cols.clone();
-                    for fc in fixed {
-                        if let Some(dst) = cand_fixed.get_mut(fc.column.slot()) {
-                            *dst = Some(fc.value);
-                        }
-                    }
-                    let mut folded_offsets = vec![0_i128; num_levels];
-                    let mut blocks = Vec::new();
-                    for slice in slices {
-                        if project::try_fold_unconstrained_slice(
-                            &slice,
-                            0,
-                            None,
-                            &mut cand_fixed,
-                            &mut folded_offsets,
-                        )? {
-                            continue;
-                        }
-                        let child_ws = project::project_warm_starts(warm_starts, &slice.orig_cols);
-                        blocks.push(super::ActiveBlock {
-                            orig_col_map: Some(slice.orig_cols),
-                            working: holds::LexWorkingClone::new(slice.problem, mip_policy),
-                            warm_starts: child_ws,
-                            local_exact_holds: Vec::new(),
-                            last_postsolve: None,
-                            last_reduced_costs: None,
-                            last_reading: None,
-                            cached_reduced: None,
-                            resumable: None,
-                            settled_optimal: false,
-                        });
-                    }
-                    let delta = prep_clk.take_delta();
-                    let mut gc = clock::GlobalClock::new(mip_policy.execution.family_weights());
-                    gc.merge_deltas([delta]);
-                    return Ok(super::InitialBlocks::Ready {
-                        blocks,
-                        fixed_parent_cols: cand_fixed,
-                        all_fixed_obj_offsets: folded_offsets,
-                        prep_sub_ticks: gc.cumulative_sub_ticks(),
-                        prep_stats: gc.cumulative_stats(),
-                    });
-                }
-            }
-            component::ProblemDecomposition::Bypassed => {}
-        }
+    if can_auto_split_from(problem, level_defs, mip_policy, 0)
+        && let Some(decomposed) = decompose_initial(problem, num_levels, mip_policy, warm_starts)?
+    {
+        return Ok(decomposed);
     }
 
-    let block = super::ActiveBlock {
-        orig_col_map: None,
-        working: holds::LexWorkingClone::new(problem.clone(), mip_policy),
-        warm_starts: warm_starts.to_vec(),
-        local_exact_holds: Vec::new(),
-        last_postsolve: None,
-        last_reduced_costs: None,
-        last_reading: None,
-        cached_reduced: None,
-        resumable: None,
-        settled_optimal: false,
-    };
+    let block = super::ActiveBlock::new(
+        None,
+        holds::LexWorkingClone::new(problem.clone(), mip_policy),
+        warm_starts.to_vec(),
+        Vec::new(),
+    );
 
     Ok(super::InitialBlocks::Ready {
         blocks: vec![block],
-        fixed_parent_cols,
+        fixed_parent_cols: vec![None; problem.columns().len()],
         all_fixed_obj_offsets: vec![0; num_levels],
         prep_sub_ticks: 0,
         prep_stats: clock::UnweightedStats::default(),
@@ -200,9 +233,6 @@ pub(super) fn try_split_block_after_level(
     all_fixed_obj_offsets: &mut [i128],
     trans_clk: &mut clock::DetClock,
 ) -> Result<SplitAction, invariant::Error> {
-    let parent_n_cols = block.working.base_problem.columns().len();
-    let parent_n_cons = block.working.base_problem.constraints().len();
-
     match component::decompose_macro_problem(&block.working.base_problem, trans_clk) {
         component::ProblemDecomposition::Infeasible => Ok(SplitAction::Infeasible),
         component::ProblemDecomposition::AllFixed {
@@ -222,156 +252,188 @@ pub(super) fn try_split_block_after_level(
             slices,
             fixed,
             fixed_obj_offsets: _,
-        } => {
-            let unchanged_single = slices.len() == 1
-                && fixed.is_empty()
-                && slices.first().is_some_and(|s| {
-                    s.orig_cols.len() == parent_n_cols
-                        && s.problem.constraints().len() == parent_n_cons
-                });
-            if unchanged_single || slices.is_empty() {
-                return Ok(SplitAction::Unsplit(Box::new(block)));
-            }
-
-            let mut cand_fixed = fixed_parent_cols.to_vec();
-            let mut cand_offsets = all_fixed_obj_offsets.to_vec();
-            project::record_fixed_columns(block.orig_col_map.as_ref(), &fixed, &mut cand_fixed);
-            let cand_offsets_before_fold = cand_offsets.clone();
-            let mut kept_slices = Vec::with_capacity(slices.len());
-            for slice in slices {
-                if !project::try_fold_unconstrained_slice(
-                    &slice,
-                    split_ctx.next_lvl_idx,
-                    block.orig_col_map.as_ref(),
-                    &mut cand_fixed,
-                    &mut cand_offsets,
-                )? {
-                    kept_slices.push(slice);
-                }
-            }
-
-            if kept_slices.is_empty() {
-                fixed_parent_cols.copy_from_slice(&cand_fixed);
-                all_fixed_obj_offsets.copy_from_slice(&cand_offsets);
-                return Ok(SplitAction::Children(Vec::new()));
-            }
-
-            let parent_holds = project::fold_parent_holds(
-                &block.local_exact_holds,
-                &cand_offsets_before_fold,
-                &cand_offsets,
-            )?;
-
-            if kept_slices.len() == 1 {
-                let child_holds = project::adjust_single_child_holds(&parent_holds);
-                let Some(slice) = kept_slices.into_iter().next() else {
-                    return Ok(SplitAction::Unsplit(Box::new(block)));
-                };
-                let composed_map =
-                    project::compose_orig_col_map(block.orig_col_map.as_ref(), &slice.orig_cols);
-                let mut child_ws =
-                    project::project_warm_starts(&block.warm_starts, &slice.orig_cols);
-                let child_inc = project::project_incumbent_to_slice(
-                    &slice,
-                    block.working.carried_incumbent.as_ref(),
-                    split_ctx.next_lvl_idx,
-                    &mut child_ws,
-                );
-                let mut working = holds::LexWorkingClone::new(slice.problem, split_ctx.mip_policy);
-                working.carried_incumbent = child_inc;
-
-                fixed_parent_cols.copy_from_slice(&cand_fixed);
-                all_fixed_obj_offsets.copy_from_slice(&cand_offsets);
-                return Ok(SplitAction::Children(vec![super::ActiveBlock {
-                    orig_col_map: Some(composed_map),
-                    working,
-                    warm_starts: child_ws,
-                    local_exact_holds: child_holds,
-                    last_postsolve: None,
-                    last_reduced_costs: None,
-                    last_reading: None,
-                    cached_reduced: None,
-                    resumable: None,
-                    settled_optimal: false,
-                }]));
-            }
-
-            let Some(parent_inc) = block.working.carried_incumbent.as_ref() else {
-                return Ok(SplitAction::Unsplit(Box::new(block)));
-            };
-            let fixed_match = fixed.iter().all(|fc| {
-                parent_inc
-                    .point
-                    .values
-                    .get(fc.column.slot())
-                    .and_then(number::Rational::as_i128)
-                    == Some(i128::from(fc.value))
-            });
-            if !fixed_match {
-                return Ok(SplitAction::Unsplit(Box::new(block)));
-            }
-
-            let mut child_ws_list = Vec::with_capacity(kept_slices.len());
-            let mut child_incs = Vec::with_capacity(kept_slices.len());
-            for slice in &kept_slices {
-                let mut child_ws =
-                    project::project_warm_starts(&block.warm_starts, &slice.orig_cols);
-                let Some(child_inc) = project::project_incumbent_to_slice(
-                    slice,
-                    Some(parent_inc),
-                    split_ctx.next_lvl_idx,
-                    &mut child_ws,
-                ) else {
-                    return Ok(SplitAction::Unsplit(Box::new(block)));
-                };
-                child_ws_list.push(child_ws);
-                child_incs.push(child_inc);
-            }
-
-            let Some(per_slice_holds) =
-                project::project_holds_to_slices(project::HoldProjectionInput {
-                    parent_prob: &block.working.base_problem,
-                    parent_holds: &parent_holds,
-                    kept_slices: &kept_slices,
-                    child_incs: &child_incs,
-                    current_lvl_id: split_ctx.lvl_id,
-                    exact_hold_satisfied: split_ctx.exact_hold_satisfied,
-                    last_reading: block.last_reading.as_ref(),
-                })
-            else {
-                return Ok(SplitAction::Unsplit(Box::new(block)));
-            };
-
-            let mut out = Vec::with_capacity(kept_slices.len());
-            for ((slice, child_inc), (child_ws, child_holds)) in kept_slices
-                .into_iter()
-                .zip(child_incs)
-                .zip(child_ws_list.into_iter().zip(per_slice_holds))
-            {
-                let composed_map =
-                    project::compose_orig_col_map(block.orig_col_map.as_ref(), &slice.orig_cols);
-                let mut working = holds::LexWorkingClone::new(slice.problem, split_ctx.mip_policy);
-                working.carried_incumbent = Some(child_inc);
-                out.push(super::ActiveBlock {
-                    orig_col_map: Some(composed_map),
-                    working,
-                    warm_starts: child_ws,
-                    local_exact_holds: child_holds,
-                    last_postsolve: None,
-                    last_reduced_costs: None,
-                    last_reading: None,
-                    cached_reduced: None,
-                    resumable: None,
-                    settled_optimal: false,
-                });
-            }
-
-            fixed_parent_cols.copy_from_slice(&cand_fixed);
-            all_fixed_obj_offsets.copy_from_slice(&cand_offsets);
-            Ok(SplitAction::Children(out))
-        }
+        } => split_into_components(
+            block,
+            slices,
+            &fixed,
+            split_ctx,
+            fixed_parent_cols,
+            all_fixed_obj_offsets,
+        ),
         component::ProblemDecomposition::Bypassed => Ok(SplitAction::Unsplit(Box::new(block))),
     }
+}
+
+/// Replaces `block` by its component slices, writing the fixed columns and offsets back only when
+/// the split goes ahead.
+fn split_into_components(
+    block: super::ActiveBlock,
+    slices: Vec<component::ProblemSlice>,
+    fixed: &[component::FixedColumn],
+    split_ctx: &SplitContext<'_>,
+    fixed_parent_cols: &mut [Option<i64>],
+    all_fixed_obj_offsets: &mut [i128],
+) -> Result<SplitAction, invariant::Error> {
+    let base = &block.working.base_problem;
+    if slices.is_empty()
+        || is_unchanged_single(
+            &slices,
+            fixed,
+            base.columns().len(),
+            base.constraints().len(),
+        )
+    {
+        return Ok(SplitAction::Unsplit(Box::new(block)));
+    }
+
+    let mut cand_fixed = fixed_parent_cols.to_vec();
+    let mut cand_offsets = all_fixed_obj_offsets.to_vec();
+    project::record_fixed_columns(block.orig_col_map.as_ref(), fixed, &mut cand_fixed);
+    let cand_offsets_before_fold = cand_offsets.clone();
+    let mut kept_slices = Vec::with_capacity(slices.len());
+    for slice in slices {
+        if !project::try_fold_unconstrained_slice(
+            &slice,
+            split_ctx.next_lvl_idx,
+            block.orig_col_map.as_ref(),
+            &mut cand_fixed,
+            &mut cand_offsets,
+        )? {
+            kept_slices.push(slice);
+        }
+    }
+
+    let children = if kept_slices.is_empty() {
+        Vec::new()
+    } else {
+        let parent_holds = project::fold_parent_holds(
+            &block.local_exact_holds,
+            &cand_offsets_before_fold,
+            &cand_offsets,
+        )?;
+        match <[component::ProblemSlice; 1]>::try_from(kept_slices) {
+            Ok([slice]) => vec![only_child(&block, slice, &parent_holds, split_ctx)],
+            Err(kept_slices) => {
+                let Some(children) =
+                    split_children(&block, kept_slices, fixed, &parent_holds, split_ctx)
+                else {
+                    return Ok(SplitAction::Unsplit(Box::new(block)));
+                };
+                children
+            }
+        }
+    };
+    fixed_parent_cols.copy_from_slice(&cand_fixed);
+    all_fixed_obj_offsets.copy_from_slice(&cand_offsets);
+
+    Ok(SplitAction::Children(children))
+}
+
+/// Builds the block of `slice`, a child of `parent`.
+fn child_block(
+    parent: &super::ActiveBlock,
+    slice: component::ProblemSlice,
+    child_inc: Option<search::IncumbentRecord>,
+    child_ws: Vec<Vec<number::Rational>>,
+    child_holds: Vec<(problem::objective::LevelId, number::Rational)>,
+    mip_policy: &policy::MipPolicy,
+) -> super::ActiveBlock {
+    let composed_map =
+        project::compose_orig_col_map(parent.orig_col_map.as_ref(), &slice.orig_cols);
+    let mut working = holds::LexWorkingClone::new(slice.problem, mip_policy);
+    working.carried_incumbent = child_inc;
+
+    super::ActiveBlock::new(Some(composed_map), working, child_ws, child_holds)
+}
+
+/// Builds the only child `parent` keeps once its other columns are folded away.
+fn only_child(
+    parent: &super::ActiveBlock,
+    slice: component::ProblemSlice,
+    parent_holds: &[project::FoldedHold<'_>],
+    split_ctx: &SplitContext<'_>,
+) -> super::ActiveBlock {
+    let child_holds = project::adjust_single_child_holds(parent_holds);
+    let mut child_ws = project::project_warm_starts(&parent.warm_starts, &slice.orig_cols);
+    let child_inc = project::project_incumbent_to_slice(
+        &slice,
+        parent.working.carried_incumbent.as_ref(),
+        split_ctx.next_lvl_idx,
+        &mut child_ws,
+    );
+
+    child_block(
+        parent,
+        slice,
+        child_inc,
+        child_ws,
+        child_holds,
+        split_ctx.mip_policy,
+    )
+}
+
+/// Builds one child per slice, or `None` when the parent's incumbent or holds do not split.
+fn split_children(
+    parent: &super::ActiveBlock,
+    kept_slices: Vec<component::ProblemSlice>,
+    fixed: &[component::FixedColumn],
+    parent_holds: &[project::FoldedHold<'_>],
+    split_ctx: &SplitContext<'_>,
+) -> Option<Vec<super::ActiveBlock>> {
+    let parent_inc = parent.working.carried_incumbent.as_ref()?;
+    let fixed_match = fixed.iter().all(|fc| {
+        parent_inc
+            .point
+            .values
+            .get(fc.column.slot())
+            .and_then(number::Rational::as_i128)
+            == Some(i128::from(fc.value))
+    });
+    if !fixed_match {
+        return None;
+    }
+
+    let mut child_ws_list = Vec::with_capacity(kept_slices.len());
+    let mut child_incs = Vec::with_capacity(kept_slices.len());
+    for slice in &kept_slices {
+        let mut child_ws = project::project_warm_starts(&parent.warm_starts, &slice.orig_cols);
+        let child_inc = project::project_incumbent_to_slice(
+            slice,
+            Some(parent_inc),
+            split_ctx.next_lvl_idx,
+            &mut child_ws,
+        )?;
+        child_ws_list.push(child_ws);
+        child_incs.push(child_inc);
+    }
+
+    let per_slice_holds = project::project_holds_to_slices(project::HoldProjectionInput {
+        parent_prob: &parent.working.base_problem,
+        parent_holds,
+        kept_slices: &kept_slices,
+        child_incs: &child_incs,
+        current_lvl_id: split_ctx.lvl_id,
+        exact_hold_satisfied: split_ctx.exact_hold_satisfied,
+        last_reading: parent.last_reading.as_ref(),
+    })?;
+
+    let children = kept_slices
+        .into_iter()
+        .zip(child_incs)
+        .zip(child_ws_list.into_iter().zip(per_slice_holds))
+        .map(|((slice, child_inc), (child_ws, child_holds))| {
+            child_block(
+                parent,
+                slice,
+                Some(child_inc),
+                child_ws,
+                child_holds,
+                split_ctx.mip_policy,
+            )
+        })
+        .collect();
+
+    Some(children)
 }
 
 pub(super) fn collect_split_face_fixings(

@@ -1,17 +1,18 @@
 //! Node 0 orchestration: BeforeLpGate, Root LP/ParRoot, RootCuts, RootHeuristics, and BranchHandoff.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use milp_core::{clock, exec, proof, space};
+use milp_core::{clock, domain, exec, problem, proof, space};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur::{scheduler, verify as heur_verify};
 use milp_model::kernel::metrics;
-use milp_model::lp_bridge::session;
+use milp_model::lp_bridge::{basis, direct, session, verify};
 use milp_model::policy;
 
-use crate as search;
 use crate::branch::{reduced_costs, state, store, trail};
+use crate::{self as search, commit, root_cuts, warm};
 
 mod budgets;
 pub(crate) mod heur_init;
@@ -54,6 +55,167 @@ pub(super) struct RootStageMut<'a> {
     pub(super) verified_incumbents: &'a mut Vec<search::IncumbentRecord>,
     pub(super) resumed_completion: &'a mut heur_verify::CompletionAccount,
     pub(super) candidate_ray: &'a mut Option<proof::Ray>,
+}
+
+impl RootStageMut<'_> {
+    /// Records `inc` and announces and adopts it when it beats the best incumbent, returning
+    /// whether it did.
+    fn accept_incumbent(
+        &mut self,
+        ctx: &state::LevelContext,
+        inc: search::IncumbentRecord,
+    ) -> bool {
+        budgets::record_verified_incumbent(self.verified_incumbents, inc.clone());
+        if !budgets::is_better_incumbent(ctx, &inc, self.best_incumbent.as_ref()) {
+            return false;
+        }
+        commit::announce_incumbent(
+            self.observer,
+            ctx.objective.active_level,
+            &inc,
+            self.global_clock.cumulative_sub_ticks(),
+        );
+        search::adopt_incumbent(self.best_incumbent, inc);
+        true
+    }
+
+    /// `Unbounded` outcome once the candidate ray is certified at the best incumbent.
+    fn certify_unbounded(
+        &mut self,
+        rctx: &RootStageCtx<'_>,
+    ) -> Result<Option<RootStageOutcome>, search::SearchError> {
+        let (Some(inc), Some(ray)) = (self.best_incumbent.as_ref(), self.candidate_ray.as_ref())
+        else {
+            return Ok(None);
+        };
+        let certified = heur_pass::try_certify_unbounded_at_incumbent(
+            rctx.ctx,
+            rctx.ctx.objective.active_level,
+            Some(ray),
+            inc,
+            rctx.held_levels,
+            (rctx.mip_policy, rctx.cancel),
+            (self.main_clk, self.global_clock),
+        )?;
+
+        Ok(certified.map(|ray| RootStageOutcome::Unbounded {
+            ray: Some(ray),
+            incumbent: Some(inc.clone()),
+        }))
+    }
+
+    /// Whether `root_lb` reaches the best incumbent.
+    fn gap_closed(&self, root_lb: Option<&number::Rational>) -> bool {
+        matches!(
+            (root_lb, self.best_incumbent.as_ref()),
+            (Some(lb), Some(inc)) if *lb >= inc.point.objective
+        )
+    }
+
+    /// `Optimal` outcome once `root_lb` reaches the best incumbent.
+    fn close_gap(
+        &self,
+        ctx: &state::LevelContext,
+        root_lb: Option<&number::Rational>,
+        root_rc_raw: Option<&verify::RawReducedCostBundle>,
+        before_lp_fixings: &[(problem::column::Id, domain::Side, i64)],
+    ) -> Option<RootStageOutcome> {
+        if !self.gap_closed(root_lb) {
+            return None;
+        }
+
+        self.best_incumbent
+            .as_ref()
+            .map(|inc| RootStageOutcome::Optimal {
+                dual_bound: inc.point.objective.clone(),
+                incumbent: inc.clone(),
+                root_reduced_costs: heur_pass::build_safe_reduced_cost_table(
+                    ctx,
+                    root_rc_raw,
+                    self.fixings,
+                    before_lp_fixings,
+                ),
+            })
+    }
+
+    /// Outcome of a root that is certified unbounded or has closed its gap. Lazy constraints on
+    /// fractional points keep a closed gap open.
+    fn settle(
+        &mut self,
+        rctx: &RootStageCtx<'_>,
+        root_lb: Option<&number::Rational>,
+        root_rc_raw: Option<&verify::RawReducedCostBundle>,
+        before_lp_fixings: &[(problem::column::Id, domain::Side, i64)],
+    ) -> Result<Option<RootStageOutcome>, search::SearchError> {
+        if let Some(out) = self.certify_unbounded(rctx)? {
+            return Ok(Some(out));
+        }
+        if rctx.has_frac_lazy {
+            return Ok(None);
+        }
+
+        Ok(self.close_gap(rctx.ctx, root_lb, root_rc_raw, before_lp_fixings))
+    }
+
+    /// Re-solves `lp` for a stronger exact dual bound, charging the work to the root.
+    fn polish_dual_bound(
+        &mut self,
+        rctx: &RootStageCtx<'_>,
+        lp: &mut session::LpSession,
+        root_lb: &mut Option<number::Rational>,
+    ) {
+        let mut delta = metrics::MetricsDelta::new();
+        root_cuts::purge::polish_root_lp_dual_bound(
+            rctx.ctx,
+            rctx.mip_policy,
+            lp,
+            self.best_incumbent.as_ref().map(|i| &i.point.objective),
+            root_lb,
+            (self.main_clk, self.global_clock, &mut delta),
+            rctx.cancel,
+        );
+        self.global_metrics.merge_delta(&delta);
+    }
+
+    /// Reports `root_lb` to the observer unless a limit has already stopped the solve.
+    fn report_dual_bound(&mut self, rctx: &RootStageCtx<'_>, root_lb: Option<&number::Rational>) {
+        if matches!(
+            search::check_budget(rctx.mip_policy, self.global_clock, rctx.cancel),
+            clock::CheckOutcome::Continue
+        ) {
+            search::report_dual_bound(
+                self.observer,
+                rctx.ctx.objective.active_level,
+                root_lb,
+                self.best_incumbent.as_ref().map(|i| &i.point.objective),
+                self.global_clock.cumulative_sub_ticks(),
+            );
+        }
+    }
+
+    /// `Stopped` outcome that resumes at `point` in a later slice.
+    fn suspend(
+        &self,
+        reason: clock::StopReason,
+        best_dual_bound: Option<number::Rational>,
+        root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
+        point: types::RootResumePoint,
+        completion: heur_verify::CompletionAccount,
+    ) -> RootStageOutcome {
+        RootStageOutcome::Stopped {
+            reason,
+            best_dual_bound,
+            incumbent: self.best_incumbent.clone(),
+            root_reduced_costs,
+            suspended: Some(Box::new(SuspendedRootStage {
+                point,
+                incumbent: self.best_incumbent.clone(),
+                completion,
+                candidate_ray: self.candidate_ray.clone(),
+            })),
+            candidate_ray: self.candidate_ray.clone(),
+        }
+    }
 }
 
 /// Suspended Node 0 state returned on [`RootStageOutcome::Stopped`] for cross-slice resume.
@@ -152,7 +314,7 @@ pub(crate) fn run_root_stage(
     let mut best_incumbent = req_in.carried_incumbent;
     let mut resumed_completion = heur_verify::CompletionAccount::default();
     let mut candidate_ray: Option<proof::Ray> = None;
-    let mut resume_point = req_in.state.resume.map(|r| {
+    let resume_point = req_in.state.resume.map(|r| {
         best_incumbent =
             budgets::merge_best_incumbent_for_ctx(ctx, best_incumbent.take(), r.incumbent);
         resumed_completion = r.completion;
@@ -171,23 +333,13 @@ pub(crate) fn run_root_stage(
     if let clock::CheckOutcome::Stop(reason) =
         search::check_budget(mip_policy, targets.global_clock, req_in.cancel)
     {
-        let resumed_lb = resume_point.as_ref().and_then(budgets::resume_point_lb);
-        let suspended = resume_point.map(|point| {
-            Box::new(SuspendedRootStage {
-                point,
-                incumbent: best_incumbent.clone(),
-                completion: std::mem::take(&mut resumed_completion),
-                candidate_ray: candidate_ray.clone(),
-            })
-        });
-        return Ok(RootStageOutcome::Stopped {
+        return Ok(stopped_on_entry(
             reason,
-            best_dual_bound: resumed_lb,
-            incumbent: best_incumbent,
-            root_reduced_costs: None,
-            suspended,
+            resume_point,
+            best_incumbent,
+            resumed_completion,
             candidate_ray,
-        });
+        ));
     }
 
     let root_stage_cap_sub = budgets::effective_root_stage_cap_sub(mip_policy);
@@ -227,7 +379,52 @@ pub(crate) fn run_root_stage(
         candidate_ray: &mut candidate_ray,
     };
 
-    let stage4_entry = match resume_point.take() {
+    let stage4_entry = match enter_stage4(&rctx, &mut rmut, resume_point, warm_basis)? {
+        ControlFlow::Continue(entry) => *entry,
+        ControlFlow::Break(out) => return Ok(*out),
+    };
+    let handoff_entry =
+        match stage_heuristics::run_stage_heuristics(&rctx, &mut rmut, stage4_entry)? {
+            stage_heuristics::HeuristicsStageOutcome::ContinueToHandoff(entry) => *entry,
+            stage_heuristics::HeuristicsStageOutcome::EarlyReturn(out) => return Ok(*out),
+        };
+
+    stage_handoff::run_stage_handoff(&rctx, &mut rmut, handoff_entry)
+}
+
+/// `Stopped` outcome of a slice that ran out of budget before any work, keeping `point`.
+fn stopped_on_entry(
+    reason: clock::StopReason,
+    point: Option<types::RootResumePoint>,
+    incumbent: Option<search::IncumbentRecord>,
+    completion: heur_verify::CompletionAccount,
+    candidate_ray: Option<proof::Ray>,
+) -> RootStageOutcome {
+    RootStageOutcome::Stopped {
+        reason,
+        best_dual_bound: point.as_ref().and_then(budgets::resume_point_lb),
+        incumbent: incumbent.clone(),
+        root_reduced_costs: None,
+        suspended: point.map(|point| {
+            Box::new(SuspendedRootStage {
+                point,
+                incumbent,
+                completion,
+                candidate_ray: candidate_ray.clone(),
+            })
+        }),
+        candidate_ray,
+    }
+}
+
+/// Stage 4 inputs: restored from a stage-4 checkpoint, else produced by stages 1 to 3.
+fn enter_stage4(
+    rctx: &RootStageCtx<'_>,
+    rmut: &mut RootStageMut<'_>,
+    resume_point: Option<types::RootResumePoint>,
+    warm_basis: Option<warm::WarmBasis<'_>>,
+) -> Result<ControlFlow<Box<RootStageOutcome>, Box<stage_cuts::Stage4Entry>>, search::SearchError> {
+    let stage3_point = match resume_point {
         Some(types::RootResumePoint::Stage4 {
             before_lp_fixings,
             lowered,
@@ -245,8 +442,8 @@ pub(crate) fn run_root_stage(
             primary_lp,
         }) => {
             let suite_driver = heur_init::init_root_heur_suite(
-                ctx,
-                mip_policy,
+                rctx.ctx,
+                rctx.mip_policy,
                 rmut.heur_scheduler,
                 heur_init::RootHeurSeed {
                     lowered: &lowered,
@@ -257,7 +454,7 @@ pub(crate) fn run_root_stage(
                 },
             );
             let warm_heur_basis = root_basis.clone();
-            stage_cuts::Stage4Entry {
+            return Ok(ControlFlow::Continue(Box::new(stage_cuts::Stage4Entry {
                 before_lp_fixings,
                 lowered,
                 final_root_node: *final_root_node,
@@ -276,161 +473,191 @@ pub(crate) fn run_root_stage(
                     comp_used: stage4_comp_used,
                     parallel_done: parallel_pass_done,
                 },
-            }
+            })));
         }
-        other_resume => {
-            let mut node_allocator = store::NodeAllocator::new(0, 1);
-            let (stage3_entry, resumed_into_cuts, resumed_cut_state) = match other_resume {
-                Some(types::RootResumePoint::RootCuts {
-                    before_lp_fixings,
-                    lowered,
-                    lp_primals,
-                    steering_primals,
-                    root_basis,
-                    root_lb,
-                    root_rc_raw,
-                    root_heur_spent,
-                    cut_session,
-                }) => {
-                    let km = &ctx.problems.kernel_model;
-                    let (primary_lp, root_trail, resumed_cut_state) = match cut_session {
-                        Some(sess) => (sess.primary_lp, sess.root_trail, sess.cut_loop_state),
-                        None => {
-                            let mut t = trail::BranchTrail::from_model(km);
-                            if !budgets::apply_before_lp_fixings_to_trail(
-                                &mut t,
-                                &before_lp_fixings,
-                            )? {
-                                return Ok(RootStageOutcome::Infeasible);
-                            }
-                            let mut lp = session::LpSession::from_lowered(
-                                Arc::clone(&lowered),
-                                mip_policy.lp_bridge,
-                            );
-                            if ctx.objective.active_slot > 0 {
-                                lp.activate_objective(ctx.objective.active_slot)?;
-                            }
-                            if let Some(ref bas) = root_basis {
-                                let _ = crate::load_basis_or_cold(&mut lp, bas)?;
-                            } else if let Some(bas) = warm_basis {
-                                let _ = bas.load(&mut lp, km, rmut.main_clk)?;
-                            }
-                            (Box::new(lp), t, None)
-                        }
-                    };
-                    let root_node = match resumed_cut_state.as_ref() {
-                        Some(st) => st.root_node.clone(),
-                        None => {
-                            let root_node_id = space::node::NodeId::new(0, 0);
-                            let mut rn = store::StoredNode::root(root_node_id, 0);
-                            rn.bound.lower = root_lb.clone();
-                            rn.payload.basis = root_basis.clone();
-                            rn
-                        }
-                    };
-                    let suite_driver = heur_init::init_root_heur_suite(
-                        ctx,
-                        mip_policy,
-                        rmut.heur_scheduler,
-                        heur_init::RootHeurSeed {
-                            lowered: &lowered,
-                            root_basis: root_basis.as_ref(),
-                            root_point: lp_primals.clone().or_else(|| steering_primals.clone()),
-                            best_incumbent: rmut.best_incumbent.as_ref(),
-                            root_prop: None,
-                        },
-                    );
-                    (
-                        stage_par_root::Stage3Entry {
-                            before_lp_fixings,
-                            lowered,
-                            primary_lp,
-                            root_trail,
-                            lp_primals,
-                            steering_primals,
-                            root_basis,
-                            root_lb,
-                            root_rc_raw,
-                            root_node,
-                            suite_driver,
-                            root_heur_spent,
-                        },
-                        true,
-                        resumed_cut_state,
-                    )
-                }
-                par_or_fresh => {
-                    let par_entry = match par_or_fresh {
-                        Some(types::RootResumePoint::ParRoot {
-                            before_lp_fixings,
-                            lowered,
-                            root_basis,
-                            root_lb,
-                            root_heur_spent,
-                            deferred_walk,
-                        }) => stage_par_root::ParRootEntry {
-                            before_lp_fixings,
-                            resumed_lowered: lowered,
-                            resumed_basis: root_basis,
-                            resumed_lb: root_lb,
-                            warm_basis,
-                            pre_lp_seed: None,
-                            root_prop: None,
-                            root_heur_spent,
-                            deferred_walk,
-                        },
-                        _ => match stage_before_lp::run_stage_before_lp(&rctx, &mut rmut)? {
-                            stage_before_lp::BeforeLpStageOutcome::Continue(blp) => {
-                                stage_par_root::ParRootEntry {
-                                    before_lp_fixings: blp.before_lp_fixings,
-                                    resumed_lowered: None,
-                                    resumed_basis: None,
-                                    resumed_lb: None,
-                                    warm_basis,
-                                    pre_lp_seed: blp.pre_lp_seed,
-                                    root_prop: blp.root_prop,
-                                    root_heur_spent: blp.root_heur_spent,
-                                    deferred_walk: blp.deferred_walk,
-                                }
-                            }
-                            stage_before_lp::BeforeLpStageOutcome::EarlyReturn(out) => {
-                                return Ok(*out);
-                            }
-                        },
-                    };
-                    match stage_par_root::run_stage_par_root(
-                        &rctx,
-                        &mut rmut,
-                        par_entry,
-                        &mut node_allocator,
-                    )? {
-                        stage_par_root::ParRootStageOutcome::ContinueToCuts(entry) => {
-                            (*entry, false, None)
-                        }
-                        stage_par_root::ParRootStageOutcome::EarlyReturn(out) => return Ok(*out),
-                    }
-                }
-            };
-
-            match stage_cuts::run_stage_cuts(
-                &rctx,
-                &mut rmut,
-                stage3_entry,
-                resumed_into_cuts,
-                resumed_cut_state,
-                &mut node_allocator,
-            )? {
-                stage_cuts::CutsStageOutcome::ContinueToHeuristics(entry) => *entry,
-                stage_cuts::CutsStageOutcome::EarlyReturn(out) => return Ok(*out),
-            }
-        }
+        earlier => earlier,
     };
 
-    let handoff_entry =
-        match stage_heuristics::run_stage_heuristics(&rctx, &mut rmut, stage4_entry)? {
-            stage_heuristics::HeuristicsStageOutcome::ContinueToHandoff(entry) => *entry,
-            stage_heuristics::HeuristicsStageOutcome::EarlyReturn(out) => return Ok(*out),
+    let mut node_allocator = store::NodeAllocator::new(0, 1);
+    let (entry, start) =
+        match enter_stage3(rctx, rmut, stage3_point, warm_basis, &mut node_allocator)? {
+            ControlFlow::Continue(entry) => entry,
+            ControlFlow::Break(out) => return Ok(ControlFlow::Break(out)),
         };
+    Ok(
+        match stage_cuts::run_stage_cuts(rctx, rmut, *entry, start, &mut node_allocator)? {
+            stage_cuts::CutsStageOutcome::ContinueToHeuristics(entry) => {
+                ControlFlow::Continue(entry)
+            }
+            stage_cuts::CutsStageOutcome::EarlyReturn(out) => ControlFlow::Break(out),
+        },
+    )
+}
 
-    stage_handoff::run_stage_handoff(&rctx, &mut rmut, handoff_entry)
+/// Root relaxation and cut-loop start handed to stage 3.
+type Stage3Start = (Box<stage_par_root::Stage3Entry>, stage_cuts::CutLoopStart);
+
+/// Stage 3 inputs: restored from a cut-loop checkpoint, else produced by stages 1 and 2.
+fn enter_stage3(
+    rctx: &RootStageCtx<'_>,
+    rmut: &mut RootStageMut<'_>,
+    resume_point: Option<types::RootResumePoint>,
+    warm_basis: Option<warm::WarmBasis<'_>>,
+    node_allocator: &mut store::NodeAllocator,
+) -> Result<ControlFlow<Box<RootStageOutcome>, Stage3Start>, search::SearchError> {
+    let par_point = match resume_point {
+        Some(types::RootResumePoint::RootCuts {
+            before_lp_fixings,
+            lowered,
+            lp_primals,
+            steering_primals,
+            root_basis,
+            root_lb,
+            root_rc_raw,
+            root_heur_spent,
+            cut_session,
+        }) => {
+            let (primary_lp, root_trail, cut_state) = match cut_session {
+                Some(sess) => (sess.primary_lp, sess.root_trail, sess.cut_loop_state),
+                None => {
+                    let seed = (root_basis.as_ref(), warm_basis);
+                    let Some((lp, root_trail)) =
+                        reopen_root_lp(rctx, rmut, &lowered, &before_lp_fixings, seed)?
+                    else {
+                        return Ok(ControlFlow::Break(Box::new(RootStageOutcome::Infeasible)));
+                    };
+                    (Box::new(lp), root_trail, None)
+                }
+            };
+            let root_node = match cut_state.as_ref() {
+                Some(st) => st.root_node.clone(),
+                None => stage_par_root::root_node(root_lb.as_ref(), root_basis.as_ref()),
+            };
+            let suite_driver = heur_init::init_root_heur_suite(
+                rctx.ctx,
+                rctx.mip_policy,
+                rmut.heur_scheduler,
+                heur_init::RootHeurSeed {
+                    lowered: &lowered,
+                    root_basis: root_basis.as_ref(),
+                    root_point: lp_primals.clone().or_else(|| steering_primals.clone()),
+                    best_incumbent: rmut.best_incumbent.as_ref(),
+                    root_prop: None,
+                },
+            );
+            let entry = stage_par_root::Stage3Entry {
+                before_lp_fixings,
+                lowered,
+                primary_lp,
+                root_trail,
+                lp_primals,
+                steering_primals,
+                root_basis,
+                root_lb,
+                root_rc_raw,
+                suite_driver,
+                root_heur_spent,
+            };
+            let start = stage_cuts::CutLoopStart {
+                root_node,
+                resumed: true,
+                state: cut_state,
+            };
+            return Ok(ControlFlow::Continue((Box::new(entry), start)));
+        }
+        earlier => earlier,
+    };
+
+    let par_entry = match enter_par_root(rctx, rmut, par_point, warm_basis)? {
+        ControlFlow::Continue(entry) => entry,
+        ControlFlow::Break(out) => return Ok(ControlFlow::Break(out)),
+    };
+    Ok(
+        match stage_par_root::run_stage_par_root(rctx, rmut, par_entry, node_allocator)? {
+            stage_par_root::ParRootStageOutcome::ContinueToCuts(entry, root_node) => {
+                let start = stage_cuts::CutLoopStart {
+                    root_node: *root_node,
+                    resumed: false,
+                    state: None,
+                };
+                ControlFlow::Continue((entry, start))
+            }
+            stage_par_root::ParRootStageOutcome::EarlyReturn(out) => ControlFlow::Break(out),
+        },
+    )
+}
+
+/// Rebuilds the root LP and trail of a cut checkpoint that kept neither, loading the checkpoint's
+/// basis before the caller's. Returns `None` when the implied fixings are infeasible.
+fn reopen_root_lp(
+    rctx: &RootStageCtx<'_>,
+    rmut: &mut RootStageMut<'_>,
+    lowered: &Arc<direct::LoweredModel>,
+    before_lp_fixings: &[(problem::column::Id, domain::Side, i64)],
+    (root_basis, warm_basis): (Option<&basis::BasisState>, Option<warm::WarmBasis<'_>>),
+) -> Result<Option<(session::LpSession, trail::BranchTrail)>, search::SearchError> {
+    let km = &rctx.ctx.problems.kernel_model;
+    let mut root_trail = trail::BranchTrail::from_model(km);
+    if !budgets::apply_before_lp_fixings_to_trail(&mut root_trail, before_lp_fixings)? {
+        return Ok(None);
+    }
+    let mut lp = session::LpSession::from_lowered(Arc::clone(lowered), rctx.mip_policy.lp_bridge);
+    if rctx.ctx.objective.active_slot > 0 {
+        lp.activate_objective(rctx.ctx.objective.active_slot)?;
+    }
+    if let Some(bas) = root_basis {
+        let _ = crate::load_basis_or_cold(&mut lp, bas)?;
+    } else if let Some(bas) = warm_basis {
+        let _ = bas.load(&mut lp, km, rmut.main_clk)?;
+    }
+
+    Ok(Some((lp, root_trail)))
+}
+
+/// Stage 2 inputs: restored from a `ParRoot` checkpoint, else produced by stage 1.
+fn enter_par_root<'a>(
+    rctx: &RootStageCtx<'_>,
+    rmut: &mut RootStageMut<'_>,
+    resume_point: Option<types::RootResumePoint>,
+    warm_basis: Option<warm::WarmBasis<'a>>,
+) -> Result<ControlFlow<Box<RootStageOutcome>, stage_par_root::ParRootEntry<'a>>, search::SearchError>
+{
+    if let Some(types::RootResumePoint::ParRoot {
+        before_lp_fixings,
+        lowered,
+        root_basis,
+        root_lb,
+        root_heur_spent,
+        deferred_walk,
+    }) = resume_point
+    {
+        return Ok(ControlFlow::Continue(stage_par_root::ParRootEntry {
+            before_lp_fixings,
+            resumed_lowered: lowered,
+            resumed_basis: root_basis,
+            resumed_lb: root_lb,
+            warm_basis,
+            pre_lp_seed: None,
+            root_prop: None,
+            root_heur_spent,
+            deferred_walk,
+        }));
+    }
+
+    Ok(match stage_before_lp::run_stage_before_lp(rctx, rmut)? {
+        stage_before_lp::BeforeLpStageOutcome::Continue(blp) => {
+            ControlFlow::Continue(stage_par_root::ParRootEntry {
+                before_lp_fixings: blp.before_lp_fixings,
+                resumed_lowered: None,
+                resumed_basis: None,
+                resumed_lb: None,
+                warm_basis,
+                pre_lp_seed: blp.pre_lp_seed,
+                root_prop: blp.root_prop,
+                root_heur_spent: blp.root_heur_spent,
+                deferred_walk: blp.deferred_walk,
+            })
+        }
+        stage_before_lp::BeforeLpStageOutcome::EarlyReturn(out) => ControlFlow::Break(out),
+    })
 }

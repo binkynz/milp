@@ -1,12 +1,14 @@
 //! Per-level block-pass scheduling and execution for the lexicographic driver.
 
+use std::ops::ControlFlow;
+
 #[cfg(feature = "vipr")]
 use milp_cert as cert;
 use milp_core::{clock, exec, problem, proof, space};
 use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::{estimate, metrics};
-use milp_model::policy;
+use milp_model::{ablation, policy};
 
 use super::decompose;
 use super::reassemble;
@@ -66,6 +68,67 @@ pub(super) struct LevelAccumulators {
         crate::ViprStatus,
         Option<cert::EmittedProof>,
     )>,
+}
+
+impl LevelAccumulators {
+    /// Starts from the work spent building the blocks.
+    pub(super) fn new(
+        env: &super::LevelsEnv<'_>,
+        prep_stats: clock::UnweightedStats,
+        ablation: &ablation::AblationOverrides,
+    ) -> Self {
+        let mut total_metrics = metrics::Metrics::new();
+        if env.initial_prep_sub_ticks > 0 {
+            total_metrics.record_phase(metrics::Phase::Presolve, env.initial_prep_sub_ticks);
+        }
+        let mut total_heur = heur::scheduler::HeurScheduler::from_heur_policy(&env.mip_policy.heur);
+        total_heur.set_ablation_overrides(ablation.clone());
+        Self {
+            cumulative_sub_ticks: env.initial_prep_sub_ticks,
+            cumulative_stats: prep_stats,
+            total_metrics,
+            total_closes: close_reason::CloseCounts::default(),
+            total_heur,
+            final_ray: None,
+            final_opt: None,
+            final_vipr_status: crate::ViprStatus::NotRequested,
+            #[cfg(feature = "vipr")]
+            final_vipr_proof: None,
+            #[cfg(feature = "vipr")]
+            level_vipr_proofs: Vec::with_capacity(env.level_defs.len()),
+        }
+    }
+
+    /// Adds one slice's work, counters and heuristic statistics.
+    fn absorb_slice(&mut self, res: &coordinator::SingleLevelResult) {
+        self.cumulative_sub_ticks = res.telemetry.cumulative_sub_ticks;
+        self.cumulative_stats = res.telemetry.cumulative_stats;
+        super::merge_counters(&mut self.total_metrics, &res.telemetry.metrics);
+        self.total_closes.merge(&res.telemetry.closes);
+        self.total_heur.merge_delta(&res.heur_delta);
+    }
+
+    /// Folds in the certification result of one slice of level `lvl_id`.
+    fn absorb_cert(
+        &mut self,
+        #[cfg(feature = "vipr")] lvl_id: problem::objective::LevelId,
+        cert: coordinator::records::LevelCertResult,
+    ) {
+        self.final_vipr_status =
+            vipr_bridge::combine_vipr_status(self.final_vipr_status, cert.vipr_status);
+        #[cfg(feature = "vipr")]
+        {
+            if cert.vipr_proof.is_some() {
+                self.final_vipr_proof = cert.vipr_proof.clone();
+            }
+            vipr_bridge::record_level_vipr(
+                &mut self.level_vipr_proofs,
+                lvl_id,
+                cert.vipr_status,
+                cert.vipr_proof,
+            );
+        }
+    }
 }
 
 pub(super) enum LevelPassStatus {
@@ -152,6 +215,91 @@ fn nearer(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     a.into_iter().chain(b).min()
 }
 
+/// What the passes over one level's blocks have found so far, indexed by block where plural.
+struct LevelProgress {
+    readings: Vec<Option<number::Rational>>,
+    duals: Vec<Option<number::Rational>>,
+    unbounded: Vec<bool>,
+    inf_or_unb: Vec<bool>,
+    any_infeasible: bool,
+    any_unbounded: bool,
+    any_inf_or_unb: bool,
+    stop_reason: Option<clock::StopReason>,
+    nodes: u64,
+    work: u64,
+    /// Progress of the last closed tree, recorded only once the whole level closes.
+    closed_tree: Option<estimate::TreeProgress>,
+}
+
+impl LevelProgress {
+    fn new(num_blocks: usize, work: u64) -> Self {
+        Self {
+            readings: vec![None; num_blocks],
+            duals: vec![None; num_blocks],
+            unbounded: vec![false; num_blocks],
+            inf_or_unb: vec![false; num_blocks],
+            any_infeasible: false,
+            any_unbounded: false,
+            any_inf_or_unb: false,
+            stop_reason: None,
+            nodes: 0,
+            work,
+            closed_tree: None,
+        }
+    }
+
+    /// Returns `true` when `block`, at `b_idx`, needs no further slice on this level.
+    fn is_done(&self, b_idx: usize, block: &super::ActiveBlock) -> bool {
+        block.settled_optimal
+            || self.unbounded.get(b_idx).copied().unwrap_or(false)
+            || self.inf_or_unb.get(b_idx).copied().unwrap_or(false)
+    }
+
+    /// Keeps the better of the known and the slice's incumbent and dual bound for `block`.
+    fn record_bounds(
+        &mut self,
+        b_idx: usize,
+        block: &mut super::ActiveBlock,
+        outcome: &search::LevelOutcome,
+    ) {
+        if let Some(ref inc) = outcome.best_incumbent
+            && let Some(slot) = self.readings.get_mut(b_idx)
+            && slot.as_ref().is_none_or(|old| inc < old)
+        {
+            *slot = Some(inc.clone());
+            block.last_reading = Some(inc.clone());
+        }
+        if let Some(ref db) = outcome.best_dual_bound
+            && let Some(slot) = self.duals.get_mut(b_idx)
+            && slot.as_ref().is_none_or(|old| db > old)
+        {
+            *slot = Some(db.clone());
+        }
+    }
+
+    fn status(&self, blocks: &[super::ActiveBlock]) -> LevelPassStatus {
+        if self.any_infeasible {
+            LevelPassStatus::Infeasible
+        } else if self.any_unbounded {
+            LevelPassStatus::Unbounded {
+                stop_reason: self.stop_reason,
+            }
+        } else if self.any_inf_or_unb {
+            LevelPassStatus::InfeasibleOrUnbounded {
+                stop_reason: self.stop_reason,
+            }
+        } else if let Some(reason) = self.stop_reason {
+            LevelPassStatus::Stopped { reason }
+        } else if blocks.iter().all(|b| b.settled_optimal) {
+            LevelPassStatus::AllOptimal
+        } else {
+            LevelPassStatus::Stopped {
+                reason: clock::StopReason::WorkLimit,
+            }
+        }
+    }
+}
+
 pub(super) fn run_level_block_passes(
     ctx: &LevelRunContext<'_>,
     blocks: &mut [super::ActiveBlock],
@@ -159,25 +307,16 @@ pub(super) fn run_level_block_passes(
     observer: &mut dyn search::SearchObserver,
 ) -> Result<LevelPassResult, search::SearchError> {
     let num_blocks = blocks.len();
-    let mut block_readings: Vec<Option<number::Rational>> = vec![None; num_blocks];
-    let mut block_duals: Vec<Option<number::Rational>> = vec![None; num_blocks];
-    let mut level_infeasible = false;
-    let mut level_unbounded = false;
-    let mut level_inf_or_unb = false;
-    let mut level_stop_reason: Option<clock::StopReason> = None;
-    let mut level_nodes = 0_u64;
-    let mut level_work = if ctx.lvl_idx == 0 {
+    let prior_work = if ctx.lvl_idx == 0 {
         ctx.initial_prep_sub_ticks
     } else {
         0_u64
     };
-
+    let mut progress = LevelProgress::new(num_blocks, prior_work);
     let mut level_events =
         level_events::LevelEvents::new(ctx.lvl_id, ctx.fixed_offset_here, num_blocks);
     level_events.settle_fixed(observer, acc.cumulative_sub_ticks);
-
-    let level_start_sub_ticks = acc.cumulative_sub_ticks;
-    let limits = LimitState::new(ctx.mip_policy, ctx.level_policy, level_start_sub_ticks);
+    let limits = LimitState::new(ctx.mip_policy, ctx.level_policy, acc.cumulative_sub_ticks);
 
     for block in blocks.iter_mut() {
         block.settled_optimal = false;
@@ -193,276 +332,265 @@ pub(super) fn run_level_block_passes(
     } else {
         &SINGLE_BLOCK_PASSES
     };
-
-    let mut closed_tree_progress: Option<estimate::TreeProgress> = None;
-    let mut block_unbounded = vec![false; num_blocks];
-    let mut block_inf_or_unb = vec![false; num_blocks];
-
-    for &pass in passes {
-        let mut fatal_stop = false;
-
-        for b_idx in 0..num_blocks {
-            let Some(block) = blocks.get_mut(b_idx) else {
-                continue;
-            };
-            if block.settled_optimal
-                || block_unbounded.get(b_idx).copied().unwrap_or(false)
-                || block_inf_or_unb.get(b_idx).copied().unwrap_or(false)
-            {
+    'passes: for &pass in passes {
+        for (b_idx, block) in blocks.iter_mut().enumerate() {
+            if progress.is_done(b_idx, block) {
                 continue;
             }
-
-            if clock::CancelToken::any_cancelled(ctx.cancel) {
-                level_stop_reason = Some(clock::StopReason::Cancelled);
-                fatal_stop = true;
-                break;
-            }
-            if limits.reached(acc.cumulative_sub_ticks) {
-                level_stop_reason = level_stop_reason.or(Some(clock::StopReason::WorkLimit));
-                fatal_stop = true;
-                break;
-            }
-
-            let (phase_mode, slice_policy, hard_hit_possible) = slice_policy_for_pass(
-                pass,
-                block,
-                ctx.level_policy,
-                acc.cumulative_sub_ticks,
+            let turn = BlockTurn {
+                ctx,
                 limits,
-            );
-
-            let held_limits: Vec<space::hold::Hold> = block
-                .local_exact_holds
-                .iter()
-                .map(|&(id, ref lim)| {
-                    holds::rational_to_core_value(lim).map(|val| space::hold::Hold::new(id, val))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let exact_held: Vec<number::Rational> = block
-                .local_exact_holds
-                .iter()
-                .map(|(_, lim)| lim.clone())
-                .collect();
-
-            let input = coordinator::SingleLevelInput {
-                projected_basis: None,
-                clone_state: block.working.clone(),
-                active_level: ctx.lvl_id,
-                held_limits,
-                exact_held,
-                warm_start_points: block.warm_starts.clone(),
-                historical_sub_ticks: acc.cumulative_sub_ticks,
-                historical_stats: acc.cumulative_stats,
-                ablation: acc.total_heur.ablation_overrides().clone(),
+                pass,
+                b_idx,
             };
-
-            let controlled = coordinator::solve_single_level_with_control(
-                input,
-                coordinator::SliceControl {
-                    mode: phase_mode,
-                    cached_reduced: block.cached_reduced.take(),
-                    table_retention: restart::finalize::TableRetention::PreserveWorkingSpace,
-                    resumable: block.resumable.take(),
-                },
-                &slice_policy,
-                ctx.execution,
-                ctx.cancel,
-                &mut level_events.scope(&mut *observer, b_idx),
-            )?;
-            block.resumable = controlled.resumable;
-            let res = controlled.result;
-            let hard_reached = limits.reached(res.telemetry.cumulative_sub_ticks);
-            let stopped_by_hard_limit = matches!(
-                res.outcome.status,
-                search::SolveStatus::FeasibleStopped {
-                    reason: clock::StopReason::WorkLimit
-                } | search::SolveStatus::UnsettledStopped {
-                    reason: clock::StopReason::WorkLimit
-                }
-            ) && (hard_reached || hard_hit_possible);
-            if stopped_by_hard_limit {
-                level_events.record_bound_quiet(b_idx, res.outcome.best_dual_bound.as_ref());
-            } else {
-                level_events.record_bound(
-                    b_idx,
-                    res.outcome.best_dual_bound.as_ref(),
-                    observer,
-                    res.telemetry.cumulative_sub_ticks,
-                );
-            }
-            acc.cumulative_sub_ticks = res.telemetry.cumulative_sub_ticks;
-            acc.cumulative_stats = res.telemetry.cumulative_stats;
-            let delta = metrics::MetricsDelta {
-                phase_sub_ticks: *res.telemetry.metrics.all_phase_sub_ticks(),
-                heur_lp_sub_ticks: res.telemetry.metrics.heur_lp_sub_ticks(),
-                node_lp_sub_ticks: res.telemetry.metrics.node_lp_sub_ticks(),
-                nodes_processed: res.telemetry.metrics.nodes_processed(),
-                lp_solves: res.telemetry.metrics.lp_solves(),
-                simplex_pivots: res.telemetry.metrics.simplex_pivots(),
-                cuts_applied: res.telemetry.metrics.cuts_applied(),
-                clauses_learned: res.telemetry.metrics.clauses_learned(),
-                tightenings: res.telemetry.metrics.tightenings(),
-                restarts: res.telemetry.metrics.restarts(),
-            };
-            acc.total_metrics.merge_delta(&delta);
-            acc.total_closes.merge(&res.telemetry.closes);
-            let tp = res.telemetry.metrics.tree_progress();
-            if tp.is_closed() {
-                closed_tree_progress = Some(tp);
-            } else {
-                acc.total_metrics.record_tree_progress(tp);
-            }
-            acc.total_heur.merge_delta(&res.heur_delta);
-            level_nodes = level_nodes.saturating_add(res.outcome.nodes_explored);
-            level_work = level_work.saturating_add(res.outcome.work_spent_sub_ticks);
-
-            block.working.carried_basis = res.carryover.final_basis;
-            block.working.carried_cuts = res.carryover.surviving_cuts;
-            block.working.cuts_in_working_space = false;
-            block.working.carried_below = res.carryover.carried_below;
-            block.working.carried_clauses = res.carryover.surviving_clauses;
-            block.working.carried_fixings = res.carryover.surviving_fixings;
-            block.working.carried_pseudocosts = res.carryover.surviving_pseudocosts;
-            block.cached_reduced = res.carryover.cached_reduced;
-            if res.incumbent.is_some() {
-                block.working.carried_incumbent = res.incumbent;
-            }
-            if ctx.single_unmapped_parent && res.optimality.is_some() {
-                acc.final_opt = res.optimality;
-            }
-            acc.final_vipr_status =
-                vipr_bridge::combine_vipr_status(acc.final_vipr_status, res.cert.vipr_status);
-            #[cfg(feature = "vipr")]
-            {
-                if res.cert.vipr_proof.is_some() {
-                    acc.final_vipr_proof = res.cert.vipr_proof.clone();
-                }
-                vipr_bridge::record_level_vipr(
-                    &mut acc.level_vipr_proofs,
-                    ctx.lvl_id,
-                    res.cert.vipr_status,
-                    res.cert.vipr_proof,
-                );
-            }
-
-            if let Some(ref inc) = res.outcome.best_incumbent
-                && let Some(slot) = block_readings.get_mut(b_idx)
-                && slot.as_ref().is_none_or(|old| inc < old)
-            {
-                *slot = Some(inc.clone());
-                block.last_reading = Some(inc.clone());
-            }
-            if res.carryover.root_postsolve.is_some() {
-                block.last_postsolve = res.carryover.root_postsolve;
-            }
-            if res.carryover.root_reduced_costs.is_some() {
-                block.last_reduced_costs = res.carryover.root_reduced_costs;
-            }
-            if let Some(ref db) = res.outcome.best_dual_bound
-                && let Some(slot) = block_duals.get_mut(b_idx)
-                && slot.as_ref().is_none_or(|old| db > old)
-            {
-                *slot = Some(db.clone());
-            }
-
-            match res.outcome.status {
-                search::SolveStatus::Optimal => {
-                    block.settled_optimal = true;
-                }
-                search::SolveStatus::Infeasible => {
-                    level_infeasible = true;
-                    fatal_stop = true;
-                    break;
-                }
-                search::SolveStatus::Unbounded => {
-                    level_unbounded = true;
-                    if let Some(slot) = block_unbounded.get_mut(b_idx) {
-                        *slot = true;
-                    }
-                    if acc.final_ray.is_none() || level_inf_or_unb {
-                        acc.final_ray =
-                            reassemble::parent_ray(res.ray, block.orig_col_map.as_ref());
-                    }
-                }
-                search::SolveStatus::InfeasibleOrUnbounded => {
-                    level_inf_or_unb = true;
-                    if let Some(slot) = block_inf_or_unb.get_mut(b_idx) {
-                        *slot = true;
-                    }
-                    if acc.final_ray.is_none() {
-                        acc.final_ray =
-                            reassemble::parent_ray(res.ray, block.orig_col_map.as_ref());
-                    }
-                }
-                search::SolveStatus::FeasibleStopped { reason }
-                | search::SolveStatus::UnsettledStopped { reason } => {
-                    let hard_reached = limits.reached(acc.cumulative_sub_ticks);
-                    let continue_next_slice = match pass {
-                        BlockPass::RootInit => {
-                            matches!(reason, clock::StopReason::WorkLimit) && !hard_reached
-                        }
-                        BlockPass::TreeQuantum(Some(_)) => {
-                            matches!(reason, clock::StopReason::WorkLimit)
-                                && !hard_hit_possible
-                                && !hard_reached
-                        }
-                        BlockPass::TreeQuantum(None) => false,
-                    };
-                    if !continue_next_slice {
-                        level_stop_reason = Some(reason);
-                        fatal_stop = true;
-                        break;
-                    }
-                }
+            let flow = turn.run(block, &mut progress, acc, &mut level_events, observer)?;
+            if flow.is_break() {
+                break 'passes;
             }
         }
-
-        if fatal_stop
-            || blocks.iter().enumerate().all(|(i, b)| {
-                b.settled_optimal
-                    || block_unbounded.get(i).copied().unwrap_or(false)
-                    || block_inf_or_unb.get(i).copied().unwrap_or(false)
-            })
+        if blocks
+            .iter()
+            .enumerate()
+            .all(|(b_idx, block)| progress.is_done(b_idx, block))
         {
             break;
         }
     }
 
-    let status = if level_infeasible {
-        LevelPassStatus::Infeasible
-    } else if level_unbounded {
-        LevelPassStatus::Unbounded {
-            stop_reason: level_stop_reason,
-        }
-    } else if level_inf_or_unb {
-        LevelPassStatus::InfeasibleOrUnbounded {
-            stop_reason: level_stop_reason,
-        }
-    } else if let Some(reason) = level_stop_reason {
-        LevelPassStatus::Stopped { reason }
-    } else if blocks.iter().all(|b| b.settled_optimal) {
-        LevelPassStatus::AllOptimal
-    } else {
-        LevelPassStatus::Stopped {
-            reason: clock::StopReason::WorkLimit,
-        }
-    };
+    let status = progress.status(blocks);
     if matches!(
         status,
         LevelPassStatus::AllOptimal | LevelPassStatus::Infeasible
-    ) && let Some(tp) = closed_tree_progress
+    ) && let Some(tp) = progress.closed_tree
     {
         acc.total_metrics.record_tree_progress(tp);
     }
 
     Ok(LevelPassResult {
-        block_readings,
-        block_duals,
-        block_unbounded,
+        block_readings: progress.readings,
+        block_duals: progress.duals,
+        block_unbounded: progress.unbounded,
         status,
-        level_nodes,
-        level_work,
+        level_nodes: progress.nodes,
+        level_work: progress.work,
     })
+}
+
+/// One block's slice within a pass over the level.
+struct BlockTurn<'a> {
+    ctx: &'a LevelRunContext<'a>,
+    limits: LimitState,
+    pass: BlockPass,
+    b_idx: usize,
+}
+
+impl BlockTurn<'_> {
+    /// Solves one slice of `block` and folds its result in, breaking when the level must stop.
+    fn run(
+        &self,
+        block: &mut super::ActiveBlock,
+        progress: &mut LevelProgress,
+        acc: &mut LevelAccumulators,
+        level_events: &mut level_events::LevelEvents,
+        observer: &mut dyn search::SearchObserver,
+    ) -> Result<ControlFlow<()>, search::SearchError> {
+        let Self {
+            ctx, limits, b_idx, ..
+        } = *self;
+        if clock::CancelToken::any_cancelled(ctx.cancel) {
+            progress.stop_reason = Some(clock::StopReason::Cancelled);
+            return Ok(ControlFlow::Break(()));
+        }
+        if limits.reached(acc.cumulative_sub_ticks) {
+            progress.stop_reason = progress.stop_reason.or(Some(clock::StopReason::WorkLimit));
+            return Ok(ControlFlow::Break(()));
+        }
+
+        let (phase_mode, slice_policy, hard_hit_possible) = slice_policy_for_pass(
+            self.pass,
+            block,
+            ctx.level_policy,
+            acc.cumulative_sub_ticks,
+            limits,
+        );
+        let input = slice_input(ctx.lvl_id, block, acc)?;
+        let controlled = coordinator::solve_single_level_with_control(
+            input,
+            coordinator::SliceControl {
+                mode: phase_mode,
+                cached_reduced: block.cached_reduced.take(),
+                table_retention: restart::finalize::TableRetention::PreserveWorkingSpace,
+                resumable: block.resumable.take(),
+            },
+            &slice_policy,
+            ctx.execution,
+            ctx.cancel,
+            &mut level_events.scope(&mut *observer, b_idx),
+        )?;
+        block.resumable = controlled.resumable;
+        let res = controlled.result;
+
+        let slice_end = res.telemetry.cumulative_sub_ticks;
+        let stopped_by_hard_limit = matches!(
+            res.outcome.status,
+            search::SolveStatus::FeasibleStopped {
+                reason: clock::StopReason::WorkLimit
+            } | search::SolveStatus::UnsettledStopped {
+                reason: clock::StopReason::WorkLimit
+            }
+        ) && (limits.reached(slice_end) || hard_hit_possible);
+        let bound = res.outcome.best_dual_bound.as_ref();
+        if stopped_by_hard_limit {
+            level_events.record_bound_quiet(b_idx, bound);
+        } else {
+            level_events.record_bound(b_idx, bound, observer, slice_end);
+        }
+
+        acc.absorb_slice(&res);
+        let tp = res.telemetry.metrics.tree_progress();
+        if tp.is_closed() {
+            progress.closed_tree = Some(tp);
+        } else {
+            acc.total_metrics.record_tree_progress(tp);
+        }
+        progress.nodes = progress.nodes.saturating_add(res.outcome.nodes_explored);
+        progress.work = progress
+            .work
+            .saturating_add(res.outcome.work_spent_sub_ticks);
+        progress.record_bounds(b_idx, block, &res.outcome);
+
+        adopt_carryover(block, res.carryover, res.incumbent);
+        if ctx.single_unmapped_parent && res.optimality.is_some() {
+            acc.final_opt = res.optimality;
+        }
+        acc.absorb_cert(
+            #[cfg(feature = "vipr")]
+            ctx.lvl_id,
+            res.cert,
+        );
+
+        Ok(self.settle(
+            res.outcome.status,
+            res.ray,
+            hard_hit_possible,
+            block,
+            progress,
+            acc,
+        ))
+    }
+
+    /// Acts on the slice's `status`, breaking when the level must stop.
+    fn settle(
+        &self,
+        status: search::SolveStatus,
+        ray: Option<proof::Ray>,
+        hard_hit_possible: bool,
+        block: &mut super::ActiveBlock,
+        progress: &mut LevelProgress,
+        acc: &mut LevelAccumulators,
+    ) -> ControlFlow<()> {
+        match status {
+            search::SolveStatus::Optimal => {
+                block.settled_optimal = true;
+            }
+            search::SolveStatus::Infeasible => {
+                progress.any_infeasible = true;
+                return ControlFlow::Break(());
+            }
+            search::SolveStatus::Unbounded => {
+                progress.any_unbounded = true;
+                if let Some(slot) = progress.unbounded.get_mut(self.b_idx) {
+                    *slot = true;
+                }
+                if acc.final_ray.is_none() || progress.any_inf_or_unb {
+                    acc.final_ray = reassemble::parent_ray(ray, block.orig_col_map.as_ref());
+                }
+            }
+            search::SolveStatus::InfeasibleOrUnbounded => {
+                progress.any_inf_or_unb = true;
+                if let Some(slot) = progress.inf_or_unb.get_mut(self.b_idx) {
+                    *slot = true;
+                }
+                if acc.final_ray.is_none() {
+                    acc.final_ray = reassemble::parent_ray(ray, block.orig_col_map.as_ref());
+                }
+            }
+            search::SolveStatus::FeasibleStopped { reason }
+            | search::SolveStatus::UnsettledStopped { reason } => {
+                let hard_reached = self.limits.reached(acc.cumulative_sub_ticks);
+                let continue_next_slice = matches!(reason, clock::StopReason::WorkLimit)
+                    && !hard_reached
+                    && match self.pass {
+                        BlockPass::RootInit => true,
+                        BlockPass::TreeQuantum(Some(_)) => !hard_hit_possible,
+                        BlockPass::TreeQuantum(None) => false,
+                    };
+                if !continue_next_slice {
+                    progress.stop_reason = Some(reason);
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+
+        ControlFlow::Continue(())
+    }
+}
+
+/// Builds the solve request of `block`'s next slice on level `lvl_id`.
+fn slice_input(
+    lvl_id: problem::objective::LevelId,
+    block: &super::ActiveBlock,
+    acc: &LevelAccumulators,
+) -> Result<coordinator::SingleLevelInput, search::SearchError> {
+    let held_limits: Vec<space::hold::Hold> = block
+        .local_exact_holds
+        .iter()
+        .map(|&(id, ref lim)| {
+            holds::rational_to_core_value(lim).map(|val| space::hold::Hold::new(id, val))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let exact_held: Vec<number::Rational> = block
+        .local_exact_holds
+        .iter()
+        .map(|(_, lim)| lim.clone())
+        .collect();
+
+    Ok(coordinator::SingleLevelInput {
+        projected_basis: None,
+        clone_state: block.working.clone(),
+        active_level: lvl_id,
+        held_limits,
+        exact_held,
+        warm_start_points: block.warm_starts.clone(),
+        historical_sub_ticks: acc.cumulative_sub_ticks,
+        historical_stats: acc.cumulative_stats,
+        ablation: acc.total_heur.ablation_overrides().clone(),
+    })
+}
+
+/// Moves what a slice leaves behind into `block` for its next slice or level.
+fn adopt_carryover(
+    block: &mut super::ActiveBlock,
+    carryover: coordinator::records::LevelCarryover,
+    incumbent: Option<search::IncumbentRecord>,
+) {
+    block.working.carried_basis = carryover.final_basis;
+    block.working.carried_cuts = carryover.surviving_cuts;
+    block.working.cuts_in_working_space = false;
+    block.working.carried_below = carryover.carried_below;
+    block.working.carried_clauses = carryover.surviving_clauses;
+    block.working.carried_fixings = carryover.surviving_fixings;
+    block.working.carried_pseudocosts = carryover.surviving_pseudocosts;
+    block.cached_reduced = carryover.cached_reduced;
+    if incumbent.is_some() {
+        block.working.carried_incumbent = incumbent;
+    }
+    if carryover.root_postsolve.is_some() {
+        block.last_postsolve = carryover.root_postsolve;
+    }
+    if carryover.root_reduced_costs.is_some() {
+        block.last_reduced_costs = carryover.root_reduced_costs;
+    }
 }
 
 fn slice_policy_for_pass(

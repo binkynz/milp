@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use milp_core::clock;
-use milp_heur::{self as heur, scheduler};
-use milp_model::kernel::{model, structure};
+use milp_heur::{self as heur, manager, scheduler};
+use milp_model::kernel::{metrics, model, structure};
 use milp_model::{ablation, policy};
 
 #[derive(Clone, Copy, Debug)]
@@ -42,36 +42,66 @@ pub(super) struct JobOutput {
     pub(super) seed: Option<Vec<i64>>,
 }
 
+/// Scheduler state, metrics, and work spent, carried through the stages of one pre-LP pipeline.
+pub(super) struct PipelineAccounts {
+    pub(super) heur_scheduler: scheduler::HeurScheduler,
+    pub(super) heur_manager: manager::HeurManager,
+    /// Pipeline work so far, read by the manager's call intervals.
+    pub(super) gate_clk: clock::DetClock,
+    pub(super) heur_delta: scheduler::SchedulerDelta,
+    pub(super) delta: metrics::MetricsDelta,
+    pub(super) spent_sub_ticks: u64,
+}
+
+impl PipelineAccounts {
+    pub(super) fn new(
+        mip_policy: &policy::MipPolicy,
+        ablation: &ablation::AblationOverrides,
+    ) -> Self {
+        let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+        heur_scheduler.set_ablation_overrides(ablation.clone());
+        Self {
+            heur_scheduler,
+            heur_manager: manager::HeurManager::from_heur_policy(&mip_policy.heur),
+            gate_clk: clock::DetClock::new(
+                clock::WorkerId::MAIN,
+                mip_policy.execution.family_weights(),
+            ),
+            heur_delta: scheduler::SchedulerDelta::new(),
+            delta: metrics::MetricsDelta::new(),
+            spent_sub_ticks: 0,
+        }
+    }
+}
+
 /// Charges one finished job to the scheduler, metrics, global clock, and pipeline total, keeps
 /// the first new seed in canonical job order, and returns its candidates ranked by objective.
 pub(super) fn absorb_job(
     job_out: JobOutput,
     stage_seed: Option<&[i64]>,
-    accounting: (
-        &mut scheduler::HeurScheduler,
-        &mut scheduler::SchedulerDelta,
-        &mut milp_model::kernel::metrics::MetricsDelta,
-        &mut u64,
-    ),
+    accounts: &mut PipelineAccounts,
     stage_out_seed: &mut Option<Arc<[i64]>>,
     global_clock: &mut clock::GlobalClock,
 ) -> Vec<heur::PrimalCandidate> {
-    let (heur_scheduler, heur_delta, delta, pipeline_spent) = accounting;
+    let delta = &mut accounts.delta;
     global_clock.merge_deltas([job_out.clock_delta]);
-    *pipeline_spent = pipeline_spent.saturating_add(job_out.spent_sub_ticks);
+    accounts.gate_clk.charge_sub_ticks(job_out.spent_sub_ticks);
+    accounts.spent_sub_ticks = accounts
+        .spent_sub_ticks
+        .saturating_add(job_out.spent_sub_ticks);
     let sub_mip = job_out.sub_mip_sub_ticks.min(job_out.spent_sub_ticks);
     delta.add_phase_sub_ticks(
-        milp_model::kernel::metrics::Phase::RootHeuristics,
+        metrics::Phase::RootHeuristics,
         job_out.spent_sub_ticks.saturating_sub(sub_mip),
     );
     if sub_mip > 0 {
-        delta.add_phase_sub_ticks(milp_model::kernel::metrics::Phase::SubMip, sub_mip);
+        delta.add_phase_sub_ticks(metrics::Phase::SubMip, sub_mip);
     }
     delta.heur_lp_sub_ticks = delta
         .heur_lp_sub_ticks
         .saturating_add(job_out.heur_lp_sub_ticks);
-    heur_scheduler.merge_delta(&job_out.heur_delta);
-    heur_delta.merge(&job_out.heur_delta);
+    accounts.heur_scheduler.merge_delta(&job_out.heur_delta);
+    accounts.heur_delta.merge(&job_out.heur_delta);
     if stage_out_seed.is_none()
         && let Some(new_seed) = job_out.seed
         && stage_seed != Some(new_seed.as_slice())

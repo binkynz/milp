@@ -15,12 +15,13 @@ use milp_model::lp_bridge::{basis, direct};
 use milp_model::policy;
 
 use crate::branch::{self, candidate, eval, reduced_costs, state, store, worker};
-use crate::{self as search};
+use crate::{self as search, commit};
 
 pub(crate) mod candidates;
 mod gating;
 pub(crate) mod snapshot;
 
+mod batch;
 mod cut_sync;
 pub(crate) mod execute;
 mod live_dive;
@@ -236,6 +237,16 @@ impl WorkerSlot {
             cut_sync_scratch: cut_sync::CutSyncScratch::default(),
             node_boxes_scratch: Vec::new(),
         })
+    }
+
+    /// Offers `rec` to the heuristic suite's own pool when it crushes onto the reduced model.
+    fn offer_to_suite_pool(&mut self, view: &EpochSharedView, rec: &search::IncumbentRecord) {
+        if let Some(crushed) = commit::crush_incumbent_for_pool(&view.ctx, rec) {
+            let _ = self
+                .heur_suite
+                .pool
+                .insert(&view.ctx.problems.kernel_model, crushed);
+        }
     }
 }
 

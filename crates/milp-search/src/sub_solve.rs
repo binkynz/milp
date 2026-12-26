@@ -227,101 +227,157 @@ impl SearchSubSolveRunner {
     fn solve_submip_with_ablation(
         self,
         req: submip::SubSolveRequest<'_>,
-        ablation_ov: &ablation::AblationOverrides,
+        ablation: &ablation::AblationOverrides,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<submip::SubMipOutcome, heur::HeurError> {
-        let submip::SubSolveRequest {
-            km,
-            spec,
-            extras,
-            heur_policy,
-            lp_policy,
-        } = req;
         if self.submip_depth != 0
             || clock.is_frame_expired()
             || clock::CancelToken::any_cancelled(cancel)
-            || heur_policy.submip.enabled == policy::Switch::Off
+            || req.heur_policy.submip.enabled == policy::Switch::Off
         {
             return Ok(submip::SubMipOutcome::default());
         }
 
-        let total_cap_sub_ticks = heur_policy.submip.submip_work_cap.sub_ticks();
+        let total_cap_sub_ticks = req.heur_policy.submip.submip_work_cap.sub_ticks();
         let mut frame = clock.push_frame_sub_ticks(total_cap_sub_ticks);
+        let call = SubSolveCall {
+            req,
+            ablation,
+            cancel,
+            total_cap_sub_ticks,
+        };
+        let outcome = call.run(&mut frame);
+        let _ = frame.finish();
 
-        let Some(proj) = submip::ProjectedSubModel::build(km, spec, extras.extra_cols, &mut frame)?
+        outcome
+    }
+}
+
+/// Outcome of a call that ended at `reach` with nothing found.
+fn nothing_found(reach: submip::SubMipReach) -> submip::SubMipOutcome {
+    submip::SubMipOutcome {
+        reach,
+        ..submip::SubMipOutcome::default()
+    }
+}
+
+/// Outcome of a call whose restriction was proven empty before the root LP.
+fn proven_infeasible() -> submip::SubMipOutcome {
+    submip::SubMipOutcome {
+        presolve_infeasible: true,
+        ..submip::SubMipOutcome::default()
+    }
+}
+
+/// Reach of a call that failed before the root LP finished.
+const fn failed_reach(expired: bool) -> submip::SubMipReach {
+    if expired {
+        submip::SubMipReach::ExpiredBeforeRoot
+    } else {
+        submip::SubMipReach::NotRun
+    }
+}
+
+/// Work the call's frame leaves to the sub-solve, measured just before it starts.
+struct SolveWindow {
+    caps: SubMipCaps,
+    frame_remaining: u64,
+    solve_start: u64,
+}
+
+/// One sub-MIP call running inside its own clock frame.
+struct SubSolveCall<'a> {
+    req: submip::SubSolveRequest<'a>,
+    ablation: &'a ablation::AblationOverrides,
+    cancel: Option<&'a clock::CancelToken>,
+    total_cap_sub_ticks: u64,
+}
+
+impl SubSolveCall<'_> {
+    /// Projects, presolves and solves the sub-MIP.
+    fn run(
+        &self,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Result<submip::SubMipOutcome, heur::HeurError> {
+        let submip::SubSolveRequest {
+            km, spec, extras, ..
+        } = self.req;
+        let Some(proj) = submip::ProjectedSubModel::build(km, spec, extras.extra_cols, frame)?
         else {
             let expired = frame.is_expired();
-            let _ = frame.finish();
             return Ok(submip::SubMipOutcome {
                 presolve_infeasible: !expired,
-                reach: if expired {
-                    submip::SubMipReach::ExpiredBeforeRoot
-                } else {
-                    submip::SubMipReach::NotRun
-                },
-                ..submip::SubMipOutcome::default()
+                ..nothing_found(failed_reach(expired))
             });
         };
-
         if frame.is_expired() {
-            let _ = frame.finish();
-            return Ok(submip::SubMipOutcome {
-                reach: submip::SubMipReach::ExpiredBeforeRoot,
-                ..submip::SubMipOutcome::default()
-            });
+            return Ok(nothing_found(submip::SubMipReach::ExpiredBeforeRoot));
         }
 
-        let ps_cap = proj.presolve_cap_sub_ticks(total_cap_sub_ticks);
-        let (solved_prob, lift) = match sub_presolve::reduce(
+        let reduced = sub_presolve::reduce(
             proj.sub_prob(),
             extras.sub_presolver,
-            ablation_ov,
-            ps_cap,
-            cancel,
+            self.ablation,
+            proj.presolve_cap_sub_ticks(self.total_cap_sub_ticks),
+            self.cancel,
             frame.clock_mut(),
         )
-        .map_err(heur::HeurError::Invariant)?
-        {
-            sub_presolve::Reduced::Infeasible => {
-                let _ = frame.finish();
-                return Ok(submip::SubMipOutcome {
-                    presolve_infeasible: true,
-                    ..submip::SubMipOutcome::default()
-                });
-            }
+        .map_err(heur::HeurError::Invariant)?;
+        let (solved_prob, lift) = match reduced {
+            sub_presolve::Reduced::Infeasible => return Ok(proven_infeasible()),
             sub_presolve::Reduced::Ready { problem, lift } => (*problem, lift),
         };
-
         if frame.is_expired() {
-            let _ = frame.finish();
-            return Ok(submip::SubMipOutcome {
-                reach: submip::SubMipReach::ExpiredBeforeRoot,
-                ..submip::SubMipOutcome::default()
-            });
+            return Ok(nothing_found(submip::SubMipReach::ExpiredBeforeRoot));
         }
-
         if solved_prob.columns().is_empty() {
-            if !Self::empty_problem_feasible(&solved_prob) {
-                let _ = frame.finish();
-                return Ok(submip::SubMipOutcome {
-                    presolve_infeasible: true,
-                    ..submip::SubMipOutcome::default()
-                });
-            }
-            let cand = match lift.uncrush(Vec::new()) {
-                Some(rats) => {
-                    proj.verify_projected_point(km, &rats, spec, lp_policy, cancel, &mut frame)?
-                }
-                None => None,
-            };
-            let _ = frame.finish();
-            return Ok(submip::SubMipOutcome {
-                candidate: cand,
-                ..submip::SubMipOutcome::default()
-            });
+            return self.solve_empty(&proj, &solved_prob, lift, frame);
         }
 
+        self.solve_reduced(&proj, solved_prob, lift, frame)
+    }
+
+    /// Settles a sub-problem whose columns presolve fixed.
+    fn solve_empty(
+        &self,
+        proj: &submip::ProjectedSubModel,
+        solved_prob: &problem::Problem,
+        lift: sub_presolve::Lift,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Result<submip::SubMipOutcome, heur::HeurError> {
+        if !SearchSubSolveRunner::empty_problem_feasible(solved_prob) {
+            return Ok(proven_infeasible());
+        }
+        let candidate = match lift.uncrush(Vec::new()) {
+            Some(rats) => proj.verify_projected_point(
+                self.req.km,
+                &rats,
+                self.req.spec,
+                self.req.lp_policy,
+                self.cancel,
+                frame,
+            )?,
+            None => None,
+        };
+
+        Ok(submip::SubMipOutcome {
+            candidate,
+            ..submip::SubMipOutcome::default()
+        })
+    }
+
+    /// Solves the presolved sub-problem and lifts what it found back onto the original model.
+    fn solve_reduced(
+        &self,
+        proj: &submip::ProjectedSubModel,
+        solved_prob: problem::Problem,
+        lift: sub_presolve::Lift,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Result<submip::SubMipOutcome, heur::HeurError> {
+        let submip::SubSolveRequest {
+            km, spec, extras, ..
+        } = self.req;
         let projected_basis = match extras.warm_basis {
             Some(hint) => {
                 match warm::project(&hint, km, spec, proj.sub_prob(), frame.clock_mut())? {
@@ -332,21 +388,61 @@ impl SearchSubSolveRunner {
             None => None,
         };
 
+        let window = self.solve_window(frame);
+        if window.caps.budget_sub_ticks == 0 || window.caps.stop_sub_ticks == 0 {
+            return Ok(nothing_found(submip::SubMipReach::ExpiredBeforeRoot));
+        }
+        let sub_policy = self.sub_policy(proj, window.caps);
+        let res = coordinator::solve_single_level(
+            coordinator::SingleLevelInput {
+                clone_state: holds::LexWorkingClone::new(solved_prob, &sub_policy),
+                projected_basis,
+                active_level: problem::objective::LevelId::new(0),
+                held_limits: Vec::new(),
+                exact_held: Vec::new(),
+                warm_start_points: Vec::new(),
+                historical_sub_ticks: 0,
+                historical_stats: clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]),
+                ablation: self.ablation.clone(),
+            },
+            &sub_policy,
+            &exec::Execution::Inline,
+            self.cancel,
+            &mut search::NullObserver,
+        );
+
+        match res {
+            Ok(solved) => self.lift_solution(proj, lift, solved, &window, frame),
+            Err(err) => match SearchSubSolveRunner::fatal_search_error(err) {
+                Some(fatal) => Err(fatal),
+                None => Ok(nothing_found(failed_reach(frame.is_expired()))),
+            },
+        }
+    }
+
+    fn solve_window(&self, frame: &clock::ClockFrame<'_>) -> SolveWindow {
         let frame_remaining = frame
             .budget_remaining_sub_ticks()
-            .unwrap_or(total_cap_sub_ticks);
-        let budget_remaining =
-            frame_remaining.saturating_sub(verify_reserve_sub_ticks(km, frame_remaining));
-        let stop_remaining = frame.stop_remaining_sub_ticks();
-        let solve_start = frame.elapsed_sub_ticks();
-        if budget_remaining == 0 || stop_remaining == 0 {
-            let _ = frame.finish();
-            return Ok(submip::SubMipOutcome {
-                reach: submip::SubMipReach::ExpiredBeforeRoot,
-                ..submip::SubMipOutcome::default()
-            });
+            .unwrap_or(self.total_cap_sub_ticks);
+        let reserve = verify_reserve_sub_ticks(self.req.km, frame_remaining);
+        SolveWindow {
+            caps: SubMipCaps {
+                budget_sub_ticks: frame_remaining.saturating_sub(reserve),
+                stop_sub_ticks: frame.stop_remaining_sub_ticks(),
+            },
+            frame_remaining,
+            solve_start: frame.elapsed_sub_ticks(),
         }
+    }
 
+    fn sub_policy(&self, proj: &submip::ProjectedSubModel, caps: SubMipCaps) -> policy::MipPolicy {
+        let submip::SubSolveRequest {
+            km,
+            spec,
+            ref extras,
+            heur_policy,
+            lp_policy,
+        } = self.req;
         let stop_policy = if spec.override_objective.is_some()
             || spec.cutoff_objective_upper.is_none()
             || proj.is_cutoff_exact_strict(km, spec)
@@ -355,63 +451,34 @@ impl SearchSubSolveRunner {
         } else {
             StopPolicy::Full
         };
-        let mut sub_policy = Self::build_sub_policy(
+        let mut sub_policy = SearchSubSolveRunner::build_sub_policy(
             spec,
-            &extras,
+            extras,
             heur_policy,
             lp_policy,
-            SubMipCaps {
-                budget_sub_ticks: budget_remaining,
-                stop_sub_ticks: stop_remaining,
-            },
+            caps,
             stop_policy,
         );
-        sub_policy.symmetry = symmetry::apply_ablation_policy(sub_policy.symmetry, ablation_ov);
-        let sub_clone = holds::LexWorkingClone::new(solved_prob, &sub_policy);
-        let execution = exec::Execution::Inline;
-        let res = coordinator::solve_single_level(
-            coordinator::SingleLevelInput {
-                clone_state: sub_clone,
-                projected_basis,
-                active_level: problem::objective::LevelId::new(0),
-                held_limits: Vec::new(),
-                exact_held: Vec::new(),
-                warm_start_points: Vec::new(),
-                historical_sub_ticks: 0,
-                historical_stats: clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]),
-                ablation: ablation_ov.clone(),
-            },
-            &sub_policy,
-            &execution,
-            cancel,
-            &mut search::NullObserver,
-        );
+        sub_policy.symmetry = symmetry::apply_ablation_policy(sub_policy.symmetry, self.ablation);
 
-        let solved = match res {
-            Ok(s) => s,
-            Err(err) => {
-                if let Some(fatal) = Self::fatal_search_error(err) {
-                    let _ = frame.finish();
-                    return Err(fatal);
-                }
-                let expired = frame.is_expired();
-                let _ = frame.finish();
-                return Ok(submip::SubMipOutcome {
-                    reach: if expired {
-                        submip::SubMipReach::ExpiredBeforeRoot
-                    } else {
-                        submip::SubMipReach::NotRun
-                    },
-                    ..submip::SubMipOutcome::default()
-                });
-            }
-        };
+        sub_policy
+    }
 
+    /// Charges the sub-solve to `frame` and certifies its incumbent on the original model.
+    fn lift_solution(
+        &self,
+        proj: &submip::ProjectedSubModel,
+        lift: sub_presolve::Lift,
+        solved: coordinator::SingleLevelResult,
+        window: &SolveWindow,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Result<submip::SubMipOutcome, heur::HeurError> {
+        let stop_remaining = window.caps.stop_sub_ticks;
         // `cumulative_sub_ticks` is already weighted; charge directly to avoid double-weighting.
         frame
             .clock_mut()
             .charge_sub_ticks(solved.telemetry.cumulative_sub_ticks);
-        let hit_outer_stop = stop_remaining < budget_remaining
+        let hit_outer_stop = stop_remaining < window.caps.budget_sub_ticks
             && matches!(
                 solved.outcome.status,
                 search::SolveStatus::FeasibleStopped {
@@ -425,9 +492,8 @@ impl SearchSubSolveRunner {
             frame.clock_mut().charge_sub_ticks(pad);
         }
         // A point found past an outer stop lies beyond the work limit, so it is never certified.
-        let past_outer_stop = stop_remaining < frame_remaining
-            && frame.elapsed_sub_ticks().saturating_sub(solve_start) >= stop_remaining;
-        let lp_solves = solved.telemetry.metrics.lp_solves();
+        let past_outer_stop = stop_remaining < window.frame_remaining
+            && frame.elapsed_sub_ticks().saturating_sub(window.solve_start) >= stop_remaining;
         let root_sub_ticks = [
             metrics::Phase::Presolve,
             metrics::Phase::RootLp,
@@ -438,39 +504,34 @@ impl SearchSubSolveRunner {
         .fold(0_u64, |acc, phase| {
             acc.saturating_add(solved.telemetry.metrics.phase_sub_ticks(phase))
         });
-        let after_root_sub_ticks = solved
-            .telemetry
-            .cumulative_sub_ticks
-            .saturating_sub(root_sub_ticks);
 
-        let (candidate, to_first_leaf_sub_ticks, presolve_infeasible) =
-            match (solved.incumbent, solved.outcome.status) {
-                (Some(inc), _) if !past_outer_stop => {
-                    let verified = match lift.uncrush(inc.point.values) {
-                        Some(rats) => certify_found_point(&proj, &req, &rats, cancel, &mut frame)?,
-                        None => None,
-                    };
-                    let leaf_ticks = verified
-                        .as_ref()
-                        .map(|_| inc.found_work_sub_ticks.saturating_sub(root_sub_ticks));
-                    (verified, leaf_ticks, false)
-                }
-                (Some(_), _) => (None, None, false),
-                (None, search::SolveStatus::Infeasible) => (None, None, true),
-                (None, _) => (None, None, false),
-            };
-
-        let expired = frame.is_expired();
-        let _ = frame.finish();
+        let presolve_infeasible =
+            solved.incumbent.is_none() && solved.outcome.status == search::SolveStatus::Infeasible;
+        let (candidate, to_first_leaf_sub_ticks) = match solved.incumbent {
+            Some(inc) if !past_outer_stop => {
+                let verified = match lift.uncrush(inc.point.values) {
+                    Some(rats) => certify_found_point(proj, &self.req, &rats, self.cancel, frame)?,
+                    None => None,
+                };
+                let leaf_ticks = verified
+                    .as_ref()
+                    .map(|_| inc.found_work_sub_ticks.saturating_sub(root_sub_ticks));
+                (verified, leaf_ticks)
+            }
+            _ => (None, None),
+        };
 
         Ok(submip::SubMipOutcome {
             candidate,
-            lp_solves,
+            lp_solves: solved.telemetry.metrics.lp_solves(),
             presolve_infeasible,
             reach: submip::SubMipReach::RootSolved {
-                after_root_sub_ticks,
+                after_root_sub_ticks: solved
+                    .telemetry
+                    .cumulative_sub_ticks
+                    .saturating_sub(root_sub_ticks),
                 to_first_leaf_sub_ticks,
-                expired,
+                expired: frame.is_expired(),
             },
         })
     }

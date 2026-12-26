@@ -1,6 +1,7 @@
 //! Optimal-face lexicographic tie-breaking passes with exact objective optimization and verification.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use milp_core::{check, clock, domain, exec, problem, raw, scale, space};
 use milp_exact::number;
@@ -9,7 +10,7 @@ use milp_model::kernel::metrics;
 use milp_model::policy;
 
 use crate as search;
-use crate::{coordinator, holds, holds_apply};
+use crate::{coordinator, holds, holds_apply, levels};
 
 /// Context passed into [`resolve_optimal_face_ties`].
 pub(crate) struct TiePassRequest<'a> {
@@ -34,7 +35,7 @@ pub(crate) struct TiePassRequest<'a> {
 ///
 /// Returns `(best_incumbent, stop_reason_if_unsettled)`.
 pub(crate) fn resolve_optimal_face_ties(
-    req: TiePassRequest<'_>,
+    mut req: TiePassRequest<'_>,
 ) -> Result<(search::IncumbentRecord, Option<clock::StopReason>), search::SearchError> {
     let lex_pol = &req.mip_policy.search.lex_hold;
     if lex_pol.optimal_face_tie_resolution.is_off() || req.base_problem.tie().entries().is_empty() {
@@ -52,137 +53,38 @@ pub(crate) fn resolve_optimal_face_ties(
         return Ok((req.current_incumbent, None));
     }
 
-    let mut working_face = req.current_incumbent.clone();
-    let working_rank = compute_rank(req.base_problem, &working_face.point.values)?;
-
-    let mut face_holds = req.exact_holds.to_vec();
-    if let Some((last_lvl, _)) = req.base_problem.objectives().levels().last()
-        && !face_holds.iter().any(|(l, _)| *l == last_lvl)
-        && let Some(val) = working_face.rank_objectives.get(last_lvl.slot())
-    {
-        face_holds.push((last_lvl, val.clone()));
-    }
-
-    let mut held_prob_clone = holds::LexWorkingClone::new(req.base_problem.clone(), req.mip_policy);
-    let mut tie_clk = clock::DetClock::new(
-        clock::WorkerId::MAIN,
-        req.mip_policy.execution.family_weights(),
-    );
-    let tie_lvl = req
-        .base_problem
-        .objectives()
-        .levels()
-        .last()
-        .map_or_else(|| problem::objective::LevelId::new(0), |(id, _)| id);
-    let applied = held_prob_clone.tighten_holds_with_fixings(
-        &face_holds,
-        req.face_fixings,
-        tie_lvl,
-        lex_pol,
-        &mut tie_clk,
-    )?;
-    let tie_delta = tie_clk.take_delta();
-    *req.cumulative_sub_ticks = req
-        .cumulative_sub_ticks
-        .saturating_add(tie_delta.sub_ticks());
-    req.cumulative_stats.merge(tie_delta.stats());
-    req.metrics_acc
-        .record_phase(metrics::Phase::RestartLexHandoff, tie_delta.sub_ticks());
-    match applied {
-        holds_apply::HoldStatus::Consistent => {}
-        holds_apply::HoldStatus::Infeasible => return Ok((working_face, None)),
-        holds_apply::HoldStatus::Unrepresentable => {
-            return Ok((working_face, Some(clock::StopReason::Fault)));
-        }
-    }
-    let mut face_problem = held_prob_clone.current_problem;
-    let mut best_rank = working_rank;
+    let mut face = FacePoint {
+        rank: compute_rank(req.base_problem, &req.current_incumbent.point.values)?,
+        incumbent: req.current_incumbent.clone(),
+    };
+    let face_holds = face_holds(&req, &face.incumbent);
+    let mut face_problem = match hold_optimal_face(&mut req, &face_holds)? {
+        ControlFlow::Continue(held) => held,
+        ControlFlow::Break(stop) => return Ok((face.incumbent, stop)),
+    };
 
     let num_coords = coord_map.len();
     for (coord_idx, (_coord_slot, raw_terms)) in coord_map.into_iter().enumerate() {
         if clock::CancelToken::any_cancelled(req.cancel) {
-            return Ok((working_face, Some(clock::StopReason::Cancelled)));
+            return Ok((face.incumbent, Some(clock::StopReason::Cancelled)));
         }
         if search::execution_limit_reached(req.mip_policy, *req.cumulative_sub_ticks) {
-            return Ok((working_face, Some(clock::StopReason::WorkLimit)));
+            return Ok((face.incumbent, Some(clock::StopReason::WorkLimit)));
         }
         let terms = combine_tie_terms(&raw_terms)?;
         if terms.is_empty() {
             continue;
         }
-        let tie_single_problem = build_single_tie_problem(&face_problem, &terms)?;
-        let mut single_clone = holds::LexWorkingClone::new(tie_single_problem, req.mip_policy);
-        single_clone.carried_incumbent = Some(working_face.clone());
-
-        let single_input = coordinator::SingleLevelInput {
-            projected_basis: None,
-            clone_state: single_clone,
-            active_level: problem::objective::LevelId::new(0),
-            held_limits: Vec::new(),
-            exact_held: Vec::new(),
-            warm_start_points: vec![working_face.point.values.clone()],
-            historical_sub_ticks: *req.cumulative_sub_ticks,
-            historical_stats: *req.cumulative_stats,
-            ablation: req.heur_acc.ablation_overrides().clone(),
-        };
-
-        let res = coordinator::solve_single_level(
-            single_input,
-            req.mip_policy,
-            req.execution,
-            req.cancel,
-            // The coordinate objective is a synthetic tie key, not a user objective level.
-            &mut search::NullObserver,
-        )?;
-        *req.cumulative_sub_ticks = res.telemetry.cumulative_sub_ticks;
-        *req.cumulative_stats = res.telemetry.cumulative_stats;
-        let delta = metrics::MetricsDelta {
-            phase_sub_ticks: *res.telemetry.metrics.all_phase_sub_ticks(),
-            heur_lp_sub_ticks: res.telemetry.metrics.heur_lp_sub_ticks(),
-            node_lp_sub_ticks: res.telemetry.metrics.node_lp_sub_ticks(),
-            nodes_processed: res.telemetry.metrics.nodes_processed(),
-            lp_solves: res.telemetry.metrics.lp_solves(),
-            simplex_pivots: res.telemetry.metrics.simplex_pivots(),
-            cuts_applied: res.telemetry.metrics.cuts_applied(),
-            clauses_learned: res.telemetry.metrics.clauses_learned(),
-            tightenings: res.telemetry.metrics.tightenings(),
-            restarts: res.telemetry.metrics.restarts(),
-        };
-        req.metrics_acc.merge_delta(&delta);
-        req.heur_acc.merge_delta(&res.heur_delta);
-
+        let res = solve_coordinate(&mut req, &face_problem, &terms, &face.incumbent)?;
         if let Some(improved) = res.incumbent {
-            let rats = &improved.point.values;
-            if check::check_problem(req.base_problem, rats, check::CheckMode::Integral).is_ok()
-                && holds_satisfied_exact(req.base_problem, rats, &face_holds)
-            {
-                let full_rank = compute_rank(req.base_problem, rats)?;
-                if full_rank < best_rank {
-                    best_rank = full_rank;
-                    working_face = search::IncumbentRecord::new(
-                        heur::PrimalCandidate {
-                            values: rats.clone(),
-                            objective: working_face.point.objective.clone(),
-                            source: improved.point.source,
-                            rule: improved.point.rule,
-                        },
-                        improved.found_at_node,
-                        improved.found_work_sub_ticks,
-                        working_face.rank_objectives.clone(),
-                        improved.found().origin,
-                        improved.found().discovery,
-                    )
-                    .with_attribution_of(&improved)
-                    .succeeding(Some(&working_face));
-                }
-            }
+            face.adopt_if_better(req.base_problem, &face_holds, &improved)?;
         }
 
         match res.outcome.status {
             search::SolveStatus::Optimal => {}
             search::SolveStatus::FeasibleStopped { reason }
             | search::SolveStatus::UnsettledStopped { reason } => {
-                return Ok((working_face, Some(reason)));
+                return Ok((face.incumbent, Some(reason)));
             }
             search::SolveStatus::Infeasible
             | search::SolveStatus::Unbounded
@@ -196,11 +98,153 @@ pub(crate) fn resolve_optimal_face_ties(
             }
         }
         if coord_idx + 1 < num_coords {
-            face_problem = fix_tie_chunk_lower_bound(&face_problem, &terms, &working_face)?;
+            face_problem = fix_tie_chunk_lower_bound(&face_problem, &terms, &face.incumbent)?;
         }
     }
 
-    Ok((working_face, None))
+    Ok((face.incumbent, None))
+}
+
+/// Best point known on the optimal face, with its rank over all levels and tie coordinates.
+struct FacePoint {
+    incumbent: search::IncumbentRecord,
+    rank: space::Rank,
+}
+
+impl FacePoint {
+    /// Moves to `improved` when it stays on the face of `base_problem` and ranks strictly better.
+    fn adopt_if_better(
+        &mut self,
+        base_problem: &problem::Problem,
+        face_holds: &[(problem::objective::LevelId, number::Rational)],
+        improved: &search::IncumbentRecord,
+    ) -> Result<(), search::SearchError> {
+        let rats = &improved.point.values;
+        if check::check_problem(base_problem, rats, check::CheckMode::Integral).is_err()
+            || !holds_satisfied_exact(base_problem, rats, face_holds)
+        {
+            return Ok(());
+        }
+        let full_rank = compute_rank(base_problem, rats)?;
+        if full_rank < self.rank {
+            self.rank = full_rank;
+            self.incumbent = search::IncumbentRecord::new(
+                heur::PrimalCandidate {
+                    values: rats.clone(),
+                    objective: self.incumbent.point.objective.clone(),
+                    source: improved.point.source,
+                    rule: improved.point.rule,
+                },
+                improved.found_at_node,
+                improved.found_work_sub_ticks,
+                self.incumbent.rank_objectives.clone(),
+                improved.found().origin,
+                improved.found().discovery,
+            )
+            .with_attribution_of(improved)
+            .succeeding(Some(&self.incumbent));
+        }
+
+        Ok(())
+    }
+}
+
+/// Exact holds of every level, taking the last one from `incumbent` when none is installed.
+fn face_holds(
+    req: &TiePassRequest<'_>,
+    incumbent: &search::IncumbentRecord,
+) -> Vec<(problem::objective::LevelId, number::Rational)> {
+    let mut face_holds = req.exact_holds.to_vec();
+    if let Some((last_lvl, _)) = req.base_problem.objectives().levels().last()
+        && !face_holds.iter().any(|(l, _)| *l == last_lvl)
+        && let Some(val) = incumbent.rank_objectives.get(last_lvl.slot())
+    {
+        face_holds.push((last_lvl, val.clone()));
+    }
+
+    face_holds
+}
+
+/// Restricts the base problem to its optimal face, breaking with the stop reason when the holds
+/// cannot be installed.
+fn hold_optimal_face(
+    req: &mut TiePassRequest<'_>,
+    face_holds: &[(problem::objective::LevelId, number::Rational)],
+) -> Result<ControlFlow<Option<clock::StopReason>, problem::Problem>, search::SearchError> {
+    let mut held_prob_clone = holds::LexWorkingClone::new(req.base_problem.clone(), req.mip_policy);
+    let mut tie_clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        req.mip_policy.execution.family_weights(),
+    );
+    let tie_lvl = req
+        .base_problem
+        .objectives()
+        .levels()
+        .last()
+        .map_or_else(|| problem::objective::LevelId::new(0), |(id, _)| id);
+    let applied = held_prob_clone.tighten_holds_with_fixings(
+        face_holds,
+        req.face_fixings,
+        tie_lvl,
+        &req.mip_policy.search.lex_hold,
+        &mut tie_clk,
+    )?;
+    let tie_delta = tie_clk.take_delta();
+    *req.cumulative_sub_ticks = req
+        .cumulative_sub_ticks
+        .saturating_add(tie_delta.sub_ticks());
+    req.cumulative_stats.merge(tie_delta.stats());
+    req.metrics_acc
+        .record_phase(metrics::Phase::RestartLexHandoff, tie_delta.sub_ticks());
+
+    Ok(match applied {
+        holds_apply::HoldStatus::Consistent => {
+            ControlFlow::Continue(held_prob_clone.current_problem)
+        }
+        holds_apply::HoldStatus::Infeasible => ControlFlow::Break(None),
+        holds_apply::HoldStatus::Unrepresentable => {
+            ControlFlow::Break(Some(clock::StopReason::Fault))
+        }
+    })
+}
+
+/// Optimizes the tie coordinate `terms` over `face_problem` from `incumbent`, charging its work
+/// to `req`.
+fn solve_coordinate(
+    req: &mut TiePassRequest<'_>,
+    face_problem: &problem::Problem,
+    terms: &[(problem::column::Id, i64)],
+    incumbent: &search::IncumbentRecord,
+) -> Result<coordinator::SingleLevelResult, search::SearchError> {
+    let tie_single_problem = build_single_tie_problem(face_problem, terms)?;
+    let mut single_clone = holds::LexWorkingClone::new(tie_single_problem, req.mip_policy);
+    single_clone.carried_incumbent = Some(incumbent.clone());
+
+    let single_input = coordinator::SingleLevelInput {
+        projected_basis: None,
+        clone_state: single_clone,
+        active_level: problem::objective::LevelId::new(0),
+        held_limits: Vec::new(),
+        exact_held: Vec::new(),
+        warm_start_points: vec![incumbent.point.values.clone()],
+        historical_sub_ticks: *req.cumulative_sub_ticks,
+        historical_stats: *req.cumulative_stats,
+        ablation: req.heur_acc.ablation_overrides().clone(),
+    };
+    let res = coordinator::solve_single_level(
+        single_input,
+        req.mip_policy,
+        req.execution,
+        req.cancel,
+        // The coordinate objective is a synthetic tie key, not a user objective level.
+        &mut search::NullObserver,
+    )?;
+    *req.cumulative_sub_ticks = res.telemetry.cumulative_sub_ticks;
+    *req.cumulative_stats = res.telemetry.cumulative_stats;
+    levels::merge_counters(req.metrics_acc, &res.telemetry.metrics);
+    req.heur_acc.merge_delta(&res.heur_delta);
+
+    Ok(res)
 }
 
 fn combine_tie_terms(

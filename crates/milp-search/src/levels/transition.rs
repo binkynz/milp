@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, invariant, problem};
+use milp_core::{clock, domain, invariant, problem};
 use milp_exact::number;
 use milp_model::kernel::{cert_policy, conflict, metrics};
 use milp_model::policy;
+use milp_presolve::postsolve;
 
 use super::decompose;
 use super::gain_carry;
@@ -54,6 +55,39 @@ fn level_id_at(
         .ok_or_else(|| invariant::Error::new(&"levels::transition::level_id_at"))
 }
 
+/// The next level and the holds its blocks take on.
+struct NextLevel<'a> {
+    tctx: &'a TransitionContext<'a>,
+    hold_table: &'a holds::HoldTable,
+    idx: usize,
+    id: problem::objective::LevelId,
+    policy: &'a policy::MipPolicy,
+    /// Limit installed on the finished level's whole objective.
+    installed_parent_lim: Option<number::Rational>,
+    can_split: bool,
+    single_block: bool,
+}
+
+/// Facts about a finished level's reduction that decide which carried tables stay valid.
+struct FinishedReduction {
+    cached: Option<coordinator::CachedReducedState>,
+    postsolve: Option<Arc<postsolve::Postsolve>>,
+    has_orig_fixings: bool,
+}
+
+/// Blocks accepted for the next level and the worst hold status among them.
+struct NextBlocks {
+    blocks: Vec<super::ActiveBlock>,
+    status: holds_apply::HoldStatus,
+}
+
+impl NextBlocks {
+    fn push(&mut self, block: super::ActiveBlock, status: holds_apply::HoldStatus) {
+        self.status = self.status.max(status);
+        self.blocks.push(block);
+    }
+}
+
 pub(super) fn advance_blocks_to_next_level(
     tctx: &TransitionContext<'_>,
     tables: TransitionTables<'_>,
@@ -73,266 +107,34 @@ pub(super) fn advance_blocks_to_next_level(
         });
     }
 
-    let next_lvl_idx = tctx.lvl_idx + 1;
-    let next_lvl_id = level_id_at(tctx.level_defs, next_lvl_idx)?;
-    let next_level_policy =
-        decompose::policy_for_level(tctx.mip_policy, tctx.level_overrides, next_lvl_id);
-    let next_lex_pol = &next_level_policy.search.lex_hold;
-    let installed_parent_lim = hold_table
-        .exact_holds_for_component(0, next_lvl_idx)
-        .into_iter()
-        .find(|(id, _)| *id == tctx.lvl_id)
-        .map(|(_, lim)| lim);
+    let next = NextLevel::new(tctx, hold_table, blocks.len())?;
     let mut trans_clk = clock::DetClock::new(
         clock::WorkerId::MAIN,
-        next_level_policy.execution.family_weights(),
+        next.policy.execution.family_weights(),
     );
-    let can_split_next = !hold_table.has_dropped()
-        && decompose::can_auto_split_from(
-            tctx.problem,
-            tctx.level_defs,
-            next_level_policy,
-            next_lvl_idx,
-        );
-    let single_block_mode = blocks.len() == 1;
-    let mut next_blocks = Vec::with_capacity(blocks.len());
-    let mut next_level = holds_apply::HoldStatus::Consistent;
-
+    let mut out = NextBlocks {
+        blocks: Vec::with_capacity(blocks.len()),
+        status: holds_apply::HoldStatus::Consistent,
+    };
     for mut block in blocks {
-        if let Some(resumable) = block.resumable.take() {
-            resumable.extract_working_tables(&mut block.working, &mut block.cached_reduced);
-        }
-        let level_postsolve = block
-            .cached_reduced
-            .as_ref()
-            .map(|cached| Arc::clone(&cached.ctx.problems.postsolve))
-            .or_else(|| block.last_postsolve.clone());
-        let has_orig_fixings = block
-            .cached_reduced
-            .as_ref()
-            .is_some_and(|cached| !cached.orig_fixings.is_empty());
-        let postsolve_is_identity = level_postsolve.as_ref().is_none_or(|ps| ps.is_identity());
-        let finished = block.cached_reduced.take();
-        let broke_symmetry = finished
-            .as_ref()
-            .is_some_and(|cached| cached.ctx.symmetry.is_some());
-        let next_limit = if single_block_mode {
-            installed_parent_lim
-                .as_ref()
-                .map(|lim| lim - &number::Rational::from(tctx.fixed_offset_here))
-        } else if !matches!(tctx.kind, holds::HoldKind::Dropped) && block.settled_optimal {
-            block.last_reading.clone()
-        } else {
-            None
-        };
-        if let Some(ref block_lim) = next_limit {
-            project::set_local_hold(&mut block.local_exact_holds, tctx.lvl_id, block_lim.clone());
-        }
-
-        let exact_hold_satisfied = tctx.level_all_optimal
-            && !hold_table.has_dropped()
-            && block.settled_optimal
-            && if single_block_mode {
-                matches!(tctx.lvl_def.rule(), problem::objective::HoldRule::Exact)
-                    || matches!(
-                        (&installed_parent_lim, tctx.comb_inc),
-                        (Some(lim), Some(opt)) if lim <= opt
-                    )
-            } else {
-                true
-            };
-
-        let face_fixings = if !hold_table.has_dropped()
-            && let Some(ref reading) = block.last_reading
-            && block.settled_optimal
-        {
-            holds_apply::extract_optimal_face_fixings(holds_apply::FaceExtractionInput {
-                problem: &block.working.current_problem,
-                active_level: tctx.lvl_id,
-                exact_hold_satisfied,
-                postsolve: block.last_postsolve.as_deref(),
-                safe_rc: block.last_reduced_costs.as_ref(),
-                incumbent: reading,
-            })
-        } else {
-            Vec::new()
-        };
-
-        // Epoch commits drain the update buffer, so the finished tree's table is the only record.
-        block.working.carried_pseudocosts = finished
-            .as_ref()
-            .filter(|_| !has_orig_fixings && next_lex_pol.carry_pseudocosts.is_on())
-            .and_then(|cached| {
-                let objectives = tctx.problem.objectives();
-                let next = objectives.objective(objectives.level(next_lvl_id)?.objective())?;
-                gain_carry::export_gains(
-                    cached.pseudocost_table.as_ref()?,
-                    cached.ctx.problems.problem.columns().len(),
-                    next.terms(),
-                    &mut trans_clk,
-                )
-            });
-
-        if has_orig_fixings {
-            block.working.carried_basis = None;
-            block.working.carried_fixings.clear();
-            block.working.carried_clauses =
-                conflict::ConflictStore::from_policy(&next_level_policy.kernel);
-        } else if !postsolve_is_identity {
-            let ps_ref = level_postsolve.as_deref();
-            if !ps_ref.is_some_and(coordinator::records::is_column_identity) {
-                block.working.carried_basis = None;
-            }
-            block.working.carried_pseudocosts =
-                block
-                    .working
-                    .carried_pseudocosts
-                    .take()
-                    .and_then(|pending| {
-                        let ps = ps_ref?;
-                        if ps.is_identity() {
-                            Some(pending)
-                        } else {
-                            pending.remap_columns(|col| {
-                                ps.unmerged_original_column(col.into()).map(Into::into)
-                            })
-                        }
-                    });
-            block.working.carried_fixings =
-                reassemble::map_fixings_to_working(&block.working.carried_fixings, ps_ref);
-            block.working.carried_clauses =
-                conflict::ConflictStore::from_policy(&next_level_policy.kernel);
-        } else if broke_symmetry {
-            // Static lex pairs are clauses too, and learned clauses may resolve against them.
-            block.working.carried_clauses =
-                conflict::ConflictStore::from_policy(&next_level_policy.kernel);
-        }
-        block
-            .working
-            .filter_for_next_level(next_lvl_id, hold_table, next_lex_pol);
-        // Filtered first, so cuts the next level cannot use take no room in the lifted pool.
-        cut_carry::lift_carried(
-            &mut block.working,
-            finished.as_ref().and_then(|cached| {
-                cut_carry::liftable_postsolve(
-                    cached,
-                    cert_policy::CertificationPolicy::from_policy(next_level_policy.cert),
-                )
-            }),
-            next_level_policy.cuts.pool_capacity.as_usize(),
-            &mut trans_clk,
-        );
-
-        if can_split_next {
-            // Apply ONLY face fixings and prior column tightenings onto the hold-free
-            // `base_problem` before splitting so dense objective hold rows never couple
-            // independent components; lower `local_exact_holds` onto children afterward.
-            let split_fixings = decompose::collect_split_face_fixings(
-                &block.working.base_problem,
-                &block.working.current_problem,
-                &face_fixings,
-            );
-            let base_status = match holds_apply::apply_exact_holds_and_face_fixings(
-                &block.working.base_problem,
-                &[],
-                &split_fixings,
-                next_lvl_id,
-                &mut trans_clk,
-            )? {
-                holds_apply::HoldApplyOutcome::Applied(rebuilt) => {
-                    block.working.base_problem = *rebuilt;
-                    holds_apply::HoldStatus::Consistent
-                }
-                holds_apply::HoldApplyOutcome::Infeasible => holds_apply::HoldStatus::Infeasible,
-                holds_apply::HoldApplyOutcome::Unrepresentable => {
-                    holds_apply::HoldStatus::Unrepresentable
-                }
-            };
-            if base_status != holds_apply::HoldStatus::Consistent {
-                next_level = next_level.max(base_status);
-                next_blocks.push(block);
-                continue;
-            }
-
-            let split_ctx = decompose::SplitContext {
-                lvl_id: tctx.lvl_id,
-                next_lvl_idx,
-                exact_hold_satisfied,
-                mip_policy: next_level_policy,
-            };
-            match decompose::try_split_block_after_level(
+        let exact_hold_satisfied = next.exact_hold_satisfied(&block);
+        let face_fixings = next.carry_over_level(&mut block, exact_hold_satisfied, &mut trans_clk);
+        if next.can_split {
+            next.split_block(
                 block,
-                &split_ctx,
-                fixed_parent_cols,
-                all_fixed_obj_offsets,
-                &mut trans_clk,
-            )? {
-                decompose::SplitAction::Infeasible => {
-                    next_level = holds_apply::HoldStatus::Infeasible;
-                }
-                decompose::SplitAction::Unsplit(mut unsplit_block) => {
-                    let status = unsplit_block.working.tighten_holds_with_fixings(
-                        &unsplit_block.local_exact_holds,
-                        &face_fixings,
-                        next_lvl_id,
-                        next_lex_pol,
-                        &mut trans_clk,
-                    )?;
-                    next_level = next_level.max(status);
-                    next_blocks.push(*unsplit_block);
-                }
-                decompose::SplitAction::Children(children) => {
-                    for mut child in children {
-                        let status = child.working.tighten_holds_with_fixings(
-                            &child.local_exact_holds,
-                            &[],
-                            next_lvl_id,
-                            next_lex_pol,
-                            &mut trans_clk,
-                        )?;
-                        next_level = next_level.max(status);
-                        next_blocks.push(child);
-                    }
-                }
-            }
-        } else {
-            if !face_fixings.is_empty() {
-                match holds_apply::apply_exact_holds_and_face_fixings(
-                    &block.working.base_problem,
-                    &[],
-                    &face_fixings,
-                    next_lvl_id,
-                    &mut trans_clk,
-                )? {
-                    holds_apply::HoldApplyOutcome::Applied(rebuilt) => {
-                        block.working.base_problem = *rebuilt;
-                    }
-                    holds_apply::HoldApplyOutcome::Infeasible => {
-                        next_level = holds_apply::HoldStatus::Infeasible;
-                        next_blocks.push(block);
-                        continue;
-                    }
-                    holds_apply::HoldApplyOutcome::Unrepresentable => {
-                        next_level = next_level.max(holds_apply::HoldStatus::Unrepresentable);
-                        next_blocks.push(block);
-                        continue;
-                    }
-                }
-            }
-            let status = block.working.tighten_holds_with_fixings(
-                &block.local_exact_holds,
+                exact_hold_satisfied,
                 &face_fixings,
-                next_lvl_id,
-                next_lex_pol,
+                (&mut *fixed_parent_cols, &mut *all_fixed_obj_offsets),
+                &mut out,
                 &mut trans_clk,
             )?;
-            next_level = next_level.max(status);
-            next_blocks.push(block);
+        } else {
+            next.keep_block(block, &face_fixings, &mut out, &mut trans_clk)?;
         }
     }
 
     let trans_sub = reassemble::merge_transition_clock(
-        next_level_policy,
+        next.policy,
         &mut acc.cumulative_sub_ticks,
         &mut acc.cumulative_stats,
         trans_clk.take_delta(),
@@ -343,10 +145,297 @@ pub(super) fn advance_blocks_to_next_level(
     }
 
     Ok(TransitionOutcome {
-        blocks: next_blocks,
-        next_level,
+        blocks: out.blocks,
+        next_level: out.status,
         trans_sub,
     })
+}
+
+impl<'a> NextLevel<'a> {
+    fn new(
+        tctx: &'a TransitionContext<'a>,
+        hold_table: &'a holds::HoldTable,
+        num_blocks: usize,
+    ) -> Result<Self, invariant::Error> {
+        let idx = tctx.lvl_idx + 1;
+        let id = level_id_at(tctx.level_defs, idx)?;
+        let policy = decompose::policy_for_level(tctx.mip_policy, tctx.level_overrides, id);
+        let installed_parent_lim = hold_table
+            .exact_holds_for_component(0, idx)
+            .into_iter()
+            .find(|(id, _)| *id == tctx.lvl_id)
+            .map(|(_, lim)| lim);
+        let can_split = !hold_table.has_dropped()
+            && decompose::can_auto_split_from(tctx.problem, tctx.level_defs, policy, idx);
+
+        Ok(Self {
+            tctx,
+            hold_table,
+            idx,
+            id,
+            policy,
+            installed_parent_lim,
+            can_split,
+            single_block: num_blocks == 1,
+        })
+    }
+
+    /// Returns `true` when `block` holds the finished level exactly at its optimum.
+    fn exact_hold_satisfied(&self, block: &super::ActiveBlock) -> bool {
+        self.tctx.level_all_optimal
+            && !self.hold_table.has_dropped()
+            && block.settled_optimal
+            && (!self.single_block
+                || matches!(
+                    self.tctx.lvl_def.rule(),
+                    problem::objective::HoldRule::Exact
+                )
+                || matches!(
+                    (&self.installed_parent_lim, self.tctx.comb_inc),
+                    (Some(lim), Some(opt)) if lim <= opt
+                ))
+    }
+
+    /// Limit the finished level puts on `block`'s own objective share.
+    fn block_limit(&self, block: &super::ActiveBlock) -> Option<number::Rational> {
+        if self.single_block {
+            self.installed_parent_lim
+                .as_ref()
+                .map(|lim| lim - &number::Rational::from(self.tctx.fixed_offset_here))
+        } else if !matches!(self.tctx.kind, holds::HoldKind::Dropped) && block.settled_optimal {
+            block.last_reading.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Installs the finished level's hold on `block`, moves its tables onto the next level's
+    /// working space, and returns the finished level's optimal-face fixings.
+    fn carry_over_level(
+        &self,
+        block: &mut super::ActiveBlock,
+        exact_hold_satisfied: bool,
+        trans_clk: &mut clock::DetClock,
+    ) -> Vec<(problem::column::Id, domain::Side, i64)> {
+        if let Some(resumable) = block.resumable.take() {
+            resumable.extract_working_tables(&mut block.working, &mut block.cached_reduced);
+        }
+        let cached = block.cached_reduced.take();
+        let finished = FinishedReduction {
+            postsolve: cached
+                .as_ref()
+                .map(|cached| Arc::clone(&cached.ctx.problems.postsolve))
+                .or_else(|| block.last_postsolve.clone()),
+            has_orig_fixings: cached
+                .as_ref()
+                .is_some_and(|cached| !cached.orig_fixings.is_empty()),
+            cached,
+        };
+        if let Some(block_lim) = self.block_limit(block) {
+            project::set_local_hold(&mut block.local_exact_holds, self.tctx.lvl_id, block_lim);
+        }
+
+        let face_fixings = if !self.hold_table.has_dropped()
+            && let Some(ref reading) = block.last_reading
+            && block.settled_optimal
+        {
+            holds_apply::extract_optimal_face_fixings(holds_apply::FaceExtractionInput {
+                problem: &block.working.current_problem,
+                active_level: self.tctx.lvl_id,
+                exact_hold_satisfied,
+                postsolve: block.last_postsolve.as_deref(),
+                safe_rc: block.last_reduced_costs.as_ref(),
+                incumbent: reading,
+            })
+        } else {
+            Vec::new()
+        };
+
+        self.carry_tables(&mut block.working, &finished, trans_clk);
+        face_fixings
+    }
+
+    /// Moves the finished level's search tables in `working` onto the next level, dropping those
+    /// its reduction or symmetry breaking makes invalid.
+    fn carry_tables(
+        &self,
+        working: &mut holds::LexWorkingClone,
+        finished: &FinishedReduction,
+        trans_clk: &mut clock::DetClock,
+    ) {
+        let lex_pol = &self.policy.search.lex_hold;
+        // Epoch commits drain the update buffer, so the finished tree's table is the only record.
+        working.carried_pseudocosts = finished
+            .cached
+            .as_ref()
+            .filter(|_| !finished.has_orig_fixings && lex_pol.carry_pseudocosts.is_on())
+            .and_then(|cached| {
+                let objectives = self.tctx.problem.objectives();
+                let next = objectives.objective(objectives.level(self.id)?.objective())?;
+                gain_carry::export_gains(
+                    cached.pseudocost_table.as_ref()?,
+                    cached.ctx.problems.problem.columns().len(),
+                    next.terms(),
+                    trans_clk,
+                )
+            });
+
+        let fresh_clauses = || conflict::ConflictStore::from_policy(&self.policy.kernel);
+        let postsolve = finished.postsolve.as_deref();
+        if finished.has_orig_fixings {
+            working.carried_basis = None;
+            working.carried_fixings.clear();
+            working.carried_clauses = fresh_clauses();
+        } else if let Some(ps) = postsolve.filter(|ps| !ps.is_identity()) {
+            if !coordinator::records::is_column_identity(ps) {
+                working.carried_basis = None;
+            }
+            working.carried_pseudocosts = working.carried_pseudocosts.take().and_then(|pending| {
+                pending.remap_columns(|col| ps.unmerged_original_column(col.into()).map(Into::into))
+            });
+            working.carried_fixings =
+                reassemble::map_fixings_to_working(&working.carried_fixings, postsolve);
+            working.carried_clauses = fresh_clauses();
+        } else if finished
+            .cached
+            .as_ref()
+            .is_some_and(|cached| cached.ctx.symmetry.is_some())
+        {
+            // Static lex pairs are clauses too, and learned clauses may resolve against them.
+            working.carried_clauses = fresh_clauses();
+        }
+        working.filter_for_next_level(self.id, self.hold_table, lex_pol);
+        // Filtered first, so cuts the next level cannot use take no room in the lifted pool.
+        cut_carry::lift_carried(
+            working,
+            finished.cached.as_ref().and_then(|cached| {
+                cut_carry::liftable_postsolve(
+                    cached,
+                    cert_policy::CertificationPolicy::from_policy(self.policy.cert),
+                )
+            }),
+            self.policy.cuts.pool_capacity.as_usize(),
+            trans_clk,
+        );
+    }
+
+    /// Applies `fixings` to the hold-free `base_problem`, leaving it alone unless they fit.
+    fn fix_base(
+        &self,
+        block: &mut super::ActiveBlock,
+        fixings: &[(problem::column::Id, domain::Side, i64)],
+        trans_clk: &mut clock::DetClock,
+    ) -> Result<holds_apply::HoldStatus, search::SearchError> {
+        let outcome = holds_apply::apply_exact_holds_and_face_fixings(
+            &block.working.base_problem,
+            &[],
+            fixings,
+            self.id,
+            trans_clk,
+        )?;
+        Ok(match outcome {
+            holds_apply::HoldApplyOutcome::Applied(rebuilt) => {
+                block.working.base_problem = *rebuilt;
+                holds_apply::HoldStatus::Consistent
+            }
+            holds_apply::HoldApplyOutcome::Infeasible => holds_apply::HoldStatus::Infeasible,
+            holds_apply::HoldApplyOutcome::Unrepresentable => {
+                holds_apply::HoldStatus::Unrepresentable
+            }
+        })
+    }
+
+    /// Tightens `block` with its holds and `face_fixings` and adds it to `out`.
+    fn tighten_block(
+        &self,
+        mut block: super::ActiveBlock,
+        face_fixings: &[(problem::column::Id, domain::Side, i64)],
+        out: &mut NextBlocks,
+        trans_clk: &mut clock::DetClock,
+    ) -> Result<(), search::SearchError> {
+        let status = block.working.tighten_holds_with_fixings(
+            &block.local_exact_holds,
+            face_fixings,
+            self.id,
+            &self.policy.search.lex_hold,
+            trans_clk,
+        )?;
+        out.push(block, status);
+
+        Ok(())
+    }
+
+    /// Splits `block` into its independent components where it has more than one.
+    fn split_block(
+        &self,
+        mut block: super::ActiveBlock,
+        exact_hold_satisfied: bool,
+        face_fixings: &[(problem::column::Id, domain::Side, i64)],
+        (fixed_parent_cols, all_fixed_obj_offsets): (&mut [Option<i64>], &mut [i128]),
+        out: &mut NextBlocks,
+        trans_clk: &mut clock::DetClock,
+    ) -> Result<(), search::SearchError> {
+        // Apply ONLY face fixings and prior column tightenings onto the hold-free
+        // `base_problem` before splitting so dense objective hold rows never couple
+        // independent components; lower `local_exact_holds` onto children afterward.
+        let split_fixings = decompose::collect_split_face_fixings(
+            &block.working.base_problem,
+            &block.working.current_problem,
+            face_fixings,
+        );
+        let base_status = self.fix_base(&mut block, &split_fixings, trans_clk)?;
+        if base_status != holds_apply::HoldStatus::Consistent {
+            out.push(block, base_status);
+            return Ok(());
+        }
+
+        let split_ctx = decompose::SplitContext {
+            lvl_id: self.tctx.lvl_id,
+            next_lvl_idx: self.idx,
+            exact_hold_satisfied,
+            mip_policy: self.policy,
+        };
+        match decompose::try_split_block_after_level(
+            block,
+            &split_ctx,
+            fixed_parent_cols,
+            all_fixed_obj_offsets,
+            trans_clk,
+        )? {
+            decompose::SplitAction::Infeasible => {
+                out.status = holds_apply::HoldStatus::Infeasible;
+            }
+            decompose::SplitAction::Unsplit(unsplit_block) => {
+                self.tighten_block(*unsplit_block, face_fixings, out, trans_clk)?;
+            }
+            decompose::SplitAction::Children(children) => {
+                for child in children {
+                    self.tighten_block(child, &[], out, trans_clk)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Keeps `block` whole, fixing the optimal face on both of its problems.
+    fn keep_block(
+        &self,
+        mut block: super::ActiveBlock,
+        face_fixings: &[(problem::column::Id, domain::Side, i64)],
+        out: &mut NextBlocks,
+        trans_clk: &mut clock::DetClock,
+    ) -> Result<(), search::SearchError> {
+        if !face_fixings.is_empty() {
+            let base_status = self.fix_base(&mut block, face_fixings, trans_clk)?;
+            if base_status != holds_apply::HoldStatus::Consistent {
+                out.push(block, base_status);
+                return Ok(());
+            }
+        }
+
+        self.tighten_block(block, face_fixings, out, trans_clk)
+    }
 }
 
 #[cfg(test)]

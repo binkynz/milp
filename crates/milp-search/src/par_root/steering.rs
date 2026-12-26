@@ -105,19 +105,20 @@ pub(super) fn run_episode(
     let SteeringRequest {
         ctx,
         mip_policy,
-        steering_primals,
         pre_lp_seed,
-        exact_held,
         root_prop,
         cancel,
+        ..
     } = req;
     let (det_clock, global_clock, delta, heur_scheduler, heur_delta, observer) = targets;
     if mip_policy.heur.enabled.is_off() {
         return Ok(None);
     }
     let mut found: Option<search::IncumbentRecord> = None;
-    let (km, st) = (&ctx.problems.kernel_model, &ctx.problems.structure);
-    let relaxed = steering_primals.map(|p| space::Relaxed::new(p.to_vec()));
+    let km = &ctx.problems.kernel_model;
+    let relaxed = req
+        .steering_primals
+        .map(|p| space::Relaxed::new(p.to_vec()));
     let mut suite_driver = suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
     suite_driver.set_ablation_overrides(heur_scheduler.ablation_overrides().clone());
     suite_driver.set_shared_model(Some(Arc::clone(km)));
@@ -131,84 +132,41 @@ pub(super) fn run_episode(
     let mut m_snap = metrics::Metrics::new();
     m_snap.record_phase(metrics::Phase::RootLp, root_lp_spent);
 
-    let setup_sub = budgets::rule_setup(
-        &mip_policy.execution.family_weights(),
-        km,
-        ctx.objective.active_slot,
-        root_prop,
-    );
-    let limits = &schedule::STEERING;
-    let allowance = limits.allowance(root_lp_spent);
-    let mut steering_rem = allowance;
-    let mut comp_rem = if km.has_continuous_columns() {
-        adapter::sibling_completion_cap_for_policy(km, &m_snap, &mip_policy.lp_bridge, None)
-            .min(budgets::share(allowance, limits.completion_per_mille))
-    } else {
-        0
-    };
+    let mut budget = EpisodeBudget::new(&req, root_lp_spent, &m_snap);
     let mut lock_seed: Option<Vec<i64>> = None;
-    for &(pass, per_mille) in &limits.passes {
-        if steering_rem == 0 || found.is_some() {
+    for &(pass, per_mille) in &schedule::STEERING.passes {
+        if budget.steering_rem == 0 || found.is_some() {
             break;
         }
-        if !pass.is_on(&mip_policy.search.root_roles) {
+        if !pass.is_on(&mip_policy.search.root_roles)
+            || !load_pass_seed(pass, &mut suite_driver, pre_lp_seed, &mut lock_seed)
+        {
             continue;
         }
-        let search_cap = budgets::share(allowance, per_mille).max(1);
-        match pass {
-            schedule::SteeringPass::BeforeLpSeedJump => {
-                let Some(seed) = pre_lp_seed else {
-                    continue;
-                };
-                suite_driver.set_pre_lp_seed(Some(seed.to_vec()));
-            }
-            schedule::SteeringPass::LockSeedJump => {
-                let Some(seed) = lock_seed.take().or_else(|| suite_driver.take_pre_lp_seed())
-                else {
-                    continue;
-                };
-                if pre_lp_seed == Some(seed.as_slice()) {
-                    continue;
-                }
-                suite_driver.set_pre_lp_seed(Some(seed));
-            }
-            schedule::SteeringPass::Clique
-            | schedule::SteeringPass::LpJump
-            | schedule::SteeringPass::LockSeed
-            | schedule::SteeringPass::Constructive
-            | schedule::SteeringPass::Dive => {
-                let _ = suite_driver.take_pre_lp_seed();
-            }
-        }
-        let base_cap = search_cap
-            .saturating_add(setup_sub.saturating_mul(util::sat_u64(pass.propagating_rules())))
-            .min(steering_rem);
         let rem_opt = search::remaining_work_sub_ticks(mip_policy, global_clock);
         if rem_opt == Some(0) {
             break;
         }
+        let caps = budget.pass_caps(pass, per_mille);
         let t_h = det_clock.spent_sub_ticks();
-        let frame_cap = base_cap
-            .saturating_add(comp_rem.min(steering_rem.saturating_sub(base_cap)))
-            .max(1);
-        let mut h_frame = det_clock.push_bounded_frame_sub_ticks(frame_cap, rem_opt);
+        let mut h_frame = det_clock.push_bounded_frame_sub_ticks(caps.frame, rem_opt);
         let sub_solver =
             crate::sub_solve::SUB_SOLVER.with_ablation(heur_scheduler.ablation_overrides());
-        let req = suite::SuiteStageRequest {
+        let stage_req = suite::SuiteStageRequest {
             stage: heur::ExecutionStage::Root,
             model: km,
             relaxation: relaxed.as_ref().filter(|_| pass.reads_lp()),
-            structure: Some(st),
+            structure: Some(&ctx.problems.structure),
             regime: regime::SearchRegime::default(),
             metrics: &m_snap,
-            stage_budget_sub_ticks: Some(base_cap),
+            stage_budget_sub_ticks: Some(caps.stage),
             cancel,
             selected_rules: Some(pass.rules()),
             active_slot: ctx.objective.active_slot,
             sub_presolver: None,
             sub_solver: Some(&sub_solver),
         };
-        let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;
+        let cands = suite_driver.run_stage(stage_req, h_frame.clock_mut())?;
         let _ = h_frame.finish();
         let stage_delta = suite_driver.take_last_delta();
         heur_scheduler.merge_delta(&stage_delta);
@@ -217,17 +175,15 @@ pub(super) fn run_episode(
         if pass == schedule::SteeringPass::LockSeed {
             lock_seed = suite_driver.take_pre_lp_seed();
         }
-        let sw = suite_driver.last_stage_work();
-        steering_rem = steering_rem.saturating_sub(spent_h);
-        comp_rem =
-            comp_rem.saturating_sub(sw.heur_lp_sub_ticks.max(spent_h.saturating_sub(base_cap)));
+        let heur_lp_spent = suite_driver.last_stage_work().heur_lp_sub_ticks;
+        budget.charge(spent_h, heur_lp_spent, caps);
         delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, spent_h);
-        delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
+        delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(heur_lp_spent);
         global_clock.absorb(det_clock);
         let mut host = SteeringVerifyHost {
             ctx,
             mip_policy,
-            exact_held,
+            exact_held: req.exact_held,
             cancel,
             global_clock,
             delta,
@@ -244,6 +200,106 @@ pub(super) fn run_episode(
     }
 
     Ok(found)
+}
+
+/// Work left to the passes of one episode.
+struct EpisodeBudget {
+    allowance: u64,
+    /// Setup work of one propagating rule, granted on top of its search share.
+    rule_setup: u64,
+    steering_rem: u64,
+    /// Part of the allowance passes may add to complete integer points with an LP.
+    completion_rem: u64,
+}
+
+/// Work one pass may plan with and the frame around it, which also covers LP completions.
+#[derive(Clone, Copy)]
+struct PassCaps {
+    stage: u64,
+    frame: u64,
+}
+
+impl EpisodeBudget {
+    fn new(req: &SteeringRequest<'_>, root_lp_spent: u64, m_snap: &metrics::Metrics) -> Self {
+        let km = &req.ctx.problems.kernel_model;
+        let limits = &schedule::STEERING;
+        let allowance = limits.allowance(root_lp_spent);
+        let completion_rem = if km.has_continuous_columns() {
+            adapter::sibling_completion_cap_for_policy(km, m_snap, &req.mip_policy.lp_bridge, None)
+                .min(budgets::share(allowance, limits.completion_per_mille))
+        } else {
+            0
+        };
+        Self {
+            allowance,
+            rule_setup: budgets::rule_setup(
+                &req.mip_policy.execution.family_weights(),
+                km,
+                req.ctx.objective.active_slot,
+                req.root_prop,
+            ),
+            steering_rem: allowance,
+            completion_rem,
+        }
+    }
+
+    fn pass_caps(&self, pass: schedule::SteeringPass, per_mille: u64) -> PassCaps {
+        let search_cap = budgets::share(self.allowance, per_mille).max(1);
+        let setup = self
+            .rule_setup
+            .saturating_mul(util::sat_u64(pass.propagating_rules()));
+        let stage = search_cap.saturating_add(setup).min(self.steering_rem);
+        let completion = self
+            .completion_rem
+            .min(self.steering_rem.saturating_sub(stage));
+        PassCaps {
+            stage,
+            frame: stage.saturating_add(completion).max(1),
+        }
+    }
+
+    fn charge(&mut self, spent: u64, heur_lp_spent: u64, caps: PassCaps) {
+        self.steering_rem = self.steering_rem.saturating_sub(spent);
+        self.completion_rem = self
+            .completion_rem
+            .saturating_sub(heur_lp_spent.max(spent.saturating_sub(caps.stage)));
+    }
+}
+
+/// Hands `pass` the partial point it starts from. Returns `false` when the pass has none, or only
+/// one an earlier pass already tried.
+fn load_pass_seed(
+    pass: schedule::SteeringPass,
+    suite_driver: &mut suite::HeurSuite,
+    pre_lp_seed: Option<&[i64]>,
+    lock_seed: &mut Option<Vec<i64>>,
+) -> bool {
+    match pass {
+        schedule::SteeringPass::BeforeLpSeedJump => {
+            let Some(seed) = pre_lp_seed else {
+                return false;
+            };
+            suite_driver.set_pre_lp_seed(Some(seed.to_vec()));
+        }
+        schedule::SteeringPass::LockSeedJump => {
+            let Some(seed) = lock_seed.take().or_else(|| suite_driver.take_pre_lp_seed()) else {
+                return false;
+            };
+            if pre_lp_seed == Some(seed.as_slice()) {
+                return false;
+            }
+            suite_driver.set_pre_lp_seed(Some(seed));
+        }
+        schedule::SteeringPass::Clique
+        | schedule::SteeringPass::LpJump
+        | schedule::SteeringPass::LockSeed
+        | schedule::SteeringPass::Constructive
+        | schedule::SteeringPass::Dive => {
+            let _ = suite_driver.take_pre_lp_seed();
+        }
+    }
+
+    true
 }
 
 #[cfg(test)]

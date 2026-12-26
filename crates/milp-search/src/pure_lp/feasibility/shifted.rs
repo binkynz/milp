@@ -1,19 +1,14 @@
 //! Shifted ray-lifting primal feasibility certification for unbounded pure-LP rays beyond
 //! simplex's finite box clamp.
 
-use std::sync::Arc;
-
 use milp_core::{clock, domain, invariant, problem, proof};
 use milp_exact::number;
 use milp_lp::recession as lp_recession;
-use milp_model::lp_bridge::{basis, completion, direct, session};
-use milp_model::policy;
-use milp_presolve::record as presolve_record;
-use milp_simplex::solve as simplex_solve;
+use milp_model::lp_bridge::{basis, completion, session};
 
 use super::super::helpers;
+use crate as search;
 use crate::branch::state;
-use crate::{self as search, root_cuts};
 
 /// Proves primal feasibility when every feasible point lies beyond simplex's `±2^53` box clamp by
 /// solving the zero-objective LP over sides where `ray` is stationary and lifting any exact
@@ -25,23 +20,76 @@ pub(super) fn prove_feasibility_along_ray(
     work_clock: &mut clock::DetClock,
     global_clock: &mut clock::GlobalClock,
 ) -> Result<Option<super::super::PureLpResult>, search::SearchError> {
-    let super::super::Dispatch {
-        problem,
-        active_level,
-        mip_policy,
-        execution,
-        cancel,
-        allowance,
-        ..
-    } = *dispatch;
+    let problem = dispatch.problem;
     let ray_steps = dense_ray_steps(&ray, problem.columns().len())?;
-
-    let mut builder = problem::builder::Builder::new();
-    let map_build_err = |err: problem::builder::Error| {
-        search::SearchError::from(presolve_record::PresolveError::ModelBuild(err))
+    let Some(rows) = rows_off_ray(problem, &ray_steps)? else {
+        return Ok(None);
     };
+    let mut relaxed = super::FeasibilityLp::new(dispatch, rows, global_clock)?;
+
+    let out = relaxed.solve(dispatch, work_clock, global_clock)?;
+    if let Some(reason) = dispatch.stop_reason(global_clock) {
+        return Ok(Some(dispatch.stopped(
+            reason,
+            None,
+            saved_basis,
+            global_clock,
+        )));
+    }
+    match out {
+        session::LpOutcome::Infeasible { verified: true, .. } => {
+            let status = search::SolveStatus::Infeasible;
+            Ok(Some(dispatch.closed(
+                status,
+                None,
+                saved_basis,
+                global_clock,
+            )))
+        }
+        session::LpOutcome::Optimal { .. } if relaxed.vertex_confirmed() => {
+            let bundle = state::ProblemBundle::unreduced(relaxed.problem)?;
+            let cert_status = helpers::certify_vertex(
+                dispatch,
+                &relaxed.lp,
+                &bundle.kernel_model,
+                work_clock,
+                global_clock,
+            );
+            if let Some(reason) = dispatch.stop_reason(global_clock) {
+                return Ok(Some(dispatch.stopped(
+                    reason,
+                    None,
+                    saved_basis,
+                    global_clock,
+                )));
+            }
+            if let completion::CompletionStatus::OptimalExact { values } = cert_status
+                && shifted_point_feasible(problem, &values, &ray_steps)?
+            {
+                let status = search::SolveStatus::Unbounded;
+                return Ok(Some(dispatch.closed(
+                    status,
+                    Some(ray),
+                    saved_basis,
+                    global_clock,
+                )));
+            }
+            Ok(None)
+        }
+        _ => Ok(super::interrupted(&out)
+            .map(|reason| dispatch.stopped(reason, None, saved_basis, global_clock))),
+    }
+}
+
+/// The columns and linear rows of `problem` with every side that `ray_steps` moves away from
+/// dropped, or `None` when a row's motion overflows.
+fn rows_off_ray(
+    problem: &problem::Problem,
+    ray_steps: &[i128],
+) -> Result<Option<problem::builder::Builder>, search::SearchError> {
+    let mut builder = problem::builder::Builder::new();
     for (col_id, col) in problem.columns().iter() {
-        let step = ray_step(&ray_steps, col_id)?;
+        let step = ray_step(ray_steps, col_id)?;
         let relaxed_col = if step == 0 {
             *col
         } else {
@@ -54,7 +102,9 @@ pub(super) fn prove_feasibility_along_ray(
             };
             free
         };
-        builder.add_column(relaxed_col).map_err(map_build_err)?;
+        builder
+            .add_column(relaxed_col)
+            .map_err(super::build_error)?;
     }
 
     for (_, con) in problem.constraints().iter() {
@@ -63,7 +113,7 @@ pub(super) fn prove_feasibility_along_ray(
         };
         let mut dot_r = Some(0_i128);
         for &(col, coeff) in lin.terms() {
-            let step = ray_step(&ray_steps, col)?;
+            let step = ray_step(ray_steps, col)?;
             if step == 0 || coeff == 0 {
                 continue;
             }
@@ -85,128 +135,11 @@ pub(super) fn prove_feasibility_along_ray(
         if let Some(range) = next_range {
             builder
                 .add_linear_domain(lin.terms().to_vec(), range, con.origin())
-                .map_err(map_build_err)?;
+                .map_err(super::build_error)?;
         }
     }
 
-    let zero_obj = builder.objective(Vec::new()).map_err(map_build_err)?;
-    builder
-        .level(problem::objective::Level::new(
-            zero_obj,
-            0_i128,
-            None,
-            problem::objective::HoldRule::Exact,
-            None,
-            problem::objective::Position::Last,
-        ))
-        .map_err(map_build_err)?;
-    let rel_prob = Arc::new(builder.build().map_err(map_build_err)?);
-    let rel_lowered = Arc::new(direct::lower_problem(&rel_prob)?);
-    let mut rel_lp = session::LpSession::from_lowered(rel_lowered, mip_policy.lp_bridge);
-    rel_lp.set_execution(execution.clone());
-    let plan_rem = allowance
-        .cap
-        .map(|_| allowance.left(global_clock).sub_ticks());
-    let mut req =
-        root_cuts::purge::root_lp_request(mip_policy, rel_prob.constraints().len(), plan_rem);
-    req.pivots = policy::PositiveCount::const_new(u32::MAX);
-    req.bound_mode = policy::BoundEvalMode::Direct;
-
-    let out = helpers::run_in_stop_frame(mip_policy, global_clock, work_clock, |active_clk| {
-        rel_lp.solve(req, cancel, active_clk)
-    })?;
-    if let clock::CheckOutcome::Stop(reason) =
-        search::check_budget(mip_policy, global_clock, cancel)
-    {
-        return Ok(Some(helpers::stopped_result(
-            active_level,
-            reason,
-            None,
-            saved_basis,
-            global_clock.level_sub_ticks(),
-        )));
-    }
-    match out {
-        session::LpOutcome::Infeasible { verified: true, .. } => {
-            Ok(Some(super::super::PureLpResult {
-                outcome: search::LevelOutcome {
-                    level: active_level,
-                    status: search::SolveStatus::Infeasible,
-                    best_dual_bound: None,
-                    best_incumbent: None,
-                    hold_state: search::HoldState::None,
-                    nodes_explored: 1,
-                    work_spent_sub_ticks: global_clock.level_sub_ticks(),
-                    incumbent_trail: search::IncumbentTrail::default(),
-                },
-                incumbent: None,
-                ray: None,
-                optimality: None,
-                basis: saved_basis,
-                reduced_costs: None,
-            }))
-        }
-        session::LpOutcome::Optimal { .. }
-            if rel_lp.last_vertex_confirmation()
-                == simplex_solve::solution::VertexConfirmation::Confirmed =>
-        {
-            let bundle = state::ProblemBundle::unreduced(rel_prob)?;
-            let cert_work = allowance.left(global_clock);
-            let cert_status =
-                helpers::run_in_stop_frame(mip_policy, global_clock, work_clock, |active_clk| {
-                    milp_model::lp_bridge::completion_working::certify_lp_vertex_within(
-                        &rel_lp,
-                        &bundle.kernel_model,
-                        cert_work,
-                        cancel,
-                        active_clk,
-                    )
-                });
-            if let clock::CheckOutcome::Stop(reason) =
-                search::check_budget(mip_policy, global_clock, cancel)
-            {
-                return Ok(Some(helpers::stopped_result(
-                    active_level,
-                    reason,
-                    None,
-                    saved_basis,
-                    global_clock.level_sub_ticks(),
-                )));
-            }
-            if let completion::CompletionStatus::OptimalExact { values } = cert_status
-                && shifted_point_feasible(problem, &values, &ray_steps)?
-            {
-                return Ok(Some(super::unbounded_pure_lp_result(
-                    active_level,
-                    ray,
-                    saved_basis,
-                    global_clock.level_sub_ticks(),
-                )));
-            }
-            Ok(None)
-        }
-        session::LpOutcome::Unsolved {
-            cause: simplex_solve::Cause::Cancelled,
-            ..
-        } => Ok(Some(helpers::stopped_result(
-            active_level,
-            clock::StopReason::Cancelled,
-            None,
-            saved_basis,
-            global_clock.level_sub_ticks(),
-        ))),
-        session::LpOutcome::Unsolved {
-            cause: simplex_solve::Cause::Budget,
-            ..
-        } => Ok(Some(helpers::stopped_result(
-            active_level,
-            clock::StopReason::WorkLimit,
-            None,
-            saved_basis,
-            global_clock.level_sub_ticks(),
-        ))),
-        _ => Ok(None),
-    }
+    Ok(Some(builder))
 }
 
 /// Scatters `ray` over `num_cols` columns, failing loudly when it steps along an unknown column.

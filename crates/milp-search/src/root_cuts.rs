@@ -7,7 +7,7 @@ use milp_cuts::settings;
 use milp_exact::number;
 use milp_model::kernel::{cert_policy, metrics};
 use milp_model::lp_bridge::{basis, session, verify};
-use milp_model::policy;
+use milp_model::{ablation, policy};
 
 use crate as search;
 use crate::branch::{reduced_costs, state, store, trail};
@@ -35,6 +35,17 @@ pub(super) struct CutLoopCtx<'a> {
     pub(super) initial_nnz: usize,
     pub(super) max_lp_seed: u64,
     pub(super) cancel: Option<&'a clock::CancelToken>,
+}
+
+impl<'a> CutLoopCtx<'a> {
+    fn purge_env(&self) -> purge::PurgeResolveEnv<'a> {
+        purge::PurgeResolveEnv {
+            ctx: self.ctx,
+            mip_policy: self.mip_policy,
+            initial_incumbent: self.initial_incumbent,
+            has_frac_lazy: self.has_frac_lazy,
+        }
+    }
 }
 
 pub(super) struct CutLoopMut<'a> {
@@ -68,6 +79,31 @@ pub(crate) struct BranchReadyState {
     pub(crate) cuts_applied: usize,
     pub(crate) zero_root_flags_on_branch_entry: bool,
     pub(crate) discovered_incumbent: Option<search::IncumbentRecord>,
+}
+
+impl BranchReadyState {
+    /// Handoff of `root_node` with the current basis of `lp` and nothing learned from cuts.
+    fn without_cuts(
+        mip_policy: &policy::MipPolicy,
+        lp: &mut session::LpSession,
+        root_node: store::StoredNode,
+    ) -> Self {
+        Self {
+            root_node,
+            primals: None,
+            basis: Some(lp.capture_basis(basis::CaptureWeights::from(
+                mip_policy.search.lex_hold.carry_warm_basis,
+            ))),
+            reduced_costs: None,
+            cuts_applied: 0,
+            zero_root_flags_on_branch_entry: mip_policy
+                .search
+                .cut_loop
+                .zero_root_flags_on_branch_entry
+                .is_on(),
+            discovered_incumbent: None,
+        }
+    }
 }
 
 /// Status returned by [`run_root_cut_loop`] upon stopping or proving root closure.
@@ -109,6 +145,66 @@ fn attach_resume_state(
     }
 }
 
+/// Whether policy or certification leaves the root without cut rounds.
+fn is_cutting_disabled(mip_policy: &policy::MipPolicy) -> bool {
+    mip_policy.cuts.enabled.is_off()
+        || cert_policy::CertificationPolicy::from_policy(mip_policy.cert).require_certified_cuts
+        || mip_policy.cuts.root_rounds.get() == 0
+        || mip_policy.search.cut_loop.adaptive_root_pass_base.get() == 0
+}
+
+/// Builds the loop state of a root that has not been cut yet, sizing the controller from the
+/// measured root LP work, or from a fallback until the first solve measures it.
+fn fresh_loop_state(
+    ctx: &state::LevelContext,
+    mip_policy: &policy::MipPolicy,
+    initial_node: store::StoredNode,
+    initial_primals: Option<Vec<f64>>,
+    measured_lp: u64,
+    max_lp_seed: u64,
+) -> Box<ResumableRootCutLoopState> {
+    let prob = &ctx.problems.problem;
+    let max_rounds = aging::compute_regime_round_cap(
+        prob,
+        &mip_policy.search.cut_loop,
+        mip_policy.cuts.root_rounds.get(),
+    );
+    let mut sync_phase = phase::RootCutSyncPhase::Steady;
+    let root_lp_seed = if measured_lp > 0 {
+        measured_lp.min(max_lp_seed).max(1)
+    } else if initial_primals.is_some() {
+        clock::DetClock::work_units_to_sub_ticks(RESUME_ROOT_LP_FALLBACK_WU)
+    } else {
+        sync_phase = phase::RootCutSyncPhase::NeedsInitialReseed;
+        clock::DetClock::work_units_to_sub_ticks(FRESH_ROOT_LP_FALLBACK_WU)
+    };
+    let mut controller = scheduler::CutLoopController::new(
+        mip_policy.cuts,
+        scheduler::ContextMode::Root,
+        prob.constraints().linear_count().max(1),
+        prob.columns().len().max(1),
+        root_lp_seed,
+        initial_node.bound.lower.clone(),
+    )
+    .with_max_rounds(max_rounds);
+    controller.anchor_total_work(measured_lp);
+
+    Box::new(ResumableRootCutLoopState {
+        root_node: initial_node,
+        last_primals: initial_primals,
+        controller,
+        counters: phase::RootCutCounters {
+            max_rounds,
+            rounds_done: 0,
+            applied_refs_total: 0,
+            lazy_rounds_done: 0,
+        },
+        sync_phase,
+        best_reduced_costs: None,
+        ledger: ledger::RootCutLedger::default(),
+    })
+}
+
 /// Executes coordinated root cutting-plane separation rounds using [`scheduler::CutLoopController`],
 /// fractional lazy callbacks, reduced-cost fixing, and safe post-purge re-solving, optionally
 /// persisting and resuming [`ResumableRootCutLoopState`] across quantum slices.
@@ -118,105 +214,40 @@ pub(crate) fn run_root_cut_loop(
 ) -> Result<RootCutLoopOutcome, search::SearchError> {
     let ctx = req_in.ctx;
     let mip_policy = req_in.mip_policy;
-    let resumable = req_in.resumable;
-    let observer = targets.observer;
 
-    let prob = &ctx.problems.problem;
-    let orig_prob = &ctx.problems.original_problem;
-    let active_level = ctx.objective.active_level;
-
-    let cert_pol = cert_policy::CertificationPolicy::from_policy(mip_policy.cert);
-    if mip_policy.cuts.enabled.is_off()
-        || cert_pol.require_certified_cuts
-        || mip_policy.cuts.root_rounds.get() == 0
-        || mip_policy.search.cut_loop.adaptive_root_pass_base.get() == 0
-    {
+    if is_cutting_disabled(mip_policy) {
         let root_node = req_in
             .resume_state
             .map_or(req_in.initial_node, |st| st.root_node);
         return Ok(RootCutLoopOutcome::ReadyForBranch(Box::new(
-            BranchReadyState {
-                root_node,
-                primals: None,
-                basis: Some(targets.lp.capture_basis(basis::CaptureWeights::from(
-                    mip_policy.search.lex_hold.carry_warm_basis,
-                ))),
-                reduced_costs: None,
-                cuts_applied: 0,
-                zero_root_flags_on_branch_entry: mip_policy
-                    .search
-                    .cut_loop
-                    .zero_root_flags_on_branch_entry
-                    .is_on(),
-                discovered_incumbent: None,
-            },
+            BranchReadyState::without_cuts(mip_policy, targets.lp, root_node),
         )));
     }
 
-    let cut_settings = settings::CutSettings::from_policy(mip_policy.cuts);
-    let initial_rows = prob.constraints().linear_count().max(1);
-    let initial_nnz = ctx.problems.kernel_model.total_nnz().max(1);
     let max_lp_seed = clock::DetClock::work_units_to_sub_ticks(MAX_ROOT_LP_SEED_WU);
     let mut state = match req_in.resume_state {
         Some(existing) => existing,
-        None => {
-            let max_rounds = aging::compute_regime_round_cap(
-                prob,
-                &mip_policy.search.cut_loop,
-                mip_policy.cuts.root_rounds.get(),
-            );
-            let measured_lp =
-                aging::measured_root_lp_sub_ticks(req_in.root_lp_sub_ticks, targets.det_clock);
-            let mut sync_phase = phase::RootCutSyncPhase::Steady;
-            let root_lp_seed = if measured_lp > 0 {
-                measured_lp.min(max_lp_seed).max(1)
-            } else if req_in.initial_primals.is_some() {
-                clock::DetClock::work_units_to_sub_ticks(RESUME_ROOT_LP_FALLBACK_WU)
-            } else {
-                sync_phase = phase::RootCutSyncPhase::NeedsInitialReseed;
-                clock::DetClock::work_units_to_sub_ticks(FRESH_ROOT_LP_FALLBACK_WU)
-            };
-            let mut controller = scheduler::CutLoopController::new(
-                mip_policy.cuts,
-                scheduler::ContextMode::Root,
-                initial_rows,
-                prob.columns().len().max(1),
-                root_lp_seed,
-                req_in.initial_node.bound.lower.clone(),
-            )
-            .with_max_rounds(max_rounds);
-            controller.anchor_total_work(measured_lp);
-
-            Box::new(ResumableRootCutLoopState {
-                root_node: req_in.initial_node,
-                last_primals: req_in.initial_primals,
-                controller,
-                counters: phase::RootCutCounters {
-                    max_rounds,
-                    rounds_done: 0,
-                    applied_refs_total: 0,
-                    lazy_rounds_done: 0,
-                },
-                sync_phase,
-                best_reduced_costs: None,
-                ledger: ledger::RootCutLedger::default(),
-            })
-        }
+        None => fresh_loop_state(
+            ctx,
+            mip_policy,
+            req_in.initial_node,
+            req_in.initial_primals,
+            aging::measured_root_lp_sub_ticks(req_in.root_lp_sub_ticks, targets.det_clock),
+            max_lp_seed,
+        ),
     };
-
-    let round_driver = round::CutRound::new(mip_policy.cuts);
-    let has_frac_lazy = orig_prob
-        .families()
-        .iter()
-        .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
-
     let lctx = CutLoopCtx {
         ctx,
         mip_policy,
         initial_incumbent: req_in.initial_incumbent,
         exact_held: req_in.exact_held,
-        has_frac_lazy,
-        initial_nnz,
+        has_frac_lazy: ctx
+            .problems
+            .original_problem
+            .families()
+            .iter()
+            .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional),
+        initial_nnz: ctx.problems.kernel_model.total_nnz().max(1),
         max_lp_seed,
         cancel: req_in.cancel,
     };
@@ -230,126 +261,19 @@ pub(crate) fn run_root_cut_loop(
         delta: targets.delta,
         node_allocator: targets.node_allocator,
     };
+    let round_env = RoundEnv {
+        driver: round::CutRound::new(mip_policy.cuts),
+        settings: settings::CutSettings::from_policy(mip_policy.cuts),
+        ablation: req_in.ablation,
+    };
 
     while state.counters.rounds_done < state.counters.max_rounds {
-        let round_idx = state.counters.rounds_done;
-        let check = purge::flush_clock_and_check(
-            muts.det_clock,
-            muts.global_clock,
-            lctx.mip_policy,
-            lctx.cancel,
-        );
-        if let clock::CheckOutcome::Stop(reason) = check {
-            let best_dual_bound = state.root_node.bound.lower.clone();
-            return Ok(RootCutLoopOutcome::Stopped {
-                reason,
-                best_dual_bound,
-                state: resumable.then_some(state),
-            });
-        }
-        search::report_dual_bound(
-            observer,
-            active_level,
-            state.root_node.bound.lower.as_ref(),
-            lctx.initial_incumbent.map(|i| &i.point.objective),
-            muts.global_clock.cumulative_sub_ticks(),
-        );
-        let budget = state.controller.next_round_budget();
-        if budget.cuts_remaining == 0 || budget.work_remaining == 0 {
-            break;
-        }
-
-        // Honor deferred post-purge cleanup cleanly before applying the next pass when enabled.
-        match prepare::deferred_purge_step(&lctx, &mut muts, &mut state)? {
+        match run_round(&lctx, &mut muts, &mut state, &round_env, targets.observer)? {
             prepare::StepFlow::Continue => {}
             prepare::StepFlow::Break => break,
             prepare::StepFlow::Return(outcome) => {
-                return Ok(attach_resume_state(outcome, resumable, state));
+                return Ok(attach_resume_state(outcome, req_in.resumable, state));
             }
-        }
-
-        // Ensure we have current LP primal iterate before separation, bounding the solve
-        // strictly by the hard global remaining budget when set.
-        match prepare::ensure_lp_primals_step(&lctx, &mut muts, &mut state)? {
-            prepare::StepFlow::Continue => {}
-            prepare::StepFlow::Break => break,
-            prepare::StepFlow::Return(outcome) => {
-                return Ok(attach_resume_state(outcome, resumable, state));
-            }
-        }
-
-        let Some(lp_primals) = state.last_primals.clone() else {
-            break;
-        };
-
-        let (added_this_round, nnz_this_round, sep_work_spent) =
-            match separate_step::separate_and_apply_round(
-                &lctx,
-                &mut muts,
-                &mut state,
-                &lp_primals,
-                separate_step::SepRoundParams {
-                    round_driver: &round_driver,
-                    cut_settings,
-                    ablation: req_in.ablation,
-                    budget,
-                    round_idx,
-                },
-            )? {
-                separate_step::SepRoundOutcome::Continue {
-                    added_this_round,
-                    nnz_this_round,
-                    work_spent,
-                } => (added_this_round, nnz_this_round, work_spent),
-                separate_step::SepRoundOutcome::EarlyReturn(outcome) => {
-                    return Ok(attach_resume_state(outcome, resumable, state));
-                }
-            };
-
-        if added_this_round == 0 {
-            let _ = state.controller.record_round_with_roi_work(
-                0,
-                0,
-                (
-                    sep_work_spent,
-                    sep_work_spent.saturating_add(state.sync_phase.pending_purge_lp_work()),
-                ),
-                state.root_node.bound.lower.as_ref(),
-                lctx.initial_incumbent.map(|i| &i.point.objective),
-                clock::CancelToken::any_cancelled(lctx.cancel),
-            );
-            state.sync_phase = phase::RootCutSyncPhase::Steady;
-            state.counters.rounds_done = state.counters.rounds_done.saturating_add(1);
-            break;
-        }
-
-        match resolve_step::resolve_after_cuts_step(
-            &lctx,
-            &mut muts,
-            &mut state,
-            added_this_round,
-            nnz_this_round,
-            sep_work_spent,
-        )? {
-            prepare::StepFlow::Continue => {}
-            prepare::StepFlow::Break => break,
-            prepare::StepFlow::Return(outcome) => {
-                return Ok(attach_resume_state(outcome, resumable, state));
-            }
-        }
-
-        if lctx
-            .mip_policy
-            .search
-            .cut_loop
-            .defer_purge_to_next_round
-            .is_on()
-            && !matches!(
-                state.sync_phase,
-                phase::RootCutSyncPhase::NeedsInitialReseed
-            )
-        {
-            state.sync_phase = phase::RootCutSyncPhase::PendingPurge { lp_work: 0 };
         }
     }
 
@@ -357,12 +281,7 @@ pub(crate) fn run_root_cut_loop(
     // preserves the 0-pivot basis when only Basic rows were dropped without compaction, and
     // invokes resolve_after_purge cleanly only when non-basic cuts or compaction require it.
     match purge::purge_basic_and_slack_root_cuts_at_exit(
-        purge::PurgeResolveEnv {
-            ctx: lctx.ctx,
-            mip_policy: lctx.mip_policy,
-            initial_incumbent: lctx.initial_incumbent,
-            has_frac_lazy: lctx.has_frac_lazy,
-        },
+        lctx.purge_env(),
         muts.lp,
         muts.root_trail,
         muts.cut_pool,
@@ -370,29 +289,138 @@ pub(crate) fn run_root_cut_loop(
         (muts.det_clock, muts.global_clock, muts.delta, lctx.cancel),
     )? {
         purge::ExitPurgeOutcome::EarlyReturn(outcome) => {
-            return Ok(attach_resume_state(outcome, resumable, state));
+            return Ok(attach_resume_state(outcome, req_in.resumable, state));
         }
         purge::ExitPurgeOutcome::Continue => {}
     }
 
     Ok(RootCutLoopOutcome::ReadyForBranch(Box::new(
         BranchReadyState {
-            root_node: state.root_node,
             primals: state.last_primals,
-            basis: Some(muts.lp.capture_basis(basis::CaptureWeights::from(
-                lctx.mip_policy.search.lex_hold.carry_warm_basis,
-            ))),
             reduced_costs: state.best_reduced_costs,
             cuts_applied: state.counters.applied_refs_total,
-            zero_root_flags_on_branch_entry: lctx
-                .mip_policy
-                .search
-                .cut_loop
-                .zero_root_flags_on_branch_entry
-                .is_on(),
-            discovered_incumbent: None,
+            ..BranchReadyState::without_cuts(mip_policy, muts.lp, state.root_node)
         },
     )))
+}
+
+/// Separation setup shared by every round of one loop.
+struct RoundEnv<'a> {
+    driver: round::CutRound,
+    settings: settings::CutSettings,
+    ablation: &'a ablation::AblationOverrides,
+}
+
+/// Runs one cut round: budget check, deferred purge, LP solve, separation, and re-solve.
+fn run_round(
+    lctx: &CutLoopCtx<'_>,
+    muts: &mut CutLoopMut<'_>,
+    state: &mut Box<ResumableRootCutLoopState>,
+    round_env: &RoundEnv<'_>,
+    observer: &mut dyn search::SearchObserver,
+) -> Result<prepare::StepFlow, search::SearchError> {
+    let round_idx = state.counters.rounds_done;
+    if let Some(stopped) = prepare::stop_if_exhausted(lctx, muts, state) {
+        return Ok(prepare::StepFlow::Return(stopped));
+    }
+    search::report_dual_bound(
+        observer,
+        lctx.ctx.objective.active_level,
+        state.root_node.bound.lower.as_ref(),
+        lctx.initial_incumbent.map(|i| &i.point.objective),
+        muts.global_clock.cumulative_sub_ticks(),
+    );
+    let budget = state.controller.next_round_budget();
+    if budget.cuts_remaining == 0 || budget.work_remaining == 0 {
+        return Ok(prepare::StepFlow::Break);
+    }
+
+    // Honor deferred post-purge cleanup cleanly before applying the next pass when enabled.
+    match prepare::deferred_purge_step(lctx, muts, state)? {
+        prepare::StepFlow::Continue => {}
+        flow => return Ok(flow),
+    }
+    // Ensure we have current LP primal iterate before separation, bounding the solve
+    // strictly by the hard global remaining budget when set.
+    match prepare::ensure_lp_primals_step(lctx, muts, state)? {
+        prepare::StepFlow::Continue => {}
+        flow => return Ok(flow),
+    }
+    let Some(lp_primals) = state.last_primals.clone() else {
+        return Ok(prepare::StepFlow::Break);
+    };
+
+    let (added_this_round, nnz_this_round, sep_work_spent) =
+        match separate_step::separate_and_apply_round(
+            lctx,
+            muts,
+            state,
+            &lp_primals,
+            separate_step::SepRoundParams {
+                round_driver: &round_env.driver,
+                cut_settings: round_env.settings,
+                ablation: round_env.ablation,
+                budget,
+                round_idx,
+            },
+        )? {
+            separate_step::SepRoundOutcome::Continue {
+                added_this_round,
+                nnz_this_round,
+                work_spent,
+            } => (added_this_round, nnz_this_round, work_spent),
+            separate_step::SepRoundOutcome::EarlyReturn(outcome) => {
+                return Ok(prepare::StepFlow::Return(outcome));
+            }
+        };
+    if added_this_round == 0 {
+        record_empty_round(lctx, state, sep_work_spent);
+        return Ok(prepare::StepFlow::Break);
+    }
+
+    match resolve_step::resolve_after_cuts_step(
+        lctx,
+        muts,
+        state,
+        added_this_round,
+        nnz_this_round,
+        sep_work_spent,
+    )? {
+        prepare::StepFlow::Continue => {}
+        flow => return Ok(flow),
+    }
+    let defers_purge = lctx.mip_policy.search.cut_loop.defer_purge_to_next_round;
+    if defers_purge.is_on()
+        && !matches!(
+            state.sync_phase,
+            phase::RootCutSyncPhase::NeedsInitialReseed
+        )
+    {
+        state.sync_phase = phase::RootCutSyncPhase::PendingPurge { lp_work: 0 };
+    }
+
+    Ok(prepare::StepFlow::Continue)
+}
+
+/// Accounts a round that separated no cut, which ends the loop.
+fn record_empty_round(
+    lctx: &CutLoopCtx<'_>,
+    state: &mut ResumableRootCutLoopState,
+    sep_work_spent: u64,
+) {
+    let _ = state.controller.record_round_with_roi_work(
+        0,
+        0,
+        (
+            sep_work_spent,
+            sep_work_spent.saturating_add(state.sync_phase.pending_purge_lp_work()),
+        ),
+        state.root_node.bound.lower.as_ref(),
+        lctx.initial_incumbent.map(|i| &i.point.objective),
+        clock::CancelToken::any_cancelled(lctx.cancel),
+    );
+    state.sync_phase = phase::RootCutSyncPhase::Steady;
+    state.counters.rounds_done = state.counters.rounds_done.saturating_add(1);
 }
 
 #[cfg(test)]

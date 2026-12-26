@@ -6,7 +6,7 @@ use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session};
 
 use super::super::budgets;
-use super::{lp_presolve, pauses};
+use super::pauses;
 use crate::{self as search, root_cuts};
 
 /// Work (in ticks) the root LP gets after an applied warm start, even when the warm start has
@@ -24,17 +24,14 @@ pub(super) fn run_opening_pass1(
     mut acc: super::super::ParRootState,
     effective_workers: usize,
 ) -> Result<Pass1Outcome, search::SearchError> {
-    let ctx = req_in.ctx;
     let mip_policy = req_in.mip_policy;
-    let cancel = req_in.cancel;
-    let rows = ctx.problems.problem.constraints().len();
+    let rows = req_in.ctx.problems.problem.constraints().len();
     let runs_rounds = mip_policy.search.par_root.enabled.is_on() && effective_workers > 1;
 
     if let Some(reason) = super::stop_reason(req_in, targets) {
         return Ok(Pass1Outcome::Done(acc.stopped(reason)));
     }
 
-    let t0 = targets.det_clock.spent_sub_ticks();
     let burst_start = targets.global_clock.cumulative_sub_ticks();
     let global_rem = search::remaining_work_sub_ticks(mip_policy, targets.global_clock);
     let single_thread_burst = budgets::ticks(budgets::SINGLE_THREAD_BURST_TICKS);
@@ -48,30 +45,7 @@ pub(super) fn run_opening_pass1(
         rows,
         Some(burst_cap.unwrap_or(single_thread_burst)),
     );
-    let warm_out = targets
-        .det_clock
-        .run_with_stop(global_rem, clock::ZeroStop::FloorToOne, |active_clk| {
-            if lp_presolve::is_spent(ctx, active_clk) {
-                return Ok(session::PresolveWarmOutcome::default());
-            }
-            targets.primary_lp.presolve_warm_start(
-                warm_req,
-                ctx.objective.active_slot,
-                cancel,
-                active_clk,
-            )
-        })
-        .value?;
-    targets.delta.simplex_pivots = targets
-        .delta
-        .simplex_pivots
-        .saturating_add(warm_out.red_pivots);
-    let warm_spent = targets.det_clock.spent_sub_ticks().saturating_sub(t0);
-    let red_lp_spent = warm_spent.saturating_sub(warm_out.presolve_sub_ticks);
-    targets
-        .delta
-        .add_phase_sub_ticks(metrics::Phase::Presolve, warm_out.presolve_sub_ticks);
-    add_root_lp_work(targets.delta, red_lp_spent);
+    let (warm_out, warm_spent) = warm_start(req_in, targets, warm_req, global_rem)?;
     if global_rem.is_some_and(|rem| warm_spent >= rem) {
         targets.global_clock.absorb(targets.det_clock);
         if let Some(reason) = super::stop_reason(req_in, targets) {
@@ -85,38 +59,8 @@ pub(super) fn run_opening_pass1(
         && !runs_rounds
         && acc.best_incumbent.is_none()
     {
-        // The presolved LP stays paused while the steering heuristics run.
-        let t_cert = targets.det_clock.spent_sub_ticks();
-        let bound = if clock::CancelToken::any_cancelled(cancel) {
-            None
-        } else {
-            let rem = global_rem.map(|g| g.saturating_sub(warm_spent).max(1));
-            targets
-                .det_clock
-                .run_with_stop(rem, clock::ZeroStop::FloorToOne, |active_clk| {
-                    targets
-                        .primary_lp
-                        .certify_pending_presolve_bound(cancel, active_clk)
-                })
-                .value?
-        };
-        let cert_spent = targets.det_clock.spent_sub_ticks().saturating_sub(t_cert);
-        add_root_lp_work(targets.delta, cert_spent);
-        targets.global_clock.absorb(targets.det_clock);
-        if let Some(bound) = bound {
-            super::raise_dual_bound(req_in, targets, &mut acc, bound, true);
-        }
-        if let Some(reason) = super::stop_reason(req_in, targets) {
-            return Ok(Pass1Outcome::Done(stop_with_held_bound(
-                req_in, targets, acc, reason,
-            )));
-        }
-        acc.steering_primals = targets.primary_lp.primal_iterate();
-        acc.last_lp_outcome = Some(session::LpOutcome::Unsolved {
-            cause: milp_simplex::solve::Cause::Budget,
-            bound: None,
-        });
-        return Ok(Pass1Outcome::Continue(Box::new(acc)));
+        let cert_rem = global_rem.map(|g| g.saturating_sub(warm_spent).max(1));
+        return pause_for_steering(req_in, targets, acc, cert_rem);
     }
 
     if warm_out.status == session::PresolveWarmStatus::BudgetPaused {
@@ -150,6 +94,97 @@ pub(super) fn run_opening_pass1(
             )),
     );
 
+    adopt_opening_lp(req_in, targets, acc, out, runs_rounds)
+}
+
+/// Warm-starts the root LP from its presolved form unless presolve is spent, charges the work,
+/// and returns what it did with the work it took.
+fn warm_start(
+    req_in: &super::super::ParRootRequest<'_>,
+    targets: &mut super::super::ParRootTargets<'_>,
+    warm_req: session::LpRequest,
+    global_rem: Option<u64>,
+) -> Result<(session::PresolveWarmOutcome, u64), search::SearchError> {
+    let ctx = req_in.ctx;
+    let t0 = targets.det_clock.spent_sub_ticks();
+    let warm_out = targets
+        .det_clock
+        .run_with_stop(global_rem, clock::ZeroStop::FloorToOne, |active_clk| {
+            if super::lp_presolve_is_spent(ctx, active_clk) {
+                return Ok(session::PresolveWarmOutcome::default());
+            }
+            targets.primary_lp.presolve_warm_start(
+                warm_req,
+                ctx.objective.active_slot,
+                req_in.cancel,
+                active_clk,
+            )
+        })
+        .value?;
+    targets.delta.simplex_pivots = targets
+        .delta
+        .simplex_pivots
+        .saturating_add(warm_out.red_pivots);
+    let warm_spent = targets.det_clock.spent_sub_ticks().saturating_sub(t0);
+    let red_lp_spent = warm_spent.saturating_sub(warm_out.presolve_sub_ticks);
+    targets
+        .delta
+        .add_phase_sub_ticks(metrics::Phase::Presolve, warm_out.presolve_sub_ticks);
+    add_root_lp_work(targets.delta, red_lp_spent);
+
+    Ok((warm_out, warm_spent))
+}
+
+/// Certifies the bound of the presolved LP and leaves that LP paused while the steering
+/// heuristics run.
+fn pause_for_steering(
+    req_in: &super::super::ParRootRequest<'_>,
+    targets: &mut super::super::ParRootTargets<'_>,
+    mut acc: super::super::ParRootState,
+    cert_rem: Option<u64>,
+) -> Result<Pass1Outcome, search::SearchError> {
+    let cancel = req_in.cancel;
+    let t_cert = targets.det_clock.spent_sub_ticks();
+    let bound = if clock::CancelToken::any_cancelled(cancel) {
+        None
+    } else {
+        targets
+            .det_clock
+            .run_with_stop(cert_rem, clock::ZeroStop::FloorToOne, |active_clk| {
+                targets
+                    .primary_lp
+                    .certify_pending_presolve_bound(cancel, active_clk)
+            })
+            .value?
+    };
+    let cert_spent = targets.det_clock.spent_sub_ticks().saturating_sub(t_cert);
+    add_root_lp_work(targets.delta, cert_spent);
+    targets.global_clock.absorb(targets.det_clock);
+    if let Some(bound) = bound {
+        super::raise_dual_bound(req_in, targets, &mut acc, bound, true);
+    }
+    if let Some(reason) = super::stop_reason(req_in, targets) {
+        return Ok(Pass1Outcome::Done(stop_with_held_bound(
+            req_in, targets, acc, reason,
+        )));
+    }
+    acc.steering_primals = targets.primary_lp.primal_iterate();
+    acc.last_lp_outcome = Some(session::LpOutcome::Unsolved {
+        cause: milp_simplex::solve::Cause::Budget,
+        bound: None,
+    });
+
+    Ok(Pass1Outcome::Continue(Box::new(acc)))
+}
+
+/// Takes over the outcome of the opening LP and decides whether the opening ends with it.
+fn adopt_opening_lp(
+    req_in: &super::super::ParRootRequest<'_>,
+    targets: &mut super::super::ParRootTargets<'_>,
+    mut acc: super::super::ParRootState,
+    out: session::LpOutcome,
+    runs_rounds: bool,
+) -> Result<Pass1Outcome, search::SearchError> {
     match out {
         session::LpOutcome::Infeasible { verified: true, .. } => {
             return Ok(Pass1Outcome::Done(super::super::ParRootOutcome::Infeasible));

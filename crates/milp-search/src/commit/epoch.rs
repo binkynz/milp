@@ -12,7 +12,7 @@ use milp_model::kernel::{cut, estimate, metrics};
 use milp_model::policy;
 
 use super::records;
-use crate::branch::{self, state};
+use crate::branch::{self, learn, pseudocost, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
 use crate::{self as search, node_tasks, root_tasks};
@@ -72,6 +72,47 @@ fn merge_separated_cuts(
     touched
 }
 
+/// What the workers of one barrier produced, gathered before the shared tables are updated.
+struct EpochBatch {
+    /// Set when one worker alone ran the epoch, which can then own the revisions it causes.
+    single_worker_id: Option<clock::WorkerId>,
+    clock_deltas: Vec<clock::ClockDelta>,
+    learned_clauses: Vec<learn::LearnedClauseRecord>,
+    separated_cuts: Vec<cut::Cut>,
+    heur_delta: scheduler::SchedulerDelta,
+    best_snapshot: Option<node_tasks::FractionalNodeSnapshot>,
+    rens_ran: bool,
+    pseudocosts_updated: bool,
+    max_cooldown_steps: u32,
+    sb_improved: usize,
+    sb_zero_gain: usize,
+    #[cfg(feature = "vipr")]
+    fragments: Vec<cert::stitch::WorkerProofFragment>,
+}
+
+impl EpochBatch {
+    fn new(results: &[node_tasks::WorkerTaskResult]) -> Self {
+        Self {
+            single_worker_id: match results {
+                [only] => Some(only.worker_id),
+                _ => None,
+            },
+            clock_deltas: Vec::with_capacity(results.len()),
+            learned_clauses: Vec::new(),
+            separated_cuts: Vec::new(),
+            heur_delta: scheduler::SchedulerDelta::new(),
+            best_snapshot: None,
+            rens_ran: false,
+            pseudocosts_updated: false,
+            max_cooldown_steps: 0,
+            sb_improved: 0,
+            sb_zero_gain: 0,
+            #[cfg(feature = "vipr")]
+            fragments: Vec::new(),
+        }
+    }
+}
+
 /// Commits all worker deltas from a completed barrier epoch strictly in canonical `WorkerId` order,
 /// conserving `GlobalLowerBound`, advancing `GlobalClock`, syncing learned clauses/cuts, and
 /// stitching VIPR proof fragments (`#[cfg(feature = "vipr")]`).
@@ -80,7 +121,7 @@ pub(crate) fn commit_barrier_epoch(
     ctx: &state::LevelContext,
     mip_policy: &policy::MipPolicy,
     mut results: Vec<node_tasks::WorkerTaskResult>,
-    targets: CommitTargets<'_>,
+    mut targets: CommitTargets<'_>,
 ) -> Result<CommitSummary, search::SearchError> {
     results.sort_by_key(|r| r.worker_id);
 
@@ -90,24 +131,7 @@ pub(crate) fn commit_barrier_epoch(
         .as_ref()
         .map(|inc| inc.point.objective.clone());
     let prev_lb = coord.primal_dual.best_dual_bound.clone();
-
-    let single_worker_id = if results.len() == 1 {
-        results.first().map(|r| r.worker_id)
-    } else {
-        None
-    };
-    let mut clk_deltas = Vec::with_capacity(results.len());
-    let mut learned_clauses_batch = Vec::new();
-    let mut separated_cuts_batch = Vec::new();
-    let mut ps_updated = false;
-    let mut epoch_heur_delta = scheduler::SchedulerDelta::new();
-    let mut rens_ran_in_epoch = false;
-    let mut best_epoch_snap: Option<node_tasks::FractionalNodeSnapshot> = None;
-    let mut max_cooldown_steps = 0_u32;
-    let mut epoch_sb_improved = 0_usize;
-    let mut epoch_sb_zero_gain = 0_usize;
-    #[cfg(feature = "vipr")]
-    let mut fragments = Vec::new();
+    let mut batch = EpochBatch::new(&results);
 
     // Workers count as run one after another, so an incumbent's stamp is the work spent ahead of
     // its worker plus the worker's own up to it, whatever the rest of the epoch spent.
@@ -125,189 +149,24 @@ pub(crate) fn commit_barrier_epoch(
     for res in results {
         let start_sub_ticks = worker_start_sub_ticks;
         worker_start_sub_ticks = start_sub_ticks.saturating_add(res.clock_delta.sub_ticks());
-        records::record_node_overhead(targets.global_metrics, &res);
-        coord
-            .tree
-            .tree_estimate
-            .merge_barrier_delta(res.tree.tree_delta);
-        coord.tree.open.record_leaf_closure(res.leaf_closure_proof);
-        clk_deltas.push(res.clock_delta);
-        targets.global_metrics.merge_delta(&res.epoch_delta.metrics);
-        coord.tree.closes.merge(&res.epoch_delta.closes);
-        let rens_ran = res.primal.heur_delta.events.iter().any(|ev| {
-            matches!(
-                ev.lane,
-                scheduler::RuleLane::Rule {
-                    rule: Some(heur::RuleFamily::Rens),
-                    ..
-                }
-            )
-        });
-        if rens_ran {
-            rens_ran_in_epoch = true;
-        }
-        if !res.primal.heur_delta.is_empty() {
-            targets.heur_scheduler.merge_delta(&res.primal.heur_delta);
-            epoch_heur_delta.merge(&res.primal.heur_delta);
-        }
-
-        if let Some(primals) = res.primal.last_primals {
-            coord.snapshots.last_primals = Some(Arc::new(primals));
-        }
-        if let Some(snap) = res.primal.frac_snapshot
-            && node_tasks::snapshot::is_better_frac_snapshot(&snap, best_epoch_snap.as_ref())
-        {
-            best_epoch_snap = Some(snap);
-        }
-
-        // Merge verified incumbent candidates deterministically.
-        for found in res.primal.candidates {
-            let cand = found.record;
-            if let Some(crushed) = super::crush_incumbent_for_pool(ctx, &cand)
-                && super::push_incumbent_kernel_pool(
-                    &mut coord.primal_dual.incumbent_kernel_pool,
-                    crushed,
-                )
-            {
-                coord.primal_dual.incumbent_rev = coord.primal_dual.incumbent_rev.saturating_add(1);
-            }
-            let better = coord.primal_dual.incumbent.as_ref().is_none_or(|old| {
-                cand.point.objective < old.point.objective
-                    || (ctx.objective.position == problem::objective::Position::Earlier
-                        && cand.point.objective == old.point.objective
-                        && cand.rank_objectives < old.rank_objectives)
-            });
-            if better {
-                coord.primal_dual.solutions_found =
-                    coord.primal_dual.solutions_found.saturating_add(1);
-                targets
-                    .observer
-                    .on_event(&search::SearchEvent::IncumbentAccepted {
-                        level: ctx.objective.active_level,
-                        objective: cand.point.objective.clone(),
-                        source: cand.point.source,
-                        cumulative_sub_ticks: start_sub_ticks.saturating_add(found.found_sub_ticks),
-                    });
-                coord.primal_dual.incumbent_rev = coord.primal_dual.incumbent_rev.saturating_add(1);
-                search::adopt_incumbent(&mut coord.primal_dual.incumbent, cand);
-                coord.tree.open.set_incumbent_present(policy::Switch::On);
-            }
-        }
-
-        for mut child in res.tree.spawned {
-            if child.id.sequence() == 0 && child.id.epoch() == 0 {
-                child.id = coord.tree.node_allocator.next_id();
-            }
-            coord.tree.open.push_spawned(child);
-        }
-
-        if let Some(paused) = res.tree.paused_task {
-            coord.tree.open.push_paused(paused);
-        }
-
-        if !res.epoch_delta.learned_clauses.is_empty() {
-            learned_clauses_batch.extend(res.epoch_delta.learned_clauses);
-        }
-        if !res.epoch_delta.global_fixings.is_empty() {
-            let _moved = coord.fixings.table.mutate_if(None, |table| {
-                table.merge_fixings(&res.epoch_delta.global_fixings) > 0
-            });
-        }
-        let mut ps_delta = res.epoch_delta.pseudocosts;
-        if !ps_delta.observations.is_empty()
-            || !ps_delta.sb_rounds.is_empty()
-            || ps_delta.cooldown_steps > 0
-        {
-            ps_updated = true;
-        }
-        max_cooldown_steps = max_cooldown_steps.max(ps_delta.cooldown_steps);
-        ps_delta.cooldown_steps = 0;
-        for round in ps_delta.sb_rounds.drain(..) {
-            match round {
-                branch::SbRoundOutcome::ImprovedBoundOrCutoff => {
-                    epoch_sb_improved = epoch_sb_improved.saturating_add(1);
-                }
-                branch::SbRoundOutcome::ZeroGain => {
-                    epoch_sb_zero_gain = epoch_sb_zero_gain.saturating_add(1);
-                }
-            }
-        }
-        coord.tables.pending_pseudocosts.merge_from(ps_delta);
-
-        if !res.separated_cuts.is_empty() {
-            separated_cuts_batch.extend(res.separated_cuts);
-        }
-
-        #[cfg(feature = "vipr")]
-        if let Some(f) = res.vipr_fragment {
-            fragments.push(f);
-        }
+        merge_worker_result(coord, ctx, res, start_sub_ticks, &mut targets, &mut batch);
     }
 
-    if rens_ran_in_epoch {
-        coord.snapshots.last_rens_frac_snapshot_rev = coord.snapshots.last_frac_snapshot_rev;
-    }
-    if let Some(snap) = best_epoch_snap {
-        coord.snapshots.last_frac_snapshot = Some(Arc::new(snap));
-        coord.snapshots.last_frac_snapshot_rev =
-            coord.snapshots.last_frac_snapshot_rev.saturating_add(1);
-    }
-    coord.tables.pending_pseudocosts.cooldown_steps = coord
-        .tables
-        .pending_pseudocosts
-        .cooldown_steps
-        .max(max_cooldown_steps);
-    if epoch_sb_improved > 0 || epoch_sb_zero_gain > 0 {
-        if epoch_sb_improved >= epoch_sb_zero_gain {
-            coord
-                .tables
-                .pending_pseudocosts
-                .sb_rounds
-                .push(branch::SbRoundOutcome::ImprovedBoundOrCutoff);
-        } else {
-            coord
-                .tables
-                .pending_pseudocosts
-                .sb_rounds
-                .push(branch::SbRoundOutcome::ZeroGain);
-        }
-    }
-    if !coord.tables.pending_pseudocosts.observations.is_empty()
-        || !coord.tables.pending_pseudocosts.sb_rounds.is_empty()
-        || coord.tables.pending_pseudocosts.cooldown_steps > 0
-    {
-        // A fresh update always leaves something pending, so this branch sees every one of them.
-        let writer = single_worker_id.map(|w| (w, coord.tables.pseudocosts.rev()));
-        let pending = &mut coord.tables.pending_pseudocosts;
-        let _moved = coord.tables.pseudocosts.mutate_if(writer, |table| {
-            pending.flush_into(
-                table,
-                mip_policy.branch.scoring,
-                mip_policy.branch.sb_backoff,
-            );
-            ps_updated
-        });
-    } else {
-        coord.tables.pending_pseudocosts.conflict_bumps.clear();
-        coord.tables.pending_pseudocosts.inference_bumps.clear();
-    }
-
-    targets.global_clock.merge_deltas(clk_deltas);
-
-    if !learned_clauses_batch.is_empty() {
-        let mut dummy_clk =
-            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-        coord.tables.commit_clauses(
-            learned_clauses_batch,
-            ctx.objective.active_level,
-            single_worker_id,
-            &mut dummy_clk,
+    publish_snapshots(coord, batch.rens_ran, batch.best_snapshot.take());
+    publish_pseudocosts(coord, mip_policy, &batch);
+    targets
+        .global_clock
+        .merge_deltas(std::mem::take(&mut batch.clock_deltas));
+    let learned_clauses = std::mem::take(&mut batch.learned_clauses);
+    if !learned_clauses.is_empty() {
+        commit_learned_clauses(
+            coord,
+            ctx,
+            mip_policy,
+            learned_clauses,
+            batch.single_worker_id,
+            &mut targets,
         );
-        let d = dummy_clk.take_delta();
-        targets
-            .global_metrics
-            .record_phase(metrics::Phase::NodeOverhead, d.sub_ticks());
-        targets.global_clock.merge_deltas([d]);
     }
     // Every barrier charges its clock work to some phase, so the unattributed remainder (work
     // merged before the tree) never grows.
@@ -320,50 +179,20 @@ pub(crate) fn commit_barrier_epoch(
         unattributed_before
     );
 
-    if !separated_cuts_batch.is_empty() {
+    if !batch.separated_cuts.is_empty() {
         // Never attributed to a sole writer: a worker's local pool diverges with node-local and
         // dormant cuts, so stamped identities must always come from the coordinator pool.
         let _moved = coord.tables.cuts.mutate_if(None, |pool| {
-            merge_separated_cuts(pool, separated_cuts_batch, ctx, mip_policy)
+            merge_separated_cuts(pool, batch.separated_cuts, ctx, mip_policy)
         });
     }
 
-    let strict_eq_cutoff = ctx.objective.position == milp_core::problem::objective::Position::Last
-        && ctx.problems.problem.tie().entries().is_empty();
-    if let Some(ref inc) = coord.primal_dual.incumbent {
-        let pruned = coord
-            .tree
-            .open
-            .prune_dominated(&inc.point.objective, strict_eq_cutoff);
-        let mut fathomed = estimate::TreeDelta::default();
-        fathomed.record_pruned(pruned.weight, pruned.count);
-        coord.tree.tree_estimate.merge_barrier_delta(fathomed);
-    }
-    let frontier = coord.open_frontier();
-    let progress = coord
-        .tree
-        .tree_estimate
-        .end_barrier(targets.global_clock.cumulative_sub_ticks(), &frontier);
-    targets.global_metrics.record_tree_progress(progress);
-
-    let mut candidate_lb = coord.tree.open.min_dual_bound();
-    if coord.tree.open.is_exhausted()
-        && let Some(ref inc) = coord.primal_dual.incumbent
-    {
-        candidate_lb = Some(inc.point.objective.clone());
-    }
-    if let Some(next_lb) = candidate_lb
-        && coord
-            .primal_dual
-            .best_dual_bound
-            .as_ref()
-            .is_none_or(|old| next_lb > *old)
-    {
-        coord.primal_dual.best_dual_bound = Some(next_lb);
-    }
+    let progress = close_barrier(coord, ctx, &mut targets);
+    raise_dual_bound(coord);
 
     #[cfg(feature = "vipr")]
-    let vipr_budget_capped = vipr_bridge::stitch_epoch_fragments(targets.vipr_rec, fragments)?;
+    let vipr_budget_capped =
+        vipr_bridge::stitch_epoch_fragments(targets.vipr_rec, batch.fragments)?;
 
     coord.epoch_index = coord.epoch_index.saturating_add(1);
 
@@ -382,17 +211,280 @@ pub(crate) fn commit_barrier_epoch(
         .primal_dual
         .incumbent
         .as_ref()
-        .map(|inc| inc.point.objective.clone());
-    let incumbent_improved = new_inc_obj != prev_inc_obj;
-    let dual_bound_improved = coord.primal_dual.best_dual_bound != prev_lb;
+        .map(|inc| &inc.point.objective);
 
     Ok(CommitSummary {
-        incumbent_improved,
-        dual_bound_improved,
-        heur_delta: epoch_heur_delta,
+        incumbent_improved: new_inc_obj != prev_inc_obj.as_ref(),
+        dual_bound_improved: coord.primal_dual.best_dual_bound != prev_lb,
+        heur_delta: batch.heur_delta,
         #[cfg(feature = "vipr")]
         vipr_budget_capped,
     })
+}
+
+/// Merges one worker's result, which started at cumulative work `start_sub_ticks`, into the
+/// coordinator, leaving what the whole barrier shares in `batch`.
+fn merge_worker_result(
+    coord: &mut super::CoordinatorState,
+    ctx: &state::LevelContext,
+    res: node_tasks::WorkerTaskResult,
+    start_sub_ticks: u64,
+    targets: &mut CommitTargets<'_>,
+    batch: &mut EpochBatch,
+) {
+    records::record_node_overhead(targets.global_metrics, &res);
+    coord
+        .tree
+        .tree_estimate
+        .merge_barrier_delta(res.tree.tree_delta);
+    coord.tree.open.record_leaf_closure(res.leaf_closure_proof);
+    batch.clock_deltas.push(res.clock_delta);
+    targets.global_metrics.merge_delta(&res.epoch_delta.metrics);
+    coord.tree.closes.merge(&res.epoch_delta.closes);
+    batch.rens_ran |= res.primal.heur_delta.events.iter().any(|ev| {
+        matches!(
+            ev.lane,
+            scheduler::RuleLane::Rule {
+                rule: Some(heur::RuleFamily::Rens),
+                ..
+            }
+        )
+    });
+    if !res.primal.heur_delta.is_empty() {
+        targets.heur_scheduler.merge_delta(&res.primal.heur_delta);
+        batch.heur_delta.merge(&res.primal.heur_delta);
+    }
+
+    if let Some(primals) = res.primal.last_primals {
+        coord.snapshots.last_primals = Some(Arc::new(primals));
+    }
+    if let Some(snap) = res.primal.frac_snapshot
+        && node_tasks::snapshot::is_better_frac_snapshot(&snap, batch.best_snapshot.as_ref())
+    {
+        batch.best_snapshot = Some(snap);
+    }
+
+    // Merge verified incumbent candidates deterministically.
+    for found in res.primal.candidates {
+        let found_at = start_sub_ticks.saturating_add(found.found_sub_ticks);
+        merge_candidate(coord, ctx, found.record, found_at, targets.observer);
+    }
+
+    for mut child in res.tree.spawned {
+        if child.id.sequence() == 0 && child.id.epoch() == 0 {
+            child.id = coord.tree.node_allocator.next_id();
+        }
+        coord.tree.open.push_spawned(child);
+    }
+
+    if let Some(paused) = res.tree.paused_task {
+        coord.tree.open.push_paused(paused);
+    }
+
+    batch
+        .learned_clauses
+        .extend(res.epoch_delta.learned_clauses);
+    if !res.epoch_delta.global_fixings.is_empty() {
+        let _moved = coord.fixings.table.mutate_if(None, |table| {
+            table.merge_fixings(&res.epoch_delta.global_fixings) > 0
+        });
+    }
+    merge_pseudocost_delta(
+        &mut coord.tables.pending_pseudocosts,
+        res.epoch_delta.pseudocosts,
+        batch,
+    );
+    batch.separated_cuts.extend(res.separated_cuts);
+
+    #[cfg(feature = "vipr")]
+    batch.fragments.extend(res.vipr_fragment);
+}
+
+/// Offers a verified candidate to the shared pool and adopts it when it beats the incumbent.
+fn merge_candidate(
+    coord: &mut super::CoordinatorState,
+    ctx: &state::LevelContext,
+    cand: search::IncumbentRecord,
+    cumulative_sub_ticks: u64,
+    observer: &mut dyn search::SearchObserver,
+) {
+    if let Some(crushed) = super::crush_incumbent_for_pool(ctx, &cand)
+        && super::push_incumbent_kernel_pool(&mut coord.primal_dual.incumbent_kernel_pool, crushed)
+    {
+        coord.primal_dual.incumbent_rev = coord.primal_dual.incumbent_rev.saturating_add(1);
+    }
+    let better = coord.primal_dual.incumbent.as_ref().is_none_or(|old| {
+        cand.point.objective < old.point.objective
+            || (ctx.objective.position == problem::objective::Position::Earlier
+                && cand.point.objective == old.point.objective
+                && cand.rank_objectives < old.rank_objectives)
+    });
+    if better {
+        coord.primal_dual.solutions_found = coord.primal_dual.solutions_found.saturating_add(1);
+        super::announce_incumbent(
+            observer,
+            ctx.objective.active_level,
+            &cand,
+            cumulative_sub_ticks,
+        );
+        coord.primal_dual.incumbent_rev = coord.primal_dual.incumbent_rev.saturating_add(1);
+        search::adopt_incumbent(&mut coord.primal_dual.incumbent, cand);
+        coord.tree.open.set_incumbent_present(policy::Switch::On);
+    }
+}
+
+/// Merges one worker's pseudocost delta into `pending`. Cooldowns and strong-branching rounds
+/// count once per barrier, so they go to `batch`.
+fn merge_pseudocost_delta(
+    pending: &mut pseudocost::PendingPseudocostUpdates,
+    mut ps_delta: pseudocost::PendingPseudocostUpdates,
+    batch: &mut EpochBatch,
+) {
+    if !ps_delta.observations.is_empty()
+        || !ps_delta.sb_rounds.is_empty()
+        || ps_delta.cooldown_steps > 0
+    {
+        batch.pseudocosts_updated = true;
+    }
+    batch.max_cooldown_steps = batch.max_cooldown_steps.max(ps_delta.cooldown_steps);
+    ps_delta.cooldown_steps = 0;
+    for round in ps_delta.sb_rounds.drain(..) {
+        match round {
+            branch::SbRoundOutcome::ImprovedBoundOrCutoff => {
+                batch.sb_improved = batch.sb_improved.saturating_add(1);
+            }
+            branch::SbRoundOutcome::ZeroGain => {
+                batch.sb_zero_gain = batch.sb_zero_gain.saturating_add(1);
+            }
+        }
+    }
+    pending.merge_from(ps_delta);
+}
+
+/// Publishes the barrier's best fractional snapshot, after noting the one RENS already used.
+fn publish_snapshots(
+    coord: &mut super::CoordinatorState,
+    rens_ran: bool,
+    best: Option<node_tasks::FractionalNodeSnapshot>,
+) {
+    if rens_ran {
+        coord.snapshots.last_rens_frac_snapshot_rev = coord.snapshots.last_frac_snapshot_rev;
+    }
+    if let Some(snap) = best {
+        coord.snapshots.last_frac_snapshot = Some(Arc::new(snap));
+        coord.snapshots.last_frac_snapshot_rev =
+            coord.snapshots.last_frac_snapshot_rev.saturating_add(1);
+    }
+}
+
+/// Folds the barrier's strong-branching verdict into the pending updates and flushes them.
+fn publish_pseudocosts(
+    coord: &mut super::CoordinatorState,
+    mip_policy: &policy::MipPolicy,
+    batch: &EpochBatch,
+) {
+    let pending = &mut coord.tables.pending_pseudocosts;
+    pending.cooldown_steps = pending.cooldown_steps.max(batch.max_cooldown_steps);
+    if batch.sb_improved > 0 || batch.sb_zero_gain > 0 {
+        pending
+            .sb_rounds
+            .push(if batch.sb_improved >= batch.sb_zero_gain {
+                branch::SbRoundOutcome::ImprovedBoundOrCutoff
+            } else {
+                branch::SbRoundOutcome::ZeroGain
+            });
+    }
+    if !pending.observations.is_empty()
+        || !pending.sb_rounds.is_empty()
+        || pending.cooldown_steps > 0
+    {
+        // A fresh update always leaves something pending, so this branch sees every one of them.
+        let writer = batch
+            .single_worker_id
+            .map(|w| (w, coord.tables.pseudocosts.rev()));
+        let _moved = coord.tables.pseudocosts.mutate_if(writer, |table| {
+            pending.flush_into(
+                table,
+                mip_policy.branch.scoring,
+                mip_policy.branch.sb_backoff,
+            );
+            batch.pseudocosts_updated
+        });
+    } else {
+        pending.conflict_bumps.clear();
+        pending.inference_bumps.clear();
+    }
+}
+
+/// Commits the barrier's learned clauses, charging the store's work as node overhead.
+fn commit_learned_clauses(
+    coord: &mut super::CoordinatorState,
+    ctx: &state::LevelContext,
+    mip_policy: &policy::MipPolicy,
+    learned_clauses: Vec<learn::LearnedClauseRecord>,
+    single_worker_id: Option<clock::WorkerId>,
+    targets: &mut CommitTargets<'_>,
+) {
+    let mut dummy_clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+    coord.tables.commit_clauses(
+        learned_clauses,
+        ctx.objective.active_level,
+        single_worker_id,
+        &mut dummy_clk,
+    );
+    let d = dummy_clk.take_delta();
+    targets
+        .global_metrics
+        .record_phase(metrics::Phase::NodeOverhead, d.sub_ticks());
+    targets.global_clock.merge_deltas([d]);
+}
+
+/// Prunes the open work the incumbent dominates and closes the estimator's barrier.
+fn close_barrier(
+    coord: &mut super::CoordinatorState,
+    ctx: &state::LevelContext,
+    targets: &mut CommitTargets<'_>,
+) -> estimate::TreeProgress {
+    let strict_eq_cutoff = ctx.objective.position == problem::objective::Position::Last
+        && ctx.problems.problem.tie().entries().is_empty();
+    if let Some(ref inc) = coord.primal_dual.incumbent {
+        let pruned = coord
+            .tree
+            .open
+            .prune_dominated(&inc.point.objective, strict_eq_cutoff);
+        let mut fathomed = estimate::TreeDelta::default();
+        fathomed.record_pruned(pruned.weight, pruned.count);
+        coord.tree.tree_estimate.merge_barrier_delta(fathomed);
+    }
+    let frontier = coord.open_frontier();
+    let progress = coord
+        .tree
+        .tree_estimate
+        .end_barrier(targets.global_clock.cumulative_sub_ticks(), &frontier);
+    targets.global_metrics.record_tree_progress(progress);
+
+    progress
+}
+
+/// Raises the global dual bound to the open work's minimum, or to the incumbent once no work is
+/// left.
+fn raise_dual_bound(coord: &mut super::CoordinatorState) {
+    let mut candidate_lb = coord.tree.open.min_dual_bound();
+    if coord.tree.open.is_exhausted()
+        && let Some(ref inc) = coord.primal_dual.incumbent
+    {
+        candidate_lb = Some(inc.point.objective.clone());
+    }
+    if let Some(next_lb) = candidate_lb
+        && coord
+            .primal_dual
+            .best_dual_bound
+            .as_ref()
+            .is_none_or(|old| next_lb > *old)
+    {
+        coord.primal_dual.best_dual_bound = Some(next_lb);
+    }
 }
 
 #[cfg(test)]

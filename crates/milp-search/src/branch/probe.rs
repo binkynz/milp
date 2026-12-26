@@ -244,54 +244,15 @@ fn run_arm_inner(
     learn_ctx: Option<&mut ProbeLearnContext<'_>>,
     clock: &mut clock::DetClock,
 ) -> Result<ProbeArmOutcome, branch::BranchError> {
-    let col = target.col;
-    let side = target.side;
-    let bound = target.bound;
     let parent_obj = probe_req.parent_obj;
-    let cutoff = probe_req.cutoff;
-    let probe_policy = probe_req.probe_policy;
-    let cancel = probe_req.cancel;
-    let exact_side_free = trail.origin_of(col, side) == trail::BoxOrigin::Exact;
-    let lit = milp_model::kernel::trail::Literal::new(col, side, bound);
-    let tr_out = trail
-        .push_decision(lit, trail::BoxOrigin::Exact)
-        .map_err(|_| branch::BranchError::InvalidDomainBound {
-            col,
-            lower: bound,
-            upper: bound,
-        })?;
-    if tr_out == milp_model::kernel::trail::TightenOutcome::Conflict {
+    let exact_side_free = trail.origin_of(target.col, target.side) == trail::BoxOrigin::Exact;
+    if !enter_arm(lp, trail, target)? {
         return Ok(ProbeArmOutcome::Infeasible {
             exact_bounds_only: exact_side_free,
         });
     }
 
-    // Check LP session interval before mutating bounds so empty domains are detected directly.
-    if let Some(lp_bounds) = lp.column_bounds(col) {
-        let crosses = match side {
-            domain::Side::Lower => bound > lp_bounds.upper(),
-            domain::Side::Upper => bound < lp_bounds.lower(),
-        };
-        if crosses {
-            return Ok(ProbeArmOutcome::Infeasible {
-                exact_bounds_only: exact_side_free,
-            });
-        }
-    }
-
-    match lp
-        .tighten_column(col, side, bound)
-        .map_err(branch::BranchError::Session)?
-    {
-        bound::Tightened::Applied | bound::Tightened::Unchanged => {}
-        bound::Tightened::Empty => {
-            return Err(branch::BranchError::Invariant(invariant::Error::new(
-                &"branch::probe::run_arm_inner::lp_box_desync",
-            )));
-        }
-    }
-
-    if clock::CancelToken::any_cancelled(cancel)
+    if clock::CancelToken::any_cancelled(probe_req.cancel)
         || clock.is_frame_expired()
         || probe_req.arm_work_cap_sub_ticks == Some(0)
     {
@@ -300,40 +261,7 @@ fn run_arm_inner(
         });
     }
 
-    let lp_pol = lp.policy();
-    let arm_start_sub = clock.spent_sub_ticks();
-    let mut pivots_rem = probe_policy
-        .base_pivots
-        .get()
-        .min(probe_policy.max_pivots.get())
-        .max(1);
-    let res = loop {
-        let step_count = pivots_rem.clamp(1, PROBE_WORK_CHECK_PIVOTS);
-        let step_pivots = policy::PositiveCount::const_new(step_count);
-        let req = session::LpRequest::from_policy(&lp_pol)
-            .with_bound_mode(probe_policy.bound_mode)
-            .with_cutoff(cutoff)
-            .with_capture_primal(policy::Switch::Off)
-            .with_budget(step_pivots, lp_pol.node_work_cap);
-        let step_res = lp
-            .solve(req, cancel, clock)
-            .map_err(branch::BranchError::Session)?;
-        pivots_rem = pivots_rem.saturating_sub(step_count);
-        let arm_spent = clock.spent_sub_ticks().saturating_sub(arm_start_sub);
-        let within_arm_cap = probe_req
-            .arm_work_cap_sub_ticks
-            .is_none_or(|cap| arm_spent < cap);
-        let continue_chunking = step_res.is_budget_pause()
-            && pivots_rem > 0
-            && within_arm_cap
-            && !clock.is_frame_expired()
-            && !clock::CancelToken::any_cancelled(cancel);
-        if !continue_chunking {
-            break step_res;
-        }
-    };
-
-    Ok(match res {
+    Ok(match solve_arm(lp, probe_req, clock)? {
         session::LpOutcome::Optimal {
             objective_approx,
             safe_bound,
@@ -380,6 +308,89 @@ fn run_arm_inner(
             partial_bound: bound.map(|sb| number::Rational::from_value(sb.value())),
         },
     })
+}
+
+/// Applies the arm's bound to the trail and LP, returning `false` when it empties the domain.
+fn enter_arm(
+    lp: &mut session::LpSession,
+    trail: &mut trail::BranchTrail,
+    target: branch::DomainBoundChange,
+) -> Result<bool, branch::BranchError> {
+    let branch::DomainBoundChange { col, side, bound } = target;
+    let lit = milp_model::kernel::trail::Literal::new(col, side, bound);
+    let tr_out = trail
+        .push_decision(lit, trail::BoxOrigin::Exact)
+        .map_err(|_| branch::BranchError::InvalidDomainBound {
+            col,
+            lower: bound,
+            upper: bound,
+        })?;
+    if tr_out == milp_model::kernel::trail::TightenOutcome::Conflict {
+        return Ok(false);
+    }
+
+    // Check LP session interval before mutating bounds so empty domains are detected directly.
+    if let Some(lp_bounds) = lp.column_bounds(col) {
+        let crosses = match side {
+            domain::Side::Lower => bound > lp_bounds.upper(),
+            domain::Side::Upper => bound < lp_bounds.lower(),
+        };
+        if crosses {
+            return Ok(false);
+        }
+    }
+
+    match lp
+        .tighten_column(col, side, bound)
+        .map_err(branch::BranchError::Session)?
+    {
+        bound::Tightened::Applied | bound::Tightened::Unchanged => Ok(true),
+        bound::Tightened::Empty => Err(branch::BranchError::Invariant(invariant::Error::new(
+            &"branch::probe::run_arm_inner::lp_box_desync",
+        ))),
+    }
+}
+
+/// Solves the arm's relaxation in small pivot chunks, rechecking its work limits between them.
+fn solve_arm(
+    lp: &mut session::LpSession,
+    probe_req: &ProbeRequest<'_>,
+    clock: &mut clock::DetClock,
+) -> Result<session::LpOutcome, branch::BranchError> {
+    let probe_policy = probe_req.probe_policy;
+    let cancel = probe_req.cancel;
+    let lp_pol = lp.policy();
+    let arm_start_sub = clock.spent_sub_ticks();
+    let mut pivots_rem = probe_policy
+        .base_pivots
+        .get()
+        .min(probe_policy.max_pivots.get())
+        .max(1);
+    loop {
+        let step_count = pivots_rem.clamp(1, PROBE_WORK_CHECK_PIVOTS);
+        let step_pivots = policy::PositiveCount::const_new(step_count);
+        let req = session::LpRequest::from_policy(&lp_pol)
+            .with_bound_mode(probe_policy.bound_mode)
+            .with_cutoff(probe_req.cutoff)
+            .with_capture_primal(policy::Switch::Off)
+            .with_budget(step_pivots, lp_pol.node_work_cap);
+        let step_res = lp
+            .solve(req, cancel, clock)
+            .map_err(branch::BranchError::Session)?;
+        pivots_rem = pivots_rem.saturating_sub(step_count);
+        let arm_spent = clock.spent_sub_ticks().saturating_sub(arm_start_sub);
+        let within_arm_cap = probe_req
+            .arm_work_cap_sub_ticks
+            .is_none_or(|cap| arm_spent < cap);
+        let continue_chunking = step_res.is_budget_pause()
+            && pivots_rem > 0
+            && within_arm_cap
+            && !clock.is_frame_expired()
+            && !clock::CancelToken::any_cancelled(cancel);
+        if !continue_chunking {
+            return Ok(step_res);
+        }
+    }
 }
 
 fn arm_gain(

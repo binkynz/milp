@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use milp_core::{check, clock, invariant, problem, proof, space};
 use milp_exact::{number, rational};
-use milp_model::lp_bridge::{basis, completion, session};
+use milp_model::kernel::model;
+use milp_model::lp_bridge::{basis, completion, completion_working, session};
 use milp_model::policy;
 use milp_simplex::solve as simplex_solve;
 
@@ -94,12 +95,109 @@ pub(super) fn run_in_stop_frame_checked<T>(
     }
 }
 
+/// Certifies the optimal vertex of `lp` over `kernel_model` exactly, within the work left.
+pub(super) fn certify_vertex(
+    dispatch: &super::Dispatch<'_>,
+    lp: &session::LpSession,
+    kernel_model: &model::Model,
+    work_clock: &mut clock::DetClock,
+    global_clock: &mut clock::GlobalClock,
+) -> completion::CompletionStatus {
+    let cert_work = dispatch.allowance.left(global_clock);
+    run_in_stop_frame(
+        dispatch.mip_policy,
+        global_clock,
+        work_clock,
+        |active_clk| {
+            completion_working::certify_lp_vertex_within(
+                lp,
+                kernel_model,
+                cert_work,
+                dispatch.cancel,
+                active_clk,
+            )
+        },
+    )
+}
+
+/// Checks `point` exactly against the level of `ctx`.
+pub(super) fn evaluate_point(
+    dispatch: &super::Dispatch<'_>,
+    ctx: &state::LevelContext,
+    point: candidate::CandidatePoint,
+    work_clock: &mut clock::DetClock,
+    global_clock: &mut clock::GlobalClock,
+) -> candidate::CandidateCheckResult {
+    let eval_req = candidate::EvalRequest {
+        ctx,
+        lp_policy: &dispatch.mip_policy.lp_bridge,
+        incumbent_bound: None,
+        incumbent_rank: None,
+        incumbent_exact_rank: None,
+        held_limits: &[],
+        cutoff_rule: candidate::CutoffRule::AtMost,
+        source: space::lazy::Source::Node,
+    };
+    run_in_stop_frame(
+        dispatch.mip_policy,
+        global_clock,
+        work_clock,
+        |active_clk| {
+            candidate::CandidateEvaluator::evaluate(eval_req, point, dispatch.cancel, active_clk)
+        },
+    )
+}
+
+/// Returns whether the exact optimal vertex of `lp`, which relaxes `problem` at the level in
+/// `level_slot`, is a feasible point the dispatched problem's `ray` improves from. The inner error
+/// is the stop that cut the check short.
+pub(super) fn vertex_supports_ray(
+    dispatch: &super::Dispatch<'_>,
+    (lp, problem, level_slot): (&session::LpSession, &Arc<problem::Problem>, usize),
+    ray: &proof::Ray,
+    work_clock: &mut clock::DetClock,
+    global_clock: &mut clock::GlobalClock,
+) -> Result<Result<bool, clock::StopReason>, search::SearchError> {
+    let bundle = state::ProblemBundle::unreduced(Arc::clone(problem))?;
+    let cert_status = certify_vertex(dispatch, lp, &bundle.kernel_model, work_clock, global_clock);
+    if let Some(reason) = dispatch.stop_reason(global_clock) {
+        return Ok(Err(reason));
+    }
+    let completion::CompletionStatus::OptimalExact { values } = cert_status else {
+        return Ok(Ok(false));
+    };
+    let ctx = state::LevelContext::new(bundle, level_slot, None)?;
+    let point = candidate::CandidatePoint::ReducedRational(values);
+    let check_res = evaluate_point(dispatch, &ctx, point, work_clock, global_clock);
+    if let Some(reason) = dispatch.stop_reason(global_clock) {
+        return Ok(Err(reason));
+    }
+    let Some(ref inc) = check_res.incumbent else {
+        return Ok(Ok(false));
+    };
+    let families = dispatch.problem.families().listed();
+    let holds = ray
+        .check_at_rationals_with_held_levels(
+            dispatch.problem,
+            &inc.candidate.rational_values,
+            proof::RayCheck {
+                level: dispatch.active_level,
+                effects: &[],
+                families: &families,
+                held_levels: dispatch.held_levels,
+            },
+        )
+        .is_ok();
+
+    Ok(Ok(holds))
+}
+
 /// Attempts to detect and certify primal unboundedness for an optimal unboxed LP with no safe
 /// dual bound, keeping all stop deadlines in stop-only frames so planning stays independent of
 /// outer work limits. Returns `Ok(None)` when no unbounded ray is found.
 pub(super) fn try_settle_unbounded_ray(
     dispatch: &super::Dispatch<'_>,
-    lp: &mut session::LpSession,
+    lp: &session::LpSession,
     saved_basis: &Option<basis::BasisState>,
     work_clock: &mut clock::DetClock,
     global_clock: &mut clock::GlobalClock,
@@ -111,7 +209,6 @@ pub(super) fn try_settle_unbounded_ray(
         lowered,
         mip_policy,
         cancel,
-        allowance,
         ..
     } = *dispatch;
     let ray_hit = match run_in_stop_frame_checked(
@@ -133,111 +230,32 @@ pub(super) fn try_settle_unbounded_ray(
     ) {
         Ok(res) => res?,
         Err(reason) => {
-            return Ok(Some(stopped_result(
-                active_level,
-                reason,
-                None,
-                saved_basis.clone(),
-                global_clock.level_sub_ticks(),
-            )));
+            let basis = saved_basis.clone();
+            return Ok(Some(dispatch.stopped(reason, None, basis, global_clock)));
         }
     };
     let Some((found_ray, ray_vc)) = ray_hit else {
         return Ok(None);
     };
-    let mut current_feasible = false;
     if lp.last_vertex_confirmation() == simplex_solve::solution::VertexConfirmation::Confirmed
         && ray_vc == simplex_solve::solution::VertexConfirmation::Confirmed
     {
-        let bundle = state::ProblemBundle::unreduced(Arc::clone(problem))?;
-        let cert_work = allowance.left(global_clock);
-        let cert_status = match run_in_stop_frame_checked(
-            mip_policy,
-            global_clock,
-            work_clock,
-            cancel,
-            |active_clk| {
-                milp_model::lp_bridge::completion_working::certify_lp_vertex_within(
-                    lp,
-                    &bundle.kernel_model,
-                    cert_work,
-                    cancel,
-                    active_clk,
-                )
-            },
-        ) {
-            Ok(status) => status,
-            Err(reason) => {
-                return Ok(Some(stopped_result(
-                    active_level,
-                    reason,
-                    None,
+        let vertex = (lp, problem, active_level.slot());
+        match vertex_supports_ray(dispatch, vertex, &found_ray, work_clock, global_clock)? {
+            Ok(true) => {
+                return Ok(Some(dispatch.closed(
+                    search::SolveStatus::Unbounded,
+                    Some(found_ray),
                     saved_basis.clone(),
-                    global_clock.level_sub_ticks(),
+                    global_clock,
                 )));
             }
-        };
-        if let completion::CompletionStatus::OptimalExact { values } = cert_status {
-            let ctx = state::LevelContext::new(bundle, active_level.slot(), None)?;
-            let eval_req = candidate::EvalRequest {
-                ctx: &ctx,
-                lp_policy: &mip_policy.lp_bridge,
-                incumbent_bound: None,
-                incumbent_rank: None,
-                incumbent_exact_rank: None,
-                held_limits: &[],
-                cutoff_rule: candidate::CutoffRule::AtMost,
-                source: space::lazy::Source::Node,
-            };
-            let check_res = match run_in_stop_frame_checked(
-                mip_policy,
-                global_clock,
-                work_clock,
-                cancel,
-                |active_clk| {
-                    candidate::CandidateEvaluator::evaluate(
-                        eval_req,
-                        candidate::CandidatePoint::ReducedRational(values),
-                        cancel,
-                        active_clk,
-                    )
-                },
-            ) {
-                Ok(res) => res,
-                Err(reason) => {
-                    return Ok(Some(stopped_result(
-                        active_level,
-                        reason,
-                        None,
-                        saved_basis.clone(),
-                        global_clock.level_sub_ticks(),
-                    )));
-                }
-            };
-            if let Some(ref inc) = check_res.incumbent {
-                let families = problem.families().listed();
-                current_feasible = found_ray
-                    .check_at_rationals_with_held_levels(
-                        problem,
-                        &inc.candidate.rational_values,
-                        proof::RayCheck {
-                            level: active_level,
-                            effects: &[],
-                            families: &families,
-                            held_levels,
-                        },
-                    )
-                    .is_ok();
+            Ok(false) => {}
+            Err(reason) => {
+                let basis = saved_basis.clone();
+                return Ok(Some(dispatch.stopped(reason, None, basis, global_clock)));
             }
         }
-    }
-    if current_feasible {
-        return Ok(Some(feasibility::unbounded_pure_lp_result(
-            active_level,
-            found_ray,
-            saved_basis.clone(),
-            global_clock.level_sub_ticks(),
-        )));
     }
     feasibility::prove_primal_feasibility(
         dispatch,
@@ -275,23 +293,14 @@ pub(super) fn stopped_result(
     basis_state: Option<basis::BasisState>,
     work_spent_sub_ticks: u64,
 ) -> super::PureLpResult {
-    super::PureLpResult {
-        outcome: search::LevelOutcome {
-            level: active_level,
-            status: search::SolveStatus::UnsettledStopped { reason },
-            best_dual_bound: dual,
-            best_incumbent: None,
-            hold_state: search::HoldState::None,
-            nodes_explored: 1,
-            work_spent_sub_ticks,
-            incumbent_trail: search::IncumbentTrail::default(),
-        },
-        incumbent: None,
-        ray: None,
-        optimality: None,
-        basis: basis_state,
-        reduced_costs: None,
-    }
+    let mut result = super::PureLpResult::without_incumbent(
+        active_level,
+        search::SolveStatus::UnsettledStopped { reason },
+        basis_state,
+        work_spent_sub_ticks,
+    );
+    result.outcome.best_dual_bound = dual;
+    result
 }
 
 pub(super) fn exact_bound_to_rational(

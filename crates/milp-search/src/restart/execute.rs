@@ -64,31 +64,9 @@ pub(super) fn execute_restart(
     global_clock: &mut clock::GlobalClock,
     global_metrics: &mut metrics::Metrics,
 ) -> Result<ExecuteRestartOutcome, search::SearchError> {
-    let cur_fixings = coord
-        .fixings
-        .table
-        .shared()
-        .active_slice(ctx.objective.active_level, None);
-    let mut all_orig_fixings = coord.fixings.orig_fixings.clone();
-    let mut mapped_any = false;
-    for fix in &cur_fixings {
-        if let Some(orig_col) = ctx
-            .problems
-            .postsolve
-            .unmerged_original_column(fix.column.into())
-        {
-            all_orig_fixings.push(reduced_costs::GlobalFixing::new(
-                orig_col.id(),
-                fix.side,
-                fix.value,
-                fix.validity,
-            ));
-            mapped_any = true;
-        }
-    }
-    if !mapped_any {
+    let Some(all_orig_fixings) = map_fixings_to_original(coord, ctx) else {
         return Ok(ExecuteRestartOutcome::Skipped);
-    }
+    };
 
     let tightened_prob = match tighten_original_with_fixings(
         &ctx.problems.original_problem,
@@ -126,58 +104,69 @@ pub(super) fn execute_restart(
     global_metrics.record_phase(metrics::Phase::Presolve, spent_pre);
 
     let linear_presolve = state::LinearPresolve::of(&presolve_out);
-    match presolve_out {
-        presolve_record::Outcome::Infeasible { .. } => Ok(ExecuteRestartOutcome::Infeasible),
+    let (reduced_prob, postsolve, structure) = match presolve_out {
+        presolve_record::Outcome::Infeasible { .. } => {
+            return Ok(ExecuteRestartOutcome::Infeasible);
+        }
         presolve_record::Outcome::Reduced(reduced) => {
-            let next_ctx = root_restart::build_level_ctx(
-                Arc::new(reduced.problem),
-                Arc::clone(&ctx.problems.original_problem),
-                reduced.postsolve,
-                reduced.structure,
-                ctx.objective.active_slot,
-            )?
-            .with_linear_presolve(linear_presolve);
-            record_restart_bookkeeping(coord, global_metrics)?;
-            Ok(ExecuteRestartOutcome::Restarted {
-                ctx: Arc::new(next_ctx),
-                orig_fixings: all_orig_fixings,
-            })
+            (reduced.problem, reduced.postsolve, reduced.structure)
         }
         presolve_record::Outcome::Stopped(stopped) => {
-            let next_ctx = root_restart::build_level_ctx(
-                Arc::new(stopped.partial.problem),
-                Arc::clone(&ctx.problems.original_problem),
-                stopped.partial.postsolve,
-                stopped.partial.structure,
-                ctx.objective.active_slot,
-            )?
-            .with_linear_presolve(linear_presolve);
-            record_restart_bookkeeping(coord, global_metrics)?;
-            Ok(ExecuteRestartOutcome::Restarted {
-                ctx: Arc::new(next_ctx),
-                orig_fixings: all_orig_fixings,
-            })
+            let partial = stopped.partial;
+            (partial.problem, partial.postsolve, partial.structure)
         }
         presolve_record::Outcome::Unchanged {
-            postsolve: ps,
-            structure: st,
+            postsolve,
+            structure,
             ..
-        } => {
-            let next_ctx = root_restart::build_level_ctx(
-                Arc::new(*tightened_prob),
-                Arc::clone(&ctx.problems.original_problem),
-                *ps,
-                *st,
-                ctx.objective.active_slot,
-            )?
-            .with_linear_presolve(linear_presolve);
-            record_restart_bookkeeping(coord, global_metrics)?;
-            Ok(ExecuteRestartOutcome::Restarted {
-                ctx: Arc::new(next_ctx),
-                orig_fixings: all_orig_fixings,
-            })
+        } => (*tightened_prob, *postsolve, *structure),
+    };
+    let next_ctx = root_restart::build_level_ctx(
+        Arc::new(reduced_prob),
+        Arc::clone(&ctx.problems.original_problem),
+        postsolve,
+        structure,
+        ctx.objective.active_slot,
+    )?
+    .with_linear_presolve(linear_presolve);
+    record_restart_bookkeeping(coord, global_metrics)?;
+
+    Ok(ExecuteRestartOutcome::Restarted {
+        ctx: Arc::new(next_ctx),
+        orig_fixings: all_orig_fixings,
+    })
+}
+
+/// Restates the committed fixings on original columns after those of earlier restarts, or `None`
+/// when no committed fixing maps to an original column.
+fn map_fixings_to_original(
+    coord: &commit::CoordinatorState,
+    ctx: &state::LevelContext,
+) -> Option<Vec<reduced_costs::GlobalFixing>> {
+    let cur_fixings = coord
+        .fixings
+        .table
+        .shared()
+        .active_slice(ctx.objective.active_level, None);
+    let mut all_orig_fixings = coord.fixings.orig_fixings.clone();
+    let mut mapped_any = false;
+    for fix in &cur_fixings {
+        if let Some(orig_col) = ctx
+            .problems
+            .postsolve
+            .unmerged_original_column(fix.column.into())
+        {
+            all_orig_fixings.push(reduced_costs::GlobalFixing::new(
+                orig_col.id(),
+                fix.side,
+                fix.value,
+                fix.validity,
+            ));
+            mapped_any = true;
         }
     }
+
+    mapped_any.then_some(all_orig_fixings)
 }
 
 pub(super) fn record_restart_bookkeeping(

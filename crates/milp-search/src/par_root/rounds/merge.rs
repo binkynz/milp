@@ -18,6 +18,9 @@ pub(super) struct CutLoopCarry {
     pub(super) lp: Option<Box<session::LpSession>>,
 }
 
+/// Settled auxiliary LP of a round, with its reduced costs.
+pub(super) type AuxResult = (basis::AuxSettlement, Option<verify::RawReducedCostBundle>);
+
 /// Merges the workers of one round as if they had run one after the other, so every point and
 /// bound ahead of a stopped worker keeps the time stamp it has under a larger work limit.
 pub(super) struct RoundMerge<'a, 'r, 't> {
@@ -26,7 +29,7 @@ pub(super) struct RoundMerge<'a, 'r, 't> {
     pub(super) acc: &'a mut par_root::ParRootState,
     pub(super) cut_loop: &'a mut CutLoopCarry,
     pub(super) cut_loop_settled: bool,
-    pub(super) aux: Option<(basis::AuxSettlement, Option<verify::RawReducedCostBundle>)>,
+    pub(super) aux: Option<AuxResult>,
     pub(super) infeasible: bool,
 }
 

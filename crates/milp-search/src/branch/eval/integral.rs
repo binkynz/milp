@@ -1,7 +1,9 @@
 //! Integral relaxation node verification, fast-path exactness certification,
 //! cutoff closure checking, and fallback integer branching.
 
-use milp_core::problem::column;
+use std::ops::ControlFlow;
+
+use milp_core::problem::{column, constraint};
 use milp_core::space::{self, lazy};
 use milp_core::{clock, row_origin};
 use milp_cuts::pool;
@@ -177,160 +179,60 @@ pub fn evaluate_integral_node(
     node_allocator: &mut store::NodeAllocator,
     clock: &mut clock::DetClock,
 ) -> Result<IntegralNodeDisposition, branch::BranchError> {
-    let mut scratch = IntegralScratch::default();
     evaluate_integral_node_with_scratch(
         req,
         primals,
-        trail,
-        lp,
-        cut_pool,
-        node_allocator,
-        &mut scratch,
-        clock,
+        IntegralNodeRuntime {
+            trail,
+            lp,
+            cut_pool,
+            node_allocator,
+            scratch: &mut IntegralScratch::default(),
+            clock,
+        },
     )
 }
 
-/// Same as [`evaluate_integral_node`], reusing caller-owned `scratch` buffers.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "reusable scratch buffer mirrors the worker state without bundling unrelated lifetimes"
-)]
+/// Mutable worker state borrowed while one integral node is verified.
+pub(crate) struct IntegralNodeRuntime<'a> {
+    pub(crate) trail: &'a trail::BranchTrail,
+    pub(crate) lp: &'a mut session::LpSession,
+    pub(crate) cut_pool: Option<&'a mut pool::CutPool>,
+    pub(crate) node_allocator: &'a mut store::NodeAllocator,
+    pub(crate) scratch: &'a mut IntegralScratch,
+    pub(crate) clock: &'a mut clock::DetClock,
+}
+
+/// Candidate point to verify, or the disposition that settled the node without one.
+type PointStep = ControlFlow<IntegralNodeDisposition, candidate::CandidatePoint>;
+
+/// Same as [`evaluate_integral_node`], reusing the scratch buffers owned by the caller.
 pub(crate) fn evaluate_integral_node_with_scratch(
     req: IntegralNodeRequest<'_>,
     primals: &[f64],
-    trail: &trail::BranchTrail,
-    lp: &mut session::LpSession,
-    cut_pool: Option<&mut pool::CutPool>,
-    node_allocator: &mut store::NodeAllocator,
-    scratch: &mut IntegralScratch,
-    clock: &mut clock::DetClock,
+    mut rt: IntegralNodeRuntime<'_>,
 ) -> Result<IntegralNodeDisposition, branch::BranchError> {
-    let prob = &req.ctx.problems.problem;
     if eval::is_node_bound_dominated(
-        prob,
+        &req.ctx.problems.problem,
         req.ctx.objective.position,
         req.node_lower,
         req.incumbent_bound,
         req.incumbent_rank,
     ) {
-        let closure_proof =
-            lp_candidate::confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock)?;
-        return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
+        return rt.close_by_cutoff(&req);
     }
 
-    scratch.int_vals.clear();
-    scratch.int_vals.reserve(prob.columns().len());
-    let mut all_int_fixed = true;
-    for (col_id, col_def) in prob.columns().iter() {
-        if col_def.integrality() == column::Integrality::Integer {
-            let val = match primals.get(col_id.slot()).copied() {
-                Some(raw) => match rounded_f64_to_i64(raw) {
-                    Some(rounded) => rounded,
-                    None => {
-                        clock.record_scan(scratch.int_vals.len().max(1));
-                        return Ok(IntegralNodeDisposition::Rejected);
-                    }
-                },
-                None => 0,
-            };
-            all_int_fixed &= trail.box_of(col_id).is_some_and(|cbox| {
-                cbox.lower.finite() == Some(val) && cbox.upper.finite() == Some(val)
-            });
-            scratch.int_vals.push(val);
-        } else {
-            scratch.int_vals.push(0);
-        }
-    }
-    clock.record_scan(scratch.int_vals.len().max(1));
-    let km = &req.ctx.problems.kernel_model;
-
-    let point = if km.num_continuous_cols() > 0 {
-        if let Some(partial_lb) = lp_candidate::partial_integer_objective_lower_bound(
-            km,
-            req.ctx.objective.active_slot,
-            &scratch.int_vals,
-            trail,
-            clock,
-        ) && lp_candidate::is_exact_obj_dominated(prob, &req, &partial_lb)
-        {
-            if all_int_fixed {
-                let closure_proof = lp_candidate::confirm_leaf_closure(
-                    &req,
-                    req.incumbent_bound,
-                    trail,
-                    lp,
-                    clock,
-                )?;
-                return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
-            }
-            return Ok(IntegralNodeDisposition::Rejected);
-        }
-        match lp_candidate::node_lp_candidate(
-            &req,
-            &scratch.int_vals,
-            &mut scratch.fixed,
-            lp,
-            clock,
-        )? {
-            lp_candidate::NodeLpCandidate::Exact(values) => {
-                candidate::CandidatePoint::ReducedRational(values)
-            }
-            lp_candidate::NodeLpCandidate::CutoffDominated => {
-                if all_int_fixed {
-                    let closure_proof = lp_candidate::confirm_leaf_closure(
-                        &req,
-                        req.incumbent_bound,
-                        trail,
-                        lp,
-                        clock,
-                    )?;
-                    return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
-                }
-                return Ok(IntegralNodeDisposition::Rejected);
-            }
-            lp_candidate::NodeLpCandidate::Settled(disposition) => return Ok(*disposition),
-        }
+    let Some(all_int_fixed) = rt.round_integer_columns(&req, primals) else {
+        return Ok(IntegralNodeDisposition::Rejected);
+    };
+    let point_step = if req.ctx.problems.kernel_model.num_continuous_cols() > 0 {
+        rt.mixed_integer_point(&req, all_int_fixed)?
     } else {
-        scratch.vals_i128.clear();
-        scratch
-            .vals_i128
-            .extend(scratch.int_vals.iter().map(|&v| i128::from(v)));
-        let (verdict, touched) = km.check_candidate_counted(&scratch.vals_i128);
-        clock.record(clock::CounterFamily::Scan, touched.max(1));
-        if verdict != model::CandidateVerdict::Satisfied {
-            return Ok(IntegralNodeDisposition::Rejected);
-        }
-        let terms = km.level_terms(req.ctx.objective.active_slot);
-        clock.record_scan(terms.len().max(1));
-        if req.held_limits.is_empty()
-            && req.ctx.problems.postsolve.is_identity()
-            && req
-                .ctx
-                .problems
-                .original_problem
-                .families()
-                .listed()
-                .is_empty()
-            && let Some(level_spec) = km.levels().get(req.ctx.objective.active_slot)
-            && let Some(dot) = model::Model::evaluate_terms_exact(terms, &scratch.vals_i128)
-            && let Some(obj_exact) = dot.checked_add(level_spec.offset)
-            && lp_candidate::is_exact_obj_dominated(prob, &req, &number::Rational::from(obj_exact))
-        {
-            if all_int_fixed {
-                let closure_proof = lp_candidate::confirm_leaf_closure(
-                    &req,
-                    req.incumbent_bound,
-                    trail,
-                    lp,
-                    clock,
-                )?;
-                return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
-            }
-            return Ok(IntegralNodeDisposition::Rejected);
-        }
-        candidate::CandidatePoint::ReducedIntegral(space::Point::new(std::mem::take(
-            &mut scratch.int_vals,
-        )))
+        rt.pure_integer_point(&req, all_int_fixed)?
+    };
+    let point = match point_step {
+        ControlFlow::Continue(point) => point,
+        ControlFlow::Break(disposition) => return Ok(disposition),
     };
 
     let eval_res = candidate::CandidateEvaluator::try_evaluate(
@@ -346,53 +248,239 @@ pub(crate) fn evaluate_integral_node_with_scratch(
         },
         point,
         req.cancel,
-        clock,
+        rt.clock,
     )?;
 
     if let Some(inc) = eval_res.incumbent {
+        return rt.accept_incumbent(&req, inc);
+    }
+    if !eval_res.lazy_rows.is_empty()
+        && let Some(disposition) = rt.apply_lazy_rows(&req, &eval_res.lazy_rows)?
+    {
+        return Ok(disposition);
+    }
+
+    match eval_res.rejection {
+        Some(candidate::RejectionReason::Cutoff) => rt.reject_by_cutoff(&req, all_int_fixed),
+        Some(candidate::RejectionReason::Cancelled) => Ok(IntegralNodeDisposition::Paused {
+            cancelled: true,
+            resume_basis: None,
+        }),
+        Some(candidate::RejectionReason::Invariant(err)) => Err(err.into()),
+        _ => Ok(IntegralNodeDisposition::Rejected),
+    }
+}
+
+impl IntegralNodeRuntime<'_> {
+    /// Closes the node by cutoff, recording whether a dual proof backs it.
+    fn close_by_cutoff(
+        &mut self,
+        req: &IntegralNodeRequest<'_>,
+    ) -> Result<IntegralNodeDisposition, branch::BranchError> {
         let closure_proof = lp_candidate::confirm_leaf_closure(
-            &req,
-            Some(&inc.candidate.active_value),
-            trail,
-            lp,
-            clock,
+            req,
+            req.incumbent_bound,
+            self.trail,
+            self.lp,
+            self.clock,
         )?;
-        let parent_basis = lp.capture_basis(basis::CaptureWeights::Include);
+
+        Ok(IntegralNodeDisposition::CutoffRejected { closure_proof })
+    }
+
+    /// Handles a point past the cutoff: the node closes only when that point is its whole box.
+    fn reject_by_cutoff(
+        &mut self,
+        req: &IntegralNodeRequest<'_>,
+        all_int_fixed: bool,
+    ) -> Result<IntegralNodeDisposition, branch::BranchError> {
+        if all_int_fixed {
+            return self.close_by_cutoff(req);
+        }
+
+        Ok(IntegralNodeDisposition::Rejected)
+    }
+
+    /// Rounds the integer columns of `primals` into `scratch.int_vals` (`0` for continuous ones).
+    ///
+    /// Returns whether the node box fixes every integer column to its rounded value, or `None`
+    /// when a value has no `i64` rounding.
+    fn round_integer_columns(
+        &mut self,
+        req: &IntegralNodeRequest<'_>,
+        primals: &[f64],
+    ) -> Option<bool> {
+        let columns = req.ctx.problems.problem.columns();
+        let int_vals = &mut self.scratch.int_vals;
+        int_vals.clear();
+        int_vals.reserve(columns.len());
+        let mut all_int_fixed = true;
+        for (col_id, col_def) in columns.iter() {
+            if col_def.integrality() != column::Integrality::Integer {
+                int_vals.push(0);
+                continue;
+            }
+            let val = match primals.get(col_id.slot()).copied() {
+                Some(raw) => match rounded_f64_to_i64(raw) {
+                    Some(rounded) => rounded,
+                    None => {
+                        self.clock.record_scan(int_vals.len().max(1));
+                        return None;
+                    }
+                },
+                None => 0,
+            };
+            all_int_fixed &= self.trail.box_of(col_id).is_some_and(|cbox| {
+                cbox.lower.finite() == Some(val) && cbox.upper.finite() == Some(val)
+            });
+            int_vals.push(val);
+        }
+        self.clock.record_scan(int_vals.len().max(1));
+
+        Some(all_int_fixed)
+    }
+
+    /// Completes the rounded integer columns into an exact mixed-integer point through the node LP.
+    fn mixed_integer_point(
+        &mut self,
+        req: &IntegralNodeRequest<'_>,
+        all_int_fixed: bool,
+    ) -> Result<PointStep, branch::BranchError> {
+        if let Some(partial_lb) = lp_candidate::partial_integer_objective_lower_bound(
+            &req.ctx.problems.kernel_model,
+            req.ctx.objective.active_slot,
+            &self.scratch.int_vals,
+            self.trail,
+            self.clock,
+        ) && lp_candidate::is_exact_obj_dominated(&req.ctx.problems.problem, req, &partial_lb)
+        {
+            return self
+                .reject_by_cutoff(req, all_int_fixed)
+                .map(ControlFlow::Break);
+        }
+
+        match lp_candidate::node_lp_candidate(
+            req,
+            &self.scratch.int_vals,
+            &mut self.scratch.fixed,
+            self.lp,
+            self.clock,
+        )? {
+            lp_candidate::NodeLpCandidate::Exact(values) => Ok(ControlFlow::Continue(
+                candidate::CandidatePoint::ReducedRational(values),
+            )),
+            lp_candidate::NodeLpCandidate::CutoffDominated => self
+                .reject_by_cutoff(req, all_int_fixed)
+                .map(ControlFlow::Break),
+            lp_candidate::NodeLpCandidate::Settled(disposition) => {
+                Ok(ControlFlow::Break(*disposition))
+            }
+        }
+    }
+
+    /// Checks the rounded point of a pure-integer model against the kernel rows and the cutoff.
+    fn pure_integer_point(
+        &mut self,
+        req: &IntegralNodeRequest<'_>,
+        all_int_fixed: bool,
+    ) -> Result<PointStep, branch::BranchError> {
+        let km = &req.ctx.problems.kernel_model;
+        let vals = &mut self.scratch.vals_i128;
+        vals.clear();
+        vals.extend(self.scratch.int_vals.iter().map(|&v| i128::from(v)));
+        let (verdict, touched) = km.check_candidate_counted(vals);
+        self.clock
+            .record(clock::CounterFamily::Scan, touched.max(1));
+        if verdict != model::CandidateVerdict::Satisfied {
+            return Ok(ControlFlow::Break(IntegralNodeDisposition::Rejected));
+        }
+        let terms = km.level_terms(req.ctx.objective.active_slot);
+        self.clock.record_scan(terms.len().max(1));
+        if req.held_limits.is_empty()
+            && req.ctx.problems.postsolve.is_identity()
+            && req
+                .ctx
+                .problems
+                .original_problem
+                .families()
+                .listed()
+                .is_empty()
+            && let Some(level_spec) = km.levels().get(req.ctx.objective.active_slot)
+            && let Some(dot) = model::Model::evaluate_terms_exact(terms, vals)
+            && let Some(obj_exact) = dot.checked_add(level_spec.offset)
+            && lp_candidate::is_exact_obj_dominated(
+                &req.ctx.problems.problem,
+                req,
+                &number::Rational::from(obj_exact),
+            )
+        {
+            return self
+                .reject_by_cutoff(req, all_int_fixed)
+                .map(ControlFlow::Break);
+        }
+
+        Ok(ControlFlow::Continue(
+            candidate::CandidatePoint::ReducedIntegral(space::Point::new(std::mem::take(
+                &mut self.scratch.int_vals,
+            ))),
+        ))
+    }
+
+    /// Confirms the closure proof of a verified incumbent and spawns its tie-order children.
+    fn accept_incumbent(
+        &mut self,
+        req: &IntegralNodeRequest<'_>,
+        inc: state::IncumbentState,
+    ) -> Result<IntegralNodeDisposition, branch::BranchError> {
+        let closure_proof = lp_candidate::confirm_leaf_closure(
+            req,
+            Some(&inc.candidate.active_value),
+            self.trail,
+            self.lp,
+            self.clock,
+        )?;
+        let parent_basis = self.lp.capture_basis(basis::CaptureWeights::Include);
         let tie_children = spawn::tie_branch_children(
             spawn::TieBranchRequest {
                 prob: &req.ctx.problems.problem,
-                trail,
+                trail: self.trail,
                 parent_lower: req.node_lower,
                 position: req.ctx.objective.position,
                 incumbent_bound: req.incumbent_bound,
             },
             req.node,
             Some(&parent_basis),
-            node_allocator,
-            clock,
+            self.node_allocator,
+            self.clock,
         )
         .unwrap_or_default();
 
-        return Ok(IntegralNodeDisposition::Accepted {
+        Ok(IntegralNodeDisposition::Accepted {
             incumbent: Box::new(inc),
             children: tie_children,
             closure_proof,
-        });
+        })
     }
 
-    if !eval_res.lazy_rows.is_empty()
-        && let Some(pool) = cut_pool
-    {
+    /// Appends separated lazy rows to the LP and re-enqueues the node when any row took effect.
+    fn apply_lazy_rows(
+        &mut self,
+        req: &IntegralNodeRequest<'_>,
+        rows: &[(lazy::Id, constraint::LinearConstraint)],
+    ) -> Result<Option<IntegralNodeDisposition>, branch::BranchError> {
+        let Some(pool) = self.cut_pool.as_deref_mut() else {
+            return Ok(None);
+        };
         match candidate_lazy::apply_lazy_rows_to_lp(
-            &eval_res.lazy_rows,
+            rows,
             req.ctx,
             pool,
-            lp,
+            self.lp,
             req.node.tree.generation,
-            clock,
+            self.clock,
         )? {
             candidate_lazy::LazyCutApplyOutcome::ProvedInfeasible => {
-                return Ok(IntegralNodeDisposition::Infeasible);
+                Ok(Some(IntegralNodeDisposition::Infeasible))
             }
             candidate_lazy::LazyCutApplyOutcome::Applied {
                 applied_refs,
@@ -400,8 +488,8 @@ pub(crate) fn evaluate_integral_node_with_scratch(
                 appended_rows,
                 ..
             } if appended_rows > 0 => {
-                let child_id = node_allocator.next_id();
-                let child_basis = lp.capture_basis(basis::CaptureWeights::Include);
+                let child_id = self.node_allocator.next_id();
+                let child_basis = self.lp.capture_basis(basis::CaptureWeights::Include);
                 let child = store::StoredNode::lazy_child(
                     req.node,
                     child_id,
@@ -409,38 +497,15 @@ pub(crate) fn evaluate_integral_node_with_scratch(
                     req.objective_approx,
                     child_basis,
                 );
-                return Ok(IntegralNodeDisposition::LazyReenqueue {
+                Ok(Some(IntegralNodeDisposition::LazyReenqueue {
                     child: Box::new(child),
                     applied_cut_refs: applied_refs,
                     emitted_cuts: newly_minted_cuts,
-                });
+                }))
             }
             candidate_lazy::LazyCutApplyOutcome::Applied { .. }
-            | candidate_lazy::LazyCutApplyOutcome::Unrepresentable => {}
+            | candidate_lazy::LazyCutApplyOutcome::Unrepresentable => Ok(None),
         }
-    }
-
-    match eval_res.rejection {
-        Some(candidate::RejectionReason::Cutoff) => {
-            if all_int_fixed {
-                let closure_proof = lp_candidate::confirm_leaf_closure(
-                    &req,
-                    req.incumbent_bound,
-                    trail,
-                    lp,
-                    clock,
-                )?;
-                Ok(IntegralNodeDisposition::CutoffRejected { closure_proof })
-            } else {
-                Ok(IntegralNodeDisposition::Rejected)
-            }
-        }
-        Some(candidate::RejectionReason::Cancelled) => Ok(IntegralNodeDisposition::Paused {
-            cancelled: true,
-            resume_basis: None,
-        }),
-        Some(candidate::RejectionReason::Invariant(err)) => Err(err.into()),
-        _ => Ok(IntegralNodeDisposition::Rejected),
     }
 }
 

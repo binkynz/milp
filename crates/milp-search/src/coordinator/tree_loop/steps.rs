@@ -3,20 +3,21 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, invariant};
+use milp_core::{clock, invariant, util};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur as heur;
-use milp_model::kernel::{cert_policy, conflict, metrics};
+use milp_model::kernel::{cert_policy, conflict, metrics, regime};
 use milp_model::policy;
 use milp_simplex::session::snapshot;
 
-use super::super::{metrics_merge, records, root_helpers};
+use super::super::{merge_into_metrics, records, root_helpers};
+use crate::branch::store;
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
 use crate::{self as search, epoch, restart};
 
-pub(super) type PausedProgressSnapshot = Vec<(
+type PausedProgressSnapshot = Vec<(
     milp_core::space::node::NodeId,
     usize,
     Option<number::Rational>,
@@ -24,7 +25,84 @@ pub(super) type PausedProgressSnapshot = Vec<(
     Option<Arc<snapshot::Snapshot>>,
 )>;
 
-pub(super) fn snapshot_paused_progress(
+/// Tree progress at the start of an epoch, compared afterwards to detect one that did nothing.
+pub(super) struct EpochMark {
+    paused: Option<PausedProgressSnapshot>,
+    frontier_len: usize,
+    nodes: u64,
+    pivots: u64,
+    incumbent_rev: u64,
+    fixings_rev: u64,
+    pool_rev: u64,
+}
+
+impl EpochMark {
+    pub(super) fn of(
+        tree: &super::super::ResumableTreeState,
+        global_metrics: &metrics::Metrics,
+    ) -> Self {
+        Self {
+            paused: snapshot_paused_progress(tree.coord.tree.open.paused()),
+            frontier_len: tree.coord.tree.open.queued_len(),
+            nodes: global_metrics.nodes_processed(),
+            pivots: global_metrics.simplex_pivots(),
+            incumbent_rev: tree.coord.primal_dual.incumbent_rev,
+            fixings_rev: tree.coord.fixings.table.rev(),
+            pool_rev: tree.coord.tables.cuts.rev(),
+        }
+    }
+
+    /// Whether the epoch only retried paused tasks and moved none of them, so that the next one
+    /// would repeat it.
+    pub(super) fn is_unchanged(
+        &self,
+        tree: &super::super::ResumableTreeState,
+        global_metrics: &metrics::Metrics,
+    ) -> bool {
+        let Some(prev_paused) = &self.paused else {
+            return false;
+        };
+        tree.coord.tree.open.queued_len() == self.frontier_len
+            && global_metrics.simplex_pivots() == self.pivots
+            && global_metrics.nodes_processed()
+                <= self.nodes.saturating_add(util::sat_u64(prev_paused.len()))
+            && tree.coord.primal_dual.incumbent_rev == self.incumbent_rev
+            && tree.coord.fixings.table.rev() == self.fixings_rev
+            && tree.coord.tables.cuts.rev() == self.pool_rev
+            && paused_progress_unchanged(tree.coord.tree.open.paused(), prev_paused)
+    }
+}
+
+/// Points the frontier, the workers, and node selection at `search_regime`.
+pub(super) fn sync_regime(
+    tree: &mut super::super::ResumableTreeState,
+    search_regime: regime::SearchRegime,
+    nodes_processed: u64,
+) {
+    tree.coord.tree.open.sync_regime(search_regime);
+    tree.barrier_runner.sync_regime(search_regime);
+    tree.coord
+        .tree
+        .open
+        .sync_selection_context(store::SelectionContext {
+            incumbent_obj: tree
+                .coord
+                .primal_dual
+                .incumbent
+                .as_ref()
+                .map(|inc| inc.point.objective.to_f64_lossy()),
+            best_dual_bound: tree
+                .coord
+                .primal_dual
+                .best_dual_bound
+                .as_ref()
+                .map(number::Rational::to_f64_lossy),
+            nodes_processed,
+            dual_stall_epochs: tree.restart.monitor.dual_stall_epochs(),
+        });
+}
+
+fn snapshot_paused_progress(
     paused_tasks: &[epoch::PausedNodeRecord],
 ) -> Option<PausedProgressSnapshot> {
     (!paused_tasks.is_empty()).then(|| {
@@ -52,7 +130,7 @@ pub(super) fn snapshot_paused_progress(
 }
 
 /// Compares live `paused_tasks` against `prev` element-by-element without allocating a snapshot.
-pub(super) fn paused_progress_unchanged(
+fn paused_progress_unchanged(
     paused_tasks: &[epoch::PausedNodeRecord],
     prev: &PausedProgressSnapshot,
 ) -> bool {
@@ -248,7 +326,7 @@ pub(super) fn build_quantum_stop_result(
     let final_basis = tree.root.basis.clone();
     let root_postsolve = Some(Arc::clone(&tree.root.initial_postsolve));
     let nodes_explored = global_metrics.nodes_processed();
-    metrics_merge::merge_into_metrics(&mut tree.prior.metrics, &global_metrics);
+    merge_into_metrics(&mut tree.prior.metrics, &global_metrics);
     tree.prior.heur = heur_scheduler;
 
     super::super::ControlledSliceResult {

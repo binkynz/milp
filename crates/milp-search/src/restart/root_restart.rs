@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use milp_core::space::coord;
-use milp_core::{clock, invariant, problem, proof};
+use milp_core::{clock, exec, invariant, problem, proof};
 use milp_exact::number;
 use milp_model::kernel::{cert_policy, metrics, model, structure, trail as kernel_trail};
 use milp_model::lp_bridge::basis;
@@ -232,6 +232,76 @@ pub(crate) fn apply_root_restart(
     )
 }
 
+/// Root stage of a restarted formulation, fresh or resumed.
+struct StageLaunch {
+    resume: Option<Box<root::SuspendedRootStage>>,
+    cut_schedule: root::RootCutSchedule,
+    prior_root_lp_sub_ticks: u64,
+    symmetry_status: super::SymmetryDetectionStatus,
+    pre_restart_symmetry: super::PreRestartSymmetry,
+    warm_basis: Option<postsolve::ProblemBasis>,
+    carried_below: u64,
+}
+
+impl From<super::RestartRootResume> for StageLaunch {
+    fn from(resume: super::RestartRootResume) -> Self {
+        match resume {
+            super::RestartRootResume::Suspended {
+                pending,
+                cut_schedule,
+            } => Self {
+                resume: Some(pending.stage),
+                cut_schedule,
+                prior_root_lp_sub_ticks: pending.root_lp_sub_ticks,
+                symmetry_status: pending.symmetry_status,
+                pre_restart_symmetry: pending.pre_restart_symmetry,
+                warm_basis: pending.warm_basis,
+                carried_below: pending.carried_below,
+            },
+            super::RestartRootResume::Fresh {
+                cut_schedule,
+                symmetry_status,
+                pre_restart_symmetry,
+                warm_basis,
+                carried_below,
+            } => Self {
+                resume: None,
+                cut_schedule,
+                prior_root_lp_sub_ticks: 0,
+                symmetry_status,
+                pre_restart_symmetry,
+                warm_basis,
+                carried_below,
+            },
+        }
+    }
+}
+
+impl StageLaunch {
+    /// Outcome of a stage stopped for `reason`, keeping `suspended` when the schedule resumes it.
+    fn into_stopped(
+        self,
+        reason: clock::StopReason,
+        suspended: Option<Box<root::SuspendedRootStage>>,
+        root_lp_sub_ticks: u64,
+    ) -> RootRestartOutcome {
+        RootRestartOutcome::Stopped {
+            reason,
+            suspended: suspended
+                .filter(|_| self.cut_schedule == root::RootCutSchedule::RunInStage3Resumable)
+                .map(|stage| SuspendedRestartRoot {
+                    stage,
+                    root_lp_sub_ticks,
+                    symmetry_status: self.symmetry_status,
+                    pre_restart_symmetry: self.pre_restart_symmetry,
+                    warm_basis: self.warm_basis,
+                    carried_below: self.carried_below,
+                }),
+            symmetry_status: self.symmetry_status,
+        }
+    }
+}
+
 /// Runs, or resumes from a suspended stage in `resume`, the root stage of a restarted formulation
 /// and adopts its outcome: the frontier, worker slots, cut pool, incumbent and dual bound.
 pub(crate) fn run_restarted_root(
@@ -240,54 +310,18 @@ pub(crate) fn run_restarted_root(
     barrier_runner: &mut barrier::BarrierRunner,
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
-    hooks: coordinator::SearchAccounting<'_>,
+    mut hooks: coordinator::SearchAccounting<'_>,
     resume: super::RestartRootResume,
 ) -> Result<RootRestartOutcome, search::SearchError> {
-    let (
-        stage,
-        cut_schedule,
-        prior_root_lp_sub_ticks,
-        mut sym_status,
-        pre_restart_symmetry,
-        warm_basis,
-        carried_below,
-    ) = match resume {
-        super::RestartRootResume::Suspended {
-            pending,
-            cut_schedule,
-        } => (
-            Some(pending.stage),
-            cut_schedule,
-            pending.root_lp_sub_ticks,
-            pending.symmetry_status,
-            pending.pre_restart_symmetry,
-            pending.warm_basis,
-            pending.carried_below,
-        ),
-        super::RestartRootResume::Fresh {
-            cut_schedule,
-            symmetry_status,
-            pre_restart_symmetry,
-            warm_basis,
-            carried_below,
-        } => (
-            None,
-            cut_schedule,
-            0,
-            symmetry_status,
-            pre_restart_symmetry,
-            warm_basis,
-            carried_below,
-        ),
-    };
-    if sym_status == super::SymmetryDetectionStatus::Pending {
-        sym_status = detect_restarted_symmetry_if_due(
+    let mut launch = StageLaunch::from(resume);
+    if launch.symmetry_status == super::SymmetryDetectionStatus::Pending {
+        launch.symmetry_status = detect_restarted_symmetry_if_due(
             ctx_arc,
             mip_policy,
             cancel,
             hooks.global_clock,
             hooks.global_metrics,
-            pre_restart_symmetry,
+            launch.pre_restart_symmetry,
         )?;
     }
     let epoch_gen =
@@ -297,34 +331,131 @@ pub(crate) fn run_restarted_root(
     let mut root_metrics = metrics::Metrics::new();
     let clock_before = hooks.global_clock.cumulative_sub_ticks();
     let execution = barrier_runner.execution().clone();
+    let root_out = run_stage(
+        coord,
+        ctx_arc,
+        (mip_policy, &execution, cancel),
+        &mut hooks,
+        &mut launch,
+        &mut root_metrics,
+    )?;
+    let root_lp_sub_ticks = launch
+        .prior_root_lp_sub_ticks
+        .saturating_add(root_metrics.phase_sub_ticks(metrics::Phase::RootLp));
+    // Root-stage setup no phase window covers (lowering, propagation setup) is restart overhead.
+    let unattributed = hooks
+        .global_clock
+        .cumulative_sub_ticks()
+        .saturating_sub(clock_before)
+        .saturating_sub(root_metrics.total_phase_sub_ticks());
+    root_metrics.record_phase(metrics::Phase::RestartLexHandoff, unattributed);
+    coordinator::merge_into_metrics(hooks.global_metrics, &root_metrics);
+
+    let mut slots = RestartedSlots {
+        ctx: ctx_arc,
+        barrier_runner,
+        mip_policy,
+        epoch_gen,
+    };
+    let adopted = match root_out {
+        root::RootStageOutcome::Infeasible => {
+            // The formulation changed, so the tree still adopts the (empty) restarted root.
+            return Ok(match close_under_cutoff(coord, mip_policy) {
+                RootRestartOutcome::Closed => {
+                    slots.rebuild()?;
+                    restarted(None, None, launch.symmetry_status)
+                }
+                other => other,
+            });
+        }
+        root::RootStageOutcome::ReadyForTree(ready) => {
+            adopt_ready_root(coord, &mut slots, *ready, launch.symmetry_status)?
+        }
+        root::RootStageOutcome::Optimal {
+            incumbent,
+            dual_bound,
+            root_reduced_costs,
+        } => {
+            clear_frontier(coord, mip_policy);
+            slots.rebuild()?;
+            AdoptedRoot {
+                incumbents: vec![incumbent],
+                dual_bound: Some(dual_bound),
+                next: restarted(None, root_reduced_costs, launch.symmetry_status),
+            }
+        }
+        root::RootStageOutcome::Unbounded { ray, incumbent } => {
+            adopt_unbounded_root(coord, &mut slots, ray, incumbent)?
+        }
+        root::RootStageOutcome::Stopped {
+            reason,
+            best_dual_bound,
+            incumbent,
+            suspended,
+            ..
+        } => {
+            reset_bare_root(coord, best_dual_bound.clone(), mip_policy);
+            slots.rebuild()?;
+            AdoptedRoot {
+                incumbents: incumbent.into_iter().collect(),
+                dual_bound: best_dual_bound,
+                next: launch.into_stopped(reason, suspended, root_lp_sub_ticks),
+            }
+        }
+    };
+    adopt_bounds(
+        coord,
+        ctx_arc,
+        adopted.dual_bound,
+        adopted.incumbents,
+        hooks.global_metrics.nodes_processed(),
+    );
+
+    Ok(adopted.next)
+}
+
+/// Runs the root stage of `launch`, retiring carried cuts it left unused once the tree may start.
+fn run_stage(
+    coord: &mut commit::CoordinatorState,
+    ctx: &Arc<state::LevelContext>,
+    (mip_policy, execution, cancel): (
+        &policy::MipPolicy,
+        &exec::Execution,
+        Option<&clock::CancelToken>,
+    ),
+    hooks: &mut coordinator::SearchAccounting<'_>,
+    launch: &mut StageLaunch,
+    root_metrics: &mut metrics::Metrics,
+) -> Result<root::RootStageOutcome, search::SearchError> {
     let held_limits = coord.primal_dual.held_limits.clone();
     let held_level_ids = coord.primal_dual.held_level_ids.clone();
     let request = root::RootStageRequest {
-        ctx: ctx_arc,
+        ctx,
         mip_policy,
-        execution: &execution,
+        execution,
         carried_incumbent: coord.primal_dual.incumbent.clone(),
         exact_held: &held_limits,
         held_levels: proof::HeldLevels::Only(&held_level_ids),
         cancel,
         state: root::types::RootStageResume {
-            warm_basis: warm_basis.as_ref().map(warm::WarmBasis::Carried),
-            resume: stage,
-            prior_root_lp_sub_ticks,
+            warm_basis: launch.warm_basis.as_ref().map(warm::WarmBasis::Carried),
+            resume: launch.resume.take(),
+            prior_root_lp_sub_ticks: launch.prior_root_lp_sub_ticks,
             prior_lp_cost: hooks.global_metrics.lp_cost(),
         },
         schedule: root::types::RootStageSchedule {
-            cut_schedule,
+            cut_schedule: launch.cut_schedule,
             pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
         },
     };
-    let root_out = coord.tables.cuts.mutate(None, |cut_pool| {
+    let carried_below = launch.carried_below;
+    coord.tables.cuts.mutate(None, |cut_pool| {
         coord.fixings.table.mutate(None, |fixings| {
             let targets = root::RootStageTargets {
                 cut_pool: &mut *cut_pool,
                 fixings,
                 global_clock: hooks.global_clock,
-                global_metrics: &mut root_metrics,
+                global_metrics: root_metrics,
                 heur_scheduler: hooks.heur_scheduler,
                 heur_delta: hooks.heur_delta,
                 observer: hooks.observer,
@@ -339,138 +470,124 @@ pub(crate) fn run_restarted_root(
                 hooks.global_clock.absorb(&mut clk);
             }
 
-            Ok::<_, search::SearchError>(root_out)
+            Ok(root_out)
         })
+    })
+}
+
+/// Worker slots about to move onto the restarted formulation `ctx`.
+struct RestartedSlots<'a> {
+    ctx: &'a Arc<state::LevelContext>,
+    barrier_runner: &'a mut barrier::BarrierRunner,
+    mip_policy: &'a policy::MipPolicy,
+    epoch_gen: u32,
+}
+
+impl RestartedSlots<'_> {
+    /// Rebuilds every slot from the bare formulation.
+    fn rebuild(&mut self) -> Result<(), search::SearchError> {
+        self.barrier_runner
+            .rebuild_slots(self.ctx, self.mip_policy, self.epoch_gen)?;
+        self.barrier_runner
+            .sync_symmetry(self.ctx.symmetry.as_ref());
+        Ok(())
+    }
+
+    /// Reseeds every slot from the solved root in `seed`.
+    fn reseed(&mut self, seed: barrier::RootSeed) -> Result<(), search::SearchError> {
+        self.barrier_runner
+            .reseed_from_root(self.ctx, seed, self.mip_policy, self.epoch_gen)?;
+        self.barrier_runner
+            .sync_symmetry(self.ctx.symmetry.as_ref());
+        Ok(())
+    }
+}
+
+/// What a restarted root found, with the outcome the tree loop acts on.
+struct AdoptedRoot {
+    incumbents: Vec<search::IncumbentRecord>,
+    dual_bound: Option<number::Rational>,
+    next: RootRestartOutcome,
+}
+
+fn restarted(
+    root_basis: Option<basis::BasisState>,
+    root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
+    symmetry_status: super::SymmetryDetectionStatus,
+) -> RootRestartOutcome {
+    RootRestartOutcome::Restarted(Box::new(RestartedRoot {
+        root_basis,
+        root_reduced_costs,
+        symmetry_status,
+    }))
+}
+
+/// Continues the tree from the frontier and basis of a solved restarted root.
+fn adopt_ready_root(
+    coord: &mut commit::CoordinatorState,
+    slots: &mut RestartedSlots<'_>,
+    ready: root::RootReadyState,
+    symmetry_status: super::SymmetryDetectionStatus,
+) -> Result<AdoptedRoot, search::SearchError> {
+    let frontier = finalize::remap_restarted_frontier(
+        ready.frontier,
+        &mut coord.tree.node_allocator,
+        coord.restart.generation,
+        slots.mip_policy.branch.node_selection,
+    );
+    coord.tree.open.restart_with(frontier);
+    slots.reseed(barrier::RootSeed {
+        lowered: ready.model.lowered,
+        root_basis: ready.model.root_basis.clone(),
+        worker0_lp: ready.handoff.initial_worker0_lp,
+        completion: ready.completion,
+        zero_root_flags: ready.handoff.zero_root_flags,
     })?;
-    let root_lp_sub_ticks = prior_root_lp_sub_ticks
-        .saturating_add(root_metrics.phase_sub_ticks(metrics::Phase::RootLp));
-    // Root-stage setup no phase window covers (lowering, propagation setup) is restart overhead.
-    let unattributed = hooks
-        .global_clock
-        .cumulative_sub_ticks()
-        .saturating_sub(clock_before)
-        .saturating_sub(root_metrics.total_phase_sub_ticks());
-    root_metrics.record_phase(metrics::Phase::RestartLexHandoff, unattributed);
-    coordinator::metrics_merge::merge_into_metrics(hooks.global_metrics, &root_metrics);
+    coord.snapshots.last_primals = ready.model.root_primals.map(Arc::new);
+    let mut incumbents = ready.bounds.verified_incumbents;
+    incumbents.extend(ready.bounds.incumbent);
 
-    let (incumbents, root_dual, next) = match root_out {
-        root::RootStageOutcome::Infeasible => {
-            // The formulation changed, so the tree still adopts the (empty) restarted root.
-            return Ok(match close_under_cutoff(coord, mip_policy) {
-                RootRestartOutcome::Closed => {
-                    barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
-                    barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
-                    RootRestartOutcome::Restarted(Box::new(RestartedRoot {
-                        root_basis: None,
-                        root_reduced_costs: None,
-                        symmetry_status: sym_status,
-                    }))
-                }
-                other => other,
-            });
-        }
-        root::RootStageOutcome::Optimal {
-            incumbent,
-            dual_bound,
-            root_reduced_costs,
-        } => {
-            coord
-                .tree
-                .open
-                .restart_with(store::FrontierQueue::new(mip_policy.branch.node_selection));
-            barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
-            barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
-            (
-                vec![incumbent],
-                Some(dual_bound),
-                RootRestartOutcome::Restarted(Box::new(RestartedRoot {
-                    root_basis: None,
-                    root_reduced_costs,
-                    symmetry_status: sym_status,
-                })),
-            )
-        }
-        root::RootStageOutcome::Unbounded { ray, incumbent } => {
-            coord
-                .tree
-                .open
-                .restart_with(store::FrontierQueue::new(mip_policy.branch.node_selection));
-            coord.primal_dual.candidate_ray =
-                ray.or_else(|| coord.primal_dual.candidate_ray.take());
-            coord.primal_dual.best_dual_bound = None;
-            barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
-            barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
-            (
-                incumbent.into_iter().collect(),
-                None,
-                RootRestartOutcome::Unbounded {
-                    ray: coord.primal_dual.candidate_ray.clone(),
-                },
-            )
-        }
-        root::RootStageOutcome::Stopped {
-            reason,
-            best_dual_bound,
-            incumbent,
-            suspended,
-            ..
-        } => {
-            reset_bare_root(coord, best_dual_bound.clone(), mip_policy);
-            barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
-            barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
-            let next = RootRestartOutcome::Stopped {
-                reason,
-                suspended: suspended
-                    .filter(|_| cut_schedule == root::RootCutSchedule::RunInStage3Resumable)
-                    .map(|stage| SuspendedRestartRoot {
-                        stage,
-                        root_lp_sub_ticks,
-                        symmetry_status: sym_status,
-                        pre_restart_symmetry,
-                        warm_basis,
-                        carried_below,
-                    }),
-                symmetry_status: sym_status,
-            };
-            (incumbent.into_iter().collect(), best_dual_bound, next)
-        }
-        root::RootStageOutcome::ReadyForTree(ready) => {
-            let ready = *ready;
-            let frontier = finalize::remap_restarted_frontier(
-                ready.frontier,
-                &mut coord.tree.node_allocator,
-                coord.restart.generation,
-                mip_policy.branch.node_selection,
-            );
-            coord.tree.open.restart_with(frontier);
-            barrier_runner.reseed_from_root(
-                ctx_arc,
-                barrier::RootSeed {
-                    lowered: ready.model.lowered,
-                    root_basis: ready.model.root_basis.clone(),
-                    worker0_lp: ready.handoff.initial_worker0_lp,
-                    completion: ready.completion,
-                    zero_root_flags: ready.handoff.zero_root_flags,
-                },
-                mip_policy,
-                epoch_gen,
-            )?;
-            barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
-            coord.snapshots.last_primals = ready.model.root_primals.map(Arc::new);
-            let mut incumbents = ready.bounds.verified_incumbents;
-            incumbents.extend(ready.bounds.incumbent);
-            (
-                incumbents,
-                ready.bounds.best_dual_bound,
-                RootRestartOutcome::Restarted(Box::new(RestartedRoot {
-                    root_basis: ready.model.root_basis,
-                    root_reduced_costs: ready.model.root_reduced_costs,
-                    symmetry_status: sym_status,
-                })),
-            )
-        }
-    };
+    Ok(AdoptedRoot {
+        incumbents,
+        dual_bound: ready.bounds.best_dual_bound,
+        next: restarted(
+            ready.model.root_basis,
+            ready.model.root_reduced_costs,
+            symmetry_status,
+        ),
+    })
+}
 
+/// Records the candidate ray of an unbounded restarted root and empties the frontier.
+fn adopt_unbounded_root(
+    coord: &mut commit::CoordinatorState,
+    slots: &mut RestartedSlots<'_>,
+    ray: Option<proof::Ray>,
+    incumbent: Option<search::IncumbentRecord>,
+) -> Result<AdoptedRoot, search::SearchError> {
+    clear_frontier(coord, slots.mip_policy);
+    coord.primal_dual.candidate_ray = ray.or_else(|| coord.primal_dual.candidate_ray.take());
+    coord.primal_dual.best_dual_bound = None;
+    slots.rebuild()?;
+
+    Ok(AdoptedRoot {
+        incumbents: incumbent.into_iter().collect(),
+        dual_bound: None,
+        next: RootRestartOutcome::Unbounded {
+            ray: coord.primal_dual.candidate_ray.clone(),
+        },
+    })
+}
+
+/// Merges the bounds a restarted root found into the global ones and refreshes what depends on
+/// them: node selection and the incumbent pool.
+fn adopt_bounds(
+    coord: &mut commit::CoordinatorState,
+    ctx: &state::LevelContext,
+    root_dual: Option<number::Rational>,
+    incumbents: Vec<search::IncumbentRecord>,
+    nodes_processed: u64,
+) {
     if let Some(d) = root_dual
         && coord
             .primal_dual
@@ -488,26 +605,13 @@ pub(crate) fn run_restarted_root(
     coord
         .tree
         .open
-        .sync_selection_context(store::SelectionContext {
-            incumbent_obj: coord
-                .primal_dual
-                .incumbent
-                .as_ref()
-                .map(|i| i.point.objective.to_f64_lossy()),
-            best_dual_bound: coord
-                .primal_dual
-                .best_dual_bound
-                .as_ref()
-                .map(number::Rational::to_f64_lossy),
-            nodes_processed: hooks.global_metrics.nodes_processed(),
-            dual_stall_epochs: 0,
-        });
+        .sync_selection_context(selection_context(&coord.primal_dual, nodes_processed));
     coord.primal_dual.incumbent_kernel_pool.clear();
     if let Some(crushed) = coord
         .primal_dual
         .incumbent
         .as_ref()
-        .and_then(|inc| commit::crush_incumbent_for_pool(ctx_arc, inc))
+        .and_then(|inc| commit::crush_incumbent_for_pool(ctx, inc))
     {
         let _ = commit::push_incumbent_kernel_pool(
             &mut coord.primal_dual.incumbent_kernel_pool,
@@ -515,8 +619,33 @@ pub(crate) fn run_restarted_root(
         );
     }
     coord.primal_dual.incumbent_rev = coord.primal_dual.incumbent_rev.saturating_add(1);
+}
 
-    Ok(next)
+/// Bounds the restarted frontier selects its nodes under.
+fn selection_context(
+    primal_dual: &commit::records::PrimalDualState,
+    nodes_processed: u64,
+) -> store::SelectionContext {
+    store::SelectionContext {
+        incumbent_obj: primal_dual
+            .incumbent
+            .as_ref()
+            .map(|i| i.point.objective.to_f64_lossy()),
+        best_dual_bound: primal_dual
+            .best_dual_bound
+            .as_ref()
+            .map(number::Rational::to_f64_lossy),
+        nodes_processed,
+        dual_stall_epochs: 0,
+    }
+}
+
+/// Replaces the frontier with an empty one.
+fn clear_frontier(coord: &mut commit::CoordinatorState, mip_policy: &policy::MipPolicy) {
+    coord
+        .tree
+        .open
+        .restart_with(store::FrontierQueue::new(mip_policy.branch.node_selection));
 }
 
 /// Settles a fixed formulation proven infeasible: the fixings only exclude solutions no better
@@ -537,10 +666,7 @@ fn close_under_cutoff(
     {
         coord.primal_dual.best_dual_bound = Some(inc.point.objective.clone());
     }
-    coord
-        .tree
-        .open
-        .restart_with(store::FrontierQueue::new(mip_policy.branch.node_selection));
+    clear_frontier(coord, mip_policy);
     RootRestartOutcome::Closed
 }
 
@@ -622,20 +748,10 @@ pub(crate) fn apply_clean_frontier_restart(
     coord.restart.fixings_at_restart = active_fixings.len();
 
     let mut restarted_frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-    restarted_frontier.sync_selection_context(store::SelectionContext {
-        incumbent_obj: coord
-            .primal_dual
-            .incumbent
-            .as_ref()
-            .map(|i| i.point.objective.to_f64_lossy()),
-        best_dual_bound: coord
-            .primal_dual
-            .best_dual_bound
-            .as_ref()
-            .map(number::Rational::to_f64_lossy),
-        nodes_processed: global_metrics.nodes_processed(),
-        dual_stall_epochs: 0,
-    });
+    restarted_frontier.sync_selection_context(selection_context(
+        &coord.primal_dual,
+        global_metrics.nodes_processed(),
+    ));
     let mut r_node = store::StoredNode::root(
         coord.tree.node_allocator.next_id(),
         coord.restart.generation,

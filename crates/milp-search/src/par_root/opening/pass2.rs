@@ -76,6 +76,16 @@ pub(super) fn run_opening_pass2(
             )),
     );
 
+    adopt_resumed_lp(req_in, targets, acc, pass2)
+}
+
+/// Takes over the outcome of the resumed LP and decides whether the opening ends with it.
+fn adopt_resumed_lp(
+    req_in: &super::super::ParRootRequest<'_>,
+    targets: &mut super::super::ParRootTargets<'_>,
+    mut acc: super::super::ParRootState,
+    pass2: resume::Pass2Solve,
+) -> Result<super::OpeningOutcome, search::SearchError> {
     let out = pass2.outcome;
     match out {
         session::LpOutcome::Infeasible { verified: true, .. } => {
@@ -103,7 +113,8 @@ pub(super) fn run_opening_pass2(
             let may_certify = match pass2.mode {
                 resume::ResumeMode::Standard => true,
                 resume::ResumeMode::ResumedActive => {
-                    search::remaining_work_sub_ticks(mip_policy, targets.global_clock) != Some(0)
+                    search::remaining_work_sub_ticks(req_in.mip_policy, targets.global_clock)
+                        != Some(0)
                 }
                 resume::ResumeMode::ResumedBudget(_) | resume::ResumeMode::ResumedExpired => false,
             };

@@ -17,7 +17,6 @@
 pub mod candidate;
 pub mod candidate_lazy;
 pub mod close_reason;
-pub mod dive_runner;
 pub mod eval;
 pub mod explain;
 pub mod learn;

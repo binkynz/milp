@@ -30,7 +30,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
-pub use self::live_dive::{LiveNodeDiveRequest, LiveNodeDiveResult};
+pub use self::live_dive::LiveNodeDiveRequest;
 pub use self::step::{NodeRunSpec, NodeStepKind, NodeStepTables, run_node_step};
 
 /// Worker count topology governing slice budgeting and cut aggressiveness during node execution.

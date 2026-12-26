@@ -82,14 +82,19 @@ pub(crate) fn finalize_early_result(
             cumulative_stats: global_clock.cumulative_stats(),
         },
         cert: coordinator::records::LevelCertResult {
-            vipr_status: if cert_pol.emit_vipr_certificate {
-                crate::ViprStatus::NotProven
-            } else {
-                crate::ViprStatus::NotRequested
-            },
+            vipr_status: unproven_vipr_status(cert_pol),
             #[cfg(feature = "vipr")]
             vipr_proof: None,
         },
+    }
+}
+
+/// Certificate status of a level that emitted no proof.
+const fn unproven_vipr_status(cert_pol: cert_policy::CertificationPolicy) -> crate::ViprStatus {
+    if cert_pol.emit_vipr_certificate {
+        crate::ViprStatus::NotProven
+    } else {
+        crate::ViprStatus::NotRequested
     }
 }
 
@@ -262,6 +267,91 @@ fn resolve_ray_status(
     )
 }
 
+/// Status and ray that `input.exit` and the polished `incumbent` prove on the original problem.
+fn resolve_exit_status(
+    input: &TreeFinalizeInput<'_>,
+    incumbent: Option<&search::IncumbentRecord>,
+    coord: &mut commit::CoordinatorState,
+    global_clock: &mut clock::GlobalClock,
+) -> Result<(search::SolveStatus, Option<proof::Ray>), search::SearchError> {
+    let reason = match input.exit {
+        Some(TreeExit::Infeasible) => return Ok((search::SolveStatus::Infeasible, None)),
+        Some(TreeExit::Unbounded) => {
+            return resolve_ray_status(input, incumbent, coord, global_clock);
+        }
+        Some(TreeExit::Stopped(reason)) => reason,
+        None => {
+            let status = if incumbent.is_some() {
+                search::SolveStatus::Optimal
+            } else {
+                search::SolveStatus::Infeasible
+            };
+            return resolve_exhausted_open_bound(input, status, incumbent, coord, global_clock);
+        }
+    };
+    if reason != clock::StopReason::Cancelled
+        && let Some(ref cand_ray) = input.candidate_ray
+        && let Ok(orig_ray) =
+            certify_candidate_ray(input, Some(cand_ray), incumbent, coord, global_clock)?
+    {
+        if incumbent.is_some() {
+            coord.primal_dual.best_dual_bound = None;
+            return Ok((search::SolveStatus::Unbounded, Some(orig_ray)));
+        }
+        return Ok((search::SolveStatus::InfeasibleOrUnbounded, Some(orig_ray)));
+    }
+
+    Ok((commit::strict_anytime_stop_status(incumbent, reason), None))
+}
+
+/// Hands the search tables to the next slice or level, emptied when their coordinates do not
+/// survive `retention`.
+fn carry_tables(
+    ctx: &Arc<state::LevelContext>,
+    active_level: problem::objective::LevelId,
+    retention: TableRetention,
+    root: TreeRootState,
+    tables: commit::records::SharedTables,
+    fixings: commit::records::GlobalFixingsState,
+) -> coordinator::records::LevelCarryover {
+    let keep_reduced = match retention {
+        TableRetention::PreserveWorkingSpace => true,
+        TableRetention::OnlyWhenIdentity => {
+            ctx.problems.postsolve.is_identity() && fixings.orig_fixings.is_empty()
+        }
+    };
+    let mut surviving_cuts = Arc::unwrap_or_clone(tables.cuts.into_shared());
+    let mut surviving_clauses = Arc::unwrap_or_clone(tables.clauses.into_shared());
+    if !keep_reduced {
+        surviving_cuts.clear();
+        surviving_clauses.clear();
+    }
+
+    coordinator::records::LevelCarryover {
+        final_basis: root.basis.filter(|_| keep_reduced),
+        surviving_cuts,
+        carried_below: 0,
+        surviving_clauses,
+        surviving_fixings: if keep_reduced {
+            fixings.table.shared().active_slice(active_level, None)
+        } else {
+            Vec::new()
+        },
+        surviving_pseudocosts: keep_reduced.then_some(tables.pending_pseudocosts),
+        root_postsolve: root.postsolve,
+        root_reduced_costs: root.reduced_costs,
+        cached_reduced: Some(coordinator::CachedReducedState {
+            ctx: Arc::clone(ctx),
+            pseudocost_table: keep_reduced.then_some(tables.pseudocosts.into_shared()),
+            orig_fixings: if keep_reduced {
+                fixings.orig_fixings
+            } else {
+                Vec::new()
+            },
+        }),
+    }
+}
+
 /// Polishes final incumbent, builds optimality/VIPR witnesses, and constructs [`coordinator::SingleLevelResult`].
 pub(crate) fn finalize_tree_search(
     input: TreeFinalizeInput<'_>,
@@ -291,48 +381,8 @@ pub(crate) fn finalize_tree_search(
         observer,
     })?;
 
-    let (final_status, ray) = match input.exit {
-        Some(TreeExit::Infeasible) => (search::SolveStatus::Infeasible, None),
-        Some(TreeExit::Unbounded) => {
-            resolve_ray_status(&input, polished_inc.as_ref(), &mut coord, &mut global_clock)?
-        }
-        Some(TreeExit::Stopped(reason)) => {
-            let base = commit::strict_anytime_stop_status(polished_inc.as_ref(), reason);
-            if reason != clock::StopReason::Cancelled
-                && let Some(ref cand_ray) = input.candidate_ray
-                && let Ok(orig_ray) = certify_candidate_ray(
-                    &input,
-                    Some(cand_ray),
-                    polished_inc.as_ref(),
-                    &mut coord,
-                    &mut global_clock,
-                )?
-            {
-                if polished_inc.is_some() {
-                    coord.primal_dual.best_dual_bound = None;
-                    (search::SolveStatus::Unbounded, Some(orig_ray))
-                } else {
-                    (search::SolveStatus::InfeasibleOrUnbounded, Some(orig_ray))
-                }
-            } else {
-                (base, None)
-            }
-        }
-        None => {
-            let status = if polished_inc.is_some() {
-                search::SolveStatus::Optimal
-            } else {
-                search::SolveStatus::Infeasible
-            };
-            resolve_exhausted_open_bound(
-                &input,
-                status,
-                polished_inc.as_ref(),
-                &mut coord,
-                &mut global_clock,
-            )?
-        }
-    };
+    let (final_status, ray) =
+        resolve_exit_status(&input, polished_inc.as_ref(), &mut coord, &mut global_clock)?;
 
     if matches!(
         final_status,
@@ -365,11 +415,7 @@ pub(crate) fn finalize_tree_search(
         &mut global_clock,
     )?;
     #[cfg(not(feature = "vipr"))]
-    let vipr_status = if input.cert_pol.emit_vipr_certificate {
-        crate::ViprStatus::NotProven
-    } else {
-        crate::ViprStatus::NotRequested
-    };
+    let vipr_status = unproven_vipr_status(input.cert_pol);
 
     let best_inc_val = polished_inc.as_ref().map(|i| i.point.objective.clone());
     let final_dual = if final_status == search::SolveStatus::Optimal {
@@ -378,41 +424,14 @@ pub(crate) fn finalize_tree_search(
         coord.primal_dual.best_dual_bound
     };
 
-    let keep_reduced = match input.table_retention {
-        TableRetention::PreserveWorkingSpace => true,
-        TableRetention::OnlyWhenIdentity => {
-            input.ctx.problems.postsolve.is_identity() && coord.fixings.orig_fixings.is_empty()
-        }
-    };
-    let cached_reduced = Some(coordinator::CachedReducedState {
-        ctx: Arc::clone(input.ctx),
-        pseudocost_table: keep_reduced.then_some(coord.tables.pseudocosts.into_shared()),
-        orig_fixings: if keep_reduced {
-            coord.fixings.orig_fixings
-        } else {
-            Vec::new()
-        },
-    });
-    let (final_basis, surviving_cuts, surviving_clauses, surviving_fixings, surviving_pseudocosts) =
-        if keep_reduced {
-            (
-                input.root.basis,
-                Arc::unwrap_or_clone(coord.tables.cuts.into_shared()),
-                Arc::unwrap_or_clone(coord.tables.clauses.into_shared()),
-                coord
-                    .fixings
-                    .table
-                    .shared()
-                    .active_slice(input.active_level, None),
-                Some(coord.tables.pending_pseudocosts),
-            )
-        } else {
-            let mut cleared_cuts = Arc::unwrap_or_clone(coord.tables.cuts.into_shared());
-            cleared_cuts.clear();
-            let mut cleared_clauses = Arc::unwrap_or_clone(coord.tables.clauses.into_shared());
-            cleared_clauses.clear();
-            (None, cleared_cuts, cleared_clauses, Vec::new(), None)
-        };
+    let carryover = carry_tables(
+        input.ctx,
+        input.active_level,
+        input.table_retention,
+        input.root,
+        coord.tables,
+        coord.fixings,
+    );
 
     Ok(coordinator::SingleLevelResult {
         outcome: search::LevelOutcome {
@@ -428,17 +447,7 @@ pub(crate) fn finalize_tree_search(
         incumbent: polished_inc,
         ray,
         optimality: opt_witness,
-        carryover: coordinator::records::LevelCarryover {
-            final_basis,
-            surviving_cuts,
-            carried_below: 0,
-            surviving_clauses,
-            surviving_fixings,
-            surviving_pseudocosts,
-            root_postsolve: input.root.postsolve,
-            root_reduced_costs: input.root.reduced_costs,
-            cached_reduced,
-        },
+        carryover,
         heur_delta,
         telemetry: coordinator::records::LevelTelemetry {
             metrics: global_metrics,

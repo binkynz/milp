@@ -39,6 +39,8 @@ pub(super) struct CutSyncScratch {
     candidates: Vec<CutCandidateKey>,
 }
 
+/// Brings the worker's LP cut rows to the shared pool's revision, charging the delta to
+/// [`metrics::Phase::RestartLexHandoff`].
 pub(super) fn sync_worker_pool_cuts_for_node(
     slot: &mut super::WorkerSlot,
     view: &super::EpochSharedView,
@@ -59,6 +61,46 @@ pub(super) fn sync_worker_pool_cuts_for_node(
     }
 
     let t0 = slot.state.runtime.clock.spent_sub_ticks();
+    let Some(pool_ref) = view.tables.pool.table.as_deref() else {
+        return Ok(());
+    };
+    let target_cut_cap = collect_shared_cuts(slot, view, pool_ref, node_opt)?;
+    choose_desired_cuts(slot, pool_ref, target_cut_cap);
+    apply_desired_cuts(slot, view, pool_ref, target_cut_cap)?;
+
+    let sync_ticks = slot
+        .state
+        .runtime
+        .clock
+        .spent_sub_ticks()
+        .saturating_sub(t0);
+    slot.state
+        .pending
+        .metrics
+        .add_phase_sub_ticks(metrics::Phase::RestartLexHandoff, sync_ticks);
+    slot.cursors.cuts_rev = view.tables.pool.rev;
+
+    Ok(())
+}
+
+/// The pool entry `stamped` names, unless its slot has been reused since.
+fn live_entry<'p>(
+    pool_ref: &'p pool::CutPool,
+    stamped: &row_origin::StampedPoolRef,
+) -> Option<&'p pool::PoolEntry> {
+    pool_ref
+        .entry(stamped.row_ref)
+        .filter(|e| e.generation() == stamped.generation)
+}
+
+/// Fills the scratch with the pool cuts valid at the active level, sorted and distinct, and
+/// returns how many of them the worker LP may hold.
+fn collect_shared_cuts(
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
+    pool_ref: &pool::CutPool,
+    node_opt: Option<&store::StoredNode>,
+) -> Result<usize, search::SearchError> {
     let base_rows = slot
         .lowered
         .linear_row_map
@@ -66,9 +108,6 @@ pub(super) fn sync_worker_pool_cuts_for_node(
         .saturating_add(slot.lowered.card_row_map.len());
     let policy_pool_cap = view.mip_policy.cuts.pool_capacity.as_usize();
     let base_cut_cap = base_rows.div_ceil(2).max(32).min(policy_pool_cap);
-    let Some(pool_ref) = view.tables.pool.table.as_deref() else {
-        return Ok(());
-    };
     let scratch = &mut slot.cut_sync_scratch;
     pool_ref.valid_stamped_refs_into(
         view.ctx.objective.active_level,
@@ -79,64 +118,91 @@ pub(super) fn sync_worker_pool_cuts_for_node(
         .runtime
         .clock
         .record_scan(scratch.desired_sorted.len());
-    let live_entry = |s: &row_origin::StampedPoolRef| {
-        pool_ref
-            .entry(s.row_ref)
-            .filter(|e| e.generation() == s.generation)
-    };
     let active_dual_cuts = scratch
         .desired_sorted
         .iter()
-        .filter(|s| live_entry(s).is_some_and(pool::PoolEntry::is_reusable))
+        .filter(|s| live_entry(pool_ref, s).is_some_and(pool::PoolEntry::is_reusable))
         .count();
     let has_sticky = scratch
         .desired_sorted
         .iter()
-        .any(|s| live_entry(s).is_some_and(pool::PoolEntry::is_sticky));
+        .any(|s| live_entry(pool_ref, s).is_some_and(pool::PoolEntry::is_sticky));
 
     scratch.desired_sorted.sort_unstable();
     scratch.desired_sorted.dedup();
-    let sorted_len = scratch.desired_sorted.len();
 
     let unseen_sticky = if has_sticky {
-        scratch.active_flags.clear();
-        scratch.active_flags.resize(sorted_len, false);
-        for rec in &slot.worker_cuts {
-            if !rec.deactivated
-                && let Ok(pos) = scratch.desired_sorted.binary_search(&rec.stamped)
-                && let Some(flag) = scratch.active_flags.get_mut(pos)
-            {
-                *flag = true;
-            }
-        }
-        scratch
-            .desired_sorted
-            .iter()
-            .zip(scratch.active_flags.iter())
-            .filter(|(s, is_active)| {
-                !**is_active && live_entry(s).is_some_and(pool::PoolEntry::is_sticky)
-            })
-            .count()
+        count_unseen_sticky(scratch, &slot.worker_cuts, pool_ref)
     } else {
         0
     };
-    let basis_cuts = if slot.cursors.cuts_rev == 0
+    let basis_cuts = current_cut_rows(slot, node_opt, base_rows)?;
+
+    Ok(base_cut_cap
+        .max(active_dual_cuts)
+        .max(basis_cuts.saturating_add(unseen_sticky))
+        .min(policy_pool_cap))
+}
+
+/// Sticky pool cuts that no active row of `worker_cuts` carries yet.
+fn count_unseen_sticky(
+    scratch: &mut CutSyncScratch,
+    worker_cuts: &[pool::WorkerCutRecord],
+    pool_ref: &pool::CutPool,
+) -> usize {
+    scratch.active_flags.clear();
+    scratch
+        .active_flags
+        .resize(scratch.desired_sorted.len(), false);
+    for rec in worker_cuts {
+        if !rec.deactivated
+            && let Ok(pos) = scratch.desired_sorted.binary_search(&rec.stamped)
+            && let Some(flag) = scratch.active_flags.get_mut(pos)
+        {
+            *flag = true;
+        }
+    }
+    scratch
+        .desired_sorted
+        .iter()
+        .zip(scratch.active_flags.iter())
+        .filter(|(s, is_active)| {
+            !**is_active && live_entry(pool_ref, s).is_some_and(pool::PoolEntry::is_sticky)
+        })
+        .count()
+}
+
+/// Cut rows the next solve starts from: those of the root basis on a worker's first sync, else
+/// the rows the LP holds.
+fn current_cut_rows(
+    slot: &super::WorkerSlot,
+    node_opt: Option<&store::StoredNode>,
+    base_rows: usize,
+) -> Result<usize, search::SearchError> {
+    if slot.cursors.cuts_rev == 0
         && let Some(node) = node_opt
         && node.tree.depth == 0
         && let Some(ref bas) = node.payload.basis
     {
-        usize::try_from(bas.snapshot.rows())
+        Ok(usize::try_from(bas.snapshot.rows())
             .map_err(|_| search::SearchError::Invariant {
                 detail: invariant::Error::new(&"node_tasks::cut_sync::basis_rows_overflow"),
             })?
-            .saturating_sub(base_rows)
+            .saturating_sub(base_rows))
     } else {
-        slot.state.relaxation.lp.dynamic_cut_count()
-    };
-    let target_cut_cap = base_cut_cap
-        .max(active_dual_cuts)
-        .max(basis_cuts.saturating_add(unseen_sticky))
-        .min(policy_pool_cap);
+        Ok(slot.state.relaxation.lp.dynamic_cut_count())
+    }
+}
+
+/// Fills the scratch's desired set: the worker's own live cuts first, then the best ranked pool
+/// cuts up to `target_cut_cap`.
+fn choose_desired_cuts(
+    slot: &mut super::WorkerSlot,
+    pool_ref: &pool::CutPool,
+    target_cut_cap: usize,
+) {
+    let scratch = &mut slot.cut_sync_scratch;
+    let sorted_len = scratch.desired_sorted.len();
     scratch.chosen_flags.clear();
     scratch.chosen_flags.resize(sorted_len, false);
     scratch.desired.clear();
@@ -155,45 +221,12 @@ pub(super) fn sync_worker_pool_cuts_for_node(
         }
     }
     if scratch.desired.len() < target_cut_cap {
-        scratch.candidates.clear();
-        for (&stamped, &is_chosen) in scratch
-            .desired_sorted
-            .iter()
-            .zip(scratch.chosen_flags.iter())
-        {
-            if is_chosen {
-                continue;
-            }
-            let Some(entry) = pool_ref.entry(stamped.row_ref) else {
-                continue;
-            };
-            if entry.generation() == stamped.generation {
-                scratch.candidates.push((
-                    !entry.is_sticky(),
-                    entry.activations() <= 1,
-                    stamped.generation,
-                    Reverse(entry.activations()),
-                    entry.age(),
-                    stamped,
-                ));
-            }
-        }
-        if !scratch.candidates.is_empty() {
-            let log_n = usize::try_from(scratch.candidates.len().ilog2())
-                .unwrap_or(0)
-                .saturating_add(1);
-            slot.state
-                .runtime
-                .clock
-                .record_scan(scratch.candidates.len().saturating_mul(log_n));
-            scratch
-                .candidates
-                .sort_by_key(|item| (item.0, item.1, item.2, item.3, item.4, item.5));
-        }
-        let take_count = target_cut_cap.saturating_sub(scratch.desired.len());
-        for &(_, _, _, _, _, stamped) in scratch.candidates.iter().take(take_count) {
-            scratch.desired.push(stamped);
-        }
+        fill_from_pool(
+            scratch,
+            pool_ref,
+            target_cut_cap,
+            &mut slot.state.runtime.clock,
+        );
     }
     scratch
         .desired
@@ -202,7 +235,59 @@ pub(super) fn sync_worker_pool_cuts_for_node(
         .runtime
         .clock
         .record_scan(slot.worker_cuts.len().saturating_add(scratch.desired.len()));
-    let delta = pool_ref.sync_worker_delta(&mut slot.worker_cuts, &scratch.desired);
+}
+
+/// Ranks the pool cuts not chosen yet and takes the best of them up to `target_cut_cap`.
+fn fill_from_pool(
+    scratch: &mut CutSyncScratch,
+    pool_ref: &pool::CutPool,
+    target_cut_cap: usize,
+    clk: &mut clock::DetClock,
+) {
+    scratch.candidates.clear();
+    for (&stamped, &is_chosen) in scratch
+        .desired_sorted
+        .iter()
+        .zip(scratch.chosen_flags.iter())
+    {
+        if is_chosen {
+            continue;
+        }
+        let Some(entry) = live_entry(pool_ref, &stamped) else {
+            continue;
+        };
+        scratch.candidates.push((
+            !entry.is_sticky(),
+            entry.activations() <= 1,
+            stamped.generation,
+            Reverse(entry.activations()),
+            entry.age(),
+            stamped,
+        ));
+    }
+    if !scratch.candidates.is_empty() {
+        let log_n = usize::try_from(scratch.candidates.len().ilog2())
+            .unwrap_or(0)
+            .saturating_add(1);
+        clk.record_scan(scratch.candidates.len().saturating_mul(log_n));
+        scratch
+            .candidates
+            .sort_by_key(|item| (item.0, item.1, item.2, item.3, item.4, item.5));
+    }
+    let take_count = target_cut_cap.saturating_sub(scratch.desired.len());
+    for &(_, _, _, _, _, stamped) in scratch.candidates.iter().take(take_count) {
+        scratch.desired.push(stamped);
+    }
+}
+
+/// Appends the desired cuts the worker LP lacks, or rebuilds the LP when stale rows pile up.
+fn apply_desired_cuts(
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
+    pool_ref: &pool::CutPool,
+    target_cut_cap: usize,
+) -> Result<(), search::SearchError> {
+    let delta = pool_ref.sync_worker_delta(&mut slot.worker_cuts, &slot.cut_sync_scratch.desired);
 
     let needs_rebuild = delta.generation_mismatch_detected
         || slot.state.relaxation.lp.dynamic_cut_count() >= target_cut_cap.saturating_mul(2);
@@ -220,7 +305,7 @@ pub(super) fn sync_worker_pool_cuts_for_node(
             .worker_cuts
             .iter()
             .filter(|rec| !rec.deactivated)
-            .filter_map(|rec| live_entry(&rec.stamped).map(|e| (rec.stamped, e)))
+            .filter_map(|rec| live_entry(pool_ref, &rec.stamped).map(|e| (rec.stamped, e)))
             .collect();
         append_global_pool_cuts(&mut fresh_lp, &mut slot.state.runtime.clock, items)?;
         if let Some(ref b_state) = prev_basis {
@@ -231,7 +316,7 @@ pub(super) fn sync_worker_pool_cuts_for_node(
         let items: Vec<_> = delta
             .added
             .iter()
-            .filter_map(|s| live_entry(s).map(|e| (*s, e)))
+            .filter_map(|s| live_entry(pool_ref, s).map(|e| (*s, e)))
             .collect();
         append_global_pool_cuts(
             &mut slot.state.relaxation.lp,
@@ -239,18 +324,6 @@ pub(super) fn sync_worker_pool_cuts_for_node(
             items,
         )?;
     }
-
-    let sync_ticks = slot
-        .state
-        .runtime
-        .clock
-        .spent_sub_ticks()
-        .saturating_sub(t0);
-    slot.state
-        .pending
-        .metrics
-        .add_phase_sub_ticks(metrics::Phase::RestartLexHandoff, sync_ticks);
-    slot.cursors.cuts_rev = view.tables.pool.rev;
 
     Ok(())
 }

@@ -13,7 +13,7 @@ use super::root_helpers;
 use crate::branch::{self, reduced_costs, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
-use crate::{self as search, commit, cut_carry, pure_lp, restart, warm};
+use crate::{self as search, commit, cut_carry, holds, pure_lp, restart, warm};
 
 pub(super) struct LevelSetupEnv<'a> {
     pub(super) prob: &'a Arc<problem::Problem>,
@@ -124,12 +124,10 @@ pub(super) fn run_pure_lp_fast_path(
                 cached_reduced: env.cached_reduced,
             },
             heur_delta,
-            telemetry: records::LevelTelemetry {
-                metrics: global_metrics.clone(),
-                closes: branch::close_reason::CloseCounts::default(),
-                cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-                cumulative_stats: global_clock.cumulative_stats(),
-            },
+            telemetry: records::LevelTelemetry::without_closes(
+                global_metrics.clone(),
+                global_clock,
+            ),
             cert: records::LevelCertResult {
                 vipr_status: crate::ViprStatus::NotRequested,
                 #[cfg(feature = "vipr")]
@@ -142,231 +140,264 @@ pub(super) fn run_pure_lp_fast_path(
 
 pub(super) fn build_or_reuse_level_ctx(
     mut input: super::SingleLevelInput,
-    env: LevelSetupEnv<'_>,
-    acct: LevelSetupAccounting<'_>,
+    mut env: LevelSetupEnv<'_>,
+    mut acct: LevelSetupAccounting<'_>,
 ) -> Result<SetupOutcome, search::SearchError> {
-    let prob = env.prob;
-    let active_level = env.active_level;
-    let mip_policy = env.mip_policy;
-    let cert_pol = env.cert_pol;
-    let cancel = env.cancel;
-    let global_clock = acct.global_clock;
-    let global_metrics = acct.global_metrics;
-    let heur_scheduler = acct.heur_scheduler;
-    let heur_delta = acct.heur_delta;
-    let pre_clk = acct.pre_clk;
-    #[cfg(feature = "vipr")]
-    let vipr_recorder = acct.vipr_recorder;
-    let observer = acct.observer;
     let mut fixings_table = reduced_costs::GlobalFixingTable::new();
-    let (ctx_arc, carried_pseudocost_table, carried_orig_fixings) = if let Some(cached) =
-        env.cached_reduced
-    {
+    if let Some(cached) = env.cached_reduced.take() {
         let _ = fixings_table.merge_fixings(&input.clone_state.carried_fixings);
-        (cached.ctx, cached.pseudocost_table, cached.orig_fixings)
-    } else {
-        observer.on_event(&search::SearchEvent::StageEntered {
-            stage: search::DriverStage::Presolve,
-            level: active_level,
-        });
-        let acceptance = if prob.families().is_empty() {
-            space::Acceptance::Every
-        } else {
-            space::Acceptance::Refusing
-        };
-        let mut presolve_pol = mip_policy.presolve;
-        if cert_pol.emit_vipr_certificate {
-            presolve_pol.enabled = policy::Switch::Off;
-        }
-        let (presolve_out, pre_spent) = restart::execute::run_bounded_presolve(
-            prob,
-            presolve_pol,
-            acceptance,
-            mip_policy,
-            heur_scheduler.ablation_overrides(),
-            (&mut *global_clock, &mut *pre_clk),
-            cancel,
-        )?;
-        global_metrics.record_phase(metrics::Phase::Presolve, pre_spent);
-
-        let linear_presolve = state::LinearPresolve::of(&presolve_out);
-        let mut level_ctx = match presolve_out {
-            presolve_record::Outcome::Infeasible { .. } => {
-                #[cfg(feature = "vipr")]
-                let (vipr_proof, vipr_status) = vipr_bridge::emit_root_vipr_opt(
-                    vipr_recorder
-                        .as_mut()
-                        .and_then(vipr_bridge::TreeViprState::as_active_mut),
-                    prob,
-                    active_level,
-                    mip_policy,
-                    None,
-                    &mut *global_clock,
-                )?;
-                #[cfg(not(feature = "vipr"))]
-                let vipr_status = if cert_pol.emit_vipr_certificate {
-                    crate::ViprStatus::NotProven
-                } else {
-                    crate::ViprStatus::NotRequested
-                };
-                return Ok(SetupOutcome::Finished(Box::new(
-                    super::ControlledSliceResult {
-                        result: super::SingleLevelResult {
-                            outcome: search::LevelOutcome {
-                                level: active_level,
-                                status: search::SolveStatus::Infeasible,
-                                best_dual_bound: None,
-                                best_incumbent: None,
-                                hold_state: search::HoldState::None,
-                                nodes_explored: 0,
-                                work_spent_sub_ticks: global_clock.level_sub_ticks(),
-                                incumbent_trail: search::IncumbentTrail::default(),
-                            },
-                            incumbent: None,
-                            ray: None,
-                            optimality: None,
-                            carryover: records::LevelCarryover {
-                                final_basis: input.clone_state.carried_basis,
-                                surviving_cuts: input.clone_state.carried_cuts,
-                                carried_below: input.clone_state.carried_below,
-                                surviving_clauses: input.clone_state.carried_clauses,
-                                surviving_fixings: input.clone_state.carried_fixings,
-                                surviving_pseudocosts: input.clone_state.carried_pseudocosts,
-                                root_postsolve: None,
-                                root_reduced_costs: None,
-                                cached_reduced: None,
-                            },
-                            heur_delta,
-                            telemetry: records::LevelTelemetry {
-                                metrics: global_metrics.clone(),
-                                closes: branch::close_reason::CloseCounts::default(),
-                                cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-                                cumulative_stats: global_clock.cumulative_stats(),
-                            },
-                            cert: records::LevelCertResult {
-                                vipr_status,
-                                #[cfg(feature = "vipr")]
-                                vipr_proof,
-                            },
-                        },
-                        resumable: None,
-                    },
-                )));
-            }
-            presolve_record::Outcome::Reduced(reduced) => restart::root_restart::build_level_ctx(
-                Arc::new(reduced.problem),
-                Arc::clone(prob),
-                reduced.postsolve,
-                reduced.structure,
-                active_level.slot(),
-            )?,
-            presolve_record::Outcome::Stopped(stopped) => restart::root_restart::build_level_ctx(
-                Arc::new(stopped.partial.problem),
-                Arc::clone(prob),
-                stopped.partial.postsolve,
-                stopped.partial.structure,
-                active_level.slot(),
-            )?,
-            presolve_record::Outcome::Unchanged {
-                postsolve: ps,
-                structure: st,
-                ..
-            } => restart::root_restart::build_level_ctx(
-                Arc::clone(prob),
-                Arc::clone(prob),
-                *ps,
-                *st,
-                active_level.slot(),
-            )?,
-        }
-        .with_linear_presolve(linear_presolve);
-
-        if cert_pol.permits_symmetry(mip_policy.symmetry.enabled)
-            && mip_policy.symmetry.trigger == policy::SymmetryTrigger::Root
-            && matches!(
-                search::check_budget(mip_policy, global_clock, cancel),
-                clock::CheckOutcome::Continue
-            )
-        {
-            let rem_sym = search::remaining_work_sub_ticks(mip_policy, global_clock);
-            let sym_det = records::run_bounded_symmetry(
-                &level_ctx.problems.problem,
-                mip_policy,
-                rem_sym,
-                cancel,
-                &mut *pre_clk,
-            )?;
-            let sd = pre_clk.take_delta();
-            global_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
-            global_clock.merge_deltas([sd]);
-            if !sym_det.propagator.is_empty() {
-                level_ctx.symmetry = Some(Arc::new(sym_det.propagator));
-            }
-        }
-
-        let built_ctx = Arc::new(level_ctx);
-        input.projected_basis = match input.projected_basis.take() {
-            Some(carried) => Some(
-                warm::crush(&carried, &built_ctx.problems.postsolve, &mut *pre_clk)
-                    .map_err(|detail| search::SearchError::Invariant { detail })?,
-            ),
-            None => None,
-        };
-        cut_carry::lower_carried(
-            &mut input.clone_state,
-            &built_ctx.problems.postsolve,
-            cert_pol,
-            mip_policy.cuts.pool_capacity.as_usize(),
-            &mut *pre_clk,
-        );
-        let sd = pre_clk.take_delta();
-        if sd.sub_ticks() > 0 {
-            global_metrics.record_phase(metrics::Phase::RestartLexHandoff, sd.sub_ticks());
-            global_clock.merge_deltas([sd]);
-        }
-        if built_ctx.problems.postsolve.is_identity() {
-            let _ = fixings_table.merge_fixings(&input.clone_state.carried_fixings);
-        } else {
-            if !records::is_column_identity(&built_ctx.problems.postsolve) {
-                input.clone_state.carried_basis = None;
-            }
-            input.clone_state.carried_clauses =
-                conflict::ConflictStore::from_policy(&mip_policy.kernel);
-            input.clone_state.carried_pseudocosts = input
-                .clone_state
-                .carried_pseudocosts
-                .take()
-                .and_then(|pending| {
-                    root_helpers::map_pseudocosts_to_reduced(pending, &built_ctx.problems.postsolve)
-                });
-            let mapped: Vec<_> = input
-                .clone_state
-                .carried_fixings
-                .iter()
-                .filter_map(|fix| {
-                    let red_col = built_ctx
-                        .problems
-                        .postsolve
-                        .unmerged_reduced_column(fix.column.into())?;
-                    Some(reduced_costs::GlobalFixing::new(
-                        red_col.id(),
-                        fix.side,
-                        fix.value,
-                        fix.validity,
-                    ))
-                })
-                .collect();
-            let _ = fixings_table.merge_fixings(&mapped);
-        }
-        (built_ctx, None, Vec::new())
+        return Ok(SetupOutcome::Ready(Box::new(PreparedContext {
+            ctx_arc: cached.ctx,
+            carried_pseudocost_table: cached.pseudocost_table,
+            carried_orig_fixings: cached.orig_fixings,
+            fixings_table,
+            input,
+            heur_delta: acct.heur_delta,
+        })));
+    }
+    acct.observer.on_event(&search::SearchEvent::StageEntered {
+        stage: search::DriverStage::Presolve,
+        level: env.active_level,
+    });
+    let presolve_out = presolve_level(&env, &mut acct)?;
+    let linear_presolve = state::LinearPresolve::of(&presolve_out);
+    let Some(level_ctx) = level_ctx_of(presolve_out, env.prob, env.active_level.slot())? else {
+        return Ok(SetupOutcome::Finished(Box::new(finish_infeasible(
+            input, &env, acct,
+        )?)));
     };
+    let mut level_ctx = level_ctx.with_linear_presolve(linear_presolve);
+    detect_root_symmetry(&mut level_ctx, &env, &mut acct)?;
+
+    let ctx_arc = Arc::new(level_ctx);
+    let postsolve = &ctx_arc.problems.postsolve;
+    input.projected_basis = match input.projected_basis.take() {
+        Some(carried) => Some(
+            warm::crush(&carried, postsolve, acct.pre_clk)
+                .map_err(|detail| search::SearchError::Invariant { detail })?,
+        ),
+        None => None,
+    };
+    cut_carry::lower_carried(
+        &mut input.clone_state,
+        postsolve,
+        env.cert_pol,
+        env.mip_policy.cuts.pool_capacity.as_usize(),
+        acct.pre_clk,
+    );
+    let sd = acct.pre_clk.take_delta();
+    if sd.sub_ticks() > 0 {
+        acct.global_metrics
+            .record_phase(metrics::Phase::RestartLexHandoff, sd.sub_ticks());
+        acct.global_clock.merge_deltas([sd]);
+    }
+    carry_into_reduced_space(
+        &mut input.clone_state,
+        &mut fixings_table,
+        postsolve,
+        env.mip_policy,
+    );
 
     Ok(SetupOutcome::Ready(Box::new(PreparedContext {
         ctx_arc,
-        carried_pseudocost_table,
-        carried_orig_fixings,
+        carried_pseudocost_table: None,
+        carried_orig_fixings: Vec::new(),
         fixings_table,
         input,
-        heur_delta,
+        heur_delta: acct.heur_delta,
     })))
+}
+
+/// Presolves the level's problem within the remaining budget, unless a certificate must follow
+/// the original rows.
+fn presolve_level(
+    env: &LevelSetupEnv<'_>,
+    acct: &mut LevelSetupAccounting<'_>,
+) -> Result<presolve_record::Outcome, search::SearchError> {
+    let acceptance = if env.prob.families().is_empty() {
+        space::Acceptance::Every
+    } else {
+        space::Acceptance::Refusing
+    };
+    let mut presolve_pol = env.mip_policy.presolve;
+    if env.cert_pol.emit_vipr_certificate {
+        presolve_pol.enabled = policy::Switch::Off;
+    }
+    let (presolve_out, pre_spent) = restart::execute::run_bounded_presolve(
+        env.prob,
+        presolve_pol,
+        acceptance,
+        env.mip_policy,
+        acct.heur_scheduler.ablation_overrides(),
+        (&mut *acct.global_clock, &mut *acct.pre_clk),
+        env.cancel,
+    )?;
+    acct.global_metrics
+        .record_phase(metrics::Phase::Presolve, pre_spent);
+
+    Ok(presolve_out)
+}
+
+/// Builds the level context of a presolved problem, `None` when presolve proved it infeasible.
+fn level_ctx_of(
+    presolve_out: presolve_record::Outcome,
+    prob: &Arc<problem::Problem>,
+    active_slot: usize,
+) -> Result<Option<state::LevelContext>, search::SearchError> {
+    let (reduced, postsolve, structure) = match presolve_out {
+        presolve_record::Outcome::Infeasible { .. } => return Ok(None),
+        presolve_record::Outcome::Reduced(reduced) => (
+            Arc::new(reduced.problem),
+            reduced.postsolve,
+            reduced.structure,
+        ),
+        presolve_record::Outcome::Stopped(stopped) => (
+            Arc::new(stopped.partial.problem),
+            stopped.partial.postsolve,
+            stopped.partial.structure,
+        ),
+        presolve_record::Outcome::Unchanged {
+            postsolve,
+            structure,
+            ..
+        } => (Arc::clone(prob), *postsolve, *structure),
+    };
+
+    restart::root_restart::build_level_ctx(
+        reduced,
+        Arc::clone(prob),
+        postsolve,
+        structure,
+        active_slot,
+    )
+    .map(Some)
+}
+
+/// Result of a level presolve proved infeasible.
+fn finish_infeasible(
+    input: super::SingleLevelInput,
+    env: &LevelSetupEnv<'_>,
+    acct: LevelSetupAccounting<'_>,
+) -> Result<super::ControlledSliceResult, search::SearchError> {
+    let cert = records::RootStopCert {
+        cert_pol: env.cert_pol,
+        #[cfg(feature = "vipr")]
+        prob: env.prob,
+        #[cfg(feature = "vipr")]
+        mip_policy: env.mip_policy,
+        #[cfg(feature = "vipr")]
+        vipr_recorder: acct
+            .vipr_recorder
+            .as_mut()
+            .and_then(vipr_bridge::TreeViprState::as_active_mut),
+        #[cfg(not(feature = "vipr"))]
+        _marker: std::marker::PhantomData,
+    }
+    .emit(env.active_level, None, acct.global_clock)?;
+    let clone_state = input.clone_state;
+
+    Ok(super::ControlledSliceResult {
+        result: super::SingleLevelResult {
+            outcome: records::unheld_outcome(
+                env.active_level,
+                search::SolveStatus::Infeasible,
+                None,
+                None,
+                0,
+                acct.global_clock,
+            ),
+            incumbent: None,
+            ray: None,
+            optimality: None,
+            carryover: records::LevelCarryover {
+                final_basis: clone_state.carried_basis,
+                surviving_cuts: clone_state.carried_cuts,
+                carried_below: clone_state.carried_below,
+                surviving_clauses: clone_state.carried_clauses,
+                surviving_fixings: clone_state.carried_fixings,
+                surviving_pseudocosts: clone_state.carried_pseudocosts,
+                root_postsolve: None,
+                root_reduced_costs: None,
+                cached_reduced: None,
+            },
+            heur_delta: acct.heur_delta,
+            telemetry: records::LevelTelemetry::without_closes(
+                acct.global_metrics.clone(),
+                acct.global_clock,
+            ),
+            cert,
+        },
+        resumable: None,
+    })
+}
+
+/// Detects the symmetries of the reduced problem before its root when the policy asks for it.
+fn detect_root_symmetry(
+    level_ctx: &mut state::LevelContext,
+    env: &LevelSetupEnv<'_>,
+    acct: &mut LevelSetupAccounting<'_>,
+) -> Result<(), search::SearchError> {
+    let mip_policy = env.mip_policy;
+    if !env.cert_pol.permits_symmetry(mip_policy.symmetry.enabled)
+        || mip_policy.symmetry.trigger != policy::SymmetryTrigger::Root
+        || !matches!(
+            search::check_budget(mip_policy, acct.global_clock, env.cancel),
+            clock::CheckOutcome::Continue
+        )
+    {
+        return Ok(());
+    }
+    let rem_sym = search::remaining_work_sub_ticks(mip_policy, acct.global_clock);
+    let sym_det = records::run_bounded_symmetry(
+        &level_ctx.problems.problem,
+        mip_policy,
+        rem_sym,
+        env.cancel,
+        acct.pre_clk,
+    )?;
+    let sd = acct.pre_clk.take_delta();
+    acct.global_metrics
+        .record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
+    acct.global_clock.merge_deltas([sd]);
+    if !sym_det.propagator.is_empty() {
+        level_ctx.symmetry = Some(Arc::new(sym_det.propagator));
+    }
+
+    Ok(())
+}
+
+/// Restates the carried fixings and pseudocosts in the reduced columns, dropping the basis and
+/// clauses that do not translate.
+fn carry_into_reduced_space(
+    clone_state: &mut holds::LexWorkingClone,
+    fixings_table: &mut reduced_costs::GlobalFixingTable,
+    postsolve: &postsolve::Postsolve,
+    mip_policy: &policy::MipPolicy,
+) {
+    if postsolve.is_identity() {
+        let _ = fixings_table.merge_fixings(&clone_state.carried_fixings);
+        return;
+    }
+    if !records::is_column_identity(postsolve) {
+        clone_state.carried_basis = None;
+    }
+    clone_state.carried_clauses = conflict::ConflictStore::from_policy(&mip_policy.kernel);
+    clone_state.carried_pseudocosts = clone_state
+        .carried_pseudocosts
+        .take()
+        .and_then(|pending| root_helpers::map_pseudocosts_to_reduced(pending, postsolve));
+    let mapped: Vec<_> = clone_state
+        .carried_fixings
+        .iter()
+        .filter_map(|fix| {
+            let red_col = postsolve.unmerged_reduced_column(fix.column.into())?;
+            Some(reduced_costs::GlobalFixing::new(
+                red_col.id(),
+                fix.side,
+                fix.value,
+                fix.validity,
+            ))
+        })
+        .collect();
+    let _ = fixings_table.merge_fixings(&mapped);
 }

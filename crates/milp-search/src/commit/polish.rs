@@ -31,23 +31,104 @@ pub(crate) struct PolishCallContext<'a> {
 ///
 /// A polish the budget or model refused keeps the incumbent; only broken invariants fail.
 pub(crate) fn maybe_run_polish(
-    call: PolishCallContext<'_>,
+    mut call: PolishCallContext<'_>,
 ) -> Result<Option<search::IncumbentRecord>, search::SearchError> {
-    let ep = &call.mip_policy.search.epoch;
     let Some(inc) = call.current_incumbent.as_ref() else {
         return Ok(None);
     };
     if cert_policy::CertificationPolicy::from_policy(call.mip_policy.cert).emit_vipr_certificate
-        || ep.polish.is_off()
+        || call.mip_policy.search.epoch.polish.is_off()
         || search::check_budget(call.mip_policy, call.global_clock, call.cancel)
             != clock::CheckOutcome::Continue
     {
         return Ok(call.current_incumbent);
     }
 
-    let (trigger_hit, base_budget) = match ep.polish {
-        policy::PolishPolicy::Off => (false, 1),
-        policy::PolishPolicy::On { budget } => (true, budget.sub_ticks().max(1)),
+    let Some(base_budget) = triggered_budget_sub_ticks(&call, inc) else {
+        return Ok(call.current_incumbent);
+    };
+    // The remaining global work is a stop frame only; polish plans against its own budget.
+    let global_rem = search::remaining_work_sub_ticks(call.mip_policy, call.global_clock);
+    if global_rem == Some(0) {
+        return Ok(call.current_incumbent);
+    }
+    call.observer.on_event(&search::SearchEvent::StageEntered {
+        stage: search::DriverStage::Polish,
+        level: call.ctx.objective.active_level,
+    });
+    let mut clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        call.mip_policy.execution.family_weights(),
+    );
+    let t0 = clk.spent_sub_ticks();
+    let red_seed = reduced_seed(call.ctx, &inc.point.values);
+    let polish_res = run_bounded_polish(
+        &call,
+        red_seed.as_deref(),
+        base_budget,
+        global_rem,
+        &mut clk,
+    );
+    let spent = clk.spent_sub_ticks().saturating_sub(t0);
+    call.global_clock.absorb(&mut clk);
+    call.global_metrics
+        .record_phase(metrics::Phase::SubMip, spent);
+    call.global_metrics.record_heur_lp(spent);
+
+    let Some(cand) = search::SearchError::recoverable(polish_res)?.flatten() else {
+        call.record_outcome(None, scheduler::IncumbentOutcome::NoImprovement, spent);
+        return Ok(call.current_incumbent);
+    };
+    let improved = improved_incumbent(&call, &cand, &mut clk);
+    let outcome = scheduler::IncumbentOutcome::from_option(improved.as_ref());
+    if let Some(new_inc) = improved {
+        super::announce_incumbent(
+            call.observer,
+            call.ctx.objective.active_level,
+            &new_inc,
+            call.global_clock.cumulative_sub_ticks(),
+        );
+        search::adopt_incumbent(&mut call.current_incumbent, new_inc);
+    }
+    call.record_outcome(cand.rule, outcome, spent);
+
+    Ok(call.current_incumbent)
+}
+
+impl PolishCallContext<'_> {
+    /// Records the polish stage's outcome in both the scheduler and the caller's delta.
+    fn record_outcome(
+        &mut self,
+        rule: Option<heur::RuleFamily>,
+        outcome: scheduler::IncumbentOutcome,
+        spent: u64,
+    ) {
+        self.heur_scheduler.record_rule_outcome(
+            heur::ExecutionStage::Polish,
+            rule,
+            outcome,
+            0.0,
+            spent,
+            0,
+        );
+        self.heur_delta.record_rule_outcome(
+            heur::ExecutionStage::Polish,
+            rule,
+            outcome,
+            0.0,
+            spent,
+            0,
+        );
+    }
+}
+
+/// Polish budget in sub-ticks when the policy asks for a polish of `inc` now.
+fn triggered_budget_sub_ticks(
+    call: &PolishCallContext<'_>,
+    inc: &search::IncumbentRecord,
+) -> Option<u64> {
+    match call.mip_policy.search.epoch.polish {
+        policy::PolishPolicy::On { budget } => Some(budget.sub_ticks().max(1)),
         policy::PolishPolicy::Auto { triggers, budget } => {
             let sol_hit = triggers
                 .after_solutions
@@ -67,68 +148,61 @@ pub(crate) fn maybe_run_polish(
                     gap_pm <= thr.get()
                 })
             });
-            let hit = triggers.any_configured() && (sol_hit || node_hit || work_hit || gap_hit);
-            (hit, budget.sub_ticks().max(1))
+            (triggers.any_configured() && (sol_hit || node_hit || work_hit || gap_hit))
+                .then(|| budget.sub_ticks().max(1))
         }
-        _ => (false, 1),
-    };
-    if !trigger_hit {
-        return Ok(call.current_incumbent);
+        _ => None,
     }
-    // The remaining global work is a stop frame only; polish plans against its own budget.
-    let global_rem = search::remaining_work_sub_ticks(call.mip_policy, call.global_clock);
-    if global_rem == Some(0) {
-        return Ok(call.current_incumbent);
+}
+
+/// `values` as a point of the reduced model, when it already is one or crushes onto it.
+fn reduced_seed(
+    ctx: &state::LevelContext,
+    values: &[number::Rational],
+) -> Option<Vec<number::Rational>> {
+    if values.len() == ctx.problems.kernel_model.num_cols() {
+        return Some(values.to_vec());
     }
-    let inc_obj = inc.point.objective.clone();
-    let inc_rank = inc.rank_objectives.clone();
-    let inc_vals = inc.point.values.clone();
-    call.observer.on_event(&search::SearchEvent::StageEntered {
-        stage: search::DriverStage::Polish,
-        level: call.ctx.objective.active_level,
-    });
-    let mut clk = clock::DetClock::new(
-        clock::WorkerId::MAIN,
-        call.mip_policy.execution.family_weights(),
-    );
-    let t0 = clk.spent_sub_ticks();
+    let point: Vec<i64> = values
+        .iter()
+        .map(|r| r.as_i128().and_then(|v| i64::try_from(v).ok()))
+        .collect::<Option<_>>()?;
+    let crushed = ctx
+        .problems
+        .postsolve
+        .crush(&space::Point::new(point))
+        .ok()?;
 
-    let red_seed: Option<Vec<number::Rational>> =
-        if inc_vals.len() == call.ctx.problems.kernel_model.num_cols() {
-            Some(inc_vals)
-        } else {
-            let pts: Option<Vec<i64>> = inc_vals
-                .iter()
-                .map(|r| r.as_i128().and_then(|v| i64::try_from(v).ok()))
-                .collect();
-            pts.and_then(|p| {
-                call.ctx
-                    .problems
-                    .postsolve
-                    .crush(&space::Point::new(p))
-                    .ok()
-                    .map(|cr| {
-                        cr.values()
-                            .iter()
-                            .map(|&v| number::Rational::from(v))
-                            .collect()
-                    })
-            })
-        };
+    Some(
+        crushed
+            .values()
+            .iter()
+            .map(|&v| number::Rational::from(v))
+            .collect(),
+    )
+}
 
+/// Runs the polish heuristic from `seed` within `budget`, stopping at `global_rem`.
+fn run_bounded_polish(
+    call: &PolishCallContext<'_>,
+    seed: Option<&[number::Rational]>,
+    budget: u64,
+    global_rem: Option<u64>,
+    clk: &mut clock::DetClock,
+) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     let pool = heur_pool::CandidatePool::new(4);
-    let mut frame = clk.push_bounded_frame_sub_ticks(base_budget, global_rem);
+    let mut frame = clk.push_bounded_frame_sub_ticks(budget, global_rem);
     let sub_solver =
         crate::sub_solve::SUB_SOLVER.with_ablation(call.heur_scheduler.ablation_overrides());
     let polish_res = polish::run_polish(
         &call.ctx.problems.kernel_model,
         polish::PolishRequest {
             pool: &pool,
-            incumbent: red_seed.as_deref(),
+            incumbent: seed,
             heur_policy: &call.mip_policy.heur,
             lp_policy: &call.mip_policy.lp_bridge,
             cfg: polish::PolishConfig {
-                mode: ep.polish.mode(),
+                mode: call.mip_policy.search.epoch.polish.mode(),
                 ..polish::PolishConfig::default()
             },
             sub_presolver: None,
@@ -138,89 +212,58 @@ pub(crate) fn maybe_run_polish(
         frame.clock_mut(),
     );
     let _ = frame.finish();
-    let spent = clk.spent_sub_ticks().saturating_sub(t0);
-    call.global_clock.absorb(&mut clk);
-    call.global_metrics
-        .record_phase(metrics::Phase::SubMip, spent);
-    call.global_metrics.record_heur_lp(spent);
 
-    let mut current = call.current_incumbent;
-    let mut outcome = scheduler::IncumbentOutcome::NoImprovement;
-    let mut record_polish = |rule: Option<heur::RuleFamily>,
-                             out_state: scheduler::IncumbentOutcome| {
-        call.heur_scheduler.record_rule_outcome(
-            heur::ExecutionStage::Polish,
-            rule,
-            out_state,
-            0.0,
-            spent,
-            0,
-        );
-        call.heur_delta.record_rule_outcome(
-            heur::ExecutionStage::Polish,
-            rule,
-            out_state,
-            0.0,
-            spent,
-            0,
-        );
+    polish_res
+}
+
+/// Verifies `cand` on the original problem, keeping it only when it beats the current incumbent.
+fn improved_incumbent(
+    call: &PolishCallContext<'_>,
+    cand: &heur::PrimalCandidate,
+    clk: &mut clock::DetClock,
+) -> Option<search::IncumbentRecord> {
+    let inc = call.current_incumbent.as_ref()?;
+    let orig_rats = call
+        .ctx
+        .problems
+        .postsolve
+        .uncrush_rational(&cand.values)
+        .ok()?;
+    let eval_req = candidate::EvalRequest {
+        ctx: call.ctx,
+        lp_policy: &call.mip_policy.lp_bridge,
+        incumbent_bound: Some(&inc.point.objective),
+        incumbent_rank: None,
+        incumbent_exact_rank: None,
+        held_limits: call.held_limits,
+        cutoff_rule: node_tasks::cutoff_rule_for_ctx(call.ctx),
+        source: space::lazy::Source::Heuristic,
     };
-    if let Some(cand) = search::SearchError::recoverable(polish_res)?.flatten() {
-        let Ok(orig_rats) = call.ctx.problems.postsolve.uncrush_rational(&cand.values) else {
-            record_polish(cand.rule, scheduler::IncumbentOutcome::NoImprovement);
-            return Ok(current);
-        };
-        let eval_req = candidate::EvalRequest {
-            ctx: call.ctx,
-            lp_policy: &call.mip_policy.lp_bridge,
-            incumbent_bound: Some(&inc_obj),
-            incumbent_rank: None,
-            incumbent_exact_rank: None,
-            held_limits: call.held_limits,
-            cutoff_rule: node_tasks::cutoff_rule_for_ctx(call.ctx),
-            source: space::lazy::Source::Heuristic,
-        };
-        let eval_res = candidate::CandidateEvaluator::evaluate(
-            eval_req,
-            candidate::CandidatePoint::OriginalRational(orig_rats),
-            call.cancel,
-            &mut clk,
-        );
-        if let Some(inc_state) = eval_res.incumbent
-            && let Some(new_inc) = node_tasks::incumbent_from_eval_candidate(
-                call.ctx,
-                &inc_state.candidate,
-                heur::CandidateSource::Polish,
-                cand.rule,
-                call.global_metrics.nodes_processed(),
-                call.global_clock.level_sub_ticks(),
-                search::Discovery::new(
-                    heur::ExecutionStage::Polish,
-                    metrics::Phase::SubMip,
-                    call.global_clock.cumulative_sub_ticks(),
-                ),
-            )
-            && (new_inc.point.objective < inc_obj
-                || (call.ctx.objective.position == problem::objective::Position::Earlier
-                    && new_inc.point.objective == inc_obj
-                    && new_inc.rank_objectives < inc_rank))
-        {
-            call.observer
-                .on_event(&search::SearchEvent::IncumbentAccepted {
-                    level: call.ctx.objective.active_level,
-                    objective: new_inc.point.objective.clone(),
-                    source: new_inc.point.source,
-                    cumulative_sub_ticks: call.global_clock.cumulative_sub_ticks(),
-                });
-            search::adopt_incumbent(&mut current, new_inc);
-            outcome = scheduler::IncumbentOutcome::FoundIncumbent;
-        }
-        record_polish(cand.rule, outcome);
-    } else {
-        record_polish(None, scheduler::IncumbentOutcome::NoImprovement);
-    }
+    let eval_res = candidate::CandidateEvaluator::evaluate(
+        eval_req,
+        candidate::CandidatePoint::OriginalRational(orig_rats),
+        call.cancel,
+        clk,
+    );
+    let new_inc = node_tasks::incumbent_from_eval_candidate(
+        call.ctx,
+        &eval_res.incumbent?.candidate,
+        heur::CandidateSource::Polish,
+        cand.rule,
+        call.global_metrics.nodes_processed(),
+        call.global_clock.level_sub_ticks(),
+        search::Discovery::new(
+            heur::ExecutionStage::Polish,
+            metrics::Phase::SubMip,
+            call.global_clock.cumulative_sub_ticks(),
+        ),
+    )?;
+    let improves = new_inc.point.objective < inc.point.objective
+        || (call.ctx.objective.position == problem::objective::Position::Earlier
+            && new_inc.point.objective == inc.point.objective
+            && new_inc.rank_objectives < inc.rank_objectives);
 
-    Ok(current)
+    improves.then_some(new_inc)
 }
 
 #[cfg(test)]

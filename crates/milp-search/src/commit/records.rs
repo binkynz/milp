@@ -8,7 +8,7 @@ use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::{conflict, estimate, metrics};
 
-use super::{cache, clause_log, open_work};
+use super::{clause_log, open_work};
 use crate as search;
 use crate::branch::{self, pseudocost, reduced_costs, store};
 use crate::node_tasks::{self, snapshot};
@@ -118,8 +118,16 @@ pub(crate) struct SharedTables {
 /// Global reduced-cost fixing table, cached active slice, and original-space fixings.
 pub(crate) struct GlobalFixingsState {
     pub(crate) table: VersionedTable<reduced_costs::GlobalFixingTable>,
-    pub(super) active_cache: Mutex<Option<cache::ActiveGlobalFixingsCache>>,
+    pub(super) active_cache: Mutex<Option<ActiveGlobalFixingsCache>>,
     pub(crate) orig_fixings: Vec<reduced_costs::GlobalFixing>,
+}
+
+/// Cached active global-fixings slice shared across barrier epochs.
+pub(super) struct ActiveGlobalFixingsCache {
+    pub(super) level: problem::objective::LevelId,
+    pub(super) rev: u64,
+    pub(super) generation: u64,
+    pub(super) slice: Arc<Vec<reduced_costs::GlobalFixing>>,
 }
 
 /// Open work, node allocator, and size estimator of the search tree.

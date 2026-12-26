@@ -6,6 +6,7 @@ use milp_core::domain;
 use milp_core::invariant;
 use milp_core::problem::objective;
 use milp_core::space::validity;
+use milp_exact::number;
 use milp_model::kernel::{
     cert_policy, conflict, metrics, model, propagation, trail as kernel_trail,
 };
@@ -226,198 +227,224 @@ pub fn propagate_remaining_fixpoints(
 
     if cert_policy::CertificationPolicy::from_policy(st.bounds.mip.cert)
         .permits_symmetry(st.bounds.mip.symmetry.enabled)
-        && let Some(sym_prop_local) = st.engine.sym_prop.as_deref_mut()
+        && !run_symmetry_pass(st, sym_cap, clock)?
     {
-        let sym_before = clock.spent_sub_ticks();
-        let entries_before_sym = st.engine.trail.kernel().len();
-        let branch_path = build_symmetry_branch_path(st.node, &st.ctx.problems.kernel_model);
-        let sym_out = {
-            let mut sframe = clock.push_frame_sub_ticks(sym_cap);
-            let out = sym_prop_local.propagate_trail(
-                &st.bounds.mip.symmetry,
-                st.engine.trail.kernel_mut(),
-                &branch_path,
-                st.bounds.nodes_explored,
-                None,
-                sframe.clock_mut(),
-            );
-            let _ = sframe.finish();
-            out
-        };
-        let sym_infeasible = settle_symmetry_outcome(sym_out)?;
-        st.engine.trail.sync_propagated_entries_with_taint(
-            entries_before_sym,
-            trail::BoxOrigin::Exact,
-            true,
-        );
-        st.output.metrics.record_phase_elapsed(
-            metrics::Phase::PropagationConflict,
-            sym_before,
-            clock,
-        );
-        if sym_infeasible
-            || !trail::sync_trail_entries_to_lp(
-                st.engine.trail,
-                entries_before_sym,
-                st.engine.lp,
-                &mut st.output.metrics.tightenings,
-            )?
-        {
-            return Ok(false);
-        }
+        return Ok(false);
     }
 
-    if st.bounds.mip.kernel.conflict_clauses.is_on()
-        && let Some(clauses) = st.engine.clauses.as_deref_mut()
-    {
-        let clause_before = clock.spent_sub_ticks();
-        let entries_before_cl = st.engine.trail.kernel().len();
-        let c_out = {
-            let mut cframe = clock.push_frame_sub_ticks(clause_cap);
-            let out = clauses.propagate(
-                st.engine.trail.kernel_mut(),
-                st.ctx.objective.active_level,
-                Some(&st.node.tree.lineage),
-                cframe.clock_mut(),
-            );
-            let _ = cframe.finish();
-            out
-        };
-        st.engine
-            .trail
-            .sync_propagated_entries_from(entries_before_cl, trail::BoxOrigin::Exact);
-        st.output.metrics.record_phase_elapsed(
-            metrics::Phase::PropagationConflict,
-            clause_before,
-            clock,
-        );
-
-        match c_out {
-            conflict::ConflictPropOutcome::Conflict {
-                clause_id,
-                literals,
-            } => {
-                // Resolve 1-UIP clause and push into `learned_clauses` for delta sync.
-                let learn_before = clock.spent_sub_ticks();
-                if let Some(clause_val) = clauses.clause_validity(clause_id) {
-                    learn::ConflictAnalyzer::record_conflict_with_scope(
-                        (st.ctx, st.node, st.bounds.mip),
-                        &literals,
-                        Some(clause_val),
-                        st.engine.trail,
-                        clauses,
-                        learn::ConflictRecordingTargets {
-                            metrics: st.output.metrics,
-                            pseudocosts: st.output.pseudocosts,
-                            learned_clauses: st.output.learned_clauses,
-                        },
-                        clock,
-                    );
-                }
-                st.output.metrics.record_phase_elapsed(
-                    metrics::Phase::PropagationConflict,
-                    learn_before,
-                    clock,
-                );
-                return Ok(false);
-            }
-            conflict::ConflictPropOutcome::Consistent { applied }
-                if applied > 0
-                    && !trail::sync_trail_entries_to_lp(
-                        st.engine.trail,
-                        entries_before_cl,
-                        st.engine.lp,
-                        &mut st.output.metrics.tightenings,
-                    )? =>
-            {
-                return Ok(false);
-            }
-            conflict::ConflictPropOutcome::Invariant(err) => {
-                return Err(branch::BranchError::Invariant(err));
-            }
-            conflict::ConflictPropOutcome::Consistent { .. }
-            | conflict::ConflictPropOutcome::BudgetExpired { .. } => {}
-            _ => {}
-        }
+    if st.bounds.mip.kernel.conflict_clauses.is_on() && !run_clause_pass(st, clause_cap, clock)? {
+        return Ok(false);
     }
 
     if !cert_policy::CertificationPolicy::from_policy(st.bounds.mip.cert).emit_vipr_certificate
         && let Some(incumbent) = st.bounds.incumbent_bound
     {
-        let prune_ties = st.ctx.objective.position == objective::Position::Last
-            && st.ctx.problems.problem.tie().entries().is_empty()
-            && st.bounds.incumbent_rank.is_none();
         let follow_cap = clock::DetClock::work_units_to_sub_ticks((prop_wu / 2).max(8));
-        let obj_loop_cap = follow_cap.saturating_mul(4);
-        let mut obj_loop_frame = clock.push_frame_sub_ticks(obj_loop_cap);
-        let mut first_round = true;
+        return run_objective_cutoff_passes(st, incumbent, follow_cap, clock);
+    }
 
-        loop {
-            if obj_loop_frame.is_expired() {
-                break;
-            }
-            if !first_round
-                && st.engine.propagator.is_objective_cutoff_clean(
-                    st.ctx.objective.active_slot,
-                    incumbent,
-                    prune_ties,
-                )
-            {
-                break;
-            }
-            first_round = false;
-            let obj_before = obj_loop_frame.clock_mut().spent_sub_ticks();
-            let entries_before_obj = st.engine.trail.kernel().len();
-            let obj_out = {
-                let mut oframe = obj_loop_frame.push_frame_sub_ticks(follow_cap);
-                let out = st.engine.propagator.propagate_objective_cutoff(
-                    st.ctx.objective.active_slot,
-                    incumbent,
-                    prune_ties,
-                    st.engine.trail.kernel_mut(),
-                    oframe.clock_mut(),
+    Ok(true)
+}
+
+/// Propagates orbital fixings when the worker carries a symmetry propagator, returning `false`
+/// when the node is infeasible.
+fn run_symmetry_pass(
+    st: &mut PropagateNodeState<'_>,
+    cap_sub_ticks: u64,
+    clock: &mut clock::DetClock,
+) -> Result<bool, branch::BranchError> {
+    let Some(sym_prop_local) = st.engine.sym_prop.as_deref_mut() else {
+        return Ok(true);
+    };
+    let sym_before = clock.spent_sub_ticks();
+    let entries_before_sym = st.engine.trail.kernel().len();
+    let branch_path = build_symmetry_branch_path(st.node, &st.ctx.problems.kernel_model);
+    let sym_out = {
+        let mut sframe = clock.push_frame_sub_ticks(cap_sub_ticks);
+        let out = sym_prop_local.propagate_trail(
+            &st.bounds.mip.symmetry,
+            st.engine.trail.kernel_mut(),
+            &branch_path,
+            st.bounds.nodes_explored,
+            None,
+            sframe.clock_mut(),
+        );
+        let _ = sframe.finish();
+        out
+    };
+    let sym_infeasible = settle_symmetry_outcome(sym_out)?;
+    st.engine.trail.sync_propagated_entries_with_taint(
+        entries_before_sym,
+        trail::BoxOrigin::Exact,
+        true,
+    );
+    st.output
+        .metrics
+        .record_phase_elapsed(metrics::Phase::PropagationConflict, sym_before, clock);
+
+    Ok(!sym_infeasible
+        && trail::sync_trail_entries_to_lp(
+            st.engine.trail,
+            entries_before_sym,
+            st.engine.lp,
+            &mut st.output.metrics.tightenings,
+        )?)
+}
+
+/// Propagates learned clauses when the worker carries a store, learning from any conflict and
+/// returning `false` when the node is infeasible.
+fn run_clause_pass(
+    st: &mut PropagateNodeState<'_>,
+    cap_sub_ticks: u64,
+    clock: &mut clock::DetClock,
+) -> Result<bool, branch::BranchError> {
+    let Some(clauses) = st.engine.clauses.as_deref_mut() else {
+        return Ok(true);
+    };
+    let clause_before = clock.spent_sub_ticks();
+    let entries_before_cl = st.engine.trail.kernel().len();
+    let c_out = {
+        let mut cframe = clock.push_frame_sub_ticks(cap_sub_ticks);
+        let out = clauses.propagate(
+            st.engine.trail.kernel_mut(),
+            st.ctx.objective.active_level,
+            Some(&st.node.tree.lineage),
+            cframe.clock_mut(),
+        );
+        let _ = cframe.finish();
+        out
+    };
+    st.engine
+        .trail
+        .sync_propagated_entries_from(entries_before_cl, trail::BoxOrigin::Exact);
+    st.output.metrics.record_phase_elapsed(
+        metrics::Phase::PropagationConflict,
+        clause_before,
+        clock,
+    );
+
+    match c_out {
+        conflict::ConflictPropOutcome::Conflict {
+            clause_id,
+            literals,
+        } => {
+            // Resolve 1-UIP clause and push into `learned_clauses` for delta sync.
+            let learn_before = clock.spent_sub_ticks();
+            if let Some(clause_val) = clauses.clause_validity(clause_id) {
+                learn::ConflictAnalyzer::record_conflict_with_scope(
+                    (st.ctx, st.node, st.bounds.mip),
+                    &literals,
+                    Some(clause_val),
+                    st.engine.trail,
+                    clauses,
+                    learn::ConflictRecordingTargets {
+                        metrics: st.output.metrics,
+                        pseudocosts: st.output.pseudocosts,
+                        learned_clauses: st.output.learned_clauses,
+                    },
+                    clock,
                 );
-                let _ = oframe.finish();
-                out
-            };
-            st.engine
-                .trail
-                .sync_propagated_entries_from(entries_before_obj, trail::BoxOrigin::Exact);
+            }
             st.output.metrics.record_phase_elapsed(
                 metrics::Phase::PropagationConflict,
-                obj_before,
-                obj_loop_frame.clock_mut(),
+                learn_before,
+                clock,
             );
-
-            match obj_out {
-                propagation::PropagateOutcome::Invariant(err) => {
-                    return Err(branch::BranchError::Invariant(err));
-                }
-                propagation::PropagateOutcome::Conflict { .. } => return Ok(false),
-                propagation::PropagateOutcome::Consistent { applied }
-                | propagation::PropagateOutcome::BudgetExpired { applied } => {
-                    if applied == 0 {
-                        break;
-                    }
-                    if !trail::sync_trail_entries_to_lp(
-                        st.engine.trail,
-                        entries_before_obj,
-                        st.engine.lp,
-                        &mut st.output.metrics.tightenings,
-                    )? {
-                        return Ok(false);
-                    }
-                    if obj_loop_frame.is_expired() || !st.engine.propagator.has_pending_work() {
-                        break;
-                    }
-                    if !run_kernel_propagation_pass(st, follow_cap, obj_loop_frame.clock_mut())? {
-                        return Ok(false);
-                    }
-                }
-            }
+            Ok(false)
         }
-        let _ = obj_loop_frame.finish();
+        conflict::ConflictPropOutcome::Consistent { applied } if applied > 0 => {
+            trail::sync_trail_entries_to_lp(
+                st.engine.trail,
+                entries_before_cl,
+                st.engine.lp,
+                &mut st.output.metrics.tightenings,
+            )
+        }
+        conflict::ConflictPropOutcome::Invariant(err) => Err(branch::BranchError::Invariant(err)),
+        conflict::ConflictPropOutcome::Consistent { .. }
+        | conflict::ConflictPropOutcome::BudgetExpired { .. } => Ok(true),
+        _ => Ok(true),
     }
+}
+
+/// Alternates objective-cutoff and kernel propagation to a fixpoint or four `follow_cap`s of
+/// work, returning `false` when the node is infeasible.
+fn run_objective_cutoff_passes(
+    st: &mut PropagateNodeState<'_>,
+    incumbent: &number::Rational,
+    follow_cap: u64,
+    clock: &mut clock::DetClock,
+) -> Result<bool, branch::BranchError> {
+    let prune_ties = st.ctx.objective.position == objective::Position::Last
+        && st.ctx.problems.problem.tie().entries().is_empty()
+        && st.bounds.incumbent_rank.is_none();
+    let mut obj_loop_frame = clock.push_frame_sub_ticks(follow_cap.saturating_mul(4));
+    let mut first_round = true;
+
+    loop {
+        if obj_loop_frame.is_expired() {
+            break;
+        }
+        if !first_round
+            && st.engine.propagator.is_objective_cutoff_clean(
+                st.ctx.objective.active_slot,
+                incumbent,
+                prune_ties,
+            )
+        {
+            break;
+        }
+        first_round = false;
+        let obj_before = obj_loop_frame.clock_mut().spent_sub_ticks();
+        let entries_before_obj = st.engine.trail.kernel().len();
+        let obj_out = {
+            let mut oframe = obj_loop_frame.push_frame_sub_ticks(follow_cap);
+            let out = st.engine.propagator.propagate_objective_cutoff(
+                st.ctx.objective.active_slot,
+                incumbent,
+                prune_ties,
+                st.engine.trail.kernel_mut(),
+                oframe.clock_mut(),
+            );
+            let _ = oframe.finish();
+            out
+        };
+        st.engine
+            .trail
+            .sync_propagated_entries_from(entries_before_obj, trail::BoxOrigin::Exact);
+        st.output.metrics.record_phase_elapsed(
+            metrics::Phase::PropagationConflict,
+            obj_before,
+            obj_loop_frame.clock_mut(),
+        );
+
+        let applied = match obj_out {
+            propagation::PropagateOutcome::Invariant(err) => {
+                return Err(branch::BranchError::Invariant(err));
+            }
+            propagation::PropagateOutcome::Conflict { .. } => return Ok(false),
+            propagation::PropagateOutcome::Consistent { applied }
+            | propagation::PropagateOutcome::BudgetExpired { applied } => applied,
+        };
+        if applied == 0 {
+            break;
+        }
+        if !trail::sync_trail_entries_to_lp(
+            st.engine.trail,
+            entries_before_obj,
+            st.engine.lp,
+            &mut st.output.metrics.tightenings,
+        )? {
+            return Ok(false);
+        }
+        if obj_loop_frame.is_expired() || !st.engine.propagator.has_pending_work() {
+            break;
+        }
+        if !run_kernel_propagation_pass(st, follow_cap, obj_loop_frame.clock_mut())? {
+            return Ok(false);
+        }
+    }
+    let _ = obj_loop_frame.finish();
 
     Ok(true)
 }

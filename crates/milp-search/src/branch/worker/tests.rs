@@ -10,7 +10,6 @@ use milp_exact::number;
 use milp_model::kernel::conflict;
 use milp_model::policy;
 
-use crate::branch::dive_runner::NodeDiveRunner;
 use crate::branch::{state, store, test_helpers, trail, worker};
 
 fn all_finite_bounds(tr: &trail::BranchTrail) -> Vec<(i64, i64)> {

@@ -389,6 +389,141 @@ fn is_tree_node_eligible(
     milp_cuts::control::CutLoopController::is_node_eligible(&elig_in, tracker).is_eligible()
 }
 
+/// A tree rule picked for one slot, with its work cap and how the slot runs it.
+type HeurPick = (heur::RuleFamily, u64, TreeHeurMode);
+
+/// The tree heuristics due this epoch, each handed out at most once.
+struct DueTreeRules {
+    /// LNS or deferred-root rule of the trailing worker, or of a lone worker.
+    trailing: Option<HeurPick>,
+    trailing_assigned: bool,
+    /// Standard rule of worker 0 when several workers run.
+    standard: Option<HeurPick>,
+    standard_assigned: bool,
+}
+
+impl DueTreeRules {
+    fn select(input: &EpochPlanInput<'_>, workers: usize) -> Self {
+        let single_slot = |(rule, cap)| (rule, cap, TreeHeurMode::SingleSlot);
+        let (trailing, standard) = if input.mip_policy.heur.enabled.is_off()
+            || cert_policy::CertificationPolicy::from_policy(input.mip_policy.cert)
+                .emit_vipr_certificate
+            || input.epoch_index == 0
+        {
+            (None, None)
+        } else if let Some(cap) = deferred_root_cap_sub_ticks(input) {
+            let rule = heur::RuleFamily::FeasibilityPump;
+            (Some((rule, cap, TreeHeurMode::DeferredRoot)), None)
+        } else if workers == 1 {
+            (select_due_tree_rule(input, None).map(single_slot), None)
+        } else {
+            (
+                select_due_tree_rule(input, Some(heur::LnsClass::Lns)).map(single_slot),
+                select_due_tree_rule(input, Some(heur::LnsClass::Standard)).map(single_slot),
+            )
+        };
+
+        Self {
+            trailing,
+            trailing_assigned: false,
+            standard,
+            standard_assigned: false,
+        }
+    }
+
+    fn take_trailing(&mut self) -> Option<HeurPick> {
+        if self.trailing_assigned {
+            return None;
+        }
+        self.trailing_assigned = self.trailing.is_some();
+
+        self.trailing
+    }
+
+    fn take_standard(&mut self) -> Option<HeurPick> {
+        if self.standard_assigned {
+            return None;
+        }
+        self.standard_assigned = self.standard.is_some();
+
+        self.standard
+    }
+
+    /// Rule for the trailing one of several workers: its own, else the Standard rule when no
+    /// trailing rule is due at all.
+    fn for_trailing_worker(&mut self) -> Option<HeurPick> {
+        if self.trailing.is_some() {
+            self.take_trailing()
+        } else {
+            self.take_standard()
+        }
+    }
+
+    /// Rule that worker `w` of `workers` runs beside or instead of a node batch.
+    fn for_batch_worker(&mut self, w: usize, workers: usize) -> Option<HeurPick> {
+        match (w, workers) {
+            (0, 1) => self.take_trailing(),
+            (0, _) => self.take_standard(),
+            _ => None,
+        }
+    }
+}
+
+/// Work cap of the one-shot deferred root pass, once enough node LP work ran without an incumbent.
+fn deferred_root_cap_sub_ticks(input: &EpochPlanInput<'_>) -> Option<u64> {
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let search_metrics = input.telemetry.search_metrics;
+    let node_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+    let root_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
+    let deferred_gate_sub = (root_lp_sub / 4).max(wu(16_384));
+    if input.bounds.best_incumbent.is_some()
+        || node_lp_sub < deferred_gate_sub
+        || input.telemetry.heur_scheduler.is_deferred_root_fired()
+    {
+        return None;
+    }
+    let lp_ref = node_lp_sub.saturating_add(root_lp_sub / 2);
+
+    Some((lp_ref / 2).clamp(wu(524_288), wu(4_194_304)))
+}
+
+impl WorkerEpochAssignment {
+    fn node_batch(
+        worker_id: clock::WorkerId,
+        node: store::StoredNode,
+        apply_tree_cuts: bool,
+        work_cap_sub_ticks: u64,
+    ) -> Self {
+        Self {
+            worker_id,
+            kind: search::EpochTaskKind::NodeBatch,
+            node: Some(node),
+            tree_heur: None,
+            tree_heur_cap_sub_ticks: None,
+            heur_mode: TreeHeurMode::SingleSlot,
+            apply_tree_cuts,
+            work_cap_sub_ticks,
+        }
+    }
+
+    fn heuristic(
+        worker_id: clock::WorkerId,
+        (rule, heur_cap, heur_mode): HeurPick,
+        work_cap_sub_ticks: u64,
+    ) -> Self {
+        Self {
+            worker_id,
+            kind: search::EpochTaskKind::HeuristicRule(rule),
+            node: None,
+            tree_heur: Some(rule),
+            tree_heur_cap_sub_ticks: Some(heur_cap),
+            heur_mode,
+            apply_tree_cuts: false,
+            work_cap_sub_ticks,
+        }
+    }
+}
+
 /// Plans one epoch purely from deterministic coordinator state using the persistent
 /// `tree_family_tracker` for per-family cooldown eligibility feedback.
 pub(crate) fn plan_epoch_with_tracker(
@@ -419,52 +554,7 @@ pub(crate) fn plan_epoch_with_tracker(
             &input.mip_policy.cuts,
             Some(&input.telemetry.search_regime),
         );
-
-    let node_lp_sub = input
-        .telemetry
-        .search_metrics
-        .phase_sub_ticks(metrics::Phase::NodeLp);
-    let root_lp_sub = input
-        .telemetry
-        .search_metrics
-        .phase_sub_ticks(metrics::Phase::RootLp);
-    let deferred_gate_sub = (root_lp_sub / 4).max(clock::DetClock::work_units_to_sub_ticks(16_384));
-    let cert_pol = cert_policy::CertificationPolicy::from_policy(input.mip_policy.cert);
-    let deferred_root_pass = if input.mip_policy.heur.enabled.is_on()
-        && !cert_pol.emit_vipr_certificate
-        && input.epoch_index > 0
-        && input.bounds.best_incumbent.is_none()
-        && node_lp_sub >= deferred_gate_sub
-        && !input.telemetry.heur_scheduler.is_deferred_root_fired()
-    {
-        let wu = clock::DetClock::work_units_to_sub_ticks;
-        let lp_ref = node_lp_sub.saturating_add(root_lp_sub / 2);
-        let cap = (lp_ref / 2).clamp(wu(524_288), wu(4_194_304));
-        Some((heur::RuleFamily::FeasibilityPump, cap))
-    } else {
-        None
-    };
-
-    let (trailing_heur_rule, trailing_heur_mode, worker0_std_rule) =
-        if let Some(pair) = deferred_root_pass {
-            (Some(pair), TreeHeurMode::DeferredRoot, None)
-        } else if input.mip_policy.heur.enabled.is_on()
-            && !cert_pol.emit_vipr_certificate
-            && input.epoch_index > 0
-        {
-            if workers == 1 {
-                let single = select_due_tree_rule(&input, None);
-                (single, TreeHeurMode::SingleSlot, None)
-            } else {
-                let lns = select_due_tree_rule(&input, Some(heur::LnsClass::Lns));
-                let std = select_due_tree_rule(&input, Some(heur::LnsClass::Standard));
-                (lns, TreeHeurMode::SingleSlot, std)
-            }
-        } else {
-            (None, TreeHeurMode::SingleSlot, None)
-        };
-    let mut trailing_heur_assigned = false;
-    let mut std_heur_assigned = false;
+    let mut due = DueTreeRules::select(&input, workers);
 
     for w in 0..workers {
         let wid = clock::WorkerId::new(u16::try_from(w).unwrap_or(0));
@@ -473,119 +563,45 @@ pub(crate) fn plan_epoch_with_tracker(
         if let Some(paused) = input.open.take_paused_for(wid) {
             let apply_cuts = cuts_enabled_in_tree
                 && is_tree_node_eligible(&input, &paused.node, tree_family_tracker);
-            assignments.push(WorkerEpochAssignment {
-                worker_id: wid,
-                kind: search::EpochTaskKind::NodeBatch,
-                node: Some(paused.node),
-                tree_heur: None,
-                tree_heur_cap_sub_ticks: None,
-                heur_mode: TreeHeurMode::SingleSlot,
-                apply_tree_cuts: apply_cuts,
-                work_cap_sub_ticks: epoch_budget,
-            });
+            assignments.push(WorkerEpochAssignment::node_batch(
+                wid,
+                paused.node,
+                apply_cuts,
+                epoch_budget,
+            ));
             continue;
         }
 
         // 2. Trailing worker executes LNS/deferred-root heuristic rule (or fallback Standard rule)
         // when multiple workers run so Worker 0 never blocks peers on serial LNS.
-        if workers > 1 && w + 1 == workers {
-            let picked =
-                if !trailing_heur_assigned && let Some((rule, heur_cap)) = trailing_heur_rule {
-                    trailing_heur_assigned = true;
-                    Some((rule, heur_cap, trailing_heur_mode))
-                } else if !std_heur_assigned
-                    && trailing_heur_rule.is_none()
-                    && let Some((rule, heur_cap)) = worker0_std_rule
-                {
-                    std_heur_assigned = true;
-                    Some((rule, heur_cap, TreeHeurMode::SingleSlot))
-                } else {
-                    None
-                };
-            if let Some((rule, heur_cap, heur_mode)) = picked {
-                assignments.push(WorkerEpochAssignment {
-                    worker_id: wid,
-                    kind: search::EpochTaskKind::HeuristicRule(rule),
-                    node: None,
-                    tree_heur: Some(rule),
-                    tree_heur_cap_sub_ticks: Some(heur_cap),
-                    heur_mode,
-                    apply_tree_cuts: false,
-                    work_cap_sub_ticks: epoch_budget,
-                });
-                continue;
-            }
+        if workers > 1
+            && w + 1 == workers
+            && let Some(pick) = due.for_trailing_worker()
+        {
+            assignments.push(WorkerEpochAssignment::heuristic(wid, pick, epoch_budget));
+            continue;
         }
 
         // 3. Pop next frontier node deterministically for NodeBatch / shallow strong-branch probe.
-        if let Some(node) = input.open.pop_queued() {
-            let apply_cuts =
-                cuts_enabled_in_tree && is_tree_node_eligible(&input, &node, tree_family_tracker);
-            let task_kind = if workers > 1 && input.open.queued_len() == 0 && node.tree.depth < 2 {
-                search::EpochTaskKind::StrongBranchProbe
-            } else {
-                search::EpochTaskKind::NodeBatch
-            };
-            let (batch_heur, batch_heur_cap, batch_heur_mode) = if workers == 1
-                && w == 0
-                && !trailing_heur_assigned
-                && let Some((rule, heur_cap)) = trailing_heur_rule
-            {
-                trailing_heur_assigned = true;
-                (Some(rule), Some(heur_cap), trailing_heur_mode)
-            } else if workers > 1
-                && w == 0
-                && !std_heur_assigned
-                && let Some((rule, heur_cap)) = worker0_std_rule
-            {
-                std_heur_assigned = true;
-                (Some(rule), Some(heur_cap), TreeHeurMode::SingleSlot)
-            } else {
-                (None, None, TreeHeurMode::SingleSlot)
-            };
-            assignments.push(WorkerEpochAssignment {
-                worker_id: wid,
-                kind: task_kind,
-                node: Some(node),
-                tree_heur: batch_heur,
-                tree_heur_cap_sub_ticks: batch_heur_cap,
-                heur_mode: batch_heur_mode,
-                apply_tree_cuts: apply_cuts,
-                work_cap_sub_ticks: epoch_budget,
-            });
-        } else if workers == 1
-            && w == 0
-            && !trailing_heur_assigned
-            && let Some((rule, heur_cap)) = trailing_heur_rule
-        {
-            trailing_heur_assigned = true;
-            assignments.push(WorkerEpochAssignment {
-                worker_id: wid,
-                kind: search::EpochTaskKind::HeuristicRule(rule),
-                node: None,
-                tree_heur: Some(rule),
-                tree_heur_cap_sub_ticks: Some(heur_cap),
-                heur_mode: trailing_heur_mode,
-                apply_tree_cuts: false,
-                work_cap_sub_ticks: epoch_budget,
-            });
-        } else if workers > 1
-            && w == 0
-            && !std_heur_assigned
-            && let Some((rule, heur_cap)) = worker0_std_rule
-        {
-            std_heur_assigned = true;
-            assignments.push(WorkerEpochAssignment {
-                worker_id: wid,
-                kind: search::EpochTaskKind::HeuristicRule(rule),
-                node: None,
-                tree_heur: Some(rule),
-                tree_heur_cap_sub_ticks: Some(heur_cap),
-                heur_mode: TreeHeurMode::SingleSlot,
-                apply_tree_cuts: false,
-                work_cap_sub_ticks: epoch_budget,
-            });
+        let Some(node) = input.open.pop_queued() else {
+            if let Some(pick) = due.for_batch_worker(w, workers) {
+                assignments.push(WorkerEpochAssignment::heuristic(wid, pick, epoch_budget));
+            }
+            continue;
+        };
+        let apply_cuts =
+            cuts_enabled_in_tree && is_tree_node_eligible(&input, &node, tree_family_tracker);
+        let is_probe = workers > 1 && input.open.queued_len() == 0 && node.tree.depth < 2;
+        let mut assignment = WorkerEpochAssignment::node_batch(wid, node, apply_cuts, epoch_budget);
+        if is_probe {
+            assignment.kind = search::EpochTaskKind::StrongBranchProbe;
         }
+        if let Some((rule, heur_cap, heur_mode)) = due.for_batch_worker(w, workers) {
+            assignment.tree_heur = Some(rule);
+            assignment.tree_heur_cap_sub_ticks = Some(heur_cap);
+            assignment.heur_mode = heur_mode;
+        }
+        assignments.push(assignment);
     }
 
     EpochPlan { assignments }
