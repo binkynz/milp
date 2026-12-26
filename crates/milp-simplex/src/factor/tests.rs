@@ -3,6 +3,7 @@
 mod amortised;
 mod dense_cancel;
 mod harness;
+mod hot_start;
 mod repair;
 mod routes_residuals;
 mod updates;
@@ -80,6 +81,7 @@ impl factor::Factor {
 
     // Scales one pivot of U, so solves with the factor go wrong until the next refactorisation.
     pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), session::InvariantError> {
+        self.factors.updating();
         self.factors.upper.corrupt(times)
     }
 }

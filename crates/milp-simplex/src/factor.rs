@@ -88,6 +88,8 @@ impl Factor {
                 lower: lower::Lower::new(),
                 update: eta::Etas::new(),
                 upper: upper::Upper::new(),
+                eliminated: slot::Identity::fresh(),
+                updated: slot::Identity::fresh(),
             },
             workspace: Workspace {
                 elimination: elimination::Elimination::new(rows, structurals, dense_bump),
@@ -145,12 +147,11 @@ impl Factor {
         self.stats.touched.linear.kernel = self.stats.touched.linear.kernel.saturating_add(scanned);
     }
 
-    // Back to a held factor, into the buffers already here. The elimination's and the solves'
-    // work vectors are scratch, and no update is pending between solves.
+    // Back to a held factor, into the buffers already here and past what still matches it. The
+    // elimination's and the solves' work vectors are scratch, and no update is pending between
+    // solves.
     pub(crate) fn resume(&mut self, held: &Factor) {
-        self.factors.lower.clone_from(&held.factors.lower);
-        self.factors.update.clone_from(&held.factors.update);
-        self.factors.upper.clone_from(&held.factors.upper);
+        self.factors.clone_from(&held.factors);
         self.workspace.scratch.discard_spike();
         self.schedule.policy = held.schedule.policy;
         self.schedule.density = held.schedule.density;
@@ -166,7 +167,7 @@ impl Factor {
     }
 
     // The entries a copy of the factor writes: a row per pivot, L's and U's entries and the
-    // row etas since the last factorisation, everything `resume` copies.
+    // row etas since the last factorisation, everything `resume` copies when nothing matches.
     pub(crate) fn footprint(&self) -> u64 {
         counter::copied([self.factor_nonzeros(), self.factors.update.nonzeros()])
     }
@@ -307,12 +308,70 @@ impl Tally {
     }
 }
 
-// Triangular LU factors and Forrest-Tomlin row etas.
-#[derive(Clone, Debug, PartialEq)]
+// Triangular LU factors and Forrest-Tomlin row etas. `eliminated` names the state of L, which only
+// a factorisation changes, and `updated` that of U and the row etas, which updates change too.
+// Copies share the names until one changes, so parts under the same name are equal.
+#[derive(Debug)]
 struct Factors {
     lower: lower::Lower,
     update: eta::Etas,
     upper: upper::Upper,
+    eliminated: slot::Identity,
+    updated: slot::Identity,
+}
+
+impl Factors {
+    // To be called before a factorisation changes anything.
+    fn refactoring(&mut self) {
+        self.eliminated = slot::Identity::fresh();
+        self.updated = slot::Identity::fresh();
+    }
+
+    // To be called before an update changes U or the row etas.
+    fn updating(&mut self) {
+        self.updated = slot::Identity::fresh();
+    }
+
+    fn holds_lower_of(&self, other: &Factors) -> bool {
+        self.eliminated == other.eliminated
+    }
+
+    // Solves may lay U out anew under an unchanged name, so its layout has to match as well.
+    fn holds_upper_of(&self, other: &Factors) -> bool {
+        self.updated == other.updated && self.upper.laid_out_as(&other.upper)
+    }
+}
+
+impl PartialEq for Factors {
+    fn eq(&self, other: &Factors) -> bool {
+        self.lower == other.lower && self.update == other.update && self.upper == other.upper
+    }
+}
+
+// Copying into an existing value reuses its buffers, and leaves alone what already matches.
+impl Clone for Factors {
+    fn clone(&self) -> Factors {
+        Factors {
+            lower: self.lower.clone(),
+            update: self.update.clone(),
+            upper: self.upper.clone(),
+            eliminated: self.eliminated,
+            updated: self.updated,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Factors) {
+        if !self.holds_lower_of(source) {
+            self.lower.clone_from(&source.lower);
+            self.eliminated = source.eliminated;
+        }
+        if !self.holds_upper_of(source) {
+            self.update.clone_from(&source.update);
+            self.upper.clone_from(&source.upper);
+            self.updated = source.updated;
+        }
+        debug_assert!(self == source, "a name outlived the factor it named");
+    }
 }
 
 // Reusable scratch buffers for elimination and FTRAN/BTRAN solves.

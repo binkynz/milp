@@ -207,6 +207,13 @@ impl Upper {
         Ok(())
     }
 
+    // Whether solves have laid out two copies of one U alike. Packing and `Order::ensure_dense`
+    // are all they do to it, and each shows here.
+    pub(super) fn laid_out_as(&self, other: &Upper) -> bool {
+        (self.columns_packed, self.rows_packed) == (other.columns_packed, other.rows_packed)
+            && self.order.laid_out_as(&other.order)
+    }
+
     pub(crate) fn nonzeros(&self) -> usize {
         self.entries.nonzeros()
     }

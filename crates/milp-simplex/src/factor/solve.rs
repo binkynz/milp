@@ -24,6 +24,7 @@ impl super::Factor {
             return Ok(super::Factorised::Cancelled);
         }
 
+        self.factors.refactoring();
         self.schedule.policy.rebuilding();
         let mut replacements = Vec::new();
         for _ in 0..=self.workspace.elimination.rows() {
@@ -267,6 +268,7 @@ impl super::Factor {
         position: slot::Position,
     ) -> Result<Option<policy::Reason>, session::InvariantError> {
         let spike = self.workspace.scratch.take_spike()?;
+        self.factors.updating();
         let replaced = self.factors.upper.replace(
             position,
             spike.entries,

@@ -427,6 +427,12 @@ impl Order {
         }
     }
 
+    // Whether `ensure_dense` has left two copies of one order alike: it changes the source, or
+    // drops holes from `dense`.
+    pub(super) fn laid_out_as(&self, other: &Order) -> bool {
+        self.source == other.source && self.dense.len() == other.dense.len()
+    }
+
     #[inline]
     pub(super) fn dense_slice(&self) -> &[RankPivot] {
         match self.source {
