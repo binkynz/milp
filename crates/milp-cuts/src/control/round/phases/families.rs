@@ -252,7 +252,7 @@ impl FamilyPass<'_, '_, '_> {
                 clock,
                 &mut out.work_spent,
             );
-            let accepted = !selected.accepted.is_empty();
+            let accepted = !selected.accepted.is_empty() || !selected.reactivated.is_empty();
             out.selected = Some(selected);
             if accepted {
                 break;

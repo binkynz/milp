@@ -59,7 +59,7 @@ impl super::CutRound {
         };
         let max_dormant_ops = (probe_sub_budget / scan_rate).max(1);
         let min_pool_viol = input.settings.structural.min_violation.approximate();
-        let (pool_hits, pool_scan_ops) = cut_pool.probe_violated_budgeted(
+        let (violated, pool_scan_ops) = cut_pool.probe_violated_budgeted(
             input.relaxation.point,
             input.scope.level,
             input.scope.lineage,
@@ -188,7 +188,8 @@ impl super::CutRound {
             Vec::new()
         };
 
-        let selection = phases::select::RoundSelection::new(&input, active_cuts, controller);
+        let selection =
+            phases::select::RoundSelection::new(&input, active_cuts, &violated, controller);
         let structural_skipped_mask = input.settings.families.bits() & !eff_families.bits();
         let mut family_pass = phases::families::FamilyPass {
             input: &input,
@@ -237,7 +238,7 @@ impl super::CutRound {
         super::CutRoundOutcome {
             accepted,
             pool_refs,
-            pool_hits,
+            pool_hits: selected.pool_hits,
             work_spent,
             generated_by_family: pass.generated,
             work_by_family: pass.work,

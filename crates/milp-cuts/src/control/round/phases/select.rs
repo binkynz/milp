@@ -16,6 +16,7 @@ use crate::settings;
 pub(in crate::control::round) struct SelectedCutsOutcome {
     pub(in crate::control::round) accepted: Vec<cut::Cut>,
     pub(in crate::control::round) pool_refs: Vec<row_origin::StampedPoolRef>,
+    pub(in crate::control::round) pool_hits: Vec<row_origin::StampedPoolRef>,
     pub(in crate::control::round) error: Option<separator::CutError>,
 }
 
@@ -23,6 +24,7 @@ pub(in crate::control::round) struct SelectedCutsOutcome {
 pub(in crate::control::round) struct RoundSelection<'a> {
     input: &'a super::super::CutRoundInput<'a>,
     active_cuts: &'a [separate::ActiveCutSnapshot<'a>],
+    pool_hits: &'a [row_origin::StampedPoolRef],
     settings: settings::CutSettings,
     cuts_budget: usize,
 }
@@ -31,6 +33,7 @@ impl<'a> RoundSelection<'a> {
     pub(in crate::control::round) fn new(
         input: &'a super::super::CutRoundInput<'a>,
         active_cuts: &'a [separate::ActiveCutSnapshot<'a>],
+        pool_hits: &'a [row_origin::StampedPoolRef],
         controller: &scheduler::CutLoopController,
     ) -> Self {
         let density = controller.density_control();
@@ -67,12 +70,14 @@ impl<'a> RoundSelection<'a> {
         Self {
             input,
             active_cuts,
+            pool_hits,
             settings: sel_settings,
             cuts_budget,
         }
     }
 
-    /// Scores `candidates` and picks the cuts of the round, charging the scan to `clock`.
+    /// Picks the cuts of the round among `candidates` and the violated pool entries, charging the
+    /// scan to `clock`.
     pub(in crate::control::round) fn select(
         &self,
         candidates: Vec<cut::Cut>,
@@ -81,8 +86,18 @@ impl<'a> RoundSelection<'a> {
         work_spent: &mut u64,
     ) -> pool_select::SelectedCuts {
         let input = self.input;
+        let hits = self
+            .pool_hits
+            .iter()
+            .filter_map(|hit| {
+                cut_pool
+                    .entry(hit.row_ref)
+                    .filter(|entry| entry.generation() == hit.generation)
+            })
+            .map(pool::PoolEntry::cut);
         let cand_nnz_ops = candidates
             .iter()
+            .chain(hits)
             .map(|c| u64::try_from(c.support()).unwrap_or(1).div_ceil(4).max(1))
             .fold(0_u64, u64::saturating_add);
         let mut sel_req = pool_select::SelectionRequest::new(
@@ -97,6 +112,7 @@ impl<'a> RoundSelection<'a> {
         .with_level(input.scope.level)
         .with_active_cuts(self.active_cuts)
         .with_cut_pool(Some(cut_pool))
+        .with_pool_hits(self.pool_hits)
         .with_pool_dedup_scope(pool_select::PoolDedupScope::ActiveOnly)
         .with_certified(input.certified)
         .with_lineage(input.scope.lineage)
@@ -150,7 +166,8 @@ pub(in crate::control::round) fn select_and_insert_cuts(
             }
         }
     }
-    let (accepted, pool_refs, accepted_rrefs) = pool_sink.finish();
+    let (accepted, pool_refs, mut kept_rrefs) = pool_sink.finish();
+    kept_rrefs.extend(selected.reactivated.iter().map(|hit| hit.row_ref));
     if round_error.is_none() {
         for c in selected.unselected_valid {
             if cut_pool.len() >= cut_pool.capacity() {
@@ -164,11 +181,8 @@ pub(in crate::control::round) fn select_and_insert_cuts(
     }
     let nnz_cap = pool_select::pool_nnz_cap(input.orig_nnz);
     if cut_pool.total_nnz() > nnz_cap {
-        let purge_ops = cut_pool.purge_dormant_to_nnz_cap(
-            nnz_cap,
-            Some(input.relaxation.point),
-            &accepted_rrefs,
-        );
+        let purge_ops =
+            cut_pool.purge_dormant_to_nnz_cap(nnz_cap, Some(input.relaxation.point), &kept_rrefs);
         if purge_ops > 0 {
             prep::charge_round_work(
                 round_clock,
@@ -182,6 +196,7 @@ pub(in crate::control::round) fn select_and_insert_cuts(
     SelectedCutsOutcome {
         accepted,
         pool_refs,
+        pool_hits: selected.reactivated,
         error: round_error,
     }
 }

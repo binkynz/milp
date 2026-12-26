@@ -510,6 +510,7 @@ pub(super) fn project_facility_bases(
     (projected, ops)
 }
 
+/// Indexes the variable bounds of `bases` and the formulation, or returns `None` once cancelled.
 pub(super) fn build_derived_vub_index(
     input: &super::CutRoundInput<'_>,
     bases: &[separate::BaseInequality],
@@ -527,15 +528,19 @@ pub(super) fn build_derived_vub_index(
         crate::vub::derive::DerivedWorkMeter::new(vub_budget, &mut ops, input.cancel),
     )?;
     let merge_rem = vub_budget.saturating_sub(ops);
-    if merge_rem > 0 && !clock::CancelToken::any_cancelled(input.cancel) {
-        let _ = built.merge_vub_table_budgeted(
+    let merged = if merge_rem > 0 {
+        built.merge_vub_table_budgeted(
             input.model.problem,
             &input.model.structure.vubs,
             merge_rem,
             &mut ops,
             input.cancel,
-        );
-    }
+        )
+    } else if clock::CancelToken::any_cancelled(input.cancel) {
+        None
+    } else {
+        Some(())
+    };
     charge_round_work(
         vub_frame,
         clock::CounterFamily::Scan,
@@ -543,19 +548,75 @@ pub(super) fn build_derived_vub_index(
             .max(1),
         work_spent,
     );
+    merged?;
     if !matches!(input.certified, policy::CertifiedMode::Vipr)
         && !input.model.structure.implications.edges().is_empty()
     {
         let mut imp_work = 0_u64;
         let imp_budget = (input.budget.work_remaining / scan_rate / 2).max(64);
-        if let Some(imp_ops) = built.seed_implications(
+        let imp_ops = built.seed_implications(
             input.model,
             input.relaxation.col_sides,
             input.scope,
             crate::vub::derive::DerivedWorkMeter::new(imp_budget, &mut imp_work, input.cancel),
-        ) {
-            charge_round_work(vub_frame, clock::CounterFamily::Scan, imp_ops, work_spent);
-        }
+        )?;
+        charge_round_work(vub_frame, clock::CounterFamily::Scan, imp_ops, work_spent);
     }
     Some(built)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, domain};
+    use milp_model::kernel::{model, structure};
+
+    use crate::control as scheduler;
+    use crate::control::round;
+    use crate::{env, exact, settings};
+
+    #[test]
+    fn a_cancelled_static_merge_yields_no_partial_vub_index() {
+        let mut b = builder::Builder::new();
+        let y = b.add_binary().expect("y");
+        let x = b.add_continuous(0, 100).expect("x");
+        b.add_linear_domain(
+            vec![(x, 1), (y, -50)],
+            domain::Range::AtMost(0),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("row");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [0.5_f64, 25.0_f64];
+        let cancel = clock::CancelToken::new();
+        let input = round::CutRoundInput::new(
+            env::ModelContext::new(&prob, &st),
+            env::RelaxationState::new(&col_sides, &row_sides, &point),
+            env::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+            scheduler::RoundBudget::new(16, 1_024, 1_000_000),
+            settings::CutSettings::default(),
+        )
+        .with_cancel(Some(&cancel));
+
+        // Without bases, the static merge is the first step to see the token.
+        let mut build = || {
+            let mut work = 0_u64;
+            super::build_derived_vub_index(&input, &[], 1, &mut clk, &mut work)
+        };
+        assert!(build().is_some_and(|index| index.has_any(&prob)));
+        cancel.cancel();
+        assert!(build().is_none());
+    }
 }

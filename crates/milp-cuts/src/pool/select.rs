@@ -88,11 +88,14 @@ pub enum PoolDedupScope {
 pub struct SelectedCuts {
     /// Accepted cuts ordered by selection priority.
     pub accepted: Vec<cut::Cut>,
+    /// Pooled candidates of [`SelectionRequest::pool_hits`] picked alongside `accepted`, ordered by
+    /// selection priority.
+    pub reactivated: Vec<row_origin::StampedPoolRef>,
     /// Valid cuts not admitted into `accepted` due to orthogonality or per-round LP budgets.
     pub unselected_valid: Vec<cut::Cut>,
     /// Superseded dormant pool slots tightened in place by newly separated cuts.
     pub replaced_pool_refs: Vec<(row_origin::RowRef, cut::Cut)>,
-    /// Total nonzeros consumed across accepted cuts.
+    /// Total nonzeros consumed across accepted and reactivated cuts.
     pub total_nnz: usize,
     /// Number of candidate cuts filtered out by efficacy, orthogonality, dynamism, or budgets.
     pub rejected_count: usize,
@@ -169,6 +172,8 @@ pub struct SelectionRequest<'a> {
     pub active_cuts: &'a [env::ActiveCutSnapshot<'a>],
     /// Optional cut pool checked to skip candidates already present in the pool.
     pub cut_pool: Option<&'a pool::CutPool>,
+    /// Dormant entries of `cut_pool` competing with the new candidates for the same budgets.
+    pub pool_hits: &'a [row_origin::StampedPoolRef],
     /// Scope controlling whether dormant pool entries suppress re-separated candidates.
     pub pool_dedup_scope: PoolDedupScope,
     /// Certification mode preventing silent relaxation during post-selection tightening.
@@ -205,6 +210,7 @@ impl<'a> SelectionRequest<'a> {
             },
             active_cuts: &[],
             cut_pool: None,
+            pool_hits: &[],
             pool_dedup_scope: PoolDedupScope::AllEntries,
             certified: policy::CertifiedMode::Off,
         }
@@ -267,6 +273,13 @@ impl<'a> SelectionRequest<'a> {
         self
     }
 
+    /// Enters dormant entries of the attached cut pool as candidates. Stale references are ignored.
+    #[must_use]
+    pub const fn with_pool_hits(mut self, hits: &'a [row_origin::StampedPoolRef]) -> Self {
+        self.pool_hits = hits;
+        self
+    }
+
     /// Attaches the active lexicographic objective level for objective-parallelism scoring.
     #[must_use]
     pub const fn with_level(mut self, level: objective::LevelId) -> Self {
@@ -276,7 +289,7 @@ impl<'a> SelectionRequest<'a> {
 }
 
 /// Filters and selects up to `req.budgets.cuts_budget` / `req.budgets.nnz_budget` mutually
-/// orthogonal cuts from `candidates` in deterministic order.
+/// orthogonal cuts from `candidates` and `req.pool_hits` in deterministic order.
 #[must_use]
 pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> SelectedCuts {
     pick::select_cuts_impl(req, candidates)
@@ -1293,5 +1306,149 @@ mod tests {
         // +0 for `best` orthogonal_active check against `active_cut` (mask disjoint),
         // +1 for `cand_fail_accepted` orthogonal_active check against `active_cut` (shares x2).
         assert_eq!(with_active.work_ops, without_active.work_ops + 2);
+    }
+
+    /// Three binaries at `0.9` under a free objective, with unit-coefficient test cuts.
+    struct PoolDuel {
+        prob: milp_core::problem::Problem,
+        cuts: crate::pool::CutPool,
+        cfg: settings::CutSettings,
+    }
+
+    impl PoolDuel {
+        fn new() -> Self {
+            let mut b = builder::Builder::new();
+            let xs: Vec<_> = (0..3).map(|_| b.add_binary().expect("x")).collect();
+            b.add_linear_domain(
+                xs.iter().map(|&x| (x, 1)).collect(),
+                domain::Range::AtMost(3),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("row");
+            b.add_level(
+                objective::Sense::Minimize,
+                xs.iter().map(|&x| (x, 1)),
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+
+            Self {
+                prob: b.build().expect("prob"),
+                cuts: crate::pool::CutPool::with_capacity(16),
+                cfg: settings::CutSettings::from_policy(policy::CutsPolicy::default()),
+            }
+        }
+
+        fn cut(&self, coeffs: [i64; 3], upper: i64) -> cut::Cut {
+            let proof = cut_proof::CutProof::combined(
+                self.prob.validity(),
+                cut_proof::CombinedProof::new(
+                    vec![(
+                        cut_proof::RowPremise::problem(
+                            constraint::Id::new(0),
+                            domain::Side::Upper,
+                            1,
+                            3,
+                        ),
+                        1,
+                    )],
+                    Vec::new(),
+                    1,
+                    cut_proof::RoundMode::Exact,
+                ),
+            );
+            let terms = self
+                .prob
+                .columns()
+                .iter()
+                .map(|(id, _)| id)
+                .zip(coeffs)
+                .filter(|&(_, coeff)| coeff != 0)
+                .collect();
+            cut::Cut::new(cut::SeparatorSlot::Mir, terms, upper, proof).expect("cut")
+        }
+
+        fn select(
+            &self,
+            hits: &[milp_core::row_origin::StampedPoolRef],
+            new: Vec<cut::Cut>,
+            cuts_budget: usize,
+        ) -> pool_select::SelectedCuts {
+            let col_sides = exact::read_col_bound_sides(&self.prob);
+            let point = [0.9_f64; 3];
+            let req = pool_select::SelectionRequest::new(
+                &self.prob,
+                &col_sides,
+                &point,
+                None,
+                &self.cfg,
+                cuts_budget,
+                1_024,
+            )
+            .with_cut_pool(Some(&self.cuts))
+            .with_pool_hits(hits)
+            .with_pool_dedup_scope(pool_select::PoolDedupScope::ActiveOnly);
+            pool_select::select_cuts(&req, new)
+        }
+    }
+
+    #[test]
+    fn pool_hits_and_new_cuts_share_one_budget_and_one_diversity_filter() {
+        let mut duel = PoolDuel::new();
+        let weak = duel.cut([20, 1, 0], 17);
+        let apart = duel.cut([0, 0, 1], 0);
+        let hits = [
+            duel.cuts.insert(weak).expect("weak"),
+            duel.cuts.insert(apart).expect("apart"),
+        ];
+        let strong = duel.cut([1, 0, 0], 0);
+
+        // Nearly parallel to the stronger new cut, `weak` stays in the pool.
+        let both = duel.select(&hits, vec![strong.clone()], 16);
+        assert_eq!(both.accepted, vec![strong.clone()]);
+        assert_eq!(both.reactivated, hits.get(1..).expect("apart"));
+        assert!(both.unselected_valid.is_empty());
+
+        // Alone, the same pool entry is good enough.
+        let alone = duel.select(hits.get(..1).expect("weak"), Vec::new(), 16);
+        assert_eq!(alone.reactivated, hits.get(..1).expect("weak"));
+
+        // One slot goes to the best candidate, wherever it comes from.
+        let one = duel.select(hits.get(..1).expect("weak"), vec![strong], 1);
+        assert_eq!((one.accepted.len(), one.reactivated.len()), (1, 0));
+        let one = duel.select(&hits, vec![duel.cut([20, 1, 0], 17)], 1);
+        assert_eq!(one.accepted.len(), 0);
+        assert_eq!(one.reactivated, hits.get(1..).expect("apart"));
+    }
+
+    #[test]
+    fn a_separated_copy_of_a_pool_hit_replaces_it() {
+        let mut duel = PoolDuel::new();
+        let hit = duel.cuts.insert(duel.cut([1, 1, 0], 1)).expect("hit");
+        for upper in [1, 0] {
+            let copy = duel.cut([1, 1, 0], upper);
+            let picked = duel.select(&[hit], vec![copy.clone()], 16);
+            assert_eq!(picked.accepted, vec![copy], "upper {upper}");
+            assert!(picked.reactivated.is_empty(), "upper {upper}");
+        }
+
+        // A weaker copy loses to the pool entry instead.
+        let tight = duel.cuts.insert(duel.cut([0, 1, 1], 0)).expect("tight");
+        let picked = duel.select(&[tight], vec![duel.cut([0, 1, 1], 1)], 16);
+        assert!(picked.accepted.is_empty());
+        assert_eq!(picked.reactivated, vec![tight]);
+    }
+
+    #[test]
+    fn stale_pool_hits_are_ignored() {
+        let mut duel = PoolDuel::new();
+        let hit = duel.cuts.insert(duel.cut([1, 0, 0], 0)).expect("hit");
+        assert!(duel.cuts.remove(hit.row_ref).is_some());
+        assert!(duel.select(&[hit], Vec::new(), 16).reactivated.is_empty());
+        let reused = duel.cuts.insert(duel.cut([0, 1, 0], 0)).expect("reused");
+        assert_eq!(reused.row_ref, hit.row_ref);
+        let picked = duel.select(&[hit, reused], Vec::new(), 16);
+        assert_eq!(picked.reactivated, vec![reused]);
     }
 }
