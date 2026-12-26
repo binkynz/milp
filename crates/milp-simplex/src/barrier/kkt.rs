@@ -11,9 +11,9 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, exec};
+use milp_core::clock;
 
-use super::{dense, form, graph, kernel, numeric, order, problem, symbolic, weighted};
+use super::{board, dense, form, graph, kernel, numeric, order, problem, symbolic, weighted};
 use crate::session;
 
 const SITE: &&str = &"barrier::kkt";
@@ -249,14 +249,19 @@ impl Solver {
         self.factor.dependent()
     }
 
-    /// Sets how factorizations run: shared by the workers where that shortens them, otherwise in
-    /// turn. Factors and work counts are the same either way.
-    pub(super) fn set_execution(
+    /// Sets who shares the factorizations where that shortens them. Factors and work counts are
+    /// the same for any number of them.
+    pub(super) fn set_hands(
         &mut self,
-        execution: &exec::Execution,
+        hands: &board::Hands,
     ) -> Result<(), session::InvariantError> {
-        self.crew = numeric::crew::Crew::new(&self.symbolic, execution)?;
+        self.crew = numeric::crew::Crew::new(&self.symbolic, hands)?;
         Ok(())
+    }
+
+    /// Whether sharing the factorizations shortens them.
+    pub(super) fn shares(&self) -> bool {
+        self.crew.is_some()
     }
 
     /// Factors the system for `diagonal`.
@@ -555,7 +560,7 @@ fn relative((over_x, f): (&[f64], &[f64]), (over_y, g): (&[f64], &[f64])) -> f64
 mod tests {
     use milp_core::exec;
 
-    use crate::barrier::{fixture, form, kernel, kkt, numeric, problem};
+    use crate::barrier::{board, fixture, form, kernel, kkt, numeric, problem};
 
     fn planted(rows: usize, dense: usize) -> form::Form {
         posed(fixture::Planted {
@@ -740,7 +745,7 @@ mod tests {
             let mut solver = solver.clone();
             let mut clock = fixture::clock();
             let execution = exec::Execution::Dedicated(exec::WorkerCount::new(workers).unwrap());
-            solver.set_execution(&execution).unwrap();
+            solver.set_hands(&board::Hands::Epochs(execution)).unwrap();
             for spread in [1, 3] {
                 let ended = solver.refactor(&diagonal(&form, spread), shifts, &mut clock);
                 assert_eq!(ended, Ok(numeric::Ended::Factored));
@@ -748,7 +753,7 @@ mod tests {
             let solution = solver.solve(&form, &form.cost, &form.rhs, &mut clock);
             let solution = solution.unwrap();
             (
-                solver.crew.is_some(),
+                solver.shares(),
                 (solution.x, solution.y, clock.spent_sub_ticks()),
             )
         };

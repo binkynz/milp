@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use milp_core::{clock, exec, util};
 
-use crate::barrier::{kernel, numeric, symbolic, weighted};
+use crate::barrier::{board, kernel, numeric, symbolic, weighted};
 use crate::session;
 
 const SITE: &&str = &"barrier::numeric::crew";
@@ -19,7 +19,7 @@ const SITE: &&str = &"barrier::numeric::crew";
 /// Workers that share the factorizations over one pattern.
 #[derive(Clone, Debug)]
 pub(in crate::barrier) struct Crew {
-    execution: exec::Execution,
+    hands: board::Hands,
     plan: numeric::plan::Plan,
     // One for each run, from the first shared factorization on.
     sections: Vec<Section>,
@@ -67,25 +67,25 @@ struct Job {
 }
 
 impl Crew {
-    /// A crew for `execution`, or `None` if sharing a factorization does not shorten it.
+    /// A crew of `hands`, or `None` if sharing a factorization does not shorten it.
     pub(in crate::barrier) fn new(
         symbolic: &symbolic::Symbolic,
-        execution: &exec::Execution,
+        hands: &board::Hands,
     ) -> Result<Option<Crew>, session::InvariantError> {
-        if execution.workers() == exec::WorkerCount::ONE {
+        if hands.most() == exec::WorkerCount::ONE {
             return Ok(None);
         }
-        let plan = numeric::plan::Plan::new(symbolic, execution.workers())?;
+        let plan = numeric::plan::Plan::new(symbolic, hands.most())?;
 
         Ok(plan.map(|plan| Crew {
-            execution: execution.clone(),
+            hands: hands.clone(),
             plan,
             sections: Vec::new(),
         }))
     }
 
-    /// Does what [`numeric::Factor::refactor`] does. Inside a worker of a running epoch it also
-    /// goes through the panels in turn.
+    /// Does what [`numeric::Factor::refactor`] does, and also goes through the panels in turn if
+    /// nobody is there to share them.
     pub(in crate::barrier) fn refactor(
         &mut self,
         factor: &mut numeric::Factor,
@@ -93,11 +93,10 @@ impl Crew {
         clock: &mut clock::DetClock,
     ) -> Result<numeric::Ended, session::InvariantError> {
         let input = shared.input();
-        let execution = self.execution.sub_executor(self.execution.workers());
-        if execution.workers() == exec::WorkerCount::ONE {
+        if !self.hands.any() {
             return factor.refactor(input.symbolic, input.matrix, input.weights, clock);
         }
-        self.share(&execution, shared, clock)?;
+        self.share(shared, clock)?;
 
         factor.start();
         let mut panel = 0;
@@ -126,10 +125,9 @@ impl Crew {
         Ok(numeric::Ended::Factored)
     }
 
-    // Factors the runs. An epoch outlives any borrow, so they move into it and out again.
+    // Factors the runs. A shared task outlives any borrow, so they move into it and out again.
     fn share(
         &mut self,
-        execution: &exec::Execution,
         shared: Shared<'_>,
         clock: &clock::DetClock,
     ) -> Result<(), session::InvariantError> {
@@ -149,17 +147,8 @@ impl Crew {
             next: AtomicUsize::new(0),
             last: AtomicUsize::new(usize::MAX),
         });
-        let solve = match execution {
-            exec::Execution::Pool { pool, .. } => pool.next_solve_id(),
-            _ => exec::SolveId::new(0),
-        };
-        let task = {
-            let job = Arc::clone(&job);
-            move |_: clock::WorkerId| job.work()
-        };
-        execution
-            .execute_epoch(solve, None, task)
-            .map_err(|_| session::InvariantError { at: SITE })?;
+        let own = Arc::clone(&job);
+        self.hands.run(move || own.work())?;
 
         let job = Arc::into_inner(job).ok_or(session::InvariantError { at: SITE })?;
         self.sections = job
@@ -281,7 +270,7 @@ mod tests {
     use milp_core::{clock, exec};
 
     use crate::barrier::numeric::{self, crew, plan};
-    use crate::barrier::{fixture, form, graph, problem, symbolic, weighted};
+    use crate::barrier::{board, fixture, form, graph, problem, symbolic, weighted};
     use crate::session;
 
     struct System {
@@ -360,15 +349,15 @@ mod tests {
         }
 
         // Crews that cut the tree finely to coarsely, whether that pays or not.
-        fn crews(&self, execution: &exec::Execution) -> Vec<crew::Crew> {
+        fn crews(&self, hands: &board::Hands) -> Vec<crew::Crew> {
             let tree = plan::Tree::new(&self.symbolic).unwrap();
             let total = self.symbolic.work().iter().sum::<u64>();
 
             [0, 60, total / 64, total / 8, total / 2, total]
                 .into_iter()
                 .map(|grain| crew::Crew {
-                    execution: execution.clone(),
-                    plan: tree.cut(grain, execution.workers()).unwrap(),
+                    hands: hands.clone(),
+                    plan: tree.cut(grain, hands.most()).unwrap(),
                     sections: Vec::new(),
                 })
                 .collect()
@@ -377,14 +366,24 @@ mod tests {
         // Checks that no crew leaves another trace than going through the panels in turn.
         fn check(&self, stop: u64) -> Trace {
             let alone = self.trace(None, stop);
-            for execution in executions() {
-                for mut crew in self.crews(&execution) {
+            let same = |hands: &board::Hands| {
+                for mut crew in self.crews(hands) {
                     // The second time in the buffers of the first.
                     for _ in 0..2 {
                         let shared = self.trace(Some(&mut crew), stop);
-                        assert!(shared == alone, "{execution:?}, {:?}", crew.plan);
+                        assert!(shared == alone, "{hands:?}, {:?}", crew.plan);
                     }
                 }
+            };
+            for execution in executions() {
+                same(&board::Hands::Epochs(execution));
+            }
+            for count in [0, 1, 3, 7] {
+                let workers = exec::WorkerCount::new(count + 1).unwrap();
+                let ((), panicked) = fixture::beside(usize::from(count), |board| {
+                    same(&board::Hands::Waiting(Arc::clone(board), workers));
+                });
+                assert_eq!(panicked, 0);
             }
             alone
         }
@@ -516,6 +515,26 @@ mod tests {
         assert!(trace.ended.is_err());
     }
 
+    // One worker needs the others to have come, or it does all by itself.
+    #[test]
+    fn workers_at_the_board_share_a_factorization() {
+        let form = banded(400, 6, 0);
+        let system = System::new(&form, &all(&form), 1e-9);
+        let alone = system.trace(None, u64::MAX);
+        for count in [0, 1, 3] {
+            let ((), panicked) = fixture::beside(count, |board| {
+                let workers = exec::WorkerCount::new(4).unwrap();
+                let hands = board::Hands::Waiting(Arc::clone(board), workers);
+                let mut crews = system.crews(&hands);
+                let trace = system.trace(crews.last_mut(), u64::MAX);
+
+                assert!(trace == alone);
+                assert_eq!(crews.last().unwrap().sections.is_empty(), count == 0);
+            });
+            assert_eq!(panicked, 0);
+        }
+    }
+
     // The workers of an epoch must not wait for another one.
     #[test]
     fn a_crew_inside_an_epoch_works_alone() {
@@ -526,9 +545,9 @@ mod tests {
             let inner = (Arc::clone(&system), execution.clone());
             let task = move |_: clock::WorkerId| {
                 let (system, execution) = &inner;
-                let mut crews = system.crews(execution);
-                let trace = system.trace(crews.first_mut(), u64::MAX);
-                (trace, crews.first().unwrap().sections.is_empty())
+                let mut crews = system.crews(&board::Hands::Epochs(execution.clone()));
+                let trace = system.trace(crews.last_mut(), u64::MAX);
+                (trace, crews.last().unwrap().sections.is_empty())
             };
             let traces = execution.execute_epoch(exec::SolveId::new(7), None, task);
             for (trace, idle) in traces.unwrap() {

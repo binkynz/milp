@@ -102,6 +102,7 @@ impl Lanes {
 
 impl session::Session {
     /// Sets how the arms of a race run: with two or more workers side by side, otherwise in turn.
+    /// Workers with no arm to run share the factorizations of the barrier where that shortens them.
     /// Outcomes, work counts and bases are the same either way.
     ///
     /// A pool must not be the one this session's caller is running an epoch on.

@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
-use milp_core::clock;
+use milp_core::{clock, exec};
 
-use super::{basis_recovery, hsd, stepper};
+use super::{basis_recovery, board, hsd, stepper};
 use crate::model;
 use crate::session;
 use crate::solve;
@@ -41,6 +41,10 @@ pub(crate) struct Arm {
     // Work a stage may take past the horizon.
     overrun: u64,
     strikes: u32,
+    // Where the idle workers of an epoch wait, and how many workers the factorizations are
+    // divided for.
+    board: Arc<board::Board>,
+    workers: exec::WorkerCount,
 }
 
 impl Arm {
@@ -59,7 +63,34 @@ impl Arm {
             spent: 0,
             overrun: step.saturating_mul(OVERRUN),
             strikes: 0,
+            board: Arc::default(),
+            workers: exec::WorkerCount::ONE,
         }
+    }
+
+    /// Divides the factorizations for up to `workers` workers, this one and those waiting at the
+    /// [`board`](Arm::board). Nothing but the time they take depends on it.
+    pub(crate) fn staff(
+        &mut self,
+        workers: exec::WorkerCount,
+    ) -> Result<(), session::InvariantError> {
+        if workers == self.workers {
+            return Ok(());
+        }
+        if let Stage::Interior(stepper) = &mut self.stage {
+            stepper.set_hands(&board::Hands::Waiting(Arc::clone(&self.board), workers))?;
+        }
+        self.workers = workers;
+        Ok(())
+    }
+
+    /// Whether workers waiting at the [`board`](Arm::board) shorten what the arm works on next.
+    pub(crate) fn shares(&self) -> bool {
+        matches!(&self.stage, Stage::Interior(stepper) if stepper.shares())
+    }
+
+    pub(crate) fn board(&self) -> &Arc<board::Board> {
+        &self.board
     }
 
     /// Sub-ticks the arm has worked.

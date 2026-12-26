@@ -3,9 +3,9 @@
 //! Each stage prices the next before anything of its size exists, so a caller can stop, compare
 //! or decline between them.
 
-use milp_core::{clock, exec};
+use milp_core::clock;
 
-use super::{form, hsd, kernel, kkt, problem};
+use super::{board, form, hsd, kernel, kkt, problem};
 use crate::model::{self, objective};
 use crate::{barrier, session};
 
@@ -168,12 +168,17 @@ pub(crate) struct Stepper {
 }
 
 impl Stepper {
-    /// Sets how factorizations run. Nothing but the time they take depends on it.
-    pub(super) fn set_execution(
+    /// Sets who shares the factorizations. Nothing but the time they take depends on it.
+    pub(super) fn set_hands(
         &mut self,
-        execution: &exec::Execution,
+        hands: &board::Hands,
     ) -> Result<(), session::InvariantError> {
-        self.solver.set_execution(execution)
+        self.solver.set_hands(hands)
+    }
+
+    /// Whether sharing the factorizations shortens them.
+    pub(super) fn shares(&self) -> bool {
+        self.solver.shares()
     }
 
     pub(crate) fn step(

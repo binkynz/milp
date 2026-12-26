@@ -9,6 +9,7 @@
 
 pub(crate) mod arm;
 mod basis_recovery;
+pub(crate) mod board;
 mod dense;
 #[cfg(test)]
 pub(crate) mod fixture;
@@ -233,7 +234,7 @@ pub fn solve_with_execution(
             stats,
         });
     };
-    stepper.set_execution(execution)?;
+    stepper.set_hands(&board::Hands::Epochs(execution.clone()))?;
     let outcome = loop {
         match stepper.step(cancel, clock)? {
             stepper::Progress::Moved => {}

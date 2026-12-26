@@ -1,10 +1,13 @@
 //! Linear programs with known optima for the interior-point tests.
 
+use std::sync::Arc;
+use std::thread;
+
 use rand::{Rng as _, SeedableRng as _};
 
-use milp_core::clock;
+use milp_core::{clock, exec};
 
-use super::{form, graph, kkt, order, symbolic};
+use super::{board, form, graph, kkt, order, symbolic};
 use crate::model::{self, builder, column, objective, row, term};
 
 /// Lower and upper side of a column or row; `None` is open.
@@ -288,4 +291,25 @@ pub(crate) fn chain(length: usize, closed: bool) -> Program {
     *cost.first_mut().unwrap() = -1;
 
     program(&columns, &rows, &cost, optimum)
+}
+
+/// Runs `lead` beside `count` workers that wait at its board, one of them since before it starts.
+/// Also counts those that panicked.
+pub(crate) fn beside<T>(count: usize, lead: impl FnOnce(&Arc<board::Board>) -> T) -> (T, usize) {
+    let board = Arc::new(board::Board::default());
+    let hands = board::Hands::Waiting(Arc::clone(&board), exec::WorkerCount::ONE);
+    board.open();
+    thread::scope(|scope| {
+        let helpers: Vec<_> = (0..count).map(|_| scope.spawn(|| board.help())).collect();
+        let result = {
+            let _closing = board.closing();
+            while count > 0 && !hands.any() {
+                thread::yield_now();
+            }
+            lead(&board)
+        };
+        let panicked = helpers.into_iter().filter_map(|one| one.join().err());
+
+        (result, panicked.count())
+    })
 }

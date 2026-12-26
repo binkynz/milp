@@ -1,5 +1,9 @@
 //! Epochs of a race: both arms advance to a shared horizon, in turn or side by side.
+//!
+//! Side by side, workers without an arm wait to share the factorizations of the barrier, and so
+//! does the one that is done with the simplex.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use milp_core::{clock, exec, util};
@@ -190,10 +194,8 @@ impl Heat {
                 clock::DetClock::new(clock.worker(), clock.weights())
             },
         };
-        let both = share > 0 && !self.barrier.settled() && self.barrier.spent() < target;
-        let execution = session.lanes.execution.clone();
-        let (barrier, [simplex, interior]) = if both && execution.workers() > exec::WorkerCount::ONE
-        {
+        let execution = self.crew(&session.lanes.execution, share > 0, target)?;
+        let (barrier, [simplex, interior]) = if execution.workers() > exec::WorkerCount::ONE {
             order.together(&execution, session, self.barrier)?
         } else {
             order.in_turn(session, self.barrier)?
@@ -215,6 +217,28 @@ impl Heat {
             self.horizon = target;
         }
         Ok((self, standing))
+    }
+
+    // As many workers of `execution` as have something to do on the way to `target`, where the
+    // simplex takes part if `simplex` is set.
+    fn crew(
+        &mut self,
+        execution: &exec::Execution,
+        simplex: bool,
+        target: u64,
+    ) -> Result<exec::Execution, solve::Error> {
+        self.barrier
+            .staff(execution.sub_executor(execution.workers()).workers())?;
+        let runs = !self.barrier.settled() && self.barrier.spent() < target;
+        let most = if runs && self.barrier.shares() {
+            execution.workers()
+        } else if runs && simplex {
+            exec::WorkerCount::new(2).map_err(|_| super::invariant())?
+        } else {
+            exec::WorkerCount::ONE
+        };
+
+        Ok(execution.sub_executor(most))
     }
 
     // The horizon the simplex settled the solve at. Giving up is no finish: the barrier goes on.
@@ -269,16 +293,6 @@ struct Done<T> {
     delta: clock::ClockDelta,
 }
 
-impl Done<Option<Slice>> {
-    // An arm that a cancelled epoch never got to.
-    fn skipped(mut clock: clock::DetClock) -> Done<Option<Slice>> {
-        Done {
-            result: Ok(None),
-            delta: clock.take_delta(),
-        }
-    }
-}
-
 type Both = (arm::Arm, [Done<Option<Slice>>; 2]);
 
 impl Order {
@@ -319,8 +333,9 @@ impl Order {
         Ok((arm, done))
     }
 
-    // The session and the arm move into the epoch and out again, whatever happens in it. One that
-    // was cancelled keeps what the arms got done.
+    // The session and the arm move into the epoch and out again, whatever happens in it. The epoch
+    // knows nothing of the cancellation, which the arms look out for themselves: it would skip
+    // workers one by one, and the others might wait for them.
     fn together(
         self,
         execution: &exec::Execution,
@@ -328,30 +343,42 @@ impl Order {
         arm: arm::Arm,
     ) -> Result<Both, solve::Error> {
         let own = std::mem::replace(session, placeholder()?);
+        let board = Arc::clone(arm.board());
+        board.open();
         let shared = Arc::new((Mutex::new((Some(own), None)), Mutex::new((Some(arm), None))));
         let solve = match execution {
             exec::Execution::Pool { pool, .. } => pool.next_solve_id(),
             _ => exec::SolveId::new(0),
         };
-        let cancel = self.cancel.clone();
-        let idle = self.clock.clone();
         let task = {
             let shared = Arc::clone(&shared);
-            move |worker: clock::WorkerId| match worker.index() {
-                0 => {
-                    let mut side = util::lock_unpoisoned(&shared.0);
-                    let (own, done) = &mut *side;
-                    *done = own.as_mut().map(|own| self.simplex(own));
+            let taken = (AtomicBool::new(false), AtomicBool::new(false));
+            let first = |taken: &AtomicBool| !taken.swap(true, Ordering::Relaxed);
+            // Every worker first takes any arm still free; the main one prefers the simplex, the
+            // others the barrier. So once one waits at the board, the barrier is already running
+            // on some thread, and closes the board when it is done.
+            move |worker: clock::WorkerId| {
+                let simplex = || {
+                    if first(&taken.0) {
+                        let mut side = util::lock_unpoisoned(&shared.0);
+                        let (own, done) = &mut *side;
+                        *done = own.as_mut().map(|own| self.simplex(own));
+                    }
+                };
+                if worker == clock::WorkerId::MAIN {
+                    simplex();
                 }
-                1 => {
+                if first(&taken.1) {
+                    let _closing = board.closing();
                     let mut side = util::lock_unpoisoned(&shared.1);
                     let (arm, done) = &mut *side;
                     *done = arm.as_mut().map(|arm| self.barrier(arm));
                 }
-                _ => {}
+                simplex();
+                board.help();
             }
         };
-        let ran = execution.execute_epoch(solve, cancel.as_ref(), task);
+        let ran = execution.execute_epoch(solve, None, task);
 
         let (own, simplex) = {
             let mut side = util::lock_unpoisoned(&shared.0);
@@ -365,11 +392,6 @@ impl Order {
         let arm = arm.ok_or_else(super::invariant)?;
         match (ran, simplex, barrier) {
             (Ok(_), Some(simplex), Some(barrier)) => Ok((arm, [simplex, barrier])),
-            (Err(exec::ExecError::Cancelled { .. }), simplex, barrier) => {
-                let done = [simplex, barrier]
-                    .map(|done| done.unwrap_or_else(|| Done::skipped(idle.clone())));
-                Ok((arm, done))
-            }
             _ => Err(super::invariant().into()),
         }
     }
@@ -403,7 +425,7 @@ mod tests {
     use super::*;
     use crate::barrier::{self, fixture, stepper};
     use crate::bound;
-    use crate::session::race;
+    use crate::session::{race, snapshot};
 
     // The barrier wins at `horizon` just when the simplex goes no further for it than it did.
     #[test]
@@ -563,6 +585,99 @@ mod tests {
                 }
                 solve::Outcome::Optimal(_) => {}
                 other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    // The digits of every float in the field `name` of the barrier's factor, enough to tell any two
+    // apart.
+    fn digits<'a>(heat: &'a str, name: &str) -> &'a str {
+        let (_, factor) = heat.split_once("factor: Factor {").unwrap();
+        let (_, values) = factor.split_once(&format!(" {name}: [")).unwrap();
+
+        values.split_once(']').unwrap().0
+    }
+
+    // All that a caller or the next stretch of the race could tell the number of workers by.
+    #[derive(Debug, PartialEq)]
+    struct Trace {
+        value: String,
+        pivot: String,
+        interior: Option<Vec<u64>>,
+        dual: String,
+        basis: snapshot::Snapshot,
+        report: race::Report,
+        work: clock::ClockDelta,
+    }
+
+    // The rows are enough for the workers to pay.
+    #[test]
+    fn a_race_on_shared_factorizations_leaves_the_same_bits() {
+        let program = fixture::Planted {
+            rows: 30_000,
+            columns: 60_000,
+            dense: 0,
+            seed: 4,
+        }
+        .banded(12);
+        let model = Arc::new(program.model);
+        let mut settings = policy::SimplexPolicy {
+            race: policy::RacePolicy::Auto(policy::RaceBudget {
+                solo_work: 0,
+                solo_passes: 32,
+                analysis_share: 1e6,
+                steps: 1,
+                epochs: 2,
+                early: None,
+            }),
+            ..policy::SimplexPolicy::default()
+        };
+        settings.dispatch.method = policy::Method::Auto;
+        let run = |execution: exec::Execution| {
+            let mut own = session::Session::new(Arc::clone(&model), settings);
+            let shared = execution.workers() > exec::WorkerCount::ONE;
+            own.set_execution(execution);
+            let mut clock = fixture::clock();
+            let mut traces = Vec::new();
+            while traces.len() < 3 {
+                let mut frame = clock.push_stop_frame_sub_ticks(1 << 29);
+                let outcome = own.solve_with_clock(request(None), None, frame.clock_mut());
+                assert!(matches!(outcome, Ok(solve::Outcome::Unsolved(_))));
+                frame.finish();
+                let paused = own.lanes.paused.as_ref().unwrap();
+                let race::Stage::Racing(heat) = &paused.stage else {
+                    continue;
+                };
+                assert_eq!(heat.barrier.shares(), shared);
+                let text = format!("{heat:?}");
+                let interior = heat.best_interior_primal();
+
+                traces.push(Trace {
+                    value: digits(&text, "value").to_owned(),
+                    pivot: digits(&text, "pivot").to_owned(),
+                    interior: interior.map(|x| x.iter().map(|x| x.to_bits()).collect()),
+                    dual: format!("{:?}", heat.best_dual()),
+                    basis: own.basis(snapshot::Weights::Keep),
+                    report: own.race_report().unwrap(),
+                    work: clock.take_delta(),
+                });
+            }
+            traces
+        };
+        let workers = |count| exec::WorkerCount::new(count).unwrap();
+        let alone = run(exec::Execution::Dedicated(workers(1)));
+        assert!(alone.iter().all(|trace| trace.value.len() > 1_000_000));
+        assert!(alone.is_sorted_by(|a, b| a.value != b.value));
+
+        // Fewer threads than workers, too.
+        let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers(3))).unwrap();
+        for count in [2, 4, 8] {
+            let pool = exec::Execution::Pool {
+                pool: pool.clone(),
+                workers: workers(count),
+            };
+            for execution in [exec::Execution::Dedicated(workers(count)), pool] {
+                assert!(run(execution.clone()) == alone, "{execution:?}");
             }
         }
     }
