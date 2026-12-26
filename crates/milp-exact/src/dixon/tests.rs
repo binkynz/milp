@@ -1,0 +1,1227 @@
+use std::collections::BTreeMap;
+
+use num_traits::{One as _, Signed as _, Zero as _};
+
+use super::{bound, lift};
+use super::{digits, modular, reconstruct};
+use crate::integer::MERSENNE_61;
+use crate::{dixon, rational};
+
+fn solve_bigint_scaled(
+    unknowns: usize,
+    rows: &[Vec<(usize, num_bigint::BigInt)>],
+    rhs: &[num_bigint::BigInt],
+) -> Option<dixon::ScaledSolution> {
+    dixon::solve_bigint_scaled_with(unknowns, rows, rhs, None)
+}
+
+fn solve_i64_scaled(
+    unknowns: usize,
+    rows: &[Vec<(u32, i64)>],
+    rhs: &[num_bigint::BigInt],
+) -> Option<dixon::ScaledSolution> {
+    dixon::solve_i64_scaled_with(unknowns, rows, rhs, None)
+}
+
+fn solve_pair_i64_scaled(
+    unknowns: usize,
+    rows: &[Vec<(u32, i64)>],
+    primal_rhs: &[num_bigint::BigInt],
+    dual_rhs: &[num_bigint::BigInt],
+) -> Option<dixon::ScaledPair> {
+    dixon::solve_pair_i64_scaled_with(unknowns, rows, primal_rhs, dual_rhs, None)
+}
+
+// Solves equations whose every entry is integral, and none other.
+fn solve_rational_equations_scaled(
+    unknowns: usize,
+    equations: &[(
+        BTreeMap<usize, num_rational::BigRational>,
+        num_rational::BigRational,
+    )],
+) -> Option<dixon::ScaledSolution> {
+    let whole =
+        |value: &num_rational::BigRational| value.is_integer().then(|| value.numer().clone());
+    let rows = equations
+        .iter()
+        .map(|(coeffs, _)| {
+            coeffs
+                .iter()
+                .map(|(&col, value)| Some((col, whole(value)?)))
+                .collect::<Option<Vec<_>>>()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let rhs = equations
+        .iter()
+        .map(|(_, target)| whole(target))
+        .collect::<Option<Vec<_>>>()?;
+    solve_bigint_scaled(unknowns, &rows, &rhs)
+}
+
+fn int(num: i64) -> num_rational::BigRational {
+    num_rational::BigRational::from_integer(num_bigint::BigInt::from(num))
+}
+
+fn int_big(num: i128) -> num_rational::BigRational {
+    num_rational::BigRational::from_integer(num_bigint::BigInt::from(num))
+}
+
+fn pow_mod_u128(base: u64, mut exp: u64, modulus: u64) -> u64 {
+    let mut acc = 1_u128;
+    let mut cur = u128::from(base % modulus);
+    let m = u128::from(modulus);
+    while exp != 0 {
+        if (exp & 1) == 1 {
+            acc = (acc * cur) % m;
+        }
+        cur = (cur * cur) % m;
+        exp >>= 1;
+    }
+
+    u64::try_from(acc).unwrap_or(0)
+}
+
+fn is_prime_deterministic_u64(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    const SMALL_PRIMES: [u64; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+    for p in SMALL_PRIMES {
+        if n == p {
+            return true;
+        }
+        if n.is_multiple_of(p) {
+            return false;
+        }
+    }
+    let mut d = n - 1;
+    let mut s = 0_u32;
+    while (d & 1) == 0 {
+        d >>= 1;
+        s += 1;
+    }
+    let m = u128::from(n);
+    'witness: for a in SMALL_PRIMES {
+        if a >= n {
+            continue;
+        }
+        let mut x = pow_mod_u128(a, d, n);
+        if x == 1 || x == n - 1 {
+            continue;
+        }
+        for _ in 1..s {
+            x = u64::try_from((u128::from(x) * u128::from(x)) % m).unwrap_or(0);
+            if x == n - 1 {
+                continue 'witness;
+            }
+        }
+        return false;
+    }
+
+    true
+}
+
+fn verify_lucas_certificate(p: u64, witness: u64) {
+    assert!(p > 2);
+    let mut rem = p - 1;
+    let mut factors = Vec::new();
+    let mut div = 2_u64;
+    while div <= rem / div {
+        if rem.is_multiple_of(div) {
+            factors.push(div);
+            while rem.is_multiple_of(div) {
+                rem /= div;
+            }
+        }
+        div += if div == 2 { 1 } else { 2 };
+    }
+    if rem > 1 {
+        factors.push(rem);
+    }
+
+    assert_eq!(pow_mod_u128(witness, p - 1, p), 1);
+    for q in factors {
+        assert!(is_prime_deterministic_u64(q), "factor {q} not prime");
+        assert_ne!(
+            pow_mod_u128(witness, (p - 1) / q, p),
+            1,
+            "witness {witness} failed for factor {q} of {p} - 1"
+        );
+    }
+}
+
+// Minimal dense Gaussian elimination over BigRational for independent test cross-checking.
+fn solve_dense_rational(
+    unknowns: usize,
+    equations: &[(
+        BTreeMap<usize, num_rational::BigRational>,
+        num_rational::BigRational,
+    )],
+) -> Option<Vec<num_rational::BigRational>> {
+    let mut mat: Vec<Vec<num_rational::BigRational>> =
+        vec![vec![num_rational::BigRational::zero(); unknowns + 1]; unknowns];
+    for (r, (coeffs, rhs)) in equations.iter().enumerate() {
+        let row = mat.get_mut(r)?;
+        for (&c, v) in coeffs {
+            *row.get_mut(c)? = v.clone();
+        }
+        *row.get_mut(unknowns)? = rhs.clone();
+    }
+    for col in 0..unknowns {
+        let pivot_row = (col..unknowns).find(|&r| {
+            !mat.get(r)
+                .and_then(|row| row.get(col))
+                .is_none_or(num_rational::BigRational::is_zero)
+        })?;
+        mat.swap(col, pivot_row);
+        let pivot = mat.get(col)?.get(col)?.clone();
+        for c in col..=unknowns {
+            let val = mat.get(col)?.get(c)? / &pivot;
+            *mat.get_mut(col)?.get_mut(c)? = val;
+        }
+        for r in 0..unknowns {
+            if r == col {
+                continue;
+            }
+            let factor = mat.get(r)?.get(col)?.clone();
+            if factor.is_zero() {
+                continue;
+            }
+            for c in col..=unknowns {
+                let sub = &factor * mat.get(col)?.get(c)?;
+                *mat.get_mut(r)?.get_mut(c)? -= sub;
+            }
+        }
+    }
+    let mut sol = Vec::with_capacity(unknowns);
+    for r in 0..unknowns {
+        sol.push(mat.get(r)?.get(unknowns)?.clone());
+    }
+    Some(sol)
+}
+
+#[test]
+fn primary_and_secondary_61_bit_primes_are_deterministically_verified() {
+    const {
+        assert!(MERSENNE_61 == (1_u64 << 61) - 1);
+        assert!(modular::SECONDARY_PRIME == (1_u64 << 61) - 31);
+        assert!(modular::SECONDARY_PRIME > (1_u64 << 60));
+        assert!(modular::SECONDARY_PRIME < MERSENNE_61);
+        assert!(MERSENNE_61 != modular::SECONDARY_PRIME);
+    }
+
+    assert!(is_prime_deterministic_u64(MERSENNE_61));
+    assert!(is_prime_deterministic_u64(modular::SECONDARY_PRIME));
+    verify_lucas_certificate(MERSENNE_61, 37);
+    verify_lucas_certificate(modular::SECONDARY_PRIME, 14);
+}
+
+#[test]
+fn dixon_matches_rational_on_small_negative_and_wide_denominators() {
+    let scale = 1_000_000_000_000_i64;
+    let rows = [
+        ([(0, scale + 1), (1, -3), (2, 7), (3, -5), (4, 11)], -19_i64),
+        ([(0, 2), (1, scale + 3), (2, -13), (3, 17), (4, -1)], 23),
+        ([(0, -5), (1, 11), (2, scale + 7), (3, -19), (4, 3)], -31),
+        ([(0, 7), (1, -13), (2, 23), (3, scale + 11), (4, -29)], 41),
+        ([(0, -3), (1, 5), (2, -11), (3, 31), (4, scale + 13)], -47),
+    ];
+    let mut equations = Vec::new();
+    let mut bigint_rows = Vec::new();
+    let mut bigint_rhs = Vec::new();
+    for (terms, rhs) in rows {
+        let coeffs: BTreeMap<usize, num_rational::BigRational> =
+            terms.into_iter().map(|(c, v)| (c, int(v))).collect();
+        equations.push((coeffs, int(rhs)));
+        bigint_rows.push(
+            terms
+                .into_iter()
+                .map(|(c, v)| (c, num_bigint::BigInt::from(v)))
+                .collect(),
+        );
+        bigint_rhs.push(num_bigint::BigInt::from(rhs));
+    }
+    let exact_sol = solve_dense_rational(5, &equations).unwrap();
+
+    let (nums, den) = solve_rational_equations_scaled(5, &equations).unwrap();
+    let dixon_sol = rational::Rational::to_rationals(&nums, &den);
+    assert_eq!(dixon_sol, exact_sol);
+    assert!(dixon_sol.iter().any(|v| v.denom().bits() > 128));
+
+    let (b_nums, b_den) = solve_bigint_scaled(5, &bigint_rows, &bigint_rhs).unwrap();
+    assert_eq!(rational::Rational::to_rationals(&b_nums, &b_den), exact_sol);
+
+    let primal_rows: Vec<Vec<(u32, i64)>> = rows
+        .iter()
+        .map(|(terms, _)| terms.iter().map(|&(c, v)| (c as u32, v)).collect())
+        .collect();
+    let primal_rhs: Vec<num_bigint::BigInt> = rows
+        .iter()
+        .map(|(_, rhs)| num_bigint::BigInt::from(*rhs))
+        .collect();
+    let dual_rhs: Vec<num_bigint::BigInt> = [13_i64, -7, 29, -11, 5]
+        .into_iter()
+        .map(num_bigint::BigInt::from)
+        .collect();
+    let ((p_nums, p_den), (d_nums, d_den)) =
+        solve_pair_i64_scaled(5, &primal_rows, &primal_rhs, &dual_rhs).unwrap();
+    assert_eq!(rational::Rational::to_rationals(&p_nums, &p_den), exact_sol);
+
+    let mut dual_eqs = Vec::new();
+    for (c, rhs_val) in dual_rhs.iter().enumerate() {
+        let mut coeffs = BTreeMap::new();
+        for (r, (terms, _)) in rows.iter().enumerate() {
+            if let Some(&(_, v)) = terms.iter().find(|&&(col, _)| col == c) {
+                coeffs.insert(r, int(v));
+            }
+        }
+        dual_eqs.push((
+            coeffs,
+            num_rational::BigRational::from_integer(rhs_val.clone()),
+        ));
+    }
+    let dual_expected = solve_dense_rational(5, &dual_eqs).unwrap();
+    assert_eq!(
+        rational::Rational::to_rationals(&d_nums, &d_den),
+        dual_expected
+    );
+}
+
+#[test]
+fn secondary_prime_solves_nonsingular_systems_with_det_multiple_of_p1() {
+    let p1 = i64::try_from(MERSENNE_61).unwrap();
+    let p2 = i64::try_from(modular::SECONDARY_PRIME).unwrap();
+
+    // 1. Direct diagonal/triangular multiple of P_1 across all entry points.
+    let eqs_p1 = vec![
+        (
+            BTreeMap::from([(0, int_big(i128::from(p1))), (1, int(0))]),
+            int(3),
+        ),
+        (BTreeMap::from([(0, int(1)), (1, int(1))]), int(2)),
+    ];
+    let expected_p1 = solve_dense_rational(2, &eqs_p1).unwrap();
+    let (eq_nums, eq_den) = solve_rational_equations_scaled(2, &eqs_p1).unwrap();
+    assert_eq!(
+        rational::Rational::to_rationals(&eq_nums, &eq_den),
+        expected_p1
+    );
+
+    let i64_rows = vec![vec![(0_u32, p1)], vec![(0, 1), (1, 1)]];
+    let rhs = vec![num_bigint::BigInt::from(3), num_bigint::BigInt::from(2)];
+    let (i_nums, i_den) = solve_i64_scaled(2, &i64_rows, &rhs).unwrap();
+    assert_eq!(
+        rational::Rational::to_rationals(&i_nums, &i_den),
+        expected_p1
+    );
+
+    let dual_rhs = vec![num_bigint::BigInt::from(5), num_bigint::BigInt::from(7)];
+    let ((p_nums, p_den), (d_nums, d_den)) =
+        solve_pair_i64_scaled(2, &i64_rows, &rhs, &dual_rhs).unwrap();
+    assert_eq!(
+        rational::Rational::to_rationals(&p_nums, &p_den),
+        expected_p1
+    );
+    assert_eq!(
+        rational::Rational::to_rationals(&d_nums, &d_den),
+        vec![
+            num_rational::BigRational::new(
+                num_bigint::BigInt::from(-2),
+                num_bigint::BigInt::from(p1)
+            ),
+            int(7)
+        ]
+    );
+
+    // 2. Crafted 4x4 sparse matrix with tiny entries (<= 2^16) whose exact determinant equals
+    //    2^61 - 1 (not obvious entry-wise, singular mod P_1 yet nonsingular over Q and mod P_2).
+    let crafted_rows: Vec<Vec<(u32, i64)>> = vec![
+        vec![(0, 1_i64 << 16), (1, 1)],
+        vec![(1, 1_i64 << 15), (2, 1)],
+        vec![(2, 1_i64 << 15), (3, 1)],
+        vec![(0, 1), (3, 1_i64 << 15)],
+    ];
+    let crafted_eqs: Vec<(
+        BTreeMap<usize, num_rational::BigRational>,
+        num_rational::BigRational,
+    )> = crafted_rows
+        .iter()
+        .zip([7_i64, -11, 13, 5])
+        .map(|(row, r)| {
+            (
+                row.iter().map(|&(c, v)| (c as usize, int(v))).collect(),
+                int(r),
+            )
+        })
+        .collect();
+    let crafted_expected = solve_dense_rational(4, &crafted_eqs).unwrap();
+    assert!(
+        crafted_expected
+            .iter()
+            .all(|x| *x.denom() == num_bigint::BigInt::from(p1)
+                || num_bigint::BigInt::from(p1) % x.denom() == num_bigint::BigInt::zero())
+    );
+    let crafted_rhs: Vec<num_bigint::BigInt> = [7_i64, -11, 13, 5]
+        .into_iter()
+        .map(num_bigint::BigInt::from)
+        .collect();
+    let crafted_dual_rhs: Vec<num_bigint::BigInt> = [-3_i64, 9, -5, 17]
+        .into_iter()
+        .map(num_bigint::BigInt::from)
+        .collect();
+
+    // Confirm Factor::build fails modulo P_1 and succeeds modulo P_2.
+    let mod_p1 = super::build_rows_mod_i64::<modular::PrimaryPrime>(4, &crafted_rows);
+    assert!(modular::Factor::build::<modular::PrimaryPrime>(4, mod_p1, None).is_none());
+
+    let ((cp_nums, cp_den), (cd_nums, cd_den)) =
+        solve_pair_i64_scaled(4, &crafted_rows, &crafted_rhs, &crafted_dual_rhs).unwrap();
+    assert_eq!(
+        rational::Rational::to_rationals(&cp_nums, &cp_den),
+        crafted_expected
+    );
+
+    let mut crafted_dual_eqs = Vec::new();
+    for (c, rhs_val) in crafted_dual_rhs.iter().enumerate() {
+        let mut map = BTreeMap::new();
+        for (r, row) in crafted_rows.iter().enumerate() {
+            if let Some(&(_, v)) = row.iter().find(|&&(col, _)| col as usize == c) {
+                map.insert(r, int(v));
+            }
+        }
+        crafted_dual_eqs.push((
+            map,
+            num_rational::BigRational::from_integer(rhs_val.clone()),
+        ));
+    }
+    assert_eq!(
+        rational::Rational::to_rationals(&cd_nums, &cd_den),
+        solve_dense_rational(4, &crafted_dual_eqs).unwrap()
+    );
+
+    // 3. Nonsingular BigInt matrix with entry = 3 * P_1 (multiple of P_1, nonzero mod P_2).
+    let big_rows = vec![
+        vec![
+            (0_usize, num_bigint::BigInt::from(p1) * 3_i64),
+            (1, num_bigint::BigInt::from(2)),
+        ],
+        vec![
+            (0, num_bigint::BigInt::from(5)),
+            (1, num_bigint::BigInt::from(7)),
+        ],
+    ];
+    let big_rhs = vec![num_bigint::BigInt::from(11), num_bigint::BigInt::from(13)];
+    let (b_nums, b_den) = solve_bigint_scaled(2, &big_rows, &big_rhs).unwrap();
+    let big_eqs = vec![
+        (
+            BTreeMap::from([(0, int_big(i128::from(p1) * 3)), (1, int(2))]),
+            int(11),
+        ),
+        (BTreeMap::from([(0, int(5)), (1, int(7))]), int(13)),
+    ];
+    assert_eq!(
+        rational::Rational::to_rationals(&b_nums, &b_den),
+        solve_dense_rational(2, &big_eqs).unwrap()
+    );
+
+    // 4. Unsorted / duplicate columns when det == 0 mod P_1 and != 0 mod P_2.
+    let dup_rows = vec![
+        vec![(2_u32, 1_i64), (0, p1), (2, -1), (1, 3), (1, -3)],
+        vec![(1, 2), (0, 1), (2, 1)],
+        vec![(2, 4), (0, 0), (1, -1)],
+    ];
+    let dup_rhs = vec![
+        num_bigint::BigInt::from(2 * p1),
+        num_bigint::BigInt::from(7),
+        num_bigint::BigInt::from(11),
+    ];
+    let (dup_nums, dup_den) = solve_i64_scaled(3, &dup_rows, &dup_rhs).unwrap();
+    assert_eq!(
+        rational::Rational::to_rationals(&dup_nums, &dup_den),
+        vec![int(2), int(1), int(3)]
+    );
+
+    // 5. Matrix singular mod both P_1 and P_2 returns None cleanly.
+    let both_rows = vec![vec![(0_u32, p1)], vec![(0, 1), (1, p2)]];
+    assert_eq!(solve_i64_scaled(2, &both_rows, &rhs), None);
+}
+
+#[test]
+fn dixon_returns_none_on_singular_mod_both_primes_truly_singular_and_fractional() {
+    let p12 =
+        num_bigint::BigInt::from(MERSENNE_61) * num_bigint::BigInt::from(modular::SECONDARY_PRIME);
+    let equations = vec![
+        (
+            BTreeMap::from([
+                (0, num_rational::BigRational::from_integer(p12)),
+                (1, int(0)),
+            ]),
+            int(1),
+        ),
+        (BTreeMap::from([(0, int(1)), (1, int(1))]), int(2)),
+    ];
+    assert_eq!(solve_rational_equations_scaled(2, &equations), None);
+
+    let singular = vec![
+        (BTreeMap::from([(0, int(2)), (1, int(4))]), int(6)),
+        (BTreeMap::from([(0, int(1)), (1, int(2))]), int(3)),
+    ];
+    assert_eq!(solve_rational_equations_scaled(2, &singular), None);
+
+    let fractional = vec![(
+        BTreeMap::from([(
+            0,
+            num_rational::BigRational::new(
+                num_bigint::BigInt::from(1),
+                num_bigint::BigInt::from(2),
+            ),
+        )]),
+        int(1),
+    )];
+    assert_eq!(solve_rational_equations_scaled(1, &fractional), None);
+}
+
+#[test]
+fn adaptive_hadamard_bound_exceeds_1024_digits_and_caps_pathological_blowup() {
+    // BigInt system whose reduced denominator exceeds 2^40_000 (> 655 base-P digits, requiring
+    // ~1320 p-adic steps > old hardcoded MAX_STEPS = 1024).
+    let diag = (num_bigint::BigInt::one() << 40_000_u32) + num_bigint::BigInt::from(12345_u64);
+    let rows = vec![
+        vec![(0_usize, diag.clone()), (1, num_bigint::BigInt::from(3))],
+        vec![
+            (0, num_bigint::BigInt::from(5)),
+            (1, num_bigint::BigInt::from(7)),
+        ],
+    ];
+    let rhs = vec![num_bigint::BigInt::from(11), num_bigint::BigInt::from(13)];
+    let (nums, den) = solve_bigint_scaled(2, &rows, &rhs).unwrap();
+    let expected_den = &diag * 7_i64 - 15_i64;
+    assert!(expected_den.bits() > 40_000);
+    assert_eq!(
+        rational::Rational::to_rationals(&nums, &den),
+        vec![
+            num_rational::BigRational::new(num_bigint::BigInt::from(38), expected_den.clone()),
+            num_rational::BigRational::new(&diag * 13_i64 - 55_i64, expected_den),
+        ]
+    );
+
+    // Ill-conditioned 520x520 sparse i64 bidiagonal system whose determinant exceeds 2^{32,200}
+    // (> 528 digits, requiring > 1056 p-adic steps > old hardcoded MAX_STEPS = 1024).
+    let n = 520_usize;
+    let diag_i64 = (1_i64 << 62) - 3;
+    let mut i64_rows = Vec::with_capacity(n);
+    for r in 0..n {
+        let mut row = Vec::new();
+        if r > 0 {
+            row.push((u32::try_from(r - 1).unwrap(), -1_i64));
+        }
+        row.push((u32::try_from(r).unwrap(), diag_i64));
+        i64_rows.push(row);
+    }
+    let mut i64_rhs = vec![num_bigint::BigInt::zero(); n];
+    if let Some(first) = i64_rhs.first_mut() {
+        *first = num_bigint::BigInt::one();
+    }
+    let (i_nums, i_den) = solve_i64_scaled(n, &i64_rows, &i64_rhs).unwrap();
+    assert!(i_den.bits() > 32_000);
+    assert!(lift::verify_common_den_i64(
+        &i64_rows, &i64_rhs, &i_nums, &i_den
+    ));
+
+    // Pathological huge-entry system stays safely capped at HARD_MAX_STEPS.
+    let huge = num_bigint::BigInt::one() << 1_000_000_u32;
+    let path_rows = vec![vec![(0_u32, huge)]];
+    let path_rhs = vec![num_bigint::BigInt::one()];
+    let capped = bound::compute_max_steps_big(1, &path_rows, &path_rhs);
+    assert_eq!(capped, bound::HARD_MAX_STEPS);
+
+    // Checkpoint schedule reaches above 1024 and always hits the final step.
+    for cap in [16_usize, 1024, 1350, bound::HARD_MAX_STEPS] {
+        assert!(lift::is_checkpoint(cap - 1, cap), "cap={cap}");
+    }
+    assert!(lift::is_checkpoint(1279, bound::HARD_MAX_STEPS));
+    assert!(lift::is_checkpoint(2047, bound::HARD_MAX_STEPS));
+}
+
+#[test]
+fn mersenne_and_crandall_mul_mod_pk_and_try_small_centered_match_bigint() {
+    fn check_for_prime<P: modular::PrimeSpec>() {
+        let boundary = [
+            0_u64,
+            1,
+            2,
+            (1_u64 << 32) - 1,
+            1_u64 << 60,
+            P::PRIME - 2,
+            P::PRIME - 1,
+        ];
+        for &a in &boundary {
+            for &b in &boundary {
+                let expected = ((u128::from(a) * u128::from(b)) % P::P_U128) as u64;
+                assert_eq!(modular::mul_mod::<P>(a, b), expected, "a={a}, b={b}");
+            }
+        }
+
+        let p_big = num_bigint::BigInt::from(P::PRIME);
+        let max_d = P::PRIME - 1;
+        let test_denoms = [
+            num_bigint::BigInt::one(),
+            num_bigint::BigInt::from(2_u64),
+            num_bigint::BigInt::from(P::PRIME - 1),
+            num_bigint::BigInt::from(P::PRIME) + 7_u64,
+            (num_bigint::BigInt::from(P::PRIME) * num_bigint::BigInt::from(P::PRIME))
+                + num_bigint::BigInt::from(1_234_567_u64),
+            p_big.pow(35) + num_bigint::BigInt::from(999_u64),
+            p_big.pow(70) + num_bigint::BigInt::from(777_u64),
+            p_big.pow(70) - num_bigint::BigInt::one(),
+        ];
+
+        for k in [1_usize, 2, 16, 64, 130] {
+            let mut p_powers = vec![p_big.clone()];
+            let modulus = digits::modulus_pow(k, &mut p_powers);
+            let bound = (&modulus >> 1_u32).sqrt();
+            let bound_len = digits::to_base_p::<P>(&bound, &p_big).len().max(1);
+
+            let digits_vec: Vec<Vec<u64>> = (0..k)
+                .map(|step| {
+                    vec![
+                        max_d,
+                        if step % 3 == 0 {
+                            max_d
+                        } else {
+                            (step as u64 * 17 + 5) % P::PRIME
+                        },
+                        if step == 0 { 1 } else { 0 },
+                    ]
+                })
+                .collect();
+
+            for den in &test_denoms {
+                let den_digits = digits::to_base_p::<P>(den, &p_big);
+                if den_digits.len() > k {
+                    continue;
+                }
+                let mut col_rev = vec![0_u64; k];
+                let mut out = vec![0_u64; k];
+                let mut eval_cache = digits::horner::EvalCache::default();
+                for col in 0..3 {
+                    digits::gather_col_digits_rev(&digits_vec, col, &mut col_rev);
+                    digits::mul_mod_pk::<P>(&col_rev, &den_digits, &mut out);
+                    let got = digits::eval_slice_cached::<P>(&out, &p_powers, &mut eval_cache);
+                    let expected =
+                        (digits::eval_coord::<P>(&digits_vec, col, &p_powers) * den) % &modulus;
+                    assert_eq!(got, expected, "k={k}, col={col}");
+                }
+                let mut empty_out = vec![1_u64; k];
+                digits::mul_mod_pk::<P>(&col_rev, &[], &mut empty_out);
+                assert!(empty_out.iter().all(|&d| d == 0));
+            }
+
+            let samples = [
+                num_bigint::BigInt::zero(),
+                num_bigint::BigInt::one(),
+                num_bigint::BigInt::from(-1_i64),
+                bound.clone(),
+                -&bound,
+                &bound + num_bigint::BigInt::one(),
+                -(&bound + num_bigint::BigInt::one()),
+                &p_big - num_bigint::BigInt::one(),
+                -&p_big,
+            ];
+            let half = &modulus >> 1_u32;
+            let mut scratch = Vec::with_capacity(bound_len);
+            let mut eval_cache = digits::horner::EvalCache::default();
+            for sample in &samples {
+                let u_big = ((sample % &modulus) + &modulus) % &modulus;
+                let mut u_digits = digits::to_base_p::<P>(&u_big, &p_big);
+                u_digits.resize(k, 0);
+                assert_eq!(
+                    lift::mod_p::<P>(&(num_bigint::BigInt::from(P::PRIME) * 3 + 7), &p_big),
+                    Some(7)
+                );
+                let got = reconstruct::try_small_centered_cached::<P>(
+                    &u_digits,
+                    &bound,
+                    bound_len,
+                    &p_powers,
+                    &mut scratch,
+                    &mut eval_cache,
+                );
+                let expected_centered = if u_big > half {
+                    &u_big - &modulus
+                } else {
+                    u_big
+                };
+                let expected = if expected_centered.abs() <= bound {
+                    Some(expected_centered)
+                } else {
+                    None
+                };
+                assert_eq!(got, expected, "k={k}, sample={sample}");
+            }
+        }
+    }
+
+    check_for_prime::<modular::PrimaryPrime>();
+    check_for_prime::<modular::SecondaryPrime>();
+}
+
+#[test]
+fn solve_pair_handles_sparse_permuted_nonsymmetric_system_with_cancellation() {
+    let primal_rows: Vec<Vec<(u32, i64)>> = vec![
+        vec![(2, 3), (5, -2)],
+        vec![(0, 1), (2, 2), (3, 4)],
+        vec![(0, 2), (2, 4), (3, 5), (4, -3)],
+        vec![(1, 5)],
+        vec![(3, -1), (4, 2), (6, 7)],
+        vec![(4, 3), (5, 4), (6, -2), (7, 1)],
+        vec![(1, -2), (5, 1), (7, 6)],
+        vec![(0, 4), (6, 3), (7, -5)],
+    ];
+    let primal_rhs: Vec<num_bigint::BigInt> = [7_i64, -11, 13, 15, -5, 19, -3, 23]
+        .into_iter()
+        .map(num_bigint::BigInt::from)
+        .collect();
+    let dual_rhs: Vec<num_bigint::BigInt> = [-9_i64, 4, 17, -6, 11, -13, 8, 2]
+        .into_iter()
+        .map(num_bigint::BigInt::from)
+        .collect();
+
+    let ((p_nums, p_den), (d_nums, d_den)) =
+        solve_pair_i64_scaled(8, &primal_rows, &primal_rhs, &dual_rhs).unwrap();
+    let primal_got = rational::Rational::to_rationals(&p_nums, &p_den);
+    let dual_got = rational::Rational::to_rationals(&d_nums, &d_den);
+
+    let primal_eqs: Vec<_> = primal_rows
+        .iter()
+        .zip(&primal_rhs)
+        .map(|(row, rhs)| {
+            let map = row.iter().map(|&(c, v)| (c as usize, int(v))).collect();
+            (map, num_rational::BigRational::from_integer(rhs.clone()))
+        })
+        .collect();
+    assert_eq!(primal_got, solve_dense_rational(8, &primal_eqs).unwrap());
+
+    let mut dual_eqs = Vec::new();
+    for (c, rhs_val) in dual_rhs.iter().enumerate() {
+        let mut map = BTreeMap::new();
+        for (r, row) in primal_rows.iter().enumerate() {
+            if let Some(&(_, v)) = row.iter().find(|&&(col, _)| col as usize == c) {
+                map.insert(r, int(v));
+            }
+        }
+        dual_eqs.push((
+            map,
+            num_rational::BigRational::from_integer(rhs_val.clone()),
+        ));
+    }
+    assert_eq!(dual_got, solve_dense_rational(8, &dual_eqs).unwrap());
+}
+
+#[test]
+fn lehmer_wang_reconstruct_matches_euclidean_on_wide_moduli() {
+    let p_big = num_bigint::BigInt::from(MERSENNE_61);
+    let mut p_powers = vec![p_big];
+    let modulus = digits::modulus_pow(36, &mut p_powers);
+    let bound = (&modulus >> 1_u32).sqrt();
+
+    let euclid =
+        |residue: &num_bigint::BigInt| -> Option<(num_bigint::BigInt, num_bigint::BigInt)> {
+            let (mut r0, mut r1) = (modulus.clone(), residue.clone());
+            let (mut t0, mut t1) = (num_bigint::BigInt::zero(), num_bigint::BigInt::one());
+            while r1 > bound {
+                let q = &r0 / &r1;
+                let r2 = r0 - &q * &r1;
+                let t2 = t0 - &q * &t1;
+                r0 = r1;
+                r1 = r2;
+                t0 = t1;
+                t1 = t2;
+            }
+            let (num, den) = if t1.is_negative() {
+                (-r1, -t1)
+            } else {
+                (r1, t1)
+            };
+            if num.is_zero() || !den.is_positive() || den > bound || num.abs() > bound {
+                None
+            } else {
+                Some((num, den))
+            }
+        };
+
+    let cases: Vec<(num_bigint::BigInt, num_bigint::BigInt)> = vec![
+        (
+            num_bigint::BigInt::from(17_i64),
+            num_bigint::BigInt::from(97_i64),
+        ),
+        (
+            num_bigint::BigInt::from(-123_456_789_i64),
+            num_bigint::BigInt::from(987_654_321_i64),
+        ),
+        (
+            (num_bigint::BigInt::one() << 400_u32) + 12345_u64,
+            (num_bigint::BigInt::one() << 380_u32) + 67891_u64,
+        ),
+        (
+            -((num_bigint::BigInt::one() << 900_u32) + 99991_u64),
+            (num_bigint::BigInt::one() << 890_u32) + 104_729_u64,
+        ),
+    ];
+
+    for (num, den) in cases {
+        let (mut a, mut b) = (modulus.clone(), den.clone());
+        let (mut t0, mut t1) = (num_bigint::BigInt::zero(), num_bigint::BigInt::one());
+        while !b.is_zero() {
+            let q = &a / &b;
+            let r = a - &q * &b;
+            let t = t0 - &q * &t1;
+            a = b;
+            b = r;
+            t0 = t1;
+            t1 = t;
+        }
+        assert!(a.is_one());
+        let inv = ((t0 % &modulus) + &modulus) % &modulus;
+        let residue = (((&num * &inv) % &modulus) + &modulus) % &modulus;
+        assert_eq!(
+            super::reconstruct::reconstruct_bounded(
+                &residue,
+                &modulus,
+                &bound,
+                &bound,
+                &mut Default::default()
+            ),
+            euclid(&residue)
+        );
+    }
+
+    let huge_res = (&modulus / 3_u32) + 1_u32;
+    assert_eq!(
+        super::reconstruct::reconstruct_bounded(
+            &huge_res,
+            &modulus,
+            &bound,
+            &bound,
+            &mut Default::default()
+        ),
+        euclid(&huge_res)
+    );
+}
+
+#[test]
+fn eval_slice_and_blocked_mul_match_bigint_across_leaf_and_chunk_boundaries() {
+    let p_big = num_bigint::BigInt::from(MERSENNE_61);
+    let mut p_powers = vec![p_big.clone()];
+    digits::ensure_p_powers(80, &mut p_powers);
+
+    for len in [0_usize, 1, 2, 3, 4, 5, 31, 32, 33, 64, 65, 70] {
+        let step_digits: Vec<u64> = (0..len)
+            .map(|i| ((i as u64).wrapping_mul(1_000_000_007) + 19) % MERSENNE_61)
+            .collect();
+        let mut expected = num_bigint::BigInt::zero();
+        for &d in step_digits.iter().rev() {
+            expected = expected * &p_big + num_bigint::BigInt::from(d);
+        }
+        let mut eval_cache = digits::horner::EvalCache::default();
+        assert_eq!(
+            digits::eval_slice_cached::<modular::PrimaryPrime>(
+                &step_digits,
+                &p_powers,
+                &mut eval_cache
+            ),
+            expected
+        );
+
+        if len > 0 {
+            let col_rev: Vec<u64> = step_digits.iter().copied().rev().collect();
+            let den_digits: Vec<u64> = (0..len.min(70))
+                .map(|i| ((i as u64).wrapping_mul(65_537) + 3) % MERSENNE_61)
+                .collect();
+            let den_big = digits::eval_slice_cached::<modular::PrimaryPrime>(
+                &den_digits,
+                &p_powers,
+                &mut eval_cache,
+            );
+            let modulus = digits::modulus_pow(len, &mut p_powers);
+            let mut out = vec![0_u64; len];
+            digits::mul_mod_pk::<modular::PrimaryPrime>(&col_rev, &den_digits, &mut out);
+            let got = digits::eval_slice_cached::<modular::PrimaryPrime>(
+                &out,
+                &p_powers,
+                &mut eval_cache,
+            );
+            assert_eq!(got, (&expected * &den_big) % &modulus, "len={len}");
+        }
+    }
+}
+
+#[test]
+fn modular_factor_chunked_dot_products_and_column_markowitz_handle_both_primes() {
+    fn check_factor<P: modular::PrimeSpec>() {
+        let n = 72_usize;
+        let mut rows: Vec<Vec<(u32, u64)>> = Vec::with_capacity(n);
+        for r in 0..n {
+            let mut row = Vec::new();
+            if r > 0 {
+                row.push((0, (r as u64 * 7 + 1) % P::PRIME));
+            }
+            for c in r..n {
+                row.push((c as u32, ((r + c + 1) as u64 * 13) % P::PRIME));
+            }
+            rows.push(row);
+        }
+        let factor = modular::Factor::build::<P>(n, rows.clone(), None).unwrap();
+        let rhs: Vec<u64> = (0..n)
+            .map(|i| ((i as u64).wrapping_mul(99_991) + 5) % P::PRIME)
+            .collect();
+        let (mut work, mut x, mut y) = (vec![0_u64; n], vec![0_u64; n], vec![0_u64; n]);
+        factor.solve_into::<P>(&rhs, &mut work, &mut x).unwrap();
+        for (row, &expected) in rows.iter().zip(&rhs) {
+            let mut acc = 0_u128;
+            for &(c, v) in row {
+                acc += u128::from(v) * u128::from(x.get(c as usize).copied().unwrap());
+            }
+            assert_eq!(modular::fold_u128::<P>(acc), expected);
+        }
+        factor
+            .solve_transpose_into::<P>(&rhs, &mut work, &mut y)
+            .unwrap();
+        for (c, &expected) in rhs.iter().enumerate() {
+            let mut acc = 0_u128;
+            for (row, &y_r) in rows.iter().zip(&y) {
+                if let Some(&(_, v)) = row.iter().find(|&&(col, _)| col as usize == c) {
+                    acc += u128::from(v) * u128::from(y_r);
+                }
+            }
+            assert_eq!(modular::fold_u128::<P>(acc), expected);
+        }
+    }
+
+    check_factor::<modular::PrimaryPrime>();
+    check_factor::<modular::SecondaryPrime>();
+}
+
+#[test]
+fn asymmetric_wang_and_hint_seeded_reconstruct_recover_rationals_in_fewer_steps() {
+    let p_big = num_bigint::BigInt::from(MERSENNE_61);
+    let mut p_powers = vec![p_big.clone()];
+
+    let hint_den = p_big.pow(9) + num_bigint::BigInt::from(123_457_u64);
+    let extra = num_bigint::BigInt::from(13_u64);
+    let true_den = &hint_den * &extra;
+    let true_nums = vec![
+        num_bigint::BigInt::from(17_i64) * &extra,
+        -(p_big.pow(8) + num_bigint::BigInt::from(999_u64)),
+        num_bigint::BigInt::zero(),
+        p_big.pow(7) * num_bigint::BigInt::from(3_u64) + num_bigint::BigInt::from(41_u64),
+    ];
+
+    let k = 24_usize;
+    let modulus = digits::modulus_pow(k, &mut p_powers);
+
+    let (mut a, mut b) = (modulus.clone(), true_den.clone());
+    let (mut t0, mut t1) = (num_bigint::BigInt::zero(), num_bigint::BigInt::one());
+    while !b.is_zero() {
+        let q = &a / &b;
+        let r = a - &q * &b;
+        let t = t0 - &q * &t1;
+        a = b;
+        b = r;
+        t0 = t1;
+        t1 = t;
+    }
+    assert!(a.is_one());
+    let inv = ((t0 % &modulus) + &modulus) % &modulus;
+
+    let sub_bound = digits::modulus_pow(2, &mut p_powers);
+    let num_bound = (&modulus >> 1_u32) / &sub_bound;
+    let second_num = true_nums.get(1).unwrap();
+    let sample_res = (((second_num * &hint_den * &inv) % &modulus) + &modulus) % &modulus;
+    let (r_num, r_den) = super::reconstruct::reconstruct_bounded(
+        &sample_res,
+        &modulus,
+        &num_bound,
+        &sub_bound,
+        &mut Default::default(),
+    )
+    .expect("asymmetric Wang should recover small extra denominator");
+    assert_eq!(
+        num_rational::BigRational::new(r_num, r_den),
+        num_rational::BigRational::new(second_num.clone(), extra)
+    );
+
+    let mut p_digits = vec![vec![0_u64; true_nums.len()]; k];
+    for (col, num) in true_nums.iter().enumerate() {
+        let residue = (((num * &inv) % &modulus) + &modulus) % &modulus;
+        let col_digits = digits::to_base_p::<modular::PrimaryPrime>(&residue, &p_big);
+        for (step, &d) in col_digits.iter().enumerate() {
+            if let Some(row) = p_digits.get_mut(step)
+                && let Some(slot) = row.get_mut(col)
+            {
+                *slot = d;
+            }
+        }
+    }
+
+    let hint_len = digits::to_base_p::<modular::PrimaryPrime>(&hint_den, &p_big).len();
+    let (got_nums, got_den) = reconstruct::reconstruct_with_hint::<modular::PrimaryPrime>(
+        true_nums.len(),
+        &p_digits,
+        &mut p_powers,
+        &p_big,
+        &hint_den,
+        hint_len,
+    )
+    .expect("hint-seeded reconstruction should succeed");
+    for (got_n, exp_n) in got_nums.iter().zip(&true_nums) {
+        assert_eq!(
+            num_rational::BigRational::new(got_n.clone(), got_den.clone()),
+            num_rational::BigRational::new(exp_n.clone(), true_den.clone())
+        );
+    }
+
+    let wrong_hint = p_big.pow(9) + num_bigint::BigInt::from(7_u64);
+    assert!(
+        reconstruct::reconstruct_with_hint::<modular::PrimaryPrime>(
+            true_nums.len(),
+            &p_digits,
+            &mut p_powers,
+            &p_big,
+            &wrong_hint,
+            hint_len,
+        )
+        .is_none()
+    );
+
+    // Large unshared extra denominator (> P^16) that failed under the old sub_digits clamp.
+    let big_hint = p_big.pow(24) + num_bigint::BigInt::from(91_u64);
+    let big_extra = p_big.pow(20) + num_bigint::BigInt::from(37_u64);
+    let big_true_den = &big_hint * &big_extra;
+    let big_true_nums = vec![
+        num_bigint::BigInt::from(19_i64) * &big_extra,
+        -(p_big.pow(43) + num_bigint::BigInt::from(513_u64)),
+        p_big.pow(22) + num_bigint::BigInt::from(7_u64),
+    ];
+    let k_wide = 74_usize;
+    let mod_wide = digits::modulus_pow(k_wide, &mut p_powers);
+    let (mut aw, mut bw) = (mod_wide.clone(), big_true_den.clone());
+    let (mut t0w, mut t1w) = (num_bigint::BigInt::zero(), num_bigint::BigInt::one());
+    while !bw.is_zero() {
+        let q = &aw / &bw;
+        let r = aw - &q * &bw;
+        let t = t0w - &q * &t1w;
+        aw = bw;
+        bw = r;
+        t0w = t1w;
+        t1w = t;
+    }
+    assert!(aw.is_one());
+    let inv_wide = ((t0w % &mod_wide) + &mod_wide) % &mod_wide;
+    let mut wide_digits = vec![vec![0_u64; big_true_nums.len()]; k_wide];
+    for (col, num) in big_true_nums.iter().enumerate() {
+        let residue = (((num * &inv_wide) % &mod_wide) + &mod_wide) % &mod_wide;
+        let col_digits = digits::to_base_p::<modular::PrimaryPrime>(&residue, &p_big);
+        for (step, &d) in col_digits.iter().enumerate() {
+            if let Some(row) = wide_digits.get_mut(step)
+                && let Some(slot) = row.get_mut(col)
+            {
+                *slot = d;
+            }
+        }
+    }
+    let big_hint_len = digits::to_base_p::<modular::PrimaryPrime>(&big_hint, &p_big).len();
+    let (w_nums, w_den) = reconstruct::reconstruct_with_hint::<modular::PrimaryPrime>(
+        big_true_nums.len(),
+        &wide_digits,
+        &mut p_powers,
+        &p_big,
+        &big_hint,
+        big_hint_len,
+    )
+    .expect("relaxed sub_digits clamp must recover > P^16 unshared denominator");
+    for (got_n, exp_n) in w_nums.iter().zip(&big_true_nums) {
+        assert_eq!(
+            num_rational::BigRational::new(got_n.clone(), w_den.clone()),
+            num_rational::BigRational::new(exp_n.clone(), big_true_den.clone())
+        );
+    }
+
+    // End-to-end primal+transpose pair where primal denominator leaves > P^16 extra denominator
+    // for dual (block-diagonal primal/dual with distinct large blocks).
+    let n_pair = 42_usize;
+    let block_diag = 1_000_000_007_i64;
+    let mut pair_rows: Vec<Vec<(u32, i64)>> = Vec::with_capacity(n_pair);
+    for r in 0..n_pair {
+        let r_u32 = u32::try_from(r).unwrap();
+        let mut row = vec![(r_u32, block_diag + i64::try_from(r).unwrap())];
+        if r < 20 {
+            row.push((r_u32 + 1, 3));
+        } else if r >= 21 && r + 1 < n_pair {
+            row.push((r_u32 + 1, 5));
+        }
+        pair_rows.push(row);
+    }
+    // Primal RHS non-zero only on block 0 (rows 0..21), dual RHS non-zero on block 1 (rows 21..42).
+    let mut p_rhs = vec![num_bigint::BigInt::zero(); n_pair];
+    let mut d_rhs = vec![num_bigint::BigInt::zero(); n_pair];
+    if let Some(slot) = p_rhs.get_mut(19) {
+        *slot = num_bigint::BigInt::from(7);
+    }
+    if let Some(slot) = d_rhs.get_mut(21) {
+        *slot = num_bigint::BigInt::from(11);
+    }
+    let ((pn, pd), (dn, dd)) = solve_pair_i64_scaled(n_pair, &pair_rows, &p_rhs, &d_rhs).unwrap();
+    assert!(lift::verify_common_den_i64(&pair_rows, &p_rhs, &pn, &pd));
+    let mut transpose_rows: Vec<Vec<(u32, i64)>> = vec![Vec::new(); n_pair];
+    for (r, row) in pair_rows.iter().enumerate() {
+        let r_u32 = u32::try_from(r).unwrap();
+        for &(c, v) in row {
+            transpose_rows.get_mut(c as usize).unwrap().push((r_u32, v));
+        }
+    }
+    assert!(lift::verify_common_den_i64(
+        &transpose_rows,
+        &d_rhs,
+        &dn,
+        &dd
+    ));
+}
+
+#[test]
+fn cancellation_stops_dixon_lifting_early() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let n = 4_usize;
+    let rows = vec![
+        vec![(0_u32, 1_000_000_000_000_037_i64), (1, 1)],
+        vec![(1, 1_000_000_000_000_039), (2, 1)],
+        vec![(2, 1_000_000_000_000_091), (3, 1)],
+        vec![(0, 1), (3, 1_000_000_000_000_093)],
+    ];
+    let rhs = vec![
+        num_bigint::BigInt::from(1),
+        num_bigint::BigInt::from(2),
+        num_bigint::BigInt::from(3),
+        num_bigint::BigInt::from(4),
+    ];
+
+    // Pre-set abort returns None immediately.
+    let abort = AtomicBool::new(true);
+    assert!(super::solve_i64_scaled_with(n, &rows, &rhs, Some(&abort)).is_none());
+    assert!(super::solve_pair_i64_scaled_with(n, &rows, &rhs, &rhs, Some(&abort)).is_none());
+    let big_rows: Vec<Vec<(usize, num_bigint::BigInt)>> = rows
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|&(c, v)| (c as usize, num_bigint::BigInt::from(v)))
+                .collect()
+        })
+        .collect();
+    assert!(super::solve_bigint_scaled_with(n, &big_rows, &rhs, Some(&abort)).is_none());
+
+    // Mid-lift abort stops after the step where the flag flips.
+    let mid_abort = AtomicBool::new(false);
+    let calls = AtomicUsize::new(0);
+    let rows_mod = super::build_rows_mod_i64::<modular::PrimaryPrime>(n, &rows);
+    let factor = modular::Factor::build::<modular::PrimaryPrime>(n, rows_mod, None).unwrap();
+    let p_big = num_bigint::BigInt::from(MERSENNE_61);
+    let spec = lift::LiftSpec {
+        unknowns: n,
+        rhs: &rhs,
+        p_big: &p_big,
+        hint_den: None,
+        max_steps: 64,
+        abort: Some(&mid_abort),
+    };
+    let res = lift::lift_i64_rows::<modular::PrimaryPrime>(&spec, &rows, |r_p, z, d| {
+        let count = calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if count == 2 {
+            mid_abort.store(true, Ordering::Relaxed);
+        }
+        factor.solve_into::<modular::PrimaryPrime>(r_p, z, d)
+    });
+    assert!(res.is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn dixon_handles_i64_min_i128_min_zero_rhs_and_malformed_inputs() {
+    use std::sync::atomic::AtomicBool;
+
+    // Diagonal/triangular system with i64::MIN entries and i128::MIN RHS.
+    let min_rows = vec![vec![(0_u32, i64::MIN), (1, 1)], vec![(0, 1), (1, i64::MIN)]];
+    let min_rhs = vec![
+        num_bigint::BigInt::from(i128::MIN),
+        num_bigint::BigInt::from(i128::MIN),
+    ];
+    let (nums, den) = solve_i64_scaled(2, &min_rows, &min_rhs).unwrap();
+    assert!(lift::verify_common_den_i64(
+        &min_rows, &min_rhs, &nums, &den
+    ));
+    assert!(den.is_positive());
+
+    // Zero RHS returns exact zero vector with denominator 1.
+    let zero_rhs = vec![num_bigint::BigInt::zero(), num_bigint::BigInt::zero()];
+    let (z_nums, z_den) = solve_i64_scaled(2, &min_rows, &zero_rhs).unwrap();
+    assert_eq!(
+        z_nums,
+        vec![num_bigint::BigInt::zero(), num_bigint::BigInt::zero()]
+    );
+    assert_eq!(z_den, num_bigint::BigInt::one());
+
+    // BigInt path with i128::MIN entries.
+    let big_min_rows = vec![
+        vec![
+            (0_usize, num_bigint::BigInt::from(i128::MIN)),
+            (1, num_bigint::BigInt::from(3)),
+        ],
+        vec![
+            (0, num_bigint::BigInt::from(-5)),
+            (1, num_bigint::BigInt::from(i128::MIN)),
+        ],
+    ];
+    let (b_nums, b_den) = solve_bigint_scaled(2, &big_min_rows, &min_rhs).unwrap();
+    let big_eqs = vec![
+        (
+            BTreeMap::from([(0, int_big(i128::MIN)), (1, int(3))]),
+            int_big(i128::MIN),
+        ),
+        (
+            BTreeMap::from([(0, int(-5)), (1, int_big(i128::MIN))]),
+            int_big(i128::MIN),
+        ),
+    ];
+    assert_eq!(
+        rational::Rational::to_rationals(&b_nums, &b_den),
+        solve_dense_rational(2, &big_eqs).unwrap()
+    );
+
+    // Zero dimension, mismatched lengths, out-of-range column, empty row, and zero column.
+    assert_eq!(solve_i64_scaled(0, &[], &[]), None);
+    assert_eq!(
+        solve_i64_scaled(2, &min_rows, &[num_bigint::BigInt::one()]),
+        None
+    );
+    assert_eq!(
+        solve_i64_scaled(1, &[vec![(1_u32, 1)]], &[num_bigint::BigInt::one()]),
+        None
+    );
+    assert_eq!(
+        solve_i64_scaled(2, &[vec![], vec![(1_u32, 1)]], &zero_rhs),
+        None
+    );
+    assert_eq!(
+        solve_i64_scaled(2, &[vec![(0_u32, 1)], vec![(0_u32, 2)]], &zero_rhs),
+        None
+    );
+
+    // Duplicate cancelling entries making a row zero return None cleanly.
+    let cancel_rows = vec![vec![(0_u32, 5_i64), (0, -5)], vec![(0, 1), (1, 1)]];
+    assert_eq!(solve_i64_scaled(2, &cancel_rows, &zero_rhs), None);
+
+    // Pre-set abort during Factor::build returns None without panic or partial factor.
+    let abort = AtomicBool::new(true);
+    let mod_rows = super::build_rows_mod_i64::<modular::PrimaryPrime>(2, &min_rows);
+    assert!(modular::Factor::build::<modular::PrimaryPrime>(2, mod_rows, Some(&abort)).is_none());
+}

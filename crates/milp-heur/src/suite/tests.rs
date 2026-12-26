@@ -1,0 +1,2025 @@
+use milp_core::{clock, problem, space};
+use milp_model::kernel::{lp_cost, metrics, model, regime};
+use milp_model::lp_bridge::basis;
+use milp_model::policy;
+
+use crate as heur;
+use crate::{adapter, scheduler, suite_pre_lp, verify};
+
+#[test]
+fn suite_discovers_and_polishes_across_pre_lp_root_and_polish_stages() {
+    let mut b = problem::builder::Builder::new();
+    let vars: Vec<_> = (0..5).map(|_| b.add_binary().expect("bin")).collect();
+    b.add_linear(
+        vars.iter().map(|&c| (c, 1_i64)),
+        problem::scalar::LinearRange::ge(2_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("cover");
+    let obj: Vec<_> = vars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1)))
+        .collect();
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        obj,
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+
+    let prob = b.build().expect("prob");
+    let km = model::Model::from_problem(&prob).expect("km");
+    let m = metrics::Metrics::default();
+    let mut suite = super::HeurSuite::new(
+        policy::HeurPolicy::default(),
+        policy::LpBridgePolicy::default(),
+    );
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+
+    let pre = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::PreLp,
+                model: &km,
+                relaxation: None,
+                structure: None,
+                regime: regime::SearchRegime::default(),
+                metrics: &m,
+                stage_budget_sub_ticks: None,
+                cancel: None,
+                selected_rules: None,
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("pre_lp ok");
+    assert!(!pre.is_empty());
+
+    let rel = space::Relaxed::new(vec![1.0, 1.0, 0.0, 0.0, 0.0]);
+    let r_present = regime::SearchRegime::from_f64_bounds_and_metrics(
+        Some(1.0),
+        Some(1),
+        Some(5.0),
+        &m,
+        0,
+        regime::RegimeConfig::default(),
+    );
+    let _root = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Root,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: r_present,
+                metrics: &m,
+                stage_budget_sub_ticks: None,
+                cancel: None,
+                selected_rules: None,
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("root ok");
+    suite.notify_dual_bound_improved();
+
+    let _polish = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Polish,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: r_present,
+                metrics: &m,
+                stage_budget_sub_ticks: None,
+                cancel: None,
+                selected_rules: None,
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("polish ok");
+    assert!(suite.pool.best().is_some());
+}
+
+#[test]
+fn pre_lp_ignores_wide_gap_while_tree_suppresses_empty_local_rens() {
+    let mut b = problem::builder::Builder::new();
+    let vars: Vec<_> = (0..5).map(|_| b.add_binary().expect("bin")).collect();
+    b.add_linear(
+        vars.iter().map(|&c| (c, 1_i64)),
+        problem::scalar::LinearRange::ge(2_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("cover");
+    let obj: Vec<_> = vars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1)))
+        .collect();
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        obj,
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+
+    let prob = b.build().expect("prob");
+    let km = model::Model::from_problem(&prob).expect("km");
+    let m = metrics::Metrics::new();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let mut suite = super::HeurSuite::new(
+        policy::HeurPolicy::default(),
+        policy::LpBridgePolicy::default(),
+    );
+    let rel = space::Relaxed::new(vec![0.4, 0.4, 0.4, 0.4, 0.4]);
+
+    let r_wide = regime::SearchRegime::from_f64_bounds_and_metrics(
+        Some(10.0),
+        Some(1),
+        Some(1.0),
+        &m,
+        0,
+        regime::RegimeConfig::default(),
+    );
+    let pre = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::PreLp,
+                model: &km,
+                relaxation: None,
+                structure: None,
+                regime: r_wide,
+                metrics: &m,
+                stage_budget_sub_ticks: None,
+                cancel: None,
+                selected_rules: None,
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("pre_lp wide gap ok");
+    assert!(!pre.is_empty());
+
+    // Tree with open gap and empty local pool treats incumbent as present globally and
+    // avoids launching Rens LNS sub-MIPs on an unseeded worker pool.
+    let lns_prior = scheduler::LnsCostPrior::for_model(&clk.weights(), &km, 0);
+    let tree_with_gap = super::suite_dispatch::select_rules_for_stage(
+        &suite.scheduler,
+        &suite.pool,
+        &suite.heur_policy,
+        super::suite_dispatch::StageSelectionInput {
+            stage: heur::ExecutionStage::Tree,
+            has_incumbent: true,
+            has_local_inc: false,
+            regime: r_wide,
+            has_lp: true,
+            node_lp_sub: clock::DetClock::work_units_to_sub_ticks(65_536),
+            root_lp_sub: 0,
+            lns_prior,
+            nnz: km.total_nnz(),
+        },
+    );
+    assert!(!tree_with_gap.contains(&heur::RuleFamily::Rens));
+    assert!(rel.width() == 5);
+}
+
+#[test]
+fn root_jump_runs_without_quadratic_or_tiny_clamp_and_skips_unseeded_crossover() {
+    let mut b = problem::builder::Builder::new();
+    let vars: Vec<_> = (0..6).map(|_| b.add_binary().expect("bin")).collect();
+    b.add_linear(
+        vars.iter().map(|&c| (c, 1_i64)),
+        problem::scalar::LinearRange::ge(2_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("cover");
+    let obj: Vec<_> = vars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1)))
+        .collect();
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        obj,
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let prob = b.build().expect("prob");
+    let km = model::Model::from_problem(&prob).expect("km");
+    let mut suite = super::HeurSuite::new(
+        policy::HeurPolicy::default(),
+        policy::LpBridgePolicy::default(),
+    );
+    let m = metrics::Metrics::default();
+    let rel = space::Relaxed::new(vec![0.4; 6]);
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+
+    let found = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Root,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: regime::SearchRegime::default(),
+                metrics: &m,
+                stage_budget_sub_ticks: Some(clock::DetClock::work_units_to_sub_ticks(65_536)),
+                cancel: None,
+                selected_rules: Some(&[heur::RuleFamily::FeasibilityJump]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("jump ok");
+    assert!(!found.is_empty());
+
+    // Single-entry pool Crossover must not increment Crossover misses or run zero-LP build work.
+    let mut single_suite = super::HeurSuite::new(
+        policy::HeurPolicy::default(),
+        policy::LpBridgePolicy::default(),
+    );
+    if let Some(first_cand) = found.first() {
+        assert!(single_suite.pool.insert(&km, first_cand.clone()));
+    }
+    assert_eq!(single_suite.pool.entries().len(), 1);
+    let r_wide = regime::SearchRegime::from_f64_bounds_and_metrics(
+        Some(10.0),
+        Some(1),
+        Some(1.0),
+        &m,
+        0,
+        regime::RegimeConfig::default(),
+    );
+    let _ = single_suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Tree,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: r_wide,
+                metrics: &m,
+                stage_budget_sub_ticks: Some(clock::DetClock::work_units_to_sub_ticks(32_768)),
+                cancel: None,
+                selected_rules: Some(&[heur::RuleFamily::Crossover]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("cross ok");
+    assert_eq!(
+        single_suite
+            .scheduler
+            .account(heur::RuleFamily::Crossover)
+            .calls,
+        0
+    );
+}
+
+#[test]
+fn pre_lp_elastic_budget_allows_later_rules_to_use_unspent_stage_balance() {
+    let mut b = problem::builder::Builder::new();
+    let u: Vec<_> = (0..4).map(|_| b.add_binary().expect("u")).collect();
+    let x: Vec<_> = (0..8).map(|_| b.add_binary().expect("x")).collect();
+    let tag = problem::constraint::Tag::new(0);
+    b.add_linear(
+        u.iter().map(|&c| (c, 1_i64)),
+        problem::scalar::LinearRange::le(2_i64),
+        problem::constraint::Origin::Model(tag),
+    )
+    .expect("u_cap");
+    for i in 0..4 {
+        let (Some(&ui), Some(&x0), Some(&x1)) = (u.get(i), x.get(i * 2), x.get(i * 2 + 1)) else {
+            continue;
+        };
+        b.add_linear(
+            [(x0, 1_i64), (ui, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("vub0");
+        b.add_linear(
+            [(x1, 1_i64), (ui, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("vub1");
+    }
+    if let (Some(&x0), Some(&x2), Some(&x4), Some(&x6)) = (x.first(), x.get(2), x.get(4), x.get(6))
+    {
+        b.add_linear(
+            [(x0, 1_i64), (x2, 1_i64)],
+            problem::scalar::LinearRange::eq(1_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("eq0");
+        b.add_linear(
+            [(x4, 1_i64), (x6, 1_i64)],
+            problem::scalar::LinearRange::eq(1_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("eq1");
+    }
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        Vec::<(problem::column::Id, i64)>::new(),
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("l0");
+
+    let prob = b.build().expect("prob");
+    let km = model::Model::from_problem(&prob).expect("km");
+    let mut suite = super::HeurSuite::new(
+        policy::HeurPolicy::default(),
+        policy::LpBridgePolicy::default(),
+    );
+    let m = metrics::Metrics::default();
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let found = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::PreLp,
+                model: &km,
+                relaxation: None,
+                structure: None,
+                regime: regime::SearchRegime::default(),
+                metrics: &m,
+                stage_budget_sub_ticks: Some(clock::DetClock::work_units_to_sub_ticks(8_192)),
+                cancel: None,
+                selected_rules: Some(&[
+                    heur::RuleFamily::SetCover,
+                    heur::RuleFamily::RapidClique,
+                    heur::RuleFamily::FeasibilityJump,
+                ]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("pre_lp ok");
+    assert!(!found.is_empty());
+}
+
+#[test]
+fn tree_lns_respects_scheduler_roi_decay_and_mixed_split_reserves_completion() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().expect("x0");
+    let x1 = b.add_binary().expect("x1");
+    let z = b.add_continuous(0_i64, 10_i64).expect("z");
+    b.add_linear(
+        [(x0, 1_i64), (x1, 1_i64)],
+        problem::scalar::LinearRange::ge(1_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("cov");
+    b.add_linear(
+        [(x0, 2_i64), (z, -1_i64)],
+        problem::scalar::LinearRange::le(0_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+    )
+    .expect("epi");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        [(x0, 3_i64), (x1, 2_i64), (z, 1_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let prob = b.build().expect("prob");
+    let km = model::Model::from_problem(&prob).expect("km");
+    let lp_pol = policy::LpBridgePolicy::default();
+
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let (search_cap, reserve) = super::super::adapter_budget::split_mixed_integer_frame_budget(
+        &km,
+        &lp_pol,
+        Some(wu(100_000)),
+    )
+    .expect("mixed model reserves completion budget");
+    assert!(reserve >= wu(25_000) && search_cap <= wu(75_000));
+
+    // After consecutive LNS misses, Tree cooldown backs off smoothly up to max_lns_backoff_shift.
+    let mut suite = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
+    for _ in 0..4 {
+        suite.scheduler.record_rule_outcome(
+            heur::ExecutionStage::Tree,
+            Some(heur::RuleFamily::Rins),
+            scheduler::IncumbentOutcome::NoImprovement,
+            0.0,
+            wu(65_536),
+            wu(100_000),
+        );
+    }
+    let max_lns_shift = suite.scheduler.config().adaptation.max_lns_backoff_shift;
+    assert_eq!(
+        suite.scheduler.tree_rule_cooldown_sub_ticks(
+            heur::RuleFamily::Rins,
+            wu(32_768),
+            &suite.heur_policy.submip,
+        ),
+        wu(32_768) << 4_u32.min(max_lns_shift)
+    );
+}
+
+#[test]
+fn sibling_completion_recovers_mixed_integer_skeleton_and_accounts_lp_work() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().expect("x0");
+    let x1 = b.add_binary().expect("x1");
+    let z = b.add_continuous(0_i64, 10_i64).expect("z");
+    b.add_linear(
+        [(x0, 1_i64), (x1, 1_i64)],
+        problem::scalar::LinearRange::ge(1_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("cov");
+    b.add_linear(
+        [(x0, 3_i64), (x1, 2_i64), (z, -1_i64)],
+        problem::scalar::LinearRange::le(0_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+    )
+    .expect("epi");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        [(x0, 1_i64), (x1, 1_i64), (z, 2_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let prob = b.build().expect("prob");
+    let km = model::Model::from_problem(&prob).expect("km");
+
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut suite = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
+    let mut m = metrics::Metrics::default();
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    m.record_phase(metrics::Phase::RootLp, wu(8_192));
+
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let mut outer = clk.push_frame_sub_ticks(wu(262_144));
+    let rel = milp_core::space::Relaxed::new(vec![0.4, 0.7, 1.4]);
+    let found = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Root,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: regime::SearchRegime::default(),
+                metrics: &m,
+                stage_budget_sub_ticks: Some(wu(1_024)),
+                cancel: None,
+                selected_rules: Some(&[heur::RuleFamily::Rounding]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            outer.clock_mut(),
+        )
+        .expect("sibling completion run ok");
+    let _ = outer.finish();
+
+    assert!(
+        !found.is_empty(),
+        "Rounding skeleton must complete in sibling frame despite 1k WU stage budget"
+    );
+    assert!(
+        suite.last_stage_work().heur_lp_sub_ticks > 0,
+        "sibling LP completion must account non-zero heur_lp_sub_ticks"
+    );
+}
+
+#[test]
+fn multi_rule_sibling_completion_does_not_starve_later_constructive_rules() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().expect("x0");
+    let x1 = b.add_binary().expect("x1");
+    let z = b.add_continuous(0_i64, 10_i64).expect("z");
+    b.add_linear(
+        [(x0, 1_i64), (x1, 1_i64)],
+        problem::scalar::LinearRange::ge(1_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("cov");
+    b.add_linear(
+        [(x0, 3_i64), (x1, 2_i64), (z, -1_i64)],
+        problem::scalar::LinearRange::le(0_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+    )
+    .expect("epi");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        [(x0, 1_i64), (x1, 1_i64), (z, 2_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let prob = b.build().expect("prob");
+    let km = model::Model::from_problem(&prob).expect("km");
+
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut suite = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
+    let mut m = metrics::Metrics::default();
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    m.record_phase(metrics::Phase::RootLp, wu(8_192));
+
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let stage_cap = wu(8_192);
+    let headroom = adapter::context::sibling_completion_cap_sub(&km, &m, None).min(stage_cap);
+    let mut outer = clk.push_frame_sub_ticks(stage_cap.saturating_add(headroom));
+    let rel = milp_core::space::Relaxed::new(vec![0.4, 0.7, 1.4]);
+    let _ = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Root,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: regime::SearchRegime::default(),
+                metrics: &m,
+                stage_budget_sub_ticks: Some(stage_cap),
+                cancel: None,
+                selected_rules: Some(&[
+                    heur::RuleFamily::Rounding,
+                    heur::RuleFamily::LockFixing,
+                    heur::RuleFamily::Shift,
+                ]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            outer.clock_mut(),
+        )
+        .expect("multi-rule stage ok");
+    assert!(
+        !outer.is_expired(),
+        "Rule 0 must not expire outer stage frame"
+    );
+    let _ = outer.finish();
+    assert!(
+        suite.scheduler.account(heur::RuleFamily::LockFixing).calls > 0,
+        "LockFixing must still execute after Rule 0 sibling completion"
+    );
+}
+
+#[test]
+fn root_lns_budget_scales_continuously_with_root_lp_and_useful_call() {
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+
+    // Twice the root LP, raised to one useful call; no cap before a root LP.
+    let mut prev = 0;
+    for root_lp in [1_u64, 1_000, 12_000, 100_000, 4_000_000] {
+        for useful in [1_u64, 5_000, 50_000, 9_000_000] {
+            let cap = adapter::context::root_lns_cap_sub_ticks(wu(root_lp), wu(useful));
+            assert_eq!(cap, Some(wu((2 * root_lp).max(useful))));
+        }
+        let cap = adapter::context::root_lns_cap_sub_ticks(wu(root_lp), 0).unwrap_or(0);
+        assert!(cap > prev);
+        prev = cap;
+    }
+    assert_eq!(adapter::context::root_lns_cap_sub_ticks(0, wu(5_000)), None);
+
+    let mut base_pol = policy::HeurPolicy::default();
+    base_pol.submip.submip_work_cap = policy::DetBudget::from_ticks(4_096);
+    let clamped = adapter::context::cap_submip_policy(base_pol, wu(24_000));
+    assert_eq!(
+        clamped.submip.submip_work_cap.sub_ticks(),
+        policy::DetBudget::from_sub_ticks(wu(24_000)).sub_ticks()
+    );
+}
+
+#[test]
+fn root_lns_execution_caps_useful_cost_at_submip_work_cap() {
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let submip_cap = policy::HeurPolicy::default()
+        .submip
+        .submip_work_cap
+        .sub_ticks();
+
+    // Scale across model size and LNS rule count K = 1 (no incumbent) and K = 3 (with incumbent).
+    for n in [4_usize, 16] {
+        let mut b = problem::builder::Builder::new();
+        let cols: Vec<_> = (0..n).map(|_| b.add_binary().expect("bin")).collect();
+        b.add_linear(
+            cols.iter().map(|&c| (c, 1_i64)),
+            problem::scalar::LinearRange::ge(2_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cov");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            cols.iter()
+                .enumerate()
+                .map(|(i, &c)| (c, i64::try_from(i.saturating_add(1)).unwrap_or(1))),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let rel = space::Relaxed::new(vec![0.5_f64; n]);
+
+        for with_inc in [false, true] {
+            let mut suite = super::HeurSuite::new(
+                policy::HeurPolicy::default(),
+                policy::LpBridgePolicy::default(),
+            );
+            if with_inc {
+                suite.pool.insert(
+                    &km,
+                    heur::PrimalCandidate {
+                        values: vec![milp_exact::number::Rational::one(); n],
+                        objective: milp_exact::number::Rational::from(
+                            i64::try_from(n.saturating_mul(n + 1) / 2).unwrap_or(1),
+                        ),
+                        source: heur::CandidateSource::Rounding,
+                        rule: Some(heur::RuleFamily::Rounding),
+                    },
+                );
+            }
+            let rules: &[heur::RuleFamily] = if with_inc {
+                &[
+                    heur::RuleFamily::Rens,
+                    heur::RuleFamily::Rins,
+                    heur::RuleFamily::Proximity,
+                ]
+            } else {
+                &[heur::RuleFamily::Rens]
+            };
+            let mut m = metrics::Metrics::default();
+            // RootLp > submip_work_cap (2,048 ticks quantized = 2,150,400 WU); uncapped 2 * RootLp = 8M WU.
+            m.record_phase(metrics::Phase::RootLp, wu(4_000_000));
+            let regime = regime::SearchRegime::from_f64_bounds_and_metrics(
+                None,
+                Some(1),
+                Some(1.0),
+                &m,
+                0,
+                regime::RegimeConfig::default(),
+            );
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+
+            // Below quantized submip_work_cap (1.5M WU < 2,150,400 WU): skipped cleanly.
+            let _ = suite
+                .run_stage(
+                    super::SuiteStageRequest {
+                        stage: heur::ExecutionStage::Root,
+                        model: &km,
+                        relaxation: Some(&rel),
+                        structure: None,
+                        regime,
+                        metrics: &m,
+                        stage_budget_sub_ticks: Some(wu(1_500_000)),
+                        cancel: None,
+                        selected_rules: Some(rules),
+                        active_slot: 0,
+                        sub_presolver: None,
+                        sub_solver: None,
+                    },
+                    &mut clk,
+                )
+                .expect("below cap skipped ok");
+            assert_eq!(suite.scheduler.account(heur::RuleFamily::Rens).calls, 0);
+
+            // Above quantized submip_work_cap (3M WU >= 2,150,400 WU, < uncapped 8M WU): runs
+            // cleanly, even when K = 3 sets elastic_cap = 1.5M WU < submip_work_cap.
+            let _ = suite
+                .run_stage(
+                    super::SuiteStageRequest {
+                        stage: heur::ExecutionStage::Root,
+                        model: &km,
+                        relaxation: Some(&rel),
+                        structure: None,
+                        regime,
+                        metrics: &m,
+                        stage_budget_sub_ticks: Some(wu(3_000_000)),
+                        cancel: None,
+                        selected_rules: Some(rules),
+                        active_slot: 0,
+                        sub_presolver: None,
+                        sub_solver: None,
+                    },
+                    &mut clk,
+                )
+                .expect("capped root lns runs ok");
+            let total_lns_calls: u64 = rules
+                .iter()
+                .map(|&r| suite.scheduler.account(r).calls)
+                .sum();
+            assert!(total_lns_calls >= 1, "n={n} with_inc={with_inc}");
+            assert!(suite.last_stage_work.sub_mip_sub_ticks > 0);
+        }
+
+        // RootLp == 0 keeps prior setup-only, and ExpiredBeforeRoot (2 * cap) stays bounded by submip_cap.
+        let mut suite_samples = super::HeurSuite::new(
+            policy::HeurPolicy::default(),
+            policy::LpBridgePolicy::default(),
+        );
+        suite_samples.scheduler.record_submip_reach(
+            heur::RuleFamily::Rens,
+            submip_cap,
+            heur::submip::SubMipReach::ExpiredBeforeRoot,
+        );
+        let m_zero = metrics::Metrics::default();
+        let reg_zero = regime::SearchRegime::default();
+        let mut clk_s =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let _ = suite_samples
+            .run_stage(
+                super::SuiteStageRequest {
+                    stage: heur::ExecutionStage::Root,
+                    model: &km,
+                    relaxation: Some(&rel),
+                    structure: None,
+                    regime: reg_zero,
+                    metrics: &m_zero,
+                    stage_budget_sub_ticks: Some(submip_cap),
+                    cancel: None,
+                    selected_rules: Some(&[heur::RuleFamily::Rens]),
+                    active_slot: 0,
+                    sub_presolver: None,
+                    sub_solver: None,
+                },
+                &mut clk_s,
+            )
+            .expect("expired sample stays capped ok");
+        assert_eq!(
+            suite_samples
+                .scheduler
+                .account(heur::RuleFamily::Rens)
+                .calls,
+            1
+        );
+
+        // SuiteTreeCostModel also caps Lns need at submip_work_cap.
+        use crate::scheduler::TreeCostModel as _;
+        let mut m_tree = metrics::Metrics::default();
+        m_tree.record_phase(metrics::Phase::RootLp, wu(6_000_000));
+        m_tree.record_phase(metrics::Phase::NodeLp, wu(4_000_000));
+        let cm = super::suite_dispatch::SuiteTreeCostModel {
+            std_cost: wu(16_384),
+            lns_prior: scheduler::LnsCostPrior::for_tree(wu(32_768), km.total_nnz(), &m_tree),
+            scheduler: &suite_samples.scheduler,
+            submip: &suite_samples.heur_policy.submip,
+        };
+        assert_eq!(cm.lns_need_sub_ticks(heur::RuleFamily::Rens), submip_cap);
+
+        // Disabled / zero-capped submip policy omits LNS execution cleanly even without stage cap.
+        let mut off_pol = policy::HeurPolicy::default();
+        off_pol.submip.enabled = policy::Switch::Off;
+        off_pol.submip.submip_work_cap = policy::DetBudget::ZERO;
+        let mut suite_off = super::HeurSuite::new(off_pol, policy::LpBridgePolicy::default());
+        let _ = suite_off
+            .run_stage(
+                super::SuiteStageRequest {
+                    stage: heur::ExecutionStage::Root,
+                    model: &km,
+                    relaxation: Some(&rel),
+                    structure: None,
+                    regime: reg_zero,
+                    metrics: &m_tree,
+                    stage_budget_sub_ticks: None,
+                    cancel: None,
+                    selected_rules: Some(&[heur::RuleFamily::Rens]),
+                    active_slot: 0,
+                    sub_presolver: None,
+                    sub_solver: None,
+                },
+                &mut clk_s,
+            )
+            .expect("disabled submip skipped ok");
+        assert_eq!(suite_off.scheduler.account(heur::RuleFamily::Rens).calls, 0);
+    }
+}
+
+#[test]
+fn discovery_rens_dives_on_the_warm_relaxation_before_its_submip() {
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    for n in [5_usize, 21, 61] {
+        // Odd-cycle cover: the relaxation is half-integral on every column.
+        let mut b = problem::builder::Builder::new();
+        let cols: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+        for (i, (&u, &v)) in cols.iter().zip(cols.iter().cycle().skip(1)).enumerate() {
+            b.add_linear(
+                [(u, 1_i64), (v, 1_i64)],
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(i).expect("tag"),
+                )),
+            )
+            .expect("edge");
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            cols.iter().map(|&c| (c, 1_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let rel = space::Relaxed::new(vec![0.5_f64; n]);
+        let mut suite = super::HeurSuite::new(
+            policy::HeurPolicy::default(),
+            policy::LpBridgePolicy::default(),
+        );
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let found = suite
+            .run_stage(
+                super::SuiteStageRequest {
+                    stage: heur::ExecutionStage::Root,
+                    model: &km,
+                    relaxation: Some(&rel),
+                    structure: None,
+                    regime: regime::SearchRegime::default(),
+                    metrics: &metrics::Metrics::default(),
+                    stage_budget_sub_ticks: Some(wu(3_000_000)),
+                    cancel: None,
+                    selected_rules: Some(&[heur::RuleFamily::Rens]),
+                    active_slot: 0,
+                    sub_presolver: None,
+                    sub_solver: None,
+                },
+                &mut clk,
+            )
+            .expect("discovery rens ok");
+        assert!(
+            found.iter().any(|c| {
+                c.source == heur::CandidateSource::Diving
+                    && c.rule
+                        == Some(heur::RuleFamily::Dive(
+                            milp_model::kernel::dive::DiveArm::BasisRoom,
+                        ))
+            }),
+            "n={n} found={found:?}"
+        );
+    }
+}
+
+#[test]
+fn pre_lp_fixing_submip_budget_scales_smoothly_with_nnz() {
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let sub_pol = policy::SubMipPolicy::default();
+
+    // Standard MIP with 6_000 nonzeros grants 6_000 * 8 = 48_000 WU.
+    let mut mb = problem::builder::Builder::new();
+    let vars: Vec<_> = (0..100).map(|_| mb.add_binary().unwrap()).collect();
+    let tag = problem::constraint::Tag::new(0);
+    for _ in 0..60 {
+        mb.add_linear(
+            vars.iter().map(|&c| (c, 1_i64)),
+            problem::scalar::LinearRange::ge(2_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    }
+    mb.add_level(
+        problem::objective::Sense::Minimize,
+        vars.iter().map(|&c| (c, 1_i64)),
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let km = model::Model::from_problem(&prob).unwrap();
+    assert_eq!(
+        adapter::context::pre_lp_fixing_submip_cap_sub(&km, &sub_pol),
+        wu(48_000)
+    );
+
+    // Smaller NNZ (80 nonzeros) smoothly hits the 8_192 WU floor without shape blacklists.
+    let mut sw = problem::builder::Builder::new();
+    let sw_vars: Vec<_> = (0..400).map(|_| sw.add_binary().unwrap()).collect();
+    for r in 0..40 {
+        let i = r * 10;
+        if let (Some(&v0), Some(&v1)) = (sw_vars.get(i), sw_vars.get(i + 1)) {
+            sw.add_linear(
+                [(v0, 1_i64), (v1, 1_i64)],
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .unwrap();
+        }
+    }
+    sw.add_level(
+        problem::objective::Sense::Minimize,
+        sw_vars.iter().map(|&c| (c, 1_i64)),
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .unwrap();
+    let sw_prob = sw.build().unwrap();
+    let sw_km = model::Model::from_problem(&sw_prob).unwrap();
+    assert_eq!(
+        adapter::context::pre_lp_fixing_submip_cap_sub(&sw_km, &sub_pol),
+        wu(8_192)
+    );
+}
+
+#[test]
+fn suite_forwards_live_lp_row_duals_and_lp_cost_hint_cleanly() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().expect("x0");
+    let x1 = b.add_binary().expect("x1");
+    let z = b.add_continuous(0_i64, 10_i64).expect("z");
+    b.add_linear(
+        [(x0, 1_i64), (x1, 1_i64)],
+        problem::scalar::LinearRange::ge(1_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("cov");
+    b.add_linear(
+        [(x0, 2_i64), (x1, 3_i64), (z, -1_i64)],
+        problem::scalar::LinearRange::le(0_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+    )
+    .expect("epi");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        [(x0, 1_i64), (x1, 2_i64), (z, 1_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let prob = b.build().expect("prob");
+    let km = model::Model::from_problem(&prob).expect("km");
+
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut live_lp =
+        milp_model::lp_bridge::session::LpSession::from_kernel_model(&km, lp_pol).expect("live_lp");
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let mut outer = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+    let root_req = milp_model::lp_bridge::session::LpRequest::from_policy(&lp_pol)
+        .with_bound_mode(policy::BoundEvalMode::SteeringOnly);
+    let _ = live_lp
+        .solve(root_req, None, outer.clock_mut())
+        .expect("solve ok");
+    let orig_primal = live_lp.primal_iterate().expect("primal");
+
+    let mut suite = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
+    suite.set_root_row_duals(Some(vec![1.0, 1.0]));
+    suite.set_lp_cost_hint_sub_ticks(clock::DetClock::work_units_to_sub_ticks(8_192));
+    let m = metrics::Metrics::default();
+    let rel = space::Relaxed::new(orig_primal.clone());
+    let cands = suite
+        .run_rules_with_live_lp(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Root,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: regime::SearchRegime::default(),
+                metrics: &m,
+                stage_budget_sub_ticks: Some(clock::DetClock::work_units_to_sub_ticks(65_536)),
+                cancel: None,
+                selected_rules: Some(&[
+                    heur::RuleFamily::SetCover,
+                    heur::RuleFamily::FeasibilityPump,
+                    heur::RuleFamily::Dive(milp_model::kernel::dive::DiveArm::Fractional),
+                ]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            crate::dive::DiveHints::default(),
+            None,
+            Some(&mut live_lp),
+            outer.clock_mut(),
+        )
+        .expect("run_rules_with_live_lp ok");
+    let _ = outer.finish();
+    assert!(!cands.is_empty());
+    assert_eq!(live_lp.primal_iterate(), Some(orig_primal));
+}
+
+#[test]
+fn suite_records_honest_lns_slots_and_runs_scheduled_tree_lns_without_floor() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().expect("x0");
+    let x1 = b.add_binary().expect("x1");
+    b.add_linear(
+        [(x0, 1_i64), (x1, 1_i64)],
+        problem::scalar::LinearRange::ge(1_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("cov");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        [(x0, 1_i64), (x1, 2_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let prob = b.build().expect("prob");
+    let km = model::Model::from_problem(&prob).expect("km");
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+
+    let mut suite = super::HeurSuite::new(
+        policy::HeurPolicy::default(),
+        policy::LpBridgePolicy::default(),
+    );
+    suite.pool.insert(
+        &km,
+        heur::PrimalCandidate {
+            values: vec![
+                milp_exact::number::Rational::one(),
+                milp_exact::number::Rational::zero(),
+            ],
+            objective: milp_exact::number::Rational::one(),
+            source: heur::CandidateSource::Rounding,
+            rule: Some(heur::RuleFamily::Rounding),
+        },
+    );
+    let rel = space::Relaxed::new(vec![0.5_f64, 0.5_f64]);
+    let mut m = metrics::Metrics::default();
+    m.record_phase(metrics::Phase::NodeLp, wu(1_000_000));
+    let r_wide = regime::SearchRegime::from_f64_bounds_and_metrics(
+        Some(10.0),
+        Some(1),
+        Some(1.0),
+        &m,
+        0,
+        regime::RegimeConfig::default(),
+    );
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+
+    // The tree scheduler priced the call, so a small scheduled tree LNS runs: no fixed floor.
+    let _ = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Tree,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: r_wide,
+                metrics: &m,
+                stage_budget_sub_ticks: Some(wu(2_048)),
+                cancel: None,
+                selected_rules: Some(&[heur::RuleFamily::Rins]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("tree run ok");
+    assert_eq!(suite.scheduler.account(heur::RuleFamily::Rins).calls, 1);
+
+    // Root LNS miss spending < 8_192 WU records honestly on RuleFamily::Rins.
+    let _ = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Root,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: r_wide,
+                metrics: &m,
+                stage_budget_sub_ticks: Some(wu(2_048)),
+                cancel: None,
+                selected_rules: Some(&[heur::RuleFamily::Rins]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("root miss ok");
+    assert_eq!(suite.scheduler.account(heur::RuleFamily::Rins).calls, 2);
+    assert_eq!(
+        suite
+            .scheduler
+            .account(heur::RuleFamily::Rins)
+            .consecutive_misses,
+        2
+    );
+
+    // A larger tree LNS also records on RuleFamily::Rins.
+    let _ = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Tree,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: r_wide,
+                metrics: &m,
+                stage_budget_sub_ticks: Some(wu(32_768)),
+                cancel: None,
+                selected_rules: Some(&[heur::RuleFamily::Rins]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("tree run ok");
+    assert_eq!(suite.scheduler.account(heur::RuleFamily::Rins).calls, 3);
+}
+
+#[test]
+fn tree_lns_schedules_and_executes_under_nominal_gap_after_first_miss_without_lockout() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().expect("x0");
+    let x1 = b.add_binary().expect("x1");
+    b.add_linear(
+        [(x0, 1_i64), (x1, 1_i64)],
+        problem::scalar::LinearRange::ge(1_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("cov");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        [(x0, 1_i64), (x1, 2_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let prob = b.build().expect("prob");
+    let km = model::Model::from_problem(&prob).expect("km");
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+
+    let mut suite = super::HeurSuite::new(
+        policy::HeurPolicy::default(),
+        policy::LpBridgePolicy::default(),
+    );
+    suite.pool.insert(
+        &km,
+        heur::PrimalCandidate {
+            values: vec![
+                milp_exact::number::Rational::one(),
+                milp_exact::number::Rational::zero(),
+            ],
+            objective: milp_exact::number::Rational::one(),
+            source: heur::CandidateSource::Rounding,
+            rule: Some(heur::RuleFamily::Rounding),
+        },
+    );
+
+    // Simulate 1st miss at checkpoint 16,384 WU.
+    let min_lns = wu(32_768);
+    suite.scheduler.record_rule_outcome(
+        heur::ExecutionStage::Tree,
+        Some(heur::RuleFamily::Rins),
+        scheduler::IncumbentOutcome::NoImprovement,
+        0.0,
+        min_lns,
+        wu(16_384),
+    );
+
+    // Advance NodeLp by 2x base cooldown (65,536 WU) -> total 81,920 WU.
+    let mut m = metrics::Metrics::default();
+    m.record_phase(metrics::Phase::NodeLp, wu(81_920));
+    let r_nominal = regime::SearchRegime::from_f64_bounds_and_metrics(
+        Some(11.0),
+        Some(1),
+        Some(10.0),
+        &m,
+        suite.scheduler.global_consecutive_misses(),
+        regime::RegimeConfig::default(),
+    );
+
+    assert!(suite.scheduler.is_tree_rule_due(
+        heur::RuleFamily::Rins,
+        wu(81_920),
+        min_lns,
+        &suite.heur_policy.submip,
+    ));
+
+    let rel = space::Relaxed::new(vec![0.5_f64, 0.5_f64]);
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let _ = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Tree,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: r_nominal,
+                metrics: &m,
+                stage_budget_sub_ticks: None,
+                cancel: None,
+                selected_rules: Some(&[heur::RuleFamily::Rins]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("nominal tree LNS run ok");
+    assert_eq!(suite.scheduler.account(heur::RuleFamily::Rins).calls, 2);
+    assert_eq!(
+        suite
+            .scheduler
+            .account(heur::RuleFamily::Rins)
+            .last_lp_axis_sub_ticks,
+        wu(81_920)
+    );
+}
+
+/// Facility model `y_i <= 10 x_i`, `sum y_i >= 5n`: every rounded point needs completion.
+fn facility_model(n: usize) -> model::Model {
+    let mut b = problem::builder::Builder::new();
+    let mut ys = Vec::new();
+    for i in 0..n {
+        let x = b.add_binary().expect("x");
+        let y = b.add_continuous(0_i64, 10_i64).expect("y");
+        b.add_linear(
+            [(y, 1_i64), (x, -10_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                u32::try_from(i).unwrap_or(0),
+            )),
+        )
+        .expect("link");
+        ys.push((x, y));
+    }
+    let demand = i64::try_from(n.saturating_mul(5)).unwrap_or(i64::MAX);
+    b.add_linear(
+        ys.iter().map(|&(_, y)| (y, 1_i64)),
+        problem::scalar::LinearRange::ge(demand),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(u32::MAX)),
+    )
+    .expect("demand");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        ys.iter()
+            .enumerate()
+            .flat_map(|(i, &(x, y))| [(x, 7_i64 + i64::try_from(i % 3).unwrap_or(0)), (y, 1_i64)]),
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let prob = b.build().expect("prob");
+    model::Model::from_problem(&prob).expect("km")
+}
+
+/// Capacitated fixed-charge transport on `n` facilities and `n` customers: a rounding of the
+/// facilities changes their capacities, which re-routes the flows.
+fn transport_model(n: usize) -> model::Model {
+    let mut b = problem::builder::Builder::new();
+    let demand = 4_i64;
+    let cap = 2 * demand;
+    let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+    let flows: Vec<Vec<_>> = (0..n)
+        .map(|_| {
+            (0..n)
+                .map(|_| b.add_continuous(0_i64, demand).expect("f"))
+                .collect()
+        })
+        .collect();
+    let tag = |t: usize| {
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(
+            u32::try_from(t).expect("tag"),
+        ))
+    };
+    for (i, (&x, row)) in xs.iter().zip(&flows).enumerate() {
+        b.add_linear(
+            row.iter().map(|&f| (f, 1_i64)).chain([(x, -cap)]),
+            problem::scalar::LinearRange::le(0_i64),
+            tag(i),
+        )
+        .expect("cap");
+    }
+    // Unmet demand is penalized, so every rounding of the facilities is feasible.
+    let unmet: Vec<_> = (0..n)
+        .map(|_| b.add_continuous(0_i64, demand).expect("u"))
+        .collect();
+    for (j, &u) in unmet.iter().enumerate() {
+        b.add_linear(
+            flows
+                .iter()
+                .filter_map(|row| row.get(j).map(|&f| (f, 1_i64)))
+                .chain([(u, 1_i64)]),
+            problem::scalar::LinearRange::ge(demand),
+            tag(n + j),
+        )
+        .expect("demand");
+    }
+    let cost = |i: usize, j: usize| 1 + i64::try_from((i * 7 + j * 3) % 11).expect("c");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        xs.iter()
+            .enumerate()
+            .map(|(i, &x)| (x, 10 * i64::try_from(i % 5).expect("f")))
+            .chain(
+                flows.iter().enumerate().flat_map(|(i, row)| {
+                    row.iter().enumerate().map(move |(j, &f)| (f, cost(i, j)))
+                }),
+            )
+            .chain(unmet.iter().map(|&u| (u, 100_i64))),
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let prob = b.build().expect("prob");
+    model::Model::from_problem(&prob).expect("km")
+}
+
+/// Root LP of `km` solved on a live session, with its primal and measured cost.
+fn solved_live_lp(
+    km: &model::Model,
+    lp_pol: policy::LpBridgePolicy,
+    clk: &mut clock::DetClock,
+) -> (
+    milp_model::lp_bridge::session::LpSession,
+    Vec<f64>,
+    metrics::Metrics,
+) {
+    let mut live_lp =
+        milp_model::lp_bridge::session::LpSession::from_kernel_model(km, lp_pol).expect("live_lp");
+    let req = milp_model::lp_bridge::session::LpRequest::from_policy(&lp_pol)
+        .with_bound_mode(policy::BoundEvalMode::SteeringOnly);
+    let t0 = clk.spent_sub_ticks();
+    let _ = live_lp.solve(req, None, clk).expect("solve ok");
+    let root_lp = clk.spent_sub_ticks().saturating_sub(t0).max(1);
+    let mut m = metrics::Metrics::default();
+    m.record_phase(metrics::Phase::RootLp, root_lp);
+    m.merge_lp_cost(lp_cost::LpCostRecord::measured_anchored(
+        root_lp,
+        root_lp,
+        km.total_nnz(),
+    ));
+    let primal = live_lp.primal_iterate().expect("primal");
+    (live_lp, primal, m)
+}
+
+fn root_rounding_on_live_lp(
+    suite: &mut super::HeurSuite,
+    km: &model::Model,
+    rel: &space::Relaxed,
+    m: &metrics::Metrics,
+    live_lp: &mut milp_model::lp_bridge::session::LpSession,
+    clk: &mut clock::DetClock,
+) -> Vec<heur::PrimalCandidate> {
+    suite
+        .run_rules_with_live_lp(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Root,
+                model: km,
+                relaxation: Some(rel),
+                structure: None,
+                regime: regime::SearchRegime::default(),
+                metrics: m,
+                stage_budget_sub_ticks: Some(clock::DetClock::work_units_to_sub_ticks(262_144)),
+                cancel: None,
+                selected_rules: Some(&[heur::RuleFamily::Rounding]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            crate::dive::DiveHints::default(),
+            None,
+            Some(live_lp),
+            clk,
+        )
+        .expect("run_rules_with_live_lp ok")
+}
+
+#[test]
+fn rounding_skeleton_completes_warm_on_live_lp_across_scaling_ladder() {
+    let lp_pol = policy::LpBridgePolicy::default();
+    for n in [4_usize, 16, 64] {
+        let km = facility_model(n);
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let (mut live_lp, primal, m) = solved_live_lp(&km, lp_pol, &mut clk);
+        let mut suite = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
+        let rel = space::Relaxed::new(primal.clone());
+        let cands = root_rounding_on_live_lp(&mut suite, &km, &rel, &m, &mut live_lp, &mut clk);
+        assert!(!cands.is_empty(), "n={n}: rounded point not completed");
+        // The completion ran on the live LP and handed it back unchanged.
+        assert_eq!(live_lp.primal_iterate(), Some(primal), "n={n}");
+        assert!(!suite.lp_ctx.completion.resumable(true).is_some(), "n={n}");
+    }
+}
+
+/// Work one fixed-integer re-solve may spend before its first budget check: the start
+/// refactorization of a loaded basis, its initial reprice/update pass, and one pivot.
+fn simplex_check_quantum_sub(
+    live_lp: &mut milp_model::lp_bridge::session::LpSession,
+    lp_pol: policy::LpBridgePolicy,
+    clk: &mut clock::DetClock,
+) -> u64 {
+    let hold = live_lp.hold();
+    let basis = live_lp.capture_basis(basis::CaptureWeights::Include);
+    live_lp.load_basis(&basis).expect("load");
+    live_lp.settle_owed(clk);
+    let req = milp_model::lp_bridge::session::LpRequest::from_policy(&lp_pol)
+        .with_budget(lp_pol.max_node_pivots, policy::DetBudget::from_sub_ticks(1))
+        .with_bound_mode(policy::BoundEvalMode::SteeringOnly);
+    let t0 = clk.spent_sub_ticks();
+    let _ = live_lp.solve(req, None, clk).expect("solve");
+    let start = clk.spent_sub_ticks().saturating_sub(t0);
+    live_lp.resume(&hold).expect("resume");
+    live_lp.settle_owed(clk);
+    // `start` measures only `refactor_start` on an un-fixed optimal basis (stopping before
+    // `reprice`, `primal`, and one pivot's Forrest-Tomlin/DSE + verify step), so reserve
+    // two `start` spans beside two `SIMPLEX_PIVOT_OPS` quanta to bound one full check step.
+    start.saturating_mul(2).saturating_add(
+        clk.weights()
+            .charge_for(clock::CounterFamily::Engine, clock::SIMPLEX_PIVOT_OPS)
+            .saturating_mul(2),
+    )
+}
+
+#[test]
+fn starved_completion_resumes_from_its_investment_until_it_settles() {
+    let lp_pol = policy::LpBridgePolicy::default();
+    for n in [8_usize, 16, 32] {
+        let km = transport_model(n);
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let weights = clk.weights();
+        let (mut live_lp, primal, full) = solved_live_lp(&km, lp_pol, &mut clk);
+        let quantum = simplex_check_quantum_sub(&mut live_lp, lp_pol, &mut clk);
+        // Measure one uncapped completion, then seed the smallest measured LP cost.
+        let mut probe = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
+        let rel = space::Relaxed::new(primal.clone());
+        let found_probe =
+            root_rounding_on_live_lp(&mut probe, &km, &rel, &full, &mut live_lp, &mut clk);
+        assert!(!found_probe.is_empty(), "n={n}");
+        let uncapped = probe.lp_ctx.completion.grant_sub_ticks(1, 0);
+        let mut m = metrics::Metrics::default();
+        m.merge_lp_cost(lp_cost::LpCostRecord::measured_anchored(
+            1,
+            1,
+            km.total_nnz(),
+        ));
+        let seed = adapter::context::sibling_completion_cap_sub(&km, &m, None);
+        let mut suite = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
+        // Each call runs one attempt: (grant, spent, end).
+        let mut attempts: Vec<(u64, u64, verify::AttemptEnd)> = Vec::new();
+        let mut found = false;
+        for _ in 0..24 {
+            let (warm, invested) = suite
+                .lp_ctx
+                .completion
+                .resumable(true)
+                .map_or((None, 0), |p| (Some(p.basis.clone()), p.invested_sub_ticks));
+            let overhead = verify::completion_stage::skeleton::completion_overhead_sub_ticks(
+                &km,
+                Some(&live_lp),
+                warm.as_ref(),
+                weights,
+            );
+            let grant = suite
+                .lp_ctx
+                .completion
+                .grant_sub_ticks(seed, invested)
+                .saturating_add(overhead);
+            let cands = root_rounding_on_live_lp(&mut suite, &km, &rel, &m, &mut live_lp, &mut clk);
+            assert_eq!(live_lp.primal_iterate(), Some(primal.clone()), "n={n}");
+            if cands.is_empty() {
+                let after = suite.lp_ctx.completion.resumable(true).expect("parked");
+                let spent = after.invested_sub_ticks.saturating_sub(invested);
+                attempts.push((grant, spent, verify::AttemptEnd::Expired));
+            } else {
+                let total = suite.lp_ctx.completion.grant_sub_ticks(1, 0);
+                attempts.push((
+                    grant,
+                    total.saturating_sub(invested),
+                    verify::AttemptEnd::Settled,
+                ));
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "n={n}: resumed completion never settled");
+        assert!(suite.lp_ctx.completion.resumable(true).is_none(), "n={n}");
+        assert!(
+            attempts.len() >= 2,
+            "n={n}: the seed did not starve the first attempt"
+        );
+        for &(grant, spent, end) in &attempts {
+            if end == verify::AttemptEnd::Expired {
+                assert!(
+                    spent <= grant.saturating_add(quantum),
+                    "n={n}: expired attempt spent {spent} over grant {grant} + {quantum}"
+                );
+            }
+        }
+        let count = u64::try_from(attempts.len()).expect("count");
+        let settled_total = suite.lp_ctx.completion.grant_sub_ticks(1, 0);
+        assert!(
+            settled_total <= uncapped.saturating_mul(2).saturating_add(count * quantum),
+            "n={n}: settled {settled_total} vs uncapped {uncapped}, {count} attempts"
+        );
+        // Each grant at least doubles the investment, so the attempts are logarithmic in the
+        // uncapped cost over the first grant.
+        let first = attempts.first().map_or(1, |a| a.0.max(1));
+        let doublings = (uncapped / first).max(1).ilog2();
+        assert!(
+            count <= u64::from(doublings) + 2,
+            "n={n}: {count} attempts for {uncapped} over {first}"
+        );
+    }
+}
+
+#[test]
+fn completion_attempt_tracks_measured_lp_cost_without_floor_or_ceiling() {
+    for n in [4_usize, 16, 64] {
+        let km = facility_model(n);
+        // Before any LP: an O(nnz) cold-solve estimate, linear in the model size.
+        let nnz = u64::try_from(km.total_nnz()).expect("nnz");
+        let empty = metrics::Metrics::default();
+        assert_eq!(
+            adapter::context::sibling_completion_cap_sub(&km, &empty, None),
+            clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(64))
+        );
+        for root_lp in [1_u64, 1_000, 1_000_000, 1_u64 << 33] {
+            // Before any node: the measured cold root LP, however small or large; the
+            // root phase total alone (a warm re-solve after a restart) does not count.
+            let mut m = metrics::Metrics::default();
+            m.record_phase(metrics::Phase::RootLp, 7);
+            m.merge_lp_cost(lp_cost::LpCostRecord::measured_anchored(
+                root_lp,
+                root_lp,
+                km.total_nnz(),
+            ));
+            assert_eq!(adapter::context::warm_resolve_cost_sub(&m), None);
+            assert_eq!(
+                adapter::context::sibling_completion_cap_sub(&km, &m, None),
+                root_lp
+            );
+        }
+    }
+    // After nodes: the mean node-LP solve, without a ceiling.
+    let mut delta = metrics::MetricsDelta::new();
+    delta.nodes_processed = 4;
+    let mut m = metrics::Metrics::default();
+    m.merge_delta(&delta);
+    m.merge_lp_cost(lp_cost::LpCostRecord::measured_anchored(
+        1_000_000, 1_000_000, 1,
+    ));
+    m.record_phase(metrics::Phase::NodeLp, 4_000);
+    assert_eq!(adapter::context::warm_resolve_cost_sub(&m), Some(1_000));
+    m.record_phase(metrics::Phase::NodeLp, 1_u64 << 40);
+    let km = facility_model(4);
+    assert_eq!(
+        adapter::context::sibling_completion_cap_sub(&km, &m, None),
+        (4_000_u64 + (1_u64 << 40)) / 4
+    );
+}
+
+#[test]
+fn lock_fixing_submip_budget_is_reserved_only_for_its_qualifying_pre_lp_partial() {
+    // The completion before the sub-MIP must leave it the same budget it then receives.
+    let suite = super::HeurSuite::new(
+        policy::HeurPolicy::default(),
+        policy::LpBridgePolicy::default(),
+    );
+    let m = metrics::Metrics::default();
+    for n in [4_usize, 16, 64] {
+        let km = facility_model(n);
+        let gate = suite_pre_lp::lock_fixing_submip_min_sub(&km);
+        let ids: Vec<_> = km.columns().iter().map(|c| c.id).collect();
+        let partial = |fixed: usize| adapter::context::LockFixingPartialFixing {
+            seed: None,
+            fixed: ids.iter().take(fixed).map(|&c| (c, 0_i64)).collect(),
+            free_integers: n,
+        };
+        let raw = adapter::context::pre_lp_fixing_submip_cap_sub(&km, &suite.heur_policy.submip);
+        for (stage_budget, spent) in [(None, 0_u64), (Some(raw * 2), raw), (Some(gate), 1)] {
+            let req = |stage| super::SuiteStageRequest {
+                stage,
+                model: &km,
+                relaxation: None,
+                structure: None,
+                regime: regime::SearchRegime::default(),
+                metrics: &m,
+                stage_budget_sub_ticks: stage_budget,
+                cancel: None,
+                selected_rules: None,
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            };
+            let half = partial(n.div_ceil(2));
+            let pre = req(heur::ExecutionStage::PreLp);
+            let lock = heur::RuleFamily::LockFixing;
+            let got = suite_pre_lp::lock_fixing_submip_budget(
+                &suite.heur_policy,
+                &pre,
+                lock,
+                Some(&half),
+                spent,
+            );
+            let avail = stage_budget.map_or(raw, |sb| raw.min(sb.saturating_sub(spent)));
+            assert_eq!(got, (avail >= gate).then_some(avail), "n = {n}");
+            let root = req(heur::ExecutionStage::Root);
+            assert_eq!(
+                suite_pre_lp::lock_fixing_submip_budget(
+                    &suite.heur_policy,
+                    &root,
+                    lock,
+                    Some(&half),
+                    spent,
+                ),
+                None
+            );
+            let rounding = heur::RuleFamily::Rounding;
+            assert_eq!(
+                suite_pre_lp::lock_fixing_submip_budget(
+                    &suite.heur_policy,
+                    &pre,
+                    rounding,
+                    Some(&half),
+                    spent,
+                ),
+                None
+            );
+            let few = partial(n / 2 - 1);
+            assert_eq!(
+                suite_pre_lp::lock_fixing_submip_budget(
+                    &suite.heur_policy,
+                    &pre,
+                    lock,
+                    Some(&few),
+                    spent,
+                ),
+                None
+            );
+        }
+    }
+}
+
+#[test]
+fn parametric_continuity_no_arbitrary_wu_cliffs_and_nonzero_improvement_ppm() {
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let big_cap = wu(8_388_608);
+
+    // Scaling ladder past historical 131_072 / 524_288 / 2_097_152 WU cliffs:
+    // inline completion cap grows monotonically without hitting a hidden constant plateau.
+    let mut prev_cap = 0_u64;
+    for &nnz in &[256_usize, 4_096, 32_768, 131_072] {
+        let cap = super::adapter::context::inline_completion_cap_sub(nnz, nnz, big_cap, None);
+        assert!(
+            cap > prev_cap,
+            "nnz={nnz}: completion cap stalled at {cap} <= {prev_cap}"
+        );
+        prev_cap = cap;
+    }
+    assert_eq!(
+        super::adapter::context::inline_completion_cap_sub(131_072, 131_072, big_cap, None),
+        wu(131_072 * 32)
+    );
+
+    // Nonzero improvement_ppm across tiny and large objective improvements.
+    let best_big = milp_exact::number::Rational::from(100_i64);
+    let better_tiny = milp_exact::number::Rational::new(99_999, 1_000).expect("rational");
+    assert!(super::scheduler::compute_improvement_ppm(Some(&best_big), &better_tiny, None) > 0);
+    let better_big = milp_exact::number::Rational::from(50_i64);
+    assert_eq!(
+        super::scheduler::compute_improvement_ppm(Some(&best_big), &better_big, None),
+        500_000
+    );
+    assert_eq!(
+        super::scheduler::compute_improvement_ppm(Some(&best_big), &best_big, None),
+        0
+    );
+}
+
+#[test]
+fn disabled_feasibility_pump_skips_rule_inputs_ready_without_recording_miss() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().expect("x0");
+    let x1 = b.add_binary().expect("x1");
+    b.add_linear(
+        [(x0, 1_i64), (x1, 1_i64)],
+        problem::scalar::LinearRange::ge(1_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("cov");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        [(x0, 1_i64), (x1, 2_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let prob = b.build().expect("prob");
+    let km = model::Model::from_problem(&prob).expect("km");
+    let mut hp = policy::HeurPolicy::default();
+    hp.dive_and_pump.feasibility_pump_enabled = policy::Switch::Off;
+    let mut suite = super::HeurSuite::new(hp, policy::LpBridgePolicy::default());
+    let rel = space::Relaxed::new(vec![0.5, 0.5]);
+    let m = metrics::Metrics::default();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let found = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Root,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: regime::SearchRegime::default(),
+                metrics: &m,
+                stage_budget_sub_ticks: None,
+                cancel: None,
+                selected_rules: Some(&[heur::RuleFamily::FeasibilityPump]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("pump off ok");
+    assert!(found.is_empty());
+    assert_eq!(
+        suite
+            .scheduler
+            .account(heur::RuleFamily::FeasibilityPump)
+            .calls,
+        0
+    );
+}
+
+#[test]
+fn post_incumbent_cutoff_jump_runs_below_five_percent_gap_without_step_cutoff() {
+    let mut b = problem::builder::Builder::new();
+    let x: Vec<_> = (0..4).map(|_| b.add_binary().expect("b")).collect();
+    b.add_linear(
+        x.iter().map(|&c| (c, 1_i64)),
+        problem::scalar::LinearRange::ge(2_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("cov");
+    let obj: Vec<_> = x
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| (c, i64::try_from(100 + i).unwrap_or(100)))
+        .collect();
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        obj,
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let prob = b.build().expect("prob");
+    let km = model::Model::from_problem(&prob).expect("km");
+    let mut suite = super::HeurSuite::new(
+        policy::HeurPolicy::default(),
+        policy::LpBridgePolicy::default(),
+    );
+    let rel = space::Relaxed::new(vec![1.0, 0.5, 0.5, 0.0]);
+    let m = metrics::Metrics::default();
+    // ~2% open relative gap (UB=204, LB=200): previously blocked by hardcoded 5% step cutoff.
+    let r_tight = regime::SearchRegime::from_f64_bounds_and_metrics(
+        Some(204.0),
+        Some(1),
+        Some(200.0),
+        &m,
+        0,
+        regime::RegimeConfig::default(),
+    );
+    assert!(!r_tight.is_gap_closed());
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let _ = suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::Root,
+                model: &km,
+                relaxation: Some(&rel),
+                structure: None,
+                regime: r_tight,
+                metrics: &m,
+                stage_budget_sub_ticks: None,
+                cancel: None,
+                selected_rules: Some(&[heur::RuleFamily::Rounding]),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut clk,
+        )
+        .expect("root ok");
+    assert!(
+        suite.scheduler.account(heur::RuleFamily::CutoffJump).calls > 0,
+        "post-incumbent CutoffJump must run smoothly below 5% open gap"
+    );
+}
+
+#[test]
+fn shared_root_propagation_snapshot_reduces_pre_lp_work_and_preserves_candidates() {
+    use std::sync::Arc;
+
+    use milp_core::{domain, problem};
+    use milp_model::kernel::{propagation, structure, trail};
+
+    let mut b = problem::builder::Builder::new();
+    let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+    let vars: Vec<_> = (0..16).map(|_| b.add_binary().expect("bin")).collect();
+    for i in 0..14 {
+        let x = vars.get(i).copied().expect("x");
+        let y = vars.get(i + 1).copied().expect("y");
+        let z = vars.get(i + 2).copied().expect("z");
+        b.add_linear_domain(
+            vec![(x, 1), (y, 1), (z, 1)],
+            domain::Range::AtLeast(1),
+            origin,
+        )
+        .expect("cover");
+    }
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        vars.iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i64::try_from((i % 5) + 1).unwrap_or(1))),
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+
+    let prob = b.build().expect("prob");
+    let km_arc = Arc::new(model::Model::from_problem(&prob).expect("km"));
+    let st = structure::Structure::extract_from_model(
+        &km_arc,
+        &mut clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default()),
+    );
+    let m = metrics::Metrics::default();
+    let rules = [
+        heur::RuleFamily::Rounding,
+        heur::RuleFamily::IntervalSweep,
+        heur::RuleFamily::LockFixing,
+        heur::RuleFamily::DepGraph,
+        heur::RuleFamily::RapidClique,
+        heur::RuleFamily::Shift,
+    ];
+
+    let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    let mut tr = trail::Trail::from_model(&km_arc);
+    let mut setup_clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    assert!(matches!(
+        prop.propagate(
+            &mut tr,
+            &st,
+            problem::objective::LevelId::new(0),
+            None,
+            &mut setup_clk
+        ),
+        propagation::PropagateOutcome::Consistent { .. }
+    ));
+    let snap = Arc::new(heur::RootPropagationSnapshot::new(tr, prop, 0));
+
+    let mut fresh_suite = super::HeurSuite::new(
+        policy::HeurPolicy::default(),
+        policy::LpBridgePolicy::default(),
+    );
+    fresh_suite.set_shared_model(Some(Arc::clone(&km_arc)));
+    let mut fresh_clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let fresh_cands = fresh_suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::PreLp,
+                model: &km_arc,
+                relaxation: None,
+                structure: Some(&st),
+                regime: regime::SearchRegime::default(),
+                metrics: &m,
+                stage_budget_sub_ticks: None,
+                cancel: None,
+                selected_rules: Some(&rules),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut fresh_clk,
+        )
+        .expect("fresh run ok");
+
+    let mut snap_suite = super::HeurSuite::new(
+        policy::HeurPolicy::default(),
+        policy::LpBridgePolicy::default(),
+    );
+    snap_suite.set_shared_model(Some(Arc::clone(&km_arc)));
+    snap_suite.set_root_propagation(Some(snap));
+    let mut snap_clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let snap_cands = snap_suite
+        .run_stage(
+            super::SuiteStageRequest {
+                stage: heur::ExecutionStage::PreLp,
+                model: &km_arc,
+                relaxation: None,
+                structure: Some(&st),
+                regime: regime::SearchRegime::default(),
+                metrics: &m,
+                stage_budget_sub_ticks: None,
+                cancel: None,
+                selected_rules: Some(&rules),
+                active_slot: 0,
+                sub_presolver: None,
+                sub_solver: None,
+            },
+            &mut snap_clk,
+        )
+        .expect("snapshot run ok");
+
+    assert!(!fresh_cands.is_empty());
+    assert_eq!(snap_cands.len(), fresh_cands.len());
+    assert!(
+        snap_clk.spent_sub_ticks() < fresh_clk.spent_sub_ticks(),
+        "shared snapshot ({}) must reduce pre-LP work vs fresh ({})",
+        snap_clk.spent_sub_ticks(),
+        fresh_clk.spent_sub_ticks()
+    );
+}
+
+#[test]
+fn insert_and_score_candidate_compares_lexicographic_rank_across_level_transitions() {
+    use milp_exact::number;
+
+    let mut b = problem::builder::Builder::new();
+    let x = b.add_integer(0_i64, 20_i64).expect("x");
+    let y = b.add_integer(0_i64, 20_i64).expect("y");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        [(x, 1_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("lvl0");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        [(y, 1_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("lvl1");
+    let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+    let m = metrics::Metrics::default();
+    let mut suite = super::HeurSuite::new(
+        policy::HeurPolicy::default(),
+        policy::LpBridgePolicy::default(),
+    );
+    let mk_req = |slot| super::SuiteStageRequest {
+        stage: heur::ExecutionStage::Root,
+        model: &km,
+        relaxation: None,
+        structure: None,
+        regime: regime::SearchRegime::default(),
+        metrics: &m,
+        stage_budget_sub_ticks: None,
+        cancel: None,
+        selected_rules: None,
+        active_slot: slot,
+        sub_presolver: None,
+        sub_solver: None,
+    };
+    let mk_cand = |xv: i64, yv: i64, obj: i64| heur::PrimalCandidate {
+        values: vec![number::Rational::from(xv), number::Rational::from(yv)],
+        objective: number::Rational::from(obj),
+        source: heur::CandidateSource::Rounding,
+        rule: Some(heur::RuleFamily::Rounding),
+    };
+
+    // First incumbent scores 1.0 even when `active_slot >= rank_objectives.len()`.
+    let (ins0, imp0, frac0) = suite.insert_and_score_candidate(&mk_req(9), mk_cand(10, 5, 10));
+    assert!(ins0 && imp0);
+    assert_eq!(frac0, 1.0);
+
+    // Insert (12, 1) while active_slot = 1 (candidate.objective = 1 < 10, but lex worse).
+    suite.set_dual_bound(Some(2.0));
+    let (ins1, imp1, frac1) = suite.insert_and_score_candidate(&mk_req(1), mk_cand(12, 1, 1));
+    assert!(ins1);
+    assert!(!imp1);
+    assert_eq!(frac1, 0.0);
+
+    // Insert (10, 3) while active_slot = 1 (ties level 0, improves level 1 from 5 -> 3):
+    // first differing level matches active_slot = 1, so dual_bound = 2.0 applies -> 2 / 3.
+    let (ins2, imp2, frac2) = suite.insert_and_score_candidate(&mk_req(1), mk_cand(10, 3, 3));
+    assert!(ins2);
+    assert!(imp2);
+    assert!((frac2 - (2.0 / 3.0)).abs() < 1e-9);
+
+    // Insert (8, 4) while active_slot = 1 (improves level 0 from 10 -> 8, worsens level 1):
+    // first differing level is 0 != active_slot, so active_slot dual_bound is ignored -> 0.2.
+    let (ins3, imp3, frac3) = suite.insert_and_score_candidate(&mk_req(1), mk_cand(8, 4, 4));
+    assert!(ins3);
+    assert!(imp3);
+    assert!((frac3 - 0.2).abs() < 1e-9);
+}
