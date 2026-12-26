@@ -303,21 +303,7 @@ impl OrderedPartition {
                 .then_with(|| a.2.cmp(&b.2))
         });
 
-        let mut buckets: Vec<(usize, usize, usize)> = Vec::new();
-        let mut i = 0_usize;
-        while i < self.nbr_sigs.len() {
-            let tc = self.nbr_sigs.get(i).map_or(0, |x| x.1);
-            let b_start = i;
-            while let Some(&(_, cell, _)) = self.nbr_sigs.get(i) {
-                if cell != tc {
-                    break;
-                }
-                i = i.saturating_add(1);
-            }
-            let tc_start = self.layout.cell_starts.get(tc).copied().unwrap_or(0);
-            buckets.push((tc_start, tc, b_start));
-        }
-        buckets.sort_unstable();
+        let buckets = self.collect_cell_buckets();
 
         for (t_start, tc, _) in buckets {
             let Some(&t_len) = self.layout.cell_lens.get(tc) else {
@@ -332,38 +318,11 @@ impl OrderedPartition {
                 continue;
             };
 
-            self.sig_flat.clear();
-            let mut vertex_sig_ranges: Vec<(u32, usize, usize)> = Vec::new();
-
-            let mut j = 0_usize;
-            while j < slice.len() {
-                let Some(&(v, _, _)) = slice.get(j) else {
-                    break;
-                };
-                let s_start = self.sig_flat.len();
-                while let Some(&(next_v, _, ec)) = slice.get(j) {
-                    if next_v != v {
-                        break;
-                    }
-                    if self.sig_flat.len() > s_start
-                        && let Some((prev_ec, cnt)) = self.sig_flat.last_mut()
-                        && *prev_ec == ec
-                    {
-                        *cnt = cnt.saturating_add(1);
-                    } else {
-                        self.sig_flat.push((ec, 1));
-                    }
-                    j = j.saturating_add(1);
-                }
-                let s_end = self.sig_flat.len();
-                vertex_sig_ranges.push((v, s_start, s_end));
-            }
-
-            let num_touched_verts = vertex_sig_ranges.len();
-            if num_touched_verts == 0 {
+            let mut vertex_sig_ranges = build_vertex_signatures(slice, &mut self.sig_flat);
+            if vertex_sig_ranges.is_empty() {
                 continue;
             }
-            let untouched_count = t_len.saturating_sub(num_touched_verts);
+            let untouched_count = t_len.saturating_sub(vertex_sig_ranges.len());
 
             vertex_sig_ranges.sort_unstable_by(|a, b| {
                 let sa = self.sig_flat.get(a.1..a.2).unwrap_or(&[]);
@@ -371,22 +330,7 @@ impl OrderedPartition {
                 sa.cmp(sb).then_with(|| a.0.cmp(&b.0))
             });
 
-            let mut distinct_groups: Vec<(usize, usize)> = Vec::new();
-            let mut g_idx = 0_usize;
-            while g_idx < vertex_sig_ranges.len() {
-                let (_, s0, e0) = vertex_sig_ranges.get(g_idx).copied().unwrap_or((0, 0, 0));
-                let g_start = g_idx;
-                g_idx = g_idx.saturating_add(1);
-                while g_idx < vertex_sig_ranges.len() {
-                    let (_, s1, e1) = vertex_sig_ranges.get(g_idx).copied().unwrap_or((0, 0, 0));
-                    if self.sig_flat.get(s0..e0) != self.sig_flat.get(s1..e1) {
-                        break;
-                    }
-                    g_idx = g_idx.saturating_add(1);
-                }
-                distinct_groups.push((g_start, g_idx.saturating_sub(g_start)));
-            }
-
+            let distinct_groups = group_identical_signatures(&self.sig_flat, &vertex_sig_ranges);
             if untouched_count == 0 && distinct_groups.len() <= 1 {
                 continue;
             }
@@ -419,13 +363,31 @@ impl OrderedPartition {
         }
     }
 
-    fn apply_cell_split(
+    fn collect_cell_buckets(&self) -> Vec<(usize, usize, usize)> {
+        let mut buckets: Vec<(usize, usize, usize)> = Vec::new();
+        let mut i = 0_usize;
+        while i < self.nbr_sigs.len() {
+            let tc = self.nbr_sigs.get(i).map_or(0, |x| x.1);
+            let b_start = i;
+            while let Some(&(_, cell, _)) = self.nbr_sigs.get(i) {
+                if cell != tc {
+                    break;
+                }
+                i = i.saturating_add(1);
+            }
+            let tc_start = self.layout.cell_starts.get(tc).copied().unwrap_or(0);
+            buckets.push((tc_start, tc, b_start));
+        }
+        buckets.sort_unstable();
+        buckets
+    }
+
+    fn reorder_split_groups(
         &mut self,
-        sp: SplitterSpan,
         target: TargetCellSpan,
         vertex_sig_ranges: &[(u32, usize, usize)],
         distinct_groups: &[(usize, usize)],
-    ) {
+    ) -> (u64, Vec<(usize, usize)>) {
         let mut touched_dest = target.start.saturating_add(target.untouched_count);
         let mut split_sizes_hash = 0_u64;
         if target.untouched_count > 0 {
@@ -458,6 +420,19 @@ impl OrderedPartition {
             }
             touched_dest = touched_dest.saturating_add(g_len);
         }
+
+        (split_sizes_hash, new_cell_spans)
+    }
+
+    fn apply_cell_split(
+        &mut self,
+        sp: SplitterSpan,
+        target: TargetCellSpan,
+        vertex_sig_ranges: &[(u32, usize, usize)],
+        distinct_groups: &[(usize, usize)],
+    ) {
+        let (split_sizes_hash, new_cell_spans) =
+            self.reorder_split_groups(target, vertex_sig_ranges, distinct_groups);
 
         // First sub-cell keeps `target.cell` (either untouched front, or first group if untouched == 0).
         let (first_len, tail_spans) = if target.untouched_count > 0 {
@@ -538,6 +513,60 @@ impl OrderedPartition {
             split_sizes_hash,
         });
     }
+}
+
+fn build_vertex_signatures(
+    slice: &[(u32, usize, graph::EdgeColor)],
+    sig_flat: &mut Vec<(graph::EdgeColor, usize)>,
+) -> Vec<(u32, usize, usize)> {
+    sig_flat.clear();
+    let mut vertex_sig_ranges: Vec<(u32, usize, usize)> = Vec::new();
+    let mut j = 0_usize;
+    while j < slice.len() {
+        let Some(&(v, _, _)) = slice.get(j) else {
+            break;
+        };
+        let s_start = sig_flat.len();
+        while let Some(&(next_v, _, ec)) = slice.get(j) {
+            if next_v != v {
+                break;
+            }
+            if sig_flat.len() > s_start
+                && let Some((prev_ec, cnt)) = sig_flat.last_mut()
+                && *prev_ec == ec
+            {
+                *cnt = cnt.saturating_add(1);
+            } else {
+                sig_flat.push((ec, 1));
+            }
+            j = j.saturating_add(1);
+        }
+        let s_end = sig_flat.len();
+        vertex_sig_ranges.push((v, s_start, s_end));
+    }
+    vertex_sig_ranges
+}
+
+fn group_identical_signatures(
+    sig_flat: &[(graph::EdgeColor, usize)],
+    vertex_sig_ranges: &[(u32, usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut distinct_groups: Vec<(usize, usize)> = Vec::new();
+    let mut g_idx = 0_usize;
+    while g_idx < vertex_sig_ranges.len() {
+        let (_, s0, e0) = vertex_sig_ranges.get(g_idx).copied().unwrap_or((0, 0, 0));
+        let g_start = g_idx;
+        g_idx = g_idx.saturating_add(1);
+        while g_idx < vertex_sig_ranges.len() {
+            let (_, s1, e1) = vertex_sig_ranges.get(g_idx).copied().unwrap_or((0, 0, 0));
+            if sig_flat.get(s0..e0) != sig_flat.get(s1..e1) {
+                break;
+            }
+            g_idx = g_idx.saturating_add(1);
+        }
+        distinct_groups.push((g_start, g_idx.saturating_sub(g_start)));
+    }
+    distinct_groups
 }
 
 #[cfg(test)]

@@ -21,29 +21,15 @@ impl super::SymmetryPropagator {
 
         let mut frame = clock.push_frame(policy.detection_budget.as_cap());
         let mut fixings = Vec::new();
-        let mut infeasible = false;
-        let mut stopped = false;
         let mut ran_static_phase = false;
 
         if policy.orbitopal.is_on() && !self.orbitopes.is_empty() {
             ran_static_phase = true;
-            for spec in &self.orbitopes {
-                if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired()
-                {
-                    stopped = true;
-                    break;
-                }
-                if !super::tighten_orbitope_boxes(spec, bounds, &mut fixings, frame.clock_mut()) {
-                    infeasible = true;
-                    break;
-                }
+            if let Some(early) =
+                self.run_orbitopal_phase(bounds, &mut fixings, cancel, frame.clock_mut())
+            {
+                return early;
             }
-        }
-        if infeasible {
-            return super::PropagationOutcome::Infeasible;
-        }
-        if stopped {
-            return super::PropagationOutcome::Stopped { fixings };
         }
 
         for col in self.scratch.active_lex_dirty.drain(..) {
@@ -53,46 +39,109 @@ impl super::SymmetryPropagator {
         }
         if policy.lex == policy::LexMode::Full && !self.structure.lex_factors.is_empty() {
             ran_static_phase = true;
-            for lex in &self.structure.lex_factors {
-                if util::lex_factor_covered(
-                    lex,
-                    &self.orbitopes,
-                    policy.orbitopal.is_on(),
-                    self.enforced_lex_pairs(policy),
-                ) {
-                    continue;
+            if let Some(early) =
+                self.run_lex_phase(policy, bounds, &mut fixings, cancel, frame.clock_mut())
+            {
+                return early;
+            }
+        }
+
+        let orbital_status = match self.run_orbital_phase(
+            bounds,
+            &mut fixings,
+            OrbitalPhaseInput {
+                policy,
+                search,
+                ran_static_phase,
+                cancel,
+            },
+            frame.clock_mut(),
+        ) {
+            Ok(status) => status,
+            Err(early) => return early,
+        };
+
+        super::PropagationOutcome::Propagated {
+            fixings,
+            orbital_status,
+        }
+    }
+
+    fn run_orbitopal_phase(
+        &self,
+        bounds: &mut [(i64, i64)],
+        fixings: &mut Vec<super::SymmetryFixing>,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Option<super::PropagationOutcome> {
+        for spec in &self.orbitopes {
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return Some(super::PropagationOutcome::Stopped {
+                    fixings: std::mem::take(fixings),
+                });
+            }
+            if !super::tighten_orbitope_boxes(spec, bounds, fixings, clock) {
+                return Some(super::PropagationOutcome::Infeasible);
+            }
+        }
+        None
+    }
+
+    fn run_lex_phase(
+        &mut self,
+        policy: &policy::SymmetryPolicy,
+        bounds: &mut [(i64, i64)],
+        fixings: &mut Vec<super::SymmetryFixing>,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Option<super::PropagationOutcome> {
+        for lex in &self.structure.lex_factors {
+            if util::lex_factor_covered(
+                lex,
+                &self.orbitopes,
+                policy.orbitopal.is_on(),
+                self.enforced_lex_pairs(policy),
+            ) {
+                continue;
+            }
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return Some(super::PropagationOutcome::Stopped {
+                    fixings: std::mem::take(fixings),
+                });
+            }
+            if !super::tighten_lex_boxes(lex, bounds, fixings, clock) {
+                return Some(super::PropagationOutcome::Infeasible);
+            }
+            if policy.orbital.is_on() {
+                let mask = &mut self.scratch.active_lex_mask;
+                let dirty = &mut self.scratch.active_lex_dirty;
+                for &col in &lex.omega {
+                    mark_lex_col(mask, dirty, col);
                 }
-                if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired()
-                {
-                    stopped = true;
-                    break;
-                }
-                if !super::tighten_lex_boxes(lex, bounds, &mut fixings, frame.clock_mut()) {
-                    infeasible = true;
-                    break;
-                }
-                if policy.orbital.is_on() {
-                    let mask = &mut self.scratch.active_lex_mask;
-                    let dirty = &mut self.scratch.active_lex_dirty;
-                    for &col in &lex.omega {
+                for perm in &lex.generators {
+                    for &(col, img) in &perm.support {
                         mark_lex_col(mask, dirty, col);
-                    }
-                    for perm in &lex.generators {
-                        for &(col, img) in &perm.support {
-                            mark_lex_col(mask, dirty, col);
-                            mark_lex_col(mask, dirty, img);
-                        }
+                        mark_lex_col(mask, dirty, img);
                     }
                 }
             }
         }
-        if infeasible {
-            return super::PropagationOutcome::Infeasible;
-        }
-        if stopped {
-            return super::PropagationOutcome::Stopped { fixings };
-        }
+        None
+    }
 
+    fn run_orbital_phase(
+        &mut self,
+        bounds: &mut [(i64, i64)],
+        fixings: &mut Vec<super::SymmetryFixing>,
+        input: OrbitalPhaseInput<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<super::OrbitalStatus, super::PropagationOutcome> {
+        let OrbitalPhaseInput {
+            policy,
+            search,
+            ran_static_phase,
+            cancel,
+        } = input;
         let no_lex_pairs = self.enforced_lex_pairs(policy).is_empty();
         let base_excluded = match (policy.orbitopal.is_on(), no_lex_pairs) {
             (true, true) => Some(self.orbitope_gen_covered.as_slice()),
@@ -108,7 +157,7 @@ impl super::SymmetryPropagator {
                 base_excluded,
                 &self.scratch.active_lex_mask,
                 &mut self.scratch.lex_excluded_buf,
-                frame.clock_mut(),
+                clock,
             );
         }
         let excluded_gens = if has_lex_excl {
@@ -117,64 +166,53 @@ impl super::SymmetryPropagator {
             base_excluded
         };
 
-        let orbital_status = if policy.orbital.is_on()
-            && let Some(group) = &self.structure.orbital_group
-            && has_uncovered_orbital_gens(group, excluded_gens)
-        {
-            let gate_open = match policy.orbital_gate {
-                policy::SymmetryGate::Always => true,
-                policy::SymmetryGate::AnyOf {
-                    min_nodes,
-                    min_depth,
-                } => {
-                    search.node_count >= u64::from(min_nodes.get())
-                        || search.depth >= min_depth.get()
-                }
-                // Fail-closed for any future `#[non_exhaustive]` `SymmetryGate` variant.
-                _ => false,
-            } && has_explored_sibling(group, search.branch_path);
-            if !gate_open {
-                if !ran_static_phase {
-                    return super::PropagationOutcome::SkippedGateOrCooldown;
-                }
-                super::OrbitalStatus::GateClosed
-            } else if self.backoff.should_skip() {
-                if !ran_static_phase {
-                    return super::PropagationOutcome::SkippedGateOrCooldown;
-                }
-                super::OrbitalStatus::Cooldown
-            } else {
-                if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired()
-                {
-                    return super::PropagationOutcome::Stopped { fixings };
-                }
-                let before = fixings.len();
-                if !super::orbital::propagate_orbital_group_masked_with_scratch(
-                    group,
-                    excluded_gens,
-                    bounds,
-                    search.branch_path,
-                    &mut fixings,
-                    &mut self.scratch.orbital,
-                    frame.clock_mut(),
-                ) {
-                    return super::PropagationOutcome::Infeasible;
-                }
-                let yield_count = fixings.len().saturating_sub(before);
-                self.backoff.observe(yield_count, policy);
-                if frame.clock_mut().is_frame_expired() {
-                    return super::PropagationOutcome::Stopped { fixings };
-                }
-                super::OrbitalStatus::Ran
-            }
-        } else {
-            super::OrbitalStatus::Disabled
-        };
-
-        super::PropagationOutcome::Propagated {
-            fixings,
-            orbital_status,
+        if !policy.orbital.is_on() {
+            return Ok(super::OrbitalStatus::Disabled);
         }
+        let Some(group) = &self.structure.orbital_group else {
+            return Ok(super::OrbitalStatus::Disabled);
+        };
+        if !has_uncovered_orbital_gens(group, excluded_gens) {
+            return Ok(super::OrbitalStatus::Disabled);
+        }
+
+        if !orbital_gate_open(policy, group, search) {
+            if !ran_static_phase {
+                return Err(super::PropagationOutcome::SkippedGateOrCooldown);
+            }
+            return Ok(super::OrbitalStatus::GateClosed);
+        }
+        if self.backoff.should_skip() {
+            if !ran_static_phase {
+                return Err(super::PropagationOutcome::SkippedGateOrCooldown);
+            }
+            return Ok(super::OrbitalStatus::Cooldown);
+        }
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Err(super::PropagationOutcome::Stopped {
+                fixings: std::mem::take(fixings),
+            });
+        }
+        let before = fixings.len();
+        if !super::orbital::propagate_orbital_group_masked_with_scratch(
+            group,
+            excluded_gens,
+            bounds,
+            search.branch_path,
+            fixings,
+            &mut self.scratch.orbital,
+            clock,
+        ) {
+            return Err(super::PropagationOutcome::Infeasible);
+        }
+        let yield_count = fixings.len().saturating_sub(before);
+        self.backoff.observe(yield_count, policy);
+        if clock.is_frame_expired() {
+            return Err(super::PropagationOutcome::Stopped {
+                fixings: std::mem::take(fixings),
+            });
+        }
+        Ok(super::OrbitalStatus::Ran)
     }
 
     /// Runs configured symmetry propagation directly against a solver [`kernel::trail::Trail`].
@@ -252,6 +290,13 @@ impl super::SymmetryPropagator {
     }
 }
 
+struct OrbitalPhaseInput<'a> {
+    policy: &'a policy::SymmetryPolicy,
+    search: super::BoxSearchContext<'a>,
+    ran_static_phase: bool,
+    cancel: Option<&'a clock::CancelToken>,
+}
+
 fn mark_lex_col(mask: &mut Vec<bool>, dirty: &mut Vec<u32>, col: u32) {
     let idx = col as usize;
     if idx >= mask.len() {
@@ -319,6 +364,23 @@ fn has_explored_sibling(
                 .copied()
                 .unwrap_or(false)
     })
+}
+
+fn orbital_gate_open(
+    policy: &policy::SymmetryPolicy,
+    group: &factors::OrbitalGroup,
+    search: super::BoxSearchContext<'_>,
+) -> bool {
+    let threshold_met = match policy.orbital_gate {
+        policy::SymmetryGate::Always => true,
+        policy::SymmetryGate::AnyOf {
+            min_nodes,
+            min_depth,
+        } => search.node_count >= u64::from(min_nodes.get()) || search.depth >= min_depth.get(),
+        // Fail-closed for any future `#[non_exhaustive]` `SymmetryGate` variant.
+        _ => false,
+    };
+    threshold_met && has_explored_sibling(group, search.branch_path)
 }
 
 fn has_uncovered_orbital_gens(

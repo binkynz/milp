@@ -10,6 +10,220 @@ use milp_format::vipr as format_vipr;
 
 use crate::{self as cert, basis, derive, remap};
 
+struct AxiomInit {
+    constraints: Vec<format_vipr::writer::Constraint>,
+    nodes: Vec<basis::ProofNode>,
+    step_scopes: Vec<super::StepScope>,
+}
+
+impl AxiomInit {
+    fn new() -> Self {
+        Self {
+            constraints: Vec::new(),
+            nodes: Vec::new(),
+            step_scopes: Vec::new(),
+        }
+    }
+
+    fn push_axiom(
+        &mut self,
+        name: String,
+        sense: format_vipr::writer::Sense,
+        rhs: i64,
+        terms: Vec<(usize, num_rational::BigRational)>,
+    ) -> Result<(basis::ProofStepId, num_rational::BigRational), cert::ViprError> {
+        let line_idx =
+            u64::try_from(self.constraints.len()).map_err(|_| cert::ViprError::CapacityOverflow)?;
+        let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(rhs));
+        self.constraints.push(format_vipr::writer::Constraint::new(
+            name,
+            sense,
+            rat.clone(),
+            Some(terms),
+        ));
+        let step = derive::push_node_raw(
+            &mut self.nodes,
+            &mut self.step_scopes,
+            basis::ProofNodeKind::Axiom {
+                line_index: line_idx,
+            },
+            super::StepScope::Global,
+        )?;
+        Ok((step, rat))
+    }
+}
+
+struct ColumnAxiomInfo {
+    names: Vec<String>,
+    integer_indices: Vec<usize>,
+    integer_cols: Vec<bool>,
+    lower: Vec<Option<basis::ActiveBound>>,
+    upper: Vec<Option<basis::ActiveBound>>,
+}
+
+struct RowAxiomInfo {
+    lower: Vec<Option<(basis::ProofStepId, num_rational::BigRational)>>,
+    upper: Vec<Option<(basis::ProofStepId, num_rational::BigRational)>>,
+    eq: Vec<Option<(basis::ProofStepId, num_rational::BigRational)>>,
+}
+
+fn collect_column_axioms(
+    problem: &problem::Problem,
+    init: &mut AxiomInit,
+) -> Result<ColumnAxiomInfo, cert::ViprError> {
+    let num_cols = problem.columns().len();
+    let mut names = Vec::with_capacity(num_cols);
+    let mut integer_indices = Vec::new();
+    let mut integer_cols = vec![false; num_cols];
+    let mut lower = vec![None; num_cols];
+    let mut upper = vec![None; num_cols];
+
+    for (col_id, col_def) in problem.columns().iter() {
+        let slot = col_id.slot();
+        names.push(format!("x{slot}"));
+        if col_def.integrality() == column::Integrality::Integer {
+            integer_indices.push(slot);
+            if let Some(flag) = integer_cols.get_mut(slot) {
+                *flag = true;
+            }
+        }
+        if let column::Side::Finite(lo) = col_def.lower() {
+            let (step, rat) = init.push_axiom(
+                format!("B{slot}L"),
+                format_vipr::writer::Sense::AtLeast,
+                lo,
+                vec![(slot, num_rational::BigRational::one())],
+            )?;
+            if let Some(dst) = lower.get_mut(slot) {
+                *dst = Some(basis::ActiveBound::new(step, rat));
+            }
+        }
+        if let column::Side::Finite(hi) = col_def.upper() {
+            let (step, rat) = init.push_axiom(
+                format!("B{slot}U"),
+                format_vipr::writer::Sense::AtMost,
+                hi,
+                vec![(slot, num_rational::BigRational::one())],
+            )?;
+            if let Some(dst) = upper.get_mut(slot) {
+                *dst = Some(basis::ActiveBound::new(step, rat));
+            }
+        }
+    }
+
+    Ok(ColumnAxiomInfo {
+        names,
+        integer_indices,
+        integer_cols,
+        lower,
+        upper,
+    })
+}
+
+fn collect_row_axioms(
+    problem: &problem::Problem,
+    init: &mut AxiomInit,
+) -> Result<RowAxiomInfo, cert::ViprError> {
+    let num_cons = problem.constraints().len();
+    let mut lower = vec![None; num_cons];
+    let mut upper = vec![None; num_cons];
+    let mut eq = vec![None; num_cons];
+
+    for (cid, con) in problem.constraints().iter() {
+        let r_slot = cid.slot();
+        let (terms, lo, hi): (
+            Vec<(usize, num_rational::BigRational)>,
+            Option<i64>,
+            Option<i64>,
+        ) = match con.kind() {
+            constraint::ConstraintKind::Linear(lin) => {
+                let t = lin
+                    .terms()
+                    .iter()
+                    .map(|&(c, coeff)| {
+                        (
+                            c.slot(),
+                            num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                                coeff,
+                            )),
+                        )
+                    })
+                    .collect();
+                let (l, h) = lin.range().bounds();
+                (t, l, h)
+            }
+            constraint::ConstraintKind::Cardinality(card) => {
+                let t = card
+                    .columns()
+                    .iter()
+                    .map(|&c| (c.slot(), num_rational::BigRational::one()))
+                    .collect();
+                let (l, h) = card.range().bounds();
+                (t, l, h)
+            }
+            _ => return Err(cert::ViprError::UnsupportedConstraintKind(cid)),
+        };
+        match (lo, hi) {
+            (Some(l), Some(u)) if l == u => {
+                let entry = init.push_axiom(
+                    format!("R{r_slot}"),
+                    format_vipr::writer::Sense::Equal,
+                    l,
+                    terms,
+                )?;
+                if let Some(dst) = eq.get_mut(r_slot) {
+                    *dst = Some(entry);
+                }
+            }
+            (Some(l), Some(u)) => {
+                let entry_lo = init.push_axiom(
+                    format!("R{r_slot}L"),
+                    format_vipr::writer::Sense::AtLeast,
+                    l,
+                    terms.clone(),
+                )?;
+                if let Some(dst) = lower.get_mut(r_slot) {
+                    *dst = Some(entry_lo);
+                }
+                let entry_hi = init.push_axiom(
+                    format!("R{r_slot}U"),
+                    format_vipr::writer::Sense::AtMost,
+                    u,
+                    terms,
+                )?;
+                if let Some(dst) = upper.get_mut(r_slot) {
+                    *dst = Some(entry_hi);
+                }
+            }
+            (Some(l), None) => {
+                let entry = init.push_axiom(
+                    format!("R{r_slot}"),
+                    format_vipr::writer::Sense::AtLeast,
+                    l,
+                    terms,
+                )?;
+                if let Some(dst) = lower.get_mut(r_slot) {
+                    *dst = Some(entry);
+                }
+            }
+            (None, Some(u)) => {
+                let entry = init.push_axiom(
+                    format!("R{r_slot}"),
+                    format_vipr::writer::Sense::AtMost,
+                    u,
+                    terms,
+                )?;
+                if let Some(dst) = upper.get_mut(r_slot) {
+                    *dst = Some(entry);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    Ok(RowAxiomInfo { lower, upper, eq })
+}
+
 impl super::ProofDag {
     /// Builds a [`super::ProofDag`] initialized with all column bounds and linear/cardinality
     /// constraints of `problem` at `active_level`.
@@ -26,227 +240,10 @@ impl super::ProofDag {
             .objective(lvl.objective())
             .ok_or(cert::ViprError::InvalidLevel(active_level))?;
 
-        let num_cols = problem.columns().len();
-        let mut names = Vec::with_capacity(num_cols);
-        let mut integer_indices = Vec::new();
-        let mut integer_cols = vec![false; num_cols];
-        let mut constraints = Vec::new();
-
-        let mut nodes = Vec::new();
-        let mut step_scopes = Vec::new();
-        let mut col_lower_axioms = vec![None; num_cols];
-        let mut col_upper_axioms = vec![None; num_cols];
-
-        for (col_id, col_def) in problem.columns().iter() {
-            let slot = col_id.slot();
-            names.push(format!("x{slot}"));
-            if col_def.integrality() == column::Integrality::Integer {
-                integer_indices.push(slot);
-                if let Some(flag) = integer_cols.get_mut(slot) {
-                    *flag = true;
-                }
-            }
-            if let column::Side::Finite(lo) = col_def.lower() {
-                let line_idx = u64::try_from(constraints.len())
-                    .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(lo));
-                constraints.push(format_vipr::writer::Constraint::new(
-                    format!("B{slot}L"),
-                    format_vipr::writer::Sense::AtLeast,
-                    rat.clone(),
-                    Some(vec![(slot, num_rational::BigRational::one())]),
-                ));
-                let step = derive::push_node_raw(
-                    &mut nodes,
-                    &mut step_scopes,
-                    basis::ProofNodeKind::Axiom {
-                        line_index: line_idx,
-                    },
-                    super::StepScope::Global,
-                )?;
-                if let Some(dst) = col_lower_axioms.get_mut(slot) {
-                    *dst = Some(basis::ActiveBound::new(step, rat));
-                }
-            }
-            if let column::Side::Finite(hi) = col_def.upper() {
-                let line_idx = u64::try_from(constraints.len())
-                    .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(hi));
-                constraints.push(format_vipr::writer::Constraint::new(
-                    format!("B{slot}U"),
-                    format_vipr::writer::Sense::AtMost,
-                    rat.clone(),
-                    Some(vec![(slot, num_rational::BigRational::one())]),
-                ));
-                let step = derive::push_node_raw(
-                    &mut nodes,
-                    &mut step_scopes,
-                    basis::ProofNodeKind::Axiom {
-                        line_index: line_idx,
-                    },
-                    super::StepScope::Global,
-                )?;
-                if let Some(dst) = col_upper_axioms.get_mut(slot) {
-                    *dst = Some(basis::ActiveBound::new(step, rat));
-                }
-            }
-        }
-        let bounds_count = constraints.len();
-
-        let num_cons = problem.constraints().len();
-        let mut row_lower_axioms = vec![None; num_cons];
-        let mut row_upper_axioms = vec![None; num_cons];
-        let mut row_eq_axioms = vec![None; num_cons];
-
-        for (cid, con) in problem.constraints().iter() {
-            let r_slot = cid.slot();
-            let (terms, lo, hi): (
-                Vec<(usize, num_rational::BigRational)>,
-                Option<i64>,
-                Option<i64>,
-            ) = match con.kind() {
-                constraint::ConstraintKind::Linear(lin) => {
-                    let t = lin
-                        .terms()
-                        .iter()
-                        .map(|&(c, coeff)| {
-                            (
-                                c.slot(),
-                                num_rational::BigRational::from_integer(num_bigint::BigInt::from(
-                                    coeff,
-                                )),
-                            )
-                        })
-                        .collect();
-                    let (l, h) = lin.range().bounds();
-                    (t, l, h)
-                }
-                constraint::ConstraintKind::Cardinality(card) => {
-                    let t = card
-                        .columns()
-                        .iter()
-                        .map(|&c| (c.slot(), num_rational::BigRational::one()))
-                        .collect();
-                    let (l, h) = card.range().bounds();
-                    (t, l, h)
-                }
-                _ => return Err(cert::ViprError::UnsupportedConstraintKind(cid)),
-            };
-            match (lo, hi) {
-                (Some(l), Some(u)) if l == u => {
-                    let line_idx = u64::try_from(constraints.len())
-                        .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                    let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(l));
-                    constraints.push(format_vipr::writer::Constraint::new(
-                        format!("R{r_slot}"),
-                        format_vipr::writer::Sense::Equal,
-                        rat.clone(),
-                        Some(terms),
-                    ));
-                    let step = derive::push_node_raw(
-                        &mut nodes,
-                        &mut step_scopes,
-                        basis::ProofNodeKind::Axiom {
-                            line_index: line_idx,
-                        },
-                        super::StepScope::Global,
-                    )?;
-                    if let Some(dst) = row_eq_axioms.get_mut(r_slot) {
-                        *dst = Some((step, rat));
-                    }
-                }
-                (Some(l), Some(u)) => {
-                    let line_lo = u64::try_from(constraints.len())
-                        .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                    let rat_lo =
-                        num_rational::BigRational::from_integer(num_bigint::BigInt::from(l));
-                    constraints.push(format_vipr::writer::Constraint::new(
-                        format!("R{r_slot}L"),
-                        format_vipr::writer::Sense::AtLeast,
-                        rat_lo.clone(),
-                        Some(terms.clone()),
-                    ));
-                    let step_lo = derive::push_node_raw(
-                        &mut nodes,
-                        &mut step_scopes,
-                        basis::ProofNodeKind::Axiom {
-                            line_index: line_lo,
-                        },
-                        super::StepScope::Global,
-                    )?;
-                    if let Some(dst) = row_lower_axioms.get_mut(r_slot) {
-                        *dst = Some((step_lo, rat_lo));
-                    }
-
-                    let line_hi = u64::try_from(constraints.len())
-                        .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                    let rat_hi =
-                        num_rational::BigRational::from_integer(num_bigint::BigInt::from(u));
-                    constraints.push(format_vipr::writer::Constraint::new(
-                        format!("R{r_slot}U"),
-                        format_vipr::writer::Sense::AtMost,
-                        rat_hi.clone(),
-                        Some(terms),
-                    ));
-                    let step_hi = derive::push_node_raw(
-                        &mut nodes,
-                        &mut step_scopes,
-                        basis::ProofNodeKind::Axiom {
-                            line_index: line_hi,
-                        },
-                        super::StepScope::Global,
-                    )?;
-                    if let Some(dst) = row_upper_axioms.get_mut(r_slot) {
-                        *dst = Some((step_hi, rat_hi));
-                    }
-                }
-                (Some(l), None) => {
-                    let line_idx = u64::try_from(constraints.len())
-                        .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                    let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(l));
-                    constraints.push(format_vipr::writer::Constraint::new(
-                        format!("R{r_slot}"),
-                        format_vipr::writer::Sense::AtLeast,
-                        rat.clone(),
-                        Some(terms),
-                    ));
-                    let step = derive::push_node_raw(
-                        &mut nodes,
-                        &mut step_scopes,
-                        basis::ProofNodeKind::Axiom {
-                            line_index: line_idx,
-                        },
-                        super::StepScope::Global,
-                    )?;
-                    if let Some(dst) = row_lower_axioms.get_mut(r_slot) {
-                        *dst = Some((step, rat));
-                    }
-                }
-                (None, Some(u)) => {
-                    let line_idx = u64::try_from(constraints.len())
-                        .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                    let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(u));
-                    constraints.push(format_vipr::writer::Constraint::new(
-                        format!("R{r_slot}"),
-                        format_vipr::writer::Sense::AtMost,
-                        rat.clone(),
-                        Some(terms),
-                    ));
-                    let step = derive::push_node_raw(
-                        &mut nodes,
-                        &mut step_scopes,
-                        basis::ProofNodeKind::Axiom {
-                            line_index: line_idx,
-                        },
-                        super::StepScope::Global,
-                    )?;
-                    if let Some(dst) = row_upper_axioms.get_mut(r_slot) {
-                        *dst = Some((step, rat));
-                    }
-                }
-                (None, None) => {}
-            }
-        }
+        let mut init = AxiomInit::new();
+        let cols = collect_column_axioms(problem, &mut init)?;
+        let bounds_count = init.constraints.len();
+        let rows = collect_row_axioms(problem, &mut init)?;
 
         let obj_terms: Vec<(column::Id, num_rational::BigRational)> = obj
             .terms()
@@ -260,16 +257,16 @@ impl super::ProofDag {
             })
             .collect();
         let initial_con_count =
-            u64::try_from(constraints.len()).map_err(|_| cert::ViprError::CapacityOverflow)?;
+            u64::try_from(init.constraints.len()).map_err(|_| cert::ViprError::CapacityOverflow)?;
         let vipr_problem = format_vipr::writer::Problem::new(
-            names,
-            integer_indices,
+            cols.names,
+            cols.integer_indices,
             format_vipr::writer::Direction::Minimise,
             obj_terms
                 .iter()
                 .map(|(col, coeff)| (col.slot(), coeff.clone()))
                 .collect(),
-            constraints,
+            init.constraints,
             bounds_count,
         );
 
@@ -277,7 +274,7 @@ impl super::ProofDag {
             g > 0
                 && lvl.offset() % g == 0
                 && obj_terms.iter().all(|(col, coeff)| {
-                    integer_cols.get(col.slot()).copied().unwrap_or(false)
+                    cols.integer_cols.get(col.slot()).copied().unwrap_or(false)
                         && (coeff
                             / num_rational::BigRational::from_integer(num_bigint::BigInt::from(g)))
                         .is_integer()
@@ -285,12 +282,12 @@ impl super::ProofDag {
         });
 
         let axioms = basis::ProblemAxioms::new(
-            col_lower_axioms,
-            col_upper_axioms,
-            row_lower_axioms,
-            row_upper_axioms,
-            row_eq_axioms,
-            &nodes,
+            cols.lower,
+            cols.upper,
+            rows.lower,
+            rows.upper,
+            rows.eq,
+            &init.nodes,
         );
         let basis = Arc::new(basis::ProblemBasis::from_parts(
             vipr_problem,
@@ -302,8 +299,8 @@ impl super::ProofDag {
         ));
 
         Ok(Self {
-            nodes,
-            step_scopes,
+            nodes: init.nodes,
+            step_scopes: init.step_scopes,
             basis,
             cutoff_premises: Vec::new(),
             cached_basis: None,
@@ -380,19 +377,13 @@ impl super::ProofDag {
         Ok(Some((cutoff_step, unscaled_rhs)))
     }
 
-    /// Discharges every active gridded cutoff premise `c^T x <= U - g` against `c^T x >= U` via
-    /// `uns`, yielding an assumption-free objective lower bound cleanly across all stop outcomes.
-    ///
-    /// Idempotent per claim: returns `Ok(proved)` immediately when `proved` has no open
-    /// non-`Global` assumptions. Leaves `self.cutoff_premises` intact so repeated emissions and
-    /// caller-held claims referencing those premises remain consistent.
-    pub(crate) fn discharge_cutoff(
-        &mut self,
-        mut proved: basis::ProvedClaim,
-    ) -> Result<basis::ProvedClaim, cert::ViprError> {
+    fn validate_cutoff_discharge(
+        &self,
+        proved: &basis::ProvedClaim,
+    ) -> Result<Option<i128>, cert::ViprError> {
         let open = remap::open_non_global_assumptions(self, proved.step())?;
         if open.is_empty() {
-            return Ok(proved);
+            return Ok(None);
         }
         for asm in &open {
             if self.step_scope(*asm) != Some(super::StepScope::Cutoff) {
@@ -406,10 +397,102 @@ impl super::ProofDag {
                 "cannot discharge cutoff assumption without active cutoff premises",
             ));
         }
-        let Some(grid) = self.basis.objective_grid() else {
-            return Err(cert::ViprError::ConflictingTreeUpdate(
+        self.basis
+            .objective_grid()
+            .map(Some)
+            .ok_or(cert::ViprError::ConflictingTreeUpdate(
                 "cannot discharge cutoff assumption without objective grid",
-            ));
+            ))
+    }
+
+    fn discharge_cutoff_premise(
+        &mut self,
+        proved: basis::ProvedClaim,
+        premise_idx: usize,
+        is_final: bool,
+        grid: i128,
+        g_rat: &num_rational::BigRational,
+        scaled_terms: Option<&[(column::Id, num_rational::BigRational)]>,
+    ) -> Result<basis::ProvedClaim, cert::ViprError> {
+        let (below_asm, above_k) = {
+            let premise = self
+                .cutoff_premises
+                .get(premise_idx)
+                .ok_or(cert::ViprError::UnknownReference)?;
+            (
+                premise.below_asm,
+                &premise.k_rhs + num_rational::BigRational::one(),
+            )
+        };
+        let above_rhs = &above_k * g_rat;
+        let above_asm = self.push_with_scope(
+            basis::ProofNodeKind::Assumption {
+                constraint: basis::ViprConstraintSpec::new(
+                    basis::ViprSense::AtLeast,
+                    above_k,
+                    scaled_terms.map(<[_]>::to_vec),
+                ),
+            },
+            super::StepScope::Cutoff,
+        )?;
+        let above_derived = if grid == 1 {
+            above_asm
+        } else {
+            self.push_with_scope(
+                basis::ProofNodeKind::Linear {
+                    constraint: basis::ViprConstraintSpec::objective_at_least(above_rhs.clone()),
+                    terms: vec![(above_asm, g_rat.clone())],
+                },
+                super::StepScope::Cutoff,
+            )?
+        };
+
+        let final_rhs = match &proved {
+            basis::ProvedClaim::Absurd(_) => above_rhs,
+            basis::ProvedClaim::Bound { bound, .. } => bound.min(&above_rhs).clone(),
+        };
+        let scope = if is_final {
+            remap::verify_global_unsplit_discharge(
+                self,
+                proved.step(),
+                below_asm,
+                above_derived,
+                above_asm,
+            )?;
+            super::StepScope::Global
+        } else {
+            super::StepScope::Cutoff
+        };
+
+        let step = self.push_with_scope(
+            basis::ProofNodeKind::Unsplit {
+                constraint: basis::ViprConstraintSpec::objective_at_least(final_rhs.clone()),
+                first_derived: proved.step(),
+                first_asm: below_asm,
+                second_derived: above_derived,
+                second_asm: above_asm,
+            },
+            scope,
+        )?;
+
+        Ok(basis::ProvedClaim::Bound {
+            step,
+            bound: final_rhs,
+        })
+    }
+
+    /// Discharges every active gridded cutoff premise `c^T x <= U - g` against `c^T x >= U` via
+    /// `uns`, yielding an assumption-free objective lower bound cleanly across all stop outcomes.
+    ///
+    /// Idempotent per claim: returns `Ok(proved)` immediately when `proved` has no open
+    /// non-`Global` assumptions. Leaves `self.cutoff_premises` intact so repeated emissions and
+    /// caller-held claims referencing those premises remain consistent.
+    pub(crate) fn discharge_cutoff(
+        &mut self,
+        mut proved: basis::ProvedClaim,
+    ) -> Result<basis::ProvedClaim, cert::ViprError> {
+        let Some(grid) = self.validate_cutoff_discharge(&proved)? else {
+            return Ok(proved);
         };
         let dag_mark = self.nodes.len();
         let result = (|| -> Result<basis::ProvedClaim, cert::ViprError> {
@@ -432,75 +515,14 @@ impl super::ProofDag {
                 let premise_idx = premise_count
                     .checked_sub(idx + 1)
                     .ok_or(cert::ViprError::UnknownReference)?;
-                let (below_asm, above_k) = {
-                    let premise = self
-                        .cutoff_premises
-                        .get(premise_idx)
-                        .ok_or(cert::ViprError::UnknownReference)?;
-                    (
-                        premise.below_asm,
-                        &premise.k_rhs + num_rational::BigRational::one(),
-                    )
-                };
-                let above_rhs = &above_k * &g_rat;
-                let above_asm = self.push_with_scope(
-                    basis::ProofNodeKind::Assumption {
-                        constraint: basis::ViprConstraintSpec::new(
-                            basis::ViprSense::AtLeast,
-                            above_k,
-                            scaled_terms.clone(),
-                        ),
-                    },
-                    super::StepScope::Cutoff,
+                proved = self.discharge_cutoff_premise(
+                    proved,
+                    premise_idx,
+                    idx + 1 == premise_count,
+                    grid,
+                    &g_rat,
+                    scaled_terms.as_deref(),
                 )?;
-                let above_derived = if grid == 1 {
-                    above_asm
-                } else {
-                    self.push_with_scope(
-                        basis::ProofNodeKind::Linear {
-                            constraint: basis::ViprConstraintSpec::objective_at_least(
-                                above_rhs.clone(),
-                            ),
-                            terms: vec![(above_asm, g_rat.clone())],
-                        },
-                        super::StepScope::Cutoff,
-                    )?
-                };
-
-                let final_rhs = match &proved {
-                    basis::ProvedClaim::Absurd(_) => above_rhs,
-                    basis::ProvedClaim::Bound { bound, .. } => bound.min(&above_rhs).clone(),
-                };
-                let scope = if idx + 1 == premise_count {
-                    remap::verify_global_unsplit_discharge(
-                        self,
-                        proved.step(),
-                        below_asm,
-                        above_derived,
-                        above_asm,
-                    )?;
-                    super::StepScope::Global
-                } else {
-                    super::StepScope::Cutoff
-                };
-
-                let step = self.push_with_scope(
-                    basis::ProofNodeKind::Unsplit {
-                        constraint: basis::ViprConstraintSpec::objective_at_least(
-                            final_rhs.clone(),
-                        ),
-                        first_derived: proved.step(),
-                        first_asm: below_asm,
-                        second_derived: above_derived,
-                        second_asm: above_asm,
-                    },
-                    scope,
-                )?;
-
-                proved = basis::ProvedClaim::Bound {
-                    step,
-                    bound: final_rhs,
-                };
             }
 
             Ok(proved)

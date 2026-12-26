@@ -38,8 +38,174 @@ pub(super) fn propagate_orbital_group_masked_with_scratch(
         return true;
     }
 
-    let num_gens = group.generators.len();
     let num_cols = bounds.len();
+    prepare_orbital_scratch(
+        group.generators.len(),
+        excluded_gens,
+        num_cols,
+        branch_path.len(),
+        scratch,
+    );
+
+    let (Some(branch_val_dense), Some(stabilized_set), Some(visited_stamp)) = (
+        scratch.branch_val_dense.get_mut(..num_cols),
+        scratch.stabilized_set.get_mut(..num_cols),
+        scratch.visited_stamp.get_mut(..num_cols),
+    ) else {
+        return true;
+    };
+
+    init_branch_vals_and_active_gens(
+        group,
+        bounds,
+        branch_path,
+        branch_val_dense,
+        &mut scratch.branch_val_dirty,
+        &mut scratch.gen_active,
+        clock,
+    );
+
+    let mut changed = false;
+
+    for step in branch_path {
+        scratch.newly_stabilized.clear();
+        let step_is_binary = group
+            .binary_cols
+            .get(step.column.slot())
+            .copied()
+            .unwrap_or(false);
+        if step.sibling_explored && step_is_binary {
+            let mut step_ctx = ExploredStepCtx {
+                gen_active: &scratch.gen_active,
+                visited_stamp,
+                visit_stamp: &mut scratch.visit_stamp,
+                queue: &mut scratch.queue,
+                stabilized_set,
+                stabilized_dirty: &mut scratch.stabilized_dirty,
+                newly_stabilized: &mut scratch.newly_stabilized,
+                bounds,
+                fixings,
+                changed: &mut changed,
+            };
+            if !propagate_explored_branch_step(
+                group,
+                step.column,
+                step.branched_val,
+                &mut step_ctx,
+                clock,
+            ) {
+                return false;
+            }
+        }
+
+        // Update stabilizer generators for subsequent deeper decisions `t' > t`:
+        // generator `g` remains in the setwise stabilizer of stabilized assignments iff
+        // for every moved pair `(c, img)`, any stabilized column `c` only maps into a column
+        // fixed to the same stabilized value (and non-branch-path columns preserve bounds).
+        // Out-of-range branch columns are ignored safely rather than indexing past `bounds`
+        // or `stabilized_set`.
+        if !record_stabilized_member(
+            step.column.get(),
+            step.branched_val,
+            stabilized_set,
+            &mut scratch.stabilized_dirty,
+            &mut scratch.newly_stabilized,
+        ) {
+            return false;
+        }
+
+        let mask_ctx = StabilizerMaskCtx {
+            group,
+            stabilized_set,
+            branch_val_dense,
+            bounds,
+        };
+        for &stab_col in &scratch.newly_stabilized {
+            update_stabilizer_mask(&mask_ctx, stab_col, &mut scratch.gen_active, clock);
+        }
+    }
+
+    true
+}
+
+struct ExploredStepCtx<'a> {
+    gen_active: &'a [bool],
+    visited_stamp: &'a mut [u32],
+    visit_stamp: &'a mut u32,
+    queue: &'a mut Vec<u32>,
+    stabilized_set: &'a mut [Option<i64>],
+    stabilized_dirty: &'a mut Vec<u32>,
+    newly_stabilized: &'a mut Vec<u32>,
+    bounds: &'a mut [(i64, i64)],
+    fixings: &'a mut Vec<super::SymmetryFixing>,
+    changed: &'a mut bool,
+}
+
+fn propagate_explored_branch_step(
+    group: &factors::OrbitalGroup,
+    column: milp_core::problem::column::Id,
+    target_val: i64,
+    ctx: &mut ExploredStepCtx<'_>,
+    clock: &mut clock::DetClock,
+) -> bool {
+    if let Some(&(lo, hi)) = ctx.bounds.get(column.slot()) {
+        if lo > hi {
+            return false;
+        }
+        if !super::fix_bound(
+            column.get(),
+            target_val,
+            target_val,
+            super::FixingOrigin::DynamicOrbital,
+            ctx.bounds,
+            ctx.fixings,
+            ctx.changed,
+        ) {
+            return false;
+        }
+    }
+
+    let mut fix_ctx = OrbitFixCtx {
+        gen_active: ctx.gen_active,
+        visited_stamp: ctx.visited_stamp,
+        visit_stamp: ctx.visit_stamp,
+        queue: ctx.queue,
+        bounds: ctx.bounds,
+        fixings: ctx.fixings,
+        changed: ctx.changed,
+    };
+    if !stabilize_and_fix_orbit(group, column.get(), target_val, &mut fix_ctx, clock) {
+        return false;
+    }
+    for &member in ctx.queue.iter() {
+        if !group
+            .binary_cols
+            .get(member as usize)
+            .copied()
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if !record_stabilized_member(
+            member,
+            target_val,
+            ctx.stabilized_set,
+            ctx.stabilized_dirty,
+            ctx.newly_stabilized,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn prepare_orbital_scratch(
+    num_gens: usize,
+    excluded_gens: Option<&[bool]>,
+    num_cols: usize,
+    branch_len: usize,
+    scratch: &mut super::OrbitalScratch,
+) {
     scratch.gen_active.clear();
     scratch.gen_active.resize(num_gens, true);
     if let Some(excl) = excluded_gens {
@@ -69,20 +235,22 @@ pub(super) fn propagate_orbital_group_masked_with_scratch(
     if scratch.visited_stamp.len() < num_cols {
         scratch.visited_stamp.resize(num_cols, 0);
     }
-    let path_steps = u32::try_from(branch_path.len()).unwrap_or(u32::MAX);
+    let path_steps = u32::try_from(branch_len).unwrap_or(u32::MAX);
     if scratch.visit_stamp.checked_add(path_steps).is_none() {
         scratch.visited_stamp.fill(0);
         scratch.visit_stamp = 0;
     }
+}
 
-    let (Some(branch_val_dense), Some(stabilized_set), Some(visited_stamp)) = (
-        scratch.branch_val_dense.get_mut(..num_cols),
-        scratch.stabilized_set.get_mut(..num_cols),
-        scratch.visited_stamp.get_mut(..num_cols),
-    ) else {
-        return true;
-    };
-
+fn init_branch_vals_and_active_gens(
+    group: &factors::OrbitalGroup,
+    bounds: &[(i64, i64)],
+    branch_path: &[super::BranchDecision],
+    branch_val_dense: &mut [i8],
+    branch_val_dirty: &mut Vec<u32>,
+    gen_active: &mut [bool],
+    clock: &mut clock::DetClock,
+) {
     for step in branch_path {
         let c_idx = step.column.slot();
         if group.binary_cols.get(c_idx).copied().unwrap_or(false)
@@ -91,12 +259,12 @@ pub(super) fn propagate_orbital_group_masked_with_scratch(
             && *slot < 0
         {
             *slot = if step.branched_val == 0 { 0 } else { 1 };
-            scratch.branch_val_dirty.push(step.column.get());
+            branch_val_dirty.push(step.column.get());
         }
     }
 
     let mut init_scan_ops = 0_u64;
-    for (gid, active) in scratch.gen_active.iter_mut().enumerate() {
+    for (gid, active) in gen_active.iter_mut().enumerate() {
         if !*active {
             continue;
         }
@@ -121,97 +289,27 @@ pub(super) fn propagate_orbital_group_masked_with_scratch(
     if init_scan_ops > 0 {
         clock.record(clock::CounterFamily::Propagation, init_scan_ops);
     }
+}
 
-    let mut changed = false;
-
-    for step in branch_path {
-        scratch.newly_stabilized.clear();
-        let step_is_binary = group
-            .binary_cols
-            .get(step.column.slot())
-            .copied()
-            .unwrap_or(false);
-        if step.sibling_explored && step_is_binary {
-            let target_val = step.branched_val;
-            if let Some(&(lo, hi)) = bounds.get(step.column.slot()) {
-                if lo > hi {
-                    return false;
-                }
-                if !super::fix_bound(
-                    step.column.get(),
-                    target_val,
-                    target_val,
-                    super::FixingOrigin::DynamicOrbital,
-                    bounds,
-                    fixings,
-                    &mut changed,
-                ) {
-                    return false;
-                }
-            }
-
-            let mut fix_ctx = OrbitFixCtx {
-                gen_active: &scratch.gen_active,
-                visited_stamp,
-                visit_stamp: &mut scratch.visit_stamp,
-                queue: &mut scratch.queue,
-                bounds,
-                fixings,
-                changed: &mut changed,
-            };
-            if !stabilize_and_fix_orbit(group, step.column.get(), target_val, &mut fix_ctx, clock) {
-                return false;
-            }
-            for &member in &scratch.queue {
-                let m_idx = member as usize;
-                if !group.binary_cols.get(m_idx).copied().unwrap_or(false) {
-                    continue;
-                }
-                if let Some(slot) = stabilized_set.get_mut(m_idx) {
-                    if let Some(prev) = *slot
-                        && prev != target_val
-                    {
-                        return false;
-                    }
-                    if slot.is_none() {
-                        *slot = Some(target_val);
-                        scratch.stabilized_dirty.push(member);
-                        scratch.newly_stabilized.push(member);
-                    }
-                }
-            }
+fn record_stabilized_member(
+    col: u32,
+    val: i64,
+    stabilized_set: &mut [Option<i64>],
+    stabilized_dirty: &mut Vec<u32>,
+    newly_stabilized: &mut Vec<u32>,
+) -> bool {
+    if let Some(slot) = stabilized_set.get_mut(col as usize) {
+        if let Some(prev) = *slot
+            && prev != val
+        {
+            return false;
         }
-
-        // Update stabilizer generators for subsequent deeper decisions `t' > t`:
-        // generator `g` remains in the setwise stabilizer of stabilized assignments iff
-        // for every moved pair `(c, img)`, any stabilized column `c` only maps into a column
-        // fixed to the same stabilized value (and non-branch-path columns preserve bounds).
-        // Out-of-range branch columns are ignored safely rather than indexing past `bounds`
-        // or `stabilized_set`.
-        if let Some(slot) = stabilized_set.get_mut(step.column.slot()) {
-            if let Some(prev) = *slot
-                && prev != step.branched_val
-            {
-                return false;
-            }
-            if slot.is_none() {
-                *slot = Some(step.branched_val);
-                scratch.stabilized_dirty.push(step.column.get());
-                scratch.newly_stabilized.push(step.column.get());
-            }
-        }
-
-        let mask_ctx = StabilizerMaskCtx {
-            group,
-            stabilized_set,
-            branch_val_dense,
-            bounds,
-        };
-        for &stab_col in &scratch.newly_stabilized {
-            update_stabilizer_mask(&mask_ctx, stab_col, &mut scratch.gen_active, clock);
+        if slot.is_none() {
+            *slot = Some(val);
+            stabilized_dirty.push(col);
+            newly_stabilized.push(col);
         }
     }
-
     true
 }
 

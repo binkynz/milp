@@ -12,10 +12,24 @@ pub(super) fn propagate_packing_staircase(
     if m == 0 {
         return true;
     }
-    let k = spec.cols;
-    let is_partitioning = matches!(spec.kind, orbitope::OrbitopeKind::Partitioning);
+    if !propagate_staircase_rows(spec, m, bounds, fixings, changed) {
+        return false;
+    }
+    let Some(earliest) = propagate_earliest_active_rows(spec, m, bounds, fixings, changed) else {
+        return false;
+    };
+    propagate_backward_forcing(spec, m, &earliest, bounds, fixings, changed)
+}
 
-    // 1. Row-level packing (`<= 1`) and partitioning (`== 1`) propagation.
+/// Row-level packing (`<= 1`) and partitioning (`== 1`) propagation.
+fn propagate_staircase_rows(
+    spec: &orbitope::OrbitopalSpec,
+    m: usize,
+    bounds: &mut [(i64, i64)],
+    fixings: &mut Vec<propagate::SymmetryFixing>,
+    changed: &mut bool,
+) -> bool {
+    let is_partitioning = matches!(spec.kind, orbitope::OrbitopeKind::Partitioning);
     for (r_idx, row) in spec.matrix.iter().take(m).enumerate() {
         let row_is_partitioning = is_partitioning || r_idx < spec.partitioning_rows;
         let mut fixed_ones = 0_usize;
@@ -73,12 +87,21 @@ pub(super) fn propagate_packing_staircase(
             return false;
         }
     }
+    true
+}
 
-    // 2. Earliest active row recurrence: in a lexicographically descending
-    // packing/partitioning orbitope, column `c` cannot hold `1` at `r <= earliest_one[c - 1]`.
-    let mut earliest: Vec<Option<usize>> = vec![None; k];
+/// Earliest active row recurrence: in a lexicographically descending
+/// packing/partitioning orbitope, column `c` cannot hold `1` at `r <= earliest_one[c - 1]`.
+fn propagate_earliest_active_rows(
+    spec: &orbitope::OrbitopalSpec,
+    m: usize,
+    bounds: &mut [(i64, i64)],
+    fixings: &mut Vec<propagate::SymmetryFixing>,
+    changed: &mut bool,
+) -> Option<Vec<Option<usize>>> {
+    let mut earliest: Vec<Option<usize>> = vec![None; spec.cols];
     let mut prev_min_row: Option<usize> = None;
-    for c in 0..k {
+    for c in 0..spec.cols {
         let start_r = match (c, prev_min_row) {
             (0, _) => 0_usize,
             (_, Some(pr)) => pr.saturating_add(1),
@@ -124,14 +147,24 @@ pub(super) fn propagate_packing_staircase(
                     changed,
                 )
             {
-                return false;
+                return None;
             }
         }
     }
+    Some(earliest)
+}
 
-    // 3. Backward forcing: if column `c >= 1` is fixed to `1` at row `r`,
-    // check whether column `c - 1` has a UNIQUE admissible row in `[earliest[c-1]..r)`.
-    for c in 1..k {
+/// Backward forcing: if column `c >= 1` is fixed to `1` at row `r`,
+/// check whether column `c - 1` has a UNIQUE admissible row in `[earliest[c-1]..r)`.
+fn propagate_backward_forcing(
+    spec: &orbitope::OrbitopalSpec,
+    m: usize,
+    earliest: &[Option<usize>],
+    bounds: &mut [(i64, i64)],
+    fixings: &mut Vec<propagate::SymmetryFixing>,
+    changed: &mut bool,
+) -> bool {
+    for c in 1..spec.cols {
         let Some(first_c_one) = (0..m).find(|&r| {
             spec.matrix
                 .get(r)
@@ -190,7 +223,6 @@ pub(super) fn propagate_packing_staircase(
             }
         }
     }
-
     true
 }
 

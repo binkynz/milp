@@ -142,6 +142,119 @@ fn are_complementary_integer_splits(
         && &le.rhs + num_rational::BigRational::one() == ge.rhs
 }
 
+fn enter_open_asm_node(
+    proof_dag: &dag::ProofDag,
+    id: basis::ProofStepId,
+    marks: &mut BTreeMap<basis::ProofStepId, VisitMark>,
+    memo: &mut BTreeMap<basis::ProofStepId, BTreeSet<basis::ProofStepId>>,
+    stack: &mut Vec<OpenAsmFrame>,
+) -> Result<(), cert::ViprError> {
+    if memo.contains_key(&id) {
+        return Ok(());
+    }
+    match marks.get(&id).copied() {
+        Some(VisitMark::Visited) => return Ok(()),
+        Some(VisitMark::Visiting) => return Err(cert::ViprError::CyclicProofDag),
+        None => {}
+    }
+    let node = proof_dag.get(id).ok_or(cert::ViprError::UnknownReference)?;
+    match &node.kind {
+        basis::ProofNodeKind::Axiom { .. } => {
+            marks.insert(id, VisitMark::Visited);
+            memo.insert(id, BTreeSet::new());
+        }
+        basis::ProofNodeKind::Assumption { .. } => {
+            let mut open = BTreeSet::new();
+            if proof_dag.step_scope(id) != Some(dag::StepScope::Global) {
+                open.insert(id);
+            }
+            marks.insert(id, VisitMark::Visited);
+            memo.insert(id, open);
+        }
+        basis::ProofNodeKind::Linear { terms, .. }
+        | basis::ProofNodeKind::Rounded { terms, .. } => {
+            marks.insert(id, VisitMark::Visiting);
+            stack.push(OpenAsmFrame::Exit(id));
+            for (dep, mult) in terms.iter().rev() {
+                if !mult.is_zero() {
+                    stack.push(OpenAsmFrame::Enter(*dep));
+                }
+            }
+        }
+        basis::ProofNodeKind::Unsplit {
+            first_derived,
+            second_derived,
+            ..
+        } => {
+            marks.insert(id, VisitMark::Visiting);
+            stack.push(OpenAsmFrame::Exit(id));
+            stack.push(OpenAsmFrame::Enter(*second_derived));
+            stack.push(OpenAsmFrame::Enter(*first_derived));
+        }
+    }
+    Ok(())
+}
+
+fn exit_open_asm_node(
+    proof_dag: &dag::ProofDag,
+    id: basis::ProofStepId,
+    marks: &mut BTreeMap<basis::ProofStepId, VisitMark>,
+    memo: &mut BTreeMap<basis::ProofStepId, BTreeSet<basis::ProofStepId>>,
+) -> Result<(), cert::ViprError> {
+    if marks.get(&id).copied() != Some(VisitMark::Visiting) {
+        return Ok(());
+    }
+    let node = proof_dag.get(id).ok_or(cert::ViprError::UnknownReference)?;
+    let mut open = BTreeSet::new();
+    match &node.kind {
+        basis::ProofNodeKind::Linear { terms, .. }
+        | basis::ProofNodeKind::Rounded { terms, .. } => {
+            for (dep, mult) in terms {
+                if mult.is_zero() {
+                    continue;
+                }
+                let dep_open = memo.get(dep).ok_or(cert::ViprError::CyclicProofDag)?;
+                open.extend(dep_open.iter().copied());
+            }
+        }
+        basis::ProofNodeKind::Unsplit {
+            first_derived,
+            first_asm,
+            second_derived,
+            second_asm,
+            ..
+        } => {
+            verify_complementary_split_assumptions(
+                proof_dag,
+                *first_asm,
+                *second_asm,
+                "nested unsplit must discharge assumption steps",
+                "nested unsplit assumptions are not complementary integer splits",
+            )?;
+            let first_open = memo
+                .get(first_derived)
+                .ok_or(cert::ViprError::CyclicProofDag)?;
+            for &asm in first_open {
+                if asm != *first_asm {
+                    open.insert(asm);
+                }
+            }
+            let second_open = memo
+                .get(second_derived)
+                .ok_or(cert::ViprError::CyclicProofDag)?;
+            for &asm in second_open {
+                if asm != *second_asm {
+                    open.insert(asm);
+                }
+            }
+        }
+        basis::ProofNodeKind::Axiom { .. } | basis::ProofNodeKind::Assumption { .. } => {}
+    }
+    marks.insert(id, VisitMark::Visited);
+    memo.insert(id, open);
+    Ok(())
+}
+
 pub(super) fn open_non_global_assumptions(
     proof_dag: &dag::ProofDag,
     root: basis::ProofStepId,
@@ -153,103 +266,10 @@ pub(super) fn open_non_global_assumptions(
     while let Some(frame) = stack.pop() {
         match frame {
             OpenAsmFrame::Enter(id) => {
-                if memo.contains_key(&id) {
-                    continue;
-                }
-                match marks.get(&id).copied() {
-                    Some(VisitMark::Visited) => continue,
-                    Some(VisitMark::Visiting) => return Err(cert::ViprError::CyclicProofDag),
-                    None => {}
-                }
-                let node = proof_dag.get(id).ok_or(cert::ViprError::UnknownReference)?;
-                match &node.kind {
-                    basis::ProofNodeKind::Axiom { .. } => {
-                        marks.insert(id, VisitMark::Visited);
-                        memo.insert(id, BTreeSet::new());
-                    }
-                    basis::ProofNodeKind::Assumption { .. } => {
-                        let mut open = BTreeSet::new();
-                        if proof_dag.step_scope(id) != Some(dag::StepScope::Global) {
-                            open.insert(id);
-                        }
-                        marks.insert(id, VisitMark::Visited);
-                        memo.insert(id, open);
-                    }
-                    basis::ProofNodeKind::Linear { terms, .. }
-                    | basis::ProofNodeKind::Rounded { terms, .. } => {
-                        marks.insert(id, VisitMark::Visiting);
-                        stack.push(OpenAsmFrame::Exit(id));
-                        for (dep, mult) in terms.iter().rev() {
-                            if !mult.is_zero() {
-                                stack.push(OpenAsmFrame::Enter(*dep));
-                            }
-                        }
-                    }
-                    basis::ProofNodeKind::Unsplit {
-                        first_derived,
-                        second_derived,
-                        ..
-                    } => {
-                        marks.insert(id, VisitMark::Visiting);
-                        stack.push(OpenAsmFrame::Exit(id));
-                        stack.push(OpenAsmFrame::Enter(*second_derived));
-                        stack.push(OpenAsmFrame::Enter(*first_derived));
-                    }
-                }
+                enter_open_asm_node(proof_dag, id, &mut marks, memo, &mut stack)?;
             }
             OpenAsmFrame::Exit(id) => {
-                if marks.get(&id).copied() != Some(VisitMark::Visiting) {
-                    continue;
-                }
-                let node = proof_dag.get(id).ok_or(cert::ViprError::UnknownReference)?;
-                let mut open = BTreeSet::new();
-                match &node.kind {
-                    basis::ProofNodeKind::Linear { terms, .. }
-                    | basis::ProofNodeKind::Rounded { terms, .. } => {
-                        for (dep, mult) in terms {
-                            if mult.is_zero() {
-                                continue;
-                            }
-                            let dep_open = memo.get(dep).ok_or(cert::ViprError::CyclicProofDag)?;
-                            open.extend(dep_open.iter().copied());
-                        }
-                    }
-                    basis::ProofNodeKind::Unsplit {
-                        first_derived,
-                        first_asm,
-                        second_derived,
-                        second_asm,
-                        ..
-                    } => {
-                        verify_complementary_split_assumptions(
-                            proof_dag,
-                            *first_asm,
-                            *second_asm,
-                            "nested unsplit must discharge assumption steps",
-                            "nested unsplit assumptions are not complementary integer splits",
-                        )?;
-                        let first_open = memo
-                            .get(first_derived)
-                            .ok_or(cert::ViprError::CyclicProofDag)?;
-                        for &asm in first_open {
-                            if asm != *first_asm {
-                                open.insert(asm);
-                            }
-                        }
-                        let second_open = memo
-                            .get(second_derived)
-                            .ok_or(cert::ViprError::CyclicProofDag)?;
-                        for &asm in second_open {
-                            if asm != *second_asm {
-                                open.insert(asm);
-                            }
-                        }
-                    }
-                    basis::ProofNodeKind::Axiom { .. }
-                    | basis::ProofNodeKind::Assumption { .. } => {}
-                }
-                marks.insert(id, VisitMark::Visited);
-                memo.insert(id, open);
+                exit_open_asm_node(proof_dag, id, &mut marks, memo)?;
             }
         }
     }

@@ -156,6 +156,48 @@ pub fn compile_structure(
     }
 }
 
+struct BiasAccumulator<'a> {
+    in_sym: &'a [bool],
+    binary_cols: &'a [bool],
+    upper: i128,
+    lower: i128,
+}
+
+impl BiasAccumulator<'_> {
+    fn is_sym_binary(&self, col: problem::column::Id) -> bool {
+        let s = col.slot();
+        self.in_sym.get(s).copied().unwrap_or(false)
+            && self.binary_cols.get(s).copied().unwrap_or(false)
+    }
+
+    fn record_range_terms(
+        &mut self,
+        terms: &[(problem::column::Id, i64)],
+        bounds: (Option<i64>, Option<i64>),
+    ) {
+        let (lo, hi) = bounds;
+        for &(col, coeff) in terms {
+            if !self.is_sym_binary(col) {
+                continue;
+            }
+            if hi.is_some() {
+                if coeff > 0 {
+                    self.upper = self.upper.saturating_add(1);
+                } else if coeff < 0 {
+                    self.lower = self.lower.saturating_add(1);
+                }
+            }
+            if lo.is_some() {
+                if coeff > 0 {
+                    self.lower = self.lower.saturating_add(1);
+                } else if coeff < 0 {
+                    self.upper = self.upper.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
 /// Determines whether symmetric binary columns tend to be upper-bounded (packing/indicator)
 /// or lower-bounded (covering), returning exact `OrbitalDirection`.
 #[must_use]
@@ -175,81 +217,38 @@ pub fn choose_orbital_direction(
         }
     }
 
-    let mut upper_bias = 0_i128;
-    let mut lower_bias = 0_i128;
+    let mut acc = BiasAccumulator {
+        in_sym: &in_sym,
+        binary_cols,
+        upper: 0,
+        lower: 0,
+    };
 
     for (_, con) in problem.constraints().iter() {
         match con.kind() {
             problem::constraint::ConstraintKind::Linear(row) => {
-                let (lo, hi) = row.range().bounds();
                 clock.record(
                     clock::CounterFamily::Detection,
                     u64::try_from(row.terms().len()).unwrap_or(u64::MAX),
                 );
-                for &(col, coeff) in row.terms() {
-                    let s = col.slot();
-                    if !in_sym.get(s).copied().unwrap_or(false)
-                        || !binary_cols.get(s).copied().unwrap_or(false)
-                    {
-                        continue;
-                    }
-                    if hi.is_some() {
-                        if coeff > 0 {
-                            upper_bias = upper_bias.saturating_add(1);
-                        } else if coeff < 0 {
-                            lower_bias = lower_bias.saturating_add(1);
-                        }
-                    }
-                    if lo.is_some() {
-                        if coeff > 0 {
-                            lower_bias = lower_bias.saturating_add(1);
-                        } else if coeff < 0 {
-                            upper_bias = upper_bias.saturating_add(1);
-                        }
-                    }
-                }
+                acc.record_range_terms(row.terms(), row.range().bounds());
             }
             problem::constraint::ConstraintKind::Indicator(ind) => {
-                let lit_s = ind.literal().slot();
-                if in_sym.get(lit_s).copied().unwrap_or(false)
-                    && binary_cols.get(lit_s).copied().unwrap_or(false)
-                {
+                if acc.is_sym_binary(ind.literal()) {
                     match ind.active_on() {
                         problem::constraint::ActiveOn::One => {
-                            upper_bias = upper_bias.saturating_add(1);
+                            acc.upper = acc.upper.saturating_add(1);
                         }
                         problem::constraint::ActiveOn::Zero => {
-                            lower_bias = lower_bias.saturating_add(1);
+                            acc.lower = acc.lower.saturating_add(1);
                         }
                     }
                 }
-                let (lo, hi) = ind.range().bounds();
                 clock.record(
                     clock::CounterFamily::Detection,
                     u64::try_from(ind.terms().len()).unwrap_or(u64::MAX),
                 );
-                for &(col, coeff) in ind.terms() {
-                    let s = col.slot();
-                    if !in_sym.get(s).copied().unwrap_or(false)
-                        || !binary_cols.get(s).copied().unwrap_or(false)
-                    {
-                        continue;
-                    }
-                    if hi.is_some() {
-                        if coeff > 0 {
-                            upper_bias = upper_bias.saturating_add(1);
-                        } else if coeff < 0 {
-                            lower_bias = lower_bias.saturating_add(1);
-                        }
-                    }
-                    if lo.is_some() {
-                        if coeff > 0 {
-                            lower_bias = lower_bias.saturating_add(1);
-                        } else if coeff < 0 {
-                            upper_bias = upper_bias.saturating_add(1);
-                        }
-                    }
-                }
+                acc.record_range_terms(ind.terms(), ind.range().bounds());
             }
             problem::constraint::ConstraintKind::Cardinality(card) => {
                 clock.record(
@@ -259,22 +258,16 @@ pub fn choose_orbital_direction(
                 let sym_count = card
                     .columns()
                     .iter()
-                    .filter(|c| {
-                        let s = c.slot();
-                        in_sym.get(s).copied().unwrap_or(false)
-                            && binary_cols.get(s).copied().unwrap_or(false)
-                    })
+                    .filter(|&&c| acc.is_sym_binary(c))
                     .count();
                 let weight = i128::try_from(sym_count).unwrap_or(i128::MAX);
                 match card.sense() {
-                    problem::constraint::CardinalitySense::AtMost => {
-                        upper_bias = upper_bias.saturating_add(weight);
+                    problem::constraint::CardinalitySense::AtMost
+                    | problem::constraint::CardinalitySense::Equal => {
+                        acc.upper = acc.upper.saturating_add(weight);
                     }
                     problem::constraint::CardinalitySense::AtLeast => {
-                        lower_bias = lower_bias.saturating_add(weight);
-                    }
-                    problem::constraint::CardinalitySense::Equal => {
-                        upper_bias = upper_bias.saturating_add(weight);
+                        acc.lower = acc.lower.saturating_add(weight);
                     }
                 }
             }
@@ -282,7 +275,7 @@ pub fn choose_orbital_direction(
         }
     }
 
-    if lower_bias > upper_bias {
+    if acc.lower > acc.upper {
         OrbitalDirection::Lower
     } else {
         OrbitalDirection::Upper
