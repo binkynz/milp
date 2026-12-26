@@ -9,7 +9,7 @@ use super::execute::{RuleCall, StageCtx, StageProgress};
 use crate as heur;
 use crate::adapter::context::{HeurClockMark, LockFixingPartialFixing};
 use crate::verify::completion_stage::skeleton;
-use crate::{scheduler, submip, suite_dispatch, suite_pre_lp, verify};
+use crate::{pool, scheduler, submip, suite_dispatch, suite_pre_lp, verify};
 
 pub(super) struct CompletionPassOut {
     pub(super) candidate: Option<heur::PrimalCandidate>,
@@ -195,7 +195,7 @@ impl super::HeurSuite {
             let Some(cand) = done.candidate else {
                 continue;
             };
-            let rank = verify::evaluate_all_objectives(req.model, &cand.values);
+            let rank = pool::rank(req.model, &cand);
             if best_rank.as_ref().is_none_or(|prev| rank < *prev) {
                 best = Some(cand);
                 best_rank = Some(rank);
@@ -340,48 +340,42 @@ impl super::HeurSuite {
         Ok(())
     }
 
-    /// Inserts `cand` into the pool and reports `(inserted, improved_best, gap_closed_frac)`
-    /// using full lexicographic `rank_objectives` comparisons across active objective levels.
+    /// Inserts `cand` into the pool and reports `(inserted, improved_best, gap_closed_frac)`.
+    ///
+    /// A new best point improves the active level, or matches it and ranks better over all levels.
     pub(super) fn insert_and_score_candidate(
         &mut self,
         req: &super::SuiteStageRequest<'_>,
         cand: heur::PrimalCandidate,
     ) -> (bool, bool, f64) {
-        let prev_best_rank = self.pool.best().map(|e| e.rank_objectives.clone());
-        let inserted = self.pool.insert(req.model, cand);
-        if !inserted {
+        let prev_rank = self.pool.best().map(pool::PoolEntry::rank);
+        if !self.pool.insert(req.model, cand) {
             return (false, false, 0.0);
         }
-        let Some(new_best) = self.pool.best() else {
+        let Some(new_rank) = self.pool.best().map(pool::PoolEntry::rank) else {
             return (true, false, 0.0);
         };
-        let improved_best = prev_best_rank
-            .as_ref()
-            .is_none_or(|prev| new_best.rank_objectives < *prev);
-        let gap_closed_frac = if !improved_best {
-            0.0
-        } else if let Some(prev) = prev_best_rank.as_ref() {
-            let first_diff = prev
+        let Some(prev_rank) = prev_rank else {
+            return (true, true, 1.0);
+        };
+        if new_rank >= prev_rank {
+            return (true, false, 0.0);
+        }
+        let ((old_active, old_levels), (new_active, new_levels)) = (&prev_rank, &new_rank);
+        // The LP dual bound is the active level's, so it does not apply to a tie broken elsewhere.
+        let gap_closed_frac = if new_active == old_active {
+            old_levels
                 .iter()
-                .zip(new_best.rank_objectives.iter())
-                .enumerate()
-                .find_map(|(slot, (old_v, new_v))| {
-                    (new_v != old_v).then_some((slot, old_v, new_v))
-                });
-            match first_diff {
-                Some((slot, old_v, new_v)) => {
-                    // Only apply the LP dual bound when the improved lex level matches `active_slot`.
-                    let dual = (slot == req.active_slot)
-                        .then_some(self.lp_ctx.dual_bound)
-                        .flatten();
-                    scheduler::compute_improvement_frac_and_ppm(Some(old_v), new_v, dual).0
-                }
-                None => 0.0,
-            }
+                .zip(new_levels)
+                .find(|(old, new)| old != new)
+                .map_or(0.0, |(old, new)| {
+                    scheduler::compute_improvement_frac_and_ppm(Some(old), new, None).0
+                })
         } else {
-            1.0
+            let dual = self.lp_ctx.dual_bound;
+            scheduler::compute_improvement_frac_and_ppm(Some(old_active), new_active, dual).0
         };
 
-        (true, improved_best, gap_closed_frac)
+        (true, true, gap_closed_frac)
     }
 }

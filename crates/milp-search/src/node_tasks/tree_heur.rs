@@ -1,15 +1,11 @@
 //! Deferred root and in-tree heuristic pass execution over live or detached worker LPs.
 
-use std::sync::Arc;
-
-use milp_core::problem::objective;
 use milp_core::{clock, space};
 use milp_exact::number;
-use milp_heur::{self as heur, dive, pool, scheduler, suite};
+use milp_heur::{self as heur, dive, scheduler, suite};
 use milp_model::kernel::{cert_policy, metrics, regime};
 
 use super::{live_dive, tree_heur_ctx};
-use crate::branch::state;
 use crate::{self as search, epoch};
 
 /// What one heuristic stage of a tree slot runs, and where its work is booked.
@@ -52,67 +48,6 @@ impl StageStart {
     }
 }
 
-/// Points a level pool starts with. It has room for as many again, so what the stage finds is kept.
-const LEVEL_POOL_POINTS: usize = 8;
-
-/// The pool to lend the suite for a stage on a level above a tolerant hold, `None` when the
-/// suite's `own` pool serves.
-///
-/// The suite ranks points from the first level down. Under a tolerant hold that puts the points
-/// using least of the tolerance first, however poor they are on the active level, and a full pool
-/// drops the incumbent and anything found near it. The lent pool leads with the active level's
-/// best point of `shared` (ordered by active objective) and holds the good points ranked after it.
-fn level_pool(
-    ctx: &state::LevelContext,
-    shared: &[Arc<heur::PrimalCandidate>],
-    own: &pool::CandidatePool,
-    clock: &mut clock::DetClock,
-) -> Option<pool::CandidatePool> {
-    let active = ctx.objective.active_slot;
-    let levels = ctx.problems.original_problem.objectives().levels();
-    if levels
-        .take(active)
-        .all(|(_, level)| level.rule() == objective::HoldRule::Exact)
-    {
-        return None;
-    }
-    let km = &ctx.problems.kernel_model;
-    let ranked: Vec<_> = shared
-        .iter()
-        .take(LEVEL_POOL_POINTS)
-        .map(|cand| {
-            clock.record_scan(cand.values.len());
-            (
-                heur::verify::evaluate_all_objectives(km, &cand.values),
-                cand,
-            )
-        })
-        .collect();
-    let best_objective = &shared.first()?.objective;
-    let lead = ranked
-        .iter()
-        .filter(|(_, cand)| cand.objective == *best_objective)
-        .map(|(rank, _)| rank)
-        .min()?;
-    let earlier = lead.get(..active);
-    let one_hold_value = own
-        .entries()
-        .iter()
-        .map(|entry| &entry.rank_objectives)
-        .chain(ranked.iter().map(|(rank, _)| rank))
-        .all(|rank| rank.get(..active) == earlier);
-    if one_hold_value {
-        return None;
-    }
-
-    let mut lent = pool::CandidatePool::new(LEVEL_POOL_POINTS.saturating_mul(2));
-    for (_, cand) in ranked.iter().filter(|(rank, _)| rank >= lead) {
-        let _ = lent.insert(km, (***cand).clone());
-    }
-
-    Some(lent)
-}
-
 /// Runs `plan` on the slot's suite and verifies its candidates into `out`, returning the stage's
 /// work and the suite's events.
 fn run_suite_stage(
@@ -125,17 +60,12 @@ fn run_suite_stage(
     cancel: Option<&clock::CancelToken>,
 ) -> Result<(u64, Vec<scheduler::RuleOutcomeEvent>), search::SearchError> {
     let t0 = slot.state.runtime.clock.spent_sub_ticks();
-    let own_pool = level_pool(
-        &view.ctx,
-        &view.primals.incumbent_kernel_pool,
-        &slot.heur_suite.pool,
-        &mut slot.state.runtime.clock,
-    )
-    .map(|lent| std::mem::replace(&mut slot.heur_suite.pool, lent));
     let stop_at = node_ctx.stop_sub_ticks.map(|stop| t0.saturating_add(stop));
-    let clk = &mut slot.state.runtime.clock;
-    let stop_left = stop_at.map(|stop| stop.saturating_sub(clk.spent_sub_ticks()));
-    let mut h_frame = clk.push_bounded_frame_sub_ticks(start.frame_sub_ticks, stop_left);
+    let mut h_frame = slot
+        .state
+        .runtime
+        .clock
+        .push_bounded_frame_sub_ticks(start.frame_sub_ticks, node_ctx.stop_sub_ticks);
     slot.heur_suite.set_dual_bound(start.dual_bound_f64);
     let live_lp = match node_ctx.live_lp {
         tree_heur_ctx::LiveLpAccess::ReuseWorkerLp => Some(&mut slot.state.relaxation.lp),
@@ -143,7 +73,7 @@ fn run_suite_stage(
     };
     let sub_solver = crate::sub_solve::SUB_SOLVER
         .with_ablation(view.runtime.heur_scheduler.ablation_overrides());
-    let found = slot.heur_suite.run_rules_with_live_lp(
+    let cands = slot.heur_suite.run_rules_with_live_lp(
         suite::SuiteStageRequest {
             stage: plan.stage,
             model: &view.ctx.problems.kernel_model,
@@ -164,13 +94,8 @@ fn run_suite_stage(
         node_ctx.local_boxes,
         live_lp,
         h_frame.clock_mut(),
-    );
+    )?;
     let _ = h_frame.finish();
-    // What the stage found comes back through the shared pool once it is verified.
-    if let Some(own_pool) = own_pool {
-        slot.heur_suite.pool = own_pool;
-    }
-    let cands = found?;
     let spent = slot
         .state
         .runtime
@@ -580,118 +505,4 @@ pub(super) fn standard_rule_bounds(
         ),
         epoch::standard_tree_budget_ceiling(rule, costs, &view.clock_ctx.metrics, heur_pol),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use milp_core::{clock, domain, problem};
-    use milp_exact::number;
-    use milp_heur::{self as heur, pool};
-    use milp_model::policy;
-
-    use crate::branch::state;
-    use crate::commit;
-
-    // min x, held to `hold`, then min 10 - y, over x + 9 >= y with x in 0..=3 and y in 0..=10.
-    fn two_levels(hold: problem::objective::HoldRule, active_slot: usize) -> state::LevelContext {
-        let mut b = problem::builder::Builder::new();
-        let x = b.add_integer(0_i64, 3_i64).unwrap();
-        let y = b.add_integer(0_i64, 10_i64).unwrap();
-        b.add_linear_domain(
-            vec![(x, 1), (y, -1)],
-            domain::Range::AtLeast(-9),
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-        )
-        .unwrap();
-        let min = problem::objective::Sense::Minimize;
-        b.add_level(min, vec![(x, 1)], 0_i64, hold).unwrap();
-        b.add_level(
-            min,
-            vec![(y, -1)],
-            10_i64,
-            problem::objective::HoldRule::Exact,
-        )
-        .unwrap();
-        let bundle = state::ProblemBundle::unreduced(Arc::new(b.build().unwrap())).unwrap();
-
-        state::LevelContext::new(bundle, active_slot, None).unwrap()
-    }
-
-    // The shared pool, in its own order, and a suite pool of `own_size` that was offered all of it.
-    fn pools(
-        ctx: &state::LevelContext,
-        points: &[(i64, i64)],
-        own_size: usize,
-    ) -> (Vec<Arc<heur::PrimalCandidate>>, pool::CandidatePool) {
-        let km = &ctx.problems.kernel_model;
-        let (mut shared, mut own) = (Vec::new(), pool::CandidatePool::new(own_size));
-        for &(x, y) in points {
-            let values = vec![number::Rational::from(x), number::Rational::from(y)];
-            let cand = heur::PrimalCandidate {
-                objective: heur::verify::evaluate_level_objective_exact(
-                    km,
-                    ctx.objective.active_slot,
-                    &values,
-                ),
-                values,
-                source: heur::CandidateSource::Rounding,
-                rule: None,
-            };
-            let _ = own.insert(km, cand.clone());
-            assert!(commit::push_incumbent_kernel_pool(&mut shared, cand));
-        }
-
-        (shared, own)
-    }
-
-    fn lent(
-        ctx: &state::LevelContext,
-        points: &[(i64, i64)],
-        own_size: usize,
-    ) -> Option<Vec<(i64, i64)>> {
-        let (shared, own) = pools(ctx, points, own_size);
-        let mut clk = clock::DetClock::new(
-            clock::WorkerId::MAIN,
-            policy::MipPolicy::default().execution.family_weights(),
-        );
-        let lent = super::level_pool(ctx, &shared, &own, &mut clk)?;
-        assert!(clk.spent_sub_ticks() > 0);
-
-        Some(lent.entries().iter().map(xy).collect())
-    }
-
-    fn xy(entry: &pool::PoolEntry) -> (i64, i64) {
-        let mut ints = entry
-            .candidate
-            .values
-            .iter()
-            .map(|v| i64::try_from(v.as_i128().unwrap()).unwrap());
-
-        (ints.next().unwrap(), ints.next().unwrap())
-    }
-
-    // (0, 4) uses none of the tolerance on the first level but is poor on the second, where the
-    // incumbent is (1, 9). A full suite pool does not even hold the incumbent.
-    #[test]
-    fn a_level_above_a_tolerant_hold_starts_from_its_own_best_point() {
-        let hold = problem::objective::HoldRule::absolute_i128(3).unwrap();
-        let points = [(0, 4), (0, 3), (1, 9), (2, 8)];
-        for own_size in [2, 8] {
-            let ctx = two_levels(hold, 1);
-            let (_, own) = pools(&ctx, &points, own_size);
-            assert_eq!(own.best().map(xy), Some((0, 4)));
-            assert_eq!(lent(&ctx, &points, own_size), Some(vec![(1, 9), (2, 8)]));
-        }
-    }
-
-    #[test]
-    fn the_suite_pool_serves_the_first_level_and_levels_above_exact_holds() {
-        let hold = problem::objective::HoldRule::absolute_i128(3).unwrap();
-        assert_eq!(lent(&two_levels(hold, 0), &[(0, 4), (1, 9)], 8), None);
-        let exact = two_levels(problem::objective::HoldRule::Exact, 1);
-        assert_eq!(lent(&exact, &[(0, 4), (0, 9)], 8), None);
-        assert_eq!(lent(&exact, &[], 8), None);
-    }
 }
