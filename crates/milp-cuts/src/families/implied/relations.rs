@@ -8,7 +8,7 @@ use milp_core::problem::column;
 use milp_core::space::validity;
 use milp_model::kernel::{cut_proof as pf, structure};
 
-use crate::env as separate;
+use crate::{env as separate, vub};
 
 #[derive(Clone)]
 pub(super) struct VarBoundRelation {
@@ -173,39 +173,20 @@ pub(super) fn collect_relations(
         }
     }
 
-    let mut local_derived: Option<crate::vub::DerivedVubIndex> = None;
-    if env.vlbs().is_none() {
-        let Some(mut built) = crate::vub::DerivedVubIndex::from_bases_budgeted(
-            env.model.problem,
-            env.relaxation.col_sides,
-            env.scope,
-            bases,
-            crate::vub::derive::DerivedWorkMeter::new(build_budget, work, env.control.cancel),
-        ) else {
-            return (vubs, vlbs);
-        };
-        if built
-            .merge_vub_table_budgeted(
-                env.model.problem,
-                &env.model.structure.vubs,
-                build_budget,
-                work,
-                env.control.cancel,
-            )
-            .is_none()
-        {
-            return (vubs, vlbs);
-        }
-        local_derived = Some(built);
-    }
-    let eff_env = match local_derived.as_ref() {
-        Some(idx) => env.with_derived_vubs(idx),
-        None => *env,
+    let mut derived_slot = None;
+    let Some(eff_env) = env.ensure_derived_vubs(
+        bases,
+        vub::ensure::ImplicationSeeding::Skip,
+        build_budget,
+        work,
+        &mut derived_slot,
+    ) else {
+        return (vubs, vlbs);
     };
     let env = &eff_env;
 
     // 2. Registered static and derived VUB entries via `DerivedVubIndex`.
-    for vub in crate::vub::iter_all_vubs(env.model.problem, env.vubs()) {
+    for vub in vub::iter_all_vubs(env.model.problem, env.vubs()) {
         if env.is_cancelled() || *work >= build_budget {
             return (vubs, vlbs);
         }
@@ -272,7 +253,7 @@ pub(super) fn collect_relations(
 
     // 3. Read pre-indexed derived VLBs directly from `DerivedVubIndex`.
     if let Some(vlb_table) = env.vlbs() {
-        for vlb in crate::vub::iter_all_vubs(env.model.problem, vlb_table) {
+        for vlb in vub::iter_all_vubs(env.model.problem, vlb_table) {
             if env.is_cancelled() || *work >= build_budget {
                 return (vubs, vlbs);
             }

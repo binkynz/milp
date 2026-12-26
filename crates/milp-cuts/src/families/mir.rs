@@ -21,7 +21,7 @@ mod transform;
 mod vlb;
 
 use self::aggr as mir_aggr;
-use crate::env as separate;
+use crate::{env as separate, vub};
 
 pub use self::steering::collect_candidate_divisors_from_coeffs;
 
@@ -78,55 +78,15 @@ pub fn separate(
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
     let mut work = 0_u64;
-    let mut local_derived: Option<crate::vub::DerivedVubIndex> = None;
-    if env.vlbs().is_none() {
-        let Some(mut built) = crate::vub::DerivedVubIndex::from_bases_budgeted(
-            env.model.problem,
-            env.relaxation.col_sides,
-            env.scope,
-            bases,
-            crate::vub::derive::DerivedWorkMeter::new(
-                env.control.budget,
-                &mut work,
-                env.control.cancel,
-            ),
-        ) else {
-            return separate::SeparationResult::cancelled(Vec::new(), work);
-        };
-        if built
-            .merge_vub_table_budgeted(
-                env.model.problem,
-                &env.model.structure.vubs,
-                env.control.budget,
-                &mut work,
-                env.control.cancel,
-            )
-            .is_none()
-        {
-            return separate::SeparationResult::cancelled(Vec::new(), work);
-        }
-        if !env.is_certified_vipr()
-            && !env.model.structure.implications.edges().is_empty()
-            && built
-                .seed_implications(
-                    env.model,
-                    env.relaxation.col_sides,
-                    env.scope,
-                    crate::vub::derive::DerivedWorkMeter::new(
-                        env.control.budget,
-                        &mut work,
-                        env.control.cancel,
-                    ),
-                )
-                .is_none()
-        {
-            return separate::SeparationResult::cancelled(Vec::new(), work);
-        }
-        local_derived = Some(built);
-    }
-    let eff_env = match local_derived.as_ref() {
-        Some(vubs) => env.with_derived_vubs(vubs),
-        None => *env,
+    let mut derived_slot = None;
+    let Some(eff_env) = env.ensure_derived_vubs(
+        bases,
+        vub::ensure::ImplicationSeeding::Uncertified,
+        env.control.budget,
+        &mut work,
+        &mut derived_slot,
+    ) else {
+        return separate::SeparationResult::cancelled(Vec::new(), work);
     };
     let env = &eff_env;
     let mut cuts = Vec::new();

@@ -15,12 +15,14 @@ use std::collections::BTreeSet;
 
 use milp_core::domain;
 use milp_core::problem::column;
+use milp_core::space::validity;
 use milp_model::kernel::structure;
 use milp_model::kernel::{cut, cut_proof};
 
 use crate::env as separate;
 use crate::exact;
 use crate::families::flow::extract as flow_extract;
+use crate::families::flow::extract::split;
 use crate::families::flow::vub as flow_vub;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +110,23 @@ impl SuperadditiveLifting {
     }
 }
 
+/// Lifting of literals outside the cover.
+enum Lifting {
+    Superadditive(SuperadditiveLifting),
+    /// Never above the superadditive function, and provable by one split.
+    Rounding(split::Rounding),
+}
+
+impl Lifting {
+    fn phi(&self, z: i128) -> Option<i128> {
+        match self {
+            Self::Superadditive(lifting) => lifting.phi(z),
+            Self::Rounding(_) if z <= 0 => Some(0),
+            Self::Rounding(rounding) => rounding.phi(z),
+        }
+    }
+}
+
 /// Separates lifted simple generalized flow cover cuts over bases carrying variable upper or
 /// lower bounds.
 #[must_use]
@@ -179,7 +198,7 @@ pub fn separate(
             }
         }
         work = work.saturating_add(u64::try_from(len).unwrap_or(0));
-        if let Some(cut) = separate_base(env, base, &bounds_index, &mut shared) {
+        if let Some(cut) = separate_base(env, base, &bounds_index, &mut shared, &mut work) {
             work = work.saturating_add(
                 u64::try_from(base.derivation.len())
                     .unwrap_or(0)
@@ -197,6 +216,7 @@ fn separate_base(
     base: &separate::BaseInequality,
     bounds_index: &flow_vub::VarBoundsIndex,
     shared: &mut flow_extract::SharedLiterals,
+    work: &mut u64,
 ) -> Option<cut::Cut> {
     let row = flow_extract::extract_flow_row(env, base, bounds_index, shared)?;
     let frac_tol = crate::settings::ppm_to_f64(env.control.settings.flow.fractional_tol);
@@ -206,9 +226,9 @@ fn separate_base(
 
     let mut best: Option<(cut::Cut, f64)> = None;
     for seed in [CoverSeed::Fraction, CoverSeed::Violation] {
-        let joint = separate_cover(env, &row, CoverMode::Joint, seed);
+        let joint = separate_cover(env, base, &row, CoverMode::Joint, seed, work);
         let pure_inflow = if row.rhs > 0 && !row.outflows.is_empty() {
-            separate_cover(env, &row, CoverMode::InflowOnly, seed)
+            separate_cover(env, base, &row, CoverMode::InflowOnly, seed, work)
         } else {
             None
         };
@@ -228,9 +248,11 @@ fn separate_base(
 
 fn separate_cover(
     env: &separate::SeparationEnv<'_>,
-    row: &flow_extract::RelaxedFlowRow,
+    base: &separate::BaseInequality,
+    row: &flow_extract::RelaxedFlowRow<'_>,
     mode: CoverMode,
     seed: CoverSeed,
+    work: &mut u64,
 ) -> Option<cut::Cut> {
     let frac_tol = crate::settings::ppm_to_f64(env.control.settings.flow.fractional_tol);
     let min_eff = env.control.settings.flow.min_efficacy.approximate();
@@ -269,7 +291,16 @@ fn separate_cover(
         capacities.push(group.capacity);
     }
 
-    let lifting = SuperadditiveLifting::new(capacities, cover.lambda)?;
+    let mut recorder = None;
+    let lifting = if env.is_certified_vipr() {
+        // Without a capacity above the excess the cover follows from the row alone.
+        let unit = capacities.into_iter().max()?;
+        let rounding = split::Rounding::new(unit, cover.lambda)?;
+        recorder = Some(split::Recorder::new(rounding, base, row)?);
+        Lifting::Rounding(rounding)
+    } else {
+        Lifting::Superadditive(SuperadditiveLifting::new(capacities, cover.lambda)?)
+    };
     let mut literal_terms: Vec<(structure::BinaryLiteral, i128)> = Vec::new();
     let mut raw_terms: Vec<(column::Id, i128)> = Vec::new();
     let mut upper = row.rhs;
@@ -280,6 +311,9 @@ fn separate_cover(
 
     for (idx, group) in row.inflows.iter().enumerate() {
         if cover.c_plus.contains(&idx) {
+            if let Some(rec) = recorder.as_mut() {
+                rec.cover(group)?;
+            }
             upper = upper
                 .checked_sub(group.offset_gap)?
                 .checked_add(group.u0_shift)?;
@@ -300,13 +334,21 @@ fn separate_cover(
             };
             let lift_vlb_val = (vlb_phi as f64) * group.y_star;
             if lift_vub_val > frac_tol && lift_vub_val >= lift_vlb_val {
+                if let Some(rec) = recorder.as_mut() {
+                    rec.lift_flow(group)?;
+                }
                 upper = upper.checked_add(group.u0_shift)?;
                 push_group_terms(group, 1, &mut raw_terms, &mut literal_terms)?;
                 if alpha != 0 {
                     literal_terms.push((group.literal, alpha.checked_neg()?));
                 }
             } else if vlb_phi > 0 && lift_vlb_val > frac_tol {
+                if let Some(rec) = recorder.as_mut() {
+                    rec.lift_floor(group)?;
+                }
                 literal_terms.push((group.literal, vlb_phi));
+            } else if let Some(rec) = recorder.as_mut() {
+                rec.drop_inflow(group)?;
             }
         }
     }
@@ -319,18 +361,29 @@ fn separate_cover(
             if let (Some(l0_shift), Some(from_l0_star)) = (group.l0_shift, group.from_l0_star)
                 && (lifted as f64) * group.y_star > from_l0_star + frac_tol
             {
+                if let Some(rec) = recorder.as_mut() {
+                    rec.keep_full(group)?;
+                }
                 push_group_terms(group, -1, &mut raw_terms, &mut literal_terms)?;
                 upper = upper.checked_sub(l0_shift)?;
                 col_premises.extend(group.lower_premises.iter().copied());
             } else {
+                if let Some(rec) = recorder.as_mut() {
+                    rec.close_full(group)?;
+                }
                 literal_terms.push((group.literal, lifted.checked_neg()?));
             }
             upper = upper.checked_sub(lifted)?;
+        } else if let Some(rec) = recorder.as_mut() {
+            rec.close_full(group)?;
         }
     }
 
     for &idx in &l_minus {
         let group = row.outflows.get(idx)?;
+        if let Some(rec) = recorder.as_mut() {
+            rec.open(group, 1)?;
+        }
         literal_terms.push((group.literal, cover.lambda.checked_neg()?));
     }
 
@@ -341,6 +394,9 @@ fn separate_cover(
             upper = upper.checked_sub(l0_shift)?;
             col_premises.extend(group.lower_premises.iter().copied());
         } else {
+            if let Some(rec) = recorder.as_mut() {
+                rec.open(group, 0)?;
+            }
             literal_terms.push((group.literal, group.capacity.checked_neg()?));
         }
     }
@@ -398,6 +454,12 @@ fn separate_cover(
     }
 
     let deriv = exact::Derivation::raw_exact(raw_terms, upper)?;
+    if let Some(rec) = recorder
+        && let Some(found) = prove_cover(env, row.validity, &deriv, rec, work)
+    {
+        let dyn_ok = found.dynamism().is_some_and(|d| d <= max_dyn);
+        return (dyn_ok && env.relaxation.is_separated_by(&found, min_eff)).then_some(found);
+    }
     let proof = cut_proof::CutProof::combined(
         row.validity,
         cut_proof::CombinedProof::new(
@@ -419,8 +481,31 @@ fn separate_cover(
     (dyn_ok && env.relaxation.is_separated_by(&cut, min_eff)).then_some(cut)
 }
 
+// Certified form of a flow cover. A linear combination of rows never cuts off the relaxation point,
+// so the certificate has to be a split.
+fn prove_cover(
+    env: &separate::SeparationEnv<'_>,
+    scope: validity::Validity,
+    deriv: &exact::Derivation,
+    recorder: split::Recorder,
+    work: &mut u64,
+) -> Option<cut::Cut> {
+    let reduced = exact::Derivation::new(deriv.terms().collect(), deriv.upper())?;
+    let (whole, part) = deriv.terms().zip(reduced.terms()).next()?;
+    let scale = whole.1.checked_div(part.1)?;
+    let proof = recorder.prove(env, scope, &reduced, scale, work)?;
+
+    separate::finalize_cut_with_fallback(
+        &reduced,
+        cut::SeparatorSlot::Flow,
+        env,
+        separate::BaseSlices::default(),
+        cut_proof::CutProof::split(scope, proof),
+    )
+}
+
 fn push_group_terms(
-    group: &flow_extract::FlowGroup,
+    group: &flow_extract::FlowGroup<'_>,
     sign: i128,
     raw_terms: &mut Vec<(column::Id, i128)>,
     literal_terms: &mut Vec<(structure::BinaryLiteral, i128)>,
@@ -438,7 +523,7 @@ fn push_group_terms(
 }
 
 fn build_cover(
-    row: &flow_extract::RelaxedFlowRow,
+    row: &flow_extract::RelaxedFlowRow<'_>,
     mode: CoverMode,
     seed: CoverSeed,
 ) -> Option<FlowCover> {

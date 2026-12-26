@@ -7,7 +7,7 @@ use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
 use milp_model::kernel::{cut_proof, structure};
 
-use crate::env as separate;
+use crate::{env as separate, vub};
 
 type RawBoundMap = BTreeMap<(column::Id, structure::BinaryLiteral), super::VarBoundLink>;
 
@@ -57,34 +57,19 @@ impl super::VarBoundsIndex {
             );
         }
 
-        let mut local_derived: Option<crate::vub::DerivedVubIndex> = None;
-        if env.vlbs().is_none() {
-            let mut built = crate::vub::DerivedVubIndex::from_bases_budgeted(
-                env.model.problem,
-                env.relaxation.col_sides,
-                env.scope,
-                bases,
-                crate::vub::derive::DerivedWorkMeter::new(build_budget, work, env.control.cancel),
-            )?;
-            built.merge_vub_table_budgeted(
-                env.model.problem,
-                &env.model.structure.vubs,
-                build_budget,
-                work,
-                env.control.cancel,
-            )?;
-            local_derived = Some(built);
-        }
-        let eff_env = match local_derived.as_ref() {
-            Some(idx) => env.with_derived_vubs(idx),
-            None => *env,
-        };
-        let env = &eff_env;
+        let mut derived_slot = None;
+        let env = &env.ensure_derived_vubs(
+            bases,
+            vub::ensure::ImplicationSeeding::Skip,
+            build_budget,
+            work,
+            &mut derived_slot,
+        )?;
 
         // 2. Read pre-indexed derived VLBs using borrowed premise slices.
         if let (Some(vlb_table), Some(derived)) = (env.vlbs(), env.derived_vubs()) {
             let mut vlb_charged = 0_usize;
-            for vlb in crate::vub::iter_all_vubs(env.model.problem, vlb_table) {
+            for vlb in vub::iter_all_vubs(env.model.problem, vlb_table) {
                 if env.is_cancelled() {
                     return None;
                 }
@@ -145,7 +130,7 @@ impl super::VarBoundsIndex {
         }
 
         // 3. Structure and derived VUB entries (`var <= factor * bin + offset`).
-        for (idx, vub) in crate::vub::iter_all_vubs(env.model.problem, env.vubs()).enumerate() {
+        for (idx, vub) in vub::iter_all_vubs(env.model.problem, env.vubs()).enumerate() {
             if env.is_cancelled() {
                 return None;
             }

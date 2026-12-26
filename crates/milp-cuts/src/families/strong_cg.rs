@@ -18,6 +18,7 @@ use milp_model::kernel::cut;
 
 use crate::env as separate;
 use crate::exact;
+use crate::vub;
 
 const INTERIOR_TOL: f64 = 1e-6;
 const MIN_MAX_ABS: i128 = 3;
@@ -35,38 +36,15 @@ pub fn separate(
 
     let max_base_len = env.control.settings.structural.max_base_len.as_usize();
     let mut work = 0_u64;
-    let mut local_derived: Option<crate::vub::DerivedVubIndex> = None;
-    if env.vlbs().is_none() {
-        let Some(mut built) = crate::vub::DerivedVubIndex::from_bases_budgeted(
-            env.model.problem,
-            env.relaxation.col_sides,
-            env.scope,
-            bases,
-            crate::vub::derive::DerivedWorkMeter::new(
-                env.control.budget,
-                &mut work,
-                env.control.cancel,
-            ),
-        ) else {
-            return separate::SeparationResult::cancelled(Vec::new(), work);
-        };
-        if built
-            .merge_vub_table_budgeted(
-                env.model.problem,
-                &env.model.structure.vubs,
-                env.control.budget,
-                &mut work,
-                env.control.cancel,
-            )
-            .is_none()
-        {
-            return separate::SeparationResult::cancelled(Vec::new(), work);
-        }
-        local_derived = Some(built);
-    }
-    let eff_env = match local_derived.as_ref() {
-        Some(vubs) => env.with_derived_vubs(vubs),
-        None => *env,
+    let mut derived_slot = None;
+    let Some(eff_env) = env.ensure_derived_vubs(
+        bases,
+        vub::ensure::ImplicationSeeding::Skip,
+        env.control.budget,
+        &mut work,
+        &mut derived_slot,
+    ) else {
+        return separate::SeparationResult::cancelled(Vec::new(), work);
     };
     let env = &eff_env;
     let mut ranked: Vec<(f64, usize, usize, &separate::BaseInequality)> = Vec::new();

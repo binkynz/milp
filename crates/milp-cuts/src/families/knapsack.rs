@@ -23,6 +23,7 @@ use milp_model::kernel::{cut, cut_proof as cp, structure};
 use crate::env as separate;
 use crate::exact;
 use crate::families::knapsack::gub as knapsack_gub;
+use crate::vub;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CoverOrder {
@@ -82,38 +83,20 @@ pub fn separate(
     let mut cuts = Vec::new();
     let cfg = env.control.settings.knapsack;
     let bound_sub_on = cfg.bound_substitution.is_on();
-    let mut local_derived: Option<crate::vub::DerivedVubIndex> = None;
-    if bound_sub_on && env.vlbs().is_none() {
-        let Some(mut built) = crate::vub::DerivedVubIndex::from_bases_budgeted(
-            env.model.problem,
-            env.relaxation.col_sides,
-            env.scope,
+    let mut derived_slot = None;
+    let eff_env = if bound_sub_on {
+        let Some(attached) = env.ensure_derived_vubs(
             bases,
-            crate::vub::derive::DerivedWorkMeter::new(
-                env.control.budget,
-                &mut work,
-                env.control.cancel,
-            ),
+            vub::ensure::ImplicationSeeding::Skip,
+            env.control.budget,
+            &mut work,
+            &mut derived_slot,
         ) else {
             return separate::SeparationResult::cancelled(cuts, work);
         };
-        if built
-            .merge_vub_table_budgeted(
-                env.model.problem,
-                &env.model.structure.vubs,
-                env.control.budget,
-                &mut work,
-                env.control.cancel,
-            )
-            .is_none()
-        {
-            return separate::SeparationResult::cancelled(cuts, work);
-        }
-        local_derived = Some(built);
-    }
-    let eff_env = match local_derived.as_ref() {
-        Some(idx) => env.with_derived_vubs(idx),
-        None => *env,
+        attached
+    } else {
+        *env
     };
     let env = &eff_env;
     if work >= env.control.budget {

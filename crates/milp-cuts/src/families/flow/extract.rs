@@ -7,6 +7,8 @@
 //! - Zonghao Gu, George L. Nemhauser, Martin W. P. Savelsbergh (1999). Lifted flow cover
 //!   inequalities for mixed 0-1 integer programs. Mathematical Programming 85(3):439-467.
 
+pub(super) mod split;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -20,8 +22,17 @@ use crate::env as separate;
 use crate::exact;
 use crate::families::flow::vub as flow_vub;
 
+/// Variable bounds of one arc, kept only for certificates.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LinkUse<'a> {
+    link: &'a flow_vub::VarBoundLink,
+    weight: i128,
+    /// Whether the relaxation uses the variable lower bound.
+    has_floor: bool,
+}
+
 #[derive(Clone, Debug)]
-pub(super) struct FlowGroup {
+pub(super) struct FlowGroup<'a> {
     pub(super) literal: structure::BinaryLiteral,
     pub(super) terms: Vec<(column::Id, i128)>,
     pub(super) capacity: i128,
@@ -33,6 +44,7 @@ pub(super) struct FlowGroup {
     pub(super) from_u0_star: f64,
     pub(super) from_l0_star: Option<f64>,
     pub(super) lower_premises: Vec<(cut_proof::ColumnPremise, i128)>,
+    links: Vec<LinkUse<'a>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -51,17 +63,21 @@ pub(super) enum SlackKind {
     },
 }
 
-pub(super) struct RelaxedFlowRow {
-    pub(super) inflows: Vec<FlowGroup>,
-    pub(super) outflows: Vec<FlowGroup>,
+pub(super) struct RelaxedFlowRow<'a> {
+    pub(super) inflows: Vec<FlowGroup<'a>>,
+    pub(super) outflows: Vec<FlowGroup<'a>>,
     pub(super) slacks: Vec<SlackKind>,
     pub(super) rhs: i128,
     pub(super) row_premises: Vec<(cut_proof::RowPremise, i128)>,
     pub(super) col_premises: Vec<(cut_proof::ColumnPremise, i128)>,
     pub(super) validity: validity::Validity,
+    /// Inflows replaced by their variable lower bound, kept only for certificates.
+    inflow_floors: Vec<LinkUse<'a>>,
+    /// Outflows split at their variable lower bound, kept only for certificates.
+    outflow_floors: Vec<LinkUse<'a>>,
 }
 
-impl RelaxedFlowRow {
+impl RelaxedFlowRow<'_> {
     pub(super) fn has_fractional_binary(&self, frac_tol: f64) -> bool {
         self.inflows
             .iter()
@@ -71,7 +87,7 @@ impl RelaxedFlowRow {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PendingArc {
+struct PendingArc<'a> {
     col: column::Id,
     mag: i128,
     literal: structure::BinaryLiteral,
@@ -81,6 +97,7 @@ struct PendingArc {
     u0_shift: i128,
     l0_shift: Option<i128>,
     lower_premise: Option<(cut_proof::ColumnPremise, i128)>,
+    link: Option<LinkUse<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -89,15 +106,18 @@ pub(super) enum TermSign {
     Positive,
 }
 
-pub(super) fn extract_flow_row(
+pub(super) fn extract_flow_row<'a>(
     env: &separate::SeparationEnv<'_>,
     base: &separate::BaseInequality,
-    bounds_index: &flow_vub::VarBoundsIndex,
+    bounds_index: &'a flow_vub::VarBoundsIndex,
     shared: &mut SharedLiterals,
-) -> Option<RelaxedFlowRow> {
+) -> Option<RelaxedFlowRow<'a>> {
     shared.collect(env, base, bounds_index);
-    let mut inflow_arcs: Vec<PendingArc> = Vec::new();
-    let mut outflow_arcs: Vec<PendingArc> = Vec::new();
+    let certified = env.is_certified_vipr();
+    let mut inflow_floors: Vec<LinkUse<'a>> = Vec::new();
+    let mut outflow_floors: Vec<LinkUse<'a>> = Vec::new();
+    let mut inflow_arcs: Vec<PendingArc<'a>> = Vec::new();
+    let mut outflow_arcs: Vec<PendingArc<'a>> = Vec::new();
     let mut direct_in: BTreeMap<structure::BinaryLiteral, i128> = BTreeMap::new();
     let mut direct_out: BTreeMap<structure::BinaryLiteral, i128> = BTreeMap::new();
     let mut slacks: Vec<SlackKind> = Vec::new();
@@ -137,7 +157,7 @@ pub(super) fn extract_flow_row(
             if coeff > 0 {
                 let mag = coeff;
                 if let Some((u0, u1)) = selected.vub
-                    && let Some((l0, l1)) = clamped_lower(sides, selected.vlb)
+                    && let Some((l0, l1)) = clamped_lower(sides, selected.vlb, certified)
                     && u0 >= l0
                     && u1 >= l1
                     && u1 > u0
@@ -172,11 +192,16 @@ pub(super) fn extract_flow_row(
                         u0_shift: u0_w,
                         l0_shift: Some(l0_w),
                         lower_premise: None,
+                        link: certified.then_some(LinkUse {
+                            link: selected,
+                            weight: mag,
+                            has_floor: selected.vlb.is_some_and(|(at_zero, _)| at_zero == l0),
+                        }),
                     });
                     continue;
                 }
                 if let Some((l0, l1)) = selected.vlb {
-                    let (eff_l0, eff_l1) = clamp_vlb(sides, l0, l1);
+                    let (eff_l0, eff_l1) = clamp_vlb(sides, l0, l1, certified);
                     if eff_l1 > eff_l0 {
                         validity = joined;
                         push_scaled_rows(&mut row_premises, &selected.vlb_rows, mag)?;
@@ -193,6 +218,11 @@ pub(super) fn extract_flow_row(
                         let l0_w = mag.checked_mul(eff_l0)?;
                         let jump = mag.checked_mul(eff_l1.checked_sub(eff_l0)?)?;
                         rhs = rhs.checked_sub(l0_w)?;
+                        inflow_floors.extend(certified.then_some(LinkUse {
+                            link: selected,
+                            weight: mag,
+                            has_floor: true,
+                        }));
                         let entry = direct_in.entry(selected.literal).or_insert(0);
                         *entry = entry.checked_add(jump)?;
                         continue;
@@ -201,8 +231,7 @@ pub(super) fn extract_flow_row(
             } else {
                 let mag = coeff.checked_neg()?;
                 if let Some((u0, u1)) = selected.vub {
-                    let eff_u0 = sides.exact_upper().map_or(u0, |hi| u0.min(i128::from(hi)));
-                    let eff_u1 = sides.exact_upper().map_or(u1, |hi| u1.min(i128::from(hi)));
+                    let (eff_u0, eff_u1) = clamp_vub(sides, u0, u1, certified);
                     if eff_u1 > eff_u0 {
                         validity = joined;
                         push_scaled_rows(&mut row_premises, &selected.vub_rows, mag)?;
@@ -248,12 +277,17 @@ pub(super) fn extract_flow_row(
                             u0_shift: u0_w,
                             l0_shift,
                             lower_premise,
+                            link: certified.then_some(LinkUse {
+                                link: selected,
+                                weight: mag,
+                                has_floor: false,
+                            }),
                         });
                         continue;
                     }
                 }
                 if let Some((l0, l1)) = selected.vlb {
-                    let (eff_l0, eff_l1) = clamp_vlb(sides, l0, l1);
+                    let (eff_l0, eff_l1) = clamp_vlb(sides, l0, l1, certified);
                     if eff_l1 > eff_l0 {
                         validity = joined;
                         push_scaled_rows(&mut row_premises, &selected.vlb_rows, mag)?;
@@ -270,6 +304,11 @@ pub(super) fn extract_flow_row(
                         let l0_w = mag.checked_mul(eff_l0)?;
                         let jump = mag.checked_mul(eff_l1.checked_sub(eff_l0)?)?;
                         rhs = rhs.checked_add(l0_w)?;
+                        outflow_floors.extend(certified.then_some(LinkUse {
+                            link: selected,
+                            weight: mag,
+                            has_floor: true,
+                        }));
                         let entry = direct_out.entry(selected.literal).or_insert(0);
                         *entry = entry.checked_add(jump)?;
                         slacks.push(SlackKind::VlbResidual {
@@ -321,6 +360,8 @@ pub(super) fn extract_flow_row(
         row_premises,
         col_premises,
         validity,
+        inflow_floors,
+        outflow_floors,
     })
 }
 
@@ -385,8 +426,17 @@ fn push_scaled_cols(
     Some(())
 }
 
-fn clamped_lower(sides: &exact::BoundSides, vlb: Option<(i128, i128)>) -> Option<(i128, i128)> {
+// Cutting a variable bound off at a column bound strictly between its two values holds for a binary
+// switch, but follows from no linear combination. Certified separation therefore keeps one of the
+// two bounds as it is.
+
+fn clamped_lower(
+    sides: &exact::BoundSides,
+    vlb: Option<(i128, i128)>,
+    certified: bool,
+) -> Option<(i128, i128)> {
     match (sides.exact_lower().map(i128::from), vlb) {
+        (Some(glob), Some((l0, _))) if certified && l0 < glob => Some((glob, glob)),
         (Some(glob), Some((l0, l1))) => Some((glob.max(l0), glob.max(l1))),
         (Some(glob), None) => Some((glob, glob)),
         (None, Some((l0, l1))) => Some((l0, l1)),
@@ -394,10 +444,19 @@ fn clamped_lower(sides: &exact::BoundSides, vlb: Option<(i128, i128)>) -> Option
     }
 }
 
-fn clamp_vlb(sides: &exact::BoundSides, l0: i128, l1: i128) -> (i128, i128) {
+fn clamp_vlb(sides: &exact::BoundSides, l0: i128, l1: i128, certified: bool) -> (i128, i128) {
     match sides.exact_lower().map(i128::from) {
+        Some(glob) if certified && l0 < glob && glob < l1 => (l0, l1),
         Some(glob) => (glob.max(l0), glob.max(l1)),
         None => (l0, l1),
+    }
+}
+
+fn clamp_vub(sides: &exact::BoundSides, u0: i128, u1: i128, certified: bool) -> (i128, i128) {
+    match sides.exact_upper().map(i128::from) {
+        Some(glob) if certified && u0 < glob && glob < u1 => (u0, u1),
+        Some(glob) => (u0.min(glob), u1.min(glob)),
+        None => (u0, u1),
     }
 }
 
@@ -465,6 +524,7 @@ fn select_bound_link<'a>(
     bounds_index: &'a flow_vub::VarBoundsIndex,
     shared: &SharedLiterals,
 ) -> Option<&'a flow_vub::VarBoundLink> {
+    let certified = env.is_certified_vipr();
     let x_star = env.relaxation.value(col);
     let mut best: Option<(bool, bool, f64, &'a flow_vub::VarBoundLink)> = None;
 
@@ -482,11 +542,11 @@ fn select_bound_link<'a>(
         let usable = match sign {
             TermSign::Positive => {
                 if let Some((u0, u1)) = link.vub
-                    && let Some((l0, l1)) = clamped_lower(&sides, link.vlb)
+                    && let Some((l0, l1)) = clamped_lower(&sides, link.vlb, certified)
                 {
                     u0 >= l0 && u1 >= l1 && u1 > u0
                 } else if let Some((l0, l1)) = link.vlb {
-                    let (e0, e1) = clamp_vlb(&sides, l0, l1);
+                    let (e0, e1) = clamp_vlb(&sides, l0, l1, certified);
                     e1 > e0
                 } else {
                     false
@@ -494,11 +554,10 @@ fn select_bound_link<'a>(
             }
             TermSign::Negative => {
                 if let Some((u0, u1)) = link.vub {
-                    let e0 = sides.exact_upper().map_or(u0, |hi| u0.min(i128::from(hi)));
-                    let e1 = sides.exact_upper().map_or(u1, |hi| u1.min(i128::from(hi)));
+                    let (e0, e1) = clamp_vub(&sides, u0, u1, certified);
                     e1 > e0
                 } else if let Some((l0, l1)) = link.vlb {
-                    let (e0, e1) = clamp_vlb(&sides, l0, l1);
+                    let (e0, e1) = clamp_vlb(&sides, l0, l1, certified);
                     e1 > e0
                 } else {
                     false
@@ -537,12 +596,12 @@ fn select_bound_link<'a>(
     best.map(|(_, _, _, link)| link)
 }
 
-fn build_groups(
+fn build_groups<'a>(
     env: &separate::SeparationEnv<'_>,
-    arcs: Vec<PendingArc>,
+    arcs: Vec<PendingArc<'a>>,
     direct: BTreeMap<structure::BinaryLiteral, i128>,
-) -> Option<Vec<FlowGroup>> {
-    let mut merged: BTreeMap<structure::BinaryLiteral, FlowGroup> = BTreeMap::new();
+) -> Option<Vec<FlowGroup<'a>>> {
+    let mut merged: BTreeMap<structure::BinaryLiteral, FlowGroup<'a>> = BTreeMap::new();
     for arc in arcs {
         if arc.capacity <= 0 {
             continue;
@@ -561,8 +620,10 @@ fn build_groups(
             from_u0_star: 0.0,
             from_l0_star: Some(0.0),
             lower_premises: Vec::new(),
+            links: Vec::new(),
         });
         group.terms.push((arc.col, arc.mag));
+        group.links.extend(arc.link);
         group.capacity = group.capacity.checked_add(arc.capacity)?;
         group.offset_gap = group.offset_gap.checked_add(arc.offset_gap)?;
         group.vlb_jump = group.vlb_jump.checked_add(arc.vlb_jump)?;
@@ -598,6 +659,7 @@ fn build_groups(
             from_u0_star: 0.0,
             from_l0_star: Some(0.0),
             lower_premises: Vec::new(),
+            links: Vec::new(),
         });
         group.terms.push((literal.column, mag));
         group.capacity = group.capacity.checked_add(mag)?;
@@ -607,7 +669,7 @@ fn build_groups(
         group.from_l0_star = group.from_l0_star.map(|acc| acc + term_star);
     }
 
-    let mut groups: Vec<FlowGroup> = merged.into_values().filter(|g| g.capacity > 0).collect();
+    let mut groups: Vec<FlowGroup<'a>> = merged.into_values().filter(|g| g.capacity > 0).collect();
     groups.sort_by_key(|g| g.literal);
 
     Some(groups)

@@ -1,6 +1,7 @@
 //! Unified variable upper/lower bound (VUB/VLB) ranking, premise lookup, and derivation index.
 
 pub(crate) mod derive;
+pub(crate) mod ensure;
 
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
