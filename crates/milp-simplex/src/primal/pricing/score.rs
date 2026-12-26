@@ -19,6 +19,54 @@ pub(super) struct ScoreTable<'a> {
     pub(super) retry_guard: Option<unscaled::RetryDualGuard<'a>>,
 }
 
+impl<'a> ScoreTable<'a> {
+    pub(super) fn of(env: &super::PickEnv<'a>, weights: &'a [f64]) -> ScoreTable<'a> {
+        let domain = env.state.domain();
+        ScoreTable {
+            state: env.state,
+            sides: env.state.partition().side_slice(),
+            reduced: env.state.price().reduced_slice(),
+            weights,
+            primals: env.state.primal().values(),
+            domain,
+            fixed: domain.fixed_bitmap(),
+            retry_guard: env.retry_guard,
+        }
+    }
+
+    // Whether every variable has a side, a reduced cost and a value.
+    pub(super) fn covers(&self, vars: u32) -> bool {
+        let vars = vars as usize;
+        self.sides.len() >= vars && self.reduced.len() >= vars && self.primals.len() >= vars
+    }
+}
+
+// The best candidate priced so far, and the top few to price again first next time.
+pub(super) struct Ranking {
+    pub(super) best: Option<(super::Entering, f64)>,
+    pub(super) items: [slot::Var; super::SHORTLIST_CAP],
+    pub(super) scores: [f64; super::SHORTLIST_CAP],
+    pub(super) len: usize,
+}
+
+impl Ranking {
+    pub(super) fn new() -> Ranking {
+        Ranking {
+            best: None,
+            items: [slot::Var::from_slot(0); super::SHORTLIST_CAP],
+            scores: [0.0; super::SHORTLIST_CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn offer(&mut self, cand: super::Entering, score: f64) {
+        let var = cand.var;
+        update_best(&mut self.best, cand, score);
+        insert_ranked(&mut self.items, &mut self.scores, &mut self.len, var, score);
+    }
+}
+
 pub(super) fn score_candidate(
     var: slot::Var,
     table: &ScoreTable<'_>,

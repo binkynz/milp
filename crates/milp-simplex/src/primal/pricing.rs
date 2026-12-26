@@ -272,53 +272,19 @@ impl Pricing {
             return self.pick_bland(env, scope, clock, &mut poll_budget);
         }
 
-        let domain = env.state.domain();
-        let table = score::ScoreTable {
-            state: env.state,
-            sides: env.state.partition().side_slice(),
-            reduced: env.state.price().reduced_slice(),
-            weights: self.weights.values(),
-            primals: env.state.primal().values(),
-            domain,
-            fixed: domain.fixed_bitmap(),
-            retry_guard: env.retry_guard,
-        };
-        if table.sides.len() < total_vars as usize
-            || table.reduced.len() < total_vars as usize
-            || table.weights.len() < total_vars as usize
-            || table.primals.len() < total_vars as usize
-        {
+        let table = score::ScoreTable::of(&env, self.weights.values());
+        if !table.covers(total_vars) || table.weights.len() < total_vars as usize {
             return Err(missing);
         }
 
-        let mut best: Option<(Entering, f64)> = None;
-        let mut refreshed = [slot::Var::from_slot(0); SHORTLIST_CAP];
-        let mut refreshed_scores = [0.0_f64; SHORTLIST_CAP];
-        let mut refreshed_len = 0_usize;
-
-        for &var in &self.shortlist {
-            self.scans.record(1);
-            if !scope.allows(var, env.structurals) || self.is_tabu_col(var) {
-                continue;
-            }
-            if let Some((cand, score)) = score::score_candidate(var, &table, env.dual_tol)? {
-                score::update_best(&mut best, cand, score);
-                score::insert_ranked(
-                    &mut refreshed,
-                    &mut refreshed_scores,
-                    &mut refreshed_len,
-                    var,
-                    score,
-                );
-            }
-        }
-
+        let mut ranking = score::Ranking::new();
+        self.rescore_shortlist(&env, scope, &mut ranking)?;
         if self.shortlist_age < SHORTLIST_AGE_CAP
-            && let Some((winner, _)) = best
+            && let Some((winner, _)) = ranking.best
         {
             self.scans.flush_to_clock(clock);
             self.shortlist_age = self.shortlist_age.saturating_add(1);
-            self.sync_shortlist(&refreshed, refreshed_len);
+            self.sync_shortlist(&ranking);
             return Ok(PickOutcome::Found(winner));
         }
         self.shortlist_age = 0;
@@ -336,74 +302,100 @@ impl Pricing {
 
         while self.sweep_remaining > 0 {
             let chunk = self.sweep_remaining.min(slice_len);
-            let next_cursor = self.cursor.checked_add(chunk);
-            let fast_contiguous = matches!(scope, partition::scope::ColumnScope::All)
-                && table.retry_guard.is_none()
-                && table.fixed.1 == 0
-                && !self.has_tabu_cols()
-                && !table.domain.has_free_steered()
-                && next_cursor.is_some_and(|end_u32| end_u32 <= scope_len);
-            if fast_contiguous && let Some(end_u32) = next_cursor {
-                let start = usize::try_from(self.cursor).map_err(|_| missing)?;
-                let end = usize::try_from(end_u32).map_err(|_| missing)?;
-                self.cursor = if end_u32 >= scope_len { 0 } else { end_u32 };
-                self.sweep_remaining = self.sweep_remaining.saturating_sub(chunk);
-                self.scans.record(u64::from(chunk));
-                score::scan_contiguous_chunk8(
-                    start,
-                    (
-                        table.sides.get(start..end).ok_or(missing)?,
-                        table.reduced.get(start..end).ok_or(missing)?,
-                        table.weights.get(start..end).ok_or(missing)?,
-                    ),
-                    env.dual_tol,
-                    &mut best,
-                    (&mut refreshed, &mut refreshed_scores, &mut refreshed_len),
-                )?;
-            } else {
-                for _ in 0..chunk {
-                    let slot = self.cursor;
-                    self.cursor = if slot + 1 >= scope_len { 0 } else { slot + 1 };
-                    self.sweep_remaining = self.sweep_remaining.saturating_sub(1);
-                    self.scans.record(1);
-
-                    let var = scope.candidate_var(slot, env.structurals).ok_or(missing)?;
-                    if !scope.allows(var, env.structurals) || self.is_tabu_col(var) {
-                        continue;
-                    }
-                    if let Some((cand, score)) = score::score_candidate(var, &table, env.dual_tol)?
-                    {
-                        score::update_best(&mut best, cand, score);
-                        score::insert_ranked(
-                            &mut refreshed,
-                            &mut refreshed_scores,
-                            &mut refreshed_len,
-                            var,
-                            score,
-                        );
-                    }
-                }
-            }
+            self.sweep_slice(&env, scope, (scope_len, chunk), &mut ranking)?;
 
             // Record completed slice scans onto DetClock before checking budget so QuantizedCap
             // triggers mid-sweep rather than after scanning all `0..scope_len`.
             self.scans.flush_to_clock(clock);
-            if let Some((winner, _)) = best {
-                self.sync_shortlist(&refreshed, refreshed_len);
+            if let Some((winner, _)) = ranking.best {
+                self.sync_shortlist(&ranking);
                 return Ok(PickOutcome::Found(winner));
             }
             if poll_budget(clock) {
-                self.sync_shortlist(&refreshed, refreshed_len);
+                self.sync_shortlist(&ranking);
                 return Ok(PickOutcome::Budget);
             }
         }
 
         self.scans.flush_to_clock(clock);
-        self.sync_shortlist(&refreshed, refreshed_len);
-        match best {
+        self.sync_shortlist(&ranking);
+        match ranking.best {
             Some((winner, _)) => Ok(PickOutcome::Found(winner)),
             None => Ok(PickOutcome::Optimal),
         }
+    }
+
+    fn rescore_shortlist(
+        &mut self,
+        env: &PickEnv<'_>,
+        scope: partition::scope::ColumnScope<'_>,
+        ranking: &mut score::Ranking,
+    ) -> Result<(), session::InvariantError> {
+        let table = score::ScoreTable::of(env, self.weights.values());
+        for &var in &self.shortlist {
+            self.scans.record(1);
+            if !scope.allows(var, env.structurals) || self.is_tabu_col(var) {
+                continue;
+            }
+            if let Some((cand, score)) = score::score_candidate(var, &table, env.dual_tol)? {
+                ranking.offer(cand, score);
+            }
+        }
+        Ok(())
+    }
+
+    // Prices the next `chunk` of the sweep's `scope_len` columns.
+    fn sweep_slice(
+        &mut self,
+        env: &PickEnv<'_>,
+        scope: partition::scope::ColumnScope<'_>,
+        (scope_len, chunk): (u32, u32),
+        ranking: &mut score::Ranking,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"primal_pricing::pick_entering",
+        };
+        let table = score::ScoreTable::of(env, self.weights.values());
+        let next_cursor = self.cursor.checked_add(chunk);
+        let fast_contiguous = matches!(scope, partition::scope::ColumnScope::All)
+            && table.retry_guard.is_none()
+            && table.fixed.1 == 0
+            && !self.has_tabu_cols()
+            && !table.domain.has_free_steered()
+            && next_cursor.is_some_and(|end_u32| end_u32 <= scope_len);
+        if fast_contiguous && let Some(end_u32) = next_cursor {
+            let start = usize::try_from(self.cursor).map_err(|_| missing)?;
+            let end = usize::try_from(end_u32).map_err(|_| missing)?;
+            self.cursor = if end_u32 >= scope_len { 0 } else { end_u32 };
+            self.sweep_remaining = self.sweep_remaining.saturating_sub(chunk);
+            self.scans.record(u64::from(chunk));
+            return score::scan_contiguous_chunk8(
+                start,
+                (
+                    table.sides.get(start..end).ok_or(missing)?,
+                    table.reduced.get(start..end).ok_or(missing)?,
+                    table.weights.get(start..end).ok_or(missing)?,
+                ),
+                env.dual_tol,
+                &mut ranking.best,
+                (&mut ranking.items, &mut ranking.scores, &mut ranking.len),
+            );
+        }
+        for _ in 0..chunk {
+            let slot = self.cursor;
+            self.cursor = if slot + 1 >= scope_len { 0 } else { slot + 1 };
+            self.sweep_remaining = self.sweep_remaining.saturating_sub(1);
+            self.scans.record(1);
+
+            let var = scope.candidate_var(slot, env.structurals).ok_or(missing)?;
+            if !scope.allows(var, env.structurals) || self.is_tabu_col(var) {
+                continue;
+            }
+            if let Some((cand, score)) = score::score_candidate(var, &table, env.dual_tol)? {
+                ranking.offer(cand, score);
+            }
+        }
+        Ok(())
     }
 
     fn pick_bland(
@@ -418,21 +410,8 @@ impl Pricing {
         };
         let total_vars = env.state.partition().vars();
         let scope_len = scope.candidate_len(total_vars, env.structurals);
-        let domain = env.state.domain();
-        let table = score::ScoreTable {
-            state: env.state,
-            sides: env.state.partition().side_slice(),
-            reduced: env.state.price().reduced_slice(),
-            weights: self.weights.values(),
-            primals: env.state.primal().values(),
-            domain,
-            fixed: domain.fixed_bitmap(),
-            retry_guard: env.retry_guard,
-        };
-        if table.sides.len() < total_vars as usize
-            || table.reduced.len() < total_vars as usize
-            || table.primals.len() < total_vars as usize
-        {
+        let table = score::ScoreTable::of(&env, self.weights.values());
+        if !table.covers(total_vars) {
             return Err(missing);
         }
 
@@ -504,11 +483,10 @@ impl Pricing {
         Ok(())
     }
 
-    fn sync_shortlist(&mut self, items: &[slot::Var; SHORTLIST_CAP], len: usize) {
+    fn sync_shortlist(&mut self, ranking: &score::Ranking) {
         self.shortlist.clear();
-        for &v in items.iter().take(len) {
-            self.shortlist.push(v);
-        }
+        self.shortlist
+            .extend(ranking.items.iter().take(ranking.len).copied());
     }
 }
 

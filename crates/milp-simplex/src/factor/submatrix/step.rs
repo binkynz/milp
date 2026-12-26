@@ -4,6 +4,36 @@ use milp_core::index::Key as _;
 
 use crate::{policy, session, slot};
 
+// Marks where each position of a row sits in it.
+#[inline]
+fn index_row(workspace: &mut super::Workspace, row_line: &[(f64, slot::Position, u32)]) {
+    let ws_gen = workspace.generation;
+    let ws_entries = workspace.entries.as_mut_slice();
+    let (chunks, rem) = row_line.as_chunks::<4>();
+    let mut slot = 0_u32;
+    for &[(_, e0, _), (_, e1, _), (_, e2, _), (_, e3, _)] in chunks {
+        if let Some(cell) = ws_entries.get_mut(e0.slot()) {
+            *cell = (ws_gen, slot);
+        }
+        if let Some(cell) = ws_entries.get_mut(e1.slot()) {
+            *cell = (ws_gen, slot + 1);
+        }
+        if let Some(cell) = ws_entries.get_mut(e2.slot()) {
+            *cell = (ws_gen, slot + 2);
+        }
+        if let Some(cell) = ws_entries.get_mut(e3.slot()) {
+            *cell = (ws_gen, slot + 3);
+        }
+        slot += 4;
+    }
+    for &(_, entry, _) in rem {
+        if let Some(cell) = ws_entries.get_mut(entry.slot()) {
+            *cell = (ws_gen, slot);
+        }
+        slot += 1;
+    }
+}
+
 impl super::Step {
     pub(crate) fn run(
         &mut self,
@@ -146,9 +176,6 @@ impl super::Step {
         multiplier: f64,
         workspace: &mut super::Workspace,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError {
-            at: &"step::update",
-        };
         // A pivot row with no entry beyond the pivot changes no row below it; most of a nearly
         // slack basis's rows pivot so, and their rows below can be long.
         if self.pivot_row_pos.is_empty() {
@@ -160,101 +187,9 @@ impl super::Step {
         self.fills.clear();
         if let (&[after], &[value]) = (self.pivot_row_pos.as_slice(), self.pivot_row_val.as_slice())
         {
-            let row_line = matrix.rows.line_mut(below).ok_or(missing)?;
-            self.eliminated = self
-                .eliminated
-                .saturating_add(row_line.len() as u64)
-                .saturating_add(1);
-            let change = neg_mult * value;
-            if let Some((slot, (entry, _, _))) = row_line
-                .iter_mut()
-                .enumerate()
-                .find(|(_, (_, pos, _))| *pos == after)
-            {
-                let old = *entry;
-                let new = old + change;
-                *entry = new;
-                super::change_max(maxima_cols, after, old, new)?;
-                if new.abs() < policy::ZERO {
-                    self.drops
-                        .push((after, u32::try_from(slot).map_err(|_| missing)?));
-                }
-            } else if change.abs() >= policy::ZERO {
-                self.fills.push((after, change));
-            }
+            self.change_one(matrix, maxima_cols, below, (after, neg_mult * value))?;
         } else {
-            workspace.begin();
-            let ws_gen = workspace.generation;
-            let ws_entries = workspace.entries.as_mut_slice();
-            {
-                let row_line = matrix.rows.line_mut(below).ok_or(missing)?;
-                if row_line.is_empty() {
-                    self.eliminated = self
-                        .eliminated
-                        .saturating_add(self.pivot_row_pos.len() as u64);
-                    for (&after, &value) in self.pivot_row_pos.iter().zip(&self.pivot_row_val) {
-                        let change = neg_mult * value;
-                        if change.abs() >= policy::ZERO {
-                            self.fills.push((after, change));
-                        }
-                    }
-                } else {
-                    let (chunks, rem) = row_line.as_chunks::<4>();
-                    let mut slot = 0_u32;
-                    for &[(_, e0, _), (_, e1, _), (_, e2, _), (_, e3, _)] in chunks {
-                        if let Some(cell) = ws_entries.get_mut(e0.slot()) {
-                            *cell = (ws_gen, slot);
-                        }
-                        if let Some(cell) = ws_entries.get_mut(e1.slot()) {
-                            *cell = (ws_gen, slot + 1);
-                        }
-                        if let Some(cell) = ws_entries.get_mut(e2.slot()) {
-                            *cell = (ws_gen, slot + 2);
-                        }
-                        if let Some(cell) = ws_entries.get_mut(e3.slot()) {
-                            *cell = (ws_gen, slot + 3);
-                        }
-                        slot += 4;
-                    }
-                    for &(_, entry, _) in rem {
-                        if let Some(cell) = ws_entries.get_mut(entry.slot()) {
-                            *cell = (ws_gen, slot);
-                        }
-                        slot += 1;
-                    }
-                    self.eliminated = self
-                        .eliminated
-                        .saturating_add(row_line.len() as u64)
-                        .saturating_add(self.pivot_row_pos.len() as u64);
-
-                    let ws_read = &*ws_entries;
-                    for (&after, &value) in self.pivot_row_pos.iter().zip(&self.pivot_row_val) {
-                        let change = neg_mult * value;
-                        let recalled = ws_read
-                            .get(after.slot())
-                            .and_then(|&(mark, slot)| (mark == ws_gen).then_some(slot));
-
-                        match recalled {
-                            Some(slot) => {
-                                let (entry, _, _) =
-                                    row_line.get_mut(slot as usize).ok_or(missing)?;
-                                let old = *entry;
-                                let new = old + change;
-                                *entry = new;
-
-                                super::change_max(maxima_cols, after, old, new)?;
-                                if new.abs() < policy::ZERO {
-                                    self.drops.push((after, slot));
-                                }
-                            }
-                            None if change.abs() >= policy::ZERO => {
-                                self.fills.push((after, change));
-                            }
-                            None => {}
-                        }
-                    }
-                }
-            }
+            self.change_all(matrix, maxima_cols, below, neg_mult, workspace)?;
         }
         for &(after, change) in &self.fills {
             matrix.insert(below, after, change)?;
@@ -271,6 +206,101 @@ impl super::Step {
             };
             matrix.unlink_column_at(after, in_column, below)?;
             self.eliminated = self.eliminated.saturating_add(in_row);
+        }
+        Ok(())
+    }
+
+    // Adds `change` to row `below` at `after`, listing it as a fill or a drop.
+    #[inline]
+    fn change_one(
+        &mut self,
+        matrix: &mut super::Submatrix,
+        maxima_cols: &mut [f64],
+        below: slot::Row,
+        (after, change): (slot::Position, f64),
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"step::update",
+        };
+        let row_line = matrix.rows.line_mut(below).ok_or(missing)?;
+        self.eliminated = self
+            .eliminated
+            .saturating_add(row_line.len() as u64)
+            .saturating_add(1);
+        if let Some((slot, (entry, _, _))) = row_line
+            .iter_mut()
+            .enumerate()
+            .find(|(_, (_, pos, _))| *pos == after)
+        {
+            let old = *entry;
+            let new = old + change;
+            *entry = new;
+            super::change_max(maxima_cols, after, old, new)?;
+            if new.abs() < policy::ZERO {
+                self.drops
+                    .push((after, u32::try_from(slot).map_err(|_| missing)?));
+            }
+        } else if change.abs() >= policy::ZERO {
+            self.fills.push((after, change));
+        }
+        Ok(())
+    }
+
+    // Adds the pivot row times `neg_mult` to row `below`, listing its fills and drops.
+    #[inline]
+    fn change_all(
+        &mut self,
+        matrix: &mut super::Submatrix,
+        maxima_cols: &mut [f64],
+        below: slot::Row,
+        neg_mult: f64,
+        workspace: &mut super::Workspace,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"step::update",
+        };
+        workspace.begin();
+        let row_line = matrix.rows.line_mut(below).ok_or(missing)?;
+        self.eliminated = self
+            .eliminated
+            .saturating_add(row_line.len() as u64)
+            .saturating_add(self.pivot_row_pos.len() as u64);
+        if row_line.is_empty() {
+            for (&after, &value) in self.pivot_row_pos.iter().zip(&self.pivot_row_val) {
+                let change = neg_mult * value;
+                if change.abs() >= policy::ZERO {
+                    self.fills.push((after, change));
+                }
+            }
+            return Ok(());
+        }
+
+        index_row(workspace, row_line);
+        let ws_gen = workspace.generation;
+        let ws_read = workspace.entries.as_slice();
+        for (&after, &value) in self.pivot_row_pos.iter().zip(&self.pivot_row_val) {
+            let change = neg_mult * value;
+            let recalled = ws_read
+                .get(after.slot())
+                .and_then(|&(mark, slot)| (mark == ws_gen).then_some(slot));
+
+            match recalled {
+                Some(slot) => {
+                    let (entry, _, _) = row_line.get_mut(slot as usize).ok_or(missing)?;
+                    let old = *entry;
+                    let new = old + change;
+                    *entry = new;
+
+                    super::change_max(maxima_cols, after, old, new)?;
+                    if new.abs() < policy::ZERO {
+                        self.drops.push((after, slot));
+                    }
+                }
+                None if change.abs() >= policy::ZERO => {
+                    self.fills.push((after, change));
+                }
+                None => {}
+            }
         }
         Ok(())
     }

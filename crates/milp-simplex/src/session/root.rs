@@ -71,46 +71,17 @@ impl Root {
                 .iter()
                 .map(|&value| (value as f64 * scale::Scaling::power(-i32::from(common))).abs())
                 .fold(0.0, f64::max);
-            let result = match Auxiliary::solve(
-                model,
+            let Some(result) = Root::seek(
+                (model, scaling, state),
                 &barred,
                 (objective, largest),
                 cap,
-                (&mut *counters, &mut *verified),
+                (&mut *counters, &mut *verified, &mut *projected),
                 clock,
-            ) {
-                AuxiliaryOutcome::Found(point) => {
-                    let verify_budget = effort::Budget::from_clock(clock);
-                    match shift::Interior::verify_with_budget(
-                        (model, scaling, state),
-                        (&point.duals, point.margins == Margins::Open),
-                        objective,
-                        (&mut *verified, &mut *projected),
-                        verify_budget,
-                    )? {
-                        shift::VerifyOutcome::Verified(interior) => Ok(*interior),
-                        shift::VerifyOutcome::Declined(declined) => Err(declined),
-                        shift::VerifyOutcome::BudgetExhausted => {
-                            counters.rooted(efforts);
-                            for stage in &efforts {
-                                proof::Proof::record_evaluation_clock(
-                                    counter::Pass::NONE,
-                                    stage,
-                                    clock,
-                                );
-                            }
-                            return Ok(None);
-                        }
-                    }
-                }
-                AuxiliaryOutcome::Declined => Err(shift::Declined::Unverified),
-                AuxiliaryOutcome::BudgetExhausted => {
-                    counters.rooted(efforts);
-                    for stage in &efforts {
-                        proof::Proof::record_evaluation_clock(counter::Pass::NONE, stage, clock);
-                    }
-                    return Ok(None);
-                }
+            )?
+            else {
+                Root::record(efforts, counters, clock);
+                return Ok(None);
             };
             self.found = Some(CachedInterior {
                 objective: id,
@@ -161,11 +132,7 @@ impl Root {
             None => Err(shift::Declined::Unverified),
         };
 
-        counters.rooted(efforts);
-        // Each stage's passes, bookkeeping and exact operations, recorded as the bound's.
-        for stage in &efforts {
-            proof::Proof::record_evaluation_clock(counter::Pass::NONE, stage, clock);
-        }
+        Root::record(efforts, counters, clock);
         efforts.iter().try_for_each(effort::Effort::sound)?;
         diagnostics.shifted(outcome.as_ref().map(|_| ()).map_err(|declined| *declined));
         let Ok((value, shifted)) = outcome else {
@@ -174,6 +141,58 @@ impl Root {
 
         self.last = Some(LastShifted { binding, shifted });
         Ok(Some(value))
+    }
+
+    // An interior point for `objective`, or why there is none; none at all where the clock ran out
+    // before either was known.
+    fn seek(
+        (model, scaling, state): (&model::Model, &scale::Scaling, &state::State),
+        barred: &[bool],
+        (objective, largest): (&[(slot::Var, i64)], f64),
+        cap: solve::Pivots,
+        (counters, verified, projected): (
+            &mut counter::Counters,
+            &mut effort::Effort,
+            &mut effort::Effort,
+        ),
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<Result<shift::Interior, shift::Declined>>, session::InvariantError> {
+        let point = match Auxiliary::solve(
+            model,
+            barred,
+            (objective, largest),
+            cap,
+            (counters, &mut *verified),
+            clock,
+        ) {
+            AuxiliaryOutcome::Found(point) => point,
+            AuxiliaryOutcome::Declined => return Ok(Some(Err(shift::Declined::Unverified))),
+            AuxiliaryOutcome::BudgetExhausted => return Ok(None),
+        };
+        let outcome = shift::Interior::verify_with_budget(
+            (model, scaling, state),
+            (&point.duals, point.margins == Margins::Open),
+            objective,
+            (verified, projected),
+            effort::Budget::from_clock(clock),
+        )?;
+        Ok(match outcome {
+            shift::VerifyOutcome::Verified(interior) => Some(Ok(*interior)),
+            shift::VerifyOutcome::Declined(declined) => Some(Err(declined)),
+            shift::VerifyOutcome::BudgetExhausted => None,
+        })
+    }
+
+    // Each stage's passes, bookkeeping and exact operations, recorded as the bound's.
+    fn record(
+        efforts: [effort::Effort; 3],
+        counters: &mut counter::Counters,
+        clock: &mut clock::DetClock,
+    ) {
+        counters.rooted(efforts);
+        for stage in &efforts {
+            proof::Proof::record_evaluation_clock(counter::Pass::NONE, stage, clock);
+        }
     }
 
     // Drops the last shift's combination: every root request starts with it, whether or not it
@@ -248,6 +267,90 @@ struct Margin {
     cap: i64,
 }
 
+// The auxiliary LP while its rows are added.
+struct Draft {
+    built: builder::Builder<builder::Pending>,
+    duals: Vec<Option<column::Id>>,
+    margins: Vec<Margin>,
+}
+
+impl Draft {
+    fn add_margin(&mut self, cap: i64) -> Option<column::Id> {
+        let column = self.built.column(column::Bounds::new(0, cap).ok()?).ok()?;
+        self.margins.push(Margin { column, cap });
+        Some(column)
+    }
+
+    // A row's dual within ±`ymax`, with a margin off zero where the row has one steering side.
+    fn add_dual(&mut self, steering: column::Steering, ymax: i64, cap: i64) -> Option<()> {
+        let (lower, upper) = match (steering.lower.is_steering(), steering.upper.is_steering()) {
+            (false, true) => (0, ymax),
+            (true, false) => (-ymax, 0),
+            _ => (-ymax, ymax),
+        };
+        let open = column::Steering::of(
+            column::SideRole::from_steering(lower < 0),
+            column::SideRole::from_steering(upper > 0),
+        );
+        let bounds = column::Bounds::new(lower, upper).ok()?;
+        let dual = self.built.steered(bounds, open).ok()?;
+        self.duals.push(Some(dual));
+        if steering.lower != steering.upper {
+            let margin = self.add_margin(cap)?;
+            let sign = if steering.upper.is_steering() { 1 } else { -1 };
+            let terms = term::Terms::from_values([(dual, sign), (margin, -1)]).ok()?;
+            self.built.row(terms, row::Range::AtLeast(0)).ok()?;
+        }
+        Some(())
+    }
+
+    // The dual row of a column with a steering side, its cost in units of 2^shift.
+    fn add_column(
+        &mut self,
+        entries: impl Iterator<Item = (slot::Row, i64)>,
+        steering: column::Steering,
+        (cost, unit, shift): (i64, f64, i32),
+        cap: i64,
+    ) -> Option<()> {
+        let mut terms: Vec<(column::Id, i64)> = entries
+            .filter_map(|(row, value)| {
+                let dual = self.duals.get(row.slot()).copied().flatten()?;
+                Some((dual, value))
+            })
+            .collect();
+        let range = match (steering.lower.is_steering(), steering.upper.is_steering()) {
+            (true, true) => {
+                row::Range::Equal(Auxiliary::checked_i64((cost as f64 / unit).round())?)
+            }
+            (false, true) => {
+                terms.push((self.add_margin(cap)?, 1));
+                row::Range::AtMost(Auxiliary::floor_div_pow2(cost, shift)?)
+            }
+            _ => {
+                terms.push((self.add_margin(cap)?, -1));
+                row::Range::AtLeast(Auxiliary::ceil_div_pow2(cost, shift)?)
+            }
+        };
+        if !terms.is_empty() {
+            let terms = term::Terms::from_values(terms).ok()?;
+            self.built.row(terms, range).ok()?;
+        }
+        Some(())
+    }
+
+    // The LP with the sum of its margins maximised.
+    fn finish(self) -> Option<BuiltLp> {
+        let margins = self.margins.iter().map(|margin| (margin.column, -1));
+        let objective = term::Terms::from_values(margins).ok()?;
+        let (built, _) = self.built.objective(objective).ok()?;
+        Some(BuiltLp {
+            model: built.build(),
+            duals: self.duals,
+            margins: self.margins,
+        })
+    }
+}
+
 // A dual point strictly inside every sign the model's steering sides ask for, found in floating
 // point by an engine of its own over the model's dual: a column y_i per row that may move, boxed
 // at ±2^h around the reading's largest multiplier, one-signed where one side of its row steers;
@@ -306,98 +409,86 @@ impl Auxiliary {
             return AuxiliaryOutcome::Declined;
         }
 
-        if clock.is_frame_expired()
-            || effort::Budget::from_clock(clock)
-                .is_some_and(|b| b.exceeded(counter::Pass::NONE, effort))
-        {
+        if Auxiliary::exhausted(clock, effort) {
             return AuxiliaryOutcome::BudgetExhausted;
         }
 
         match Tries::new(u64::from(cap.get())).run(|offset, left| {
-            if clock.is_frame_expired()
-                || effort::Budget::from_clock(clock)
-                    .is_some_and(|b| b.exceeded(counter::Pass::NONE, effort))
-            {
-                return TryStep {
-                    ending: Ending::Capped,
-                    budget_exhausted: true,
-                    found: None,
-                    taken: 0,
-                };
+            if Auxiliary::exhausted(clock, effort) {
+                return TryStep::stopped(Ending::Capped, true);
             }
             effort.scanned(model.pass().count());
-            if effort::Budget::from_clock(clock)
-                .is_some_and(|b| b.exceeded(counter::Pass::NONE, effort))
-            {
-                return TryStep {
-                    ending: Ending::Capped,
-                    budget_exhausted: true,
-                    found: None,
-                    taken: 0,
-                };
+            if Auxiliary::exhausted(clock, effort) {
+                return TryStep::stopped(Ending::Capped, true);
             }
             let exponent = exponent.saturating_add(offset).clamp(2, 90);
             let Some(built) = Auxiliary::build(model, barred, &costs, (exponent, largest)) else {
-                return TryStep {
-                    ending: Ending::Unbuilt,
-                    budget_exhausted: false,
-                    found: None,
-                    taken: 0,
-                };
+                return TryStep::stopped(Ending::Unbuilt, false);
             };
-            let lines =
-                u64::from(built.model.rows()).saturating_add(u64::from(built.model.columns()));
-            let pivots = u32::try_from(lines.saturating_mul(Auxiliary::PIVOTS_PER_LINE).min(left))
-                .unwrap_or(u32::MAX);
-            let mut inner =
-                session::Session::new(Arc::new(built.model), policy::SimplexPolicy::default());
-            let solved = inner.solve_with_clock(
-                solve::Request {
-                    budget: solve::Budget::new(solve::Pivots::new(pivots)),
-                    cutoff: None,
-                    bound: solve::Bound::Asked,
-                },
-                None,
-                &mut *clock,
-            );
-            let ending = Ending::of(&solved);
-            let found = match solved {
-                Ok(solve::Outcome::Optimal(view)) => {
-                    let unit = (2.0_f64).powi((exponent - Auxiliary::GRID).max(0));
-                    let duals: Vec<f64> = built
-                        .duals
-                        .iter()
-                        .map(|column| {
-                            column
-                                .map_or(0.0, |column| view.value(column).unwrap_or(f64::NAN) * unit)
-                        })
-                        .collect();
-                    let open = built.margins.iter().all(|margin| {
-                        view.value(margin.column)
-                            .is_some_and(|value| value > Auxiliary::OPEN * margin.cap as f64)
-                    });
-                    Some(Point {
-                        duals,
-                        margins: if open { Margins::Open } else { Margins::Closed },
-                    })
-                }
-                _ => None,
-            };
-            let taken = inner.counters();
-            counters.absorb(taken);
-            let budget_exhausted = clock.is_frame_expired()
-                || effort::Budget::from_clock(clock)
-                    .is_some_and(|b| b.exceeded(counter::Pass::NONE, effort));
-            TryStep {
-                ending,
-                budget_exhausted,
-                found,
-                taken: taken.pivots,
-            }
+            Auxiliary::attempt(built, (exponent, left), (&mut *counters, &*effort), clock)
         }) {
             TryOutcome::Found(point) => AuxiliaryOutcome::Found(point),
             TryOutcome::Declined => AuxiliaryOutcome::Declined,
             TryOutcome::BudgetExhausted => AuxiliaryOutcome::BudgetExhausted,
+        }
+    }
+
+    fn exhausted(clock: &clock::DetClock, effort: &effort::Effort) -> bool {
+        clock.is_frame_expired()
+            || effort::Budget::from_clock(clock)
+                .is_some_and(|b| b.exceeded(counter::Pass::NONE, effort))
+    }
+
+    // Solves the LP for one box exponent in an engine of its own, within `left` pivots.
+    fn attempt(
+        built: BuiltLp,
+        (exponent, left): (i32, u64),
+        (counters, effort): (&mut counter::Counters, &effort::Effort),
+        clock: &mut clock::DetClock,
+    ) -> TryStep<Point> {
+        let lines = u64::from(built.model.rows()).saturating_add(u64::from(built.model.columns()));
+        let pivots = u32::try_from(lines.saturating_mul(Auxiliary::PIVOTS_PER_LINE).min(left))
+            .unwrap_or(u32::MAX);
+        let mut inner =
+            session::Session::new(Arc::new(built.model), policy::SimplexPolicy::default());
+        let solved = inner.solve_with_clock(
+            solve::Request {
+                budget: solve::Budget::new(solve::Pivots::new(pivots)),
+                cutoff: None,
+                bound: solve::Bound::Asked,
+            },
+            None,
+            &mut *clock,
+        );
+        let ending = Ending::of(&solved);
+        let found = match solved {
+            Ok(solve::Outcome::Optimal(view)) => {
+                let unit = (2.0_f64).powi((exponent - Auxiliary::GRID).max(0));
+                let duals: Vec<f64> = built
+                    .duals
+                    .iter()
+                    .map(|column| {
+                        column.map_or(0.0, |column| view.value(column).unwrap_or(f64::NAN) * unit)
+                    })
+                    .collect();
+                let open = built.margins.iter().all(|margin| {
+                    view.value(margin.column)
+                        .is_some_and(|value| value > Auxiliary::OPEN * margin.cap as f64)
+                });
+                Some(Point {
+                    duals,
+                    margins: if open { Margins::Open } else { Margins::Closed },
+                })
+            }
+            _ => None,
+        };
+        let taken = inner.counters();
+        counters.absorb(taken);
+        TryStep {
+            ending,
+            budget_exhausted: Auxiliary::exhausted(clock, effort),
+            found,
+            taken: taken.pivots,
         }
     }
 
@@ -428,107 +519,28 @@ impl Auxiliary {
         let column_margin =
             Auxiliary::checked_i64(shifted_cost as f64 / Auxiliary::MARGIN_SHARE)?.max(1);
 
-        let mut built = builder::Builder::new();
-        let mut duals = Vec::new();
-        let mut margins = Vec::new();
+        let mut draft = Draft {
+            built: builder::Builder::new(),
+            duals: Vec::new(),
+            margins: Vec::new(),
+        };
         for ((_, range), &barred) in model.ranges().iter().zip(barred) {
             if barred {
-                duals.push(None);
-                continue;
-            }
-            let steering = range.steering();
-            let (lower, upper) = match (steering.lower.is_steering(), steering.upper.is_steering())
-            {
-                (false, true) => (0, ymax),
-                (true, false) => (-ymax, 0),
-                _ => (-ymax, ymax),
-            };
-            let open = column::Steering::of(
-                column::SideRole::from_steering(lower < 0),
-                column::SideRole::from_steering(upper > 0),
-            );
-            let dual = built
-                .steered(column::Bounds::new(lower, upper).ok()?, open)
-                .ok()?;
-            duals.push(Some(dual));
-            if steering.lower != steering.upper {
-                let margin = built
-                    .column(column::Bounds::new(0, row_margin).ok()?)
-                    .ok()?;
-                let sign = if steering.upper.is_steering() { 1 } else { -1 };
-                built
-                    .row(
-                        term::Terms::from_values([(dual, sign), (margin, -1)]).ok()?,
-                        row::Range::AtLeast(0),
-                    )
-                    .ok()?;
-                margins.push(Margin {
-                    column: margin,
-                    cap: row_margin,
-                });
+                draft.duals.push(None);
+            } else {
+                draft.add_dual(range.steering(), ymax, row_margin)?;
             }
         }
-
         let by_column = model.by_column();
-        for ((column, steering), &cost) in
+        for ((column, &steering), &cost) in
             (0_u32..).zip(model.column_steering().values()).zip(costs)
         {
-            if !steering.any() {
-                continue;
+            if steering.any() {
+                let entries = by_column.line(column)?;
+                draft.add_column(entries, steering, (cost, unit, shift), column_margin)?;
             }
-            let mut terms: Vec<(column::Id, i64)> = by_column
-                .line(column)?
-                .filter_map(|(row, value)| {
-                    duals
-                        .get(row.slot())
-                        .copied()
-                        .flatten()
-                        .map(|dual| (dual, value))
-                })
-                .collect();
-            let range = match (steering.lower.is_steering(), steering.upper.is_steering()) {
-                (true, true) => {
-                    row::Range::Equal(Auxiliary::checked_i64((cost as f64 / unit).round())?)
-                }
-                (false, true) => {
-                    let margin = built
-                        .column(column::Bounds::new(0, column_margin).ok()?)
-                        .ok()?;
-                    terms.push((margin, 1));
-                    margins.push(Margin {
-                        column: margin,
-                        cap: column_margin,
-                    });
-                    row::Range::AtMost(Auxiliary::floor_div_pow2(cost, shift)?)
-                }
-                _ => {
-                    let margin = built
-                        .column(column::Bounds::new(0, column_margin).ok()?)
-                        .ok()?;
-                    terms.push((margin, -1));
-                    margins.push(Margin {
-                        column: margin,
-                        cap: column_margin,
-                    });
-                    row::Range::AtLeast(Auxiliary::ceil_div_pow2(cost, shift)?)
-                }
-            };
-            if terms.is_empty() {
-                continue;
-            }
-            built
-                .row(term::Terms::from_values(terms).ok()?, range)
-                .ok()?;
         }
-
-        let objective =
-            term::Terms::from_values(margins.iter().map(|margin| (margin.column, -1))).ok()?;
-        let (built, _) = built.objective(objective).ok()?;
-        Some(BuiltLp {
-            model: built.build(),
-            duals,
-            margins,
-        })
+        draft.finish()
     }
 
     // Converts a finite floating-point value to `i64` without saturating out-of-range values.
@@ -582,6 +594,18 @@ struct TryStep<T> {
     budget_exhausted: bool,
     found: Option<T>,
     taken: u64,
+}
+
+impl<T> TryStep<T> {
+    // A try that ended before its engine took a pivot.
+    fn stopped(ending: Ending, budget_exhausted: bool) -> TryStep<T> {
+        TryStep {
+            ending,
+            budget_exhausted,
+            found: None,
+            taken: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

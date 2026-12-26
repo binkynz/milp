@@ -44,11 +44,7 @@ impl primal::Primal {
             .placement()
             .flip_primal(entering.var, basis.workspace().column(), opp_side)?;
         if opp_role == model::column::SideRole::Steering && step > primal::SAFE_STEER_STEP_CAP {
-            if let Some(shift) = self.core.perturbation.row_rhs_shift() {
-                basis.recompute_primals_shifted(env.scaling, state, shift)?;
-            } else {
-                basis.recompute_primals(env.scaling, state)?;
-            }
+            self.recompute_after_long_step(basis, state, env)?;
         }
         env.counters.flipped(1);
         env.counters.pivoted();
@@ -98,7 +94,6 @@ impl primal::Primal {
         ),
         clock: &mut clock::DetClock,
     ) -> Result<Option<dual_iter::Exit>, session::InvariantError> {
-        let vars = state.partition().vars();
         basis.btran_unit(leaving.position)?;
         basis.price_indexed_scoped(env.scaling, state, scope)?;
 
@@ -112,31 +107,8 @@ impl primal::Primal {
                 })?;
         let agreement = basis.inverse().agreement(priced, leaving.alpha);
         if agreement == policy::numerical::Agreement::Reject {
-            self.run.pivot_rejects = self.run.pivot_rejects.saturating_add(1);
-            env.counters.rejected();
-            basis
-                .recovery_mut()
-                .forbid(recovery::Change::new(leaving.position, entering.var));
-            let reject_cap = u32::try_from(policy::LU_THRESHOLDS.len()).unwrap_or(u32::MAX);
-            if basis.inverse().updates() == 0
-                && basis.mismatched() == inverse::Escalation::Exhausted
-                && self.run.pivot_rejects >= reject_cap
-            {
-                return Ok(Some(dual_iter::Exit::Trouble(
-                    solve::Trouble::PivotInstability,
-                )));
-            }
-            if let Some(exit) = self.verify_and_rebuild_primal(
-                basis,
-                state,
-                env,
-                (factor_policy::Reason::PivotMismatch, scope),
-            )? {
-                return Ok(Some(exit));
-            }
-            self.refresh_phase_duals(basis, state, env, (allowance, scope), clock)?;
-            self.core.pricing.invalidate_shortlist(vars);
-            return Ok(None);
+            let change = recovery::Change::new(leaving.position, entering.var);
+            return self.reject_exchange(basis, state, env, (change, allowance, scope), clock);
         }
 
         self.run.pivot_rejects = 0;
@@ -157,35 +129,11 @@ impl primal::Primal {
             partition::Status::Basic(_) => false,
         };
         if leaving_steered && leaving.step > primal::SAFE_STEER_STEP_CAP {
-            if let Some(shift) = self.core.perturbation.row_rhs_shift() {
-                basis.recompute_primals_shifted(env.scaling, state, shift)?;
-            } else {
-                basis.recompute_primals(env.scaling, state)?;
-            }
+            self.recompute_after_long_step(basis, state, env)?;
         }
 
         let phase_mode = self.core.phase.mode();
-        let theta_d = entering.reduced / leaving.alpha;
-        let ws = basis.workspace();
-        match phase_mode {
-            phase::PhaseMode::PhaseII => {
-                state.step_duals_primal(
-                    theta_d,
-                    ws.rho(),
-                    ws.row(),
-                    (entering.var, leaving.var),
-                )?;
-            }
-            phase::PhaseMode::PhaseI => {
-                let leaving_prev_weight = self.core.phase.weight_at(leaving.position);
-                state.step_phase1_duals_primal(
-                    theta_d,
-                    ws.rho(),
-                    ws.row(),
-                    (entering.var, leaving.var, leaving_prev_weight),
-                )?;
-            }
-        }
+        self.step_duals(basis, state, entering, leaving)?;
 
         self.core.pricing.update_after_pivot_scoped(
             basis,
@@ -227,6 +175,84 @@ impl primal::Primal {
             },
             clock,
         )
+    }
+
+    // Forbids an exchange whose row and column disagree on the pivot and starts over on a new
+    // factor. An exit when even a fresh, tightest factor keeps disagreeing.
+    fn reject_exchange(
+        &mut self,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        env: &mut primal::RunEnv<'_>,
+        (change, allowance, scope): (
+            recovery::Change,
+            domain::Allowance,
+            partition::scope::ColumnScope<'_>,
+        ),
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<dual_iter::Exit>, session::InvariantError> {
+        let vars = state.partition().vars();
+        self.run.pivot_rejects = self.run.pivot_rejects.saturating_add(1);
+        env.counters.rejected();
+        basis.recovery_mut().forbid(change);
+        let reject_cap = u32::try_from(policy::LU_THRESHOLDS.len()).unwrap_or(u32::MAX);
+        if basis.inverse().updates() == 0
+            && basis.mismatched() == inverse::Escalation::Exhausted
+            && self.run.pivot_rejects >= reject_cap
+        {
+            return Ok(Some(dual_iter::Exit::Trouble(
+                solve::Trouble::PivotInstability,
+            )));
+        }
+        if let Some(exit) = self.verify_and_rebuild_primal(
+            basis,
+            state,
+            env,
+            (factor_policy::Reason::PivotMismatch, scope),
+        )? {
+            return Ok(Some(exit));
+        }
+        self.refresh_phase_duals(basis, state, env, (allowance, scope), clock)?;
+        self.core.pricing.invalidate_shortlist(vars);
+        Ok(None)
+    }
+
+    // Solves for x_B afresh after a step too long to have been followed.
+    fn recompute_after_long_step(
+        &self,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        env: &primal::RunEnv<'_>,
+    ) -> Result<(), session::InvariantError> {
+        match self.core.perturbation.row_rhs_shift() {
+            Some(shift) => basis.recompute_primals_shifted(env.scaling, state, shift),
+            None => basis.recompute_primals(env.scaling, state),
+        }
+    }
+
+    fn step_duals(
+        &self,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        entering: pricing::Entering,
+        leaving: ratio::Leaving,
+    ) -> Result<(), session::InvariantError> {
+        let theta_d = entering.reduced / leaving.alpha;
+        let ws = basis.workspace();
+        match self.core.phase.mode() {
+            phase::PhaseMode::PhaseII => {
+                state.step_duals_primal(theta_d, ws.rho(), ws.row(), (entering.var, leaving.var))
+            }
+            phase::PhaseMode::PhaseI => {
+                let leaving_prev_weight = self.core.phase.weight_at(leaving.position);
+                state.step_phase1_duals_primal(
+                    theta_d,
+                    ws.rho(),
+                    ws.row(),
+                    (entering.var, leaving.var, leaving_prev_weight),
+                )
+            }
+        }
     }
 
     fn post_exchange_update(

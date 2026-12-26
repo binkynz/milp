@@ -6,6 +6,60 @@ use crate::model::column;
 use crate::presolve::{aggregate, working};
 use crate::session;
 
+/// A row as the row pass finds it, its dead entries dropped.
+struct RowVisit {
+    lower: Option<i64>,
+    upper: Option<i64>,
+    len: usize,
+    singleton: Option<(u32, i64)>,
+    activity: Option<working::Activity>,
+}
+
+/// A side of a row, which holds its activity from below or above.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowSide {
+    Lower,
+    Upper,
+}
+
+/// One end of a row's activity: what its bounded columns sum to, `None` past `i128`, and how many
+/// more have no bound there.
+#[derive(Clone, Copy)]
+struct Reach {
+    sum: Option<i128>,
+    free: u32,
+}
+
+impl Reach {
+    const ZERO: Reach = Reach {
+        sum: Some(0),
+        free: 0,
+    };
+
+    #[inline]
+    fn add(&mut self, coeff: i64, role: column::SideRole, bound: i64) {
+        if role.is_steering() {
+            self.free = self.free.saturating_add(1);
+        } else if let Some(sum) = self.sum {
+            self.sum = i128::from(coeff)
+                .checked_mul(i128::from(bound))
+                .and_then(|term| sum.checked_add(term));
+        }
+    }
+
+    /// Its sum where it says something about some column: with two free ones no column is held.
+    fn usable(self) -> Option<i128> {
+        self.sum.filter(|_| self.free <= 1)
+    }
+}
+
+/// What one row side makes of one column.
+enum Tightening {
+    None,
+    Moved(working::ColState),
+    Infeasible,
+}
+
 impl working::Working {
     pub(in crate::presolve) fn process_rows(
         &mut self,
@@ -14,213 +68,193 @@ impl working::Working {
         let mut forcing_scratch: Vec<(u32, i64)> = Vec::new();
         for r_idx in 0..self.rows.len() {
             scanned = scanned.saturating_add(1);
-            let (row_lo, row_hi, entry_len, singleton, activity) = {
-                let working::Working { rows, cols, .. } = self;
-                let Some(row) = rows.get_mut(r_idx) else {
-                    continue;
-                };
-                if !row.status.is_alive() || row.seen.pruned {
-                    continue;
-                }
-                scanned =
-                    scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
-                row.entries.retain(|&(c, _)| {
-                    cols.get(c as usize)
-                        .is_some_and(|col| col.status.is_alive())
-                });
-                let len = row.entries.len();
-                let singleton = if len == 1 {
-                    row.entries.first().copied()
-                } else {
-                    None
-                };
-                let activity = if len > 1 && (row.lower.is_some() || row.upper.is_some()) {
-                    working::Activity::of(&row.entries, |col| cols.get(col as usize))
-                } else {
-                    None
-                };
-                row.seen = working::RowSeen {
-                    pruned: true,
-                    propagated: activity.is_some_and(|act| !act.may_tighten(row.lower, row.upper)),
-                };
-                (row.lower, row.upper, len, singleton, activity)
+            let Some(visit) = self.visit_row(r_idx, &mut scanned) else {
+                continue;
             };
-
-            if entry_len == 0 {
-                if row_lo.is_some_and(|lo| lo > 0) || row_hi.is_some_and(|hi| hi < 0) {
-                    return Ok((working::WorkingStatus::Infeasible, scanned));
-                }
-                if let Some(row) = self.rows.get_mut(r_idx) {
-                    row.status = working::EntityStatus::Eliminated;
-                }
-                self.stats.rows.empty_rows = self.stats.rows.empty_rows.saturating_add(1);
-                continue;
-            }
-
-            if let (Some(lo), Some(hi)) = (row_lo, row_hi)
-                && lo > hi
-            {
-                return Ok((working::WorkingStatus::Infeasible, scanned));
-            }
-
-            if row_lo.is_none() && row_hi.is_none() {
-                self.eliminate_row(r_idx);
-                self.stats.rows.redundant_rows = self.stats.rows.redundant_rows.saturating_add(1);
-                continue;
-            }
-
-            if entry_len == 1 {
-                if let Some((col_idx, coeff)) = singleton
-                    && coeff != 0
-                {
-                    match self.try_singleton_row(r_idx, col_idx, coeff, row_lo, row_hi)? {
-                        working::SingletonOutcome::Infeasible => {
-                            return Ok((working::WorkingStatus::Infeasible, scanned));
-                        }
-                        working::SingletonOutcome::Eliminated | working::SingletonOutcome::Kept => {
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if let Some(act) = activity {
-                if act.upper_freedom.is_bounded()
-                    && row_lo.is_some_and(|lo| act.max < i128::from(lo))
-                    || act.lower_freedom.is_bounded()
-                        && row_hi.is_some_and(|hi| act.min > i128::from(hi))
-                {
-                    return Ok((working::WorkingStatus::Infeasible, scanned));
-                }
-                let lo_redundant = row_lo
-                    .is_none_or(|lo| act.lower_freedom.is_bounded() && act.min >= i128::from(lo));
-                let hi_redundant = row_hi
-                    .is_none_or(|hi| act.upper_freedom.is_bounded() && act.max <= i128::from(hi));
-                if lo_redundant && hi_redundant {
-                    self.eliminate_row(r_idx);
-                    self.stats.rows.redundant_rows =
-                        self.stats.rows.redundant_rows.saturating_add(1);
-                    continue;
-                }
-                let forced_max = act.upper_freedom.is_bounded()
-                    && row_lo.is_some_and(|lo| act.max == i128::from(lo));
-                let forced_min = act.lower_freedom.is_bounded()
-                    && row_hi.is_some_and(|hi| act.min == i128::from(hi));
-                if forced_max || forced_min {
-                    forcing_scratch.clear();
-                    if let Some(row) = self.rows.get(r_idx) {
-                        forcing_scratch.extend_from_slice(&row.entries);
-                    }
-                    let mut all_fixed = true;
-                    for &(c_u32, a) in &forcing_scratch {
-                        let Some(col) = self.cols.get(c_u32 as usize).copied() else {
-                            all_fixed = false;
-                            continue;
-                        };
-                        let pick_upper = (forced_max && a > 0) || (forced_min && a < 0);
-                        let target = if pick_upper { col.upper } else { col.lower };
-                        if self.try_fix_var(c_u32, target, None)? == super::FixOutcome::Skipped {
-                            all_fixed = false;
-                        }
-                    }
-                    if all_fixed {
-                        self.eliminate_row(r_idx);
-                        self.stats.rows.forcing_rows =
-                            self.stats.rows.forcing_rows.saturating_add(1);
-                    } else if let Some(row) = self.rows.get_mut(r_idx) {
-                        row.seen = working::RowSeen::default();
-                    }
-                }
+            let status = self.process_row(r_idx, &visit, &mut forcing_scratch)?;
+            if status != working::WorkingStatus::Ready {
+                return Ok((status, scanned));
             }
         }
         Ok((working::WorkingStatus::Ready, scanned))
     }
 
+    /// Reads row `r_idx` and marks it seen, `None` where it is dead or was already.
+    fn visit_row(&mut self, r_idx: usize, scanned: &mut u64) -> Option<RowVisit> {
+        let working::Working { rows, cols, .. } = self;
+        let row = rows.get_mut(r_idx)?;
+        if !row.status.is_alive() || row.seen.pruned {
+            return None;
+        }
+        *scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
+        row.entries.retain(|&(c, _)| {
+            cols.get(c as usize)
+                .is_some_and(|col| col.status.is_alive())
+        });
+        let len = row.entries.len();
+        let singleton = if len == 1 {
+            row.entries.first().copied()
+        } else {
+            None
+        };
+        let activity = if len > 1 && (row.lower.is_some() || row.upper.is_some()) {
+            working::Activity::of(&row.entries, |col| cols.get(col as usize))
+        } else {
+            None
+        };
+        row.seen = working::RowSeen {
+            pruned: true,
+            propagated: activity.is_some_and(|act| !act.may_tighten(row.lower, row.upper)),
+        };
+        Some(RowVisit {
+            lower: row.lower,
+            upper: row.upper,
+            len,
+            singleton,
+            activity,
+        })
+    }
+
+    fn process_row(
+        &mut self,
+        r_idx: usize,
+        visit: &RowVisit,
+        forcing_scratch: &mut Vec<(u32, i64)>,
+    ) -> Result<working::WorkingStatus, session::InvariantError> {
+        let &RowVisit { lower, upper, .. } = visit;
+        if visit.len == 0 {
+            if lower.is_some_and(|lo| lo > 0) || upper.is_some_and(|hi| hi < 0) {
+                return Ok(working::WorkingStatus::Infeasible);
+            }
+            if let Some(row) = self.rows.get_mut(r_idx) {
+                row.status = working::EntityStatus::Eliminated;
+            }
+            self.stats.rows.empty_rows = self.stats.rows.empty_rows.saturating_add(1);
+            return Ok(working::WorkingStatus::Ready);
+        }
+        if let (Some(lo), Some(hi)) = (lower, upper)
+            && lo > hi
+        {
+            return Ok(working::WorkingStatus::Infeasible);
+        }
+        if lower.is_none() && upper.is_none() {
+            self.drop_redundant_row(r_idx);
+            return Ok(working::WorkingStatus::Ready);
+        }
+        if visit.len == 1 {
+            return match visit.singleton {
+                Some((col_idx, coeff)) if coeff != 0 => {
+                    self.try_singleton_row(r_idx, (col_idx, coeff), (lower, upper))
+                }
+                _ => Ok(working::WorkingStatus::Ready),
+            };
+        }
+        let Some(act) = visit.activity else {
+            return Ok(working::WorkingStatus::Ready);
+        };
+        if act.misses(lower, upper) {
+            return Ok(working::WorkingStatus::Infeasible);
+        }
+        let lo_redundant =
+            lower.is_none_or(|lo| act.lower_freedom.is_bounded() && act.min >= i128::from(lo));
+        let hi_redundant =
+            upper.is_none_or(|hi| act.upper_freedom.is_bounded() && act.max <= i128::from(hi));
+        if lo_redundant && hi_redundant {
+            self.drop_redundant_row(r_idx);
+            return Ok(working::WorkingStatus::Ready);
+        }
+        let forced_max =
+            act.upper_freedom.is_bounded() && lower.is_some_and(|lo| act.max == i128::from(lo));
+        let forced_min =
+            act.lower_freedom.is_bounded() && upper.is_some_and(|hi| act.min == i128::from(hi));
+        if forced_max || forced_min {
+            self.apply_forcing_row(r_idx, (forced_min, forced_max), forcing_scratch)?;
+        }
+        Ok(working::WorkingStatus::Ready)
+    }
+
+    fn drop_redundant_row(&mut self, r_idx: usize) {
+        self.eliminate_row(r_idx);
+        self.stats.rows.redundant_rows = self.stats.rows.redundant_rows.saturating_add(1);
+    }
+
+    /// Fixes every column of a row that only one end of its activity satisfies.
+    fn apply_forcing_row(
+        &mut self,
+        r_idx: usize,
+        (forced_min, forced_max): (bool, bool),
+        scratch: &mut Vec<(u32, i64)>,
+    ) -> Result<(), session::InvariantError> {
+        scratch.clear();
+        if let Some(row) = self.rows.get(r_idx) {
+            scratch.extend_from_slice(&row.entries);
+        }
+        let mut all_fixed = true;
+        for &(c_u32, a) in &*scratch {
+            let Some(col) = self.cols.get(c_u32 as usize).copied() else {
+                all_fixed = false;
+                continue;
+            };
+            let pick_upper = (forced_max && a > 0) || (forced_min && a < 0);
+            let target = if pick_upper { col.upper } else { col.lower };
+            if self.try_fix_var(c_u32, target, None)? == super::FixOutcome::Skipped {
+                all_fixed = false;
+            }
+        }
+        if all_fixed {
+            self.eliminate_row(r_idx);
+            self.stats.rows.forcing_rows = self.stats.rows.forcing_rows.saturating_add(1);
+        } else if let Some(row) = self.rows.get_mut(r_idx) {
+            row.seen = working::RowSeen::default();
+        }
+        Ok(())
+    }
+
+    /// Makes a row of one column its bounds, where they are integers in range.
     fn try_singleton_row(
         &mut self,
         r_idx: usize,
-        col_idx: u32,
-        coeff: i64,
-        row_lo: Option<i64>,
-        row_hi: Option<i64>,
-    ) -> Result<working::SingletonOutcome, session::InvariantError> {
+        (col_idx, coeff): (u32, i64),
+        (row_lo, row_hi): (Option<i64>, Option<i64>),
+    ) -> Result<working::WorkingStatus, session::InvariantError> {
         let a = i128::from(coeff);
-        let div_exact = |side: i64| -> working::BoundUpdate<i64> {
-            let v = i128::from(side);
-            if v % a != 0 {
-                return working::BoundUpdate::Rejected;
-            }
-            let q = v / a;
-            if !column::Bounds::admits(q) {
-                return working::BoundUpdate::Rejected;
-            }
-            match i64::try_from(q) {
-                Ok(val) => working::BoundUpdate::Finite(val),
-                Err(_) => working::BoundUpdate::Rejected,
-            }
+        let div_exact = |side: Option<i64>| {
+            let quotient = |side: i128| match side % a {
+                0 => working::endpoint(side / a),
+                _ => Err(working::Rejected),
+            };
+            side.map(|side| quotient(i128::from(side))).transpose()
         };
         let (raw_lo, raw_hi) = if a > 0 {
             (row_lo, row_hi)
         } else {
             (row_hi, row_lo)
         };
-        let cand_lo = match raw_lo {
-            Some(side) => match div_exact(side) {
-                working::BoundUpdate::Finite(q) => Some(q),
-                working::BoundUpdate::Unbounded => None,
-                working::BoundUpdate::Rejected => return Ok(working::SingletonOutcome::Kept),
-            },
-            None => None,
+        let (Ok(cand_lo), Ok(cand_hi)) = (div_exact(raw_lo), div_exact(raw_hi)) else {
+            return Ok(working::WorkingStatus::Ready);
         };
-        let cand_hi = match raw_hi {
-            Some(side) => match div_exact(side) {
-                working::BoundUpdate::Finite(q) => Some(q),
-                working::BoundUpdate::Unbounded => None,
-                working::BoundUpdate::Rejected => return Ok(working::SingletonOutcome::Kept),
-            },
-            None => None,
-        };
-
         let Some(mut updated) = self.cols.get(col_idx as usize).copied() else {
-            return Ok(working::SingletonOutcome::Kept);
+            return Ok(working::WorkingStatus::Ready);
         };
         if let Some(lo) = cand_lo {
-            if updated.steering.lower.is_steering() {
-                updated.steering.lower = column::SideRole::Owned;
-                updated.lower = lo;
-            } else {
-                updated.lower = updated.lower.max(lo);
-            }
+            updated.raise_lower(lo);
         }
         if let Some(hi) = cand_hi {
-            if updated.steering.upper.is_steering() {
-                updated.steering.upper = column::SideRole::Owned;
-                updated.upper = hi;
-            } else {
-                updated.upper = updated.upper.min(hi);
-            }
+            updated.cut_upper(hi);
         }
-        if !updated.steering.lower.is_steering()
-            && !updated.steering.upper.is_steering()
-            && updated.lower > updated.upper
-        {
-            return Ok(working::SingletonOutcome::Infeasible);
+        if updated.is_crossed() {
+            return Ok(working::WorkingStatus::Infeasible);
         }
         if aggregate::keep_steered_strict(&mut updated) == working::StrictBounds::Infeasible {
-            return Ok(working::SingletonOutcome::Kept);
+            return Ok(working::WorkingStatus::Ready);
         }
         self.update_col(col_idx, updated);
-
-        let fixed_val = (!updated.steering.lower.is_steering()
-            && !updated.steering.upper.is_steering()
-            && updated.lower == updated.upper)
-            .then_some(updated.lower);
         self.eliminate_row(r_idx);
         self.stats.rows.singleton_rows = self.stats.rows.singleton_rows.saturating_add(1);
-        if let Some(val) = fixed_val {
-            let _ = self.try_fix_var(col_idx, val, None)?;
+        if updated.is_fixed() {
+            let _ = self.try_fix_var(col_idx, updated.lower, None)?;
         }
-        Ok(working::SingletonOutcome::Eliminated)
+        Ok(working::WorkingStatus::Ready)
     }
 
     pub(in crate::presolve) fn propagate_activity_bounds(
@@ -229,17 +263,6 @@ impl working::Working {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<working::WorkingStatus, session::InvariantError> {
-        let div_floor_i128 = |num: i128, den: i128| -> Option<i128> {
-            let q = num.checked_div(den)?;
-            let r = num.checked_rem(den)?;
-            Some(if r < 0 { q.checked_sub(1)? } else { q })
-        };
-        let div_ceil_i128 = |num: i128, den: i128| -> Option<i128> {
-            let q = num.checked_div(den)?;
-            let r = num.checked_rem(den)?;
-            Some(if r > 0 { q.checked_add(1)? } else { q })
-        };
-
         let mut entries_scratch: Vec<(u32, i64)> = Vec::new();
         for _pass in 0..max_passes {
             if clock::CancelToken::any_cancelled(cancel) {
@@ -251,319 +274,11 @@ impl working::Working {
             let mut changed = false;
             let mut pass_scan = 0_u64;
             for r_idx in 0..self.rows.len() {
-                let (
-                    row_lo,
-                    row_hi,
-                    free_lo_count,
-                    free_hi_count,
-                    sum_lo,
-                    sum_hi,
-                    overflow_lo,
-                    overflow_hi,
-                ) = {
-                    pass_scan = pass_scan.saturating_add(1);
-                    let Some(row) = self.rows.get_mut(r_idx) else {
-                        continue;
-                    };
-                    if !row.status.is_alive()
-                        || row.seen.propagated
-                        || row.entries.is_empty()
-                        || (row.lower.is_none() && row.upper.is_none())
-                    {
-                        continue;
-                    }
-                    pass_scan = pass_scan
-                        .saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
-                    // A column this visit moves clears the mark again.
-                    row.seen.propagated = true;
-
-                    let mut free_lo_count = 0_u32;
-                    let mut free_hi_count = 0_u32;
-                    let mut sum_lo = 0_i128;
-                    let mut sum_hi = 0_i128;
-                    let mut overflow_lo = false;
-                    let mut overflow_hi = false;
-
-                    for &(c_u32, a) in &row.entries {
-                        let Some(col) = self.cols.get(c_u32 as usize).copied() else {
-                            overflow_lo = true;
-                            overflow_hi = true;
-                            break;
-                        };
-                        if !col.status.is_alive() || a == 0 {
-                            continue;
-                        }
-                        let a_i128 = i128::from(a);
-                        let (lo_side, lo_val, hi_side, hi_val) = if a > 0 {
-                            (
-                                col.steering.lower.is_steering(),
-                                col.lower,
-                                col.steering.upper.is_steering(),
-                                col.upper,
-                            )
-                        } else {
-                            (
-                                col.steering.upper.is_steering(),
-                                col.upper,
-                                col.steering.lower.is_steering(),
-                                col.lower,
-                            )
-                        };
-                        if lo_side {
-                            free_lo_count = free_lo_count.saturating_add(1);
-                        } else if !overflow_lo {
-                            match a_i128
-                                .checked_mul(i128::from(lo_val))
-                                .and_then(|term| sum_lo.checked_add(term))
-                            {
-                                Some(next) => sum_lo = next,
-                                None => overflow_lo = true,
-                            }
-                        }
-                        if hi_side {
-                            free_hi_count = free_hi_count.saturating_add(1);
-                        } else if !overflow_hi {
-                            match a_i128
-                                .checked_mul(i128::from(hi_val))
-                                .and_then(|term| sum_hi.checked_add(term))
-                            {
-                                Some(next) => sum_hi = next,
-                                None => overflow_hi = true,
-                            }
-                        }
-                    }
-                    (
-                        row.lower,
-                        row.upper,
-                        free_lo_count,
-                        free_hi_count,
-                        sum_lo,
-                        sum_hi,
-                        overflow_lo,
-                        overflow_hi,
-                    )
-                };
-
-                let do_lo = row_lo.is_some() && !overflow_hi && free_hi_count <= 1;
-                let do_hi = row_hi.is_some() && !overflow_lo && free_lo_count <= 1;
-                if !do_lo && !do_hi {
-                    continue;
-                }
-                entries_scratch.clear();
-                if let Some(row) = self.rows.get(r_idx) {
-                    entries_scratch.extend_from_slice(&row.entries);
-                }
-
-                if do_lo {
-                    let lo_rhs = i128::from(row_lo.unwrap_or(0));
-                    for &(c_u32, a) in &entries_scratch {
-                        if a == 0 {
-                            continue;
-                        }
-                        let Some(col) = self.cols.get(c_u32 as usize).copied() else {
-                            continue;
-                        };
-                        if !col.status.is_alive() {
-                            continue;
-                        }
-                        let is_free_hi = (a > 0 && col.steering.upper.is_steering())
-                            || (a < 0 && col.steering.lower.is_steering());
-                        if free_hi_count == 1 && !is_free_hi {
-                            continue;
-                        }
-                        let rest_max = if is_free_hi {
-                            sum_hi
-                        } else {
-                            let hi_val = if a > 0 { col.upper } else { col.lower };
-                            let Some(contrib) = i128::from(a).checked_mul(i128::from(hi_val))
-                            else {
-                                continue;
-                            };
-                            let Some(rest) = sum_hi.checked_sub(contrib) else {
-                                continue;
-                            };
-                            rest
-                        };
-                        let Some(rem) = lo_rhs.checked_sub(rest_max) else {
-                            continue;
-                        };
-                        let mut updated = col;
-                        let mut col_changed = false;
-                        if a > 0 {
-                            let a_i128 = i128::from(a);
-                            if !col.steering.upper.is_steering()
-                                && a_i128
-                                    .checked_mul(i128::from(col.upper))
-                                    .is_some_and(|max_term| rem > max_term)
-                            {
-                                clock.record(clock::CounterFamily::Scan, pass_scan);
-                                return Ok(working::WorkingStatus::Infeasible);
-                            }
-                            if !col.steering.lower.is_steering()
-                                && floor_exceeds(rem, a_i128, col.lower)
-                                && let Some(cand) = div_floor_i128(rem, a_i128)
-                                && column::Bounds::admits(cand)
-                                && let Ok(cand_i64) = i64::try_from(cand)
-                                && cand_i64 > col.lower
-                            {
-                                updated.lower = cand_i64;
-                                col_changed = true;
-                            }
-                        } else {
-                            let Some(a_abs) = i128::from(a).checked_neg() else {
-                                continue;
-                            };
-                            if !col.steering.lower.is_steering()
-                                && i128::from(a)
-                                    .checked_mul(i128::from(col.lower))
-                                    .is_some_and(|max_term| rem > max_term)
-                            {
-                                clock.record(clock::CounterFamily::Scan, pass_scan);
-                                return Ok(working::WorkingStatus::Infeasible);
-                            }
-                            if !col.steering.upper.is_steering()
-                                && let Some(neg_rem) = rem.checked_neg()
-                                && ceil_undercuts(neg_rem, a_abs, col.upper)
-                                && let Some(cand) = div_ceil_i128(neg_rem, a_abs)
-                                && column::Bounds::admits(cand)
-                                && let Ok(cand_i64) = i64::try_from(cand)
-                                && cand_i64 < col.upper
-                            {
-                                updated.upper = cand_i64;
-                                col_changed = true;
-                            }
-                        }
-                        if col_changed {
-                            if !updated.steering.lower.is_steering()
-                                && !updated.steering.upper.is_steering()
-                                && updated.lower > updated.upper
-                            {
-                                clock.record(clock::CounterFamily::Scan, pass_scan);
-                                return Ok(working::WorkingStatus::Infeasible);
-                            }
-                            if aggregate::keep_steered_strict(&mut updated)
-                                == working::StrictBounds::Infeasible
-                            {
-                                continue;
-                            }
-                            self.update_col(c_u32, updated);
-                            self.stats.rows.activity_tightenings =
-                                self.stats.rows.activity_tightenings.saturating_add(1);
-                            changed = true;
-                            if !updated.steering.lower.is_steering()
-                                && !updated.steering.upper.is_steering()
-                                && updated.lower == updated.upper
-                            {
-                                let _ = self.try_fix_var(c_u32, updated.lower, None)?;
-                            }
-                        }
-                    }
-                }
-
-                if do_hi {
-                    let hi_rhs = i128::from(row_hi.unwrap_or(0));
-                    for &(c_u32, a) in &entries_scratch {
-                        if a == 0 {
-                            continue;
-                        }
-                        let Some(col) = self.cols.get(c_u32 as usize).copied() else {
-                            continue;
-                        };
-                        if !col.status.is_alive() {
-                            continue;
-                        }
-                        let is_free_lo = (a > 0 && col.steering.lower.is_steering())
-                            || (a < 0 && col.steering.upper.is_steering());
-                        if free_lo_count == 1 && !is_free_lo {
-                            continue;
-                        }
-                        let rest_min = if is_free_lo {
-                            sum_lo
-                        } else {
-                            let lo_val = if a > 0 { col.lower } else { col.upper };
-                            let Some(contrib) = i128::from(a).checked_mul(i128::from(lo_val))
-                            else {
-                                continue;
-                            };
-                            let Some(rest) = sum_lo.checked_sub(contrib) else {
-                                continue;
-                            };
-                            rest
-                        };
-                        let Some(rem) = hi_rhs.checked_sub(rest_min) else {
-                            continue;
-                        };
-                        let mut updated = col;
-                        let mut col_changed = false;
-                        if a > 0 {
-                            let a_i128 = i128::from(a);
-                            if !col.steering.lower.is_steering()
-                                && a_i128
-                                    .checked_mul(i128::from(col.lower))
-                                    .is_some_and(|min_term| rem < min_term)
-                            {
-                                clock.record(clock::CounterFamily::Scan, pass_scan);
-                                return Ok(working::WorkingStatus::Infeasible);
-                            }
-                            if !col.steering.upper.is_steering()
-                                && ceil_undercuts(rem, a_i128, col.upper)
-                                && let Some(cand) = div_ceil_i128(rem, a_i128)
-                                && column::Bounds::admits(cand)
-                                && let Ok(cand_i64) = i64::try_from(cand)
-                                && cand_i64 < col.upper
-                            {
-                                updated.upper = cand_i64;
-                                col_changed = true;
-                            }
-                        } else {
-                            let Some(a_abs) = i128::from(a).checked_neg() else {
-                                continue;
-                            };
-                            if !col.steering.upper.is_steering()
-                                && i128::from(a)
-                                    .checked_mul(i128::from(col.upper))
-                                    .is_some_and(|min_term| rem < min_term)
-                            {
-                                clock.record(clock::CounterFamily::Scan, pass_scan);
-                                return Ok(working::WorkingStatus::Infeasible);
-                            }
-                            if !col.steering.lower.is_steering()
-                                && let Some(neg_rem) = rem.checked_neg()
-                                && floor_exceeds(neg_rem, a_abs, col.lower)
-                                && let Some(cand) = div_floor_i128(neg_rem, a_abs)
-                                && column::Bounds::admits(cand)
-                                && let Ok(cand_i64) = i64::try_from(cand)
-                                && cand_i64 > col.lower
-                            {
-                                updated.lower = cand_i64;
-                                col_changed = true;
-                            }
-                        }
-                        if col_changed {
-                            if !updated.steering.lower.is_steering()
-                                && !updated.steering.upper.is_steering()
-                                && updated.lower > updated.upper
-                            {
-                                clock.record(clock::CounterFamily::Scan, pass_scan);
-                                return Ok(working::WorkingStatus::Infeasible);
-                            }
-                            if aggregate::keep_steered_strict(&mut updated)
-                                == working::StrictBounds::Infeasible
-                            {
-                                continue;
-                            }
-                            self.update_col(c_u32, updated);
-                            self.stats.rows.activity_tightenings =
-                                self.stats.rows.activity_tightenings.saturating_add(1);
-                            changed = true;
-                            if !updated.steering.lower.is_steering()
-                                && !updated.steering.upper.is_steering()
-                                && updated.lower == updated.upper
-                            {
-                                let _ = self.try_fix_var(c_u32, updated.lower, None)?;
-                            }
-                        }
-                    }
+                let status =
+                    self.propagate_row(r_idx, &mut entries_scratch, &mut pass_scan, &mut changed)?;
+                if status != working::WorkingStatus::Ready {
+                    clock.record(clock::CounterFamily::Scan, pass_scan);
+                    return Ok(status);
                 }
             }
             if pass_scan > 0 {
@@ -575,6 +290,179 @@ impl working::Working {
         }
         Ok(working::WorkingStatus::Ready)
     }
+
+    /// Tightens the columns of row `r_idx` against both its sides, by its activity as it was
+    /// before either.
+    fn propagate_row(
+        &mut self,
+        r_idx: usize,
+        entries: &mut Vec<(u32, i64)>,
+        scan: &mut u64,
+        changed: &mut bool,
+    ) -> Result<working::WorkingStatus, session::InvariantError> {
+        *scan = scan.saturating_add(1);
+        let Some(row) = self.rows.get_mut(r_idx) else {
+            return Ok(working::WorkingStatus::Ready);
+        };
+        if !row.status.is_alive()
+            || row.seen.propagated
+            || row.entries.is_empty()
+            || (row.lower.is_none() && row.upper.is_none())
+        {
+            return Ok(working::WorkingStatus::Ready);
+        }
+        *scan = scan.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
+        // A column this visit moves clears the mark again.
+        row.seen.propagated = true;
+
+        let (lowest, highest) = activity_ends(&row.entries, &self.cols);
+        let at_least = row.lower.filter(|_| highest.usable().is_some());
+        let at_most = row.upper.filter(|_| lowest.usable().is_some());
+        if at_least.is_none() && at_most.is_none() {
+            return Ok(working::WorkingStatus::Ready);
+        }
+        entries.clear();
+        entries.extend_from_slice(&row.entries);
+
+        for (row_side, rhs, reach) in [
+            (RowSide::Lower, at_least, highest),
+            (RowSide::Upper, at_most, lowest),
+        ] {
+            let Some(rhs) = rhs else {
+                continue;
+            };
+            for &(c_u32, a) in &*entries {
+                let Some(col) = self.cols.get(c_u32 as usize).copied() else {
+                    continue;
+                };
+                if a == 0 || !col.status.is_alive() {
+                    continue;
+                }
+                let mut updated = match tighten(col, a, row_side, i128::from(rhs), reach) {
+                    Tightening::None => continue,
+                    Tightening::Infeasible => return Ok(working::WorkingStatus::Infeasible),
+                    Tightening::Moved(updated) => updated,
+                };
+                if updated.is_crossed() {
+                    return Ok(working::WorkingStatus::Infeasible);
+                }
+                if aggregate::keep_steered_strict(&mut updated) == working::StrictBounds::Infeasible
+                {
+                    continue;
+                }
+                self.update_col(c_u32, updated);
+                self.stats.rows.activity_tightenings =
+                    self.stats.rows.activity_tightenings.saturating_add(1);
+                *changed = true;
+                if updated.is_fixed() {
+                    let _ = self.try_fix_var(c_u32, updated.lower, None)?;
+                }
+            }
+        }
+        Ok(working::WorkingStatus::Ready)
+    }
+}
+
+/// The lowest and highest end of the activity of `entries`.
+fn activity_ends(entries: &[(u32, i64)], cols: &[working::ColState]) -> (Reach, Reach) {
+    let (mut lowest, mut highest) = (Reach::ZERO, Reach::ZERO);
+    for &(c_u32, a) in entries {
+        let Some(col) = cols.get(c_u32 as usize) else {
+            lowest.sum = None;
+            highest.sum = None;
+            break;
+        };
+        if !col.status.is_alive() || a == 0 {
+            continue;
+        }
+        let lower = (col.steering.lower, col.lower);
+        let upper = (col.steering.upper, col.upper);
+        let (low, high) = if a > 0 {
+            (lower, upper)
+        } else {
+            (upper, lower)
+        };
+        lowest.add(a, low.0, low.1);
+        highest.add(a, high.0, high.1);
+    }
+    (lowest, highest)
+}
+
+/// Tightens `col`, which has `a` in a row held to `rhs` from `row_side`, given the end of the
+/// row's activity away from that side.
+fn tighten(
+    col: working::ColState,
+    a: i64,
+    row_side: RowSide,
+    rhs: i128,
+    reach: Reach,
+) -> Tightening {
+    let Some(sum) = reach.sum else {
+        return Tightening::None;
+    };
+    // The bound the row's end is reached at; the other one is what the row side tightens.
+    let at_upper = (a > 0) == (row_side == RowSide::Lower);
+    let (role, bound, other_role) = if at_upper {
+        (col.steering.upper, col.upper, col.steering.lower)
+    } else {
+        (col.steering.lower, col.lower, col.steering.upper)
+    };
+    if reach.free == 1 && !role.is_steering() {
+        return Tightening::None;
+    }
+    let term = i128::from(a).checked_mul(i128::from(bound));
+    let rest = if role.is_steering() {
+        Some(sum)
+    } else {
+        term.and_then(|term| sum.checked_sub(term))
+    };
+    let Some(rem) = rest.and_then(|rest| rhs.checked_sub(rest)) else {
+        return Tightening::None;
+    };
+    let out_of_reach = |term: i128| match row_side {
+        RowSide::Lower => rem > term,
+        RowSide::Upper => rem < term,
+    };
+    if !role.is_steering() && term.is_some_and(out_of_reach) {
+        return Tightening::Infeasible;
+    }
+    if other_role.is_steering() {
+        return Tightening::None;
+    }
+    let numerator = if a > 0 { Some(rem) } else { rem.checked_neg() };
+    let Some(numerator) = numerator else {
+        return Tightening::None;
+    };
+    let denominator = i128::from(a.unsigned_abs());
+    let mut updated = col;
+    if at_upper {
+        if floor_exceeds(numerator, denominator, col.lower)
+            && let Some(Ok(cand)) = div_floor(numerator, denominator).map(working::endpoint)
+            && cand > col.lower
+        {
+            updated.lower = cand;
+            return Tightening::Moved(updated);
+        }
+    } else if ceil_undercuts(numerator, denominator, col.upper)
+        && let Some(Ok(cand)) = div_ceil(numerator, denominator).map(working::endpoint)
+        && cand < col.upper
+    {
+        updated.upper = cand;
+        return Tightening::Moved(updated);
+    }
+    Tightening::None
+}
+
+fn div_floor(num: i128, den: i128) -> Option<i128> {
+    let q = num.checked_div(den)?;
+    let r = num.checked_rem(den)?;
+    if r < 0 { q.checked_sub(1) } else { Some(q) }
+}
+
+fn div_ceil(num: i128, den: i128) -> Option<i128> {
+    let q = num.checked_div(den)?;
+    let r = num.checked_rem(den)?;
+    if r > 0 { q.checked_add(1) } else { Some(q) }
 }
 
 // Whether `num / den` rounded down is above `side`, without dividing; `den` is a positive

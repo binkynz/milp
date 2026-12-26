@@ -151,81 +151,84 @@ impl super::Price {
                 );
             }
         } else if all_lower_structurals {
-            let neg_tol = -tolerance;
             let keys = row.keys_slice();
-            if row.tracking() == scattered::Index::Listed {
-                let (struct_keys, logical_keys) =
-                    keys.split_at(keys.partition_point(|var| var.slot() < structurals));
-                for &var in struct_keys {
-                    let slot = var.slot();
-                    if *sides.get(slot).ok_or(missing)? == 0 {
-                        continue;
-                    }
-                    let alpha = *row_values.get(slot).ok_or(missing)?;
-                    let d = reduced.get_mut(slot).ok_or(missing)?;
-                    let next = *d - theta * alpha;
-                    *d = next;
-                    if next < neg_tol {
-                        self.crossed.push(var);
-                    }
-                }
-                for &var in logical_keys {
-                    let slot = var.slot();
-                    let side = *sides.get(slot).ok_or(missing)?;
-                    if side == 0 {
-                        continue;
-                    }
-                    let alpha = *row_values.get(slot).ok_or(missing)?;
-                    let d = reduced.get_mut(slot).ok_or(missing)?;
-                    let next = *d - theta * alpha;
-                    *d = next;
-                    if f64::from(side) * next < neg_tol {
-                        self.crossed.push(var);
-                    }
-                }
+            let split = if row.tracking() == scattered::Index::Listed {
+                keys.partition_point(|var| var.slot() < structurals)
             } else {
-                for &var in keys {
-                    let slot = var.slot();
-                    let side = *sides.get(slot).ok_or(missing)?;
-                    if side == 0 {
-                        continue;
-                    }
-                    let alpha = *row_values.get(slot).ok_or(missing)?;
-                    let d = reduced.get_mut(slot).ok_or(missing)?;
-                    let next = *d - theta * alpha;
-                    *d = next;
-                    if slot < structurals {
-                        if next < neg_tol {
-                            self.crossed.push(var);
-                        }
-                    } else if f64::from(side) * next < neg_tol {
-                        self.crossed.push(var);
-                    }
-                }
-            }
+                0
+            };
+            let (lower, rest) = keys.split_at(split);
+            let step = (theta, -tolerance);
+            let crossed = &mut self.crossed;
+            super::Price::step_keys_lower(lower, (row_values, sides, reduced), step, crossed)
+                .ok_or(missing)?;
+            let lines = (row_values, sides, self.d.values_mut());
+            super::Price::step_keys(rest, lines, step, structurals, crossed).ok_or(missing)?;
         } else {
-            let neg_tol = -tolerance;
-            for &var in row.keys_slice() {
-                let slot = var.slot();
-                let (Some(&side), Some(&alpha), Some(d)) =
-                    (sides.get(slot), row_values.get(slot), reduced.get_mut(slot))
-                else {
-                    return Err(missing);
-                };
-                if side == 0 {
-                    continue;
-                }
-                let next = *d - theta * alpha;
-                *d = next;
-                if f64::from(side) * next < neg_tol {
-                    self.crossed.push(var);
-                }
-            }
+            let lines = (row_values, sides, reduced);
+            let step = (theta, -tolerance);
+            super::Price::step_keys(row.keys_slice(), lines, step, 0, &mut self.crossed)
+                .ok_or(missing)?;
         }
         match leaving {
             Some(var) => self.set_reduced(var, -theta),
             None => Ok(()),
         }
+    }
+
+    #[inline]
+    fn step_keys_lower(
+        keys: &[slot::Var],
+        (alphas, sides, reduced): (&[f64], &[i8], &mut [f64]),
+        (theta, neg_tol): (f64, f64),
+        crossed: &mut Vec<slot::Var>,
+    ) -> Option<()> {
+        for &var in keys {
+            let slot = var.slot();
+            if *sides.get(slot)? == 0 {
+                continue;
+            }
+            let alpha = *alphas.get(slot)?;
+            let d = reduced.get_mut(slot)?;
+            let next = *d - theta * alpha;
+            *d = next;
+            if next < neg_tol {
+                crossed.push(var);
+            }
+        }
+        Some(())
+    }
+
+    // The nonbasics among the first `lower` variables rest at their lower bounds, so that their
+    // reduced costs need no sign.
+    #[inline]
+    fn step_keys(
+        keys: &[slot::Var],
+        (alphas, sides, reduced): (&[f64], &[i8], &mut [f64]),
+        (theta, neg_tol): (f64, f64),
+        lower: usize,
+        crossed: &mut Vec<slot::Var>,
+    ) -> Option<()> {
+        for &var in keys {
+            let slot = var.slot();
+            let side = *sides.get(slot)?;
+            if side == 0 {
+                continue;
+            }
+            let alpha = *alphas.get(slot)?;
+            let d = reduced.get_mut(slot)?;
+            let next = *d - theta * alpha;
+            *d = next;
+            let signed = if slot < lower {
+                next
+            } else {
+                f64::from(side) * next
+            };
+            if signed < neg_tol {
+                crossed.push(var);
+            }
+        }
+        Some(())
     }
 
     #[inline]

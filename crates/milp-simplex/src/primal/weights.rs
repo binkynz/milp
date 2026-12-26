@@ -391,119 +391,26 @@ impl EdgeWeights {
         }
 
         let interval = std::mem::take(&mut self.ctrl.interval);
-        let rows = scaling.rows();
-        let row_budget = u64::from(interval.pivots).saturating_mul(u64::from(rows));
-        let dense_qualifies = interval.tau_nnz > interval.rest_nnz
-            && interval.tau_work.saturating_mul(2) >= interval.work
-            && interval.alpha_nnz.saturating_mul(4) >= row_budget
-            && interval
-                .tau_nnz
-                .saturating_add(interval.alpha_nnz)
-                .saturating_mul(2)
-                >= row_budget
-            && interval.tau_work >= row_budget;
-        let edge_dominated = interval.tau_work > 0
-            && interval.tau_work.saturating_mul(4) >= interval.work.saturating_mul(3)
-            && interval.tau_nnz > interval.rest_nnz
-            && interval.tau_work >= row_budget;
-        let tau_heavy = interval.pivots >= 32 && (dense_qualifies || edge_dominated);
-
+        let tau_heavy = interval.tau_heavy(scaling.rows());
         let executed = self.arm();
-        if executed == PricingArm::SteepestEdge {
-            self.ctrl
-                .pse_baseline
-                .record(interval.work, interval.non_degenerate, interval.pivots);
-            if self.ctrl.recall_check == state::RecallCheck::AwaitingSteepestProof {
-                self.ctrl.recall_check = state::RecallCheck::Idle;
-                if interval.non_degenerate > 0 && !tau_heavy {
-                    self.ctrl.stall_recalls = self.ctrl.stall_recalls.saturating_add(1);
-                    if u32::from(self.ctrl.stall_recalls) >= DEVEX_DEGRADE_LIMIT {
-                        self.ctrl.devex_eligibility = state::DevexEligibility::Barred;
-                        self.ctrl.crossover.reseed(PricingArm::SteepestEdge);
-                        self.ctrl.tau_heavy_streak = 0;
-                        return Ok(0);
-                    }
-                } else {
-                    self.ctrl.recall_backoff = self.ctrl.recall_backoff.saturating_add(1).min(5);
-                    if tau_heavy || interval.non_degenerate == 0 {
-                        let obs = crossover::Observation {
-                            work: interval.work,
-                            steps: interval.pivots.max(1),
-                        };
-                        let _ = self.ctrl.crossover.observe_arm(executed, obs);
-                        self.ctrl.crossover.recall_with_backoff(PricingArm::Devex);
-                        let scans = self.rectify_devex_scoped(state, scope);
-                        self.ctrl.tau_heavy_streak = 0;
-                        self.ctrl.devex_stall_streak = 0;
-                        self.ctrl.devex_degrade_streak = 0;
-                        return Ok(scans);
-                    }
-                }
+        let settled = match executed {
+            PricingArm::SteepestEdge => {
+                self.observe_steepest_interval(&interval, tau_heavy, state, scope)
             }
-            self.ctrl.tau_heavy_streak = if tau_heavy {
-                self.ctrl.tau_heavy_streak.saturating_add(1)
-            } else {
-                0
-            };
-            self.ctrl.devex_stall_streak = 0;
-            self.ctrl.devex_degrade_streak = 0;
-        } else {
-            self.ctrl.tau_heavy_streak = 0;
-            self.ctrl.devex_stall_streak = if interval.non_degenerate == 0 {
-                self.ctrl.devex_stall_streak.saturating_add(1)
-            } else {
-                0
-            };
-            let degraded = self.ctrl.pse_baseline.pivots >= 32
-                && self.ctrl.pse_baseline.non_degenerate > 0
-                && {
-                    let d_work = u128::from(interval.work);
-                    let d_nondeg = u128::from(interval.non_degenerate);
-                    let d_piv = u128::from(interval.pivots);
-                    let s_piv = u128::from(self.ctrl.pse_baseline.pivots);
-                    let s_nondeg = u128::from(self.ctrl.pse_baseline.non_degenerate);
-                    let s_work = u128::from(self.ctrl.pse_baseline.work);
-                    d_nondeg.saturating_mul(s_piv).saturating_mul(2)
-                        < s_nondeg.saturating_mul(d_piv)
-                        && d_work.saturating_mul(s_nondeg)
-                            > s_work.saturating_mul(d_nondeg.max(1)).saturating_mul(2)
-                };
-            self.ctrl.devex_degrade_streak = if degraded {
-                self.ctrl.devex_degrade_streak.saturating_add(1)
-            } else {
-                0
-            };
-
-            let stall_limit = DEVEX_STALL_LIMIT << self.ctrl.recall_backoff;
-            let degrade_limit = DEVEX_DEGRADE_LIMIT << self.ctrl.recall_backoff;
-            if self.ctrl.devex_stall_streak >= stall_limit
-                || self.ctrl.devex_degrade_streak >= degrade_limit
-            {
-                self.ctrl.devex_stall_streak = 0;
-                self.ctrl.devex_degrade_streak = 0;
-                self.ctrl.recall_check = state::RecallCheck::AwaitingSteepestProof;
-                self.ctrl
-                    .crossover
-                    .recall_with_backoff(PricingArm::SteepestEdge);
-                self.ctrl.pse_baseline.decay();
-                return self.seed_weights_scoped(scaling, state, scope);
-            }
+            PricingArm::Devex => self.observe_devex_interval(&interval, scaling, state, scope)?,
+        };
+        if let Some(scans) = settled {
+            return Ok(scans);
         }
 
-        let obs = crossover::Observation {
-            work: interval.work,
-            steps: interval.pivots.max(1),
-        };
-        let next = self.ctrl.crossover.observe_arm(executed, obs);
+        let next = self
+            .ctrl
+            .crossover
+            .observe_arm(executed, interval.observation());
         match (executed, next) {
             (PricingArm::SteepestEdge, PricingArm::Devex) => {
-                if matches!(
-                    self.ctrl.crossover.phase(),
-                    crossover::Phase::Probe {
-                        candidate: PricingArm::Devex,
-                        ..
-                    }
-                ) && (self.ctrl.tau_heavy_streak < 3 || !tau_heavy)
+                if self.ctrl.crossover.is_probing(PricingArm::Devex)
+                    && crossover::defers_probe(self.ctrl.tau_heavy_streak, tau_heavy)
                 {
                     self.ctrl.crossover.defer_probe();
                     return Ok(0);
@@ -515,6 +422,93 @@ impl EdgeWeights {
             }
             _ => Ok(0),
         }
+    }
+
+    /// Records a Steepest Edge interval and settles a pending recall check, returning the scan
+    /// operations spent where that check decided the arm.
+    fn observe_steepest_interval(
+        &mut self,
+        interval: &state::IntervalStats,
+        tau_heavy: bool,
+        state: &solver_state::State,
+        scope: partition::scope::ColumnScope<'_>,
+    ) -> Option<u64> {
+        self.ctrl
+            .pse_baseline
+            .record(interval.work, interval.non_degenerate, interval.pivots);
+        if self.ctrl.recall_check == state::RecallCheck::AwaitingSteepestProof {
+            self.ctrl.recall_check = state::RecallCheck::Idle;
+            if interval.non_degenerate > 0 && !tau_heavy {
+                self.ctrl.stall_recalls = self.ctrl.stall_recalls.saturating_add(1);
+                if u32::from(self.ctrl.stall_recalls) >= DEVEX_DEGRADE_LIMIT {
+                    self.ctrl.devex_eligibility = state::DevexEligibility::Barred;
+                    self.ctrl.crossover.reseed(PricingArm::SteepestEdge);
+                    self.ctrl.tau_heavy_streak = 0;
+                    return Some(0);
+                }
+            } else {
+                self.ctrl.recall_backoff = self.ctrl.recall_backoff.saturating_add(1).min(5);
+                let _ = self
+                    .ctrl
+                    .crossover
+                    .observe_arm(PricingArm::SteepestEdge, interval.observation());
+                self.ctrl.crossover.recall_with_backoff(PricingArm::Devex);
+                self.ctrl.tau_heavy_streak = 0;
+                self.ctrl.devex_stall_streak = 0;
+                self.ctrl.devex_degrade_streak = 0;
+                return Some(self.rectify_devex_scoped(state, scope));
+            }
+        }
+        self.ctrl.tau_heavy_streak = if tau_heavy {
+            self.ctrl.tau_heavy_streak.saturating_add(1)
+        } else {
+            0
+        };
+        self.ctrl.devex_stall_streak = 0;
+        self.ctrl.devex_degrade_streak = 0;
+        None
+    }
+
+    /// Tracks stalled and degraded Devex intervals, returning the scan operations spent where
+    /// either streak recalled Steepest Edge.
+    fn observe_devex_interval(
+        &mut self,
+        interval: &state::IntervalStats,
+        scaling: &scale::Scaling,
+        state: &solver_state::State,
+        scope: partition::scope::ColumnScope<'_>,
+    ) -> Result<Option<u64>, session::InvariantError> {
+        self.ctrl.tau_heavy_streak = 0;
+        self.ctrl.devex_stall_streak = if interval.non_degenerate == 0 {
+            self.ctrl.devex_stall_streak.saturating_add(1)
+        } else {
+            0
+        };
+        let baseline = &self.ctrl.pse_baseline;
+        let degraded = baseline.pivots >= 32
+            && baseline.non_degenerate > 0
+            && interval.progress().degraded_from(baseline.progress());
+        self.ctrl.devex_degrade_streak = if degraded {
+            self.ctrl.devex_degrade_streak.saturating_add(1)
+        } else {
+            0
+        };
+
+        let stall_limit = DEVEX_STALL_LIMIT << self.ctrl.recall_backoff;
+        let degrade_limit = DEVEX_DEGRADE_LIMIT << self.ctrl.recall_backoff;
+        if self.ctrl.devex_stall_streak < stall_limit
+            && self.ctrl.devex_degrade_streak < degrade_limit
+        {
+            return Ok(None);
+        }
+        self.ctrl.devex_stall_streak = 0;
+        self.ctrl.devex_degrade_streak = 0;
+        self.ctrl.recall_check = state::RecallCheck::AwaitingSteepestProof;
+        self.ctrl
+            .crossover
+            .recall_with_backoff(PricingArm::SteepestEdge);
+        self.ctrl.pse_baseline.decay();
+        self.seed_weights_scoped(scaling, state, scope).map(Some)
     }
 }
 

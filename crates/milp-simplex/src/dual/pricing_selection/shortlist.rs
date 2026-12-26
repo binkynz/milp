@@ -42,6 +42,73 @@ impl ShortlistFloor {
     }
 }
 
+// Why a sweep of the listed rows gave up.
+enum Halt {
+    Fault(session::InvariantError),
+    NotANumber,
+}
+
+// The rows a sweep keeps, the best of them open to selection, and how many it looked at.
+struct Sweep {
+    kept: Vec<slot::Position>,
+    best: Option<scoring::Choice>,
+    checked: u64,
+}
+
+impl Sweep {
+    #[inline]
+    fn offer(
+        &mut self,
+        position: slot::Position,
+        scored: Scored,
+        excluded: &impl Fn(slot::Position) -> bool,
+    ) {
+        if !excluded(position) {
+            self.best = scoring::Choice::better_with_score(
+                self.best.take(),
+                position,
+                scored.var,
+                scored.infeasibility,
+                scored.score,
+            );
+        }
+    }
+}
+
+// An infeasible row's basic variable, violation and score.
+#[derive(Clone, Copy)]
+struct Scored {
+    var: slot::Var,
+    infeasibility: f64,
+    score: f64,
+}
+
+impl Scored {
+    // `None` for a feasible row.
+    #[inline]
+    fn of<const STRICT: bool>(
+        rows: &scoring::Rows<'_>,
+        position: slot::Position,
+        tol: f64,
+    ) -> Result<Option<Scored>, Halt> {
+        let (var, infeasibility) = rows
+            .row_infeasibility_with::<STRICT>(position, tol)
+            .map_err(Halt::Fault)?;
+        if infeasibility.is_nan() {
+            return Err(Halt::NotANumber);
+        }
+        if infeasibility == 0.0 {
+            return Ok(None);
+        }
+        let weight = rows.weight(position).map_err(Halt::Fault)?;
+        Ok(Some(Scored {
+            var,
+            infeasibility,
+            score: scoring::Choice::score(infeasibility, weight),
+        }))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Shortlist {
     pub(super) entries: Vec<slot::Position>,
@@ -208,129 +275,18 @@ impl Shortlist {
         std::mem::swap(&mut dirty, &mut self.dirty);
         let mut kept = std::mem::take(&mut self.kept);
         kept.clear();
-        let mut best: Option<scoring::Choice> = None;
-        let mut checked = 0_u64;
-        let mut failed = false;
-        let mut error = None;
+        let mut sweep = Sweep {
+            kept,
+            best: None,
+            checked: 0,
+        };
 
-        for (idx, &position) in entries.iter().enumerate() {
-            checked = checked.saturating_add(1);
-            let (var, infeasibility) = match rows.row_infeasibility_with::<STRICT>(position, tol) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    Shortlist::clear_flags(
-                        &mut self.in_entries,
-                        entries.get(idx..).unwrap_or_default(),
-                    );
-                    error = Some(err);
-                    failed = true;
-                    break;
-                }
-            };
-            if infeasibility.is_nan() {
-                Shortlist::clear_flags(
-                    &mut self.in_entries,
-                    entries.get(idx..).unwrap_or_default(),
-                );
-                failed = true;
-                break;
-            }
-            if infeasibility == 0.0 {
-                Shortlist::clear_flags(&mut self.in_entries, &[position]);
-                continue;
-            }
-            let weight = match rows.weight(position) {
-                Ok(w) => w,
-                Err(err) => {
-                    Shortlist::clear_flags(
-                        &mut self.in_entries,
-                        entries.get(idx..).unwrap_or_default(),
-                    );
-                    error = Some(err);
-                    failed = true;
-                    break;
-                }
-            };
-            let score = scoring::Choice::score(infeasibility, weight);
-            if floor.admits(score, var) {
-                kept.push(position);
-                if !excluded(position) {
-                    best = scoring::Choice::better_with_score(
-                        best,
-                        position,
-                        var,
-                        infeasibility,
-                        score,
-                    );
-                }
-            } else {
-                Shortlist::clear_flags(&mut self.in_entries, &[position]);
-            }
-        }
-
-        if failed {
-            Shortlist::clear_flags(&mut self.in_dirty, &dirty);
+        let mut swept =
+            self.sweep_entries::<STRICT>(&entries, (rows, tol, floor), excluded, &mut sweep);
+        if swept.is_ok() {
+            swept = self.sweep_dirty::<STRICT>(&dirty, (rows, tol, floor), excluded, &mut sweep);
         } else {
-            for (idx, &position) in dirty.iter().enumerate() {
-                Shortlist::clear_flags(&mut self.in_dirty, &[position]);
-                checked = checked.saturating_add(1);
-                let (var, infeasibility) =
-                    match rows.row_infeasibility_with::<STRICT>(position, tol) {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            Shortlist::clear_flags(
-                                &mut self.in_dirty,
-                                dirty.get(idx.saturating_add(1)..).unwrap_or_default(),
-                            );
-                            error = Some(err);
-                            failed = true;
-                            break;
-                        }
-                    };
-                if infeasibility.is_nan() {
-                    Shortlist::clear_flags(
-                        &mut self.in_dirty,
-                        dirty.get(idx.saturating_add(1)..).unwrap_or_default(),
-                    );
-                    failed = true;
-                    break;
-                }
-                if infeasibility == 0.0 {
-                    continue;
-                }
-                let weight = match rows.weight(position) {
-                    Ok(w) => w,
-                    Err(err) => {
-                        Shortlist::clear_flags(
-                            &mut self.in_dirty,
-                            dirty.get(idx.saturating_add(1)..).unwrap_or_default(),
-                        );
-                        error = Some(err);
-                        failed = true;
-                        break;
-                    }
-                };
-                let score = scoring::Choice::score(infeasibility, weight);
-                if floor.admits(score, var) {
-                    let mut fresh = true;
-                    if let Some(flag) = self.in_entries.get_mut(position) {
-                        fresh = !*flag;
-                        if fresh {
-                            *flag = true;
-                            kept.push(position);
-                        }
-                    }
-                    if fresh && !excluded(position) {
-                        best = scoring::Choice::better_with_score(
-                            best,
-                            position,
-                            var,
-                            infeasibility,
-                            score,
-                        );
-                    }
-                }
-            }
+            Shortlist::clear_flags(&mut self.in_dirty, &dirty);
         }
 
         entries.clear();
@@ -338,12 +294,20 @@ impl Shortlist {
         self.work_entries = entries;
         self.work_dirty = dirty;
 
-        if failed || kept.len() > Shortlist::MAX_ENTRIES {
+        let Sweep {
+            mut kept,
+            best,
+            checked,
+        } = sweep;
+        if swept.is_err() || kept.len() > Shortlist::MAX_ENTRIES {
             Shortlist::clear_flags(&mut self.in_entries, &kept);
             kept.clear();
             self.kept = kept;
             self.floor = None;
-            return error.map_or(Ok((None, checked)), Err);
+            return match swept {
+                Err(Halt::Fault(error)) => Err(error),
+                Err(Halt::NotANumber) | Ok(()) => Ok((None, checked)),
+            };
         }
 
         self.kept = std::mem::replace(&mut self.entries, kept);
@@ -354,6 +318,71 @@ impl Shortlist {
                 Ok((None, checked))
             }
         }
+    }
+
+    // Keeps the listed rows still above the floor, unlisting the others and, on a halt, the rest.
+    #[inline]
+    fn sweep_entries<const STRICT: bool>(
+        &mut self,
+        entries: &[slot::Position],
+        (rows, tol, floor): (&scoring::Rows<'_>, f64, ShortlistFloor),
+        excluded: &impl Fn(slot::Position) -> bool,
+        sweep: &mut Sweep,
+    ) -> Result<(), Halt> {
+        for (idx, &position) in entries.iter().enumerate() {
+            sweep.checked = sweep.checked.saturating_add(1);
+            let scored = match Scored::of::<STRICT>(rows, position, tol) {
+                Ok(scored) => scored,
+                Err(halt) => {
+                    let rest = entries.get(idx..).unwrap_or_default();
+                    Shortlist::clear_flags(&mut self.in_entries, rest);
+                    return Err(halt);
+                }
+            };
+            match scored {
+                Some(scored) if floor.admits(scored.score, scored.var) => {
+                    sweep.kept.push(position);
+                    sweep.offer(position, scored, excluded);
+                }
+                _ => Shortlist::clear_flags(&mut self.in_entries, &[position]),
+            }
+        }
+        Ok(())
+    }
+
+    // Lists the touched rows now above the floor, unmarking all of them.
+    #[inline]
+    fn sweep_dirty<const STRICT: bool>(
+        &mut self,
+        dirty: &[slot::Position],
+        (rows, tol, floor): (&scoring::Rows<'_>, f64, ShortlistFloor),
+        excluded: &impl Fn(slot::Position) -> bool,
+        sweep: &mut Sweep,
+    ) -> Result<(), Halt> {
+        for (idx, &position) in dirty.iter().enumerate() {
+            Shortlist::clear_flags(&mut self.in_dirty, &[position]);
+            sweep.checked = sweep.checked.saturating_add(1);
+            let scored = match Scored::of::<STRICT>(rows, position, tol) {
+                Ok(scored) => scored,
+                Err(halt) => {
+                    let rest = dirty.get(idx.saturating_add(1)..).unwrap_or_default();
+                    Shortlist::clear_flags(&mut self.in_dirty, rest);
+                    return Err(halt);
+                }
+            };
+            let Some(scored) = scored.filter(|row| floor.admits(row.score, row.var)) else {
+                continue;
+            };
+            if let Some(flag) = self.in_entries.get_mut(position) {
+                if *flag {
+                    continue;
+                }
+                *flag = true;
+                sweep.kept.push(position);
+            }
+            sweep.offer(position, scored, excluded);
+        }
+        Ok(())
     }
 
     #[inline]

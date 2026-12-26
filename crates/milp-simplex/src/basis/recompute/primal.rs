@@ -25,6 +25,35 @@ fn add_scaled_col(rows: &[slot::Row], values: &[f64], scale: f64, row_values: &m
     }
 }
 
+// The sides and values of the variables, zero sides being basic.
+struct Nonbasics<'a> {
+    structurals: (&'a [i8], &'a [f64]),
+    logicals: (&'a [i8], &'a [f64]),
+}
+
+impl<'a> Nonbasics<'a> {
+    fn of(scaling: &scale::Scaling, state: &'a state::State) -> Option<Nonbasics<'a>> {
+        let sides = state.partition().side_slice();
+        let values = state.primal().values();
+        let split = scaling.structurals() as usize;
+        let end = split.checked_add(scaling.rows() as usize)?;
+        Some(Nonbasics {
+            structurals: (sides.get(..split)?, values.get(..split)?),
+            logicals: (sides.get(split..end)?, values.get(split..end)?),
+        })
+    }
+
+    // The nonbasic structurals off zero, each with its value.
+    #[inline]
+    fn moved_structurals(&self) -> impl Iterator<Item = (u32, f64)> {
+        let (sides, values) = self.structurals;
+        (0_u32..)
+            .zip(sides.iter().zip(values))
+            .filter(|&(_, (&side, &value))| side != 0 && value != 0.0)
+            .map(|(col, (_, &value))| (col, value))
+    }
+}
+
 impl super::Recompute {
     /// `x_B = B⁻¹(−N x_N)`, with every nonbasic first moved onto the bound its status names, but
     /// for the free ones a retreat rests at zero.
@@ -85,105 +114,20 @@ impl super::Recompute {
         let mut touched: u64 = 0;
         self.rows.clear();
         self.rows.set_lost();
-        let sides = state.partition().side_slice();
-        let values = state.primal().values();
-        let structurals = scaling.structurals() as usize;
+        let nonbasics = Nonbasics::of(scaling, state).ok_or(missing)?;
         let rows = scaling.rows() as usize;
-        let total_vars = structurals.checked_add(rows).ok_or(missing)?;
-        let by_col = scaling.by_column();
-        let compensated =
-            scaling.width() == scale::Width::Wide || settle == SettleKind::PreserveFree;
-        if compensated {
-            self.comp.resize(rows, 0.0);
-            self.comp.fill(0.0);
-        }
-        let row_values = self.rows.values_mut();
-        if row_values.len() < rows || (compensated && self.comp.len() < rows) {
-            return Err(missing);
-        }
-        let (Some(struct_sides), Some(struct_values), Some(log_sides), Some(log_values)) = (
-            sides.get(..structurals),
-            values.get(..structurals),
-            sides.get(structurals..total_vars),
-            values.get(structurals..total_vars),
-        ) else {
-            return Err(missing);
-        };
-        if let Some(shifts) = rhs_shift
-            && shifts.len() < rows
+        if self.rows.values_mut().len() < rows
+            || rhs_shift.is_some_and(|shifts| shifts.len() < rows)
         {
             return Err(missing);
         }
-        for (col, (&side, &value)) in (0_u32..).zip(struct_sides.iter().zip(struct_values)) {
-            if side == 0 || value == 0.0 {
-                continue;
-            }
-            let (col_rows, col_vals) = by_col.line_slices(col).ok_or(missing)?;
-            touched = touched.saturating_add(col_rows.len() as u64);
-            let times = -value;
-            if compensated {
-                for (&row, &entry) in col_rows.iter().zip(col_vals) {
-                    let slot = row.slot();
-                    if let (Some(sum), Some(comp)) =
-                        (row_values.get_mut(slot), self.comp.get_mut(slot))
-                    {
-                        util::neumaier_add(sum, comp, entry * times);
-                    }
-                }
-            } else {
-                add_scaled_col(col_rows, col_vals, times, row_values);
-            }
-        }
-        if compensated {
-            for (((&side, &value), sum), comp) in log_sides
-                .iter()
-                .zip(log_values)
-                .zip(row_values.iter_mut())
-                .zip(self.comp.iter_mut())
-            {
-                if side != 0 && value != 0.0 {
-                    let term = (-1.0) * (-value);
-                    util::neumaier_add(sum, comp, term);
-                }
-            }
+        let shifts = rhs_shift.and_then(|shifts| shifts.get(..rows));
+        if scaling.width() == scale::Width::Wide || settle == SettleKind::PreserveFree {
+            self.gather_compensated(scaling, &nonbasics, shifts, &mut touched)
         } else {
-            for ((&side, &value), dst) in
-                log_sides.iter().zip(log_values).zip(row_values.iter_mut())
-            {
-                if side != 0 && value != 0.0 {
-                    *dst += (-1.0) * (-value);
-                }
-            }
+            self.gather(scaling, &nonbasics, shifts, &mut touched)
         }
-        if let Some(shifts) = rhs_shift {
-            if compensated {
-                for ((&shift, sum), comp) in shifts
-                    .iter()
-                    .take(rows)
-                    .zip(row_values.iter_mut())
-                    .zip(self.comp.iter_mut())
-                {
-                    if shift != 0.0 {
-                        util::neumaier_add(sum, comp, shift);
-                    }
-                }
-            } else {
-                for (&shift, dst) in shifts.iter().take(rows).zip(row_values.iter_mut()) {
-                    if shift != 0.0 {
-                        *dst += shift;
-                    }
-                }
-            }
-        }
-        if compensated {
-            for (sum, comp) in row_values
-                .iter_mut()
-                .take(rows)
-                .zip(self.comp.iter().copied())
-            {
-                *sum += comp;
-            }
-        }
+        .ok_or(missing)?;
         self.rows.tidy();
         self.pass_touching(state, touched);
 
@@ -194,6 +138,79 @@ impl super::Recompute {
             self.held = super::Held::Iterate(dual);
         }
         Ok(())
+    }
+
+    // `rows = shifts − N x_N`, counting the matrix entries read.
+    fn gather(
+        &mut self,
+        scaling: &scale::Scaling,
+        nonbasics: &Nonbasics<'_>,
+        shifts: Option<&[f64]>,
+        touched: &mut u64,
+    ) -> Option<()> {
+        let by_col = scaling.by_column();
+        let row_values = self.rows.values_mut();
+        for (col, value) in nonbasics.moved_structurals() {
+            let (rows, entries) = by_col.line_slices(col)?;
+            *touched = touched.saturating_add(rows.len() as u64);
+            add_scaled_col(rows, entries, -value, row_values);
+        }
+        let (sides, values) = nonbasics.logicals;
+        for ((&side, &value), dst) in sides.iter().zip(values).zip(row_values.iter_mut()) {
+            if side != 0 && value != 0.0 {
+                *dst += (-1.0) * (-value);
+            }
+        }
+        for (&shift, dst) in shifts.into_iter().flatten().zip(row_values.iter_mut()) {
+            if shift != 0.0 {
+                *dst += shift;
+            }
+        }
+        Some(())
+    }
+
+    // As `gather`, with every sum compensated.
+    fn gather_compensated(
+        &mut self,
+        scaling: &scale::Scaling,
+        nonbasics: &Nonbasics<'_>,
+        shifts: Option<&[f64]>,
+        touched: &mut u64,
+    ) -> Option<()> {
+        let row_count = scaling.rows() as usize;
+        self.comp.resize(row_count, 0.0);
+        self.comp.fill(0.0);
+        let by_col = scaling.by_column();
+        let row_values = self.rows.values_mut();
+        for (col, value) in nonbasics.moved_structurals() {
+            let (rows, entries) = by_col.line_slices(col)?;
+            *touched = touched.saturating_add(rows.len() as u64);
+            let times = -value;
+            for (&row, &entry) in rows.iter().zip(entries) {
+                let slot = row.slot();
+                if let (Some(sum), Some(comp)) = (row_values.get_mut(slot), self.comp.get_mut(slot))
+                {
+                    util::neumaier_add(sum, comp, entry * times);
+                }
+            }
+        }
+        let (sides, values) = nonbasics.logicals;
+        let sums = row_values.iter_mut().zip(self.comp.iter_mut());
+        for ((&side, &value), (sum, comp)) in sides.iter().zip(values).zip(sums) {
+            if side != 0 && value != 0.0 {
+                util::neumaier_add(sum, comp, (-1.0) * (-value));
+            }
+        }
+        let sums = row_values.iter_mut().zip(self.comp.iter_mut());
+        for (&shift, (sum, comp)) in shifts.into_iter().flatten().zip(sums) {
+            if shift != 0.0 {
+                util::neumaier_add(sum, comp, shift);
+            }
+        }
+        for (sum, &comp) in row_values.iter_mut().zip(&self.comp) {
+            *sum += comp;
+        }
+        Some(())
     }
 
     /// Applies dual-infeasible nonbasic flips recorded since the immediately preceding `primal`

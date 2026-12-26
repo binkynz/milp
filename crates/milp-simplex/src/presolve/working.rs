@@ -10,20 +10,44 @@ use std::cmp::Ordering;
 use milp_core::clock;
 use milp_exact::{value, wide};
 
-use crate::model::column;
+use crate::model::{column, term};
 use crate::{presolve, session};
 
 mod model;
 
-/// Outcome of computing or checking an optional bound endpoint in exact integer arithmetic.
+/// A computed endpoint or coefficient failed an exactness, divisibility or range check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BoundUpdate<T> {
-    /// Endpoint is unbounded (`None`).
-    Unbounded,
-    /// Endpoint is a valid finite value.
-    Finite(T),
-    /// Endpoint failed exactness, divisibility, or domain-range checks.
-    Rejected,
+pub(super) struct Rejected;
+
+/// `value` as a finite column or row endpoint.
+pub(super) fn endpoint(value: i128) -> Result<i64, Rejected> {
+    if !column::Bounds::admits(value) {
+        return Err(Rejected);
+    }
+    i64::try_from(value).map_err(|_| Rejected)
+}
+
+/// `value` as a row coefficient.
+pub(super) fn coefficient(value: i128) -> Result<i64, Rejected> {
+    if value.abs() > i128::from(term::Coefficient::LIMIT) {
+        return Err(Rejected);
+    }
+    i64::try_from(value).map_err(|_| Rejected)
+}
+
+/// Charges one scan step, or ends the pass where it was cancelled or its frame has run out.
+pub(super) fn tick(
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<(), WorkingStatus> {
+    if clock::CancelToken::any_cancelled(cancel) {
+        return Err(WorkingStatus::Cancelled);
+    }
+    clock.record(clock::CounterFamily::Scan, 1);
+    if clock.is_frame_expired() {
+        return Err(WorkingStatus::Ready);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,6 +105,42 @@ pub(super) struct ColState {
     pub(super) steering: column::Steering,
     pub(super) cost: i128,
     pub(super) status: EntityStatus,
+}
+
+impl ColState {
+    /// Whether the column owns both its sides and they meet.
+    #[inline]
+    pub(super) fn is_fixed(&self) -> bool {
+        !self.steering.any() && self.lower == self.upper
+    }
+
+    /// Whether the column owns both its sides and they cross.
+    #[inline]
+    pub(super) fn is_crossed(&self) -> bool {
+        !self.steering.any() && self.lower > self.upper
+    }
+
+    /// Takes `lower` over a steering side, or tightens an owned one to it.
+    #[inline]
+    pub(super) fn raise_lower(&mut self, lower: i64) {
+        if self.steering.lower.is_steering() {
+            self.steering.lower = column::SideRole::Owned;
+            self.lower = lower;
+        } else {
+            self.lower = self.lower.max(lower);
+        }
+    }
+
+    /// Takes `upper` over a steering side, or tightens an owned one to it.
+    #[inline]
+    pub(super) fn cut_upper(&mut self, upper: i64) {
+        if self.steering.upper.is_steering() {
+            self.steering.upper = column::SideRole::Owned;
+            self.upper = upper;
+        } else {
+            self.upper = self.upper.min(upper);
+        }
+    }
 }
 
 /// Which passes have nothing left to find in a row until it or one of its columns changes.
@@ -434,6 +494,13 @@ impl Activity {
         Some(act)
     }
 
+    /// Whether no value of the activity lies in `lower..=upper`.
+    pub(super) fn misses(&self, lower: Option<i64>, upper: Option<i64>) -> bool {
+        (self.upper_freedom.is_bounded() && lower.is_some_and(|lo| self.max < i128::from(lo)))
+            || (self.lower_freedom.is_bounded()
+                && upper.is_some_and(|hi| self.min > i128::from(hi)))
+    }
+
     /// Whether a row holding this activity in `lower..=upper` could tighten one of its columns.
     ///
     /// A side does so only where a column can use up its slack alone (Achterberg et al. 2020).
@@ -447,13 +514,6 @@ impl Activity {
                 || i128::from(upper).saturating_sub(self.min) < self.widest
         })
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SingletonOutcome {
-    Eliminated,
-    Kept,
-    Infeasible,
 }
 
 pub(super) fn div_exact_u64(val: value::Value, divisor: u64) -> Option<value::Value> {

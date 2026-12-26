@@ -138,46 +138,11 @@ impl recompute::Recompute {
             at: &"recompute::refine_duals",
         };
         self.drop_held();
-        let rows = scaling.rows();
-        let row_count = rows as usize;
-        let structurals = scaling.structurals() as usize;
-        let by_col = scaling.by_column();
+        let row_count = scaling.rows() as usize;
 
         for _ in 0..6 {
-            self.positions.clear();
-            self.positions.set_lost();
-            let pos_values = self.positions.values_mut();
-            if pos_values.len() < row_count {
-                return Err(missing);
-            }
-            let y_slice = state.price().y().values();
-            if y_slice.len() < row_count {
-                return Err(missing);
-            }
-
-            let mut max_res = 0.0_f64;
-            let mut basic_ops = 0_u64;
-            for (position, var) in state.partition().positions() {
-                let cost = state.costs().working(var)?;
-                let slot = var.slot();
-                let dot = if slot < structurals {
-                    let line = u32::try_from(slot).map_err(|_| missing)?;
-                    let (col_rows, col_vals) = by_col.line_slices(line).ok_or(missing)?;
-                    basic_ops = basic_ops.saturating_add(col_rows.len() as u64 + 1);
-                    recompute::dot_col_y(col_rows, col_vals, y_slice, missing)?
-                } else {
-                    basic_ops = basic_ops.saturating_add(1);
-                    -*y_slice
-                        .get(slot.saturating_sub(structurals))
-                        .ok_or(missing)?
-                };
-                let res = cost - dot;
-                *pos_values.get_mut(position.slot()).ok_or(missing)? = res;
-                max_res = recompute::Recompute::larger(max_res, res);
-            }
-            self.charge(counter::Pass::over(basic_ops));
+            let max_res = self.dual_residual(scaling, state)?;
             if max_res == 0.0 || !max_res.is_finite() {
-                self.positions.clear();
                 break;
             }
             let (shift, scale, inv_scale) = residual_power_shift(max_res);
@@ -195,38 +160,10 @@ impl recompute::Recompute {
             }
             self.positions.tidy();
             if self.positions.keys_slice().is_empty() {
-                self.positions.clear();
                 break;
             }
             inverse.btran(&self.positions, &mut self.duals, route::Purpose::Dual)?;
-
-            let mut changed = false;
-            if self.duals.tracking() == scattered::Index::Lost {
-                for r_slot in 0..rows {
-                    let row = slot::Row::from_slot(r_slot);
-                    let dy = self.duals.value(row).unwrap_or(0.0) * inv_scale;
-                    if dy != 0.0 && dy.is_finite() {
-                        let prev = state.price().dual(row).ok_or(missing)?;
-                        state.add_dual(row, dy)?;
-                        if state.price().dual(row).ok_or(missing)?.to_bits() != prev.to_bits() {
-                            changed = true;
-                        }
-                    }
-                }
-            } else {
-                for &row in self.duals.keys_slice() {
-                    let dy = self.duals.value(row).unwrap_or(0.0) * inv_scale;
-                    if dy != 0.0 && dy.is_finite() {
-                        let prev = state.price().dual(row).ok_or(missing)?;
-                        state.add_dual(row, dy)?;
-                        if state.price().dual(row).ok_or(missing)?.to_bits() != prev.to_bits() {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            if !changed {
-                self.positions.clear();
+            if !self.correct_duals(state, scaling.rows(), inv_scale)? {
                 break;
             }
         }
@@ -250,6 +187,84 @@ impl recompute::Recompute {
         }
         let limit = tolerance * (1.0 + largest) + (256.0 * f64::EPSILON) * max_abs_dot;
         Ok(maintenance::Residual::of(residual, limit))
+    }
+
+    // `c_B − Bᵀy` by position, and its largest magnitude.
+    fn dual_residual(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<f64, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"recompute::refine_duals",
+        };
+        let row_count = scaling.rows() as usize;
+        let structurals = scaling.structurals() as usize;
+        let by_col = scaling.by_column();
+        self.positions.clear();
+        self.positions.set_lost();
+        let pos_values = self.positions.values_mut();
+        let y_slice = state.price().y().values();
+        if pos_values.len() < row_count || y_slice.len() < row_count {
+            return Err(missing);
+        }
+
+        let mut max_res = 0.0_f64;
+        let mut basic_ops = 0_u64;
+        for (position, var) in state.partition().positions() {
+            let cost = state.costs().working(var)?;
+            let slot = var.slot();
+            let dot = if slot < structurals {
+                let line = u32::try_from(slot).map_err(|_| missing)?;
+                let (col_rows, col_vals) = by_col.line_slices(line).ok_or(missing)?;
+                basic_ops = basic_ops.saturating_add(col_rows.len() as u64 + 1);
+                recompute::dot_col_y(col_rows, col_vals, y_slice, missing)?
+            } else {
+                basic_ops = basic_ops.saturating_add(1);
+                -*y_slice
+                    .get(slot.saturating_sub(structurals))
+                    .ok_or(missing)?
+            };
+            let res = cost - dot;
+            *pos_values.get_mut(position.slot()).ok_or(missing)? = res;
+            max_res = recompute::Recompute::larger(max_res, res);
+        }
+        self.charge(counter::Pass::over(basic_ops));
+        Ok(max_res)
+    }
+
+    // Adds the solved correction, scaled back, to y. Whether any dual moved.
+    fn correct_duals(
+        &self,
+        state: &mut state::State,
+        rows: u32,
+        inv_scale: f64,
+    ) -> Result<bool, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"recompute::refine_duals",
+        };
+        let mut changed = false;
+        let mut correct = |row: slot::Row| -> Result<(), session::InvariantError> {
+            let dy = self.duals.value(row).unwrap_or(0.0) * inv_scale;
+            if dy != 0.0 && dy.is_finite() {
+                let prev = state.price().dual(row).ok_or(missing)?;
+                state.add_dual(row, dy)?;
+                changed |= state.price().dual(row).ok_or(missing)?.to_bits() != prev.to_bits();
+            }
+            Ok(())
+        };
+        if self.duals.tracking() == scattered::Index::Lost {
+            (0..rows)
+                .map(slot::Row::from_slot)
+                .try_for_each(&mut correct)?;
+        } else {
+            self.duals
+                .keys_slice()
+                .iter()
+                .copied()
+                .try_for_each(&mut correct)?;
+        }
+        Ok(changed)
     }
 }
 

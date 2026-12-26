@@ -26,6 +26,18 @@ struct RowBoundShift {
     upper: Option<i64>,
 }
 
+/// `side` once `delta` has left the row; a side that does not move may be past the bounds' range.
+fn shift_row_side(side: Option<i64>, delta: i128) -> Result<Option<i64>, working::Rejected> {
+    let shift = |side: i64| {
+        if delta == 0 {
+            return Ok(side);
+        }
+        let shifted = i128::from(side).checked_sub(delta);
+        working::endpoint(shifted.ok_or(working::Rejected)?)
+    };
+    side.map(shift).transpose()
+}
+
 impl working::Working {
     pub(super) fn reduce_row_gcds(&mut self) -> u64 {
         let mut scanned = 0_u64;
@@ -240,35 +252,11 @@ impl working::Working {
             let Some(delta) = i128::from(a).checked_mul(i128::from(val)) else {
                 return Ok(FixOutcome::Skipped);
             };
-            let new_lo = match row.lower {
-                None => None,
-                Some(lo) => {
-                    let Some(shifted) = i128::from(lo).checked_sub(delta) else {
-                        return Ok(FixOutcome::Skipped);
-                    };
-                    if delta != 0 && !column::Bounds::admits(shifted) {
-                        return Ok(FixOutcome::Skipped);
-                    }
-                    let Ok(lo) = i64::try_from(shifted) else {
-                        return Ok(FixOutcome::Skipped);
-                    };
-                    Some(lo)
-                }
-            };
-            let new_hi = match row.upper {
-                None => None,
-                Some(hi) => {
-                    let Some(shifted) = i128::from(hi).checked_sub(delta) else {
-                        return Ok(FixOutcome::Skipped);
-                    };
-                    if delta != 0 && !column::Bounds::admits(shifted) {
-                        return Ok(FixOutcome::Skipped);
-                    }
-                    let Ok(hi) = i64::try_from(shifted) else {
-                        return Ok(FixOutcome::Skipped);
-                    };
-                    Some(hi)
-                }
+            let (Ok(new_lo), Ok(new_hi)) = (
+                shift_row_side(row.lower, delta),
+                shift_row_side(row.upper, delta),
+            ) else {
+                return Ok(FixOutcome::Skipped);
             };
             updates.push(RowBoundShift {
                 r_idx: r_slot as usize,

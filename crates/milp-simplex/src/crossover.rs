@@ -200,6 +200,11 @@ impl<A: Arm> Crossover<A> {
         self.phase
     }
 
+    /// Whether the controller is probing `arm` against the incumbent.
+    pub(crate) fn is_probing(&self, arm: A) -> bool {
+        matches!(self.phase(), Phase::Probe { candidate, .. } if candidate == arm)
+    }
+
     /// Reseeds the controller onto `arm` while keeping accumulated per-arm EWMA history.
     pub(crate) fn reseed(&mut self, arm: A) {
         self.state.incumbent = arm;
@@ -325,6 +330,40 @@ impl<A: Arm> Crossover<A> {
             self.enter_hold_or_probe(incumbent, next_shifts);
         }
     }
+}
+
+/// Fewest consecutive qualifying intervals before a cheaper arm may be probed.
+const PROBE_STREAK: u32 = 3;
+
+/// Work and non-degenerate steps of the pivots one pricing arm ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Progress {
+    pub(crate) work: u128,
+    pub(crate) non_degenerate: u128,
+    pub(crate) pivots: u128,
+}
+
+impl Progress {
+    /// Whether progress per pivot fell below half of `baseline`'s while the work behind each
+    /// non-degenerate step more than doubled.
+    pub(crate) fn degraded_from(self, baseline: Progress) -> bool {
+        let rate_halved = self
+            .non_degenerate
+            .saturating_mul(baseline.pivots)
+            .saturating_mul(2)
+            < baseline.non_degenerate.saturating_mul(self.pivots);
+        let work_doubled = self.work.saturating_mul(baseline.non_degenerate)
+            > baseline
+                .work
+                .saturating_mul(self.non_degenerate.max(1))
+                .saturating_mul(2);
+        rate_halved && work_doubled
+    }
+}
+
+/// Whether a probe must wait: the interval does not qualify, or its streak is still short.
+pub(crate) fn defers_probe(streak: u32, qualifies: bool) -> bool {
+    streak < PROBE_STREAK || !qualifies
 }
 
 fn beats(cand_ewma: u64, inc_ewma: u64, cand_slot: usize, inc_slot: usize, spec: Spec) -> bool {

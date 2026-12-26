@@ -12,6 +12,18 @@ use crate::{policy, session};
 
 // How many keys a sparse scan tests for blocking at a time.
 const BLOCKING_KEYS: usize = 32;
+// What a scan reads: the pivot row, and the side, box and reduced cost of each variable.
+#[derive(Clone, Copy)]
+struct Lines<'a> {
+    values: &'a [f64],
+    sides: &'a [i8],
+    scaled: &'a [domain::Scaled],
+    reduced: &'a [f64],
+    fixed: (&'a bitmap::Bitmap, u32),
+    structurals: usize,
+    // No structural rests at its upper bound and none is fixed.
+    all_lower: bool,
+}
 
 impl breakpoint::Breakpoints {
     pub(super) fn scan<const MODE: u8>(
@@ -55,181 +67,167 @@ impl breakpoint::Breakpoints {
         let missing = session::InvariantError {
             at: &"breakpoint::collect",
         };
-        let sides = state.partition().side_slice();
-        let scaled = state.domain().scaled_slice();
         let fixed = state.domain().fixed_bitmap();
-        let reduced = state.price().reduced_slice();
-        let row_values = row.values();
-        let fast_lower =
-            state.partition().upper_structurals() == 0 && fixed.1 == 0 && direction.abs() == 1.0;
-        let structurals = (state.partition().structurals() as usize).min(row_values.len());
+        let values = row.values();
+        let unit = direction.abs() == 1.0;
+        let lines = Lines {
+            values,
+            sides: state.partition().side_slice(),
+            scaled: state.domain().scaled_slice(),
+            reduced: state.price().reduced_slice(),
+            fixed,
+            structurals: (state.partition().structurals() as usize).min(values.len()),
+            all_lower: state.partition().upper_structurals() == 0 && fixed.1 == 0,
+        };
 
         if row.is_dense_tidy() {
-            if sides.len() < row_values.len()
-                || scaled.len() < row_values.len()
-                || reduced.len() < row_values.len()
+            if lines.sides.len() < values.len()
+                || lines.scaled.len() < values.len()
+                || lines.reduced.len() < values.len()
             {
                 return Err(missing);
             }
-            if fast_lower {
-                if direction > 0.0 {
-                    self.scan_dense_lower::<MODE, true>(
-                        (
-                            row_values.get(..structurals).ok_or(missing)?,
-                            sides.get(..structurals).ok_or(missing)?,
-                        ),
-                        (scaled, reduced),
-                        limits,
-                        filter,
-                    )?;
-                } else {
-                    self.scan_dense_lower::<MODE, false>(
-                        (
-                            row_values.get(..structurals).ok_or(missing)?,
-                            sides.get(..structurals).ok_or(missing)?,
-                        ),
-                        (scaled, reduced),
-                        limits,
-                        filter,
-                    )?;
-                }
-                let start = u32::try_from(structurals).map_err(|_| missing)?;
-                let tail = (
-                    row_values.get(structurals..).ok_or(missing)?,
-                    sides.get(structurals..).ok_or(missing)?,
-                );
-                if direction > 0.0 {
-                    self.scan_dense_general::<MODE, true>(
-                        start,
-                        tail,
-                        (scaled, reduced, fixed),
-                        limits,
-                        filter,
-                    )?;
-                } else {
-                    self.scan_dense_general::<MODE, false>(
-                        start,
-                        tail,
-                        (scaled, reduced, fixed),
-                        limits,
-                        filter,
-                    )?;
-                }
-                return Ok(());
-            }
-            if direction.abs() == 1.0 {
-                if direction > 0.0 {
-                    return self.scan_dense_general::<MODE, true>(
-                        0,
-                        (row_values, sides),
-                        (scaled, reduced, fixed),
-                        limits,
-                        filter,
-                    );
-                }
-                return self.scan_dense_general::<MODE, false>(
-                    0,
-                    (row_values, sides),
-                    (scaled, reduced, fixed),
-                    limits,
-                    filter,
-                );
-            }
-            let n = row_values.len();
-            let (alpha_chunks, alpha_rem) = row_values.as_chunks::<8>();
-            let (side_chunks, side_rem) = sides.get(..n).ok_or(missing)?.as_chunks::<8>();
-            let mut base = 0_u32;
-            for (alpha_chunk, side_chunk) in alpha_chunks.iter().zip(side_chunks) {
-                let any = alpha_chunk.iter().fold(0_u64, |acc, v| acc | v.to_bits());
-                if any != 0 {
-                    for (offset, (&alpha, &side)) in
-                        (0_u32..).zip(alpha_chunk.iter().zip(side_chunk))
-                    {
-                        if alpha == 0.0 || side == 0 {
-                            continue;
-                        }
-                        self.push_entry::<MODE>(
-                            (slot::Var::from_slot(base.saturating_add(offset)), alpha),
-                            side,
-                            (direction, limits),
-                            (scaled, reduced, fixed),
-                            filter,
-                        )?;
-                    }
-                }
-                base = base.saturating_add(8);
-            }
-            for (offset, (&alpha, &side)) in (0_u32..).zip(alpha_rem.iter().zip(side_rem)) {
-                if alpha == 0.0 || side == 0 {
-                    continue;
-                }
-                self.push_entry::<MODE>(
-                    (slot::Var::from_slot(base.saturating_add(offset)), alpha),
-                    side,
-                    (direction, limits),
-                    (scaled, reduced, fixed),
-                    filter,
-                )?;
-            }
-        } else if row.pattern() == scattered::Pattern::Tidy && direction.abs() == 1.0 {
-            let sorted = row.tracking() == scattered::Index::Listed;
-            if fast_lower {
-                if direction > 0.0 {
-                    self.scan_sparse_lower::<MODE, true>(
-                        (row.keys_slice(), structurals, sorted),
-                        (row_values, sides, scaled, reduced),
-                        limits,
-                        fixed,
-                        filter,
-                    )?;
-                } else {
-                    self.scan_sparse_lower::<MODE, false>(
-                        (row.keys_slice(), structurals, sorted),
-                        (row_values, sides, scaled, reduced),
-                        limits,
-                        fixed,
-                        filter,
-                    )?;
-                }
-            } else if direction > 0.0 {
-                self.scan_sparse_general::<MODE, true>(
-                    row.keys_slice(),
-                    (row_values, sides, scaled, reduced),
-                    limits,
-                    fixed,
-                    filter,
-                )?;
+            return match (unit, direction > 0.0) {
+                (false, _) => self.scan_dense_scaled::<MODE>(lines, (direction, limits), filter),
+                (true, true) => self.scan_dense_unit::<MODE, true>(lines, limits, filter),
+                (true, false) => self.scan_dense_unit::<MODE, false>(lines, limits, filter),
+            };
+        }
+        let tidy = row.pattern() == scattered::Pattern::Tidy;
+        if tidy && unit {
+            return if direction > 0.0 {
+                self.scan_sparse_unit::<MODE, true>(row, lines, limits, filter)
             } else {
-                self.scan_sparse_general::<MODE, false>(
-                    row.keys_slice(),
-                    (row_values, sides, scaled, reduced),
-                    limits,
-                    fixed,
-                    filter,
-                )?;
+                self.scan_sparse_unit::<MODE, false>(row, lines, limits, filter)
+            };
+        }
+        for &var in row.keys_slice() {
+            let slot = var.slot();
+            let alpha = *values.get(slot).ok_or(missing)?;
+            if !tidy && alpha.abs() < policy::ZERO {
+                continue;
             }
-        } else {
-            let tidy = row.pattern() == scattered::Pattern::Tidy;
-            for &var in row.keys_slice() {
-                let slot = var.slot();
-                let alpha = *row_values.get(slot).ok_or(missing)?;
-                if !tidy && alpha.abs() < policy::ZERO {
-                    continue;
-                }
-                let side = *sides.get(slot).ok_or(missing)?;
-                if side == 0 {
-                    continue;
-                }
-                self.push_entry::<MODE>(
-                    (var, alpha),
-                    side,
-                    (direction, limits),
-                    (scaled, reduced, fixed),
-                    filter,
-                )?;
+            let side = *lines.sides.get(slot).ok_or(missing)?;
+            if side == 0 {
+                continue;
             }
+            self.push_entry::<MODE>(
+                (var, alpha),
+                side,
+                (direction, limits),
+                (lines.scaled, lines.reduced, fixed),
+                filter,
+            )?;
         }
         Ok(())
+    }
+
+    // A dense row under a direction of ±1.
+    fn scan_dense_unit<const MODE: u8, const DIR_POS: bool>(
+        &mut self,
+        lines: Lines<'_>,
+        limits: ratio::Limits,
+        filter: &mut super::Filter,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"breakpoint::collect",
+        };
+        let Lines {
+            values,
+            sides,
+            scaled,
+            reduced,
+            fixed,
+            ..
+        } = lines;
+        let split = if lines.all_lower {
+            lines.structurals
+        } else {
+            0
+        };
+        if lines.all_lower {
+            self.scan_dense_lower::<MODE, DIR_POS>(
+                (
+                    values.get(..split).ok_or(missing)?,
+                    sides.get(..split).ok_or(missing)?,
+                ),
+                (scaled, reduced),
+                limits,
+                filter,
+            )?;
+        }
+        self.scan_dense_general::<MODE, DIR_POS>(
+            u32::try_from(split).map_err(|_| missing)?,
+            (
+                values.get(split..).ok_or(missing)?,
+                sides.get(split..).ok_or(missing)?,
+            ),
+            (scaled, reduced, fixed),
+            limits,
+            filter,
+        )
+    }
+
+    // A dense row under any other direction.
+    fn scan_dense_scaled<const MODE: u8>(
+        &mut self,
+        lines: Lines<'_>,
+        step: (f64, ratio::Limits),
+        filter: &mut super::Filter,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"breakpoint::collect",
+        };
+        let sides = lines.sides.get(..lines.values.len()).ok_or(missing)?;
+        let mut base = 0_u32;
+        for (alphas, sides) in lines.values.chunks(8).zip(sides.chunks(8)) {
+            let any = alphas.iter().fold(0_u64, |acc, v| acc | v.to_bits());
+            if any != 0 {
+                for (offset, (&alpha, &side)) in (0_u32..).zip(alphas.iter().zip(sides)) {
+                    if alpha == 0.0 || side == 0 {
+                        continue;
+                    }
+                    self.push_entry::<MODE>(
+                        (slot::Var::from_slot(base.saturating_add(offset)), alpha),
+                        side,
+                        step,
+                        (lines.scaled, lines.reduced, lines.fixed),
+                        filter,
+                    )?;
+                }
+            }
+            base = base.saturating_add(8);
+        }
+        Ok(())
+    }
+
+    // The entries of a tidy sparse row under a direction of ±1.
+    fn scan_sparse_unit<const MODE: u8, const DIR_POS: bool>(
+        &mut self,
+        row: &scattered::Scattered<slot::Var>,
+        lines: Lines<'_>,
+        limits: ratio::Limits,
+        filter: &mut super::Filter,
+    ) -> Result<(), session::InvariantError> {
+        let slices = (lines.values, lines.sides, lines.scaled, lines.reduced);
+        if lines.all_lower {
+            let sorted = row.tracking() == scattered::Index::Listed;
+            self.scan_sparse_lower::<MODE, DIR_POS>(
+                (row.keys_slice(), lines.structurals, sorted),
+                slices,
+                limits,
+                lines.fixed,
+                filter,
+            )
+        } else {
+            self.scan_sparse_general::<MODE, DIR_POS>(
+                row.keys_slice(),
+                slices,
+                limits,
+                lines.fixed,
+                filter,
+            )
+        }
     }
 
     fn scan_sparse_lower<const MODE: u8, const DIR_POS: bool>(

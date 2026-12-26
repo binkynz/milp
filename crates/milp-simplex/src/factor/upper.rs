@@ -17,7 +17,7 @@ use milp_core::index::{self, Key as _};
 
 use crate::factor::{eta, upper_table as table};
 use crate::slot;
-use crate::sparse::scattered;
+use crate::sparse::{bitmap, scattered};
 use crate::{policy, session};
 
 // How far the lines were laid out for solves since the last factorisation. `Held` columns are
@@ -49,6 +49,87 @@ pub(crate) struct Replaced {
     pub(crate) diagonal: f64,
     pub(crate) spike: f64,
     pub(crate) entries: u64,
+}
+
+// The ranks an elimination has still to visit, smallest first: a sorted list while they are few,
+// then a heap.
+struct Ranks {
+    // Descending, so that `pop` takes the smallest.
+    few: Vec<u32>,
+    heap: Option<BinaryHeap<Reverse<u32>>>,
+    // The buffer a heap is built in.
+    spare: Vec<Reverse<u32>>,
+}
+
+impl Ranks {
+    const FEW: usize = 32;
+
+    #[inline]
+    fn push(&mut self, rank: u32) {
+        if let Some(heap) = self.heap.as_mut() {
+            heap.push(Reverse(rank));
+            return;
+        }
+        if self.few.len() < Ranks::FEW {
+            let at = self.few.partition_point(|&held| held > rank);
+            self.few.insert(at, rank);
+        } else {
+            let mut heap = BinaryHeap::from(std::mem::take(&mut self.spare));
+            heap.clear();
+            heap.extend(self.few.drain(..).map(Reverse));
+            heap.push(Reverse(rank));
+            self.heap = Some(heap);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<u32> {
+        match self.heap.as_mut() {
+            Some(heap) => heap.pop().map(|Reverse(rank)| rank),
+            None => self.few.pop(),
+        }
+    }
+}
+
+// The leaving row as it is eliminated: its entries by position, and the ranks holding them.
+struct LeavingRow<'a> {
+    values: &'a mut [f64],
+    member: &'a mut bitmap::Bitmap,
+    index: &'a mut Vec<slot::Position>,
+    by_position: &'a [(slot::Row, u32)],
+    ranks: Ranks,
+}
+
+impl LeavingRow<'_> {
+    // Adds to the entry at `position`. `None` when it is out of range, or new and no later in the
+    // order than the rank `done`.
+    #[inline]
+    fn add(&mut self, position: slot::Position, change: f64, done: Option<u32>) -> Option<()> {
+        let slot = position.slot();
+        let entry = self.values.get_mut(slot)?;
+        // A nonzero slot is already a member, so only a zero one needs the bitmap.
+        if *entry == 0.0 && self.member.insert(u32::try_from(slot).unwrap_or(u32::MAX)) {
+            self.index.push(position);
+            let &(_, rank) = self.by_position.get(slot)?;
+            if done.is_some_and(|done| rank <= done) {
+                return None;
+            }
+            self.ranks.push(rank);
+        }
+        *entry += change;
+        Some(())
+    }
+
+    // Takes the entry at `position`, leaving zero.
+    #[inline]
+    fn take(&mut self, position: slot::Position) -> Option<f64> {
+        let entry = self.values.get_mut(position.slot())?;
+        let value = *entry;
+        if value.to_bits() != 0 {
+            *entry = 0.0;
+        }
+        Some(value)
+    }
 }
 
 impl Upper {
@@ -228,20 +309,8 @@ impl Upper {
 
         let mut entries = self.entries.remove_column(position)?;
 
-        let mut diagonal = 0.0;
-        let mut spike_norm = 0.0_f64;
-        for &(row, value) in spike {
-            entries = entries.saturating_add(1);
-            let mag = value.abs();
-            if mag.is_nan() || mag > spike_norm {
-                spike_norm = mag;
-            }
-            if row == leaving {
-                diagonal = value;
-            } else if mag >= policy::ZERO || mag.is_nan() {
-                self.push(row, position, value)?;
-            }
-        }
+        let (mut diagonal, spike_norm) = self.enter_spike(leaving, position, spike)?;
+        entries = entries.saturating_add(spike.len() as u64);
 
         if self.entries.row(leaving).ok_or(missing)?.is_empty() {
             self.move_to_end(leaving, position, diagonal, compactions)?;
@@ -253,61 +322,27 @@ impl Upper {
         }
 
         work.clear();
-        let mut small = std::mem::take(&mut self.small_pending);
-        small.clear();
-        let mut heap: Option<BinaryHeap<Reverse<u32>>> = None;
-        let push_rank = |rank: u32,
-                         small: &mut Vec<u32>,
-                         heap: &mut Option<BinaryHeap<Reverse<u32>>>,
-                         pending: &mut Vec<Reverse<u32>>| {
-            if let Some(h) = heap.as_mut() {
-                h.push(Reverse(rank));
-                return;
-            }
-            if small.len() < 32 {
-                // Keep descending order so `pop()` yields the minimum rank in O(1).
-                let pos = small.partition_point(|&r| r > rank);
-                small.insert(pos, rank);
-            } else {
-                let mut h = BinaryHeap::from(std::mem::take(pending));
-                h.clear();
-                for r in small.drain(..) {
-                    h.push(Reverse(r));
-                }
-                h.push(Reverse(rank));
-                *heap = Some(h);
-            }
+        let (values, member, index) = work.sparse_parts_mut();
+        let mut row = LeavingRow {
+            values,
+            member,
+            index,
+            by_position: self.pivots.by_position_slice(),
+            ranks: Ranks {
+                few: std::mem::take(&mut self.small_pending),
+                heap: None,
+                spare: std::mem::take(&mut self.pending),
+            },
         };
-
-        let by_pos = self.pivots.by_position_slice();
-        let (w_values, w_member, w_index) = work.sparse_parts_mut();
+        row.ranks.few.clear();
         for entry in self.entries.row(leaving).ok_or(missing)? {
-            let (after, value) = (entry.position, entry.value);
             entries = entries.saturating_add(1);
-            let slot = after.slot();
-            if let Some(dst) = w_values.get_mut(slot) {
-                // A nonzero slot is already a member, so only a zero one needs the bitmap.
-                if *dst == 0.0 && w_member.insert(u32::try_from(slot).unwrap_or(u32::MAX)) {
-                    w_index.push(after);
-                    let rank = by_pos.get(slot).ok_or(missing)?.1;
-                    push_rank(rank, &mut small, &mut heap, &mut self.pending);
-                }
-                *dst += value;
-            } else {
-                return Err(missing);
-            }
+            row.add(entry.position, entry.value, None).ok_or(missing)?;
         }
 
-        while let Some(next) = heap
-            .as_mut()
-            .map_or_else(|| small.pop(), |h| h.pop().map(|Reverse(r)| r))
-        {
+        while let Some(next) = row.ranks.pop() {
             let pivot = self.order.at(next).ok_or(missing)?;
-            let w_slot = w_values.get_mut(pivot.position.slot()).ok_or(missing)?;
-            let value = *w_slot;
-            if value.to_bits() != 0 {
-                *w_slot = 0.0;
-            }
+            let value = row.take(pivot.position).ok_or(missing)?;
             if value.abs() < policy::ZERO {
                 continue;
             }
@@ -318,33 +353,19 @@ impl Upper {
             entries = entries.saturating_add(line.len() as u64);
             let neg_mult = -multiplier;
             for held in line {
-                let (after, entry) = (held.position, held.value);
-                if after == position {
-                    diagonal += neg_mult * entry;
+                let change = neg_mult * held.value;
+                if held.position == position {
+                    diagonal += change;
                 } else {
-                    let slot = after.slot();
-                    if let Some(dst) = w_values.get_mut(slot) {
-                        if *dst == 0.0 && w_member.insert(u32::try_from(slot).unwrap_or(u32::MAX)) {
-                            w_index.push(after);
-                            let rank = by_pos.get(slot).ok_or(missing)?.1;
-                            if rank <= next {
-                                return Err(missing);
-                            }
-                            push_rank(rank, &mut small, &mut heap, &mut self.pending);
-                        }
-                        *dst += neg_mult * entry;
-                    } else {
-                        return Err(missing);
-                    }
+                    row.add(held.position, change, Some(next)).ok_or(missing)?;
                 }
             }
         }
         etas.finish(leaving)?;
+        let ranks = row.ranks;
+        self.small_pending = ranks.few;
+        self.pending = ranks.heap.map_or(ranks.spare, BinaryHeap::into_vec);
         work.clear();
-        self.small_pending = small;
-        if let Some(h) = heap {
-            self.pending = h.into_vec();
-        }
 
         let (pivots, order) = (&self.pivots, &mut self.order);
         let removed = self.entries.remove_row(leaving, |after, column| {
@@ -362,6 +383,30 @@ impl Upper {
             spike: spike_norm,
             entries,
         })
+    }
+
+    // Enters the spike into the column at `position`, all but its entry in the leaving row: that
+    // entry, and the spike's largest magnitude.
+    fn enter_spike(
+        &mut self,
+        leaving: slot::Row,
+        position: slot::Position,
+        spike: &[(slot::Row, f64)],
+    ) -> Result<(f64, f64), session::InvariantError> {
+        let mut diagonal = 0.0;
+        let mut spike_norm = 0.0_f64;
+        for &(row, value) in spike {
+            let mag = value.abs();
+            if mag.is_nan() || mag > spike_norm {
+                spike_norm = mag;
+            }
+            if row == leaving {
+                diagonal = value;
+            } else if mag >= policy::ZERO || mag.is_nan() {
+                self.push(row, position, value)?;
+            }
+        }
+        Ok((diagonal, spike_norm))
     }
 
     // Moves the replaced pivot to the end of the order, its new column with it, and looks every

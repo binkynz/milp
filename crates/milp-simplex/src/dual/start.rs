@@ -13,6 +13,15 @@ enum BudgetTrust {
     PreservePricedOnExpiry,
 }
 
+impl BudgetTrust {
+    // Whether a start the budget cut short after `check` leaves the basis distrusted.
+    fn distrusts(self, check: maintenance::Check, state: &state::State) -> bool {
+        self == BudgetTrust::DistrustOnExpiry
+            || check != maintenance::Check::Every
+            || state.costs().altered()
+    }
+}
+
 impl super::Dual {
     pub(crate) fn start(
         &mut self,
@@ -64,8 +73,7 @@ impl super::Dual {
         if clock::CancelToken::any_cancelled(cancel) {
             return Ok(super::StartOutcome::Cancelled);
         }
-        let _ = self.step.budget.poll_clock(clock);
-        if clock.is_frame_expired() {
+        if self.expires(clock) {
             return Ok(super::StartOutcome::Budget);
         }
         let tolerances = basis.tolerances();
@@ -78,8 +86,7 @@ impl super::Dual {
             };
             self.step.budget.charge(work);
             self.flush_touched_to_clock(basis, clock);
-            let _ = self.step.budget.poll_clock(clock);
-            if clock.is_frame_expired() {
+            if self.expires(clock) {
                 basis.distrust();
                 return Ok(super::StartOutcome::Budget);
             }
@@ -92,17 +99,12 @@ impl super::Dual {
         let check = basis.trust().check();
         let tolerance = tolerances.numerical.feasibility.dual;
         let crossed = state.crossed(tolerance)?;
-        let priced = if check == maintenance::Check::Guarded && !crossed {
-            if !state.costs().altered() {
-                true
-            } else if basis.trust().accept() == maintenance::Accept::Carry {
-                basis.restore_carried(state, scaling)? == shared_basis::verify::Restored::Carried
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let priced = check == maintenance::Check::Guarded
+            && !crossed
+            && (!state.costs().altered()
+                || (basis.trust().accept() == maintenance::Accept::Carry
+                    && basis.restore_carried(state, scaling)?
+                        == shared_basis::verify::Restored::Carried));
         let fresh_objective = check == maintenance::Check::Every
             && basis.trust().standing() == maintenance::Standing::Priced
             && !state.costs().altered()
@@ -115,12 +117,8 @@ impl super::Dual {
                 basis.priced();
             }
             self.flush_touched_to_clock(basis, clock);
-            let _ = self.step.budget.poll_clock(clock);
-            if clock.is_frame_expired() {
-                if budget_trust == BudgetTrust::DistrustOnExpiry
-                    || check != maintenance::Check::Every
-                    || state.costs().altered()
-                {
+            if self.expires(clock) {
+                if budget_trust.distrusts(check, state) {
                     basis.distrust();
                 }
                 return Ok(super::StartOutcome::Budget);
@@ -136,20 +134,9 @@ impl super::Dual {
             state.lose_moved();
         }
 
-        if repriced {
-            let pass =
-                state
-                    .price()
-                    .ensure_feasible(state.partition(), state.domain(), tolerance)?;
-            if pass.count() > 0 {
-                clock.record(clock::CounterFamily::Engine, pass.count());
-            }
-            counters.passed(pass);
-            let _ = self.step.budget.poll_clock(clock);
-            if clock.is_frame_expired() {
-                basis.distrust();
-                return Ok(super::StartOutcome::Budget);
-            }
+        if repriced && self.check_listed(state, counters, tolerance, clock)? {
+            basis.distrust();
+            return Ok(super::StartOutcome::Budget);
         }
         self.dual_basis(basis).primal(state, scaling)?;
 
@@ -164,12 +151,8 @@ impl super::Dual {
         }
         self.perturb(basis, (state, scaling, counters), clock)?;
         self.flush_touched_to_clock(basis, clock);
-        let _ = self.step.budget.poll_clock(clock);
-        if clock.is_frame_expired() {
-            if budget_trust == BudgetTrust::DistrustOnExpiry
-                || check != maintenance::Check::Every
-                || state.costs().altered()
-            {
+        if self.expires(clock) {
+            if budget_trust.distrusts(check, state) {
                 basis.distrust();
             }
             return Ok(super::StartOutcome::Budget);
@@ -182,6 +165,31 @@ impl super::Dual {
             basis.maintenance.trust.computed();
         }
         Ok(super::StartOutcome::Started)
+    }
+
+    // Charges the work so far to the clock; whether its frame has run out.
+    fn expires(&mut self, clock: &mut clock::DetClock) -> bool {
+        let _ = self.step.budget.poll_clock(clock);
+        clock.is_frame_expired()
+    }
+
+    // Checks that fresh prices list every nonbasic they leave dual infeasible; whether that ran the
+    // frame out.
+    fn check_listed(
+        &mut self,
+        state: &mut state::State,
+        counters: &mut counter::Counters,
+        tolerance: f64,
+        clock: &mut clock::DetClock,
+    ) -> Result<bool, crate::session::InvariantError> {
+        let pass = state
+            .price()
+            .ensure_feasible(state.partition(), state.domain(), tolerance)?;
+        if pass.count() > 0 {
+            clock.record(clock::CounterFamily::Engine, pass.count());
+        }
+        counters.passed(pass);
+        Ok(self.expires(clock))
     }
 
     // A first or loaded basis on a factor without updates, rather than one a cut extended or a

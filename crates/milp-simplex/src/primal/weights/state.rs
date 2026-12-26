@@ -51,6 +51,14 @@ impl ProgressBaseline {
         self.non_degenerate /= 2;
         self.pivots /= 2;
     }
+
+    pub(super) fn progress(&self) -> crossover::Progress {
+        crossover::Progress {
+            work: u128::from(self.work),
+            non_degenerate: u128::from(self.non_degenerate),
+            pivots: u128::from(self.pivots),
+        }
+    }
 }
 
 /// Work and sparsity counters gathered over one refactorisation / step interval.
@@ -63,6 +71,43 @@ pub(super) struct IntervalStats {
     pub(super) tau_nnz: u64,
     pub(super) rest_nnz: u64,
     pub(super) alpha_nnz: u64,
+}
+
+impl IntervalStats {
+    /// Whether the secondary `tau` solves dominate the interval, by dense fill or by their share
+    /// of the work.
+    pub(super) fn tau_heavy(&self, rows: u32) -> bool {
+        let row_budget = u64::from(self.pivots).saturating_mul(u64::from(rows));
+        let dense_qualifies = self.tau_nnz > self.rest_nnz
+            && self.tau_work.saturating_mul(2) >= self.work
+            && self.alpha_nnz.saturating_mul(4) >= row_budget
+            && self
+                .tau_nnz
+                .saturating_add(self.alpha_nnz)
+                .saturating_mul(2)
+                >= row_budget
+            && self.tau_work >= row_budget;
+        let edge_dominated = self.tau_work > 0
+            && self.tau_work.saturating_mul(4) >= self.work.saturating_mul(3)
+            && self.tau_nnz > self.rest_nnz
+            && self.tau_work >= row_budget;
+        self.pivots >= 32 && (dense_qualifies || edge_dominated)
+    }
+
+    pub(super) fn observation(&self) -> crossover::Observation {
+        crossover::Observation {
+            work: self.work,
+            steps: self.pivots.max(1),
+        }
+    }
+
+    pub(super) fn progress(&self) -> crossover::Progress {
+        crossover::Progress {
+            work: u128::from(self.work),
+            non_degenerate: u128::from(self.non_degenerate),
+            pivots: u128::from(self.pivots),
+        }
+    }
 }
 
 /// Adaptive Steepest Edge / Devex crossover controller and recall backoff state.

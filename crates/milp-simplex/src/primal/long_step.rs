@@ -48,161 +48,14 @@ pub(crate) fn choose_phase1(
     params: ratio::RatioParams,
     scratch: &mut RatioScratch,
 ) -> Result<(ratio::StepOutcome, u64), session::InvariantError> {
-    let missing = session::InvariantError {
-        at: &"primal_ratio::choose_phase1",
-    };
-    let recovery = basis.recovery();
-    let freshness = ratio::FactorFreshness::from_basis(basis);
-    let column = basis.workspace().column();
-    let partition = state.partition();
-    let (low_e, up_e) = state.domain().get(entering.var)?;
-    let x_e = state.primal().value(entering.var)?;
-    let opp_side = ratio::opposite_side(entering.side)?;
-    let opp_role = phase::effective_steering(model, state.domain(), entering.var)
-        .side(ratio::bound_side(opp_side));
-    let theta_opp = if state.domain().is_free_interior(entering.var, x_e) {
-        match opp_side {
-            partition::Status::Lower | partition::Status::Basic(_) => (x_e - low_e).max(0.0),
-            partition::Status::Upper => (up_e - x_e).max(0.0),
-        }
-    } else {
-        (up_e - low_e).max(0.0)
-    };
-
-    scratch.breakpoints.clear();
-    let max_alpha = column
+    let max_alpha = basis
+        .workspace()
+        .column()
         .entries()
         .map(|(_, a)| a.abs())
         .fold(0.0_f64, f64::max);
-    let noise_floor = ratio::TINY_OWNED_PIVOT.max(1e-13 * max_alpha);
-    let mut scan_ops = 0_u64;
-
-    for (position, alpha) in column.entries() {
-        scan_ops = scan_ops.saturating_add(1);
-        let alpha_abs = alpha.abs();
-        if alpha_abs <= noise_floor {
-            continue;
-        }
-
-        let basic = partition.basic_at(position)?;
-        if state.rows().saved(basic).is_some() {
-            continue;
-        }
-        let vs = phase.state_at(position).ok_or(missing)?;
-        let x_b = state.primal().value(basic)?;
-        let (low_b, up_b) = state.domain().get(basic)?;
-        let steering = phase::effective_steering(model, state.domain(), basic);
-        let dir = -entering.sign.factor() * alpha;
-
-        if dir > 0.0 {
-            let owned_low = !steering.lower.is_steering();
-            let owned_up = !steering.upper.is_steering();
-            match vs {
-                phase::ViolateState::BelowLower => {
-                    if owned_low && owned_up && (up_b - low_b).abs() <= params.primal_tol * 0.1 {
-                        scratch.breakpoints.push(Breakpoint {
-                            t: ((low_b - x_b) / dir).max(0.0),
-                            rate: dir,
-                            slope_delta: 2.0 * dir,
-                            alpha,
-                            position,
-                            var: basic,
-                            leave_side: partition::Status::Lower,
-                        });
-                    } else {
-                        if owned_low {
-                            scratch.breakpoints.push(Breakpoint {
-                                t: ((low_b - x_b) / dir).max(0.0),
-                                rate: dir,
-                                slope_delta: dir,
-                                alpha,
-                                position,
-                                var: basic,
-                                leave_side: partition::Status::Lower,
-                            });
-                        }
-                        if owned_up {
-                            scratch.breakpoints.push(Breakpoint {
-                                t: ((up_b - x_b) / dir).max(0.0),
-                                rate: dir,
-                                slope_delta: dir,
-                                alpha,
-                                position,
-                                var: basic,
-                                leave_side: partition::Status::Upper,
-                            });
-                        }
-                    }
-                }
-                phase::ViolateState::Feasible if owned_up => {
-                    scratch.breakpoints.push(Breakpoint {
-                        t: ((up_b - x_b) / dir).max(0.0),
-                        rate: dir,
-                        slope_delta: dir,
-                        alpha,
-                        position,
-                        var: basic,
-                        leave_side: partition::Status::Upper,
-                    });
-                }
-                phase::ViolateState::Feasible | phase::ViolateState::AboveUpper => {}
-            }
-        } else if dir < 0.0 {
-            let rate = -dir;
-            let owned_low = !steering.lower.is_steering();
-            let owned_up = !steering.upper.is_steering();
-            match vs {
-                phase::ViolateState::AboveUpper => {
-                    if owned_low && owned_up && (up_b - low_b).abs() <= params.primal_tol * 0.1 {
-                        scratch.breakpoints.push(Breakpoint {
-                            t: ((x_b - up_b) / rate).max(0.0),
-                            rate,
-                            slope_delta: 2.0 * rate,
-                            alpha,
-                            position,
-                            var: basic,
-                            leave_side: partition::Status::Upper,
-                        });
-                    } else {
-                        if owned_up {
-                            scratch.breakpoints.push(Breakpoint {
-                                t: ((x_b - up_b) / rate).max(0.0),
-                                rate,
-                                slope_delta: rate,
-                                alpha,
-                                position,
-                                var: basic,
-                                leave_side: partition::Status::Upper,
-                            });
-                        }
-                        if owned_low {
-                            scratch.breakpoints.push(Breakpoint {
-                                t: ((x_b - low_b) / rate).max(0.0),
-                                rate,
-                                slope_delta: rate,
-                                alpha,
-                                position,
-                                var: basic,
-                                leave_side: partition::Status::Lower,
-                            });
-                        }
-                    }
-                }
-                phase::ViolateState::Feasible if owned_low => {
-                    scratch.breakpoints.push(Breakpoint {
-                        t: ((x_b - low_b) / rate).max(0.0),
-                        rate,
-                        slope_delta: rate,
-                        alpha,
-                        position,
-                        var: basic,
-                        leave_side: partition::Status::Lower,
-                    });
-                }
-                phase::ViolateState::Feasible | phase::ViolateState::BelowLower => {}
-            }
-        }
-    }
+    let mut scan_ops =
+        scratch.collect(basis, (model, phase), state, entering, max_alpha, params)?;
 
     let k = scratch.breakpoints.len();
     if k > 1 {
@@ -214,342 +67,327 @@ pub(crate) fn choose_phase1(
         scan_ops = scan_ops.saturating_add((k as u64).saturating_mul(log_k.max(1)));
     }
 
-    let pivot_floor = params.pivot_tol.max(params.pivot_rel * max_alpha);
-    let min_safe_alpha = policy::LU_PIVOT_ABSOLUTE.max(1e-10 * max_alpha);
-
-    if params.polish == ratio::PolishMode::BlandStrict {
-        return choose_phase1_single_step(
-            &scratch.breakpoints,
-            (theta_opp, opp_role),
-            (
-                pivot_floor,
-                min_safe_alpha,
-                freshness,
-                recovery,
-                entering.var,
-            ),
-            params,
-            scan_ops,
-        );
-    }
-
-    let initial_viol = -(entering.sign.factor() * entering.reduced);
-    let mut slope = -initial_viol.abs();
-    let slope_stop = -0.5 * params.dual_tol;
-
-    let mut crit_idx: Option<usize> = None;
-    for (idx, bp) in scratch.breakpoints.iter().enumerate() {
-        if opp_role == column::SideRole::Owned && bp.t > theta_opp {
-            return Ok((
-                ratio::StepOutcome::FlipEntering {
-                    step: theta_opp,
-                    class: ratio::StepClass::of(theta_opp),
-                },
-                scan_ops,
-            ));
-        }
-        slope += bp.slope_delta;
-        if slope >= slope_stop {
-            crit_idx = Some(idx);
-            break;
-        }
-    }
-
-    let Some(start_idx) = crit_idx else {
-        if opp_role == column::SideRole::Owned && theta_opp.is_finite() {
-            return Ok((
-                ratio::StepOutcome::FlipEntering {
-                    step: theta_opp,
-                    class: ratio::StepClass::of(theta_opp),
-                },
-                scan_ops,
-            ));
-        }
-        if let Some(last) = scratch.breakpoints.iter().rev().copied().find(|bp| {
-            bp.alpha.abs() >= pivot_floor
-                && !ratio::is_tabu(Some(recovery), bp.position, entering.var)
-        }) {
-            return Ok((
-                ratio::StepOutcome::Pivot(ratio::Leaving {
-                    position: last.position,
-                    var: last.var,
-                    side: last.leave_side,
-                    alpha: last.alpha,
-                    step: last.t,
-                    class: ratio::StepClass::of(last.t),
-                }),
-                scan_ops,
-            ));
-        }
-        if freshness == ratio::FactorFreshness::Stale
-            && scratch
-                .breakpoints
-                .iter()
-                .any(|bp| !ratio::is_tabu(Some(recovery), bp.position, entering.var))
-        {
-            return Ok((ratio::StepOutcome::RefactorNeeded, scan_ops));
-        }
-        if let Some(last) = scratch.breakpoints.iter().rev().copied().find(|bp| {
-            bp.alpha.abs() >= min_safe_alpha
-                && !ratio::is_tabu(Some(recovery), bp.position, entering.var)
-        }) {
-            return Ok((
-                ratio::StepOutcome::Pivot(ratio::Leaving {
-                    position: last.position,
-                    var: last.var,
-                    side: last.leave_side,
-                    alpha: last.alpha,
-                    step: last.t,
-                    class: ratio::StepClass::of(last.t),
-                }),
-                scan_ops,
-            ));
-        }
-        if !scratch.breakpoints.is_empty() {
-            return Ok((ratio::StepOutcome::TabuBlocked, scan_ops));
-        }
-        return Ok((ratio::StepOutcome::SteeredUnbounded, scan_ops));
-    };
-
-    let t_crit = scratch.breakpoints.get(start_idx).ok_or(missing)?.t;
-
-    let mut best_stable: Option<Breakpoint> = None;
-    for bp in scratch.breakpoints.get(start_idx..).unwrap_or(&[]) {
-        if opp_role == column::SideRole::Owned && bp.t > theta_opp {
-            break;
-        }
-        if (bp.t - t_crit) * bp.rate > params.expand_delta {
-            break;
-        }
-        if bp.alpha.abs() < pivot_floor || ratio::is_tabu(Some(recovery), bp.position, entering.var)
-        {
-            continue;
-        }
-        let replace = match best_stable {
-            None => true,
-            Some(prev) => bp
-                .alpha
-                .abs()
-                .total_cmp(&prev.alpha.abs())
-                .then_with(|| prev.var.cmp(&bp.var))
-                .is_gt(),
-        };
-        if replace {
-            best_stable = Some(*bp);
-        }
-    }
-
-    if let Some(picked) = best_stable {
-        return Ok((
-            ratio::StepOutcome::Pivot(ratio::Leaving {
-                position: picked.position,
-                var: picked.var,
-                side: picked.leave_side,
-                alpha: picked.alpha,
-                step: picked.t,
-                class: ratio::StepClass::of(picked.t),
-            }),
-            scan_ops,
-        ));
-    }
-
-    // Look backward within `[0, t_crit]` for the deepest numerically strong non-tabu pivot
-    // before falling back to single-step / refactorization.
-    if let Some(earlier) = scratch
-        .breakpoints
-        .get(..start_idx)
-        .unwrap_or(&[])
-        .iter()
-        .rev()
-        .copied()
-        .find(|bp| {
-            bp.alpha.abs() >= pivot_floor
-                && !ratio::is_tabu(Some(recovery), bp.position, entering.var)
-        })
-    {
-        return Ok((
-            ratio::StepOutcome::Pivot(ratio::Leaving {
-                position: earlier.position,
-                var: earlier.var,
-                side: earlier.leave_side,
-                alpha: earlier.alpha,
-                step: earlier.t,
-                class: ratio::StepClass::of(earlier.t),
-            }),
-            scan_ops,
-        ));
-    }
-
-    choose_phase1_single_step(
-        &scratch.breakpoints,
-        (theta_opp, opp_role),
-        (
-            pivot_floor,
-            min_safe_alpha,
-            freshness,
-            recovery,
-            entering.var,
-        ),
+    let test = StepTest {
+        recovery: basis.recovery(),
+        entering: entering.var,
+        freshness: ratio::FactorFreshness::from_basis(basis),
+        pivot_floor: params.pivot_tol.max(params.pivot_rel * max_alpha),
+        min_safe_alpha: policy::LU_PIVOT_ABSOLUTE.max(1e-10 * max_alpha),
+        opposite: opposite_bound(model, state, entering)?,
         params,
-        scan_ops,
-    )
+    };
+    let outcome = match params.polish {
+        ratio::PolishMode::BlandStrict => test.single_step(&scratch.breakpoints),
+        ratio::PolishMode::Standard => {
+            let initial_viol = -(entering.sign.factor() * entering.reduced);
+            test.long_step(&scratch.breakpoints, -initial_viol.abs())
+        }
+    };
+    Ok((outcome, scan_ops))
 }
 
-fn choose_phase1_single_step(
-    breakpoints: &[Breakpoint],
-    (theta_opp, opp_role): (f64, column::SideRole),
-    (pivot_floor, min_safe_alpha, freshness, recovery, entering): (
-        f64,
-        f64,
-        ratio::FactorFreshness,
-        &recovery::Recovery,
-        slot::Var,
-    ),
-    params: ratio::RatioParams,
-    scan_ops: u64,
-) -> Result<(ratio::StepOutcome, u64), session::InvariantError> {
-    let Some(first) = breakpoints.first().copied() else {
-        return Ok((
-            if opp_role == column::SideRole::Owned && theta_opp.is_finite() {
-                ratio::StepOutcome::FlipEntering {
-                    step: theta_opp,
-                    class: ratio::StepClass::of(theta_opp),
-                }
-            } else {
-                ratio::StepOutcome::SteeredUnbounded
-            },
-            scan_ops,
-        ));
-    };
-    if opp_role == column::SideRole::Owned && theta_opp <= first.t {
-        return Ok((
-            ratio::StepOutcome::FlipEntering {
-                step: theta_opp,
-                class: ratio::StepClass::of(theta_opp),
-            },
-            scan_ops,
-        ));
-    }
-
-    let delta = match params.polish {
-        ratio::PolishMode::BlandStrict => 0.0,
-        ratio::PolishMode::Standard => params.expand_delta,
-    };
-    let mut chosen: Option<Breakpoint> = None;
-    let mut saw_subfloor = false;
-    let mut saw_tabu = false;
-    if params.polish == ratio::PolishMode::BlandStrict {
-        for &bp in breakpoints {
-            if (bp.t - first.t) > 1e-13 * (1.0 + first.t) {
-                break;
-            }
-            if ratio::is_tabu(Some(recovery), bp.position, entering) {
-                saw_tabu = true;
-                continue;
-            }
-            if bp.alpha.abs() < pivot_floor {
-                saw_subfloor = true;
-                continue;
-            }
-            if chosen.is_none_or(|prev| bp.var < prev.var) {
-                chosen = Some(bp);
-            }
+// How far the entering variable's opposite bound is, and whether the model owns it.
+fn opposite_bound(
+    model: &model::Model,
+    state: &state::State,
+    entering: ratio::EnteringInfo,
+) -> Result<(f64, column::SideRole), session::InvariantError> {
+    let (low, up) = state.domain().get(entering.var)?;
+    let x = state.primal().value(entering.var)?;
+    let side = ratio::opposite_side(entering.side)?;
+    let role = phase::effective_steering(model, state.domain(), entering.var)
+        .side(ratio::bound_side(side));
+    let theta = if state.domain().is_free_interior(entering.var, x) {
+        match side {
+            partition::Status::Lower | partition::Status::Basic(_) => (x - low).max(0.0),
+            partition::Status::Upper => (up - x).max(0.0),
         }
     } else {
-        for &bp in breakpoints {
-            if (bp.t - first.t) * bp.rate > delta {
+        (up - low).max(0.0)
+    };
+    Ok((theta, role))
+}
+
+impl RatioScratch {
+    // Lists the owned bounds the basics cross along the column, returning the entries read.
+    fn collect(
+        &mut self,
+        basis: &basis::Basis,
+        (model, phase): (&model::Model, &phase::PhaseState),
+        state: &state::State,
+        entering: ratio::EnteringInfo,
+        max_alpha: f64,
+        params: ratio::RatioParams,
+    ) -> Result<u64, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"primal_ratio::choose_phase1",
+        };
+        self.breakpoints.clear();
+        let noise_floor = ratio::TINY_OWNED_PIVOT.max(1e-13 * max_alpha);
+        let mut scan_ops = 0_u64;
+        for (position, alpha) in basis.workspace().column().entries() {
+            scan_ops = scan_ops.saturating_add(1);
+            if alpha.abs() <= noise_floor {
+                continue;
+            }
+
+            let basic = state.partition().basic_at(position)?;
+            if state.rows().saved(basic).is_some() {
+                continue;
+            }
+            let violation = phase.state_at(position).ok_or(missing)?;
+            let x = state.primal().value(basic)?;
+            let (low, up) = state.domain().get(basic)?;
+            let steering = phase::effective_steering(model, state.domain(), basic);
+            let owned_low = !steering.lower.is_steering();
+            let owned_up = !steering.upper.is_steering();
+            let dir = -entering.sign.factor() * alpha;
+
+            // Moving up, a basic below its box crosses the lower bound and then the upper; moving
+            // down, one above it crosses the upper and then the lower.
+            let rate = dir.abs();
+            let (outside, near, far) = if dir > 0.0 {
+                (
+                    phase::ViolateState::BelowLower,
+                    (owned_low, low - x, partition::Status::Lower),
+                    (owned_up, up - x, partition::Status::Upper),
+                )
+            } else if dir < 0.0 {
+                (
+                    phase::ViolateState::AboveUpper,
+                    (owned_up, x - up, partition::Status::Upper),
+                    (owned_low, x - low, partition::Status::Lower),
+                )
+            } else {
+                continue;
+            };
+            let mut cross = |(owned, gap, side): (bool, f64, partition::Status), slope_delta| {
+                if owned {
+                    self.breakpoints.push(Breakpoint {
+                        t: (gap / rate).max(0.0),
+                        rate,
+                        slope_delta,
+                        alpha,
+                        position,
+                        var: basic,
+                        leave_side: side,
+                    });
+                }
+            };
+            if violation == outside {
+                if owned_low && owned_up && (up - low).abs() <= params.primal_tol * 0.1 {
+                    cross(near, 2.0 * rate);
+                } else {
+                    cross(near, rate);
+                    cross(far, rate);
+                }
+            } else if violation == phase::ViolateState::Feasible {
+                cross(far, rate);
+            }
+        }
+        Ok(scan_ops)
+    }
+}
+
+impl Breakpoint {
+    fn pivot(self) -> ratio::StepOutcome {
+        ratio::StepOutcome::Pivot(ratio::Leaving {
+            position: self.position,
+            var: self.var,
+            side: self.leave_side,
+            alpha: self.alpha,
+            step: self.t,
+            class: ratio::StepClass::of(self.t),
+        })
+    }
+
+    // Whether this pivots on a larger entry than `held`, or on an equal one of a smaller variable.
+    fn stronger_than(&self, held: Option<Breakpoint>) -> bool {
+        held.is_none_or(|held| {
+            self.alpha
+                .abs()
+                .total_cmp(&held.alpha.abs())
+                .then_with(|| held.var.cmp(&self.var))
+                .is_gt()
+        })
+    }
+}
+
+// What decides among the breakpoints of one column.
+struct StepTest<'a> {
+    recovery: &'a recovery::Recovery,
+    entering: slot::Var,
+    freshness: ratio::FactorFreshness,
+    pivot_floor: f64,
+    min_safe_alpha: f64,
+    opposite: (f64, column::SideRole),
+    params: ratio::RatioParams,
+}
+
+impl StepTest<'_> {
+    fn is_tabu(&self, bp: &Breakpoint) -> bool {
+        ratio::is_tabu(Some(self.recovery), bp.position, self.entering)
+    }
+
+    fn admits(&self, bp: &Breakpoint, floor: f64) -> bool {
+        bp.alpha.abs() >= floor && !self.is_tabu(bp)
+    }
+
+    // Steps to where the slope reaches zero, pivoting on the strongest entry near there.
+    fn long_step(&self, breakpoints: &[Breakpoint], mut slope: f64) -> ratio::StepOutcome {
+        let (theta_opp, opp_role) = self.opposite;
+        let past_opposite =
+            |bp: &Breakpoint| opp_role == column::SideRole::Owned && bp.t > theta_opp;
+        let slope_stop = -0.5 * self.params.dual_tol;
+        let mut critical = None;
+        for (idx, bp) in breakpoints.iter().enumerate() {
+            if past_opposite(bp) {
+                return ratio::StepOutcome::flip(theta_opp);
+            }
+            slope += bp.slope_delta;
+            if slope >= slope_stop {
+                critical = Some((idx, bp.t));
                 break;
             }
-            if ratio::is_tabu(Some(recovery), bp.position, entering) {
+        }
+        let Some((start, t_crit)) = critical else {
+            return self.past_every_breakpoint(breakpoints);
+        };
+
+        let mut best_stable: Option<Breakpoint> = None;
+        for bp in breakpoints.get(start..).unwrap_or(&[]) {
+            if past_opposite(bp) || (bp.t - t_crit) * bp.rate > self.params.expand_delta {
+                break;
+            }
+            if bp.alpha.abs() < self.pivot_floor || self.is_tabu(bp) {
+                continue;
+            }
+            if bp.stronger_than(best_stable) {
+                best_stable = Some(*bp);
+            }
+        }
+        // Look backward within `[0, t_crit]` for the deepest numerically strong non-tabu pivot
+        // before falling back to single-step / refactorization.
+        let earlier = breakpoints.get(..start).unwrap_or(&[]);
+        best_stable
+            .or_else(|| self.last_admitted(earlier, self.pivot_floor))
+            .map_or_else(|| self.single_step(breakpoints), Breakpoint::pivot)
+    }
+
+    fn last_admitted(&self, breakpoints: &[Breakpoint], floor: f64) -> Option<Breakpoint> {
+        breakpoints
+            .iter()
+            .rev()
+            .copied()
+            .find(|bp| self.admits(bp, floor))
+    }
+
+    // The step when the slope stays negative past the last breakpoint.
+    fn past_every_breakpoint(&self, breakpoints: &[Breakpoint]) -> ratio::StepOutcome {
+        let (theta_opp, opp_role) = self.opposite;
+        if opp_role == column::SideRole::Owned && theta_opp.is_finite() {
+            return ratio::StepOutcome::flip(theta_opp);
+        }
+        if let Some(last) = self.last_admitted(breakpoints, self.pivot_floor) {
+            return last.pivot();
+        }
+        if self.freshness == ratio::FactorFreshness::Stale
+            && breakpoints.iter().any(|bp| !self.is_tabu(bp))
+        {
+            return ratio::StepOutcome::RefactorNeeded;
+        }
+        if let Some(last) = self.last_admitted(breakpoints, self.min_safe_alpha) {
+            return last.pivot();
+        }
+        if breakpoints.is_empty() {
+            ratio::StepOutcome::SteeredUnbounded
+        } else {
+            ratio::StepOutcome::TabuBlocked
+        }
+    }
+
+    // Steps to the first breakpoint, pivoting on the strongest entry within the relaxation of it,
+    // or under Bland's rule on the smallest variable tied there.
+    fn single_step(&self, breakpoints: &[Breakpoint]) -> ratio::StepOutcome {
+        let (theta_opp, opp_role) = self.opposite;
+        let Some(first) = breakpoints.first().copied() else {
+            return if opp_role == column::SideRole::Owned && theta_opp.is_finite() {
+                ratio::StepOutcome::flip(theta_opp)
+            } else {
+                ratio::StepOutcome::SteeredUnbounded
+            };
+        };
+        if opp_role == column::SideRole::Owned && theta_opp <= first.t {
+            return ratio::StepOutcome::flip(theta_opp);
+        }
+
+        let is_bland = self.params.polish == ratio::PolishMode::BlandStrict;
+        let mut chosen: Option<Breakpoint> = None;
+        let mut saw_subfloor = false;
+        let mut saw_tabu = false;
+        for &bp in breakpoints {
+            let beyond = if is_bland {
+                (bp.t - first.t) > 1e-13 * (1.0 + first.t)
+            } else {
+                (bp.t - first.t) * bp.rate > self.params.expand_delta
+            };
+            if beyond {
+                break;
+            }
+            if self.is_tabu(&bp) {
                 saw_tabu = true;
                 continue;
             }
-            if bp.alpha.abs() < pivot_floor {
+            if bp.alpha.abs() < self.pivot_floor {
                 saw_subfloor = true;
                 continue;
             }
-            let replace = match chosen {
-                None => true,
-                Some(prev) => bp
-                    .alpha
-                    .abs()
-                    .total_cmp(&prev.alpha.abs())
-                    .then_with(|| prev.var.cmp(&bp.var))
-                    .is_gt(),
+            let replaces = if is_bland {
+                chosen.is_none_or(|prev| bp.var < prev.var)
+            } else {
+                bp.stronger_than(chosen)
             };
-            if replace {
+            if replaces {
                 chosen = Some(bp);
             }
         }
-    }
 
-    if let Some(chosen) = chosen {
-        return Ok((
-            ratio::StepOutcome::Pivot(ratio::Leaving {
-                position: chosen.position,
-                var: chosen.var,
-                side: chosen.leave_side,
-                alpha: chosen.alpha,
-                step: chosen.t,
-                class: ratio::StepClass::of(chosen.t),
-            }),
-            scan_ops,
-        ));
-    }
-
-    if saw_subfloor {
-        if freshness == ratio::FactorFreshness::Stale {
-            return Ok((ratio::StepOutcome::RefactorNeeded, scan_ops));
+        if let Some(chosen) = chosen {
+            return chosen.pivot();
         }
+        if saw_subfloor {
+            if self.freshness == ratio::FactorFreshness::Stale {
+                return ratio::StepOutcome::RefactorNeeded;
+            }
+            if let Some(chosen) = self.strongest_weak(breakpoints, first) {
+                return chosen.pivot();
+            }
+            saw_tabu |= breakpoints.iter().any(|bp| !self.is_tabu(bp));
+        }
+        if saw_tabu {
+            ratio::StepOutcome::TabuBlocked
+        } else {
+            ratio::StepOutcome::SteeredUnbounded
+        }
+    }
+
+    // The strongest entry a fresh factor can still pivot on, though below the pivot floor.
+    fn strongest_weak(&self, breakpoints: &[Breakpoint], first: Breakpoint) -> Option<Breakpoint> {
         let mut fallback: Option<Breakpoint> = None;
         for &bp in breakpoints {
-            if (bp.t - first.t) * bp.rate > delta && params.polish != ratio::PolishMode::BlandStrict
+            if self.params.polish != ratio::PolishMode::BlandStrict
+                && (bp.t - first.t) * bp.rate > self.params.expand_delta
             {
                 break;
             }
-            if bp.alpha.abs() < min_safe_alpha
-                || ratio::is_tabu(Some(recovery), bp.position, entering)
-            {
+            if bp.alpha.abs() < self.min_safe_alpha || self.is_tabu(&bp) {
                 continue;
             }
-            let replace = match fallback {
-                None => true,
-                Some(prev) => bp
-                    .alpha
-                    .abs()
-                    .total_cmp(&prev.alpha.abs())
-                    .then_with(|| prev.var.cmp(&bp.var))
-                    .is_gt(),
-            };
-            if replace {
+            if bp.stronger_than(fallback) {
                 fallback = Some(bp);
             }
         }
-        if let Some(chosen) = fallback {
-            return Ok((
-                ratio::StepOutcome::Pivot(ratio::Leaving {
-                    position: chosen.position,
-                    var: chosen.var,
-                    side: chosen.leave_side,
-                    alpha: chosen.alpha,
-                    step: chosen.t,
-                    class: ratio::StepClass::of(chosen.t),
-                }),
-                scan_ops,
-            ));
-        }
-        if breakpoints
-            .iter()
-            .any(|bp| !ratio::is_tabu(Some(recovery), bp.position, entering))
-        {
-            return Ok((ratio::StepOutcome::TabuBlocked, scan_ops));
-        }
-    }
-
-    if saw_tabu {
-        Ok((ratio::StepOutcome::TabuBlocked, scan_ops))
-    } else {
-        Ok((ratio::StepOutcome::SteeredUnbounded, scan_ops))
+        fallback
     }
 }
 

@@ -89,10 +89,13 @@ impl Account {
         }
     }
 
+    // Whether the policy lets the controller switch weights at all.
+    fn is_adaptive(&self) -> bool {
+        matches!(self.devex, policy::Devex::Account | policy::Devex::Rows)
+    }
+
     pub(crate) fn seed_devex(&mut self) {
-        if matches!(self.devex, policy::Devex::Account | policy::Devex::Rows)
-            && self.standing == Standing::Active
-        {
+        if self.is_adaptive() && self.standing == Standing::Active {
             self.crossover.reseed(PricingArm::Devex);
             self.interval = IntervalWork::default();
             self.drift.reset_interval();
@@ -101,7 +104,7 @@ impl Account {
 
     pub(crate) fn bar(&mut self) {
         self.standing = Standing::Barred;
-        if matches!(self.devex, policy::Devex::Account | policy::Devex::Rows) {
+        if self.is_adaptive() {
             self.crossover.reseed(PricingArm::Dse);
         }
     }
@@ -122,7 +125,7 @@ impl Account {
     }
 
     pub(crate) fn restore(&mut self, snapshot: &Snapshot) {
-        if !matches!(self.devex, policy::Devex::Account | policy::Devex::Rows) || self.is_barred() {
+        if !self.is_adaptive() || self.is_barred() {
             return;
         }
         self.crossover = snapshot.crossover;
@@ -220,40 +223,60 @@ impl Account {
         if interval.pivots == 0 {
             return None;
         }
-
-        if !matches!(self.devex, policy::Devex::Account | policy::Devex::Rows)
-            || self.standing == Standing::Barred
-        {
-            if mode == pricing::Mode::Dse
-                && provenance != pricing_weight::Provenance::Exact
-                && self.drift.should_reweigh(rows)
-            {
-                self.drift.wasted_work = 0;
-                return Some(BoundarySwitch::Reweigh);
-            }
-            return None;
-        }
-
-        if mode == pricing::Mode::Dse {
-            self.dse_baseline
-                .record(interval.work, interval.non_degenerate, interval.pivots);
+        if !self.is_adaptive() || self.standing == Standing::Barred {
+            return match mode {
+                pricing::Mode::Dse => self.reweigh(provenance, rows),
+                pricing::Mode::Devex => None,
+            };
         }
 
         let row_budget = u64::from(interval.pivots).saturating_mul(u64::from(rows));
-        self.drift.density.cum_alpha_nnz = self
-            .drift
-            .density
-            .cum_alpha_nnz
-            .saturating_add(u128::from(interval.alpha_nnz));
-        self.drift.density.cum_row_budget = self
-            .drift
-            .density
-            .cum_row_budget
-            .saturating_add(u128::from(row_budget));
+        self.drift.density.record(interval.alpha_nnz, row_budget);
+        let shape = IntervalShape {
+            tau_heavy: self.tau_heavy(&interval, row_budget),
+            rows_crowded: self.rows_crowded(&interval, row_budget),
+        };
+        self.drift.streaks.observe_shape(mode, shape);
+
+        match mode {
+            pricing::Mode::Dse => {
+                self.dse_baseline
+                    .record(interval.work, interval.non_degenerate, interval.pivots);
+                self.drift.streaks.stall = 0;
+                self.drift.streaks.progress_degrade = 0;
+                if self.drift.streaks.row >= 3 {
+                    self.drift.reset_interval();
+                    return Some(BoundarySwitch::Devex);
+                }
+            }
+            pricing::Mode::Devex => {
+                if let Some(switch) = self.recall_dse(&interval) {
+                    return Some(switch);
+                }
+            }
+        }
+        self.cross_over(mode, &interval, shape, (provenance, rows))
+    }
+
+    // Recomputes drifted DSE weights once the work they wasted covers the cost.
+    fn reweigh(
+        &mut self,
+        provenance: pricing_weight::Provenance,
+        rows: u32,
+    ) -> Option<BoundarySwitch> {
+        if provenance == pricing_weight::Provenance::Exact || !self.drift.should_reweigh(rows) {
+            return None;
+        }
+        self.drift.wasted_work = 0;
+        Some(BoundarySwitch::Reweigh)
+    }
+
+    // Whether the `tau` solves dominate an interval, by dense fill or by their share of the work.
+    fn tau_heavy(&self, interval: &IntervalWork, row_budget: u64) -> bool {
+        let density = &self.drift.density;
         let dense_qualifies = interval.tau_nnz > interval.rest_nnz
             && interval.alpha_nnz.saturating_mul(4) >= row_budget
-            && self.drift.density.cum_alpha_nnz.saturating_mul(4)
-                >= self.drift.density.cum_row_budget
+            && density.cum_alpha_nnz.saturating_mul(4) >= density.cum_row_budget
             && interval
                 .tau_nnz
                 .saturating_add(interval.alpha_nnz)
@@ -264,89 +287,57 @@ impl Account {
             && interval.tau_work.saturating_mul(4) >= interval.work.saturating_mul(3)
             && interval.tau_nnz > interval.rest_nnz
             && interval.tau_work >= row_budget.saturating_mul(2);
-        let qualifies = interval.pivots >= 32 && (dense_qualifies || edge_dominated);
-        let rows_crowded = self.devex == policy::Devex::Rows
+        interval.pivots >= 32 && (dense_qualifies || edge_dominated)
+    }
+
+    fn rows_crowded(&self, interval: &IntervalWork, row_budget: u64) -> bool {
+        self.devex == policy::Devex::Rows
             && interval.pivots >= 32
             && interval.row_nnz
                 > interval
                     .tau_nnz
                     .saturating_add(interval.alpha_nnz)
                     .saturating_mul(4)
-            && interval.row_nnz >= row_budget.saturating_mul(2);
-        if mode == pricing::Mode::Dse && qualifies {
-            self.drift.streaks.tau = self.drift.streaks.tau.saturating_add(1);
-        } else if mode == pricing::Mode::Dse {
-            self.drift.streaks.tau = 0;
+            && interval.row_nnz >= row_budget.saturating_mul(2)
+    }
+
+    // Returns to DSE after Devex stalls or loses its rate of progress, for good on a repeat.
+    fn recall_dse(&mut self, interval: &IntervalWork) -> Option<BoundarySwitch> {
+        let long = interval.pivots >= 32;
+        let baseline = &self.dse_baseline;
+        let degraded = long
+            && baseline.pivots >= 32
+            && baseline.non_degenerate > 0
+            && interval.progress().degraded_from(baseline.progress());
+        let streaks = &mut self.drift.streaks;
+        streaks.stall = extend_if(long && interval.non_degenerate == 0, streaks.stall);
+        streaks.progress_degrade = extend_if(degraded, streaks.progress_degrade);
+
+        let stalled = streaks.stall >= 3;
+        if !stalled && streaks.progress_degrade < 2 {
+            return None;
         }
-        if rows_crowded {
-            self.drift.streaks.row = self.drift.streaks.row.saturating_add(1);
+        if !stalled {
+            self.stall_recalls = self.stall_recalls.saturating_add(1);
+        }
+        if stalled || self.stall_recalls >= 2 {
+            self.bar();
         } else {
-            self.drift.streaks.row = 0;
+            self.crossover.recall_with_backoff(PricingArm::Dse);
+            self.dse_baseline.decay();
         }
+        self.drift.reset_interval();
+        Some(BoundarySwitch::Dse)
+    }
 
-        if mode == pricing::Mode::Devex {
-            if interval.non_degenerate == 0 && interval.pivots >= 32 {
-                self.drift.streaks.stall = self.drift.streaks.stall.saturating_add(1);
-            } else {
-                self.drift.streaks.stall = 0;
-            }
-
-            let progress_degraded = interval.pivots >= 32
-                && self.dse_baseline.pivots >= 32
-                && self.dse_baseline.non_degenerate > 0
-                && {
-                    let devex_work = u128::from(interval.work);
-                    let devex_nondeg = u128::from(interval.non_degenerate);
-                    let devex_pivots = u128::from(interval.pivots);
-                    let dse_pivots = u128::from(self.dse_baseline.pivots);
-                    let rate_collapsed = devex_nondeg.saturating_mul(dse_pivots).saturating_mul(2)
-                        < self
-                            .dse_baseline
-                            .non_degenerate
-                            .saturating_mul(devex_pivots);
-                    let work_regressed = devex_work
-                        .saturating_mul(self.dse_baseline.non_degenerate)
-                        > self
-                            .dse_baseline
-                            .work
-                            .saturating_mul(devex_nondeg.max(1))
-                            .saturating_mul(2);
-                    rate_collapsed && work_regressed
-                };
-            if progress_degraded {
-                self.drift.streaks.progress_degrade =
-                    self.drift.streaks.progress_degrade.saturating_add(1);
-            } else {
-                self.drift.streaks.progress_degrade = 0;
-            }
-
-            if self.drift.streaks.stall >= 3 {
-                self.bar();
-                self.drift.reset_interval();
-                return Some(BoundarySwitch::Dse);
-            }
-            if self.drift.streaks.progress_degrade >= 2 {
-                self.stall_recalls = self.stall_recalls.saturating_add(1);
-                if self.stall_recalls >= 2 {
-                    self.bar();
-                    self.drift.reset_interval();
-                    return Some(BoundarySwitch::Dse);
-                }
-                self.crossover.recall_with_backoff(PricingArm::Dse);
-                self.dse_baseline.decay();
-                self.drift.reset_interval();
-                return Some(BoundarySwitch::Dse);
-            }
-        } else {
-            self.drift.streaks.stall = 0;
-            self.drift.streaks.progress_degrade = 0;
-        }
-
-        if mode == pricing::Mode::Dse && self.drift.streaks.row >= 3 {
-            self.drift.reset_interval();
-            return Some(BoundarySwitch::Devex);
-        }
-
+    // Feeds the interval to the crossover and turns the arm it picks into an action.
+    fn cross_over(
+        &mut self,
+        mode: pricing::Mode,
+        interval: &IntervalWork,
+        shape: IntervalShape,
+        (provenance, rows): (pricing_weight::Provenance, u32),
+    ) -> Option<BoundarySwitch> {
         let executed = match mode {
             pricing::Mode::Dse => PricingArm::Dse,
             pricing::Mode::Devex => PricingArm::Devex,
@@ -363,13 +354,8 @@ impl Account {
                 // pivot work with `tau_nnz > rest_nnz` and `tau_work >= 2 * rows * pivots` or
                 // dense column/tau fill qualifies, so hypersparse/wide-row solves remain in
                 // exact DSE without transient flips.
-                if matches!(
-                    self.crossover.phase(),
-                    crossover::Phase::Probe {
-                        candidate: PricingArm::Devex,
-                        ..
-                    }
-                ) && (self.drift.streaks.tau < 3 || !qualifies)
+                if self.crossover.is_probing(PricingArm::Devex)
+                    && crossover::defers_probe(self.drift.streaks.tau, shape.tau_heavy)
                 {
                     self.crossover.defer_probe();
                     return None;
@@ -378,26 +364,29 @@ impl Account {
                 Some(BoundarySwitch::Devex)
             }
             (PricingArm::Devex, PricingArm::Dse) => {
-                if rows_crowded {
+                if shape.rows_crowded {
                     self.crossover.defer_probe();
                     return None;
                 }
                 self.drift.reset_interval();
                 Some(BoundarySwitch::Dse)
             }
-            (PricingArm::Dse, PricingArm::Dse) => {
-                if provenance != pricing_weight::Provenance::Exact
-                    && self.drift.should_reweigh(rows)
-                {
-                    self.drift.wasted_work = 0;
-                    Some(BoundarySwitch::Reweigh)
-                } else {
-                    None
-                }
-            }
+            (PricingArm::Dse, PricingArm::Dse) => self.reweigh(provenance, rows),
             (PricingArm::Devex, PricingArm::Devex) => None,
         }
     }
+}
+
+// One more than `streak` while `holds`, else a fresh start.
+fn extend_if(holds: bool, streak: u32) -> u32 {
+    if holds { streak.saturating_add(1) } else { 0 }
+}
+
+// What dominates the nonzeros of one interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IntervalShape {
+    tau_heavy: bool,
+    rows_crowded: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -440,6 +429,16 @@ struct IntervalWork {
     alpha_nnz: u64,
 }
 
+impl IntervalWork {
+    fn progress(&self) -> crossover::Progress {
+        crossover::Progress {
+            work: u128::from(self.work),
+            non_degenerate: u128::from(self.non_degenerate),
+            pivots: u128::from(self.pivots),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SolveTotals {
     ftran_work: u64,
@@ -454,6 +453,16 @@ struct ModeStreaks {
     progress_degrade: u32,
     tau: u32,
     row: u32,
+}
+
+impl ModeStreaks {
+    // Counts the shape of one interval; `tau` stands still under Devex, which never solves for it.
+    fn observe_shape(&mut self, mode: pricing::Mode, shape: IntervalShape) {
+        if mode == pricing::Mode::Dse {
+            self.tau = extend_if(shape.tau_heavy, self.tau);
+        }
+        self.row = extend_if(shape.rows_crowded, self.row);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -480,12 +489,27 @@ impl ProgressBaseline {
         self.non_degenerate >>= 1;
         self.pivots >>= 1;
     }
+
+    fn progress(&self) -> crossover::Progress {
+        crossover::Progress {
+            work: self.work,
+            non_degenerate: self.non_degenerate,
+            pivots: u128::from(self.pivots),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DensityTotals {
     cum_alpha_nnz: u128,
     cum_row_budget: u128,
+}
+
+impl DensityTotals {
+    fn record(&mut self, alpha_nnz: u64, row_budget: u64) {
+        self.cum_alpha_nnz = self.cum_alpha_nnz.saturating_add(u128::from(alpha_nnz));
+        self.cum_row_budget = self.cum_row_budget.saturating_add(u128::from(row_budget));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -8,6 +8,8 @@
 //!
 //! - Robert E. Bixby (2002). Solving real-world linear programs: a decade and more of progress. Operations Research 50(1):3-15.
 
+use std::ops::ControlFlow;
+
 use milp_core::clock;
 
 use crate::basis::{maintenance, recovery, work};
@@ -297,7 +299,7 @@ impl super::Basis {
     fn run_verification(
         &mut self,
         mut attempt: Attempt,
-        env: VerifyEnv<'_>,
+        mut env: VerifyEnv<'_>,
         pricing: &mut impl super::BasisPricing,
         budget: &mut work::Budget,
         mut options: VerifyOptions<'_>,
@@ -311,39 +313,10 @@ impl super::Basis {
                     options.defer_rebuild_count = false;
                     env.counters.rebuilds.rebuilt(reason);
                 }
-                budget.charge(work::Work::refactor(env.scaling.rows()));
-                let factorised = self.factorise(
-                    env.state,
-                    env.scaling,
-                    env.counters,
-                    pricing,
-                    Some(reason),
-                    env.cancel,
-                )?;
-                let singular = match factorised {
-                    factor::Factorised::Repaired { .. } => {
-                        attempt = attempt.repaired();
-                        Some(self.singular(
-                            env.state,
-                            env.scaling,
-                            env.counters,
-                            pricing,
-                            budget,
-                            env.cancel,
-                        )?)
-                    }
-                    factor::Factorised::Complete => None,
-                    factor::Factorised::Cancelled => return Ok(Verified::Cancelled),
-                };
-                moved = moved.then(match singular {
-                    Some(Singular::Exhausted) => {
-                        return Ok(Verified::Trouble(solve::Trouble::Singular));
-                    }
-                    Some(Singular::Cancelled) => return Ok(Verified::Cancelled),
-                    Some(Singular::Backtracked(change)) => Moved::Backtracked(change),
-                    Some(Singular::Repaired) => Moved::Repaired,
-                    None => Moved::Refactored,
-                });
+                match self.refactor_for_check(&mut attempt, &mut env, pricing, budget, reason)? {
+                    ControlFlow::Break(verified) => return Ok(verified),
+                    ControlFlow::Continue(change) => moved = moved.then(change),
+                }
             }
 
             let (health, flipped) = self.health(
@@ -405,6 +378,47 @@ impl super::Basis {
             }
             attempt = attempt.next();
         }
+    }
+
+    // Refactorises for a check, repairing a singular basis: how the basis moved, or the verdict
+    // when it could not be factorised.
+    fn refactor_for_check(
+        &mut self,
+        attempt: &mut Attempt,
+        env: &mut VerifyEnv<'_>,
+        pricing: &mut impl super::BasisPricing,
+        budget: &mut work::Budget,
+        reason: factor_policy::Reason,
+    ) -> Result<ControlFlow<Verified, Moved>, session::InvariantError> {
+        budget.charge(work::Work::refactor(env.scaling.rows()));
+        let factorised = self.factorise(
+            env.state,
+            env.scaling,
+            env.counters,
+            pricing,
+            Some(reason),
+            env.cancel,
+        )?;
+        match factorised {
+            factor::Factorised::Complete => return Ok(ControlFlow::Continue(Moved::Refactored)),
+            factor::Factorised::Cancelled => return Ok(ControlFlow::Break(Verified::Cancelled)),
+            factor::Factorised::Repaired { .. } => {}
+        }
+        *attempt = attempt.repaired();
+        let singular = self.singular(
+            env.state,
+            env.scaling,
+            env.counters,
+            pricing,
+            budget,
+            env.cancel,
+        )?;
+        Ok(match singular {
+            Singular::Exhausted => ControlFlow::Break(Verified::Trouble(solve::Trouble::Singular)),
+            Singular::Cancelled => ControlFlow::Break(Verified::Cancelled),
+            Singular::Backtracked(change) => ControlFlow::Continue(Moved::Backtracked(change)),
+            Singular::Repaired => ControlFlow::Continue(Moved::Repaired),
+        })
     }
 
     fn health(

@@ -4,6 +4,106 @@ use milp_core::index::{self, Key as _};
 
 use crate::sparse;
 use crate::{model, policy, slot};
+// Widens a range of exponents to hold one more.
+#[inline]
+fn widened(range: Option<(i32, i32)>, exponent: i32) -> (i32, i32) {
+    range.map_or((exponent, exponent), |(lo, hi)| {
+        (lo.min(exponent), hi.max(exponent))
+    })
+}
+
+// The middle of a range of exponents, rounded up.
+#[inline]
+fn center((lo, hi): (i32, i32)) -> i32 {
+    (lo + hi + 1).div_euclid(2)
+}
+
+#[inline]
+fn exponent_in(exponents: &[i32]) -> impl Fn(slot::Var) -> i32 {
+    |var| exponents.get(var.slot()).copied().unwrap_or(0)
+}
+
+// The exponents a row's coefficients span once its columns are scaled.
+#[inline]
+fn row_range(
+    by_row: &sparse::Lines<slot::Var, i64>,
+    row: u32,
+    col_exponent: impl Fn(slot::Var) -> i32,
+) -> Option<(i32, i32)> {
+    let (vars, coeffs) = by_row.line_slices(row)?;
+    let mut range = None;
+    for (&var, &coeff) in vars.iter().zip(coeffs) {
+        if coeff != 0 {
+            let mag = super::Scaling::floor_log2(coeff.unsigned_abs()) + col_exponent(var);
+            range = Some(widened(range, mag));
+        }
+    }
+    range
+}
+
+// The exponents each column's coefficients span once the rows are scaled.
+fn column_ranges(
+    by_row: &sparse::Lines<slot::Var, i64>,
+    row_exp: &[i32],
+    ranges: &mut [Option<(i32, i32)>],
+) {
+    ranges.fill(None);
+    for (r, &r_e) in (0_u32..).zip(row_exp) {
+        let Some((vars, coeffs)) = by_row.line_slices(r) else {
+            continue;
+        };
+        for (&var, &coeff) in vars.iter().zip(coeffs) {
+            if coeff != 0
+                && let Some(range) = ranges.get_mut(var.slot())
+            {
+                let mag = super::Scaling::floor_log2(coeff.unsigned_abs()) - r_e;
+                *range = Some(widened(*range, mag));
+            }
+        }
+    }
+}
+
+// The least exponent that keeps a column's box within its slack.
+fn column_floor(
+    model: &model::Model,
+    var: slot::Var,
+    box_k: i32,
+    (config, limit): (policy::Equilibration, i32),
+) -> i32 {
+    let (finite_max, both_steered) =
+        match (model.boxes().get(var), model.column_steering().get(var)) {
+            (Some(bounds), Some(steering)) => {
+                let lo = if steering.lower.is_steering() {
+                    0
+                } else {
+                    bounds.lower().unsigned_abs()
+                };
+                let hi = if steering.upper.is_steering() {
+                    0
+                } else {
+                    bounds.upper().unsigned_abs()
+                };
+                (
+                    lo.max(hi),
+                    steering.lower.is_steering() && steering.upper.is_steering(),
+                )
+            }
+            _ => (0, false),
+        };
+    // Unbounded half-steered columns (`x >= 0`, `finite_max == 0`) do not carry an actual
+    // wide upper box; keeping their equilibration floor at `0` avoids forcing unnecessary
+    // upward column shifts, while doubly-steered free columns keep wide-box protection.
+    let min_raw = if finite_max > 0 {
+        super::Scaling::floor_log2(finite_max) - config.box_slack_bits
+    } else {
+        0
+    };
+    let mut floor = min_raw.max(-limit);
+    if (finite_max > 0 || both_steered) && box_k > 0 {
+        floor = floor.max(box_k.saturating_sub(config.wide_box_margin));
+    }
+    floor.min(limit)
+}
 
 impl super::Scaling {
     pub(crate) fn equilibrated_with(
@@ -39,39 +139,7 @@ impl super::Scaling {
         for slot in 0..col_count {
             let var = slot::Var::from_slot(slot);
             let box_k = box_cols.exponent(var);
-            let (finite_max, both_steered) =
-                match (model.boxes().get(var), model.column_steering().get(var)) {
-                    (Some(bounds), Some(steering)) => {
-                        let lo = if steering.lower.is_steering() {
-                            0
-                        } else {
-                            bounds.lower().unsigned_abs()
-                        };
-                        let hi = if steering.upper.is_steering() {
-                            0
-                        } else {
-                            bounds.upper().unsigned_abs()
-                        };
-                        (
-                            lo.max(hi),
-                            steering.lower.is_steering() && steering.upper.is_steering(),
-                        )
-                    }
-                    _ => (0, false),
-                };
-            // Unbounded half-steered columns (`x >= 0`, `finite_max == 0`) do not carry an actual
-            // wide upper box; keeping their equilibration floor at `0` avoids forcing unnecessary
-            // upward column shifts, while doubly-steered free columns keep wide-box protection.
-            let min_raw = if finite_max > 0 {
-                super::Scaling::floor_log2(finite_max) - config.box_slack_bits
-            } else {
-                0
-            };
-            let mut floor = min_raw.max(-limit);
-            if (finite_max > 0 || both_steered) && box_k > 0 {
-                floor = floor.max(box_k.saturating_sub(config.wide_box_margin));
-            }
-            let floor = floor.min(limit);
+            let floor = column_floor(model, var, box_k, (config, limit));
             min_k.push(floor);
             col_exp.push(box_k.clamp(floor, limit));
         }
@@ -82,46 +150,18 @@ impl super::Scaling {
         let mut prev_spread = max_spread;
         for pass in 0..max_passes {
             for (r, row_slot) in (0_u32..).zip(row_exp.iter_mut()) {
-                let mut bounds: Option<(i32, i32)> = None;
-                if let Some((vars, coeffs)) = by_row.line_slices(r) {
-                    for (&var, &coeff) in vars.iter().zip(coeffs) {
-                        if coeff == 0 {
-                            continue;
-                        }
-                        let col_k = col_exp.get(var.slot()).copied().unwrap_or(0);
-                        let mag = super::Scaling::floor_log2(coeff.unsigned_abs()) + col_k;
-                        bounds =
-                            Some(bounds.map_or((mag, mag), |(lo, hi)| (lo.min(mag), hi.max(mag))));
-                    }
-                }
-                if let Some((lo, hi)) = bounds {
-                    *row_slot = (lo + hi + 1).div_euclid(2);
+                if let Some(range) = row_range(by_row, r, exponent_in(&col_exp)) {
+                    *row_slot = center(range);
                 }
             }
 
-            col_bounds.fill(None);
-            for (r, &r_e) in (0_u32..).zip(row_exp.iter()) {
-                if let Some((vars, coeffs)) = by_row.line_slices(r) {
-                    for (&var, &coeff) in vars.iter().zip(coeffs) {
-                        if coeff == 0 {
-                            continue;
-                        }
-                        let mag = super::Scaling::floor_log2(coeff.unsigned_abs()) - r_e;
-                        if let Some(slot) = col_bounds.get_mut(var.slot()) {
-                            *slot = Some(
-                                slot.map_or((mag, mag), |(lo, hi)| (lo.min(mag), hi.max(mag))),
-                            );
-                        }
-                    }
-                }
-            }
-
+            column_ranges(by_row, &row_exp, &mut col_bounds);
             let mut changed = false;
             for ((bound, &floor), slot) in
                 col_bounds.iter().zip(min_k.iter()).zip(col_exp.iter_mut())
             {
-                if let Some((lo, hi)) = *bound {
-                    let next = (-(lo + hi + 1).div_euclid(2)).clamp(floor, limit);
+                if let Some(range) = *bound {
+                    let next = (-center(range)).clamp(floor, limit);
                     if next != *slot {
                         *slot = next;
                         changed = true;
@@ -129,9 +169,8 @@ impl super::Scaling {
                 }
             }
 
-            let spread = super::Scaling::row_exponent_spread(row_count, by_row, |var| {
-                col_exp.get(var.slot()).copied().unwrap_or(0)
-            });
+            let spread =
+                super::Scaling::row_exponent_spread(row_count, by_row, exponent_in(&col_exp));
             if pass + 1 >= config.min_passes
                 && (!changed || spread <= config.target_spread || spread >= prev_spread)
             {
@@ -143,21 +182,7 @@ impl super::Scaling {
         // Keep `max(row_exp) - least <= max_row_least_span` so exact bound shifts fit `i128` and
         // `Evaluation::LARGEST_SHIFT` even across lowered-exponent retries.
         let max_row_exp = (0..row_count)
-            .map(|r| {
-                let mut bounds: Option<(i32, i32)> = None;
-                if let Some((vars, coeffs)) = by_row.line_slices(r) {
-                    for (&var, &coeff) in vars.iter().zip(coeffs) {
-                        if coeff == 0 {
-                            continue;
-                        }
-                        let col_k = col_exp.get(var.slot()).copied().unwrap_or(0);
-                        let mag = super::Scaling::floor_log2(coeff.unsigned_abs()) + col_k;
-                        bounds =
-                            Some(bounds.map_or((mag, mag), |(lo, hi)| (lo.min(mag), hi.max(mag))));
-                    }
-                }
-                bounds.map_or(0, |(lo, hi)| (lo + hi + 1).div_euclid(2))
-            })
+            .map(|r| row_range(by_row, r, exponent_in(&col_exp)).map_or(0, center))
             .max()
             .unwrap_or(0);
         let safe_floor = (max_row_exp - config.max_row_least_span).min(0);
@@ -191,23 +216,8 @@ impl super::Scaling {
         by_row: &sparse::Lines<slot::Var, i64>,
         col_exponent: impl Fn(slot::Var) -> i32,
     ) -> i32 {
-        let mut max_spread = 0_i32;
-        for r in 0..row_count {
-            let mut row_bounds: Option<(i32, i32)> = None;
-            if let Some((vars, coeffs)) = by_row.line_slices(r) {
-                for (&var, &coeff) in vars.iter().zip(coeffs) {
-                    if coeff == 0 {
-                        continue;
-                    }
-                    let mag = super::Scaling::floor_log2(coeff.unsigned_abs()) + col_exponent(var);
-                    row_bounds =
-                        Some(row_bounds.map_or((mag, mag), |(lo, hi)| (lo.min(mag), hi.max(mag))));
-                }
-            }
-            if let Some((lo, hi)) = row_bounds {
-                max_spread = max_spread.max(hi - lo);
-            }
-        }
-        max_spread
+        (0..row_count)
+            .filter_map(|r| row_range(by_row, r, &col_exponent))
+            .fold(0, |spread, (lo, hi)| spread.max(hi - lo))
     }
 }

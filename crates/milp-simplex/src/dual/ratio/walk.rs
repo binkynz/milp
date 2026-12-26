@@ -22,111 +22,102 @@ impl super::Ratio {
         self.hidden = scan.hidden;
         self.tally.tested(row.count(), scan.eligible);
 
+        let start = WalkCursor::start(params.slope);
         let choice = match scan.mode {
             breakpoint::ScanMode::FirstGroup => {
-                let group = 0..self.breakpoints.candidates().len();
-                if !group.is_empty() {
-                    match self.breakpoints.cross(group.clone(), params.slope) {
-                        breakpoint::Crossing::Turns => {
-                            let members = self.breakpoints.members(group.clone())?;
-                            if members
-                                .iter()
-                                .any(|candidate| candidate.absorbs(scaling, params.slope))
-                            {
-                                self.tally.widely();
-                            }
-                            self.turn(group, None, &excluded)?
-                        }
-                        breakpoint::Crossing::Passes { drop } => {
-                            let pass2 = self.breakpoints.collect_windowed(
-                                row,
-                                state,
-                                params.direction,
-                                params.limits,
-                                params.slope - drop,
-                            )?;
-                            self.hidden = pass2.hidden;
-                            match pass2.mode {
-                                breakpoint::ScanMode::TwoBucket { inner, outer } => {
-                                    let initial = WalkCursor::start(params.slope);
-                                    match self.walk_within(
-                                        initial,
-                                        inner,
-                                        scaling,
-                                        params.limits,
-                                        &excluded,
-                                    )? {
-                                        WalkWithin::Found(found) => found,
-                                        WalkWithin::Exhausted(cursor) => {
-                                            self.breakpoints.merge_overflow();
-                                            match self.walk_within(
-                                                cursor,
-                                                outer,
-                                                scaling,
-                                                params.limits,
-                                                &excluded,
-                                            )? {
-                                                WalkWithin::Found(found) => found,
-                                                WalkWithin::Exhausted(cursor2) => self
-                                                    .finish_window_fallback(
-                                                        (row, state, scaling),
-                                                        (params, outer),
-                                                        cursor2,
-                                                        &excluded,
-                                                    )?,
-                                            }
-                                        }
-                                    }
-                                }
-                                breakpoint::ScanMode::Window(limit) => {
-                                    let initial = WalkCursor::start(params.slope);
-                                    match self.walk_within(
-                                        initial,
-                                        limit,
-                                        scaling,
-                                        params.limits,
-                                        &excluded,
-                                    )? {
-                                        WalkWithin::Found(found) => found,
-                                        WalkWithin::Exhausted(cursor) => self
-                                            .finish_window_fallback(
-                                                (row, state, scaling),
-                                                (params, limit),
-                                                cursor,
-                                                &excluded,
-                                            )?,
-                                    }
-                                }
-                                _ => self.walk(scaling, params.slope, params.limits, excluded)?,
-                            }
-                        }
-                    }
-                } else {
-                    self.hidden =
-                        self.breakpoints
-                            .collect(row, state, params.direction, params.limits)?;
-                    self.walk(scaling, params.slope, params.limits, excluded)?
-                }
+                self.choose_from_group(row, params, state, scaling, &excluded)?
             }
             breakpoint::ScanMode::Window(limit) => {
-                let initial = WalkCursor::start(params.slope);
-                match self.walk_within(initial, limit, scaling, params.limits, &excluded)? {
-                    WalkWithin::Found(found) => found,
-                    WalkWithin::Exhausted(cursor) => self.finish_window_fallback(
-                        (row, state, scaling),
-                        (params, limit),
-                        cursor,
-                        &excluded,
-                    )?,
-                }
+                self.walk_window(start, limit, (row, state, scaling), params, &excluded)?
             }
-            _ => self.walk(scaling, params.slope, params.limits, excluded)?,
+            _ => self.walk(scaling, params.slope, params.limits, &excluded)?,
         };
         self.gain = match choice {
             super::Choice::Enter { step, .. } => self.gained(params.slope, step)?,
             _ => 0.0,
         };
         Ok(choice)
+    }
+
+    // Turns within the first group when it takes the whole slope, and otherwise scans the rest of
+    // the row again as far as the slope past it reaches.
+    fn choose_from_group(
+        &mut self,
+        row: &scattered::Scattered<slot::Var>,
+        params: super::Params,
+        state: &state::State,
+        scaling: &scale::Scaling,
+        excluded: &impl Fn(slot::Var) -> bool,
+    ) -> Result<super::Choice, session::InvariantError> {
+        let group = 0..self.breakpoints.candidates().len();
+        if group.is_empty() {
+            self.hidden = self
+                .breakpoints
+                .collect(row, state, params.direction, params.limits)?;
+            return self.walk(scaling, params.slope, params.limits, excluded);
+        }
+        let drop = match self.breakpoints.cross(group.clone(), params.slope) {
+            breakpoint::Crossing::Passes { drop } => drop,
+            breakpoint::Crossing::Turns => {
+                if self
+                    .breakpoints
+                    .members(group.clone())?
+                    .iter()
+                    .any(|candidate| candidate.absorbs(scaling, params.slope))
+                {
+                    self.tally.widely();
+                }
+                return self.turn(group, None, excluded);
+            }
+        };
+        let second = self.breakpoints.collect_windowed(
+            row,
+            state,
+            params.direction,
+            params.limits,
+            params.slope - drop,
+        )?;
+        self.hidden = second.hidden;
+        let start = WalkCursor::start(params.slope);
+        match second.mode {
+            breakpoint::ScanMode::TwoBucket { inner, outer } => {
+                match self.walk_within(start, inner, scaling, params.limits, excluded)? {
+                    WalkWithin::Found(found) => Ok(found),
+                    WalkWithin::Exhausted(cursor) => {
+                        self.breakpoints.merge_overflow();
+                        self.walk_window(cursor, outer, (row, state, scaling), params, excluded)
+                    }
+                }
+            }
+            breakpoint::ScanMode::Window(limit) => {
+                self.walk_window(start, limit, (row, state, scaling), params, excluded)
+            }
+            _ => self.walk(scaling, params.slope, params.limits, excluded),
+        }
+    }
+
+    // Walks the breakpoints collected up to `limit`, then those above it.
+    fn walk_window(
+        &mut self,
+        cursor: WalkCursor,
+        limit: f64,
+        (row, state, scaling): (
+            &scattered::Scattered<slot::Var>,
+            &state::State,
+            &scale::Scaling,
+        ),
+        params: super::Params,
+        excluded: &impl Fn(slot::Var) -> bool,
+    ) -> Result<super::Choice, session::InvariantError> {
+        match self.walk_within(cursor, limit, scaling, params.limits, excluded)? {
+            WalkWithin::Found(found) => Ok(found),
+            WalkWithin::Exhausted(cursor) => self.finish_window_fallback(
+                (row, state, scaling),
+                (params, limit),
+                cursor,
+                excluded,
+            ),
+        }
     }
 
     fn finish_window_fallback(

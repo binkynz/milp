@@ -11,10 +11,10 @@
 
 use std::collections::BTreeSet;
 
-use milp_core::index::Key as _;
+use milp_core::index::{self, Key as _};
 
 use crate::model::{self, objective};
-use crate::{policy, scale, slot};
+use crate::{policy, scale, slot, sparse};
 
 // Pivot acceptance thresholds on the scaled matrix, ensuring the triangular diagonal stays
 // bounded away from zero and avoiding huge multipliers during initial LU factorisation.
@@ -96,6 +96,49 @@ pub(crate) fn crash(model: &model::Model, scaling: &scale::Scaling) -> Vec<Optio
     work.placed
 }
 
+// How soon a row should give up its logical, if at all, and how it is bounded.
+fn row_class(model: &model::Model, row: slot::Row) -> (Option<u8>, RowBoundKind) {
+    let Some(range) = model.ranges().get(row) else {
+        return (None, RowBoundKind::Free);
+    };
+    let steering = range.steering();
+    if steering.lower.is_steering() && steering.upper.is_steering() {
+        // Keep logicals basic in doubly-free rows.
+        (None, RowBoundKind::Free)
+    } else if !steering.any() && range.lower() == range.upper() {
+        (Some(0), RowBoundKind::Equality)
+    } else if !steering.any() {
+        (Some(1), RowBoundKind::Boxed)
+    } else if steering.lower.is_steering() {
+        (Some(2), RowBoundKind::AtMost)
+    } else {
+        (Some(2), RowBoundKind::AtLeast)
+    }
+}
+
+// How soon a column should enter the basis, if at all, and how it is bounded.
+fn column_class(model: &model::Model, var: slot::Var) -> (Option<u8>, ColSteeringKind) {
+    let (Some(bounds), Some(steering)) = (model.boxes().get(var), model.column_steering().get(var))
+    else {
+        return (None, ColSteeringKind::Boxed);
+    };
+    let (tier, kind) = match (steering.lower.is_steering(), steering.upper.is_steering()) {
+        (true, true) => (0, ColSteeringKind::Free),
+        (true, false) => (1, ColSteeringKind::UpperOwned),
+        (false, true) => (1, ColSteeringKind::LowerOwned),
+        (false, false) => (2, ColSteeringKind::Boxed),
+    };
+    // Fixed columns always belong nonbasic, even when flagged as steering.
+    ((bounds.lower() != bounds.upper()).then_some(tier), kind)
+}
+
+fn largest_magnitude<I: index::Key>(lines: &sparse::Lines<I, f64>, line: u32) -> f64 {
+    lines
+        .line(line)
+        .map(|iter| iter.fold(0.0_f64, |acc, (_, v)| acc.max(v.abs())))
+        .unwrap_or(0.0)
+}
+
 impl<'a> Profile<'a> {
     fn build(
         model: &model::Model,
@@ -112,33 +155,11 @@ impl<'a> Profile<'a> {
         let mut total_nnz = 0_usize;
 
         for slot in 0..row_count {
-            let (tier, kind) = model.ranges().get(slot::Row::from_slot(slot)).map_or(
-                (None, RowBoundKind::Free),
-                |c| {
-                    let steering = c.steering();
-                    if steering.lower.is_steering() && steering.upper.is_steering() {
-                        // Keep logicals basic in doubly-free rows.
-                        (None, RowBoundKind::Free)
-                    } else if !steering.any() && c.lower() == c.upper() {
-                        (Some(0), RowBoundKind::Equality)
-                    } else if !steering.any() {
-                        (Some(1), RowBoundKind::Boxed)
-                    } else if steering.lower.is_steering() {
-                        (Some(2), RowBoundKind::AtMost)
-                    } else {
-                        (Some(2), RowBoundKind::AtLeast)
-                    }
-                },
-            );
+            let (tier, kind) = row_class(model, slot::Row::from_slot(slot));
             row_tiers.push(tier);
             row_kind.push(kind);
 
-            let max_abs = scaling
-                .by_row()
-                .line(slot)
-                .map(|iter| iter.fold(0.0_f64, |acc, (_, v)| acc.max(v.abs())))
-                .unwrap_or(0.0);
-            row_max.push(max_abs);
+            row_max.push(largest_magnitude(scaling.by_row(), slot));
             let len = scaling.by_row().length(slot).unwrap_or(0);
             total_nnz = total_nnz.saturating_add(len);
             row_len.push(len);
@@ -160,40 +181,11 @@ impl<'a> Profile<'a> {
 
         for slot in 0..col_count {
             let var = slot::Var::from_slot(slot);
-            let (tier, steer_kind) =
-                match (model.boxes().get(var), model.column_steering().get(var)) {
-                    (Some(bounds), Some(steering)) => {
-                        let kind = if steering.lower.is_steering() && steering.upper.is_steering() {
-                            ColSteeringKind::Free
-                        } else if steering.lower.is_steering() {
-                            ColSteeringKind::UpperOwned
-                        } else if steering.upper.is_steering() {
-                            ColSteeringKind::LowerOwned
-                        } else {
-                            ColSteeringKind::Boxed
-                        };
-                        if bounds.lower() == bounds.upper() {
-                            // Fixed columns always belong nonbasic, even when flagged as steering.
-                            (None, kind)
-                        } else if steering.lower.is_steering() && steering.upper.is_steering() {
-                            (Some(0), kind)
-                        } else if steering.lower.is_steering() ^ steering.upper.is_steering() {
-                            (Some(1), kind)
-                        } else {
-                            (Some(2), kind)
-                        }
-                    }
-                    _ => (None, ColSteeringKind::Boxed),
-                };
+            let (tier, steer_kind) = column_class(model, var);
             col_tiers.push(tier);
             col_steering.push(steer_kind);
 
-            let max_abs = scaling
-                .by_column()
-                .line(slot)
-                .map(|iter| iter.fold(0.0_f64, |acc, (_, v)| acc.max(v.abs())))
-                .unwrap_or(0.0);
-            col_max.push(max_abs);
+            col_max.push(largest_magnitude(scaling.by_column(), slot));
             col_deg.push(scaling.by_column().length(slot).unwrap_or(0));
         }
 

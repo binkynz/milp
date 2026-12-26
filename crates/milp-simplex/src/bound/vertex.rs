@@ -101,6 +101,178 @@ pub(crate) enum Scope {
     Always,
 }
 
+const CHECK: &&str = &"vertex::check";
+
+// The sides a value is held to, with the lower and upper end.
+type Window = (BoundSides, i64, i64);
+
+// The boxes in force over the iterate's values, by variable.
+struct Boxes<'a> {
+    state: &'a state::State,
+    primal: &'a [f64],
+    bounds: &'a [model::column::Bounds],
+    sides: &'a [i8],
+    steered: bool,
+    has_free: bool,
+}
+
+impl Boxes<'_> {
+    #[inline]
+    fn window(
+        &self,
+        var: slot::Var,
+        raw_value: f64,
+        steering: impl FnOnce(model::column::Bounds) -> model::column::Steering,
+    ) -> Result<Window, session::InvariantError> {
+        let missing = session::InvariantError { at: CHECK };
+        let bounds = *self.bounds.get(var.slot()).ok_or(missing)?;
+        let side = *self.sides.get(var.slot()).ok_or(missing)?;
+        if !self.steered {
+            return Ok(Vertex::bound_window_unsteered(bounds, side));
+        }
+        let free = self.has_free && self.state.domain().is_free_interior(var, raw_value);
+        Ok(Vertex::bound_window_steered(
+            bounds,
+            side,
+            steering(bounds),
+            free,
+        ))
+    }
+}
+
+// A row's activity while it is summed: in machine integers as far as they fit, with the terms
+// past them and the rounded ones apart. Every method gives none where the wide range is left.
+struct RowSum {
+    whole: i128,
+    frac: u128,
+    wide: wide::Wide,
+    has_wide: bool,
+    low: wide::Wide,
+    high: wide::Wide,
+    has_range: bool,
+}
+
+impl RowSum {
+    const ZERO: RowSum = RowSum {
+        whole: 0,
+        frac: 0,
+        wide: wide::Wide::ZERO,
+        has_wide: false,
+        low: wide::Wide::ZERO,
+        high: wide::Wide::ZERO,
+        has_range: false,
+    };
+
+    // Moves the machine integers' part into the wide sum, which the next term joins.
+    fn widen(&mut self) -> Option<()> {
+        if self.whole != 0 || self.frac != 0 {
+            let flushed = wide::Wide::from_split(self.whole, self.frac);
+            self.wide = self.wide.checked_add(flushed)?;
+            self.whole = 0;
+            self.frac = 0;
+        }
+        self.has_wide = true;
+        Some(())
+    }
+
+    #[inline]
+    fn add_whole(&mut self, value: i64, coefficient: i64) -> Option<()> {
+        // The product of two 64-bit integers always fits.
+        let product = i128::from(value) * i128::from(coefficient);
+        if let Some(whole) = self.whole.checked_add(product) {
+            self.whole = whole;
+            return Some(());
+        }
+        self.widen()?;
+        self.wide = self
+            .wide
+            .checked_add(wide::Wide::from_i128_shl128(product))?;
+        Some(())
+    }
+
+    #[inline]
+    fn add_point(&mut self, point: DyadicPoint, coefficient: i64) -> Option<()> {
+        let magnitude = u128::from(point.mantissa) * u128::from(coefficient.unsigned_abs());
+        let negative = point.negative != (coefficient < 0);
+        let shift = u32::from(point.shift);
+        if shift < 128 {
+            let below = magnitude << shift;
+            let above = match shift {
+                0 => 0,
+                _ => magnitude >> (128 - shift),
+            };
+            let (frac, carry) = if negative {
+                self.frac.overflowing_sub(below)
+            } else {
+                self.frac.overflowing_add(below)
+            };
+            let whole = above
+                .checked_add(u128::from(carry))
+                .and_then(|above| i128::try_from(above).ok())
+                .and_then(|above| match negative {
+                    true => self.whole.checked_sub(above),
+                    false => self.whole.checked_add(above),
+                });
+            if let Some(whole) = whole {
+                self.whole = whole;
+                self.frac = frac;
+                return Some(());
+            }
+        }
+        self.widen()?;
+        self.wide = self
+            .wide
+            .checked_add_u128_shl_signed(magnitude, shift, negative)?;
+        Some(())
+    }
+
+    fn add_range(&mut self, interval: &Interval, coefficient: i64) -> Option<()> {
+        (self.low, self.high) = match coefficient {
+            1 => (
+                self.low.checked_add(interval.lower)?,
+                self.high.checked_add(interval.upper)?,
+            ),
+            -1 => (
+                self.low.checked_sub(interval.upper)?,
+                self.high.checked_sub(interval.lower)?,
+            ),
+            _ => {
+                let (from, to) = if coefficient < 0 {
+                    (interval.upper, interval.lower)
+                } else {
+                    (interval.lower, interval.upper)
+                };
+                let by = i128::from(coefficient);
+                (
+                    self.low.checked_add(from.checked_mul_i128(by)?)?,
+                    self.high.checked_add(to.checked_mul_i128(by)?)?,
+                )
+            }
+        };
+        self.has_range = true;
+        Some(())
+    }
+
+    fn finish(self) -> Option<RowActivity> {
+        if !self.has_wide && !self.has_range {
+            return Some(match self.frac {
+                0 => RowActivity::Whole(self.whole),
+                frac => RowActivity::Split(self.whole, frac),
+            });
+        }
+        let mut lower = wide::Wide::from_split(self.whole, self.frac);
+        if self.has_wide {
+            lower = lower.checked_add(self.wide)?;
+        }
+        let mut upper = lower;
+        if self.has_range {
+            lower = lower.checked_add(self.low)?;
+            upper = upper.checked_add(self.high)?;
+        }
+        Some(RowActivity::Interval(Interval { lower, upper }))
+    }
+}
+
 impl Vertex {
     const GRID: i32 = 128;
 
@@ -130,9 +302,27 @@ impl Vertex {
         scaling: &scale::Scaling,
         state: &state::State,
     ) -> Result<Fit, session::InvariantError> {
-        let missing = session::InvariantError {
-            at: &"vertex::check",
+        let boxes = Boxes {
+            state,
+            primal: state.primal().values(),
+            bounds: state.domain().boxes_slice(),
+            sides: state.partition().side_slice(),
+            steered: model.steered(),
+            has_free: state.domain().has_free_steered(),
         };
+        match self.check_columns(model, scaling, &boxes)? {
+            Fit::Within => self.check_rows(model, scaling, &boxes),
+            Fit::Outside => Ok(Fit::Outside),
+        }
+    }
+
+    fn check_columns(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        boxes: &Boxes<'_>,
+    ) -> Result<Fit, session::InvariantError> {
+        let missing = session::InvariantError { at: CHECK };
         let n_cols = usize::try_from(model.columns()).unwrap_or(0);
         self.tags.clear();
         self.vals.clear();
@@ -141,22 +331,12 @@ impl Vertex {
         self.tags.reserve(n_cols);
         self.vals.reserve(n_cols);
 
-        let primal_vals = state.primal().values();
-        let domain_boxes = state.domain().boxes_slice();
-        let sides = state.partition().side_slice();
         let col_exps = scaling.column_exponents_slice();
         let col_steering = model.column_steering().values();
         let built_boxes = model.boxes().values();
-        let row_exps = scaling.row_exponents_slice();
-        let row_raw_exps = scaling.row_raw_exponents_slice();
-        let row_ranges = model.ranges().values();
-        let steered = model.steered();
-        let has_free = state.domain().has_free_steered();
-
         for slot in 0..model.columns() {
             let slot_u = slot as usize;
-            let var = slot::Var::from_slot(slot);
-            let raw_value = *primal_vals.get(slot_u).ok_or(missing)?;
+            let raw_value = *boxes.primal.get(slot_u).ok_or(missing)?;
             let col_exp = *col_exps.get(slot_u).ok_or(missing)?;
             let value = if raw_value == 0.0 {
                 0.0
@@ -165,134 +345,123 @@ impl Vertex {
             } else {
                 raw_value * scale::Scaling::power(col_exp)
             };
-            let bounds = *domain_boxes.get(slot_u).ok_or(missing)?;
-            let side = *sides.get(slot_u).ok_or(missing)?;
-            let (bound_sides, lower, upper) = if !steered {
-                Vertex::bound_window_unsteered(bounds, side)
-            } else {
-                let st = match (col_steering.get(slot_u), built_boxes.get(slot_u)) {
+            let window = boxes.window(slot::Var::from_slot(slot), raw_value, |bounds| {
+                match (col_steering.get(slot_u), built_boxes.get(slot_u)) {
                     (Some(&s), Some(&built)) => s.in_force(built, bounds),
                     (Some(&s), None) => s,
                     _ => model::column::Steering::NONE,
-                };
-                let free = has_free && state.domain().is_free_interior(var, raw_value);
-                Vertex::bound_window_steered(bounds, side, st, free)
-            };
+                }
+            })?;
             let primal_exp = policy::VERTEX_EXPONENT + col_exp.min(policy::STRICT_COLUMN_LIMIT);
-            if value == 0.0 {
-                if bound_sides != BoundSides::None
-                    && Vertex::fits_whole_direct(bound_sides, lower, upper, primal_exp, 0)
-                        == Fit::Outside
-                {
-                    return Ok(Fit::Outside);
-                }
-                self.tags.push(ColTag::Zero);
-                self.vals.push(0);
-            } else if let Some(iv) = Vertex::exact_i64(value) {
-                if bound_sides != BoundSides::None
-                    && Vertex::fits_whole_direct(
-                        bound_sides,
-                        lower,
-                        upper,
-                        primal_exp,
-                        i128::from(iv),
-                    ) == Fit::Outside
-                {
-                    return Ok(Fit::Outside);
-                }
-                self.tags.push(ColTag::Int);
-                self.vals.push(iv);
-            } else {
-                let Some(classified) = Vertex::grid_classified(value) else {
-                    return Ok(Fit::Outside);
-                };
-                match classified {
-                    ClassifiedGrid::Split { point, whole, frac } => {
-                        if bound_sides != BoundSides::None
-                            && Vertex::fits_split(
-                                (lower, upper),
-                                bound_sides,
-                                primal_exp,
-                                whole,
-                                frac,
-                            ) == Fit::Outside
-                        {
-                            return Ok(Fit::Outside);
-                        }
-                        let idx = u32::try_from(self.points.len()).map_err(|_| missing)?;
-                        self.points.push(point);
-                        self.tags.push(ColTag::Point);
-                        self.vals.push(i64::from(idx));
-                    }
-                    ClassifiedGrid::Exact { interval, point } => {
-                        if bound_sides != BoundSides::None
-                            && Vertex::fits_interval(
-                                (lower, upper),
-                                bound_sides,
-                                primal_exp,
-                                interval,
-                            ) == Fit::Outside
-                        {
-                            return Ok(Fit::Outside);
-                        }
-                        let idx = u32::try_from(self.points.len()).map_err(|_| missing)?;
-                        self.points.push(point);
-                        self.tags.push(ColTag::Point);
-                        self.vals.push(i64::from(idx));
-                    }
-                    ClassifiedGrid::Range(grid) => {
-                        if bound_sides != BoundSides::None
-                            && Vertex::fits_interval((lower, upper), bound_sides, primal_exp, grid)
-                                == Fit::Outside
-                        {
-                            return Ok(Fit::Outside);
-                        }
-                        let idx = u32::try_from(self.ranges.len()).map_err(|_| missing)?;
-                        self.ranges.push(grid);
-                        self.tags.push(ColTag::Range);
-                        self.vals.push(i64::from(idx));
-                    }
-                }
+            if self.admit(value, window, primal_exp)? == Fit::Outside {
+                return Ok(Fit::Outside);
             }
         }
+        Ok(Fit::Within)
+    }
 
+    // Keeps a structural's value on the grid, for the rows' activities, if it lies in its window.
+    #[inline]
+    fn admit(
+        &mut self,
+        value: f64,
+        (sides, lower, upper): Window,
+        exponent: i32,
+    ) -> Result<Fit, session::InvariantError> {
+        let missing = session::InvariantError { at: CHECK };
+        let bounded = sides != BoundSides::None;
+        let whole = if value == 0.0 {
+            Some(0)
+        } else {
+            Vertex::exact_i64(value)
+        };
+        if let Some(whole) = whole {
+            if Vertex::fits_whole_direct(sides, lower, upper, exponent, i128::from(whole))
+                == Fit::Outside
+            {
+                return Ok(Fit::Outside);
+            }
+            self.tags.push(match whole {
+                0 => ColTag::Zero,
+                _ => ColTag::Int,
+            });
+            self.vals.push(whole);
+            return Ok(Fit::Within);
+        }
+        let Some(classified) = Vertex::grid_classified(value) else {
+            return Ok(Fit::Outside);
+        };
+        let window = (lower, upper);
+        let outside = bounded
+            && Fit::Outside
+                == match &classified {
+                    ClassifiedGrid::Split { whole, frac, .. } => {
+                        Vertex::fits_split(window, sides, exponent, *whole, *frac)
+                    }
+                    ClassifiedGrid::Exact { interval, .. } | ClassifiedGrid::Range(interval) => {
+                        Vertex::fits_interval(window, sides, exponent, *interval)
+                    }
+                };
+        if outside {
+            return Ok(Fit::Outside);
+        }
+        let (tag, at) = match classified {
+            ClassifiedGrid::Split { point, .. } | ClassifiedGrid::Exact { point, .. } => {
+                self.points.push(point);
+                (ColTag::Point, self.points.len() - 1)
+            }
+            ClassifiedGrid::Range(interval) => {
+                self.ranges.push(interval);
+                (ColTag::Range, self.ranges.len() - 1)
+            }
+        };
+        let at = u32::try_from(at).map_err(|_| missing)?;
+        self.tags.push(tag);
+        self.vals.push(i64::from(at));
+        Ok(Fit::Within)
+    }
+
+    fn check_rows(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        boxes: &Boxes<'_>,
+    ) -> Result<Fit, session::InvariantError> {
+        let missing = session::InvariantError { at: CHECK };
+        let row_exps = scaling.row_exponents_slice();
+        let row_raw_exps = scaling.row_raw_exponents_slice();
+        let row_ranges = model.ranges().values();
         let by_row = model.by_row();
         for slot in 0..model.rows() {
             let line = by_row.line_slices(slot).ok_or(missing)?;
             let Some(activity) = self.activity(line)? else {
                 return Ok(Fit::Outside);
             };
-            let row_u = slot as usize;
-            let logical_u = n_cols.checked_add(row_u).ok_or(missing)?;
-            let logical = slot::Var::from_slot(u32::try_from(logical_u).map_err(|_| missing)?);
-            let raw_value = *primal_vals.get(logical_u).ok_or(missing)?;
-            let bounds = *domain_boxes.get(logical_u).ok_or(missing)?;
-            let side = *sides.get(logical_u).ok_or(missing)?;
-            let (bound_sides, lower, upper) = if !steered {
-                Vertex::bound_window_unsteered(bounds, side)
-            } else {
-                let st = row_ranges
-                    .get(row_u)
-                    .map_or(model::column::Steering::NONE, |r| r.steering());
-                let free = has_free && state.domain().is_free_interior(logical, raw_value);
-                Vertex::bound_window_steered(bounds, side, st, free)
-            };
-            if bound_sides == BoundSides::None {
+            let row = slot as usize;
+            let logical = model.columns().checked_add(slot).ok_or(missing)?;
+            let raw_value = *boxes.primal.get(logical as usize).ok_or(missing)?;
+            let (sides, lower, upper) =
+                boxes.window(slot::Var::from_slot(logical), raw_value, |_| {
+                    row_ranges
+                        .get(row)
+                        .map_or(model::column::Steering::NONE, |r| r.steering())
+                })?;
+            if sides == BoundSides::None {
                 continue;
             }
-            let row_exp = *row_exps.get(row_u).ok_or(missing)?;
-            let raw_exp = *row_raw_exps.get(row_u).ok_or(missing)?;
+            let row_exp = *row_exps.get(row).ok_or(missing)?;
+            let raw_exp = *row_raw_exps.get(row).ok_or(missing)?;
             let primal_exp = policy::VERTEX_EXPONENT
                 + row_exp.min(raw_exp.saturating_add(policy::STRICT_COLUMN_LIMIT));
             let fit = match activity {
                 RowActivity::Whole(whole) => {
-                    Vertex::fits_whole_direct(bound_sides, lower, upper, primal_exp, whole)
+                    Vertex::fits_whole_direct(sides, lower, upper, primal_exp, whole)
                 }
                 RowActivity::Split(whole, frac) => {
-                    Vertex::fits_split((lower, upper), bound_sides, primal_exp, whole, frac)
+                    Vertex::fits_split((lower, upper), sides, primal_exp, whole, frac)
                 }
                 RowActivity::Interval(interval) => {
-                    Vertex::fits_interval((lower, upper), bound_sides, primal_exp, interval)
+                    Vertex::fits_interval((lower, upper), sides, primal_exp, interval)
                 }
             };
             if fit == Fit::Outside {
@@ -310,182 +479,41 @@ impl Vertex {
         let missing = session::InvariantError {
             at: &"vertex::activity",
         };
-        let mut whole = 0_i128;
-        let mut frac = 0_u128;
-        let mut has_wide = false;
-        let mut point_sum = wide::Wide::ZERO;
-        let mut has_range = false;
-        let mut low = wide::Wide::ZERO;
-        let mut high = wide::Wide::ZERO;
-
         let limit = self.tags.len().min(self.vals.len());
         let tags = self.tags.get(..limit).ok_or(missing)?;
         let vals = self.vals.get(..limit).ok_or(missing)?;
 
+        let mut sum = RowSum::ZERO;
         for (&var, &coefficient) in vars.iter().zip(coeffs) {
             let slot = var.slot();
-            let Some(&tag) = tags.get(slot) else {
-                return Err(missing);
-            };
+            let tag = *tags.get(slot).ok_or(missing)?;
             if matches!(tag, ColTag::Zero) || coefficient == 0 {
                 continue;
             }
             let raw_val = *vals.get(slot).ok_or(missing)?;
-            let coeff = i128::from(coefficient);
-            match tag {
+            let added = match tag {
                 ColTag::Zero => continue,
-                ColTag::Int => {
-                    let prod = i128::from(raw_val).checked_mul(coeff);
-                    if let Some(p) = prod
-                        && let Some(next_whole) = whole.checked_add(p)
-                    {
-                        whole = next_whole;
-                        continue;
-                    }
-                    if whole != 0 || frac != 0 {
-                        let flushed = wide::Wide::from_split(whole, frac);
-                        let Some(sum) = point_sum.checked_add(flushed) else {
-                            return Ok(None);
-                        };
-                        point_sum = sum;
-                        whole = 0;
-                        frac = 0;
-                    }
-                    let term = if let Some(p) = prod {
-                        Some(wide::Wide::from_i128_shl128(p))
-                    } else {
-                        wide::Wide::from_i128_shl128(i128::from(raw_val)).checked_mul_i128(coeff)
-                    };
-                    let Some(term_w) = term else {
-                        return Ok(None);
-                    };
-                    let Some(next_pt) = point_sum.checked_add(term_w) else {
-                        return Ok(None);
-                    };
-                    point_sum = next_pt;
-                    has_wide = true;
-                }
+                ColTag::Int => sum.add_whole(raw_val, coefficient),
                 ColTag::Point => {
-                    let pt = usize::try_from(raw_val)
+                    let point = usize::try_from(raw_val)
                         .ok()
                         .and_then(|i| self.points.get(i))
-                        .copied()
                         .ok_or(missing)?;
-                    let mag = u128::from(pt.mantissa) * u128::from(coefficient.unsigned_abs());
-                    let neg = pt.negative != (coefficient < 0);
-                    if pt.shift < 128 {
-                        let shift = u32::from(pt.shift);
-                        let f_add = mag << shift;
-                        let w_add = if shift == 0 {
-                            0_u128
-                        } else {
-                            mag >> (128 - shift)
-                        };
-                        if neg {
-                            let (nf, borrow) = frac.overflowing_sub(f_add);
-                            if let Some(w_tot) = w_add
-                                .checked_add(u128::from(borrow))
-                                .and_then(|w| i128::try_from(w).ok())
-                                && let Some(nw) = whole.checked_sub(w_tot)
-                            {
-                                whole = nw;
-                                frac = nf;
-                                continue;
-                            }
-                        } else {
-                            let (nf, carry) = frac.overflowing_add(f_add);
-                            if let Some(w_tot) = w_add
-                                .checked_add(u128::from(carry))
-                                .and_then(|w| i128::try_from(w).ok())
-                                && let Some(nw) = whole.checked_add(w_tot)
-                            {
-                                whole = nw;
-                                frac = nf;
-                                continue;
-                            }
-                        }
-                    }
-                    if whole != 0 || frac != 0 {
-                        let flushed = wide::Wide::from_split(whole, frac);
-                        let Some(sum) = point_sum.checked_add(flushed) else {
-                            return Ok(None);
-                        };
-                        point_sum = sum;
-                        whole = 0;
-                        frac = 0;
-                    }
-                    let Some(next_pt) =
-                        point_sum.checked_add_u128_shl_signed(mag, u32::from(pt.shift), neg)
-                    else {
-                        return Ok(None);
-                    };
-                    point_sum = next_pt;
-                    has_wide = true;
+                    sum.add_point(*point, coefficient)
                 }
                 ColTag::Range => {
                     let interval = usize::try_from(raw_val)
                         .ok()
                         .and_then(|i| self.ranges.get(i))
-                        .copied()
                         .ok_or(missing)?;
-                    let sums = if coefficient == 1 {
-                        low.checked_add(interval.lower)
-                            .zip(high.checked_add(interval.upper))
-                    } else if coefficient == -1 {
-                        low.checked_sub(interval.upper)
-                            .zip(high.checked_sub(interval.lower))
-                    } else {
-                        let (from, to) = if coeff < 0 {
-                            (interval.upper, interval.lower)
-                        } else {
-                            (interval.lower, interval.upper)
-                        };
-                        from.checked_mul_i128(coeff)
-                            .zip(to.checked_mul_i128(coeff))
-                            .and_then(|(f, t)| low.checked_add(f).zip(high.checked_add(t)))
-                    };
-                    let Some(sums) = sums else {
-                        return Ok(None);
-                    };
-                    (low, high) = sums;
-                    has_range = true;
+                    sum.add_range(interval, coefficient)
                 }
+            };
+            if added.is_none() {
+                return Ok(None);
             }
         }
-
-        if !has_wide && !has_range {
-            if frac == 0 {
-                return Ok(Some(RowActivity::Whole(whole)));
-            }
-            return Ok(Some(RowActivity::Split(whole, frac)));
-        }
-
-        let mut total_lo = if whole != 0 || frac != 0 {
-            wide::Wide::from_split(whole, frac)
-        } else {
-            wide::Wide::ZERO
-        };
-        if has_wide {
-            let Some(sum) = total_lo.checked_add(point_sum) else {
-                return Ok(None);
-            };
-            total_lo = sum;
-        }
-        let mut total_hi = total_lo;
-        if has_range {
-            let Some(l) = total_lo.checked_add(low) else {
-                return Ok(None);
-            };
-            let Some(h) = total_hi.checked_add(high) else {
-                return Ok(None);
-            };
-            total_lo = l;
-            total_hi = h;
-        }
-        Ok(Some(RowActivity::Interval(Interval {
-            lower: total_lo,
-            upper: total_hi,
-        })))
+        Ok(sum.finish())
     }
 
     #[inline]

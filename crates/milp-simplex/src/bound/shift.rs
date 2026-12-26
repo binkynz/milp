@@ -141,36 +141,7 @@ impl Shift {
         let weights: Vec<(vast::Vast, vast::Vast)> =
             multipliers.into_iter().chain(reduced).collect();
 
-        let (mut p, mut q) = (vast::Vast::ZERO, vast::Vast::ONE);
-        for ((own, other), side) in weights.iter().zip(&sides) {
-            let Some(orientation) = side.and_then(Shift::orientation) else {
-                continue;
-            };
-            let (own, other) = (
-                Shift::oriented(own, orientation)?,
-                Shift::oriented(other, orientation)?,
-            );
-            if own.signum() != Ordering::Less {
-                continue;
-            }
-            effort.integer::<vast::Vast>(4);
-            let gap = other.checked_sub(&own)?;
-            if other.signum() == Ordering::Less || gap.signum() != Ordering::Greater {
-                return None;
-            }
-            let need = own.checked_neg()?;
-            if need.checked_mul(&q)? > p.checked_mul(&gap)? {
-                (p, q) = (need, gap);
-            }
-        }
-        effort.fraction::<vast::Vast>(1);
-        let shared = p.gcd(&q)?;
-        if shared != vast::Vast::ZERO {
-            (p, q) = (
-                integer::Division::exact(&p, &shared)?,
-                integer::Division::exact(&q, &shared)?,
-            );
-        }
+        let (p, q) = Shift::step(&weights, &sides, effort)?;
         let rest = q.checked_sub(&p)?;
 
         effort.integer::<vast::Vast>(count(weights.len().saturating_mul(3)));
@@ -208,6 +179,46 @@ impl Shift {
                 .collect(),
         };
         Some((value, Shifted::new(combination, exponent, rows)))
+    }
+
+    // The least λ = p/q in lowest terms that leaves no a′ on its wrong side; none where its a* is
+    // not strictly on its side.
+    fn step(
+        weights: &[(vast::Vast, vast::Vast)],
+        sides: &[Option<column::Steering>],
+        effort: &mut effort::Effort,
+    ) -> Option<(vast::Vast, vast::Vast)> {
+        let (mut p, mut q) = (vast::Vast::ZERO, vast::Vast::ONE);
+        for ((own, other), side) in weights.iter().zip(sides) {
+            let Some(orientation) = side.and_then(Shift::orientation) else {
+                continue;
+            };
+            let (own, other) = (
+                Shift::oriented(own, orientation)?,
+                Shift::oriented(other, orientation)?,
+            );
+            if own.signum() != Ordering::Less {
+                continue;
+            }
+            effort.integer::<vast::Vast>(4);
+            let gap = other.checked_sub(&own)?;
+            if other.signum() == Ordering::Less || gap.signum() != Ordering::Greater {
+                return None;
+            }
+            let need = own.checked_neg()?;
+            if need.checked_mul(&q)? > p.checked_mul(&gap)? {
+                (p, q) = (need, gap);
+            }
+        }
+        effort.fraction::<vast::Vast>(1);
+        let shared = p.gcd(&q)?;
+        if shared != vast::Vast::ZERO {
+            (p, q) = (
+                integer::Division::exact(&p, &shared)?,
+                integer::Division::exact(&q, &shared)?,
+            );
+        }
+        Some((p, q))
     }
 
     // +1 where only the upper side steers, −1 where only the lower; none for a free sign or for

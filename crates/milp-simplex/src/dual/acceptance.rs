@@ -86,25 +86,8 @@ impl Acceptance {
         clock: &mut clock::DetClock,
     ) -> Result<Verdict, session::InvariantError> {
         if self.cleanup.is_active() || std::mem::take(&mut self.pending) {
-            return Ok(
-                match cleanup::solve(
-                    &mut basis,
-                    step,
-                    (state, scaling, counters),
-                    &mut self.cleanup,
-                    allowance,
-                    cancel,
-                    clock,
-                )? {
-                    cleanup::Outcome::Optimal => {
-                        self.branch = Branch::Altered;
-                        Verdict::Optimal
-                    }
-                    cleanup::Outcome::Budget => Verdict::Budget,
-                    cleanup::Outcome::Cancelled => Verdict::Cancelled,
-                    cleanup::Outcome::Trouble => Verdict::Trouble(solve::Trouble::Cleanup),
-                },
-            );
+            let env = (state, scaling, counters);
+            return self.clean(&mut basis, step, env, allowance, cancel, clock);
         }
         if self.rounds < self.limit && basis.trust().accept() == maintenance::Accept::Carry {
             if basis.test_factor(state, scaling)? == maintenance::Residual::Within {
@@ -150,25 +133,8 @@ impl Acceptance {
         if self.rounds >= self.limit {
             step.perturbation.stop();
             state.restore_costs();
-            return Ok(
-                match cleanup::solve(
-                    &mut basis,
-                    step,
-                    (state, scaling, counters),
-                    &mut self.cleanup,
-                    allowance,
-                    cancel,
-                    clock,
-                )? {
-                    cleanup::Outcome::Optimal => {
-                        self.branch = Branch::Altered;
-                        Verdict::Optimal
-                    }
-                    cleanup::Outcome::Budget => Verdict::Budget,
-                    cleanup::Outcome::Cancelled => Verdict::Cancelled,
-                    cleanup::Outcome::Trouble => Verdict::Trouble(solve::Trouble::Cleanup),
-                },
-            );
+            let env = (state, scaling, counters);
+            return self.clean(&mut basis, step, env, allowance, cancel, clock);
         }
 
         state.restore_costs();
@@ -193,6 +159,29 @@ impl Acceptance {
 
         counters.cleaned_up();
         Ok(self.cleanup())
+    }
+
+    // Cleans up by primal pivots under the true costs.
+    fn clean(
+        &mut self,
+        basis: &mut dual_basis::DualBasis<'_>,
+        step: &mut iteration::StepState,
+        env: (&mut state::State, &scale::Scaling, &mut counter::Counters),
+        allowance: domain::Allowance,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<Verdict, session::InvariantError> {
+        let progress = &mut self.cleanup;
+        let outcome = cleanup::solve(basis, step, env, progress, allowance, cancel, clock)?;
+        Ok(match outcome {
+            cleanup::Outcome::Optimal => {
+                self.branch = Branch::Altered;
+                Verdict::Optimal
+            }
+            cleanup::Outcome::Budget => Verdict::Budget,
+            cleanup::Outcome::Cancelled => Verdict::Cancelled,
+            cleanup::Outcome::Trouble => Verdict::Trouble(solve::Trouble::Cleanup),
+        })
     }
 
     // The solve started from a checked iterate and has carried it only a few updates since, as

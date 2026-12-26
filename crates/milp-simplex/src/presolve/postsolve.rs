@@ -108,161 +108,136 @@ impl PostsolveStack {
         }
 
         for step in self.steps.iter().rev() {
-            match step {
-                Reduction::FixedVar { col, value }
-                | Reduction::ParallelFixed { col, value, .. } => {
-                    let col_slot =
-                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let dst = primals
-                        .get_mut(col_slot)
-                        .ok_or(PostsolveError::InvalidIndex)?;
-                    *dst = value::Value::from_i128(i128::from(*value));
-                }
-                Reduction::SubstitutedCol {
-                    col,
-                    coeff,
-                    rhs,
-                    terms,
-                    ..
-                } => {
-                    let mut acc = value::Value::from_i128(i128::from(*rhs));
-                    for &(other, a) in terms {
-                        let other_slot = usize::try_from(other.get())
-                            .map_err(|_| PostsolveError::InvalidIndex)?;
-                        let x_other = *primals
-                            .get(other_slot)
-                            .ok_or(PostsolveError::InvalidIndex)?;
-                        let term = x_other
-                            .checked_mul_i128(i128::from(a.get()))
-                            .ok_or(PostsolveError::ArithmeticOverflow)?;
-                        acc = acc
-                            .checked_sub(term)
-                            .ok_or(PostsolveError::ArithmeticOverflow)?;
-                    }
-                    let recovered = acc
-                        .checked_mul_i128(i128::from(coeff.as_i64()))
-                        .ok_or(PostsolveError::ArithmeticOverflow)?;
-                    let col_slot =
-                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let dst = primals
-                        .get_mut(col_slot)
-                        .ok_or(PostsolveError::InvalidIndex)?;
-                    *dst = recovered;
-                }
-                Reduction::SubstitutedScaledCol {
-                    col,
-                    coeff,
-                    rhs,
-                    terms,
-                    ..
-                } => {
-                    let mut acc = value::Value::from_i128(i128::from(*rhs));
-                    for &(other, a) in terms {
-                        let other_slot = usize::try_from(other.get())
-                            .map_err(|_| PostsolveError::InvalidIndex)?;
-                        let x_other = *primals
-                            .get(other_slot)
-                            .ok_or(PostsolveError::InvalidIndex)?;
-                        let term = x_other
-                            .checked_mul_i128(i128::from(a.get()))
-                            .ok_or(PostsolveError::ArithmeticOverflow)?;
-                        acc = acc
-                            .checked_sub(term)
-                            .ok_or(PostsolveError::ArithmeticOverflow)?;
-                    }
-                    let divided = working::div_exact_u64(acc, coeff.unsigned_abs())
-                        .ok_or(PostsolveError::ArithmeticOverflow)?;
-                    let recovered = if *coeff < 0 {
-                        divided
-                            .checked_mul_i128(-1)
-                            .ok_or(PostsolveError::ArithmeticOverflow)?
-                    } else {
-                        divided
-                    };
-                    let col_slot =
-                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let dst = primals
-                        .get_mut(col_slot)
-                        .ok_or(PostsolveError::InvalidIndex)?;
-                    *dst = recovered;
-                }
-                Reduction::ParallelMerged {
-                    col,
-                    partner,
-                    partner_bounds,
-                    col_bounds,
-                } => {
-                    let partner_slot =
-                        usize::try_from(partner.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let col_slot =
-                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let sum_val = *primals
-                        .get(partner_slot)
-                        .ok_or(PostsolveError::InvalidIndex)?;
-                    let col_lo = value::Value::from_i128(i128::from(col_bounds.lower()));
-                    let part_hi = value::Value::from_i128(i128::from(partner_bounds.upper()));
-                    let cand = sum_val
-                        .checked_sub(col_lo)
-                        .ok_or(PostsolveError::ArithmeticOverflow)?;
-                    let x_partner = match cand.compare(&part_hi) {
-                        Some(Ordering::Less | Ordering::Equal) => cand,
-                        Some(Ordering::Greater) => part_hi,
-                        None => return Err(PostsolveError::ArithmeticOverflow),
-                    };
-                    let x_col = sum_val
-                        .checked_sub(x_partner)
-                        .ok_or(PostsolveError::ArithmeticOverflow)?;
-                    *primals
-                        .get_mut(partner_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = x_partner;
-                    *primals
-                        .get_mut(col_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = x_col;
-                }
-                Reduction::ParallelScaledMerged {
-                    col,
-                    partner,
-                    partner_bounds,
-                    col_bounds,
-                    scale,
-                } => {
-                    let partner_slot =
-                        usize::try_from(partner.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let col_slot =
-                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let sum_val = *primals
-                        .get(partner_slot)
-                        .ok_or(PostsolveError::InvalidIndex)?;
-                    let col_lo = value::Value::from_i128(i128::from(col_bounds.lower()))
-                        .checked_mul_i128(i128::from(scale.get()))
-                        .ok_or(PostsolveError::ArithmeticOverflow)?;
-                    let part_hi = value::Value::from_i128(i128::from(partner_bounds.upper()));
-                    let cand = sum_val
-                        .checked_sub(col_lo)
-                        .ok_or(PostsolveError::ArithmeticOverflow)?;
-                    let x_partner = match cand.compare(&part_hi) {
-                        Some(Ordering::Less | Ordering::Equal) => cand,
-                        Some(Ordering::Greater) => part_hi,
-                        None => return Err(PostsolveError::ArithmeticOverflow),
-                    };
-                    let rem = sum_val
-                        .checked_sub(x_partner)
-                        .ok_or(PostsolveError::ArithmeticOverflow)?;
-                    let x_col = working::div_exact_u64(rem, scale.get())
-                        .ok_or(PostsolveError::ArithmeticOverflow)?;
-                    *primals
-                        .get_mut(partner_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = x_partner;
-                    *primals
-                        .get_mut(col_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = x_col;
-                }
-                Reduction::ParallelRowMerged { .. } => {}
-            }
+            undo_step(step, &mut primals)?;
         }
 
         Ok(primals)
     }
+}
+
+/// Gives the columns `step` eliminated their values, from those of the columns it kept.
+fn undo_step(step: &Reduction, primals: &mut [value::Value]) -> Result<(), PostsolveError> {
+    match step {
+        Reduction::FixedVar { col, value } | Reduction::ParallelFixed { col, value, .. } => {
+            let value = value::Value::from_i128(i128::from(*value));
+            write_slot(primals, col.get(), value)
+        }
+        Reduction::SubstitutedCol {
+            col,
+            coeff,
+            rhs,
+            terms,
+            ..
+        } => {
+            let recovered = row_rest(*rhs, terms, primals)?
+                .checked_mul_i128(i128::from(coeff.as_i64()))
+                .ok_or(PostsolveError::ArithmeticOverflow)?;
+            write_slot(primals, col.get(), recovered)
+        }
+        Reduction::SubstitutedScaledCol {
+            col,
+            coeff,
+            rhs,
+            terms,
+            ..
+        } => {
+            let rest = row_rest(*rhs, terms, primals)?;
+            let divided = working::div_exact_u64(rest, coeff.unsigned_abs());
+            let recovered = if *coeff < 0 {
+                divided.and_then(|divided| divided.checked_mul_i128(-1))
+            } else {
+                divided
+            };
+            let recovered = recovered.ok_or(PostsolveError::ArithmeticOverflow)?;
+            write_slot(primals, col.get(), recovered)
+        }
+        Reduction::ParallelMerged {
+            col,
+            partner,
+            partner_bounds,
+            col_bounds,
+        } => split_merged(
+            (*col, *col_bounds),
+            (*partner, *partner_bounds),
+            None,
+            primals,
+        ),
+        Reduction::ParallelScaledMerged {
+            col,
+            partner,
+            partner_bounds,
+            col_bounds,
+            scale,
+        } => split_merged(
+            (*col, *col_bounds),
+            (*partner, *partner_bounds),
+            Some(*scale),
+            primals,
+        ),
+        Reduction::ParallelRowMerged { .. } => Ok(()),
+    }
+}
+
+/// `rhs − Σ terms` at `primals`.
+fn row_rest(
+    rhs: i64,
+    terms: &[(column::Id, term::Coefficient)],
+    primals: &[value::Value],
+) -> Result<value::Value, PostsolveError> {
+    let mut rest = value::Value::from_i128(i128::from(rhs));
+    for &(other, a) in terms {
+        rest = read_slot(primals, other.get())?
+            .checked_mul_i128(i128::from(a.get()))
+            .and_then(|term| rest.checked_sub(term))
+            .ok_or(PostsolveError::ArithmeticOverflow)?;
+    }
+    Ok(rest)
+}
+
+/// Splits the value `partner` holds for both columns, `x_partner + scale · x_col`, giving the
+/// partner the most its bound allows beside the column at its lower one.
+fn split_merged(
+    (col, col_bounds): (column::Id, column::Bounds),
+    (partner, partner_bounds): (column::Id, column::Bounds),
+    scale: Option<NonZeroU64>,
+    primals: &mut [value::Value],
+) -> Result<(), PostsolveError> {
+    let overflow = PostsolveError::ArithmeticOverflow;
+    let sum = read_slot(primals, partner.get())?;
+    let mut col_lo = value::Value::from_i128(i128::from(col_bounds.lower()));
+    if let Some(scale) = scale {
+        col_lo = col_lo
+            .checked_mul_i128(i128::from(scale.get()))
+            .ok_or(overflow)?;
+    }
+    let part_hi = value::Value::from_i128(i128::from(partner_bounds.upper()));
+    let cand = sum.checked_sub(col_lo).ok_or(overflow)?;
+    let x_partner = match cand.compare(&part_hi).ok_or(overflow)? {
+        Ordering::Less | Ordering::Equal => cand,
+        Ordering::Greater => part_hi,
+    };
+    let rest = sum.checked_sub(x_partner).ok_or(overflow)?;
+    let x_col = match scale {
+        Some(scale) => working::div_exact_u64(rest, scale.get()).ok_or(overflow)?,
+        None => rest,
+    };
+    write_slot(primals, partner.get(), x_partner)?;
+    write_slot(primals, col.get(), x_col)
+}
+
+fn read_slot<T: Copy>(values: &[T], slot: u32) -> Result<T, PostsolveError> {
+    usize::try_from(slot)
+        .ok()
+        .and_then(|slot| values.get(slot).copied())
+        .ok_or(PostsolveError::InvalidIndex)
+}
+
+fn write_slot<T>(values: &mut [T], slot: u32, value: T) -> Result<(), PostsolveError> {
+    let dst = usize::try_from(slot)
+        .ok()
+        .and_then(|slot| values.get_mut(slot));
+    *dst.ok_or(PostsolveError::InvalidIndex)? = value;
+    Ok(())
 }
 
 /// Errors returned when reconstructing original-model values via [`PostsolveStack::restore_dyadic`].

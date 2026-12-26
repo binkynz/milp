@@ -80,107 +80,13 @@ impl working::Working {
         let mut row_terms: Vec<(u32, i64)> = Vec::new();
         let mut candidates: Vec<PivotCandidate> = Vec::new();
         for r_idx in 0..self.rows.len() {
-            if clock::CancelToken::any_cancelled(cancel) {
-                return Ok(working::WorkingStatus::Cancelled);
+            if let Err(status) = working::tick(cancel, clock) {
+                return Ok(status);
             }
-            clock.record(clock::CounterFamily::Scan, 1);
-            if clock.is_frame_expired() {
-                break;
-            }
-            let rhs = {
-                let Some(row) = self.rows.get(r_idx) else {
-                    continue;
-                };
-                if !row.status.is_alive() {
-                    continue;
-                }
-                let (Some(rhs), Some(rhs_hi)) = (row.lower, row.upper) else {
-                    continue;
-                };
-                if rhs != rhs_hi || row.entries.len() < 2 {
-                    continue;
-                }
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(row.entries.len()).unwrap_or(u64::MAX),
-                );
-                row_terms.clear();
-                row_terms.extend(row.entries.iter().copied().filter(|&(c, a)| {
-                    a != 0
-                        && self
-                            .cols
-                            .get(c as usize)
-                            .is_some_and(|col| col.status.is_alive())
-                }));
-                rhs
-            };
-            if row_terms.len() < 2 {
+            let Some(rhs) = self.load_equality(r_idx, &mut row_terms, clock) else {
                 continue;
-            }
-            if !row_terms.is_sorted_by(|a, b| a.0 < b.0) {
-                row_terms.sort_unstable_by_key(|&(c, _)| c);
-            }
-
-            let activity_summary = singletons::RowActivitySummary::of(&row_terms, &self.cols);
-            let num_objs = self.num_objectives();
-            candidates.clear();
-            for &(e_u32, a_e) in &row_terms {
-                let Some(col_e) = self.cols.get(e_u32 as usize).copied() else {
-                    continue;
-                };
-                if !col_e.status.is_alive() {
-                    continue;
-                }
-                let a_i128 = i128::from(a_e);
-                let mut obj_divisible = a_e.unsigned_abs() == 1;
-                if !obj_divisible {
-                    obj_divisible = true;
-                    for obj_idx in 0..num_objs {
-                        let cost = self.col_cost(obj_idx, e_u32 as usize)?;
-                        if cost != 0 && cost % a_i128 != 0 {
-                            obj_divisible = false;
-                            break;
-                        }
-                    }
-                }
-                if !obj_divisible {
-                    continue;
-                }
-                let is_doubly_free =
-                    col_e.steering.lower.is_steering() && col_e.steering.upper.is_steering();
-                let is_implied_free = is_doubly_free
-                    || activity_summary
-                        .as_ref()
-                        .is_some_and(|sum| sum.is_col_implied_free_in_eq(col_e, a_e, rhs));
-                let freedom = if is_implied_free {
-                    PivotFreedom::ImpliedFree
-                } else if row_terms.len() == 2 && self.is_single_objective() {
-                    PivotFreedom::BoundedDoubleton
-                } else {
-                    continue;
-                };
-                let c_deg = self.col_deg.get(e_u32 as usize).copied().unwrap_or(0) as usize;
-                let worst_fill = (row_terms.len() - 1).saturating_mul(c_deg.saturating_sub(1));
-                candidates.push(PivotCandidate {
-                    is_non_unit: a_e.abs() != 1,
-                    not_doubly_free: !is_doubly_free,
-                    worst_fill,
-                    abs_coeff: a_e.unsigned_abs(),
-                    col: e_u32,
-                    coeff: a_e,
-                    freedom,
-                });
-            }
-            candidates.sort_unstable_by_key(|cand| {
-                (
-                    cand.is_non_unit,
-                    cand.not_doubly_free,
-                    cand.worst_fill,
-                    cand.abs_coeff,
-                    cand.col,
-                )
-            });
-
+            };
+            self.rank_pivots(&row_terms, rhs, &mut candidates)?;
             if candidates.is_empty() {
                 continue;
             }
@@ -222,6 +128,109 @@ impl working::Working {
         Ok(working::WorkingStatus::Ready)
     }
 
+    /// Reads the live terms of row `r_idx` in column order and gives its right-hand side, `None`
+    /// where it is not an equality over two or more live columns.
+    fn load_equality(
+        &self,
+        r_idx: usize,
+        row_terms: &mut Vec<(u32, i64)>,
+        clock: &mut clock::DetClock,
+    ) -> Option<i64> {
+        let row = self.rows.get(r_idx)?;
+        if !row.status.is_alive() {
+            return None;
+        }
+        let rhs = row.lower?;
+        if row.upper? != rhs || row.entries.len() < 2 {
+            return None;
+        }
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(row.entries.len()).unwrap_or(u64::MAX),
+        );
+        row_terms.clear();
+        row_terms.extend(
+            row.entries
+                .iter()
+                .copied()
+                .filter(|&entry| is_live(&self.cols, entry)),
+        );
+        if row_terms.len() < 2 {
+            return None;
+        }
+        if !row_terms.is_sorted_by(|a, b| a.0 < b.0) {
+            row_terms.sort_unstable_by_key(|&(c, _)| c);
+        }
+        Some(rhs)
+    }
+
+    /// Fills `candidates` with the columns an equality may eliminate, the most promising first.
+    fn rank_pivots(
+        &self,
+        row_terms: &[(u32, i64)],
+        rhs: i64,
+        candidates: &mut Vec<PivotCandidate>,
+    ) -> Result<(), session::InvariantError> {
+        let activity_summary = singletons::RowActivitySummary::of(row_terms, &self.cols);
+        candidates.clear();
+        for &(e_u32, a_e) in row_terms {
+            let Some(col_e) = self.cols.get(e_u32 as usize).copied() else {
+                continue;
+            };
+            if !col_e.status.is_alive() || !self.costs_divide(e_u32 as usize, a_e)? {
+                continue;
+            }
+            let is_doubly_free =
+                col_e.steering.lower.is_steering() && col_e.steering.upper.is_steering();
+            let is_implied_free = is_doubly_free
+                || activity_summary
+                    .as_ref()
+                    .is_some_and(|sum| sum.is_col_implied_free_in_eq(col_e, a_e, rhs));
+            let freedom = if is_implied_free {
+                PivotFreedom::ImpliedFree
+            } else if row_terms.len() == 2 && self.is_single_objective() {
+                PivotFreedom::BoundedDoubleton
+            } else {
+                continue;
+            };
+            let c_deg = self.col_deg.get(e_u32 as usize).copied().unwrap_or(0) as usize;
+            let worst_fill = (row_terms.len() - 1).saturating_mul(c_deg.saturating_sub(1));
+            candidates.push(PivotCandidate {
+                is_non_unit: a_e.abs() != 1,
+                not_doubly_free: !is_doubly_free,
+                worst_fill,
+                abs_coeff: a_e.unsigned_abs(),
+                col: e_u32,
+                coeff: a_e,
+                freedom,
+            });
+        }
+        candidates.sort_unstable_by_key(|cand| {
+            (
+                cand.is_non_unit,
+                cand.not_doubly_free,
+                cand.worst_fill,
+                cand.abs_coeff,
+                cand.col,
+            )
+        });
+        Ok(())
+    }
+
+    /// Whether `coeff` divides the column's cost in every objective.
+    fn costs_divide(&self, col: usize, coeff: i64) -> Result<bool, session::InvariantError> {
+        if coeff.unsigned_abs() == 1 {
+            return Ok(true);
+        }
+        for obj_idx in 0..self.num_objectives() {
+            let cost = self.col_cost(obj_idx, col)?;
+            if cost != 0 && cost % i128::from(coeff) != 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn growth_limits(&self, clock: &mut clock::DetClock) -> GrowthLimits {
         let mut nonzeros = 0_usize;
         let mut max_abs = 1_i128;
@@ -239,129 +248,102 @@ impl working::Working {
     }
 }
 
+impl MergeResult {
+    /// An entry the row already had, now `new_val`.
+    fn keep(&mut self, col: u32, old: i64, new_val: i128) {
+        self.count_old(old);
+        if new_val != 0 {
+            self.entries.push((col, new_val));
+        } else {
+            self.deg_deltas.push((col, -1));
+        }
+    }
+
+    fn insert(&mut self, col: u32, new_val: i128) {
+        if new_val != 0 {
+            self.entries.push((col, new_val));
+            self.deg_deltas.push((col, 1));
+            self.inserted_cols.push(col);
+        }
+    }
+
+    fn count_old(&mut self, old: i64) {
+        self.old_live_len = self.old_live_len.saturating_add(1);
+        self.old_max_abs = self.old_max_abs.max(i128::from(old).abs());
+    }
+}
+
+fn is_live(cols: &[working::ColState], (col, coeff): (u32, i64)) -> bool {
+    coeff != 0
+        && cols
+            .get(col as usize)
+            .is_some_and(|col| col.status.is_alive())
+}
+
+/// `m_e · r2 − mult_r · row_terms` over the live columns but `elim_col`.
 fn merge_row_entries(
     r2_entries: &[(u32, i64)],
     row_terms: &[(u32, i64)],
     elim_col: u32,
-    m_e: i128,
-    mult_r: i128,
+    (m_e, mult_r): (i128, i128),
     cols: &[working::ColState],
 ) -> Option<MergeResult> {
-    let mut entries = Vec::with_capacity(r2_entries.len().saturating_add(row_terms.len()));
-    let mut deg_deltas = Vec::new();
-    let mut inserted_cols = Vec::new();
-    let mut old_live_len = 0_usize;
-    let mut old_max_abs = 0_i128;
-
+    let mut merged = MergeResult {
+        entries: Vec::with_capacity(r2_entries.len().saturating_add(row_terms.len())),
+        deg_deltas: Vec::new(),
+        inserted_cols: Vec::new(),
+        old_live_len: 0,
+        old_max_abs: 0,
+    };
     let mut i = 0_usize;
     let mut j = 0_usize;
-    while i < r2_entries.len() || j < row_terms.len() {
+    loop {
         while let Some(&(c, a)) = r2_entries.get(i) {
-            if c == elim_col {
-                if a != 0
-                    && cols
-                        .get(c as usize)
-                        .is_some_and(|col| col.status.is_alive())
-                {
-                    old_live_len = old_live_len.saturating_add(1);
-                    old_max_abs = old_max_abs.max(i128::from(a).abs());
-                }
-                i += 1;
-                continue;
+            let live = is_live(cols, (c, a));
+            if live && c != elim_col {
+                break;
             }
-            if a == 0
-                || !cols
-                    .get(c as usize)
-                    .is_some_and(|col| col.status.is_alive())
-            {
-                i += 1;
-                continue;
+            if live {
+                merged.count_old(a);
             }
-            break;
+            i += 1;
         }
         while let Some(&(c, a)) = row_terms.get(j) {
-            if c == elim_col
-                || a == 0
-                || !cols
-                    .get(c as usize)
-                    .is_some_and(|col| col.status.is_alive())
-            {
-                j += 1;
-                continue;
+            if c != elim_col && is_live(cols, (c, a)) {
+                break;
             }
-            break;
+            j += 1;
         }
 
         let left = r2_entries.get(i).copied();
         let right = row_terms.get(j).copied();
-        match (left, right) {
-            (None, None) => break,
-            (Some((c_i, b_i)), None) => {
-                old_live_len = old_live_len.saturating_add(1);
-                old_max_abs = old_max_abs.max(i128::from(b_i).abs());
-                let new_val = m_e.checked_mul(i128::from(b_i))?;
-                if new_val != 0 {
-                    entries.push((c_i, new_val));
-                } else {
-                    deg_deltas.push((c_i, -1));
-                }
+        let order = match (left, right) {
+            (None, None) => return Some(merged),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some((c_i, _)), Some((c_j, _))) => c_i.cmp(&c_j),
+        };
+        let (c_i, b_i) = left.unwrap_or_default();
+        let (c_j, a_j) = right.unwrap_or_default();
+        match order {
+            Ordering::Less => {
+                merged.keep(c_i, b_i, m_e.checked_mul(i128::from(b_i))?);
                 i += 1;
             }
-            (None, Some((c_j, a_j))) => {
+            Ordering::Greater => {
                 let new_val = mult_r.checked_mul(i128::from(a_j))?.checked_neg()?;
-                if new_val != 0 {
-                    entries.push((c_j, new_val));
-                    deg_deltas.push((c_j, 1));
-                    inserted_cols.push(c_j);
-                }
+                merged.insert(c_j, new_val);
                 j += 1;
             }
-            (Some((c_i, b_i)), Some((c_j, a_j))) => match c_i.cmp(&c_j) {
-                Ordering::Less => {
-                    old_live_len = old_live_len.saturating_add(1);
-                    old_max_abs = old_max_abs.max(i128::from(b_i).abs());
-                    let new_val = m_e.checked_mul(i128::from(b_i))?;
-                    if new_val != 0 {
-                        entries.push((c_i, new_val));
-                    } else {
-                        deg_deltas.push((c_i, -1));
-                    }
-                    i += 1;
-                }
-                Ordering::Greater => {
-                    let new_val = mult_r.checked_mul(i128::from(a_j))?.checked_neg()?;
-                    if new_val != 0 {
-                        entries.push((c_j, new_val));
-                        deg_deltas.push((c_j, 1));
-                        inserted_cols.push(c_j);
-                    }
-                    j += 1;
-                }
-                Ordering::Equal => {
-                    old_live_len = old_live_len.saturating_add(1);
-                    old_max_abs = old_max_abs.max(i128::from(b_i).abs());
-                    let lhs = m_e.checked_mul(i128::from(b_i))?;
-                    let sub = mult_r.checked_mul(i128::from(a_j))?;
-                    let new_val = lhs.checked_sub(sub)?;
-                    if new_val != 0 {
-                        entries.push((c_i, new_val));
-                    } else {
-                        deg_deltas.push((c_i, -1));
-                    }
-                    i += 1;
-                    j += 1;
-                }
-            },
+            Ordering::Equal => {
+                let lhs = m_e.checked_mul(i128::from(b_i))?;
+                let sub = mult_r.checked_mul(i128::from(a_j))?;
+                merged.keep(c_i, b_i, lhs.checked_sub(sub)?);
+                i += 1;
+                j += 1;
+            }
         }
     }
-
-    Some(MergeResult {
-        entries,
-        deg_deltas,
-        inserted_cols,
-        old_live_len,
-        old_max_abs,
-    })
 }
 
 fn transfer_doubleton_bounds_scaled(
@@ -372,23 +354,6 @@ fn transfer_doubleton_bounds_scaled(
     d: i128,
     new_k_cost: i128,
 ) -> Option<working::ColState> {
-    let apply_lower = |col_k: &mut working::ColState, q_i64: i64| {
-        if col_k.steering.lower.is_steering() {
-            col_k.steering.lower = column::SideRole::Owned;
-            col_k.lower = q_i64;
-        } else {
-            col_k.lower = col_k.lower.max(q_i64);
-        }
-    };
-    let apply_upper = |col_k: &mut working::ColState, q_i64: i64| {
-        if col_k.steering.upper.is_steering() {
-            col_k.steering.upper = column::SideRole::Owned;
-            col_k.upper = q_i64;
-        } else {
-            col_k.upper = col_k.upper.min(q_i64);
-        }
-    };
-
     if !col_e.steering.lower.is_steering() {
         let bound = abs_e.checked_mul(i128::from(col_e.lower))?.checked_sub(d)?;
         if c > 0 {
@@ -401,7 +366,7 @@ fn transfer_doubleton_bounds_scaled(
                 if !column::Bounds::admits(q) {
                     return None;
                 }
-                apply_lower(&mut col_k, i64::try_from(q).ok()?);
+                col_k.raise_lower(i64::try_from(q).ok()?);
             }
         } else {
             let c_abs = c.checked_neg()?;
@@ -415,7 +380,7 @@ fn transfer_doubleton_bounds_scaled(
                 if !column::Bounds::admits(q) {
                     return None;
                 }
-                apply_upper(&mut col_k, i64::try_from(q).ok()?);
+                col_k.cut_upper(i64::try_from(q).ok()?);
             }
         }
     }
@@ -431,7 +396,7 @@ fn transfer_doubleton_bounds_scaled(
                 if !column::Bounds::admits(q) {
                     return None;
                 }
-                apply_upper(&mut col_k, i64::try_from(q).ok()?);
+                col_k.cut_upper(i64::try_from(q).ok()?);
             }
         } else {
             let c_abs = c.checked_neg()?;
@@ -445,7 +410,7 @@ fn transfer_doubleton_bounds_scaled(
                 if !column::Bounds::admits(q) {
                     return None;
                 }
-                apply_lower(&mut col_k, i64::try_from(q).ok()?);
+                col_k.raise_lower(i64::try_from(q).ok()?);
             }
         }
     }

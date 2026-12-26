@@ -280,7 +280,6 @@ impl<I: integer::Integer> System<I> {
         budget: Option<effort::Budget>,
     ) -> Option<()> {
         let Shape { rows, width, words } = self.shape;
-        let columns = width.checked_sub(1)?;
         let Cells::Full { matrix, previous } = &mut self.cells else {
             return None;
         };
@@ -290,37 +289,18 @@ impl<I: integer::Integer> System<I> {
             pivots,
             nz_bits,
         } = &mut self.progress;
-        let mut pivot_row = vec![I::ZERO; width];
-        let mut piv_bits = vec![0_u64; words];
+        let mut above = PivotRow {
+            cells: vec![I::ZERO; width],
+            bits: vec![0_u64; words],
+        };
         for step in *next_step..rows {
             effort::Budget::halt(budget, effort)?;
             // The pivot row's copy and the search for its pivot.
             effort.integer::<I>(effort::Effort::count(width));
-            let step_bits = nz_bits.chunks(words).nth(step)?;
-            piv_bits.copy_from_slice(step_bits);
+            above.bits.copy_from_slice(nz_bits.chunks(words).nth(step)?);
             let step_line = matrix.chunks(width).nth(step)?;
-            let mut chosen: Option<usize> = None;
-            for (word_idx, &word) in piv_bits.iter().enumerate() {
-                let mut mask = word;
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let col = word_idx * 64 + bit;
-                    let val = *step_line.get(col)?;
-                    *pivot_row.get_mut(col)? = val;
-                    if col < columns
-                        && !*used.get(col)?
-                        && val != I::ZERO
-                        && chosen.is_none_or(|best| {
-                            let best_val = pivot_row.get(best).copied().unwrap_or(I::ZERO);
-                            val.cmp_magnitude(&best_val) == std::cmp::Ordering::Less
-                        })
-                    {
-                        chosen = Some(col);
-                    }
-                }
-            }
-            let Some(column) = chosen else {
+            above.load(step_line)?;
+            let Some(column) = above.pivot(used) else {
                 // The row is a combination of the rows before it: consistent only with nothing left.
                 if *step_line.last()? != I::ZERO {
                     effort.refuse(effort::Refusal::Contradiction);
@@ -330,129 +310,30 @@ impl<I: integer::Integer> System<I> {
                 continue;
             };
 
-            let pivot = *pivot_row.get(column)?;
-            let skip_prev = *previous == I::ONE;
-            let skip_same = (I::CORRECTION_ONLY || pivot == I::ONE) && pivot == *previous;
-            let divisor = integer::Divisor::new(previous)?;
-            let col_word = column / 64;
-            let col_mask = 1_u64 << (column % 64);
+            let update = Update::new(*above.cells.get(column)?, *previous)?;
+            let (col_word, col_mask) = (column / 64, 1_u64 << (column % 64));
             for (line, line_bits) in matrix
                 .chunks_mut(width)
                 .zip(nz_bits.chunks_mut(words))
                 .skip(step + 1)
             {
-                let has_factor = (*line_bits.get(col_word)? & col_mask) != 0;
-                let factor = if has_factor {
+                let factor = if (*line_bits.get(col_word)? & col_mask) != 0 {
                     *line.get(column)?
                 } else {
                     I::ZERO
                 };
-                if factor == I::ZERO && pivot == *previous {
+                if factor == I::ZERO && update.pivot == update.previous {
                     continue;
                 }
                 effort.kernel::<I>(effort::Effort::count(width));
                 if factor == I::ZERO {
-                    for (word_idx, word) in line_bits.iter_mut().enumerate() {
-                        let mut mask = *word;
-                        if mask == 0 {
-                            continue;
-                        }
-                        let mut updated_word = mask;
-                        while mask != 0 {
-                            let bit = mask.trailing_zeros() as usize;
-                            mask &= mask - 1;
-                            let col = word_idx * 64 + bit;
-                            let entry = line.get_mut(col)?;
-                            if *entry == I::ZERO {
-                                updated_word &= !(1_u64 << bit);
-                                continue;
-                            }
-                            if I::CORRECTION_ONLY && *entry == *previous {
-                                *entry = pivot;
-                                continue;
-                            }
-                            let product = pivot.checked_mul(entry)?;
-                            let next = if skip_prev {
-                                product
-                            } else {
-                                divisor.exact_bareiss(&product)?
-                            };
-                            *entry = next;
-                            if next == I::ZERO {
-                                updated_word &= !(1_u64 << bit);
-                            }
-                        }
-                        *word = updated_word;
-                    }
-                    continue;
-                }
-                for (word_idx, (word, &p_word)) in line_bits.iter_mut().zip(&piv_bits).enumerate() {
-                    let mut mask = if skip_same { p_word } else { *word | p_word };
-                    if mask == 0 {
-                        continue;
-                    }
-                    let mut updated_word = *word;
-                    while mask != 0 {
-                        let bit = mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let bit_flag = 1_u64 << bit;
-                        let col = word_idx * 64 + bit;
-                        let entry = line.get_mut(col)?;
-                        let has_above = (p_word & bit_flag) != 0;
-                        if !has_above {
-                            if *entry == I::ZERO {
-                                updated_word &= !bit_flag;
-                                continue;
-                            }
-                            if I::CORRECTION_ONLY && *entry == *previous {
-                                *entry = pivot;
-                                continue;
-                            }
-                            let product = pivot.checked_mul(entry)?;
-                            let next = if skip_prev {
-                                product
-                            } else {
-                                divisor.exact_bareiss(&product)?
-                            };
-                            *entry = next;
-                            if next == I::ZERO {
-                                updated_word &= !bit_flag;
-                            }
-                            continue;
-                        }
-                        let above = pivot_row.get(col)?;
-                        let product = if *entry == I::ZERO {
-                            factor.checked_mul(above)?.checked_neg()?
-                        } else {
-                            pivot
-                                .checked_mul(entry)?
-                                .checked_sub(&factor.checked_mul(above)?)?
-                        };
-                        let next = if skip_prev {
-                            product
-                        } else {
-                            divisor.exact_bareiss(&product)?
-                        };
-                        *entry = next;
-                        if next == I::ZERO {
-                            updated_word &= !bit_flag;
-                        } else {
-                            updated_word |= bit_flag;
-                        }
-                    }
-                    *word = updated_word;
+                    update.scale_line(line, line_bits)?;
+                } else {
+                    update.reduce_line((line, line_bits), &factor, &above)?;
                 }
             }
-            for (word_idx, &word) in piv_bits.iter().enumerate() {
-                let mut mask = word;
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let col = word_idx * 64 + bit;
-                    *pivot_row.get_mut(col)? = I::ZERO;
-                }
-            }
-            *previous = pivot;
+            above.clear()?;
+            *previous = update.pivot;
             *used.get_mut(column)? = true;
             pivots.push((step, column));
             *next_step = step + 1;
@@ -511,6 +392,152 @@ impl<I: integer::Integer> System<I> {
             Cells::Compact(cells) => cells.matrix().get(slot).map(|&entry| I::from_i128(entry)),
             Cells::Full { matrix, .. } => matrix.get(slot).copied(),
         }
+    }
+}
+
+// The pivot row's nonzeros at one step, spread over a line that is zero between steps.
+#[derive(Clone, Debug)]
+struct PivotRow<I> {
+    cells: Vec<I>,
+    bits: Vec<u64>,
+}
+
+impl<I: integer::Integer> PivotRow<I> {
+    fn load(&mut self, line: &[I]) -> Option<()> {
+        for col in set_bits(&self.bits) {
+            *self.cells.get_mut(col)? = *line.get(col)?;
+        }
+        Some(())
+    }
+
+    // The leftmost of the smallest nonzero coefficients whose column has no pivot yet.
+    fn pivot(&self, used: &[bool]) -> Option<usize> {
+        set_bits(&self.bits)
+            .filter(|&col| used.get(col) == Some(&false))
+            .filter_map(|col| self.cells.get(col).map(|value| (col, value)))
+            .filter(|(_, value)| **value != I::ZERO)
+            .min_by(|(_, a), (_, b)| a.cmp_magnitude(b))
+            .map(|(col, _)| col)
+    }
+
+    fn clear(&mut self) -> Option<()> {
+        for col in set_bits(&self.bits) {
+            *self.cells.get_mut(col)? = I::ZERO;
+        }
+        Some(())
+    }
+}
+
+// The positions of the set bits, in increasing order.
+fn set_bits(words: &[u64]) -> impl Iterator<Item = usize> {
+    words.iter().enumerate().flat_map(|(at, &word)| {
+        let nonzero = |mask: u64| (mask != 0).then_some(mask);
+        std::iter::successors(nonzero(word), move |mask| nonzero(mask & (mask - 1)))
+            .map(move |mask| at * 64 + mask.trailing_zeros() as usize)
+    })
+}
+
+// One step's update of the rows below, entry ← (pivot · entry − factor · above) / previous. Each
+// entry's method tells whether the entry is still nonzero.
+#[derive(Clone, Copy, Debug)]
+struct Update<I> {
+    pivot: I,
+    previous: I,
+    divisor: integer::Divisor<I>,
+    // The last pivot is one, so nothing is divided.
+    undivided: bool,
+    // The pivot is the last one, so an entry with nothing above it stays as it is.
+    same: bool,
+}
+
+impl<I: integer::Integer> Update<I> {
+    fn new(pivot: I, previous: I) -> Option<Update<I>> {
+        Some(Update {
+            pivot,
+            previous,
+            divisor: integer::Divisor::new(&previous)?,
+            undivided: previous == I::ONE,
+            same: (I::CORRECTION_ONLY || pivot == I::ONE) && pivot == previous,
+        })
+    }
+
+    #[inline]
+    fn store(&self, entry: &mut I, product: I) -> Option<bool> {
+        *entry = if self.undivided {
+            product
+        } else {
+            self.divisor.exact_bareiss(&product)?
+        };
+        Some(*entry != I::ZERO)
+    }
+
+    #[inline]
+    fn scale(&self, entry: &mut I) -> Option<bool> {
+        if *entry == I::ZERO {
+            return Some(false);
+        }
+        if I::CORRECTION_ONLY && *entry == self.previous {
+            *entry = self.pivot;
+            return Some(true);
+        }
+        self.store(entry, self.pivot.checked_mul(entry)?)
+    }
+
+    #[inline]
+    fn reduce(&self, entry: &mut I, factor: &I, above: &I) -> Option<bool> {
+        let product = if *entry == I::ZERO {
+            factor.checked_mul(above)?.checked_neg()?
+        } else {
+            self.pivot
+                .checked_mul(entry)?
+                .checked_sub(&factor.checked_mul(above)?)?
+        };
+        self.store(entry, product)
+    }
+
+    fn scale_line(&self, line: &mut [I], bits: &mut [u64]) -> Option<()> {
+        for (word_idx, word) in bits.iter_mut().enumerate() {
+            let mut mask = *word;
+            let mut updated = mask;
+            while mask != 0 {
+                let bit = mask.trailing_zeros();
+                mask &= mask - 1;
+                let nonzero = self.scale(line.get_mut(word_idx * 64 + bit as usize)?)?;
+                updated = (updated & !(1_u64 << bit)) | (u64::from(nonzero) << bit);
+            }
+            *word = updated;
+        }
+        Some(())
+    }
+
+    fn reduce_line(
+        &self,
+        (line, bits): (&mut [I], &mut [u64]),
+        factor: &I,
+        above: &PivotRow<I>,
+    ) -> Option<()> {
+        for (word_idx, (word, &above_word)) in bits.iter_mut().zip(&above.bits).enumerate() {
+            let mut mask = if self.same {
+                above_word
+            } else {
+                *word | above_word
+            };
+            let mut updated = *word;
+            while mask != 0 {
+                let bit = mask.trailing_zeros();
+                mask &= mask - 1;
+                let col = word_idx * 64 + bit as usize;
+                let entry = line.get_mut(col)?;
+                let nonzero = if above_word & (1_u64 << bit) != 0 {
+                    self.reduce(entry, factor, above.cells.get(col)?)?
+                } else {
+                    self.scale(entry)?
+                };
+                updated = (updated & !(1_u64 << bit)) | (u64::from(nonzero) << bit);
+            }
+            *word = updated;
+        }
+        Some(())
     }
 }
 

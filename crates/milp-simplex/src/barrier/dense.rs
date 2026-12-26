@@ -113,101 +113,75 @@ pub(super) fn subtract_block(
         .and_then(|diff| diff.checked_add(1))
         == Some(reach);
     if all_contiguous {
-        for &(values, _) in sources {
-            if values.len() != reach {
-                return Err(refused);
-            }
-        }
-        let col_base = first_all.checked_mul(height).ok_or(refused)?;
-        let cols_end = inside
-            .checked_mul(height)
-            .and_then(|span| col_base.checked_add(span))
-            .ok_or(refused)?;
-        let last_row = first_all.checked_add(reach).ok_or(refused)?;
-        if last_row > height {
-            return Err(refused);
-        }
-        let panel_entries = entries.get_mut(col_base..cols_end).ok_or(refused)?;
-        let (full_groups, tail_group) = sources.as_chunks::<WIDTH>();
-        let mut tiles = panel_entries.chunks_exact_mut(TILE * height);
-        let mut at_base = 0;
-        for tile in tiles.by_ref() {
-            subtract_tile_four(
-                tile,
-                height,
-                first_all,
-                last_row,
-                at_base,
-                full_groups,
-                tail_group,
-            )?;
-            at_base += TILE;
-        }
-        for (offset, column) in tiles.into_remainder().chunks_exact_mut(height).enumerate() {
-            let at = at_base + offset;
-            let row = first_all + at;
-            let Some(into) = column.get_mut(row..last_row) else {
-                return Err(refused);
-            };
-            for group in full_groups {
-                let &[
-                    (a, wa),
-                    (b, wb),
-                    (c, wc),
-                    (d, wd),
-                    (e, we),
-                    (f, wf),
-                    (g, wg),
-                    (h, wh),
-                ] = group;
-                let (Some(a), Some(b), Some(c), Some(d)) =
-                    (a.get(at..), b.get(at..), c.get(at..), d.get(at..))
-                else {
-                    return Err(refused);
-                };
-                let (Some(e), Some(f), Some(g), Some(h)) =
-                    (e.get(at..), f.get(at..), g.get(at..), h.get(at..))
-                else {
-                    return Err(refused);
-                };
-                let (Some(&a0), Some(&b0), Some(&c0), Some(&d0)) =
-                    (a.first(), b.first(), c.first(), d.first())
-                else {
-                    return Err(refused);
-                };
-                let (Some(&e0), Some(&f0), Some(&g0), Some(&h0)) =
-                    (e.first(), f.first(), g.first(), h.first())
-                else {
-                    return Err(refused);
-                };
-                pass_eight(
-                    into,
-                    (a, b, c, d),
-                    (e, f, g, h),
-                    [
-                        wa * a0,
-                        wb * b0,
-                        wc * c0,
-                        wd * d0,
-                        we * e0,
-                        wf * f0,
-                        wg * g0,
-                        wh * h0,
-                    ],
-                )?;
-            }
-            if !tail_group.is_empty() {
-                if tail_group.len() > WIDTH / 2 {
-                    let (left, right, weights) = slice_eight_at(tail_group, at)?;
-                    pass_eight(into, left, right, weights)?;
-                } else {
-                    let (cols, weights) = slice_four_at(tail_group, at)?;
-                    pass_four(into, cols, weights)?;
-                }
-            }
-        }
-        return Ok(());
+        subtract_contiguous(entries, height, (first_all, reach), inside, sources)
+    } else {
+        subtract_scattered(entries, height, target, inside, sources, product)
     }
+}
+
+fn subtract_contiguous(
+    entries: &mut [f64],
+    height: usize,
+    (first_row, reach): (usize, usize),
+    inside: usize,
+    sources: &[Weighted<'_>],
+) -> Result<(), session::InvariantError> {
+    let refused = session::InvariantError { at: SITE };
+    if sources.iter().any(|(values, _)| values.len() != reach) {
+        return Err(refused);
+    }
+    let col_base = first_row.checked_mul(height).ok_or(refused)?;
+    let cols_end = inside
+        .checked_mul(height)
+        .and_then(|span| col_base.checked_add(span))
+        .ok_or(refused)?;
+    let last_row = first_row.checked_add(reach).ok_or(refused)?;
+    if last_row > height {
+        return Err(refused);
+    }
+    let panel_entries = entries.get_mut(col_base..cols_end).ok_or(refused)?;
+    let (full_groups, tail_group) = sources.as_chunks::<WIDTH>();
+    let mut tiles = panel_entries.chunks_exact_mut(TILE * height);
+    let mut at_base = 0;
+    for tile in tiles.by_ref() {
+        subtract_tile_four(
+            tile,
+            height,
+            first_row,
+            last_row,
+            at_base,
+            full_groups,
+            tail_group,
+        )?;
+        at_base += TILE;
+    }
+    for (offset, column) in tiles.into_remainder().chunks_exact_mut(height).enumerate() {
+        let at = at_base + offset;
+        let into = column.get_mut(first_row + at..last_row).ok_or(refused)?;
+        for group in full_groups {
+            let (left, right, weights) = slice_eight_at(group, at)?;
+            pass_eight(into, left, right, weights)?;
+        }
+        if tail_group.len() > WIDTH / 2 {
+            let (left, right, weights) = slice_eight_at(tail_group, at)?;
+            pass_eight(into, left, right, weights)?;
+        } else if !tail_group.is_empty() {
+            let (cols, weights) = slice_four_at(tail_group, at)?;
+            pass_four(into, cols, weights)?;
+        }
+    }
+    Ok(())
+}
+
+fn subtract_scattered(
+    entries: &mut [f64],
+    height: usize,
+    target: &[u32],
+    inside: usize,
+    sources: &[Weighted<'_>],
+    product: &mut Vec<f64>,
+) -> Result<(), session::InvariantError> {
+    let refused = session::InvariantError { at: SITE };
     for at in 0..inside {
         let rest = target.get(at..).ok_or(refused)?;
         let first = *rest.first().ok_or(refused)? as usize;

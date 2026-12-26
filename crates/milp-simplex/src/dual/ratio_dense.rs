@@ -12,6 +12,14 @@ use crate::slot;
 use crate::sparse::{bitmap, scattered};
 use crate::state::{self, domain};
 use crate::{policy, session};
+// The side, box and reduced cost of each variable, and which are fixed.
+#[derive(Clone, Copy)]
+struct FusedLines<'a> {
+    sides: &'a [i8],
+    scaled: &'a [domain::Scaled],
+    reduced: &'a [f64],
+    fixed: (&'a bitmap::Bitmap, u32),
+}
 
 impl breakpoint::Breakpoints {
     // Fuses sub-tolerance tidying with the bounded Group-1 scan in a single pass over an
@@ -36,132 +44,83 @@ impl breakpoint::Breakpoints {
         if filter.threshold_mode == collect::ThresholdMode::Dynamic {
             breakpoint::Breakpoints::probe(row, state, (direction, limits), filter);
         }
-        let values = row.begin_dense_only_tidy();
         let missing = session::InvariantError {
             at: &"breakpoint::collect",
         };
-        let sides = state.partition().side_slice();
-        let scaled = state.domain().scaled_slice();
-        let reduced = state.price().reduced_slice();
+        let values = row.begin_dense_only_tidy();
         let n = values.len();
-        if sides.len() < n || scaled.len() < n || reduced.len() < n {
+        let lines = FusedLines {
+            sides: state.partition().side_slice(),
+            scaled: state.domain().scaled_slice(),
+            reduced: state.price().reduced_slice(),
+            fixed,
+        };
+        if lines.sides.len() < n || lines.scaled.len() < n || lines.reduced.len() < n {
             return Err(missing);
         }
-        if !fast_lower {
-            let count = self.try_scan_dense_fused_general(
-                values,
-                (sides, scaled, reduced),
-                (direction, limits),
-                (fixed, zero_bits),
-                filter,
-            )?;
-            row.finish_dense_only_tidy(count);
-            if count.saturating_mul(4) < n {
-                row.rebuild_listed_from_tidy_dense();
-            }
-            return Ok(true);
+        let split = if fast_lower {
+            (state.partition().structurals() as usize).min(n)
+        } else {
+            0
+        };
+        let count = if direction > 0.0 {
+            self.scan_fused::<true>(values, split, lines, limits, filter)?
+        } else {
+            self.scan_fused::<false>(values, split, lines, limits, filter)?
+        };
+        row.finish_dense_only_tidy(count);
+        if count.saturating_mul(4) < n {
+            row.rebuild_listed_from_tidy_dense();
         }
-        let structurals = (state.partition().structurals() as usize).min(n);
-        let (struct_vals, tail_vals) = values.split_at_mut(structurals);
-        let (alpha_chunks, alpha_rem) = struct_vals.as_chunks_mut::<8>();
-        let (side_chunks, side_rem) = sides.get(..structurals).ok_or(missing)?.as_chunks::<8>();
-        let (d_chunks, d_rem) = reduced.get(..structurals).ok_or(missing)?.as_chunks::<8>();
-        let (scaled_chunks, scaled_rem) =
-            scaled.get(..structurals).ok_or(missing)?.as_chunks::<8>();
+        Ok(true)
+    }
 
+    // The structurals before `split` rest at their lower bounds and none is fixed.
+    fn scan_fused<const DIR_POS: bool>(
+        &mut self,
+        values: &mut [f64],
+        split: usize,
+        lines: FusedLines<'_>,
+        limits: ratio::Limits,
+        filter: &mut collect::Filter,
+    ) -> Result<usize, session::InvariantError> {
+        let (lower, rest) = values.split_at_mut(split);
+        let count = self.scan_fused_lower::<DIR_POS>(lower, lines, limits, filter)?;
+        Ok(count + self.scan_fused_general::<DIR_POS>(split, rest, lines, limits, filter)?)
+    }
+
+    fn scan_fused_lower<const DIR_POS: bool>(
+        &mut self,
+        values: &mut [f64],
+        lines: FusedLines<'_>,
+        limits: ratio::Limits,
+        filter: &mut collect::Filter,
+    ) -> Result<usize, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"breakpoint::collect",
+        };
+        let zero_bits = policy::ZERO.to_bits();
+        let n = values.len();
+        let (alpha_chunks, alpha_rem) = values.as_chunks_mut::<8>();
+        let (side_chunks, side_rem) = lines.sides.get(..n).ok_or(missing)?.as_chunks::<8>();
+        let (d_chunks, d_rem) = lines.reduced.get(..n).ok_or(missing)?.as_chunks::<8>();
+        let (scaled_chunks, scaled_rem) = lines.scaled.get(..n).ok_or(missing)?.as_chunks::<8>();
         let mut count = 0_usize;
         let mut base = 0_u32;
-        if direction > 0.0 {
-            for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
-                .iter_mut()
-                .zip(side_chunks)
-                .zip(d_chunks)
-                .zip(scaled_chunks)
-            {
-                let (kept, dir_mask) =
-                    breakpoint::Breakpoints::tidy_and_dir_chunk8::<true>(alpha_chunk, zero_bits);
-                if kept != 0 {
-                    count += kept.count_ones() as usize;
-                    if dir_mask != 0 {
-                        self.scan_dense_lower_masked::<{ collect::SCAN_BOUNDED }, true>(
-                            base,
-                            dir_mask,
-                            (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
-                            limits,
-                            filter,
-                        )?;
-                    }
-                }
-                base = base.saturating_add(8);
-            }
-        } else {
-            for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
-                .iter_mut()
-                .zip(side_chunks)
-                .zip(d_chunks)
-                .zip(scaled_chunks)
-            {
-                let (kept, dir_mask) =
-                    breakpoint::Breakpoints::tidy_and_dir_chunk8::<false>(alpha_chunk, zero_bits);
-                if kept != 0 {
-                    count += kept.count_ones() as usize;
-                    if dir_mask != 0 {
-                        self.scan_dense_lower_masked::<{ collect::SCAN_BOUNDED }, false>(
-                            base,
-                            dir_mask,
-                            (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
-                            limits,
-                            filter,
-                        )?;
-                    }
-                }
-                base = base.saturating_add(8);
-            }
-        }
-        if !alpha_rem.is_empty() {
-            let kept = scattered::Scattered::<slot::Var>::tidy_subchunk_mask(alpha_rem, zero_bits);
-            if kept != 0 {
-                count += kept.count_ones() as usize;
-                self.scan_dense_lower_rem::<{ collect::SCAN_BOUNDED }>(
-                    base,
-                    direction > 0.0,
-                    (alpha_rem, side_rem, d_rem, scaled_rem),
-                    limits,
-                    filter,
-                )?;
-            }
-            base = base.saturating_add(u32::try_from(alpha_rem.len()).map_err(|_| missing)?);
-        }
-
-        let tail_sides = sides.get(structurals..n).ok_or(missing)?;
-        let tail_d = reduced.get(structurals..n).ok_or(missing)?;
-        let tail_scaled = scaled.get(structurals..n).ok_or(missing)?;
-        let (tail_chunks, tail_rem) = tail_vals.as_chunks_mut::<8>();
-        let (tail_side_chunks, tail_side_rem) = tail_sides.as_chunks::<8>();
-        let (tail_d_chunks, _) = tail_d.as_chunks::<8>();
-        let (tail_scaled_chunks, _) = tail_scaled.as_chunks::<8>();
-        let dir_pos = direction > 0.0;
-        for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in tail_chunks
+        for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
             .iter_mut()
-            .zip(tail_side_chunks)
-            .zip(tail_d_chunks)
-            .zip(tail_scaled_chunks)
+            .zip(side_chunks)
+            .zip(d_chunks)
+            .zip(scaled_chunks)
         {
-            let kept = scattered::Scattered::<slot::Var>::tidy_chunk8(alpha_chunk, zero_bits);
+            let (kept, dir_mask) =
+                breakpoint::Breakpoints::tidy_and_dir_chunk8::<DIR_POS>(alpha_chunk, zero_bits);
             if kept != 0 {
                 count += kept.count_ones() as usize;
-                if dir_pos {
-                    self.scan_dense_general_chunk::<{ collect::SCAN_BOUNDED }, true>(
+                if dir_mask != 0 {
+                    self.scan_dense_lower_masked::<{ collect::SCAN_BOUNDED }, DIR_POS>(
                         base,
-                        kept,
-                        (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
-                        limits,
-                        filter,
-                    )?;
-                } else {
-                    self.scan_dense_general_chunk::<{ collect::SCAN_BOUNDED }, false>(
-                        base,
-                        kept,
+                        dir_mask,
                         (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
                         limits,
                         filter,
@@ -170,109 +129,78 @@ impl breakpoint::Breakpoints {
             }
             base = base.saturating_add(8);
         }
-        if !tail_rem.is_empty() {
-            let kept = scattered::Scattered::<slot::Var>::tidy_subchunk_mask(tail_rem, zero_bits);
+        if !alpha_rem.is_empty() {
+            let kept = scattered::Scattered::<slot::Var>::tidy_subchunk_mask(alpha_rem, zero_bits);
             if kept != 0 {
                 count += kept.count_ones() as usize;
-                for (offset, (&alpha, &side)) in (0_u32..).zip(tail_rem.iter().zip(tail_side_rem)) {
-                    if alpha == 0.0 || side == 0 {
-                        continue;
-                    }
-                    self.push_entry::<{ collect::SCAN_BOUNDED }>(
-                        (slot::Var::from_slot(base.saturating_add(offset)), alpha),
-                        side,
-                        (direction, limits),
-                        (scaled, reduced, fixed),
-                        filter,
-                    )?;
-                }
+                self.scan_dense_lower_rem::<{ collect::SCAN_BOUNDED }>(
+                    base,
+                    DIR_POS,
+                    (alpha_rem, side_rem, d_rem, scaled_rem),
+                    limits,
+                    filter,
+                )?;
             }
         }
-        row.finish_dense_only_tidy(count);
-        if count.saturating_mul(4) < n {
-            row.rebuild_listed_from_tidy_dense();
-        }
-        Ok(true)
+        Ok(count)
     }
 
-    fn try_scan_dense_fused_general(
+    // `values` starts at the variable `start`.
+    fn scan_fused_general<const DIR_POS: bool>(
         &mut self,
+        start: usize,
         values: &mut [f64],
-        (sides, scaled, reduced): (&[i8], &[domain::Scaled], &[f64]),
-        (direction, limits): (f64, ratio::Limits),
-        (fixed, zero_bits): ((&bitmap::Bitmap, u32), u64),
+        lines: FusedLines<'_>,
+        limits: ratio::Limits,
         filter: &mut collect::Filter,
     ) -> Result<usize, session::InvariantError> {
         let missing = session::InvariantError {
             at: &"breakpoint::collect",
         };
-        let n = values.len();
+        let FusedLines {
+            sides,
+            scaled,
+            reduced,
+            fixed,
+        } = lines;
+        let zero_bits = policy::ZERO.to_bits();
+        let span = start..start.checked_add(values.len()).ok_or(missing)?;
         let (alpha_chunks, alpha_rem) = values.as_chunks_mut::<8>();
-        let (side_chunks, side_rem) = sides.get(..n).ok_or(missing)?.as_chunks::<8>();
-        let (d_chunks, _) = reduced.get(..n).ok_or(missing)?.as_chunks::<8>();
-        let (scaled_chunks, _) = scaled.get(..n).ok_or(missing)?.as_chunks::<8>();
+        let (side_chunks, side_rem) = sides.get(span.clone()).ok_or(missing)?.as_chunks::<8>();
+        let (d_chunks, _) = reduced.get(span.clone()).ok_or(missing)?.as_chunks::<8>();
+        let (scaled_chunks, _) = scaled.get(span).ok_or(missing)?.as_chunks::<8>();
         let fixed_words = fixed.0.words_slice();
         let has_fixed = fixed.1 != 0;
-        let dir_pos = direction > 0.0;
+        let direction = if DIR_POS { 1.0 } else { -1.0 };
         let mut count = 0_usize;
-        let mut base = 0_u32;
+        let mut base = u32::try_from(start).map_err(|_| missing)?;
 
-        if dir_pos {
-            for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
-                .iter_mut()
-                .zip(side_chunks)
-                .zip(d_chunks)
-                .zip(scaled_chunks)
-            {
-                let kept = scattered::Scattered::<slot::Var>::tidy_chunk8(alpha_chunk, zero_bits);
-                if kept != 0 {
-                    count += kept.count_ones() as usize;
-                    let unfixed = if !has_fixed {
-                        0xff_u8
-                    } else {
-                        unfixed_mask(fixed_words, base)
-                    };
-                    let active = kept & unfixed;
-                    if active != 0 {
-                        self.scan_dense_general_chunk::<{ collect::SCAN_BOUNDED }, true>(
-                            base,
-                            active,
-                            (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
-                            limits,
-                            filter,
-                        )?;
-                    }
+        for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
+            .iter_mut()
+            .zip(side_chunks)
+            .zip(d_chunks)
+            .zip(scaled_chunks)
+        {
+            let kept = scattered::Scattered::<slot::Var>::tidy_chunk8(alpha_chunk, zero_bits);
+            if kept != 0 {
+                count += kept.count_ones() as usize;
+                let unfixed = if !has_fixed {
+                    0xff_u8
+                } else {
+                    unfixed_mask(fixed_words, base)
+                };
+                let active = kept & unfixed;
+                if active != 0 {
+                    self.scan_dense_general_chunk::<{ collect::SCAN_BOUNDED }, DIR_POS>(
+                        base,
+                        active,
+                        (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
+                        limits,
+                        filter,
+                    )?;
                 }
-                base = base.saturating_add(8);
             }
-        } else {
-            for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
-                .iter_mut()
-                .zip(side_chunks)
-                .zip(d_chunks)
-                .zip(scaled_chunks)
-            {
-                let kept = scattered::Scattered::<slot::Var>::tidy_chunk8(alpha_chunk, zero_bits);
-                if kept != 0 {
-                    count += kept.count_ones() as usize;
-                    let unfixed = if !has_fixed {
-                        0xff_u8
-                    } else {
-                        unfixed_mask(fixed_words, base)
-                    };
-                    let active = kept & unfixed;
-                    if active != 0 {
-                        self.scan_dense_general_chunk::<{ collect::SCAN_BOUNDED }, false>(
-                            base,
-                            active,
-                            (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
-                            limits,
-                            filter,
-                        )?;
-                    }
-                }
-                base = base.saturating_add(8);
-            }
+            base = base.saturating_add(8);
         }
         if !alpha_rem.is_empty() {
             let kept = scattered::Scattered::<slot::Var>::tidy_subchunk_mask(alpha_rem, zero_bits);

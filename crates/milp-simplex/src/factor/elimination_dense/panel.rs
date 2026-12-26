@@ -1,5 +1,7 @@
 //! Blocked panel updates and tiled trailing Schur complement for [`super::DenseBump`].
 
+use std::ops::Range;
+
 use crate::session;
 
 type LTileGroup<'a> = [&'a [f64; super::PANEL_TILE]; 4];
@@ -232,7 +234,6 @@ impl super::DenseBump {
         let l_panel = l_all.get(jb * k..pb * k).ok_or(missing)?;
         let done_tail = self.col_done.get(pb..k).ok_or(missing)?;
         let panel_w = pb - jb;
-        let full_groups = panel_w / 4;
         let mut escalated = false;
 
         for rb in (pb..k).step_by(super::PANEL_TILE) {
@@ -270,68 +271,11 @@ impl super::DenseBump {
                 let (u_head, dst_tail) = col.split_at_mut(pb);
                 let dst_tile = dst_tail.get_mut(rb - pb..r_end - pb).ok_or(missing)?;
                 let u_col = u_head.get(jb..pb).ok_or(missing)?;
-                let mut u_chunks = u_col.chunks_exact(4);
-                let mut l_cols = l_panel.chunks_exact(k);
-                for _ in 0..full_groups {
-                    let Some(&[u0, u1, u2, u3]) = u_chunks.next() else {
-                        return Err(missing);
-                    };
-                    let l0 = l_cols
-                        .next()
-                        .and_then(|c| c.get(rb..r_end))
-                        .ok_or(missing)?;
-                    let l1 = l_cols
-                        .next()
-                        .and_then(|c| c.get(rb..r_end))
-                        .ok_or(missing)?;
-                    let l2 = l_cols
-                        .next()
-                        .and_then(|c| c.get(rb..r_end))
-                        .ok_or(missing)?;
-                    let l3 = l_cols
-                        .next()
-                        .and_then(|c| c.get(rb..r_end))
-                        .ok_or(missing)?;
-                    if u0 == 0.0 && u1 == 0.0 && u2 == 0.0 && u3 == 0.0 {
-                        continue;
-                    }
-                    for (dst, (((&a0, &a1), &a2), &a3)) in dst_tile
-                        .iter_mut()
-                        .zip(l0.iter().zip(l1.iter()).zip(l2.iter()).zip(l3.iter()))
-                    {
-                        let mut next = *dst - a0 * u0;
-                        next -= a1 * u1;
-                        next -= a2 * u2;
-                        next -= a3 * u3;
-                        *dst = next;
-                    }
-                    let mut non_finite = false;
-                    for &val in dst_tile.iter() {
-                        non_finite |= !val.is_finite();
-                        escalated |= val.abs() > growth_cap;
-                    }
-                    if non_finite {
-                        return Ok(false);
-                    }
-                }
-                for &u_val in u_chunks.remainder() {
-                    let l_col = l_cols
-                        .next()
-                        .and_then(|c| c.get(rb..r_end))
-                        .ok_or(missing)?;
-                    if u_val != 0.0 {
-                        for (dst, &l_val) in dst_tile.iter_mut().zip(l_col) {
-                            *dst -= l_val * u_val;
-                        }
-                        let mut non_finite = false;
-                        for &val in dst_tile.iter() {
-                            non_finite |= !val.is_finite();
-                            escalated |= val.abs() > growth_cap;
-                        }
-                        if non_finite {
-                            return Ok(false);
-                        }
-                    }
+                let l_tile = (l_panel, k, rb..r_end);
+                if !apply_partial_tile_col(dst_tile, u_col, l_tile, growth_cap, &mut escalated)
+                    .ok_or(missing)?
+                {
+                    return Ok(false);
                 }
             }
         }
@@ -344,6 +288,64 @@ impl super::DenseBump {
         }
         Ok(true)
     }
+}
+
+// Subtracts `L[rb..r_end, jb..pb] * u_col` from one column of a tile short of full size, four
+// columns of L at a time. False when an entry is no longer finite.
+#[inline]
+fn apply_partial_tile_col(
+    dst_tile: &mut [f64],
+    u_col: &[f64],
+    (l_panel, k, rows): (&[f64], usize, Range<usize>),
+    growth_cap: f64,
+    escalated: &mut bool,
+) -> Option<bool> {
+    let mut l_cols = l_panel.chunks_exact(k).map(|col| col.get(rows.clone()));
+    let (u_groups, u_rest) = u_col.as_chunks::<4>();
+    for &[u0, u1, u2, u3] in u_groups {
+        let l0 = l_cols.next()??;
+        let l1 = l_cols.next()??;
+        let l2 = l_cols.next()??;
+        let l3 = l_cols.next()??;
+        if u0 == 0.0 && u1 == 0.0 && u2 == 0.0 && u3 == 0.0 {
+            continue;
+        }
+        for (dst, (((&a0, &a1), &a2), &a3)) in
+            dst_tile.iter_mut().zip(l0.iter().zip(l1).zip(l2).zip(l3))
+        {
+            let mut next = *dst - a0 * u0;
+            next -= a1 * u1;
+            next -= a2 * u2;
+            next -= a3 * u3;
+            *dst = next;
+        }
+        if !stays_finite(dst_tile, growth_cap, escalated) {
+            return Some(false);
+        }
+    }
+    for &u_val in u_rest {
+        let l_col = l_cols.next()??;
+        if u_val != 0.0 {
+            for (dst, &l_val) in dst_tile.iter_mut().zip(l_col) {
+                *dst -= l_val * u_val;
+            }
+            if !stays_finite(dst_tile, growth_cap, escalated) {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
+// Whether every entry is finite, noting growth past the cap.
+#[inline]
+fn stays_finite(tile: &[f64], growth_cap: f64, escalated: &mut bool) -> bool {
+    let mut non_finite = false;
+    for &val in tile {
+        non_finite |= !val.is_finite();
+        *escalated |= val.abs() > growth_cap;
+    }
+    !non_finite
 }
 
 #[inline]

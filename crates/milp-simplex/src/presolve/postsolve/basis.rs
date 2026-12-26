@@ -36,196 +36,15 @@ impl super::PostsolveStack {
             });
         }
 
-        let mut col_statuses = vec![snapshot::Status::Lower; self.orig_columns as usize];
-        let mut row_statuses = vec![snapshot::Status::Basic; self.orig_rows as usize];
-        let mut primals = reduced_primals.map(|_| vec![0.0_f64; self.orig_columns as usize]);
-
-        for (orig_slot, mapped) in self.col_map.iter().enumerate() {
-            if let Some(red_col) = mapped {
-                let status = reduced
-                    .status(*red_col)
-                    .ok_or(super::PostsolveError::InvalidIndex)?;
-                *col_statuses
-                    .get_mut(orig_slot)
-                    .ok_or(super::PostsolveError::InvalidIndex)? = status;
-                if let (Some(rp), Some(p)) = (reduced_primals, primals.as_mut()) {
-                    let red_slot = usize::try_from(red_col.get())
-                        .map_err(|_| super::PostsolveError::InvalidIndex)?;
-                    let val = *rp
-                        .get(red_slot)
-                        .ok_or(super::PostsolveError::InvalidIndex)?;
-                    *p.get_mut(orig_slot)
-                        .ok_or(super::PostsolveError::InvalidIndex)? = val;
-                }
-            }
-        }
-        for (orig_r_slot, mapped) in self.row_map.iter().enumerate() {
-            if let Some(red_row) = mapped {
-                let status = reduced
-                    .row_status(*red_row)
-                    .ok_or(super::PostsolveError::InvalidIndex)?;
-                *row_statuses
-                    .get_mut(orig_r_slot)
-                    .ok_or(super::PostsolveError::InvalidIndex)? = status;
-            }
-        }
-
+        let mut restored = Restored::mapped(self, reduced, reduced_primals)?;
         for step in self.steps.iter().rev() {
-            match step {
-                super::Reduction::FixedVar { col, value }
-                | super::Reduction::ParallelFixed { col, value, .. } => {
-                    let col_slot = usize::try_from(col.get())
-                        .map_err(|_| super::PostsolveError::InvalidIndex)?;
-                    let var = slot::Var::from_slot(col.get());
-                    let (orig_lo, orig_hi) = orig_model
-                        .boxes()
-                        .get(var)
-                        .map_or((0, 0), |b| (b.lower(), b.upper()));
-                    let steering = orig_model
-                        .column_steering()
-                        .get(var)
-                        .copied()
-                        .unwrap_or(column::Steering::NONE);
-                    let status = if !steering.lower.is_steering() && *value == orig_lo {
-                        snapshot::Status::Lower
-                    } else if !steering.upper.is_steering()
-                        && (*value == orig_hi || steering.lower.is_steering())
-                    {
-                        snapshot::Status::Upper
-                    } else {
-                        snapshot::Status::Lower
-                    };
-                    *col_statuses
-                        .get_mut(col_slot)
-                        .ok_or(super::PostsolveError::InvalidIndex)? = status;
-                    if let Some(p) = primals.as_mut() {
-                        *p.get_mut(col_slot)
-                            .ok_or(super::PostsolveError::InvalidIndex)? = *value as f64;
-                    }
-                }
-                super::Reduction::SubstitutedCol {
-                    col,
-                    row,
-                    row_side,
-                    coeff,
-                    rhs,
-                    terms,
-                } => {
-                    restore_substituted_basis_col(
-                        SubstitutedColSpec {
-                            col: *col,
-                            row: *row,
-                            row_side: *row_side,
-                            divisor: coeff.as_i64(),
-                            rhs: *rhs,
-                            terms,
-                        },
-                        &mut col_statuses,
-                        &mut row_statuses,
-                        primals.as_deref_mut(),
-                    )?;
-                }
-                super::Reduction::SubstitutedScaledCol {
-                    col,
-                    row,
-                    row_side,
-                    coeff,
-                    rhs,
-                    terms,
-                } => {
-                    restore_substituted_basis_col(
-                        SubstitutedColSpec {
-                            col: *col,
-                            row: *row,
-                            row_side: *row_side,
-                            divisor: *coeff,
-                            rhs: *rhs,
-                            terms,
-                        },
-                        &mut col_statuses,
-                        &mut row_statuses,
-                        primals.as_deref_mut(),
-                    )?;
-                }
-                super::Reduction::ParallelMerged {
-                    col,
-                    partner,
-                    partner_bounds,
-                    col_bounds,
-                } => {
-                    restore_parallel_basis_pair(
-                        *col,
-                        *partner,
-                        *partner_bounds,
-                        *col_bounds,
-                        1.0,
-                        &mut col_statuses,
-                        primals.as_deref_mut(),
-                    )?;
-                }
-                super::Reduction::ParallelScaledMerged {
-                    col,
-                    partner,
-                    partner_bounds,
-                    col_bounds,
-                    scale,
-                } => {
-                    restore_parallel_basis_pair(
-                        *col,
-                        *partner,
-                        *partner_bounds,
-                        *col_bounds,
-                        scale.get() as f64,
-                        &mut col_statuses,
-                        primals.as_deref_mut(),
-                    )?;
-                }
-                super::Reduction::ParallelRowMerged {
-                    keeper,
-                    absorbed,
-                    same_sign,
-                    keeper_owns_lower,
-                    keeper_owns_upper,
-                } => {
-                    let keeper_slot = usize::try_from(keeper.get())
-                        .map_err(|_| super::PostsolveError::InvalidIndex)?;
-                    let absorbed_slot = usize::try_from(absorbed.get())
-                        .map_err(|_| super::PostsolveError::InvalidIndex)?;
-                    let keeper_status = *row_statuses
-                        .get(keeper_slot)
-                        .ok_or(super::PostsolveError::InvalidIndex)?;
-                    match keeper_status {
-                        snapshot::Status::Lower if !*keeper_owns_lower => {
-                            *row_statuses
-                                .get_mut(keeper_slot)
-                                .ok_or(super::PostsolveError::InvalidIndex)? =
-                                snapshot::Status::Basic;
-                            *row_statuses
-                                .get_mut(absorbed_slot)
-                                .ok_or(super::PostsolveError::InvalidIndex)? = if *same_sign {
-                                snapshot::Status::Lower
-                            } else {
-                                snapshot::Status::Upper
-                            };
-                        }
-                        snapshot::Status::Upper if !*keeper_owns_upper => {
-                            *row_statuses
-                                .get_mut(keeper_slot)
-                                .ok_or(super::PostsolveError::InvalidIndex)? =
-                                snapshot::Status::Basic;
-                            *row_statuses
-                                .get_mut(absorbed_slot)
-                                .ok_or(super::PostsolveError::InvalidIndex)? = if *same_sign {
-                                snapshot::Status::Upper
-                            } else {
-                                snapshot::Status::Lower
-                            };
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            restored.undo(step, orig_model)?;
         }
+        let Restored {
+            col_statuses,
+            row_statuses,
+            ..
+        } = restored;
 
         let adapted = build_adapted_weights(self, reduced, &col_statuses, &row_statuses)?;
         let mut all = Vec::with_capacity(col_statuses.len().saturating_add(row_statuses.len()));
@@ -243,6 +62,197 @@ impl super::PostsolveStack {
             None => snapshot::Snapshot::from_statuses(orig_model, &all)
                 .map_err(|_| super::PostsolveError::InvalidIndex),
         }
+    }
+}
+
+/// The original model's basis, and iterate where one is carried, while the steps are undone.
+struct Restored {
+    col_statuses: Vec<snapshot::Status>,
+    row_statuses: Vec<snapshot::Status>,
+    primals: Option<Vec<f64>>,
+}
+
+impl Restored {
+    /// What the reduced model says of the columns and rows it kept.
+    fn mapped(
+        stack: &super::PostsolveStack,
+        reduced: &snapshot::Snapshot,
+        reduced_primals: Option<&[f64]>,
+    ) -> Result<Restored, super::PostsolveError> {
+        let invalid = super::PostsolveError::InvalidIndex;
+        let columns = stack.orig_columns as usize;
+        let mut col_statuses = vec![snapshot::Status::Lower; columns];
+        let mut row_statuses = vec![snapshot::Status::Basic; stack.orig_rows as usize];
+        let mut primals = reduced_primals.map(|_| vec![0.0_f64; columns]);
+        for (orig_slot, mapped) in stack.col_map.iter().enumerate() {
+            let Some(red_col) = mapped else {
+                continue;
+            };
+            *col_statuses.get_mut(orig_slot).ok_or(invalid)? =
+                reduced.status(*red_col).ok_or(invalid)?;
+            if let (Some(rp), Some(p)) = (reduced_primals, primals.as_mut()) {
+                *p.get_mut(orig_slot).ok_or(invalid)? = super::read_slot(rp, red_col.get())?;
+            }
+        }
+        for (orig_slot, mapped) in stack.row_map.iter().enumerate() {
+            if let Some(red_row) = mapped {
+                *row_statuses.get_mut(orig_slot).ok_or(invalid)? =
+                    reduced.row_status(*red_row).ok_or(invalid)?;
+            }
+        }
+        Ok(Restored {
+            col_statuses,
+            row_statuses,
+            primals,
+        })
+    }
+
+    fn undo(
+        &mut self,
+        step: &super::Reduction,
+        orig_model: &model::Model,
+    ) -> Result<(), super::PostsolveError> {
+        match step {
+            super::Reduction::FixedVar { col, value }
+            | super::Reduction::ParallelFixed { col, value, .. } => {
+                let status = fixed_status(orig_model, *col, *value);
+                super::write_slot(&mut self.col_statuses, col.get(), status)?;
+                if let Some(primals) = self.primals.as_mut() {
+                    super::write_slot(primals, col.get(), *value as f64)?;
+                }
+                Ok(())
+            }
+            super::Reduction::SubstitutedCol {
+                col,
+                row,
+                row_side,
+                coeff,
+                rhs,
+                terms,
+            } => self.restore_substituted(SubstitutedColSpec {
+                col: *col,
+                row: *row,
+                row_side: *row_side,
+                divisor: coeff.as_i64(),
+                rhs: *rhs,
+                terms,
+            }),
+            super::Reduction::SubstitutedScaledCol {
+                col,
+                row,
+                row_side,
+                coeff,
+                rhs,
+                terms,
+            } => self.restore_substituted(SubstitutedColSpec {
+                col: *col,
+                row: *row,
+                row_side: *row_side,
+                divisor: *coeff,
+                rhs: *rhs,
+                terms,
+            }),
+            super::Reduction::ParallelMerged {
+                col,
+                partner,
+                partner_bounds,
+                col_bounds,
+            } => restore_parallel_basis_pair(
+                *col,
+                *partner,
+                *partner_bounds,
+                *col_bounds,
+                1.0,
+                &mut self.col_statuses,
+                self.primals.as_deref_mut(),
+            ),
+            super::Reduction::ParallelScaledMerged {
+                col,
+                partner,
+                partner_bounds,
+                col_bounds,
+                scale,
+            } => restore_parallel_basis_pair(
+                *col,
+                *partner,
+                *partner_bounds,
+                *col_bounds,
+                scale.get() as f64,
+                &mut self.col_statuses,
+                self.primals.as_deref_mut(),
+            ),
+            super::Reduction::ParallelRowMerged {
+                keeper,
+                absorbed,
+                same_sign,
+                keeper_owns_lower,
+                keeper_owns_upper,
+            } => self.restore_merged_row(
+                (*keeper, *absorbed),
+                *same_sign,
+                (*keeper_owns_lower, *keeper_owns_upper),
+            ),
+        }
+    }
+
+    fn restore_substituted(
+        &mut self,
+        spec: SubstitutedColSpec<'_>,
+    ) -> Result<(), super::PostsolveError> {
+        restore_substituted_basis_col(
+            spec,
+            &mut self.col_statuses,
+            &mut self.row_statuses,
+            self.primals.as_deref_mut(),
+        )
+    }
+
+    /// Hands a side the kept row took from the absorbed one back to it, where the row rests there.
+    fn restore_merged_row(
+        &mut self,
+        (keeper, absorbed): (row::Id, row::Id),
+        same_sign: bool,
+        (owns_lower, owns_upper): (bool, bool),
+    ) -> Result<(), super::PostsolveError> {
+        let (same, opposite) = match super::read_slot(&self.row_statuses, keeper.get())? {
+            snapshot::Status::Lower if !owns_lower => {
+                (snapshot::Status::Lower, snapshot::Status::Upper)
+            }
+            snapshot::Status::Upper if !owns_upper => {
+                (snapshot::Status::Upper, snapshot::Status::Lower)
+            }
+            _ => return Ok(()),
+        };
+        let status = if same_sign { same } else { opposite };
+        super::write_slot(
+            &mut self.row_statuses,
+            keeper.get(),
+            snapshot::Status::Basic,
+        )?;
+        super::write_slot(&mut self.row_statuses, absorbed.get(), status)
+    }
+}
+
+/// The side of its original box a column fixed at `value` rests at.
+fn fixed_status(orig_model: &model::Model, col: column::Id, value: i64) -> snapshot::Status {
+    let var = slot::Var::from_slot(col.get());
+    let (orig_lo, orig_hi) = orig_model
+        .boxes()
+        .get(var)
+        .map_or((0, 0), |b| (b.lower(), b.upper()));
+    let steering = orig_model
+        .column_steering()
+        .get(var)
+        .copied()
+        .unwrap_or(column::Steering::NONE);
+    let at_lower = !steering.lower.is_steering() && value == orig_lo;
+    if !at_lower
+        && !steering.upper.is_steering()
+        && (value == orig_hi || steering.lower.is_steering())
+    {
+        snapshot::Status::Upper
+    } else {
+        snapshot::Status::Lower
     }
 }
 

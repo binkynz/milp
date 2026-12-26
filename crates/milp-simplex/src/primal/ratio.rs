@@ -180,6 +180,15 @@ pub(crate) enum StepOutcome {
     RefactorNeeded,
 }
 
+impl StepOutcome {
+    pub(crate) fn flip(step: f64) -> StepOutcome {
+        StepOutcome::FlipEntering {
+            step,
+            class: StepClass::of(step),
+        }
+    }
+}
+
 /// Phase II Harris two-pass + EXPAND + entering-bound flip ratio test (and strict Bland fallback).
 ///
 /// Tracks `Owned` blockers separately from `Steering` stand-in endpoints so true unboundedness

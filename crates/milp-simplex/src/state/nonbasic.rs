@@ -85,6 +85,60 @@ struct ColumnMap {
     entries: Vec<u32>,
 }
 
+impl ColumnMap {
+    // The pool entries of each structural, whose variables `vars` lists.
+    fn of(vars: &[slot::Var], structurals: u32) -> ColumnMap {
+        let mut start = vec![0_u32; structurals as usize + 1];
+        for var in vars {
+            if let Some(count) = start.get_mut(var.slot() + 1) {
+                *count += 1;
+            }
+        }
+        let mut running = 0_u32;
+        for slot in &mut start {
+            running += *slot;
+            *slot = running;
+        }
+        let mut cursor = start.clone();
+        let mut entries = vec![0_u32; vars.len()];
+        for (entry, var) in (0_u32..).zip(vars) {
+            let Some(next) = cursor.get_mut(var.slot()) else {
+                continue;
+            };
+            if let Some(stored) = entries.get_mut(*next as usize) {
+                *stored = entry;
+                *next += 1;
+            }
+        }
+        ColumnMap { start, entries }
+    }
+}
+
+// Each row's block of the pool, with one past the last, and the entries they hold in all.
+fn kept_blocks(by_row: &sparse::Lines<slot::Var, f64>, kept: &[RowKept]) -> (Vec<RowBlock>, u32) {
+    let mut total = 0_u32;
+    let mut rows = Vec::with_capacity(kept.len().saturating_add(1));
+    for (row, &row_kept) in (0_u32..).zip(kept) {
+        let length = if row_kept == RowKept::Kept {
+            u32::try_from(by_row.length(row).unwrap_or(0)).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        rows.push(RowBlock {
+            kept: row_kept,
+            start: total,
+            held: length,
+        });
+        total = total.saturating_add(length);
+    }
+    rows.push(RowBlock {
+        kept: RowKept::Skipped,
+        start: total,
+        held: 0,
+    });
+    (rows, total)
+}
+
 impl Nonbasic {
     const ABSENT: u32 = u32::MAX;
 
@@ -122,27 +176,7 @@ impl Nonbasic {
                 upkeep: 0,
             };
         }
-        let mut total = 0_u32;
-        let mut rows = Vec::with_capacity(kept.len().saturating_add(1));
-        for (row, &row_kept) in (0..row_count).zip(&kept) {
-            let length = if row_kept == RowKept::Kept {
-                u32::try_from(by_row.length(row).unwrap_or(0)).unwrap_or(u32::MAX)
-            } else {
-                0
-            };
-            rows.push(RowBlock {
-                kept: row_kept,
-                start: total,
-                held: length,
-            });
-            total = total.saturating_add(length);
-        }
-        rows.push(RowBlock {
-            kept: RowKept::Skipped,
-            start: total,
-            held: 0,
-        });
-
+        let (rows, total) = kept_blocks(by_row, &kept);
         let mut pool_var = Vec::with_capacity(total as usize);
         let mut pool_value = Vec::with_capacity(total as usize);
         let mut pool_holds = Vec::with_capacity(total as usize);
@@ -164,29 +198,7 @@ impl Nonbasic {
             }
         }
 
-        let mut column_start = vec![0_u32; structurals as usize + 1];
-        for var in &pool_var {
-            if let Some(count) = column_start.get_mut(var.slot() + 1) {
-                *count += 1;
-            }
-        }
-        let mut running = 0_u32;
-        for slot in &mut column_start {
-            running += *slot;
-            *slot = running;
-        }
-        let mut cursor = column_start.clone();
-        let mut column_entries = vec![0_u32; pool_var.len()];
-        for (entry, var) in (0_u32..).zip(&pool_var) {
-            let Some(next) = cursor.get_mut(var.slot()) else {
-                continue;
-            };
-            if let Some(stored) = column_entries.get_mut(*next as usize) {
-                *stored = entry;
-                *next += 1;
-            }
-        }
-
+        let columns = ColumnMap::of(&pool_var, structurals);
         Nonbasic {
             mode: ActivityMode::Active,
             rows,
@@ -196,10 +208,7 @@ impl Nonbasic {
                 holds: pool_holds,
             },
             entries,
-            columns: Arc::new(ColumnMap {
-                start: column_start,
-                entries: column_entries,
-            }),
+            columns: Arc::new(columns),
             sides: vec![1; structurals as usize],
             short,
             upkeep: 0,

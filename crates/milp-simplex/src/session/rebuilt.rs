@@ -87,33 +87,9 @@ impl Rebuilt {
             scale::Scaling::of(problem.model(), old.spec.settings.scaling)
         };
         let renumbering = row::Renumbering::new(&kept);
-        // Nothing to drop: the compacted model has the old rows in their order, and so the old
-        // scaling, which the comparison makes sure of. The iterate, the factor with its updates,
-        // its schedule and densities, the weights, the trust, the recorded moves, the last
-        // solve's ending and a budget stop's continuation all fit it as they are, so the next
-        // solve takes the pivots the old engine's would, a continued one included.
         if weights == snapshot::Weights::Keep && all_kept && scaling == old.body.scaling {
-            let body = body::Body {
-                scaling,
-                state: old.body.state.clone(),
-                basis: old.body.basis.clone(),
-                engines: engine::EngineBank::from_parts(
-                    old.body.engines.clone_dual(),
-                    old.body.engines.clone_primal(),
-                ),
-                accepted: old.body.accepted.clone(),
-                fault: None,
-            };
-            let mut engine = session::Session::assembled(
-                problem,
-                body.ready(),
-                (old.spec.settings, old.last_engine),
-            );
-            engine.history.continuation = old.lanes.continuation(old.history.continuation);
-            engine.history.optimum = old.history.optimum;
-            engine.lanes.set_landed(old.lanes.landed());
             return Ok(Rebuilt {
-                engine,
+                engine: Rebuilt::whole(old, problem, scaling),
                 renumbering,
                 start: Start::Whole,
             });
@@ -143,54 +119,7 @@ impl Rebuilt {
             },
         };
         if let Some(repair) = repair {
-            let statuses = state
-                .partition()
-                .statuses()
-                .filter(|&(var, _)| !dropped(var))
-                .map(|(var, status)| repair.removed(var).unwrap_or(status));
-            let packed = snapshot::Packed::new(statuses.map(snapshot::Status::from));
-            let model = fresh.spec.problem.model();
-            let partition = partition::Partition::restored(
-                &packed,
-                model.columns().saturating_add(model.rows()),
-                model.rows(),
-            )?;
-            let carried = match weights {
-                snapshot::Weights::Keep => {
-                    if fresh.body.scaling.same_for_kept(&old.body.scaling, &kept) {
-                        Rebuilt::carried(old, &dropped, &repair)
-                    } else {
-                        None
-                    }
-                }
-                snapshot::Weights::Drop => None,
-            };
-            if let Some(ref c) = carried
-                && c.weights().len() != model.rows() as usize
-            {
-                return Err(session::InvariantError {
-                    at: &"rebuilt::weights_len",
-                }
-                .into());
-            }
-            // The factor's schedule and densities and what the old engine owed go on; the factor
-            // itself is new, since it cannot drop rows.
-            if weights == snapshot::Weights::Keep {
-                fresh.body.basis.carry(&old.body.basis);
-                let body = &mut *fresh.body;
-                body.engines
-                    .carry_from(&old.body.engines, &body.scaling, fresh.spec.settings);
-            }
-            let body = &mut *fresh.body;
-            body.state.placement().restore(partition)?;
-            body.engines.dual_mut().load(
-                &mut body.basis,
-                &mut body.state,
-                &body.scaling,
-                &mut fresh.stats.counters,
-                carried.as_ref(),
-            )?;
-            fresh.tally();
+            Rebuilt::load(&mut fresh, old, (&kept, &dropped), &repair, weights)?;
         }
 
         Ok(Rebuilt {
@@ -198,6 +127,95 @@ impl Rebuilt {
             renumbering,
             start,
         })
+    }
+
+    // Nothing to drop: the compacted model has the old rows in their order, and so the old
+    // scaling, which the comparison makes sure of. The iterate, the factor with its updates,
+    // its schedule and densities, the weights, the trust, the recorded moves, the last
+    // solve's ending and a budget stop's continuation all fit it as they are, so the next
+    // solve takes the pivots the old engine's would, a continued one included.
+    fn whole(
+        old: &session::Session,
+        problem: session::Problem,
+        scaling: scale::Scaling,
+    ) -> session::Session {
+        let body = body::Body {
+            scaling,
+            state: old.body.state.clone(),
+            basis: old.body.basis.clone(),
+            engines: engine::EngineBank::from_parts(
+                old.body.engines.clone_dual(),
+                old.body.engines.clone_primal(),
+            ),
+            accepted: old.body.accepted.clone(),
+            fault: None,
+        };
+        let mut engine = session::Session::assembled(
+            problem,
+            body.ready(),
+            (old.spec.settings, old.last_engine),
+        );
+        engine.history.continuation = old.lanes.continuation(old.history.continuation);
+        engine.history.optimum = old.history.optimum;
+        engine.lanes.set_landed(old.lanes.landed());
+        engine
+    }
+
+    // Loads the old basis into `fresh` without the dropped rows' logicals and the variables
+    // `repair` removed, with the weights that still fit.
+    fn load(
+        fresh: &mut session::Session,
+        old: &session::Session,
+        (kept, dropped): (&[bool], &impl Fn(slot::Var) -> bool),
+        repair: &Repair,
+        weights: snapshot::Weights,
+    ) -> Result<(), session::RebuildError> {
+        let statuses = old
+            .state()
+            .partition()
+            .statuses()
+            .filter(|&(var, _)| !dropped(var))
+            .map(|(var, status)| repair.removed(var).unwrap_or(status));
+        let packed = snapshot::Packed::new(statuses.map(snapshot::Status::from));
+        let model = fresh.spec.problem.model();
+        let partition = partition::Partition::restored(
+            &packed,
+            model.columns().saturating_add(model.rows()),
+            model.rows(),
+        )?;
+        let keeps = weights == snapshot::Weights::Keep;
+        let carried = if keeps && fresh.body.scaling.same_for_kept(&old.body.scaling, kept) {
+            Rebuilt::carried(old, dropped, repair)
+        } else {
+            None
+        };
+        if let Some(ref c) = carried
+            && c.weights().len() != model.rows() as usize
+        {
+            return Err(session::InvariantError {
+                at: &"rebuilt::weights_len",
+            }
+            .into());
+        }
+        // The factor's schedule and densities and what the old engine owed go on; the factor
+        // itself is new, since it cannot drop rows.
+        if keeps {
+            fresh.body.basis.carry(&old.body.basis);
+            let body = &mut *fresh.body;
+            body.engines
+                .carry_from(&old.body.engines, &body.scaling, fresh.spec.settings);
+        }
+        let body = &mut *fresh.body;
+        body.state.placement().restore(partition)?;
+        body.engines.dual_mut().load(
+            &mut body.basis,
+            &mut body.state,
+            &body.scaling,
+            &mut fresh.stats.counters,
+            carried.as_ref(),
+        )?;
+        fresh.tally();
+        Ok(())
     }
 
     // The kept basics' weights in variable order, the order the restored partition places them

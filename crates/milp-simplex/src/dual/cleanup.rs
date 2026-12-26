@@ -68,6 +68,16 @@ enum StepChoice {
     Unbounded,
 }
 
+impl StepChoice {
+    fn length(self) -> f64 {
+        match self {
+            StepChoice::Unbounded => f64::INFINITY,
+            StepChoice::Flip(length) => length,
+            StepChoice::Pivot(leaving) => leaving.step,
+        }
+    }
+}
+
 pub(crate) fn solve(
     basis: &mut dual_basis::DualBasis<'_>,
     step: &mut iteration::StepState,
@@ -123,35 +133,17 @@ pub(crate) fn solve(
             (primal_tol, pivot_tol, bland),
         )?;
 
-        let step_length = match choice {
-            StepChoice::Unbounded => f64::INFINITY,
-            StepChoice::Flip(length) => length,
-            StepChoice::Pivot(leaving) => leaving.step,
-        };
-        progress.idle =
-            if idle_gain.is_some_and(|gain| entering.reduced.abs() * step_length <= gain) {
-                progress.idle.saturating_add(1)
-            } else {
-                0
-            };
+        let gain = entering.reduced.abs() * choice.length();
+        progress.idle = streak(progress.idle, idle_gain.is_some_and(|least| gain <= least));
         match choice {
             StepChoice::Unbounded => {
                 *progress = Progress::default();
                 return Ok(Outcome::Trouble);
             }
             StepChoice::Flip(box_step) => {
-                basis.pivoting().ftran_flip(scaling, state, entering.var)?;
-                let flipped = state
-                    .placement()
-                    .flip(&[entering.var], basis.workspace().flip())?;
-                counters.flipped(flipped);
-                counters.pivoted();
-                step.budget.charge(crate::basis::work::Work::PIVOT);
-                progress.degenerate_streak = if box_step <= primal_tol {
-                    progress.degenerate_streak.saturating_add(1)
-                } else {
-                    0
-                };
+                apply_flip(basis, step, (state, scaling, counters), entering.var)?;
+                progress.degenerate_streak =
+                    streak(progress.degenerate_streak, box_step <= primal_tol);
             }
             StepChoice::Pivot(leaving) => {
                 let outcome = apply_pivot(
@@ -192,6 +184,26 @@ pub(crate) fn solve(
     Ok(Outcome::Trouble)
 }
 
+// Moves the entering variable to its other bound without a basis change.
+fn apply_flip(
+    basis: &mut dual_basis::DualBasis<'_>,
+    step: &mut iteration::StepState,
+    (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
+    var: slot::Var,
+) -> Result<(), session::InvariantError> {
+    basis.pivoting().ftran_flip(scaling, state, var)?;
+    let flipped = state.placement().flip(&[var], basis.workspace().flip())?;
+    counters.flipped(flipped);
+    counters.pivoted();
+    step.budget.charge(crate::basis::work::Work::PIVOT);
+    Ok(())
+}
+
+// `count` with one more in a row, or none once the run ends.
+fn streak(count: u32, goes_on: bool) -> u32 {
+    if goes_on { count.saturating_add(1) } else { 0 }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PivotOutcome {
     Applied,
@@ -210,11 +222,8 @@ fn handle_pivot_outcome(
 ) -> Result<Option<Outcome>, session::InvariantError> {
     match outcome {
         PivotOutcome::Applied => {
-            progress.degenerate_streak = if leaving_step <= primal_tol {
-                progress.degenerate_streak.saturating_add(1)
-            } else {
-                0
-            };
+            progress.degenerate_streak =
+                streak(progress.degenerate_streak, leaving_step <= primal_tol);
             Ok(None)
         }
         PivotOutcome::Refactored => {

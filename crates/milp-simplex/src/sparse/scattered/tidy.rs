@@ -124,132 +124,146 @@ impl<I: index::Key + Ord> super::Scattered<I> {
             let s_words = words.div_ceil(bitmap::Bitmap::BITS as usize);
             let k = self.index.len();
             if words <= k.saturating_mul(Self::FLAT_WORDS_PER_ENTRY) {
-                let value = &mut self.value;
-                let member_words = self.member.words_mut();
-                let mut kept = 0_usize;
-                let mut base = 0_u32;
-                let mut overflow = false;
-                {
-                    let out = self.index.as_mut_slice();
-                    let (chunks, rem) = value.as_chunks_mut::<{ bitmap::Bitmap::BITS as usize }>();
-                    let n_chunks = chunks.len();
-                    for (values, word) in chunks.iter_mut().zip(member_words.iter_mut()) {
-                        if *word != 0 && tidy_member_word_into(values, word, base, (out, &mut kept))
-                        {
-                            overflow = true;
-                            break;
-                        }
-                        base = base.saturating_add(bitmap::Bitmap::BITS);
-                    }
-                    if !overflow
-                        && !rem.is_empty()
-                        && let Some(word) = member_words.get_mut(n_chunks)
-                        && *word != 0
-                        && tidy_member_word_into(rem, word, base, (out, &mut kept))
-                    {
-                        overflow = true;
-                    }
-                }
-                if overflow {
-                    // The first pass leaves dropped values zeroed and bits cleared, so restarting
-                    // from word 0 finishes cleanly into the growable `index` buffer.
-                    kept = 0;
-                    base = 0;
-                    for (values, word) in value
-                        .chunks_mut(bitmap::Bitmap::BITS as usize)
-                        .zip(member_words.iter_mut())
-                    {
-                        if *word != 0 {
-                            tidy_member_word(values, word, base, (&mut self.index, &mut kept));
-                        }
-                        base = base.saturating_add(bitmap::Bitmap::BITS);
-                    }
-                }
-                self.index.truncate(kept);
+                self.tidy_by_words();
             } else if k > Self::MIN_HIER_ENTRIES
                 && s_words <= k.saturating_mul(Self::SUMMARY_WORDS_PER_ENTRY)
             {
-                if self.sort_summary.len() < s_words {
-                    self.sort_summary.resize(s_words, 0);
-                }
-                let mut ok = true;
-                let mut min_s = usize::MAX;
-                let mut max_s = 0_usize;
-                for &key in &self.index {
-                    let w_idx = key.slot() >> 6;
-                    let s_idx = w_idx >> 6;
-                    let Some(s_slot) = self.sort_summary.get_mut(s_idx) else {
-                        ok = false;
-                        break;
-                    };
-                    *s_slot |= 1_u64 << (w_idx & 63);
-                    min_s = min_s.min(s_idx);
-                    max_s = max_s.max(s_idx);
-                }
-                if ok && min_s <= max_s {
-                    let mut kept = 0_usize;
-                    let value = &mut self.value;
-                    let member_words = self.member.words_mut();
-                    let index = &mut self.index;
-                    visit_summary_words(&mut self.sort_summary, min_s, max_s, |w_idx| {
-                        let Some(word) = member_words.get_mut(w_idx) else {
-                            return;
-                        };
-                        let base_usize = w_idx << 6;
-                        if let Some(chunk) = value.get_mut(base_usize..) {
-                            let base = u32::try_from(base_usize).unwrap_or(u32::MAX);
-                            tidy_member_word(chunk, word, base, (index, &mut kept));
-                        } else {
-                            *word = 0;
-                        }
-                    });
-                    self.index.truncate(kept);
-                } else {
-                    visit_summary_words(&mut self.sort_summary, min_s, max_s, |_| {});
-                    self.sort_and_retain_exact();
-                }
+                self.tidy_by_summary(s_words);
             } else {
                 self.sort_and_retain_exact();
             }
         } else {
-            self.index.clear();
+            self.rebuild_from_values();
+        }
+        self.pattern = super::Pattern::Tidy;
+    }
 
-            let mut base = 0_u32;
-            for (values, word) in self
-                .value
-                .chunks_mut(bitmap::Bitmap::BITS as usize)
-                .zip(self.member.words_mut())
-            {
-                let mut kept = 0_u64;
-                let mut sub_base = 0_u32;
-                let (chunks, rem) = values.as_chunks_mut::<8>();
-                let zero_bits = policy::ZERO.to_bits();
-                for sub in chunks {
-                    kept |= u64::from(Self::tidy_chunk8(sub, zero_bits)) << sub_base;
-                    sub_base += 8;
-                }
-                if !rem.is_empty() {
-                    kept |= u64::from(Self::tidy_subchunk_mask(rem, zero_bits)) << sub_base;
-                }
-                if *word != kept {
-                    *word = kept;
-                }
-                while kept != 0 {
-                    self.index
-                        .push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
-                    kept &= kept - 1;
+    // Orders a tracked pattern by a pass over every word of its members.
+    fn tidy_by_words(&mut self) {
+        let value = &mut self.value;
+        let member_words = self.member.words_mut();
+        let mut kept = 0_usize;
+        let mut base = 0_u32;
+        let mut overflow = false;
+        {
+            let out = self.index.as_mut_slice();
+            let (chunks, rem) = value.as_chunks_mut::<{ bitmap::Bitmap::BITS as usize }>();
+            let n_chunks = chunks.len();
+            for (values, word) in chunks.iter_mut().zip(member_words.iter_mut()) {
+                if *word != 0 && tidy_member_word_into(values, word, base, (out, &mut kept)) {
+                    overflow = true;
+                    break;
                 }
                 base = base.saturating_add(bitmap::Bitmap::BITS);
             }
-            self.member_state = if self.index.is_empty() {
-                super::MemberBitmap::Clear
-            } else {
-                super::MemberBitmap::Populated
-            };
-            self.dense_count = 0;
-            self.tracking = super::Index::Exact;
+            if !overflow
+                && !rem.is_empty()
+                && let Some(word) = member_words.get_mut(n_chunks)
+                && *word != 0
+                && tidy_member_word_into(rem, word, base, (out, &mut kept))
+            {
+                overflow = true;
+            }
         }
-        self.pattern = super::Pattern::Tidy;
+        if overflow {
+            // The first pass leaves dropped values zeroed and bits cleared, so restarting
+            // from word 0 finishes cleanly into the growable `index` buffer.
+            kept = 0;
+            base = 0;
+            for (values, word) in value
+                .chunks_mut(bitmap::Bitmap::BITS as usize)
+                .zip(member_words.iter_mut())
+            {
+                if *word != 0 {
+                    tidy_member_word(values, word, base, (&mut self.index, &mut kept));
+                }
+                base = base.saturating_add(bitmap::Bitmap::BITS);
+            }
+        }
+        self.index.truncate(kept);
+    }
+
+    // Orders a tracked pattern by its members' words alone, found through a summary of them.
+    fn tidy_by_summary(&mut self, s_words: usize) {
+        if self.sort_summary.len() < s_words {
+            self.sort_summary.resize(s_words, 0);
+        }
+        let mut ok = true;
+        let mut min_s = usize::MAX;
+        let mut max_s = 0_usize;
+        for &key in &self.index {
+            let w_idx = key.slot() >> 6;
+            let s_idx = w_idx >> 6;
+            let Some(s_slot) = self.sort_summary.get_mut(s_idx) else {
+                ok = false;
+                break;
+            };
+            *s_slot |= 1_u64 << (w_idx & 63);
+            min_s = min_s.min(s_idx);
+            max_s = max_s.max(s_idx);
+        }
+        if !ok || min_s > max_s {
+            visit_summary_words(&mut self.sort_summary, min_s, max_s, |_| {});
+            self.sort_and_retain_exact();
+            return;
+        }
+        let mut kept = 0_usize;
+        let value = &mut self.value;
+        let member_words = self.member.words_mut();
+        let index = &mut self.index;
+        visit_summary_words(&mut self.sort_summary, min_s, max_s, |w_idx| {
+            let Some(word) = member_words.get_mut(w_idx) else {
+                return;
+            };
+            let base_usize = w_idx << 6;
+            if let Some(chunk) = value.get_mut(base_usize..) {
+                let base = u32::try_from(base_usize).unwrap_or(u32::MAX);
+                tidy_member_word(chunk, word, base, (index, &mut kept));
+            } else {
+                *word = 0;
+            }
+        });
+        self.index.truncate(kept);
+    }
+
+    // Finds the pattern of an untracked vector by a scan of its values.
+    fn rebuild_from_values(&mut self) {
+        self.index.clear();
+
+        let mut base = 0_u32;
+        for (values, word) in self
+            .value
+            .chunks_mut(bitmap::Bitmap::BITS as usize)
+            .zip(self.member.words_mut())
+        {
+            let mut kept = 0_u64;
+            let mut sub_base = 0_u32;
+            let (chunks, rem) = values.as_chunks_mut::<8>();
+            let zero_bits = policy::ZERO.to_bits();
+            for sub in chunks {
+                kept |= u64::from(Self::tidy_chunk8(sub, zero_bits)) << sub_base;
+                sub_base += 8;
+            }
+            if !rem.is_empty() {
+                kept |= u64::from(Self::tidy_subchunk_mask(rem, zero_bits)) << sub_base;
+            }
+            if *word != kept {
+                *word = kept;
+            }
+            while kept != 0 {
+                self.index
+                    .push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
+                kept &= kept - 1;
+            }
+            base = base.saturating_add(bitmap::Bitmap::BITS);
+        }
+        self.member_state = if self.index.is_empty() {
+            super::MemberBitmap::Clear
+        } else {
+            super::MemberBitmap::Populated
+        };
+        self.dense_count = 0;
+        self.tracking = super::Index::Exact;
     }
 
     pub(crate) fn promote_listed_to_exact(&mut self) {
