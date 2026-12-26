@@ -34,6 +34,9 @@ use crate::session::{self, driver};
 use crate::{basis as shared_basis, policy, solve};
 
 const SITE: &&str = &"session::race";
+// Work units the simplex works alone at most: passes over a large matrix would otherwise put off a
+// barrier that is far ahead by then.
+const SOLO_MOST: u32 = 5_000_000;
 
 /// One of the two arms of a race, in the order that breaks ties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -215,15 +218,9 @@ impl Race {
             && as_built(session);
 
         cold.then(|| {
-            let pass = session.model().pass().count();
-            let scan =
-                clock::FamilyWeights::default().charge_for(clock::CounterFamily::Engine, pass);
-            let base = clock::DetClock::work_units_to_sub_ticks(u64::from(budget.solo_work));
             Box::new(Race {
                 stage: Stage::Solo {
-                    until: scan
-                        .saturating_mul(u64::from(budget.solo_passes))
-                        .saturating_add(base),
+                    until: solo_sub_ticks(session.model().pass().count(), &budget),
                     plan: None,
                 },
                 budget,
@@ -545,6 +542,17 @@ impl Race {
             plan,
         })
     }
+}
+
+// How long the simplex works alone on a model of `pass` scanned entries before anything is analysed.
+fn solo_sub_ticks(pass: u64, budget: &policy::RaceBudget) -> u64 {
+    let scan = clock::FamilyWeights::default().charge_for(clock::CounterFamily::Engine, pass);
+    let base = clock::DetClock::work_units_to_sub_ticks(u64::from(budget.solo_work));
+    let most = clock::DetClock::work_units_to_sub_ticks(u64::from(SOLO_MOST)).max(base);
+
+    scan.saturating_mul(u64::from(budget.solo_passes))
+        .saturating_add(base)
+        .min(most)
 }
 
 // What justifies a start of the barrier: the sub-ticks one of its steps may take, and those that

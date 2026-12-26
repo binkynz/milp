@@ -840,6 +840,28 @@ fn a_barrier_too_heavy_for_the_simplex_work_waits_with_its_ordering() {
     assert_eq!(spent + rest, whole, "nothing is done twice");
 }
 
+// Passes over a large matrix never put the barrier off for longer than a fixed amount of work.
+#[test]
+fn the_solo_work_grows_with_the_matrix_up_to_a_limit() {
+    let budget = policy::RaceBudget::default();
+    let units = |units: u32| clock::DetClock::work_units_to_sub_ticks(u64::from(units));
+    let most = units(race::SOLO_MOST);
+
+    assert_eq!(race::solo_sub_ticks(0, &budget), units(budget.solo_work));
+    let [small, twice] = [1_000, 2_000].map(|pass| race::solo_sub_ticks(pass, &budget));
+    assert!(small < twice && twice < most, "{small} {twice}");
+    assert_eq!(small - units(budget.solo_work), twice - small);
+    for pass in [1 << 30, u64::MAX] {
+        assert_eq!(race::solo_sub_ticks(pass, &budget), most);
+    }
+    // Work asked for outright is not cut short.
+    let patient = policy::RaceBudget {
+        solo_work: u32::MAX,
+        ..budget
+    };
+    assert_eq!(race::solo_sub_ticks(1 << 30, &patient), units(u32::MAX));
+}
+
 #[test]
 fn a_start_the_caller_stops_keeps_its_analysis() {
     let model = Arc::new(PLANTED.banded(12).model);

@@ -25,7 +25,8 @@ impl Default for RacePolicy {
 pub struct RaceBudget {
     /// Work units the simplex works alone on any model before the normal equations are analysed.
     pub solo_work: u32,
-    /// Passes over the model it works alone on top of [`RaceBudget::solo_work`].
+    /// Passes over the model it works alone on top of [`RaceBudget::solo_work`]. On large models
+    /// they add up to a fixed amount of work at most.
     pub solo_passes: u32,
     /// Largest share of the simplex work so far that posing and analysing may take in all, meant
     /// to lie in `0.0..=1.0`. An analysis that does not fit is tried again each time the simplex
