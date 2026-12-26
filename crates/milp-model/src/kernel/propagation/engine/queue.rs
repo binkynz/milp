@@ -69,11 +69,9 @@ impl super::super::Propagation {
             } else if let Some(slot) = self.queues.card_queue.pop_first() {
                 let step = self.propagate_cardinality(slot, trail, clock);
                 (step, Dirty::Cardinality(slot))
-            } else if let Some(slot) = self.queues.col_struct_queue.pop_first()
-                && let Ok(col) = u32::try_from(slot).map(column::Id::new)
-            {
+            } else if let Some(col) = self.pop_structured_col(st) {
                 let step = self.propagate_structure_col(col, trail, st, level, lineage, clock);
-                (step, Dirty::Structure(slot))
+                (step, Dirty::Structure(col.slot()))
             } else {
                 continue;
             };
@@ -101,6 +99,26 @@ impl super::super::Propagation {
         }
 
         super::super::PropagateOutcome::Consistent { applied }
+    }
+
+    /// Dequeues the next column with an implication or clique, dropping the queued columns before
+    /// it that have neither (one Scan op each).
+    fn pop_structured_col(&mut self, st: &structure::Structure) -> Option<column::Id> {
+        let mut dropped = 0_usize;
+        let mut found = None;
+        while let Some(slot) = self.queues.col_struct_queue.pop_first() {
+            if let Ok(col) = u32::try_from(slot).map(column::Id::new)
+                && !(st.implications.edges_of(col).is_empty()
+                    && st.cliques.cliques_of(col).is_empty())
+            {
+                found = Some(col);
+                break;
+            }
+            dropped = dropped.saturating_add(1);
+        }
+        self.add_pending_scan(bounds::usize_ops(dropped));
+
+        found
     }
 
     fn requeue(&mut self, dirty: Dirty) {

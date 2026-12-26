@@ -1209,6 +1209,7 @@ fn incremental_backtrack_sync_matches_the_dense_sweep_on_random_walks() {
                     inc.queues.linear_queue, dense.queues.linear_queue,
                     "n={n} step={step}"
                 );
+                assert_reach_covers_every_term(&inc, &tr_inc, step);
                 if tr_inc.len() == inc.sync.synced_trail_len {
                     assert_eq!(
                         inc.sync.boxes_cache.as_slice(),
@@ -1220,6 +1221,20 @@ fn incremental_backtrack_sync_matches_the_dense_sweep_on_random_walks() {
         }
     }
     assert!(shrinks > 0, "the walks must exercise the shrink path");
+}
+
+/// Asserts each row's cached reach covers the reach of every term under the cached boxes.
+fn assert_reach_covers_every_term(prop: &propagation::Propagation, tr: &trail::Trail, step: usize) {
+    if tr.len() != prop.sync.synced_trail_len {
+        return;
+    }
+    for (slot, row) in prop.activities.linear_reach.iter().enumerate() {
+        let terms = prop.model.linear_terms(slot);
+        let (_, exact) =
+            super::activity::RowActivity::compute_with_reach(terms, &prop.sync.boxes_cache);
+        let boxes = &prop.sync.boxes_cache;
+        assert!(row.max(boxes) >= exact.max(boxes), "row {slot} step {step}");
+    }
 }
 
 /// `chains` implication chains `x_0 <= x_1 <= .. <= x_{len-1}` over binaries.
@@ -1547,6 +1562,12 @@ fn bit_queue_matches_btreeset_across_word_and_summary_boundaries() {
                 ref_set.clear();
             } else if r % 3 == 0 {
                 assert_eq!(q.pop_first(), ref_set.pop_first(), "cap={cap} step={step}");
+            } else if r % 7 == 0 {
+                let queued = ref_set.iter().nth(ref_set.len() / 2).copied();
+                let slot = queued.unwrap_or(cap);
+                q.remove(slot);
+                q.remove(slot);
+                ref_set.remove(&slot);
             } else {
                 let r_usize = usize::try_from(r).unwrap_or(usize::MAX);
                 let slot = if r % 5 == 0 {
@@ -1962,10 +1983,9 @@ fn linear_row_mid_scan_enables_opposite_bound_unbounded_and_finite() {
     assert_eq!(
         prop1
             .activities
-            .linear_max_spreads
+            .linear_reach
             .first()
-            .copied()
-            .flatten(),
+            .map(|row| row.max(&prop1.sync.boxes_cache)),
         Some(0)
     );
 
@@ -2000,10 +2020,9 @@ fn linear_row_mid_scan_enables_opposite_bound_unbounded_and_finite() {
     assert_eq!(
         prop2
             .activities
-            .linear_max_spreads
+            .linear_reach
             .first()
-            .copied()
-            .flatten(),
+            .map(|row| row.max(&prop2.sync.boxes_cache)),
         Some(0)
     );
 
@@ -2040,10 +2059,9 @@ fn linear_row_mid_scan_enables_opposite_bound_unbounded_and_finite() {
     assert_eq!(
         prop3
             .activities
-            .linear_max_spreads
+            .linear_reach
             .first()
-            .copied()
-            .flatten(),
+            .map(|row| row.max(&prop3.sync.boxes_cache)),
         Some(0)
     );
 }
@@ -2131,4 +2149,205 @@ fn adjust_term_delta_matches_overflow_recompute_at_i128_max() {
         !act.try_adjust_term_delta(1, &delta),
         "unchanged lower endpoint -2 at min_finite == i128::MAX must trigger overflow fallback"
     );
+}
+
+#[test]
+fn row_reach_is_the_exact_slack_threshold_of_bound_derivation() {
+    // On a single-term gate, `slack < reach` must hold exactly when the derivation accepts a
+    // tighter bound, on either side, for both integralities and both coefficient signs.
+    let mut accepted = 0_usize;
+    for integrality in [
+        column::Integrality::Integer,
+        column::Integrality::Continuous,
+    ] {
+        for coeff in [-7_i64, -1, 1, 3, 1_000] {
+            for (lower, width) in [
+                (0_i64, 0_i64),
+                (0, 1),
+                (-3, 2),
+                (5, 1_023),
+                (5, 1_024),
+                (-9, 1_025),
+                (0, 5_000),
+            ] {
+                let cbox = trail::ColBox {
+                    lower: domain::Endpoint::Finite(lower),
+                    upper: domain::Endpoint::Finite(lower + width),
+                    integrality,
+                };
+                let term = model::CsrTerm {
+                    column: column::Id::new(0),
+                    coeff,
+                };
+                let (act, row) = super::activity::RowActivity::compute_with_reach(&[term], &[cbox]);
+                let reach = i64::try_from(row.max(&[cbox])).unwrap();
+                let slacks = [0, 1, reach / 2, reach - 1, reach, reach + 1, 2 * reach + 1];
+                for slack in slacks.into_iter().filter(|&s| s >= 0) {
+                    let hi = i64::try_from(act.min_finite).unwrap() + slack;
+                    let lo = i64::try_from(act.max_finite).unwrap() - slack;
+                    for (lo, hi) in [(None, Some(hi)), (Some(lo), None)] {
+                        let lit =
+                            super::bounds::derive_bound_literal_checked(term, cbox, act, lo, hi);
+                        assert_eq!(
+                            lit.is_some(),
+                            slack < reach,
+                            "{integrality:?} coeff={coeff} width={width} slack={slack}"
+                        );
+                        accepted = accepted.saturating_add(usize::from(lit.is_some()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(accepted > 0);
+}
+
+/// Binary knapsack `sum weights * x <= cap`, propagated to its root fixpoint.
+fn settled_knapsack(
+    weights: &[i64],
+    cap: i64,
+) -> (Vec<column::Id>, trail::Trail, propagation::Propagation) {
+    let mut b = builder::Builder::new();
+    let cols: Vec<_> = weights.iter().map(|_| b.add_binary().unwrap()).collect();
+    b.add_linear_domain(
+        cols.iter().copied().zip(weights.iter().copied()).collect(),
+        domain::Range::AtMost(cap),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    let km = Arc::new(model::Model::from_problem(&b.build().unwrap()).unwrap());
+    let mut tr = trail::Trail::from_model(&km);
+    let mut prop = propagation::Propagation::new(km);
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let st = structure::Structure::default();
+    let _ = prop.propagate(&mut tr, &st, objective::LevelId::new(0), None, &mut clk);
+    (cols, tr, prop)
+}
+
+/// Sub-ticks and literals applied by propagating the decision `lit`.
+fn decide(
+    prop: &mut propagation::Propagation,
+    tr: &mut trail::Trail,
+    lit: trail::Literal,
+) -> (u64, usize) {
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let st = structure::Structure::default();
+    let _ = tr.push_decision(lit).unwrap();
+    let out = prop.propagate(tr, &st, objective::LevelId::new(0), None, &mut clk);
+    let propagation::PropagateOutcome::Consistent { applied } = out else {
+        panic!("{out:?}");
+    };
+    (clk.spent_sub_ticks(), applied)
+}
+
+#[test]
+fn fixing_the_widest_term_of_a_row_does_not_rescan_it() {
+    // Setting the weight-50 column leaves slack 10, below its own old spread but above every
+    // other weight, so nothing can tighten and the cost must not grow with the row.
+    let cost = |len: usize| {
+        let mut weights = vec![1_i64; len];
+        weights.push(50);
+        let (cols, mut tr, mut prop) = settled_knapsack(&weights, 60);
+        let widest = *cols.last().unwrap();
+        let (mark, prop_mark) = (tr.mark(), prop.mark());
+        let first = decide(&mut prop, &mut tr, trail::Literal::lower(widest, 1));
+        // The bound must come back with the column on rollback.
+        tr.rollback_to(mark);
+        prop.rollback_to(prop_mark);
+        let row = prop.activities.linear_reach.first().unwrap();
+        assert_eq!(row.max(&prop.sync.boxes_cache), 50);
+        first
+    };
+    let (short, applied) = cost(100);
+    assert_eq!(applied, 0);
+    assert_eq!(cost(4_000), (short, 0));
+}
+
+#[test]
+fn a_scan_drops_its_own_requeue_once_the_row_is_settled() {
+    // Slack 4 fixes the weight-5 column and then admits both weight-2 columns.
+    let (cols, mut tr, mut prop) = settled_knapsack(&[6, 5, 2, 2], 10);
+    let (first, second) = (*cols.first().unwrap(), *cols.get(1).unwrap());
+    let _ = tr.push_decision(trail::Literal::lower(first, 1)).unwrap();
+    prop.sync_from_trail(&tr);
+    assert_eq!(prop.queues.linear_queue.pop_first(), Some(0));
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let step = prop.propagate_linear_row(0, &mut tr, &mut clk);
+    assert!(matches!(step, super::bounds::StepOutcome::Ok(1)));
+    assert_eq!(
+        tr.box_of(second).unwrap().upper,
+        domain::Endpoint::Finite(0)
+    );
+    assert!(prop.queues.linear_queue.is_empty());
+}
+
+#[test]
+fn a_scan_keeps_its_requeue_while_the_opposite_side_can_tighten() {
+    // Tightening one side of an equality can open the other for a term the scan has already
+    // passed: a dropped row must be at its fixpoint, and some rows must stay queued.
+    let mut rng = 0x5851_f42d_4c95_7f2d_u64;
+    let mut next = |bound: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        i64::try_from(rng % bound).unwrap()
+    };
+    let mut kept = 0_usize;
+    for _ in 0..2_000 {
+        let mut b = builder::Builder::new();
+        let terms: Vec<_> = (0..4)
+            .map(|_| {
+                let col = b.add_integer(0, 1 + next(9)).unwrap();
+                (
+                    col,
+                    if next(2) == 0 {
+                        1 + next(6)
+                    } else {
+                        -1 - next(6)
+                    },
+                )
+            })
+            .collect();
+        let range = domain::Range::Equal(next(30) - 10);
+        let origin = constraint::Origin::Model(constraint::Tag::new(0));
+        if b.add_linear_domain(terms.clone(), range, origin).is_err() {
+            continue;
+        }
+        let Ok(problem) = b.build() else { continue };
+        let km = Arc::new(model::Model::from_problem(&problem).unwrap());
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new(Arc::clone(&km));
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let _ = prop.queues.linear_queue.pop_first();
+        let step = prop.propagate_linear_row(0, &mut tr, &mut clk);
+        if !matches!(step, super::bounds::StepOutcome::Ok(_)) {
+            continue;
+        }
+        if prop.queues.linear_queue.is_empty() {
+            let mut settled = tr.clone();
+            let ok = reference_linear_fixpoint(&[(terms, range)], &mut settled);
+            assert!(ok);
+            assert_eq!(settled.boxes(), tr.boxes(), "a dropped row still tightens");
+        } else {
+            kept = kept.saturating_add(1);
+        }
+    }
+    assert!(kept > 0, "some ranged rows must need a second scan");
+}
+
+#[test]
+fn queued_columns_without_implications_or_cliques_cost_one_scan_op() {
+    let (cols, mut tr, mut prop) = settled_knapsack(&vec![1; 64], 64);
+    for &col in &cols {
+        let _ = tr.push_decision(trail::Literal::upper(col, 0)).unwrap();
+    }
+    prop.sync_from_trail(&tr);
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    prop.record_pending_work(&mut clk);
+    assert_eq!(prop.queues.col_struct_queue.len(), 64);
+    let st = structure::Structure::default();
+    let _ = prop.propagate(&mut tr, &st, objective::LevelId::new(0), None, &mut clk);
+    assert!(prop.queues.col_struct_queue.is_empty());
+    let stats = clk.stats();
+    assert_eq!(stats.get(clock::CounterFamily::Scan), 64);
 }

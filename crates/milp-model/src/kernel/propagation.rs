@@ -136,17 +136,17 @@ impl Propagation {
             .map(trail::ColBox::from_spec)
             .collect::<Vec<_>>();
         // Every column box, row slot, and CSR entry read below is one setup element; linear
-        // rows are counted twice (activity and maximum spread) while computed in a fused pass.
+        // rows are counted twice (activity and reach) while computed in a fused pass.
         let mut touched = boxes_cache.len();
         let num_linear = model.num_linear();
         let mut linear_act = Vec::with_capacity(num_linear);
-        let mut linear_max_spreads = Vec::with_capacity(num_linear);
+        let mut linear_reach = Vec::with_capacity(num_linear);
         for slot in 0..num_linear {
             let terms = model.linear_terms(slot);
             touched = touched.saturating_add(terms.len().saturating_add(1).saturating_mul(2));
-            let (act, max_sp) = RowActivity::compute_with_max_spread(terms, &boxes_cache);
+            let (act, reach) = RowActivity::compute_with_reach(terms, &boxes_cache);
             linear_act.push(act);
-            linear_max_spreads.push(max_sp);
+            linear_reach.push(reach);
         }
         let ind_act = (0..model.num_indicators())
             .map(|slot| {
@@ -179,7 +179,7 @@ impl Propagation {
             },
             activities: state::ActivityStore {
                 linear_act,
-                linear_max_spreads,
+                linear_reach,
                 ind_act,
                 card_act,
                 objective_cache: None,
@@ -204,7 +204,7 @@ impl Propagation {
     /// decline it when it cannot fit their frame) before paying for it.
     ///
     /// The idle build sweeps every column box once, every linear row twice (activity, then
-    /// maximum spread), and every indicator and cardinality row once, each row costing its
+    /// reach), and every indicator and cardinality row once, each row costing its
     /// entries plus one slot; the root sweep then queues every row and column once more.
     #[must_use]
     pub fn setup_ops_for(model: &model::Model) -> u64 {
@@ -297,7 +297,7 @@ impl Propagation {
             .len()
             .saturating_add(self.sync.undo_log.len())
             .saturating_add(self.activities.linear_act.len())
-            .saturating_add(self.activities.linear_max_spreads.len())
+            .saturating_add(self.activities.linear_reach.len())
             .saturating_add(self.activities.ind_act.len())
             .saturating_add(self.activities.card_act.len())
             .saturating_add(self.activities.clique_watches.len())

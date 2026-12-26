@@ -281,6 +281,25 @@ impl BitQueue {
         Some(word_idx.saturating_mul(64).saturating_add(bit_idx))
     }
 
+    /// Unqueues `slot` if it is queued.
+    pub(super) fn remove(&mut self, slot: usize) {
+        let word_idx = slot / 64;
+        let mask = 1_u64 << (slot % 64);
+        let Some(word) = self.words.get_mut(word_idx) else {
+            return;
+        };
+        if *word & mask == 0 {
+            return;
+        }
+        *word &= !mask;
+        self.len = self.len.saturating_sub(1);
+        if *word == 0
+            && let Some(sum_cell) = self.summary.get_mut(word_idx / 64)
+        {
+            *sum_cell &= !(1_u64 << (word_idx % 64));
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         if self.len == 0 {
             return;
@@ -357,9 +376,9 @@ pub(super) struct TrailSyncCache {
 #[derive(Clone, Debug)]
 pub(super) struct ActivityStore {
     pub(super) linear_act: Vec<super::RowActivity>,
-    /// Upper bound on each linear row's largest current term spread (`None`: unbounded);
-    /// a row whose slack is at least this bound cannot tighten any term and is not scanned.
-    pub(super) linear_max_spreads: Vec<Option<i128>>,
+    /// Each linear row's reach; a row whose slack is at least this cannot tighten any term and
+    /// is not scanned.
+    pub(super) linear_reach: Vec<super::activity::RowReach>,
     pub(super) ind_act: Vec<super::RowActivity>,
     pub(super) card_act: Vec<super::CardActivity>,
     pub(super) objective_cache: Option<ObjectiveCutoffCache>,

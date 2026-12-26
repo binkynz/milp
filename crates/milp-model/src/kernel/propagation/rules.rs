@@ -31,13 +31,11 @@ impl super::Propagation {
         if act.is_infeasible(spec.range) {
             return bounds::StepOutcome::constraint_conflict(spec.id);
         }
-        let max_sp = self
-            .activities
-            .linear_max_spreads
-            .get(row_slot)
-            .copied()
-            .flatten();
-        let (check_lo, check_hi) = tightening_sides(act, spec.range, max_sp);
+        let Some(row_reach) = self.activities.linear_reach.get(row_slot).copied() else {
+            return bounds::StepOutcome::Ok(0);
+        };
+        let reach = row_reach.max(&self.sync.boxes_cache);
+        let (check_lo, check_hi) = tightening_sides(act, spec.range, reach);
         if check_hi.is_none() && check_lo.is_none() {
             return bounds::StepOutcome::Ok(0);
         }
@@ -47,9 +45,9 @@ impl super::Propagation {
         );
         let (row_lo, row_hi) = spec.range.bounds();
         let mut added = 0_usize;
-        // The scan also measures the row's current maximum term spread, so the gate above
-        // stays exact until a fixed column or a widening makes it stale again.
-        let mut scanned_spread = Some(0_i128);
+        // The scan also measures the row's reach, so the gate above stays exact until a term
+        // other than the widest widens.
+        let mut scan = activity::ReachScan::default();
         let mut cur_act = act;
         let mut active_lo = check_lo;
         let mut active_hi = check_hi;
@@ -108,14 +106,19 @@ impl super::Propagation {
                     Err(err) => return bounds::StepOutcome::Invariant(err),
                 }
             }
-            if let Some(cur_ms) = scanned_spread {
-                scanned_spread = activity::term_spread(term.coeff, after).map(|sp| cur_ms.max(sp));
-            }
+            scan.add_term(term, activity::BoxReach::new(after));
         }
-        if let Some(ub) = activities.linear_max_spreads.get_mut(row_slot) {
-            *ub = scanned_spread;
-        }
-
+        finish_linear_row_scan(
+            row_slot,
+            spec.range,
+            cur_act,
+            added,
+            cur_infeasible,
+            scan.finish(),
+            sync,
+            activities,
+            queues,
+        );
         bounds::StepOutcome::Ok(added)
     }
 
@@ -382,25 +385,51 @@ impl super::Propagation {
     }
 }
 
-/// Row sides `(lower, upper)` that can still tighten a term, given the row's largest term spread.
+#[allow(clippy::too_many_arguments)]
+fn finish_linear_row_scan(
+    row_slot: usize,
+    range: domain::Range,
+    cur_act: activity::RowActivity,
+    added: usize,
+    cur_infeasible: bool,
+    scanned: activity::RowReach,
+    sync: &super::state::TrailSyncCache,
+    activities: &mut super::state::ActivityStore,
+    queues: &mut super::state::DirtyQueues,
+) {
+    if let Some(row) = activities.linear_reach.get_mut(row_slot) {
+        *row = scanned;
+    }
+    // The scan's own tightenings requeued this row; drop that when nothing is left to derive.
+    if added > 0
+        && !cur_infeasible
+        && tightening_sides(cur_act, range, scanned.max(&sync.boxes_cache)) == (None, None)
+    {
+        queues.linear_queue.remove(row_slot);
+    }
+}
+
+/// Row sides `(lower, upper)` that can still tighten a term, given the row's reach.
 #[inline]
 fn tightening_sides(
     act: activity::RowActivity,
     range: domain::Range,
-    max_spread: Option<i128>,
+    reach: i128,
 ) -> (Option<i64>, Option<i64>) {
     let (row_lo, row_hi) = range.bounds();
     let check_lo = row_lo.filter(|&l| {
         act.free_max <= 1
             && (act.free_min > 0 || act.min_finite < i128::from(l))
             && (act.free_max > 0
-                || max_spread.is_none_or(|ms| act.max_finite.saturating_sub(i128::from(l)) < ms))
+                || reach == i128::MAX
+                || act.max_finite.saturating_sub(i128::from(l)) < reach)
     });
     let check_hi = row_hi.filter(|&u| {
         act.free_min <= 1
             && (act.free_max > 0 || act.max_finite > i128::from(u))
             && (act.free_min > 0
-                || max_spread.is_none_or(|ms| i128::from(u).saturating_sub(act.min_finite) < ms))
+                || reach == i128::MAX
+                || i128::from(u).saturating_sub(act.min_finite) < reach)
     });
     (check_lo, check_hi)
 }

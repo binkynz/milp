@@ -252,8 +252,11 @@ fn adjust_linear(
 ) -> usize {
     let entries = model.col_linear_entries(col);
     let mut touched = entries.len();
-    // A widened column can only raise the stored spread bound of its rows.
-    let widened_width = delta.widened.then(|| delta.new_width());
+    // Only a widened column can raise the reach of its rows.
+    let widened = boxes
+        .get(col.slot())
+        .filter(|_| delta.widened)
+        .map(|&cbox| activity::BoxReach::new(cbox));
     for entry in entries {
         if let Some(act) = activities.linear_act.get_mut(entry.row_slot) {
             touched =
@@ -264,11 +267,10 @@ fn adjust_linear(
                 queues.linear_queue.insert(entry.row_slot);
             }
         }
-        if let Some(new_width) = widened_width
-            && let Some(ub) = activities.linear_max_spreads.get_mut(entry.row_slot)
-            && let Some(cur_ub) = *ub
+        if let Some(reach) = widened
+            && let Some(row) = activities.linear_reach.get_mut(entry.row_slot)
         {
-            *ub = activity::term_spread_with_width(entry.coeff, new_width).map(|sp| cur_ub.max(sp));
+            row.widen_term(col, entry.coeff, reach);
         }
     }
     touched

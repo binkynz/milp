@@ -1,4 +1,4 @@
-//! Exact `i128` linear row and cardinality activity accumulators and term-spread bounds.
+//! Exact `i128` linear row and cardinality activity accumulators, term spreads, and row reaches.
 
 use milp_core::domain;
 use milp_core::problem::column;
@@ -80,10 +80,112 @@ impl ColumnDelta {
             new_can_be_one: CardActivity::can_be_one(new_box),
         }
     }
+}
+
+/// Smallest accepted continuous tightening, as a divisor of the column width.
+pub(super) const MIN_GAIN_DIVISOR: i128 = 1_024;
+
+/// Slack below which a row side can still tighten a column, before scaling by its coefficient.
+///
+/// The derived bound leaves `slack / |a|` of the width, rounded down on an integer column and up
+/// on a continuous one, and a continuous bound must also gain `1 / MIN_GAIN_DIVISOR` of the
+/// width and at least one. So a side with slack `s` tightens the column exactly when
+/// `s < |a| * steps + extra`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BoxReach {
+    /// `None` when the box is unbounded.
+    steps: Option<i128>,
+    extra: i128,
+}
+
+impl BoxReach {
+    #[inline]
+    pub(super) fn new(cbox: trail::ColBox) -> Self {
+        let width = match (cbox.lower.finite(), cbox.upper.finite()) {
+            (Some(lo), Some(hi)) => i128::from(hi).checked_sub(i128::from(lo)),
+            _ => None,
+        };
+        match (width, cbox.integrality) {
+            (Some(w), column::Integrality::Continuous) if w > 0 => {
+                let min_gain = w.saturating_sub(1) / MIN_GAIN_DIVISOR;
+                Self {
+                    steps: w.checked_sub(min_gain.saturating_add(1)),
+                    extra: 1,
+                }
+            }
+            _ => Self {
+                steps: width,
+                extra: 0,
+            },
+        }
+    }
+
+    /// Reach of a term with coefficient `coeff`, saturating when unbounded or overflowing.
+    #[inline]
+    fn of_term(self, coeff: i64) -> i128 {
+        if coeff == 0 {
+            return 0;
+        }
+        self.steps
+            .and_then(|steps| i128::from(coeff.unsigned_abs()).checked_mul(steps))
+            .map_or(i128::MAX, |scaled| scaled.saturating_add(self.extra))
+    }
+}
+
+/// Upper bound on the reach of every term of one linear row (see [`BoxReach`]).
+///
+/// The widest term is read from its current box, so fixing it lowers the bound without a row
+/// scan; the other terms share one bound that only a scan lowers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RowReach {
+    widest: Option<model::CsrTerm>,
+    others: i128,
+}
+
+impl RowReach {
+    /// A side whose slack is at least this tightens no term under `boxes`.
+    #[inline]
+    pub(super) fn max(self, boxes: &[trail::ColBox]) -> i128 {
+        self.widest.map_or(self.others, |term| {
+            let reach = boxes
+                .get(term.column.slot())
+                .map_or(i128::MAX, |&cbox| BoxReach::new(cbox).of_term(term.coeff));
+            self.others.max(reach)
+        })
+    }
+
+    /// Accounts for the term `coeff * col` widening to a box with `reach`.
+    #[inline]
+    pub(super) fn widen_term(&mut self, col: column::Id, coeff: i64, reach: BoxReach) {
+        if self.widest.is_none_or(|term| term.column != col) {
+            self.others = self.others.max(reach.of_term(coeff));
+        }
+    }
+}
+
+/// [`RowReach`] of a row being scanned.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ReachScan {
+    row: RowReach,
+    widest_reach: i128,
+}
+
+impl ReachScan {
+    #[inline]
+    pub(super) fn add_term(&mut self, term: model::CsrTerm, reach: BoxReach) {
+        let reach = reach.of_term(term.coeff);
+        if reach > self.widest_reach {
+            self.row.others = self.widest_reach;
+            self.row.widest = Some(term);
+            self.widest_reach = reach;
+        } else {
+            self.row.others = self.row.others.max(reach);
+        }
+    }
 
     #[inline]
-    pub(super) fn new_width(self) -> Option<i128> {
-        i128::from(self.upper.new.finite()?).checked_sub(i128::from(self.lower.new.finite()?))
+    pub(super) const fn finish(self) -> RowReach {
+        self.row
     }
 }
 
@@ -103,30 +205,24 @@ impl RowActivity {
         act
     }
 
-    /// Computes exact min/max activity and maximum term spread in a single pass over `terms`.
-    pub(super) fn compute_with_max_spread(
+    /// Computes exact min/max activity and the row reach in a single pass over `terms`.
+    pub(super) fn compute_with_reach(
         terms: &[model::CsrTerm],
         boxes: &[trail::ColBox],
-    ) -> (Self, Option<i128>) {
+    ) -> (Self, RowReach) {
         let mut act = Self::default();
-        let mut max_spread = Some(0_i128);
+        let mut reach = ReachScan::default();
         for term in terms {
+            // A term without a box counts as overflow, which already stops the row propagating.
             let Some(&cbox) = boxes.get(term.column.slot()) else {
                 act.overflow_terms = act.overflow_terms.saturating_add(1);
-                max_spread = None;
                 continue;
             };
-            let (lo, hi) = Self::term_ends(term.coeff, cbox);
-            act.add_ends(lo, hi);
-            if let Some(cur_ms) = max_spread {
-                max_spread = match (lo, hi) {
-                    (Some(l), Some(h)) => h.checked_sub(l).map(|sp| cur_ms.max(sp)),
-                    _ => None,
-                };
-            }
+            act.add_term(term.coeff, cbox);
+            reach.add_term(*term, BoxReach::new(cbox));
         }
 
-        (act, max_spread)
+        (act, reach.finish())
     }
 
     #[inline]
@@ -391,13 +487,4 @@ pub(super) fn term_spread(coeff: i64, cbox: trail::ColBox) -> Option<i128> {
     }
     let width = i128::from(cbox.upper.finite()?).checked_sub(i128::from(cbox.lower.finite()?))?;
     i128::from(coeff).checked_abs()?.checked_mul(width)
-}
-
-/// `|coeff| * width` using a precomputed column width, `None` when unbounded or overflowing.
-#[inline]
-pub(super) fn term_spread_with_width(coeff: i64, width: Option<i128>) -> Option<i128> {
-    if coeff == 0 {
-        return Some(0);
-    }
-    i128::from(coeff).checked_abs()?.checked_mul(width?)
 }

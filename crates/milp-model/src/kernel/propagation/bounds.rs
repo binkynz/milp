@@ -191,7 +191,7 @@ fn accept_candidate_bound(lit: trail::Literal, cbox: trail::ColBox) -> bool {
                 Some(hi) => i128::from(hi).saturating_sub(i128::from(cur_lo)),
                 None => i128::from(cur_lo).abs(),
             };
-            gain.saturating_mul(1_024) >= scale.max(1_024)
+            gain.saturating_mul(activity::MIN_GAIN_DIVISOR) >= scale.max(activity::MIN_GAIN_DIVISOR)
         }
         domain::Side::Upper => {
             if let Some(lo) = cbox.lower.finite()
@@ -207,7 +207,7 @@ fn accept_candidate_bound(lit: trail::Literal, cbox: trail::ColBox) -> bool {
                 Some(lo) => i128::from(cur_hi).saturating_sub(i128::from(lo)),
                 None => i128::from(cur_hi).abs(),
             };
-            gain.saturating_mul(1_024) >= scale.max(1_024)
+            gain.saturating_mul(activity::MIN_GAIN_DIVISOR) >= scale.max(activity::MIN_GAIN_DIVISOR)
         }
     }
 }
