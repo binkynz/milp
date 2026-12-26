@@ -94,10 +94,8 @@ pub struct StoredNode {
     pub bound: NodeBoundMeta,
     /// Cumulative bound changes and warm-start basis snapshot.
     pub payload: NodePayload,
-    /// Queue-internal ordered projection score bits cached on insertion.
-    pub(super) proj_bits: u64,
-    /// Queue-internal insertion sequence cached on insertion for DFS key removal.
-    pub(super) dfs_seq: u64,
+    /// Queue-internal insertion sequence, set on insertion.
+    pub(super) seq: u64,
 }
 
 impl StoredNode {
@@ -119,8 +117,7 @@ impl StoredNode {
                 branch_lp_value: None,
                 completion_basis: None,
             },
-            proj_bits: 0,
-            dfs_seq: 0,
+            seq: 0,
         }
     }
 
@@ -200,8 +197,7 @@ impl StoredNode {
                     branch_lp_value,
                     completion_basis,
                 },
-            proj_bits: _,
-            dfs_seq: _,
+            seq: _,
         } = self;
         let id = remap_id(id);
         let lineage = lineage
@@ -235,8 +231,7 @@ impl StoredNode {
                 branch_lp_value,
                 completion_basis,
             },
-            proj_bits: 0,
-            dfs_seq: 0,
+            seq: 0,
         }
     }
 
@@ -347,8 +342,7 @@ mod tests {
                 Vec::new(),
             )
             .with_branch_lp_value(Some(0.5));
-            node.proj_bits = 11;
-            node.dfs_seq = 12;
+            node.seq = 12;
 
             let mut seen = Vec::new();
             let shift = |id: space_node::NodeId| space_node::NodeId::new(4, id.sequence() + 100);
@@ -364,7 +358,7 @@ mod tests {
                 node.tree.lineage.ids().map(shift).collect::<Vec<_>>()
             );
             assert_eq!(out.tree.generation, 8);
-            assert_eq!((out.proj_bits, out.dfs_seq), (0, 0));
+            assert_eq!(out.seq, 0);
             assert_eq!(out.tree.depth, node.tree.depth);
             assert_eq!(out.tree.last_branch_col, node.tree.last_branch_col);
             assert_eq!(out.bound, node.bound);

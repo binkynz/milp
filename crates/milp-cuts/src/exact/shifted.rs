@@ -60,6 +60,14 @@ impl ShiftedIntVar {
         }
     }
 
+    /// Coefficient of the nonnegative slack that replaces `col` under the active shift.
+    pub(crate) const fn shifted_coeff(&self) -> Option<i128> {
+        match self.shift {
+            super::Shift::Lower(_) => Some(self.coeff),
+            super::Shift::Upper(_) => self.coeff.checked_neg(),
+        }
+    }
+
     /// Nonnegative LP distance from the active shift bound.
     pub(crate) fn distance(&self) -> f64 {
         match self.shift {

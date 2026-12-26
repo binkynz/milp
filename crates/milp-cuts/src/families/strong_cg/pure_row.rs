@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use milp_core::domain;
 use milp_core::problem::column;
 use milp_core::space::validity;
+use milp_exact::wide;
 use milp_model::kernel::{cut, cut_proof as cp, structure};
 
 use crate::env as separate;
@@ -16,6 +17,8 @@ use crate::vub;
 pub(super) struct PureRow {
     pub(super) integers: Vec<exact::shifted::ShiftedIntVar>,
     upper: i128,
+    /// `upper` over the shifted columns, or `None` where it leaves `i128`.
+    shifted_upper: Option<i128>,
     row_premises: Vec<(cp::RowPremise, i128)>,
     bound_premises: Vec<(cp::ColumnPremise, i128)>,
     validity: validity::Validity,
@@ -71,7 +74,8 @@ impl PureRow {
         }
 
         let integers = env.shifted_integers(integers)?;
-        (!integers.is_empty()).then_some(Self {
+        (!integers.is_empty()).then(|| Self {
+            shifted_upper: shifted_upper(&integers, upper),
             integers,
             upper,
             row_premises,
@@ -84,13 +88,8 @@ impl PureRow {
         exact::sweep_ops(self.integers.len())
     }
 
-    pub(super) fn shifted_upper(&self) -> Option<i128> {
-        let mut upper = self.upper;
-        for v in &self.integers {
-            let (_, constant) = v.shift.apply(v.coeff)?;
-            upper = upper.checked_sub(constant)?;
-        }
-        Some(upper)
+    pub(super) const fn shifted_upper(&self) -> Option<i128> {
+        self.shifted_upper
     }
 
     pub(super) fn shifted_upper_complemented(
@@ -121,6 +120,7 @@ impl PureRow {
             .collect::<Option<Vec<_>>>()?;
 
         changed.then(|| Self {
+            shifted_upper: shifted_upper(&integers, self.upper),
             integers,
             upper: self.upper,
             row_premises: self.row_premises.clone(),
@@ -141,88 +141,141 @@ impl PureRow {
         let min_eff = env.control.settings.strong_cg.min_efficacy.approximate();
         let max_dyn = u128::from(env.control.settings.strong_cg.max_dynamism);
 
-        let mut shifted = Vec::with_capacity(self.integers.len());
-        let mut upper = self.upper;
+        let rounding = Rounding::new(self.shifted_upper?, divisor, env.is_certified_vipr())?;
+        let mut restored_terms = Vec::with_capacity(self.integers.len());
+        let mut final_upper = rounding.upper()?;
         for v in &self.integers {
-            let (s_coeff, constant) = v.shift.apply(v.coeff)?;
-            upper = upper.checked_sub(constant)?;
-            shifted.push((v, s_coeff));
-        }
-
-        let params = super::strengthen_remainder_params(upper, divisor)?;
-        let remainder = params.remainder;
-        let keep = params.keep;
-        let quotient = params.quotient;
-        let k = params.k;
-        let scale = params.scale;
-
-        let vipr = env.is_certified_vipr();
-        let eff_scale = if vipr { 1 } else { scale };
-        let mut restored_terms = Vec::with_capacity(shifted.len());
-        let mut final_upper = quotient.checked_mul(eff_scale)?;
-        let mut col_premises = self.bound_premises.clone();
-
-        for (v, s_coeff) in shifted {
-            let qj = s_coeff.div_euclid(divisor);
-            let rj = s_coeff.rem_euclid(divisor);
-            let pj = if rj > remainder {
-                rj.checked_sub(remainder)?
-                    .checked_mul(k)?
-                    .checked_add(keep.checked_sub(1)?)?
-                    .checked_div(keep)?
-            } else {
-                0
-            };
-            if vipr && pj != 0 {
-                return None;
-            }
-            let cj = qj.checked_mul(eff_scale)?.checked_add(pj)?;
-            let (coeff_x, constant) = v.shift.restore(cj)?;
+            let (coeff_x, constant) = v.shift.restore(rounding.coeff(v.shifted_coeff()?)?)?;
             final_upper = final_upper.checked_sub(constant)?;
             if coeff_x != 0 {
                 restored_terms.push((v.col, coeff_x));
             }
-            let (shift_side, shift_val) = match v.shift {
-                exact::Shift::Lower(lo) => (domain::Side::Lower, lo),
-                exact::Shift::Upper(hi) => (domain::Side::Upper, hi),
-            };
-            if cj != 0 {
-                col_premises.push((v.shift.premise(v.col), cj.abs()));
-            } else if s_coeff != 0
-                && !separate::column_bound_is_global(
-                    env.model.problem,
-                    v.col,
-                    shift_side,
-                    shift_val,
-                )
-            {
-                col_premises.push((v.shift.premise(v.col), s_coeff.abs()));
-            }
         }
 
         let deriv = exact::Derivation::raw_exact(restored_terms, final_upper)?;
+        let guard = env.scope.guard(self.validity);
+        let accepted = |cut: &cut::Cut| {
+            let eff = cut.efficacy(env.relaxation.point);
+            cut.dynamism().is_some_and(|d| d <= max_dyn) && eff.is_finite() && eff > min_eff
+        };
+        // Most rows separate too little: those are turned down before their proof is assembled.
+        // One that must be coarsened first is judged as built.
+        let unproved = deriv.unproved_cut(cut::SeparatorSlot::StrongCg, env.model.problem, guard);
+        if unproved.is_some_and(|cut| !accepted(&cut)) {
+            return None;
+        }
+
         let proof = cp::CutProof::combined(
-            env.scope.guard(self.validity),
+            guard,
             cp::CombinedProof::new(
                 self.row_premises.clone(),
-                col_premises,
+                self.premises(env, &rounding)?,
                 divisor,
                 cp::RoundMode::IntegerRounded,
             ),
         );
 
-        let cut_obj = separate::finalize_cut_with_fallback(
+        separate::finalize_cut_with_fallback(
             &deriv,
             cut::SeparatorSlot::StrongCg,
             env,
             bases,
             proof,
-        )?;
-        let dyn_ok = cut_obj.dynamism().is_some_and(|d| d <= max_dyn);
-        let eff = cut_obj.efficacy(env.relaxation.point);
-
-        (dyn_ok && eff.is_finite() && eff > min_eff).then_some(cut_obj)
+        )
+        .filter(accepted)
     }
+
+    /// Column premises of the row's derivation under `rounding`.
+    fn premises(
+        &self,
+        env: &separate::SeparationEnv<'_>,
+        rounding: &Rounding,
+    ) -> Option<Vec<(cp::ColumnPremise, i128)>> {
+        let mut premises = self.bound_premises.clone();
+        for v in &self.integers {
+            let shifted = v.shifted_coeff()?;
+            let rounded = rounding.coeff(shifted)?;
+            let (side, value) = match v.shift {
+                exact::Shift::Lower(lo) => (domain::Side::Lower, lo),
+                exact::Shift::Upper(hi) => (domain::Side::Upper, hi),
+            };
+            if rounded != 0 {
+                premises.push((v.shift.premise(v.col), rounded.abs()));
+            } else if shifted != 0
+                && !separate::column_bound_is_global(env.model.problem, v.col, side, value)
+            {
+                premises.push((v.shift.premise(v.col), shifted.abs()));
+            }
+        }
+        Some(premises)
+    }
+}
+
+fn shifted_upper(integers: &[exact::shifted::ShiftedIntVar], upper: i128) -> Option<i128> {
+    integers.iter().try_fold(upper, |upper, v| {
+        let (_, constant) = v.shift.apply(v.coeff)?;
+        upper.checked_sub(constant)
+    })
+}
+
+/// Strengthened Chvátal-Gomory rounding of a row by one divisor.
+struct Rounding {
+    params: super::RemainderParams,
+    divisor: i128,
+    /// Steps a remainder is raised by, below [`super::REMAINDER_DENOM`] by its own limit.
+    steps: i64,
+    /// Factor on every whole quotient: `1` where the certificate allows plain rounding only.
+    scale: i64,
+    certified: bool,
+}
+
+impl Rounding {
+    fn new(upper: i128, divisor: i128, certified: bool) -> Option<Self> {
+        let params = super::strengthen_remainder_params(upper, divisor)?;
+        let scale = if certified { 1 } else { params.scale };
+        Some(Self {
+            steps: i64::try_from(params.k).ok()?,
+            scale: i64::try_from(scale).ok()?,
+            params,
+            divisor,
+            certified,
+        })
+    }
+
+    fn upper(&self) -> Option<i128> {
+        wide::Narrow::product(self.scale, self.params.quotient)
+    }
+
+    /// Rounded coefficient of a nonnegative integer whose coefficient is `shifted`.
+    fn coeff(&self, shifted: i128) -> Option<i128> {
+        let (quotient, left) = floor_div_rem(shifted, self.divisor)?;
+        let whole = wide::Narrow::product(self.scale, quotient)?;
+        let over = left.checked_sub(self.params.remainder)?;
+        if over <= 0 {
+            return Some(whole);
+        }
+        let keep = self.params.keep;
+        let raised = wide::Narrow::product(self.steps, over)?.checked_add(keep.checked_sub(1)?)?;
+        let (step, _) = floor_div_rem(raised, keep)?;
+        if self.certified && step != 0 {
+            return None;
+        }
+        whole.checked_add(step)
+    }
+}
+
+/// Euclidean quotient and remainder by a positive `divisor`, in one 64-bit division where both fit.
+fn floor_div_rem(value: i128, divisor: i128) -> Option<(i128, i128)> {
+    if let (Ok(value), Ok(divisor)) = (i64::try_from(value), i64::try_from(divisor)) {
+        let quotient = value.checked_div_euclid(divisor)?;
+        // No smaller than zero and below `divisor`, so neither step leaves `i64`.
+        let left = value.wrapping_sub(quotient.wrapping_mul(divisor));
+        return Some((i128::from(quotient), i128::from(left)));
+    }
+    Some((
+        value.checked_div_euclid(divisor)?,
+        value.checked_rem_euclid(divisor)?,
+    ))
 }
 
 /// Variable bound that replaces a continuous column, with its proof.
@@ -300,4 +353,22 @@ fn pick_variable_bound(
             validity: separate::join_validity(joined, row_validity, lineage)?,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn floor_division_is_euclidean_at_every_width() {
+        let edges = [0, 1, 7, 1 << 40, i128::from(i64::MAX), 1 << 90, i128::MAX];
+        for value in edges.into_iter().flat_map(|v| [v, -v, v - 1, -v - 1]) {
+            for divisor in [1, 2, 7, 1 << 40, i128::from(i64::MAX), 1 << 64, i128::MAX] {
+                assert_eq!(
+                    super::floor_div_rem(value, divisor),
+                    Some((value.div_euclid(divisor), value.rem_euclid(divisor))),
+                    "{value} / {divisor}"
+                );
+            }
+        }
+        assert_eq!(super::floor_div_rem(5, 0), None);
+    }
 }

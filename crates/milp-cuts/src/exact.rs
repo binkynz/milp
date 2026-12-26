@@ -115,22 +115,30 @@ pub fn merge_ops(len: usize) -> u64 {
 
 // Sorts `raw_terms` by column (stable, so duplicate columns accumulate in input order and
 // overflow behaves exactly like an ordered map fold), merges adjacent duplicates with checked
-// addition, and drops zero coefficients. Input that is already column-sorted costs one linear
-// pass. Returns `None` on coefficient overflow.
+// addition, and drops zero coefficients. Input in strictly ascending column order, as most is, has
+// nothing to merge and is handed back in place. Returns `None` on coefficient overflow.
 fn merge_sorted_terms(mut raw_terms: Vec<(column::Id, i128)>) -> Option<Vec<(column::Id, i128)>> {
     raw_terms.retain(|&(_, c)| c != 0);
-    raw_terms.sort_by_key(|&(col, _)| col);
-    let mut merged: Vec<(column::Id, i128)> = Vec::with_capacity(raw_terms.len());
-    for (col, coeff) in raw_terms {
-        match merged.last_mut() {
-            Some((last_col, last_coeff)) if *last_col == col => {
-                *last_coeff = last_coeff.checked_add(coeff)?;
-            }
-            _ => merged.push((col, coeff)),
-        }
+    if raw_terms.is_sorted_by(|l, r| l.0 < r.0) {
+        return Some(raw_terms);
     }
-    merged.retain(|&(_, c)| c != 0);
-    Some(merged)
+    raw_terms.sort_by_key(|&(col, _)| col);
+    let mut overflowed = false;
+    raw_terms.dedup_by(|next, kept| {
+        if next.0 != kept.0 {
+            return false;
+        }
+        match kept.1.checked_add(next.1) {
+            Some(sum) => kept.1 = sum,
+            None => overflowed = true,
+        }
+        true
+    });
+    if overflowed {
+        return None;
+    }
+    raw_terms.retain(|&(_, c)| c != 0);
+    Some(raw_terms)
 }
 
 /// Canonicalized sparse integer linear inequality `sum_j a_j x_j <= upper` ready for proof/cut assembly.
@@ -219,13 +227,25 @@ impl Derivation {
         if weight <= 0 {
             return None;
         }
-        let mut out = self.terms.clone();
+        let upper = self.upper.checked_add(other.upper.checked_mul(weight)?)?;
+        let mut terms = Vec::with_capacity(self.terms.len().saturating_add(other.terms.len()));
+        let mut own = self.terms.iter().copied().peekable();
         for &(col, coeff) in &other.terms {
-            out.push((col, coeff.checked_mul(weight)?));
+            while let Some(term) = own.next_if(|&(at, _)| at < col) {
+                terms.push(term);
+            }
+            let added = coeff.checked_mul(weight)?;
+            let sum = match own.next_if(|&(at, _)| at == col) {
+                Some((_, held)) => held.checked_add(added)?,
+                None => added,
+            };
+            if sum != 0 {
+                terms.push((col, sum));
+            }
         }
-        let rhs = self.upper.checked_add(other.upper.checked_mul(weight)?)?;
+        terms.extend(own);
 
-        Self::raw_exact(out, rhs)
+        (!terms.is_empty()).then_some(Self { terms, upper })
     }
 
     /// Eliminates tiny-magnitude coefficients whose ratio to the largest coefficient magnitude
@@ -301,24 +321,49 @@ impl Derivation {
         if self.terms.is_empty() {
             return None;
         }
+        let (divisor, mode) = self.gcd_step(problem);
+        if divisor == 1 {
+            return Some((self.clone(), 1, mode));
+        }
+
+        Some((self.divided(divisor), divisor, mode))
+    }
+
+    // The divisor `gcd_reduce` takes, `1` where it leaves the row as it is, and how it rounds.
+    fn gcd_step(&self, problem: &problem::Problem) -> (i128, pf::RoundMode) {
         let gcd = integer::gcd_all_i128(self.terms.iter().map(|&(_, v)| v));
         let divisor = i128::try_from(gcd).ok().filter(|&d| d > 0).unwrap_or(1);
-        let is_exact = self.upper.rem_euclid(divisor) == 0;
-        if divisor == 1 || !(is_exact || self.all_integer(problem)) {
-            return Some((self.clone(), 1, pf::RoundMode::Exact));
+        if divisor == 1 || self.upper.rem_euclid(divisor) == 0 {
+            (divisor, pf::RoundMode::Exact)
+        } else if self.all_integer(problem) {
+            (divisor, pf::RoundMode::IntegerRounded)
+        } else {
+            (1, pf::RoundMode::Exact)
         }
+    }
+
+    fn divided(&self, divisor: i128) -> Self {
         let terms = self.terms.iter().map(|&(col, c)| (col, c / divisor));
-        let reduced = Self {
+        Self {
             terms: terms.collect(),
             upper: self.upper.div_euclid(divisor),
-        };
-        let mode = if is_exact {
-            pf::RoundMode::Exact
-        } else {
-            pf::RoundMode::IntegerRounded
+        }
+    }
+
+    /// The cut [`Self::build_cut_with_fallback`] would build, without a proof, or `None` where its
+    /// row must first be coarsened. Lets a separator turn down a weak row before it assembles one.
+    pub(crate) fn unproved_cut(
+        &self,
+        slot: cut::SeparatorSlot,
+        problem: &problem::Problem,
+        guard: validity::ValidityGuard,
+    ) -> Option<cut::Cut> {
+        let (terms, upper) = match self.gcd_step(problem) {
+            (1, _) => self.engine_row()?,
+            (divisor, _) => self.divided(divisor).engine_row()?,
         };
 
-        Some((reduced, divisor, mode))
+        cut::Cut::new(slot, terms, upper, pf::CutProof::uncertified(guard))
     }
 
     pub(super) fn all_integer(&self, problem: &problem::Problem) -> bool {
@@ -406,11 +451,10 @@ impl Derivation {
         if max_term > MAX_ENGINE_COEFF || self.upper.unsigned_abs() > max_upper {
             return None;
         }
-        let terms = self
-            .terms
-            .iter()
-            .map(|&(col, c)| i64::try_from(c).ok().map(|v| (col, v)))
-            .collect::<Option<Vec<_>>>()?;
+        let mut terms = Vec::with_capacity(self.terms.len());
+        for &(col, c) in &self.terms {
+            terms.push((col, i64::try_from(c).ok()?));
+        }
 
         Some((terms, i64::try_from(self.upper).ok()?))
     }
@@ -483,9 +527,13 @@ fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Option<cut::Cu
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use milp_core::problem::{self, builder, column, constraint, objective};
     use milp_core::space::validity;
     use milp_core::{domain, util};
+    use milp_model::kernel::{cut, cut_proof, structure};
+    use proptest::prelude::*;
 
     use crate::exact;
 
@@ -505,6 +553,97 @@ mod tests {
             assert!(ops < n64 * u64::from(shift).max(2), "n = {n}: {ops}");
             assert!(ops > prev, "monotone at n = {n}");
             prev = ops;
+        }
+    }
+
+    proptest! {
+        #![proptest_config(milp_testkit::proptest_config(256))]
+
+        #[test]
+        fn merging_matches_an_ordered_map_fold(
+            left in terms(),
+            right in terms(),
+            weight in prop::sample::select(vec![1_i128, 3, i128::MAX / 4]),
+            upper in -9_i128..9,
+        ) {
+            let fold = |raw: &[(column::Id, i128)]| {
+                let mut sums: BTreeMap<column::Id, i128> = BTreeMap::new();
+                for &(col, coeff) in raw {
+                    let sum = sums.entry(col).or_insert(0);
+                    *sum = sum.checked_add(coeff)?;
+                }
+                sums.retain(|_, sum| *sum != 0);
+                Some(sums.into_iter().collect::<Vec<_>>())
+            };
+            prop_assert_eq!(super::merge_sorted_terms(left.clone()), fold(&left));
+
+            let build = |raw| exact::Derivation::raw_exact(raw, upper);
+            if let (Some(left), Some(right)) = (build(left), build(right)) {
+                let raw: Option<Vec<_>> = left
+                    .terms()
+                    .map(Some)
+                    .chain(right.terms().map(|(col, c)| Some((col, c.checked_mul(weight)?))))
+                    .collect();
+                let expected = raw
+                    .and_then(|raw| fold(&raw))
+                    .filter(|terms| !terms.is_empty())
+                    .zip(upper.checked_mul(weight).and_then(|scaled| upper.checked_add(scaled)));
+                let sum = left.plus(&right, weight);
+                prop_assert_eq!(
+                    sum.map(|sum| (sum.terms().collect::<Vec<_>>(), sum.upper())),
+                    expected
+                );
+            }
+        }
+    }
+
+    fn terms() -> impl Strategy<Value = Vec<(column::Id, i128)>> {
+        let coeff = prop::sample::select(vec![0_i128, 1, -1, 2, -2, 5, i128::MAX, i128::MIN + 1]);
+        prop::collection::vec((0_u32..6, coeff), 0..9).prop_map(|raw| {
+            raw.into_iter()
+                .map(|(col, coeff)| (column::Id::new(col), coeff))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn an_unproved_cut_is_the_built_one_without_its_proof() {
+        let mut mb = builder::Builder::new();
+        let x = mb.add_integer(0, 10).expect("x");
+        let y = mb.add_integer(0, 10).expect("y");
+        let z = mb.add_continuous(0, 10).expect("z");
+        mb.objective(vec![(x, 1)]).expect("obj");
+        let problem = mb.build().expect("problem");
+        let sides = exact::read_col_bound_sides(&problem);
+        let guard = validity::ValidityGuard::from_authorized(structure::global_validity(), false);
+        let slot = cut::SeparatorSlot::StrongCg;
+        let huge = 1_i128 << 50;
+        for (terms, upper, is_direct) in [
+            (vec![(x, 2), (y, 3)], 7, true),
+            // Divided and rounded, divided exactly, and kept because `z` is continuous.
+            (vec![(x, 4), (y, -6)], 7, true),
+            (vec![(x, 4), (z, 6)], 8, true),
+            (vec![(x, 4), (z, 6)], 7, true),
+            (vec![(x, huge), (y, 3)], huge, false),
+        ] {
+            let deriv = exact::Derivation::raw_exact(terms, upper).expect("terms");
+            let proof = cut_proof::CutProof::combined(
+                guard,
+                cut_proof::CombinedProof::new(
+                    Vec::new(),
+                    Vec::new(),
+                    1,
+                    cut_proof::RoundMode::Exact,
+                ),
+            );
+            let built = deriv.into_cut(slot, &problem, &sides, proof);
+            let unproved = deriv.unproved_cut(slot, &problem, guard);
+            assert_eq!(unproved.is_some(), is_direct);
+            if let Some(unproved) = unproved {
+                let built = built.expect("cut");
+                assert_eq!(unproved.terms(), built.terms());
+                assert_eq!(unproved.upper(), built.upper());
+            }
         }
     }
 

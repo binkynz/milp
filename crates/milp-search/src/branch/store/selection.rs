@@ -314,8 +314,8 @@ impl super::FrontierQueue {
 
         let candidates = [
             self.indices.by_lower.first().map(|k| k.id),
-            self.indices.by_projection.first().map(|k| k.id),
-            self.indices.by_estimate.first().map(|k| k.id),
+            self.indices.by_projection.first(),
+            self.indices.by_estimate.first(),
         ];
         let mut best_node: Option<&super::StoredNode> = None;
         let mut best_score = f64::INFINITY;
@@ -349,7 +349,7 @@ impl super::FrontierQueue {
                 .indices
                 .by_dfs
                 .first()
-                .map(|k| (k.id, PlungePick::Plunge));
+                .map(|id| (id, PlungePick::Plunge));
         }
 
         match self.policy.mode {
@@ -362,7 +362,7 @@ impl super::FrontierQueue {
                 .indices
                 .by_estimate
                 .first()
-                .map(|k| (k.id, PlungePick::Plunge)),
+                .map(|id| (id, PlungePick::Plunge)),
             policy::NodeSelectionMode::HybridPlungeEstimate => {
                 if let Some(cid) = self.try_pop_plunge_child() {
                     return Some((cid, PlungePick::Plunge));

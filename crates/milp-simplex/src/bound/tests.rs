@@ -403,14 +403,17 @@ fn a_pass_that_stops_early_hands_out_no_stale_reduced_costs() {
     );
     let whole = evaluation.evaluate(&multipliers(0.0), &model, boxes, objective);
     assert!(matches!(whole, evaluation::Reading::Value(_)), "{whole:?}");
-    assert_eq!(of(evaluation.as_evaluated_pricing().unwrap()), [1.0, 7.0]);
+    let mut spent = effort::Effort::default();
+    let kept = evaluation.whole(&model, &mut spent).unwrap();
+    assert_eq!(of(kept.pricing()), [1.0, 7.0]);
+    assert_eq!(spent, effort::Effort::default(), "a finished pass is free");
 
     // R = (1 - 2, 7 - 2): the first picks its open upper side, so the pass stops there.
     let cut = evaluation.evaluate(&multipliers(2.0), &model, boxes, objective);
     assert_eq!(cut, evaluation::Reading::Unbounded);
     assert!(evaluation.as_evaluated_pricing().is_none());
     assert!(evaluation.reduced(slot::Var::from_slot(1)).is_none());
-    let mut spent = effort::Effort::default();
     let recomputed = evaluation.whole(&model, &mut spent).unwrap();
     assert_eq!(of(recomputed.pricing()), [-1.0, 5.0]);
+    assert_ne!(spent, effort::Effort::default());
 }

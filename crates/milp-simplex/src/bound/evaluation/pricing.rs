@@ -46,18 +46,18 @@ impl CoarserGrid {
     }
 }
 
-// The last evaluation's pricing: as its last pass left it, or recomputed where that pass stopped
-// early.
+// The last evaluation's pricing: as its last pass left it, or built anew where that pass kept it
+// narrow or stopped early.
 pub(crate) enum WholePricing<'a> {
     Kept(EvaluatedPricing<'a>),
-    Recomputed(CoarserGrid),
+    Rebuilt(CoarserGrid),
 }
 
 impl WholePricing<'_> {
     pub(crate) fn pricing(&self) -> EvaluatedPricing<'_> {
         match self {
             WholePricing::Kept(pricing) => *pricing,
-            WholePricing::Recomputed(grid) => grid.pricing(),
+            WholePricing::Rebuilt(grid) => grid.pricing(),
         }
     }
 }

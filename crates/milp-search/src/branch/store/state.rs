@@ -1,11 +1,13 @@
 //! Priority-index, memory-guard, plunging, and open-tree statistics backing [`super::FrontierQueue`].
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use milp_core::space::node as space_node;
 use milp_exact::number;
 use milp_model::kernel::{estimate, regime};
+
+use super::{heap, selection};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ExactBoundOrd(pub(super) Option<number::Rational>);
@@ -35,29 +37,112 @@ pub(super) struct LowerKey {
     pub(super) id: space_node::NodeId,
 }
 
+impl LowerKey {
+    pub(super) fn of(node: &super::StoredNode) -> Self {
+        Self {
+            lower: ExactBoundOrd(node.bound.lower.clone()),
+            depth: Reverse(node.tree.depth),
+            est_bits: estimate_bits(node),
+            id: node.id,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct EstimateKey {
-    pub(super) approx_bits: u64,
-    pub(super) depth: Reverse<u32>,
-    pub(super) lower: ExactBoundOrd,
-    pub(super) id: space_node::NodeId,
+    approx_bits: u64,
+    depth: Reverse<u32>,
+    lower: ExactBoundOrd,
+    id: space_node::NodeId,
+    seq: u64,
+}
+
+impl EstimateKey {
+    pub(super) fn of(node: &super::StoredNode) -> Self {
+        Self {
+            approx_bits: estimate_bits(node),
+            depth: Reverse(node.tree.depth),
+            lower: ExactBoundOrd(node.bound.lower.clone()),
+            id: node.id,
+            seq: node.seq,
+        }
+    }
+}
+
+impl heap::OpenKey for EstimateKey {
+    fn id(&self) -> space_node::NodeId {
+        self.id
+    }
+
+    fn seq(&self) -> u64 {
+        self.seq
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ProjectionKey {
-    pub(super) proj_bits: u64,
-    pub(super) depth: Reverse<u32>,
-    pub(super) lower: ExactBoundOrd,
-    pub(super) id: space_node::NodeId,
+    proj_bits: u64,
+    depth: Reverse<u32>,
+    lower: ExactBoundOrd,
+    id: space_node::NodeId,
+    seq: u64,
+}
+
+impl ProjectionKey {
+    pub(super) fn of(node: &super::StoredNode, proj_bits: u64) -> Self {
+        Self {
+            proj_bits,
+            depth: Reverse(node.tree.depth),
+            lower: ExactBoundOrd(node.bound.lower.clone()),
+            id: node.id,
+            seq: node.seq,
+        }
+    }
+}
+
+impl heap::OpenKey for ProjectionKey {
+    fn id(&self) -> space_node::NodeId {
+        self.id
+    }
+
+    fn seq(&self) -> u64 {
+        self.seq
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct DfsKey {
-    pub(super) neg_depth: u32,
-    pub(super) est_bits: u64,
-    pub(super) lower: ExactBoundOrd,
-    pub(super) neg_seq: u64,
-    pub(super) id: space_node::NodeId,
+    neg_depth: u32,
+    est_bits: u64,
+    lower: ExactBoundOrd,
+    neg_seq: u64,
+    id: space_node::NodeId,
+}
+
+impl DfsKey {
+    pub(super) fn of(node: &super::StoredNode) -> Self {
+        Self {
+            neg_depth: u32::MAX.saturating_sub(node.tree.depth),
+            est_bits: estimate_bits(node),
+            lower: ExactBoundOrd(node.bound.lower.clone()),
+            neg_seq: u64::MAX.saturating_sub(node.seq),
+            id: node.id,
+        }
+    }
+}
+
+impl heap::OpenKey for DfsKey {
+    fn id(&self) -> space_node::NodeId {
+        self.id
+    }
+
+    fn seq(&self) -> u64 {
+        u64::MAX.saturating_sub(self.neg_seq)
+    }
+}
+
+fn estimate_bits(node: &super::StoredNode) -> u64 {
+    selection::ordered_f64_bits(node.bound.estimate.to_f64_lossy())
 }
 
 /// Active incumbent, gap context, and regime snapshot guiding frontier selection.
@@ -78,14 +163,25 @@ impl Default for SelectionState {
     }
 }
 
-/// Canonical ordered maps and sets indexing open nodes by lower bound, estimate, projection, and DFS.
+/// Open nodes and their orders by lower bound, estimate, projection, and DFS. Only the lower
+/// bounds are ever read past the first, so the others are heaps.
 #[derive(Clone, Debug, Default)]
 pub(super) struct FrontierIndices {
-    pub(super) nodes: BTreeMap<space_node::NodeId, super::StoredNode>,
+    pub(super) nodes: heap::OpenNodes,
     pub(super) by_lower: BTreeSet<LowerKey>,
-    pub(super) by_estimate: BTreeSet<EstimateKey>,
-    pub(super) by_projection: BTreeSet<ProjectionKey>,
-    pub(super) by_dfs: BTreeSet<DfsKey>,
+    pub(super) by_estimate: heap::OpenHeap<EstimateKey>,
+    pub(super) by_projection: heap::OpenHeap<ProjectionKey>,
+    /// Kept only under memory pressure, the one time it is read.
+    pub(super) by_dfs: heap::OpenHeap<DfsKey>,
+}
+
+impl FrontierIndices {
+    /// Brings the heaps up to date with nodes removed since they were last read.
+    pub(super) fn settle(&mut self) {
+        self.by_estimate.settle(&self.nodes);
+        self.by_projection.settle(&self.nodes);
+        self.by_dfs.settle(&self.nodes);
+    }
 }
 
 /// Hysteresis watermarks controlling temporary memory-pressure DFS plunging.

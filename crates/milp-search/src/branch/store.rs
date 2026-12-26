@@ -7,12 +7,11 @@
 //! J. A. (1974). Practical solution of large mixed integer programming problems with UMPIRE.
 //! Management Science 20(5):736-773) and continuous gap-scaled plunge bound tolerances.
 
-use std::cmp::Reverse;
-
 use milp_exact::number;
 use milp_model::kernel::{estimate, regime};
 use milp_model::policy;
 
+mod heap;
 mod node;
 mod selection;
 mod state;
@@ -143,13 +142,14 @@ impl FrontierQueue {
     /// Inserts a open child node into all deterministic priority indices.
     pub fn push(&mut self, mut node: StoredNode) {
         let id = node.id;
-        if let Some(old) = self.indices.nodes.remove(&id) {
-            self.remove_index_entries(&old);
+        let replaced = self.indices.nodes.remove(&id);
+        if let Some(old) = &replaced {
+            self.forget(old);
         }
         let seq = self.plunge.insert_seq;
         self.plunge.insert_seq = self.plunge.insert_seq.saturating_add(1);
+        node.seq = seq;
 
-        let est_bits = selection::ordered_f64_bits(node.bound.estimate.to_f64_lossy());
         if let Some(lb) = node
             .bound
             .lower
@@ -169,34 +169,14 @@ impl FrontierQueue {
             }
         }
         let proj_bits = selection::ordered_f64_bits(self.compute_projection_score(&node));
-        node.proj_bits = proj_bits;
-        node.dfs_seq = seq;
-        let lower = state::ExactBoundOrd(node.bound.lower.clone());
-        self.indices.by_lower.insert(state::LowerKey {
-            lower: lower.clone(),
-            depth: Reverse(node.tree.depth),
-            est_bits,
-            id,
-        });
-        self.indices.by_estimate.insert(state::EstimateKey {
-            approx_bits: est_bits,
-            depth: Reverse(node.tree.depth),
-            lower: lower.clone(),
-            id,
-        });
-        self.indices.by_projection.insert(state::ProjectionKey {
-            proj_bits,
-            depth: Reverse(node.tree.depth),
-            lower: lower.clone(),
-            id,
-        });
-        self.indices.by_dfs.insert(state::DfsKey {
-            neg_depth: u32::MAX.saturating_sub(node.tree.depth),
-            est_bits,
-            lower,
-            neg_seq: u64::MAX.saturating_sub(seq),
-            id,
-        });
+        self.indices.by_lower.insert(state::LowerKey::of(&node));
+        self.indices.by_estimate.push(state::EstimateKey::of(&node));
+        self.indices
+            .by_projection
+            .push(state::ProjectionKey::of(&node, proj_bits));
+        if self.memory.active {
+            self.indices.by_dfs.push(state::DfsKey::of(&node));
+        }
         self.stats.open_weight = self
             .stats
             .open_weight
@@ -211,7 +191,10 @@ impl FrontierQueue {
                 self.plunge.last_children[1] = Some(id);
             }
         }
-        self.indices.nodes.insert(id, node);
+        self.indices.nodes.insert(id, Box::new(node));
+        if replaced.is_some() {
+            self.indices.settle();
+        }
         self.update_memory_state();
     }
 
@@ -223,7 +206,8 @@ impl FrontierQueue {
         }
         let (id, pick) = self.pick_next_id()?;
         let node = self.indices.nodes.remove(&id)?;
-        self.remove_index_entries(&node);
+        self.forget(&node);
+        self.indices.settle();
         self.plunge.pop_count = self.plunge.pop_count.saturating_add(1);
         self.plunge.last_sibling = self
             .plunge
@@ -261,7 +245,7 @@ impl FrontierQueue {
         }
         self.update_memory_state();
 
-        Some(node)
+        Some(*node)
     }
 
     /// Removes and counts all queued nodes whose exact lower bound is dominated by `cutoff`.
@@ -291,16 +275,19 @@ impl FrontierQueue {
         let mut pruned = 0_usize;
         for id in to_remove {
             if let Some(node) = self.indices.nodes.remove(&id) {
-                self.remove_index_entries(&node);
+                self.forget(&node);
                 pruned = pruned.saturating_add(1);
             }
         }
+        self.indices.settle();
         self.update_memory_state();
 
         pruned
     }
 
-    fn remove_index_entries(&mut self, node: &StoredNode) {
+    /// Takes a node removed from the queue out of its statistics and lower-bound order; the heaps
+    /// let go of it when they next settle.
+    fn forget(&mut self, node: &StoredNode) {
         self.stats.open_weight = self
             .stats
             .open_weight
@@ -308,38 +295,20 @@ impl FrontierQueue {
         self.stats
             .open_bounds
             .remove(estimate::bound_value(node.bound.lower.as_ref()));
-        let est_bits = selection::ordered_f64_bits(node.bound.estimate.to_f64_lossy());
-        let lower = state::ExactBoundOrd(node.bound.lower.clone());
-        self.indices.by_lower.remove(&state::LowerKey {
-            lower: lower.clone(),
-            depth: Reverse(node.tree.depth),
-            est_bits,
-            id: node.id,
-        });
-        self.indices.by_estimate.remove(&state::EstimateKey {
-            approx_bits: est_bits,
-            depth: Reverse(node.tree.depth),
-            lower: lower.clone(),
-            id: node.id,
-        });
-        self.indices.by_projection.remove(&state::ProjectionKey {
-            proj_bits: node.proj_bits,
-            depth: Reverse(node.tree.depth),
-            lower: lower.clone(),
-            id: node.id,
-        });
-        let neg_depth = u32::MAX.saturating_sub(node.tree.depth);
-        self.indices.by_dfs.remove(&state::DfsKey {
-            neg_depth,
-            est_bits,
-            lower,
-            neg_seq: u64::MAX.saturating_sub(node.dfs_seq),
-            id: node.id,
-        });
+        self.indices.by_lower.remove(&state::LowerKey::of(node));
     }
 
     fn update_memory_state(&mut self) {
+        let was_active = self.memory.active;
         self.memory.update(self.indices.nodes.len());
+        match (was_active, self.memory.active) {
+            (false, true) => {
+                let keys = self.indices.nodes.values().map(|n| state::DfsKey::of(n));
+                self.indices.by_dfs.rebuild(keys);
+            }
+            (true, false) => self.indices.by_dfs.clear(),
+            (false, false) | (true, true) => {}
+        }
     }
 }
 
@@ -348,8 +317,9 @@ mod tests {
     use milp_core::space::node as space_node;
     use milp_exact::number;
     use milp_model::policy;
+    use proptest::prelude::*;
 
-    use super::selection;
+    use super::{selection, state};
     use crate::branch::store;
 
     fn sample_node(id_seq: u32, depth: u32, lb: i128, est: i128) -> store::StoredNode {
@@ -399,6 +369,40 @@ mod tests {
             assert_eq!(q.open_weight(), 0);
             assert_eq!(q.open_bounds(), estimate::BoundSum::default());
             assert!(rest <= expected);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(milp_testkit::proptest_config(256))]
+
+        /// Every order's first node is the least over the open ones, whatever was pushed again,
+        /// popped, or pruned since, and the depth-first one is kept only under memory pressure.
+        #[test]
+        fn each_order_leads_with_the_least_open_node(
+            steps in prop::collection::vec((0_u32..5, 0_u32..40, 1_u32..6, 0_i128..9, 0_i128..9), 1..250),
+        ) {
+            let mut q = store::FrontierQueue::new(policy::NodeSelectionPolicy::default());
+            q.memory.switch_limit = 24;
+            q.memory.resume_limit = 12;
+            for (action, id, depth, lb, est) in steps {
+                match action {
+                    0 => {
+                        let _ = q.pop_next();
+                    }
+                    1 if id == 0 => {
+                        let _ = q.prune_dominated(&number::Rational::from(lb), true);
+                    }
+                    _ => q.push(sample_node(id, depth, lb, lb + est)),
+                }
+                let open = || q.indices.nodes.values();
+                let least = open().min_by_key(|n| state::EstimateKey::of(n)).map(|n| n.id);
+                prop_assert_eq!(q.indices.by_estimate.first(), least);
+                let projected = q.indices.by_projection.first();
+                prop_assert!(projected.map_or(q.is_empty(), |id| q.indices.nodes.contains_key(&id)));
+                let deepest = open().min_by_key(|n| state::DfsKey::of(n)).map(|n| n.id);
+                prop_assert_eq!(q.indices.by_dfs.first(), deepest.filter(|_| q.memory.active));
+                prop_assert_eq!(q.indices.by_lower.len(), q.len());
+            }
         }
     }
 

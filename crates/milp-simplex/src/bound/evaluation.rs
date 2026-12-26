@@ -7,6 +7,7 @@
 //! - Arnold Neumaier, Oleg Shcherbina (2004). Safe bounds in linear and mixed-integer linear programming. Mathematical Programming 99(2):283-296.
 //! - Daniel E. Steffy, Kati Wolter (2013). Valid linear programming bounds for exact mixed-integer programming. INFORMS Journal on Computing 25(2):271-284.
 
+mod by_row;
 pub(crate) mod pricing;
 
 use milp_core::index::{self, Key as _};
@@ -25,10 +26,11 @@ use crate::{counter, session, slot, state};
 pub(crate) struct Evaluation {
     scaled: index::Vec<slot::Row, i128>,
     costs: index::Vec<slot::Var, i64>,
+    // Every reduced cost where `held` says so: in i128 as most evaluations leave them, or in 384
+    // bits.
+    sums: index::Vec<slot::Var, i128>,
     reduced: index::Vec<slot::Var, wide::Wide>,
-    // Whether the last pass over the columns wrote every reduced cost; one that stopped at a
-    // steering side, a width or a spent budget leaves an earlier evaluation's after it.
-    whole: bool,
+    held: Held,
     common: u16,
     // The multipliers behind the last bound, when it was corrected.
     correction: Option<correction::Correction>,
@@ -38,6 +40,16 @@ pub(crate) struct Evaluation {
     widened: Option<listing::Widened>,
     // What the last bound's correction did, whether it held or not; nothing when it ran none.
     effort: effort::Effort,
+}
+
+// Which table the last pass over the columns filled with every reduced cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    // Neither: a pass that stopped at a steering side, a width or a spent budget leaves an earlier
+    // evaluation's after it.
+    Neither,
+    Sums,
+    Reduced,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,14 +84,17 @@ impl Evaluation {
         scaled.fill(rows, 0);
         let mut costs = index::Vec::new();
         costs.fill(columns, 0);
+        let mut sums = index::Vec::new();
+        sums.fill(columns, 0);
         let mut reduced = index::Vec::new();
         reduced.fill(columns, wide::Wide::ZERO);
 
         Evaluation {
             scaled,
             costs,
+            sums,
             reduced,
-            whole: false,
+            held: Held::Neither,
             common: 0,
             correction: None,
             widened: None,
@@ -90,11 +105,12 @@ impl Evaluation {
     // R_j of the last evaluation, over the same denominator as its value; none where its pass over
     // the columns stopped early.
     pub(crate) fn reduced(&self, var: slot::Var) -> Option<value::Value> {
-        let pricing = self.as_evaluated_pricing()?;
-        pricing
-            .reduced()
-            .get(var)
-            .map(|&reduced| value::Value::new(reduced, pricing.common()))
+        let reduced = match self.held {
+            Held::Neither => return None,
+            Held::Sums => wide::Wide::from_i128(*self.sums.get(var)?),
+            Held::Reduced => *self.reduced.get(var)?,
+        };
+        Some(value::Value::new(reduced, self.common))
     }
 
     // `boxes` holds every variable's box in model units, logicals after the structurals; an
@@ -278,18 +294,30 @@ impl Evaluation {
         model: &model::Model,
         effort: &mut effort::Effort,
     ) -> Option<pricing::WholePricing<'_>> {
-        match self.as_evaluated_pricing() {
-            Some(pricing) => Some(pricing::WholePricing::Kept(pricing)),
-            None => self
-                .coarser(model, 0, effort)
-                .map(pricing::WholePricing::Recomputed),
-        }
+        let grid = match self.held {
+            Held::Reduced => {
+                return self.as_evaluated_pricing().map(pricing::WholePricing::Kept);
+            }
+            Held::Sums => {
+                let mut reduced = index::Vec::new();
+                for &sum in self.sums.values() {
+                    reduced.push(wide::Wide::from_i128(sum));
+                }
+                pricing::CoarserGrid {
+                    scaled: self.scaled.clone(),
+                    reduced,
+                    exponent: self.common,
+                }
+            }
+            Held::Neither => self.coarser(model, 0, effort)?,
+        };
+        Some(pricing::WholePricing::Rebuilt(grid))
     }
 
-    // Y and every R_j over 2^E of the last evaluation; none where its pass over the columns stopped
-    // early.
+    // Y and every R_j over 2^E as a finished `reduce_with_budget` left them; `whole` gives those of
+    // an evaluation alone, which mostly leaves them in i128.
     pub(crate) fn as_evaluated_pricing(&self) -> Option<pricing::EvaluatedPricing<'_>> {
-        self.whole.then_some(pricing::EvaluatedPricing {
+        (self.held == Held::Reduced).then_some(pricing::EvaluatedPricing {
             scaled: &self.scaled,
             reduced: &self.reduced,
             common: self.common,
@@ -411,7 +439,7 @@ impl Evaluation {
         effort: &mut effort::Effort,
         (model_pass, budget): (crate::counter::Pass, Option<effort::Budget>),
     ) -> Option<()> {
-        self.whole = false;
+        self.held = Held::Neither;
         let unit = 1_i128.checked_shl(u32::from(self.common))?;
         let columns = model.by_column();
         for ((column, reduced), &cost) in self
@@ -439,7 +467,7 @@ impl Evaluation {
                     )?,
                 };
         }
-        self.whole = true;
+        self.held = Held::Reduced;
         Some(())
     }
 
@@ -451,7 +479,7 @@ impl Evaluation {
         boxes: &index::Vec<slot::Var, column::Bounds>,
         objective: &[(slot::Var, i64)],
     ) -> Option<Reading> {
-        self.whole = false;
+        self.held = Held::Neither;
         let common = multipliers
             .terms()
             .map(|(_, _, exponent)| exponent)
@@ -474,26 +502,71 @@ impl Evaluation {
         }
 
         let unit = 1_i128 << common;
+        let by_row = by_row::reduce(
+            &mut self.sums,
+            (objective, common),
+            model.by_row(),
+            self.scaled.values(),
+        );
+        let (unbounded, held) = match by_row {
+            Some(()) => (self.columns_summed(&mut total, model, boxes)?, Held::Sums),
+            None => (
+                self.columns_apart(&mut total, model, boxes, unit)?,
+                Held::Reduced,
+            ),
+        };
+        if unbounded {
+            return Some(Reading::Unbounded);
+        }
+        self.held = held;
+        let total = total.value()?;
+
+        Some(Reading::Value(value::Value::new(total, self.common)))
+    }
+
+    // Adds the columns' part of the bound from the reduced costs `by_row::reduce` left in `sums`;
+    // true where one picks a side that steers in force.
+    fn columns_summed(
+        &self,
+        total: &mut wide::Total,
+        model: &model::Model,
+        boxes: &index::Vec<slot::Var, column::Bounds>,
+    ) -> Option<bool> {
+        let steered = model.steered();
+        let built = (model.column_steering(), model.boxes());
+        for ((slot, &value), &bounds) in (0_u32..).zip(self.sums.values()).zip(boxes.values()) {
+            if steered && Evaluation::unbounded(built, (slot, bounds), value.cmp(&0)) {
+                return Some(true);
+            }
+            Evaluation::add(total, value, bounds)?;
+        }
+        Some(false)
+    }
+
+    // `columns_summed` with each column's sum taken apart, in 384 bits where it leaves i128.
+    fn columns_apart(
+        &mut self,
+        total: &mut wide::Total,
+        model: &model::Model,
+        boxes: &index::Vec<slot::Var, column::Bounds>,
+        unit: i128,
+    ) -> Option<bool> {
         let columns = model.by_column();
         let steered = model.steered();
         let built = (model.column_steering(), model.boxes());
-        for (((column, reduced), &cost), &bounds) in self
-            .reduced
-            .values_mut()
-            .iter_mut()
-            .enumerate()
+        for (((slot, reduced), &cost), &bounds) in (0_u32..)
+            .zip(self.reduced.values_mut())
             .zip(self.costs.values())
             .zip(boxes.values())
         {
-            let slot = u32::try_from(column).ok()?;
             let entries = columns.line_slices(slot)?;
             match Evaluation::narrow_reduced_cost(cost, unit, entries, self.scaled.values()) {
                 Some(value) => {
                     *reduced = wide::Wide::from_i128(value);
                     if steered && Evaluation::unbounded(built, (slot, bounds), value.cmp(&0)) {
-                        return Some(Reading::Unbounded);
+                        return Some(true);
                     }
-                    Evaluation::add(&mut total, value, bounds)?;
+                    Evaluation::add(total, value, bounds)?;
                 }
                 None => {
                     *reduced = Evaluation::wide_reduced_cost(
@@ -503,16 +576,13 @@ impl Evaluation {
                         &self.scaled,
                     )?;
                     if steered && Evaluation::unbounded(built, (slot, bounds), reduced.signum()) {
-                        return Some(Reading::Unbounded);
+                        return Some(true);
                     }
                     total.add_wide(Evaluation::term(*reduced, bounds)?)?;
                 }
             }
         }
-        self.whole = true;
-        let total = total.value()?;
-
-        Some(Reading::Value(value::Value::new(total, self.common)))
+        Some(false)
     }
 
     // A column and its nonzeros.
@@ -555,15 +625,15 @@ impl Evaluation {
             let shift = u32::try_from(i64::from(common) - i64::from(exponent))
                 .ok()
                 .filter(|&shift| shift <= Evaluation::LARGEST_SHIFT)?;
+            if rounded == 0 {
+                *scaled = 0;
+                continue;
+            }
             let logical = u32::try_from(row.slot())
                 .ok()?
                 .checked_add(model.columns())
                 .map(slot::Var::from_slot)?;
             let &bounds = boxes.get(logical)?;
-            if rounded == 0 {
-                *scaled = 0;
-                continue;
-            }
             let value = i128::from(rounded).checked_mul(1_i128 << shift)?;
 
             Evaluation::add(&mut total, value, bounds)?;

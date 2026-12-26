@@ -2,6 +2,7 @@
 
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint};
+use milp_exact::wide;
 use milp_model::kernel::cut_proof as pf;
 use milp_model::lp_bridge::session;
 
@@ -232,8 +233,8 @@ impl Shift {
     #[must_use]
     pub fn apply(self, coeff: i128) -> Option<(i128, i128)> {
         match self {
-            Self::Lower(lo) => Some((coeff, coeff.checked_mul(i128::from(lo))?)),
-            Self::Upper(hi) => Some((coeff.checked_neg()?, coeff.checked_mul(i128::from(hi))?)),
+            Self::Lower(lo) => Some((coeff, wide::Narrow::product(lo, coeff)?)),
+            Self::Upper(hi) => Some((coeff.checked_neg()?, wide::Narrow::product(hi, coeff)?)),
         }
     }
 
@@ -242,11 +243,11 @@ impl Shift {
     pub fn restore(self, rounded: i128) -> Option<(i128, i128)> {
         match self {
             Self::Lower(lo) => {
-                let c = rounded.checked_mul(i128::from(lo))?.checked_neg()?;
+                let c = wide::Narrow::product(lo, rounded)?.checked_neg()?;
                 Some((rounded, c))
             }
             Self::Upper(hi) => {
-                let c = rounded.checked_mul(i128::from(hi))?;
+                let c = wide::Narrow::product(hi, rounded)?;
                 Some((rounded.checked_neg()?, c))
             }
         }
