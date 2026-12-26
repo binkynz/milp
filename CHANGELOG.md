@@ -9,8 +9,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions f
 ### Added
 
 - **Modeling:** `model::Model` with integer, binary, and real variables, operator syntax, the
-  `constraint!` macro, native indicator and cardinality constraints, and multiple objectives in
-  priority order. Coefficients can be `i64`, `exact::Rational`, or `exact::Decimal`.
+  `constraint!` macro (including `<=>` biconditional and `<-` reverse indicator arrows), native
+  indicator and cardinality constraints, and multiple objectives in priority order. Coefficients can
+  be `i64`, `exact::Rational`, or `exact::Decimal`.
+- **Ergonomics:** `milp::prelude` for common modeling types and a unified `#[non_exhaustive]`
+  `milp::Error` converting from every public error type (including `exact::ScalingError`).
 - **Exact solving:** Every reported solution, bound, infeasibility proof, and unbounded ray is
   verified in exact arithmetic and returned as a typed `outcome::Outcome`.
 - **Deterministic runs:** The same model and options give the same search and result on any machine,
@@ -21,7 +24,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions f
 - **Options:** Search emphasis, limits on work, time, and memory, a seed, cancellation, and
   overrides for each level.
 - **Incremental LP:** `lp::LpModel` and `lp::LpSolver` re-solve from the previous basis and return
-  exact duals, Farkas proofs, and rays.
+  exact duals, Farkas proofs, and rays. `lp::LpExpr` now matches `model::LinearExpr` operator
+  ergonomics (note: `le`/`ge`/`eq` now accept `IntoLpRhs` instead of `IntoCoeff`).
 - **Callbacks:** `LazyCallback` adds constraints during the search, and `Observer` reports progress.
 - **Independent checking:** The `check` module verifies any outcome against the original model.
 - **MPS files:** The `mps` feature loads, solves, and checks `.mps` and `.mps.gz` files without

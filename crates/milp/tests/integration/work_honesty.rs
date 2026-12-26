@@ -99,13 +99,13 @@ fn milp_and_lp_share_consistent_work_unit_scale() {
     for r in 0..8 {
         let mut row = lp::LpExpr::zero();
         for (i, &v) in lv.iter().enumerate() {
-            row = row + i64::try_from(1 + ((r * 3 + i) % 9)).unwrap() * v;
+            row += i64::try_from(1 + ((r * 3 + i) % 9)).unwrap() * v;
         }
         lm.constrain(row.le(20)).unwrap();
     }
     let mut obj = lp::LpExpr::zero();
     for (i, &v) in lv.iter().enumerate() {
-        obj = obj + i64::try_from(4 + (i % 7)).unwrap() * v;
+        obj += i64::try_from(4 + (i % 7)).unwrap() * v;
     }
     lm.maximize(obj).unwrap();
 
@@ -123,13 +123,13 @@ fn milp_and_lp_share_consistent_work_unit_scale() {
     for r in 0..8 {
         let mut row = lp::LpExpr::zero();
         for (i, &v) in lvc.iter().enumerate() {
-            row = row + i64::try_from(1 + ((r * 3 + i) % 9)).unwrap() * v;
+            row += i64::try_from(1 + ((r * 3 + i) % 9)).unwrap() * v;
         }
         lm_cap.constrain(row.le(20)).unwrap();
     }
     let mut objc = lp::LpExpr::zero();
     for (i, &v) in lvc.iter().enumerate() {
-        objc = objc + i64::try_from(4 + (i % 7)).unwrap() * v;
+        objc += i64::try_from(4 + (i % 7)).unwrap() * v;
     }
     lm_cap.maximize(objc).unwrap();
 

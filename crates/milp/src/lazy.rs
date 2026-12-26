@@ -56,6 +56,10 @@ impl Locks {
 
 /// Read-only integral variable assignment passed to [`LazyCallback::check`] and
 /// [`LazyCallback::complete`].
+///
+/// Unlike [`crate::outcome::Solution::get`] (which returns `Option<&exact::Rational>`), lazy
+/// callbacks operate strictly on integral candidate points, so [`Point::get`] returns
+/// `Option<i64>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Point {
     values: Vec<i64>,
@@ -72,7 +76,10 @@ impl Point {
         self.values
     }
 
-    /// Returns the integer value assigned to `var`, or `None` if out of range.
+    /// Returns the integral value assigned to `var` as `Option<i64>`, or `None` if out of range.
+    ///
+    /// Note that this returns `Option<i64>` rather than `Option<&exact::Rational>` (compare
+    /// [`crate::outcome::Solution::get`]), because lazy callbacks evaluate integral candidates.
     #[must_use]
     pub fn get(&self, var: model::Var) -> Option<i64> {
         self.values.get(var.index()).copied()
@@ -116,6 +123,8 @@ impl Point {
     }
 }
 
+/// Shorthand lookup returning `0` if `var` is out of range. Prefer [`Point::get`] when checking
+/// variable membership.
 impl Index<model::Var> for Point {
     type Output = i64;
 

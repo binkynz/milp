@@ -1,9 +1,98 @@
-//! Affine linear expressions, operator overloading, and row specifications for `milp::lp`.
+//! Affine linear expressions and row specifications for `milp::lp`.
 
 use std::collections::BTreeMap;
-use std::ops::{Add, Mul, Neg, Sub};
 
 use crate::{exact, model};
+
+mod ops;
+
+/// Sealed right-hand side accepted by `.le(rhs)`, `.ge(rhs)`, and `.eq(rhs)` on [`super::Var`]
+/// and [`LpExpr`].
+pub trait IntoLpRhs: sealed_rhs::Sealed {}
+
+mod sealed_rhs {
+    use crate::{exact, lp, model};
+
+    pub trait Sealed {
+        fn into_lp_rhs_expr(self) -> super::LpExpr;
+    }
+
+    impl Sealed for i64 {
+        fn into_lp_rhs_expr(self) -> super::LpExpr {
+            super::LpExpr::constant(exact::Rational::from_i64(self))
+        }
+    }
+
+    impl Sealed for f64 {
+        fn into_lp_rhs_expr(self) -> super::LpExpr {
+            match exact::Rational::from_f64_literal(self) {
+                Ok(c) => super::LpExpr::constant(c),
+                Err(_) => {
+                    super::LpExpr::from_error(lp::LpError::Build(model::BuildError::NonFiniteFloat))
+                }
+            }
+        }
+    }
+
+    impl Sealed for exact::Rational {
+        fn into_lp_rhs_expr(self) -> super::LpExpr {
+            super::LpExpr::constant(self)
+        }
+    }
+
+    impl Sealed for &exact::Rational {
+        fn into_lp_rhs_expr(self) -> super::LpExpr {
+            super::LpExpr::constant(self.clone())
+        }
+    }
+
+    impl Sealed for exact::Decimal {
+        fn into_lp_rhs_expr(self) -> super::LpExpr {
+            super::LpExpr::constant(self.to_rational())
+        }
+    }
+
+    impl Sealed for &exact::Decimal {
+        fn into_lp_rhs_expr(self) -> super::LpExpr {
+            super::LpExpr::constant(self.to_rational())
+        }
+    }
+
+    impl Sealed for lp::Var {
+        fn into_lp_rhs_expr(self) -> super::LpExpr {
+            super::LpExpr::from(self)
+        }
+    }
+
+    impl Sealed for &lp::Var {
+        fn into_lp_rhs_expr(self) -> super::LpExpr {
+            super::LpExpr::from(*self)
+        }
+    }
+
+    impl Sealed for super::LpExpr {
+        fn into_lp_rhs_expr(self) -> super::LpExpr {
+            self
+        }
+    }
+
+    impl Sealed for &super::LpExpr {
+        fn into_lp_rhs_expr(self) -> super::LpExpr {
+            self.clone()
+        }
+    }
+}
+
+impl IntoLpRhs for i64 {}
+impl IntoLpRhs for f64 {}
+impl IntoLpRhs for exact::Rational {}
+impl IntoLpRhs for &exact::Rational {}
+impl IntoLpRhs for exact::Decimal {}
+impl IntoLpRhs for &exact::Decimal {}
+impl IntoLpRhs for super::Var {}
+impl IntoLpRhs for &super::Var {}
+impl IntoLpRhs for LpExpr {}
+impl IntoLpRhs for &LpExpr {}
 
 /// Affine linear expression over incremental [`super::Var`] handles.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -20,6 +109,16 @@ impl LpExpr {
         Self::default()
     }
 
+    /// Constant affine expression `c`.
+    #[must_use]
+    pub fn constant(value: exact::Rational) -> Self {
+        Self {
+            terms: BTreeMap::new(),
+            constant: value,
+            error: None,
+        }
+    }
+
     /// Single scaled variable term `coeff * var`.
     #[must_use]
     pub fn term(var: super::Var, coeff: exact::Rational) -> Self {
@@ -30,23 +129,21 @@ impl LpExpr {
 
     /// Builds `self <= rhs` row specification.
     #[must_use]
-    pub fn le(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        self.into_interval(None, Some(model::expr::coerce_coeff(rhs)))
+    pub fn le(self, rhs: impl IntoLpRhs) -> LpRowSpec {
+        self.into_comparison(None, Some(rhs.into_lp_rhs_expr()))
     }
 
     /// Builds `self >= rhs` row specification.
     #[must_use]
-    pub fn ge(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        self.into_interval(Some(model::expr::coerce_coeff(rhs)), None)
+    pub fn ge(self, rhs: impl IntoLpRhs) -> LpRowSpec {
+        self.into_comparison(Some(rhs.into_lp_rhs_expr()), None)
     }
 
     /// Builds `self == rhs` row specification.
     #[must_use]
-    pub fn eq(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        match model::expr::coerce_coeff(rhs) {
-            Ok(v) => self.into_interval(Some(Ok(v.clone())), Some(Ok(v))),
-            Err(e) => LpRowSpec::from_error(e.into()),
-        }
+    pub fn eq(self, rhs: impl IntoLpRhs) -> LpRowSpec {
+        let rhs_expr = rhs.into_lp_rhs_expr();
+        self.into_comparison(Some(rhs_expr.clone()), Some(rhs_expr))
     }
 
     /// Builds `lower <= self <= upper` row specification.
@@ -58,6 +155,15 @@ impl LpExpr {
         )
     }
 
+    /// Builds a ranged row specification `self in range` (`lo..=hi`, `lo..`, or `..=hi`).
+    #[must_use]
+    pub fn in_range(self, range: impl model::ConstraintRange) -> LpRowSpec {
+        match range.into_raw_linear_range() {
+            Ok((lower, upper)) => self.into_interval(lower.map(Ok), upper.map(Ok)),
+            Err(err) => LpRowSpec::from_error(err.into()),
+        }
+    }
+
     pub(crate) fn into_parts(
         self,
     ) -> Result<(Vec<(super::Var, exact::Rational)>, exact::Rational), super::LpError> {
@@ -65,6 +171,20 @@ impl LpExpr {
             return Err(err);
         }
         Ok((self.terms.into_iter().collect(), self.constant))
+    }
+
+    fn from_error(err: super::LpError) -> Self {
+        Self {
+            terms: BTreeMap::new(),
+            constant: exact::Rational::ZERO,
+            error: Some(err),
+        }
+    }
+
+    fn record_error(&mut self, err: super::LpError) {
+        if self.error.is_none() {
+            self.error = Some(err);
+        }
     }
 
     fn add_term(&mut self, var: super::Var, coeff: exact::Rational) {
@@ -76,9 +196,10 @@ impl LpExpr {
 
     fn add_expr(&mut self, other: &Self, positive: bool) {
         if let Some(ref err) = other.error {
-            if self.error.is_none() {
-                self.error = Some(err.clone());
-            }
+            self.record_error(err.clone());
+            return;
+        }
+        if self.error.is_some() {
             return;
         }
         for (&v, c) in &other.terms {
@@ -90,6 +211,61 @@ impl LpExpr {
         } else {
             self.constant.clone() - &other.constant
         };
+    }
+
+    fn scale_by(&mut self, factor: &exact::Rational) {
+        if self.error.is_some() {
+            return;
+        }
+        if factor.is_zero() {
+            self.terms.clear();
+            self.constant = exact::Rational::ZERO;
+            return;
+        }
+        for val in self.terms.values_mut() {
+            *val = val.clone() * factor;
+        }
+        self.constant = self.constant.clone() * factor;
+    }
+
+    fn into_comparison(self, lower_rhs: Option<Self>, upper_rhs: Option<Self>) -> LpRowSpec {
+        if let Some(err) = self.error {
+            return LpRowSpec::from_error(err);
+        }
+        match (lower_rhs, upper_rhs) {
+            (Some(lo), Some(hi)) if lo == hi => {
+                let mut diff = self;
+                diff.add_expr(&lo, false);
+                if let Some(err) = diff.error {
+                    return LpRowSpec::from_error(err);
+                }
+                let rhs = diff.constant.negated();
+                LpRowSpec::new(
+                    diff.terms.into_iter().collect(),
+                    Some(rhs.clone()),
+                    Some(rhs),
+                )
+            }
+            (Some(lo), None) => {
+                let mut diff = self;
+                diff.add_expr(&lo, false);
+                if let Some(err) = diff.error {
+                    return LpRowSpec::from_error(err);
+                }
+                let rhs = diff.constant.negated();
+                LpRowSpec::new(diff.terms.into_iter().collect(), Some(rhs), None)
+            }
+            (None, Some(hi)) => {
+                let mut diff = self;
+                diff.add_expr(&hi, false);
+                if let Some(err) = diff.error {
+                    return LpRowSpec::from_error(err);
+                }
+                let rhs = diff.constant.negated();
+                LpRowSpec::new(diff.terms.into_iter().collect(), None, Some(rhs))
+            }
+            _ => LpRowSpec::from_error(super::LpError::Build(model::BuildError::EmptyBounds)),
+        }
     }
 
     fn into_interval(
@@ -116,188 +292,7 @@ impl LpExpr {
             return LpRowSpec::from_error(super::LpError::Build(model::BuildError::EmptyBounds));
         }
 
-        LpRowSpec {
-            terms: self.terms.into_iter().collect(),
-            lower: lo,
-            upper: hi,
-            error: None,
-        }
-    }
-}
-
-impl From<super::Var> for LpExpr {
-    fn from(var: super::Var) -> Self {
-        Self::term(var, exact::Rational::ONE)
-    }
-}
-
-impl Neg for super::Var {
-    type Output = LpExpr;
-    fn neg(self) -> Self::Output {
-        LpExpr::term(self, -exact::Rational::ONE)
-    }
-}
-
-impl Neg for LpExpr {
-    type Output = Self;
-    fn neg(mut self) -> Self::Output {
-        for c in self.terms.values_mut() {
-            *c = c.negated();
-        }
-        self.constant = self.constant.negated();
-        self
-    }
-}
-
-impl Add<Self> for super::Var {
-    type Output = LpExpr;
-    fn add(self, rhs: Self) -> Self::Output {
-        let mut expr = LpExpr::from(self);
-        expr.add_term(rhs, exact::Rational::ONE);
-        expr
-    }
-}
-
-impl Sub<Self> for super::Var {
-    type Output = LpExpr;
-    fn sub(self, rhs: Self) -> Self::Output {
-        let mut expr = LpExpr::from(self);
-        expr.add_term(rhs, -exact::Rational::ONE);
-        expr
-    }
-}
-
-impl Add<LpExpr> for super::Var {
-    type Output = LpExpr;
-    fn add(self, rhs: LpExpr) -> Self::Output {
-        let mut expr = LpExpr::from(self);
-        expr.add_expr(&rhs, true);
-        expr
-    }
-}
-
-impl Sub<LpExpr> for super::Var {
-    type Output = LpExpr;
-    fn sub(self, rhs: LpExpr) -> Self::Output {
-        let mut expr = LpExpr::from(self);
-        expr.add_expr(&rhs, false);
-        expr
-    }
-}
-
-impl Add<super::Var> for LpExpr {
-    type Output = Self;
-    fn add(mut self, rhs: super::Var) -> Self::Output {
-        self.add_term(rhs, exact::Rational::ONE);
-        self
-    }
-}
-
-impl Sub<super::Var> for LpExpr {
-    type Output = Self;
-    fn sub(mut self, rhs: super::Var) -> Self::Output {
-        self.add_term(rhs, -exact::Rational::ONE);
-        self
-    }
-}
-
-impl Add<Self> for LpExpr {
-    type Output = Self;
-    fn add(mut self, rhs: Self) -> Self::Output {
-        self.add_expr(&rhs, true);
-        self
-    }
-}
-
-impl Sub<Self> for LpExpr {
-    type Output = Self;
-    fn sub(mut self, rhs: Self) -> Self::Output {
-        self.add_expr(&rhs, false);
-        self
-    }
-}
-
-macro_rules! impl_lp_scalar_mul {
-    ($($ty:ty),+ $(,)?) => {$(
-        impl Mul<super::Var> for $ty {
-            type Output = LpExpr;
-            fn mul(self, var: super::Var) -> Self::Output {
-                match model::expr::coerce_coeff(self) {
-                    Ok(c) => LpExpr::term(var, c),
-                    Err(e) => LpExpr {
-                        error: Some(super::LpError::Build(e)),
-                        ..LpExpr::default()
-                    },
-                }
-            }
-        }
-        impl Mul<$ty> for super::Var {
-            type Output = LpExpr;
-            fn mul(self, rhs: $ty) -> Self::Output {
-                rhs * self
-            }
-        }
-        impl Mul<LpExpr> for $ty {
-            type Output = LpExpr;
-            fn mul(self, mut expr: LpExpr) -> Self::Output {
-                match model::expr::coerce_coeff(self) {
-                    Ok(c) => {
-                        if expr.error.is_some() {
-                            return expr;
-                        }
-                        if c.is_zero() {
-                            expr.terms.clear();
-                            expr.constant = exact::Rational::ZERO;
-                            return expr;
-                        }
-                        for val in expr.terms.values_mut() {
-                            *val = val.clone() * &c;
-                        }
-                        expr.constant = expr.constant * &c;
-                        expr
-                    }
-                    Err(e) => LpExpr {
-                        error: Some(super::LpError::Build(e)),
-                        ..LpExpr::default()
-                    },
-                }
-            }
-        }
-        impl Mul<$ty> for LpExpr {
-            type Output = LpExpr;
-            fn mul(self, rhs: $ty) -> Self::Output {
-                rhs * self
-            }
-        }
-    )+};
-}
-
-impl_lp_scalar_mul!(
-    i64,
-    f64,
-    exact::Rational,
-    &exact::Rational,
-    exact::Decimal,
-    &exact::Decimal
-);
-
-impl super::Var {
-    /// Builds `self <= rhs`.
-    #[must_use]
-    pub fn le(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        LpExpr::from(self).le(rhs)
-    }
-
-    /// Builds `self >= rhs`.
-    #[must_use]
-    pub fn ge(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        LpExpr::from(self).ge(rhs)
-    }
-
-    /// Builds `self == rhs`.
-    #[must_use]
-    pub fn eq(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
-        LpExpr::from(self).eq(rhs)
+        LpRowSpec::new(self.terms.into_iter().collect(), lo, hi)
     }
 }
 
@@ -318,6 +313,19 @@ pub(super) type LpRowParts = (
 );
 
 impl LpRowSpec {
+    const fn new(
+        terms: Vec<(super::Var, exact::Rational)>,
+        lower: Option<exact::Rational>,
+        upper: Option<exact::Rational>,
+    ) -> Self {
+        Self {
+            terms,
+            lower,
+            upper,
+            error: None,
+        }
+    }
+
     fn from_error(err: super::LpError) -> Self {
         Self {
             terms: Vec::new(),

@@ -255,6 +255,10 @@ impl IntBounds for Bounds<exact::Decimal> {}
 
 /// Sealed trait accepted by [`model::Model::real_var`] (`0.0..=10.0`, `0.0..`, `0..=10`, `..`,
 /// exact [`exact::Rational`] / [`exact::Decimal`] ranges, or [`Bounds`]).
+///
+/// Floating-point endpoints (for example `0.1..=0.3`) are converted via their shortest roundtrip
+/// decimal representation ([`exact::Rational::from_f64_literal`]), so `0.1` represents exact
+/// `1/10`. Pass [`exact::Rational`] for non-terminating fractions such as `1/3`.
 pub trait RealBounds: sealed_real::Sealed {}
 
 mod sealed_real {

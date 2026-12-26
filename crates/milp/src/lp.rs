@@ -16,7 +16,7 @@ use thiserror::Error;
 use milp_exact::number;
 
 pub use self::build::LpModel;
-pub use self::expr::{LpExpr, LpRowSpec};
+pub use self::expr::{IntoLpRhs, LpExpr, LpRowSpec};
 pub use self::session::LpSolver;
 use crate::{exact, exec, model, options, outcome};
 pub use milp_lp::{
@@ -378,6 +378,8 @@ impl LpSolution {
     }
 }
 
+/// Shorthand lookup returning `&exact::Rational::ZERO` if `var` is out of range or unsolved.
+/// Prefer [`LpSolution::primal`] when checking availability or variable membership.
 impl Index<Var> for LpSolution {
     type Output = exact::Rational;
 

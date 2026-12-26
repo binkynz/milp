@@ -1,13 +1,9 @@
 //! Demonstrates `.mps` parsing, exact rescaling, solving, and checking (`mps` feature).
 
-use std::{
-    env, fs,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use milp::prelude::*;
+use milp::{check, mps};
 
-use milp::{check, mps, options};
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), milp::Error> {
     let sample_mps = "\
 NAME          TINY_MIXED
 OBJSENSE
@@ -26,14 +22,7 @@ BOUNDS
 ENDATA
 ";
 
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let path = env::temp_dir().join(format!("milp_example_{stamp}.mps"));
-    fs::write(&path, sample_mps)?;
-
-    let loaded = mps::load_file(&path)?;
-    let _ = fs::remove_file(&path);
+    let loaded = mps::load_str(sample_mps)?;
 
     println!(
         "Loaded MPS `{}`: sense={:?}, vars={}, rows={}, scaled={}",
@@ -44,7 +33,7 @@ ENDATA
         loaded.is_scaled(),
     );
 
-    let out = loaded.solve(&options::Options::default())?;
+    let out = loaded.solve(&Options::default())?;
     check::check_mps(&loaded, &out)?;
     println!("MPS objective = {:?}", out.objective());
 

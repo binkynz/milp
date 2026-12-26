@@ -212,6 +212,11 @@ impl Model {
 
     /// Adds a continuous variable constrained to `bounds` (`0.0..=10.0`, `0.0..`, `0..=10`, `..`,
     /// or [`exact::Rational`] / [`exact::Decimal`] intervals).
+    ///
+    /// `f64` endpoints (such as `0.1..=0.3`) are decoded via their shortest roundtrip decimal
+    /// representation ([`exact::Rational::from_f64_literal`]), so `0.1` denotes exact `1/10`
+    /// rather than its binary IEEE-754 approximation. Use [`exact::Rational`] for
+    /// non-terminating fractions like `1/3`.
     pub fn real_var(&mut self, bounds: impl bounds::RealBounds) -> Result<Var, BuildError> {
         let pair = bounds.into_raw_real_bounds()?;
         self.push_var(
@@ -222,6 +227,8 @@ impl Model {
     }
 
     /// Adds a named continuous variable constrained to `bounds`.
+    ///
+    /// `f64` endpoints use shortest roundtrip decimal exactness (see [`Model::real_var`]).
     pub fn real_var_named(
         &mut self,
         name: impl Into<String>,

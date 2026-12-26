@@ -255,13 +255,13 @@ fn lp_solve_with_respects_cutoff_pivot_limit_work_limit_and_cancel() {
         let mut expr = lp::LpExpr::zero();
         for (j, &v) in vars.iter().enumerate() {
             let coeff = i64::try_from((i + j) % 5 + 1).unwrap();
-            expr = expr + coeff * v;
+            expr += coeff * v;
         }
         lm.constrain(expr.le(25)).unwrap();
     }
     let mut obj = lp::LpExpr::zero();
     for (j, &v) in vars.iter().enumerate() {
-        obj = obj + (i64::try_from(j + 1).unwrap()) * v;
+        obj += (i64::try_from(j + 1).unwrap()) * v;
     }
     lm.maximize(obj).unwrap();
 
@@ -807,4 +807,42 @@ fn lp_in_session_polish_exact() {
         .unwrap();
     assert_eq!(shifted_sol.status(), lp::Status::Optimal);
     assert!(shifted_sol[sx] >= exact::Rational::from(2));
+}
+
+#[test]
+fn lp_expr_ergonomics_match_linear_expr() {
+    let mut lm = lp::LpModel::new();
+    let x = lm.real_var(0.0..=10.0).unwrap();
+    let y = lm.real_var(0.0..=10.0).unwrap();
+    let z = lm.real_var(0.0..=10.0).unwrap();
+
+    // Variable-on-RHS, scalar add/sub, borrowed expr ops, Sum, FromIterator, Assign ops, in_range.
+    lm.constrain(x.le(y + 1)).unwrap();
+    let base: lp::LpExpr = [x, y].into_iter().sum();
+    let mut lhs = &base + (2 * z);
+    lhs += x;
+    lhs -= z;
+    lhs *= 2;
+    let shifted = (lhs - 1) + 1;
+    lm.constrain(shifted.in_range(0..=30)).unwrap();
+    lm.constrain(z.between(0, 5)).unwrap();
+
+    let obj: lp::LpExpr = [(x, 3), (y, 2), (z, 1)].into_iter().collect();
+    lm.maximize(&obj + &(1 * z)).unwrap();
+
+    let mut solver = lm.build().unwrap();
+    let sol = solver.solve().unwrap();
+    assert_eq!(sol.status(), lp::Status::Optimal);
+    assert_eq!(sol.objective().unwrap(), &exact::Rational::from(30));
+    assert_eq!(sol.primal(x).unwrap(), &exact::Rational::from(0));
+    assert_eq!(sol.primal(y).unwrap(), &exact::Rational::from(10));
+    assert_eq!(sol.primal(z).unwrap(), &exact::Rational::from(5));
+
+    // Exercise algebraic forms explicitly so sign/precedence mistakes fail immediately.
+    let e = 2 * x + y;
+    assert_eq!(1 - e.clone(), -e.clone() + 1);
+    assert_eq!(y - e.clone(), -(2 * x));
+    assert_eq!(-&e, -2 * x - y);
+    assert_eq!(2 * &e, 4 * x + 2 * y);
+    assert_eq!(&e + &e, 4 * x + 2 * y);
 }

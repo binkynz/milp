@@ -23,14 +23,14 @@ fn row_count_ladder_500_1500_3000_solves_and_verifies_smoothly() {
             let mut expr = lp::LpExpr::zero();
             expr = expr + 2 * v0 + v1;
             if v2 != v0 && v2 != v1 {
-                expr = expr + v2;
+                expr += v2;
             }
             lm.constrain(expr.le(12 + i64::try_from(r % 5).unwrap()))
                 .unwrap();
         }
         let mut lobj = lp::LpExpr::zero();
         for (i, &v) in lvars.iter().enumerate() {
-            lobj = lobj + i64::try_from(3 + (i % 7)).unwrap() * v;
+            lobj += i64::try_from(3 + (i % 7)).unwrap() * v;
         }
         lm.maximize(lobj).unwrap();
 

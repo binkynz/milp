@@ -187,20 +187,20 @@ impl Sub<super::LinearExpr> for &super::LinearExpr {
     }
 }
 
-impl Add<&Self> for &super::LinearExpr {
+impl Add<&super::LinearExpr> for &super::LinearExpr {
     type Output = super::LinearExpr;
 
-    fn add(self, rhs: &Self) -> Self::Output {
+    fn add(self, rhs: &super::LinearExpr) -> Self::Output {
         let mut out = self.clone();
         out.add_expr(rhs, true);
         out
     }
 }
 
-impl Sub<&Self> for &super::LinearExpr {
+impl Sub<&super::LinearExpr> for &super::LinearExpr {
     type Output = super::LinearExpr;
 
-    fn sub(self, rhs: &Self) -> Self::Output {
+    fn sub(self, rhs: &super::LinearExpr) -> Self::Output {
         let mut out = self.clone();
         out.add_expr(rhs, false);
         out

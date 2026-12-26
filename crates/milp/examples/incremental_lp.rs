@@ -1,15 +1,16 @@
 //! Demonstrates warm-started incremental exact LP solving (`mark`, `tighten`, `undo`, Farkas proof).
 
-use milp::{exact, lp};
+use milp::lp;
+use milp::prelude::*;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), milp::Error> {
     let mut builder = lp::LpModel::new();
     let x = builder.nonneg_var()?;
     let y = builder.real_var(0.0..=10.0)?;
 
     let r1 = builder.add_le([(x, 1), (y, 1)], 8)?;
     let _r2 = builder.add_ge([(x, 2), (y, 1)], 4)?;
-    builder.minimize(lp::LpExpr::from(x) * 3 + lp::LpExpr::from(y) * 2)?;
+    builder.minimize(3 * x + 2 * y)?;
 
     let mut solver = builder.build()?;
     let sol1 = solver.solve()?;
@@ -27,9 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mark = solver.mark();
     solver.tighten_lower(x, 9)?;
     let sol_inf = solver.solve()?;
-    if sol_inf.status() != lp::Status::Infeasible {
-        return Err("expected Infeasible after x >= 9 tightening".into());
-    }
+    assert_eq!(sol_inf.status(), lp::Status::Infeasible);
     if let Some(farkas) = sol_inf.farkas() {
         println!(
             "Infeasible Farkas margin = {}, non-zero multipliers = {}",
@@ -40,8 +39,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Undo tightening, add a rational cutting plane x <= 3/2, and re-solve incrementally.
     solver.undo(mark)?;
-    let half_three = exact::Rational::new(3, 2)?;
-    solver.add_le([(x, exact::Rational::ONE)], half_three)?;
+    let half_three = Rational::new(3, 2)?;
+    solver.add_le([(x, Rational::ONE)], half_three)?;
     let sol2 = solver.solve()?;
     println!(
         "Post-undo + cut status={:?}, obj={:?}, x={:?}, y={:?}, cumulative_pivots={}",

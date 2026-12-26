@@ -182,6 +182,7 @@ impl LoadedMps {
 }
 
 /// Lowers an already-parsed [`format_mps::Mps`] instance without re-serializing or re-parsing.
+#[doc(hidden)]
 pub fn load_parsed(parsed: format_mps::Mps) -> Result<LoadedMps, MpsError> {
     let sense = match parsed.sense() {
         format_mps::Sense::Minimise => model::Sense::Minimize,

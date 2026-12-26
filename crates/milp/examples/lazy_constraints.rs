@@ -1,15 +1,16 @@
 //! Demonstrates deterministic lazy constraint callbacks (`LazyCallback`) for subtour elimination.
 
-use milp::{check, lazy, model, options, outcome};
+use milp::prelude::*;
+use milp::{check, lazy};
 
 const N: usize = 4;
 
 struct SubtourEliminator {
-    edges: Vec<model::Var>,
+    edges: Vec<Var>,
 }
 
 impl SubtourEliminator {
-    fn var_at(&self, i: usize, j: usize) -> Option<model::Var> {
+    fn var_at(&self, i: usize, j: usize) -> Option<Var> {
         self.edges.get(i * N + j).copied()
     }
 }
@@ -19,7 +20,7 @@ impl lazy::LazyCallback for SubtourEliminator {
         lazy::Capabilities::IntegralOnly
     }
 
-    fn support(&self) -> &[model::Var] {
+    fn support(&self) -> &[Var] {
         &self.edges
     }
 
@@ -44,8 +45,8 @@ impl lazy::LazyCallback for SubtourEliminator {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut m = model::Model::new();
+fn main() -> Result<(), milp::Error> {
+    let mut m = Model::new();
     let cost = [[0, 2, 9, 10], [1, 0, 6, 4], [15, 7, 0, 8], [6, 3, 12, 0]];
 
     let mut edges = Vec::with_capacity(N * N);
@@ -60,11 +61,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let get_var = |i: usize, j: usize| -> Result<model::Var, Box<dyn std::error::Error>> {
+    let get_var = |i: usize, j: usize| -> Result<Var, milp::Error> {
         edges
             .get(i * N + j)
             .copied()
-            .ok_or_else(|| "missing edge variable".into())
+            .ok_or_else(|| milp::Error::from(milp::model::BuildError::Internal))
     };
 
     // Degree constraints: exactly 1 outgoing and 1 incoming arc per node.
@@ -77,11 +78,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 in_vars.push(get_var(j, i)?);
             }
         }
-        m.cardinality(out_vars, model::CardinalitySense::Equal, 1)?;
-        m.cardinality(in_vars, model::CardinalitySense::Equal, 1)?;
+        m.cardinality(out_vars, CardinalitySense::Equal, 1)?;
+        m.cardinality(in_vars, CardinalitySense::Equal, 1)?;
     }
 
-    let mut obj = model::LinearExpr::zero();
+    let mut obj = LinearExpr::zero();
     for (i, row) in cost.iter().enumerate() {
         for (j, &c) in row.iter().enumerate() {
             if i != j {
@@ -95,18 +96,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     let built = m.build()?;
-    let out = built.solve(&options::Options::default())?;
+    let out = built.solve(&Options::default())?;
     check::check_outcome(&built, &out)?;
 
-    let outcome::Outcome::Optimal(opt) = out else {
-        return Err("expected optimal Hamiltonian tour".into());
-    };
-
-    println!("Optimal tour cost = {}", opt.objective());
-    for i in 0..N {
-        for j in 0..N {
-            if i != j && opt.get(get_var(i, j)?).is_some_and(|v| !v.is_zero()) {
-                println!("  arc {i} -> {j}");
+    assert!(
+        out.is_optimal(),
+        "expected optimal Hamiltonian tour, got {out:?}"
+    );
+    if let Outcome::Optimal(opt) = out {
+        println!("Optimal tour cost = {}", opt.objective());
+        for i in 0..N {
+            for j in 0..N {
+                if i != j && opt.get(get_var(i, j)?).is_some_and(|v| !v.is_zero()) {
+                    println!("  arc {i} -> {j}");
+                }
             }
         }
     }

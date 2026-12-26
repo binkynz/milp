@@ -233,6 +233,8 @@ impl Solution {
     }
 }
 
+/// Shorthand lookup returning `&exact::Rational::ZERO` if `var` does not belong to the model.
+/// Prefer [`Solution::get`] when checking variable membership.
 impl Index<model::Var> for Solution {
     type Output = exact::Rational;
 
@@ -304,6 +306,8 @@ impl Optimal {
     }
 }
 
+/// Shorthand lookup returning `&exact::Rational::ZERO` if `var` does not belong to the model.
+/// Prefer [`Optimal::get`] when checking variable membership.
 impl Index<model::Var> for Optimal {
     type Output = exact::Rational;
 
@@ -399,6 +403,8 @@ impl Feasible {
     }
 }
 
+/// Shorthand lookup returning `&exact::Rational::ZERO` if `var` does not belong to the model.
+/// Prefer [`Feasible::get`] when checking variable membership.
 impl Index<model::Var> for Feasible {
     type Output = exact::Rational;
 

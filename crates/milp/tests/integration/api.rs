@@ -600,3 +600,49 @@ ENDATA
     assert_eq!(out.stats().nodes, 0);
     assert_eq!(out.stats().lp_solves, 0);
 }
+
+#[test]
+fn prelude_unified_error_and_indicator_macro_arrows_agree() {
+    use milp::prelude::*;
+
+    fn run() -> Result<Rational, milp::Error> {
+        let mut m = Model::new();
+        let b1 = m.bin_var()?;
+        let b2 = m.bin_var()?;
+        let x = m.int_var(0..=5)?;
+        assert_eq!(constraint!(b1 == 1 <=> x >= 4), b1.is_one().iff(x.ge(4)));
+        assert_eq!(constraint!(b2 == 1 <- x <= 2), b2.is_one().only_if(x.le(2)));
+        m.constrain(constraint!(b1 + b2 <= 2))?;
+        m.constrain(constraint!(b1 == 1 <=> x >= 4))?;
+        m.constrain(constraint!(b2 == 1 <- x <= 2))?;
+        m.maximize(10 * b1 + 7 * b2 + x)?;
+        let built = m.build()?;
+        let out = built.solve(&Options::default())?;
+        check::check_outcome(&built, &out)?;
+        match out {
+            Outcome::Optimal(opt) => Ok(opt.objective().clone()),
+            other => panic!("expected Optimal, got {other:?}"),
+        }
+    }
+
+    assert_eq!(run().unwrap(), Rational::from(22));
+
+    // Confirm unified `milp::Error` converts from public error types cleanly.
+    let _: milp::Error = model::BuildError::NoObjective.into();
+    let _: milp::Error = exact::NumericError::ZeroDenominator.into();
+    let _: milp::Error = exact::ScalingError::InfiniteConstraint.into();
+    let _: milp::Error = options::OptionsError::InvalidWorkUnits(0).into();
+    let _: milp::Error = milp::exec::ExecError::Cancelled.into();
+    let _: milp::Error = milp::lp::LpError::StaleMark.into();
+    let _: milp::Error = milp::certificate::CertificateError::MultiLevelRequiresDirectory.into();
+    #[cfg(feature = "mps")]
+    let _: milp::Error = milp::mps::MpsError::Parse {
+        message: String::from("bad"),
+    }
+    .into();
+    let _: milp::Error = check::Violation::LengthMismatch {
+        expected: 1,
+        actual: 0,
+    }
+    .into();
+}

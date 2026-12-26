@@ -1,9 +1,10 @@
 //! Demonstrates prefix-deterministic parallel solving on a caller-owned bounded `ThreadPool`.
 
-use milp::{check, exec, model, options};
+use milp::prelude::*;
+use milp::{check, exec, options};
 
-fn build_knapsack() -> Result<model::BuiltModel, model::BuildError> {
-    let mut m = model::Model::new();
+fn build_knapsack() -> Result<BuiltModel, milp::Error> {
+    let mut m = Model::new();
     let weights = [4, 7, 5, 3, 6, 8, 2, 9];
     let profits = [12, 19, 14, 9, 15, 22, 7, 25];
     let mut vars = Vec::with_capacity(weights.len());
@@ -11,19 +12,19 @@ fn build_knapsack() -> Result<model::BuiltModel, model::BuildError> {
         vars.push(m.bin_var_named(format!("item_{i}"))?);
     }
 
-    let weight_expr: model::LinearExpr = vars.iter().zip(weights).map(|(&v, w)| w * v).sum();
-    let profit_expr: model::LinearExpr = vars.iter().zip(profits).map(|(&v, p)| p * v).sum();
+    let weight_expr: LinearExpr = vars.iter().zip(weights).map(|(&v, w)| w * v).sum();
+    let profit_expr: LinearExpr = vars.iter().zip(profits).map(|(&v, p)| p * v).sum();
 
     m.constrain(weight_expr.le(21))?;
     m.maximize(profit_expr)?;
 
-    m.build()
+    Ok(m.build()?)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), milp::Error> {
     let built = build_knapsack()?;
 
-    let seq_opts = options::Options::new()
+    let seq_opts = Options::new()
         .with_execution(exec::Execution::Inline)
         .with_seed(options::Seed::new(7));
     let seq_out = built.solve(&seq_opts)?;
@@ -31,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let workers = exec::WorkerCount::new(2)?;
     let pool = exec::ThreadPool::new(workers)?;
-    let par_opts = options::Options::new()
+    let par_opts = Options::new()
         .with_execution(exec::Execution::Pool { pool, workers })
         .with_seed(options::Seed::new(7));
 
@@ -39,12 +40,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let par_out_2 = built.solve(&par_opts)?;
     check::check_outcome(&built, &par_out_1)?;
 
-    if par_out_1 != par_out_2 {
-        return Err("parallel solve was not bit-deterministic across identical runs".into());
-    }
-    if seq_out.objective() != par_out_1.objective() {
-        return Err("parallel solve disagreed with sequential optimum".into());
-    }
+    assert_eq!(
+        par_out_1, par_out_2,
+        "parallel solve was not bit-deterministic across identical runs"
+    );
+    assert_eq!(
+        seq_out.objective(),
+        par_out_1.objective(),
+        "parallel solve disagreed with sequential optimum"
+    );
 
     println!(
         "Deterministic sequential/parallel objective = {:?} (nodes={}, work={})",
