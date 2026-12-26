@@ -3,8 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use milp_core::problem::column;
-use milp_core::{clock, domain, row_origin};
+use milp_core::{clock, row_origin};
 use milp_cuts::control::round;
 use milp_cuts::pool;
 use milp_model::lp_bridge::{basis, session};
@@ -187,8 +186,7 @@ impl RootCutLedger {
         }
 
         let ids: Vec<basis::DynamicRowId> = dropped.iter().map(|row| row.row_id).collect();
-        let mark_before = lp.dynamic_cut_mark();
-        lp.deactivate_dynamic_cuts(&ids)?;
+        let outcome = lp.deactivate_dynamic_cuts(&ids)?;
         self.rows = kept;
         let surviving = self.live_refs(cut_pool);
         for row in &dropped {
@@ -201,67 +199,41 @@ impl RootCutLedger {
 
         Ok(Deactivation {
             dropped: dropped.len(),
-            compacted: lp.dynamic_cut_mark() < mark_before,
+            compacted: outcome.is_compacted(),
         })
     }
 
-    /// Rebinds applied cuts to the renumbered LP rows after a compaction, matching each cut by
-    /// terms and bounds and forgetting cuts without a surviving row.
+    /// Rebinds applied cuts to the renumbered LP rows after a compaction, matching each cut by its
+    /// stamped pool reference and forgetting cuts without a surviving row.
     pub(super) fn resync_after_compaction(
         &mut self,
         lp: &session::LpSession,
         cut_pool: &pool::CutPool,
         det_clock: &mut clock::DetClock,
     ) {
-        type CutRowKey<'a> = ((Option<i64>, Option<i64>), &'a [(column::Id, i64)]);
-
         let active_rows = lp.active_dynamic_cut_rows();
         det_clock.record_scan(active_rows.len().saturating_add(self.len()));
 
-        let mut active_by_terms: BTreeMap<CutRowKey<'_>, Vec<usize>> = BTreeMap::new();
-        for (pos, row) in active_rows.iter().enumerate() {
-            active_by_terms
-                .entry((row.range.bounds(), row.terms))
-                .or_default()
-                .push(pos);
-        }
-        let mut used_active = vec![false; active_rows.len()];
-        let mut retained: Vec<(usize, AppliedRow)> =
-            Vec::with_capacity(self.len().min(active_rows.len()));
-
-        for row in &self.rows {
-            let Some(entry) = row.entry(cut_pool) else {
-                continue;
-            };
-            let target_bounds = domain::Range::AtMost(entry.cut().upper()).bounds();
-            let Some(positions) = active_by_terms.get(&(target_bounds, entry.cut().terms())) else {
-                continue;
-            };
-            let is_free = |idx: usize| !used_active.get(idx).copied().unwrap_or(true);
-            let chosen = positions
-                .iter()
-                .copied()
-                .find(|&idx| {
-                    is_free(idx) && active_rows.get(idx).is_some_and(|r| r.row_id == row.row_id)
-                })
-                .or_else(|| positions.iter().copied().find(|&idx| is_free(idx)));
-            if let Some(pos) = chosen
-                && let Some(active) = active_rows.get(pos)
-            {
-                if let Some(slot) = used_active.get_mut(pos) {
-                    *slot = true;
-                }
-                retained.push((
-                    pos,
-                    AppliedRow {
-                        row_id: active.row_id,
-                        ..*row
-                    },
-                ));
+        let mut unbound: BTreeMap<row_origin::StampedPoolRef, Vec<basis::DynamicRowId>> =
+            BTreeMap::new();
+        for active in &active_rows {
+            if let Some(stamped) = active.stamped {
+                unbound.entry(stamped).or_default().push(active.row_id);
             }
         }
+        self.rows.retain_mut(|row| {
+            if row.entry(cut_pool).is_none() {
+                return false;
+            }
+            let Some(row_ids) = unbound.get_mut(&row.stamped).filter(|ids| !ids.is_empty()) else {
+                return false;
+            };
+            // Duplicate rows of one cut share its reference: keep the same row where it survived.
+            let at = row_ids.iter().position(|&id| id == row.row_id);
+            row.row_id = row_ids.remove(at.unwrap_or(0));
 
-        retained.sort_by_key(|&(pos, _)| pos);
-        self.rows = retained.into_iter().map(|(_, row)| row).collect();
+            true
+        });
+        self.rows.sort_by_key(|row| row.row_id);
     }
 }

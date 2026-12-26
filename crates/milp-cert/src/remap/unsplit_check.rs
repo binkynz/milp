@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use num_traits::{One as _, Zero as _};
 
+use milp_core::problem::column;
+
 use crate::{self as cert, basis, dag, derive};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,12 +90,12 @@ pub(super) fn verify_global_unsplit_discharge(
 fn normalized_split_terms(
     problem_basis: &basis::ProblemBasis,
     constraint: &basis::ViprConstraintSpec,
-) -> Result<BTreeMap<usize, num_rational::BigRational>, ()> {
-    let raw_terms: &[(usize, num_rational::BigRational)] = match constraint.terms.as_deref() {
+) -> Result<BTreeMap<column::Id, num_rational::BigRational>, ()> {
+    let raw_terms: &[(column::Id, num_rational::BigRational)] = match constraint.terms.as_deref() {
         Some(terms) => terms,
         None => problem_basis.objective_terms(),
     };
-    let mut normalized: BTreeMap<usize, num_rational::BigRational> = BTreeMap::new();
+    let mut normalized: BTreeMap<column::Id, num_rational::BigRational> = BTreeMap::new();
     for (col, coeff) in raw_terms {
         if coeff.is_zero() {
             continue;
@@ -314,12 +316,12 @@ mod tests {
         let ge_norm = basis::ViprConstraintSpec::new(
             basis::ViprSense::AtLeast,
             rat(1, 1),
-            Some(vec![(x_int.slot(), rat(2, 1))]),
+            Some(vec![(x_int, rat(2, 1))]),
         );
         let le_dup = basis::ViprConstraintSpec::new(
             basis::ViprSense::AtMost,
             rat(0, 1),
-            Some(vec![(x_int.slot(), rat(1, 1)), (x_int.slot(), rat(1, 1))]),
+            Some(vec![(x_int, rat(1, 1)), (x_int, rat(1, 1))]),
         );
         assert!(super::are_complementary_integer_splits(
             pb, &ge_norm, &le_dup
@@ -330,7 +332,7 @@ mod tests {
         let obj_ge = basis::ViprConstraintSpec::new(
             basis::ViprSense::AtLeast,
             rat(1, 1),
-            Some(vec![(x_int.slot(), rat(1, 1))]),
+            Some(vec![(x_int, rat(1, 1))]),
         );
         assert!(super::are_complementary_integer_splits(
             pb, &obj_le, &obj_ge
@@ -340,12 +342,12 @@ mod tests {
         let cont_le = basis::ViprConstraintSpec::new(
             basis::ViprSense::AtMost,
             rat(0, 1),
-            Some(vec![(x_cont.slot(), rat(1, 1))]),
+            Some(vec![(x_cont, rat(1, 1))]),
         );
         let cont_ge = basis::ViprConstraintSpec::new(
             basis::ViprSense::AtLeast,
             rat(1, 1),
-            Some(vec![(x_cont.slot(), rat(1, 1))]),
+            Some(vec![(x_cont, rat(1, 1))]),
         );
         assert!(!super::are_complementary_integer_splits(
             pb, &cont_le, &cont_ge
@@ -354,12 +356,12 @@ mod tests {
         let frac_coeff_le = basis::ViprConstraintSpec::new(
             basis::ViprSense::AtMost,
             rat(0, 1),
-            Some(vec![(x_int.slot(), rat(1, 2))]),
+            Some(vec![(x_int, rat(1, 2))]),
         );
         let frac_coeff_ge = basis::ViprConstraintSpec::new(
             basis::ViprSense::AtLeast,
             rat(1, 1),
-            Some(vec![(x_int.slot(), rat(1, 2))]),
+            Some(vec![(x_int, rat(1, 2))]),
         );
         assert!(!super::are_complementary_integer_splits(
             pb,
@@ -370,12 +372,12 @@ mod tests {
         let frac_rhs_le = basis::ViprConstraintSpec::new(
             basis::ViprSense::AtMost,
             rat(1, 2),
-            Some(vec![(x_int.slot(), rat(1, 1))]),
+            Some(vec![(x_int, rat(1, 1))]),
         );
         let frac_rhs_ge = basis::ViprConstraintSpec::new(
             basis::ViprSense::AtLeast,
             rat(3, 2),
-            Some(vec![(x_int.slot(), rat(1, 1))]),
+            Some(vec![(x_int, rat(1, 1))]),
         );
         assert!(!super::are_complementary_integer_splits(
             pb,
@@ -386,7 +388,7 @@ mod tests {
         let gap2_ge = basis::ViprConstraintSpec::new(
             basis::ViprSense::AtLeast,
             rat(2, 1),
-            Some(vec![(x_int.slot(), rat(1, 1))]),
+            Some(vec![(x_int, rat(1, 1))]),
         );
         assert!(!super::are_complementary_integer_splits(
             pb, &obj_le, &gap2_ge
@@ -414,7 +416,7 @@ mod tests {
                     constraint: basis::ViprConstraintSpec::new(
                         basis::ViprSense::AtMost,
                         rat(0, 1),
-                        Some(vec![(x_int.slot(), rat(1, 1))]),
+                        Some(vec![(x_int, rat(1, 1))]),
                     ),
                 },
                 dag::StepScope::Cutoff,
@@ -426,7 +428,7 @@ mod tests {
                     constraint: basis::ViprConstraintSpec::new(
                         basis::ViprSense::AtLeast,
                         rat(1, 1),
-                        Some(vec![(x_int.slot(), rat(1, 1))]),
+                        Some(vec![(x_int, rat(1, 1))]),
                     ),
                 },
                 dag::StepScope::Cutoff,
@@ -438,7 +440,7 @@ mod tests {
                     constraint: basis::ViprConstraintSpec::new(
                         basis::ViprSense::AtMost,
                         rat(2, 1),
-                        Some(vec![(x_int.slot(), rat(1, 1))]),
+                        Some(vec![(x_int, rat(1, 1))]),
                     ),
                 },
                 dag::StepScope::Cutoff,
@@ -450,7 +452,7 @@ mod tests {
                     constraint: basis::ViprConstraintSpec::new(
                         basis::ViprSense::AtLeast,
                         rat(3, 1),
-                        Some(vec![(x_int.slot(), rat(1, 1))]),
+                        Some(vec![(x_int, rat(1, 1))]),
                     ),
                 },
                 dag::StepScope::Cutoff,

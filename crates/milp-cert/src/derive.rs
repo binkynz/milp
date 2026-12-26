@@ -6,9 +6,9 @@ use std::marker::PhantomData;
 
 use num_traits::{Signed as _, Zero as _};
 
-use milp_core::clock;
-use milp_core::problem::{self, constraint};
+use milp_core::problem::{self, column, constraint};
 use milp_core::space::validity;
+use milp_core::{clock, index};
 use milp_exact::linear;
 use milp_exact::number;
 use milp_model::kernel::{cut, cut_proof};
@@ -60,15 +60,15 @@ pub fn derive_farkas_with<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
 /// Derives an exact `Absurd` proof step from conflicting active column bounds `L > U`.
 pub fn derive_crossed_bound_with<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     active: &B,
-    col_slot: usize,
+    col: column::Id,
     sink: &mut S,
 ) -> Result<S::Ref, cert::ViprError> {
     let (lo_ref, lo_val) = active
-        .lower_bound(col_slot)
-        .ok_or(cert::ViprError::MissingBoundAxiom { col: col_slot })?;
+        .lower_bound(col)
+        .ok_or(cert::ViprError::MissingBoundAxiom { col: col.slot() })?;
     let (hi_ref, hi_val) = active
-        .upper_bound(col_slot)
-        .ok_or(cert::ViprError::MissingBoundAxiom { col: col_slot })?;
+        .upper_bound(col)
+        .ok_or(cert::ViprError::MissingBoundAxiom { col: col.slot() })?;
 
     if lo_val <= hi_val {
         return Err(cert::ViprError::NonContradictoryFarkas);
@@ -89,12 +89,12 @@ pub fn derive_any_crossed_bound_with<S: basis::ProofSink, B: basis::BoundTable<S
     active: &B,
     sink: &mut S,
 ) -> Result<Option<S::Ref>, cert::ViprError> {
-    for col_slot in 0..active.col_count() {
-        if let (Some((_, lo)), Some((_, hi))) =
-            (active.lower_bound(col_slot), active.upper_bound(col_slot))
+    for slot in (0_u32..).take(active.col_count()) {
+        let col = column::Id::new(slot);
+        if let (Some((_, lo)), Some((_, hi))) = (active.lower_bound(col), active.upper_bound(col))
             && lo > hi
         {
-            return derive_crossed_bound_with(active, col_slot, sink).map(Some);
+            return derive_crossed_bound_with(active, col, sink).map(Some);
         }
     }
 
@@ -213,15 +213,14 @@ pub fn try_derive_dual_bound_from_basis_bounded_with<
     }
 
     let mut obj_by_col = BTreeMap::new();
-    for &(col_slot, ref coeff) in basis.objective_terms() {
-        obj_by_col.insert(col_slot, coeff.clone());
+    for &(col, ref coeff) in basis.objective_terms() {
+        obj_by_col.insert(col, coeff.clone());
     }
 
-    let basic_cols: Vec<usize> = partition
-        .col_statuses
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, &status)| (status == lp_basis::BasisStatus::Basic).then_some(slot))
+    let basic_cols: Vec<_> = (0_u32..)
+        .zip(&partition.col_statuses)
+        .filter(|&(_, &status)| status == lp_basis::BasisStatus::Basic)
+        .map(|(slot, _)| column::Id::new(slot))
         .collect();
 
     if basic_cols.len() != nonbasic_rows.len() {
@@ -237,7 +236,7 @@ pub fn try_derive_dual_bound_from_basis_bounded_with<
     }
 
     let mut row_slot_by_unknown = Vec::with_capacity(nonbasic_rows.len());
-    let mut unknown_by_col_terms: BTreeMap<usize, Vec<(usize, num_rational::BigRational)>> =
+    let mut unknown_by_col_terms: BTreeMap<column::Id, Vec<(usize, num_rational::BigRational)>> =
         BTreeMap::new();
 
     for (u_idx, &cid) in nonbasic_rows.iter().enumerate() {
@@ -245,10 +244,10 @@ pub fn try_derive_dual_bound_from_basis_bounded_with<
             return Err(cert::ViprError::UnknownReference);
         };
         row_slot_by_unknown.push(cid);
-        for (col_slot, coeff) in constraint_terms(con) {
-            if partition.col_statuses.get(col_slot) == Some(&lp_basis::BasisStatus::Basic) {
+        for (col, coeff) in constraint_terms(con) {
+            if partition.col_statuses.get(col.slot()) == Some(&lp_basis::BasisStatus::Basic) {
                 unknown_by_col_terms
-                    .entry(col_slot)
+                    .entry(col)
                     .or_default()
                     .push((u_idx, coeff));
             }
@@ -256,9 +255,9 @@ pub fn try_derive_dual_bound_from_basis_bounded_with<
     }
 
     let mut equations = Vec::with_capacity(basic_cols.len());
-    for col_slot in basic_cols {
+    for col in basic_cols {
         let mut lhs = BTreeMap::new();
-        if let Some(entries) = unknown_by_col_terms.get(&col_slot) {
+        if let Some(entries) = unknown_by_col_terms.get(&col) {
             for (u_idx, coeff) in entries {
                 lhs.entry(*u_idx)
                     .and_modify(|acc| *acc += coeff)
@@ -266,7 +265,7 @@ pub fn try_derive_dual_bound_from_basis_bounded_with<
             }
         }
         let rhs = obj_by_col
-            .get(&col_slot)
+            .get(&col)
             .cloned()
             .unwrap_or_else(num_rational::BigRational::zero);
         equations.push((lhs, rhs));
@@ -311,20 +310,20 @@ impl<S: basis::ProofSink> basis::BoundTable<S::Ref> for GlobalAxiomBounds<'_, S>
             .min(self.0.axioms.col_upper.len())
     }
 
-    fn lower_bound(&self, col_slot: usize) -> Option<(S::Ref, &num_rational::BigRational)> {
+    fn lower_bound(&self, col: column::Id) -> Option<(S::Ref, &num_rational::BigRational)> {
         self.0
             .axioms
             .col_lower
-            .get(col_slot)
+            .get(col.slot())
             .and_then(|o| o.as_ref())
             .map(|b| (S::global_ref(b.step), &b.value))
     }
 
-    fn upper_bound(&self, col_slot: usize) -> Option<(S::Ref, &num_rational::BigRational)> {
+    fn upper_bound(&self, col: column::Id) -> Option<(S::Ref, &num_rational::BigRational)> {
         self.0
             .axioms
             .col_upper
-            .get(col_slot)
+            .get(col.slot())
             .and_then(|o| o.as_ref())
             .map(|b| (S::global_ref(b.step), &b.value))
     }
@@ -400,8 +399,8 @@ fn derive_farkas_direct<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     row_multipliers: &[(constraint::Id, num_rational::BigRational)],
     sink: &mut S,
 ) -> Result<S::Ref, cert::ViprError> {
-    let mut row_seen: BTreeMap<u32, num_rational::BigRational> = BTreeMap::new();
-    let mut col_sum: BTreeMap<usize, num_rational::BigRational> = BTreeMap::new();
+    let mut row_seen: BTreeMap<basis::ProofStepId, num_rational::BigRational> = BTreeMap::new();
+    let mut col_sum: BTreeMap<column::Id, num_rational::BigRational> = BTreeMap::new();
     let mut rhs = num_rational::BigRational::zero();
 
     for (cid, mult) in row_multipliers {
@@ -413,13 +412,13 @@ fn derive_farkas_direct<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
         };
         let (axiom_step, axiom_rhs) = basis.pick_row_axiom(cid.slot(), mult)?;
         let entry = row_seen
-            .entry(axiom_step.get())
+            .entry(axiom_step)
             .or_insert_with(num_rational::BigRational::zero);
         *entry += mult;
         rhs += mult * axiom_rhs;
-        for (col_slot, coeff) in constraint_terms(con) {
+        for (col, coeff) in constraint_terms(con) {
             let c_entry = col_sum
-                .entry(col_slot)
+                .entry(col)
                 .or_insert_with(num_rational::BigRational::zero);
             *c_entry += mult * coeff;
         }
@@ -428,15 +427,15 @@ fn derive_farkas_direct<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     let mut ref_terms: Vec<(S::Ref, num_rational::BigRational)> = row_seen
         .into_iter()
         .filter(|(_, m)| !m.is_zero())
-        .map(|(idx, m)| (S::global_ref(basis::ProofStepId::new(idx)), m))
+        .map(|(step, m)| (S::global_ref(step), m))
         .collect();
 
-    for (col_slot, net) in col_sum {
+    for (col, net) in col_sum {
         if net.is_zero() {
             continue;
         }
         let delta = -net;
-        rhs += add_column_bound_ref_at_least::<S, B>(active, col_slot, &delta, &mut ref_terms)?;
+        rhs += add_column_bound_ref_at_least::<S, B>(active, col, &delta, &mut ref_terms)?;
     }
 
     if !rhs.is_positive() {
@@ -457,8 +456,8 @@ fn derive_dual_bound_rational_with<S: basis::ProofSink, B: basis::BoundTable<S::
     sink: &mut S,
 ) -> Result<(S::Ref, num_rational::BigRational), cert::ViprError> {
     let mut ref_terms: Vec<(S::Ref, num_rational::BigRational)> = Vec::new();
-    let mut row_seen: BTreeMap<u32, num_rational::BigRational> = BTreeMap::new();
-    let mut s_by_col: BTreeMap<usize, num_rational::BigRational> = BTreeMap::new();
+    let mut row_seen: BTreeMap<basis::ProofStepId, num_rational::BigRational> = BTreeMap::new();
+    let mut s_by_col: BTreeMap<column::Id, num_rational::BigRational> = BTreeMap::new();
     let mut rhs = num_rational::BigRational::zero();
 
     for (cid, mult) in row_duals {
@@ -470,48 +469,48 @@ fn derive_dual_bound_rational_with<S: basis::ProofSink, B: basis::BoundTable<S::
         };
         let (axiom_step, axiom_rhs) = basis.pick_row_axiom(cid.slot(), mult)?;
         let entry = row_seen
-            .entry(axiom_step.get())
+            .entry(axiom_step)
             .or_insert_with(num_rational::BigRational::zero);
         *entry += mult;
         rhs += mult * axiom_rhs;
-        for (col_slot, coeff) in constraint_terms(con) {
+        for (col, coeff) in constraint_terms(con) {
             let s_entry = s_by_col
-                .entry(col_slot)
+                .entry(col)
                 .or_insert_with(num_rational::BigRational::zero);
             *s_entry += mult * coeff;
         }
     }
 
-    for (step_idx, mult) in row_seen {
+    for (step, mult) in row_seen {
         if !mult.is_zero() {
-            ref_terms.push((S::global_ref(basis::ProofStepId::new(step_idx)), mult));
+            ref_terms.push((S::global_ref(step), mult));
         }
     }
 
-    let mut c_by_col: BTreeMap<usize, num_rational::BigRational> = BTreeMap::new();
-    for &(col_slot, ref coeff) in basis.objective_terms() {
+    let mut c_by_col: BTreeMap<column::Id, num_rational::BigRational> = BTreeMap::new();
+    for &(col, ref coeff) in basis.objective_terms() {
         let entry = c_by_col
-            .entry(col_slot)
+            .entry(col)
             .or_insert_with(num_rational::BigRational::zero);
         *entry += coeff;
     }
 
-    let mut all_cols: BTreeSet<usize> = c_by_col.keys().copied().collect();
+    let mut all_cols: BTreeSet<column::Id> = c_by_col.keys().copied().collect();
     all_cols.extend(s_by_col.keys().copied());
-    for col_slot in all_cols {
+    for col in all_cols {
         let c_val = c_by_col
-            .get(&col_slot)
+            .get(&col)
             .cloned()
             .unwrap_or_else(num_rational::BigRational::zero);
         let s_val = s_by_col
-            .get(&col_slot)
+            .get(&col)
             .cloned()
             .unwrap_or_else(num_rational::BigRational::zero);
         let delta = c_val - s_val;
         if delta.is_zero() {
             continue;
         }
-        rhs += add_column_bound_ref_at_least::<S, B>(active, col_slot, &delta, &mut ref_terms)?;
+        rhs += add_column_bound_ref_at_least::<S, B>(active, col, &delta, &mut ref_terms)?;
     }
 
     let lin_step = sink.push_linear(
@@ -527,7 +526,7 @@ fn derive_dual_bound_rational_with<S: basis::ProofSink, B: basis::BoundTable<S::
         let scaled_ceil = (&rhs * &inv_g).ceil();
         let lifted = &scaled_ceil * &g_rat;
         if lifted > rhs {
-            let scaled_terms: Vec<(usize, num_rational::BigRational)> = basis
+            let scaled_terms: Vec<(column::Id, num_rational::BigRational)> = basis
                 .objective_terms()
                 .iter()
                 .map(|(col, coeff)| (*col, coeff * &inv_g))
@@ -561,11 +560,11 @@ fn derive_dual_bound_rational_with<S: basis::ProofSink, B: basis::BoundTable<S::
     Ok((lin_step, rhs))
 }
 
-pub(crate) fn integer_col_set(basis: &basis::ProblemBasis) -> Vec<bool> {
+pub(crate) fn integer_col_set(basis: &basis::ProblemBasis) -> index::Vec<column::Id, bool> {
     let n = basis.vipr_problem().names().len();
-    let mut flags = vec![false; n];
+    let mut flags: index::Vec<_, _> = std::iter::repeat_n(false, n).collect();
     for &idx in basis.vipr_problem().integer() {
-        if let Some(slot) = flags.get_mut(idx) {
+        if let Some(slot) = flags.values_mut().get_mut(idx) {
             *slot = true;
         }
     }
@@ -575,18 +574,18 @@ pub(crate) fn integer_col_set(basis: &basis::ProblemBasis) -> Vec<bool> {
 
 fn add_column_bound_ref_at_least<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     active: &B,
-    col_slot: usize,
+    col: column::Id,
     delta: &num_rational::BigRational,
     ref_terms: &mut Vec<(S::Ref, num_rational::BigRational)>,
 ) -> Result<num_rational::BigRational, cert::ViprError> {
     let (b_ref, b_val) = if delta.is_positive() {
         active
-            .lower_bound(col_slot)
-            .ok_or(cert::ViprError::MissingBoundAxiom { col: col_slot })?
+            .lower_bound(col)
+            .ok_or(cert::ViprError::MissingBoundAxiom { col: col.slot() })?
     } else {
         active
-            .upper_bound(col_slot)
-            .ok_or(cert::ViprError::MissingBoundAxiom { col: col_slot })?
+            .upper_bound(col)
+            .ok_or(cert::ViprError::MissingBoundAxiom { col: col.slot() })?
     };
 
     ref_terms.push((b_ref, delta.clone()));
@@ -594,14 +593,14 @@ fn add_column_bound_ref_at_least<S: basis::ProofSink, B: basis::BoundTable<S::Re
     Ok(delta * b_val)
 }
 
-fn constraint_terms(con: &constraint::Constraint) -> Vec<(usize, num_rational::BigRational)> {
+fn constraint_terms(con: &constraint::Constraint) -> Vec<(column::Id, num_rational::BigRational)> {
     match con.kind() {
         constraint::ConstraintKind::Linear(lin) => lin
             .terms()
             .iter()
             .map(|&(c, coeff)| {
                 (
-                    c.slot(),
+                    c,
                     num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff)),
                 )
             })
@@ -611,7 +610,7 @@ fn constraint_terms(con: &constraint::Constraint) -> Vec<(usize, num_rational::B
             .iter()
             .map(|&c| {
                 (
-                    c.slot(),
+                    c,
                     num_rational::BigRational::from_integer(num_bigint::BigInt::from(1)),
                 )
             })

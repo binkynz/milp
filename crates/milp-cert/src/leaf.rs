@@ -445,8 +445,8 @@ fn collect_active_tightenings<R: Clone, B: basis::BoundTable<R>>(
     active: &B,
 ) -> Vec<(problem::column::Id, domain::Side, i64)> {
     let mut out = Vec::new();
-    for (slot, col_spec) in km.columns().iter().enumerate() {
-        if let Some((_, lo_rat)) = active.lower_bound(slot)
+    for col_spec in km.columns() {
+        if let Some((_, lo_rat)) = active.lower_bound(col_spec.id)
             && let Some(lo_i64) = rational_floor_i64(lo_rat)
         {
             let tighter = match col_spec.lower {
@@ -457,7 +457,7 @@ fn collect_active_tightenings<R: Clone, B: basis::BoundTable<R>>(
                 out.push((col_spec.id, domain::Side::Lower, lo_i64));
             }
         }
-        if let Some((_, hi_rat)) = active.upper_bound(slot)
+        if let Some((_, hi_rat)) = active.upper_bound(col_spec.id)
             && let Some(hi_i64) = rational_ceil_i64(hi_rat)
         {
             let tighter = match col_spec.upper {

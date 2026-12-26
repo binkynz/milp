@@ -169,14 +169,14 @@ pub(super) fn apply_fixed_trigger_indicator(
         return Ok(false);
     };
     if span.always_satisfied(ind.lower, ind.upper) {
-        let c = record::Contradiction::Row {
-            row: ind
-                .orig_id
-                .map(record::RowRef::Original)
-                .unwrap_or(record::RowRef::Synthetic(u32::MAX)),
-            least: span.least,
-            most: span.most,
-        };
+        let c =
+            record::Contradiction::Row {
+                row: ind.orig_id.map(record::RowRef::Original).unwrap_or(
+                    record::RowRef::Synthetic(record::SyntheticRow::new(u32::MAX)),
+                ),
+                least: span.least,
+                most: span.most,
+            };
         ws.record_contradiction(c.clone());
         return Err(c);
     }

@@ -42,8 +42,11 @@ fn deactivate_unrepresentable_dynamic_cut_compacts_cleanly() {
         .append_integer_rows(&[(&big_terms, domain::Range::AtMost(1_i64 << 30))])
         .expect("append");
     let cut_id = ids.into_iter().flatten().next().expect("cut_id");
-    lp.deactivate_dynamic_cuts(&[cut_id])
+    let by_id = lp
+        .deactivate_dynamic_cuts(&[cut_id])
         .expect("deactivate_dynamic_cuts must compact unrepresentable row cleanly");
+    let emptied = session::DeactivateOutcome::Compacted { surviving: 0 };
+    assert_eq!(by_id, emptied);
     assert_eq!(lp.dynamic_cut_count(), 0);
     assert_eq!(lp.dynamic_cut_mark(), mark_before);
 
@@ -51,8 +54,10 @@ fn deactivate_unrepresentable_dynamic_cut_compacts_cleanly() {
         .append_integer_rows(&[(&big_terms, domain::Range::AtMost(1_i64 << 30))])
         .expect("append2");
     assert!(ids2.into_iter().flatten().next().is_some());
-    lp.deactivate_dynamic_cuts_since(mark_before)
+    let by_mark = lp
+        .deactivate_dynamic_cuts_since(mark_before)
         .expect("deactivate_dynamic_cuts_since must compact unrepresentable row cleanly");
+    assert_eq!(by_mark, emptied);
     assert_eq!(lp.dynamic_cut_count(), 0);
     assert_eq!(lp.dynamic_cut_mark(), mark_before);
 
@@ -133,7 +138,7 @@ fn deactivate_unrepresentable_dynamic_cut_resets_bounds_and_preserves_surviving_
                 let rref = row_origin::RowRef::Pool(row_origin::PoolRef::new(
                     u32::try_from(100 + k).expect("k"),
                 ));
-                lp.set_dynamic_cut_ref(dyn_id, rref);
+                lp.set_dynamic_cut_ref(dyn_id, row_origin::StampedPoolRef::new(rref, 7));
                 surviving_ids.push(dyn_id);
                 expected_refs.push(Some(rref));
             }
@@ -157,10 +162,20 @@ fn deactivate_unrepresentable_dynamic_cut_resets_bounds_and_preserves_surviving_
             // Mixed batch deactivation triggers compaction: resets bounds to LoweredModel while
             // preserving surviving cuts and pool RowRefs.
             let spent_before_compact = clk.spent_sub_ticks();
-            lp.deactivate_dynamic_cuts(&[rep_cut, unrep_cut])
+            let mixed = lp
+                .deactivate_dynamic_cuts(&[rep_cut, unrep_cut])
                 .expect("mixed deactivation must compact cleanly");
+            let compacted = session::DeactivateOutcome::Compacted {
+                surviving: n_surviving,
+            };
+            assert_eq!(mixed, compacted);
             assert_eq!(lp.dynamic_cut_count(), n_surviving);
             assert_eq!(lp.active_dynamic_cut_refs(), expected_refs);
+            assert!(
+                lp.active_dynamic_cut_rows()
+                    .iter()
+                    .all(|row| row.stamped.is_some_and(|stamped| stamped.generation == 7))
+            );
             assert!(lp.last_reduced_costs().is_none());
             assert!(lp.undo(old_trail_mark).is_err());
 
@@ -190,8 +205,10 @@ fn deactivate_unrepresentable_dynamic_cut_resets_bounds_and_preserves_surviving_
                 .append_integer_row(&big_terms, domain::Range::AtMost(1_i64 << 30))
                 .expect("unrep_2");
             assert_ne!(Some(unrep_2), surviving_ids.first().copied());
-            lp.deactivate_dynamic_cuts_since(mark_before_unrep2)
+            let since = lp
+                .deactivate_dynamic_cuts_since(mark_before_unrep2)
                 .expect("since deactivation must compact cleanly");
+            assert_eq!(since, compacted);
             assert_eq!(lp.dynamic_cut_count(), n_surviving);
             assert_eq!(lp.active_dynamic_cut_refs(), expected_refs);
             assert_eq!(lp.column_bounds(x0).expect("x0_b2").upper(), 1_i64 << 40);

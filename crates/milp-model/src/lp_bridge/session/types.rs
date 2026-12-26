@@ -93,12 +93,34 @@ impl std::fmt::Display for InvalidObjectiveDisplay {
 pub struct ActiveDynamicCutRow<'a> {
     /// Dynamic row identifier inside the working LP.
     pub row_id: basis::DynamicRowId,
-    /// Origin reference attached with [`super::LpSession::set_dynamic_cut_ref`].
-    pub row_ref: Option<row_origin::RowRef>,
+    /// Pool record attached with [`super::LpSession::set_dynamic_cut_ref`].
+    pub stamped: Option<row_origin::StampedPoolRef>,
     /// Original-column sparse terms `(col, coeff)`.
     pub terms: &'a [(problem::column::Id, i64)],
     /// Exact activity bounds for the dynamic row.
     pub range: domain::Range,
+}
+
+/// What deactivating dynamic cuts did to the relaxation's rows.
+#[must_use = "a compaction invalidates every row handle, mark and bound change taken before it"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeactivateOutcome {
+    /// Remaining rows keep their identifiers, and bound changes and marks stay valid.
+    InPlace,
+    /// The engine was rebuilt: remaining rows are renumbered in order, marks are void, and bounds
+    /// are back at the lowered model's.
+    Compacted {
+        /// Dynamic rows left, all active.
+        surviving: usize,
+    },
+}
+
+impl DeactivateOutcome {
+    /// Returns `true` when the engine was rebuilt.
+    #[must_use]
+    pub const fn is_compacted(self) -> bool {
+        matches!(self, Self::Compacted { .. })
+    }
 }
 
 /// Per-solve request parameters governing budget, cutoff, and exactness boundary.

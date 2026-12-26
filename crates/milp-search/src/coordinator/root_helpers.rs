@@ -296,7 +296,7 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
             {
                 for (maybe_id, (sref, _)) in appended.into_iter().zip(rp.cuts.iter()) {
                     if let Some(row_id) = maybe_id {
-                        lp.set_dynamic_cut_ref(row_id, sref.row_ref);
+                        lp.set_dynamic_cut_ref(row_id, *sref);
                     }
                 }
             }
@@ -529,8 +529,7 @@ pub(super) fn emit_static_lex_cuts_into_coord(
         cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
     );
     let mut inserted_cuts = 0_u64;
-    {
-        let pool_mut = Arc::make_mut(&mut coord.tables.cuts.table);
+    let _moved = coord.tables.cuts.mutate_if(None, |pool_mut| {
         for pair in pairs {
             if let Some(c) = cut::Cut::new(
                 cut::SeparatorSlot::Implied,
@@ -549,39 +548,41 @@ pub(super) fn emit_static_lex_cuts_into_coord(
                 }
             }
         }
-    }
+
+        inserted_cuts > 0
+    });
     if inserted_cuts > 0 {
         clk.record(clock::CounterFamily::Cut, inserted_cuts);
-        coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
-        coord.tables.cuts.last_writer = None;
     }
 
     if mip_policy.kernel.conflict_clauses.is_on() {
-        let clauses_mut = Arc::make_mut(&mut coord.tables.clauses.table);
-        let mut inserted_clauses = false;
-        for pair in pairs {
-            let lits = [
-                trail::Literal::upper(pair.follower, 0),
-                trail::Literal::lower(pair.leader, 1),
-            ];
-            if clauses_mut
-                .insert_with_lbd(
-                    &lits,
-                    validity::ValidityGuard::from_authorized(ctx.objective.base_validity, false),
-                    1,
-                    ctx.objective.active_level,
-                    None,
-                    clk,
-                )
-                .is_some()
-            {
-                inserted_clauses = true;
+        let _moved = coord.tables.clauses.mutate_if(None, |clauses_mut| {
+            let mut inserted_clauses = false;
+            for pair in pairs {
+                let lits = [
+                    trail::Literal::upper(pair.follower, 0),
+                    trail::Literal::lower(pair.leader, 1),
+                ];
+                if clauses_mut
+                    .insert_with_lbd(
+                        &lits,
+                        validity::ValidityGuard::from_authorized(
+                            ctx.objective.base_validity,
+                            false,
+                        ),
+                        1,
+                        ctx.objective.active_level,
+                        None,
+                        clk,
+                    )
+                    .is_some()
+                {
+                    inserted_clauses = true;
+                }
             }
-        }
-        if inserted_clauses {
-            coord.tables.clauses.rev = coord.tables.clauses.rev.saturating_add(1);
-            coord.tables.clauses.last_writer = None;
-        }
+
+            inserted_clauses
+        });
     }
 }
 
@@ -592,11 +593,5 @@ pub(super) fn map_pseudocosts_to_reduced(
     if ps.is_identity() {
         return Some(pending);
     }
-    let fates = ps.column_fates()?;
-    pending.remap_columns(|orig_col| {
-        let &postsolve::Fate::Kept(red_col) = fates.get(orig_col.slot())? else {
-            return None;
-        };
-        (ps.unmerged_original_column(red_col) == Some(orig_col)).then_some(red_col)
-    })
+    pending.remap_columns(|orig| ps.unmerged_reduced_column(orig.into()).map(Into::into))
 }

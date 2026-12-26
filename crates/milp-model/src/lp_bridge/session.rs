@@ -18,9 +18,10 @@ pub use self::cuts::{LpTableau, LpTableauBasic, LpTableauPosition, LpTableauRowO
 pub use self::exact::{
     BoundProof, CutoffProof, DyadicMultiplier, FarkasRay, FarkasRayEntry, FarkasRowOrigin,
 };
+use self::state::InvalidateReason;
 pub use self::types::{
-    ActiveDynamicCutRow, LpOutcome, LpRequest, PresolveWarmOutcome, PresolveWarmStatus,
-    SessionError,
+    ActiveDynamicCutRow, DeactivateOutcome, LpOutcome, LpRequest, PresolveWarmOutcome,
+    PresolveWarmStatus, SessionError,
 };
 use crate::kernel::model;
 use crate::lp_bridge::{basis, direct, fault, verify};
@@ -43,7 +44,7 @@ pub(super) struct DynamicCutRow {
     pub(super) row: simplex_model::row::Id,
     pub(super) active: bool,
     pub(super) scope: DynamicCutScope,
-    pub(super) row_ref: Option<row_origin::RowRef>,
+    pub(super) stamped: Option<row_origin::StampedPoolRef>,
     pub(super) terms: Vec<(problem::column::Id, i64)>,
     pub(super) range: domain::Range,
 }
@@ -286,9 +287,7 @@ impl LpSession {
 
     /// Switches active minimization objective to level slot `obj_slot`.
     pub fn activate_objective(&mut self, obj_slot: usize) -> Result<(), SessionError> {
-        self.diag.farkas_ray = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.discard_pending_presolve_warm();
+        self.invalidate_solve_state(InvalidateReason::Repositioned);
         let oid = self.lowered.objective_ids.get(obj_slot).copied().ok_or(
             SessionError::InvalidObjective {
                 slot: Some(obj_slot),
@@ -399,8 +398,7 @@ impl LpSession {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<LpOutcome, SessionError> {
-        self.diag.farkas_ray = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.invalidate_solve_state(InvalidateReason::ProofsStale);
         self.diag.solve_pivots = 0;
 
         let _ = self.settle_pending_presolve_warm()?;
@@ -449,9 +447,7 @@ impl LpSession {
                     .saturating_sub(before_counters.pivots);
                 self.diag.solve_baseline_scale =
                     self.simplex.last_solve_baseline_scale().max(presolve_scale);
-                self.basis.basis_epoch.advance();
-                self.basis.loaded_basis = None;
-                self.diag.reduced_costs = None;
+                self.invalidate_solve_state(InvalidateReason::BasisReplaced);
                 return Err(err.into());
             }
         };
@@ -487,8 +483,7 @@ impl LpSession {
                 })
             }
             direct::DirectOutcome::Infeasible { verified, margin } => {
-                self.basis.loaded_basis = None;
-                self.diag.reduced_costs = None;
+                self.invalidate_solve_state(InvalidateReason::Unsettled);
                 if verified && let Some(ref farkas) = detailed.farkas {
                     self.diag.farkas_ray = self.build_farkas_ray(farkas);
                 }
@@ -496,17 +491,16 @@ impl LpSession {
                 Ok(LpOutcome::Infeasible { verified, margin })
             }
             direct::DirectOutcome::Cutoff { safe_bound } => {
-                self.basis.loaded_basis = None;
-                self.diag.reduced_costs = None;
+                self.invalidate_solve_state(InvalidateReason::Unsettled);
 
                 Ok(LpOutcome::Cutoff { safe_bound })
             }
             direct::DirectOutcome::Unsolved { cause, bound } => {
-                if matches!(cause, solve::Cause::Numerical(_)) {
-                    self.basis.basis_epoch.advance();
-                }
-                self.basis.loaded_basis = None;
-                self.diag.reduced_costs = None;
+                self.invalidate_solve_state(if matches!(cause, solve::Cause::Numerical(_)) {
+                    InvalidateReason::BasisReplaced
+                } else {
+                    InvalidateReason::Unsettled
+                });
 
                 Ok(LpOutcome::Unsolved { cause, bound })
             }
@@ -520,10 +514,7 @@ impl LpSession {
 
     /// Rewinds simplex domain bounds back to `mark`.
     pub fn undo(&mut self, mark: simplex_session::trail::Mark) -> Result<(), SessionError> {
-        self.diag.farkas_ray = None;
-        self.diag.reduced_costs = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.discard_pending_presolve_warm();
+        self.invalidate_solve_state(InvalidateReason::BoundsChanged);
         self.simplex.undo(mark)?;
 
         Ok(())
@@ -578,9 +569,7 @@ impl LpSession {
 
     /// Restores the basis, factorization, and pricing weights saved in `hold`.
     pub fn resume(&mut self, hold: &LpHold) -> Result<(), SessionError> {
-        self.diag.farkas_ray = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.discard_pending_presolve_warm();
+        self.invalidate_solve_state(InvalidateReason::Repositioned);
         self.simplex.resume(&hold.0)?;
         self.basis.loaded_basis = self.basis.held_basis.clone();
         self.basis.basis_epoch = self.basis.held_basis_epoch;
@@ -595,10 +584,7 @@ impl LpSession {
         side: domain::Side,
         value: i64,
     ) -> Result<bound::Tightened, SessionError> {
-        self.diag.farkas_ray = None;
-        self.diag.reduced_costs = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.discard_pending_presolve_warm();
+        self.invalidate_solve_state(InvalidateReason::BoundsChanged);
         let sid = self
             .lowered
             .col_map
@@ -617,10 +603,7 @@ impl LpSession {
         side: domain::Side,
         value: i64,
     ) -> Result<bound::Tightened, SessionError> {
-        self.diag.farkas_ray = None;
-        self.diag.reduced_costs = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.discard_pending_presolve_warm();
+        self.invalidate_solve_state(InvalidateReason::BoundsChanged);
         let rid = self
             .lowered
             .linear_row_map

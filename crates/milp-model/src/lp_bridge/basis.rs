@@ -11,6 +11,7 @@ use milp_simplex::session::{
     self as simplex_session, crossover as simplex_crossover, snapshot as simplex_snapshot,
 };
 
+use crate::kernel::model;
 use crate::lp_bridge::direct;
 use crate::policy;
 
@@ -196,6 +197,27 @@ impl BasisState {
         let sid = lowered.col_map.get(col.slot())?;
 
         self.snapshot.status(*sid).map(BasisStatus::from_simplex)
+    }
+
+    /// Returns domain-owned [`BasisStatus`] for the constraint at `slot` in `lowered`.
+    ///
+    /// Constraints without a relaxation row (indicators and empty rows) read as basic. Returns
+    /// `None` when `slot` or its row is outside `lowered` or this snapshot.
+    #[must_use]
+    pub fn constraint_basis_status(
+        &self,
+        lowered: &direct::LoweredModel,
+        slot: model::ConstraintSlot,
+    ) -> Option<BasisStatus> {
+        let row = match slot {
+            model::ConstraintSlot::Linear(slot) => *lowered.linear_row_map.get(slot)?,
+            model::ConstraintSlot::Cardinality(slot) => *lowered.card_row_map.get(slot)?,
+            model::ConstraintSlot::Indicator(_) => None,
+        };
+
+        row.map_or(Some(BasisStatus::Basic), |row| {
+            self.snapshot.row_status(row).map(BasisStatus::from_simplex)
+        })
     }
 
     /// Returns domain-owned [`BasisStatus`] for canonical linear row `row_slot` in `lowered`.
@@ -412,7 +434,10 @@ mod tests {
                         .unwrap();
                     dst.set_dynamic_cut_ref(
                         cut,
-                        row_origin::RowRef::Pool(row_origin::PoolRef::new(slot + 1)),
+                        row_origin::StampedPoolRef::new(
+                            row_origin::RowRef::Pool(row_origin::PoolRef::new(slot + 1)),
+                            0,
+                        ),
                     );
                 }
 
@@ -529,8 +554,8 @@ mod tests {
             .unwrap();
         let id1_a = ids1.first().copied().flatten().unwrap();
         let id1_b = ids1.get(1).copied().flatten().unwrap();
-        lp1.set_dynamic_cut_ref(id1_a, rref_a);
-        lp1.set_dynamic_cut_ref(id1_b, rref_b);
+        lp1.set_dynamic_cut_ref(id1_a, row_origin::StampedPoolRef::new(rref_a, 0));
+        lp1.set_dynamic_cut_ref(id1_b, row_origin::StampedPoolRef::new(rref_b, 0));
 
         assert!(matches!(
             lp1.solve(req, None, &mut clk).unwrap(),
@@ -557,8 +582,8 @@ mod tests {
             .unwrap();
         let id2_b = ids2.first().copied().flatten().unwrap();
         let id2_a = ids2.get(1).copied().flatten().unwrap();
-        lp2.set_dynamic_cut_ref(id2_b, rref_b);
-        lp2.set_dynamic_cut_ref(id2_a, rref_a);
+        lp2.set_dynamic_cut_ref(id2_b, row_origin::StampedPoolRef::new(rref_b, 0));
+        lp2.set_dynamic_cut_ref(id2_a, row_origin::StampedPoolRef::new(rref_a, 0));
 
         assert!(lp2.load_basis(&basis1).is_err());
         lp2.load_basis_or_adapt(&basis1).unwrap();
@@ -643,8 +668,14 @@ mod tests {
                 (&[(x0, 1), (x2, 1)], domain::Range::AtLeast(1)),
             ])
             .unwrap();
-        lp_src.set_dynamic_cut_ref(src_ids.first().copied().flatten().unwrap(), r_keep);
-        lp_src.set_dynamic_cut_ref(src_ids.get(1).copied().flatten().unwrap(), r_drop);
+        lp_src.set_dynamic_cut_ref(
+            src_ids.first().copied().flatten().unwrap(),
+            row_origin::StampedPoolRef::new(r_keep, 0),
+        );
+        lp_src.set_dynamic_cut_ref(
+            src_ids.get(1).copied().flatten().unwrap(),
+            row_origin::StampedPoolRef::new(r_drop, 0),
+        );
         assert!(matches!(
             lp_src.solve(req, None, &mut clk).unwrap(),
             session::LpOutcome::Optimal { .. }
@@ -663,7 +694,7 @@ mod tests {
                 .copied()
                 .flatten()
                 .unwrap();
-            lp_dst.set_dynamic_cut_ref(keep_id, r_keep);
+            lp_dst.set_dynamic_cut_ref(keep_id, row_origin::StampedPoolRef::new(r_keep, 0));
             for k in 0..new_cuts {
                 let c0 = i64::try_from(k).unwrap() + 2;
                 let cut_id = lp_dst
@@ -676,7 +707,7 @@ mod tests {
                 let r_new = row_origin::RowRef::Pool(row_origin::PoolRef::new(
                     100 + u32::try_from(k).unwrap(),
                 ));
-                lp_dst.set_dynamic_cut_ref(cut_id, r_new);
+                lp_dst.set_dynamic_cut_ref(cut_id, row_origin::StampedPoolRef::new(r_new, 0));
             }
 
             let btran_before = lp_dst.counters().touched.linear.by_purpose.btran.unit;
@@ -700,7 +731,7 @@ mod tests {
                 .copied()
                 .flatten()
                 .unwrap();
-            lp_full.set_dynamic_cut_ref(full_keep_id, r_keep);
+            lp_full.set_dynamic_cut_ref(full_keep_id, row_origin::StampedPoolRef::new(r_keep, 0));
             for k in 0..new_cuts {
                 let c0 = i64::try_from(k).unwrap() + 2;
                 let cut_id = lp_full
@@ -713,7 +744,7 @@ mod tests {
                 let r_new = row_origin::RowRef::Pool(row_origin::PoolRef::new(
                     100 + u32::try_from(k).unwrap(),
                 ));
-                lp_full.set_dynamic_cut_ref(cut_id, r_new);
+                lp_full.set_dynamic_cut_ref(cut_id, row_origin::StampedPoolRef::new(r_new, 0));
             }
             let src_omitted = lp_src.capture_basis(basis::CaptureWeights::Omit);
             let full_before = lp_full.counters().touched.linear.by_purpose.btran.unit;

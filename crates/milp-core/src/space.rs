@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 
 use crate::problem::{column, value};
 
+pub mod coord;
 pub mod hold;
 pub mod lazy;
 pub mod node;

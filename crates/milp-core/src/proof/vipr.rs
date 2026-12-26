@@ -18,35 +18,9 @@ use crate::index;
 use crate::problem::{self, column, constraint, objective, value};
 use crate::space::validity;
 
-/// Monotone topological identifier for a node in a [`ProofDag`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ProofStepId(u32);
-
-impl ProofStepId {
-    /// Creates a proof step identifier from a zero-based slot index.
-    pub const fn new(slot: u32) -> ProofStepId {
-        ProofStepId(slot)
-    }
-
-    /// Returns the raw zero-based slot index.
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// Returns the slot index as `usize`.
-    pub fn slot(self) -> usize {
-        usize::try_from(self.0).unwrap_or(usize::MAX)
-    }
-}
-
-impl index::Key for ProofStepId {
-    fn slot(self) -> usize {
-        ProofStepId::slot(self)
-    }
-
-    fn from_slot(slot: u32) -> Self {
-        ProofStepId::new(slot)
-    }
+index::define_slot_id! {
+    /// Monotone topological identifier for a node in a [`ProofDag`].
+    pub struct ProofStepId;
 }
 
 /// Inequality sense of a derived or axiom [`ProofConstraint`].

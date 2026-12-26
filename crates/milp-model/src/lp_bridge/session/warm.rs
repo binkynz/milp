@@ -8,6 +8,7 @@ use milp_core::util;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, policy as simplex_policy, session as simplex_session, solve};
 
+use crate::lp_bridge::session::state::InvalidateReason;
 use crate::lp_bridge::{basis, direct, fault, session};
 use crate::policy;
 
@@ -61,9 +62,7 @@ impl session::LpSession {
         optimal_snap: Option<&simplex_snapshot::Snapshot>,
         clock: &mut clock::DetClock,
     ) -> Result<(), session::SessionError> {
-        self.basis.basis_epoch.advance();
-        self.basis.loaded_basis = None;
-        self.basis.held_basis = None;
+        self.invalidate_solve_state(InvalidateReason::PolishFinished);
         self.simplex
             .finish_polish(backup, optimal_snap, clock)
             .map_err(|error| session::SessionError::Basis {
@@ -113,13 +112,8 @@ impl session::LpSession {
         let add = self.lowered.simplex_model.nonzeros().saturating_add(copied);
         self.diag.unrecorded_captures = self.diag.unrecorded_captures.saturating_add(add);
         self.simplex = simplex;
-        self.basis.basis_epoch.advance();
-        self.basis.loaded_basis = None;
-        self.basis.held_basis = None;
+        self.invalidate_solve_state(InvalidateReason::EngineReplaced);
         self.basis.presolve_warm_state = session::PresolveWarmState::Untried;
-        self.diag.reduced_costs = None;
-        self.diag.farkas_ray = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.diag.presolve_baseline_scale = 1.0;
         self.diag.solve_baseline_scale = 1.0;
 
@@ -202,9 +196,7 @@ impl session::LpSession {
 
     /// Loads `state` onto the underlying simplex session.
     pub fn load_basis(&mut self, state: &basis::BasisState) -> Result<(), session::SessionError> {
-        self.diag.farkas_ray = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.discard_pending_presolve_warm();
+        self.invalidate_solve_state(InvalidateReason::Repositioned);
         if self.basis.loaded_basis.as_ref().is_some_and(|cur| {
             cur.alignment == session::BasisAlignment::Aligned && cur.state.ptr_eq(state)
         }) {
@@ -229,9 +221,7 @@ impl session::LpSession {
         &mut self,
         state: &basis::BasisState,
     ) -> Result<(), session::SessionError> {
-        self.diag.farkas_ray = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.discard_pending_presolve_warm();
+        self.invalidate_solve_state(InvalidateReason::Repositioned);
         if self.basis.loaded_basis.as_ref().is_some_and(|cur| {
             cur.alignment == session::BasisAlignment::Aligned && cur.state.ptr_eq(state)
         }) {

@@ -54,8 +54,7 @@ impl CoordinatorState {
                 pending_pseudocosts: pseudocost::PendingPseudocostUpdates::new(),
             },
             fixings: records::GlobalFixingsState {
-                table: init.fixings,
-                rev: 0,
+                table: records::VersionedTable::new(init.fixings),
                 active_cache: Mutex::new(None),
                 orig_fixings: Vec::new(),
             },
@@ -100,16 +99,16 @@ impl CoordinatorState {
         let mut guard = util::lock_unpoisoned(&self.fixings.active_cache);
         if let Some(cached) = guard.as_ref()
             && cached.level == active_level
-            && cached.rev == self.fixings.rev
+            && cached.rev == self.fixings.table.rev()
             && cached.generation == self.restart.generation
         {
             return Arc::clone(&cached.slice);
         }
 
-        let slice = Arc::new(self.fixings.table.active_slice(active_level, None));
+        let slice = Arc::new(self.fixings.table.shared().active_slice(active_level, None));
         *guard = Some(cache::ActiveGlobalFixingsCache {
             level: active_level,
-            rev: self.fixings.rev,
+            rev: self.fixings.table.rev(),
             generation: self.restart.generation,
             slice: Arc::clone(&slice),
         });
@@ -352,6 +351,7 @@ mod tests {
             coord
                 .fixings
                 .table
+                .shared()
                 .active_slice(ctx.objective.active_level, None)
                 .iter()
                 .any(|f| {
@@ -555,7 +555,7 @@ mod tests {
             coord.snapshots.last_rens_frac_snapshot_rev,
             coord.snapshots.last_frac_snapshot_rev
         );
-        assert!(!coord.tables.pseudocosts.table.in_cooldown());
+        assert!(!coord.tables.pseudocosts.shared().in_cooldown());
 
         // Epoch 2: 3 ZeroGain + 1 ImprovedBoundOrCutoff reaches trigger=2 -> enters cooldown (4 nodes).
         let r2 = vec![
@@ -584,7 +584,7 @@ mod tests {
             },
         )
         .expect("commit2");
-        assert!(coord.tables.pseudocosts.table.in_cooldown());
+        assert!(coord.tables.pseudocosts.shared().in_cooldown());
 
         // Epoch 3: 4 workers each step 1 node during cooldown -> cooldown steps by max (1), not sum (4).
         let r3 = vec![
@@ -609,7 +609,7 @@ mod tests {
         )
         .expect("commit3");
         assert!(
-            coord.tables.pseudocosts.table.in_cooldown(),
+            coord.tables.pseudocosts.shared().in_cooldown(),
             "cooldown of 4 must remain active after 1 parallel epoch (max=1, not sum=4)"
         );
 
@@ -646,7 +646,7 @@ mod tests {
         )
         .expect("commit4");
         assert!(
-            !coord.tables.pseudocosts.table.in_cooldown(),
+            !coord.tables.pseudocosts.shared().in_cooldown(),
             "improved >= zero_gain must clear SB cooldown"
         );
     }

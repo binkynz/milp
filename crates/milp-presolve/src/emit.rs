@@ -14,6 +14,7 @@ pub(crate) mod fold;
 
 use std::collections::BTreeMap;
 
+use milp_core::space::coord;
 use milp_core::{clock, invariant, problem};
 use milp_model::kernel;
 
@@ -184,7 +185,7 @@ pub fn emit_reduced(
             u32::try_from(red_idx).map_err(|_| record::PresolveError::ArithmeticOverflow)?,
         );
         if let Some(f) = col_fates.get_mut(orig_slot) {
-            *f = postsolve::Fate::Kept(red_id);
+            *f = postsolve::Fate::Kept(red_id.into());
         }
     }
 
@@ -196,12 +197,12 @@ pub fn emit_reduced(
             if let Some(f) = col_fates.get_mut(slot) {
                 *f = if let Some(red_rep) = orig_to_red.get(orig_rep as usize).copied().flatten() {
                     postsolve::Fate::Merged {
-                        into: red_rep,
+                        into: red_rep.into(),
                         upper,
                     }
                 } else {
                     postsolve::Fate::MergedEliminated {
-                        rep: problem::column::Id::new(orig_rep),
+                        rep: coord::OrigCol::new(orig_rep),
                         upper,
                     }
                 };
@@ -255,7 +256,7 @@ pub fn emit_reduced(
         absorbed_cols.push(m.absorbed);
     }
 
-    let mut runs_map: BTreeMap<u32, Vec<(problem::column::Id, i64, i64)>> = BTreeMap::new();
+    let mut runs_map: BTreeMap<u32, Vec<(coord::OrigCol, i64, i64)>> = BTreeMap::new();
     let mut invalid_roots: BTreeMap<u32, bool> = BTreeMap::new();
     for absorbed in absorbed_cols {
         let mut root = absorbed;
@@ -282,7 +283,10 @@ pub fn emit_reduced(
             invalid_roots.insert(root, true);
             continue;
         };
-        runs_map.entry(root).or_default().push((abs_id, lo, hi));
+        runs_map
+            .entry(root)
+            .or_default()
+            .push((abs_id.into(), lo, hi));
     }
     let mut runs = Vec::new();
     for (rep_slot, mut members) in runs_map {
@@ -300,8 +304,8 @@ pub fn emit_reduced(
         {
             members.sort_unstable_by_key(|&(id, _, _)| id);
             runs.push(postsolve::RunSplit {
-                reduced_rep: red_rep,
-                orig_rep: rep_id,
+                reduced_rep: red_rep.into(),
+                orig_rep: rep_id.into(),
                 orig_rep_lower: rep_lo64,
                 orig_rep_upper: rep_hi64,
                 members,
@@ -352,7 +356,7 @@ pub fn emit_reduced(
             orig_cid_to_red.insert(orig_cid.slot(), red_cid);
             if let Some(rf) = row_fates.get_mut(orig_cid.slot()) {
                 *rf = postsolve::RowFate::Kept {
-                    constraint: red_cid,
+                    constraint: red_cid.into(),
                     constant: constant_shift,
                 };
             }
@@ -405,7 +409,7 @@ pub fn emit_reduced(
             orig_cid_to_red.insert(orig_cid.slot(), red_cid);
             if let Some(rf) = row_fates.get_mut(orig_cid.slot()) {
                 *rf = postsolve::RowFate::Kept {
-                    constraint: red_cid,
+                    constraint: red_cid.into(),
                     constant: constant_shift,
                 };
             }
@@ -485,7 +489,7 @@ pub fn emit_reduced(
             orig_cid_to_red.insert(orig_cid.slot(), red_cid);
             if let Some(rf) = row_fates.get_mut(orig_cid.slot()) {
                 *rf = postsolve::RowFate::Kept {
-                    constraint: red_cid,
+                    constraint: red_cid.into(),
                     constant: i128::from(fixed_ones),
                 };
             }
@@ -516,7 +520,9 @@ pub fn emit_reduced(
             && let (Some(&red_into), Some(rf)) =
                 (orig_cid_to_red.get(&root), row_fates.get_mut(absorbed_slot))
         {
-            *rf = postsolve::RowFate::Joined { into: red_into };
+            *rf = postsolve::RowFate::Joined {
+                into: red_into.into(),
+            };
         }
     }
 
@@ -598,9 +604,9 @@ pub fn emit_reduced(
         clock,
     );
 
-    let reduced_to_orig: Vec<problem::column::Id> = kept_orig_slots
+    let reduced_to_orig: Vec<coord::OrigCol> = kept_orig_slots
         .iter()
-        .filter_map(|&s| u32::try_from(s).ok().map(problem::column::Id::new))
+        .filter_map(|&s| u32::try_from(s).ok().map(coord::OrigCol::new))
         .collect();
 
     let postsolve = postsolve::Postsolve::from_map(
@@ -677,7 +683,7 @@ mod tests {
             Some(crate::postsolve::Fate::Kept(id)) => *id,
             other => panic!("expected kept x, got {other:?}"),
         };
-        let vubs = red.structure.vubs.entries_of(red_x);
+        let vubs = red.structure.vubs.entries_of(red_x.id());
         assert_eq!(vubs.len(), 1);
         assert_eq!(vubs.first().map(|v| (v.factor, v.offset)), Some((300, 0)));
     }
@@ -873,7 +879,7 @@ mod tests {
         assert_eq!(emitted.postsolve.runs().len(), 1);
         let run = emitted.postsolve.runs().first().expect("run");
         assert_eq!((run.orig_rep_lower, run.orig_rep_upper), (0, 5));
-        assert_eq!(run.members, vec![(x0, 0, 5), (x1, 0, 5)]);
+        assert_eq!(run.members, vec![(x0.into(), 0, 5), (x1.into(), 0, 5)]);
 
         let row_fates = emitted.postsolve.row_fates().expect("row_fates");
         let Some(crate::postsolve::RowFate::Kept {

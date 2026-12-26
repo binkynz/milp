@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree as _;
 
+use milp_core::space::coord;
 use milp_core::{domain, problem};
 use milp_model::kernel::model;
 use milp_model::lp_bridge::{basis, direct, session};
@@ -73,20 +74,21 @@ impl Relaxation {
 
 /// Statuses of `state` in variable order, read without going through [`postsolve::ProblemBasis`].
 fn read_back(state: &basis::BasisState, at: &Relaxation) -> Vec<basis::BasisStatus> {
-    let mut rows = at.lowered.clone();
-    rows.linear_row_map
-        .extend_from_slice(&at.lowered.card_row_map);
-    rows.linear_row_map.retain(Option::is_some);
-    let mut order: Vec<_> = (0..rows.linear_row_map.len()).collect();
-    order.sort_by_key(|&slot| rows.linear_row_map.get(slot).copied().flatten());
+    let linear = at.lowered.linear_row_map.iter().enumerate();
+    let cards = at.lowered.card_row_map.iter().enumerate();
+    let mut rows: Vec<_> = linear
+        .map(|(slot, row)| (row, model::ConstraintSlot::Linear(slot)))
+        .chain(cards.map(|(slot, row)| (row, model::ConstraintSlot::Cardinality(slot))))
+        .filter_map(|(row, slot)| row.map(|row| (row, slot)))
+        .collect();
+    rows.sort_by_key(|&(row, _)| row);
     at.model
         .columns()
         .iter()
         .map(|spec| state.column_basis_status(&at.lowered, spec.id))
         .chain(
-            order
-                .into_iter()
-                .map(|slot| state.linear_row_basis_status(&rows, slot)),
+            rows.into_iter()
+                .map(|(_, slot)| state.constraint_basis_status(&at.lowered, slot)),
         )
         .collect::<Option<_>>()
         .expect("status of every variable")
@@ -123,16 +125,13 @@ fn assert_renamed(
     assert_eq!(to.constraints().len(), fwd.reduced_rows());
     assert_eq!(to.has_weights(), from.has_weights());
     for (slot, status) in (0_u32..).zip(from.columns()) {
-        if let Some(red) = fwd.col(problem::column::Id::new(slot)).expect("column") {
+        if let Some(red) = fwd.col(coord::OrigCol::new(slot)).expect("column") {
             assert_eq!(to.columns().get(red.slot()), Some(status));
         }
     }
     let mut synthesized: BTreeSet<_> = (0..fwd.reduced_rows()).collect();
     for (slot, status) in (0_u32..).zip(from.constraints()) {
-        if let Some(red) = fwd
-            .row(problem::constraint::Id::new(slot))
-            .expect("constraint")
-        {
+        if let Some(red) = fwd.row(coord::OrigRow::new(slot)).expect("constraint") {
             assert_eq!(to.constraints().get(red.slot()), Some(status));
             synthesized.remove(&red.slot());
         }
@@ -292,7 +291,7 @@ fn generated_pipelines_reach_every_repair() {
             let crushed = fwd.crush_basis(&image).expect("crush");
             let mapped = (0_u32..)
                 .take(fwd.orig_rows())
-                .filter_map(|slot| fwd.row(problem::constraint::Id::new(slot)).expect("row"))
+                .filter_map(|slot| fwd.row(coord::OrigRow::new(slot)).expect("row"))
                 .count();
             if mapped < fwd.reduced_rows() {
                 seen.insert("synthesized row");

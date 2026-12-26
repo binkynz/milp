@@ -2,13 +2,15 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::{check, clock, domain, problem, proof, space};
+use milp_core::space::{self, coord};
+use milp_core::{check, clock, domain, problem, proof};
 use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::metrics;
 use milp_model::policy;
 use milp_presolve::postsolve;
 
+use super::project;
 use crate::branch::reduced_costs;
 use crate::{self as search, holds_apply};
 
@@ -18,12 +20,12 @@ pub(super) fn collect_parent_tie_fixings(
     last_lvl_id: problem::objective::LevelId,
     no_drops: bool,
 ) -> Vec<(problem::column::Id, domain::Side, i64)> {
-    let mut best: BTreeMap<(problem::column::Id, domain::Side), i64> = BTreeMap::new();
+    let mut best: BTreeMap<(coord::OrigCol, domain::Side), i64> = BTreeMap::new();
     for (slot, maybe_val) in fixed_parent_cols.iter().enumerate() {
         if let Some(val) = *maybe_val
             && let Ok(idx) = u32::try_from(slot)
         {
-            let col = problem::column::Id::new(idx);
+            let col = coord::OrigCol::new(idx);
             best.insert((col, domain::Side::Lower), val);
             best.insert((col, domain::Side::Upper), val);
         }
@@ -46,12 +48,10 @@ pub(super) fn collect_parent_tie_fixings(
                     incumbent: reading,
                 });
             for (local_col, side, val) in local_fixings {
-                let parent_col = match &block.orig_col_map {
-                    Some(map) => match map.get(local_col.slot()) {
-                        Some(&c) => c,
-                        None => continue,
-                    },
-                    None => local_col,
+                let Some(parent_col) =
+                    project::orig_column(block.orig_col_map.as_ref(), local_col.into())
+                else {
+                    continue;
                 };
                 best.entry((parent_col, side))
                     .and_modify(|cur| {
@@ -65,13 +65,13 @@ pub(super) fn collect_parent_tie_fixings(
         }
     }
 
-    best.into_iter().map(|((c, s), v)| (c, s, v)).collect()
+    best.into_iter().map(|((c, s), v)| (c.id(), s, v)).collect()
 }
 
 // A block's ray in its parent problem's columns; `None` if a column has no parent.
 pub(super) fn parent_ray(
     ray: Option<proof::Ray>,
-    orig_col_map: Option<&[problem::column::Id]>,
+    orig_col_map: Option<&super::BlockColumns>,
 ) -> Option<proof::Ray> {
     let ray = ray?;
     let Some(map) = orig_col_map else {
@@ -80,7 +80,7 @@ pub(super) fn parent_ray(
     let mut entries = ray
         .entries()
         .iter()
-        .map(|&(column, step)| map.get(column.slot()).map(|&parent| (parent, step)))
+        .map(|&(column, step)| map.get(column.into()).map(|parent| (parent.id(), step)))
         .collect::<Option<Vec<_>>>()?;
     entries.sort_by_key(|&(column, _)| column);
     Some(proof::Ray::new(entries))
@@ -148,8 +148,8 @@ pub(super) fn reassemble_parent_incumbent(
         };
         match &b.orig_col_map {
             Some(map) => {
-                for (l_idx, &orig_col) in map.iter().enumerate() {
-                    if let Some(val) = inc.point.values.get(l_idx)
+                for (local_col, &orig_col) in map.iter() {
+                    if let Some(val) = inc.point.values.get(local_col.slot())
                         && let Some(dst) = full.get_mut(orig_col.slot())
                         && let Some(flag) = seen.get_mut(orig_col.slot())
                     {
@@ -253,9 +253,9 @@ pub(super) fn map_fixings_to_working(
     fixings
         .iter()
         .filter_map(|fix| {
-            let orig_col = ps.unmerged_original_column(fix.column)?;
+            let orig_col = ps.unmerged_original_column(fix.column.into())?;
             Some(reduced_costs::GlobalFixing::new(
-                orig_col,
+                orig_col.id(),
                 fix.side,
                 fix.value,
                 fix.validity,

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, index, problem};
 
 use crate::{emit_structure, math, working};
 
@@ -153,7 +153,7 @@ pub(super) fn build_problem_slice(
     let min_col = comp.cols.first().copied().unwrap_or(0);
     let n_parent_cols = parent.columns().len();
     let mut parent_to_slice = vec![None; n_parent_cols];
-    let mut orig_cols = Vec::with_capacity(comp.cols.len());
+    let mut orig_cols = index::Vec::with_capacity(comp.cols.len());
     let mut slice_cols = Vec::with_capacity(comp.cols.len());
     let mut kept_orig_slots = Vec::with_capacity(comp.cols.len());
 
@@ -163,7 +163,7 @@ pub(super) fn build_problem_slice(
         let orig_col_id = problem::column::Id::new(orig_u32);
         let col = parent.columns().get(orig_col_id)?;
         *parent_to_slice.get_mut(orig_u32 as usize)? = Some(slice_col_id);
-        orig_cols.push(orig_col_id);
+        orig_cols.push(orig_col_id.into());
         kept_orig_slots.push(orig_u32 as usize);
         slice_cols.push(*col);
     }

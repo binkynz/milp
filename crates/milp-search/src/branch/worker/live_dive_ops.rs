@@ -14,54 +14,6 @@ use super::live_dive;
 use super::step;
 use crate::branch::{self, candidate, state, trail};
 
-/// Lexical RAII rollback guard pairing a worker's [`trail::BranchTrail`],
-/// [`propagation::Propagation`], and synced-trail cursor during one speculative live-dive step.
-///
-/// Automatically rolls back all three on early `?` or failed step unless [`Self::commit`] is
-/// called. The accompanying LP trail mark is unwound explicitly on non-committed exits so any
-/// `lp.undo` error propagates loudly when the step itself returned `Ok`.
-pub(super) struct LiveDiveStepGuard<'a> {
-    pub(super) relax: &'a mut super::WorkerRelaxation,
-    pub(super) local_synced_len: &'a mut usize,
-    t_mark: trail::BranchTrailMark,
-    p_mark: propagation::Checkpoint,
-    saved_synced_len: usize,
-    committed: bool,
-}
-
-impl<'a> LiveDiveStepGuard<'a> {
-    pub(super) fn new(
-        relax: &'a mut super::WorkerRelaxation,
-        local_synced_len: &'a mut usize,
-    ) -> Self {
-        let t_mark = relax.trail.mark();
-        let p_mark = relax.propagator.mark();
-        let saved_synced_len = *local_synced_len;
-        Self {
-            relax,
-            local_synced_len,
-            t_mark,
-            p_mark,
-            saved_synced_len,
-            committed: false,
-        }
-    }
-
-    pub(super) fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for LiveDiveStepGuard<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.relax.trail.rollback_to(self.t_mark);
-            self.relax.propagator.rollback_to(self.p_mark);
-            *self.local_synced_len = self.saved_synced_len;
-        }
-    }
-}
-
 pub(super) struct SpeculativeStepParams<'a> {
     pub(super) st: &'a structure::Structure,
     pub(super) level_id: objective::LevelId,
@@ -72,9 +24,10 @@ pub(super) struct SpeculativeStepParams<'a> {
     pub(super) cancel: Option<&'a clock::CancelToken>,
 }
 
-/// Pushes one or more speculative dive decisions under [`LiveDiveStepGuard`], propagates, syncs
-/// to the LP, and solves. Rolls back trail/propagator/cursor on any conflict, non-optimal LP, or
-/// early `?` return while propagating `push_decision` and `lp.undo` errors loudly.
+/// Pushes one or more speculative dive decisions, propagates, syncs to the LP, and solves.
+///
+/// Trail, propagator, LP bounds, and `local_synced_len` stay as they were on any conflict,
+/// non-optimal LP, or error.
 pub(super) fn run_speculative_dive_step(
     relax: &mut super::WorkerRelaxation,
     local_synced_len: &mut usize,
@@ -82,99 +35,62 @@ pub(super) fn run_speculative_dive_step(
     params: &SpeculativeStepParams<'_>,
     frame: &mut clock::ClockFrame<'_>,
 ) -> Result<Option<Vec<f64>>, branch::BranchError> {
-    let lp_mark = relax.lp.mark();
-    let guard = LiveDiveStepGuard::new(relax, local_synced_len);
-    let step_res = (|| -> Result<Option<Vec<f64>>, branch::BranchError> {
-        let mut push_ok = true;
+    let synced_from = *local_synced_len;
+    let solved = relax.speculate(|relax| {
         for &(col, side, val) in decisions {
             let lit = kernel_trail::Literal::new(col, side, val);
-            match guard
-                .relax
+            let pushed = relax
                 .trail
                 .push_decision(lit, trail::BoxOrigin::Exact)
-            {
-                Ok(kernel_trail::TightenOutcome::Conflict) => {
-                    push_ok = false;
-                    break;
-                }
-                Ok(
-                    kernel_trail::TightenOutcome::Tightened
-                    | kernel_trail::TightenOutcome::Unchanged,
-                ) => {}
-                Err(_) => {
-                    return Err(branch::BranchError::InvalidDomainBound {
-                        col,
-                        lower: val,
-                        upper: val,
-                    });
-                }
+                .map_err(|_| branch::BranchError::InvalidDomainBound {
+                    col,
+                    lower: val,
+                    upper: val,
+                })?;
+            if pushed == kernel_trail::TightenOutcome::Conflict {
+                return Ok(None);
             }
         }
         let rem_search = params
             .search_cap_sub
             .saturating_sub(frame.elapsed_sub_ticks());
-        let prop_ok = push_ok
-            && propagate_live_dive_step(
-                guard.relax,
-                params.st,
-                params.level_id,
-                rem_search,
-                frame.clock_mut(),
-            )?;
         let mut synced_tight = 0_u64;
-        let sync_ok = prop_ok
-            && trail::sync_trail_entries_to_lp(
-                &guard.relax.trail,
-                *guard.local_synced_len,
-                &mut guard.relax.lp,
-                &mut synced_tight,
-            )?;
-        if sync_ok {
-            *guard.local_synced_len = guard.relax.trail.kernel().len();
-            let rem_lp = params
-                .search_cap_sub
-                .saturating_sub(frame.elapsed_sub_ticks())
-                .max(1);
-            let step_req = params.base_lp_req.with_budget(
-                policy::PositiveCount::new(params.dive_pivots, "live_dive_pivots")
-                    .unwrap_or(params.lp_policy.max_node_pivots),
-                policy::DetBudget::from_sub_ticks(rem_lp).min(params.lp_policy.node_work_cap),
-            );
-            if let session::LpOutcome::Optimal { primal, .. } =
-                guard
-                    .relax
-                    .lp
-                    .solve(step_req, params.cancel, frame.clock_mut())?
-            {
-                return Ok(Some(primal));
-            }
+        if !propagate_live_dive_step(
+            relax,
+            params.st,
+            params.level_id,
+            rem_search,
+            frame.clock_mut(),
+        )? || !trail::sync_trail_entries_to_lp(
+            &relax.trail,
+            synced_from,
+            &mut relax.lp,
+            &mut synced_tight,
+        )? {
+            return Ok(None);
         }
+        let rem_lp = params
+            .search_cap_sub
+            .saturating_sub(frame.elapsed_sub_ticks())
+            .max(1);
+        let step_req = params.base_lp_req.with_budget(
+            policy::PositiveCount::new(params.dive_pivots, "live_dive_pivots")
+                .unwrap_or(params.lp_policy.max_node_pivots),
+            policy::DetBudget::from_sub_ticks(rem_lp).min(params.lp_policy.node_work_cap),
+        );
 
-        Ok(None)
-    })();
-
-    match step_res {
-        Ok(Some(primal)) => {
-            guard.commit();
-            Ok(Some(primal))
-        }
-        Ok(None) => {
-            drop(guard);
-            relax
-                .lp
-                .undo(lp_mark)
-                .map_err(branch::BranchError::Session)?;
-            Ok(None)
-        }
-        Err(err) => {
-            drop(guard);
-            // Preserve the primary step error; the outer `finish_live_dive_cleanup` still unwinds
-            // the dive trail, propagator, and LP marks (surfacing cleanup errors only when
-            // `dive_res` is `Ok`).
-            let _ = relax.lp.undo(lp_mark);
-            Err(err)
-        }
+        Ok(
+            match relax.lp.solve(step_req, params.cancel, frame.clock_mut())? {
+                session::LpOutcome::Optimal { primal, .. } => Some(primal),
+                _ => None,
+            },
+        )
+    })?;
+    if solved.is_some() {
+        *local_synced_len = relax.trail.kernel().len();
     }
+
+    Ok(solved)
 }
 
 pub(super) fn propagate_live_dive_step(

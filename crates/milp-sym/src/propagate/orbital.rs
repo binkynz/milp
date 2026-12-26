@@ -84,14 +84,14 @@ pub(super) fn propagate_orbital_group_masked_with_scratch(
     };
 
     for step in branch_path {
-        let c_idx = step.column as usize;
+        let c_idx = step.column.slot();
         if group.binary_cols.get(c_idx).copied().unwrap_or(false)
             && (step.branched_val == 0 || step.branched_val == 1)
             && let Some(slot) = branch_val_dense.get_mut(c_idx)
             && *slot < 0
         {
             *slot = if step.branched_val == 0 { 0 } else { 1 };
-            scratch.branch_val_dirty.push(step.column);
+            scratch.branch_val_dirty.push(step.column.get());
         }
     }
 
@@ -128,17 +128,17 @@ pub(super) fn propagate_orbital_group_masked_with_scratch(
         scratch.newly_stabilized.clear();
         let step_is_binary = group
             .binary_cols
-            .get(step.column as usize)
+            .get(step.column.slot())
             .copied()
             .unwrap_or(false);
         if step.sibling_explored && step_is_binary {
             let target_val = step.branched_val;
-            if let Some(&(lo, hi)) = bounds.get(step.column as usize) {
+            if let Some(&(lo, hi)) = bounds.get(step.column.slot()) {
                 if lo > hi {
                     return false;
                 }
                 if !super::fix_bound(
-                    step.column,
+                    step.column.get(),
                     target_val,
                     target_val,
                     super::FixingOrigin::DynamicOrbital,
@@ -159,7 +159,7 @@ pub(super) fn propagate_orbital_group_masked_with_scratch(
                 fixings,
                 changed: &mut changed,
             };
-            if !stabilize_and_fix_orbit(group, step.column, target_val, &mut fix_ctx, clock) {
+            if !stabilize_and_fix_orbit(group, step.column.get(), target_val, &mut fix_ctx, clock) {
                 return false;
             }
             for &member in &scratch.queue {
@@ -188,7 +188,7 @@ pub(super) fn propagate_orbital_group_masked_with_scratch(
         // fixed to the same stabilized value (and non-branch-path columns preserve bounds).
         // Out-of-range branch columns are ignored safely rather than indexing past `bounds`
         // or `stabilized_set`.
-        if let Some(slot) = stabilized_set.get_mut(step.column as usize) {
+        if let Some(slot) = stabilized_set.get_mut(step.column.slot()) {
             if let Some(prev) = *slot
                 && prev != step.branched_val
             {
@@ -196,8 +196,8 @@ pub(super) fn propagate_orbital_group_masked_with_scratch(
             }
             if slot.is_none() {
                 *slot = Some(step.branched_val);
-                scratch.stabilized_dirty.push(step.column);
-                scratch.newly_stabilized.push(step.column);
+                scratch.stabilized_dirty.push(step.column.get());
+                scratch.newly_stabilized.push(step.column.get());
             }
         }
 
@@ -399,7 +399,7 @@ mod tests {
         let mut bounds = vec![(0_i64, 1_i64); 4];
         let mut fixings = Vec::new();
         let path = [super::super::BranchDecision {
-            column: 0,
+            column: problem::column::Id::new(0),
             branched_val: 0,
             sibling_explored: true,
         }];
@@ -416,7 +416,7 @@ mod tests {
                 && f.new_lower == 0
                 && f.new_upper == 0
         }));
-        let fixed_cols: Vec<u32> = fixings.iter().map(|f| f.column).collect();
+        let fixed_cols: Vec<u32> = fixings.iter().map(|f| f.column.get()).collect();
         assert_eq!(fixed_cols, vec![0, 1, 2, 3]);
 
         // Without sibling explored, branching on 0 stabilizes 0 without fixing others;
@@ -425,12 +425,12 @@ mod tests {
         let mut fixings2 = Vec::new();
         let path2 = [
             super::super::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 1,
                 sibling_explored: false,
             },
             super::super::BranchDecision {
-                column: 1,
+                column: problem::column::Id::new(1),
                 branched_val: 0,
                 sibling_explored: true,
             },
@@ -443,7 +443,7 @@ mod tests {
             &mut clk,
         ));
         assert_eq!(bounds2, vec![(0, 1), (0, 0), (0, 0), (0, 0)]);
-        let fixed_cols2: Vec<u32> = fixings2.iter().map(|f| f.column).collect();
+        let fixed_cols2: Vec<u32> = fixings2.iter().map(|f| f.column.get()).collect();
         assert_eq!(fixed_cols2, vec![1, 2, 3]);
     }
 
@@ -474,7 +474,7 @@ mod tests {
         let mut bounds = vec![(0_i64, 1_i64); 4];
         let mut fixings = Vec::new();
         let path = [super::super::BranchDecision {
-            column: 0,
+            column: problem::column::Id::new(0),
             branched_val: 0,
             sibling_explored: true,
         }];
@@ -486,7 +486,7 @@ mod tests {
             &mut clk,
         ));
         assert_eq!(bounds, vec![(0, 0); 4]);
-        let bfs_order: Vec<u32> = fixings.iter().map(|f| f.column).collect();
+        let bfs_order: Vec<u32> = fixings.iter().map(|f| f.column.get()).collect();
         assert_eq!(bfs_order, vec![0, 3, 1, 2]);
         assert_ne!(bfs_order, vec![0, 1, 2, 3]);
 
@@ -496,12 +496,12 @@ mod tests {
         let mut fixings_stab = Vec::new();
         let path_stab = [
             super::super::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 1,
                 sibling_explored: false,
             },
             super::super::BranchDecision {
-                column: 3,
+                column: problem::column::Id::new(3),
                 branched_val: 0,
                 sibling_explored: true,
             },
@@ -514,7 +514,7 @@ mod tests {
             &mut clk,
         ));
         assert_eq!(bounds_stab, vec![(0, 1), (0, 0), (0, 0), (0, 0)]);
-        let stab_order: Vec<u32> = fixings_stab.iter().map(|f| f.column).collect();
+        let stab_order: Vec<u32> = fixings_stab.iter().map(|f| f.column.get()).collect();
         assert_eq!(stab_order, vec![3, 1, 2]);
 
         // Conflicting stabilized value (sibling_explored = true against prior stabilized_set = Some(1)).
@@ -522,12 +522,12 @@ mod tests {
         let mut fixings_conflict = Vec::new();
         let path_conflict = [
             super::super::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 1,
                 sibling_explored: false,
             },
             super::super::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 0,
                 sibling_explored: true,
             },
@@ -545,12 +545,12 @@ mod tests {
         let mut fixings_conflict2 = Vec::new();
         let path_conflict2 = [
             super::super::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 1,
                 sibling_explored: false,
             },
             super::super::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 0,
                 sibling_explored: false,
             },
@@ -568,12 +568,12 @@ mod tests {
         let mut fixings_conflict3 = Vec::new();
         let path_conflict3 = [
             super::super::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 1,
                 sibling_explored: true,
             },
             super::super::BranchDecision {
-                column: 2,
+                column: problem::column::Id::new(2),
                 branched_val: 0,
                 sibling_explored: true,
             },
@@ -592,7 +592,7 @@ mod tests {
         let mut bounds_asym = vec![(0, 1), (0, 1), (0, 1), (1, 1)];
         let mut fixings_asym = Vec::new();
         let path_asym = [super::super::BranchDecision {
-            column: 2,
+            column: problem::column::Id::new(2),
             branched_val: 0,
             sibling_explored: true,
         }];
@@ -604,7 +604,7 @@ mod tests {
             &mut clk,
         ));
         assert_eq!(bounds_asym, vec![(0, 1), (0, 0), (0, 0), (1, 1)]);
-        let asym_fixed: Vec<u32> = fixings_asym.iter().map(|f| f.column).collect();
+        let asym_fixed: Vec<u32> = fixings_asym.iter().map(|f| f.column.get()).collect();
         assert_eq!(asym_fixed, vec![2, 1]);
     }
 
@@ -627,12 +627,12 @@ mod tests {
         // and must not fix x2 = 0.
         let path = [
             super::super::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 0,
                 sibling_explored: true,
             },
             super::super::BranchDecision {
-                column: 1,
+                column: problem::column::Id::new(1),
                 branched_val: 1,
                 sibling_explored: false,
             },
@@ -682,12 +682,12 @@ mod tests {
         let mut s4_fixings = Vec::new();
         let s4_path = [
             super::super::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 1,
                 sibling_explored: false,
             },
             super::super::BranchDecision {
-                column: 1,
+                column: problem::column::Id::new(1),
                 branched_val: 0,
                 sibling_explored: true,
             },
@@ -714,7 +714,7 @@ mod tests {
         let mut nb_bounds = vec![(0_i64, 5_i64), (0, 5)];
         let mut nb_fixings = Vec::new();
         let nb_path = [super::super::BranchDecision {
-            column: 0,
+            column: problem::column::Id::new(0),
             branched_val: 0,
             sibling_explored: true,
         }];
@@ -760,7 +760,7 @@ mod tests {
         let mut bounds_long = vec![(0_i64, 1_i64); 6];
         let mut fixings_long = Vec::new();
         let path_long = [super::super::BranchDecision {
-            column: 4,
+            column: problem::column::Id::new(4),
             branched_val: 1,
             sibling_explored: true,
         }];
@@ -781,12 +781,12 @@ mod tests {
         let mut fixings_short = Vec::new();
         let path_oob = [
             super::super::BranchDecision {
-                column: 4,
+                column: problem::column::Id::new(4),
                 branched_val: 0,
                 sibling_explored: true,
             },
             super::super::BranchDecision {
-                column: 4,
+                column: problem::column::Id::new(4),
                 branched_val: 1,
                 sibling_explored: false,
             },
@@ -830,12 +830,12 @@ mod tests {
         let mut fixings_wrap_short = Vec::new();
         let path_wrap = [
             super::super::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 0,
                 sibling_explored: true,
             },
             super::super::BranchDecision {
-                column: 4,
+                column: problem::column::Id::new(4),
                 branched_val: 1,
                 sibling_explored: true,
             },
@@ -854,7 +854,7 @@ mod tests {
         let mut bounds_regrow = vec![(0_i64, 1_i64); 6];
         let mut fixings_regrow = Vec::new();
         let path_regrow = [super::super::BranchDecision {
-            column: 4,
+            column: problem::column::Id::new(4),
             branched_val: 0,
             sibling_explored: true,
         }];

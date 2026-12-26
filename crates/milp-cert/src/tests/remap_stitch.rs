@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use milp_core::problem::column;
 use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain};
 use milp_model::kernel::{cut, cut_proof};
@@ -414,7 +415,7 @@ fn remap_handles_cyclic_parent_map_and_global_unsplit_cutoff_scope() {
                 constraint: basis::ViprConstraintSpec::new(
                     basis::ViprSense::AtMost,
                     super::rat_i(0),
-                    Some(vec![(0, super::rat_i(1))]),
+                    Some(vec![(column::Id::new(0), super::rat_i(1))]),
                 ),
             },
             dag::StepScope::Cutoff,
@@ -426,7 +427,7 @@ fn remap_handles_cyclic_parent_map_and_global_unsplit_cutoff_scope() {
                 constraint: basis::ViprConstraintSpec::new(
                     basis::ViprSense::AtLeast,
                     super::rat_i(1),
-                    Some(vec![(0, super::rat_i(1))]),
+                    Some(vec![(column::Id::new(0), super::rat_i(1))]),
                 ),
             },
             dag::StepScope::Cutoff,
@@ -620,8 +621,7 @@ fn stitch_epoch_fragments_rolls_back_dag_and_tree_atomically_on_error() {
             .expect("snap");
 
         let mut f0 = snap.start_builder(clock::WorkerId::new(0), Some(n1));
-        f0.open_branch(n1, x0.slot(), 0, n3, n4)
-            .expect("open n1 branch");
+        f0.open_branch(n1, x0, 0, n3, n4).expect("open n1 branch");
 
         let mut f1 = snap.start_builder(clock::WorkerId::new(1), Some(n2));
         f1.set_scope(dag::StepScope::Node(n2));
@@ -780,12 +780,12 @@ fn stitch_rejects_nested_non_complementary_cutoff_unsplit_under_global_unsplit()
     let split_le = basis::ViprConstraintSpec::new(
         basis::ViprSense::AtMost,
         super::rat_i(0),
-        Some(vec![(x0.slot(), super::rat_i(1))]),
+        Some(vec![(x0, super::rat_i(1))]),
     );
     let split_ge = basis::ViprConstraintSpec::new(
         basis::ViprSense::AtLeast,
         super::rat_i(1),
-        Some(vec![(x0.slot(), super::rat_i(1))]),
+        Some(vec![(x0, super::rat_i(1))]),
     );
 
     let snap = rec
@@ -984,7 +984,7 @@ fn remap_rejects_global_and_mismatched_assumption_scopes_and_defaults_safe() {
                 constraint: basis::ViprConstraintSpec::new(
                     basis::ViprSense::AtMost,
                     super::rat_i(0),
-                    Some(vec![(x0.slot(), super::rat_i(1))]),
+                    Some(vec![(x0, super::rat_i(1))]),
                 ),
             },
             dag::StepScope::Cutoff,
@@ -996,7 +996,7 @@ fn remap_rejects_global_and_mismatched_assumption_scopes_and_defaults_safe() {
                 constraint: basis::ViprConstraintSpec::new(
                     basis::ViprSense::AtLeast,
                     super::rat_i(1),
-                    Some(vec![(x0.slot(), super::rat_i(1))]),
+                    Some(vec![(x0, super::rat_i(1))]),
                 ),
             },
             dag::StepScope::Cutoff,
@@ -1008,7 +1008,7 @@ fn remap_rejects_global_and_mismatched_assumption_scopes_and_defaults_safe() {
                 constraint: basis::ViprConstraintSpec::new(
                     basis::ViprSense::AtMost,
                     super::rat_i(0),
-                    Some(vec![(x1.slot(), super::rat_i(1))]),
+                    Some(vec![(x1, super::rat_i(1))]),
                 ),
             },
             dag::StepScope::Cutoff,
@@ -1186,7 +1186,7 @@ fn remap_rejects_orphan_child_on_open_parent_and_root_reparent() {
         .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(high_parent))])
         .expect("snap");
     let mut fb = snap.start_builder(clock::WorkerId::new(0), Some(high_parent));
-    fb.open_branch(high_parent, x0.slot(), 0, low_child_a, low_child_b)
+    fb.open_branch(high_parent, x0, 0, low_child_a, low_child_b)
         .expect("open branch with smaller child ids");
     rec.stitch_fragments(vec![fb.finish()])
         .expect("child ids sorting before parent must merge cleanly");
@@ -1314,8 +1314,7 @@ fn stitch_fragments_rolls_back_state_when_proof_cap_exceeded() {
         .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(n1))])
         .expect("snap");
     let mut fb = snap.start_builder(clock::WorkerId::new(0), Some(n1));
-    fb.open_branch(n1, x1.slot(), 0, n3, n4)
-        .expect("open branch");
+    fb.open_branch(n1, x1, 0, n3, n4).expect("open branch");
     let frag = fb.finish();
     probe
         .stitch_fragments(vec![frag.clone()])

@@ -315,7 +315,7 @@ fn has_explored_sibling(
         step.sibling_explored
             && group
                 .binary_cols
-                .get(step.column as usize)
+                .get(step.column.slot())
                 .copied()
                 .unwrap_or(false)
     })
@@ -353,8 +353,8 @@ fn apply_trail_fixings(
 
     let mark = trail.mark();
     for f in fixings_slice {
-        let cid = problem::column::Id::new(f.column);
-        let idx = f.column as usize;
+        let cid = f.column;
+        let idx = cid.slot();
         let (Some(&(old_lo, old_hi)), Some(&(new_lo, new_hi))) = (orig.get(idx), boxes.get(idx))
         else {
             continue;
@@ -507,7 +507,7 @@ mod tests {
         pol.lex = policy::LexMode::Off;
         let mut bounds_orb = vec![(0_i64, 0_i64), (0, 1), (0, 1), (0, 1), (0, 1), (0, 1)];
         let branch = [super::super::BranchDecision {
-            column: 0,
+            column: problem::column::Id::new(0),
             branched_val: 0,
             sibling_explored: true,
         }];

@@ -173,35 +173,9 @@ impl Columns {
     }
 }
 
-/// Dense column identifier assigned in insertion order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Id(u32);
-
-impl Id {
-    /// Wraps a zero-based column slot index.
-    pub const fn new(slot: u32) -> Id {
-        Id(slot)
-    }
-
-    /// Returns the raw `u32` slot index.
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// Returns the slot index as `usize` for slice lookup.
-    pub fn slot(self) -> usize {
-        usize::try_from(self.0).unwrap_or(usize::MAX)
-    }
-}
-
-impl index::Key for Id {
-    fn slot(self) -> usize {
-        Id::slot(self)
-    }
-
-    fn from_slot(slot: u32) -> Self {
-        Id::new(slot)
-    }
+index::define_slot_id! {
+    /// Dense column identifier assigned in insertion order.
+    pub struct Id;
 }
 
 /// Integrality domain of a structural column.

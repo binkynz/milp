@@ -4,7 +4,7 @@ use std::sync::Arc;
 use proptest::prelude::*;
 
 use milp_core::problem::column;
-use milp_core::space::{node, validity};
+use milp_core::space::{coord, node, validity};
 use milp_core::{domain, problem, space};
 use milp_cuts::pool;
 use milp_exact::number;
@@ -245,11 +245,11 @@ fn first_fixed(value: i64, fixing: record::Fixing) -> postsolve::Postsolve {
             reduced_cols: 2,
             col_fates: vec![
                 postsolve::Fate::Fixed { value, fixing },
-                postsolve::Fate::Kept(col(0)),
-                postsolve::Fate::Kept(col(1)),
+                postsolve::Fate::Kept(coord::PresolvedCol::new(0)),
+                postsolve::Fate::Kept(coord::PresolvedCol::new(1)),
             ],
             row_fates: Vec::new(),
-            reduced_to_orig: vec![col(1), col(2)],
+            reduced_to_orig: vec![col(1).into(), col(2).into()],
             substitutions: Vec::new(),
             transforms: Vec::new(),
             obj_offsets: Vec::new(),
@@ -298,13 +298,13 @@ fn merged_then_fixed(fixing: record::Fixing) -> postsolve::Postsolve {
             col_fates: vec![
                 postsolve::Fate::Fixed { value: 0, fixing },
                 postsolve::Fate::MergedEliminated {
-                    rep: col(0),
+                    rep: col(0).into(),
                     upper: 1,
                 },
-                postsolve::Fate::Kept(col(0)),
+                postsolve::Fate::Kept(coord::PresolvedCol::new(0)),
             ],
             row_fates: Vec::new(),
-            reduced_to_orig: vec![col(2)],
+            reduced_to_orig: vec![col(2).into()],
             substitutions: Vec::new(),
             transforms: Vec::new(),
             obj_offsets: Vec::new(),
@@ -506,12 +506,15 @@ fn a_restarted_root_loads_a_carried_cut_it_violates() {
     let proof =
         cut_proof::CutProof::uncertified(validity::ValidityGuard::from_authorized(valid, false));
     let odd = cut::Cut::new(cut::SeparatorSlot::ZeroHalf, terms, -3, proof).expect("cut");
-    let _ = Arc::make_mut(&mut fx.coord.tables.cuts.table)
-        .insert(odd)
+    let _ = fx
+        .coord
+        .tables
+        .cuts
+        .mutate(None, |pool| pool.insert(odd))
         .expect("insert");
 
     let _ = super::fixtures::run_restart(&mut fx);
-    let pool = &fx.coord.tables.cuts.table;
+    let pool = fx.coord.tables.cuts.shared();
     let carried = pool.iter().min_by_key(|e| e.generation()).expect("carried");
     assert_eq!((carried.cut().support(), carried.cut().upper()), (5, -3));
     // Parking a carried cut counts as two activations; the root LP adds a third.

@@ -248,13 +248,13 @@ impl super::ProofDag {
             }
         }
 
-        let obj_terms: Vec<(usize, num_rational::BigRational)> = obj
+        let obj_terms: Vec<(column::Id, num_rational::BigRational)> = obj
             .terms()
             .iter()
             .filter(|&&(_, c)| c != 0)
             .map(|&(col, coeff)| {
                 (
-                    col.slot(),
+                    col,
                     num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff)),
                 )
             })
@@ -265,7 +265,10 @@ impl super::ProofDag {
             names,
             integer_indices,
             format_vipr::writer::Direction::Minimise,
-            obj_terms.clone(),
+            obj_terms
+                .iter()
+                .map(|(col, coeff)| (col.slot(), coeff.clone()))
+                .collect(),
             constraints,
             bounds_count,
         );
@@ -274,7 +277,7 @@ impl super::ProofDag {
             g > 0
                 && lvl.offset() % g == 0
                 && obj_terms.iter().all(|(col, coeff)| {
-                    integer_cols.get(*col).copied().unwrap_or(false)
+                    integer_cols.get(col.slot()).copied().unwrap_or(false)
                         && (coeff
                             / num_rational::BigRational::from_integer(num_bigint::BigInt::from(g)))
                         .is_integer()

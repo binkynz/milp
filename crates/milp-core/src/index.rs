@@ -1,8 +1,100 @@
-//! Dense typed-key tables (`index::Key` and `index::Vec`).
+//! Dense typed-key tables (`index::Key` and `index::Vec`) and the [`define_slot_id!`] newtypes
+//! that key them.
 
 use std::marker::PhantomData;
 
 use crate::invariant;
+
+#[doc(inline)]
+pub use crate::define_slot_id;
+
+/// Defines a dense `u32` slot identifier that implements [`index::Key`](crate::index::Key).
+///
+/// Naming a wider identifier in parentheses makes a coordinate of one particular space out of it:
+/// the coordinate converts explicitly, through `From` and `id()`, so two spaces never mix.
+///
+/// ```
+/// use milp_core::index::define_slot_id;
+///
+/// define_slot_id! {
+///     /// Row of a ledger.
+///     pub struct Row;
+/// }
+/// define_slot_id! {
+///     /// Row of an archived ledger.
+///     pub struct ArchivedRow(Row);
+/// }
+///
+/// let archived = ArchivedRow::from(Row::new(7));
+/// assert_eq!((archived.slot(), archived.id()), (7, Row::new(7)));
+/// ```
+///
+/// ```compile_fail,E0308
+/// # milp_core::index::define_slot_id! { pub struct Row; }
+/// # milp_core::index::define_slot_id! { pub struct ArchivedRow(Row); }
+/// let live: Row = ArchivedRow::new(7);
+/// ```
+#[macro_export]
+macro_rules! define_slot_id {
+    ($(#[$meta:meta])* $vis:vis struct $name:ident;) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[repr(transparent)]
+        $vis struct $name(u32);
+
+        impl $name {
+            /// Wraps a zero-based slot index.
+            pub const fn new(slot: u32) -> Self {
+                Self(slot)
+            }
+
+            /// Returns the raw `u32` slot index.
+            pub const fn get(self) -> u32 {
+                self.0
+            }
+
+            /// Returns the slot index as `usize` for slice lookup.
+            pub fn slot(self) -> usize {
+                usize::try_from(self.0).unwrap_or(usize::MAX)
+            }
+        }
+
+        impl $crate::index::Key for $name {
+            fn slot(self) -> usize {
+                Self::slot(self)
+            }
+
+            fn from_slot(slot: u32) -> Self {
+                Self::new(slot)
+            }
+        }
+    };
+    ($(#[$meta:meta])* $vis:vis struct $name:ident($id:ty);) => {
+        $crate::define_slot_id! {
+            $(#[$meta])*
+            $vis struct $name;
+        }
+
+        impl $name {
+            /// Returns the identifier without its space.
+            pub const fn id(self) -> $id {
+                <$id>::new(self.0)
+            }
+        }
+
+        impl From<$id> for $name {
+            fn from(id: $id) -> Self {
+                Self::new(id.get())
+            }
+        }
+
+        impl From<$name> for $id {
+            fn from(at: $name) -> Self {
+                at.id()
+            }
+        }
+    };
+}
 
 /// A dense identifier that indexes an [`index::Vec`](Vec) by its zero-based slot.
 pub trait Key: Copy {
@@ -167,17 +259,8 @@ impl<I: Key, T> Default for Vec<I, T> {
 mod tests {
     use crate::index;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Slot(u32);
-
-    impl index::Key for Slot {
-        fn slot(self) -> usize {
-            usize::try_from(self.0).unwrap_or(usize::MAX)
-        }
-
-        fn from_slot(slot: u32) -> Self {
-            Slot(slot)
-        }
+    index::define_slot_id! {
+        struct Slot;
     }
 
     #[test]
@@ -204,7 +287,7 @@ mod tests {
         }
 
         for (k, v) in table.iter_mut() {
-            *v += i64::from(k.0);
+            *v += i64::from(k.get());
         }
         assert_eq!(table.values(), &[10, 21]);
 

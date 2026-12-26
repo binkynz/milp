@@ -582,11 +582,11 @@ mod tests {
         let d_basic = lp
             .append_integer_row(basic_cut.terms(), domain::Range::AtMost(basic_cut.upper()))
             .expect("d_basic");
-        lp.set_dynamic_cut_ref(d_basic, r_basic);
+        lp.set_dynamic_cut_ref(d_basic, s_basic);
         let d_tight = lp
             .append_integer_row(tight_cut.terms(), domain::Range::AtMost(tight_cut.upper()))
             .expect("d_tight");
-        lp.set_dynamic_cut_ref(d_tight, r_tight);
+        lp.set_dynamic_cut_ref(d_tight, s_tight);
 
         let mut det_clock =
             clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());

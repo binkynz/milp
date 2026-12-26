@@ -1,6 +1,7 @@
 //! Validated original-to-reduced renaming of columns and constraints.
 
-use milp_core::{index, invariant, problem};
+use milp_core::space::coord;
+use milp_core::{index, invariant};
 
 /// Original-to-reduced column and constraint renaming of one presolve pass or a chain of them.
 ///
@@ -12,8 +13,8 @@ use milp_core::{index, invariant, problem};
 /// sum of that run (see [`super::Postsolve::unmerged_original_column`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardMap {
-    cols: Vec<Option<problem::column::Id>>,
-    rows: Vec<Option<problem::constraint::Id>>,
+    cols: index::Vec<coord::OrigCol, Option<coord::PresolvedCol>>,
+    rows: index::Vec<coord::OrigRow, Option<coord::PresolvedRow>>,
     reduced_cols: usize,
     reduced_rows: usize,
 }
@@ -47,8 +48,8 @@ impl ForwardMap {
     /// Fails when `orig` is not a column of the original problem.
     pub fn col(
         &self,
-        orig: problem::column::Id,
-    ) -> Result<Option<problem::column::Id>, invariant::Error> {
+        orig: coord::OrigCol,
+    ) -> Result<Option<coord::PresolvedCol>, invariant::Error> {
         image(&self.cols, orig)
     }
 
@@ -57,8 +58,8 @@ impl ForwardMap {
     /// Fails when `orig` is not a constraint of the original problem.
     pub fn row(
         &self,
-        orig: problem::constraint::Id,
-    ) -> Result<Option<problem::constraint::Id>, invariant::Error> {
+        orig: coord::OrigRow,
+    ) -> Result<Option<coord::PresolvedRow>, invariant::Error> {
         image(&self.rows, orig)
     }
 
@@ -135,7 +136,7 @@ impl super::Postsolve {
             return Err(invariant::Error::new(&"postsolve::forward::column_count"));
         }
 
-        let cols: Vec<_> = map
+        let cols: index::Vec<coord::OrigCol, _> = map
             .col_fates
             .iter()
             .map(|fate| match *fate {
@@ -146,7 +147,7 @@ impl super::Postsolve {
                 | super::Fate::Substituted(_) => None,
             })
             .collect();
-        let rows: Vec<_> = map
+        let rows: index::Vec<coord::OrigRow, _> = map
             .row_fates
             .iter()
             .map(|fate| match *fate {
@@ -160,7 +161,7 @@ impl super::Postsolve {
         for (red, &orig) in map.reduced_to_orig.iter().enumerate() {
             let red = u32::try_from(red)
                 .map_err(|_| invariant::Error::new(&"postsolve::forward::column_width"))?;
-            if image(&cols, orig)? != Some(problem::column::Id::new(red)) {
+            if image(&cols, orig)? != Some(coord::PresolvedCol::new(red)) {
                 return Err(invariant::Error::new(&"postsolve::forward::column_inverse"));
             }
         }
@@ -189,38 +190,50 @@ impl super::Postsolve {
     }
 }
 
-fn same_slots<K: index::Key>(len: usize) -> Result<Vec<Option<K>>, invariant::Error> {
+fn same_slots<From, To: index::Key>(
+    len: usize,
+) -> Result<index::Vec<From, Option<To>>, invariant::Error> {
     let len = u32::try_from(len)
         .map_err(|_| invariant::Error::new(&"postsolve::forward::identity_width"))?;
-    Ok((0..len).map(|slot| Some(K::from_slot(slot))).collect())
+    Ok((0..len).map(|slot| Some(To::from_slot(slot))).collect())
 }
 
-fn keeps_slots<K: index::Key>(images: &[Option<K>]) -> bool {
+fn keeps_slots<From: index::Key, To: index::Key>(images: &index::Vec<From, Option<To>>) -> bool {
     images
         .iter()
-        .enumerate()
-        .all(|(slot, image)| image.is_some_and(|red| red.slot() == slot))
+        .all(|(orig, image)| image.is_some_and(|red| red.slot() == orig.slot()))
 }
 
-fn image<K: index::Key>(images: &[Option<K>], orig: K) -> Result<Option<K>, invariant::Error> {
+fn image<From: index::Key, To: Copy>(
+    images: &index::Vec<From, Option<To>>,
+    orig: From,
+) -> Result<Option<To>, invariant::Error> {
     images
-        .get(orig.slot())
+        .get(orig)
         .copied()
         .ok_or_else(|| invariant::Error::new(&"postsolve::forward::original_out_of_range"))
 }
 
-fn chain<K: index::Key>(
-    first: &[Option<K>],
-    next: &[Option<K>],
-) -> Result<Vec<Option<K>>, invariant::Error> {
-    first
-        .iter()
-        .map(|mid| mid.map_or(Ok(None), |mid| image(next, mid)))
-        .collect()
+/// Follows `first` into `next`, whose original space is the reduced space of `first`.
+fn chain<From: index::Key, To: index::Key>(
+    first: &index::Vec<From, Option<To>>,
+    next: &index::Vec<From, Option<To>>,
+) -> Result<index::Vec<From, Option<To>>, invariant::Error> {
+    let mut out = index::Vec::with_capacity(first.len());
+    for (_, mid) in first.iter() {
+        let onward = match *mid {
+            Some(mid) => *next.values().get(mid.slot()).ok_or_else(|| {
+                invariant::Error::new(&"postsolve::forward::original_out_of_range")
+            })?,
+            None => None,
+        };
+        out.push(onward);
+    }
+    Ok(out)
 }
 
-fn carry<K: index::Key, T: Copy>(
-    images: &[Option<K>],
+fn carry<From: index::Key, To: index::Key, T: Copy>(
+    images: &index::Vec<From, Option<To>>,
     reduced: usize,
     original: &[T],
     fresh: T,
@@ -229,7 +242,7 @@ fn carry<K: index::Key, T: Copy>(
         return Err(invariant::Error::new(&"postsolve::forward::carry_shape"));
     }
     let mut out = vec![fresh; reduced];
-    for (image, &value) in images.iter().zip(original) {
+    for (image, &value) in images.values().iter().zip(original) {
         if let Some(red) = image {
             *out.get_mut(red.slot()).ok_or_else(|| {
                 invariant::Error::new(&"postsolve::forward::reduced_out_of_range")
@@ -240,12 +253,12 @@ fn carry<K: index::Key, T: Copy>(
 }
 
 /// Flags the reduced slots that `images` reaches, failing on an out-of-range or repeated one.
-fn hit_slots<K: index::Key>(
-    images: &[Option<K>],
+fn hit_slots<From: index::Key, To: index::Key>(
+    images: &index::Vec<From, Option<To>>,
     reduced: usize,
 ) -> Result<Vec<bool>, invariant::Error> {
     let mut hit = vec![false; reduced];
-    for red in images.iter().flatten() {
+    for red in images.values().iter().flatten() {
         let flag = hit
             .get_mut(red.slot())
             .ok_or_else(|| invariant::Error::new(&"postsolve::forward::reduced_out_of_range"))?;
@@ -258,22 +271,31 @@ fn hit_slots<K: index::Key>(
     Ok(hit)
 }
 
-fn all_hit<K: index::Key>(mut into: impl Iterator<Item = K>, hit: &[bool]) -> bool {
+fn all_hit<To: index::Key>(mut into: impl Iterator<Item = To>, hit: &[bool]) -> bool {
     into.all(|red| hit.get(red.slot()).is_some_and(|&seen| seen))
 }
 
 #[cfg(test)]
 mod tests {
+    use milp_core::space::coord;
     use milp_core::{invariant, problem};
 
     use crate::{postsolve, record};
 
-    fn col(slot: u32) -> problem::column::Id {
-        problem::column::Id::new(slot)
+    fn orig(slot: u32) -> coord::OrigCol {
+        coord::OrigCol::new(slot)
     }
 
-    fn row(slot: u32) -> problem::constraint::Id {
-        problem::constraint::Id::new(slot)
+    fn col(slot: u32) -> coord::PresolvedCol {
+        coord::PresolvedCol::new(slot)
+    }
+
+    fn orig_row(slot: u32) -> coord::OrigRow {
+        coord::OrigRow::new(slot)
+    }
+
+    fn row(slot: u32) -> coord::PresolvedRow {
+        coord::PresolvedRow::new(slot)
     }
 
     fn kept_row(slot: u32) -> postsolve::RowFate {
@@ -309,7 +331,7 @@ mod tests {
                 kept_row(0),
                 postsolve::RowFate::Joined { into: row(0) },
             ],
-            reduced_to_orig: vec![col(1), col(3)],
+            reduced_to_orig: vec![orig(1), orig(3)],
             substitutions: Vec::new(),
             transforms: Vec::new(),
             obj_offsets: Vec::new(),
@@ -348,9 +370,9 @@ mod tests {
         let fwd = forward_of(sample(), 2, 3).expect("forward");
         assert_eq!((fwd.orig_cols(), fwd.orig_rows()), (5, 4));
         assert_eq!((fwd.reduced_cols(), fwd.reduced_rows()), (2, 3));
-        let cols: Vec<_> = (0..5).map(|c| fwd.col(col(c)).expect("col")).collect();
+        let cols: Vec<_> = (0..5).map(|c| fwd.col(orig(c)).expect("col")).collect();
         assert_eq!(cols, [None, Some(col(0)), None, Some(col(1)), None]);
-        let rows: Vec<_> = (0..4).map(|r| fwd.row(row(r)).expect("row")).collect();
+        let rows: Vec<_> = (0..4).map(|r| fwd.row(orig_row(r)).expect("row")).collect();
         assert_eq!(rows, [Some(row(2)), None, Some(row(0)), None]);
         assert!(!fwd.is_identity());
     }
@@ -381,7 +403,7 @@ mod tests {
         map.orig_cols = 1;
         map.reduced_cols = 1;
         map.col_fates = vec![postsolve::Fate::Kept(col(0))];
-        map.reduced_to_orig = vec![col(0)];
+        map.reduced_to_orig = vec![orig(0)];
         map.row_fates = vec![kept_row(0)];
         assert!(
             forward_of(map.clone(), 1, 1)
@@ -414,7 +436,7 @@ mod tests {
             }),
             ("column_inverse", |m| m.reduced_to_orig.swap(0, 1)),
             ("original_out_of_range", |m| {
-                *m.reduced_to_orig.get_mut(1).expect("slot") = col(5)
+                *m.reduced_to_orig.get_mut(1).expect("slot") = orig(5)
             }),
             ("reduced_out_of_range", |m| {
                 *m.row_fates.get_mut(1).expect("slot") = kept_row(3)
@@ -456,9 +478,9 @@ mod tests {
     fn lookups_outside_the_original_problem_fail() {
         let fwd = forward_of(sample(), 2, 3).expect("forward");
         for slot in [5, u32::MAX] {
-            let err = fwd.col(col(slot)).expect_err("column");
+            let err = fwd.col(orig(slot)).expect_err("column");
             assert_eq!(err.at(), "postsolve::forward::original_out_of_range");
-            let err = fwd.row(row(slot)).expect_err("row");
+            let err = fwd.row(orig_row(slot)).expect_err("row");
             assert_eq!(err.at(), "postsolve::forward::original_out_of_range");
         }
     }
@@ -472,16 +494,18 @@ mod tests {
             reduced_cols: 1,
             col_fates: vec![FIXED, postsolve::Fate::Kept(col(0))],
             row_fates: vec![postsolve::RowFate::Removed, kept_row(1), kept_row(0)],
-            reduced_to_orig: vec![col(1)],
+            reduced_to_orig: vec![orig(1)],
             ..sample()
         };
         let second = forward_of(second, 1, 2).expect("second");
         let both = first.compose(&second).expect("compose");
         assert_eq!((both.orig_cols(), both.orig_rows()), (5, 4));
         assert_eq!((both.reduced_cols(), both.reduced_rows()), (1, 2));
-        let cols: Vec<_> = (0..5).map(|c| both.col(col(c)).expect("col")).collect();
+        let cols: Vec<_> = (0..5).map(|c| both.col(orig(c)).expect("col")).collect();
         assert_eq!(cols, [None, None, None, Some(col(0)), None]);
-        let rows: Vec<_> = (0..4).map(|r| both.row(row(r)).expect("row")).collect();
+        let rows: Vec<_> = (0..4)
+            .map(|r| both.row(orig_row(r)).expect("row"))
+            .collect();
         assert_eq!(rows, [Some(row(0)), None, None, None]);
 
         for (cols, rows) in [(3, 3), (2, 2)] {

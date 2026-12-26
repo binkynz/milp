@@ -134,7 +134,7 @@ impl super::Postsolve {
         for (dst, &fate) in out.iter_mut().zip(map.col_fates.iter()) {
             match fate {
                 super::Fate::Kept(red_id) => {
-                    if let Some(val) = relaxed.value(red_id) {
+                    if let Some(val) = relaxed.value(red_id.id()) {
                         *dst = val;
                     }
                 }

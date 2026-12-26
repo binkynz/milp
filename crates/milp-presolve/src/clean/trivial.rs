@@ -164,7 +164,9 @@ pub(super) fn contradiction_for_row(
 ) -> record::Contradiction {
     let row = ws
         .row_ref(r_idx)
-        .unwrap_or(record::RowRef::Synthetic(u32::MAX));
+        .unwrap_or(record::RowRef::Synthetic(record::SyntheticRow::new(
+            u32::MAX,
+        )));
 
     record::Contradiction::Row { row, least, most }
 }
@@ -204,7 +206,7 @@ mod tests {
 
         // Infeasible fix outcome with an existing contradiction preserves it verbatim.
         let existing = record::Contradiction::Row {
-            row: record::RowRef::Synthetic(7),
+            row: record::RowRef::Synthetic(record::SyntheticRow::new(7)),
             least: 2,
             most: 1,
         };

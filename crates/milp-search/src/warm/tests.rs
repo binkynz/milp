@@ -1,3 +1,4 @@
+use milp_core::space::coord;
 use milp_core::{clock, domain, problem};
 use milp_heur::{self as heur, submip};
 use milp_model::kernel::model;
@@ -191,7 +192,7 @@ fn projection_follows_every_constraint_kind_past_dropped_ones() {
         .expect("feasible");
 
     let cols = warm::projected_columns(&km, &spec);
-    let id = |slot| Some(problem::column::Id::new(slot));
+    let id = |slot| Some(coord::PresolvedCol::new(slot));
     assert_eq!(cols, [None, None, id(0), id(1), id(2), id(3), id(4)]);
     let rows = warm::projected_rows(&km, &cols, proj.sub_prob());
     let image = |row: problem::constraint::Id| rows.get(row.slot()).copied().flatten();

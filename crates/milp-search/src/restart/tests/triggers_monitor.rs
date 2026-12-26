@@ -10,6 +10,13 @@ use milp_model::policy;
 use crate::branch::{reduced_costs, state, store};
 use crate::{self as search, commit};
 
+/// Moves the pseudocost table to the revision from which restarts count it as mature.
+fn mature_pseudocosts(coord: &mut commit::CoordinatorState) {
+    while coord.tables.pseudocosts.rev() < 64 {
+        coord.tables.pseudocosts.mutate(None, |_| ());
+    }
+}
+
 #[test]
 fn restart_work_interval_scales_smoothly_with_sqrt_cols_without_node_floor() {
     let mut b = problem::builder::Builder::new();
@@ -306,9 +313,11 @@ fn clairvoyant_stall_ema_restart_triggers_on_divergence_and_escalates_cleanly() 
     );
 
     // With zero global fixings and matured pseudocosts, clairvoyant stall triggers CleanFrontier.
-    coord.fixings.table = reduced_costs::GlobalFixingTable::new();
-    coord.fixings.rev = coord.fixings.rev.saturating_add(1);
-    coord.tables.pseudocosts.rev = 64;
+    coord
+        .fixings
+        .table
+        .replace(Arc::new(reduced_costs::GlobalFixingTable::new()));
+    mature_pseudocosts(&mut coord);
     assert_eq!(
         super::super::evaluate_restart(
             &coord,
@@ -330,8 +339,7 @@ fn clairvoyant_stall_ema_restart_triggers_on_divergence_and_escalates_cleanly() 
         0,
         ctx.problems.problem.validity(),
     )]);
-    coord.fixings.table = fixed_again;
-    coord.fixings.rev = coord.fixings.rev.saturating_add(1);
+    coord.fixings.table.replace(Arc::new(fixed_again));
     assert_eq!(
         super::super::root_restart::apply_clean_frontier_restart(
             &mut coord, &ctx, None, &mip, &mut m
@@ -460,7 +468,7 @@ fn clairvoyant_stall_scaling_ladder_and_end_to_end_solve() {
             held_limits: Vec::new(),
             root_primals: None,
         });
-        coord.tables.pseudocosts.rev = 64;
+        mature_pseudocosts(&mut coord);
 
         for restarts_done in 0..=5_u32 {
             let threshold_wu = base_wu.saturating_mul(2_u64 << restarts_done.min(4));

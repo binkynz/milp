@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use milp_core::util;
-use milp_simplex::{model as simplex_model, session as simplex_session, solve};
+use milp_simplex::{model as simplex_model, session as simplex_session};
 
+use crate::lp_bridge::session::state::InvalidateReason;
 use crate::lp_bridge::{basis, fault, session};
 
 impl session::LpSession {
@@ -17,17 +18,15 @@ impl session::LpSession {
     /// column and base-row bounds (clearing any [`Self::tighten_column`] or
     /// [`Self::restrict_linear_row`] updates, invalidating prior [`Self::mark`] handles, and
     /// shrinking [`Self::dynamic_cut_mark`] to the surviving cut count), while preserving the
-    /// active objective, surviving dynamic cuts, and pool row references. Callers detect
-    /// compaction via `dynamic_cut_mark() < mark_before` and re-apply active node/level bounds
-    /// afterward.
+    /// active objective, surviving dynamic cuts, and pool row references. On
+    /// [`session::DeactivateOutcome::Compacted`] callers re-apply active node/level bounds.
     pub fn deactivate_dynamic_cuts(
         &mut self,
         ids: &[basis::DynamicRowId],
-    ) -> Result<(), session::SessionError> {
-        self.diag.farkas_ray = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+    ) -> Result<session::DeactivateOutcome, session::SessionError> {
+        self.invalidate_solve_state(InvalidateReason::ProofsStale);
         if ids.is_empty() {
-            return Ok(());
+            return Ok(session::DeactivateOutcome::InPlace);
         }
 
         let mut to_deactivate = std::mem::take(&mut self.cuts.row_id_scratch);
@@ -67,16 +66,14 @@ impl session::LpSession {
     /// [`Self::tighten_column`] or [`Self::restrict_linear_row`] updates, invalidating prior
     /// [`Self::mark`] handles, and shrinking [`Self::dynamic_cut_mark`] to the surviving cut
     /// count), while preserving the active objective, surviving cuts, and pool row references.
-    /// Callers detect compaction via `dynamic_cut_mark() < mark_before` and re-apply active
-    /// node/level bounds afterward.
+    /// On [`session::DeactivateOutcome::Compacted`] callers re-apply active node/level bounds.
     pub fn deactivate_dynamic_cuts_since(
         &mut self,
         mark: usize,
-    ) -> Result<(), session::SessionError> {
-        self.diag.farkas_ray = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+    ) -> Result<session::DeactivateOutcome, session::SessionError> {
+        self.invalidate_solve_state(InvalidateReason::ProofsStale);
         let Some(slice) = self.cuts.cuts.get(mark..) else {
-            return Ok(());
+            return Ok(session::DeactivateOutcome::InPlace);
         };
         let mut to_deactivate = std::mem::take(&mut self.cuts.row_id_scratch);
         to_deactivate.clear();
@@ -94,8 +91,8 @@ impl session::LpSession {
         &mut self,
         to_deactivate: &[simplex_model::row::Id],
         start_idx: usize,
-    ) -> Result<(), session::SessionError> {
-        self.discard_pending_presolve_warm();
+    ) -> Result<session::DeactivateOutcome, session::SessionError> {
+        self.invalidate_solve_state(InvalidateReason::Repositioned);
         if !to_deactivate.is_empty() {
             match self.simplex.deactivate(to_deactivate) {
                 Ok(_) => {
@@ -107,10 +104,7 @@ impl session::LpSession {
                             entry.active = false;
                         }
                     }
-                    self.diag.reduced_costs = None;
-                    self.basis.structure_epoch.advance();
-                    self.basis.loaded_basis = None;
-                    self.basis.held_basis = None;
+                    self.invalidate_solve_state(InvalidateReason::RowsDeactivated);
                 }
                 Err(simplex_model::row::DeactivationError::Unrepresentable { .. }) => {
                     return self.compact_dynamic_cuts(to_deactivate, start_idx);
@@ -125,25 +119,26 @@ impl session::LpSession {
         self.compact_inactive_dynamic_cuts_if_needed()
     }
 
-    fn compact_inactive_dynamic_cuts_if_needed(&mut self) -> Result<(), session::SessionError> {
+    fn compact_inactive_dynamic_cuts_if_needed(
+        &mut self,
+    ) -> Result<session::DeactivateOutcome, session::SessionError> {
         let inactive_count = self.cuts.cuts.iter().filter(|entry| !entry.active).count();
         let compact_threshold = usize::try_from(self.lowered.simplex_model.rows())
             .unwrap_or(0)
             .div_ceil(4)
             .max(16);
         if inactive_count >= compact_threshold {
-            self.compact_dynamic_cuts(&[], self.cuts.cuts.len())?;
+            return self.compact_dynamic_cuts(&[], self.cuts.cuts.len());
         }
 
-        Ok(())
+        Ok(session::DeactivateOutcome::InPlace)
     }
 
     fn compact_dynamic_cuts(
         &mut self,
         extra_drop: &[simplex_model::row::Id],
         drop_start_idx: usize,
-    ) -> Result<(), session::SessionError> {
-        self.discard_pending_presolve_warm();
+    ) -> Result<session::DeactivateOutcome, session::SessionError> {
         let active_obj = self.simplex.active_objective();
         let fallback_dropped: Option<BTreeSet<simplex_model::row::Id>> =
             if extra_drop.len() > 16 && !extra_drop.is_sorted() {
@@ -208,11 +203,7 @@ impl session::LpSession {
             if clear_restricted {
                 self.row_origins.clear_restricted();
             }
-            self.diag.reduced_costs = None;
-            self.basis.basis_epoch.advance();
-            self.basis.structure_epoch.advance();
-            self.basis.loaded_basis = None;
-            self.basis.held_basis = None;
+            self.invalidate_solve_state(InvalidateReason::RowsCompacted);
             self.diag.unrecorded_captures =
                 self.diag.unrecorded_captures.saturating_add(compact_scan);
         } else {
@@ -242,19 +233,18 @@ impl session::LpSession {
                 if is_kept(idx, entry) {
                     let dyn_id =
                         fresh.append_scoped_integer_row(&entry.terms, entry.range, entry.scope)?;
-                    if let Some(rref) = entry.row_ref {
-                        fresh.set_dynamic_cut_ref(dyn_id, rref);
+                    if let Some(stamped) = entry.stamped {
+                        fresh.set_dynamic_cut_ref(dyn_id, stamped);
                     }
                 }
             }
 
+            fresh.invalidate_solve_state(InvalidateReason::RowsCompacted);
             match fresh.load_basis_or_adapt(&prior_basis) {
                 Ok(()) => {}
                 Err(session::SessionError::Basis { error }) if error.is_incompatible() => {}
                 Err(err) => return Err(err),
             }
-            fresh.basis.basis_epoch.advance();
-            fresh.basis.structure_epoch.advance();
             fresh.diag.unrecorded_captures = self
                 .diag
                 .unrecorded_captures
@@ -264,6 +254,8 @@ impl session::LpSession {
             *self = fresh;
         }
 
-        Ok(())
+        Ok(session::DeactivateOutcome::Compacted {
+            surviving: self.cuts.cuts.len(),
+        })
     }
 }

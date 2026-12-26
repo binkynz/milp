@@ -4,7 +4,7 @@
 //!
 //! # Default Modules
 //!
-//! - [`index`]: dense typed-key tables (`index::Key`, `index::Vec`).
+//! - [`index`]: dense typed-key tables (`index::Key`, `index::Vec`) and slot-id newtypes.
 //! - [`invariant`]: internal invariant violation errors and subsystem attribution.
 //! - [`domain`]: pure exact integer bounds, ranges, and coefficients decoupled from LP backends.
 //! - [`row_origin`]: lightweight row origin identifiers and cutting-plane family enums.

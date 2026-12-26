@@ -172,8 +172,8 @@ pub(super) fn run_tree_search_loop(
         let nodes_before_epoch = global_metrics.nodes_processed();
         let pivots_before_epoch = global_metrics.simplex_pivots();
         let inc_rev_before_epoch = tree.coord.primal_dual.incumbent_rev;
-        let fix_rev_before_epoch = tree.coord.fixings.rev;
-        let pool_rev_before_epoch = tree.coord.tables.cuts.rev;
+        let fix_rev_before_epoch = tree.coord.fixings.table.rev();
+        let pool_rev_before_epoch = tree.coord.tables.cuts.rev();
 
         let barrier_regime = epoch::epoch_regime(&tree.coord, &combined_metrics, &heur_scheduler);
         heur_scheduler.refresh_credits(
@@ -405,8 +405,8 @@ pub(super) fn run_tree_search_loop(
             && global_metrics.nodes_processed()
                 <= nodes_before_epoch.saturating_add(prev_paused_count)
             && tree.coord.primal_dual.incumbent_rev == inc_rev_before_epoch
-            && tree.coord.fixings.rev == fix_rev_before_epoch
-            && tree.coord.tables.cuts.rev == pool_rev_before_epoch
+            && tree.coord.fixings.table.rev() == fix_rev_before_epoch
+            && tree.coord.tables.cuts.rev() == pool_rev_before_epoch
             && steps::paused_progress_unchanged(tree.coord.tree.open.paused(), prev_paused)
         {
             exit = Some(restart::finalize::TreeExit::Stopped(

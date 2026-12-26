@@ -5,35 +5,27 @@ use std::sync::Arc;
 use milp_core::domain;
 use milp_core::problem::{column, objective};
 use milp_core::space::{node as space_node, validity};
-use milp_model::kernel::{model, propagation};
-use milp_simplex::session as simplex_session;
+use milp_model::kernel::model;
 
 use crate::branch::{self, store, trail};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ActivePathFrame {
-    pub(super) deltas_len: usize,
     pub(super) node_id: space_node::NodeId,
-    pub(super) trail_mark: trail::BranchTrailMark,
-    pub(super) prop_mark: propagation::Checkpoint,
-    pub(super) lp_mark: simplex_session::trail::Mark,
-    pub(super) lp_trail_synced_len: usize,
+    pub(super) checkpoint: PathCheckpoint,
 }
 
+/// Relaxation state after `deltas_len` replayed deltas, with every trail entry synced to the LP.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PathCheckpoint {
     pub(super) deltas_len: usize,
-    pub(super) trail_mark: trail::BranchTrailMark,
-    pub(super) prop_mark: propagation::Checkpoint,
-    pub(super) lp_mark: simplex_session::trail::Mark,
-    pub(super) lp_trail_synced_len: usize,
+    pub(super) mark: super::ScopedTrailMark,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct ActivePathCache {
     pub(super) model: Arc<model::Model>,
-    pub(super) root_trail_mark: trail::BranchTrailMark,
-    pub(super) root_lp_mark: simplex_session::trail::Mark,
+    pub(super) root: super::ScopedTrailMark,
     pub(super) active_level: Option<objective::LevelId>,
     pub(super) global_fixings: Vec<(column::Id, domain::Side, i64)>,
     pub(super) deltas: Vec<(column::Id, domain::Side, i64, trail::BoxOrigin)>,
@@ -42,15 +34,10 @@ pub(super) struct ActivePathCache {
 }
 
 impl ActivePathCache {
-    pub(super) fn new(
-        model: Arc<model::Model>,
-        root_trail_mark: trail::BranchTrailMark,
-        root_lp_mark: simplex_session::trail::Mark,
-    ) -> Self {
+    pub(super) fn new(model: Arc<model::Model>, root: super::ScopedTrailMark) -> Self {
         Self {
             model,
-            root_trail_mark,
-            root_lp_mark,
+            root,
             active_level: None,
             global_fixings: Vec::new(),
             deltas: Vec::new(),
@@ -77,9 +64,10 @@ impl ActivePathCache {
                 let Some(frame) = self.frames.get(idx).copied() else {
                     continue;
                 };
-                if node.payload.deltas.len() >= frame.deltas_len
+                let deltas_len = frame.checkpoint.deltas_len;
+                if node.payload.deltas.len() >= deltas_len
                     && node.tree.lineage.holds(frame.node_id)
-                    && deltas_match_prefix(&self.deltas, &node.payload.deltas, frame.deltas_len)
+                    && deltas_match_prefix(&self.deltas, &node.payload.deltas, deltas_len)
                 {
                     matched = idx.saturating_add(1);
                     break;
@@ -92,11 +80,7 @@ impl ActivePathCache {
 
         if keep_len == 0 {
             if !self.frames.is_empty() {
-                relax.trail.rollback_to(self.root_trail_mark);
-                relax
-                    .propagator
-                    .rollback_to(propagation::Checkpoint::ORIGIN);
-                relax.lp.undo(self.root_lp_mark)?;
+                relax.rollback_all(self.root)?;
                 self.frames.clear();
             }
             self.deltas.clear();
@@ -107,12 +91,10 @@ impl ActivePathCache {
         } else if keep_len < self.frames.len()
             && let Some(lca) = self.frames.get(keep_len.saturating_sub(1)).copied()
         {
-            relax.trail.rollback_to(lca.trail_mark);
-            relax.propagator.rollback_to(lca.prop_mark);
-            relax.lp.undo(lca.lp_mark)?;
+            relax.rollback_all(lca.checkpoint.mark)?;
             self.frames.truncate(keep_len);
-            self.deltas.truncate(lca.deltas_len);
-            self.lp_trail_synced_len = lca.lp_trail_synced_len;
+            self.deltas.truncate(lca.checkpoint.deltas_len);
+            self.lp_trail_synced_len = relax.trail.kernel().len();
         }
 
         Ok(())
@@ -122,32 +104,19 @@ impl ActivePathCache {
         &mut self,
         relax: &mut super::WorkerRelaxation,
     ) -> Result<(), branch::BranchError> {
-        match self.frames.last().copied() {
-            Some(top) => {
-                relax.trail.rollback_to(top.trail_mark);
-                relax.propagator.rollback_to(top.prop_mark);
-                relax.lp.undo(top.lp_mark)?;
-                self.lp_trail_synced_len = top.lp_trail_synced_len;
-            }
-            None => {
-                relax.trail.rollback_to(self.root_trail_mark);
-                relax
-                    .propagator
-                    .rollback_to(propagation::Checkpoint::ORIGIN);
-                relax.lp.undo(self.root_lp_mark)?;
-                self.lp_trail_synced_len = 0;
-            }
-        }
+        let tip = self
+            .frames
+            .last()
+            .map_or(self.root, |top| top.checkpoint.mark);
+        relax.rollback_all(tip)?;
+        self.lp_trail_synced_len = relax.trail.kernel().len();
 
         Ok(())
     }
 
     pub(super) fn on_lp_rebuilt(&mut self, relax: &mut super::WorkerRelaxation) {
-        relax.trail.rollback_to(self.root_trail_mark);
-        relax
-            .propagator
-            .rollback_to(propagation::Checkpoint::ORIGIN);
-        self.root_lp_mark = relax.lp.mark();
+        relax.rollback_domain(self.root);
+        self.root.lp = relax.lp.mark();
         self.frames.clear();
         self.deltas.clear();
         self.global_fixings.clear();
@@ -162,11 +131,9 @@ impl ActivePathCache {
         node: &store::StoredNode,
         checkpoint: PathCheckpoint,
     ) {
-        if self
-            .frames
-            .last()
-            .is_some_and(|top| top.node_id == node.id && top.deltas_len == checkpoint.deltas_len)
-        {
+        if self.frames.last().is_some_and(|top| {
+            top.node_id == node.id && top.checkpoint.deltas_len == checkpoint.deltas_len
+        }) {
             return;
         }
         if self.frames.is_empty() {
@@ -186,12 +153,8 @@ impl ActivePathCache {
             }
         }
         self.frames.push(ActivePathFrame {
-            deltas_len: checkpoint.deltas_len,
             node_id: node.id,
-            trail_mark: checkpoint.trail_mark,
-            prop_mark: checkpoint.prop_mark,
-            lp_mark: checkpoint.lp_mark,
-            lp_trail_synced_len: checkpoint.lp_trail_synced_len,
+            checkpoint,
         });
     }
 }

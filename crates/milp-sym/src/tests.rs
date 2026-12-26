@@ -1038,7 +1038,7 @@ fn lex_and_orbital_do_not_double_break_cyclic_generator() {
             *slot = (first_branch, first_branch);
         }
         let first_path = [propagate::BranchDecision {
-            column: 0,
+            column: problem::column::Id::new(0),
             branched_val: first_branch,
             sibling_explored: false,
         }];
@@ -1065,7 +1065,7 @@ fn lex_and_orbital_do_not_double_break_cyclic_generator() {
             *slot = (backtrack_branch, backtrack_branch);
         }
         let back_path = [propagate::BranchDecision {
-            column: 0,
+            column: problem::column::Id::new(0),
             branched_val: backtrack_branch,
             sibling_explored: true,
         }];

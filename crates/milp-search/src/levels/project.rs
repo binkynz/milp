@@ -1,5 +1,6 @@
 //! Column-map composition, incumbent/hold/warm-start projection, and unconstrained-slice folding.
 
+use milp_core::space::coord;
 use milp_core::{check, invariant, problem};
 use milp_exact::number;
 use milp_heur as heur;
@@ -7,17 +8,27 @@ use milp_presolve::component;
 
 use crate as search;
 
-pub(super) fn compose_orig_col_map(
-    parent_map: &Option<Vec<problem::column::Id>>,
-    slice_orig_cols: &[problem::column::Id],
-) -> Vec<problem::column::Id> {
-    match parent_map {
-        Some(map) => slice_orig_cols
-            .iter()
-            .filter_map(|c| map.get(c.slot()).copied())
-            .collect(),
-        None => slice_orig_cols.to_vec(),
+/// Column of the whole problem that `col` of a block under `map` stands for.
+pub(super) fn orig_column(
+    map: Option<&super::BlockColumns>,
+    col: coord::BlockCol,
+) -> Option<coord::OrigCol> {
+    match map {
+        Some(map) => map.get(col).copied(),
+        None => Some(col.id().into()),
     }
+}
+
+/// Maps the columns of a slice of the block under `parent_map` onto the whole problem.
+pub(super) fn compose_orig_col_map(
+    parent_map: Option<&super::BlockColumns>,
+    slice_cols: &super::BlockColumns,
+) -> super::BlockColumns {
+    slice_cols
+        .values()
+        .iter()
+        .filter_map(|parent| orig_column(parent_map, parent.id().into()))
+        .collect()
 }
 
 pub(super) fn project_incumbent_to_slice(
@@ -29,6 +40,7 @@ pub(super) fn project_incumbent_to_slice(
     let inc = parent_inc?;
     let vals: Vec<number::Rational> = slice
         .orig_cols
+        .values()
         .iter()
         .map(|c| {
             inc.point
@@ -218,7 +230,7 @@ pub(super) fn project_holds_to_slices(
 pub(super) fn try_fold_unconstrained_slice(
     slice: &component::ProblemSlice,
     start_lvl_idx: usize,
-    parent_orig_map: Option<&[problem::column::Id]>,
+    parent_orig_map: Option<&super::BlockColumns>,
     fixed_parent_cols: &mut [Option<i64>],
     all_fixed_obj_offsets: &mut [i128],
 ) -> Result<bool, invariant::Error> {
@@ -300,16 +312,9 @@ pub(super) fn try_fold_unconstrained_slice(
         }
     }
 
-    for (local_idx, &val) in chosen_vals.iter().enumerate() {
-        let Some(&local_orig) = slice.orig_cols.get(local_idx) else {
+    for (&val, parent) in chosen_vals.iter().zip(slice.orig_cols.values()) {
+        let Some(parent_col) = orig_column(parent_orig_map, parent.id().into()) else {
             continue;
-        };
-        let parent_col = match parent_orig_map {
-            Some(map) => match map.get(local_orig.slot()) {
-                Some(&c) => c,
-                None => continue,
-            },
-            None => local_orig,
         };
         if let Some(dst) = fixed_parent_cols.get_mut(parent_col.slot()) {
             *dst = Some(val);
@@ -397,17 +402,13 @@ pub(super) fn compute_level_box_upper_bound(
 }
 
 pub(super) fn record_fixed_columns(
-    orig_col_map: &Option<Vec<problem::column::Id>>,
+    orig_col_map: Option<&super::BlockColumns>,
     fixed: &[component::FixedColumn],
     fixed_parent_cols: &mut [Option<i64>],
 ) {
     for &fc in fixed {
-        let orig = match orig_col_map {
-            Some(map) => match map.get(fc.column.slot()) {
-                Some(&c) => c,
-                None => continue,
-            },
-            None => fc.column,
+        let Some(orig) = orig_column(orig_col_map, fc.column.into()) else {
+            continue;
         };
         if let Some(dst) = fixed_parent_cols.get_mut(orig.slot()) {
             *dst = Some(fc.value);
@@ -417,12 +418,13 @@ pub(super) fn record_fixed_columns(
 
 pub(super) fn project_warm_starts(
     warm_starts: &[Vec<number::Rational>],
-    orig_cols: &[problem::column::Id],
+    orig_cols: &super::BlockColumns,
 ) -> Vec<Vec<number::Rational>> {
     warm_starts
         .iter()
         .filter_map(|pt| {
             let projected: Vec<_> = orig_cols
+                .values()
                 .iter()
                 .map(|c| pt.get(c.slot()).cloned())
                 .collect::<Option<Vec<_>>>()?;

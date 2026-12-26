@@ -72,7 +72,7 @@ impl Fixture {
             .lp
             .append_integer_row(&[(col, 1)], domain::Range::AtMost(1))
             .expect("append");
-        self.lp.set_dynamic_cut_ref(row_id, stamped.row_ref);
+        self.lp.set_dynamic_cut_ref(row_id, stamped);
         self.pool.mark_active(stamped.row_ref);
         self.ledger.track(row_id, stamped);
         row_id
@@ -319,9 +319,11 @@ fn resync_ignores_untracked_rows_and_keeps_streaks() {
 fn resync_does_not_bind_dropped_cut_to_renumbered_row() {
     let mut fx = Fixture::new(3);
     let (r1, r2) = (fx.row(1), fx.row(2));
-    fx.lp
+    let outcome = fx
+        .lp
         .deactivate_dynamic_cuts(&[r1.row_id])
         .expect("deactivate");
+    assert_eq!(outcome, session::DeactivateOutcome::InPlace);
 
     // Simulate stale ids: the dropped cut claims the row now holding the last cut.
     fx.ledger.rows = vec![

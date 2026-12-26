@@ -75,7 +75,7 @@ pub(crate) fn extract_optimal_face_fixings(
                 face_fixings::map_reduced_fixing_to_parent(
                     input.problem,
                     input.postsolve,
-                    red_col,
+                    red_col.into(),
                     side,
                     val,
                     &mut raw,

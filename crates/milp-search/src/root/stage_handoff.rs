@@ -159,10 +159,7 @@ pub(super) fn run_stage_handoff(
     )))
 }
 
-/// Stamps each pooled cut row of `lp` with its pool entry's current generation.
-///
-/// The row keeps no generation of its own, so a row whose slot was replaced or tightened since it
-/// was added is recognised by its content and left out.
+/// Records each pooled cut row of `lp` whose pool entry is still the one it was built from.
 fn live_cut_records(
     lp: &session::LpSession,
     cut_pool: &pool::CutPool,
@@ -170,14 +167,11 @@ fn live_cut_records(
     lp.active_dynamic_cut_rows()
         .into_iter()
         .filter_map(|row| {
-            let entry = cut_pool.entry(row.row_ref?).filter(|entry| {
-                entry.cut().terms() == row.terms
-                    && domain::Range::AtMost(entry.cut().upper()).bounds() == row.range.bounds()
-            })?;
+            let stamped = row.stamped?;
+            let entry = cut_pool.entry(stamped.row_ref)?;
 
-            Some(pool::WorkerCutRecord::active(
-                row_origin::StampedPoolRef::new(entry.row_ref(), entry.generation()),
-            ))
+            (entry.generation() == stamped.generation)
+                .then(|| pool::WorkerCutRecord::active(stamped))
         })
         .collect()
 }
@@ -233,7 +227,7 @@ mod tests {
                 let row = lp
                     .append_integer_row(&[(col, 1)], domain::Range::AtMost(5))
                     .expect("append");
-                lp.set_dynamic_cut_ref(row, stamped.row_ref);
+                lp.set_dynamic_cut_ref(row, stamped);
                 stamped
             })
             .collect();

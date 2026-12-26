@@ -12,7 +12,8 @@
 
 mod slice;
 
-use milp_core::{clock, problem, util};
+use milp_core::space::coord;
+use milp_core::{clock, index, problem, util};
 
 use super::{trivial, working};
 
@@ -30,8 +31,8 @@ pub struct FixedColumn {
 pub struct ProblemSlice {
     /// Standalone projected formulation aligned on parent objective level indices.
     pub problem: problem::Problem,
-    /// Maps each slice column index to its parent [`problem::column::Id`].
-    pub orig_cols: Vec<problem::column::Id>,
+    /// Parent column of each slice column.
+    pub orig_cols: index::Vec<coord::BlockCol, coord::OrigCol>,
     /// Active non-redundant parent constraint slots included in `problem`.
     pub active_rows: Vec<usize>,
     /// Per-level constant objective shifts placed on this slice (`fixed_obj_offsets` on slice 0).
@@ -670,8 +671,8 @@ mod tests {
         assert_eq!(slices.len(), 2);
         let first = slices.first().expect("first component");
         let second = slices.get(1).expect("second component");
-        assert_eq!(first.orig_cols, vec![x0]);
-        assert_eq!(second.orig_cols, vec![x1]);
+        assert_eq!(first.orig_cols.values(), [x0.into()]);
+        assert_eq!(second.orig_cols.values(), [x1.into()]);
         assert!(first.problem.constraints().is_empty());
     }
 

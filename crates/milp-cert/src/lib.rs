@@ -304,13 +304,13 @@ impl ViprRecorder {
             .dag
             .assume_bound_for(col, domain::Side::Upper, below, down_id)?;
         let mut down_bounds = parent_bounds.clone();
-        down_bounds.tighten(col.slot(), domain::Side::Upper, down_asm, below);
+        down_bounds.tighten(col, domain::Side::Upper, down_asm, below);
 
         let up_asm = self
             .dag
             .assume_bound_for(col, domain::Side::Lower, up_val, up_id)?;
         let mut up_bounds = parent_bounds;
-        up_bounds.tighten(col.slot(), domain::Side::Lower, up_asm, up_val);
+        up_bounds.tighten(col, domain::Side::Lower, up_asm, up_val);
 
         let down_rec = BranchRecord {
             parent: Some(parent_id),

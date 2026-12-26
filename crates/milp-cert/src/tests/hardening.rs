@@ -781,8 +781,7 @@ fn multi_epoch_multi_level_stitch_verifies_and_is_order_independent() {
             .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
             .expect("snap1");
         let mut f0 = snap1.start_builder(clock::WorkerId::new(0), Some(r_id));
-        f0.open_branch(r_id, x0.slot(), 0, n1, n2)
-            .expect("open root");
+        f0.open_branch(r_id, x0, 0, n1, n2).expect("open root");
         rec.stitch_fragments(vec![f0.finish()]).expect("stitch e1");
 
         // Epoch 2: worker 1 splits n1 on x1 and closes n3/n4; worker 2 closes n2.
@@ -793,7 +792,7 @@ fn multi_epoch_multi_level_stitch_verifies_and_is_order_independent() {
             ])
             .expect("snap2");
         let mut f1 = snap2.start_builder(clock::WorkerId::new(1), Some(n1));
-        f1.open_branch(n1, x1.slot(), 0, n3, n4).expect("open n1");
+        f1.open_branch(n1, x1, 0, n3, n4).expect("open n1");
         let c3 = leaf::derive_exact_leaf_with_hint_into_fragment(
             &mut f1, &prob, n3, lvl, &lp_pol, None, &mut clk,
         )
@@ -962,8 +961,7 @@ fn live_bytes_and_proof_cap_enforced_across_stitch_cutoff_leaf_and_collapse() {
         .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
         .expect("snap");
     let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
-    frag.open_branch(r_id, x0.slot(), 0, n1, n2)
-        .expect("open branch");
+    frag.open_branch(r_id, x0, 0, n1, n2).expect("open branch");
     assert_eq!(
         rec_stitch.stitch_fragments(vec![frag.finish()]),
         Err(cert::ViprError::ProofCapExceeded { cap: tight_cap })
@@ -1948,7 +1946,7 @@ fn derive_cut_sums_duplicate_cut_terms_and_cancels_zero_sums() {
         basis::ProofNodeKind::Rounded { constraint, .. } => {
             assert_eq!(
                 constraint.terms.as_deref(),
-                Some(&[(x0.slot(), super::rat_i(1)), (x1.slot(), super::rat_i(1))][..])
+                Some(&[(x0, super::rat_i(1)), (x1, super::rat_i(1))][..])
             );
         }
         other => panic!("expected Rounded proof node, got {other:?}"),
@@ -1970,7 +1968,7 @@ fn derive_cut_sums_duplicate_cut_terms_and_cancels_zero_sums() {
         basis::ProofNodeKind::Rounded { constraint, .. } => {
             assert_eq!(
                 constraint.terms.as_deref(),
-                Some(&[(x0.slot(), super::rat_i(1)), (x1.slot(), super::rat_i(1))][..])
+                Some(&[(x0, super::rat_i(1)), (x1, super::rat_i(1))][..])
             );
         }
         other => panic!("expected Rounded proof node, got {other:?}"),
@@ -1986,7 +1984,7 @@ fn global_cut_uses_global_axioms_instead_of_local_branch_assumptions() {
         .assume_bound_for(x0, domain::Side::Upper, 0, node_id)
         .expect("local asm");
     let mut active = basis::NodeActiveBounds::from_dag(&d);
-    active.tighten(x0.slot(), domain::Side::Upper, local_asm, 0);
+    active.tighten(x0, domain::Side::Upper, local_asm, 0);
 
     // Derive a global cut `x1 <= 2` from `x0 + x1 <= 2` using `x0 >= 0` (global) and
     // verify `x1 <= 2` does not pull in `local_asm` even if a global cut eliminates `x0`.
@@ -2136,8 +2134,7 @@ fn fragment_builder_global_disjunctive_unsplit_uses_global_axiom_bounds() {
         .expect("snap");
     let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
     // Branch on x0 so node n1 has a tighter local upper bound (x0 <= 0) than the global axiom (x0 <= 1).
-    frag.open_branch(r_id, x0.slot(), 0, n1, n2)
-        .expect("open_branch");
+    frag.open_branch(r_id, x0, 0, n1, n2).expect("open_branch");
 
     let rp = cut_proof::RowPremise::problem(c0, domain::Side::Upper, 1, 1);
     let cp_global = cut_proof::ColumnPremise::new(x0, domain::Side::Upper, 1);

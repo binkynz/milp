@@ -339,32 +339,24 @@ pub(super) fn build_or_reuse_level_ctx(
                 .and_then(|pending| {
                     root_helpers::map_pseudocosts_to_reduced(pending, &built_ctx.problems.postsolve)
                 });
-            if let Some(fates) = built_ctx.problems.postsolve.column_fates() {
-                let mapped: Vec<_> = input
-                    .clone_state
-                    .carried_fixings
-                    .iter()
-                    .filter_map(|fix| {
-                        let &postsolve::Fate::Kept(red_col) = fates.get(fix.column.slot())? else {
-                            return None;
-                        };
-                        (built_ctx
-                            .problems
-                            .postsolve
-                            .unmerged_original_column(red_col)
-                            == Some(fix.column))
-                        .then(|| {
-                            reduced_costs::GlobalFixing::new(
-                                red_col,
-                                fix.side,
-                                fix.value,
-                                fix.validity,
-                            )
-                        })
-                    })
-                    .collect();
-                let _ = fixings_table.merge_fixings(&mapped);
-            }
+            let mapped: Vec<_> = input
+                .clone_state
+                .carried_fixings
+                .iter()
+                .filter_map(|fix| {
+                    let red_col = built_ctx
+                        .problems
+                        .postsolve
+                        .unmerged_reduced_column(fix.column.into())?;
+                    Some(reduced_costs::GlobalFixing::new(
+                        red_col.id(),
+                        fix.side,
+                        fix.value,
+                        fix.validity,
+                    ))
+                })
+                .collect();
+            let _ = fixings_table.merge_fixings(&mapped);
         }
         (built_ctx, None, Vec::new())
     };

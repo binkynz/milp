@@ -85,10 +85,11 @@ pub(super) fn restart_fixture_on(
         held_limits: Vec::new(),
         root_primals: None,
     });
-    let table = Arc::make_mut(&mut coord.tables.pseudocosts.table);
-    for &c in &cols {
-        table.record_observation(c, branch::BranchDirection::Up, 1_000, 1);
-    }
+    coord.tables.pseudocosts.mutate(None, |table| {
+        for &c in &cols {
+            table.record_observation(c, branch::BranchDirection::Up, 1_000, 1);
+        }
+    });
     let lowered =
         Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("lowered"));
     let runner = barrier::BarrierRunner::new_with_lowered(

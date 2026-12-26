@@ -271,17 +271,17 @@ fn infeasible_farkas_and_crossed_bound_proofs_verify() {
         .assume_bound(x0, domain::Side::Upper, 0)
         .expect("hi asm");
     let mut crossed = basis::NodeActiveBounds::from_dag(rec2.dag());
-    crossed.tighten(x0.slot(), domain::Side::Lower, lo_asm, 1);
-    crossed.tighten(x0.slot(), domain::Side::Upper, hi_asm, 0);
+    crossed.tighten(x0, domain::Side::Lower, lo_asm, 1);
+    crossed.tighten(x0, domain::Side::Upper, hi_asm, 0);
     let crossed_claim = rec2
         .dag_mut()
-        .derive_crossed_bound_leaf(&crossed, x0.slot())
+        .derive_crossed_bound_leaf(&crossed, x0)
         .expect("crossed");
     assert!(matches!(crossed_claim, basis::ProvedClaim::Absurd(_)));
 
     // Unreachable row proof when x0 <= 0 makes x0 + x1 >= 2 (with x1 <= 1) impossible.
     let mut tightened = basis::NodeActiveBounds::from_dag(rec2.dag());
-    tightened.tighten(x0.slot(), domain::Side::Upper, hi_asm, 0);
+    tightened.tighten(x0, domain::Side::Upper, hi_asm, 0);
     let unreach = rec2
         .dag_mut()
         .derive_unreachable_row_leaf(&prob, &tightened, c0)
@@ -420,7 +420,7 @@ fn integer_disjunction_overflow_is_rejected() {
     let n1 = space_node::NodeId::new(0, 1);
     let n2 = space_node::NodeId::new(0, 2);
     assert_eq!(
-        frag.open_branch(r_id, x0.slot(), i64::MAX, n1, n2),
+        frag.open_branch(r_id, x0, i64::MAX, n1, n2),
         Err(cert::ViprError::CapacityOverflow)
     );
 }
@@ -441,26 +441,26 @@ fn fragment_builder_rejects_invalid_branch_and_leaf_updates() {
     // Duplicate and self-child branches are rejected.
     let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
     assert!(matches!(
-        frag.open_branch(r_id, x0.slot(), 0, n1, n1),
+        frag.open_branch(r_id, x0, 0, n1, n1),
         Err(cert::ViprError::ConflictingTreeUpdate(_))
     ));
     assert!(matches!(
-        frag.open_branch(r_id, x0.slot(), 0, r_id, n2),
+        frag.open_branch(r_id, x0, 0, r_id, n2),
         Err(cert::ViprError::ConflictingTreeUpdate(_))
     ));
     assert!(matches!(
-        frag.open_branch(r_id, x0.slot(), 0, n1, r_id),
+        frag.open_branch(r_id, x0, 0, n1, r_id),
         Err(cert::ViprError::ConflictingTreeUpdate(_))
     ));
 
     // Valid branch, then reject re-branching, existing child, and setting leaf claim on parent.
-    frag.open_branch(r_id, x0.slot(), 0, n1, n2).expect("ok");
+    frag.open_branch(r_id, x0, 0, n1, n2).expect("ok");
     assert!(matches!(
-        frag.open_branch(r_id, x0.slot(), 0, n1, n3),
+        frag.open_branch(r_id, x0, 0, n1, n3),
         Err(cert::ViprError::ConflictingTreeUpdate(_))
     ));
     assert!(matches!(
-        frag.open_branch(r_id, x0.slot(), 0, n3, space_node::NodeId::new(0, 4)),
+        frag.open_branch(r_id, x0, 0, n3, space_node::NodeId::new(0, 4)),
         Err(cert::ViprError::ConflictingTreeUpdate(_))
     ));
     let dummy_claim =
@@ -477,7 +477,7 @@ fn fragment_builder_rejects_invalid_branch_and_leaf_updates() {
         Err(cert::ViprError::ConflictingTreeUpdate(_))
     ));
     assert!(matches!(
-        frag.open_branch(n1, x0.slot(), 0, n3, space_node::NodeId::new(0, 4)),
+        frag.open_branch(n1, x0, 0, n3, space_node::NodeId::new(0, 4)),
         Err(cert::ViprError::ConflictingTreeUpdate(_))
     ));
 }
@@ -538,8 +538,7 @@ fn merge_fragment_tree_rejects_conflicts_with_accurate_error_variant() {
             .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
             .expect("snap");
         let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
-        frag.open_branch(r_id, x0.slot(), 0, n1, n2)
-            .expect("local branch");
+        frag.open_branch(r_id, x0, 0, n1, n2).expect("local branch");
         assert!(matches!(
             rec.stitch_fragments(vec![frag.finish()]),
             Err(cert::ViprError::ConflictingTreeUpdate(_))
@@ -904,7 +903,7 @@ fn tree_update_conflicts_and_reparenting_are_rejected() {
         .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(n2))])
         .expect("snap");
     let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(n2));
-    frag.open_branch(n2, x0.slot(), 0, n1, n3)
+    frag.open_branch(n2, x0, 0, n1, n3)
         .expect("open branch in fragment");
     assert!(matches!(
         rec.stitch_fragments(vec![frag.finish()]),
@@ -945,8 +944,7 @@ fn stitch_fragments_matches_record_branch_byte_accounting() {
         .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
         .expect("snap");
     let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
-    frag.open_branch(r_id, c0.slot(), 0, n1, n2)
-        .expect("open branch");
+    frag.open_branch(r_id, c0, 0, n1, n2).expect("open branch");
     rec_stitch
         .stitch_fragments(vec![frag.finish()])
         .expect("stitch");

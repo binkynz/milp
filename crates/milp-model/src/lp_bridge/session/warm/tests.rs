@@ -920,7 +920,7 @@ fn presolve_warm_start_persists_pending_resumes_uncrushes_primals_and_invalidate
             .append_integer_row(&[(col_x, 1)], domain::Range::AtLeast(1))
             .unwrap();
         assert!(!lp_cut.has_pending_presolve_warm());
-        lp_cut.deactivate_dynamic_cuts(&[cut_id]).unwrap();
+        let _ = lp_cut.deactivate_dynamic_cuts(&[cut_id]).unwrap();
         assert!(!lp_cut.has_pending_presolve_warm());
     }
 }

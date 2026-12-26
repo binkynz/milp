@@ -2,7 +2,8 @@
 
 //! Integration tests verifying `heur::submip` paired with `presolve::Presolve`.
 
-use milp_core::{clock, invariant, problem, space};
+use milp_core::space::{self, coord};
+use milp_core::{clock, invariant, problem};
 use milp_exact::number;
 use milp_heur::{self as heur, sub_presolve, submip};
 use milp_model::kernel::model;
@@ -12,7 +13,7 @@ use milp_presolve::{self as presolve, postsolve, record as presolve_record};
 struct TestPostsolve(postsolve::Postsolve);
 
 impl sub_presolve::SubPostsolve for TestPostsolve {
-    fn unmerged_original_column(&self, col: problem::column::Id) -> Option<problem::column::Id> {
+    fn unmerged_original_column(&self, col: coord::PresolvedCol) -> Option<coord::OrigCol> {
         self.0.unmerged_original_column(col)
     }
 

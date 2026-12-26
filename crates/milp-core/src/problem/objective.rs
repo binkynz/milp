@@ -95,66 +95,14 @@ impl Objectives {
     }
 }
 
-/// Dense objective identifier assigned in insertion order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ObjectiveId(u32);
-
-impl ObjectiveId {
-    /// Wraps a zero-based objective slot index.
-    pub const fn new(slot: u32) -> ObjectiveId {
-        ObjectiveId(slot)
-    }
-
-    /// Returns the raw `u32` slot index.
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// Returns the slot index as `usize` for slice lookup.
-    pub fn slot(self) -> usize {
-        usize::try_from(self.0).unwrap_or(usize::MAX)
-    }
+index::define_slot_id! {
+    /// Dense objective identifier assigned in insertion order.
+    pub struct ObjectiveId;
 }
 
-impl index::Key for ObjectiveId {
-    fn slot(self) -> usize {
-        ObjectiveId::slot(self)
-    }
-
-    fn from_slot(slot: u32) -> Self {
-        ObjectiveId::new(slot)
-    }
-}
-
-/// Dense identifier for a lexicographic level in priority order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LevelId(u32);
-
-impl LevelId {
-    /// Wraps a zero-based level slot index.
-    pub const fn new(slot: u32) -> LevelId {
-        LevelId(slot)
-    }
-
-    /// Returns the raw `u32` slot index.
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// Returns the slot index as `usize` for slice lookup.
-    pub fn slot(self) -> usize {
-        usize::try_from(self.0).unwrap_or(usize::MAX)
-    }
-}
-
-impl index::Key for LevelId {
-    fn slot(self) -> usize {
-        LevelId::slot(self)
-    }
-
-    fn from_slot(slot: u32) -> Self {
-        LevelId::new(slot)
-    }
+index::define_slot_id! {
+    /// Dense identifier for a lexicographic level in priority order.
+    pub struct LevelId;
 }
 
 /// Whether a level is followed by further lexicographic levels or is the final level.

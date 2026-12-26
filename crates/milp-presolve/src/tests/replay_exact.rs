@@ -858,8 +858,8 @@ fn forged_synthetic_row_steps_are_rejected() {
         source: problem::column::Id::new(1),
         relation: record::Relation::Complement,
     };
-    let step = |synthetic_row, change| record::Record::SyntheticRowChanged {
-        synthetic_row,
+    let step = |slot, change| record::Record::SyntheticRowChanged {
+        synthetic_row: record::SyntheticRow::new(slot),
         change,
     };
     let removed = record::SyntheticRowChange::Removed;

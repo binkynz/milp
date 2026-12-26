@@ -464,11 +464,8 @@ pub(super) fn build_symmetry_branch_path(
             domain::Side::Lower if delta.value == 1 => 1,
             _ => continue,
         };
-        let Ok(col_slot) = u32::try_from(delta.column.slot()) else {
-            continue;
-        };
         path.push(sym_prop::BranchDecision {
-            column: col_slot,
+            column: delta.column,
             branched_val,
             sibling_explored: delta.sibling_explored,
         });

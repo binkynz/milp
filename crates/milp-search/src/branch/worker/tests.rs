@@ -1588,9 +1588,12 @@ fn node_step_and_live_dive_cleanup_run_all_unwind_steps_and_preserve_primary_err
     )
     .unwrap();
     let _ = other_lp.tighten_column(x0, domain::Side::Lower, 2).unwrap();
-    let invalid_lp_mark = other_lp.mark();
+    let invalid_mark = worker::ScopedTrailMark {
+        lp: other_lp.mark(),
+        ..w.relaxation.mark_all()
+    };
 
-    // 1. node_step cleanup: corrupt root_lp_mark so restore_active_tip fails, append a node-local
+    // 1. node_step cleanup: corrupt the root LP mark so restore_active_tip fails, append a node-local
     //    dynamic cut after dyn_mark, and verify deactivation still runs AND primary error wins.
     let dyn_mark = w.relaxation.lp.dynamic_cut_mark();
     let _ = w
@@ -1599,8 +1602,8 @@ fn node_step_and_live_dive_cleanup_run_all_unwind_steps_and_preserve_primary_err
         .append_integer_row(&[(x0, 1)], domain::Range::AtLeast(1))
         .unwrap();
     assert_eq!(w.relaxation.lp.active_dynamic_cut_rows().len(), 1);
-    let orig_root_mark = w.active_path.root_lp_mark;
-    w.active_path.root_lp_mark = invalid_lp_mark;
+    let orig_root = w.active_path.root;
+    w.active_path.root.lp = invalid_mark.lp;
     let err = worker::step::finish_node_step_cleanup(
         &mut w,
         dyn_mark,
@@ -1626,18 +1629,14 @@ fn node_step_and_live_dive_cleanup_run_all_unwind_steps_and_preserve_primary_err
         crate::branch::BranchError::Session(_)
     ));
 
-    // 2. live_dive cleanup: fail lp.undo(invalid_lp_mark) and verify lp_trail_synced_len and
+    // 2. live_dive cleanup: fail the LP undo and verify lp_trail_synced_len and
     //    restore_active_tip still unwind AND primary error is preserved.
-    w.active_path.root_lp_mark = orig_root_mark;
+    w.active_path.root = orig_root;
     let hold = w.relaxation.lp.hold();
-    let t_mark = w.relaxation.trail.mark();
-    let p_mark = w.relaxation.propagator.mark();
     w.active_path.lp_trail_synced_len = 99;
     let dive_err = w
         .finish_live_dive_cleanup(
-            t_mark,
-            p_mark,
-            invalid_lp_mark,
+            invalid_mark,
             &hold,
             0,
             Err(crate::branch::BranchError::EmptyCandidateSet),
@@ -1651,7 +1650,7 @@ fn node_step_and_live_dive_cleanup_run_all_unwind_steps_and_preserve_primary_err
 
     w.active_path.lp_trail_synced_len = 77;
     let dive_cleanup_err = w
-        .finish_live_dive_cleanup(t_mark, p_mark, invalid_lp_mark, &hold, 0, Ok(None))
+        .finish_live_dive_cleanup(invalid_mark, &hold, 0, Ok(None))
         .unwrap_err();
     assert!(matches!(
         dive_cleanup_err,

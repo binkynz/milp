@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
+use milp_core::space::coord;
 use milp_core::{clock, invariant, problem, proof};
-use milp_cuts::pool;
 use milp_exact::number;
 use milp_model::kernel::{cert_policy, metrics, model, structure, trail as kernel_trail};
 use milp_model::lp_bridge::basis;
@@ -168,9 +168,11 @@ pub(crate) fn apply_root_restart(
         hooks.global_metrics,
         pre_restart_symmetry,
     )?;
-    let col_map = |old_col| restarted_column(ctx_arc, &new_ctx, old_col);
-    coord.tables.pseudocosts.table = Arc::new(coord.tables.pseudocosts.table.remapped(col_map));
-    coord.tables.pseudocosts.rev = coord.tables.pseudocosts.rev.saturating_add(1);
+    let col_map = |old: problem::column::Id| {
+        restarted_column(ctx_arc, &new_ctx, old.into()).map(coord::PresolvedCol::id)
+    };
+    let remapped = coord.tables.pseudocosts.shared().remapped(col_map);
+    coord.tables.pseudocosts.replace(Arc::new(remapped));
     coord.tables.pending_pseudocosts = std::mem::take(&mut coord.tables.pending_pseudocosts)
         .remap_columns(col_map)
         .unwrap_or_default();
@@ -184,7 +186,7 @@ pub(crate) fn apply_root_restart(
         None => None,
     };
     let (carried_cuts, carried_below) = carry::across(
-        &coord.tables.cuts.table,
+        coord.tables.cuts.shared(),
         ctx_arc,
         &new_ctx,
         mip_policy,
@@ -196,11 +198,11 @@ pub(crate) fn apply_root_restart(
     hooks.global_clock.absorb(&mut clk);
     *ctx_arc = new_ctx;
 
-    coord.fixings.table = reduced_costs::GlobalFixingTable::new();
-    coord.fixings.rev = coord.fixings.rev.saturating_add(1);
-    coord.tables.pseudocosts.last_writer = None;
-    coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
-    coord.tables.cuts.last_writer = None;
+    coord
+        .fixings
+        .table
+        .replace(Arc::new(reduced_costs::GlobalFixingTable::new()));
+    coord.tables.cuts.replace(Arc::new(carried_cuts));
     coord
         .tables
         .replace_clauses(milp_model::kernel::conflict::ConflictStore::from_policy(
@@ -212,7 +214,6 @@ pub(crate) fn apply_root_restart(
     coord.snapshots.last_frac_snapshot_rev = 0;
     coord.snapshots.last_rens_frac_snapshot_rev = 0;
     coord.restart.fixings_at_restart = 0;
-    coord.tables.cuts.table = Arc::new(carried_cuts);
 
     run_restarted_root(
         coord,
@@ -293,53 +294,56 @@ pub(crate) fn run_restarted_root(
         u32::try_from(coord.restart.generation).map_err(|_| search::SearchError::Invariant {
             detail: invariant::Error::new(&"restart::root_restart::epoch_gen_overflow"),
         })?;
-    let mut cut_pool = std::mem::replace(
-        &mut coord.tables.cuts.table,
-        Arc::new(pool::CutPool::with_capacity(0)),
-    );
     let mut root_metrics = metrics::Metrics::new();
     let clock_before = hooks.global_clock.cumulative_sub_ticks();
     let execution = barrier_runner.execution().clone();
     let held_limits = coord.primal_dual.held_limits.clone();
     let held_level_ids = coord.primal_dual.held_level_ids.clone();
-    let root_out = root::run_root_stage(
-        root::RootStageRequest {
-            ctx: ctx_arc,
-            mip_policy,
-            execution: &execution,
-            carried_incumbent: coord.primal_dual.incumbent.clone(),
-            exact_held: &held_limits,
-            held_levels: proof::HeldLevels::Only(&held_level_ids),
-            cancel,
-            state: root::types::RootStageResume {
-                warm_basis: warm_basis.as_ref().map(warm::WarmBasis::Carried),
-                resume: stage,
-                prior_root_lp_sub_ticks,
-                prior_lp_cost: hooks.global_metrics.lp_cost(),
-            },
-            schedule: root::types::RootStageSchedule {
-                cut_schedule,
-                pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
-            },
+    let request = root::RootStageRequest {
+        ctx: ctx_arc,
+        mip_policy,
+        execution: &execution,
+        carried_incumbent: coord.primal_dual.incumbent.clone(),
+        exact_held: &held_limits,
+        held_levels: proof::HeldLevels::Only(&held_level_ids),
+        cancel,
+        state: root::types::RootStageResume {
+            warm_basis: warm_basis.as_ref().map(warm::WarmBasis::Carried),
+            resume: stage,
+            prior_root_lp_sub_ticks,
+            prior_lp_cost: hooks.global_metrics.lp_cost(),
         },
-        root::RootStageTargets {
-            cut_pool: Arc::make_mut(&mut cut_pool),
-            fixings: &mut coord.fixings.table,
-            global_clock: hooks.global_clock,
-            global_metrics: &mut root_metrics,
-            heur_scheduler: hooks.heur_scheduler,
-            heur_delta: hooks.heur_delta,
-            observer: hooks.observer,
+        schedule: root::types::RootStageSchedule {
+            cut_schedule,
+            pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
         },
-    )?;
+    };
+    let root_out = coord.tables.cuts.mutate(None, |cut_pool| {
+        coord.fixings.table.mutate(None, |fixings| {
+            let targets = root::RootStageTargets {
+                cut_pool: &mut *cut_pool,
+                fixings,
+                global_clock: hooks.global_clock,
+                global_metrics: &mut root_metrics,
+                heur_scheduler: hooks.heur_scheduler,
+                heur_delta: hooks.heur_delta,
+                observer: hooks.observer,
+            };
+            let root_out = root::run_root_stage(request, targets)?;
+            if matches!(root_out, root::RootStageOutcome::ReadyForTree(_)) && carried_below > 0 {
+                let mut clk = clock::DetClock::new(
+                    clock::WorkerId::MAIN,
+                    mip_policy.execution.family_weights(),
+                );
+                cut_carry::retire_unused(cut_pool, carried_below, &mut clk);
+                hooks.global_clock.absorb(&mut clk);
+            }
+
+            Ok::<_, search::SearchError>(root_out)
+        })
+    })?;
     let root_lp_sub_ticks = prior_root_lp_sub_ticks
         .saturating_add(root_metrics.phase_sub_ticks(metrics::Phase::RootLp));
-    if matches!(root_out, root::RootStageOutcome::ReadyForTree(_)) && carried_below > 0 {
-        let mut clk =
-            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-        cut_carry::retire_unused(Arc::make_mut(&mut cut_pool), carried_below, &mut clk);
-        hooks.global_clock.absorb(&mut clk);
-    }
     // Root-stage setup no phase window covers (lowering, propagation setup) is restart overhead.
     let unattributed = hooks
         .global_clock
@@ -348,10 +352,6 @@ pub(crate) fn run_restarted_root(
         .saturating_sub(root_metrics.total_phase_sub_ticks());
     root_metrics.record_phase(metrics::Phase::RestartLexHandoff, unattributed);
     coordinator::metrics_merge::merge_into_metrics(hooks.global_metrics, &root_metrics);
-    coord.tables.cuts.table = cut_pool;
-    coord.fixings.rev = coord.fixings.rev.saturating_add(1);
-    coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
-    coord.tables.cuts.last_writer = None;
 
     let (incumbents, root_dual, next) = match root_out {
         root::RootStageOutcome::Infeasible => {
@@ -568,18 +568,10 @@ fn reset_bare_root(
 pub(super) fn restarted_column(
     old: &state::LevelContext,
     new: &state::LevelContext,
-    old_col: problem::column::Id,
-) -> Option<problem::column::Id> {
+    old_col: coord::PresolvedCol,
+) -> Option<coord::PresolvedCol> {
     let orig = old.problems.postsolve.unmerged_original_column(old_col)?;
-    let new_ps = &new.problems.postsolve;
-    let new_col = match new_ps.column_fates() {
-        None => orig,
-        Some(fates) => match fates.get(orig.slot())? {
-            postsolve::Fate::Kept(col) => *col,
-            _ => return None,
-        },
-    };
-    (new_ps.unmerged_original_column(new_col) == Some(orig)).then_some(new_col)
+    new.problems.postsolve.unmerged_reduced_column(orig)
 }
 
 /// Applies a clean-frontier mid-tree restart: preserves cuts, clauses, pseudocosts, global

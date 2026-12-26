@@ -386,7 +386,7 @@ pub(crate) fn finalize_tree_search(
     };
     let cached_reduced = Some(coordinator::CachedReducedState {
         ctx: Arc::clone(input.ctx),
-        pseudocost_table: keep_reduced.then_some(coord.tables.pseudocosts.table),
+        pseudocost_table: keep_reduced.then_some(coord.tables.pseudocosts.into_shared()),
         orig_fixings: if keep_reduced {
             coord.fixings.orig_fixings
         } else {
@@ -397,15 +397,19 @@ pub(crate) fn finalize_tree_search(
         if keep_reduced {
             (
                 input.root.basis,
-                Arc::unwrap_or_clone(coord.tables.cuts.table),
-                Arc::unwrap_or_clone(coord.tables.clauses.table),
-                coord.fixings.table.active_slice(input.active_level, None),
+                Arc::unwrap_or_clone(coord.tables.cuts.into_shared()),
+                Arc::unwrap_or_clone(coord.tables.clauses.into_shared()),
+                coord
+                    .fixings
+                    .table
+                    .shared()
+                    .active_slice(input.active_level, None),
                 Some(coord.tables.pending_pseudocosts),
             )
         } else {
-            let mut cleared_cuts = Arc::unwrap_or_clone(coord.tables.cuts.table);
+            let mut cleared_cuts = Arc::unwrap_or_clone(coord.tables.cuts.into_shared());
             cleared_cuts.clear();
-            let mut cleared_clauses = Arc::unwrap_or_clone(coord.tables.clauses.table);
+            let mut cleared_clauses = Arc::unwrap_or_clone(coord.tables.clauses.into_shared());
             cleared_clauses.clear();
             (None, cleared_cuts, cleared_clauses, Vec::new(), None)
         };

@@ -2,10 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use milp_core::space::coord;
 use milp_core::{domain, problem};
 use milp_presolve::{postsolve, record};
 
-use crate::{self as search, merged_runs};
+use crate as search;
 
 /// Collects the columns presolve fixed other than by dual reasoning.
 ///
@@ -31,15 +32,14 @@ pub(super) fn collect_presolve_face_fixings(
             _ => {}
         }
     }
-    let merged = merged_runs::representatives(ps, fates.len());
-    for (slot, (fate, &is_merged)) in fates.iter().zip(&merged).enumerate() {
+    for (slot, fate) in (0_u32..).zip(fates) {
+        let orig = coord::OrigCol::new(slot);
         if let postsolve::Fate::Fixed { value, fixing } = *fate
-            && !is_merged
+            && !ps.is_merged_rep(orig)
             && fixing != record::Fixing::Dual
-            && !dual_or_dominated.contains(&slot)
-            && let Ok(idx) = u32::try_from(slot)
+            && !dual_or_dominated.contains(&orig.slot())
         {
-            let col = problem::column::Id::new(idx);
+            let col = orig.id();
             out.push((col, domain::Side::Lower, value));
             out.push((col, domain::Side::Upper, value));
         }
@@ -49,21 +49,21 @@ pub(super) fn collect_presolve_face_fixings(
 pub(super) fn map_reduced_fixing_to_parent(
     parent: &problem::Problem,
     postsolve_opt: Option<&postsolve::Postsolve>,
-    red_col: problem::column::Id,
+    red_col: coord::PresolvedCol,
     side: domain::Side,
     val: i64,
     out: &mut Vec<(problem::column::Id, domain::Side, i64)>,
 ) {
     let Some(ps) = postsolve_opt else {
-        out.push((red_col, side, val));
+        out.push((red_col.id(), side, val));
         return;
     };
     if ps.is_identity() {
-        out.push((red_col, side, val));
+        out.push((red_col.id(), side, val));
         return;
     }
     if let Some(orig_col) = ps.unmerged_original_column(red_col) {
-        out.push((orig_col, side, val));
+        out.push((orig_col.id(), side, val));
         return;
     }
     if let Some(run) = ps.runs().iter().find(|r| r.reduced_rep == red_col) {
@@ -78,7 +78,7 @@ fn invert_merged_run_fixing(
     val: i64,
     out: &mut Vec<(problem::column::Id, domain::Side, i64)>,
 ) {
-    let Some(rep_col) = parent.columns().get(run.orig_rep) else {
+    let Some(rep_col) = parent.columns().get(run.orig_rep.id()) else {
         return;
     };
     let (Some(rep_lo), Some(rep_hi)) = (rep_col.lower().finite(), rep_col.upper().finite()) else {
@@ -89,10 +89,11 @@ fn invert_merged_run_fixing(
     }
 
     let mut run_members = Vec::with_capacity(run.members.len().saturating_add(1));
-    run_members.push((run.orig_rep, rep_lo, rep_hi));
+    run_members.push((run.orig_rep.id(), rep_lo, rep_hi));
     let mut total_lower = i128::from(rep_lo);
     let mut total_upper = i128::from(rep_hi);
-    for &(col_id, lower_hint, upper_hint) in &run.members {
+    for &(member, lower_hint, upper_hint) in &run.members {
+        let col_id = member.id();
         let Some(col) = parent.columns().get(col_id) else {
             return;
         };

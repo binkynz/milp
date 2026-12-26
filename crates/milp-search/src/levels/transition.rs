@@ -193,7 +193,9 @@ pub(super) fn advance_blocks_to_next_level(
                         if ps.is_identity() {
                             Some(pending)
                         } else {
-                            pending.remap_columns(|col| ps.unmerged_original_column(col))
+                            pending.remap_columns(|col| {
+                                ps.unmerged_original_column(col.into()).map(Into::into)
+                            })
                         }
                     });
             block.working.carried_fixings =
@@ -623,15 +625,19 @@ mod tests {
             held_limits: Vec::new(),
             root_primals: None,
         });
-        let _ = Arc::make_mut(&mut coord.tables.clauses.table)
-            .insert_with_lbd(
-                &[trail::Literal::upper(x, 0)],
-                validity::ValidityGuard::from_authorized(ctx.objective.base_validity, false),
-                1,
-                l0,
-                None,
-                &mut clk,
-            )
+        let _ = coord
+            .tables
+            .clauses
+            .mutate(None, |store| {
+                store.insert_with_lbd(
+                    &[trail::Literal::upper(x, 0)],
+                    validity::ValidityGuard::from_authorized(ctx.objective.base_validity, false),
+                    1,
+                    l0,
+                    None,
+                    &mut clk,
+                )
+            })
             .expect("clause");
         coord
             .tables

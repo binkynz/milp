@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use milp_core::{domain, problem};
+use milp_core::{domain, index, problem};
 use milp_model::kernel;
 
 use super::super::{math, record};
@@ -66,9 +66,9 @@ pub struct FormulationStore {
     /// Original constraint slot -> owning working row index.
     pub orig_row_map: Vec<Option<usize>>,
     /// Synthesized row slot (`BinaryEquivalent` order) -> working row index.
-    pub synthetic_row_map: Vec<usize>,
+    pub synthetic_row_map: index::Vec<record::SyntheticRow, usize>,
     /// Working row index -> synthesized row slot (`BinaryEquivalent` order).
-    pub row_to_synthetic: BTreeMap<usize, u32>,
+    pub row_to_synthetic: BTreeMap<usize, record::SyntheticRow>,
     /// Incrementally maintained total live nonzeros across linear, indicator, and cardinality rows.
     pub live_nnz: usize,
     /// Moves with every side-only edit of `rows`, which leaves the revision of `rows` alone.

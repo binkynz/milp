@@ -1,8 +1,8 @@
 //! Global cuts kept across a root restart of the same level.
 
 use milp_core::clock;
-use milp_core::problem::{self, column};
-use milp_core::space::validity;
+use milp_core::problem;
+use milp_core::space::{coord, validity};
 use milp_cuts::pool;
 use milp_model::kernel::cert_policy;
 use milp_model::policy;
@@ -10,6 +10,7 @@ use milp_presolve::record;
 use milp_sym::propagate;
 
 use crate::branch::state;
+use crate::column_map::{ColumnMap, Image};
 use crate::cut_carry;
 
 /// Column renaming from a formulation to its restart, under which each globally valid cut of the
@@ -17,7 +18,7 @@ use crate::cut_carry;
 ///
 /// Both formulations reduce the same problem, whose committed fixings the restart enforces, and
 /// the incumbent only improves within a level, so cutoff-based cuts stay valid too.
-pub(super) struct RestartMap(cut_carry::Images);
+pub(super) struct RestartMap(ColumnMap<coord::PresolvedCol, coord::PresolvedCol>);
 
 impl RestartMap {
     /// Builds the map, or returns `None` when a cut of `old` may cut off a point of `new`.
@@ -39,7 +40,7 @@ impl RestartMap {
         }
         let after = &new.problems.postsolve;
         let lowered = if after.is_identity() {
-            unmoved(new.problems.problem.columns().len())
+            ColumnMap::identity(new.problems.problem.columns().len())
         } else {
             cut_carry::lowered_images(after, clk)
         };
@@ -56,27 +57,19 @@ impl RestartMap {
                 return None;
             }
             // Such a record on a merged column bounds the sum of its run, which `new` does not show.
-            let merged = cut_carry::merged_columns(before, lowered.len(), clk);
-            let on_run =
-                |rec| bounded_column(rec).is_none_or(|col| merged.get(col.slot()) != Some(&false));
+            cut_carry::charge_merged_flags(before, lowered.width(), clk);
+            let on_run = |rec| bounded_column(rec).is_none_or(|col| before.is_merged_rep(col));
             if bounding.any(on_run) {
                 return None;
             }
         }
         let lifted = if before.is_identity() {
-            unmoved(old.problems.problem.columns().len())
+            ColumnMap::identity(old.problems.problem.columns().len())
         } else {
             cut_carry::lifted_images(before, clk)
         };
-        let images = lifted
-            .into_iter()
-            .map(|image| match image? {
-                cut_carry::Target::Column(orig) => lowered.get(orig.slot()).copied().flatten(),
-                fixed @ cut_carry::Target::Value(_) => Some(fixed),
-            })
-            .collect();
 
-        Some(Self(images))
+        Some(Self(lifted.then(&lowered)))
     }
 
     /// Renames the global cuts of `src` into a fresh pool, parked for the root rounds to re-offer.
@@ -92,14 +85,6 @@ impl RestartMap {
             .filter(|cut| cut.validity().region() == validity::Region::Global);
         cut_carry::remap(global, &self.0, capacity, clk)
     }
-}
-
-/// Each of `width` columns as its own image.
-fn unmoved(width: usize) -> cut_carry::Images {
-    (0_u32..)
-        .take(width)
-        .map(|col| Some(cut_carry::Target::Column(column::Id::new(col))))
-        .collect()
 }
 
 /// Renames the shared cuts of `old` onto `new`, or returns an empty pool when no map exists.
@@ -127,11 +112,11 @@ pub(super) fn across(
 }
 
 /// Original column whose bounds `rec` narrows.
-const fn bounded_column(rec: &record::Record) -> Option<column::Id> {
+fn bounded_column(rec: &record::Record) -> Option<coord::OrigCol> {
     match *rec {
         record::Record::ColumnFixed { column, .. }
         | record::Record::ColumnDominated { column, .. }
-        | record::Record::BoundTightened { column, .. } => Some(column),
+        | record::Record::BoundTightened { column, .. } => Some(column.into()),
         _ => None,
     }
 }
@@ -151,7 +136,11 @@ fn breaks_statically(sym: &propagate::SymmetryPropagator, pol: &policy::Symmetry
 }
 
 /// Whether every point of `reduced` satisfies the bounds `rec` imposed on its original column.
-fn enforced(rec: &record::Record, lowered: &cut_carry::Images, reduced: &problem::Problem) -> bool {
+fn enforced(
+    rec: &record::Record,
+    lowered: &ColumnMap<coord::OrigCol, coord::PresolvedCol>,
+    reduced: &problem::Problem,
+) -> bool {
     let (col, lower, upper) = match *rec {
         record::Record::ColumnFixed { column, value, .. }
         | record::Record::ColumnDominated { column, value } => (column, Some(value), Some(value)),
@@ -163,10 +152,10 @@ fn enforced(rec: &record::Record, lowered: &cut_carry::Images, reduced: &problem
         } => (column, lower, upper),
         _ => return false,
     };
-    let (at_least, at_most) = match lowered.get(col.slot()).copied().flatten() {
-        Some(cut_carry::Target::Value(v)) => (Some(v), Some(v)),
-        Some(cut_carry::Target::Column(to)) => {
-            let Some(kept) = reduced.columns().get(to) else {
+    let (at_least, at_most) = match lowered.get(col.into()) {
+        Some(Image::Value(v)) => (Some(v), Some(v)),
+        Some(Image::Column(to)) => {
+            let Some(kept) = reduced.columns().get(to.id()) else {
                 return false;
             };
             (kept.lower().finite(), kept.upper().finite())

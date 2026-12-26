@@ -209,7 +209,7 @@ pub(super) fn try_split_block_after_level(
             fixed,
             fixed_obj_offsets,
         } => {
-            project::record_fixed_columns(&block.orig_col_map, &fixed, fixed_parent_cols);
+            project::record_fixed_columns(block.orig_col_map.as_ref(), &fixed, fixed_parent_cols);
             for (dst, add) in all_fixed_obj_offsets
                 .iter_mut()
                 .zip(fixed_obj_offsets.iter().copied())
@@ -235,14 +235,14 @@ pub(super) fn try_split_block_after_level(
 
             let mut cand_fixed = fixed_parent_cols.to_vec();
             let mut cand_offsets = all_fixed_obj_offsets.to_vec();
-            project::record_fixed_columns(&block.orig_col_map, &fixed, &mut cand_fixed);
+            project::record_fixed_columns(block.orig_col_map.as_ref(), &fixed, &mut cand_fixed);
             let cand_offsets_before_fold = cand_offsets.clone();
             let mut kept_slices = Vec::with_capacity(slices.len());
             for slice in slices {
                 if !project::try_fold_unconstrained_slice(
                     &slice,
                     split_ctx.next_lvl_idx,
-                    block.orig_col_map.as_deref(),
+                    block.orig_col_map.as_ref(),
                     &mut cand_fixed,
                     &mut cand_offsets,
                 )? {
@@ -268,7 +268,7 @@ pub(super) fn try_split_block_after_level(
                     return Ok(SplitAction::Unsplit(Box::new(block)));
                 };
                 let composed_map =
-                    project::compose_orig_col_map(&block.orig_col_map, &slice.orig_cols);
+                    project::compose_orig_col_map(block.orig_col_map.as_ref(), &slice.orig_cols);
                 let mut child_ws =
                     project::project_warm_starts(&block.warm_starts, &slice.orig_cols);
                 let child_inc = project::project_incumbent_to_slice(
@@ -349,7 +349,7 @@ pub(super) fn try_split_block_after_level(
                 .zip(child_ws_list.into_iter().zip(per_slice_holds))
             {
                 let composed_map =
-                    project::compose_orig_col_map(&block.orig_col_map, &slice.orig_cols);
+                    project::compose_orig_col_map(block.orig_col_map.as_ref(), &slice.orig_cols);
                 let mut working = holds::LexWorkingClone::new(slice.problem, split_ctx.mip_policy);
                 working.carried_incumbent = Some(child_inc);
                 out.push(super::ActiveBlock {

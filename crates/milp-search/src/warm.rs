@@ -3,6 +3,7 @@
 //! A carried basis is only a hint: a shape or projection mismatch starts cold, while internal
 //! invariant faults and simplex engine faults propagate loudly.
 
+use milp_core::space::coord;
 use milp_core::{clock, domain, invariant, problem, util};
 use milp_heur::submip;
 use milp_model::kernel::model;
@@ -188,7 +189,7 @@ pub(crate) fn across_restart(
     );
     let mut cols = vec![None; before.reduced_cols()];
     for (id, _) in old.problems.original_problem.columns().iter() {
-        if let (Some(from), to) = (before.col(id)?, after.col(id)?) {
+        if let (Some(from), to) = (before.col(id.into())?, after.col(id.into())?) {
             let Some(slot) = cols.get_mut(from.slot()) else {
                 return Ok(None);
             };
@@ -197,7 +198,7 @@ pub(crate) fn across_restart(
     }
     let mut rows = vec![None; before.reduced_rows()];
     for (id, _) in old.problems.original_problem.constraints().iter() {
-        if let (Some(from), to) = (before.row(id)?, after.row(id)?) {
+        if let (Some(from), to) = (before.row(id.into())?, after.row(id.into())?) {
             let Some(slot) = rows.get_mut(from.slot()) else {
                 return Ok(None);
             };
@@ -225,15 +226,14 @@ pub(crate) fn across_restart(
 
 /// Builds the map that sends each column and constraint to its listed image in `onto`.
 fn renaming(
-    cols: &[Option<problem::column::Id>],
-    rows: &[Option<problem::constraint::Id>],
+    cols: &[Option<coord::PresolvedCol>],
+    rows: &[Option<coord::PresolvedRow>],
     onto: &problem::Problem,
 ) -> Option<postsolve::ForwardMap> {
     let mut sources = vec![None; onto.columns().len()];
     for (slot, image) in cols.iter().enumerate() {
         if let Some(image) = image {
-            *sources.get_mut(image.slot())? =
-                Some(problem::column::Id::new(u32::try_from(slot).ok()?));
+            *sources.get_mut(image.slot())? = Some(coord::OrigCol::new(u32::try_from(slot).ok()?));
         }
     }
     let map = postsolve::PostsolveMap {
@@ -276,7 +276,7 @@ fn renaming(
 fn projected_columns(
     km: &model::Model,
     spec: &submip::SubMipSpec,
-) -> Vec<Option<problem::column::Id>> {
+) -> Vec<Option<coord::PresolvedCol>> {
     let mut boxes: Vec<_> = km
         .columns()
         .iter()
@@ -300,7 +300,7 @@ fn projected_columns(
         .into_iter()
         .map(|(lower, upper)| {
             (lower.is_none() || lower != upper).then(|| {
-                let id = problem::column::Id::new(next);
+                let id = coord::PresolvedCol::new(next);
                 next = next.saturating_add(1);
                 id
             })
@@ -314,10 +314,13 @@ fn projected_columns(
 /// Of rows that project onto the same terms, an earlier one may stand in for the survivor.
 fn projected_rows(
     km: &model::Model,
-    cols: &[Option<problem::column::Id>],
+    cols: &[Option<coord::PresolvedCol>],
     sub_prob: &problem::Problem,
-) -> Vec<Option<problem::constraint::Id>> {
-    let image = |col: problem::column::Id| cols.get(col.slot()).copied().flatten();
+) -> Vec<Option<coord::PresolvedRow>> {
+    let image = |col: problem::column::Id| {
+        let image = cols.get(col.slot()).copied().flatten();
+        image.map(coord::PresolvedCol::id)
+    };
     let total = km
         .num_linear()
         .saturating_add(km.num_indicators())
@@ -340,7 +343,7 @@ fn projected_rows(
         if let Some((id, _)) = linear.next_if(|(_, kept)| kept.iter().copied().eq(terms))
             && let Some(entry) = rows.get_mut(row.id.slot())
         {
-            *entry = Some(id);
+            *entry = Some(id.into());
         }
     }
 
@@ -360,7 +363,7 @@ fn projected_rows(
         if let Some((id, _)) = cards.next_if(|(_, kept)| kept.iter().copied().eq(members))
             && let Some(entry) = rows.get_mut(card.id.slot())
         {
-            *entry = Some(id);
+            *entry = Some(id.into());
         }
     }
     rows

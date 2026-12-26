@@ -137,19 +137,10 @@ impl super::WorkerState {
 
         let prev_synced = self.active_path.lp_trail_synced_len;
         let lp_hold = self.relaxation.lp.hold();
-        let t_mark = self.relaxation.trail.mark();
-        let p_mark = self.relaxation.propagator.mark();
-        let lp_mark = self.relaxation.lp.mark();
+        let mark = self.relaxation.mark_all();
 
         let dive_res = self.run_live_node_dive_inner(&req, replay_mode);
-        let candidate = self.finish_live_dive_cleanup(
-            t_mark,
-            p_mark,
-            lp_mark,
-            &lp_hold,
-            prev_synced,
-            dive_res,
-        )?;
+        let candidate = self.finish_live_dive_cleanup(mark, &lp_hold, prev_synced, dive_res)?;
         let spent_sub_ticks = self
             .runtime
             .clock
@@ -182,19 +173,12 @@ impl super::WorkerState {
 
     pub(super) fn finish_live_dive_cleanup(
         &mut self,
-        t_mark: trail::BranchTrailMark,
-        p_mark: milp_model::kernel::propagation::Checkpoint,
-        lp_mark: milp_simplex::session::trail::Mark,
+        mark: super::ScopedTrailMark,
         lp_hold: &session::LpHold,
         prev_synced: usize,
         dive_res: Result<Option<state::IncumbentState>, branch::BranchError>,
     ) -> Result<Option<state::IncumbentState>, branch::BranchError> {
-        let mut cleanup_err: Option<branch::BranchError> = None;
-        self.relaxation.trail.rollback_to(t_mark);
-        self.relaxation.propagator.rollback_to(p_mark);
-        if let Err(err) = self.relaxation.lp.undo(lp_mark) {
-            cleanup_err = Some(branch::BranchError::Session(err));
-        }
+        let mut cleanup_err = self.relaxation.rollback_all(mark).err();
         if let Err(err) = self.relaxation.lp.resume(lp_hold)
             && cleanup_err.is_none()
         {

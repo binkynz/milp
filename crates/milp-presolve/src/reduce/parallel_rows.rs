@@ -163,7 +163,9 @@ fn absorb_parallel_row(
         .or(o_ref)
         .or_else(|| ws.row_ref(keeper_idx))
         .or_else(|| ws.row_ref(other_idx))
-        .unwrap_or(record::RowRef::Synthetic(u32::MAX));
+        .unwrap_or(record::RowRef::Synthetic(record::SyntheticRow::new(
+            u32::MAX,
+        )));
     let Some(k_row) = ws.form.rows.get_mut(keeper_idx) else {
         return Ok(false);
     };

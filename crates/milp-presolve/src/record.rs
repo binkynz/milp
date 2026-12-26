@@ -6,7 +6,7 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use milp_core::{clock, domain, invariant, problem};
+use milp_core::{clock, domain, index, invariant, problem};
 use milp_model::kernel;
 
 use super::postsolve;
@@ -43,14 +43,20 @@ pub enum Relation {
     Complement,
 }
 
+index::define_slot_id! {
+    /// Linear row that presolve synthesized (`orig_id` and `shadow_of_indicator` absent), numbered
+    /// in `BinaryEquivalent` emission order.
+    pub struct SyntheticRow;
+}
+
 /// Constraint reference targeting either an original problem constraint or a synthesized row.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowRef {
     /// Constraint present in the original problem.
     Original(problem::constraint::Id),
-    /// Zero-based index of a presolve-synthesized linear row (`orig_id` and `shadow_of_indicator` absent).
-    Synthetic(u32),
+    /// Linear row synthesized by presolve.
+    Synthetic(SyntheticRow),
 }
 
 /// Step applied to a presolve-synthesized row.
@@ -244,8 +250,8 @@ pub enum Record {
     SyntheticSubstituted {
         /// Eliminated column.
         column: problem::column::Id,
-        /// Zero-based index of the synthesized row (`BinaryEquivalent` emission order).
-        synthetic_row: u32,
+        /// Synthesized row.
+        synthetic_row: SyntheticRow,
         /// Exact substitution mechanism applied.
         kind: SyntheticSubstitutionKind,
     },
@@ -264,8 +270,8 @@ pub enum Record {
     /// Presolve-synthesized linear row rewritten or removed; the same step on an original row has
     /// its own record.
     SyntheticRowChanged {
-        /// Zero-based index of the synthesized row (`BinaryEquivalent` emission order).
-        synthetic_row: u32,
+        /// Synthesized row.
+        synthetic_row: SyntheticRow,
         /// What happened to the row.
         change: SyntheticRowChange,
     },

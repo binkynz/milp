@@ -76,6 +76,76 @@ impl BaseRowOriginMode {
     }
 }
 
+/// What happened to the relaxation, deciding which cached solve state stops being true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InvalidateReason {
+    /// Only the last solve's proofs lapse: a new solve begins, or no row was named to drop.
+    ProofsStale,
+    /// The objective or the starting basis is about to change.
+    Repositioned,
+    /// Column or base-row bounds changed.
+    BoundsChanged,
+    /// A solve ended without an optimal basis.
+    Unsettled,
+    /// Another basis was loaded, or a failed solve left an unknown one.
+    BasisReplaced,
+    /// Dynamic rows were appended.
+    RowsAppended,
+    /// Dynamic rows were deactivated without renumbering.
+    RowsDeactivated,
+    /// The engine was rebuilt over the surviving, renumbered rows.
+    RowsCompacted,
+    /// The engine was rebuilt over the lowered model's own rows.
+    EngineReplaced,
+    /// A strict re-solve handed the engine back; its proofs still stand.
+    PolishFinished,
+}
+
+impl session::LpSession {
+    /// Drops every piece of cached solve state that `reason` makes untrue.
+    pub(super) fn invalidate_solve_state(&mut self, reason: InvalidateReason) {
+        use InvalidateReason as Reason;
+
+        let rows_changed = matches!(
+            reason,
+            Reason::RowsAppended | Reason::RowsDeactivated | Reason::RowsCompacted
+        );
+        let engine_changed = matches!(reason, Reason::EngineReplaced | Reason::PolishFinished);
+
+        if reason != Reason::PolishFinished {
+            self.diag.farkas_ray = None;
+            self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        }
+        if !matches!(
+            reason,
+            Reason::ProofsStale
+                | Reason::Repositioned
+                | Reason::RowsAppended
+                | Reason::PolishFinished
+        ) {
+            self.diag.reduced_costs = None;
+        }
+        if !matches!(reason, Reason::ProofsStale | Reason::PolishFinished) {
+            self.discard_pending_presolve_warm();
+        }
+        if rows_changed
+            || engine_changed
+            || matches!(reason, Reason::Unsettled | Reason::BasisReplaced)
+        {
+            self.basis.loaded_basis = None;
+        }
+        if rows_changed || engine_changed {
+            self.basis.held_basis = None;
+        }
+        if engine_changed || matches!(reason, Reason::BasisReplaced | Reason::RowsCompacted) {
+            self.basis.basis_epoch.advance();
+        }
+        if rows_changed {
+            self.basis.structure_epoch.advance();
+        }
+    }
+}
+
 /// Per-solve exact artifacts, confirmation status, pivot/scale telemetry, and owed capture work.
 pub(super) struct LastSolveDiagnostics {
     pub(super) reduced_costs: Option<verify::RawReducedCostBundle>,
@@ -102,6 +172,86 @@ impl Default for LastSolveDiagnostics {
             presolve_baseline_scale: 1.0,
             solve_baseline_scale: 1.0,
             unrecorded_captures: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::builder;
+    use milp_exact::value;
+
+    use super::{InvalidateReason as Reason, exact, session, verify};
+    use crate::lp_bridge::basis;
+    use crate::policy;
+
+    /// What survives a reason, in the order: Farkas ray, reduced costs, loaded basis, held basis,
+    /// basis epoch, structure epoch.
+    fn kept_after(reason: Reason) -> [bool; 6] {
+        let mut b = builder::Builder::new();
+        let _ = b.add_binary().unwrap();
+        let prob = b.build().unwrap();
+        let mut lp =
+            session::LpSession::from_problem(&prob, policy::LpBridgePolicy::default()).unwrap();
+        let _ = lp.capture_basis(basis::CaptureWeights::Include);
+        lp.basis.held_basis = lp.basis.loaded_basis.clone();
+        lp.diag.farkas_ray = Some(exact::FarkasRay {
+            entries: Vec::new(),
+        });
+        lp.diag.reduced_costs = Some(verify::RawReducedCostBundle {
+            lp_bound: value::Value::ZERO,
+            entries: Vec::new(),
+        });
+        let epochs = (lp.basis.basis_epoch, lp.basis.structure_epoch);
+
+        lp.invalidate_solve_state(reason);
+
+        [
+            lp.diag.farkas_ray.is_some(),
+            lp.diag.reduced_costs.is_some(),
+            lp.basis.loaded_basis.is_some(),
+            lp.basis.held_basis.is_some(),
+            lp.basis.basis_epoch == epochs.0,
+            lp.basis.structure_epoch == epochs.1,
+        ]
+    }
+
+    #[test]
+    fn each_reason_drops_exactly_the_state_it_makes_untrue() {
+        for (reason, kept) in [
+            (Reason::ProofsStale, [false, true, true, true, true, true]),
+            (Reason::Repositioned, [false, true, true, true, true, true]),
+            (
+                Reason::BoundsChanged,
+                [false, false, true, true, true, true],
+            ),
+            (Reason::Unsettled, [false, false, false, true, true, true]),
+            (
+                Reason::BasisReplaced,
+                [false, false, false, true, false, true],
+            ),
+            (
+                Reason::RowsAppended,
+                [false, true, false, false, true, false],
+            ),
+            (
+                Reason::RowsDeactivated,
+                [false, false, false, false, true, false],
+            ),
+            (
+                Reason::RowsCompacted,
+                [false, false, false, false, false, false],
+            ),
+            (
+                Reason::EngineReplaced,
+                [false, false, false, false, false, true],
+            ),
+            (
+                Reason::PolishFinished,
+                [true, true, false, false, false, true],
+            ),
+        ] {
+            assert_eq!(kept_after(reason), kept, "{reason:?}");
         }
     }
 }

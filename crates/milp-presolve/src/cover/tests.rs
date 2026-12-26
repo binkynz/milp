@@ -649,7 +649,7 @@ fn at_least_cardinality_and_linear_complemented_covering_parametric_and_replay_s
             match fates.get(x0.slot()) {
                 Some(postsolve::Fate::Fixed { value: 0, .. }) => {}
                 Some(postsolve::Fate::Kept(rc)) => {
-                    let col = emitted.problem.columns().get(*rc).unwrap();
+                    let col = emitted.problem.columns().get(rc.id()).unwrap();
                     assert_eq!((col.bounds().lower(), col.bounds().upper()), (0, 0));
                     if let Some(slot) = red_vals.get_mut(rc.slot()) {
                         *slot = 0;

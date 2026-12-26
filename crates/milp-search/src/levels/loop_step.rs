@@ -381,7 +381,7 @@ pub(super) fn run_level_block_passes(
                     }
                     if acc.final_ray.is_none() || level_inf_or_unb {
                         acc.final_ray =
-                            reassemble::parent_ray(res.ray, block.orig_col_map.as_deref());
+                            reassemble::parent_ray(res.ray, block.orig_col_map.as_ref());
                     }
                 }
                 search::SolveStatus::InfeasibleOrUnbounded => {
@@ -391,7 +391,7 @@ pub(super) fn run_level_block_passes(
                     }
                     if acc.final_ray.is_none() {
                         acc.final_ray =
-                            reassemble::parent_ray(res.ray, block.orig_col_map.as_deref());
+                            reassemble::parent_ray(res.ray, block.orig_col_map.as_ref());
                     }
                 }
                 search::SolveStatus::FeasibleStopped { reason }

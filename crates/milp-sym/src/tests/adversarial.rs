@@ -761,12 +761,12 @@ fn nested_stabilizer_group_detection_and_orbital_edge_cases() {
     let mut fixings = Vec::new();
     let path = [
         propagate::BranchDecision {
-            column: 0,
+            column: problem::column::Id::new(0),
             branched_val: 0,
             sibling_explored: true,
         },
         propagate::BranchDecision {
-            column: 99,
+            column: problem::column::Id::new(99),
             branched_val: 1,
             sibling_explored: true,
         },
@@ -781,7 +781,7 @@ fn nested_stabilizer_group_detection_and_orbital_edge_cases() {
     let mut short_bounds = vec![(0_i64, 1_i64); 2];
     let mut short_fixings = Vec::new();
     let short_path = [propagate::BranchDecision {
-        column: 0,
+        column: problem::column::Id::new(0),
         branched_val: 0,
         sibling_explored: true,
     }];
@@ -935,7 +935,7 @@ fn det_clock_metering_and_cancel_checks_on_search_and_orbital_propagation() {
     pol.orbital_gate = policy::SymmetryGate::Always;
     let mut boxes = vec![(0_i64, 1_i64); 4];
     let path = [propagate::BranchDecision {
-        column: 0,
+        column: problem::column::Id::new(0),
         branched_val: 0,
         sibling_explored: true,
     }];

@@ -62,23 +62,11 @@ impl ProblemBasis {
                     .ok_or_else(missing)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // Statuses read by linear row slot, so cardinality rows are listed after the linear ones.
-        let mut listed = lowered.clone();
-        listed
-            .linear_row_map
-            .extend_from_slice(&lowered.card_row_map);
         let rows = constraint_ids(model)?
-            .zip(&layout.rows)
-            .map(|(id, lp_slot)| {
-                let slot = match model.constraint_slot(id) {
-                    Some(model::ConstraintSlot::Linear(slot)) if lp_slot.is_some() => slot,
-                    Some(model::ConstraintSlot::Cardinality(slot)) if lp_slot.is_some() => {
-                        slot.saturating_add(lowered.linear_row_map.len())
-                    }
-                    _ => return Ok(basis::BasisStatus::Basic),
-                };
-                state
-                    .linear_row_basis_status(&listed, slot)
+            .map(|id| {
+                model
+                    .constraint_slot(id)
+                    .and_then(|slot| state.constraint_basis_status(lowered, slot))
                     .ok_or_else(missing)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -514,6 +502,7 @@ fn accepted_weight(weight: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use milp_core::space::coord;
     use milp_core::{clock, domain, problem, row_origin};
     use milp_model::kernel::model;
     use milp_model::lp_bridge::{basis, direct, session};
@@ -666,7 +655,7 @@ mod tests {
 
     #[test]
     fn crushing_drops_the_eliminated_and_starts_the_synthesized_basic() {
-        let col = problem::column::Id::new;
+        let kept = coord::PresolvedCol::new;
         let mut reduced = problem::builder::Builder::new();
         let ids: Vec<_> = (0..2)
             .map(|_| reduced.add_binary().expect("binary"))
@@ -685,20 +674,20 @@ mod tests {
             reduced_cols: 2,
             col_fates: vec![
                 postsolve::Fate::Merged {
-                    into: col(0),
+                    into: kept(0),
                     upper: 1,
                 },
-                postsolve::Fate::Kept(col(0)),
-                postsolve::Fate::Kept(col(1)),
+                postsolve::Fate::Kept(kept(0)),
+                postsolve::Fate::Kept(kept(1)),
             ],
             row_fates: vec![
                 postsolve::RowFate::Removed,
                 postsolve::RowFate::Kept {
-                    constraint: problem::constraint::Id::new(1),
+                    constraint: coord::PresolvedRow::new(1),
                     constant: 0,
                 },
             ],
-            reduced_to_orig: vec![col(1), col(2)],
+            reduced_to_orig: vec![coord::OrigCol::new(1), coord::OrigCol::new(2)],
             substitutions: Vec::new(),
             transforms: Vec::new(),
             obj_offsets: Vec::new(),
@@ -741,7 +730,13 @@ mod tests {
                 .append_global_integer_row(&ids.map(|id| (id, 2)), domain::Range::AtMost(rhs))
                 .expect("cut");
             if rhs == 7 {
-                lp.set_dynamic_cut_ref(cut, row_origin::RowRef::Pool(row_origin::PoolRef::new(3)));
+                lp.set_dynamic_cut_ref(
+                    cut,
+                    row_origin::StampedPoolRef::new(
+                        row_origin::RowRef::Pool(row_origin::PoolRef::new(3)),
+                        0,
+                    ),
+                );
             }
         }
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());

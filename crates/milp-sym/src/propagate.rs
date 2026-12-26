@@ -40,8 +40,8 @@ pub enum FixingOrigin {
 /// One exact integer domain bound tightening deduced by symmetry breaking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SymmetryFixing {
-    /// Target column slot.
-    pub column: u32,
+    /// Tightened column.
+    pub column: problem::column::Id,
     /// Tightened lower bound (or existing lower bound).
     pub new_lower: i64,
     /// Tightened upper bound (or existing upper bound).
@@ -86,8 +86,8 @@ impl<'a> BoxSearchContext<'a> {
 /// Recording of one search tree branching step used by dynamic orbital fixing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BranchDecision {
-    /// Column slot fixed at this tree branching step.
-    pub column: u32,
+    /// Column fixed at this tree branching step.
+    pub column: problem::column::Id,
     /// Exact value (`0` or `1`) chosen for this branch.
     pub branched_val: i64,
     /// Whether the opposite branch for `column` was already explored (making the
@@ -384,7 +384,7 @@ pub(super) fn fix_bound(
         *entry = (merged_lo, merged_hi);
         *changed = true;
         fixings.push(SymmetryFixing {
-            column: col,
+            column: problem::column::Id::new(col),
             new_lower: merged_lo,
             new_upper: merged_hi,
             origin,
@@ -517,7 +517,7 @@ mod tests {
         pol.lex = policy::LexMode::Full;
         pol.orbital = policy::Switch::Off;
         let branch = [super::BranchDecision {
-            column: 0,
+            column: problem::column::Id::new(0),
             branched_val: branch_val,
             sibling_explored: false,
         }];

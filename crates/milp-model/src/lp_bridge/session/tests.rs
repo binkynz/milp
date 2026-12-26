@@ -179,7 +179,8 @@ fn deactivate_dynamic_cuts_since_unwinds_branch_local_rows_and_compacts() {
         }
 
         lp.undo(box_mark).unwrap();
-        lp.deactivate_dynamic_cuts_since(dyn_mark).unwrap();
+        let outcome = lp.deactivate_dynamic_cuts_since(dyn_mark).unwrap();
+        assert_eq!(outcome.is_compacted(), dyn_mark == 15);
         assert_eq!(lp.dynamic_cut_count(), 0);
 
         let restored = lp.solve(req, None, &mut clk).unwrap();
@@ -293,12 +294,20 @@ fn compaction_preserves_surviving_active_cuts_and_warm_basis() {
     }
 
     // Accumulate 16 inactive node-local cuts so compaction triggers right on the last iteration.
-    for _ in 0..16 {
+    for round in 1..=16 {
         let dyn_mark = lp.dynamic_cut_mark();
         let _ = lp
             .append_integer_row(&[(x0, 1), (x1, 1)], domain::Range::AtLeast(1))
             .unwrap();
-        lp.deactivate_dynamic_cuts_since(dyn_mark).unwrap();
+        let expected = if round < 16 {
+            session::DeactivateOutcome::InPlace
+        } else {
+            session::DeactivateOutcome::Compacted { surviving: 1 }
+        };
+        assert_eq!(
+            lp.deactivate_dynamic_cuts_since(dyn_mark).unwrap(),
+            expected
+        );
     }
     assert_eq!(lp.dynamic_cut_count(), 1);
     assert_eq!(lp.dynamic_cut_mark(), 1);
@@ -361,7 +370,8 @@ fn loaded_basis_elides_redundant_loads_across_undo_resume_and_records_farkas_ray
     let factors_before = lp.counters().touched.linear.factor;
     lp.load_basis_or_adapt(&captured).unwrap();
     lp.undo(mark).unwrap();
-    lp.deactivate_dynamic_cuts_since(dyn_mark).unwrap();
+    let noop = lp.deactivate_dynamic_cuts_since(dyn_mark).unwrap();
+    assert_eq!(noop, session::DeactivateOutcome::InPlace);
     lp.load_basis_or_adapt(&captured).unwrap();
     assert_eq!(lp.counters().touched.linear.factor, factors_before);
 
@@ -637,9 +647,9 @@ fn deactivate_dynamic_cuts_removes_interior_rows_and_tracks_refs() {
     let r0 = row_origin::RowRef::Pool(row_origin::PoolRef::new(0));
     let r1 = row_origin::RowRef::Pool(row_origin::PoolRef::new(1));
     let r2 = row_origin::RowRef::Pool(row_origin::PoolRef::new(2));
-    lp.set_dynamic_cut_ref(id0, r0);
-    lp.set_dynamic_cut_ref(id1, r1);
-    lp.set_dynamic_cut_ref(id2, r2);
+    lp.set_dynamic_cut_ref(id0, row_origin::StampedPoolRef::new(r0, 0));
+    lp.set_dynamic_cut_ref(id1, row_origin::StampedPoolRef::new(r1, 0));
+    lp.set_dynamic_cut_ref(id2, row_origin::StampedPoolRef::new(r2, 0));
     assert_eq!(
         lp.active_dynamic_cut_refs(),
         vec![Some(r0), Some(r1), Some(r2)]
@@ -653,7 +663,8 @@ fn deactivate_dynamic_cuts_removes_interior_rows_and_tracks_refs() {
     }
 
     // Deactivate only the interior cut (`id1`) while retaining `id0` and `id2`.
-    lp.deactivate_dynamic_cuts(&[id1]).unwrap();
+    let outcome = lp.deactivate_dynamic_cuts(&[id1]).unwrap();
+    assert_eq!(outcome, session::DeactivateOutcome::InPlace);
     assert_eq!(lp.dynamic_cut_count(), 2);
     assert_eq!(lp.active_dynamic_cut_refs(), vec![Some(r0), None, Some(r2)]);
 
@@ -884,7 +895,7 @@ fn deactivate_dynamic_cuts_sparse_fast_path_handles_edge_ids_and_preserves_order
             )
             .unwrap();
         let rref = row_origin::RowRef::Pool(row_origin::PoolRef::new(u32::try_from(i).unwrap()));
-        lp.set_dynamic_cut_ref(id, rref);
+        lp.set_dynamic_cut_ref(id, row_origin::StampedPoolRef::new(rref, 0));
         ids.push(id);
         refs.push(rref);
     }
@@ -903,13 +914,16 @@ fn deactivate_dynamic_cuts_sparse_fast_path_handles_edge_ids_and_preserves_order
     let id2 = *ids.get(2).unwrap();
     let id5 = *ids.get(5).unwrap();
     let id9 = *ids.get(9).unwrap();
-    lp.deactivate_dynamic_cuts(&[id5]).unwrap();
+    let sparse = lp.deactivate_dynamic_cuts(&[id5]).unwrap();
+    assert_eq!(sparse, session::DeactivateOutcome::InPlace);
     assert_eq!(lp.dynamic_cut_count(), total_cuts - 1);
 
     // Exercise the sparse fast path (5 * 4 < 24) with out-of-order, duplicate,
     // already-inactive, and unknown row IDs.
-    lp.deactivate_dynamic_cuts(&[id9, id2, id5, id9, unknown])
+    let mixed = lp
+        .deactivate_dynamic_cuts(&[id9, id2, id5, id9, unknown])
         .unwrap();
+    assert_eq!(mixed, session::DeactivateOutcome::InPlace);
     assert_eq!(lp.dynamic_cut_count(), total_cuts - 3);
 
     let expected_refs: Vec<Option<row_origin::RowRef>> = refs

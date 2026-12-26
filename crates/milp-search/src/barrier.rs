@@ -115,8 +115,7 @@ impl BarrierRunner {
     fn install_worker0_lp(&self, lp: Box<session::LpSession>, cuts: Vec<pool::WorkerCutRecord>) {
         if let Some(slot_arc) = self.slots.first() {
             let mut slot = util::lock_unpoisoned(slot_arc);
-            slot.state.relaxation.lp = *lp;
-            slot.state.on_lp_rebuilt();
+            slot.state.rebuild_lp(*lp);
             slot.worker_cuts = cuts;
         }
     }
@@ -340,8 +339,8 @@ impl BarrierRunner {
                     tables.clause_log.catch_up(
                         slot.worker_id,
                         &slot.cursors,
-                        tables.clauses.rev,
-                        tables.clauses.last_writer,
+                        tables.clauses.rev(),
+                        tables.clauses.last_writer(),
                     ),
                     clause_log::CatchUp::Snapshot
                 )
@@ -382,56 +381,32 @@ impl BarrierRunner {
             }
         };
 
-        let shared_clauses = self
-            .needs_clause_snapshot(input.plan, &input.coord.tables)
-            .then(|| Arc::clone(&input.coord.tables.clauses.table));
-        let (shared_pool, shared_pseudocosts) =
+        let tables = &input.coord.tables;
+        let (publish_pool, publish_pseudocosts) =
             if let Some(sole_arc) = self.slots.first().filter(|_| self.slots.len() == 1) {
-                let (sole_id, synced_pool_rev, synced_cuts_rev, synced_ps_rev) = {
-                    let slot = util::lock_unpoisoned(sole_arc);
-                    (
-                        slot.worker_id,
-                        slot.cursors.local_pool_rev,
-                        slot.cursors.cuts_rev,
-                        slot.cursors.pseudocost_rev,
-                    )
-                };
-                let pool_caught_up = synced_pool_rev == input.coord.tables.cuts.rev
-                    && synced_cuts_rev == input.coord.tables.cuts.rev;
-                let ps_caught_up = synced_ps_rev == input.coord.tables.pseudocosts.rev
-                    || input.coord.tables.pseudocosts.last_writer == Some((sole_id, synced_ps_rev));
+                let slot = util::lock_unpoisoned(sole_arc);
+                let cursors = &slot.cursors;
+                let pool_caught_up = cursors.local_pool_rev == tables.cuts.rev()
+                    && cursors.cuts_rev == tables.cuts.rev();
+                let ps_caught_up = cursors.pseudocost_rev == tables.pseudocosts.rev()
+                    || tables.pseudocosts.last_writer()
+                        == Some((slot.worker_id, cursors.pseudocost_rev));
 
-                (
-                    (!pool_caught_up).then(|| Arc::clone(&input.coord.tables.cuts.table)),
-                    (!ps_caught_up).then(|| Arc::clone(&input.coord.tables.pseudocosts.table)),
-                )
+                (!pool_caught_up, !ps_caught_up)
             } else {
-                (
-                    Some(Arc::clone(&input.coord.tables.cuts.table)),
-                    Some(Arc::clone(&input.coord.tables.pseudocosts.table)),
-                )
+                (true, true)
             };
 
         Ok(Arc::new(node_tasks::EpochSharedView {
             ctx: Arc::clone(input.ctx),
             mip_policy: *input.mip_policy,
             tables: node_tasks::snapshot::EpochSharedTables {
-                pool: node_tasks::snapshot::SharedTableSnapshot {
-                    table: shared_pool,
-                    rev: input.coord.tables.cuts.rev,
-                    last_writer: input.coord.tables.cuts.last_writer,
-                },
-                clauses: node_tasks::snapshot::SharedTableSnapshot {
-                    table: shared_clauses,
-                    rev: input.coord.tables.clauses.rev,
-                    last_writer: input.coord.tables.clauses.last_writer,
-                },
-                clause_log: input.coord.tables.clause_log.clone(),
-                pseudocosts: node_tasks::snapshot::SharedTableSnapshot {
-                    table: shared_pseudocosts,
-                    rev: input.coord.tables.pseudocosts.rev,
-                    last_writer: input.coord.tables.pseudocosts.last_writer,
-                },
+                pool: tables.cuts.snapshot(publish_pool),
+                clauses: tables
+                    .clauses
+                    .snapshot(self.needs_clause_snapshot(input.plan, tables)),
+                clause_log: tables.clause_log.clone(),
+                pseudocosts: tables.pseudocosts.snapshot(publish_pseudocosts),
             },
             bounds: node_tasks::snapshot::EpochBoundsSnapshot {
                 global_fixings: input

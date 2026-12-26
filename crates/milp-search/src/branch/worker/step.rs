@@ -208,16 +208,10 @@ pub(super) fn finish_node_step_cleanup(
         .relaxation
         .propagator
         .record_pending_work(&mut worker.runtime.clock);
-    let cuts_before_deactivate = worker.relaxation.lp.dynamic_cut_mark();
-    if cuts_before_deactivate > dyn_mark {
-        if let Err(err) = worker.relaxation.lp.deactivate_dynamic_cuts_since(dyn_mark)
-            && cleanup_err.is_none()
-        {
-            cleanup_err = Some(branch::BranchError::Session(err));
-        }
-        if worker.relaxation.lp.dynamic_cut_mark() < cuts_before_deactivate {
-            worker.on_lp_rebuilt();
-        }
+    if let Err(err) = worker.deactivate_since(dyn_mark)
+        && cleanup_err.is_none()
+    {
+        cleanup_err = Some(err);
     }
 
     let step_res = res?;
@@ -320,15 +314,12 @@ pub(super) fn run_node_step_inner(
     learning::record_branch_inferences(node, worker, inferred);
     worker.active_path.lp_trail_synced_len = worker.relaxation.trail.kernel().len();
 
-    // `prop_mark` checkpoints consistent boxes, activities, undo log, and synced history;
+    // The propagator mark checkpoints consistent boxes, activities, undo log, and synced history;
     // `restore_active_tip`/`rewind_to_lca` clears undrained queues deterministically via `rollback_to`.
     let mut cached_checkpoint =
         (worker.relaxation.lp.dynamic_cut_mark() == dyn_mark).then(|| path_cache::PathCheckpoint {
             deltas_len: node.payload.deltas.len(),
-            trail_mark: worker.relaxation.trail.mark(),
-            prop_mark: worker.relaxation.propagator.mark(),
-            lp_mark: worker.relaxation.lp.mark(),
-            lp_trail_synced_len: worker.relaxation.trail.kernel().len(),
+            mark: worker.relaxation.mark_all(),
         });
 
     if let Some(snap) = &node.payload.basis {

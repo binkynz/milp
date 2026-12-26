@@ -11,6 +11,7 @@ use milp_cuts::control as scheduler;
 use milp_model::kernel::{metrics, propagation};
 use milp_model::lp_bridge::{direct, session};
 use milp_model::policy;
+use milp_simplex::session::trail as simplex_trail;
 use milp_sym::propagate as sym_prop;
 
 use crate::branch::{
@@ -64,6 +65,67 @@ pub struct WorkerRelaxation {
     pub propagator: propagation::Propagation,
     /// Worker-local symmetry propagator retaining orbital backoff state across nodes.
     pub sym_prop: Option<sym_prop::SymmetryPropagator>,
+}
+
+/// Rollback point of the domain trail, propagation engine, and LP bounds, taken and restored
+/// together.
+#[derive(Clone, Copy, Debug)]
+struct ScopedTrailMark {
+    branch: trail::BranchTrailMark,
+    prop: propagation::Checkpoint,
+    lp: simplex_trail::Mark,
+}
+
+impl WorkerRelaxation {
+    /// Marks the bare root of this relaxation, before any node was replayed onto it.
+    fn mark_root(&self) -> ScopedTrailMark {
+        ScopedTrailMark {
+            prop: propagation::Checkpoint::ORIGIN,
+            ..self.mark_all()
+        }
+    }
+
+    fn mark_all(&self) -> ScopedTrailMark {
+        ScopedTrailMark {
+            branch: self.trail.mark(),
+            prop: self.propagator.mark(),
+            lp: self.lp.mark(),
+        }
+    }
+
+    /// Rewinds trail, propagator, and LP bounds to `mark`. The first two always unwind, even when
+    /// the LP refuses the mark.
+    fn rollback_all(&mut self, mark: ScopedTrailMark) -> Result<(), branch::BranchError> {
+        self.rollback_domain(mark);
+        self.lp.undo(mark.lp)?;
+
+        Ok(())
+    }
+
+    /// Rewinds only the trail and propagator, for an LP that no longer knows `mark`.
+    fn rollback_domain(&mut self, mark: ScopedTrailMark) {
+        self.trail.rollback_to(mark.branch);
+        self.propagator.rollback_to(mark.prop);
+    }
+
+    /// Runs `step` and keeps its changes only when it returns `Ok(Some(_))`.
+    ///
+    /// A failed step reports its own error over one from the rollback.
+    fn speculate<T>(
+        &mut self,
+        step: impl FnOnce(&mut Self) -> Result<Option<T>, branch::BranchError>,
+    ) -> Result<Option<T>, branch::BranchError> {
+        let mark = self.mark_all();
+        let res = step(self);
+        if matches!(res, Ok(Some(_))) {
+            return res;
+        }
+        let unwound = self.rollback_all(mark);
+        let rejected = res?;
+        unwound?;
+
+        Ok(rejected)
+    }
 }
 
 /// Worker-local steering tables and policies owned by one worker across nodes within an epoch.
@@ -171,8 +233,6 @@ impl WorkerState {
         branch_selector.set_total_integer_cols(total_integer_cols);
 
         let trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
-        let root_trail_mark = trail.mark();
-        let root_lp_mark = lp.mark();
         let num_cols = ctx.problems.problem.columns().len();
         let mut clock = clock::DetClock::new(worker_id, mip.execution.family_weights());
         let mut propagator =
@@ -180,6 +240,16 @@ impl WorkerState {
         clock.record(clock::CounterFamily::Scan, propagator.setup_ops());
         propagator.sync_root_boxes_idle(trail.kernel());
         propagator.record_pending_work(&mut clock);
+        let relaxation = WorkerRelaxation {
+            trail,
+            lp,
+            propagator,
+            sym_prop: ctx.symmetry.as_deref().cloned(),
+        };
+        let active_path = path_cache::ActivePathCache::new(
+            Arc::clone(&ctx.problems.kernel_model),
+            relaxation.mark_root(),
+        );
 
         Ok(Self {
             runtime: WorkerRuntime {
@@ -187,12 +257,7 @@ impl WorkerState {
                 clock,
                 node_allocator: store::NodeAllocator::new(epoch, 1),
             },
-            relaxation: WorkerRelaxation {
-                trail,
-                lp,
-                propagator,
-                sym_prop: ctx.symmetry.as_deref().cloned(),
-            },
+            relaxation,
             policies: WorkerPolicies {
                 mip,
                 cut_scheduler: scheduler::CutSchedulerState::new(mip.cuts.strategy),
@@ -203,11 +268,7 @@ impl WorkerState {
                 inference_max: 0,
             },
             pending: PendingWorkerOutput::default(),
-            active_path: path_cache::ActivePathCache::new(
-                Arc::clone(&ctx.problems.kernel_model),
-                root_trail_mark,
-                root_lp_mark,
-            ),
+            active_path,
             tree_cuts: tree_cuts::TreeCutController::default(),
             scratch: WorkerScratch::default(),
         })
@@ -218,8 +279,28 @@ impl WorkerState {
         self.relaxation.sym_prop = sym.map(|s| (**s).clone());
     }
 
+    /// Replaces the worker's LP session with `lp`, whose bounds must be the bare root's.
+    pub(crate) fn rebuild_lp(&mut self, lp: session::LpSession) {
+        self.relaxation.lp = lp;
+        self.on_lp_rebuilt();
+    }
+
+    /// Drops the node-local cuts appended since `mark`, restarting the active path from the root
+    /// when that compacted the LP.
+    fn deactivate_since(&mut self, mark: usize) -> Result<(), branch::BranchError> {
+        if self.relaxation.lp.dynamic_cut_mark() <= mark {
+            return Ok(());
+        }
+        let outcome = self.relaxation.lp.deactivate_dynamic_cuts_since(mark)?;
+        if outcome.is_compacted() {
+            self.on_lp_rebuilt();
+        }
+
+        Ok(())
+    }
+
     /// Resets incremental LP-mark plunging state after the worker LP session is rebuilt.
-    pub(crate) fn on_lp_rebuilt(&mut self) {
+    fn on_lp_rebuilt(&mut self) {
         self.active_path.on_lp_rebuilt(&mut self.relaxation);
         self.relaxation
             .propagator

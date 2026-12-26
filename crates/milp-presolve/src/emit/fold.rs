@@ -41,9 +41,9 @@ pub(crate) fn first_empty_row_contradiction(
         };
         if rem_lo.is_some_and(|l| l > 0) || rem_hi.is_some_and(|u| u < 0) {
             return Ok(Some(record::Contradiction::Row {
-                row: ws
-                    .row_ref(r_idx)
-                    .unwrap_or(record::RowRef::Synthetic(u32::MAX)),
+                row: ws.row_ref(r_idx).unwrap_or(record::RowRef::Synthetic(
+                    record::SyntheticRow::new(u32::MAX),
+                )),
                 least: constant_shift,
                 most: constant_shift,
             }));

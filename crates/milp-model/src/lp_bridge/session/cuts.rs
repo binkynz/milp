@@ -1,9 +1,10 @@
 //! Dynamic cutting-plane insertion, deactivation, and compaction for [`session::LpSession`].
 
 use milp_core::{domain, problem, row_origin};
-use milp_simplex::{bound, model as simplex_model, session as simplex_session, solve};
+use milp_simplex::{bound, model as simplex_model, session as simplex_session};
 
 pub use self::tableau::{LpTableau, LpTableauBasic, LpTableauPosition, LpTableauRowOrigin};
+use crate::lp_bridge::session::state::InvalidateReason;
 use crate::lp_bridge::{basis, direct, fault, session};
 
 mod compact;
@@ -48,16 +49,11 @@ impl session::LpSession {
             row: rid,
             active: true,
             scope,
-            row_ref: None,
+            stamped: None,
             terms: terms.to_vec(),
             range,
         });
-        self.basis.structure_epoch.advance();
-        self.discard_pending_presolve_warm();
-        self.basis.loaded_basis = None;
-        self.basis.held_basis = None;
-        self.diag.farkas_ray = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.invalidate_solve_state(InvalidateReason::RowsAppended);
 
         Ok(basis::DynamicRowId::from_simplex(rid))
     }
@@ -180,7 +176,7 @@ impl session::LpSession {
                 row: rid,
                 active: true,
                 scope,
-                row_ref: None,
+                stamped: None,
                 terms: terms.to_vec(),
                 range,
             });
@@ -188,23 +184,22 @@ impl session::LpSession {
                 *slot = Some(basis::DynamicRowId::from_simplex(rid));
             }
         }
-        self.basis.structure_epoch.advance();
-        self.discard_pending_presolve_warm();
-        self.basis.loaded_basis = None;
-        self.basis.held_basis = None;
-        self.diag.farkas_ray = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.invalidate_solve_state(InvalidateReason::RowsAppended);
 
         Ok(out)
     }
 
-    /// Associates origin reference `rref` with dynamic cut row `id`.
-    pub fn set_dynamic_cut_ref(&mut self, id: basis::DynamicRowId, rref: row_origin::RowRef) {
+    /// Associates the pool record `stamped` with dynamic cut row `id`.
+    pub fn set_dynamic_cut_ref(
+        &mut self,
+        id: basis::DynamicRowId,
+        stamped: row_origin::StampedPoolRef,
+    ) {
         let target = id.into_simplex();
         if let Some(idx) = self.cuts.index_of(target)
             && let Some(entry) = self.cuts.cuts.get_mut(idx)
         {
-            entry.row_ref = Some(rref);
+            entry.stamped = Some(stamped);
         }
     }
 
@@ -215,7 +210,12 @@ impl session::LpSession {
         self.cuts
             .cuts
             .iter()
-            .map(|entry| if entry.active { entry.row_ref } else { None })
+            .map(|entry| {
+                entry
+                    .stamped
+                    .filter(|_| entry.active)
+                    .map(|stamped| stamped.row_ref)
+            })
             .collect()
     }
 
@@ -306,7 +306,7 @@ impl session::LpSession {
             .collect()
     }
 
-    /// Returns active dynamic cut row metadata `(row_id, row_ref, terms, range)` from the current session.
+    /// Returns active dynamic cut row metadata `(row_id, stamped, terms, range)` from the current session.
     #[must_use]
     pub fn active_dynamic_cut_rows(&self) -> Vec<session::ActiveDynamicCutRow<'_>> {
         self.cuts
@@ -315,7 +315,7 @@ impl session::LpSession {
             .filter(|entry| entry.active)
             .map(|entry| session::ActiveDynamicCutRow {
                 row_id: basis::DynamicRowId::from_simplex(entry.row),
-                row_ref: entry.row_ref,
+                stamped: entry.stamped,
                 terms: entry.terms.as_slice(),
                 range: entry.range,
             })

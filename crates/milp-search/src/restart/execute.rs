@@ -67,13 +67,18 @@ pub(super) fn execute_restart(
     let cur_fixings = coord
         .fixings
         .table
+        .shared()
         .active_slice(ctx.objective.active_level, None);
     let mut all_orig_fixings = coord.fixings.orig_fixings.clone();
     let mut mapped_any = false;
     for fix in &cur_fixings {
-        if let Some(orig_col) = ctx.problems.postsolve.unmerged_original_column(fix.column) {
+        if let Some(orig_col) = ctx
+            .problems
+            .postsolve
+            .unmerged_original_column(fix.column.into())
+        {
             all_orig_fixings.push(reduced_costs::GlobalFixing::new(
-                orig_col,
+                orig_col.id(),
                 fix.side,
                 fix.value,
                 fix.validity,

@@ -388,7 +388,7 @@ impl ProofDag {
                 constraint: basis::ViprConstraintSpec::new(
                     sense,
                     num_rational::BigRational::from_integer(num_bigint::BigInt::from(val)),
-                    Some(vec![(col.slot(), num_rational::BigRational::one())]),
+                    Some(vec![(col, num_rational::BigRational::one())]),
                 ),
             },
             scope,
@@ -408,13 +408,13 @@ impl ProofDag {
         Ok(basis::ProvedClaim::Absurd(step))
     }
 
-    /// Records an exact `Absurd` proof leaf from crossed bounds `lo > hi` on column `col_slot`.
+    /// Records an exact `Absurd` proof leaf from crossed bounds `lo > hi` on column `col`.
     pub fn derive_crossed_bound_leaf(
         &mut self,
         active: &basis::NodeActiveBounds,
-        col_slot: usize,
+        col: column::Id,
     ) -> Result<basis::ProvedClaim, cert::ViprError> {
-        let step = derive::derive_crossed_bound_with(active, col_slot, self)?;
+        let step = derive::derive_crossed_bound_with(active, col, self)?;
 
         Ok(basis::ProvedClaim::Absurd(step))
     }

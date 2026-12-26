@@ -664,7 +664,7 @@ mod tests {
             let row_id = lp
                 .append_integer_row(&[(col, 1)], domain::Range::AtMost(1))
                 .expect("append");
-            lp.set_dynamic_cut_ref(row_id, stamped.row_ref);
+            lp.set_dynamic_cut_ref(row_id, stamped);
             cut_pool.mark_active(stamped.row_ref);
             ledger_state.track(row_id, stamped);
             if idx % 2 == 0 {

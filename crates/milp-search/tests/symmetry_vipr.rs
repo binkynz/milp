@@ -96,7 +96,7 @@ fn extracts_static_pairwise_binary_lex_cuts_for_parallel_arc_components_across_s
             *slot = (1, 1);
         }
         let path = [symmetry::propagate::BranchDecision {
-            column: u32::try_from(y0.slot()).unwrap(),
+            column: y0,
             branched_val: 1,
             sibling_explored: true,
         }];

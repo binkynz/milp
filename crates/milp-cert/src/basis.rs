@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use num_traits::{One as _, Signed as _};
 
 use milp_core::domain;
-use milp_core::problem::constraint;
+use milp_core::problem::{column, constraint};
 use milp_exact::number;
 use milp_format::vipr as format_vipr;
 use milp_model::lp_bridge::basis as lp_basis;
@@ -69,8 +69,8 @@ pub struct ViprConstraintSpec {
     pub sense: ViprSense,
     /// Exact rational right-hand side.
     pub rhs: num_rational::BigRational,
-    /// Explicit `(col_index, coeff)` terms, or `None` to use the VIPR `OBJ` shorthand.
-    pub terms: Option<Vec<(usize, num_rational::BigRational)>>,
+    /// Explicit `(column, coeff)` terms, or `None` to use the VIPR `OBJ` shorthand.
+    pub terms: Option<Vec<(column::Id, num_rational::BigRational)>>,
 }
 
 impl ViprConstraintSpec {
@@ -79,7 +79,7 @@ impl ViprConstraintSpec {
     pub const fn new(
         sense: ViprSense,
         rhs: num_rational::BigRational,
-        terms: Option<Vec<(usize, num_rational::BigRational)>>,
+        terms: Option<Vec<(column::Id, num_rational::BigRational)>>,
     ) -> Self {
         Self { sense, rhs, terms }
     }
@@ -236,11 +236,11 @@ impl NodeActiveBounds {
     }
 
     /// Tightens column `col` on `side` with assumption step `step` at integer `value`.
-    pub fn tighten(&mut self, col: usize, side: domain::Side, step: ProofStepId, value: i64) {
+    pub fn tighten(&mut self, col: column::Id, side: domain::Side, step: ProofStepId, value: i64) {
         let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(value));
         match side {
             domain::Side::Lower => {
-                if let Some(slot) = self.lower.get_mut(col) {
+                if let Some(slot) = self.lower.get_mut(col.slot()) {
                     let tighter = slot.as_ref().is_none_or(|cur| rat > cur.value);
                     if tighter {
                         *slot = Some(ActiveBound::new(step, rat));
@@ -248,7 +248,7 @@ impl NodeActiveBounds {
                 }
             }
             domain::Side::Upper => {
-                if let Some(slot) = self.upper.get_mut(col) {
+                if let Some(slot) = self.upper.get_mut(col.slot()) {
                     let tighter = slot.as_ref().is_none_or(|cur| rat < cur.value);
                     if tighter {
                         *slot = Some(ActiveBound::new(step, rat));
@@ -298,16 +298,16 @@ pub trait ProofSink {
     ) -> Result<Self::Ref, cert::ViprError>;
 }
 
-/// Read-only view of active lower and upper column bounds indexed by column slot.
+/// Read-only view of active lower and upper column bounds.
 pub trait BoundTable<R: Clone> {
     /// Number of columns tracked in this bound table.
     fn col_count(&self) -> usize;
 
-    /// Returns the tightest lower bound `(step, value)` for `col_slot`, if finite.
-    fn lower_bound(&self, col_slot: usize) -> Option<(R, &num_rational::BigRational)>;
+    /// Returns the tightest lower bound `(step, value)` for `col`, if finite.
+    fn lower_bound(&self, col: column::Id) -> Option<(R, &num_rational::BigRational)>;
 
-    /// Returns the tightest upper bound `(step, value)` for `col_slot`, if finite.
-    fn upper_bound(&self, col_slot: usize) -> Option<(R, &num_rational::BigRational)>;
+    /// Returns the tightest upper bound `(step, value)` for `col`, if finite.
+    fn upper_bound(&self, col: column::Id) -> Option<(R, &num_rational::BigRational)>;
 }
 
 impl BoundTable<ProofStepId> for NodeActiveBounds {
@@ -315,16 +315,16 @@ impl BoundTable<ProofStepId> for NodeActiveBounds {
         self.lower.len().min(self.upper.len())
     }
 
-    fn lower_bound(&self, col_slot: usize) -> Option<(ProofStepId, &num_rational::BigRational)> {
+    fn lower_bound(&self, col: column::Id) -> Option<(ProofStepId, &num_rational::BigRational)> {
         self.lower
-            .get(col_slot)
+            .get(col.slot())
             .and_then(|o| o.as_ref())
             .map(|b| (b.step, &b.value))
     }
 
-    fn upper_bound(&self, col_slot: usize) -> Option<(ProofStepId, &num_rational::BigRational)> {
+    fn upper_bound(&self, col: column::Id) -> Option<(ProofStepId, &num_rational::BigRational)> {
         self.upper
-            .get(col_slot)
+            .get(col.slot())
             .and_then(|o| o.as_ref())
             .map(|b| (b.step, &b.value))
     }
@@ -368,7 +368,7 @@ impl ProblemAxioms {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ObjectiveBasis {
-    pub terms: Vec<(usize, num_rational::BigRational)>,
+    pub terms: Vec<(column::Id, num_rational::BigRational)>,
     pub offset: num_rational::BigRational,
     pub grid: Option<i128>,
 }
@@ -388,7 +388,7 @@ impl ProblemBasis {
         vipr_problem: format_vipr::writer::Problem,
         initial_con_count: u64,
         axioms: ProblemAxioms,
-        terms: Vec<(usize, num_rational::BigRational)>,
+        terms: Vec<(column::Id, num_rational::BigRational)>,
         offset: i128,
         grid: Option<i128>,
     ) -> Self {
@@ -430,9 +430,9 @@ impl ProblemBasis {
         self.objective.grid
     }
 
-    /// Returns the objective `(col_slot, coeff)` terms in raw model coordinates.
+    /// Returns the objective `(column, coeff)` terms in raw model coordinates.
     #[must_use]
-    pub fn objective_terms(&self) -> &[(usize, num_rational::BigRational)] {
+    pub fn objective_terms(&self) -> &[(column::Id, num_rational::BigRational)] {
         &self.objective.terms
     }
 
@@ -447,12 +447,14 @@ impl ProblemBasis {
         map
     }
 
-    /// Resolves `step` via its recorded [`ProofNodeKind::Axiom`] `line_index` rather than
-    /// assuming `step.index() == line_index`.
-    pub(crate) fn axiom_constraint(
+    /// Returns the terms of the axiom `step`, resolved via its recorded [`ProofNodeKind::Axiom`]
+    /// `line_index` rather than assuming `step.index() == line_index`.
+    ///
+    /// Fails when the axiom uses the `OBJ` shorthand instead of explicit terms.
+    pub(crate) fn axiom_terms(
         &self,
         step: ProofStepId,
-    ) -> Result<&format_vipr::writer::Constraint, cert::ViprError> {
+    ) -> Result<Vec<(column::Id, &num_rational::BigRational)>, cert::ViprError> {
         let line_idx = self
             .axioms
             .axiom_lines
@@ -464,7 +466,14 @@ impl ProblemBasis {
             .vipr_problem
             .constraints()
             .get(idx)
-            .ok_or(cert::ViprError::UnknownReference)
+            .and_then(format_vipr::writer::Constraint::terms)
+            .ok_or(cert::ViprError::UnknownReference)?
+            .iter()
+            .map(|(slot, coeff)| {
+                let slot = u32::try_from(*slot).map_err(|_| cert::ViprError::CapacityOverflow)?;
+                Ok((column::Id::new(slot), coeff))
+            })
+            .collect()
     }
 
     /// Selects the axiom `(step, rhs)` matching `mult`'s sign for constraint slot `c_slot`.
@@ -602,14 +611,15 @@ pub(crate) fn primals_satisfy_bounds<R: Clone, B: BoundTable<R>>(
     if primals.len() < active.col_count() {
         return false;
     }
-    for (col_slot, val) in primals.iter().enumerate().take(active.col_count()) {
+    for (slot, val) in (0_u32..).zip(primals).take(active.col_count()) {
+        let col = column::Id::new(slot);
         let val_big = val.to_big_rational();
-        if let Some((_, lo)) = active.lower_bound(col_slot)
+        if let Some((_, lo)) = active.lower_bound(col)
             && &val_big < lo
         {
             return false;
         }
-        if let Some((_, hi)) = active.upper_bound(col_slot)
+        if let Some((_, hi)) = active.upper_bound(col)
             && &val_big > hi
         {
             return false;

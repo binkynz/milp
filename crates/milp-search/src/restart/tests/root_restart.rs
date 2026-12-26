@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use milp_core::space::validity;
-use milp_core::{clock, domain, exec, problem, space};
+use milp_core::space::{self, coord, validity};
+use milp_core::{clock, domain, exec, problem};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur as heur;
@@ -63,7 +63,8 @@ fn root_restart_resolves_the_fixed_root_and_carries_kept_pseudocosts_across_ladd
             assert_eq!(node.tree.generation, 1);
         }
         for (i, &c) in fx.cols.iter().enumerate() {
-            let mapped = root_restart::restarted_column(&old_ctx, &fx.ctx, c);
+            let mapped = root_restart::restarted_column(&old_ctx, &fx.ctx, c.into())
+                .map(coord::PresolvedCol::id);
             // A fixed column either leaves the formulation or keeps its fixed bound.
             if i >= n / 2
                 && let Some(m) = mapped
@@ -71,11 +72,11 @@ fn root_restart_resolves_the_fixed_root_and_carries_kept_pseudocosts_across_ladd
                 let col = fx.ctx.problems.problem.columns().get(m).expect("col");
                 assert_eq!(col.upper(), problem::column::Side::Finite(0));
             }
-            let carried = mapped.and_then(|m| fx.coord.tables.pseudocosts.table.entry(m));
+            let carried = mapped.and_then(|m| fx.coord.tables.pseudocosts.shared().entry(m));
             assert_eq!(carried.is_some(), mapped.is_some());
         }
         assert_eq!(
-            fx.coord.tables.pseudocosts.table.global_up_mean_ppm(),
+            fx.coord.tables.pseudocosts.shared().global_up_mean_ppm(),
             Some(1_000)
         );
     }
@@ -242,7 +243,7 @@ fn clean_frontier_restart_preserves_tables_and_requires_high_or_eq_fixings() {
         applied,
         super::super::root_restart::CleanFrontierOutcome::Applied
     );
-    assert_eq!(coord.tables.cuts.table.len(), 1);
+    assert_eq!(coord.tables.cuts.shared().len(), 1);
     assert_eq!(coord.restart.fixings_at_restart, 1);
     assert_eq!(
         super::super::evaluate_restart(

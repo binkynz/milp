@@ -449,7 +449,7 @@ mod tests {
             // 3: synthetic row merge connects r0 and synthetic row 0
             record::Record::SyntheticRowMerged {
                 into: record::RowRef::Original(r0),
-                absorbed: record::RowRef::Synthetic(0),
+                absorbed: record::RowRef::Synthetic(record::SyntheticRow::new(0)),
             },
             // 4: substitution links c2 with r0
             record::Record::Substituted {
@@ -930,18 +930,21 @@ mod tests {
             shadow_of_indicator: None,
         });
         let recs = [record::Record::SyntheticRowMerged {
-            into: record::RowRef::Synthetic(0),
-            absorbed: record::RowRef::Synthetic(1),
+            into: record::RowRef::Synthetic(record::SyntheticRow::new(0)),
+            absorbed: record::RowRef::Synthetic(record::SyntheticRow::new(1)),
         }];
         let witness = record::Contradiction::Row {
-            row: record::RowRef::Synthetic(0),
+            row: record::RowRef::Synthetic(record::SyntheticRow::new(0)),
             least: 1,
             most: 0,
         };
         let rep = super::replay_row_merged_step(
             &mut ws,
             (r0, r1),
-            (record::RowRef::Synthetic(0), record::RowRef::Synthetic(1)),
+            (
+                record::RowRef::Synthetic(record::SyntheticRow::new(0)),
+                record::RowRef::Synthetic(record::SyntheticRow::new(1)),
+            ),
             &recs,
             0,
             Some(&witness),
@@ -975,7 +978,7 @@ mod tests {
             shadow_of_indicator: None,
         });
         let bad_witness = record::Contradiction::Row {
-            row: record::RowRef::Synthetic(0),
+            row: record::RowRef::Synthetic(record::SyntheticRow::new(0)),
             least: 9,
             most: 0,
         };
@@ -983,7 +986,10 @@ mod tests {
             super::replay_row_merged_step(
                 &mut ws2,
                 (s0, s1),
-                (record::RowRef::Synthetic(0), record::RowRef::Synthetic(1),),
+                (
+                    record::RowRef::Synthetic(record::SyntheticRow::new(0)),
+                    record::RowRef::Synthetic(record::SyntheticRow::new(1)),
+                ),
                 &recs,
                 0,
                 Some(&bad_witness),
@@ -1022,7 +1028,10 @@ mod tests {
             super::replay_row_merged_step(
                 &mut ws3,
                 (t0, t1),
-                (record::RowRef::Synthetic(0), record::RowRef::Synthetic(1),),
+                (
+                    record::RowRef::Synthetic(record::SyntheticRow::new(0)),
+                    record::RowRef::Synthetic(record::SyntheticRow::new(1)),
+                ),
                 &recs,
                 0,
                 Some(&orig_masquerade),

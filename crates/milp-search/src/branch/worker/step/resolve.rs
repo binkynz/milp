@@ -419,10 +419,7 @@ fn refresh_after_resolve_tightening(
     if worker.relaxation.lp.dynamic_cut_mark() == dyn_mark {
         *cached_checkpoint = Some(path_cache::PathCheckpoint {
             deltas_len: node.payload.deltas.len(),
-            trail_mark: worker.relaxation.trail.mark(),
-            prop_mark: worker.relaxation.propagator.mark(),
-            lp_mark: worker.relaxation.lp.mark(),
-            lp_trail_synced_len: worker.relaxation.trail.kernel().len(),
+            mark: worker.relaxation.mark_all(),
         });
     }
 

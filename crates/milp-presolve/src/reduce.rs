@@ -1105,7 +1105,7 @@ mod tests {
             (
                 Some(crate::postsolve::Fate::Kept(rc)),
                 Some(crate::postsolve::Fate::Merged { into, .. }),
-            ) => (*rc, *into == c0),
+            ) => (*rc, into == rc),
             _ => panic!("expected c1 merged into kept c0, got {fates:?}"),
         };
         assert!(c1_merged);

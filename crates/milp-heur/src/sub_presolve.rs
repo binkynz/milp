@@ -1,5 +1,6 @@
 //! Presolve and postsolve hook traits decoupling auxiliary sub-MIP solving from presolve.
 
+use milp_core::space::coord;
 use milp_core::{clock, invariant, problem};
 use milp_exact::number;
 use milp_model::kernel::{model, structure};
@@ -11,7 +12,7 @@ use crate as heur;
 /// and adapting warm LP bases back onto the projected sub-model column space.
 pub trait SubPostsolve: Send + Sync {
     /// Returns the projected sub-model column corresponding to a reduced column, if unmerged.
-    fn unmerged_original_column(&self, col: problem::column::Id) -> Option<problem::column::Id>;
+    fn unmerged_original_column(&self, col: coord::PresolvedCol) -> Option<coord::OrigCol>;
     /// Uncrushes an integer point from reduced space back to the projected sub-model space.
     fn try_uncrush_int(&self, values: &[i64]) -> Option<Vec<i64>>;
     /// Uncrushes an exact rational point from reduced space back to the projected sub-model space.
@@ -23,8 +24,8 @@ pub trait SubPostsolve: Send + Sync {
 pub struct IdentitySubPostsolve;
 
 impl SubPostsolve for IdentitySubPostsolve {
-    fn unmerged_original_column(&self, col: problem::column::Id) -> Option<problem::column::Id> {
-        Some(col)
+    fn unmerged_original_column(&self, col: coord::PresolvedCol) -> Option<coord::OrigCol> {
+        Some(col.id().into())
     }
 
     fn try_uncrush_int(&self, values: &[i64]) -> Option<Vec<i64>> {

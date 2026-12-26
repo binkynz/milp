@@ -165,9 +165,9 @@ fn finalize_tree_search_without_identity_preserves_pool_capacities() {
         held_limits: Vec::new(),
         root_primals: None,
     });
-    coord.tables.clauses.table = Arc::new(
+    coord.tables.clauses.replace(Arc::new(
         milp_model::kernel::conflict::ConflictStore::from_policy(&mip.kernel),
-    );
+    ));
     let res = super::super::finalize::finalize_tree_search(
         super::super::finalize::TreeFinalizeInput {
             ctx: &ctx,

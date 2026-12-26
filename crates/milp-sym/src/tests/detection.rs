@@ -392,7 +392,7 @@ fn dynamic_orbital_fixing_csr_gate_and_exponential_backoff() {
         &mut boxes,
         symmetry::propagate::BoxSearchContext::new(
             &[symmetry::propagate::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 0,
                 sibling_explored: true,
             }],
@@ -410,7 +410,7 @@ fn dynamic_orbital_fixing_csr_gate_and_exponential_backoff() {
     // Past the gate, a path without a closed sibling skips for free and leaves the backoff alone.
     let step = |sibling_explored| {
         [symmetry::propagate::BranchDecision {
-            column: 0,
+            column: problem::column::Id::new(0),
             branched_val: 0,
             sibling_explored,
         }]
@@ -448,7 +448,7 @@ fn dynamic_orbital_fixing_csr_gate_and_exponential_backoff() {
         &mut boxes,
         symmetry::propagate::BoxSearchContext::new(
             &[symmetry::propagate::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 0,
                 sibling_explored: true,
             }],
@@ -822,7 +822,7 @@ fn dynamic_orbital_isolation_non_branch_bounds_and_orbit_stabilized_set() {
         &mut boxes,
         symmetry::propagate::BoxSearchContext::new(
             &[symmetry::propagate::BranchDecision {
-                column: u32::try_from(y0.slot()).unwrap(),
+                column: y0,
                 branched_val: 0,
                 sibling_explored: true,
             }],
@@ -885,7 +885,7 @@ fn dynamic_orbital_isolation_non_branch_bounds_and_orbit_stabilized_set() {
         orb_group2,
         &mut boxes2,
         &[symmetry::propagate::BranchDecision {
-            column: u32::try_from(a0.slot()).unwrap(),
+            column: a0,
             branched_val: 0,
             sibling_explored: true,
         }],
@@ -931,12 +931,12 @@ fn dynamic_orbital_isolation_non_branch_bounds_and_orbit_stabilized_set() {
         &mut boxes3,
         &[
             symmetry::propagate::BranchDecision {
-                column: 0,
+                column: problem::column::Id::new(0),
                 branched_val: 0,
                 sibling_explored: true,
             },
             symmetry::propagate::BranchDecision {
-                column: 2,
+                column: problem::column::Id::new(2),
                 branched_val: 0,
                 sibling_explored: true,
             },

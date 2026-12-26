@@ -220,19 +220,18 @@ pub(super) fn sync_worker_pool_cuts_for_node(
             .worker_cuts
             .iter()
             .filter(|rec| !rec.deactivated)
-            .filter_map(|rec| live_entry(&rec.stamped).map(|e| (rec.stamped.row_ref, e)))
+            .filter_map(|rec| live_entry(&rec.stamped).map(|e| (rec.stamped, e)))
             .collect();
         append_global_pool_cuts(&mut fresh_lp, &mut slot.state.runtime.clock, items)?;
         if let Some(ref b_state) = prev_basis {
             let _ = crate::load_basis_or_cold(&mut fresh_lp, b_state)?;
         }
-        slot.state.relaxation.lp = fresh_lp;
-        slot.state.on_lp_rebuilt();
+        slot.state.rebuild_lp(fresh_lp);
     } else if !delta.added.is_empty() {
         let items: Vec<_> = delta
             .added
             .iter()
-            .filter_map(|s| live_entry(s).map(|e| (s.row_ref, e)))
+            .filter_map(|s| live_entry(s).map(|e| (*s, e)))
             .collect();
         append_global_pool_cuts(
             &mut slot.state.relaxation.lp,
@@ -259,7 +258,7 @@ pub(super) fn sync_worker_pool_cuts_for_node(
 pub(super) fn append_global_pool_cuts(
     lp: &mut session::LpSession,
     clk: &mut clock::DetClock,
-    items: Vec<(row_origin::RowRef, &pool::PoolEntry)>,
+    items: Vec<(row_origin::StampedPoolRef, &pool::PoolEntry)>,
 ) -> Result<(), search::SearchError> {
     if items.is_empty() {
         return Ok(());
@@ -273,9 +272,9 @@ pub(super) fn append_global_pool_cuts(
         .collect();
     if let Some(appended) = search::SearchError::recoverable(lp.append_global_integer_rows(&rows))?
     {
-        for (maybe_id, (rref, _)) in appended.into_iter().zip(items) {
+        for (maybe_id, (stamped, _)) in appended.into_iter().zip(items) {
             if let Some(row_id) = maybe_id {
-                lp.set_dynamic_cut_ref(row_id, rref);
+                lp.set_dynamic_cut_ref(row_id, stamped);
             }
         }
     }
@@ -308,7 +307,7 @@ pub(super) fn record_node_step_vipr(
             domain::Side::Upper => (c0.id, c1.id),
             domain::Side::Lower => (c1.id, c0.id),
         };
-        frag.open_branch(node.id, delta.column.slot(), floor, down_id, up_id)?;
+        frag.open_branch(node.id, delta.column, floor, down_id, up_id)?;
         return Ok(());
     }
 

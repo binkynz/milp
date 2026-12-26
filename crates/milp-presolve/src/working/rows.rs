@@ -122,10 +122,9 @@ impl working::Working {
             if let Some(slot) = self.form.orig_row_map.get_mut(id.slot()) {
                 *slot = Some(r_idx);
             }
-        } else if row.shadow_of_indicator.is_none()
-            && let Ok(syn_id) = u32::try_from(self.form.synthetic_row_map.len())
+        } else if row.shadow_of_indicator.is_none() && self.form.synthetic_row_map.next().is_some()
         {
-            self.form.synthetic_row_map.push(r_idx);
+            let syn_id = self.form.synthetic_row_map.push(r_idx);
             self.form.row_to_synthetic.insert(r_idx, syn_id);
         }
         self.form.rows.push(row);

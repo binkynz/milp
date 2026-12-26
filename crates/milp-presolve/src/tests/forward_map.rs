@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree as _;
 
-use milp_core::{clock, domain, problem, space};
+use milp_core::space::{self, coord};
+use milp_core::{clock, domain, problem};
 use milp_exact::number;
 use milp_model::{ablation, policy};
 use milp_testkit::oracle;
@@ -348,24 +349,28 @@ fn assert_connects(fwd: &postsolve::ForwardMap, orig: &problem::Problem, red: &p
 
     let cols: Vec<_> = cols_of(orig)
         .into_iter()
-        .filter_map(|c| fwd.col(c).expect("in range"))
+        .filter_map(|c| fwd.col(c.into()).expect("in range"))
         .collect();
     assert!(cols.is_sorted(), "surviving columns keep their order");
+    let cols: Vec<_> = cols.into_iter().map(coord::PresolvedCol::id).collect();
     assert_eq!(cols, cols_of(red), "columns must biject");
 
     let mut hit = BTreeSet::new();
     for id in rows_of(orig) {
-        if let Some(to) = fwd.row(id).expect("in range") {
+        if let Some(to) = fwd.row(id.into()).expect("in range") {
             assert!(hit.insert(to), "two rows map to {to:?}");
-            let to = red.constraints().get(to).expect("reduced row in bounds");
+            let to = red
+                .constraints()
+                .get(to.id())
+                .expect("reduced row in bounds");
             let from = orig.constraints().get(id).expect("original row");
             assert_eq!(from.origin(), to.origin(), "row {id:?} changed identity");
         }
     }
 
-    let past = problem::column::Id::new(u32::try_from(fwd.orig_cols()).expect("width"));
+    let past = coord::OrigCol::new(u32::try_from(fwd.orig_cols()).expect("width"));
     fwd.col(past).expect_err("column past the end");
-    let past = problem::constraint::Id::new(u32::try_from(fwd.orig_rows()).expect("height"));
+    let past = coord::OrigRow::new(u32::try_from(fwd.orig_rows()).expect("height"));
     fwd.row(past).expect_err("row past the end");
 }
 
@@ -376,16 +381,14 @@ fn assert_matches_fates(fwd: &postsolve::ForwardMap, post: &postsolve::Postsolve
         return;
     };
     for (slot, fate) in (0_u32..).zip(col_fates) {
-        let to = fwd.col(problem::column::Id::new(slot)).expect("in range");
+        let to = fwd.col(coord::OrigCol::new(slot)).expect("in range");
         match *fate {
             postsolve::Fate::Kept(red) => assert_eq!(to, Some(red)),
             _ => assert_eq!(to, None),
         }
     }
     for (slot, fate) in (0_u32..).zip(row_fates) {
-        let to = fwd
-            .row(problem::constraint::Id::new(slot))
-            .expect("in range");
+        let to = fwd.row(coord::OrigRow::new(slot)).expect("in range");
         match *fate {
             postsolve::RowFate::Kept { constraint, .. } => assert_eq!(to, Some(constraint)),
             _ => assert_eq!(to, None),
@@ -401,10 +404,10 @@ fn distinct_point(width: usize) -> Vec<i64> {
 }
 
 /// Whether `orig` holds the sum of a merged run rather than its own value.
-fn holds_a_run(post: &postsolve::Postsolve, orig: problem::column::Id) -> bool {
+fn holds_a_run(post: &postsolve::Postsolve, orig: coord::OrigCol) -> bool {
     post.records()
         .iter()
-        .any(|rec| matches!(rec, record::Record::ColumnsMerged { into, .. } if *into == orig))
+        .any(|rec| matches!(rec, record::Record::ColumnsMerged { into, .. } if *into == orig.id()))
 }
 
 /// Checks that uncrushing carries each reduced coordinate to the column `fwd` maps onto it.
@@ -416,10 +419,11 @@ fn assert_matches_uncrush(fwd: &postsolve::ForwardMap, post: &postsolve::Postsol
     let lowered = post.crush_rational(&lifted).expect("crush");
     assert_eq!(lowered, exact, "crush inverts uncrush");
     for (slot, value) in lifted.iter().enumerate() {
-        let orig = problem::column::Id::new(u32::try_from(slot).expect("slot"));
+        let orig = coord::OrigCol::new(u32::try_from(slot).expect("slot"));
         let Some(red) = fwd.col(orig).expect("in range") else {
             continue;
         };
+        assert_eq!(post.is_merged_rep(orig), holds_a_run(post, orig));
         if holds_a_run(post, orig) {
             assert_eq!(post.unmerged_original_column(red), None);
             continue;
@@ -427,7 +431,7 @@ fn assert_matches_uncrush(fwd: &postsolve::ForwardMap, post: &postsolve::Postsol
         assert_eq!(post.unmerged_original_column(red), Some(orig));
         assert_eq!(Some(value), exact.get(red.slot()));
         if let Some(integral) = &integral {
-            let integral = integral.value(orig).map(number::Rational::from);
+            let integral = integral.value(orig.id()).map(number::Rational::from);
             assert_eq!(integral.as_ref(), Some(value));
         }
     }
@@ -481,8 +485,9 @@ proptest! {
             .collect();
         let middle = post2.uncrush_rational(&exact).expect("second uncrush");
         let lifted = post1.uncrush_rational(&middle).expect("first uncrush");
-        for orig in cols_of(&prob) {
+        for orig in cols_of(&prob).into_iter().map(coord::OrigCol::from) {
             let mid = fwd1.col(orig).expect("in range");
+            let mid = mid.map(|mid| coord::OrigCol::from(mid.id()));
             let end = both.col(orig).expect("in range");
             prop_assert_eq!(end, mid.and_then(|mid| fwd2.col(mid).expect("in range")));
             if let (Some(mid), Some(end)) = (mid, end)
@@ -493,8 +498,9 @@ proptest! {
                 prop_assert!(lifted.get(orig.slot()).is_some());
             }
         }
-        for orig in rows_of(&prob) {
+        for orig in rows_of(&prob).into_iter().map(coord::OrigRow::from) {
             let mid = fwd1.row(orig).expect("in range");
+            let mid = mid.map(|mid| coord::OrigRow::from(mid.id()));
             let end = both.row(orig).expect("in range");
             prop_assert_eq!(end, mid.and_then(|mid| fwd2.row(mid).expect("in range")));
         }
@@ -573,7 +579,7 @@ fn generated_pipelines_reach_every_fate() {
         }
         let mapped = rows_of(&prob)
             .into_iter()
-            .filter(|&r| fwd.row(r).expect("in range").is_some())
+            .filter(|&r| fwd.row(r.into()).expect("in range").is_some())
             .count();
         if mapped < fwd.reduced_rows() {
             seen.insert("row synthesized");

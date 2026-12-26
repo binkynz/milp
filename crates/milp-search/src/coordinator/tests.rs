@@ -331,7 +331,7 @@ fn restore_carried_pseudocosts_flushes_pending_alongside_cached_table() {
         held_limits: Vec::new(),
         root_primals: None,
     });
-    let rev_before = coord.tables.pseudocosts.rev;
+    let rev_before = coord.tables.pseudocosts.rev();
 
     // 1. Cached table holds col 0 observation and active cooldown = 4; pending holds col 1
     // observation and cooldown_steps = 1 (consuming 1 step down to 3 remaining).
@@ -362,8 +362,8 @@ fn restore_carried_pseudocosts_flushes_pending_alongside_cached_table() {
         &mip,
     );
 
-    assert!(coord.tables.pseudocosts.rev > rev_before);
-    let table = &coord.tables.pseudocosts.table;
+    assert!(coord.tables.pseudocosts.rev() > rev_before);
+    let table = coord.tables.pseudocosts.shared();
     assert!(table.entry(problem::column::Id::new(0)).is_some());
     assert!(table.entry(problem::column::Id::new(1)).is_some());
     let mut stepped = table.as_ref().clone();
@@ -374,12 +374,12 @@ fn restore_carried_pseudocosts_flushes_pending_alongside_cached_table() {
     assert!(!stepped.in_cooldown());
 
     // 2. Cached table has no cooldown; pending holds a ZeroGain SB round alongside it.
-    let rev_before_sb = coord.tables.pseudocosts.rev;
+    let rev_before_sb = coord.tables.pseudocosts.rev();
     let mut pending_sb = branch::pseudocost::PendingPseudocostUpdates::default();
     pending_sb.sb_rounds.push(branch::SbRoundOutcome::ZeroGain);
     super::restore_carried_pseudocosts(&mut coord, Some(Arc::new(cached)), Some(&pending_sb), &mip);
-    assert!(coord.tables.pseudocosts.rev > rev_before_sb);
-    assert!(coord.tables.pseudocosts.table.in_cooldown());
+    assert!(coord.tables.pseudocosts.rev() > rev_before_sb);
+    assert!(coord.tables.pseudocosts.shared().in_cooldown());
 }
 
 #[test]
@@ -496,9 +496,9 @@ fn static_lex_ablation_stops_pair_rows_and_restores_orbital_fixing() {
             &mip_policy,
             &mut clk,
         );
-        assert_eq!(coord.tables.cuts.table.is_empty(), !pairs_on);
+        assert_eq!(coord.tables.cuts.shared().is_empty(), !pairs_on);
         assert_eq!(
-            coord.tables.clauses.table.live_multi_count() == 0,
+            coord.tables.clauses.shared().live_multi_count() == 0,
             !pairs_on
         );
 
@@ -506,7 +506,7 @@ fn static_lex_ablation_stops_pair_rows_and_restores_orbital_fixing() {
         let mut boxes = vec![(0_i64, 1_i64); 4];
         boxes.extend([(0, 10); 4]);
         let path = [propagate::BranchDecision {
-            column: 0,
+            column: problem::column::Id::new(0),
             branched_val: 0,
             sibling_explored: true,
         }];
@@ -559,7 +559,7 @@ fn symmetry_breaking_cuts_are_never_carried_across_levels() {
         root_primals: None,
     });
     super::root_helpers::emit_static_lex_cuts_into_coord(&mut coord, &ctx, &mip_policy, &mut clk);
-    let lex_cuts = Arc::unwrap_or_clone(coord.tables.cuts.table);
+    let lex_cuts = Arc::unwrap_or_clone(coord.tables.cuts.into_shared());
     // Validity alone would let them pass: they claim to hold at every level.
     assert!(!lex_cuts.is_empty());
     assert!(

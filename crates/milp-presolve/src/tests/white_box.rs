@@ -725,11 +725,11 @@ fn transitive_shifted_box_merges_flatten_run_split_white_box() {
     let emitted = presolve::emit::emit_reduced(&ws, &prob, None, &mut clk).unwrap();
     assert_eq!(emitted.postsolve.runs().len(), 1);
     let run = emitted.postsolve.runs().first().unwrap();
-    assert_eq!(run.orig_rep, x2);
+    assert_eq!(run.orig_rep, x2.into());
     assert_eq!((run.orig_rep_lower, run.orig_rep_upper), (0, 5));
     assert_eq!(
         run.members,
-        vec![(x0, 0, 5), (x1, -4, 0)],
+        vec![(x0.into(), 0, 5), (x1.into(), -4, 0)],
         "transitive RunSplit must flatten both x0 and x1 with exact lower/upper hints"
     );
 }

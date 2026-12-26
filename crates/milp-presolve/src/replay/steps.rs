@@ -22,9 +22,7 @@ pub(super) fn parse_admitted_column_slot(
 pub(super) fn resolve_row_ref(ws: &working::Working, r: record::RowRef) -> Option<usize> {
     match r {
         record::RowRef::Original(id) => ws.form.orig_row_map.get(id.slot()).and_then(|o| *o),
-        record::RowRef::Synthetic(syn_id) => {
-            ws.form.synthetic_row_map.get(syn_id as usize).copied()
-        }
+        record::RowRef::Synthetic(syn_id) => ws.form.synthetic_row_map.get(syn_id).copied(),
     }
 }
 
@@ -119,7 +117,7 @@ pub(super) fn replay_coefficient_tightened_step(
 
 pub(super) fn replay_synthetic_row_changed_step(
     ws: &mut working::Working,
-    synthetic_row: u32,
+    synthetic_row: record::SyntheticRow,
     change: record::SyntheticRowChange,
     cliques: Option<&clique::coeff::IndexedCliques>,
     idx: usize,
@@ -167,17 +165,12 @@ pub(super) fn replay_row_folded_step(
 pub(super) fn replay_synthetic_substituted_step(
     ws: &mut working::Working,
     column: problem::column::Id,
-    synthetic_row: u32,
+    synthetic_row: record::SyntheticRow,
     kind: record::SyntheticSubstitutionKind,
     idx: usize,
     clock: &mut clock::DetClock,
 ) -> Result<(), replay::ReplayError> {
-    let Some(r_idx) = ws
-        .form
-        .synthetic_row_map
-        .get(synthetic_row as usize)
-        .copied()
-    else {
+    let Some(r_idx) = ws.form.synthetic_row_map.get(synthetic_row).copied() else {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
     match kind {

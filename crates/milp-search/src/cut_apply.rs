@@ -226,7 +226,7 @@ pub(crate) fn append_and_bind(
                 .entry(stamped.row_ref)
                 .is_some_and(|entry| entry.generation() == stamped.generation);
             if live {
-                lp.set_dynamic_cut_ref(row_id, stamped.row_ref);
+                lp.set_dynamic_cut_ref(row_id, stamped);
                 cut_pool.mark_active(stamped.row_ref);
             }
         }

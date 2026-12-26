@@ -36,13 +36,14 @@ pub(super) fn tighten_row_by_groups(
         && let Some(hi) = row.upper
         && clique_least > hi
     {
-        let c = record::Contradiction::Row {
-            row: ws
-                .row_ref(r_idx)
-                .unwrap_or(record::RowRef::Synthetic(u32::MAX)),
-            least: clique_least,
-            most: if open_most == 0 { clique_most } else { 0 },
-        };
+        let c =
+            record::Contradiction::Row {
+                row: ws.row_ref(r_idx).unwrap_or(record::RowRef::Synthetic(
+                    record::SyntheticRow::new(u32::MAX),
+                )),
+                least: clique_least,
+                most: if open_most == 0 { clique_most } else { 0 },
+            };
         ws.record_contradiction(c.clone());
         return Err(c);
     }
@@ -50,13 +51,14 @@ pub(super) fn tighten_row_by_groups(
         && let Some(lo) = row.lower
         && clique_most < lo
     {
-        let c = record::Contradiction::Row {
-            row: ws
-                .row_ref(r_idx)
-                .unwrap_or(record::RowRef::Synthetic(u32::MAX)),
-            least: if open_least == 0 { clique_least } else { 0 },
-            most: clique_most,
-        };
+        let c =
+            record::Contradiction::Row {
+                row: ws.row_ref(r_idx).unwrap_or(record::RowRef::Synthetic(
+                    record::SyntheticRow::new(u32::MAX),
+                )),
+                least: if open_least == 0 { clique_least } else { 0 },
+                most: clique_most,
+            };
         ws.record_contradiction(c.clone());
         return Err(c);
     }

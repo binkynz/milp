@@ -1114,7 +1114,7 @@ fn vipr_dag_cut_eviction_independence_and_parallel_stitching_pass_checker() {
         cert::basis::ProofNodeKind::Unsplit { constraint, .. } => constraint
             .terms
             .as_deref()
-            .and_then(|ts| ts.iter().find(|&&(col, _)| col == cx1.slot()))
+            .and_then(|ts| ts.iter().find(|&&(col, _)| col == cx1))
             .map(|(_, c)| c.clone())
             .unwrap(),
         other => panic!("expected Unsplit node from CGLP cut, got {other:?}"),

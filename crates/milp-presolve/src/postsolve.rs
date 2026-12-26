@@ -17,7 +17,7 @@ mod crush;
 mod forward;
 
 use milp_core::problem;
-use milp_core::space;
+use milp_core::space::{self, coord};
 
 pub use basis::{LpBasis, ProblemBasis};
 pub use forward::ForwardMap;
@@ -29,7 +29,7 @@ use super::{record, working};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fate {
     /// Column survived presolve under this reduced column identifier.
-    Kept(problem::column::Id),
+    Kept(coord::PresolvedCol),
     /// Column was fixed at an exact value under [`record::Fixing`].
     Fixed {
         /// Exact value assigned.
@@ -40,14 +40,14 @@ pub enum Fate {
     /// Column was absorbed into a merged parallel run represented by surviving reduced `into`.
     Merged {
         /// Reduced representative column identifier.
-        into: problem::column::Id,
+        into: coord::PresolvedCol,
         /// Absorbed column's upper bound at merge time.
         upper: i64,
     },
     /// Column was absorbed into an eliminated parallel run whose representative was later eliminated.
     MergedEliminated {
         /// Original representative column slot whose aggregate sum contains this column.
-        rep: problem::column::Id,
+        rep: coord::OrigCol,
         /// Absorbed column's upper bound at merge time.
         upper: i64,
     },
@@ -62,7 +62,7 @@ pub enum RowFate {
     /// Constraint survived under reduced identifier `constraint` with shifted `constant`.
     Kept {
         /// Reduced constraint identifier.
-        constraint: problem::constraint::Id,
+        constraint: coord::PresolvedRow,
         /// Sum of fixed column constants folded out of sides.
         constant: i128,
     },
@@ -71,7 +71,7 @@ pub enum RowFate {
     /// Constraint was absorbed into surviving parallel constraint `into`.
     Joined {
         /// Reduced surviving constraint identifier.
-        into: problem::constraint::Id,
+        into: coord::PresolvedRow,
     },
 }
 
@@ -79,15 +79,15 @@ pub enum RowFate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunSplit {
     /// Reduced representative column slot holding aggregate sum.
-    pub reduced_rep: problem::column::Id,
+    pub reduced_rep: coord::PresolvedCol,
     /// Original representative column slot receiving the remainder.
-    pub orig_rep: problem::column::Id,
+    pub orig_rep: coord::OrigCol,
     /// Representative column's own pre-merge lower bound.
     pub orig_rep_lower: i64,
     /// Representative column's own pre-merge upper bound.
     pub orig_rep_upper: i64,
     /// Flattened absorbed original `(col, lower_hint, upper_hint)` members sharing the run.
-    pub members: Vec<(problem::column::Id, i64, i64)>,
+    pub members: Vec<(coord::OrigCol, i64, i64)>,
 }
 
 /// Postsolve reconstruction error.
@@ -144,7 +144,7 @@ pub struct PostsolveMap {
     /// Fate per original constraint (`0..orig_constraints`).
     pub row_fates: Vec<RowFate>,
     /// Original column index per reduced column (`0..reduced_cols`).
-    pub reduced_to_orig: Vec<problem::column::Id>,
+    pub reduced_to_orig: Vec<coord::OrigCol>,
     /// Substitution formulas evaluated in reverse (LIFO) order during uncrush.
     pub substitutions: Vec<working::Formula>,
     /// Chronological transforms (substitutions and merges) inverted strictly LIFO during uncrush.
@@ -168,6 +168,7 @@ struct Shape {
 pub struct Postsolve {
     map: Option<PostsolveMap>,
     records: Vec<record::Record>,
+    merged_reps: Vec<bool>,
     reduced: Option<Shape>,
 }
 
@@ -178,6 +179,7 @@ impl Postsolve {
         Self {
             map: None,
             records: Vec::new(),
+            merged_reps: Vec::new(),
             reduced: None,
         }
     }
@@ -185,9 +187,11 @@ impl Postsolve {
     /// Constructs a [`Postsolve`] from a compiled [`PostsolveMap`] and reduction records.
     #[must_use]
     pub fn from_map(map: PostsolveMap, records: Vec<record::Record>) -> Self {
+        let merged_reps = merged_reps(&map, &records);
         Self {
             map: Some(map),
             records,
+            merged_reps,
             reduced: None,
         }
     }
@@ -243,25 +247,39 @@ impl Postsolve {
     #[must_use]
     pub fn unmerged_original_column(
         &self,
-        reduced_col: problem::column::Id,
-    ) -> Option<problem::column::Id> {
+        reduced_col: coord::PresolvedCol,
+    ) -> Option<coord::OrigCol> {
         let Some(map) = &self.map else {
-            return Some(reduced_col);
+            return Some(coord::OrigCol::from(reduced_col.id()));
         };
         let orig_col = *map.reduced_to_orig.get(reduced_col.slot())?;
         let fate = map.col_fates.get(orig_col.slot())?;
-        if !matches!(fate, Fate::Kept(rc) if *rc == reduced_col) {
-            return None;
-        }
-        if map.runs.iter().any(|r| r.reduced_rep == reduced_col)
-            || map.transforms.iter().any(|step| {
-                matches!(step, working::Transform::Merge(m) if m.rep as usize == orig_col.slot())
-            })
-        {
-            return None;
-        }
+        let kept = matches!(fate, Fate::Kept(rc) if *rc == reduced_col);
 
-        Some(orig_col)
+        (kept && !self.is_merged_rep(orig_col)).then_some(orig_col)
+    }
+
+    /// Returns the reduced column that stands for `orig` alone, the inverse of
+    /// [`Self::unmerged_original_column`].
+    #[must_use]
+    pub fn unmerged_reduced_column(&self, orig: coord::OrigCol) -> Option<coord::PresolvedCol> {
+        let Some(map) = &self.map else {
+            return Some(coord::PresolvedCol::from(orig.id()));
+        };
+        let &Fate::Kept(reduced) = map.col_fates.get(orig.slot())? else {
+            return None;
+        };
+
+        (self.unmerged_original_column(reduced) == Some(orig)).then_some(reduced)
+    }
+
+    /// Returns `true` when `orig` represents a merged run.
+    ///
+    /// Presolve stores the sum of a run under its representative, so the [`Fate`] of such a
+    /// column, its fixed value or its reduced image, describes that sum and not the column.
+    #[must_use]
+    pub fn is_merged_rep(&self, orig: coord::OrigCol) -> bool {
+        self.merged_reps.get(orig.slot()).copied().unwrap_or(false)
     }
 
     /// Objective constant shifts `c_orig^T x_orig = c_red^T x_red + obj_offset`.
@@ -372,23 +390,114 @@ impl Postsolve {
     }
 }
 
+/// Flags every original column that represents a merged run.
+fn merged_reps(map: &PostsolveMap, records: &[record::Record]) -> Vec<bool> {
+    let recorded = records.iter().filter_map(|rec| match rec {
+        record::Record::ColumnsMerged { into, .. } => Some(into.slot()),
+        _ => None,
+    });
+    let split = map.runs.iter().map(|run| run.orig_rep.slot());
+    let replayed = map.transforms.iter().filter_map(|step| match step {
+        working::Transform::Merge(merge) => usize::try_from(merge.rep).ok(),
+        working::Transform::Substitute(_) => None,
+    });
+
+    let mut merged = vec![false; map.orig_cols];
+    for rep in recorded.chain(split).chain(replayed) {
+        if let Some(flag) = merged.get_mut(rep) {
+            *flag = true;
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
-    use milp_core::{problem, space};
+    use milp_core::problem;
+    use milp_core::space::{self, coord};
 
-    use crate::working;
+    use crate::{record, working};
+
+    fn kept(slot: u32) -> super::Fate {
+        super::Fate::Kept(coord::PresolvedCol::new(slot))
+    }
+
+    /// Three columns onto two, where nothing yet says that column 0 stands for a run.
+    fn three_onto_two() -> super::PostsolveMap {
+        super::PostsolveMap {
+            orig_cols: 3,
+            reduced_cols: 2,
+            col_fates: vec![
+                kept(0),
+                kept(1),
+                super::Fate::Merged {
+                    into: coord::PresolvedCol::new(0),
+                    upper: 1,
+                },
+            ],
+            row_fates: Vec::new(),
+            reduced_to_orig: vec![coord::OrigCol::new(0), coord::OrigCol::new(1)],
+            substitutions: Vec::new(),
+            transforms: Vec::new(),
+            obj_offsets: Vec::new(),
+            runs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn every_trace_of_a_merge_marks_its_representative() {
+        let (rep, plain) = (coord::OrigCol::new(0), coord::OrigCol::new(1));
+        let recorded = super::Postsolve::from_map(
+            three_onto_two(),
+            vec![record::Record::ColumnsMerged {
+                into: rep.id(),
+                absorbed: problem::column::Id::new(2),
+            }],
+        );
+        let mut map = three_onto_two();
+        map.runs.push(super::RunSplit {
+            reduced_rep: coord::PresolvedCol::new(0),
+            orig_rep: rep,
+            orig_rep_lower: 0,
+            orig_rep_upper: 1,
+            members: vec![(coord::OrigCol::new(2), 0, 1)],
+        });
+        let split = super::Postsolve::from_map(map, Vec::new());
+        let mut map = three_onto_two();
+        map.transforms
+            .push(working::Transform::Merge(working::ParallelMerge {
+                absorbed: 2,
+                rep: rep.get(),
+                absorbed_lower: 0,
+                absorbed_upper: 1,
+                rep_lower: 0,
+            }));
+        let replayed = super::Postsolve::from_map(map, Vec::new());
+
+        for ps in [recorded, split, replayed] {
+            assert!(ps.is_merged_rep(rep));
+            assert!(!ps.is_merged_rep(plain));
+            assert!(!ps.is_merged_rep(coord::OrigCol::new(9)));
+            let original = |slot| ps.unmerged_original_column(coord::PresolvedCol::new(slot));
+            assert_eq!((original(0), original(1)), (None, Some(plain)));
+            let reduced = |orig| ps.unmerged_reduced_column(orig);
+            assert_eq!(reduced(rep), None);
+            assert_eq!(reduced(plain), Some(coord::PresolvedCol::new(1)));
+        }
+        assert!(!super::Postsolve::identity().is_merged_rep(rep));
+    }
 
     #[test]
     fn crush_returns_substitution_failed_on_i64_merge_overflow() {
-        let c0 = problem::column::Id::new(0);
-        let c1 = problem::column::Id::new(1);
+        let c0 = coord::OrigCol::new(0);
+        let c1 = coord::OrigCol::new(1);
         let map = super::PostsolveMap {
             orig_cols: 2,
             reduced_cols: 1,
             col_fates: vec![
-                super::Fate::Kept(problem::column::Id::new(0)),
+                kept(0),
                 super::Fate::Merged {
-                    into: problem::column::Id::new(0),
+                    into: coord::PresolvedCol::new(0),
                     upper: i64::MAX,
                 },
             ],
@@ -396,8 +505,8 @@ mod tests {
             reduced_to_orig: vec![c0],
             substitutions: Vec::new(),
             transforms: vec![working::Transform::Merge(working::ParallelMerge {
-                absorbed: c1.slot() as u32,
-                rep: c0.slot() as u32,
+                absorbed: c1.get(),
+                rep: c0.get(),
                 absorbed_lower: 0,
                 absorbed_upper: i64::MAX,
                 rep_lower: 0,
@@ -415,7 +524,7 @@ mod tests {
 
     #[test]
     fn uncrush_methods_reject_non_positive_formula_denom() {
-        let c0 = problem::column::Id::new(0);
+        let c0 = coord::OrigCol::new(0);
         for bad_denom in [0_i64, -1_i64] {
             let formula = working::Formula {
                 column: 1,
@@ -426,7 +535,7 @@ mod tests {
             let map = super::PostsolveMap {
                 orig_cols: 2,
                 reduced_cols: 1,
-                col_fates: vec![super::Fate::Kept(c0), super::Fate::Substituted(0)],
+                col_fates: vec![kept(0), super::Fate::Substituted(0)],
                 row_fates: Vec::new(),
                 reduced_to_orig: vec![c0],
                 substitutions: vec![formula.clone()],
@@ -454,17 +563,16 @@ mod tests {
 
     #[test]
     fn try_uncrush_merge_uses_checked_sub_on_overflow() {
-        let c0 = problem::column::Id::new(0);
-        let c1 = problem::column::Id::new(1);
-        let c2 = problem::column::Id::new(2);
+        let c0 = coord::OrigCol::new(0);
+        let c1 = coord::OrigCol::new(1);
         let map = super::PostsolveMap {
             orig_cols: 3,
             reduced_cols: 1,
             col_fates: vec![
-                super::Fate::Kept(c0),
+                kept(0),
                 super::Fate::Substituted(0),
                 super::Fate::Merged {
-                    into: c1,
+                    into: coord::PresolvedCol::new(1),
                     upper: 10,
                 },
             ],
@@ -494,16 +602,15 @@ mod tests {
             post.try_uncrush(&space::Point::new(vec![0])),
             Err(super::PostsolveError::SubstitutionFailed { column: c1.slot() })
         );
-        let _ = c2;
     }
 
     #[test]
     fn crush_rank_maps_objective_ids_and_checks_overflow() {
-        let c0 = problem::column::Id::new(0);
+        let c0 = coord::OrigCol::new(0);
         let map = super::PostsolveMap {
             orig_cols: 1,
             reduced_cols: 1,
-            col_fates: vec![super::Fate::Kept(c0)],
+            col_fates: vec![kept(0)],
             row_fates: Vec::new(),
             reduced_to_orig: vec![c0],
             substitutions: Vec::new(),
@@ -540,7 +647,7 @@ mod tests {
 
     #[test]
     fn try_uncrush_reports_width_mismatch_and_non_integral_substitution() {
-        let c0 = problem::column::Id::new(0);
+        let c0 = coord::OrigCol::new(0);
         let formula = working::Formula {
             column: 1,
             denom: 2,
@@ -550,7 +657,7 @@ mod tests {
         let map = super::PostsolveMap {
             orig_cols: 2,
             reduced_cols: 1,
-            col_fates: vec![super::Fate::Kept(c0), super::Fate::Substituted(0)],
+            col_fates: vec![kept(0), super::Fate::Substituted(0)],
             row_fates: Vec::new(),
             reduced_to_orig: vec![c0],
             substitutions: vec![formula.clone()],

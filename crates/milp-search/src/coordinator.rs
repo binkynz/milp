@@ -122,12 +122,15 @@ impl ResumableBlockState {
             Self::RootStage(_) | Self::ReadyForTree(_) => {}
             Self::TreeSearch(tree) => {
                 clone_state.carried_basis = tree.root.basis;
-                clone_state.carried_cuts = Arc::unwrap_or_clone(tree.coord.tables.cuts.table);
-                clone_state.carried_clauses = Arc::unwrap_or_clone(tree.coord.tables.clauses.table);
+                clone_state.carried_cuts =
+                    Arc::unwrap_or_clone(tree.coord.tables.cuts.into_shared());
+                clone_state.carried_clauses =
+                    Arc::unwrap_or_clone(tree.coord.tables.clauses.into_shared());
                 clone_state.carried_fixings = tree
                     .coord
                     .fixings
                     .table
+                    .shared()
                     .active_slice(tree.ctx_arc.objective.active_level, None);
                 clone_state.carried_pseudocosts = Some(tree.coord.tables.pending_pseudocosts);
                 if tree.coord.primal_dual.incumbent.is_some() {
@@ -135,7 +138,7 @@ impl ResumableBlockState {
                 }
                 *cached_reduced = Some(CachedReducedState {
                     ctx: tree.ctx_arc,
-                    pseudocost_table: Some(tree.coord.tables.pseudocosts.table),
+                    pseudocost_table: Some(tree.coord.tables.pseudocosts.into_shared()),
                     orig_fixings: tree.coord.fixings.orig_fixings,
                 });
             }
@@ -612,25 +615,26 @@ fn restore_carried_pseudocosts(
     carried_pending: Option<&pseudocost::PendingPseudocostUpdates>,
     mip_policy: &policy::MipPolicy,
 ) {
-    let mut ps_rev_changed = false;
-    if let Some(ps_table) = carried_table {
-        coord.tables.pseudocosts.table = ps_table;
-        ps_rev_changed = true;
-    }
-    if let Some(pending) = carried_pending
-        && (!pending.observations.is_empty()
-            || !pending.sb_rounds.is_empty()
-            || pending.cooldown_steps > 0)
-    {
-        let mut flushed = pending.clone();
-        flushed.flush_into(
-            Arc::make_mut(&mut coord.tables.pseudocosts.table),
-            mip_policy.branch.scoring,
-            mip_policy.branch.sb_backoff,
-        );
-        ps_rev_changed = true;
-    }
-    if ps_rev_changed {
-        coord.tables.pseudocosts.rev = coord.tables.pseudocosts.rev.saturating_add(1);
+    let mut flushed = carried_pending
+        .filter(|pending| {
+            !pending.observations.is_empty()
+                || !pending.sb_rounds.is_empty()
+                || pending.cooldown_steps > 0
+        })
+        .cloned();
+    let pseudocosts = &mut coord.tables.pseudocosts;
+    match (carried_table, &mut flushed) {
+        (None, None) => {}
+        (Some(carried), None) => pseudocosts.replace(carried),
+        (carried, Some(pending)) => pseudocosts.mutate(None, |table| {
+            if let Some(carried) = carried {
+                *table = Arc::unwrap_or_clone(carried);
+            }
+            pending.flush_into(
+                table,
+                mip_policy.branch.scoring,
+                mip_policy.branch.sb_backoff,
+            );
+        }),
     }
 }

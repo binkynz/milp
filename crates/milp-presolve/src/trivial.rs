@@ -286,7 +286,9 @@ fn solve_tiny_integer_component(
                     .map(record::RowRef::Original)
             })
             .or_else(|| comp.rows.first().and_then(|&r| ws.row_ref(r)))
-            .unwrap_or(record::RowRef::Synthetic(u32::MAX));
+            .unwrap_or(record::RowRef::Synthetic(record::SyntheticRow::new(
+                u32::MAX,
+            )));
         let c = record::Contradiction::Row {
             row: witness,
             least: 0,

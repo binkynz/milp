@@ -102,14 +102,14 @@ impl Fixture {
 
     /// Commits `batch` as a barrier does and checks that the shared store was written in place.
     fn commit(&mut self, batch: Vec<learn::LearnedClauseRecord>) {
-        assert_eq!(Arc::strong_count(&self.coord.tables.clauses.table), 1);
-        let before = Arc::as_ptr(&self.coord.tables.clauses.table);
+        assert_eq!(Arc::strong_count(self.coord.tables.clauses.shared()), 1);
+        let before = Arc::as_ptr(self.coord.tables.clauses.shared());
         let mut clk =
             clock::DetClock::new(clock::WorkerId::MAIN, self.mip.execution.family_weights());
         self.coord
             .tables
             .commit_clauses(batch, self.ctx.objective.active_level, None, &mut clk);
-        assert_eq!(Arc::as_ptr(&self.coord.tables.clauses.table), before);
+        assert_eq!(Arc::as_ptr(self.coord.tables.clauses.shared()), before);
     }
 
     /// Synchronizes `workers` for one epoch; returns whether the view carried the whole table.
@@ -146,7 +146,7 @@ impl Fixture {
             .expect("view");
         let pinned = view.tables.clauses.table.is_some();
         assert_eq!(
-            Arc::strong_count(&self.coord.tables.clauses.table),
+            Arc::strong_count(self.coord.tables.clauses.shared()),
             1 + usize::from(pinned)
         );
         for &w in workers {
@@ -163,14 +163,14 @@ impl Fixture {
     /// Asserts that worker `w` holds the exact state a copy of the shared store would give it.
     fn assert_equals_full_copy(&self, w: u16) {
         let slot = util::lock_unpoisoned(self.slot(w));
-        assert_eq!(slot.cursors.clauses_rev, self.coord.tables.clauses.rev);
+        assert_eq!(slot.cursors.clauses_rev, self.coord.tables.clauses.rev());
         assert_eq!(
             slot.cursors.clauses_epoch,
             self.coord.tables.clause_log.store_epoch()
         );
         assert_eq!(
             format!("{:?}", slot.local_clauses),
-            format!("{:?}", *self.coord.tables.clauses.table)
+            format!("{:?}", **self.coord.tables.clauses.shared())
         );
     }
 }
@@ -192,7 +192,7 @@ fn replayed_batches_equal_a_full_copy_without_pinning_the_table() {
         }
     }
     assert_eq!(fx.coord.tables.clause_log.store_epoch(), 0);
-    assert!(fx.coord.tables.clauses.table.live_multi_count() > 40);
+    assert!(fx.coord.tables.clauses.shared().live_multi_count() > 40);
 }
 
 /// A worker that learned clauses of its own keeps them and still gains every shared clause.
@@ -218,7 +218,7 @@ fn replay_keeps_the_clauses_a_worker_learned_itself() {
     let live = slot.local_clauses.live_multi_count();
     assert_eq!(
         live,
-        own.len() + fx.coord.tables.clauses.table.live_multi_count()
+        own.len() + fx.coord.tables.clauses.shared().live_multi_count()
     );
     // Offering them all again adds nothing: each one is already stored.
     for known in [&own, &batch] {
@@ -241,7 +241,7 @@ fn eviction_and_replacement_force_one_full_snapshot() {
     fx.sync(&[0, 1]);
     let (mut step, mut peak) = (0, 0);
     while fx.coord.tables.clause_log.store_epoch() == 0 {
-        peak = fx.coord.tables.clauses.table.live_multi_count();
+        peak = fx.coord.tables.clauses.shared().live_multi_count();
         let batch = fx.batch(step, 10);
         fx.commit(batch);
         let evicting = fx.coord.tables.clause_log.store_epoch() != 0;
@@ -307,14 +307,10 @@ fn uncovered_gaps_fall_back_to_a_full_snapshot() {
         let unlogged = fx.batch(5, 2);
         let mut clk =
             clock::DetClock::new(clock::WorkerId::MAIN, fx.mip.execution.family_weights());
-        learn::ConflictAnalyzer::apply_epoch_clauses(
-            Arc::make_mut(&mut fx.coord.tables.clauses.table),
-            &unlogged,
-            fx.ctx.objective.active_level,
-            None,
-            &mut clk,
-        );
-        fx.coord.tables.clauses.rev += 1;
+        let level = fx.ctx.objective.active_level;
+        fx.coord.tables.clauses.mutate(None, |store| {
+            learn::ConflictAnalyzer::apply_epoch_clauses(store, &unlogged, level, None, &mut clk);
+        });
         if commit_after {
             let batch = fx.batch(1, 3);
             fx.commit(batch);
@@ -336,7 +332,7 @@ fn missing_table_is_an_invariant_error() {
         fx.sync(&[0]);
     }
     let log = &fx.coord.tables.clause_log;
-    let rev = fx.coord.tables.clauses.rev;
+    let rev = fx.coord.tables.clauses.rev();
     let stale = snapshot::WorkerSyncCursors {
         clauses_rev: 1,
         ..snapshot::WorkerSyncCursors::default()

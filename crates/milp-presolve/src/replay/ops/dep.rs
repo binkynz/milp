@@ -60,7 +60,7 @@ pub(super) fn extract_dependency(
     for (idx, rec) in prefix.iter().enumerate().rev() {
         let syn_id = if matches!(rec, record::Record::BinaryEquivalent { .. }) {
             rem_syn = rem_syn.saturating_sub(1);
-            Some(rem_syn)
+            Some(record::SyntheticRow::new(rem_syn))
         } else {
             None
         };
@@ -86,14 +86,22 @@ pub(super) fn extract_dependency(
     chosen
 }
 
-fn row_ref_touches(r: &record::RowRef, cons: &BTreeSet<usize>, syn_rows: &BTreeSet<u32>) -> bool {
+fn row_ref_touches(
+    r: &record::RowRef,
+    cons: &BTreeSet<usize>,
+    syn_rows: &BTreeSet<record::SyntheticRow>,
+) -> bool {
     match r {
         record::RowRef::Original(id) => cons.contains(&id.slot()),
         record::RowRef::Synthetic(syn) => syn_rows.contains(syn),
     }
 }
 
-fn insert_row_ref(r: &record::RowRef, cons: &mut BTreeSet<usize>, syn_rows: &mut BTreeSet<u32>) {
+fn insert_row_ref(
+    r: &record::RowRef,
+    cons: &mut BTreeSet<usize>,
+    syn_rows: &mut BTreeSet<record::SyntheticRow>,
+) {
     match r {
         record::RowRef::Original(id) => {
             cons.insert(id.slot());
@@ -106,10 +114,10 @@ fn insert_row_ref(r: &record::RowRef, cons: &mut BTreeSet<usize>, syn_rows: &mut
 
 fn record_touches(
     rec: &record::Record,
-    syn_id: Option<u32>,
+    syn_id: Option<record::SyntheticRow>,
     cols: &BTreeSet<usize>,
     cons: &BTreeSet<usize>,
-    syn_rows: &BTreeSet<u32>,
+    syn_rows: &BTreeSet<record::SyntheticRow>,
 ) -> bool {
     match rec {
         record::Record::ColumnFixed {
@@ -165,7 +173,7 @@ fn expand_record_dependencies(
     rec: &record::Record,
     cols: &mut BTreeSet<usize>,
     cons: &mut BTreeSet<usize>,
-    syn_rows: &mut BTreeSet<u32>,
+    syn_rows: &mut BTreeSet<record::SyntheticRow>,
 ) {
     match rec {
         record::Record::ColumnFixed {

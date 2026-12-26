@@ -8,14 +8,14 @@ use milp_core::clock;
 use milp_core::problem;
 use milp_cuts::pool;
 use milp_heur::{self as heur, scheduler};
-use milp_model::kernel::{estimate, metrics};
+use milp_model::kernel::{cut, estimate, metrics};
 use milp_model::policy;
 
 use super::records;
 use crate::branch::{self, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
-use crate::{self as search, node_tasks};
+use crate::{self as search, node_tasks, root_tasks};
 
 /// Summary returned by [`commit_barrier_epoch`].
 pub(crate) struct CommitSummary {
@@ -34,6 +34,42 @@ pub(crate) struct CommitTargets<'a> {
     #[cfg(feature = "vipr")]
     pub(crate) vipr_rec: Option<&'a mut cert::ViprRecorder>,
     pub(crate) observer: &'a mut dyn search::SearchObserver,
+}
+
+/// Adds the epoch's separated cuts to the shared pool, reporting whether the pool took any.
+fn merge_separated_cuts(
+    pool: &mut pool::CutPool,
+    batch: Vec<cut::Cut>,
+    ctx: &state::LevelContext,
+    mip_policy: &policy::MipPolicy,
+) -> bool {
+    let mut touched = false;
+    let mut created = false;
+    for c in batch {
+        if !root_tasks::accept_nonbin_cut(&ctx.problems.problem, &c, &mip_policy.search.par_root) {
+            continue;
+        }
+        if let Some(inserted) = pool.insert_tracked(c) {
+            touched = true;
+            created |= matches!(inserted, pool::Inserted::New(_));
+        }
+    }
+    // A barrier that only re-submits pooled cuts adds nothing for them to compete with.
+    if created {
+        let max_age = mip_policy
+            .cuts
+            .tail_off
+            .stagnation_rounds
+            .get()
+            .saturating_mul(4);
+        let _purged = pool.age_and_purge(max_age, |_| true);
+        let excess = pool
+            .len()
+            .saturating_sub(mip_policy.cuts.pool_capacity.as_usize());
+        let _trimmed = pool.purge_oldest(excess);
+    }
+
+    touched
 }
 
 /// Commits all worker deltas from a completed barrier epoch strictly in canonical `WorkerId` order,
@@ -172,14 +208,10 @@ pub(crate) fn commit_barrier_epoch(
         if !res.epoch_delta.learned_clauses.is_empty() {
             learned_clauses_batch.extend(res.epoch_delta.learned_clauses);
         }
-        if !res.epoch_delta.global_fixings.is_empty()
-            && coord
-                .fixings
-                .table
-                .merge_fixings(&res.epoch_delta.global_fixings)
-                > 0
-        {
-            coord.fixings.rev = coord.fixings.rev.saturating_add(1);
+        if !res.epoch_delta.global_fixings.is_empty() {
+            let _moved = coord.fixings.table.mutate_if(None, |table| {
+                table.merge_fixings(&res.epoch_delta.global_fixings) > 0
+            });
         }
         let mut ps_delta = res.epoch_delta.pseudocosts;
         if !ps_delta.observations.is_empty()
@@ -244,19 +276,20 @@ pub(crate) fn commit_barrier_epoch(
         || !coord.tables.pending_pseudocosts.sb_rounds.is_empty()
         || coord.tables.pending_pseudocosts.cooldown_steps > 0
     {
-        coord.tables.pending_pseudocosts.flush_into(
-            Arc::make_mut(&mut coord.tables.pseudocosts.table),
-            mip_policy.branch.scoring,
-            mip_policy.branch.sb_backoff,
-        );
+        // A fresh update always leaves something pending, so this branch sees every one of them.
+        let writer = single_worker_id.map(|w| (w, coord.tables.pseudocosts.rev()));
+        let pending = &mut coord.tables.pending_pseudocosts;
+        let _moved = coord.tables.pseudocosts.mutate_if(writer, |table| {
+            pending.flush_into(
+                table,
+                mip_policy.branch.scoring,
+                mip_policy.branch.sb_backoff,
+            );
+            ps_updated
+        });
     } else {
         coord.tables.pending_pseudocosts.conflict_bumps.clear();
         coord.tables.pending_pseudocosts.inference_bumps.clear();
-    }
-    if ps_updated {
-        let prev_rev = coord.tables.pseudocosts.rev;
-        coord.tables.pseudocosts.rev = coord.tables.pseudocosts.rev.saturating_add(1);
-        coord.tables.pseudocosts.last_writer = single_worker_id.map(|w| (w, prev_rev));
     }
 
     targets.global_clock.merge_deltas(clk_deltas);
@@ -288,43 +321,11 @@ pub(crate) fn commit_barrier_epoch(
     );
 
     if !separated_cuts_batch.is_empty() {
-        let pool_mut = Arc::make_mut(&mut coord.tables.cuts.table);
-        let mut touched = false;
-        let mut created = false;
-        for c in separated_cuts_batch {
-            if !crate::root_tasks::accept_nonbin_cut(
-                &ctx.problems.problem,
-                &c,
-                &mip_policy.search.par_root,
-            ) {
-                continue;
-            }
-            if let Some(inserted) = pool_mut.insert_tracked(c) {
-                touched = true;
-                created |= matches!(inserted, pool::Inserted::New(_));
-            }
-        }
-        // A barrier that only re-submits pooled cuts adds nothing for them to compete with.
-        if created {
-            let max_age = mip_policy
-                .cuts
-                .tail_off
-                .stagnation_rounds
-                .get()
-                .saturating_mul(4);
-            let _purged = pool_mut.age_and_purge(max_age, |_| true);
-            let excess = pool_mut
-                .len()
-                .saturating_sub(mip_policy.cuts.pool_capacity.as_usize());
-            let _trimmed = pool_mut.purge_oldest(excess);
-        }
-        if touched {
-            coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
-            // Do not elide CutPool broadcasts via last_writer: single-worker local_pool
-            // diverges with node-local and dormant cuts, so StampedPoolRef identities must
-            // always be synchronized from the coordinator pool.
-            coord.tables.cuts.last_writer = None;
-        }
+        // Never attributed to a sole writer: a worker's local pool diverges with node-local and
+        // dormant cuts, so stamped identities must always come from the coordinator pool.
+        let _moved = coord.tables.cuts.mutate_if(None, |pool| {
+            merge_separated_cuts(pool, separated_cuts_batch, ctx, mip_policy)
+        });
     }
 
     let strict_eq_cutoff = ctx.objective.position == milp_core::problem::objective::Position::Last
@@ -454,7 +455,7 @@ mod tests {
         let mut coord = coordinator(mip);
         commit_results(&mut coord, ctx, mip, results);
 
-        coord.tables.cuts.table.len()
+        coord.tables.cuts.shared().len()
     }
 
     fn coordinator(mip: &policy::MipPolicy) -> commit::CoordinatorState {
@@ -529,7 +530,7 @@ mod tests {
             commit_results(coord, &ctx, &mip, vec![result]);
         };
         let age_of = |coord: &commit::CoordinatorState, upper| {
-            let entries = &coord.tables.cuts.table;
+            let entries = coord.tables.cuts.shared();
             entries
                 .iter()
                 .find(|e| e.cut().upper() == upper)
@@ -541,7 +542,7 @@ mod tests {
         for _ in 0..50 {
             submit(&mut coord, &[1]);
         }
-        assert_eq!(coord.tables.cuts.table.len(), 2);
+        assert_eq!(coord.tables.cuts.shared().len(), 2);
         assert_eq!(age_of(&coord, 2), start, "a duplicate leaves other ages");
         assert_eq!(age_of(&coord, 1), Some(0), "a duplicate resets its own age");
 

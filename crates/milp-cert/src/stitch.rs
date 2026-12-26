@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use milp_core::problem::column;
 use milp_core::space::node as space_node;
 use milp_core::{clock, domain};
 use milp_model::kernel::cut;
@@ -138,11 +139,11 @@ impl FragmentActiveBounds {
     }
 
     /// Tightens column `col` on `side` with fragment step `step` at integer `value` if stronger.
-    pub fn tighten(&mut self, col: usize, side: domain::Side, step: FragStepRef, value: i64) {
+    pub fn tighten(&mut self, col: column::Id, side: domain::Side, step: FragStepRef, value: i64) {
         let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(value));
         match side {
             domain::Side::Lower => {
-                if let Some(slot) = self.lower.get_mut(col) {
+                if let Some(slot) = self.lower.get_mut(col.slot()) {
                     let tighter = slot.as_ref().is_none_or(|(_, cur)| rat > *cur);
                     if tighter {
                         *slot = Some((step, rat));
@@ -150,7 +151,7 @@ impl FragmentActiveBounds {
                 }
             }
             domain::Side::Upper => {
-                if let Some(slot) = self.upper.get_mut(col) {
+                if let Some(slot) = self.upper.get_mut(col.slot()) {
                     let tighter = slot.as_ref().is_none_or(|(_, cur)| rat < *cur);
                     if tighter {
                         *slot = Some((step, rat));
@@ -166,16 +167,16 @@ impl basis::BoundTable<FragStepRef> for FragmentActiveBounds {
         self.lower.len().min(self.upper.len())
     }
 
-    fn lower_bound(&self, col_slot: usize) -> Option<(FragStepRef, &num_rational::BigRational)> {
+    fn lower_bound(&self, col: column::Id) -> Option<(FragStepRef, &num_rational::BigRational)> {
         self.lower
-            .get(col_slot)
+            .get(col.slot())
             .and_then(|o| o.as_ref())
             .map(|(r, v)| (*r, v))
     }
 
-    fn upper_bound(&self, col_slot: usize) -> Option<(FragStepRef, &num_rational::BigRational)> {
+    fn upper_bound(&self, col: column::Id) -> Option<(FragStepRef, &num_rational::BigRational)> {
         self.upper
-            .get(col_slot)
+            .get(col.slot())
             .and_then(|o| o.as_ref())
             .map(|(r, v)| (*r, v))
     }
@@ -398,7 +399,7 @@ impl FragmentBuilder {
     pub fn open_branch(
         &mut self,
         parent: space_node::NodeId,
-        col_slot: usize,
+        col: column::Id,
         floor: i64,
         left_child: space_node::NodeId,
         right_child: space_node::NodeId,
@@ -436,7 +437,7 @@ impl FragmentBuilder {
                     basis::ViprSense::AtMost,
                     num_rational::BigRational::from_integer(num_bigint::BigInt::from(floor)),
                     Some(vec![(
-                        col_slot,
+                        col,
                         num_rational::BigRational::from_integer(num_bigint::BigInt::from(1)),
                     )]),
                 ),
@@ -445,7 +446,7 @@ impl FragmentBuilder {
             dag::StepScope::Node(left_child),
         )?;
         let mut left_bounds = parent_bounds.clone();
-        left_bounds.tighten(col_slot, domain::Side::Upper, left_asm, floor);
+        left_bounds.tighten(col, domain::Side::Upper, left_asm, floor);
 
         let right_asm = self.push_raw(
             FragStepKind::Assumption {
@@ -453,7 +454,7 @@ impl FragmentBuilder {
                     basis::ViprSense::AtLeast,
                     num_rational::BigRational::from_integer(num_bigint::BigInt::from(ceil_val)),
                     Some(vec![(
-                        col_slot,
+                        col,
                         num_rational::BigRational::from_integer(num_bigint::BigInt::from(1)),
                     )]),
                 ),
@@ -462,7 +463,7 @@ impl FragmentBuilder {
             dag::StepScope::Node(right_child),
         )?;
         let mut right_bounds = parent_bounds;
-        right_bounds.tighten(col_slot, domain::Side::Lower, right_asm, ceil_val);
+        right_bounds.tighten(col, domain::Side::Lower, right_asm, ceil_val);
 
         if let Some(p_rec) = self.tree_nodes.get_mut(&parent) {
             p_rec.children = Some([

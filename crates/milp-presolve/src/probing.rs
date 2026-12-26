@@ -1667,7 +1667,13 @@ mod tests {
             vec![(x, t, record::Relation::Equal)],
             "expected one BinaryEquivalent targeting Open column x (< t): {equivs:?}"
         );
-        let syn_r_idx = ws.form.synthetic_row_map.first().copied().expect("syn row");
+        let syn_r_idx = ws
+            .form
+            .synthetic_row_map
+            .values()
+            .first()
+            .copied()
+            .expect("syn row");
         let syn_row = ws.form.rows.get(syn_r_idx).expect("row");
         assert_eq!(
             syn_row.terms,
@@ -1825,7 +1831,13 @@ mod tests {
                 vec![(x, p, record::Relation::Complement)],
                 "open_first={open_first}: target must always be Open column x and deduplicated"
             );
-            let syn_r_idx = ws.form.synthetic_row_map.first().copied().expect("syn row");
+            let syn_r_idx = ws
+                .form
+                .synthetic_row_map
+                .values()
+                .first()
+                .copied()
+                .expect("syn row");
             let syn_row = ws.form.rows.get(syn_r_idx).expect("row");
             let expected_terms = if x_slot < p_slot {
                 vec![(x_slot, 1), (p_slot, 1)]

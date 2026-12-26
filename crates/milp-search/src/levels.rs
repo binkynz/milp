@@ -3,7 +3,8 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, exec, problem};
+use milp_core::space::coord;
+use milp_core::{clock, exec, index, problem};
 use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::metrics;
@@ -22,9 +23,13 @@ mod project;
 mod reassemble;
 mod transition;
 
+/// Column of the whole problem that each column of a block stands for.
+type BlockColumns = index::Vec<coord::BlockCol, coord::OrigCol>;
+
 /// Decomposed or full-problem block tracked across all objective levels.
 pub(super) struct ActiveBlock {
-    orig_col_map: Option<Vec<problem::column::Id>>,
+    /// Column of the whole problem per block column, or `None` when the block is the whole problem.
+    orig_col_map: Option<BlockColumns>,
     working: holds::LexWorkingClone,
     warm_starts: Vec<Vec<number::Rational>>,
     local_exact_holds: Vec<(problem::objective::LevelId, number::Rational)>,
@@ -198,7 +203,7 @@ pub(crate) fn solve_all_levels_with_ablation(
             let first_col = b
                 .orig_col_map
                 .as_ref()
-                .and_then(|m| m.first().map(|c| c.slot()))
+                .and_then(|m| m.values().first().map(|c| c.slot()))
                 .unwrap_or(0);
             (p.constraints().len(), p.columns().len(), first_col)
         });

@@ -109,29 +109,27 @@ impl records::SharedTables {
         sole_author: Option<clock::WorkerId>,
         clk: &mut clock::DetClock,
     ) {
-        let store = Arc::make_mut(&mut self.clauses.table);
-        let may_evict = store
-            .unit_count()
-            .max(store.live_multi_count())
-            .saturating_add(batch.len())
-            > store.max_clauses();
-        learn::ConflictAnalyzer::apply_epoch_clauses(store, &batch, active_level, None, clk);
+        let writer = sole_author.map(|worker| (worker, self.clauses.rev()));
+        let may_evict = self.clauses.mutate(writer, |store| {
+            let may_evict = store
+                .unit_count()
+                .max(store.live_multi_count())
+                .saturating_add(batch.len())
+                > store.max_clauses();
+            learn::ConflictAnalyzer::apply_epoch_clauses(store, &batch, active_level, None, clk);
 
-        let prev_rev = self.clauses.rev;
-        self.clauses.rev = prev_rev.saturating_add(1);
-        self.clauses.last_writer = sole_author.map(|worker| (worker, prev_rev));
+            may_evict
+        });
         if may_evict {
             self.clause_log.reset();
         } else {
-            self.clause_log.record(self.clauses.rev, batch);
+            self.clause_log.record(self.clauses.rev(), batch);
         }
     }
 
     /// Replaces the shared clause store, forcing every worker to take a full snapshot.
     pub(crate) fn replace_clauses(&mut self, store: conflict::ConflictStore) {
-        self.clauses.table = Arc::new(store);
-        self.clauses.rev = self.clauses.rev.saturating_add(1);
-        self.clauses.last_writer = None;
+        self.clauses.replace(Arc::new(store));
         self.clause_log.reset();
     }
 }

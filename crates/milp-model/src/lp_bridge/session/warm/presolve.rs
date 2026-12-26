@@ -7,6 +7,7 @@ use milp_simplex::{
     bound, model as simplex_model, presolve as simplex_presolve, session as simplex_session, solve,
 };
 
+use crate::lp_bridge::session::state::InvalidateReason;
 use crate::lp_bridge::{direct, fault, session};
 use crate::policy;
 
@@ -326,11 +327,7 @@ impl session::LpSession {
         let (statuses_fp, weights_fp) = uncrushed.footprint();
         let add = u64::from(statuses_fp).saturating_add(u64::from(weights_fp));
         self.diag.unrecorded_captures = self.diag.unrecorded_captures.saturating_add(add);
-        self.basis.basis_epoch.advance();
-        self.basis.loaded_basis = None;
-        self.diag.reduced_costs = None;
-        self.diag.farkas_ray = None;
-        self.diag.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
+        self.invalidate_solve_state(InvalidateReason::BasisReplaced);
         self.diag.presolve_baseline_scale = red_baseline_scale;
 
         Ok(true)

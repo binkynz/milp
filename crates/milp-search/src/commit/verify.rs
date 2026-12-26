@@ -173,10 +173,11 @@ pub(crate) fn apply_incumbent_reduced_cost_fixings(
         .map(|(col, side, val)| reduced_costs::GlobalFixing::new(col, side, val, cutoff_val))
         .collect();
 
-    let merged = coord.fixings.table.merge_fixings(&incoming);
-    if merged > 0 {
-        coord.fixings.rev = coord.fixings.rev.saturating_add(1);
-    }
+    let mut merged = 0;
+    let _moved = coord.fixings.table.mutate_if(None, |table| {
+        merged = table.merge_fixings(&incoming);
+        merged > 0
+    });
 
     merged
 }

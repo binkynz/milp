@@ -288,7 +288,7 @@ impl Node {
             assert!(row.range.contains(i128::from(at)));
             self.local.push(row);
         }
-        self.lp.deactivate_dynamic_cuts(&dropped).unwrap();
+        let _ = self.lp.deactivate_dynamic_cuts(&dropped).unwrap();
     }
 
     // Moves up to two sides nearer the witness.

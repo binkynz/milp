@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use milp_core::{clock, invariant, problem, space};
+use milp_core::{clock, index, invariant, problem, space};
 use milp_model::kernel;
 
 use super::super::{math, record};
@@ -279,7 +279,7 @@ impl super::Working {
                 cardinalities: super::Tracked::new(cardinalities),
                 objectives: super::Tracked::new(objectives),
                 orig_row_map,
-                synthetic_row_map: Vec::new(),
+                synthetic_row_map: index::Vec::new(),
                 row_to_synthetic: BTreeMap::new(),
                 live_nnz,
                 sides_revision: 0,

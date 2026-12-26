@@ -372,7 +372,7 @@ fn clairvoyant_stall_restart_decision(
     let has_mappable = active_fixings.iter().any(|fix| {
         ctx.problems
             .postsolve
-            .unmerged_original_column(fix.column)
+            .unmerged_original_column(fix.column.into())
             .is_some()
     });
     let combined_vel = monitor.dual_velocity_ema + monitor.primal_velocity_ema;
@@ -381,7 +381,7 @@ fn clairvoyant_stall_restart_decision(
     let observed_stall = monitor.peak_velocity_ema > 1e-12
         && combined_vel <= stall_ratio * monitor.peak_velocity_ema;
     let stalled_without_progress = monitor.peak_velocity_ema <= 1e-12
-        && (has_mappable || coord.tables.clauses.table.unit_count() > 0);
+        && (has_mappable || coord.tables.clauses.shared().unit_count() > 0);
     if !(observed_stall || stalled_without_progress) {
         return RestartDecision::None;
     }
@@ -399,13 +399,13 @@ fn clairvoyant_stall_restart_decision(
 
 fn has_learned_restart_state(coord: &commit::CoordinatorState) -> bool {
     if coord.primal_dual.incumbent.is_none() {
-        coord.tables.clauses.table.unit_count() > 0
-            || coord.tables.clauses.table.live_multi_count() >= 16
+        coord.tables.clauses.shared().unit_count() > 0
+            || coord.tables.clauses.shared().live_multi_count() >= 16
     } else {
-        coord.tables.clauses.table.unit_count() > 0
-            || coord.tables.clauses.table.live_multi_count() >= 8
-            || !coord.tables.cuts.table.is_empty()
-            || coord.tables.pseudocosts.rev >= 64
+        coord.tables.clauses.shared().unit_count() > 0
+            || coord.tables.clauses.shared().live_multi_count() >= 8
+            || !coord.tables.cuts.shared().is_empty()
+            || coord.tables.pseudocosts.rev() >= 64
     }
 }
 

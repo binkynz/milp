@@ -1291,7 +1291,7 @@ mod tests {
         ];
 
         let syn_witness = record::Contradiction::Row {
-            row: record::RowRef::Synthetic(0),
+            row: record::RowRef::Synthetic(record::SyntheticRow::new(0)),
             least: 1,
             most: 1,
         };
@@ -1302,7 +1302,10 @@ mod tests {
         assert_eq!(rep.minimal_dependency, vec![1]);
 
         // Fake synthetic row id and feasible original row id must both be rejected.
-        for bad_ref in [record::RowRef::Synthetic(99), record::RowRef::Original(r0)] {
+        for bad_ref in [
+            record::RowRef::Synthetic(record::SyntheticRow::new(99)),
+            record::RowRef::Original(r0),
+        ] {
             let fake = record::Contradiction::Row {
                 row: bad_ref,
                 least: 1,

@@ -377,7 +377,7 @@ fn write_constraint(
             push_u64(out, u64::try_from(terms.len()).unwrap_or(u64::MAX));
             for (column, value) in terms {
                 out.push(' ');
-                push_u64(out, u64::try_from(*column).unwrap_or(u64::MAX));
+                push_u64(out, u64::from(column.get()));
                 out.push(' ');
                 push_big_rational(out, value)?;
             }

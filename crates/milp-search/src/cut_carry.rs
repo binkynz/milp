@@ -1,11 +1,14 @@
 //! Exact remapping of root-valid cuts between a level's reduced space and the working space.
 
-use milp_core::{clock, problem};
+use milp_core::problem::column;
+use milp_core::space::coord;
+use milp_core::{clock, index};
 use milp_cuts::pool;
 use milp_model::kernel::{cert_policy, cut, cut_proof};
 use milp_presolve::{postsolve, record};
 
-use crate::{coordinator, holds, merged_runs};
+use crate::column_map::{ColumnMap, Image};
+use crate::{coordinator, holds};
 
 /// Whether `rec` keeps every feasible point: each feasible original point still has a reduced
 /// image with the same surviving column values, except that a merged column holds its run's sum.
@@ -46,76 +49,74 @@ pub(crate) const fn keeps_every_feasible_point(rec: &record::Record) -> bool {
     }
 }
 
-/// Where a column goes when a cut moves between spaces.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Target {
-    Column(problem::column::Id),
-    Value(i64),
-}
-
-/// Exact image per source column, `None` where a column has none.
-pub(crate) type Images = Vec<Option<Target>>;
-
-/// [`merged_runs::representatives`], charged to `clk`.
-pub(crate) fn merged_columns(
+/// Charges a read of the merged-run flag of each of `width` original columns, together with the
+/// runs and records of `ps` that the flags come from.
+pub(crate) fn charge_merged_flags(
     ps: &postsolve::Postsolve,
     width: usize,
     clk: &mut clock::DetClock,
-) -> Vec<bool> {
+) {
     clk.record_scan(
         width
             .saturating_add(ps.runs().len())
             .saturating_add(ps.records().len()),
     );
-    merged_runs::representatives(ps, width)
 }
 
-/// Original image of every reduced column.
-pub(crate) fn lifted_images(ps: &postsolve::Postsolve, clk: &mut clock::DetClock) -> Images {
-    let (Some(fates), Some(reduced)) = (ps.column_fates(), ps.reduced_width()) else {
-        return Images::new();
+/// Original image of every reduced column, empty for an identity.
+pub(crate) fn lifted_images(
+    ps: &postsolve::Postsolve,
+    clk: &mut clock::DetClock,
+) -> ColumnMap<coord::PresolvedCol, coord::OrigCol> {
+    let Some(reduced) = ps.reduced_width() else {
+        return ColumnMap::identity(0);
     };
-    let merged = merged_columns(ps, fates.len(), clk);
-    clk.record_scan(fates.len().saturating_add(reduced));
-    let mut images = vec![None; reduced];
-    for ((orig, fate), &is_merged) in (0_u32..).zip(fates).zip(&merged) {
-        if let postsolve::Fate::Kept(red) = *fate
-            && !is_merged
-            && let Some(image) = images.get_mut(red.slot())
-        {
-            *image = Some(Target::Column(problem::column::Id::new(orig)));
-        }
-    }
-    images
+    let fates = ps.column_fates().map_or(0, <[_]>::len);
+    charge_merged_flags(ps, fates, clk);
+    clk.record_scan(fates.saturating_add(reduced));
+    (0_u32..)
+        .take(reduced)
+        .map(|slot| {
+            ps.unmerged_original_column(coord::PresolvedCol::new(slot))
+                .map(Image::Column)
+        })
+        .collect()
 }
 
-/// Reduced image of every original column. A merged column's recorded value is the sum over its
-/// run, so it has none.
-pub(crate) fn lowered_images(ps: &postsolve::Postsolve, clk: &mut clock::DetClock) -> Images {
+/// Reduced image of every original column, empty for an identity. A merged column's recorded value
+/// is the sum over its run, so it has none.
+pub(crate) fn lowered_images(
+    ps: &postsolve::Postsolve,
+    clk: &mut clock::DetClock,
+) -> ColumnMap<coord::OrigCol, coord::PresolvedCol> {
     let Some(fates) = ps.column_fates() else {
-        return Images::new();
+        return ColumnMap::identity(0);
     };
-    let merged = merged_columns(ps, fates.len(), clk);
+    charge_merged_flags(ps, fates.len(), clk);
     clk.record_scan(fates.len());
-    fates
-        .iter()
-        .zip(&merged)
-        .map(|(fate, &is_merged)| match *fate {
-            postsolve::Fate::Kept(red) if !is_merged => Some(Target::Column(red)),
-            postsolve::Fate::Fixed { value, .. } if !is_merged => Some(Target::Value(value)),
+    (0_u32..)
+        .zip(fates)
+        .map(|(orig, fate)| match *fate {
+            _ if ps.is_merged_rep(coord::OrigCol::new(orig)) => None,
+            postsolve::Fate::Kept(red) => Some(Image::Column(red)),
+            postsolve::Fate::Fixed { value, .. } => Some(Image::Value(value)),
             _ => None,
         })
         .collect()
 }
 
 /// Renames `c` through `images`, or returns `None` when a column has no exact image.
-fn moved(c: &cut::Cut, images: &[Option<Target>]) -> Option<cut::Cut> {
+fn moved<Src, Dst>(c: &cut::Cut, images: &ColumnMap<Src, Dst>) -> Option<cut::Cut>
+where
+    Src: index::Key + From<column::Id>,
+    Dst: index::Key + Into<column::Id>,
+{
     let mut upper = i128::from(c.upper());
     let mut terms = Vec::with_capacity(c.support());
     for &(col, a) in c.terms() {
-        match images.get(col.slot()).copied().flatten()? {
-            Target::Column(to) => terms.push((to, a)),
-            Target::Value(v) => upper = upper.checked_sub(i128::from(a) * i128::from(v))?,
+        match images.get(col.into())? {
+            Image::Column(to) => terms.push((to.into(), a)),
+            Image::Value(v) => upper = upper.checked_sub(i128::from(a) * i128::from(v))?,
         }
     }
     cut::Cut::new(
@@ -127,12 +128,16 @@ fn moved(c: &cut::Cut, images: &[Option<Target>]) -> Option<cut::Cut> {
 }
 
 /// Moves mappable cuts into a fresh pool, parked dormant, until it holds `capacity` of them.
-pub(crate) fn remap<'a>(
+pub(crate) fn remap<'a, Src, Dst>(
     src: impl Iterator<Item = &'a cut::Cut>,
-    images: &[Option<Target>],
+    images: &ColumnMap<Src, Dst>,
     capacity: usize,
     clk: &mut clock::DetClock,
-) -> pool::CutPool {
+) -> pool::CutPool
+where
+    Src: index::Key + From<column::Id>,
+    Dst: index::Key + Into<column::Id>,
+{
     let mut out = pool::CutPool::with_capacity(capacity);
     let mut nnz = 0_usize;
     for source in src {
@@ -273,7 +278,7 @@ pub(crate) mod tests {
     use proptest::prelude::*;
 
     use milp_core::problem::{column, constraint, objective};
-    use milp_core::space::validity;
+    use milp_core::space::{coord, validity};
     use milp_core::{check, clock, domain, problem, space};
     use milp_cuts::pool;
     use milp_exact::number;
@@ -283,6 +288,7 @@ pub(crate) mod tests {
     use milp_presolve::{postsolve, record};
     use milp_testkit::{diverse, oracle, prng};
 
+    use crate::column_map::Image;
     use crate::holds;
 
     const BOX_LIMIT: usize = 4_096;
@@ -427,25 +433,26 @@ pub(crate) mod tests {
         }
     }
 
-    /// The one-pass tables must agree with the per-column query they replace.
+    /// Both tables must be inverse to each other, except that a fixed column lowers to its value.
     fn assert_images_match_the_map(ps: &postsolve::Postsolve) {
-        let column = |c: usize| column::Id::new(u32::try_from(c).expect("small"));
-        for (red, image) in super::lifted_images(ps, &mut test_clock())
-            .into_iter()
-            .enumerate()
-        {
-            let expected = ps.unmerged_original_column(column(red));
-            assert_eq!(image, expected.map(super::Target::Column));
-        }
-        let fates = ps.column_fates().expect("fates");
-        for (orig, image) in super::lowered_images(ps, &mut test_clock())
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(super::Target::Column(red)) = image {
-                assert_eq!(ps.unmerged_original_column(red), Some(column(orig)));
-            } else if let Some(postsolve::Fate::Kept(red)) = fates.get(orig) {
-                assert_eq!(ps.unmerged_original_column(*red), None);
+        let lifted = super::lifted_images(ps, &mut test_clock());
+        let lowered = super::lowered_images(ps, &mut test_clock());
+        assert_eq!(Some(lifted.width()), ps.reduced_width());
+        assert_eq!(Some(lowered.width()), ps.original_width());
+        for (slot, fate) in (0_u32..).zip(ps.column_fates().expect("fates")) {
+            let orig = coord::OrigCol::new(slot);
+            let merged = ps.records().iter().any(
+                |r| matches!(r, record::Record::ColumnsMerged { into, .. } if *into == orig.id()),
+            );
+            let expected = match *fate {
+                _ if merged => None,
+                postsolve::Fate::Kept(red) => Some(Image::Column(red)),
+                postsolve::Fate::Fixed { value, .. } => Some(Image::Value(value)),
+                _ => None,
+            };
+            assert_eq!(lowered.get(orig), expected);
+            if let postsolve::Fate::Kept(red) = *fate {
+                assert_eq!(lifted.get(red), (!merged).then_some(Image::Column(orig)));
             }
         }
     }
@@ -723,10 +730,10 @@ pub(crate) mod tests {
                     reduced_cols: 1,
                     col_fates: vec![
                         postsolve::Fate::Fixed { value: 0, fixing },
-                        postsolve::Fate::Kept(x),
+                        postsolve::Fate::Kept(coord::PresolvedCol::new(0)),
                     ],
                     row_fates: Vec::new(),
-                    reduced_to_orig: vec![y],
+                    reduced_to_orig: vec![y.into()],
                     substitutions: Vec::new(),
                     transforms: Vec::new(),
                     obj_offsets: Vec::new(),
@@ -768,10 +775,10 @@ pub(crate) mod tests {
                     value: 1,
                     fixing: record::Fixing::Activity,
                 },
-                postsolve::Fate::Kept(column::Id::new(0)),
+                postsolve::Fate::Kept(coord::PresolvedCol::new(0)),
             ],
             row_fates: Vec::new(),
-            reduced_to_orig: vec![column::Id::new(1)],
+            reduced_to_orig: vec![coord::OrigCol::new(1)],
             substitutions: Vec::new(),
             transforms: Vec::new(),
             obj_offsets: Vec::new(),
@@ -864,9 +871,9 @@ pub(crate) mod tests {
                 postsolve::PostsolveMap {
                     orig_cols: 1,
                     reduced_cols: 1,
-                    col_fates: vec![postsolve::Fate::Kept(column::Id::new(0))],
+                    col_fates: vec![postsolve::Fate::Kept(coord::PresolvedCol::new(0))],
                     row_fates: Vec::new(),
-                    reduced_to_orig: vec![column::Id::new(0)],
+                    reduced_to_orig: vec![coord::OrigCol::new(0)],
                     substitutions: Vec::new(),
                     transforms: Vec::new(),
                     obj_offsets: Vec::new(),

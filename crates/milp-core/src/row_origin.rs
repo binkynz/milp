@@ -6,25 +6,11 @@
 
 use std::fmt;
 
-/// Dense, monotonically assigned reference to a global or level-scoped cut-pool record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PoolRef(u32);
+use crate::index;
 
-impl PoolRef {
-    /// Creates a pool reference from a sequence index.
-    pub const fn new(sequence: u32) -> PoolRef {
-        PoolRef(sequence)
-    }
-
-    /// Returns the raw `u32` sequence index.
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// Returns the index as `usize` for slice lookup.
-    pub fn slot(self) -> usize {
-        usize::try_from(self.0).unwrap_or(usize::MAX)
-    }
+index::define_slot_id! {
+    /// Dense, monotonically assigned reference to a global or level-scoped cut-pool record.
+    pub struct PoolRef;
 }
 
 impl fmt::Display for PoolRef {
@@ -33,25 +19,9 @@ impl fmt::Display for PoolRef {
     }
 }
 
-/// Dense, monotonically assigned reference to a node-local cut record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LocalRef(u32);
-
-impl LocalRef {
-    /// Creates a local cut reference from a sequence index.
-    pub const fn new(sequence: u32) -> LocalRef {
-        LocalRef(sequence)
-    }
-
-    /// Returns the raw `u32` sequence index.
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// Returns the index as `usize` for slice lookup.
-    pub fn slot(self) -> usize {
-        usize::try_from(self.0).unwrap_or(usize::MAX)
-    }
+index::define_slot_id! {
+    /// Dense, monotonically assigned reference to a node-local cut record.
+    pub struct LocalRef;
 }
 
 impl fmt::Display for LocalRef {
@@ -60,25 +30,9 @@ impl fmt::Display for LocalRef {
     }
 }
 
-/// Dense, monotonically assigned reference to a learned conflict row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ConflictRef(u32);
-
-impl ConflictRef {
-    /// Creates a conflict reference from a sequence index.
-    pub const fn new(sequence: u32) -> ConflictRef {
-        ConflictRef(sequence)
-    }
-
-    /// Returns the raw `u32` sequence index.
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// Returns the index as `usize` for slice lookup.
-    pub fn slot(self) -> usize {
-        usize::try_from(self.0).unwrap_or(usize::MAX)
-    }
+index::define_slot_id! {
+    /// Dense, monotonically assigned reference to a learned conflict row.
+    pub struct ConflictRef;
 }
 
 impl fmt::Display for ConflictRef {
