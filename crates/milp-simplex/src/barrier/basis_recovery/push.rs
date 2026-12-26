@@ -4,7 +4,8 @@
 //! row; the first nonbasic whose own reduced cost would turn wrong-signed takes its place. A
 //! superbasic has none to give and blocks at once, so it enters wherever it can. A primal push
 //! then moves each superbasic left to a bound along its tableau column, or into the basis for the
-//! first basic that meets a bound. Each push settles one variable for good, so both passes are
+//! first basic that meets a bound. Where only pivots too small to take stop it either way, it goes
+//! on past them to one that will do. Each push settles one variable for good, so both passes are
 //! finite.
 //!
 //! # References
@@ -26,6 +27,14 @@ const SITE: &&str = &"basis_recovery::push";
 
 // Share of a feasibility tolerance the ratio tests give away for a larger pivot.
 const SLACK: f64 = 0.1;
+
+// Feasibility tolerances a basic may be left outside its bounds by so that a superbasic does not
+// stay between its own. Left there, the vertex would have it at a bound, however far off, and with
+// it every basic its column meets.
+const LOOSE: f64 = 3e6;
+
+// The least pivot worth that much, over the largest entry of its column.
+const SOLID: f64 = 1e-3;
 
 /// Whether a pass went through or the clock or the caller stopped it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,18 +79,19 @@ struct Blocks<K> {
 }
 
 impl<K: Copy> Blocks<K> {
-    fn new(slack: f64) -> Blocks<K> {
+    fn new() -> Blocks<K> {
         Blocks {
             found: Vec::new(),
-            slack,
+            slack: 0.0,
             reach: 0.0,
             relaxed: 0.0,
         }
     }
 
-    // Starts over for a push that ends after `reach`.
-    fn start(&mut self, reach: f64) {
+    // Starts over for a push that ends after `reach`, with limits relaxed by `slack`.
+    fn start(&mut self, slack: f64, reach: f64) {
         self.found.clear();
+        self.slack = slack;
         self.reach = reach;
         self.relaxed = reach;
     }
@@ -124,7 +134,7 @@ pub(super) fn dual(
     }
     queue.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.slot().cmp(&b.1.slot())));
 
-    let mut blocks = Blocks::new(SLACK * limits.tolerance.dual);
+    let mut blocks = Blocks::new();
     for (_, var) in queue {
         if limits.spent(frame) {
             return Ok(Flow::Stopped);
@@ -153,7 +163,7 @@ fn push_dual(
 
         frame.workspace.btran_unit(&mut frame.inverse, position)?;
         frame.workspace.price_indexed(frame.scaling, &frame.state)?;
-        blocks.start(reduced.abs());
+        blocks.start(SLACK * limits.tolerance.dual, reduced.abs());
         let least = frame.inverse.pivot_tolerance();
         for (other, alpha) in frame.workspace.row().entries() {
             frame.scanned += 1;
@@ -249,7 +259,7 @@ pub(super) fn primal(
     }
     queue.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.slot().cmp(&b.1.slot())));
 
-    let mut blocks = Blocks::new(SLACK * limits.tolerance.primal);
+    let mut blocks = Blocks::new();
     for (_, var) in queue {
         if limits.spent(frame) {
             return Ok(Flow::Stopped);
@@ -275,25 +285,56 @@ fn push_primal(
         .ftran_entering(&mut frame.inverse, frame.scaling, var)?;
     limits.stats.primal_pushes += 1;
 
+    let tolerance = limits.tolerance.primal;
+    let least = frame.inverse.pivot_tolerance();
+    if let Some(placed) = place(frame, limits, blocks, var, (SLACK * tolerance, least))? {
+        return Ok(placed);
+    }
+    // The rounding of such a value alone passes the tolerance: no step from it can be trusted.
+    let rounding = frame.state.primal().value(var)?.abs() * f64::EPSILON;
+    if !rounding.is_finite() || rounding > tolerance {
+        return Ok(frame::Factored::Yes);
+    }
+    let column = frame.workspace.column();
+    let largest = column
+        .entries()
+        .filter(|(_, alpha)| alpha.is_finite())
+        .fold(0.0_f64, |most, (_, alpha)| most.max(alpha.abs()));
+    frame.scanned += kernel::ops(column.count());
+    let least = least.max(SOLID * largest);
+    let placed = place(frame, limits, blocks, var, (LOOSE * tolerance, least))?;
+    Ok(placed.unwrap_or(frame::Factored::Yes))
+}
+
+// Moves the solved column's variable to its nearer bound or into the basis, or else the other way.
+// Limits are relaxed by `slack`; `None` if a pivot under `least` stops it on both.
+fn place(
+    frame: &mut frame::Frame<'_>,
+    limits: &mut Limits<'_, '_>,
+    blocks: &mut Blocks<(slot::Position, classify::Rest)>,
+    var: slot::Var,
+    (slack, least): (f64, f64),
+) -> Result<Option<frame::Factored>, session::InvariantError> {
     let value = frame.state.primal().value(var)?;
     let sides = kernel::at(&frame.pair.sides, var.slot(), SITE)?;
     let falls = value - sides.lower <= sides.upper - value;
-    // A pivot too small to take is a reason to try the other way.
     for falls in [falls, !falls] {
         let (rest, reach) = if falls {
             (classify::Rest::Lower, value - sides.lower)
         } else {
             (classify::Rest::Upper, sides.upper - value)
         };
-        blocks.start(reach);
+        blocks.start(slack, reach);
         meeting(frame, falls, blocks, limits.tolerance.primal)?;
         if let Some(block) = blocks.first() {
-            if block.pivot.abs() < frame.inverse.pivot_tolerance() {
+            if block.pivot.abs() < least {
                 continue;
             }
             let (position, leaving) = block.key;
             limits.stats.primal_exchanges += 1;
-            return frame.exchange(position, var, leaving, limits.cancel);
+            return frame
+                .exchange(position, var, leaving, limits.cancel)
+                .map(Some);
         }
         if let (true, Some(side)) = (reach.is_finite(), rest.side()) {
             frame
@@ -302,10 +343,10 @@ fn push_primal(
                 .flip_primal(var, frame.workspace.column(), side)?;
             frame.scanned += kernel::ops(frame.workspace.column().count());
             *kernel::at_mut(&mut frame.pair.rest, var.slot(), SITE)? = rest;
-            return Ok(frame::Factored::Yes);
+            return Ok(Some(frame::Factored::Yes));
         }
     }
-    Ok(frame::Factored::Yes)
+    Ok(None)
 }
 
 // Offers the basics that may meet a bound before the solved column's variable has gone its reach
@@ -348,7 +389,8 @@ mod tests {
     use milp_core::index::Key as _;
 
     use crate::barrier::basis_recovery::{self, classify, frame, push};
-    use crate::barrier::{self, fixture, problem};
+    use crate::barrier::{self, fixture, kernel, problem};
+    use crate::policy::numerical;
     use crate::state::partition;
     use crate::{policy, session, slot};
 
@@ -403,9 +445,99 @@ mod tests {
         assert_eq!((stats.dual_pushes, stats.dual_exchanges), (1, 1));
     }
 
+    // Pushes a superbasic at `value` that two basics on their bounds stop at once, one each way,
+    // with entries of 2^-31, while falling by four meets a third with an entry of one. Returns its
+    // status and the sum of the basics' excesses.
+    fn stranded(value: f64) -> (partition::Status, f64) {
+        const FLAT: i64 = 1 << 31;
+        const REST: i64 = 1 << 19;
+        const END: i64 = 1 << 18;
+        let equal = |side: i64| (Some(side), Some(side));
+        let program = fixture::program(
+            &[(Some(0), None); 4],
+            &[
+                (vec![(0, -1), (1, FLAT)], equal(-REST)),
+                (vec![(0, 1), (2, FLAT)], equal(REST)),
+                (vec![(0, -1), (3, 1)], equal(-END)),
+            ],
+            &[0; 4],
+            0,
+        );
+        let point = barrier::Point {
+            primal: vec![REST as f64, 0.0, 0.0, (REST - END) as f64],
+            dual: vec![0.0; 3],
+            reduced_costs: vec![0.0; 4],
+            trend: vec![5.0; 7],
+            residuals: barrier::Residuals {
+                primal: 0.0,
+                dual: 0.0,
+                gap: 0.0,
+                primal_objective: 0.0,
+                dual_objective: 0.0,
+            },
+        };
+        let session = session::Session::new(
+            Arc::new(program.model.clone()),
+            policy::SimplexPolicy::default(),
+        );
+        let problem = problem::Problem::read(&program.model, program.objective).unwrap();
+        let pair = classify::Pair::read(&session, &problem, &point).unwrap();
+        let owners = [1, 2, 3].map(|slot| Some(slot::Var::from_slot(slot)));
+        let mut frame = frame::Frame::new(&session, pair, &owners).unwrap();
+        assert_eq!(frame.factor(None).unwrap(), frame::Factored::Yes);
+        frame.settle().unwrap();
+        let var = slot::Var::from_slot(0);
+        assert_eq!(frame.state.primal().value(var), Ok(8.0));
+        frame.state.primal_mut().set(var, value).unwrap();
+        let mut stats = basis_recovery::RecoveryStats::default();
+        let mut clock = fixture::clock();
+        let mut limits = push::Limits {
+            cancel: None,
+            clock: &mut clock,
+            tolerance: numerical::Feasibility {
+                primal: 1e-9,
+                ..session.policy().numerical.feasibility
+            },
+            stats: &mut stats,
+        };
+
+        let done = push::primal(&mut frame, &mut limits).unwrap();
+
+        assert_eq!(done, push::Flow::Done);
+        let excess = frame
+            .state
+            .partition()
+            .basic_slice()
+            .iter()
+            .map(|&var| {
+                let value = frame.state.primal().value(var).unwrap();
+                let sides = kernel::at(&frame.pair.sides, var.slot(), push::SITE).unwrap();
+                sides.excess(value)
+            })
+            .sum();
+        (frame.state.partition().status(var).unwrap(), excess)
+    }
+
+    // Left where it is, it would be taken to a bound past the basic that stops it for good.
+    #[test]
+    fn a_superbasic_stopped_only_by_unusable_pivots_goes_on_to_a_usable_one() {
+        let (status, excess) = stranded(8.0);
+
+        assert!(matches!(status, partition::Status::Basic(_)), "{status:?}");
+        assert!(excess > 0.0 && excess < 1e-8, "{excess}");
+    }
+
+    #[test]
+    fn a_superbasic_whose_rounding_passes_the_tolerance_stays() {
+        let (status, excess) = stranded(1e8);
+
+        assert!(!matches!(status, partition::Status::Basic(_)), "{status:?}");
+        assert_eq!(excess, 0.0);
+    }
+
     fn first(offers: &[(u8, f64, f64)], slack: f64, reach: f64) -> Option<push::Block<u8>> {
-        let mut blocks = push::Blocks::new(slack);
-        blocks.start(reach);
+        let mut blocks = push::Blocks::new();
+        blocks.start(slack, reach);
         for &(key, pivot, room) in offers {
             blocks.offer(key, pivot, room);
         }
