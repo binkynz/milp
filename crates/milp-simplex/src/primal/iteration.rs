@@ -239,7 +239,12 @@ impl primal::Primal {
                 &mut self.run.ratio_scratch,
             ),
             phase::PhaseMode::PhaseII => {
-                ratio::choose_phase2(basis, env.model, state, entering_info, ratio_params)
+                let weak = if self.run.col_tabu_retried == primal::ColTabuRetry::PastWeak {
+                    ratio::WeakEntries::Pass
+                } else {
+                    ratio::WeakEntries::Block
+                };
+                ratio::choose_phase2(basis, (env.model, weak), state, entering_info, ratio_params)
             }
         }
     }
@@ -269,23 +274,26 @@ impl primal::Primal {
                 self.core.pricing.invalidate_shortlist(vars);
                 return Ok(OptimalAction::Continue);
             }
-            if self.run.col_tabu_retried == primal::ColTabuRetry::Idle {
-                self.core.pricing.clear_tabu_cols();
-                self.run.col_tabu_retried = primal::ColTabuRetry::ClearedOnce;
-                self.stall.bland_remaining = primal::BLAND_BURST_LEN;
-                self.core.pricing.invalidate_shortlist(vars);
-                return Ok(OptimalAction::Continue);
-            }
             self.core.pricing.clear_tabu_cols();
-            self.run.col_tabu_retried = primal::ColTabuRetry::Idle;
-            if basis.recovery_mut().clear_tabu_once() {
-                self.stall.bland_remaining = primal::BLAND_BURST_LEN;
-                self.core.pricing.invalidate_shortlist(vars);
-                return Ok(OptimalAction::Continue);
-            }
-            return Ok(OptimalAction::Return(dual_iter::Exit::Trouble(
-                solve::Trouble::PivotInstability,
-            )));
+            self.run.col_tabu_retried = match self.run.col_tabu_retried {
+                primal::ColTabuRetry::Idle => primal::ColTabuRetry::ClearedOnce,
+                primal::ColTabuRetry::ClearedOnce if basis.recovery_mut().clear_tabu_once() => {
+                    primal::ColTabuRetry::Idle
+                }
+                primal::ColTabuRetry::ClearedOnce => {
+                    self.stall.enter_last_resort();
+                    primal::ColTabuRetry::PastWeak
+                }
+                primal::ColTabuRetry::PastWeak => {
+                    self.run.col_tabu_retried = primal::ColTabuRetry::Idle;
+                    return Ok(OptimalAction::Return(dual_iter::Exit::Trouble(
+                        solve::Trouble::PivotInstability,
+                    )));
+                }
+            };
+            self.stall.bland_remaining = primal::BLAND_BURST_LEN;
+            self.core.pricing.invalidate_shortlist(vars);
+            return Ok(OptimalAction::Continue);
         }
 
         if self.core.phase.mode() == phase::PhaseMode::PhaseI {

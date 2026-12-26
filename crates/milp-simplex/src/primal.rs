@@ -56,6 +56,8 @@ pub(crate) struct RunEnv<'a> {
 pub(super) enum ColTabuRetry {
     Idle,
     ClearedOnce,
+    /// Nothing else is left to try: the next step goes past the entries too small to pivot on.
+    PastWeak,
 }
 
 /// Resumable sub-stage of primal basis startup population (`start_populate_scoped`).

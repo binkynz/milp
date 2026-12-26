@@ -381,7 +381,11 @@ impl Harris<'_> {
 
 pub(super) fn choose_phase2_inner(
     basis: &basis::Basis,
-    (model, recovery): (Option<&model::Model>, Option<&recovery::Recovery>),
+    (model, recovery, weak): (
+        Option<&model::Model>,
+        Option<&recovery::Recovery>,
+        super::WeakEntries,
+    ),
     state: &state::State,
     entering: super::EnteringInfo,
     params: super::RatioParams,
@@ -402,6 +406,8 @@ pub(super) fn choose_phase2_inner(
         .iter()
         .fold(0.0_f64, |max, &pos| max.max(blockers.alpha(pos).abs()));
     let is_bland = params.polish == super::PolishMode::BlandStrict;
+    let safe = policy::LU_PIVOT_ABSOLUTE.max(1e-10 * max_alpha);
+    let noise = params.pivot_tol.max(1e-12 * max_alpha);
     let harris = Harris {
         recovery,
         entering: entering.var,
@@ -413,9 +419,12 @@ pub(super) fn choose_phase2_inner(
         } else {
             params.pivot_tol
         },
-        noise: params.pivot_tol.max(1e-12 * max_alpha),
+        noise: match weak {
+            super::WeakEntries::Block => noise,
+            super::WeakEntries::Pass => noise.max(safe),
+        },
         pivot: params.pivot_tol.max(params.pivot_rel * max_alpha),
-        safe: policy::LU_PIVOT_ABSOLUTE.max(1e-10 * max_alpha),
+        safe,
     };
     let opposite = Opposite::of(model, state, entering)?;
     let Opposite { span, .. } = opposite;

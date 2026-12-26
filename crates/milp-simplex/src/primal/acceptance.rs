@@ -140,8 +140,12 @@ pub(crate) fn verify_phase2_optimum(
             basis::verify::Verified::Carried => {}
         }
 
-        if restored {
+        // Under the strict allowance a vertex has already failed its exact check, and the next one is
+        // held to the same rows: rounding left in x_B would fail it whatever its basis.
+        if restored || matches!(ctx.allowance, domain::Allowance::Strict(_)) {
             basis.refine_primals(ctx.scaling, state)?;
+        }
+        if restored {
             basis.recompute_duals_scoped(state, ctx.scaling, ctx.scope)?;
         }
         if phase.rebuild_from_primal(ctx.model, state, ctx.allowance)? {
@@ -271,4 +275,125 @@ pub(crate) fn check_unscaled(
         return Ok(unscaled::Ruling::Recheck);
     }
     Ok(ruling)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+    use milp_core::index::Key as _;
+
+    use crate::model::{builder, fixture, row};
+    use crate::primal::{acceptance, perturbation, phase, pricing};
+    use crate::state::{domain, partition};
+    use crate::{basis, counter, policy, scale, slot, solve, state};
+
+    // The largest row error of the vertex the check leaves of a dense square system.
+    fn row_error(allowance: domain::Allowance) -> f64 {
+        const ROWS: u32 = 12;
+        let mut b = builder::Builder::new();
+        let columns: Vec<_> = (0..ROWS)
+            .map(|_| {
+                b.column(fixture::bounds(-1_000_000_000, 1_000_000_000))
+                    .unwrap()
+            })
+            .collect();
+        let mut seed = 1_i64;
+        let mut lines = Vec::new();
+        for _ in 0..ROWS {
+            let line: Vec<i64> = (0..ROWS)
+                .map(|_| {
+                    seed = (seed * 48_271) % 2_147_483_647;
+                    seed % 1_999 - 999
+                })
+                .collect();
+            let terms = fixture::terms(columns.iter().copied().zip(line.iter().copied()));
+            b.row(terms, row::Range::Equal(1)).unwrap();
+            lines.push(line);
+        }
+        let first = columns.first().copied();
+        let (b, _) = b
+            .objective(fixture::terms(first.map(|column| (column, 1))))
+            .unwrap();
+        let model = b.build();
+        let scaling = scale::Scaling::new(&model);
+        let settings = policy::SimplexPolicy::default();
+        let mut st = state::State::slack(&model, &scaling);
+        let vars = st.partition().vars();
+        let mut bs = basis::Basis::new(&scaling, settings);
+        let mut pr = pricing::Pricing::new(vars, policy::PrimalPricing::Auto);
+        let mut cnt = counter::Counters::default();
+        let mut refactor = |bs: &mut basis::Basis, st: &mut state::State| {
+            let mut adapter = acceptance::PricingAdapter::new(&mut pr, vars);
+            let done = bs.refactor(st, &scaling, &mut cnt, &mut adapter, None, None);
+            assert!(done.unwrap().is_some());
+        };
+        refactor(&mut bs, &mut st);
+        for &column in &columns {
+            let var: slot::Var = column.into();
+            bs.ftran_column(&scaling, var).unwrap();
+            let entries = bs.workspace().column().entries();
+            let (position, _) = entries
+                .filter(|&(at, _)| st.partition().basic_at(at).unwrap().slot() >= columns.len())
+                .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                .unwrap();
+            st.placement()
+                .pivot(
+                    position,
+                    var,
+                    bs.workspace().column(),
+                    partition::Status::Lower,
+                )
+                .unwrap();
+            let _ = bs.primal_exchange(position, var).unwrap();
+        }
+        refactor(&mut bs, &mut st);
+        let mut ph = phase::PhaseState::new(scaling.rows());
+        ph.set_phase_ii();
+        let ctx = acceptance::VerifyContext {
+            model: &model,
+            scaling: &scaling,
+            counters: &mut cnt,
+            budget: &mut basis::work::Budget::new(solve::Pivots::new(100), basis::work::Work::NONE),
+            allowance,
+            scope: partition::scope::ColumnScope::All,
+            dual_scope: acceptance::DualCheckScope::Working,
+            cancel: None,
+        };
+        let mut clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let verdict = acceptance::verify_phase2_optimum(
+            &mut bs,
+            &mut st,
+            &mut ph,
+            &mut pr,
+            &mut perturbation::Perturbation::new(settings.perturbation),
+            (ctx, &mut clock),
+        );
+        assert_eq!(verdict, Ok(acceptance::PhaseTwoVerdict::Optimal));
+
+        let x: Vec<f64> = columns
+            .iter()
+            .map(|&column| {
+                let var: slot::Var = column.into();
+                st.primal().value(var).unwrap() * scaling.column_factor(var)
+            })
+            .collect();
+        lines
+            .iter()
+            .map(|line| {
+                let mut error = -1.0;
+                for (&a, &x) in line.iter().zip(&x) {
+                    error = f64::mul_add(a as f64, x, error);
+                }
+                error.abs()
+            })
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn a_strict_allowance_refines_the_vertex_it_is_about_to_check() {
+        let loose = row_error(domain::Allowance::Loose(1e-7));
+        let strict = row_error(domain::Allowance::Strict(1e-7));
+        assert!(strict < loose, "{strict:e} against {loose:e}");
+    }
 }

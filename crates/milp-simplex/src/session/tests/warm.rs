@@ -1387,7 +1387,7 @@ fn open_columns(
     )
 }
 
-fn stops_without_cycling(engine: &mut session::Session) {
+fn stops_without_cycling(engine: &mut session::Session, trouble: solve::Trouble) {
     let before = engine.counters().pivots;
     let stopped = engine
         .solve(solve::Request {
@@ -1396,10 +1396,9 @@ fn stops_without_cycling(engine: &mut session::Session) {
         })
         .unwrap();
     match stopped {
-        solve::Outcome::Unsolved(unsolved) => assert_eq!(
-            unsolved.cause,
-            solve::Cause::Numerical(solve::Trouble::Residual)
-        ),
+        solve::Outcome::Unsolved(unsolved) => {
+            assert_eq!(unsolved.cause, solve::Cause::Numerical(trouble));
+        }
         other => panic!("{other:?}"),
     }
     assert!(engine.counters().pivots - before < 5_000);
@@ -1407,6 +1406,17 @@ fn stops_without_cycling(engine: &mut session::Session) {
 
 #[test]
 fn a_primal_solve_stops_when_its_phases_keep_undoing_each_other() {
+    let (mut engine, _) = open_columns(
+        [-2, 4],
+        [Some(0), Some(-8)],
+        [([-4, 7], 5, 7), ([4, -7], -6, -4)],
+    );
+    stops_without_cycling(&mut engine, solve::Trouble::Residual);
+}
+
+// Refining x_B for the strict rows shows at once that no pivot helps, so the phases take no turns.
+#[test]
+fn a_primal_solve_with_no_usable_pivot_on_open_columns_stops() {
     for start in [None, Some(policy::Method::Dual)] {
         let (mut engine, [x, _]) = open_columns(
             [0, 4],
@@ -1420,7 +1430,7 @@ fn a_primal_solve_stops_when_its_phases_keep_undoing_each_other() {
             let _ = engine.tighten(x, bound::Side::Upper, 4).unwrap();
             engine.set_method(policy::Method::Primal).unwrap();
         }
-        stops_without_cycling(&mut engine);
+        stops_without_cycling(&mut engine, solve::Trouble::PivotInstability);
     }
 }
 

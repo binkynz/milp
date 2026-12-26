@@ -12,7 +12,7 @@
 
 use milp_core::clock;
 
-use crate::primal::{self, phase};
+use crate::primal::{self, engine_state, phase};
 use crate::state;
 use crate::{session, solve};
 
@@ -26,6 +26,10 @@ const IDLE_VARS: u32 = 16_384;
 
 /// Handoffs to phase two that end the solve, well above what a solve that gets anywhere makes.
 const HANDOFFS: u32 = 512;
+
+/// Handoffs left to a solve that had to step past entries too small to pivot on. A basis that needs
+/// it may lose feasibility at every refactorisation from there on.
+const LAST_RESORT_HANDOFFS: u32 = 32;
 
 /// Relative improvement that counts as a new best.
 const IMPROVEMENT: f64 = 1e-11;
@@ -90,6 +94,13 @@ impl Progress {
     }
 }
 
+impl engine_state::StallState {
+    /// Leaves the solve [`LAST_RESORT_HANDOFFS`] more handoffs at most, however often it is called.
+    pub(super) fn enter_last_resort(&mut self) {
+        self.handoffs = self.handoffs.max(HANDOFFS - LAST_RESORT_HANDOFFS);
+    }
+}
+
 impl primal::Primal {
     /// Records a pivot, and looks at the measure of the phase when it closes a window.
     pub(super) fn watch_progress(
@@ -127,7 +138,7 @@ impl primal::Primal {
 
 #[cfg(test)]
 mod tests {
-    use crate::primal::{phase, stall};
+    use crate::primal::{engine_state, phase, stall};
 
     fn window(progress: &mut stall::Progress, phase: phase::PhaseMode, measure: f64) {
         for _ in 1..stall::WINDOW {
@@ -160,6 +171,22 @@ mod tests {
         }
         assert!(progress.exhausted(two, 0));
         assert!(!progress.exhausted(two, stall::IDLE_VARS));
+    }
+
+    #[test]
+    fn a_last_resort_leaves_a_few_handoffs_and_never_grants_more() {
+        let mut state = engine_state::StallState::new();
+        state.enter_last_resort();
+        assert_eq!(
+            stall::HANDOFFS - state.handoffs,
+            stall::LAST_RESORT_HANDOFFS
+        );
+        state.handoffs += 3;
+        state.enter_last_resort();
+        assert_eq!(
+            stall::HANDOFFS - state.handoffs,
+            stall::LAST_RESORT_HANDOFFS - 3
+        );
     }
 
     #[test]

@@ -165,6 +165,17 @@ pub(crate) struct Leaving {
     pub(crate) class: StepClass,
 }
 
+/// What a ratio test does with entries too small to pivot on even on a fresh factor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WeakEntries {
+    /// They block the step, and the column with it once no other entry can be pivoted on.
+    Block,
+    /// The step goes on past them to a larger entry before a bound the model owns, and they block
+    /// only without one. Each leaves its basic out of bounds by the entry times the step, which
+    /// phase one repairs.
+    Pass,
+}
+
 /// Outcome of the Phase I or Phase II ratio test.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum StepOutcome {
@@ -195,14 +206,14 @@ impl StepOutcome {
 /// is never masked and finite 53-bit surrogate pivots still execute stably when needed.
 pub(crate) fn choose_phase2(
     basis: &basis::Basis,
-    model: &model::Model,
+    (model, weak): (&model::Model, WeakEntries),
     state: &state::State,
     entering: EnteringInfo,
     params: RatioParams,
 ) -> Result<(StepOutcome, u64), session::InvariantError> {
     phase2::choose_phase2_inner(
         basis,
-        (Some(model), Some(basis.recovery())),
+        (Some(model), Some(basis.recovery()), weak),
         state,
         entering,
         params,
@@ -218,7 +229,13 @@ pub(crate) fn choose_phase2_unmodeled(
     entering: EnteringInfo,
     params: RatioParams,
 ) -> Result<(StepOutcome, u64), session::InvariantError> {
-    phase2::choose_phase2_inner(basis, (None, None), state, entering, params)
+    phase2::choose_phase2_inner(
+        basis,
+        (None, None, WeakEntries::Block),
+        state,
+        entering,
+        params,
+    )
 }
 
 #[inline]
@@ -313,7 +330,7 @@ mod tests {
         }
         let (out0, _) = ratio::choose_phase2(
             &bs,
-            &model,
+            (&model, ratio::WeakEntries::Block),
             &st,
             ratio::EnteringInfo {
                 var: x0_var,
@@ -338,7 +355,7 @@ mod tests {
         }
         let (out1, _) = ratio::choose_phase2(
             &bs,
-            &model,
+            (&model, ratio::WeakEntries::Block),
             &st,
             ratio::EnteringInfo {
                 var: x1_var,
@@ -445,7 +462,14 @@ mod tests {
             sign: ratio::MovementSign::Increase,
             reduced: -1.0,
         };
-        let (stale_out, _) = ratio::choose_phase2(&bs, &model, &st, enter_x0, params).unwrap();
+        let (stale_out, _) = ratio::choose_phase2(
+            &bs,
+            (&model, ratio::WeakEntries::Block),
+            &st,
+            enter_x0,
+            params,
+        )
+        .unwrap();
         assert!(matches!(stale_out, ratio::StepOutcome::RefactorNeeded));
 
         // Fresh basis allows the subfloor pivot without blocking on the already-past-steered row 1.
@@ -457,7 +481,14 @@ mod tests {
                 .is_some()
         );
         bs.ftran_column(&scaling, x0_var).unwrap();
-        let (fresh_out, _) = ratio::choose_phase2(&bs, &model, &st, enter_x0, params).unwrap();
+        let (fresh_out, _) = ratio::choose_phase2(
+            &bs,
+            (&model, ratio::WeakEntries::Block),
+            &st,
+            enter_x0,
+            params,
+        )
+        .unwrap();
         assert!(matches!(fresh_out, ratio::StepOutcome::Pivot(_)));
     }
 
@@ -518,8 +549,101 @@ mod tests {
             sign: ratio::MovementSign::Increase,
             reduced: -1.0,
         };
-        let (outcome, _) = ratio::choose_phase2(&bs, &model, &st, enter_x0, params).unwrap();
+        let (outcome, _) = ratio::choose_phase2(
+            &bs,
+            (&model, ratio::WeakEntries::Block),
+            &st,
+            enter_x0,
+            params,
+        )
+        .unwrap();
         assert!(matches!(outcome, ratio::StepOutcome::TabuBlocked));
+    }
+
+    #[test]
+    fn weak_entries_are_passed_only_on_the_way_to_a_larger_owned_blocker() {
+        // `x0 + 2^35 y <= 0` with `y` basic at zero blocks `x0` at once, with an entry above rounding
+        // and too small to pivot on. The other row holds `x0` at a half, or not at all: its bound
+        // at 1 is a steering stand-in.
+        for (large, passed) in [
+            (row::Range::AtMost(1), true),
+            (row::Range::AtLeast(0), false),
+        ] {
+            let mut b = builder::Builder::new();
+            let x0 = b
+                .steered(
+                    fixture::bounds(0, 1),
+                    column::Steering::of(column::SideRole::Owned, column::SideRole::Steering),
+                )
+                .unwrap();
+            let y = b.column(fixture::bounds(0, 10)).unwrap();
+            let weak_row = fixture::terms([(x0, 1), (y, 1 << 35)]);
+            b.row(weak_row, row::Range::AtMost(0)).unwrap();
+            b.row(fixture::terms([(x0, 2)]), large).unwrap();
+            let (b, _) = b.objective(fixture::terms([(x0, -1)])).unwrap();
+            let model = Arc::new(b.build());
+            let scaling = scale::Scaling::new(&model);
+            let mut st = state::State::slack(&model, &scaling);
+            let mut bs = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
+            let mut cnt = counter::Counters::default();
+            let mut pr = pricing::Pricing::new(st.partition().vars(), policy::PrimalPricing::Auto);
+            let mut refactor = |bs: &mut basis::Basis, st: &mut state::State| {
+                let mut adapter = acceptance::PricingAdapter::new(&mut pr, st.partition().vars());
+                let done = bs.refactor(st, &scaling, &mut cnt, &mut adapter, None, None);
+                assert!(done.unwrap().is_some());
+            };
+            refactor(&mut bs, &mut st);
+            let first = slot::Position::from_slot(0);
+            bs.ftran_column(&scaling, y.into()).unwrap();
+            st.placement()
+                .pivot(
+                    first,
+                    y.into(),
+                    bs.workspace().column(),
+                    partition::Status::Upper,
+                )
+                .unwrap();
+            let _ = bs.primal_exchange(first, y.into()).unwrap();
+            refactor(&mut bs, &mut st);
+            let var: slot::Var = x0.into();
+            bs.ftran_column(&scaling, var).unwrap();
+            let alpha = |p| {
+                let position = slot::Position::from_slot(p);
+                bs.workspace().column().value(position).unwrap().abs()
+            };
+            assert!(alpha(0) < 1e-10 * alpha(1) && alpha(0) > 1e-12 * alpha(1));
+
+            let entering = ratio::EnteringInfo {
+                var,
+                side: partition::Status::Lower,
+                sign: ratio::MovementSign::Increase,
+                reduced: -1.0,
+            };
+            let params = ratio::RatioParams {
+                primal_tol: 1e-7,
+                dual_tol: 1e-7,
+                pivot_tol: 1e-12 * alpha(1),
+                pivot_rel: 1e-4,
+                expand_delta: 0.0,
+                polish: ratio::PolishMode::Standard,
+            };
+            let choose = |weak| {
+                ratio::choose_phase2(&bs, (&model, weak), &st, entering, params)
+                    .unwrap()
+                    .0
+            };
+            let blocked = choose(ratio::WeakEntries::Block);
+            assert!(matches!(blocked, ratio::StepOutcome::TabuBlocked));
+            match choose(ratio::WeakEntries::Pass) {
+                ratio::StepOutcome::Pivot(leaving) => {
+                    assert!(passed && leaving.step > 0.0);
+                    assert_eq!(leaving.position, slot::Position::from_slot(1));
+                }
+                outcome => {
+                    assert!(!passed && matches!(outcome, ratio::StepOutcome::TabuBlocked));
+                }
+            }
+        }
     }
 
     #[test]
@@ -687,7 +811,14 @@ mod tests {
             bs.recovery_mut()
                 .forbid(recovery::Change::new(slot::Position::from_slot(p), x0_var));
         }
-        let (out_tabu, _) = ratio::choose_phase2(&bs, &model, &st, enter_x0, params_std).unwrap();
+        let (out_tabu, _) = ratio::choose_phase2(
+            &bs,
+            (&model, ratio::WeakEntries::Block),
+            &st,
+            enter_x0,
+            params_std,
+        )
+        .unwrap();
         match out_tabu {
             ratio::StepOutcome::Pivot(leaving) => {
                 assert_eq!(leaving.position, slot::Position::from_slot(3));
