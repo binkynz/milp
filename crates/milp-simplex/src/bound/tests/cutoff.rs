@@ -391,7 +391,7 @@ fn a_solve_that_ends_without_a_cutoff_has_no_certificate() {
                     .tighten(column_id(slot), bound::Side::Upper, 0)
                     .unwrap();
             }
-            let outcome = engine.solve(request(Some(5))).unwrap();
+            let outcome = engine.solve(request(Some(i64::MAX))).unwrap();
             assert!(matches!(outcome, solve::Outcome::Infeasible(_)));
         },
     ];
@@ -587,6 +587,9 @@ fn a_list_that_leans_on_a_steering_side_proves_nothing() {
 // whether there was one.
 fn check_optimum(lp: &Lp, cutoff: Option<i64>, read: Read) -> bool {
     let mut engine = lp.session();
+    if cutoff.is_some() {
+        let _ = engine.solve(request(None)).unwrap();
+    }
     let (safe, corrected, reduced) = match engine.solve(request(cutoff)).unwrap() {
         solve::Outcome::Optimal(view) => {
             let safe = read(&view);
@@ -626,7 +629,8 @@ const READS: [Read; 2] = [
     },
 ];
 
-// A cutoff is looked at every few pivots, so a short solve passes one and still ends optimal.
+// A cutoff is looked at after a pivot, so a solve that starts at its optimum passes one and still
+// ends optimal.
 #[test]
 fn an_optimum_past_its_cutoff_has_the_certificate_the_cutoff_would() {
     for scale in [1, 1 << 10, 1 << 30] {
@@ -636,6 +640,7 @@ fn an_optimum_past_its_cutoff_has_the_certificate_the_cutoff_would() {
             assert!(check_optimum(&lp, Some(cutoff), read), "{scale}");
         }
         let mut engine = lp.session();
+        let _ = engine.solve(request(None)).unwrap();
         let solve::Outcome::Optimal(view) = engine.solve(request(Some(cutoff))).unwrap() else {
             panic!("expected an optimum");
         };

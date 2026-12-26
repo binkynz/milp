@@ -237,6 +237,7 @@ impl<'d> Iteration<'d> {
         let is_harris_degenerate = gain <= policy::DEGENERATE_GAIN * (1.0 + ref_abs)
             && pivot.step() <= tolerances.numerical.feasibility.primal;
         let step_progressed = pivot.step() > policy::ZERO && !is_harris_degenerate;
+        self.step.progress.gained(gain);
         let (watched, engine_ops) = self.step.progress.watch(
             (&mut self.step.perturbation, &mut self.telemetry.tally),
             state,
@@ -337,6 +338,9 @@ impl<'d> Iteration<'d> {
 pub(crate) struct Progress {
     cutoff: Option<f64>,
     since_check: u32,
+    // The objective when it was last computed and the gain of every pivot since.
+    running: Option<f64>,
+    crossed: bool,
     best: f64,
     stalled: u32,
     deferred_degenerate: u32,
@@ -347,6 +351,8 @@ impl Progress {
         Progress {
             cutoff: None,
             since_check: 0,
+            running: None,
+            crossed: false,
             best: f64::NEG_INFINITY,
             stalled: 0,
             deferred_degenerate: 0,
@@ -363,6 +369,7 @@ impl Progress {
 
     // A continued solve keeps its stall watch and its count towards the next cutoff check.
     pub(crate) fn retarget(&mut self, cutoff: Option<f64>) {
+        self.crossed &= self.cutoff == cutoff;
         self.cutoff = cutoff;
     }
 
@@ -370,10 +377,17 @@ impl Progress {
     // seen so far is scaled with it, so the stall watch goes on as it was.
     pub(crate) fn rescale(&mut self, factor: f64) {
         self.best *= factor;
+        self.running = self.running.map(|running| running * factor);
+    }
+
+    // A pivot raised the working dual objective by `gain`.
+    pub(crate) fn gained(&mut self, gain: f64) {
+        self.running = self.running.map(|running| running + gain);
     }
 
     // The f64 objective only decides when the exact bound is worth computing; the exact bound
-    // alone decides the cutoff. The objective is computed only when a check is due.
+    // alone decides the cutoff. A check is due at the pivot that crosses the cutoff, once, and
+    // otherwise every few pivots. The pivots' gains say when to compute the objective.
     pub(crate) fn cutoff_due(
         &mut self,
         objective: impl FnOnce() -> Result<f64, session::InvariantError>,
@@ -383,11 +397,20 @@ impl Progress {
         };
 
         self.since_check += 1;
-        if self.since_check < policy::CUTOFF_CHECK_INTERVAL {
+        let scheduled = self.since_check >= policy::CUTOFF_CHECK_INTERVAL;
+        let crossing = !self.crossed && self.running.is_none_or(|running| running > cutoff);
+        if !scheduled && !crossing {
             return Ok(false);
         }
-        self.since_check = 0;
-        Ok(objective()? > cutoff)
+        if scheduled {
+            self.since_check = 0;
+        }
+
+        let objective = objective()?;
+        self.running = Some(objective);
+        let above = objective > cutoff;
+        self.crossed |= above;
+        Ok(above)
     }
 
     // True once the objective has failed to strictly increase for `limit` pivots in a row.
@@ -459,6 +482,7 @@ impl Progress {
 
     pub(crate) fn rebase(&mut self, objective: f64) {
         self.best = objective;
+        self.running = Some(objective);
         self.stalled = 0;
         self.deferred_degenerate = 0;
     }

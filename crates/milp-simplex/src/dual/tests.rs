@@ -702,21 +702,57 @@ fn the_budget_counts_every_charge_after_what_was_owed() {
 }
 
 #[test]
-fn progress_reports_a_stall_and_a_due_cutoff() {
+fn progress_reports_a_stall() {
     let mut progress = iteration::Progress::new();
-    progress.begin(Some(1.0));
+    progress.begin(None);
 
     assert!(!progress.stalled(0.5, 2));
     assert!(!progress.stalled(0.5, 2));
     assert!(progress.stalled(0.5, 2));
     progress.rebase(0.5);
     assert!(!progress.stalled(0.5, 2));
+}
 
-    let due: Vec<bool> = (0..policy::CUTOFF_CHECK_INTERVAL)
-        .map(|_| progress.cutoff_due(|| Ok(2.0)).unwrap())
+// The pivot whose gain carries the objective past the cutoff asks for a check, and asks once: when
+// the exact bound does not agree, only the regular checks are left.
+#[test]
+fn a_cutoff_check_is_due_at_the_pivot_that_crosses_and_then_on_schedule() {
+    let mut progress = iteration::Progress::new();
+    progress.begin(Some(1.0));
+    let mut passes = 0;
+
+    let due: Vec<usize> = (1..=25)
+        .filter(|&pivot| {
+            progress.gained(0.25);
+            let objective = 0.25 * f64::from(pivot);
+            progress
+                .cutoff_due(|| {
+                    passes += 1;
+                    Ok(objective)
+                })
+                .unwrap()
+        })
+        .map(|pivot| usize::try_from(pivot).unwrap())
         .collect();
-    assert_eq!(due.iter().filter(|&&due| due).count(), 1);
-    assert_eq!(due.last(), Some(&true));
+
+    assert_eq!(due, [5, 10, 20]);
+    assert_eq!(passes, 4);
+}
+
+// The gains only say when to look: where the objective itself has not crossed, nothing is due, and
+// the count goes on from the objective.
+#[test]
+fn an_overstated_gain_leaves_the_cutoff_check_to_the_objective() {
+    let mut progress = iteration::Progress::new();
+    progress.begin(Some(1.0));
+    assert!(!progress.cutoff_due(|| Ok(0.0)).unwrap());
+
+    progress.gained(5.0);
+    assert!(!progress.cutoff_due(|| Ok(0.5)).unwrap());
+    progress.gained(0.25);
+    assert!(!progress.cutoff_due(|| panic!("0.75 is below")).unwrap());
+    progress.gained(0.5);
+    assert!(progress.cutoff_due(|| Ok(1.25)).unwrap());
 }
 
 fn started(
