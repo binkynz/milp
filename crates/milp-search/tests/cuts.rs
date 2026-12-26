@@ -10,7 +10,8 @@ use std::sync::Arc;
 use milp_cert::{self as cert, dag, leaf as cert_leaf};
 use milp_core::problem::{self, builder, column, constraint, objective};
 #[cfg(feature = "vipr")]
-use milp_core::space::{node as space_node, validity};
+use milp_core::space::node as space_node;
+use milp_core::space::validity;
 use milp_core::{check, clock, domain, row_origin};
 use milp_cuts::control as scheduler;
 use milp_cuts::control::round;
