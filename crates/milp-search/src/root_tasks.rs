@@ -49,17 +49,22 @@ pub(crate) struct ParRootEnv {
     pub(crate) mip_policy: policy::MipPolicy,
     pub(crate) lowered: Arc<direct::LoweredModel>,
     pub(crate) initial_basis: Option<basis::BasisState>,
-    pub(crate) root_primals: Option<Vec<f64>>,
+    /// Latest root LP iterate, shared by every dive worker of the round.
+    pub(crate) relaxation: Option<space::Relaxed>,
     /// Best verified incumbent when the round was dispatched.
-    pub(crate) incumbent: Option<search::IncumbentRecord>,
+    pub(crate) incumbent: Option<Arc<search::IncumbentRecord>>,
     pub(crate) round_index: u32,
     pub(crate) worker_stage_budget_sub_ticks: u64,
     pub(crate) root_lp_sub_ticks: u64,
+    /// Setup work of one dive rule, granted on top of its search share.
+    pub(crate) dive_setup_sub_ticks: u64,
     pub(crate) heur_scheduler: Box<scheduler::HeurScheduler>,
+    /// Settled root propagation the dive rules copy instead of building their own.
+    pub(crate) root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
 }
 
 impl ParRootEnv {
-    pub(crate) fn cap_spec(&self, dive_setup_sub_ticks: u64) -> worker_budget::ParRootCapSpec {
+    pub(crate) fn cap_spec(&self) -> worker_budget::ParRootCapSpec {
         worker_budget::ParRootCapSpec {
             worker_stage_budget_sub_ticks: self.worker_stage_budget_sub_ticks,
             root_lp_sub_ticks: self.root_lp_sub_ticks,
@@ -67,7 +72,7 @@ impl ParRootEnv {
             round_index: self.round_index,
             dive_share: self.mip_policy.search.root_roles.dive_fractional,
             has_incumbent: self.incumbent.is_some(),
-            dive_setup_sub_ticks,
+            dive_setup_sub_ticks: self.dive_setup_sub_ticks,
             root_stage_cap: self.mip_policy.search.budgets.root_stage_cap,
         }
     }
@@ -90,7 +95,7 @@ pub(crate) fn run_root_worker_task(
 
     match role {
         search::RootTaskRole::CutLoop => {
-            let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec(0));
+            let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec());
             if stop_cap == Some(0) {
                 return Ok(RootTaskOutput {
                     worker_id,
@@ -174,7 +179,7 @@ pub(crate) fn run_root_worker_task(
         }
         search::RootTaskRole::AuxLp => {
             // Meter auxiliary LP creation and solve strictly with DetClock frames without dimension blacklists.
-            let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec(0));
+            let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec());
             if stop_cap == Some(0) {
                 return Ok(RootTaskOutput {
                     worker_id,
@@ -258,13 +263,9 @@ fn run_dive_worker_task(
     mut delta: metrics::MetricsDelta,
 ) -> Result<RootTaskOutput, search::SearchError> {
     let t_heur = clk.spent_sub_ticks();
-    let setup_sub = search::root::schedule::lp_role_setup_sub_ticks(
-        &env.mip_policy.execution.family_weights(),
-        &env.ctx.problems.kernel_model,
-    );
     let stage_cap = worker_budget::par_root_worker_planned_cap(
         search::RootTaskRole::DiveWorker,
-        env.cap_spec(setup_sub),
+        env.cap_spec(),
     );
     if stage_cap == 0 {
         return Ok(RootTaskOutput {
@@ -298,14 +299,10 @@ fn run_dive_worker_task(
             lowered: &env.lowered,
             root_basis: env.initial_basis.as_ref(),
             root_point: None,
-            best_incumbent: env.incumbent.as_ref(),
-            root_prop: None,
+            best_incumbent: env.incumbent.as_deref(),
+            root_prop: env.root_prop.clone(),
         },
     );
-    let relaxed = env
-        .root_primals
-        .as_ref()
-        .map(|vals| space::Relaxed::new(vals.clone()));
     let explicit_rules = root_worker_rules(
         worker_id,
         env.round_index,
@@ -315,7 +312,7 @@ fn run_dive_worker_task(
             } else {
                 IncumbentPresence::Absent
             },
-            lp: if relaxed.is_some() {
+            lp: if env.relaxation.is_some() {
                 LpPresence::Available
             } else {
                 LpPresence::Unavailable
@@ -338,7 +335,7 @@ fn run_dive_worker_task(
     let stage_req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::Root,
         model: &env.ctx.problems.kernel_model,
-        relaxation: relaxed.as_ref(),
+        relaxation: env.relaxation.as_ref(),
         structure: Some(&env.ctx.problems.structure),
         regime: reg,
         metrics: &m_snap,
@@ -533,6 +530,7 @@ mod tests {
 
     use crate as search;
     use crate::branch::state;
+    use crate::par_root::tests::fixtures;
 
     /// Odd-cycle vertex cover whose LP optimum is `0.5` everywhere, plus its all-ones cover.
     fn odd_cycle_cover(n: u32) -> (Arc<state::LevelContext>, search::IncumbentRecord) {
@@ -581,7 +579,8 @@ mod tests {
         ctx: &Arc<state::LevelContext>,
         incumbent: Option<search::IncumbentRecord>,
         worker: u16,
-    ) -> (Vec<heur::RuleFamily>, Vec<heur::PrimalCandidate>) {
+        root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
+    ) -> super::RootTaskOutput {
         let mip_policy = policy::MipPolicy::default();
         let km = &ctx.problems.kernel_model;
         let env = super::ParRootEnv {
@@ -589,14 +588,19 @@ mod tests {
             mip_policy,
             lowered: Arc::new(direct::lower_kernel_model(km).expect("lowered")),
             initial_basis: None,
-            root_primals: Some(vec![0.5; km.columns().len()]),
-            incumbent,
+            relaxation: Some(space::Relaxed::new(vec![0.5; km.columns().len()])),
+            incumbent: incumbent.map(Arc::new),
             round_index: 0,
             worker_stage_budget_sub_ticks: policy::DetBudget::from_ticks(4_096).sub_ticks(),
             root_lp_sub_ticks: policy::DetBudget::from_ticks(16).sub_ticks(),
+            dive_setup_sub_ticks: search::root::schedule::lp_role_setup_sub_ticks(
+                &mip_policy.execution.family_weights(),
+                km,
+            ),
             heur_scheduler: Box::new(scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur)),
+            root_prop,
         };
-        let out = super::run_root_worker_task(
+        super::run_root_worker_task(
             clock::WorkerId::new(worker),
             search::RootTaskRole::DiveWorker,
             &env,
@@ -604,8 +608,10 @@ mod tests {
             None,
         )
         .expect("dive worker")
-        .artifacts;
-        let rules = out
+    }
+
+    fn rules_run(out: &super::RootTaskOutput) -> Vec<heur::RuleFamily> {
+        out.artifacts
             .heur_delta
             .events
             .iter()
@@ -613,8 +619,7 @@ mod tests {
                 scheduler::RuleLane::Rule { rule, .. } => rule,
                 _ => None,
             })
-            .collect();
-        (rules, out.candidates)
+            .collect()
     }
 
     #[test]
@@ -622,7 +627,8 @@ mod tests {
         let (ctx, record) = odd_cycle_cover(21);
         let carried_obj = record.point.objective.clone();
 
-        let (improving, candidates) = run_dive_worker(&ctx, Some(record), 2);
+        let out = run_dive_worker(&ctx, Some(record), 2, None);
+        let (improving, candidates) = (rules_run(&out), out.artifacts.candidates);
         for rule in [
             heur::RuleFamily::CutoffJump,
             heur::RuleFamily::Rins,
@@ -639,8 +645,20 @@ mod tests {
             "CutoffJump did not improve carried incumbent {carried_obj}: {candidates:?}"
         );
 
-        let (discovering, _) = run_dive_worker(&ctx, None, 2);
+        let discovering = rules_run(&run_dive_worker(&ctx, None, 2, None));
         assert!(discovering.contains(&heur::RuleFamily::FeasibilityJump));
         assert!(!discovering.contains(&heur::RuleFamily::Rins));
+    }
+
+    #[test]
+    fn dive_workers_copy_the_settled_root_and_find_the_same_points_for_less_work() {
+        let (ctx, _) = odd_cycle_cover(301);
+        let settled = fixtures::settled_root(&ctx);
+        let fresh = run_dive_worker(&ctx, None, 1, None);
+        let shared = run_dive_worker(&ctx, None, 1, Some(settled));
+        assert_eq!(rules_run(&shared), rules_run(&fresh));
+        assert!(!fresh.artifacts.candidates.is_empty());
+        assert_eq!(shared.artifacts.candidates, fresh.artifacts.candidates);
+        assert!(shared.clock_delta.sub_ticks() < fresh.clock_delta.sub_ticks());
     }
 }

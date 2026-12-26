@@ -450,8 +450,9 @@ pub(crate) fn solve_single_level_with_control(
     if input.clone_state.carried_clauses.unit_count() > 0
         || input.clone_state.carried_clauses.live_multi_count() > 0
     {
-        coord.tables.clauses.table = Arc::new(input.clone_state.carried_clauses);
-        coord.tables.clauses.rev = coord.tables.clauses.rev.saturating_add(1);
+        coord
+            .tables
+            .replace_clauses(input.clone_state.carried_clauses);
     }
     restore_carried_pseudocosts(
         &mut coord,

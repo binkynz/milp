@@ -377,7 +377,6 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
                 heur_scheduler: &sched,
                 search_regime: reg,
                 global_clock: &global_clock,
-                #[cfg(feature = "vipr")]
                 plan: &plan,
                 #[cfg(feature = "vipr")]
                 vipr_rec: None,

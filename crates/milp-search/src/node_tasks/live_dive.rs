@@ -2,16 +2,17 @@
 
 use std::sync::Arc;
 
-use milp_core::clock;
 use milp_core::problem::objective;
+use milp_core::{clock, invariant};
 use milp_exact::number;
 use milp_heur::{self as heur, scheduler, suite, verify};
 use milp_model::kernel::{metrics, regime};
 
 use super::gating;
 use super::tree_heur_ctx;
-use crate::branch::{dive_runner::NodeDiveRunner, store, worker};
-use crate::{self as search, commit, epoch};
+use crate::branch::{dive_runner::NodeDiveRunner, learn, store, worker};
+use crate::commit::{self, clause_log};
+use crate::{self as search, epoch};
 
 pub(super) struct TreeHeurOutput {
     pub(super) heur_delta: scheduler::SchedulerDelta,
@@ -216,20 +217,60 @@ fn sync_worker_incumbents(slot: &mut super::WorkerSlot, view: &super::EpochShare
     slot.cursors.incumbent_pool_len = shared.len();
 }
 
-pub(super) fn sync_worker_epoch_state(slot: &mut super::WorkerSlot, view: &super::EpochSharedView) {
+/// Brings the worker's clause store up to the shared revision, replaying logged batches when they
+/// cover the gap and copying the shared table otherwise.
+///
+/// The coordinator already charged the batches at their commit, so the replay charges nothing.
+fn sync_worker_clauses(
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
+) -> Result<(), search::SearchError> {
+    let shared = &view.tables.clauses;
+    let log = &view.tables.clause_log;
+    match log.catch_up(
+        slot.worker_id,
+        &slot.cursors,
+        shared.rev,
+        shared.last_writer,
+    ) {
+        clause_log::CatchUp::Current => {}
+        clause_log::CatchUp::Replay(deltas) => {
+            let weights = view.mip_policy.execution.family_weights();
+            for delta in deltas {
+                let mut replay_clk = clock::DetClock::new(clock::WorkerId::MAIN, weights);
+                learn::ConflictAnalyzer::apply_epoch_clauses(
+                    &mut slot.local_clauses,
+                    &delta.clauses,
+                    view.ctx.objective.active_level,
+                    None,
+                    &mut replay_clk,
+                );
+            }
+        }
+        clause_log::CatchUp::Snapshot => {
+            let table = shared
+                .table
+                .as_ref()
+                .ok_or_else(|| search::SearchError::Invariant {
+                    detail: invariant::Error::new(&"node_tasks::live_dive::missing_clause_table"),
+                })?;
+            slot.local_clauses = (**table).clone();
+        }
+    }
+    slot.cursors.clauses_rev = shared.rev;
+    slot.cursors.clauses_epoch = log.store_epoch();
+
+    Ok(())
+}
+
+pub(super) fn sync_worker_epoch_state(
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
+) -> Result<(), search::SearchError> {
     slot.state
         .set_tree_cut_global_dual_bound(view.bounds.best_dual_bound.as_ref());
     slot.state.sync_regime(view.runtime.search_regime);
-    if slot.cursors.clauses_rev != view.tables.clauses.rev {
-        if view.tables.clauses.table.is_none()
-            && view.tables.clauses.last_writer == Some((slot.worker_id, slot.cursors.clauses_rev))
-        {
-            slot.cursors.clauses_rev = view.tables.clauses.rev;
-        } else if let Some(ref shared_clauses) = view.tables.clauses.table {
-            slot.local_clauses = (**shared_clauses).clone();
-            slot.cursors.clauses_rev = view.tables.clauses.rev;
-        }
-    }
+    sync_worker_clauses(slot, view)?;
     if slot.cursors.pseudocost_rev != view.tables.pseudocosts.rev {
         if view.tables.pseudocosts.table.is_none()
             && view.tables.pseudocosts.last_writer
@@ -262,6 +303,8 @@ pub(super) fn sync_worker_epoch_state(slot: &mut super::WorkerSlot, view: &super
     if view.runtime.heur_scheduler.is_deferred_root_fired() {
         slot.heur_runtime.deferred_root_fired = true;
     }
+
+    Ok(())
 }
 
 pub(super) fn eval_relaxed_obj_f64(

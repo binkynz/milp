@@ -12,7 +12,7 @@ use milp_model::kernel::{estimate, metrics};
 use milp_model::policy;
 
 use super::records;
-use crate::branch::{self, learn, state};
+use crate::branch::{self, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
 use crate::{self as search, node_tasks};
@@ -264,16 +264,12 @@ pub(crate) fn commit_barrier_epoch(
     if !learned_clauses_batch.is_empty() {
         let mut dummy_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-        learn::ConflictAnalyzer::apply_epoch_clauses(
-            Arc::make_mut(&mut coord.tables.clauses.table),
-            &learned_clauses_batch,
+        coord.tables.commit_clauses(
+            learned_clauses_batch,
             ctx.objective.active_level,
-            None,
+            single_worker_id,
             &mut dummy_clk,
         );
-        let prev_rev = coord.tables.clauses.rev;
-        coord.tables.clauses.rev = coord.tables.clauses.rev.saturating_add(1);
-        coord.tables.clauses.last_writer = single_worker_id.map(|w| (w, prev_rev));
         let d = dummy_clk.take_delta();
         targets
             .global_metrics

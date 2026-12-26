@@ -2,15 +2,17 @@
 //! heuristics, and pass-2 LP resume) executed before parallel root rounds.
 
 use milp_core::clock;
-use milp_exact::number;
+use milp_exact::value;
 use milp_model::lp_bridge::session;
 
+use super::root_lp;
 use crate::{self as search, clock_merge};
 
 mod lp_presolve;
 mod pass1;
 mod pass2;
 mod pauses;
+mod resume;
 
 #[cfg(test)]
 mod tests;
@@ -32,7 +34,7 @@ pub(super) fn run_opening_pass1_only(
     if par_pol.initial_lp_before_spawn.is_on() || par_pol.enabled.is_off() || effective_workers == 1
     {
         let state = match pass1::run_opening_pass1(req_in, targets, acc, effective_workers)? {
-            pass1::Pass1Outcome::Done(out) => return Ok(out),
+            pass1::Pass1Outcome::Done(out) => return Ok(OpeningOutcome::Done(out)),
             pass1::Pass1Outcome::Continue(state) => *state,
         };
         let needs_pass2 = matches!(
@@ -55,40 +57,93 @@ pub(super) fn run_opening_pass2(
     pass2::run_opening_pass2(req_in, targets, pre_lp_seed, acc)
 }
 
+/// Why the opening has to end now: the work limit or a cancellation.
+fn stop_reason(
+    req_in: &super::ParRootRequest<'_>,
+    targets: &super::ParRootTargets<'_>,
+) -> Option<clock::StopReason> {
+    if let clock::CheckOutcome::Stop(reason) =
+        search::check_budget(req_in.mip_policy, targets.global_clock, req_in.cancel)
+    {
+        Some(reason)
+    } else {
+        None
+    }
+}
+
 fn report_dual_bound_if_allowed(
     req_in: &super::ParRootRequest<'_>,
     targets: &mut super::ParRootTargets<'_>,
-    best_safe_bound: Option<&number::Rational>,
-    best_incumbent: Option<&search::IncumbentRecord>,
+    acc: &super::ParRootState,
 ) {
-    if matches!(
-        search::check_budget(req_in.mip_policy, targets.global_clock, req_in.cancel),
-        clock::CheckOutcome::Continue
-    ) {
+    if stop_reason(req_in, targets).is_none() {
         search::report_dual_bound(
             &mut *targets.observer,
             req_in.ctx.objective.active_level,
-            best_safe_bound,
-            best_incumbent.map(|i| &i.point.objective),
+            acc.best_safe_bound.as_ref(),
+            acc.incumbent_objective(),
             targets.global_clock.cumulative_sub_ticks(),
         );
     }
 }
 
-fn update_dual_bound_if_improved(
+/// Keeps `raw_bound` when it beats the best bound so far, and reports it when `allow_report`.
+fn raise_dual_bound(
     req_in: &super::ParRootRequest<'_>,
     targets: &mut super::ParRootTargets<'_>,
-    best_safe_bound: &mut Option<number::Rational>,
-    best_incumbent: Option<&search::IncumbentRecord>,
-    candidate: number::Rational,
+    acc: &mut super::ParRootState,
+    raw_bound: value::Value,
     allow_report: bool,
 ) {
-    if best_safe_bound.as_ref().is_none_or(|old| candidate > *old) {
-        *best_safe_bound = Some(candidate);
+    let bound = req_in.ctx.objective.bound_from_safe(raw_bound);
+    if acc.best_safe_bound.as_ref().is_none_or(|old| bound > *old) {
+        acc.best_safe_bound = Some(bound);
         if allow_report {
-            report_dual_bound_if_allowed(req_in, targets, best_safe_bound.as_ref(), best_incumbent);
+            report_dual_bound_if_allowed(req_in, targets, acc);
         }
     }
+}
+
+/// Takes over the bound, point, and reduced costs of an optimal root LP.
+///
+/// Returns `true` when a ray proves the relaxation unbounded next to a known incumbent.
+fn adopt_optimal(
+    req_in: &super::ParRootRequest<'_>,
+    targets: &mut super::ParRootTargets<'_>,
+    acc: &mut super::ParRootState,
+    safe_bound: Option<milp_simplex::bound::Safe>,
+    primal: &[f64],
+) -> Result<bool, search::SearchError> {
+    let ctx = req_in.ctx;
+    let mut is_unbounded = false;
+    if let Some(sb) = safe_bound {
+        acc.best_safe_bound = Some(ctx.objective.bound_from_safe(sb.value()));
+        report_dual_bound_if_allowed(req_in, targets, acc);
+    } else if !ctx.problems.problem.boxed()
+        && acc.candidate_ray.is_none()
+        && let Some(ray) = root_lp::detect_ray_budgeted(
+            ctx,
+            req_in.held_levels,
+            targets.primary_lp.lowered(),
+            req_in.mip_policy,
+            req_in.cancel,
+            (
+                &mut *targets.global_clock,
+                &mut *targets.det_clock,
+                &mut *targets.delta,
+            ),
+        )?
+    {
+        acc.candidate_ray = Some(ray);
+        is_unbounded = acc.best_incumbent.is_some();
+    }
+    if let Some(rc) = targets.primary_lp.take_reduced_costs() {
+        acc.best_reduced_costs = Some(rc);
+    }
+    acc.settled_primals = Some(primal.to_vec());
+    acc.steering_primals = Some(primal.to_vec());
+
+    Ok(is_unbounded)
 }
 
 fn certify_stopped_bound_with_budget(

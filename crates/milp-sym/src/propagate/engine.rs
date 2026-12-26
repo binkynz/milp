@@ -51,14 +51,14 @@ impl super::SymmetryPropagator {
                 *flag = false;
             }
         }
-        if policy.lex.is_on() && !self.structure.lex_factors.is_empty() {
+        if policy.lex == policy::LexMode::Full && !self.structure.lex_factors.is_empty() {
             ran_static_phase = true;
             for lex in &self.structure.lex_factors {
                 if util::lex_factor_covered(
                     lex,
                     &self.orbitopes,
                     policy.orbitopal.is_on(),
-                    &self.static_lex_pairs,
+                    self.enforced_lex_pairs(policy),
                 ) {
                     continue;
                 }
@@ -93,7 +93,8 @@ impl super::SymmetryPropagator {
             return super::PropagationOutcome::Stopped { fixings };
         }
 
-        let base_excluded = match (policy.orbitopal.is_on(), self.static_lex_pairs.is_empty()) {
+        let no_lex_pairs = self.enforced_lex_pairs(policy).is_empty();
+        let base_excluded = match (policy.orbitopal.is_on(), no_lex_pairs) {
             (true, true) => Some(self.orbitope_gen_covered.as_slice()),
             (false, true) => None,
             (false, false) => Some(self.static_lex_gen_covered.as_slice()),
@@ -131,7 +132,7 @@ impl super::SymmetryPropagator {
                 }
                 // Fail-closed for any future `#[non_exhaustive]` `SymmetryGate` variant.
                 _ => false,
-            };
+            } && has_explored_sibling(group, search.branch_path);
             if !gate_open {
                 if !ran_static_phase {
                     return super::PropagationOutcome::SkippedGateOrCooldown;
@@ -188,6 +189,17 @@ impl super::SymmetryPropagator {
     ) -> super::PropagationOutcome {
         if policy.enabled.is_off() || self.is_empty() {
             return super::PropagationOutcome::Disabled;
+        }
+        let static_phase = (policy.orbitopal.is_on() && !self.orbitopes.is_empty())
+            || (policy.lex == policy::LexMode::Full && !self.structure.lex_factors.is_empty());
+        if !static_phase
+            && !self
+                .structure
+                .orbital_group
+                .as_ref()
+                .is_some_and(|group| has_explored_sibling(group, branch_path))
+        {
+            return super::PropagationOutcome::SkippedGateOrCooldown;
         }
         if trail.depth() > 0
             && !trail.entries().iter().any(|e| {
@@ -291,6 +303,22 @@ fn build_lex_excluded_mask(
     if scan_ops > 0 {
         clock.record(clock::CounterFamily::Propagation, scan_ops);
     }
+}
+
+/// Whether some binary decision on `branch_path` has a closed sibling. Orbital fixing copies only
+/// such decisions across their orbits, so any other path yields nothing.
+fn has_explored_sibling(
+    group: &factors::OrbitalGroup,
+    branch_path: &[super::BranchDecision],
+) -> bool {
+    branch_path.iter().any(|step| {
+        step.sibling_explored
+            && group
+                .binary_cols
+                .get(step.column as usize)
+                .copied()
+                .unwrap_or(false)
+    })
 }
 
 fn has_uncovered_orbital_gens(
@@ -455,7 +483,7 @@ mod tests {
         let mut pol = policy::SymmetryPolicy::default();
         pol.enabled = policy::Switch::On;
         pol.orbitopal = policy::Switch::Off;
-        pol.lex = policy::Switch::On;
+        pol.lex = policy::LexMode::Full;
         pol.orbital = policy::Switch::On;
         pol.orbital_gate = policy::SymmetryGate::Always;
 
@@ -476,7 +504,7 @@ mod tests {
 
         // Second call disables lex and enables orbital only: dirty lex mask must be drained so
         // dynamic orbital fixing on {0, 1, 2} still runs and fixes cols 1 and 2 to 0.
-        pol.lex = policy::Switch::Off;
+        pol.lex = policy::LexMode::Off;
         let mut bounds_orb = vec![(0_i64, 0_i64), (0, 1), (0, 1), (0, 1), (0, 1), (0, 1)];
         let branch = [super::super::BranchDecision {
             column: 0,

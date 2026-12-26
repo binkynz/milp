@@ -13,6 +13,7 @@ use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{conflict, estimate, metrics, regime, trail};
 
 use crate::branch::{self, reduced_costs, store, worker};
+use crate::commit::clause_log;
 use crate::{self as search, epoch};
 
 /// Per-worker revision cursors tracking synchronized snapshots across barrier epochs.
@@ -20,6 +21,8 @@ use crate::{self as search, epoch};
 pub(crate) struct WorkerSyncCursors {
     pub(crate) cuts_rev: u64,
     pub(crate) clauses_rev: u64,
+    /// Incarnation of the shared clause store that `clauses_rev` counts in.
+    pub(crate) clauses_epoch: u64,
     pub(crate) local_pool_rev: u64,
     pub(crate) pseudocost_rev: u64,
     pub(crate) steering_rev: u64,
@@ -47,7 +50,9 @@ pub(crate) struct SharedTableSnapshot<T> {
 #[derive(Clone, Debug)]
 pub(crate) struct EpochSharedTables {
     pub(crate) pool: SharedTableSnapshot<pool::CutPool>,
+    /// Its table is present only when an assigned worker cannot catch up from `clause_log`.
     pub(crate) clauses: SharedTableSnapshot<conflict::ConflictStore>,
+    pub(crate) clause_log: clause_log::ClauseLog,
     pub(crate) pseudocosts: SharedTableSnapshot<branch::PseudocostTable>,
 }
 

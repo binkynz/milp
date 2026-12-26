@@ -518,7 +518,7 @@ pub(super) fn emit_static_lex_cuts_into_coord(
     let Some(sym) = ctx.symmetry.as_deref() else {
         return;
     };
-    let pairs = sym.static_lex_pairs();
+    let pairs = sym.enforced_lex_pairs(&mip_policy.symmetry);
     if pairs.is_empty() {
         return;
     }

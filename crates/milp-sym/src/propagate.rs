@@ -101,7 +101,8 @@ pub struct BranchDecision {
 pub enum OrbitalStatus {
     /// Dynamic orbital stabilization ran at this node.
     Ran,
-    /// Dynamic orbital stabilization waited for [`policy::SymmetryGate`].
+    /// Dynamic orbital stabilization waited for [`policy::SymmetryGate`] or for a branching
+    /// decision whose sibling is closed.
     GateClosed,
     /// Dynamic orbital stabilization skipped by exponential backoff cooldown.
     Cooldown,
@@ -336,6 +337,22 @@ impl SymmetryPropagator {
         &self.static_lex_pairs
     }
 
+    /// Returns the [`Self::static_lex_pairs`] that `policy` enforces: none under
+    /// [`policy::LexMode::Off`], otherwise all.
+    ///
+    /// Read the pairs here when adding their rows: propagation drops the generators they break
+    /// from dynamic orbital fixing exactly when this is non-empty.
+    #[must_use]
+    pub fn enforced_lex_pairs(&self, policy: &policy::SymmetryPolicy) -> &[factors::BinaryLexPair] {
+        if policy.enabled.is_on()
+            && matches!(policy.lex, policy::LexMode::Pairs | policy::LexMode::Full)
+        {
+            &self.static_lex_pairs
+        } else {
+            &[]
+        }
+    }
+
     /// Returns `true` if no orbitopes, lex factors, static lex pairs, or orbital groups exist.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -497,7 +514,7 @@ mod tests {
 
         let mut pol = policy::SymmetryPolicy::default();
         pol.enabled = policy::Switch::On;
-        pol.lex = policy::Switch::On;
+        pol.lex = policy::LexMode::Full;
         pol.orbital = policy::Switch::Off;
         let branch = [super::BranchDecision {
             column: 0,

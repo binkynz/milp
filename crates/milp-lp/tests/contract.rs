@@ -321,13 +321,14 @@ fn unbounded_coupled_recession_ray_and_bounded_cone() {
     .expect("builds bounded free session");
     let mirror = bounded_sess.mirror().as_view();
     let mut rec_clk = main_clock();
-    let verdict = recession::settle(
+    let verdict = recession::try_settle(
         &mirror,
         simplex_policy::SimplexPolicy::default(),
         milp_simplex::solve::Budget::new(milp_simplex::solve::Pivots::new(1000)),
         None,
         &mut rec_clk,
-    );
+    )
+    .expect("settles the recession cone");
     assert_eq!(verdict, recession::RecessionVerdict::Bounded);
 
     // Shifted-point feasibility helper.

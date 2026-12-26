@@ -432,7 +432,9 @@ fn settle_symmetry_outcome(
         | sym_prop::PropagationOutcome::SkippedGateOrCooldown
         | sym_prop::PropagationOutcome::Propagated { .. }
         | sym_prop::PropagationOutcome::Stopped { .. } => Ok(false),
-        _ => Ok(false),
+        _ => Err(branch::BranchError::Invariant(invariant::Error::new(
+            &"branch::explain::propagate::settle_symmetry_outcome",
+        ))),
     }
 }
 
@@ -492,6 +494,17 @@ mod tests {
             Err(branch::BranchError::Invariant(err)) if err.at() == *site
         ));
         assert!(super::settle_symmetry_outcome(sym_prop::PropagationOutcome::Infeasible).unwrap());
-        assert!(!super::settle_symmetry_outcome(sym_prop::PropagationOutcome::Disabled).unwrap());
+        let fixings = Vec::new;
+        for open in [
+            sym_prop::PropagationOutcome::Disabled,
+            sym_prop::PropagationOutcome::SkippedGateOrCooldown,
+            sym_prop::PropagationOutcome::Propagated {
+                fixings: fixings(),
+                orbital_status: sym_prop::OrbitalStatus::Ran,
+            },
+            sym_prop::PropagationOutcome::Stopped { fixings: fixings() },
+        ] {
+            assert_eq!(super::settle_symmetry_outcome(open), Ok(false));
+        }
     }
 }

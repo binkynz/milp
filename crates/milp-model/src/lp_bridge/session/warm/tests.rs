@@ -2,7 +2,7 @@
 
 use milp_core::clock;
 use milp_core::domain;
-use milp_core::problem::{builder, column, constraint, objective};
+use milp_core::problem::{self, builder, column, constraint, objective};
 use milp_simplex::{model as simplex_model, presolve as simplex_presolve, solve};
 
 use crate::lp_bridge::{basis, direct, session};
@@ -925,93 +925,92 @@ fn presolve_warm_start_persists_pending_resumes_uncrushes_primals_and_invalidate
     }
 }
 
+/// Blocks of two coupled columns with reducible side columns, large enough to pause mid-solve.
+fn coupled_blocks_problem(blocks: usize) -> problem::Problem {
+    let mut mb = builder::Builder::new();
+    let mut obj = Vec::new();
+    let mut coupling = Vec::new();
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+
+    for b_idx in 0..blocks {
+        let x = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let y = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let p1 = mb
+            .add_column(column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let p2 = mb
+            .add_column(column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let free_s = mb
+            .add_column(column::Column::bounded(-50, 50, column::Integrality::Continuous).unwrap())
+            .unwrap();
+
+        mb.add_linear_domain(
+            vec![(x, 2)],
+            domain::Range::AtMost(14),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(free_s, 1), (x, 1)],
+            domain::Range::Equal(8),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x, 1), (p1, 1), (p2, 1)],
+            domain::Range::AtLeast(5),
+            constraint::Origin::Model(constraint::Tag::new(2)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(y, 1), (p1, 2), (p2, 2)],
+            domain::Range::AtLeast(7),
+            constraint::Origin::Model(constraint::Tag::new(3)),
+        )
+        .unwrap();
+        let w = i64::try_from(b_idx + 1).unwrap();
+        obj.extend([(x, 3 + w), (y, 5), (p1, 2), (p2, 2), (free_s, 1)]);
+        coupling.push((x, 1));
+        coupling.push((y, 1));
+        xs.push(x);
+        ys.push(y);
+    }
+    for win in xs.windows(2).chain(ys.windows(2)) {
+        if let [a, b] = *win {
+            mb.add_linear_domain(
+                vec![(a, 1), (b, 1)],
+                domain::Range::AtLeast(5),
+                constraint::Origin::Model(constraint::Tag::new(4)),
+            )
+            .unwrap();
+        }
+    }
+    mb.add_linear_domain(
+        coupling,
+        domain::Range::AtLeast(i64::try_from(blocks * 4).unwrap()),
+        constraint::Origin::Model(constraint::Tag::new(5)),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        obj,
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    mb.build().unwrap()
+}
+
 #[test]
 fn presolve_warm_start_carries_adapted_dse_weights_across_settled_resume_and_partial_apply() {
     for blocks in [6_usize, 10, 14] {
-        let mut mb = builder::Builder::new();
-        let mut obj = Vec::new();
-        let mut coupling = Vec::new();
-        let mut xs = Vec::new();
-        let mut ys = Vec::new();
-
-        for b_idx in 0..blocks {
-            let x = mb
-                .add_column(
-                    column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
-                )
-                .unwrap();
-            let y = mb
-                .add_column(
-                    column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
-                )
-                .unwrap();
-            let p1 = mb
-                .add_column(column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap())
-                .unwrap();
-            let p2 = mb
-                .add_column(column::Column::bounded(0, 4, column::Integrality::Continuous).unwrap())
-                .unwrap();
-            let free_s = mb
-                .add_column(
-                    column::Column::bounded(-50, 50, column::Integrality::Continuous).unwrap(),
-                )
-                .unwrap();
-
-            mb.add_linear_domain(
-                vec![(x, 2)],
-                domain::Range::AtMost(14),
-                constraint::Origin::Model(constraint::Tag::new(0)),
-            )
-            .unwrap();
-            mb.add_linear_domain(
-                vec![(free_s, 1), (x, 1)],
-                domain::Range::Equal(8),
-                constraint::Origin::Model(constraint::Tag::new(1)),
-            )
-            .unwrap();
-            mb.add_linear_domain(
-                vec![(x, 1), (p1, 1), (p2, 1)],
-                domain::Range::AtLeast(5),
-                constraint::Origin::Model(constraint::Tag::new(2)),
-            )
-            .unwrap();
-            mb.add_linear_domain(
-                vec![(y, 1), (p1, 2), (p2, 2)],
-                domain::Range::AtLeast(7),
-                constraint::Origin::Model(constraint::Tag::new(3)),
-            )
-            .unwrap();
-            let w = i64::try_from(b_idx + 1).unwrap();
-            obj.extend([(x, 3 + w), (y, 5), (p1, 2), (p2, 2), (free_s, 1)]);
-            coupling.push((x, 1));
-            coupling.push((y, 1));
-            xs.push(x);
-            ys.push(y);
-        }
-        for win in xs.windows(2).chain(ys.windows(2)) {
-            if let [a, b] = *win {
-                mb.add_linear_domain(
-                    vec![(a, 1), (b, 1)],
-                    domain::Range::AtLeast(5),
-                    constraint::Origin::Model(constraint::Tag::new(4)),
-                )
-                .unwrap();
-            }
-        }
-        mb.add_linear_domain(
-            coupling,
-            domain::Range::AtLeast(i64::try_from(blocks * 4).unwrap()),
-            constraint::Origin::Model(constraint::Tag::new(5)),
-        )
-        .unwrap();
-        mb.add_level(
-            objective::Sense::Minimize,
-            obj,
-            0_i64,
-            objective::HoldRule::exact(),
-        )
-        .unwrap();
-        let prob = mb.build().unwrap();
+        let prob = coupled_blocks_problem(blocks);
 
         let lp_pol = policy::LpBridgePolicy::default();
         let full_req = session::LpRequest::from_policy(&lp_pol);
@@ -1050,7 +1049,10 @@ fn presolve_warm_start_carries_adapted_dse_weights_across_settled_resume_and_par
                 && warm_out.red_pivots > 0
             {
                 verified_partial = true;
-                assert!(lp.apply_pending_presolve_warm(), "blocks={blocks}");
+                assert!(
+                    lp.settle_pending_presolve_warm().unwrap(),
+                    "blocks={blocks}"
+                );
                 assert!(!lp.has_pending_presolve_warm(), "blocks={blocks}");
                 assert!(
                     lp.snapshot().carried_weights().is_some(),
@@ -1094,4 +1096,98 @@ fn presolve_warm_start_carries_adapted_dse_weights_across_settled_resume_and_par
             "blocks={blocks}: expected BudgetPaused with red_pivots > 0"
         );
     }
+}
+
+/// A session whose presolve warm start paused on its budget after at least one pivot.
+fn paused_warm_session(prob: &problem::Problem) -> (session::LpSession, clock::DetClock) {
+    let lp_pol = policy::LpBridgePolicy::default();
+    let full_req = session::LpRequest::from_policy(&lp_pol);
+    let start = |work: policy::DetBudget| {
+        let mut lp = session::LpSession::from_problem(prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let request = session::LpRequest { work, ..full_req };
+        let out = lp.presolve_warm_start(request, 0, None, &mut clk).unwrap();
+        (lp, clk, out)
+    };
+    let (_, whole_clk, whole) = start(full_req.work);
+    let reduced = whole_clk
+        .spent_sub_ticks()
+        .saturating_sub(whole.presolve_sub_ticks);
+    for quarter in 1..4_u64 {
+        let work = whole
+            .presolve_sub_ticks
+            .saturating_add((reduced.saturating_mul(quarter) / 4).max(1));
+        let (lp, clk, out) = start(policy::DetBudget::from_sub_ticks(work));
+        if out.status == session::PresolveWarmStatus::BudgetPaused && out.red_pivots > 0 {
+            return (lp, clk);
+        }
+    }
+    panic!("expected a warm start paused with pivots");
+}
+
+#[test]
+fn an_interrupted_resume_keeps_the_paused_basis_for_the_retry() {
+    let prob = coupled_blocks_problem(10);
+    let full_req = session::LpRequest::from_policy(&policy::LpBridgePolicy::default());
+    let finish = |mut lp: session::LpSession, mut clk: clock::DetClock| {
+        let resumed = lp
+            .resume_presolve_warm(full_req.pivots, full_req.work, None, &mut clk)
+            .unwrap();
+        let session::LpOutcome::Optimal { safe_bound, .. } =
+            lp.solve(full_req, None, &mut clk).unwrap()
+        else {
+            panic!("expected an optimum after the resume");
+        };
+        (resumed, safe_bound.unwrap().value(), clk.spent_sub_ticks())
+    };
+
+    let (lp, clk) = paused_warm_session(&prob);
+    let untouched = finish(lp, clk);
+    assert_eq!(untouched.0.status, session::PresolveWarmStatus::Settled);
+    assert!(untouched.0.applied_warm && untouched.0.red_pivots > 0);
+
+    let cancelled = clock::CancelToken::new();
+    cancelled.cancel();
+    for (cancel, stop_sub) in [(Some(&cancelled), None), (None, Some(0))] {
+        let (mut lp, mut clk) = paused_warm_session(&prob);
+        let spent = clk.spent_sub_ticks();
+        let held = lp.held_pending_presolve_bound();
+        {
+            let mut frame = clk.push_stop_frame_sub_ticks(stop_sub.unwrap_or(u64::MAX));
+            let out = lp
+                .resume_presolve_warm(full_req.pivots, full_req.work, cancel, frame.clock_mut())
+                .unwrap();
+            assert_eq!(out, session::PresolveWarmOutcome::default());
+        }
+        assert!(lp.has_pending_presolve_warm());
+        assert_eq!(lp.held_pending_presolve_bound(), held);
+        assert_eq!(clk.spent_sub_ticks(), spent);
+        assert_eq!(finish(lp, clk), untouched);
+    }
+}
+
+#[test]
+fn a_reduced_solve_tells_cancellation_from_numerical_trouble() {
+    let prob = coupled_blocks_problem(6);
+    let mut lp =
+        session::LpSession::from_problem(&prob, policy::LpBridgePolicy::default()).unwrap();
+    let request = session::LpRequest::from_policy(&policy::LpBridgePolicy::default());
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let cancelled = clock::CancelToken::new();
+    cancelled.cancel();
+    let mut stop = |cancel| {
+        session::warm::presolve::solve_steering(
+            &mut lp.simplex,
+            request.pivots,
+            request.work.as_cap(),
+            cancel,
+            &mut clk,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        stop(Some(&cancelled)),
+        session::warm::presolve::Stop::Cancelled
+    );
+    assert_eq!(stop(None), session::warm::presolve::Stop::Optimal);
 }

@@ -450,6 +450,88 @@ fn parallel_facilities(k: u32) -> problem::Problem {
     b.build().unwrap()
 }
 
+/// Pair rows are on by default; the `static_lex` ablation removes rows and clauses alike and hands
+/// the generators back to orbital fixing, so exactly one mechanism breaks them.
+#[test]
+fn static_lex_ablation_stops_pair_rows_and_restores_orbital_fixing() {
+    use milp_model::ablation;
+    use milp_sym::propagate;
+
+    let prob = Arc::new(parallel_facilities(4));
+    let mut ablated = ablation::AblationOverrides::default();
+    ablated.disable(ablation::ComponentId::Symmetry(
+        ablation::SymmetryKind::StaticLex,
+    ));
+    for (overrides, pairs_on) in [
+        (ablation::AblationOverrides::default(), true),
+        (ablated, false),
+    ] {
+        let mut mip_policy = policy::MipPolicy::default();
+        mip_policy.symmetry = milp_sym::apply_ablation_policy(mip_policy.symmetry, &overrides);
+        mip_policy.symmetry.orbital_gate = policy::SymmetryGate::Always;
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+        let mut sym =
+            super::records::run_bounded_symmetry(&prob, &mip_policy, None, None, &mut clk)
+                .unwrap()
+                .propagator;
+        let bundle = branch::state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+        let mut ctx = branch::state::LevelContext::new(bundle, 0, None).unwrap();
+        ctx.symmetry = Some(Arc::new(sym.clone()));
+        let mut coord = super::commit::CoordinatorState::new(super::commit::CoordinatorInit {
+            mip_policy,
+            frontier: branch::store::FrontierQueue::new(mip_policy.branch.node_selection),
+            cut_pool: milp_cuts::pool::CutPool::with_capacity(64),
+            fixings: branch::reduced_costs::GlobalFixingTable::new(),
+            incumbent: None,
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: None,
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+        super::root_helpers::emit_static_lex_cuts_into_coord(
+            &mut coord,
+            &ctx,
+            &mip_policy,
+            &mut clk,
+        );
+        assert_eq!(coord.tables.cuts.table.is_empty(), !pairs_on);
+        assert_eq!(
+            coord.tables.clauses.table.live_multi_count() == 0,
+            !pairs_on
+        );
+
+        // `y0 = 0` with its sibling closed: orbital fixing zeroes the orbit only without the rows.
+        let mut boxes = vec![(0_i64, 1_i64); 4];
+        boxes.extend([(0, 10); 4]);
+        let path = [propagate::BranchDecision {
+            column: 0,
+            branched_val: 0,
+            sibling_explored: true,
+        }];
+        let out = sym.propagate_boxes(
+            &mip_policy.symmetry,
+            &mut boxes,
+            propagate::BoxSearchContext::new(&path, 1, 1),
+            None,
+            &mut clk,
+        );
+        if pairs_on {
+            assert!(matches!(
+                out,
+                propagate::PropagationOutcome::Propagated { ref fixings, .. } if fixings.is_empty()
+            ));
+        } else {
+            assert!(matches!(
+                out,
+                propagate::PropagationOutcome::Propagated { ref fixings, .. } if !fixings.is_empty()
+            ));
+        }
+        let follower = if pairs_on { (0, 1) } else { (0, 0) };
+        assert_eq!(boxes.get(1..4), Some(&[follower; 3][..]));
+    }
+}
+
 #[test]
 fn symmetry_breaking_cuts_are_never_carried_across_levels() {
     let mip_policy = policy::MipPolicy::default();

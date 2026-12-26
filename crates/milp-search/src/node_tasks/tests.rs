@@ -12,6 +12,8 @@ use super::gating;
 use crate::branch::{self, reduced_costs, state, store, worker};
 use crate::{barrier, commit, epoch};
 
+mod clause_sync;
+
 fn sync_worker_pool_cuts(
     slot: &mut super::WorkerSlot,
     view: &super::EpochSharedView,
@@ -141,6 +143,7 @@ fn worker_cut_sync_detects_pool_eviction_and_generation_reuse_cleanly() {
                 rev: 1,
                 last_writer: None,
             },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
             pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
@@ -236,6 +239,7 @@ fn tree_heur_budget_proportions_lns_to_node_lp_on_low_lp_blocks() {
                 rev: 1,
                 last_writer: None,
             },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
             pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
@@ -410,6 +414,7 @@ fn single_worker_execute_preserves_plunge_child_order() {
                 rev: 1,
                 last_writer: None,
             },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
             pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
@@ -570,6 +575,7 @@ fn worker_cut_sync_retains_root_cuts_in_generation_order_before_tree_cuts() {
                 rev: 1,
                 last_writer: None,
             },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
             pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
@@ -689,6 +695,7 @@ fn worker_cut_sync_scales_past_256_active_root_cuts_without_thrashing() {
                 rev: 1,
                 last_writer: None,
             },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
             pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
@@ -777,6 +784,7 @@ fn tree_lns_cap_reaches_submip_work_cap_and_deferred_root_fires_once() {
                 rev: 1,
                 last_writer: None,
             },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
             pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
@@ -933,6 +941,7 @@ fn node_batch_executes_credit_gated_live_node_dive_without_tree_heur_slot() {
                 rev: 1,
                 last_writer: None,
             },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
             pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
@@ -1096,6 +1105,7 @@ fn live_node_dive_not_suppressed_by_tie_bound_on_earlier_lex_level() {
                 rev: 1,
                 last_writer: None,
             },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
             pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
@@ -1212,6 +1222,7 @@ fn worker_tree_heur_candidate_sets_found_candidate_and_skips_redundant_live_dive
                 rev: 1,
                 last_writer: None,
             },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
             pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
@@ -1336,6 +1347,7 @@ fn live_dive_does_not_refill_after_restart_slot_rebuild_and_scales_across_worker
                     rev: 1,
                     last_writer: None,
                 },
+                clause_log: crate::commit::clause_log::ClauseLog::default(),
                 pseudocosts: super::snapshot::SharedTableSnapshot {
                     table: Some(Arc::new(super::branch::PseudocostTable::new())),
                     rev: 1,
@@ -1458,6 +1470,7 @@ fn tree_lns_assignments_do_not_inherit_local_boxes_while_standard_and_deferred_d
                 rev: 1,
                 last_writer: None,
             },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
             pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
@@ -1649,6 +1662,7 @@ fn worker_assignment_prunes_dead_below_clauses_and_preserves_global_clauses() {
                 rev: 1,
                 last_writer: Some((clock::WorkerId::MAIN, 1)),
             },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
             pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: None,
                 rev: 1,
@@ -1758,6 +1772,7 @@ fn cut_sync_skips_diverged_local_pool_when_table_is_none_and_syncs_coord_pool() 
                 rev: 0,
                 last_writer: None,
             },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
             pseudocosts: super::snapshot::SharedTableSnapshot {
                 table: None,
                 rev: 0,
@@ -1886,6 +1901,19 @@ fn shared_incumbents_are_offered_once_wherever_they_are_inserted() {
         entries.iter().map(|e| e.candidate.values.clone()).collect()
     };
 
+    let plan = epoch::EpochPlan {
+        assignments: vec![epoch::WorkerEpochAssignment {
+            worker_id: clock::WorkerId::MAIN,
+            kind: crate::EpochTaskKind::NodeBatch,
+            node: None,
+            work_cap_sub_ticks: 0,
+            heur_mode: epoch::TreeHeurMode::SingleSlot,
+            tree_heur: None,
+            tree_heur_cap_sub_ticks: None,
+            apply_tree_cuts: false,
+        }],
+    };
+
     for step in 0..40_i64 {
         let objective = number::Rational::from((step * 377 + 500) % 1_000);
         let added = commit::push_incumbent_kernel_pool(
@@ -1911,17 +1939,14 @@ fn shared_incumbents_are_offered_once_wherever_they_are_inserted() {
                 heur_scheduler: &scheduler::HeurScheduler::default(),
                 search_regime: milp_model::kernel::regime::SearchRegime::default(),
                 global_clock: &clock::GlobalClock::new(mip.execution.family_weights()),
-                #[cfg(feature = "vipr")]
-                plan: &epoch::EpochPlan {
-                    assignments: Vec::new(),
-                },
+                plan: &plan,
                 #[cfg(feature = "vipr")]
                 vipr_rec: None,
             })
             .expect("view");
-        super::live_dive::sync_worker_epoch_state(&mut slot, &view);
+        super::live_dive::sync_worker_epoch_state(&mut slot, &view).expect("sync");
         full.offered_incumbents = Arc::default();
-        super::live_dive::sync_worker_epoch_state(&mut full, &view);
+        super::live_dive::sync_worker_epoch_state(&mut full, &view).expect("sync");
         assert_eq!(values(&slot), values(&full), "step={step}");
         assert_eq!(
             slot.heur_suite.pool.best().map(|e| &e.candidate.values),

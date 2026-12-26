@@ -105,7 +105,7 @@ pub(crate) fn execute_worker_assignment(
     let mut frac_snapshot: Option<super::FractionalNodeSnapshot> = None;
 
     cut_sync::sync_worker_pool_cuts_for_node(slot, view, assignment.node.as_ref())?;
-    live_dive::sync_worker_epoch_state(slot, view);
+    live_dive::sync_worker_epoch_state(slot, view)?;
 
     let active_node_id = assignment.node.as_ref().map(|n| n.id);
     #[cfg(feature = "vipr")]

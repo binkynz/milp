@@ -12,11 +12,12 @@ use crate::policy;
 
 /// How a steering solve of the reduced LP ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stop {
+pub(super) enum Stop {
     Optimal,
     Infeasible,
     Budget,
-    /// Cancellation, cutoff, or numerical trouble.
+    Cancelled,
+    /// Cutoff or numerical trouble.
     Undecided,
 }
 
@@ -159,7 +160,9 @@ impl session::LpSession {
                 }
                 (session::PresolveWarmStatus::BudgetPaused, red_pivots > 0)
             }
-            Stop::Infeasible | Stop::Undecided => (session::PresolveWarmStatus::NotSettled, false),
+            Stop::Infeasible | Stop::Cancelled | Stop::Undecided => {
+                (session::PresolveWarmStatus::NotSettled, false)
+            }
         };
 
         Ok(report(status, applied_warm, red_pivots))
@@ -173,6 +176,9 @@ impl session::LpSession {
     /// `self.simplex` and `Pending` stays live so the caller can certify a lifted exact bound via
     /// [`Self::certify_pending_presolve_bound`] before dropping `Pending`.
     ///
+    /// Cancellation or an expired clock frame, before or during the reduced solve, keeps `Pending`
+    /// so a later call resumes from the same basis.
+    ///
     /// Fails with [`session::SessionError::Direct`] when the reduced solve breaks an internal
     /// invariant, dropping `Pending`.
     pub fn resume_presolve_warm(
@@ -182,17 +188,19 @@ impl session::LpSession {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<session::PresolveWarmOutcome, session::SessionError> {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(session::PresolveWarmOutcome::default());
+        }
         let session::PresolveWarmState::Pending(mut pending) = std::mem::replace(
             &mut self.basis.presolve_warm_state,
             session::PresolveWarmState::Attempted,
         ) else {
             return Ok(session::PresolveWarmOutcome::default());
         };
+        // The full model has moved on for good, so the paused one is dropped.
         if !self.cuts.cuts.is_empty()
             || self.row_origins.is_restricted()
             || self.simplex.is_optimal()
-            || clock::CancelToken::any_cancelled(cancel)
-            || clock.is_frame_expired()
         {
             return Ok(session::PresolveWarmOutcome::default());
         }
@@ -206,11 +214,15 @@ impl session::LpSession {
         let status = match stop {
             Stop::Optimal | Stop::Infeasible => session::PresolveWarmStatus::Settled,
             Stop::Budget => session::PresolveWarmStatus::BudgetPaused,
-            Stop::Undecided => session::PresolveWarmStatus::NotSettled,
+            Stop::Cancelled | Stop::Undecided => session::PresolveWarmStatus::NotSettled,
         };
-        let has_basis = stop == Stop::Optimal || (stop != Stop::Undecided && total_pivots > 0);
+        let has_basis = match stop {
+            Stop::Optimal => true,
+            Stop::Infeasible | Stop::Budget => total_pivots > 0,
+            Stop::Cancelled | Stop::Undecided => false,
+        };
         let applied_warm = has_basis && self.apply_reduced_basis(&pending.reduced)?;
-        if stop == Stop::Budget {
+        if matches!(stop, Stop::Budget | Stop::Cancelled) {
             self.basis.presolve_warm_state = session::PresolveWarmState::Pending(pending);
         }
         Ok(session::PresolveWarmOutcome {
@@ -267,25 +279,7 @@ impl session::LpSession {
 
     /// Uncrushes and loads a budget-paused reduced presolve LP basis (with adapted pricing weights)
     /// onto `self.simplex` when the reduced session has pivoted and `self.simplex` is still cold
-    /// and unmodified, returning `true` if the basis was applied.
-    ///
-    /// An engine fault met while loading is logged and reads as `false` here; callers that want
-    /// the typed fault use [`Self::settle_pending_presolve_warm`] (or [`Self::solve`] before this
-    /// method consumes the pending basis).
-    pub fn apply_pending_presolve_warm(&mut self) -> bool {
-        match self.settle_pending_presolve_warm() {
-            Ok(applied) => applied,
-            Err(err) => {
-                if let Some(fault) = err.engine_fault() {
-                    let _logged = milp_core::invariant::Error::from(fault);
-                }
-                false
-            }
-        }
-    }
-
-    /// Applies a pending reduced basis as [`Self::apply_pending_presolve_warm`] does, failing on
-    /// an engine fault.
+    /// and unmodified, returning `true` if the basis was applied and failing on an engine fault.
     pub fn settle_pending_presolve_warm(&mut self) -> Result<bool, session::SessionError> {
         let session::PresolveWarmState::Pending(pending) = std::mem::replace(
             &mut self.basis.presolve_warm_state,
@@ -359,7 +353,7 @@ pub(super) fn settled_presolve(
 ///
 /// A solve reports numerical trouble as [`solve::Outcome::Unsolved`], so an `Err` always means a
 /// broken engine invariant and propagates instead of passing for an unsettled warm start.
-fn solve_steering(
+pub(super) fn solve_steering(
     red_sess: &mut simplex_session::Session,
     pivots: policy::PositiveCount,
     work: clock::QuantizedCap,
@@ -379,6 +373,10 @@ fn solve_steering(
             cause: solve::Cause::Budget,
             ..
         }) => Stop::Budget,
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Cancelled,
+            ..
+        }) => Stop::Cancelled,
         _ => Stop::Undecided,
     })
 }

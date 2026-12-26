@@ -143,7 +143,7 @@ fn covering_orbitope_stays_feasible_with_lex_enabled() {
 
     let mut pol = policy::SymmetryPolicy::default();
     pol.orbitopal = policy::Switch::On;
-    pol.lex = policy::Switch::On;
+    pol.lex = policy::LexMode::Full;
     let mut boxes = vec![(0_i64, 1_i64); 6];
     let out = det.propagator.propagate_boxes(
         &pol,
@@ -163,7 +163,7 @@ fn covering_orbitope_stays_feasible_with_lex_enabled() {
     // When orbitopal is disabled, static lex still runs independently without failing.
     let mut lex_only = policy::SymmetryPolicy::default();
     lex_only.orbitopal = policy::Switch::Off;
-    lex_only.lex = policy::Switch::On;
+    lex_only.lex = policy::LexMode::Full;
     let mut boxes_lex = vec![(0_i64, 1_i64); 6];
     let out_lex = det.propagator.propagate_boxes(
         &lex_only,
@@ -451,10 +451,10 @@ fn support_indexed_verifier_and_clock_metering() {
 fn ablation_overrides_disable_matching_symmetry_kinds() {
     let mut base = policy::SymmetryPolicy::default();
     base.orbitopal = policy::Switch::On;
-    base.lex = policy::Switch::On;
+    base.lex = policy::LexMode::Full;
     base.orbital = policy::Switch::On;
     assert!(base.orbitopal.is_on());
-    assert!(base.lex.is_on());
+    assert_eq!(base.lex, policy::LexMode::Full);
     assert!(base.orbital.is_on());
 
     let mut ov = ablation::AblationOverrides::default();
@@ -463,7 +463,7 @@ fn ablation_overrides_disable_matching_symmetry_kinds() {
     ));
     let p1 = super::apply_ablation_policy(base, &ov);
     assert!(p1.orbitopal.is_off());
-    assert!(p1.lex.is_on());
+    assert_eq!(p1.lex, policy::LexMode::Full);
     assert!(p1.orbital.is_on());
 
     ov.set_scale(
@@ -472,7 +472,7 @@ fn ablation_overrides_disable_matching_symmetry_kinds() {
     );
     let p2 = super::apply_ablation_policy(base, &ov);
     assert!(p2.orbitopal.is_off());
-    assert!(p2.lex.is_off());
+    assert_eq!(p2.lex, policy::LexMode::Off);
     assert!(p2.orbital.is_on());
 
     ov.disable(ablation::ComponentId::Symmetry(
@@ -480,7 +480,7 @@ fn ablation_overrides_disable_matching_symmetry_kinds() {
     ));
     let p3 = super::apply_ablation_policy(base, &ov);
     assert!(p3.orbitopal.is_off());
-    assert!(p3.lex.is_off());
+    assert_eq!(p3.lex, policy::LexMode::Off);
     assert!(p3.orbital.is_off());
 }
 
@@ -1028,7 +1028,7 @@ fn lex_and_orbital_do_not_double_break_cyclic_generator() {
         );
 
         let mut pol = policy::SymmetryPolicy::default();
-        pol.lex = policy::Switch::On;
+        pol.lex = policy::LexMode::Full;
         pol.orbital = policy::Switch::On;
         pol.orbital_gate = policy::SymmetryGate::Always;
 
@@ -1090,7 +1090,7 @@ fn lex_and_orbital_do_not_double_break_cyclic_generator() {
 
         // With lex disabled, dynamic orbital still fires on the uncovered Z_4 generator.
         let mut orbital_only = pol;
-        orbital_only.lex = policy::Switch::Off;
+        orbital_only.lex = policy::LexMode::Off;
         let mut orb_boxes = vec![(0_i64, 1_i64); 4];
         if let Some(slot) = orb_boxes.first_mut() {
             *slot = (backtrack_branch, backtrack_branch);

@@ -34,8 +34,9 @@ pub use search::{
 };
 pub use types::{
     BoundEvalMode, CertifiedMode, CrashMode, CutStrategy, CutTailOffMode, HybridBranchMode,
-    IndicatorPresolveMode, NodeSelectionMode, PolicyError, PolishMode, RefactorMode, RestartRule,
-    ScalingMode, SimplexMethodMode, Switch, SymmetryGate, SymmetryTrigger, UnsettledExactMode,
+    IndicatorPresolveMode, LexMode, NodeSelectionMode, PolicyError, PolishMode, RefactorMode,
+    RestartRule, ScalingMode, SimplexMethodMode, Switch, SymmetryGate, SymmetryTrigger,
+    UnsettledExactMode,
 };
 pub use units::{
     BoundCount, DetBudget, PerMille, PositiveCount, PositiveU64, RatioPpm, ShiftCap,
@@ -66,8 +67,8 @@ pub struct SymmetryPolicy {
     pub max_generators: PositiveCount,
     /// Enable orbitopal fixing over symmetric variable blocks.
     pub orbitopal: Switch,
-    /// Enable static lexicographic propagation constraints.
-    pub lex: Switch,
+    /// Static lexicographic ordering strength.
+    pub lex: LexMode,
     /// Enable dynamic orbital domain fixing during search.
     pub orbital: Switch,
     /// Depth/node activation gate governing dynamic orbital propagation.
@@ -89,7 +90,7 @@ impl Default for SymmetryPolicy {
             detection_nodes: PositiveCount::const_new(4_096),
             max_generators: PositiveCount::const_new(128),
             orbitopal: Switch::On,
-            lex: Switch::Off,
+            lex: LexMode::Pairs,
             orbital: Switch::On,
             orbital_gate: SymmetryGate::default(),
             backoff_trigger_rounds: BoundCount::const_new(8),

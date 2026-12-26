@@ -17,7 +17,8 @@ use milp_sym::propagate as sym_prop;
 
 use crate as search;
 use crate::branch::{pseudocost, state, worker};
-use crate::{commit, epoch, node_tasks};
+use crate::commit::{self, clause_log};
+use crate::{epoch, node_tasks};
 
 mod settle;
 
@@ -30,7 +31,6 @@ pub(crate) struct EpochViewInput<'a> {
     pub(crate) heur_scheduler: &'a scheduler::HeurScheduler,
     pub(crate) search_regime: regime::SearchRegime,
     pub(crate) global_clock: &'a clock::GlobalClock,
-    #[cfg(feature = "vipr")]
     pub(crate) plan: &'a epoch::EpochPlan,
     #[cfg(feature = "vipr")]
     pub(crate) vipr_rec: Option<&'a cert::ViprRecorder>,
@@ -58,7 +58,7 @@ fn worker_id_of(index: usize) -> Result<clock::WorkerId, search::SearchError> {
 pub(crate) struct BarrierRunner {
     execution: exec::Execution,
     solve_id: exec::SolveId,
-    slots: Arc<[Arc<Mutex<node_tasks::WorkerSlot>>]>,
+    pub(crate) slots: Arc<[Arc<Mutex<node_tasks::WorkerSlot>>]>,
     steering_rev: AtomicU64,
 }
 
@@ -317,6 +317,33 @@ impl BarrierRunner {
         }
     }
 
+    /// Returns `true` when an assigned worker cannot reach the shared clause revision from the
+    /// batch log alone.
+    ///
+    /// Workers left out of `plan` do not count: they catch up at their next assignment, and a
+    /// table shared on their behalf would only pin it.
+    fn needs_clause_snapshot(
+        &self,
+        plan: &epoch::EpochPlan,
+        tables: &commit::records::SharedTables,
+    ) -> bool {
+        plan.assignments
+            .iter()
+            .filter_map(|assign| self.slots.get(assign.worker_id.index()))
+            .any(|slot_arc| {
+                let slot = util::lock_unpoisoned(slot_arc);
+                matches!(
+                    tables.clause_log.catch_up(
+                        slot.worker_id,
+                        &slot.cursors,
+                        tables.clauses.rev,
+                        tables.clauses.last_writer,
+                    ),
+                    clause_log::CatchUp::Snapshot
+                )
+            })
+    }
+
     /// Constructs the shared immutable [`node_tasks::EpochSharedView`] for one planned epoch.
     pub(crate) fn build_epoch_view(
         &self,
@@ -351,38 +378,35 @@ impl BarrierRunner {
             }
         };
 
-        let (shared_pool, shared_clauses, shared_pseudocosts) = if let Some(sole_arc) =
-            self.slots.first().filter(|_| self.slots.len() == 1)
-        {
-            let (sole_id, synced_pool_rev, synced_cuts_rev, synced_clauses_rev, synced_ps_rev) = {
-                let slot = util::lock_unpoisoned(sole_arc);
+        let shared_clauses = self
+            .needs_clause_snapshot(input.plan, &input.coord.tables)
+            .then(|| Arc::clone(&input.coord.tables.clauses.table));
+        let (shared_pool, shared_pseudocosts) =
+            if let Some(sole_arc) = self.slots.first().filter(|_| self.slots.len() == 1) {
+                let (sole_id, synced_pool_rev, synced_cuts_rev, synced_ps_rev) = {
+                    let slot = util::lock_unpoisoned(sole_arc);
+                    (
+                        slot.worker_id,
+                        slot.cursors.local_pool_rev,
+                        slot.cursors.cuts_rev,
+                        slot.cursors.pseudocost_rev,
+                    )
+                };
+                let pool_caught_up = synced_pool_rev == input.coord.tables.cuts.rev
+                    && synced_cuts_rev == input.coord.tables.cuts.rev;
+                let ps_caught_up = synced_ps_rev == input.coord.tables.pseudocosts.rev
+                    || input.coord.tables.pseudocosts.last_writer == Some((sole_id, synced_ps_rev));
+
                 (
-                    slot.worker_id,
-                    slot.cursors.local_pool_rev,
-                    slot.cursors.cuts_rev,
-                    slot.cursors.clauses_rev,
-                    slot.cursors.pseudocost_rev,
+                    (!pool_caught_up).then(|| Arc::clone(&input.coord.tables.cuts.table)),
+                    (!ps_caught_up).then(|| Arc::clone(&input.coord.tables.pseudocosts.table)),
+                )
+            } else {
+                (
+                    Some(Arc::clone(&input.coord.tables.cuts.table)),
+                    Some(Arc::clone(&input.coord.tables.pseudocosts.table)),
                 )
             };
-            let pool_caught_up = synced_pool_rev == input.coord.tables.cuts.rev
-                && synced_cuts_rev == input.coord.tables.cuts.rev;
-            let clauses_caught_up = synced_clauses_rev == input.coord.tables.clauses.rev
-                || input.coord.tables.clauses.last_writer == Some((sole_id, synced_clauses_rev));
-            let ps_caught_up = synced_ps_rev == input.coord.tables.pseudocosts.rev
-                || input.coord.tables.pseudocosts.last_writer == Some((sole_id, synced_ps_rev));
-
-            (
-                (!pool_caught_up).then(|| Arc::clone(&input.coord.tables.cuts.table)),
-                (!clauses_caught_up).then(|| Arc::clone(&input.coord.tables.clauses.table)),
-                (!ps_caught_up).then(|| Arc::clone(&input.coord.tables.pseudocosts.table)),
-            )
-        } else {
-            (
-                Some(Arc::clone(&input.coord.tables.cuts.table)),
-                Some(Arc::clone(&input.coord.tables.clauses.table)),
-                Some(Arc::clone(&input.coord.tables.pseudocosts.table)),
-            )
-        };
 
         Ok(Arc::new(node_tasks::EpochSharedView {
             ctx: Arc::clone(input.ctx),
@@ -398,6 +422,7 @@ impl BarrierRunner {
                     rev: input.coord.tables.clauses.rev,
                     last_writer: input.coord.tables.clauses.last_writer,
                 },
+                clause_log: input.coord.tables.clause_log.clone(),
                 pseudocosts: node_tasks::snapshot::SharedTableSnapshot {
                     table: shared_pseudocosts,
                     rev: input.coord.tables.pseudocosts.rev,

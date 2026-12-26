@@ -191,11 +191,11 @@ pub(crate) fn apply_root_restart(
     coord.tables.pseudocosts.last_writer = None;
     coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
     coord.tables.cuts.last_writer = None;
-    coord.tables.clauses.table = Arc::new(
-        milp_model::kernel::conflict::ConflictStore::from_policy(&mip_policy.kernel),
-    );
-    coord.tables.clauses.rev = coord.tables.clauses.rev.saturating_add(1);
-    coord.tables.clauses.last_writer = None;
+    coord
+        .tables
+        .replace_clauses(milp_model::kernel::conflict::ConflictStore::from_policy(
+            &mip_policy.kernel,
+        ));
     coord.tree.open.clear_paused();
     coord.snapshots.last_primals = None;
     coord.snapshots.last_frac_snapshot = None;

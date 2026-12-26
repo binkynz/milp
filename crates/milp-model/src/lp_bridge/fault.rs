@@ -106,6 +106,17 @@ pub(super) fn took(
     }
 }
 
+/// Returns whether a session took a basis load, failing only on an engine fault as [`took`] does.
+pub(super) fn loaded(
+    applied: Result<(), session::SessionError>,
+) -> Result<bool, session::SessionError> {
+    match applied {
+        Ok(()) => Ok(true),
+        Err(error) if error.engine_fault().is_some() => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
 /// Keeps an engine fault met while activating an objective, and reads anything else as `refused`.
 pub(super) fn activation<E: From<simplex_session::InvariantError>>(
     error: objective::Error,
@@ -226,6 +237,17 @@ mod tests {
             fault::took(Err(snapshot::Error::Invariant(broken))),
             Err(broken)
         );
+
+        assert_eq!(fault::loaded(Ok(())), Ok(true));
+        let load = |error: snapshot::Error| {
+            session::SessionError::from(basis::BridgeBasisError::from(error))
+        };
+        assert_eq!(
+            fault::loaded(Err(load(snapshot::Error::Foreign))),
+            Ok(false)
+        );
+        let raised = load(snapshot::Error::Invariant(broken));
+        assert_eq!(fault::loaded(Err(raised.clone())), Err(raised));
 
         let refused = session::SessionError::CutRejected;
         let kept = fault::activation(objective::Error::Invariant(broken), refused.clone());

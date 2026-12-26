@@ -11,6 +11,7 @@ use milp_model::kernel::{conflict, estimate};
 use milp_model::policy;
 
 mod cache;
+pub(crate) mod clause_log;
 pub(crate) mod epoch;
 pub(crate) mod open_work;
 pub(crate) mod polish;
@@ -48,6 +49,7 @@ impl CoordinatorState {
             tables: records::SharedTables {
                 cuts: records::VersionedTable::new(init.cut_pool),
                 clauses: records::VersionedTable::new(conflict_store),
+                clause_log: clause_log::ClauseLog::default(),
                 pseudocosts: records::VersionedTable::new(branch::PseudocostTable::new()),
                 pending_pseudocosts: pseudocost::PendingPseudocostUpdates::new(),
             },

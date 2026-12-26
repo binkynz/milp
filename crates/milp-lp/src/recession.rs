@@ -89,23 +89,7 @@ pub(crate) fn ray(
 }
 
 /// Solves the normalized pure-linear recession LP of `mirror` and returns whether an exact
-/// improving ray exists, the cone is bounded, or the solve stopped undecided.
-///
-/// An engine fault is logged and reported as undecided; [`try_settle`] returns it.
-#[must_use]
-pub fn settle(
-    mirror: &crate::MirrorView<'_>,
-    policy: simplex_policy::SimplexPolicy,
-    budget: simplex_solve::Budget,
-    cancel: Option<&clock::CancelToken>,
-    work_clock: &mut clock::DetClock,
-) -> RecessionVerdict {
-    try_settle(mirror, policy, budget, cancel, work_clock).unwrap_or(RecessionVerdict::Undecided {
-        reason: crate::StopReason::Aborted,
-    })
-}
-
-/// Solves the normalized pure-linear recession LP of `mirror` as [`settle`] does, failing with
+/// improving ray exists, the cone is bounded, or the solve stopped undecided, failing with
 /// [`crate::LpError::Invariant`] when an engine or scaling invariant breaks.
 pub fn try_settle(
     mirror: &crate::MirrorView<'_>,
@@ -596,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn try_settle_returns_the_fault_settle_reports_as_undecided() {
+    fn try_settle_returns_a_broken_mirror_as_a_fault() {
         let prime_bounds = [(Some(0), None)];
         let objective = test_objective(vec![(0, -1)]);
         let col_scales = [
@@ -618,13 +602,6 @@ mod tests {
         let fault = err.engine_fault().expect("typed payload");
         assert_eq!(fault.origin(), invariant::Origin::Engine);
         assert_eq!(fault.at(), "recession::ray_column_mismatch");
-
-        assert_eq!(
-            recession::settle(&mirror, policy, budget, None, &mut clk),
-            recession::RecessionVerdict::Undecided {
-                reason: crate::StopReason::Aborted
-            }
-        );
     }
 
     #[test]

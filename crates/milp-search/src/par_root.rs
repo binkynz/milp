@@ -13,7 +13,9 @@ use milp_model::policy;
 use crate as search;
 use crate::branch::{reduced_costs, state};
 
+pub(crate) mod budgets;
 mod opening;
+mod root_lp;
 mod rounds;
 mod steering;
 
@@ -25,7 +27,7 @@ pub(crate) struct ParRootRequest<'a> {
     pub(crate) carried_incumbent: Option<search::IncumbentRecord>,
     pub(crate) exact_held: &'a [number::Rational],
     pub(crate) held_levels: proof::HeldLevels<'a>,
-    /// Settled root propagation shared with the steering heuristics.
+    /// Settled root propagation shared with the steering heuristics and the dive workers.
     pub(crate) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
@@ -76,8 +78,11 @@ pub(crate) enum ParRootOutcome {
     },
 }
 
+/// Best results of the root so far, threaded through the opening LP and the parallel rounds.
+#[derive(Default)]
 struct ParRootState {
-    best_incumbent: Option<search::IncumbentRecord>,
+    /// Shared with the workers of a round, which read it while the round is being merged.
+    best_incumbent: Option<Arc<search::IncumbentRecord>>,
     best_safe_bound: Option<number::Rational>,
     best_basis: Option<basis::BasisState>,
     settled_primals: Option<Vec<f64>>,
@@ -85,6 +90,54 @@ struct ParRootState {
     last_lp_outcome: Option<session::LpOutcome>,
     best_reduced_costs: Option<verify::RawReducedCostBundle>,
     candidate_ray: Option<proof::Ray>,
+}
+
+impl ParRootState {
+    fn incumbent_objective(&self) -> Option<&number::Rational> {
+        self.best_incumbent.as_ref().map(|inc| &inc.point.objective)
+    }
+
+    /// Replaces the incumbent, extending the attribution lineage of the one it succeeds.
+    fn adopt_incumbent(&mut self, rec: search::IncumbentRecord) {
+        let rec = rec.succeeding(self.best_incumbent.as_deref());
+        self.best_incumbent = Some(Arc::new(rec));
+    }
+
+    fn is_lp_settled(&self) -> bool {
+        self.last_lp_outcome
+            .as_ref()
+            .is_some_and(root_lp::is_settled)
+    }
+
+    fn stopped(self, reason: clock::StopReason) -> ParRootOutcome {
+        ParRootOutcome::Stopped {
+            reason,
+            best_dual_bound: self.best_safe_bound,
+            incumbent: self.best_incumbent.map(Arc::unwrap_or_clone),
+            candidate_ray: self.candidate_ray,
+        }
+    }
+
+    fn into_continuation(self) -> Box<ParRootContinuation> {
+        Box::new(ParRootContinuation {
+            primals: self.settled_primals,
+            steering_primals: self.steering_primals,
+            basis: self.best_basis,
+            safe_bound: self.best_safe_bound,
+            reduced_costs: self.best_reduced_costs,
+            incumbent: self.best_incumbent.map(Arc::unwrap_or_clone),
+            candidate_ray: self.candidate_ray,
+        })
+    }
+
+    /// Outcome of a relaxation that `candidate_ray` proves unbounded next to a known incumbent.
+    fn unbounded(self) -> ParRootOutcome {
+        ParRootOutcome::Unbounded {
+            ray: self.candidate_ray.clone(),
+            incumbent: self.best_incumbent.as_deref().cloned(),
+            continuation: self.into_continuation(),
+        }
+    }
 }
 
 /// Opaque opening-LP state carried into pass-2 steering and parallel root rounds.
@@ -107,7 +160,7 @@ impl OpeningStage {
     }
 
     pub(crate) fn adopt_incumbent(&mut self, inc: search::IncumbentRecord) {
-        self.state.best_incumbent = Some(inc);
+        self.state.best_incumbent = Some(Arc::new(inc));
     }
 }
 
@@ -126,14 +179,8 @@ pub(crate) fn run_opening_stage(
     targets.primary_lp.set_execution(req_in.execution.clone());
     let effective_workers = req_in.execution.workers().get() as usize;
     let initial = ParRootState {
-        best_incumbent: req_in.carried_incumbent.clone(),
-        best_safe_bound: None,
-        best_basis: None,
-        settled_primals: None,
-        steering_primals: None,
-        last_lp_outcome: None,
-        best_reduced_costs: None,
-        candidate_ray: None,
+        best_incumbent: req_in.carried_incumbent.clone().map(Arc::new),
+        ..ParRootState::default()
     };
     match opening::run_opening_pass1_only(req_in, targets, initial, effective_workers)? {
         opening::OpeningOutcome::Done(out) => Ok(OpeningStageOutcome::Done(out)),
@@ -166,31 +213,16 @@ pub(crate) fn run_rounds_stage(
         search::check_budget(req_in.mip_policy, targets.global_clock, req_in.cancel)
     {
         targets.primary_lp.discard_pending_presolve_warm();
-        return Ok(ParRootOutcome::Stopped {
-            reason,
-            best_dual_bound: acc.best_safe_bound,
-            incumbent: acc.best_incumbent,
-            candidate_ray: acc.candidate_ray,
-        });
+        return Ok(acc.stopped(reason));
     }
 
     targets.primary_lp.discard_pending_presolve_warm();
     if req_in.mip_policy.search.par_root.enabled.is_off() || effective_workers <= 1 {
-        return Ok(ParRootOutcome::ContinueToCuts(Box::new(
-            ParRootContinuation {
-                primals: acc.settled_primals,
-                steering_primals: acc.steering_primals,
-                basis: acc.best_basis,
-                safe_bound: acc.best_safe_bound,
-                reduced_costs: acc.best_reduced_costs,
-                incumbent: acc.best_incumbent,
-                candidate_ray: acc.candidate_ray,
-            },
-        )));
+        return Ok(ParRootOutcome::ContinueToCuts(acc.into_continuation()));
     }
 
     rounds::run_parallel_rounds(req_in, targets, acc, effective_workers)
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -204,26 +204,23 @@ impl LpSession {
         &self.lowered
     }
 
-    /// Current column primal iterate values from the latest factored or stopped LP solve, if any.
+    /// Current column primal iterate values from the latest factored or stopped LP solve, or
+    /// `None` when there is none or any value is not finite.
     #[must_use]
     pub fn primal_iterate(&self) -> Option<Vec<f64>> {
         if let Some(iter) = self.simplex.iterate() {
-            let mut primal = Vec::with_capacity(self.lowered.col_map.len());
-            for &cid in &self.lowered.col_map {
-                primal.push(iter.value(cid).unwrap_or(0.0));
-            }
-
-            return Some(primal);
+            let primals: Vec<f64> = self
+                .lowered
+                .col_map
+                .iter()
+                .map(|&col| iter.value(col))
+                .collect::<Option<Vec<_>>>()?;
+            return primals.iter().all(|v| v.is_finite()).then_some(primals);
         }
 
         if let PresolveWarmState::Pending(ref pending) = self.basis.presolve_warm_state {
             let primals = pending.reduced.uncrush_iterate()?;
-            return self
-                .lowered
-                .col_map
-                .iter()
-                .map(|cid| primals.get(cid.get() as usize).copied())
-                .collect();
+            return map_finite_primals(&self.lowered.col_map, &primals);
         }
 
         None
@@ -654,8 +651,10 @@ impl LpSession {
     }
 }
 
+/// Reads `primals` in canonical column order, or `None` when they do not cover `col_map` or hold a
+/// non-finite value. A model without columns has the empty point.
 fn map_finite_primals(col_map: &[simplex_model::column::Id], primals: &[f64]) -> Option<Vec<f64>> {
-    if col_map.is_empty() || primals.is_empty() || !primals.iter().all(|v| v.is_finite()) {
+    if col_map.is_empty() != primals.is_empty() || !primals.iter().all(|v| v.is_finite()) {
         return None;
     }
     col_map

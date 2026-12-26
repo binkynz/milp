@@ -1,21 +1,20 @@
 //! Pauses of the opening LP burst ahead of the parallel root rounds while no incumbent exists.
 
 use milp_exact::number;
-use milp_model::policy;
 
-use super::super::steering;
+use super::super::budgets;
 
 /// Opening LP work (in ticks) after which the burst reports its first certified bound.
-const FIRST_PAUSE_TICKS: u64 = steering::ROOT_PARALLEL_THRESHOLD_TICKS / 2;
+const FIRST_PAUSE_TICKS: u64 = budgets::ROUNDS_START_TICKS / 2;
 
 /// Cumulative opening LP work (in ticks) at each pause.
 const PAUSE_TICKS: [u64; 3] = [
     FIRST_PAUSE_TICKS,
-    steering::ROOT_PARALLEL_THRESHOLD_TICKS,
-    steering::SINGLE_THREAD_LP_BURST_TICKS,
+    budgets::ROUNDS_START_TICKS,
+    budgets::SINGLE_THREAD_BURST_TICKS,
 ];
 
-/// Extends the opening LP past [`steering::ROOT_PARALLEL_THRESHOLD_TICKS`] only while its
+/// Extends the opening LP past [`budgets::ROUNDS_START_TICKS`] only while its
 /// certified bound still rises.
 ///
 /// A stalled bound leaves the rest of the budget to the heuristics that wait behind the LP. The
@@ -29,7 +28,7 @@ pub(super) struct ProgressPauses {
 impl ProgressPauses {
     /// Cumulative work cap up to the first pause.
     pub(super) fn first_cap_sub_ticks() -> u64 {
-        policy::DetBudget::from_ticks(FIRST_PAUSE_TICKS).sub_ticks()
+        budgets::ticks(FIRST_PAUSE_TICKS)
     }
 
     /// Records the best certified `bound` at a pause and returns the work left up to the next
@@ -47,9 +46,7 @@ impl ProgressPauses {
         };
         self.paused_at.push(bound.cloned());
         let next_ticks = PAUSE_TICKS.get(self.paused_at.len()).copied()?;
-        let left = policy::DetBudget::from_ticks(next_ticks)
-            .sub_ticks()
-            .saturating_sub(spent_sub_ticks);
+        let left = budgets::ticks(next_ticks).saturating_sub(spent_sub_ticks);
         (rising && left > 0).then_some(left)
     }
 }
@@ -57,13 +54,8 @@ impl ProgressPauses {
 #[cfg(test)]
 mod tests {
     use milp_exact::number;
-    use milp_model::policy;
 
-    use super::super::super::steering;
-
-    fn sub_ticks(ticks: u64) -> u64 {
-        policy::DetBudget::from_ticks(ticks).sub_ticks()
-    }
+    use crate::par_root::budgets;
 
     /// Work left after the pauses at 1,024 and 2,048 ticks for the bounds seen there.
     fn after_two_pauses(first: Option<i64>, second: Option<i64>) -> Option<u64> {
@@ -73,18 +65,15 @@ mod tests {
         let half = super::ProgressPauses::first_cap_sub_ticks();
         assert_eq!(
             pauses.resume_sub_ticks(first.as_ref(), half),
-            Some(sub_ticks(steering::ROOT_PARALLEL_THRESHOLD_TICKS) - half)
+            Some(budgets::ticks(budgets::ROUNDS_START_TICKS) - half)
         );
-        pauses.resume_sub_ticks(
-            second.as_ref(),
-            sub_ticks(steering::ROOT_PARALLEL_THRESHOLD_TICKS),
-        )
+        pauses.resume_sub_ticks(second.as_ref(), budgets::ticks(budgets::ROUNDS_START_TICKS))
     }
 
     #[test]
     fn opening_lp_goes_on_past_the_threshold_only_while_its_bound_rises() {
-        let extension = sub_ticks(steering::SINGLE_THREAD_LP_BURST_TICKS)
-            - sub_ticks(steering::ROOT_PARALLEL_THRESHOLD_TICKS);
+        let extension = budgets::ticks(budgets::SINGLE_THREAD_BURST_TICKS)
+            - budgets::ticks(budgets::ROUNDS_START_TICKS);
         assert_eq!(after_two_pauses(Some(-30), Some(-29)), Some(extension));
         assert_eq!(after_two_pauses(None, Some(-30)), Some(extension));
         assert_eq!(after_two_pauses(None, None), Some(extension));
@@ -99,17 +88,14 @@ mod tests {
         for (idx, ticks) in super::PAUSE_TICKS.into_iter().enumerate() {
             let next = pauses.resume_sub_ticks(
                 Some(&bound(i64::try_from(idx).expect("small"))),
-                sub_ticks(ticks),
+                budgets::ticks(ticks),
             );
             assert_eq!(next.is_some(), idx + 1 < super::PAUSE_TICKS.len());
         }
 
         let mut overrun = super::ProgressPauses::default();
         assert_eq!(
-            overrun.resume_sub_ticks(
-                Some(&bound(0)),
-                sub_ticks(steering::ROOT_PARALLEL_THRESHOLD_TICKS)
-            ),
+            overrun.resume_sub_ticks(Some(&bound(0)), budgets::ticks(budgets::ROUNDS_START_TICKS)),
             None
         );
     }

@@ -233,7 +233,7 @@ fn fix_and_resolve(
 ) -> Result<WorkingCompletion, session::SessionError> {
     if let Some(state) = options.warm {
         // A stale or incompatible saved basis only costs warmth: the current basis stays loaded.
-        let _ = lp.load_basis_or_adapt(state);
+        let _ = fault::loaded(lp.load_basis_or_adapt(state))?;
     }
     clock.record_scan(fixed.len().saturating_mul(2).max(1));
     for &(col, value) in fixed {
@@ -434,7 +434,8 @@ pub fn settle_primary_or_adopt_aux(
     clock: &mut clock::DetClock,
 ) -> Result<SettleDecision, session::SessionError> {
     if let Some(ref settled) = aux {
-        let _ = primary.load_basis(&settled.basis);
+        // A refused basis only costs warmth.
+        let _ = fault::loaded(primary.load_basis(&settled.basis))?;
     }
 
     let req = session::LpRequest::from_policy(&primary.policy())

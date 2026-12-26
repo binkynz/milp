@@ -8,7 +8,7 @@ use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::{conflict, estimate, metrics};
 
-use super::{cache, open_work};
+use super::{cache, clause_log, open_work};
 use crate::branch::{self, pseudocost, reduced_costs, store};
 use crate::{self as search, node_tasks};
 
@@ -30,10 +30,12 @@ impl<T> VersionedTable<T> {
     }
 }
 
-/// Shared cut pool, learned-clause store, pseudocost table, and pending pseudocost updates.
+/// Shared cut pool, learned-clause store and its batch log, pseudocost table, and pending
+/// pseudocost updates.
 pub(crate) struct SharedTables {
     pub(crate) cuts: VersionedTable<pool::CutPool>,
     pub(crate) clauses: VersionedTable<conflict::ConflictStore>,
+    pub(crate) clause_log: clause_log::ClauseLog,
     pub(crate) pseudocosts: VersionedTable<branch::PseudocostTable>,
     pub(crate) pending_pseudocosts: pseudocost::PendingPseudocostUpdates,
 }

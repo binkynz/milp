@@ -930,7 +930,7 @@ fn det_clock_metering_and_cancel_checks_on_search_and_orbital_propagation() {
     assert!(prop_clk.spent_sub_ticks() > 0);
     let mut pol = policy::SymmetryPolicy::default();
     pol.orbitopal = policy::Switch::Off;
-    pol.lex = policy::Switch::Off;
+    pol.lex = policy::LexMode::Off;
     pol.orbital = policy::Switch::On;
     pol.orbital_gate = policy::SymmetryGate::Always;
     let mut boxes = vec![(0_i64, 1_i64); 4];

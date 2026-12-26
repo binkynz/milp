@@ -129,6 +129,7 @@ fn steering_primal_iterate_rejects_empty_and_non_finite_maps() {
     let lp = session::LpSession::from_problem(&prob, policy::LpBridgePolicy::default()).unwrap();
     let c0 = *lp.lowered().col_map.first().unwrap();
     let c1 = *lp.lowered().col_map.get(1).unwrap();
+    assert_eq!(session::map_finite_primals(&[], &[]), Some(Vec::new()));
     assert_eq!(session::map_finite_primals(&[], &[1.0, 2.0]), None);
     assert_eq!(session::map_finite_primals(&[c0, c1], &[]), None);
     assert_eq!(session::map_finite_primals(&[c0, c1], &[1.0]), None);

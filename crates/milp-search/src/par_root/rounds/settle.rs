@@ -1,25 +1,13 @@
 //! Settled `AuxSettlement` adoption when the primary root LP remains unsettled.
 
-use milp_core::{clock, proof};
-use milp_exact::{number, value};
+use milp_core::clock;
+use milp_exact::value;
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, completion_working, session, verify};
 use milp_model::policy;
 
+use super::merge;
 use crate::{self as search, branch, clock_merge};
-
-pub(super) struct AuxAdoptState<'a> {
-    pub(super) best_incumbent: &'a Option<search::IncumbentRecord>,
-    pub(super) best_safe_bound: &'a mut Option<number::Rational>,
-    pub(super) best_basis: &'a mut Option<basis::BasisState>,
-    pub(super) settled_primals: &'a mut Option<Vec<f64>>,
-    pub(super) steering_primals: &'a mut Option<Vec<f64>>,
-    pub(super) last_lp_outcome: &'a mut Option<session::LpOutcome>,
-    pub(super) best_reduced_costs: &'a mut Option<verify::RawReducedCostBundle>,
-    pub(super) cut_loop_lp: &'a mut Option<Box<session::LpSession>>,
-    pub(super) cut_loop_advanced: &'a mut bool,
-    pub(super) candidate_ray: &'a Option<proof::Ray>,
-}
 
 pub(super) struct AuxAdoptTargets<'a> {
     pub(super) primary_lp: &'a mut session::LpSession,
@@ -32,7 +20,8 @@ pub(super) struct AuxAdoptTargets<'a> {
 pub(super) fn try_settle_or_adopt_aux(
     req_in: &super::super::ParRootRequest<'_>,
     targets: AuxAdoptTargets<'_>,
-    state: AuxAdoptState<'_>,
+    acc: &mut super::super::ParRootState,
+    cut_loop: &mut merge::CutLoopCarry,
     settlement: basis::AuxSettlement,
     aux_rc: Option<verify::RawReducedCostBundle>,
 ) -> Result<Option<super::super::ParRootOutcome>, search::SearchError> {
@@ -51,12 +40,7 @@ pub(super) fn try_settle_or_adopt_aux(
     if let clock::CheckOutcome::Stop(reason) =
         search::check_budget(mip_policy, global_clock, cancel)
     {
-        return Ok(Some(super::super::ParRootOutcome::Stopped {
-            reason,
-            best_dual_bound: state.best_safe_bound.clone(),
-            incumbent: state.best_incumbent.clone(),
-            candidate_ray: state.candidate_ray.clone(),
-        }));
+        return Ok(Some(std::mem::take(acc).stopped(reason)));
     }
     let global_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
     let settle_cap = settle_cap_from_policy(mip_policy.search.budgets.root_stage_cap);
@@ -80,13 +64,12 @@ pub(super) fn try_settle_or_adopt_aux(
     match decision {
         completion_working::SettleDecision::AdoptedAux(adopted) => {
             if aux_rc.is_some() {
-                *state.best_reduced_costs = aux_rc;
+                acc.best_reduced_costs = aux_rc;
             }
             let bas = adopted.basis;
             let _ = crate::load_basis_or_cold(primary_lp, &bas)?;
-            *state.best_basis = Some(bas);
-            *state.cut_loop_lp = None;
-            *state.cut_loop_advanced = false;
+            acc.best_basis = Some(bas);
+            *cut_loop = merge::CutLoopCarry::default();
             match adopted.outcome {
                 basis::SettledOutcome::Infeasible { .. } => {
                     return Ok(Some(super::super::ParRootOutcome::Infeasible));
@@ -97,10 +80,9 @@ pub(super) fn try_settle_or_adopt_aux(
                         global_clock,
                         observer,
                         bound.value(),
-                        state.best_safe_bound,
-                        state.best_incumbent,
+                        acc,
                     );
-                    *state.last_lp_outcome = Some(session::LpOutcome::Cutoff { safe_bound: bound });
+                    acc.last_lp_outcome = Some(session::LpOutcome::Cutoff { safe_bound: bound });
                 }
                 basis::SettledOutcome::Optimal {
                     safe_bound,
@@ -113,8 +95,7 @@ pub(super) fn try_settle_or_adopt_aux(
                             global_clock,
                             observer,
                             sb.value(),
-                            state.best_safe_bound,
-                            state.best_incumbent,
+                            acc,
                         );
                     }
                     let mut dense_p = vec![0.0_f64; prob.columns().len()];
@@ -123,9 +104,9 @@ pub(super) fn try_settle_or_adopt_aux(
                             *d = val;
                         }
                     }
-                    *state.settled_primals = Some(dense_p.clone());
-                    *state.steering_primals = Some(dense_p.clone());
-                    *state.last_lp_outcome = Some(session::LpOutcome::Optimal {
+                    acc.settled_primals = Some(dense_p.clone());
+                    acc.steering_primals = Some(dense_p.clone());
+                    acc.last_lp_outcome = Some(session::LpOutcome::Optimal {
                         objective_approx,
                         safe_bound,
                         primal_dual_verified: safe_bound.is_some(),
@@ -145,26 +126,24 @@ pub(super) fn try_settle_or_adopt_aux(
                     global_clock,
                     observer,
                     sb.value(),
-                    state.best_safe_bound,
-                    state.best_incumbent,
+                    acc,
                 );
             }
             if let Some(rc) = primary_lp.take_reduced_costs() {
-                *state.best_reduced_costs = Some(rc);
+                acc.best_reduced_costs = Some(rc);
             }
             if let Some(primal) = primary_lp.primal_iterate() {
-                *state.settled_primals = Some(primal.clone());
-                *state.steering_primals = Some(primal.clone());
-                *state.last_lp_outcome = Some(session::LpOutcome::Optimal {
+                acc.settled_primals = Some(primal.clone());
+                acc.steering_primals = Some(primal.clone());
+                acc.last_lp_outcome = Some(session::LpOutcome::Optimal {
                     objective_approx,
                     safe_bound,
                     primal_dual_verified: safe_bound.is_some(),
                     primal,
                 });
             }
-            *state.best_basis = Some(basis);
-            *state.cut_loop_lp = None;
-            *state.cut_loop_advanced = false;
+            acc.best_basis = Some(basis);
+            *cut_loop = merge::CutLoopCarry::default();
         }
         completion_working::SettleDecision::PrimaryInfeasible { verified } => {
             if let Some(outcome) = settle_primary_infeasible_outcome(verified) {
@@ -177,12 +156,10 @@ pub(super) fn try_settle_or_adopt_aux(
                 global_clock,
                 observer,
                 safe_bound.value(),
-                state.best_safe_bound,
-                state.best_incumbent,
+                acc,
             );
-            *state.last_lp_outcome = Some(session::LpOutcome::Cutoff { safe_bound });
-            *state.cut_loop_lp = None;
-            *state.cut_loop_advanced = false;
+            acc.last_lp_outcome = Some(session::LpOutcome::Cutoff { safe_bound });
+            *cut_loop = merge::CutLoopCarry::default();
         }
         completion_working::SettleDecision::Unsolved(_) => {}
     }
@@ -198,12 +175,11 @@ fn maybe_update_safe_bound(
     global_clock: &clock::GlobalClock,
     observer: &mut dyn search::SearchObserver,
     raw_bound: value::Value,
-    best_safe_bound: &mut Option<number::Rational>,
-    best_incumbent: &Option<search::IncumbentRecord>,
+    acc: &mut super::super::ParRootState,
 ) {
     let r = ctx.objective.bound_from_safe(raw_bound);
-    if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
-        *best_safe_bound = Some(r);
+    if acc.best_safe_bound.as_ref().is_none_or(|old| r > *old) {
+        acc.best_safe_bound = Some(r);
         if matches!(
             search::check_budget(mip_policy, global_clock, cancel),
             clock::CheckOutcome::Continue
@@ -211,8 +187,8 @@ fn maybe_update_safe_bound(
             search::report_dual_bound(
                 observer,
                 ctx.objective.active_level,
-                best_safe_bound.as_ref(),
-                best_incumbent.as_ref().map(|i| &i.point.objective),
+                acc.best_safe_bound.as_ref(),
+                acc.incumbent_objective(),
                 global_clock.cumulative_sub_ticks(),
             );
         }
@@ -230,13 +206,10 @@ pub(super) fn settle_primary_infeasible_outcome(
 pub(super) fn settle_cap_from_policy(
     root_stage_cap: Option<policy::DetBudget>,
 ) -> policy::DetBudget {
-    root_stage_cap
-        .map(|c| {
-            if c.sub_ticks() == 0 {
-                policy::DetBudget::from_sub_ticks(1)
-            } else {
-                c
-            }
-        })
-        .unwrap_or_else(|| policy::DetBudget::from_sub_ticks(u64::MAX / 4))
+    root_stage_cap.map_or(policy::DetBudget::from_sub_ticks(u64::MAX / 4), |cap| {
+        cap.max(policy::DetBudget::from_sub_ticks(1))
+    })
 }
+
+#[cfg(test)]
+mod tests;

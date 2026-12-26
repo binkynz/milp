@@ -175,6 +175,21 @@ never internal refactors, threshold tuning, or private module reorganizations.
   resumed with a different cutoff), and added read-only `Session::best_interior_primal()`.
   Multi-level solves whose exact hold exceeds the row limits now return the settled levels'
   solution as `Feasible` (`Aborted`) instead of failing with `InvalidOptions`.
+  Added `milp_model::policy::LexMode` (`Off`, `Pairs` default, `Full`) replacing
+  `SymmetryPolicy::lex: Switch` (so `static_lex` ablation disables static pair cuts cleanly while
+  keeping default pair symmetry breaking), plus `SymmetryPropagator::enforced_lex_pairs`.
+  Added `milp_simplex::barrier::solve_with_execution` for deterministic parallel elimination-tree
+  subtree refactorization (bit-exact `value`, `pivot`, and `DetClock` across worker counts).
+  Added `milp_model::lp_bridge::completion::try_solve_exact_completion_resumable`; removed
+  `milp_lp::recession::settle` (use `try_settle`) and `LpSession::apply_pending_presolve_warm`
+  (use `settle_pending_presolve_warm`). Preserved paused reduced-basis warm starts on transient
+  cancel/expiry during `resume_presolve_warm`, guarded `primal_iterate` against non-finite values,
+  and propagated basis-load engine faults in cold completion. Certified flow-cover separation now
+  emits exact two-arm integer split proofs (`cut_vipr` verified), symmetry propagation skips
+  orbital passes with no explored sibling branch, barrier conditioning repair retries the
+  next-longest row when the longest fails to exchange, single-thread steering drops unused absolute
+  per-pass tick caps in favor of LP-scaled shares, and multi-worker clause synchronization replays
+  bounded delta logs in steady state instead of copying the full store.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.

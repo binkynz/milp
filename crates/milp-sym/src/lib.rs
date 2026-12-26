@@ -75,7 +75,7 @@ pub fn apply_ablation_policy(
     if !overrides.is_enabled(ablation::ComponentId::Symmetry(
         ablation::SymmetryKind::StaticLex,
     )) {
-        policy.lex = policy::Switch::Off;
+        policy.lex = policy::LexMode::Off;
     }
     if !overrides.is_enabled(ablation::ComponentId::Symmetry(
         ablation::SymmetryKind::DynamicOrbital,

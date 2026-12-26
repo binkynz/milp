@@ -5,7 +5,7 @@ use milp_heur as heur;
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session, verify};
 
-use crate::par_root::{self, steering};
+use crate::par_root::{self, root_lp};
 use crate::{self as search, clock_merge, commit, node_tasks, root_tasks, waves};
 
 /// Live LP of the furthest `CutLoop` worker, carried across rounds.
@@ -31,7 +31,7 @@ impl RoundMerge<'_, '_, '_> {
     /// Merges the next worker. A stopped worker still pays its work, but yields no events.
     pub(super) fn absorb(&mut self, wout: root_tasks::RootTaskOutput) -> waves::WaveStep {
         self.targets.global_clock.merge_deltas([wout.clock_delta]);
-        steering::add_metrics_delta(self.targets.delta, &wout.metrics_delta);
+        add_metrics_delta(self.targets.delta, &wout.metrics_delta);
         // Never poison tree LNS cooldowns with misses from unsettled par_root steering rounds,
         // while still preserving CutoffJump outcomes, LNS hits, and sub-MIP cost samples.
         let heur_delta = if wout.role == search::RootTaskRole::DiveWorker {
@@ -104,11 +104,7 @@ impl RoundMerge<'_, '_, '_> {
                     node_tasks::HeurEvalInput {
                         ctx,
                         mip_policy: self.req.mip_policy,
-                        incumbent_bound: self
-                            .acc
-                            .best_incumbent
-                            .as_ref()
-                            .map(|b| &b.point.objective),
+                        incumbent_bound: self.acc.incumbent_objective(),
                         held_limits: self.req.exact_held,
                         found_at_node: 0,
                         found_work_sub_ticks: global_clock.level_sub_ticks(),
@@ -135,9 +131,8 @@ impl RoundMerge<'_, '_, '_> {
             if let Some(rec) = evaluated
                 && self
                     .acc
-                    .best_incumbent
-                    .as_ref()
-                    .is_none_or(|prev| rec.point.objective < prev.point.objective)
+                    .incumbent_objective()
+                    .is_none_or(|prev| rec.point.objective < *prev)
             {
                 commit::announce_incumbent(
                     self.targets.observer,
@@ -145,7 +140,7 @@ impl RoundMerge<'_, '_, '_> {
                     &rec,
                     self.targets.global_clock.cumulative_sub_ticks(),
                 );
-                search::adopt_incumbent(&mut self.acc.best_incumbent, rec);
+                self.acc.adopt_incumbent(rec);
             }
         }
     }
@@ -155,7 +150,7 @@ impl RoundMerge<'_, '_, '_> {
             return;
         };
         let objective = &self.req.ctx.objective;
-        if let Some(sb) = steering::outcome_safe_bound(&out) {
+        if let Some(sb) = root_lp::safe_bound(&out) {
             let r = objective.bound_from_safe(sb.value());
             if self.acc.best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                 self.acc.best_safe_bound = Some(r);
@@ -172,7 +167,7 @@ impl RoundMerge<'_, '_, '_> {
                         self.targets.observer,
                         objective.active_level,
                         self.acc.best_safe_bound.as_ref(),
-                        self.acc.best_incumbent.as_ref().map(|i| &i.point.objective),
+                        self.acc.incumbent_objective(),
                         self.targets.global_clock.cumulative_sub_ticks(),
                     );
                 }
@@ -183,7 +178,7 @@ impl RoundMerge<'_, '_, '_> {
             return;
         }
 
-        let is_terminal = steering::is_outcome_settled(&out);
+        let is_terminal = root_lp::is_settled(&out);
         if !is_terminal && self.cut_loop_settled {
             return;
         }
@@ -201,13 +196,7 @@ impl RoundMerge<'_, '_, '_> {
             self.cut_loop.lp = lp.lp_session;
             self.cut_loop.advanced = true;
         }
-        if is_terminal
-            || !self
-                .acc
-                .last_lp_outcome
-                .as_ref()
-                .is_some_and(steering::is_outcome_settled)
-        {
+        if is_terminal || !self.acc.is_lp_settled() {
             self.acc.last_lp_outcome = Some(out);
         }
         if lp.reduced_costs.is_some() {
@@ -215,4 +204,23 @@ impl RoundMerge<'_, '_, '_> {
         }
         self.cut_loop_settled |= is_terminal;
     }
+}
+
+fn add_metrics_delta(dst: &mut metrics::MetricsDelta, src: &metrics::MetricsDelta) {
+    for (d, &s) in dst
+        .phase_sub_ticks
+        .iter_mut()
+        .zip(src.phase_sub_ticks.iter())
+    {
+        *d = d.saturating_add(s);
+    }
+    dst.heur_lp_sub_ticks = dst.heur_lp_sub_ticks.saturating_add(src.heur_lp_sub_ticks);
+    dst.node_lp_sub_ticks = dst.node_lp_sub_ticks.saturating_add(src.node_lp_sub_ticks);
+    dst.nodes_processed = dst.nodes_processed.saturating_add(src.nodes_processed);
+    dst.lp_solves = dst.lp_solves.saturating_add(src.lp_solves);
+    dst.simplex_pivots = dst.simplex_pivots.saturating_add(src.simplex_pivots);
+    dst.cuts_applied = dst.cuts_applied.saturating_add(src.cuts_applied);
+    dst.clauses_learned = dst.clauses_learned.saturating_add(src.clauses_learned);
+    dst.tightenings = dst.tightenings.saturating_add(src.tightenings);
+    dst.restarts = dst.restarts.saturating_add(src.restarts);
 }

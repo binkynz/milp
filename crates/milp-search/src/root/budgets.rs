@@ -8,6 +8,7 @@ use milp_model::policy;
 
 use super::schedule;
 use crate::branch::{self, state, trail};
+use crate::par_root::budgets as par_budgets;
 use crate::{self as search, commit, epoch};
 
 pub(super) fn rel_gap_ratio(
@@ -57,11 +58,7 @@ pub(super) fn smooth_gap_scale_from_ratio(rel_gap: Option<f64>) -> f64 {
 }
 
 pub(super) fn effective_root_stage_cap_sub(mip_policy: &policy::MipPolicy) -> Option<u64> {
-    mip_policy
-        .search
-        .budgets
-        .root_stage_cap
-        .map(|cap| cap.sub_ticks().max(1))
+    par_budgets::stage_cap(mip_policy.search.budgets.root_stage_cap)
 }
 
 /// Measured root LP work on this model: this epoch's root LP solves (cold plus cut-loop
@@ -97,9 +94,7 @@ pub(super) fn pre_cut_heur_cap_sub(
 ) -> u64 {
     let price = rounding_price_sub(km, weights);
 
-    root_stage_cap_sub
-        .map_or(price, |cap| price.min(cap))
-        .max(1)
+    par_budgets::capped(price, root_stage_cap_sub).max(1)
 }
 
 pub(super) struct Stage4Budgets {
@@ -114,11 +109,10 @@ pub(super) fn compute_stage4_budgets(
     root_lp_sub: u64,
     remaining_root_cap: Option<u64>,
 ) -> Stage4Budgets {
-    let bound = |v: u64| remaining_root_cap.map_or(v, |cap| v.min(cap));
-    let w_ref = bound(root_lp_sub).max(1);
+    let w_ref = par_budgets::capped(root_lp_sub, remaining_root_cap).max(1);
 
     Stage4Budgets {
-        base_phase_cap: bound(w_ref.saturating_mul(4)),
+        base_phase_cap: par_budgets::capped(w_ref.saturating_mul(4), remaining_root_cap),
         min_stage_floor: w_ref / 2,
         w_ref,
     }
@@ -186,7 +180,7 @@ pub(super) fn effective_stage4_phase_cap(
     } else {
         raw_phase_cap.saturating_sub(root_heur_spent / 2)
     };
-    remaining_root_cap.map_or(unclipped_phase_cap, |cap| unclipped_phase_cap.min(cap))
+    par_budgets::capped(unclipped_phase_cap, remaining_root_cap)
 }
 
 /// Root skeleton-completion headroom ceiling derived from [`policy::LpBridgePolicy`]

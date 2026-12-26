@@ -365,7 +365,7 @@ fn dynamic_orbital_fixing_csr_gate_and_exponential_backoff() {
 
     let mut pol = policy::SymmetryPolicy::default();
     pol.orbitopal = policy::Switch::Off;
-    pol.lex = policy::Switch::Off;
+    pol.lex = policy::LexMode::Off;
     pol.orbital = policy::Switch::On;
     pol.orbital_gate = policy::SymmetryGate::AnyOf {
         min_nodes: policy::BoundCount::const_new(10),
@@ -407,20 +407,42 @@ fn dynamic_orbital_fixing_csr_gate_and_exponential_backoff() {
         symmetry::propagate::PropagationOutcome::SkippedGateOrCooldown
     ));
 
-    // Past depth gate (depth = 3) with empty branch_path -> zero-yield twice triggers cooldown = 2!
-    let depth_ctx = symmetry::propagate::BoxSearchContext::new(&[], 0, 3);
-    let r1 = det
-        .propagator
-        .propagate_boxes(&pol, &mut boxes, depth_ctx, None, &mut clk);
-    let r2 = det
-        .propagator
-        .propagate_boxes(&pol, &mut boxes, depth_ctx, None, &mut clk);
-    let r3_cooldown = det
-        .propagator
-        .propagate_boxes(&pol, &mut boxes, depth_ctx, None, &mut clk);
-    let r4_cooldown = det
-        .propagator
-        .propagate_boxes(&pol, &mut boxes, depth_ctx, None, &mut clk);
+    // Past the gate, a path without a closed sibling skips for free and leaves the backoff alone.
+    let step = |sibling_explored| {
+        [symmetry::propagate::BranchDecision {
+            column: 0,
+            branched_val: 0,
+            sibling_explored,
+        }]
+    };
+    let work_before = clk.spent_sub_ticks();
+    let backoff_before = det.propagator.backoff.clone();
+    for path in [&[][..], &step(false)[..]] {
+        let idle = det.propagator.propagate_boxes(
+            &pol,
+            &mut boxes,
+            symmetry::propagate::BoxSearchContext::new(path, 10, 3),
+            None,
+            &mut clk,
+        );
+        assert_eq!(
+            idle,
+            symmetry::propagate::PropagationOutcome::SkippedGateOrCooldown
+        );
+    }
+    assert_eq!(clk.spent_sub_ticks(), work_before);
+    assert_eq!(det.propagator.backoff, backoff_before);
+
+    // An orbit that is already fixed yields nothing: twice in a row triggers cooldown = 2.
+    let explored = step(true);
+    let depth_ctx = symmetry::propagate::BoxSearchContext::new(&explored, 0, 3);
+    let mut fixed = vec![(0_i64, 0_i64); 4];
+    let mut idle_call = || {
+        det.propagator
+            .propagate_boxes(&pol, &mut fixed, depth_ctx, None, &mut clk)
+    };
+    let (r1, r2) = (idle_call(), idle_call());
+    let (r3_cooldown, r4_cooldown) = (idle_call(), idle_call());
     let r5_resumed = det.propagator.propagate_boxes(
         &pol,
         &mut boxes,
@@ -479,7 +501,7 @@ fn static_omega_lex_and_clock_determinism() {
 
     let mut pol = policy::SymmetryPolicy::default();
     pol.orbitopal = policy::Switch::Off;
-    pol.lex = policy::Switch::On;
+    pol.lex = policy::LexMode::Full;
     pol.orbital = policy::Switch::Off;
 
     let mut c1 = test_clock();

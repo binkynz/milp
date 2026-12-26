@@ -253,7 +253,6 @@ pub(super) fn run_tree_search_loop(
                 heur_scheduler: &heur_scheduler,
                 search_regime: barrier_regime,
                 global_clock: &global_clock,
-                #[cfg(feature = "vipr")]
                 plan: &plan,
                 #[cfg(feature = "vipr")]
                 vipr_rec: tree
@@ -272,6 +271,8 @@ pub(super) fn run_tree_search_loop(
         let results = tree
             .barrier_runner
             .run_epoch(&plan, &view, limit_remaining, cancel)?;
+        // The commit writes the shared tables in place only once no view holds them.
+        drop(view);
         if results.is_empty() && clock::CancelToken::any_cancelled(cancel) {
             exit = Some(restart::finalize::TreeExit::Stopped(
                 clock::StopReason::Cancelled,

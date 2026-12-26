@@ -275,6 +275,20 @@ pub enum SymmetryTrigger {
     Periodic,
 }
 
+/// Static lexicographic symmetry breaking strength.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LexMode {
+    /// No static ordering; dynamic orbital fixing keeps every generator.
+    Off,
+    /// Order interchangeable binaries pairwise through global rows and clauses.
+    #[default]
+    Pairs,
+    /// [`Self::Pairs`] plus lexicographic propagation of the remaining generators.
+    Full,
+}
+
 /// Activation gate governing dynamic orbital domain propagation.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

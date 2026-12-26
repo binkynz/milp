@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem, util};
+use milp_core::{clock, domain, invariant, problem, util};
 use milp_exact::{number, value};
 use milp_simplex::{model as simplex_model, policy as simplex_policy, session as simplex_session};
 
@@ -130,6 +130,9 @@ pub struct ColdCompletion {
 
 /// [`solve_exact_completion_metered`] that starts from `warm` (a basis an earlier budget-stopped
 /// run on the same fixing reached) and returns the basis it reaches when it stops on its budget.
+///
+/// An engine fault is logged and reported as undecided, which proves nothing about the fixing;
+/// [`try_solve_exact_completion_resumable`] returns it.
 pub fn solve_exact_completion_resumable(
     request: &CompletionRequest<'_>,
     budget: CompletionBudget,
@@ -137,6 +140,22 @@ pub fn solve_exact_completion_resumable(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> ColdCompletion {
+    try_solve_exact_completion_resumable(request, budget, warm, cancel, clock).unwrap_or(
+        ColdCompletion {
+            status: CompletionStatus::Undecided,
+            resume_basis: None,
+        },
+    )
+}
+
+/// [`solve_exact_completion_resumable`] that fails when an engine invariant breaks.
+pub fn try_solve_exact_completion_resumable(
+    request: &CompletionRequest<'_>,
+    budget: CompletionBudget,
+    warm: Option<&ColdCompletionBasis>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<ColdCompletion, invariant::Error> {
     let mut frame = clock.push_frame(budget.work_cap);
     let mut resume_basis = None;
     let status = solve_completion_inner(
@@ -149,10 +168,10 @@ pub fn solve_exact_completion_resumable(
     );
     let _ = frame.finish();
 
-    ColdCompletion {
-        status,
+    Ok(ColdCompletion {
+        status: status?,
         resume_basis,
-    }
+    })
 }
 
 /// Work and pivot caps of one reduced-LP completion.
@@ -176,14 +195,14 @@ fn solve_completion_inner(
     resume: &mut Option<ColdCompletionBasis>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> CompletionStatus {
+) -> Result<CompletionStatus, invariant::Error> {
     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-        return CompletionStatus::Undecided;
+        return Ok(CompletionStatus::Undecided);
     }
 
     let km = request.model;
     if request.objective_slot > 0 && request.objective_slot >= km.levels().len() {
-        return CompletionStatus::Undecided;
+        return Ok(CompletionStatus::Undecided);
     }
     let num_cols = km.num_cols();
     clock.record_scan(
@@ -196,12 +215,12 @@ fn solve_completion_inner(
 
     for &(col, val) in request.fixed {
         let Some(slot) = fixed_vals.get_mut(col.slot()) else {
-            return CompletionStatus::Undecided;
+            return Ok(CompletionStatus::Undecided);
         };
         if let Some(prev) = *slot
             && prev != val
         {
-            return CompletionStatus::Infeasible;
+            return Ok(CompletionStatus::Infeasible);
         }
         *slot = Some(val);
     }
@@ -213,19 +232,19 @@ fn solve_completion_inner(
             (spec.lower, spec.upper)
             && lo > hi
         {
-            return CompletionStatus::Infeasible;
+            return Ok(CompletionStatus::Infeasible);
         }
         match maybe_fixed {
             Some(v) => {
                 if let domain::Endpoint::Finite(lo) = spec.lower
                     && v < lo
                 {
-                    return CompletionStatus::Infeasible;
+                    return Ok(CompletionStatus::Infeasible);
                 }
                 if let domain::Endpoint::Finite(hi) = spec.upper
                     && v > hi
                 {
-                    return CompletionStatus::Infeasible;
+                    return Ok(CompletionStatus::Infeasible);
                 }
             }
             None => {
@@ -247,11 +266,13 @@ fn solve_completion_inner(
             })
             .collect::<Vec<_>>();
         clock.record_scan(km.total_nnz().div_ceil(8).max(1));
-        return match verify::verify_exact_rational_candidate(km, &rats, clock) {
-            Ok(()) => CompletionStatus::OptimalExact { values: rats },
-            Err(verify::VerifyError::RationalCandidateInvalid) => CompletionStatus::Infeasible,
-            Err(_) => CompletionStatus::Undecided,
-        };
+        return Ok(
+            match verify::verify_exact_rational_candidate(km, &rats, clock) {
+                Ok(()) => CompletionStatus::OptimalExact { values: rats },
+                Err(verify::VerifyError::RationalCandidateInvalid) => CompletionStatus::Infeasible,
+                Err(_) => CompletionStatus::Undecided,
+            },
+        );
     }
 
     // Build reduced continuous simplex LP over unfixed columns, including active indicator payloads.
@@ -263,8 +284,8 @@ fn solve_completion_inner(
         match attempt::reduce_constraint_row(terms, row_spec.range, &fixed_vals, &col_to_cont) {
             attempt::ReduceRowOutcome::Active(row) => reduced_rows.push(row),
             attempt::ReduceRowOutcome::Trivial => {}
-            attempt::ReduceRowOutcome::Infeasible => return CompletionStatus::Infeasible,
-            attempt::ReduceRowOutcome::Undecided => return CompletionStatus::Undecided,
+            attempt::ReduceRowOutcome::Infeasible => return Ok(CompletionStatus::Infeasible),
+            attempt::ReduceRowOutcome::Undecided => return Ok(CompletionStatus::Undecided),
         }
     }
     for (ind_slot, ind) in km.indicators().iter().enumerate() {
@@ -292,8 +313,10 @@ fn solve_completion_inner(
                 match attempt::reduce_constraint_row(terms, ind.range, &fixed_vals, &col_to_cont) {
                     attempt::ReduceRowOutcome::Active(row) => reduced_rows.push(row),
                     attempt::ReduceRowOutcome::Trivial => {}
-                    attempt::ReduceRowOutcome::Infeasible => return CompletionStatus::Infeasible,
-                    attempt::ReduceRowOutcome::Undecided => return CompletionStatus::Undecided,
+                    attempt::ReduceRowOutcome::Infeasible => {
+                        return Ok(CompletionStatus::Infeasible);
+                    }
+                    attempt::ReduceRowOutcome::Undecided => return Ok(CompletionStatus::Undecided),
                 }
             }
             (problem::constraint::IndicatorMode::Iff, false)
@@ -304,10 +327,10 @@ fn solve_completion_inner(
                 // spawning simplex; continuous-payload negations remain guarded by exact
                 // post-solve verification (`verify_indicators_and_cardinalities_exact`).
                 match attempt::reduce_constraint_row(terms, ind.range, &fixed_vals, &col_to_cont) {
-                    attempt::ReduceRowOutcome::Trivial => return CompletionStatus::Infeasible,
+                    attempt::ReduceRowOutcome::Trivial => return Ok(CompletionStatus::Infeasible),
                     attempt::ReduceRowOutcome::Infeasible
                     | attempt::ReduceRowOutcome::Active(_) => {}
-                    attempt::ReduceRowOutcome::Undecided => return CompletionStatus::Undecided,
+                    attempt::ReduceRowOutcome::Undecided => return Ok(CompletionStatus::Undecided),
                 }
             }
             _ => {}
@@ -333,53 +356,45 @@ fn solve_completion_inner(
     }
     if !cost_overflow && cont_costs.iter().all(|&c| c == 0) {
         let zero_cand = attempt::zero_continuous_candidate(km, &cont_cols);
-        match attempt::reduced_rows_satisfied_by_i64(&reduced_rows, &zero_cand) {
-            Ok(true) => {
-                let mut full_values = Vec::with_capacity(num_cols);
-                for (slot, &mv) in fixed_vals.iter().enumerate() {
-                    let val = match mv {
-                        Some(v) => v,
-                        None => col_to_cont
-                            .get(slot)
-                            .copied()
-                            .flatten()
-                            .and_then(|c_idx| zero_cand.get(c_idx).copied())
-                            .unwrap_or(0),
-                    };
-                    full_values.push(number::Rational::from_value(value::Value::from_i128(
-                        i128::from(val),
-                    )));
-                }
-                clock.record_scan(km.total_nnz().div_ceil(8).max(1));
-                if verify::verify_exact_rational_candidate(km, &full_values, clock).is_ok()
-                    && verify_indicators_and_cardinalities_exact(km, &full_values, clock)
-                {
-                    return CompletionStatus::OptimalExact {
-                        values: full_values,
-                    };
-                }
+        if attempt::reduced_rows_satisfied_by_i64(&reduced_rows, &zero_cand)? {
+            let mut full_values = Vec::with_capacity(num_cols);
+            for (slot, &mv) in fixed_vals.iter().enumerate() {
+                let val = match mv {
+                    Some(v) => v,
+                    None => col_to_cont
+                        .get(slot)
+                        .copied()
+                        .flatten()
+                        .and_then(|c_idx| zero_cand.get(c_idx).copied())
+                        .unwrap_or(0),
+                };
+                full_values.push(number::Rational::from_value(value::Value::from_i128(
+                    i128::from(val),
+                )));
             }
-            Ok(false) => {}
-            Err(_err) => {
-                // `invariant::Error::new` already logged the fault; `CompletionStatus` is
-                // exhaustively matched by downstream crates, so decline the candidate as undecided.
-                return CompletionStatus::Undecided;
+            clock.record_scan(km.total_nnz().div_ceil(8).max(1));
+            if verify::verify_exact_rational_candidate(km, &full_values, clock).is_ok()
+                && verify_indicators_and_cardinalities_exact(km, &full_values, clock)
+            {
+                return Ok(CompletionStatus::OptimalExact {
+                    values: full_values,
+                });
             }
         }
     }
 
     if clock.is_frame_expired() {
-        return CompletionStatus::Undecided;
+        return Ok(CompletionStatus::Undecided);
     }
 
     let mut sb = simplex_model::builder::Builder::new();
     let mut s_cols = Vec::with_capacity(cont_cols.len());
     for &orig_slot in &cont_cols {
         let Some(&spec) = km.columns().get(orig_slot) else {
-            return CompletionStatus::Undecided;
+            return Ok(CompletionStatus::Undecided);
         };
         let Ok(bounds) = domain::Bounds::steered(spec.lower, spec.upper) else {
-            return CompletionStatus::Undecided;
+            return Ok(CompletionStatus::Undecided);
         };
         let lo_role = if spec.lower.is_free() {
             simplex_model::column::SideRole::Steering
@@ -395,7 +410,7 @@ fn solve_completion_inner(
             bounds,
             simplex_model::column::Steering::of(lo_role, hi_role),
         ) else {
-            return CompletionStatus::Undecided;
+            return Ok(CompletionStatus::Undecided);
         };
         s_cols.push(sid);
     }
@@ -411,10 +426,10 @@ fn solve_completion_inner(
                 .and_then(|c_idx| s_cols.get(c_idx).copied().map(|sid| (sid, t.coeff)))
         });
     let Ok(obj_terms) = simplex_model::term::Terms::from_values(obj_pairs) else {
-        return CompletionStatus::Undecided;
+        return Ok(CompletionStatus::Undecided);
     };
     let Ok((mut ob, _)) = sb.objective(obj_terms) else {
-        return CompletionStatus::Undecided;
+        return Ok(CompletionStatus::Undecided);
     };
 
     let mut simplex_nnz = 0_usize;
@@ -424,14 +439,14 @@ fn solve_completion_inner(
             .iter()
             .filter_map(|&(c_idx, c)| s_cols.get(c_idx).copied().map(|sid| (sid, c)));
         let Ok(terms) = simplex_model::term::Terms::from_values(pairs) else {
-            return CompletionStatus::Undecided;
+            return Ok(CompletionStatus::Undecided);
         };
         if terms.is_empty() {
             continue;
         }
         simplex_nnz = simplex_nnz.saturating_add(row.terms.len());
         if ob.row(terms, row.range).is_err() {
-            return CompletionStatus::Undecided;
+            return Ok(CompletionStatus::Undecided);
         }
     }
     clock.record_scan(
@@ -442,7 +457,7 @@ fn solve_completion_inner(
             .max(1),
     );
     if clock.is_frame_expired() {
-        return CompletionStatus::Undecided;
+        return Ok(CompletionStatus::Undecided);
     }
 
     // The same fixing rebuilds the same reduced LP; a resumed run reuses the built one, which
@@ -476,7 +491,7 @@ fn solve_completion_inner(
     };
 
     let (first_status, retry) =
-        attempt::run_completion_attempt(&attempt_ctx, primary_pol, warm, resume, cancel, clock);
+        attempt::run_completion_attempt(&attempt_ctx, primary_pol, warm, resume, cancel, clock)?;
     if retry == attempt::RetryPolicy::RetryStrict
         && !clock::CancelToken::any_cancelled(cancel)
         && !clock.is_frame_expired()
@@ -488,11 +503,11 @@ fn solve_completion_inner(
         strict_pol.numerical.feasibility.dual = 1.0e-12;
 
         let (second_status, _) =
-            attempt::run_completion_attempt(&attempt_ctx, strict_pol, None, resume, cancel, clock);
-        return second_status;
+            attempt::run_completion_attempt(&attempt_ctx, strict_pol, None, resume, cancel, clock)?;
+        return Ok(second_status);
     }
 
-    first_status
+    Ok(first_status)
 }
 
 pub(super) struct CompletionAttemptCtx<'a> {
