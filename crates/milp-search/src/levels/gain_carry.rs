@@ -8,11 +8,14 @@ use crate::branch::{self, pseudocost};
 /// Mean carried gain per unit of the next objective's mean cost. Large enough that columns the
 /// finished level branched on rank ahead of columns first observed at the next level.
 const CARRIED_GAIN_LIFT: f64 = 100.0;
+/// Most observations carried per side. Below the reliability threshold, so the next level may still
+/// probe carried columns, and its own gains displace the carried ones sooner.
+const CARRIED_OBSERVATION_CAP: u32 = 2;
 const PPM_SCALE: f64 = 1_000_000.0;
 const SCAN_OPS_PER_OBSERVATION: usize = 4;
 
-/// Exports the gains `table` learned over columns `0..num_cols`, keeping their ratios and
-/// observation counts.
+/// Exports the gains `table` learned over columns `0..num_cols`, keeping their ratios and up to
+/// [`CARRIED_OBSERVATION_CAP`] observations a side.
 ///
 /// Gains measure the finished objective, so they are divided by their own mean and expressed in
 /// the costs of `next_terms`: rescaling either objective leaves the next level's ranking unchanged.
@@ -68,7 +71,7 @@ pub(super) fn export_gains(
         };
         out.observations.extend(std::iter::repeat_n(
             observation,
-            obs.min(pseudocost::EFFECTIVE_SAMPLE_CAP) as usize,
+            obs.min(CARRIED_OBSERVATION_CAP) as usize,
         ));
     }
     // Lifted here, then lowered and applied by the next level.
@@ -140,6 +143,29 @@ mod tests {
         for (a, b) in base.observations.iter().zip(&scaled.observations) {
             assert!(b.unit_gain_ppm.abs_diff(a.unit_gain_ppm * 4) <= 2);
         }
+    }
+
+    #[test]
+    fn carried_columns_stay_below_the_reliability_threshold() {
+        let threshold = policy::BranchScoringPolicy::default()
+            .reliability_threshold
+            .get();
+        let col = column::Id::new(0);
+        let mut table = branch::PseudocostTable::new();
+        for _ in 0..pseudocost::EFFECTIVE_SAMPLE_CAP {
+            for dir in [branch::BranchDirection::Down, branch::BranchDirection::Up] {
+                table.record_observation(col, dir, 1_000, 9);
+            }
+        }
+        assert!(table.entry(col).expect("learned").is_reliable(threshold));
+
+        let mut carried = branch::PseudocostTable::new();
+        for o in export(&table, &[1]).expect("gains").observations {
+            carried.record_observation(o.col, o.dir, o.unit_gain_ppm, o.probe_work_sub_ticks);
+        }
+        let entry = carried.entry(col).expect("carried");
+        assert_eq!((entry.down_obs, entry.up_obs), (2, 2));
+        assert!(!entry.is_reliable(threshold));
     }
 
     #[test]
