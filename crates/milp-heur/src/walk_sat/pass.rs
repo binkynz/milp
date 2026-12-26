@@ -3,6 +3,9 @@
 mod complete;
 mod seed_scores;
 
+use std::collections::BTreeSet;
+use std::ops::ControlFlow;
+
 use milp_core::clock;
 use milp_model::kernel::{model, structure, trail};
 use milp_model::policy;
@@ -73,6 +76,92 @@ pub(super) enum WalkPassOutcome {
     None,
 }
 
+/// How the loop of one walk pass ended.
+enum PassEnd {
+    /// The pass hands over this point.
+    Point(WalkPassOutcome),
+    /// The idle rule stopped it.
+    Idle,
+    /// Budget, cancellation, or no way on from a point whose completion failed.
+    Stopped,
+}
+
+/// The pass ends when `Break`, else it takes another step.
+type PassFlow = ControlFlow<PassEnd>;
+
+/// What the idle rule measures. `best_viols` and `reference_penalty` only decrease, so it sees real
+/// progress and every pass terminates.
+struct Progress {
+    idle: rows::IdleRule,
+    best_viols: usize,
+    reference_penalty: u128,
+    step: u64,
+    last_step: u64,
+    completion_work: u64,
+    last_completion_work: u64,
+    loop_start_work: u64,
+}
+
+impl Progress {
+    /// Checked before the zero-violation branch, so completion/perturbation cycles end too.
+    fn is_idle(&self, elapsed: u64) -> bool {
+        self.idle.is_idle(
+            self.step,
+            self.step.saturating_sub(self.last_step),
+            self.completion_work
+                .saturating_sub(self.last_completion_work),
+            elapsed
+                .saturating_sub(self.loop_start_work)
+                .saturating_sub(self.completion_work),
+        )
+    }
+
+    const fn mark(&mut self) {
+        self.last_step = self.step;
+        self.last_completion_work = self.completion_work;
+    }
+}
+
+/// Integer assignments that the passes of one run have settled or set aside.
+struct SkeletonMemo<'a> {
+    tried: &'a mut BTreeSet<u64>,
+    deferred_hashes: &'a mut BTreeSet<u64>,
+    deferred: &'a mut Vec<(u64, Vec<i64>)>,
+}
+
+/// One running walk pass.
+struct WalkPass<'a> {
+    ctx: &'a WalkPassContext<'a>,
+    completion: Option<InLoopCompletion<'a>>,
+    cancel: Option<&'a clock::CancelToken>,
+    memo: SkeletonMemo<'a>,
+    state: super::WalkSatState<'a>,
+    rng: clock::DeterministicRng,
+    progress: Progress,
+    escape_work: EscapeWork,
+    mixed_int_cols: Option<Vec<usize>>,
+}
+
+/// Guard graph of the pass: the one the run keeps in `slot`, built on first use. A graph cut short
+/// by the frame goes to `local` and serves this pass only.
+fn pass_guard<'g>(
+    ctx: &WalkPassContext<'_>,
+    scores: &rows::JumpScores,
+    slot: &'g mut Option<guard::GuardGraph>,
+    local: &'g mut Option<guard::GuardGraph>,
+    frame: &mut clock::ClockFrame<'_>,
+) -> &'g guard::GuardGraph {
+    if slot.is_none() {
+        let built = guard::build_guard_graph_and_prios(ctx.km, ctx.st, scores, frame);
+        if frame.is_expired() {
+            return local.insert(built);
+        }
+        *slot = Some(built);
+    }
+
+    slot.get_or_insert_with(|| guard::GuardGraph::empty(ctx.km.num_cols()))
+}
+
 /// Runs one walk pass from `seed_vals` in a frame of `ctx.pass_cap_sub_ticks`.
 ///
 /// A pass the frame or cancellation ended is not [`clock::Budgeted::Complete`], and its partial
@@ -87,77 +176,122 @@ pub(super) fn run_walk_sat_pass_with_completion(
     clock: &mut clock::DetClock,
 ) -> Result<clock::Budgeted<WalkPassOutcome>, heur::HeurError> {
     let km = ctx.km;
-    let ncols = km.num_cols();
     let mut frame = clock.push_frame_sub_ticks(ctx.pass_cap_sub_ticks.max(1));
     let Some(inc) =
         row_eval::IncrementalRows::from_model_with_mode(km, &seed_vals, ctx.row_mode, &mut frame)
     else {
-        let _ = frame.finish();
         return Ok(adapter_budget::cut_short(cancel, None));
     };
     if ctx.row_mode == row_eval::RowFilterMode::PureIntegerRows && !inc.has_active_constraints() {
-        let _ = frame.finish();
         return Ok(clock::Budgeted::Complete(WalkPassOutcome::None));
     }
 
+    let penalty = start_penalty(ctx, &seed_vals, &inc, cancel, &mut frame);
+    let guard::RunMemo {
+        tried_int_hashes,
+        deferred_int_hashes,
+        deferred_skeletons,
+        guards: [int_guard, all_guard],
+    } = memo;
+    let guard_slot = if ctx.row_mode == row_eval::RowFilterMode::AllColumns {
+        all_guard
+    } else {
+        int_guard
+    };
+    let mut local_guard = None;
+    let guard = pass_guard(
+        ctx,
+        &penalty.scores,
+        guard_slot,
+        &mut local_guard,
+        &mut frame,
+    );
+    let state = start_state(ctx, guard, seed_vals, inc, penalty);
+    let memo = SkeletonMemo {
+        tried: tried_int_hashes,
+        deferred_hashes: deferred_int_hashes,
+        deferred: deferred_skeletons,
+    };
+    let (mut pass, start_point) =
+        WalkPass::new(ctx, in_loop_completion, cancel, memo, state, &mut frame);
+    let end = match start_point {
+        Some(vals) => PassEnd::Point(WalkPassOutcome::Skeleton(vals)),
+        None => pass.walk(&mut frame)?,
+    };
+    if let Some(outcome) = pass.settled_outcome(end, &mut frame) {
+        let interrupted = frame.is_expired() || clock::CancelToken::any_cancelled(cancel);
+        let _ = frame.finish();
+        return Ok(end_pass(outcome, interrupted, cancel));
+    }
+
+    pass.sweep_last_point(&mut frame);
+    let search_expired = frame.is_expired();
+    let _ = frame.finish();
+    let outcome = pass.last_point_outcome(search_expired, clock);
+    // The row scan above reads an expired clock as unsatisfied.
+    let interrupted =
+        search_expired || clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
+
+    Ok(end_pass(outcome, interrupted, cancel))
+}
+
+/// Unit row weights, the cutoff row, and the jump score of every movable column.
+fn start_penalty(
+    ctx: &WalkPassContext<'_>,
+    seed_vals: &[i64],
+    inc: &row_eval::IncrementalRows,
+    cancel: Option<&clock::CancelToken>,
+    frame: &mut clock::ClockFrame<'_>,
+) -> super::WalkPenalty {
+    let km = ctx.km;
     let lin_weights = vec![1_u64; km.num_linear()];
     let cutoff = match ctx.cfg.mode {
         super::WalkSatMode::Feasibility => None,
         super::WalkSatMode::Cutoff { target_objective } => Some(rows::CutoffRow::new(
             target_objective,
             ctx.obj_coeffs,
-            &seed_vals,
+            seed_vals,
         )),
     };
-
     let allow_continuous = ctx.row_mode == row_eval::RowFilterMode::AllColumns;
-    let mut scores = rows::JumpScores::new(km, ctx.boxes, allow_continuous, &mut frame);
+    let mut scores = rows::JumpScores::new(km, ctx.boxes, allow_continuous, frame);
     let seed_view = seed_scores::SeedScoresView {
         km,
         active_slot: ctx.active_slot,
         boxes: ctx.boxes,
         obj_coeffs: ctx.obj_coeffs,
-        seed_vals: &seed_vals,
+        seed_vals,
         lin_weights: &lin_weights,
         cutoff,
     };
-    seed_scores::seed_jump_scores(&seed_view, &inc, &mut scores, cancel, &mut frame);
+    seed_scores::seed_jump_scores(&seed_view, inc, &mut scores, cancel, frame);
 
-    let mask = usize::from(allow_continuous);
-    let mut local_guard = None;
-    if memo.guards.get(mask).is_none_or(Option::is_none) {
-        let built = guard::build_guard_graph_and_prios(km, ctx.st, &scores, &mut frame);
-        // A graph cut short by the frame serves this pass only.
-        if frame.is_expired() {
-            local_guard = Some(built);
-        } else if let Some(slot) = memo.guards.get_mut(mask) {
-            *slot = Some(built);
-        }
+    super::WalkPenalty {
+        lin_weights,
+        cutoff,
+        scores,
     }
-    let empty_guard;
-    let guard = match (&local_guard, memo.guards.get(mask)) {
-        (Some(g), _) | (None, Some(Some(g))) => g,
-        _ => {
-            empty_guard = guard::GuardGraph::empty(ncols);
-            &empty_guard
-        }
-    };
+}
 
-    let mut state = super::WalkSatState {
+fn start_state<'a>(
+    ctx: &WalkPassContext<'a>,
+    guard: &'a guard::GuardGraph,
+    vals: Vec<i64>,
+    inc: row_eval::IncrementalRows,
+    penalty: super::WalkPenalty,
+) -> super::WalkSatState<'a> {
+    let ncols = ctx.km.num_cols();
+    super::WalkSatState {
         prob: super::WalkProblem {
-            km,
+            km: ctx.km,
             active_slot: ctx.active_slot,
             boxes: ctx.boxes,
             obj_coeffs: ctx.obj_coeffs,
             guard,
         },
-        vals: seed_vals,
+        vals,
         inc,
-        penalty: super::WalkPenalty {
-            lin_weights,
-            cutoff,
-            scores,
-        },
+        penalty,
         scratch: super::WalkScratch {
             eq_zeros: None,
             hub_cover: rows::HubCover::new(ncols),
@@ -166,276 +300,329 @@ pub(super) fn run_walk_sat_pass_with_completion(
             skipped_cut: Vec::new(),
             ind_card_neighbors: Vec::new(),
         },
-    };
+    }
+}
 
-    let mut rng = clock::DeterministicRng::new(
-        0x5761_6c6b_5341_5401_u64 ^ ctx.rng_salt ^ u64::try_from(ncols).unwrap_or(0),
-        0,
-        0,
-        frame.clock_mut().worker(),
-    );
+impl<'a> WalkPass<'a> {
+    /// Sets up the loop. Without in-loop completion a start that violates nothing needs no walk
+    /// and comes back polished.
+    fn new(
+        ctx: &'a WalkPassContext<'a>,
+        completion: Option<InLoopCompletion<'a>>,
+        cancel: Option<&'a clock::CancelToken>,
+        memo: SkeletonMemo<'a>,
+        mut state: super::WalkSatState<'a>,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> (Self, Option<Vec<i64>>) {
+        let km = ctx.km;
+        let ncols = km.num_cols();
+        let rng = clock::DeterministicRng::new(
+            0x5761_6c6b_5341_5401_u64 ^ ctx.rng_salt ^ u64::try_from(ncols).unwrap_or(0),
+            0,
+            0,
+            frame.clock_mut().worker(),
+        );
+        // Dense pass-local setup: linear weight table, cutoff activity, two stamp sets, and the
+        // two hub cover tables.
+        scoring::charge_dense_scan(
+            frame,
+            km.num_linear().saturating_add(ncols.saturating_mul(4)),
+        );
+        let start_point = (completion.is_none() && state.total_violated() == 0)
+            .then(|| state.polished_feasible_copy(usize::MAX, cancel, frame));
 
-    // Dense pass-local setup: linear weight table, cutoff activity, two stamp sets, and the
-    // two hub cover tables.
-    scoring::charge_dense_scan(
-        &mut frame,
-        km.num_linear().saturating_add(ncols.saturating_mul(4)),
-    );
+        // Rows the pass walks on: linear, indicator, cardinality, and the objective cutoff.
+        let walk_rows = km
+            .num_linear()
+            .saturating_add(km.indicators().len())
+            .saturating_add(km.cardinalities().len())
+            .saturating_add(usize::from(state.penalty.cutoff.is_some()));
+        let progress = Progress {
+            idle: rows::IdleRule::new(state.penalty.scores.movable_count, walk_rows),
+            best_viols: state.total_violated(),
+            reference_penalty: state.weighted_penalty(frame),
+            step: 0,
+            last_step: 0,
+            completion_work: 0,
+            last_completion_work: 0,
+            loop_start_work: frame.elapsed_sub_ticks(),
+        };
+        let pass = Self {
+            ctx,
+            completion,
+            cancel,
+            memo,
+            state,
+            rng,
+            progress,
+            escape_work: EscapeWork::default(),
+            mixed_int_cols: None,
+        };
 
-    let mut best_feasible: Option<Vec<i64>> = None;
-    if in_loop_completion.is_none() && state.total_violated() == 0 {
-        best_feasible = Some(state.polished_feasible_copy(usize::MAX, cancel, &mut frame));
+        (pass, start_point)
     }
 
-    let mut mixed_int_cols_cache: Option<Vec<usize>> = None;
-    // `pass_best_viols` and `reference_penalty` only decrease, so the idle rule measures real
-    // progress and every pass terminates.
-    let mut pass_best_viols = state.total_violated();
-    let mut reference_penalty = state.weighted_penalty(&mut frame);
-    // Rows the pass walks on: linear, indicator, cardinality, and the objective cutoff.
-    let walk_rows = km
-        .num_linear()
-        .saturating_add(km.indicators().len())
-        .saturating_add(km.cardinalities().len())
-        .saturating_add(usize::from(state.penalty.cutoff.is_some()));
-    let idle = rows::IdleRule::new(state.penalty.scores.movable_count, walk_rows);
-    let mut step = 0_u64;
-    let mut completion_work = 0_u64;
-    let mut last_progress_step = 0_u64;
-    let loop_start_work = frame.elapsed_sub_ticks();
-    let mut last_progress_completion = 0_u64;
-    let mut escape_work = EscapeWork::default();
-    let mut ended_idle = false;
-
-    loop {
-        if best_feasible.is_some() {
-            break;
-        }
-        // Checked before the zero-violation branch, so completion/perturbation cycles end too.
-        let elapsed_now = frame.elapsed_sub_ticks();
-        if idle.is_idle(
-            step,
-            step.saturating_sub(last_progress_step),
-            completion_work.saturating_sub(last_progress_completion),
-            elapsed_now
-                .saturating_sub(loop_start_work)
-                .saturating_sub(completion_work),
-        ) {
-            ended_idle = true;
-            break;
-        }
-        step = step.saturating_add(1);
-        let cur_viols = state.total_violated();
-        if cur_viols == 0 {
-            if pass_best_viols > 0 {
-                pass_best_viols = 0;
-                reference_penalty = 0;
-                last_progress_step = step;
-                last_progress_completion = completion_work;
+    fn walk(&mut self, frame: &mut clock::ClockFrame<'_>) -> Result<PassEnd, heur::HeurError> {
+        loop {
+            if let ControlFlow::Break(end) = self.step(frame)? {
+                return Ok(end);
             }
-            if let Some(comp) = in_loop_completion {
-                if matches!(ctx.cfg.mode, super::WalkSatMode::Feasibility) {
-                    state.polish_feasible_objective(cancel, &mut frame);
-                }
-                if state.total_violated() == 0
-                    && verify::pure_integer_rows_satisfied(km, &state.vals, frame.clock_mut())
-                {
-                    scoring::charge_dense_scan(&mut frame, ncols);
-                    let skel_hash = verify::check::hash_int_columns(km, &state.vals);
-                    if !memo.tried_int_hashes.contains(&skel_hash)
-                        && !memo.deferred_int_hashes.contains(&skel_hash)
-                    {
-                        if frame.is_expired() {
-                            break;
-                        }
-                        let skel_sub = walk_sat_completion_cap_sub(
-                            km.total_nnz(),
-                            ncols,
-                            comp.lp_policy.node_work_cap.sub_ticks(),
-                            ctx.cfg.lp_cost_hint_sub_ticks,
-                        );
-                        let target = verify::completion_stage::CompletionTarget::new(
-                            comp.source,
-                            comp.rule,
-                            false,
-                            comp.active_slot,
-                        )
-                        .with_work_cap_sub_ticks(Some(skel_sub));
-                        let mut cframe = frame.push_frame_sub_ticks(skel_sub);
-                        let lp_res = verify_then_complete_outcome(
-                            km,
-                            &state.vals,
-                            comp.lp_policy,
-                            target,
-                            cancel,
-                            cframe.clock_mut(),
-                        );
-                        let cframe_expired = cframe.is_expired();
-                        let cframe_cancelled = clock::CancelToken::any_cancelled(cancel);
-                        completion_work = completion_work.saturating_add(cframe.finish());
-                        match lp_res? {
-                            verify::CompletionOutcome::Candidate(cand) => {
-                                let interrupted = frame.is_expired() || cframe_cancelled;
-                                let _ = frame.finish();
-                                return Ok(end_pass(
-                                    WalkPassOutcome::Candidate(cand),
-                                    interrupted,
-                                    cancel,
-                                ));
-                            }
-                            verify::CompletionOutcome::Infeasible
-                                if !cframe_expired && !cframe_cancelled =>
-                            {
-                                memo.tried_int_hashes.insert(skel_hash);
-                            }
-                            verify::CompletionOutcome::Infeasible
-                            | verify::CompletionOutcome::Undecided => {
-                                guard::record_deferred(
-                                    &mut memo.deferred_int_hashes,
-                                    &mut memo.deferred_skeletons,
-                                    skel_hash,
-                                    state.vals.clone(),
-                                );
-                                if frame.is_expired()
-                                    && cframe_expired
-                                    && ctx.has_completion_reserve
-                                {
-                                    let _ = frame.finish();
-                                    return Ok(adapter_budget::cut_short(
-                                        cancel,
-                                        Some(WalkPassOutcome::Skeleton(state.vals)),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    if ctx.on_failed_completion == FailedCompletion::EndPass
-                        || !state.perturb_out_of_int_assignment(
-                            &mut mixed_int_cols_cache,
-                            &mut rng,
-                            &mut frame,
-                        )
-                    {
-                        break;
-                    }
-                    continue;
-                }
-            } else {
+        }
+    }
+
+    fn step(&mut self, frame: &mut clock::ClockFrame<'_>) -> Result<PassFlow, heur::HeurError> {
+        if self.progress.is_idle(frame.elapsed_sub_ticks()) {
+            return Ok(ControlFlow::Break(PassEnd::Idle));
+        }
+        self.progress.step = self.progress.step.saturating_add(1);
+        let cur_viols = self.state.total_violated();
+        if cur_viols == 0 {
+            if self.progress.best_viols > 0 {
+                self.progress.best_viols = 0;
+                self.progress.reference_penalty = 0;
+                self.progress.mark();
+            }
+            let Some(completion) = self.completion else {
                 // Every row (and the objective cutoff, if any) holds: no column has a positive
                 // jump score, so further iterations cannot move. Polish and stop in both modes.
-                best_feasible = Some(state.polished_feasible_copy(usize::MAX, cancel, &mut frame));
-                break;
+                let point = self
+                    .state
+                    .polished_feasible_copy(usize::MAX, self.cancel, frame);
+                return Ok(ControlFlow::Break(PassEnd::Point(
+                    WalkPassOutcome::Skeleton(point),
+                )));
+            };
+            if self.holds_after_polish(frame) {
+                return self.complete_or_leave(completion, frame);
             }
         }
-        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
+        if frame.is_expired() || clock::CancelToken::any_cancelled(self.cancel) {
+            return Ok(ControlFlow::Break(PassEnd::Stopped));
         }
-        if cur_viols < pass_best_viols {
-            pass_best_viols = cur_viols;
-            last_progress_step = step;
-            last_progress_completion = completion_work;
-        } else if step.is_multiple_of(64) {
-            let new_p = state.weighted_penalty(&mut frame);
-            if new_p.saturating_mul(10) <= reference_penalty.saturating_mul(9) {
-                reference_penalty = new_p;
-                last_progress_step = step;
-                last_progress_completion = completion_work;
+
+        if cur_viols < self.progress.best_viols {
+            self.progress.best_viols = cur_viols;
+            self.progress.mark();
+        } else if self.progress.step.is_multiple_of(64) {
+            let new_p = self.state.weighted_penalty(frame);
+            if new_p.saturating_mul(10) <= self.progress.reference_penalty.saturating_mul(9) {
+                self.progress.reference_penalty = new_p;
+                self.progress.mark();
             }
         }
+        self.move_once(frame);
+
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Takes the best sampled jump, else escapes the local minimum.
+    fn move_once(&mut self, frame: &mut clock::ClockFrame<'_>) {
         let before = frame.elapsed_sub_ticks();
-        if let Some(chosen) = state.sample_good_column(&mut rng) {
-            let _ = state.apply_jump_move(chosen, &mut frame);
-            escape_work.add_moves(frame.elapsed_sub_ticks().saturating_sub(before));
-            continue;
+        if let Some(chosen) = self.state.sample_good_column(&mut self.rng) {
+            let _ = self.state.apply_jump_move(chosen, frame);
+            self.escape_work
+                .add_moves(frame.elapsed_sub_ticks().saturating_sub(before));
+            return;
         }
 
         // Local minimum: try an improving implied-guard pair while failed searches for one
         // have cost no more than the moves; otherwise bump the breakout weights and move the
         // best column of a random violated row.
-        if escape_work.guard_affordable() {
-            let moved = state.try_implied_guard_escape(&mut rng, &mut frame);
+        if self.escape_work.guard_affordable() {
+            let moved = self.state.try_implied_guard_escape(&mut self.rng, frame);
             let spent = frame.elapsed_sub_ticks().saturating_sub(before);
             if moved {
-                escape_work.add_moves(spent);
-                continue;
+                self.escape_work.add_moves(spent);
+                return;
             }
-            escape_work.add_failed_guard(spent);
+            self.escape_work.add_failed_guard(spent);
         }
         let before = frame.elapsed_sub_ticks();
-        state.bump_violated_weights(&mut frame);
-        let _ = state.escape_broken_row(&mut rng, &mut frame);
-        escape_work.add_moves(frame.elapsed_sub_ticks().saturating_sub(before));
+        self.state.bump_violated_weights(frame);
+        let _ = self.state.escape_broken_row(&mut self.rng, frame);
+        self.escape_work
+            .add_moves(frame.elapsed_sub_ticks().saturating_sub(before));
     }
 
-    if in_loop_completion.is_none() {
-        if state.total_violated() == 0 && best_feasible.is_none() {
-            scoring::charge_dense_scan(&mut frame, ncols);
-            best_feasible = Some(state.vals.clone());
+    /// Polishes a zero-violation point and checks that its pure-integer rows all hold.
+    fn holds_after_polish(&mut self, frame: &mut clock::ClockFrame<'_>) -> bool {
+        if matches!(self.ctx.cfg.mode, super::WalkSatMode::Feasibility) {
+            self.state.polish_feasible_objective(self.cancel, frame);
         }
-        if let Some(feasible) = best_feasible {
-            let interrupted = frame.is_expired() || clock::CancelToken::any_cancelled(cancel);
-            let _ = frame.finish();
-            return Ok(end_pass(
-                WalkPassOutcome::Skeleton(feasible),
-                interrupted,
-                cancel,
-            ));
-        }
+
+        self.state.total_violated() == 0
+            && verify::pure_integer_rows_satisfied(self.ctx.km, &self.state.vals, frame.clock_mut())
     }
 
-    // An idle pass at zero violations would have completed in the loop had it not stalled.
-    if ended_idle && state.total_violated() == 0 {
-        let interrupted = frame.is_expired() || clock::CancelToken::any_cancelled(cancel);
-        let _ = frame.finish();
-        return Ok(end_pass(WalkPassOutcome::None, interrupted, cancel));
+    /// Completes the integer assignment unless the run knows it, then perturbs out of it.
+    fn complete_or_leave(
+        &mut self,
+        completion: InLoopCompletion<'_>,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Result<PassFlow, heur::HeurError> {
+        let km = self.ctx.km;
+        scoring::charge_dense_scan(frame, km.num_cols());
+        let skel_hash = verify::check::hash_int_columns(km, &self.state.vals);
+        if !self.memo.tried.contains(&skel_hash) && !self.memo.deferred_hashes.contains(&skel_hash)
+        {
+            if frame.is_expired() {
+                return Ok(ControlFlow::Break(PassEnd::Stopped));
+            }
+            if let Some(point) = self.complete_in_loop(completion, skel_hash, frame)? {
+                return Ok(ControlFlow::Break(PassEnd::Point(point)));
+            }
+        }
+
+        let left = self.ctx.on_failed_completion == FailedCompletion::Perturb
+            && self.state.perturb_out_of_int_assignment(
+                &mut self.mixed_int_cols,
+                &mut self.rng,
+                frame,
+            );
+        Ok(if left {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(PassEnd::Stopped)
+        })
     }
-    let mut fallback = state.vals;
-    if !frame.is_expired() && state.inc.mode() != row_eval::RowFilterMode::PureIntegerRows {
-        let _ = interval_sweep::sweep_in_place(
-            km,
-            ctx.boxes,
-            &mut fallback,
-            &mut state.inc,
-            ctx.obj_coeffs,
-            1,
-            &mut frame,
+
+    /// Runs the capped LP completion of the current point. Returns the certified candidate, or the
+    /// point itself when the frame ran out under the LP and a reserve is left to finish it.
+    fn complete_in_loop(
+        &mut self,
+        completion: InLoopCompletion<'_>,
+        skel_hash: u64,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Result<Option<WalkPassOutcome>, heur::HeurError> {
+        let km = self.ctx.km;
+        let skel_sub = walk_sat_completion_cap_sub(
+            km.total_nnz(),
+            km.num_cols(),
+            completion.lp_policy.node_work_cap.sub_ticks(),
+            self.ctx.cfg.lp_cost_hint_sub_ticks,
         );
-    }
-    let search_expired = frame.is_expired();
-    let _ = frame.finish();
-    let cutoff_violated = state
-        .penalty
-        .cutoff
-        .is_some_and(rows::CutoffRow::is_violated);
-    let all_sat = state.inc.total_violated() == 0 && !cutoff_violated;
-    let can_complete_after_search = ctx.has_completion_reserve && !clock.is_frame_expired();
-    let mixed = verify::has_continuous_columns(km);
-    let ready_continuous =
-        (!search_expired || can_complete_after_search) && mixed && !cutoff_violated;
-    // Certifying a pure-integer point starts no LP, so it needs no budget after the search.
-    let outcome = if (all_sat && (!mixed || !search_expired || can_complete_after_search))
-        || (ready_continuous && verify::pure_integer_rows_satisfied(km, &fallback, clock))
-    {
-        let already_tried = if in_loop_completion.is_some() {
-            clock.record_scan(ncols.div_ceil(8).max(1));
-            memo.tried_int_hashes
-                .contains(&verify::check::hash_int_columns(km, &fallback))
-        } else {
-            false
-        };
-        if already_tried {
-            WalkPassOutcome::None
-        } else {
-            WalkPassOutcome::Skeleton(fallback)
-        }
-    } else {
-        WalkPassOutcome::None
-    };
-    // The row scan above reads an expired clock as unsatisfied.
-    let interrupted =
-        search_expired || clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
+        let target = verify::completion_stage::CompletionTarget::new(
+            completion.source,
+            completion.rule,
+            false,
+            completion.active_slot,
+        )
+        .with_work_cap_sub_ticks(Some(skel_sub));
+        let mut cframe = frame.push_frame_sub_ticks(skel_sub);
+        let lp_res = verify_then_complete_outcome(
+            km,
+            &self.state.vals,
+            completion.lp_policy,
+            target,
+            self.cancel,
+            cframe.clock_mut(),
+        );
+        let cframe_expired = cframe.is_expired();
+        let cframe_cancelled = clock::CancelToken::any_cancelled(self.cancel);
+        self.progress.completion_work = self
+            .progress
+            .completion_work
+            .saturating_add(cframe.finish());
 
-    Ok(end_pass(outcome, interrupted, cancel))
+        match lp_res? {
+            verify::CompletionOutcome::Candidate(cand) => {
+                return Ok(Some(WalkPassOutcome::Candidate(cand)));
+            }
+            verify::CompletionOutcome::Infeasible if !cframe_expired && !cframe_cancelled => {
+                self.memo.tried.insert(skel_hash);
+            }
+            verify::CompletionOutcome::Infeasible | verify::CompletionOutcome::Undecided => {
+                guard::record_deferred(
+                    self.memo.deferred_hashes,
+                    self.memo.deferred,
+                    skel_hash,
+                    self.state.vals.clone(),
+                );
+                if frame.is_expired() && cframe_expired && self.ctx.has_completion_reserve {
+                    let vals = std::mem::take(&mut self.state.vals);
+                    return Ok(Some(WalkPassOutcome::Skeleton(vals)));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// The outcome of a pass that needs no further look at its last point, else `None`.
+    fn settled_outcome(
+        &self,
+        end: PassEnd,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<WalkPassOutcome> {
+        if let PassEnd::Point(outcome) = end {
+            return Some(outcome);
+        }
+        if self.state.total_violated() > 0 {
+            return None;
+        }
+        if self.completion.is_none() {
+            scoring::charge_dense_scan(frame, self.ctx.km.num_cols());
+            return Some(WalkPassOutcome::Skeleton(self.state.vals.clone()));
+        }
+
+        // An idle pass at zero violations would have completed in the loop had it not stalled.
+        matches!(end, PassEnd::Idle).then_some(WalkPassOutcome::None)
+    }
+
+    fn sweep_last_point(&mut self, frame: &mut clock::ClockFrame<'_>) {
+        if !frame.is_expired() && self.state.inc.mode() != row_eval::RowFilterMode::PureIntegerRows
+        {
+            let _ = interval_sweep::sweep_in_place(
+                self.ctx.km,
+                self.ctx.boxes,
+                &mut self.state.vals,
+                &mut self.state.inc,
+                self.ctx.obj_coeffs,
+                1,
+                frame,
+            );
+        }
+    }
+
+    /// Hands over the swept last point when its integer rows hold and a completion can still run.
+    fn last_point_outcome(
+        self,
+        search_expired: bool,
+        clock: &mut clock::DetClock,
+    ) -> WalkPassOutcome {
+        let km = self.ctx.km;
+        let vals = self.state.vals;
+        let cutoff_violated = self
+            .state
+            .penalty
+            .cutoff
+            .is_some_and(rows::CutoffRow::is_violated);
+        let all_sat = self.state.inc.total_violated() == 0 && !cutoff_violated;
+        let can_complete =
+            !search_expired || (self.ctx.has_completion_reserve && !clock.is_frame_expired());
+        let mixed = verify::has_continuous_columns(km);
+        // Certifying a pure-integer point starts no LP, so it needs no budget after the search.
+        let worth_completing = (all_sat && (!mixed || can_complete))
+            || (can_complete
+                && mixed
+                && !cutoff_violated
+                && verify::pure_integer_rows_satisfied(km, &vals, clock));
+        if !worth_completing {
+            return WalkPassOutcome::None;
+        }
+        if self.completion.is_some() {
+            clock.record_scan(km.num_cols().div_ceil(8).max(1));
+            if self
+                .memo
+                .tried
+                .contains(&verify::check::hash_int_columns(km, &vals))
+            {
+                return WalkPassOutcome::None;
+            }
+        }
+
+        WalkPassOutcome::Skeleton(vals)
+    }
 }
 
 /// Tags how a pass ended; an interrupted one keeps the point it holds.

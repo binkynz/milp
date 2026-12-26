@@ -1,13 +1,97 @@
 //! Stage execution loop coordinating rule budgeting, dispatch, completion, and deltas.
 
 use milp_core::{clock, util};
-use milp_model::kernel::{metrics, regime, structure, trail};
+use milp_model::kernel::{regime, structure, trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
-use super::post_rule;
+use super::allowance::{Allowance, StageCosts};
 use crate as heur;
+use crate::verify::completion_stage::{self, skeleton};
 use crate::{adapter, dive, scheduler, suite_dispatch, verify};
+
+/// What every rule of a stage shares.
+pub(super) struct StageCtx<'a> {
+    pub(super) req: &'a super::SuiteStageRequest<'a>,
+    pub(super) st: &'a structure::Structure,
+    pub(super) hints: dive::DiveHints<'a>,
+    pub(super) local_boxes: Option<&'a [trail::ColBox]>,
+    pub(super) costs: StageCosts,
+    pub(super) completion: CompletionCaps,
+    pub(super) total_rules: usize,
+    /// Whether an incumbent was known when the stage began.
+    pub(super) has_incumbent: bool,
+}
+
+impl StageCtx<'_> {
+    pub(super) fn is_stopped(&self, clock: &clock::DetClock) -> bool {
+        clock.is_frame_expired() || clock::CancelToken::any_cancelled(self.req.cancel)
+    }
+}
+
+/// Completion work of a stage; all zero for a pure-integer model.
+#[derive(Default)]
+pub(super) struct CompletionCaps {
+    /// Reference cost of one completion.
+    pub(super) seed: u64,
+    /// Grant of a fresh attempt with its overhead.
+    pub(super) attempt: u64,
+    /// Total over the stage.
+    pub(super) stage: u64,
+}
+
+/// What the rules of a stage have found and spent so far.
+#[derive(Default)]
+pub(super) struct StageProgress {
+    pub(super) discovered: Vec<heur::PrimalCandidate>,
+    pub(super) delta: scheduler::SchedulerDelta,
+    pub(super) search_spent: u64,
+    pub(super) comp_spent: u64,
+    ran_cutoff_polish: bool,
+}
+
+impl StageProgress {
+    /// Reports a finished rule to the scheduler: whether it improved the incumbent, which share of
+    /// the gap that closed, and what it spent.
+    pub(super) fn record_outcome(
+        &mut self,
+        ctx: &StageCtx<'_>,
+        rule: heur::RuleFamily,
+        (improved, gap_closed_frac): (bool, f64),
+        spent: u64,
+    ) {
+        let outcome = if improved {
+            scheduler::IncumbentOutcome::FoundIncumbent
+        } else {
+            scheduler::IncumbentOutcome::NoImprovement
+        };
+        let lp_axis = scheduler::tree_lp_axis_sub_ticks(
+            rule.lns_class() == heur::LnsClass::Lns,
+            ctx.costs.node_lp_sub,
+            ctx.costs.root_lp_sub,
+        );
+        self.delta.record_rule_outcome(
+            ctx.req.stage,
+            Some(rule),
+            outcome,
+            gap_closed_frac,
+            spent,
+            lp_axis,
+        );
+        if ctx.req.stage == heur::ExecutionStage::Tree {
+            self.delta.record_tree_work(spent);
+        }
+    }
+}
+
+/// One scheduled rule run.
+#[derive(Clone, Copy)]
+pub(super) struct RuleCall {
+    pub(super) rule: heur::RuleFamily,
+    pub(super) budget: policy::DetBudget,
+    /// Rules of the stage still to come after this one.
+    pub(super) later_rules: usize,
+}
 
 impl super::HeurSuite {
     /// Runs the scheduled heuristic rules for one stage using an optional live LP session.
@@ -19,6 +103,84 @@ impl super::HeurSuite {
         mut live_lp: Option<&mut session::LpSession>,
         clock: &mut clock::DetClock,
     ) -> Result<Vec<heur::PrimalCandidate>, heur::HeurError> {
+        self.cache_root_point(&req, hints, clock);
+        self.last_stage_work = super::StageWorkSummary::default();
+        self.last_delta = scheduler::SchedulerDelta::new();
+        if self.heur_policy.enabled == policy::Switch::Off
+            || clock.is_frame_expired()
+            || clock::CancelToken::any_cancelled(req.cancel)
+        {
+            return Ok(Vec::new());
+        }
+
+        let has_incumbent = self.knows_incumbent(&req);
+        let costs = StageCosts::measure(&req, self.lp_ctx.lp_cost_hint_sub_ticks, clock);
+        let rules = self.stage_rules(&req, &costs, has_incumbent);
+        let Some(st) = completion_stage::structure_or_extract(req.model, req.structure, clock)
+        else {
+            return Ok(Vec::new());
+        };
+        let ctx = StageCtx {
+            req: &req,
+            st: &st,
+            hints,
+            local_boxes,
+            costs,
+            completion: self.completion_caps(&req, live_lp.as_deref(), rules.len(), clock),
+            total_rules: rules.len(),
+            has_incumbent,
+        };
+        let mut progress = StageProgress::default();
+        for (idx, rule) in rules.into_iter().enumerate() {
+            if ctx.is_stopped(clock)
+                || (req.regime.is_gap_closed() && req.stage != heur::ExecutionStage::Polish)
+            {
+                break;
+            }
+            let rules_left = ctx.total_rules.saturating_sub(idx).max(1);
+            let budget = match self.rule_allowance(
+                &req,
+                &ctx.costs,
+                rule,
+                util::sat_u64(rules_left),
+                progress.search_spent,
+            ) {
+                Allowance::Run(budget) => budget,
+                Allowance::Skip => continue,
+                Allowance::StageSpent => break,
+            };
+            let call = RuleCall {
+                rule,
+                budget,
+                later_rules: rules_left.saturating_sub(1),
+            };
+            let improved =
+                self.run_rule(&ctx, call, live_lp.as_deref_mut(), &mut progress, clock)?;
+            if req.stage == heur::ExecutionStage::PreLp && !progress.discovered.is_empty() {
+                break;
+            }
+            if improved
+                && !progress.ran_cutoff_polish
+                && self.wants_cutoff_polish(&ctx, rule, clock)
+            {
+                progress.ran_cutoff_polish = true;
+                self.maybe_run_post_inc_cutoff_jump(&ctx, &mut progress, clock)?;
+            }
+        }
+
+        self.scheduler.merge_delta(&progress.delta);
+        self.last_delta = progress.delta;
+
+        Ok(progress.discovered)
+    }
+
+    /// Keeps the root LP point for later stages, from the hints or the root relaxation.
+    fn cache_root_point(
+        &mut self,
+        req: &super::SuiteStageRequest<'_>,
+        hints: dive::DiveHints<'_>,
+        clock: &mut clock::DetClock,
+    ) {
         if let Some(root_pt) = hints.root_point {
             // The slice compare touches up to every entry; a refresh copies them all.
             let mut touched = root_pt.len();
@@ -40,37 +202,22 @@ impl super::HeurSuite {
             clock.record_scan(cached.len().max(1));
             self.lp_ctx.root_point = Some(cached);
         }
-        self.last_stage_work = super::StageWorkSummary::default();
-        self.last_delta = scheduler::SchedulerDelta::new();
-        if self.heur_policy.enabled == policy::Switch::Off
-            || clock.is_frame_expired()
-            || clock::CancelToken::any_cancelled(req.cancel)
-        {
-            return Ok(Vec::new());
-        }
+    }
 
-        let has_local_inc = self.pool.best().is_some();
-        let has_incumbent = has_local_inc
+    /// Whether this suite holds an incumbent or, in the tree, the search does.
+    fn knows_incumbent(&self, req: &super::SuiteStageRequest<'_>) -> bool {
+        self.pool.best().is_some()
             || (req.stage == heur::ExecutionStage::Tree
-                && req.regime.incumbent_state().is_present());
+                && req.regime.incumbent_state().is_present())
+    }
 
-        let node_lp_sub = req.metrics.phase_sub_ticks(metrics::Phase::NodeLp);
-        let root_lp_sub = req.metrics.phase_sub_ticks(metrics::Phase::RootLp);
-        let eff_root_lp_sub = self
-            .lp_ctx
-            .lp_cost_hint_sub_ticks
-            .map_or(root_lp_sub, |h| root_lp_sub.max(h));
-        let lns_prior =
-            scheduler::LnsCostPrior::for_model(&clock.weights(), req.model, eff_root_lp_sub);
-        let lns_prior = if req.stage == heur::ExecutionStage::Tree {
-            scheduler::LnsCostPrior::for_tree(
-                lns_prior.setup_sub_ticks,
-                req.model.total_nnz(),
-                req.metrics,
-            )
-        } else {
-            lns_prior
-        };
+    /// The rules of the stage whose inputs are ready, in running order.
+    fn stage_rules(
+        &self,
+        req: &super::SuiteStageRequest<'_>,
+        costs: &StageCosts,
+        has_incumbent: bool,
+    ) -> Vec<heur::RuleFamily> {
         let mut rules = match req.selected_rules {
             Some(explicit) => explicit.to_vec(),
             None => suite_dispatch::select_rules_for_stage(
@@ -80,12 +227,12 @@ impl super::HeurSuite {
                 suite_dispatch::StageSelectionInput {
                     stage: req.stage,
                     has_incumbent,
-                    has_local_inc,
+                    has_local_inc: self.pool.best().is_some(),
                     regime: req.regime,
                     has_lp: req.relaxation.is_some(),
-                    node_lp_sub,
-                    root_lp_sub,
-                    lns_prior,
+                    node_lp_sub: costs.node_lp_sub,
+                    root_lp_sub: costs.root_lp_sub,
+                    lns_prior: costs.lns_prior,
                     nnz: req.model.total_nnz(),
                 },
             ),
@@ -100,397 +247,199 @@ impl super::HeurSuite {
             )
         });
         if req.stage == heur::ExecutionStage::Root {
-            self.rank_root_lns_rules(&mut rules, lns_prior);
+            self.rank_root_lns_rules(&mut rules, costs.lns_prior);
         }
-        let owned_st;
-        let st = match req.structure {
-            Some(existing) => existing,
-            None => {
-                owned_st = structure::Structure::extract_from_model(req.model, clock);
-                if clock.is_frame_expired() {
-                    return Ok(Vec::new());
-                }
-                &owned_st
-            }
-        };
 
-        let mut stage_delta = scheduler::SchedulerDelta::new();
-        let mut discovered = Vec::new();
-        let total_rules = rules.len();
-        let mut search_spent: u64 = 0;
-        let mut comp_spent_total: u64 = 0;
-        let mut ran_post_inc_cutoff = false;
-        let model_has_cont = req.model.has_continuous_columns();
-        // Every rule of the stage earns one completion attempt; unused attempts flow forward.
-        let comp_seed = if model_has_cont {
-            adapter::sibling_completion_cap_for_policy(
-                req.model,
-                req.metrics,
-                &self.lp_policy,
-                self.lp_ctx.lp_cost_hint_sub_ticks,
-            )
-        } else {
-            0
-        };
+        rules
+    }
+
+    /// Every rule of the stage earns one completion attempt; unused attempts flow forward.
+    fn completion_caps(
+        &self,
+        req: &super::SuiteStageRequest<'_>,
+        live_lp: Option<&session::LpSession>,
+        total_rules: usize,
+        clock: &clock::DetClock,
+    ) -> CompletionCaps {
+        if !req.model.has_continuous_columns() {
+            return CompletionCaps::default();
+        }
+        let seed = adapter::sibling_completion_cap_for_policy(
+            req.model,
+            req.metrics,
+            &self.lp_policy,
+            self.lp_ctx.lp_cost_hint_sub_ticks,
+        );
+        let completion = &self.lp_ctx.completion;
         // An attempt is granted its share of the completion plus its own priced overhead.
-        let attempt_cap = |completion: &verify::CompletionAccount,
-                           warm: Option<&verify::CompletionBasis>,
-                           invested: u64| {
-            completion
-                .grant_sub_ticks(comp_seed, invested)
-                .saturating_add(
-                    verify::completion_stage::skeleton::completion_overhead_sub_ticks(
-                        req.model,
-                        live_lp.as_deref(),
-                        warm,
-                        clock.weights(),
-                    ),
-                )
+        let attempt_cap = |warm: Option<&verify::CompletionBasis>, invested: u64| {
+            completion.grant_sub_ticks(seed, invested).saturating_add(
+                skeleton::completion_overhead_sub_ticks(req.model, live_lp, warm, clock.weights()),
+            )
         };
-        let attempt_comp_cap = if model_has_cont {
-            attempt_cap(&self.lp_ctx.completion, None, 0)
-        } else {
-            0
-        };
+        let attempt = attempt_cap(None, 0);
         // A parked attempt is owed its own grant on top of the fresh attempts.
-        let resume_extra = self
-            .lp_ctx
-            .completion
-            .resumable(live_lp.is_some())
-            .filter(|_| model_has_cont)
-            .map_or(0, |p| {
-                attempt_cap(
-                    &self.lp_ctx.completion,
-                    Some(&p.basis),
-                    p.invested_sub_ticks,
-                )
-                .saturating_sub(attempt_comp_cap)
-            });
-        let stage_comp_cap = attempt_comp_cap
-            .saturating_mul(util::sat_u64(total_rules.max(1)))
-            .saturating_add(resume_extra);
+        let resume_extra = completion.resumable(live_lp.is_some()).map_or(0, |parked| {
+            attempt_cap(Some(&parked.basis), parked.invested_sub_ticks).saturating_sub(attempt)
+        });
 
-        let nnz = req.model.total_nnz().max(1);
-        let nnz_u64 = util::sat_u64(nnz);
-        for (idx, rule) in rules.into_iter().enumerate() {
-            if clock.is_frame_expired() || clock::CancelToken::any_cancelled(req.cancel) {
-                break;
-            }
-            if req.regime.is_gap_closed() && req.stage != heur::ExecutionStage::Polish {
-                break;
-            }
-            let is_lns_rule = rule.lns_class() == heur::LnsClass::Lns;
-            let tree_lp_sub =
-                scheduler::tree_lp_axis_sub_ticks(is_lns_rule, node_lp_sub, root_lp_sub);
-            let lns_useful = if is_lns_rule {
-                self.scheduler.lns_useful_cost_sub_ticks(rule, lns_prior)
-            } else {
-                0
-            };
-            let rem_stage_budget = req
-                .stage_budget_sub_ticks
-                .map(|cap| cap.saturating_sub(search_spent));
-            let root_size_cap = if req.stage == heur::ExecutionStage::Root {
-                let nnz_sub = nnz_u64.saturating_mul(8_192).max(524_288);
-                Some(
-                    eff_root_lp_sub
-                        .saturating_mul(2)
-                        .max(nnz_sub.saturating_mul(2)),
-                )
-            } else {
-                None
-            };
-            // One useful call within the per-call cap (`0` when disabled or zero-capped).
-            let capped_need = scheduler::capped_lns_useful(lns_useful, &self.heur_policy.submip);
-            if is_lns_rule && capped_need == 0 {
-                continue;
-            }
-            // Scale root LNS sub-MIP calls continuously from RootLp and one useful call.
-            let root_lns_cap = if req.stage == heur::ExecutionStage::Root && is_lns_rule {
-                adapter::context::root_lns_cap_sub_ticks(eff_root_lp_sub, capped_need)
-            } else {
-                None
-            };
-            let allowance = if let Some(rem_stage) = rem_stage_budget {
-                if rem_stage == 0 {
-                    break;
-                }
-                let rules_left = u64::try_from(total_rules.saturating_sub(idx))
-                    .unwrap_or(1)
-                    .max(1);
-                let elastic_cap = if rules_left <= 1 {
-                    rem_stage
-                } else {
-                    rem_stage
-                        .saturating_mul(2)
-                        .checked_div(rules_left.saturating_add(1))
-                        .unwrap_or(1)
-                        .max(1)
-                        .min(rem_stage)
-                };
-                let bounded_elastic = root_lns_cap.map_or(elastic_cap, |cap| elastic_cap.min(cap));
-                let effective = if req.stage == heur::ExecutionStage::Tree && is_lns_rule {
-                    bounded_elastic.max(capped_need).min(rem_stage)
-                } else if req.stage == heur::ExecutionStage::Root && is_lns_rule {
-                    if capped_need > rem_stage {
-                        continue;
-                    }
-                    bounded_elastic.max(capped_need)
-                } else {
-                    bounded_elastic
-                };
-                policy::DetBudget::from_sub_ticks(effective)
-            } else {
-                let acc = if req.stage == heur::ExecutionStage::Tree
-                    && matches!(rule, heur::RuleFamily::Dive(_))
-                {
-                    self.scheduler.dive_family_account()
-                } else {
-                    self.scheduler.account(rule)
-                };
-                let max_shift = if is_lns_rule {
-                    self.scheduler.config().adaptation.max_lns_backoff_shift
-                } else {
-                    self.scheduler.config().adaptation.max_miss_backoff_shift
-                };
-                let shift = acc.consecutive_misses.min(max_shift);
-                let wu = clock::DetClock::work_units_to_sub_ticks;
-                let base_budget = match req.stage {
-                    heur::ExecutionStage::PreLp => wu(8_192).max(nnz_u64.saturating_mul(wu(128))),
-                    heur::ExecutionStage::Root | heur::ExecutionStage::Polish => {
-                        let raw = eff_root_lp_sub.max(wu(65_536)).max(capped_need);
-                        root_lns_cap.or(root_size_cap).map_or(raw, |sc| raw.min(sc))
-                    }
-                    heur::ExecutionStage::Tree => {
-                        if is_lns_rule {
-                            capped_need.max(node_lp_sub / 8)
-                        } else {
-                            eff_root_lp_sub.max(node_lp_sub / 8).max(wu(16_384))
-                        }
-                    }
-                };
-                let shifted = (base_budget >> shift).max(u64::from(acc.calls == 0));
-                let final_budget = if is_lns_rule {
-                    let submip_cap = self.heur_policy.submip.submip_work_cap.sub_ticks();
-                    let capped = if submip_cap > 0 {
-                        shifted.min(submip_cap)
-                    } else {
-                        shifted
-                    };
-                    if req.stage == heur::ExecutionStage::Tree && capped > 0 {
-                        capped.max(capped_need)
-                    } else {
-                        capped
-                    }
-                } else {
-                    shifted
-                };
-                policy::DetBudget::from_sub_ticks(final_budget)
-            };
-            let allowance = policy::DetBudget::from_sub_ticks(
-                self.scheduler
-                    .scale_rule_budget(rule, allowance.sub_ticks()),
-            );
-            if allowance.sub_ticks() == 0 {
-                continue;
-            }
+        CompletionCaps {
+            seed,
+            attempt,
+            stage: attempt
+                .saturating_mul(util::sat_u64(total_rules.max(1)))
+                .saturating_add(resume_extra),
+        }
+    }
 
-            let cur_incumbent_state = if self.pool.best().is_some()
-                || (req.stage == heur::ExecutionStage::Tree
-                    && req.regime.incumbent_state().is_present())
-            {
-                regime::IncumbentState::Present
-            } else {
-                regime::IncumbentState::Absent
-            };
-            let rule_heur_policy = if rule.lns_class() == heur::LnsClass::Lns {
-                adapter::context::cap_submip_policy(self.heur_policy, allowance.sub_ticks())
-            } else {
-                self.heur_policy
-            };
-            let rule_defer_completion = model_has_cont
-                && !matches!(
-                    rule,
-                    heur::RuleFamily::FeasibilityPump | heur::RuleFamily::FeasibilityJump
-                );
-            let (run_res, spent, rule_lp_sub) = suite_dispatch::dispatch_rule_in_frame(
-                suite_dispatch::RuleDispatchSpec {
-                    rule,
-                    budget: allowance,
-                    heur_policy: &rule_heur_policy,
-                    lp_policy: self.lp_policy,
-                    defer_completion: rule_defer_completion,
-                    incumbent_state: cur_incumbent_state,
-                    use_live_lp: true,
-                },
-                &req,
-                st,
-                suite_dispatch::DispatchShared {
-                    pool: &self.pool,
-                    shared_model: self.lp_ctx.shared_model.as_ref(),
-                    root_prop: self.lp_ctx.root_prop.as_ref(),
-                    warm_basis: self.lp_ctx.warm_basis.as_ref(),
-                    lowered: self.lp_ctx.lowered.as_ref(),
-                    root_point: suite_dispatch::root_point_hint(
-                        hints,
-                        self.lp_ctx.root_point.as_deref(),
-                    ),
-                    pseudocosts: hints.pseudocosts,
-                    local_boxes,
-                    pre_lp_seed: self.lp_ctx.pre_lp_seed.as_deref(),
-                    live_lp: live_lp.as_deref_mut(),
-                    root_row_duals: self.lp_ctx.root_row_duals.as_deref(),
-                    lp_cost_hint_sub_ticks: self.lp_ctx.lp_cost_hint_sub_ticks,
-                },
+    /// Runs one rule with the completions and the fixing sub-MIP it leads to. Returns `true` when
+    /// it improved the incumbent.
+    fn run_rule(
+        &mut self,
+        ctx: &StageCtx<'_>,
+        call: RuleCall,
+        mut live_lp: Option<&mut session::LpSession>,
+        progress: &mut StageProgress,
+        clock: &mut clock::DetClock,
+    ) -> Result<bool, heur::HeurError> {
+        let rule = call.rule;
+        let (mut run, spent, lp_sub) =
+            self.dispatch_rule(ctx, call, live_lp.as_deref_mut(), clock)?;
+        progress
+            .delta
+            .record_submip_reach(rule, spent, run.submip_reach);
+        progress.search_spent = progress.search_spent.saturating_add(spent);
+        self.last_stage_work.add(spent, lp_sub);
+        if rule.lns_class() == heur::LnsClass::Lns {
+            self.last_stage_work.add_sub_mip(spent);
+        }
+
+        let mut cand = run.outcome.take_candidate();
+        let mut rule_spent = spent;
+        // Decoupled sibling ClockFrame for mixed-integer continuous LP completion; an
+        // attempt interrupted on its budget resumes first from the basis it reached.
+        if cand.is_none()
+            && let Some(done) =
+                self.resolve_deferred_completions(ctx, call, live_lp, &mut run, progress, clock)?
+        {
+            rule_spent = rule_spent.saturating_add(done.comp_spent);
+            cand = done.candidate;
+        }
+
+        // Independent sibling SubMip fixing pass when LockFixing fixes >= 50% of free integers.
+        let mut partial = run.lock_fixing_partial;
+        if let Some(seed) = partial.as_mut().and_then(|pf| pf.seed.take()) {
+            self.lp_ctx.pre_lp_seed = Some(seed);
+        }
+        if cand.is_none()
+            && let Some(partial) = partial
+        {
+            cand = self.maybe_run_lock_fixing_submip(
+                ctx,
+                rule,
+                &partial,
+                &mut rule_spent,
+                progress,
                 clock,
             )?;
-            stage_delta.record_submip_reach(rule, spent, run_res.submip_reach);
-            search_spent = search_spent.saturating_add(spent);
-            self.last_stage_work.total_sub_ticks =
-                self.last_stage_work.total_sub_ticks.saturating_add(spent);
-            self.last_stage_work.heur_lp_sub_ticks = self
-                .last_stage_work
-                .heur_lp_sub_ticks
-                .saturating_add(rule_lp_sub);
-
-            let is_sub_mip = rule.lns_class() == heur::LnsClass::Lns;
-            if is_sub_mip {
-                self.last_stage_work.sub_mip_sub_ticks =
-                    self.last_stage_work.sub_mip_sub_ticks.saturating_add(spent);
-            }
-
-            let mut cand = match run_res.outcome {
-                heur::HeurOutcome::Candidate(c) => Some(c),
-                heur::HeurOutcome::Multiple(mut list) => list.pop(),
-                heur::HeurOutcome::NoCandidate => None,
-            };
-            let mut skeletons = run_res.skeletons;
-            let mut rule_spent_total = spent;
-
-            // Decoupled sibling ClockFrame for mixed-integer continuous LP completion; an
-            // attempt interrupted on its budget resumes first from the basis it reached.
-            if cand.is_none()
-                && let Some(comp_out) = self.resolve_deferred_completions(
-                    &req,
-                    live_lp.as_deref_mut(),
-                    &mut skeletons,
-                    &post_rule::CompletionPassCfg {
-                        total_rules,
-                        idx,
-                        rule,
-                        comp_seed,
-                        attempt_comp_cap,
-                        stage_comp_cap,
-                        had_incumbent: has_incumbent || !discovered.is_empty(),
-                        search_spent,
-                        lock_fixing_partial: run_res.lock_fixing_partial.as_ref(),
-                    },
-                    &mut comp_spent_total,
-                    clock,
-                )?
-            {
-                rule_spent_total = rule_spent_total.saturating_add(comp_out.comp_spent);
-                self.last_stage_work.total_sub_ticks = self
-                    .last_stage_work
-                    .total_sub_ticks
-                    .saturating_add(comp_out.comp_spent);
-                self.last_stage_work.heur_lp_sub_ticks = self
-                    .last_stage_work
-                    .heur_lp_sub_ticks
-                    .saturating_add(comp_out.comp_lp_sub);
-                cand = comp_out.candidate;
-            }
-
-            // Independent sibling SubMip fixing pass when LockFixing fixes >= 50% of free integers.
-            let mut lock_partial_fixing = run_res.lock_fixing_partial;
-            if let Some(ref mut pf) = lock_partial_fixing
-                && let Some(seed) = pf.seed.take()
-            {
-                self.lp_ctx.pre_lp_seed = Some(seed);
-            }
-            if cand.is_none()
-                && let Some(sub_cand) = self.maybe_run_lock_fixing_submip(
-                    &req,
-                    rule,
-                    lock_partial_fixing,
-                    &mut search_spent,
-                    &mut rule_spent_total,
-                    clock,
-                )?
-            {
-                cand = Some(sub_cand);
-            }
-
-            let mut improved_best = false;
-            let mut gap_closed_frac = 0.0_f64;
-            let outcome = if let Some(c) = cand {
-                let (inserted, improved, frac) = self.insert_and_score_candidate(&req, c.clone());
-                if inserted {
-                    discovered.push(c);
-                    improved_best = improved;
-                    gap_closed_frac = frac;
-                    if improved_best {
-                        scheduler::IncumbentOutcome::FoundIncumbent
-                    } else {
-                        scheduler::IncumbentOutcome::NoImprovement
-                    }
-                } else {
-                    scheduler::IncumbentOutcome::NoImprovement
-                }
-            } else {
-                scheduler::IncumbentOutcome::NoImprovement
-            };
-
-            stage_delta.record_rule_outcome(
-                req.stage,
-                Some(rule),
-                outcome,
-                gap_closed_frac,
-                rule_spent_total,
-                tree_lp_sub,
-            );
-            if req.stage == heur::ExecutionStage::Tree {
-                stage_delta.record_tree_work(rule_spent_total);
-            }
-
-            if req.stage == heur::ExecutionStage::PreLp && !discovered.is_empty() {
-                break;
-            }
-
-            // Short post-incumbent CutoffJump polish in Root/Tree while gap remains open.
-            if improved_best
-                && !ran_post_inc_cutoff
-                && rule.lns_class() == heur::LnsClass::Standard
-                && rule != heur::RuleFamily::CutoffJump
-                && self.scheduler.is_rule_enabled(heur::RuleFamily::CutoffJump)
-                && matches!(
-                    req.stage,
-                    heur::ExecutionStage::Root | heur::ExecutionStage::Tree
-                )
-                && !req.regime.is_gap_closed()
-                && !clock.is_frame_expired()
-                && !clock::CancelToken::any_cancelled(req.cancel)
-            {
-                ran_post_inc_cutoff = true;
-                self.maybe_run_post_inc_cutoff_jump(
-                    &post_rule::CutoffJumpCtx {
-                        req: &req,
-                        st,
-                        hints,
-                        local_boxes,
-                        nnz,
-                    },
-                    &mut search_spent,
-                    &mut stage_delta,
-                    &mut discovered,
-                    clock,
-                )?;
-            }
         }
 
-        self.scheduler.merge_delta(&stage_delta);
-        self.last_delta = stage_delta;
+        let (mut improved, mut gap_closed_frac) = (false, 0.0);
+        if let Some(cand) = cand {
+            let inserted;
+            (inserted, improved, gap_closed_frac) =
+                self.insert_and_score_candidate(ctx.req, cand.clone());
+            if inserted {
+                progress.discovered.push(cand);
+            }
+        }
+        progress.record_outcome(ctx, rule, (improved, gap_closed_frac), rule_spent);
 
-        Ok(discovered)
+        Ok(improved)
+    }
+
+    fn dispatch_rule(
+        &self,
+        ctx: &StageCtx<'_>,
+        call: RuleCall,
+        live_lp: Option<&mut session::LpSession>,
+        clock: &mut clock::DetClock,
+    ) -> Result<(heur::HeurExecResult, u64, u64), heur::HeurError> {
+        let heur_policy = if call.rule.lns_class() == heur::LnsClass::Lns {
+            adapter::context::cap_submip_policy(self.heur_policy, call.budget.sub_ticks())
+        } else {
+            self.heur_policy
+        };
+        let completes_inline = matches!(
+            call.rule,
+            heur::RuleFamily::FeasibilityPump | heur::RuleFamily::FeasibilityJump
+        );
+        let incumbent_state = if self.knows_incumbent(ctx.req) {
+            regime::IncumbentState::Present
+        } else {
+            regime::IncumbentState::Absent
+        };
+
+        suite_dispatch::dispatch_rule_in_frame(
+            suite_dispatch::RuleDispatchSpec {
+                rule: call.rule,
+                budget: call.budget,
+                heur_policy: &heur_policy,
+                lp_policy: self.lp_policy,
+                defer_completion: ctx.req.model.has_continuous_columns() && !completes_inline,
+                incumbent_state,
+                use_live_lp: true,
+            },
+            ctx.req,
+            ctx.st,
+            suite_dispatch::DispatchShared {
+                live_lp,
+                ..self.dispatch_shared(ctx)
+            },
+            clock,
+        )
+    }
+
+    /// What a rule of the stage reads from this suite, without a live LP.
+    pub(super) fn dispatch_shared<'a>(
+        &'a self,
+        ctx: &StageCtx<'a>,
+    ) -> suite_dispatch::DispatchShared<'a> {
+        suite_dispatch::DispatchShared {
+            pool: &self.pool,
+            shared_model: self.lp_ctx.shared_model.as_ref(),
+            root_prop: self.lp_ctx.root_prop.as_ref(),
+            warm_basis: self.lp_ctx.warm_basis.as_ref(),
+            lowered: self.lp_ctx.lowered.as_ref(),
+            root_point: suite_dispatch::root_point_hint(
+                ctx.hints,
+                self.lp_ctx.root_point.as_deref(),
+            ),
+            pseudocosts: ctx.hints.pseudocosts,
+            local_boxes: ctx.local_boxes,
+            pre_lp_seed: self.lp_ctx.pre_lp_seed.as_deref(),
+            live_lp: None,
+            root_row_duals: self.lp_ctx.root_row_duals.as_deref(),
+            lp_cost_hint_sub_ticks: self.lp_ctx.lp_cost_hint_sub_ticks,
+        }
+    }
+
+    /// Whether an incumbent from `rule` earns a short CutoffJump polish: in the root or tree while
+    /// the gap remains open.
+    fn wants_cutoff_polish(
+        &self,
+        ctx: &StageCtx<'_>,
+        rule: heur::RuleFamily,
+        clock: &clock::DetClock,
+    ) -> bool {
+        rule.lns_class() == heur::LnsClass::Standard
+            && rule != heur::RuleFamily::CutoffJump
+            && self.scheduler.is_rule_enabled(heur::RuleFamily::CutoffJump)
+            && matches!(
+                ctx.req.stage,
+                heur::ExecutionStage::Root | heur::ExecutionStage::Tree
+            )
+            && !ctx.req.regime.is_gap_closed()
+            && !ctx.is_stopped(clock)
     }
 }

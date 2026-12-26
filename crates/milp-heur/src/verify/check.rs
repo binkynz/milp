@@ -1,8 +1,8 @@
 //! Exact rational and integer candidate verification plus metered row violation counting.
 
-use num_traits::Zero as _;
+use std::ops::ControlFlow;
 
-use milp_core::{check, clock, problem};
+use milp_core::{check, clock, domain, problem};
 use milp_exact::number;
 use milp_model::kernel::model;
 use milp_model::lp_bridge::verify as lp_verify;
@@ -10,6 +10,7 @@ use milp_model::lp_bridge::verify as lp_verify;
 use super::completion_stage;
 use super::objective;
 use crate as heur;
+use crate::adapter_budget;
 
 /// Verifies `values` against every column bound, integrality rule, linear
 /// constraint, indicator implication, cardinality limit, and optional canonical
@@ -212,16 +213,6 @@ pub(crate) fn count_pure_int_violations_metered(
     )
 }
 
-fn flush_scan_ops(scan_ops: &mut usize, clock: &mut clock::DetClock) {
-    if *scan_ops > 0 {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from((*scan_ops).div_ceil(8).max(1)).unwrap_or(1),
-        );
-        *scan_ops = 0;
-    }
-}
-
 /// Constraints evaluated by [`count_violations_inner`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowScope {
@@ -248,202 +239,180 @@ fn count_violations_inner(
     on_expiry: OnExpiry,
     clock: &mut clock::DetClock,
 ) -> Option<usize> {
-    let in_scope = |c: &model::ColumnSpec| {
-        scope == RowScope::FullPoint || c.integrality == problem::column::Integrality::Integer
-    };
-    let cols = km.columns();
-    if vals.len() != cols.len() {
+    if vals.len() != km.num_cols() {
         return None;
     }
+    let point = PointCheck { km, vals, scope };
+    let mut tally = ViolationTally {
+        violations: 0,
+        scan: adapter_budget::BatchedScan::new(8),
+        stop_on_first,
+        on_expiry,
+        clock,
+    };
+    let scanned = point.tally_all(&mut tally);
+    tally.scan.flush(tally.clock);
 
-    let mut violations = 0_usize;
-    let mut scan_ops = 0_usize;
+    match scanned {
+        ControlFlow::Continue(()) | ControlFlow::Break(Stop::FirstViolation) => {
+            Some(tally.violations)
+        }
+        ControlFlow::Break(Stop::Expired) => None,
+    }
+}
 
-    for (spec, &val) in cols.iter().zip(vals.iter()) {
-        if on_expiry == OnExpiry::Abort && clock.is_frame_expired() {
-            flush_scan_ops(&mut scan_ops, clock);
-            return None;
+/// Why a scan ended before its last constraint.
+enum Stop {
+    Expired,
+    FirstViolation,
+}
+
+/// Counts violated constraints and charges the scan in batches.
+struct ViolationTally<'a> {
+    violations: usize,
+    scan: adapter_budget::BatchedScan,
+    stop_on_first: bool,
+    on_expiry: OnExpiry,
+    clock: &'a mut clock::DetClock,
+}
+
+impl ViolationTally<'_> {
+    /// Charges `ops` and counts a violation unless `holds`.
+    fn check(&mut self, ops: usize, holds: impl FnOnce() -> bool) -> ControlFlow<Stop> {
+        if self.on_expiry == OnExpiry::Abort && self.clock.is_frame_expired() {
+            return ControlFlow::Break(Stop::Expired);
         }
-        scan_ops = scan_ops.saturating_add(1);
-        if in_scope(spec) && !objective::in_endpoint_box_i64(spec.lower, spec.upper, val) {
-            violations = violations.saturating_add(1);
-            if stop_on_first {
-                flush_scan_ops(&mut scan_ops, clock);
-                return Some(violations);
-            }
+        self.scan.add(ops, self.clock);
+        if holds() {
+            return ControlFlow::Continue(());
         }
-        if scan_ops >= 64 {
-            flush_scan_ops(&mut scan_ops, clock);
+        self.violations = self.violations.saturating_add(1);
+        if self.stop_on_first {
+            return ControlFlow::Break(Stop::FirstViolation);
         }
+
+        ControlFlow::Continue(())
+    }
+}
+
+/// An `i64` point under the constraints in `scope`; the others count as holding.
+struct PointCheck<'a> {
+    km: &'a model::Model,
+    vals: &'a [i64],
+    scope: RowScope,
+}
+
+impl PointCheck<'_> {
+    fn tally_all(&self, tally: &mut ViolationTally<'_>) -> ControlFlow<Stop> {
+        for (spec, &val) in self.km.columns().iter().zip(self.vals) {
+            tally.check(1, || {
+                !self.covers_column(spec)
+                    || objective::in_endpoint_box_i64(spec.lower, spec.upper, val)
+            })?;
+        }
+        for (slot, row) in self.km.linear_rows().iter().enumerate() {
+            let terms = self.km.linear_terms(slot);
+            tally.check(terms.len().max(1), || {
+                !self.covers_terms(terms) || self.activity_in(terms, row.range)
+            })?;
+        }
+        for (slot, card) in self.km.cardinalities().iter().enumerate() {
+            let members = self.km.cardinality_columns(slot);
+            tally.check(members.len().max(1), || {
+                self.cardinality_holds(card, members)
+            })?;
+        }
+        for (slot, ind) in self.km.indicators().iter().enumerate() {
+            let terms = self.km.indicator_terms(slot);
+            tally.check(terms.len().max(1), || self.indicator_holds(ind, terms))?;
+        }
+
+        ControlFlow::Continue(())
     }
 
-    for (r, row) in km.linear_rows().iter().enumerate() {
-        if on_expiry == OnExpiry::Abort && clock.is_frame_expired() {
-            flush_scan_ops(&mut scan_ops, clock);
-            return None;
+    fn value(&self, col: problem::column::Id) -> i64 {
+        self.vals.get(col.slot()).copied().unwrap_or(0)
+    }
+
+    fn covers_column(&self, spec: &model::ColumnSpec) -> bool {
+        self.scope == RowScope::FullPoint
+            || spec.integrality == problem::column::Integrality::Integer
+    }
+
+    fn covers(&self, col: problem::column::Id) -> bool {
+        self.km
+            .columns()
+            .get(col.slot())
+            .is_some_and(|spec| self.covers_column(spec))
+    }
+
+    fn covers_terms(&self, terms: &[model::CsrTerm]) -> bool {
+        terms.iter().all(|t| t.coeff == 0 || self.covers(t.column))
+    }
+
+    /// Whether the exact activity of `terms` lies in `range`.
+    fn activity_in(&self, terms: &[model::CsrTerm], range: domain::Range) -> bool {
+        let act = terms.iter().try_fold(0_i128, |act, term| {
+            i128::from(term.coeff)
+                .checked_mul(i128::from(self.value(term.column)))
+                .and_then(|p| act.checked_add(p))
+        });
+        if let Some(act) = act {
+            return range.contains(act);
         }
-        let terms = km.linear_terms(r);
-        scan_ops = scan_ops.saturating_add(terms.len().max(1));
-        if scan_ops >= 64 {
-            flush_scan_ops(&mut scan_ops, clock);
-        }
-        let all_int = terms
+        let act: num_bigint::BigInt = terms
             .iter()
-            .all(|t| t.coeff == 0 || cols.get(t.column.slot()).is_some_and(in_scope));
-        if !all_int {
-            continue;
-        }
-        let mut act = Some(0_i128);
-        for term in terms {
-            let v = vals.get(term.column.slot()).copied().unwrap_or(0);
-            if v != 0 && term.coeff != 0 {
-                act = act.and_then(|a| {
-                    i128::from(term.coeff)
-                        .checked_mul(i128::from(v))
-                        .and_then(|p| a.checked_add(p))
-                });
-                if act.is_none() {
-                    break;
-                }
-            }
-        }
-        let ok = match act {
-            Some(a) => row.range.contains(a),
-            None => {
-                let mut big_act = num_bigint::BigInt::zero();
-                for term in terms {
-                    let v = vals.get(term.column.slot()).copied().unwrap_or(0);
-                    if v != 0 && term.coeff != 0 {
-                        big_act +=
-                            num_bigint::BigInt::from(term.coeff) * num_bigint::BigInt::from(v);
-                    }
-                }
-                let (lo, hi) = row.range.bounds();
-                lo.is_none_or(|l| big_act >= num_bigint::BigInt::from(l))
-                    && hi.is_none_or(|h| big_act <= num_bigint::BigInt::from(h))
-            }
-        };
-        if !ok {
-            violations = violations.saturating_add(1);
-            if stop_on_first {
-                flush_scan_ops(&mut scan_ops, clock);
-                return Some(violations);
-            }
-        }
+            .map(|term| {
+                num_bigint::BigInt::from(term.coeff)
+                    * num_bigint::BigInt::from(self.value(term.column))
+            })
+            .sum();
+        let (lo, hi) = range.bounds();
+
+        lo.is_none_or(|l| act >= num_bigint::BigInt::from(l))
+            && hi.is_none_or(|h| act <= num_bigint::BigInt::from(h))
     }
 
-    for (slot_idx, card) in km.cardinalities().iter().enumerate() {
-        if on_expiry == OnExpiry::Abort && clock.is_frame_expired() {
-            flush_scan_ops(&mut scan_ops, clock);
-            return None;
-        }
-        let members = km.cardinality_columns(slot_idx);
-        scan_ops = scan_ops.saturating_add(members.len().max(1));
-        if scan_ops >= 64 {
-            flush_scan_ops(&mut scan_ops, clock);
-        }
+    fn cardinality_holds(
+        &self,
+        card: &model::CardinalitySpec,
+        members: &[problem::column::Id],
+    ) -> bool {
         let mut ones = 0_i128;
-        let mut invalid_bin = false;
-        for c in members {
-            let v = vals.get(c.slot()).copied().unwrap_or(0);
-            if v != 0 && v != 1 {
-                invalid_bin = true;
-                break;
+        for &col in members {
+            let val = self.value(col);
+            if val != 0 && val != 1 {
+                return false;
             }
-            ones = ones.saturating_add(i128::from(v));
+            ones = ones.saturating_add(i128::from(val));
         }
         let rhs = i128::from(card.rhs);
-        let ok = !invalid_bin
-            && match card.sense {
-                problem::constraint::CardinalitySense::AtMost => ones <= rhs,
-                problem::constraint::CardinalitySense::AtLeast => ones >= rhs,
-                problem::constraint::CardinalitySense::Equal => ones == rhs,
-            };
-        if !ok {
-            violations = violations.saturating_add(1);
-            if stop_on_first {
-                flush_scan_ops(&mut scan_ops, clock);
-                return Some(violations);
-            }
+
+        match card.sense {
+            problem::constraint::CardinalitySense::AtMost => ones <= rhs,
+            problem::constraint::CardinalitySense::AtLeast => ones >= rhs,
+            problem::constraint::CardinalitySense::Equal => ones == rhs,
         }
     }
 
-    for (slot_idx, ind) in km.indicators().iter().enumerate() {
-        if on_expiry == OnExpiry::Abort && clock.is_frame_expired() {
-            flush_scan_ops(&mut scan_ops, clock);
-            return None;
+    fn indicator_holds(&self, ind: &model::IndicatorSpec, terms: &[model::CsrTerm]) -> bool {
+        if !self.covers(ind.literal) || !self.covers_terms(terms) {
+            return true;
         }
-        let terms = km.indicator_terms(slot_idx);
-        scan_ops = scan_ops.saturating_add(terms.len().max(1));
-        if scan_ops >= 64 {
-            flush_scan_ops(&mut scan_ops, clock);
+        let literal = self.value(ind.literal);
+        if literal != 0 && literal != 1 {
+            return false;
         }
-        let lit_is_int = cols.get(ind.literal.slot()).is_some_and(in_scope);
-        let all_int = lit_is_int
-            && terms
-                .iter()
-                .all(|t| t.coeff == 0 || cols.get(t.column.slot()).is_some_and(in_scope));
-        if !all_int {
-            continue;
-        }
-        let lit_v = vals.get(ind.literal.slot()).copied().unwrap_or(0);
-        if lit_v != 0 && lit_v != 1 {
-            violations = violations.saturating_add(1);
-            if stop_on_first {
-                flush_scan_ops(&mut scan_ops, clock);
-                return Some(violations);
-            }
-            continue;
-        }
-        let lit_active = ind.active_on.matches_i64(lit_v);
-        let mut act = Some(0_i128);
-        for term in terms {
-            let v = vals.get(term.column.slot()).copied().unwrap_or(0);
-            if v != 0 && term.coeff != 0 {
-                act = act.and_then(|a| {
-                    i128::from(term.coeff)
-                        .checked_mul(i128::from(v))
-                        .and_then(|p| a.checked_add(p))
-                });
-                if act.is_none() {
-                    break;
-                }
-            }
-        }
-        let payload_holds = match act {
-            Some(a) => ind.range.contains(a),
-            None => {
-                let mut big_act = num_bigint::BigInt::zero();
-                for term in terms {
-                    let v = vals.get(term.column.slot()).copied().unwrap_or(0);
-                    if v != 0 && term.coeff != 0 {
-                        big_act +=
-                            num_bigint::BigInt::from(term.coeff) * num_bigint::BigInt::from(v);
-                    }
-                }
-                let (lo, hi) = ind.range.bounds();
-                lo.is_none_or(|l| big_act >= num_bigint::BigInt::from(l))
-                    && hi.is_none_or(|h| big_act <= num_bigint::BigInt::from(h))
-            }
-        };
-        let holds = match ind.mode {
-            problem::constraint::IndicatorMode::If => !lit_active || payload_holds,
-            problem::constraint::IndicatorMode::OnlyIf => !payload_holds || lit_active,
-            problem::constraint::IndicatorMode::Iff => lit_active == payload_holds,
+        let is_active = ind.active_on.matches_i64(literal);
+        let payload_holds = self.activity_in(terms, ind.range);
+
+        match ind.mode {
+            problem::constraint::IndicatorMode::If => !is_active || payload_holds,
+            problem::constraint::IndicatorMode::OnlyIf => !payload_holds || is_active,
+            problem::constraint::IndicatorMode::Iff => is_active == payload_holds,
             _ => false,
-        };
-        if !holds {
-            violations = violations.saturating_add(1);
-            if stop_on_first {
-                flush_scan_ops(&mut scan_ops, clock);
-                return Some(violations);
-            }
         }
     }
-
-    flush_scan_ops(&mut scan_ops, clock);
-
-    Some(violations)
 }
 
 // The standard 64-bit FNV-1a parameters.

@@ -18,6 +18,95 @@ pub(super) struct RoundingModeCtx<'a> {
     pub(super) initial_prop_ok: bool,
 }
 
+/// Rounds the columns from order position `from` on, each inside its current box.
+fn round_without_propagation(
+    ctx: &RoundingModeCtx<'_>,
+    from: usize,
+    cur_trail: &trail::Trail,
+    vals: &mut [i64],
+) {
+    for &(_, rem_col) in ctx.order.get(from..).unwrap_or(&[]) {
+        let Some(spec) = ctx.km.columns().get(rem_col) else {
+            continue;
+        };
+        let cbox = cur_trail.box_of(spec.id).unwrap_or(trail::ColBox {
+            lower: spec.lower,
+            upper: spec.upper,
+            integrality: spec.integrality,
+        });
+        let rx = ctx.relaxed.get(rem_col).copied().unwrap_or(0.0);
+        let obj_c = ctx.obj_coeffs.get(rem_col).copied().unwrap_or(0);
+        let locks = ctx.st.locks.get(spec.id);
+        if let Some(target) = vals.get_mut(rem_col) {
+            *target = pick_rounding_target(&cbox, rx, obj_c, locks, ctx.mode);
+        }
+    }
+}
+
+/// How fixing a column to one value ended.
+enum TryEnd {
+    Holds,
+    Conflict,
+    Expired,
+}
+
+/// Fixes a column with box `lo..=hi` to `try_val` and propagates within `prop_left` sub-ticks,
+/// undoing a value that does not hold. Also returns the propagation work spent.
+fn try_value(
+    ctx: &RoundingModeCtx<'_>,
+    (id, lo, hi): (problem::column::Id, i64, i64),
+    try_val: i64,
+    (cur_trail, prop): (&mut trail::Trail, &mut propagation::Propagation),
+    prop_left: u64,
+    clock: &mut clock::DetClock,
+) -> Result<(TryEnd, u64), invariant::Error> {
+    let mut scope = trail_scope::PropagationScope::new(cur_trail, prop);
+    let ok_lo = try_val == lo
+        || verify::push_decision_checked(
+            scope.trail_mut(),
+            trail::Literal {
+                column: id,
+                side: domain::Side::Lower,
+                value: try_val,
+            },
+            &"rounding::push_decision::lower",
+        )?;
+    let ok_hi = ok_lo
+        && (try_val == hi
+            || verify::push_decision_checked(
+                scope.trail_mut(),
+                trail::Literal {
+                    column: id,
+                    side: domain::Side::Upper,
+                    value: try_val,
+                },
+                &"rounding::push_decision::upper",
+            )?);
+    if !ok_hi {
+        scope.rollback_and_record(clock);
+        return Ok((TryEnd::Conflict, 0));
+    }
+
+    let mut frame = clock.push_frame_sub_ticks(prop_left.max(1));
+    let (tr_ref, prop_ref) = scope.parts();
+    let outcome = prop_ref.propagate(tr_ref, ctx.st, ctx.level_id, None, frame.clock_mut());
+    let spent = frame.finish();
+    let end = match outcome {
+        propagation::PropagateOutcome::Consistent { .. } => {
+            scope.commit();
+            return Ok((TryEnd::Holds, spent));
+        }
+        propagation::PropagateOutcome::Conflict { .. } => TryEnd::Conflict,
+        propagation::PropagateOutcome::BudgetExpired { .. } => TryEnd::Expired,
+        propagation::PropagateOutcome::Invariant(err) => {
+            scope.rollback();
+            return Err(err);
+        }
+    };
+    scope.rollback_and_record(clock);
+
+    Ok((end, spent))
+}
 pub(super) fn round_mode_columns(
     ctx: &RoundingModeCtx<'_>,
     cur_trail: &mut trail::Trail,
@@ -37,22 +126,7 @@ pub(super) fn round_mode_columns(
             return Ok(false);
         }
         if clock.is_frame_expired() {
-            for &(_, rem_col) in ctx.order.get(order_idx..).unwrap_or(&[]) {
-                let Some(spec) = ctx.km.columns().get(rem_col) else {
-                    continue;
-                };
-                let cbox = cur_trail.box_of(spec.id).unwrap_or(trail::ColBox {
-                    lower: spec.lower,
-                    upper: spec.upper,
-                    integrality: spec.integrality,
-                });
-                let rx = ctx.relaxed.get(rem_col).copied().unwrap_or(0.0);
-                let obj_c = ctx.obj_coeffs.get(rem_col).copied().unwrap_or(0);
-                let locks = ctx.st.locks.get(spec.id);
-                if let Some(target) = vals.get_mut(rem_col) {
-                    *target = pick_rounding_target(&cbox, rx, obj_c, locks, ctx.mode);
-                }
-            }
+            round_without_propagation(ctx, order_idx, cur_trail, vals);
             return Ok(true);
         }
 
@@ -89,63 +163,31 @@ pub(super) fn round_mode_columns(
             if try_val < lo || try_val > hi {
                 continue;
             }
-            let mut scope = trail_scope::PropagationScope::new(cur_trail, prop);
-            let ok_lo = try_val == lo
-                || verify::push_decision_checked(
-                    scope.trail_mut(),
-                    trail::Literal {
-                        column: spec.id,
-                        side: domain::Side::Lower,
-                        value: try_val,
-                    },
-                    &"rounding::push_decision::lower",
-                )?;
-            let ok_hi = ok_lo
-                && (try_val == hi
-                    || verify::push_decision_checked(
-                        scope.trail_mut(),
-                        trail::Literal {
-                            column: spec.id,
-                            side: domain::Side::Upper,
-                            value: try_val,
-                        },
-                        &"rounding::push_decision::upper",
-                    )?);
-
-            if ok_hi {
-                let rem_prop = ctx
-                    .prop_budget_sub_ticks
-                    .saturating_sub(prop_spent_sub_ticks);
-                let mut pframe = clock.push_frame_sub_ticks(rem_prop.max(1));
-                let (tr_ref, prop_ref) = scope.parts();
-                let prop_out =
-                    prop_ref.propagate(tr_ref, ctx.st, ctx.level_id, None, pframe.clock_mut());
-                let step_prop_spent = pframe.finish();
-                prop_spent_sub_ticks = prop_spent_sub_ticks.saturating_add(step_prop_spent);
-                match prop_out {
-                    propagation::PropagateOutcome::Consistent { .. } => {
-                        scope.commit();
-                        if let Some(target) = vals.get_mut(col) {
-                            *target = try_val;
-                        }
-                        assigned = true;
-                        break;
+            let prop_left = ctx
+                .prop_budget_sub_ticks
+                .saturating_sub(prop_spent_sub_ticks);
+            let (end, spent) = try_value(
+                ctx,
+                (spec.id, lo, hi),
+                try_val,
+                (cur_trail, prop),
+                prop_left,
+                clock,
+            )?;
+            prop_spent_sub_ticks = prop_spent_sub_ticks.saturating_add(spent);
+            match end {
+                TryEnd::Holds => {
+                    if let Some(target) = vals.get_mut(col) {
+                        *target = try_val;
                     }
-                    propagation::PropagateOutcome::Conflict { .. } => {
-                        scope.rollback_and_record(clock);
-                    }
-                    propagation::PropagateOutcome::BudgetExpired { .. } => {
-                        scope.rollback_and_record(clock);
-                        prop_active = false;
-                        break;
-                    }
-                    propagation::PropagateOutcome::Invariant(err) => {
-                        scope.rollback();
-                        return Err(err);
-                    }
+                    assigned = true;
+                    break;
                 }
-            } else {
-                scope.rollback_and_record(clock);
+                TryEnd::Conflict => {}
+                TryEnd::Expired => {
+                    prop_active = false;
+                    break;
+                }
             }
         }
         if !assigned && let Some(target) = vals.get_mut(col) {

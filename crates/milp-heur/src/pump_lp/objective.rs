@@ -9,7 +9,7 @@ use milp_simplex::{
     bound, model as simplex_model, policy as simplex_policy, session as simplex_session, solve,
 };
 
-use super::{dispatch, interior};
+use super::{ProjectionDispatch, interior};
 use crate as heur;
 use crate::verify;
 
@@ -31,7 +31,7 @@ pub(super) struct ProjectionRunParams {
 pub(super) struct DirectSession<'a> {
     pub(super) simplex: &'a mut simplex_session::Session,
     pub(super) col_map: &'a [simplex_model::column::Id],
-    pub(super) dispatch: &'a mut dispatch::ProjectionDispatch,
+    pub(super) dispatch: &'a mut ProjectionDispatch,
 }
 
 pub(super) fn solve_interior_projection(
@@ -184,7 +184,7 @@ pub(super) fn solve_direct_projection(
             .solve_with_clock(req, cancel, clock)
             .map_err(direct::DirectError::from)?;
         if matches!(out, solve::Outcome::Optimal(_)) {
-            *dispatch = dispatch::ProjectionDispatch::Configured;
+            *dispatch = ProjectionDispatch::Configured;
         }
         classify_outcome(col_map, out)
     };

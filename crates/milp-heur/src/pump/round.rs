@@ -103,18 +103,69 @@ pub(super) fn build_rounded_target(
     (target, max_frac_err)
 }
 
-pub(super) fn round_propagated(
-    ctx: &mut PropagatedRoundCtx<'_>,
-    target: &mut [i64],
-    clock: &mut clock::DetClock,
-) -> Result<bool, invariant::Error> {
+/// How fixing a column to one value ended.
+enum Fixing {
+    Consistent,
+    Conflict,
+    BudgetExpired,
+}
+
+/// Fixes `id` to `value` and propagates it, keeping the change only when that is consistent.
+/// `sites` names the lower and the upper bound push in an invariant failure.
+fn try_fix(
+    scope: &mut trail_scope::PropagationScope<'_>,
+    st: &structure::Structure,
+    level_id: problem::objective::LevelId,
+    (id, value): (problem::column::Id, i64),
+    [lower_site, upper_site]: &'static [&'static str; 2],
+    frame: &mut clock::ClockFrame<'_>,
+) -> Result<Fixing, invariant::Error> {
+    let (tr_ref, prop_ref) = scope.parts();
+    let mut fix_scope = trail_scope::PropagationScope::new(tr_ref, prop_ref);
+    let applied = verify::push_decision_checked(
+        fix_scope.trail_mut(),
+        trail::Literal::lower(id, value),
+        lower_site,
+    )? && verify::propagate_literal_checked(
+        fix_scope.trail_mut(),
+        trail::Literal::upper(id, value),
+        trail::TrailReason::Decision,
+        upper_site,
+    )?;
+    let mut fixing = Fixing::Conflict;
+    if applied {
+        let (f_tr, f_prop) = fix_scope.parts();
+        fixing = match f_prop.propagate(f_tr, st, level_id, None, frame.clock_mut()) {
+            propagation::PropagateOutcome::Consistent { .. } => Fixing::Consistent,
+            propagation::PropagateOutcome::Conflict { .. } => Fixing::Conflict,
+            propagation::PropagateOutcome::BudgetExpired { .. } => Fixing::BudgetExpired,
+            propagation::PropagateOutcome::Invariant(err) => return Err(err),
+        };
+    }
+    if matches!(fixing, Fixing::Consistent) {
+        fix_scope.commit();
+    } else {
+        fix_scope.rollback_and_record(frame.clock_mut());
+    }
+
+    Ok(fixing)
+}
+
+/// The integer columns in `active_mask` with their slots.
+fn active_integers<'a>(
+    km: &'a model::Model,
+    active_mask: &'a [bool],
+) -> impl Iterator<Item = (usize, &'a model::ColumnSpec)> {
+    km.columns().iter().enumerate().filter(|&(c, spec)| {
+        spec.integrality == problem::column::Integrality::Integer
+            && active_mask.get(c).copied().unwrap_or(false)
+    })
+}
+
+/// Fractional active columns, the least fractional first.
+fn fixing_order(ctx: &PropagatedRoundCtx<'_>, clock: &mut clock::DetClock) -> Vec<(f64, usize)> {
     let mut order: Vec<(f64, usize)> = Vec::new();
-    for (c, spec) in ctx.km.columns().iter().enumerate() {
-        if spec.integrality != problem::column::Integrality::Integer
-            || !ctx.active_mask.get(c).copied().unwrap_or(false)
-        {
-            continue;
-        }
+    for (c, _) in active_integers(ctx.km, ctx.active_mask) {
         let lp_v = ctx.cur_lp.get(c).copied().unwrap_or(0.0);
         let frac = if lp_v.is_finite() {
             (lp_v - lp_v.round()).abs()
@@ -130,7 +181,7 @@ pub(super) fn round_propagated(
         u64::try_from(ctx.km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
     );
     if order.is_empty() {
-        return Ok(true);
+        return order;
     }
 
     let log_n = usize::try_from(order.len().ilog2().max(1)).unwrap_or(1);
@@ -140,10 +191,24 @@ pub(super) fn round_propagated(
     );
     order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
+    order
+}
+
+/// Fixes the fractional active columns of `target` one by one under propagation, moving a target
+/// that conflicts to its neighbor. Returns `false` when the propagation cap ran out first.
+pub(super) fn round_propagated(
+    ctx: &mut PropagatedRoundCtx<'_>,
+    target: &mut [i64],
+    clock: &mut clock::DetClock,
+) -> Result<bool, invariant::Error> {
+    let order = fixing_order(ctx, clock);
+    if order.is_empty() {
+        return Ok(true);
+    }
+
     let mut round_scope = trail_scope::PropagationScope::new(ctx.trial_trail, ctx.prop);
     let mut pframe = clock.push_frame_sub_ticks(ctx.prop_round_cap);
     let mut prop_kept_active = true;
-
     for &(_, c) in &order {
         if pframe.is_expired() {
             break;
@@ -151,7 +216,8 @@ pub(super) fn round_propagated(
         let Some(spec) = ctx.km.columns().get(c) else {
             continue;
         };
-        let Some(cbox) = round_scope.trail().box_of(spec.id) else {
+        let (Some(cbox), Some(cell)) = (round_scope.trail().box_of(spec.id), target.get_mut(c))
+        else {
             continue;
         };
         let (lo, hi) = verify::box_bounds_i64(&cbox);
@@ -159,122 +225,57 @@ pub(super) fn round_propagated(
             continue;
         }
         if lo == hi {
-            if let Some(cell) = target.get_mut(c) {
-                *cell = lo;
-            }
+            *cell = lo;
             continue;
         }
-        let cand_val = target.get(c).copied().unwrap_or(lo).clamp(lo, hi);
-        {
-            let (tr_ref, prop_ref) = round_scope.parts();
-            let mut step_scope = trail_scope::PropagationScope::new(tr_ref, prop_ref);
-            let lo_ok = verify::push_decision_checked(
-                step_scope.trail_mut(),
-                trail::Literal::lower(spec.id, cand_val),
-                &"pump::round_propagated::lower",
-            )?;
-            let consistent = lo_ok
-                && verify::propagate_literal_checked(
-                    step_scope.trail_mut(),
-                    trail::Literal::upper(spec.id, cand_val),
-                    trail::TrailReason::Decision,
-                    &"pump::round_propagated::upper",
-                )?
-                && {
-                    let (s_tr, s_prop) = step_scope.parts();
-                    match s_prop.propagate(s_tr, ctx.st, ctx.level_id, None, pframe.clock_mut()) {
-                        propagation::PropagateOutcome::Consistent { .. } => true,
-                        propagation::PropagateOutcome::Conflict { .. } => false,
-                        propagation::PropagateOutcome::BudgetExpired { .. } => {
-                            prop_kept_active = false;
-                            step_scope.rollback_and_record(pframe.clock_mut());
-                            break;
-                        }
-                        propagation::PropagateOutcome::Invariant(err) => {
-                            step_scope.rollback();
-                            return Err(err);
-                        }
-                    }
-                };
-            if consistent {
-                step_scope.commit();
-                if let Some(cell) = target.get_mut(c) {
-                    *cell = cand_val;
-                }
-                continue;
-            }
-            step_scope.rollback_and_record(pframe.clock_mut());
-        }
 
+        let cand_val = (*cell).clamp(lo, hi);
         let lp_v = ctx.cur_lp.get(c).copied().unwrap_or(cand_val as f64);
-        let alt_val = if lp_v >= cand_val as f64 {
-            cand_val.saturating_add(1)
-        } else {
-            cand_val.saturating_sub(1)
-        }
-        .clamp(lo, hi);
-        let alt_val = if alt_val == cand_val {
-            if cand_val > lo {
-                cand_val.saturating_sub(1)
-            } else {
-                cand_val.saturating_add(1)
-            }
-            .clamp(lo, hi)
-        } else {
-            alt_val
-        };
-        if alt_val == cand_val {
-            continue;
-        }
-
-        let (tr_ref, prop_ref) = round_scope.parts();
-        let mut alt_scope = trail_scope::PropagationScope::new(tr_ref, prop_ref);
-        let alt_lo = verify::push_decision_checked(
-            alt_scope.trail_mut(),
-            trail::Literal::lower(spec.id, alt_val),
-            &"pump::round_propagated::alt_lower",
-        )?;
-        let alt_ok = alt_lo
-            && verify::propagate_literal_checked(
-                alt_scope.trail_mut(),
-                trail::Literal::upper(spec.id, alt_val),
-                trail::TrailReason::Decision,
-                &"pump::round_propagated::alt_upper",
-            )?
-            && {
-                let (a_tr, a_prop) = alt_scope.parts();
-                match a_prop.propagate(a_tr, ctx.st, ctx.level_id, None, pframe.clock_mut()) {
-                    propagation::PropagateOutcome::Consistent { .. } => true,
-                    propagation::PropagateOutcome::Conflict { .. } => false,
-                    propagation::PropagateOutcome::BudgetExpired { .. } => {
-                        prop_kept_active = false;
-                        false
-                    }
-                    propagation::PropagateOutcome::Invariant(err) => {
-                        alt_scope.rollback();
-                        return Err(err);
-                    }
+        let alt_val = verify::alternative_value(cand_val, lp_v, lo, hi);
+        let attempts: [(i64, &'static [&'static str; 2]); 2] = [
+            (
+                cand_val,
+                &[
+                    "pump::round_propagated::lower",
+                    "pump::round_propagated::upper",
+                ],
+            ),
+            (
+                alt_val,
+                &[
+                    "pump::round_propagated::alt_lower",
+                    "pump::round_propagated::alt_upper",
+                ],
+            ),
+        ];
+        let tries = if alt_val == cand_val { 1 } else { 2 };
+        for &(value, sites) in attempts.iter().take(tries) {
+            let fix = (spec.id, value);
+            match try_fix(
+                &mut round_scope,
+                ctx.st,
+                ctx.level_id,
+                fix,
+                sites,
+                &mut pframe,
+            )? {
+                Fixing::Consistent => {
+                    *cell = value;
+                    break;
                 }
-            };
-        if alt_ok {
-            alt_scope.commit();
-            if let Some(cell) = target.get_mut(c) {
-                *cell = alt_val;
+                Fixing::Conflict => {}
+                Fixing::BudgetExpired => {
+                    prop_kept_active = false;
+                    break;
+                }
             }
-        } else {
-            alt_scope.rollback_and_record(pframe.clock_mut());
-            if !prop_kept_active {
-                break;
-            }
+        }
+        if !prop_kept_active {
+            break;
         }
     }
 
-    for (c, spec) in ctx.km.columns().iter().enumerate() {
-        if spec.integrality != problem::column::Integrality::Integer
-            || !ctx.active_mask.get(c).copied().unwrap_or(false)
-        {
-            continue;
-        }
+    for (c, spec) in active_integers(ctx.km, ctx.active_mask) {
         if let Some(cbox) = round_scope.trail().box_of(spec.id)
             && let Some(fixed) = cbox.fixed_value()
             && let Some(cell) = target.get_mut(c)

@@ -64,6 +64,75 @@ pub(super) struct CutoffDeltaCtx {
     pub(super) has_ind_card: bool,
 }
 
+/// Weighted cutoff savings of a landing before and after the move, as one difference.
+struct CutoffSavings {
+    target: i128,
+    cut_w: u64,
+    before_act: i128,
+    after_act: i128,
+    /// Signed activity excess before and after, when all magnitudes fit the `i64` kernel.
+    fast_gaps: Option<(i64, i64)>,
+    /// Shifts up to this size change neither side's violation differently.
+    margin: u64,
+}
+
+impl CutoffSavings {
+    fn new(ctx: &CutoffDeltaCtx) -> Self {
+        let (target, before_act, after_act) = (ctx.target, ctx.before_act, ctx.after_act);
+        let i64_safe = before_act.unsigned_abs() < delta::I64_FAST_LIM
+            && after_act.unsigned_abs() < delta::I64_FAST_LIM
+            && target.unsigned_abs() < delta::I64_FAST_LIM;
+        let fast_gaps =
+            i64_safe.then_some(((before_act - target) as i64, (after_act - target) as i64));
+
+        Self {
+            target,
+            cut_w: ctx.cut_w,
+            before_act,
+            after_act,
+            fast_gaps,
+            margin: fast_gaps.map_or(0, |(b_gap, a_gap)| delta::same_sign_margin(b_gap, a_gap)),
+        }
+    }
+
+    /// Saturated violation of the cutoff at activity `act`.
+    #[inline]
+    fn violation(&self, act: i128) -> i128 {
+        if act > self.target {
+            i128::try_from(act.abs_diff(self.target)).unwrap_or(i128::MAX / 4)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn delta(&self, coeff: i64, o_shift: i128) -> i128 {
+        if let Some((b_gap, a_gap)) = self.fast_gaps
+            && let Some(d64) = delta::term_delta_i64_fast(coeff, o_shift)
+        {
+            if d64.unsigned_abs() <= self.margin {
+                return 0;
+            }
+            let diff_b = b_gap.max(0) - b_gap.wrapping_add(d64).max(0);
+            let diff_a = a_gap.max(0) - a_gap.wrapping_add(d64).max(0);
+            return if diff_a != diff_b {
+                delta::weight_diff_delta(self.cut_w, diff_a, diff_b)
+            } else {
+                0
+            };
+        }
+        let d = scoring::term_delta_sat(coeff, o_shift);
+        let saving = |act: i128| self.violation(act) - self.violation(act.saturating_add(d));
+        let (diff_b, diff_a) = (saving(self.before_act), saving(self.after_act));
+        if diff_a != diff_b {
+            scoring::mul_weight_i128(self.cut_w, diff_a)
+                .saturating_sub(scoring::mul_weight_i128(self.cut_w, diff_b))
+        } else {
+            0
+        }
+    }
+}
+
 /// Applies objective-cutoff row score deltas across `obj_terms`.
 ///
 /// Full 1,024-term chunks flush immediately with expiration checks. Any trailing partial chunk is
@@ -76,73 +145,8 @@ pub(super) fn apply_cutoff_deltas(
     skipped_cut: &mut Vec<usize>,
     frame: &mut clock::ClockFrame<'_>,
 ) -> u64 {
-    let (target, cut_w, before_act, after_act) =
-        (ctx.target, ctx.cut_w, ctx.before_act, ctx.after_act);
-    let viol_b_s = if before_act > target {
-        i128::try_from(before_act.abs_diff(target)).unwrap_or(i128::MAX / 4)
-    } else {
-        0
-    };
-    let viol_a_s = if after_act > target {
-        i128::try_from(after_act.abs_diff(target)).unwrap_or(i128::MAX / 4)
-    } else {
-        0
-    };
-    let i64_safe = before_act.unsigned_abs() < delta::I64_FAST_LIM
-        && after_act.unsigned_abs() < delta::I64_FAST_LIM
-        && target.unsigned_abs() < delta::I64_FAST_LIM;
-    let b_gap = if i64_safe {
-        (before_act - target) as i64
-    } else {
-        0
-    };
-    let a_gap = if i64_safe {
-        (after_act - target) as i64
-    } else {
-        0
-    };
-    let margin = if i64_safe {
-        delta::same_sign_margin(b_gap, a_gap)
-    } else {
-        0
-    };
-    let (vb64, va64) = (b_gap.max(0), a_gap.max(0));
-
-    let eval_cutoff = |coeff: i64, o_shift: i128| -> i128 {
-        if i64_safe && let Some(d64) = delta::term_delta_i64_fast(coeff, o_shift) {
-            if d64.unsigned_abs() <= margin {
-                return 0;
-            }
-            let diff_b = vb64 - b_gap.wrapping_add(d64).max(0);
-            let diff_a = va64 - a_gap.wrapping_add(d64).max(0);
-            return if diff_a != diff_b {
-                delta::weight_diff_delta(cut_w, diff_a, diff_b)
-            } else {
-                0
-            };
-        }
-        let d = scoring::term_delta_sat(coeff, o_shift);
-        let moved_b = before_act.saturating_add(d);
-        let moved_a = after_act.saturating_add(d);
-        let mv_b_s = if moved_b > target {
-            i128::try_from(moved_b.abs_diff(target)).unwrap_or(i128::MAX / 4)
-        } else {
-            0
-        };
-        let mv_a_s = if moved_a > target {
-            i128::try_from(moved_a.abs_diff(target)).unwrap_or(i128::MAX / 4)
-        } else {
-            0
-        };
-        let (diff_b, diff_a) = (viol_b_s - mv_b_s, viol_a_s - mv_a_s);
-        if diff_a != diff_b {
-            scoring::mul_weight_i128(cut_w, diff_a)
-                .saturating_sub(scoring::mul_weight_i128(cut_w, diff_b))
-        } else {
-            0
-        }
-    };
-
+    let savings = CutoffSavings::new(ctx);
+    let eval = |coeff: i64, o_shift: i128| savings.delta(coeff, o_shift);
     let touches = scores.touches_ind_or_card.as_slice();
     let mut s = delta::ScoreSlices {
         movable: scores.movable.as_slice(),
@@ -153,30 +157,10 @@ pub(super) fn apply_cutoff_deltas(
     };
     let mut carried = 0_u64;
     for chunk in obj_terms.chunks(1_024) {
-        if !ctx.has_ind_card {
-            s.scan_chunk(chunk, ctx.col, eval_cutoff);
+        if ctx.has_ind_card {
+            s.scan_chunk_skipping(chunk, ctx.col, touches, skipped_cut, eval);
         } else {
-            for t in chunk {
-                let other = t.column.slot();
-                if other != ctx.col && s.movable.get(other).copied().unwrap_or(false) {
-                    if touches.get(other).copied().unwrap_or(false) {
-                        skipped_cut.push(other);
-                    } else if t.coeff != 0
-                        && let Some(o_shift) = s.landings.get(other).copied().flatten()
-                    {
-                        let ds = eval_cutoff(t.coeff, o_shift);
-                        if ds != 0 {
-                            rows::JumpScores::add_score_fields(
-                                s.scores_mut,
-                                s.good_cols,
-                                s.good_pos,
-                                other,
-                                ds,
-                            );
-                        }
-                    }
-                }
-            }
+            s.scan_chunk(chunk, ctx.col, eval);
         }
         let w_chunk = chunk.len() as u64;
         if chunk.len() == 1_024 {

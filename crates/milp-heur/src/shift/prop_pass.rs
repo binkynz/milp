@@ -328,6 +328,110 @@ fn attempt_fix_scoped(
     Ok((step, t_mark, p_mark, undo_len))
 }
 
+/// How trying the values of one column ended.
+enum ColumnEnd {
+    /// A value holds; `untried` when others were left that the depth limit keeps from the stack.
+    Fixed {
+        untried: bool,
+    },
+    Refuted,
+    Expired,
+}
+
+/// Fixes the column at order position `pos` to the first of [`PropPassScratch::candidates`] that
+/// holds, stacking the rest while fewer than `depth_limit` columns are stacked.
+fn fix_column(
+    ctx: &ShiftPropCtx<'_>,
+    (pos, col_id, col_slot): (usize, problem::column::Id, usize),
+    depth_limit: usize,
+    (cur_trail, prop): (&mut trail::Trail, &mut propagation::Propagation),
+    walk: &mut FixWalk<'_, '_>,
+) -> Result<ColumnEnd, invariant::Error> {
+    let mut idx = 0_usize;
+    while let Some(&val) = walk.scratch.candidates.get(idx) {
+        idx = idx.saturating_add(1);
+        let (step, trail_mark, prop_mark, undo_len) =
+            attempt_fix_scoped(ctx, (col_id, col_slot, val), (cur_trail, prop), walk)?;
+        match step {
+            FixStep::Holds => {}
+            FixStep::Conflict => continue,
+            FixStep::Expired => return Ok(ColumnEnd::Expired),
+        }
+        let tail = walk.scratch.candidates.get(idx..).unwrap_or(&[]);
+        let stacked = walk.scratch.stack.len() < depth_limit;
+        if !tail.is_empty() && stacked {
+            let rem_start = walk.scratch.rem_buf.len();
+            walk.scratch.rem_buf.extend(tail.iter().rev());
+            walk.scratch.stack.push(ShiftBacktrackFrame {
+                pos,
+                col_id,
+                col_slot,
+                trail_mark,
+                prop_mark,
+                undo_len,
+                rem_start,
+            });
+        }
+        return Ok(ColumnEnd::Fixed {
+            untried: !tail.is_empty() && !stacked,
+        });
+    }
+
+    Ok(ColumnEnd::Refuted)
+}
+
+/// Where a descent continues after a refuted column.
+enum Resume {
+    /// Order position after a stacked column that took another value.
+    At(usize),
+    Exhausted,
+    Stopped,
+}
+
+/// Unwinds to the deepest stacked column with a value that still holds.
+fn resume_from_stack(
+    ctx: &ShiftPropCtx<'_>,
+    (cur_trail, prop): (&mut trail::Trail, &mut propagation::Propagation),
+    walk: &mut FixWalk<'_, '_>,
+    cancel: Option<&clock::CancelToken>,
+) -> Result<Resume, invariant::Error> {
+    while let Some(top) = walk.scratch.stack.pop() {
+        if walk.frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+            return Ok(Resume::Stopped);
+        }
+        cur_trail.rollback_to(top.trail_mark);
+        prop.rollback_to(top.prop_mark);
+        prop.record_pending_work(walk.frame.clock_mut());
+        rollback_shift_vals(walk.work_vals, &mut walk.scratch.undo_log, top.undo_len);
+        while walk.scratch.rem_buf.len() > top.rem_start {
+            let Some(next_val) = walk.scratch.rem_buf.pop() else {
+                break;
+            };
+            let (step, t_mark, p_mark, undo_len) = attempt_fix_scoped(
+                ctx,
+                (top.col_id, top.col_slot, next_val),
+                (cur_trail, prop),
+                walk,
+            )?;
+            match step {
+                FixStep::Holds => {}
+                FixStep::Conflict => continue,
+                FixStep::Expired => return Ok(Resume::Stopped),
+            }
+            if walk.scratch.rem_buf.len() > top.rem_start {
+                walk.scratch.stack.push(ShiftBacktrackFrame {
+                    trail_mark: t_mark,
+                    prop_mark: p_mark,
+                    undo_len,
+                    ..top
+                });
+            }
+            return Ok(Resume::At(top.pos.saturating_add(1)));
+        }
+    }
+
+    Ok(Resume::Exhausted)
+}
 fn run_fixing_descent(
     ctx: &ShiftPropCtx<'_>,
     depth_limit: usize,
@@ -368,42 +472,20 @@ fn run_fixing_descent(
 
         let cur = walk.work_vals.get(col).copied().unwrap_or(lo).clamp(lo, hi);
         shift_candidates(ctx, col, &cbox, cur, &mut walk.scratch.candidates);
-        let mut fixed_ok = false;
-        let mut idx = 0_usize;
-        while let Some(&val) = walk.scratch.candidates.get(idx) {
-            idx = idx.saturating_add(1);
-            let (step, t_mark, p_mark, undo_len) =
-                attempt_fix_scoped(ctx, (spec.id, col, val), (cur_trail, prop), walk)?;
-            match step {
-                FixStep::Holds => {
-                    if idx < walk.scratch.candidates.len() {
-                        if walk.scratch.stack.len() < depth_limit {
-                            let rem_start = walk.scratch.rem_buf.len();
-                            let tail = walk.scratch.candidates.get(idx..).unwrap_or(&[]);
-                            walk.scratch.rem_buf.extend(tail.iter().rev());
-                            walk.scratch.stack.push(ShiftBacktrackFrame {
-                                pos,
-                                col_id: spec.id,
-                                col_slot: col,
-                                trail_mark: t_mark,
-                                prop_mark: p_mark,
-                                undo_len,
-                                rem_start,
-                            });
-                        } else {
-                            deeper = true;
-                        }
-                    }
-                    fixed_ok = true;
-                    break;
-                }
-                FixStep::Conflict => {}
-                FixStep::Expired => return Ok(Descent::Stopped),
+        match fix_column(
+            ctx,
+            (pos, spec.id, col),
+            depth_limit,
+            (cur_trail, prop),
+            walk,
+        )? {
+            ColumnEnd::Fixed { untried } => {
+                deeper |= untried;
+                pos = pos.saturating_add(1);
+                continue;
             }
-        }
-        if fixed_ok {
-            pos = pos.saturating_add(1);
-            continue;
+            ColumnEnd::Refuted => {}
+            ColumnEnd::Expired => return Ok(Descent::Stopped),
         }
 
         if pos > *deepest_pos {
@@ -414,52 +496,10 @@ fn run_fixing_descent(
                 util::sat_u64(walk.scratch.deepest_vals.len().max(1)),
             );
         }
-        let mut resumed = false;
-        while let Some(top) = walk.scratch.stack.pop() {
-            if walk.frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                return Ok(Descent::Stopped);
-            }
-            cur_trail.rollback_to(top.trail_mark);
-            prop.rollback_to(top.prop_mark);
-            prop.record_pending_work(walk.frame.clock_mut());
-            rollback_shift_vals(walk.work_vals, &mut walk.scratch.undo_log, top.undo_len);
-            while walk.scratch.rem_buf.len() > top.rem_start {
-                let Some(next_val) = walk.scratch.rem_buf.pop() else {
-                    break;
-                };
-                let (step, t_mark, p_mark, undo_len) = attempt_fix_scoped(
-                    ctx,
-                    (top.col_id, top.col_slot, next_val),
-                    (cur_trail, prop),
-                    walk,
-                )?;
-                match step {
-                    FixStep::Holds => {
-                        if walk.scratch.rem_buf.len() > top.rem_start {
-                            walk.scratch.stack.push(ShiftBacktrackFrame {
-                                pos: top.pos,
-                                col_id: top.col_id,
-                                col_slot: top.col_slot,
-                                trail_mark: t_mark,
-                                prop_mark: p_mark,
-                                undo_len,
-                                rem_start: top.rem_start,
-                            });
-                        }
-                        pos = top.pos.saturating_add(1);
-                        resumed = true;
-                        break;
-                    }
-                    FixStep::Conflict => {}
-                    FixStep::Expired => return Ok(Descent::Stopped),
-                }
-            }
-            if resumed {
-                break;
-            }
-        }
-        if !resumed {
-            return Ok(Descent::Exhausted { deeper });
+        match resume_from_stack(ctx, (cur_trail, prop), walk, cancel)? {
+            Resume::At(next_pos) => pos = next_pos,
+            Resume::Exhausted => return Ok(Descent::Exhausted { deeper }),
+            Resume::Stopped => return Ok(Descent::Stopped),
         }
     }
 

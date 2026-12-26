@@ -124,79 +124,18 @@ impl<'a> super::WalkSatState<'a> {
                 w,
                 has_ind_card,
             };
-            let mut chunk_work = delta::apply_linear_row_deltas(
+            let carried = delta::apply_linear_row_deltas(
                 &dctx,
                 terms,
                 &mut self.penalty.scores,
                 &mut skipped_ind_card,
                 frame,
             );
-            if has_ind_card {
-                for &other in &skipped_ind_card {
-                    if frame.is_expired() {
-                        break;
-                    }
-                    chunk_work = chunk_work.saturating_add(self.reland_col(other));
-                    if chunk_work >= 1_024 {
-                        frame.record(clock::CounterFamily::Polish, chunk_work);
-                        chunk_work = 0;
-                    }
-                }
-            }
-            if chunk_work > 0 {
-                frame.record(clock::CounterFamily::Polish, chunk_work);
-            }
+            self.reland_skipped(&skipped_ind_card, carried, frame);
         }
         skipped_ind_card.clear();
         self.scratch.skipped_ind_card = skipped_ind_card;
-
-        if let Some(ref mut cut) = self.penalty.cutoff {
-            let oc = self.prob.obj_coeffs.get(col).copied().unwrap_or(0);
-            if oc != 0 {
-                let target = cut.target;
-                let cut_w = cut.weight;
-                let before_act = cut.act;
-                let after_act = before_act.saturating_add(scoring::term_delta_sat(oc, exact_shift));
-                cut.act = after_act;
-                if !frame.is_expired() {
-                    let obj_terms = self.prob.km.level_terms(self.prob.active_slot);
-                    let mut skipped_cut = std::mem::take(&mut self.scratch.skipped_cut);
-                    skipped_cut.clear();
-                    let cctx = cutoff_delta::CutoffDeltaCtx {
-                        col,
-                        target,
-                        cut_w,
-                        before_act,
-                        after_act,
-                        has_ind_card,
-                    };
-                    let mut chunk_work = cutoff_delta::apply_cutoff_deltas(
-                        &cctx,
-                        obj_terms,
-                        &mut self.penalty.scores,
-                        &mut skipped_cut,
-                        frame,
-                    );
-                    if has_ind_card {
-                        for &other in &skipped_cut {
-                            if frame.is_expired() {
-                                break;
-                            }
-                            chunk_work = chunk_work.saturating_add(self.reland_col(other));
-                            if chunk_work >= 1_024 {
-                                frame.record(clock::CounterFamily::Polish, chunk_work);
-                                chunk_work = 0;
-                            }
-                        }
-                    }
-                    if chunk_work > 0 {
-                        frame.record(clock::CounterFamily::Polish, chunk_work);
-                    }
-                    skipped_cut.clear();
-                    self.scratch.skipped_cut = skipped_cut;
-                }
-            }
-        }
+        self.shift_cutoff(col, exact_shift, has_ind_card, frame);
 
         if let Some(slot_ref) = self.vals.get_mut(col) {
             *slot_ref = new_val;
@@ -206,6 +145,69 @@ impl<'a> super::WalkSatState<'a> {
 
         self.reland_after_move(col, frame);
         true
+    }
+
+    /// Moves the objective cutoff activity and updates the score of every objective column.
+    fn shift_cutoff(
+        &mut self,
+        col: usize,
+        exact_shift: i128,
+        has_ind_card: bool,
+        frame: &mut clock::ClockFrame<'_>,
+    ) {
+        let oc = self.prob.obj_coeffs.get(col).copied().unwrap_or(0);
+        let Some(cut) = self.penalty.cutoff.as_mut().filter(|_| oc != 0) else {
+            return;
+        };
+        let before_act = cut.act;
+        cut.act = before_act.saturating_add(scoring::term_delta_sat(oc, exact_shift));
+        let cctx = cutoff_delta::CutoffDeltaCtx {
+            col,
+            target: cut.target,
+            cut_w: cut.weight,
+            before_act,
+            after_act: cut.act,
+            has_ind_card,
+        };
+        if frame.is_expired() {
+            return;
+        }
+
+        let mut skipped_cut = std::mem::take(&mut self.scratch.skipped_cut);
+        skipped_cut.clear();
+        let carried = cutoff_delta::apply_cutoff_deltas(
+            &cctx,
+            self.prob.km.level_terms(self.prob.active_slot),
+            &mut self.penalty.scores,
+            &mut skipped_cut,
+            frame,
+        );
+        self.reland_skipped(&skipped_cut, carried, frame);
+        skipped_cut.clear();
+        self.scratch.skipped_cut = skipped_cut;
+    }
+
+    /// Relands the columns a delta pass skipped, charging them on top of its `carried` work.
+    fn reland_skipped(
+        &mut self,
+        skipped: &[usize],
+        carried: u64,
+        frame: &mut clock::ClockFrame<'_>,
+    ) {
+        let mut chunk_work = carried;
+        for &other in skipped {
+            if frame.is_expired() {
+                break;
+            }
+            chunk_work = chunk_work.saturating_add(self.reland_col(other));
+            if chunk_work >= 1_024 {
+                frame.record(clock::CounterFamily::Polish, chunk_work);
+                chunk_work = 0;
+            }
+        }
+        if chunk_work > 0 {
+            frame.record(clock::CounterFamily::Polish, chunk_work);
+        }
     }
 
     pub(super) fn bump_violated_weights(&mut self, frame: &mut clock::ClockFrame<'_>) {

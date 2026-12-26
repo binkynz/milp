@@ -21,8 +21,8 @@ use milp_core::{clock, space, util};
 use milp_model::kernel::{model, structure, trail};
 use milp_model::policy;
 
-use crate as heur;
-use crate::verify;
+use crate::verify::completion_stage::{CompletionTarget, RuleOutcome, prepare_completion_context};
+use crate::{self as heur, verify};
 
 mod cover_model;
 mod extract;
@@ -49,34 +49,19 @@ pub(crate) fn run_set_cover_in_suite(
     opts: SetCoverSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
-    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
-
-    let target = verify::completion_stage::CompletionTarget::new(
+) -> Result<RuleOutcome, heur::HeurError> {
+    let target = CompletionTarget::new(
         heur::CandidateSource::Rounding,
         Some(heur::RuleFamily::SetCover),
         opts.defer_completion,
         opts.active_slot,
     );
-    let owned_st;
-    let st = match st_opt {
-        Some(existing) => existing,
-        None => {
-            owned_st = structure::Structure::extract_from_model(km, clock);
-            if clock.is_frame_expired() {
-                return Ok(verify::completion_stage::RuleOutcome::None);
-            }
-            &owned_st
-        }
+    let Some(Some(ready)) =
+        prepare_completion_context(km, st_opt, target, cancel, clock).into_partial()
+    else {
+        return Ok(RuleOutcome::None);
     };
-
-    let ncols = km.num_cols();
-    if ncols == 0 {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
-
+    let (st, ncols) = (&*ready.st, ready.ncols);
     let cover = {
         let mut setup_frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
         let extracted = cover_model::CoverModel::extract(
@@ -90,13 +75,13 @@ pub(crate) fn run_set_cover_in_suite(
         );
         let _ = setup_frame.finish();
         let Some(c) = extracted else {
-            return Ok(verify::completion_stage::RuleOutcome::None);
+            return Ok(RuleOutcome::None);
         };
         c
     };
 
     if cover.cover_rows.is_empty() {
-        return Ok(verify::completion_stage::RuleOutcome::None);
+        return Ok(RuleOutcome::None);
     }
 
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);

@@ -6,7 +6,7 @@ use milp_core::clock;
 
 use super::{cover_model, greedy};
 
-pub(super) fn initialize_multipliers(model: &cover_model::CoverModel) -> (Vec<f64>, Vec<f64>) {
+fn initialize_multipliers(model: &cover_model::CoverModel) -> (Vec<f64>, Vec<f64>) {
     let m_cov = model.cover_rows.len();
     let m_pack = model.pack_rows.len();
     let mut lambda = vec![0.0_f64; m_cov];
@@ -57,7 +57,7 @@ pub(super) fn initialize_multipliers(model: &cover_model::CoverModel) -> (Vec<f6
     (lambda, mu)
 }
 
-pub(super) fn compute_reduced_costs(
+fn compute_reduced_costs(
     model: &cover_model::CoverModel,
     lambda: &[f64],
     mu: &[f64],
@@ -94,7 +94,7 @@ pub(super) fn compute_reduced_costs(
     );
 }
 
-pub(super) fn lagrangian_lb(
+fn lagrangian_lb(
     model: &cover_model::CoverModel,
     lambda: &[f64],
     mu: &[f64],
@@ -105,15 +105,8 @@ pub(super) fn lagrangian_lb(
     let mut z_l = 0.0_f64;
     let mut ops = 0_u64;
     for (i, r) in model.cover_rows.iter().enumerate() {
-        let mut neg_sum = 0_i128;
         ops = ops.saturating_add(u64::try_from(r.terms.len().saturating_add(1)).unwrap_or(1));
-        for &t in &r.terms {
-            if !t.sense_one {
-                neg_sum = neg_sum.saturating_add(i128::from(t.weight));
-            }
-        }
-        let eff_rhs = (i128::from(r.rhs).saturating_sub(neg_sum)) as f64;
-        z_l += lambda.get(i).copied().unwrap_or(0.0) * eff_rhs;
+        z_l += lambda.get(i).copied().unwrap_or(0.0) * effective_rhs(r);
     }
     ops = ops.saturating_add(
         u64::try_from(model.pack_rows.len().saturating_add(rc_buf.len())).unwrap_or(0),
@@ -131,38 +124,19 @@ pub(super) fn lagrangian_lb(
     z_l
 }
 
+/// Right-hand side of a cover row once its complemented terms count as constants.
+fn effective_rhs(row: &cover_model::CoverRow) -> f64 {
+    i128::from(row.rhs).saturating_sub(row.complemented_weight()) as f64
+}
+
+/// Runs greedy covers along a subgradient ascent and then on jittered costs around its best
+/// multipliers. Returns the distinct solutions, best first.
 pub(super) fn run_lagrangian_cover_search(
     model: &cover_model::CoverModel,
     rng: &mut clock::DeterministicRng,
     frame: &mut clock::ClockFrame<'_>,
     cancel: Option<&clock::CancelToken>,
 ) -> Vec<greedy::CoverSolution> {
-    let n_cov = model.cover_cols.len();
-    let m_cov = model.cover_rows.len();
-    let m_pack = model.pack_rows.len();
-
-    let mut seen = BTreeSet::new();
-    let mut pool: Vec<greedy::CoverSolution> = Vec::new();
-    let mut best_ub: Option<f64> = None;
-
-    let mut record_sol = |sol: greedy::CoverSolution,
-                          pool: &mut Vec<greedy::CoverSolution>,
-                          ub: &mut Option<f64>| {
-        if sol.cover_violations == 0 && sol.pack_violations == 0 {
-            *ub = Some(ub.map_or(sol.orig_obj, |b| b.min(sol.orig_obj)));
-        }
-        if seen.insert(sol.selected.clone()) {
-            pool.push(sol);
-            pool.sort_by(|a, b| {
-                a.cover_violations
-                    .cmp(&b.cover_violations)
-                    .then_with(|| a.pack_violations.cmp(&b.pack_violations))
-                    .then_with(|| a.orig_obj.total_cmp(&b.orig_obj))
-                    .then_with(|| a.selected.cmp(&b.selected))
-            });
-        }
-    };
-
     let (mut lambda, mut mu) = initialize_multipliers(model);
     let init_mult_ops = model
         .cover_rows
@@ -175,227 +149,308 @@ pub(super) fn run_lagrangian_cover_search(
         clock::CounterFamily::Scan,
         u64::try_from(init_mult_ops.div_ceil(8).max(1)).unwrap_or(1),
     );
-    let mut rc = model.costs.clone();
-    let has_dual_guidance = model
+
+    let mut search = CoverSearch {
+        model,
+        row_weights: dual_row_weights(model),
+        cancel,
+        pool: SolutionPool::default(),
+    };
+    search.run_greedy(&model.costs, frame);
+    if search.row_weights.is_some() && !search.is_stopped(frame) {
+        search.try_lp_duals(&mut lambda, &mut mu, frame);
+    }
+    let best = search.ascend(lambda, mu, frame);
+    search.perturb(&best, rng, frame);
+
+    search.pool.solutions
+}
+
+/// Greedy row weights that favor rows with a large LP dual; `None` without any positive dual.
+fn dual_row_weights(model: &cover_model::CoverModel) -> Option<Vec<f64>> {
+    model
         .cover_row_duals
         .iter()
         .chain(&model.pack_row_duals)
-        .any(|&d| d > 1e-9);
-    let row_weights: Option<Vec<f64>> = has_dual_guidance.then(|| {
-        let (sum_d, cnt_d) = model
-            .cover_row_duals
-            .iter()
-            .filter(|&&d| d > 1e-9)
-            .fold((0.0_f64, 0_usize), |(s, c), &d| (s + d, c + 1));
-        let mean_dual = if cnt_d > 0 {
-            (sum_d / (cnt_d as f64)).max(1e-6)
-        } else {
-            1.0
-        };
-        model
-            .cover_row_duals
-            .iter()
-            .map(|&d| (1.0 + (d / mean_dual)).clamp(1.0, 16.0))
-            .collect()
-    });
-
-    let sol0 = greedy::run_greedy_and_prune(model, &rc, row_weights.as_deref(), frame, cancel);
-    record_sol(sol0, &mut pool, &mut best_ub);
-
-    if has_dual_guidance && !frame.is_expired() && !clock::CancelToken::any_cancelled(cancel) {
-        let mut lp_rc = vec![0.0_f64; n_cov];
-        compute_reduced_costs(
-            model,
-            &model.cover_row_duals,
-            &model.pack_row_duals,
-            &mut lp_rc,
-            frame,
-        );
-        let sol_lp =
-            greedy::run_greedy_and_prune(model, &lp_rc, row_weights.as_deref(), frame, cancel);
-        record_sol(sol_lp, &mut pool, &mut best_ub);
-
-        let z_bc = lagrangian_lb(model, &lambda, &mu, &mut rc, frame);
-        let z_lp = lagrangian_lb(
-            model,
-            &model.cover_row_duals,
-            &model.pack_row_duals,
-            &mut lp_rc,
-            frame,
-        );
-        if z_lp > z_bc {
-            lambda.clone_from(&model.cover_row_duals);
-            mu.clone_from(&model.pack_row_duals);
-        }
-    }
-
-    let cost_scale = model.costs.iter().map(|c| c.abs()).fold(1.0_f64, f64::max);
-    let mut best_lb = f64::NEG_INFINITY;
-    let mut best_lambda = lambda.clone();
-    let mut best_mu = mu.clone();
-    let mut step_scale = 1.0_f64;
-    let mut no_lb_improve = 0_usize;
-
-    let mut cov_grad = vec![0.0_f64; m_cov];
-    let mut pack_grad = vec![0.0_f64; m_pack];
-    let mut last_greedy_sub = frame.elapsed_sub_ticks();
-    let mut greedy_cooldown_sub = clock::DetClock::work_units_to_sub_ticks(
-        u64::try_from(n_cov.saturating_add(m_cov).saturating_add(m_pack))
-            .unwrap_or(1)
-            .saturating_mul(2)
-            .max(16),
-    );
-
-    for step in 0_usize.. {
-        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
-        }
-        compute_reduced_costs(model, &lambda, &mu, &mut rc, frame);
-
-        let mut z_l = 0.0_f64;
-        for (i, r) in model.cover_rows.iter().enumerate() {
-            let mut neg_sum = 0_i128;
-            for &t in &r.terms {
-                if !t.sense_one {
-                    neg_sum = neg_sum.saturating_add(i128::from(t.weight));
-                }
-            }
-            let eff_rhs = (i128::from(r.rhs).saturating_sub(neg_sum)) as f64;
-            z_l += lambda.get(i).copied().unwrap_or(0.0) * eff_rhs;
-            if let Some(slot) = cov_grad.get_mut(i) {
-                *slot = eff_rhs;
-            }
-        }
-        for (p, pr) in model.pack_rows.iter().enumerate() {
-            let cap_f = pr.cap as f64;
-            z_l -= mu.get(p).copied().unwrap_or(0.0) * cap_f;
-            if let Some(slot) = pack_grad.get_mut(p) {
-                *slot = -cap_f;
-            }
-        }
-        for (col, &r_c) in rc.iter().enumerate() {
-            if r_c < 0.0 {
-                z_l += r_c;
-                if let Some(c_adj) = model.col_cover_rows.get(col) {
-                    for &occ in c_adj {
-                        if let Some(g) = cov_grad.get_mut(occ.row) {
-                            if occ.sense_one {
-                                *g -= occ.weight as f64;
-                            } else {
-                                *g += occ.weight as f64;
-                            }
-                        }
-                    }
-                }
-                if let Some(p_adj) = model.col_pack_rows.get(col) {
-                    for &(p_idx, weight) in p_adj {
-                        if let Some(g) = pack_grad.get_mut(p_idx) {
-                            *g += weight as f64;
-                        }
-                    }
-                }
-            }
-        }
-        frame.record(
-            clock::CounterFamily::Polish,
-            u64::try_from(n_cov.saturating_add(m_cov).saturating_add(m_pack)).unwrap_or(1),
-        );
-
-        let improved_lb = z_l > best_lb + 1e-6 * (1.0 + best_lb.abs());
-        if improved_lb {
-            best_lb = z_l;
-            best_lambda.clone_from(&lambda);
-            best_mu.clone_from(&mu);
-            no_lb_improve = 0;
-        } else {
-            no_lb_improve = no_lb_improve.saturating_add(1);
-            if no_lb_improve >= 8 {
-                step_scale *= 0.5;
-                no_lb_improve = 0;
-                if step_scale <= 1e-4 {
-                    break;
-                }
-            }
-        }
-
-        let greedy_due = step == 0
-            || improved_lb
-            || frame.elapsed_sub_ticks().saturating_sub(last_greedy_sub) >= greedy_cooldown_sub;
-        if greedy_due {
-            let t0 = frame.elapsed_sub_ticks();
-            let sol =
-                greedy::run_greedy_and_prune(model, &rc, row_weights.as_deref(), frame, cancel);
-            let greedy_cost = frame.elapsed_sub_ticks().saturating_sub(t0);
-            greedy_cooldown_sub = greedy_cost.saturating_mul(2).max(1);
-            last_greedy_sub = frame.elapsed_sub_ticks();
-            record_sol(sol, &mut pool, &mut best_ub);
-        }
-
-        let norm2: f64 = cov_grad
-            .iter()
-            .zip(&lambda)
-            .map(|(&g, &l)| if g < 0.0 && l <= 0.0 { 0.0 } else { g * g })
-            .sum::<f64>()
-            + pack_grad
+        .any(|&d| d > 1e-9)
+        .then(|| {
+            let (sum, count) = model
+                .cover_row_duals
                 .iter()
-                .zip(&mu)
-                .map(|(&g, &m)| if g < 0.0 && m <= 0.0 { 0.0 } else { g * g })
-                .sum::<f64>();
-        if norm2 <= 1e-12 {
-            break;
+                .filter(|&&d| d > 1e-9)
+                .fold((0.0_f64, 0_usize), |(s, c), &d| (s + d, c + 1));
+            let mean_dual = if count > 0 {
+                (sum / (count as f64)).max(1e-6)
+            } else {
+                1.0
+            };
+            model
+                .cover_row_duals
+                .iter()
+                .map(|&d| (1.0 + (d / mean_dual)).clamp(1.0, 16.0))
+                .collect()
+        })
+}
+
+/// Distinct greedy solutions, fewest violations and then cheapest first.
+#[derive(Default)]
+struct SolutionPool {
+    seen: BTreeSet<Vec<bool>>,
+    solutions: Vec<greedy::CoverSolution>,
+    /// Cost of the cheapest feasible solution.
+    best_ub: Option<f64>,
+}
+
+impl SolutionPool {
+    fn record(&mut self, sol: greedy::CoverSolution) {
+        if sol.cover_violations == 0 && sol.pack_violations == 0 {
+            self.best_ub = Some(self.best_ub.map_or(sol.orig_obj, |b| b.min(sol.orig_obj)));
         }
-        let target_gap = best_ub
-            .map(|ub| (ub - z_l).max(cost_scale.max(1.0)))
-            .unwrap_or_else(|| {
-                if cost_scale.is_finite() {
-                    cost_scale.max(1.0)
-                } else {
-                    1.0
-                }
-            });
-        let alpha = (step_scale * target_gap / norm2).min(cost_scale * 4.0);
-        for (l, &g) in lambda.iter_mut().zip(&cov_grad) {
-            *l = (*l + alpha * g).max(0.0);
+        if !self.seen.insert(sol.selected.clone()) {
+            return;
         }
-        for (m, &g) in mu.iter_mut().zip(&pack_grad) {
-            *m = (*m + alpha * g).max(0.0);
+        self.solutions.push(sol);
+        self.solutions.sort_by(|a, b| {
+            a.cover_violations
+                .cmp(&b.cover_violations)
+                .then_with(|| a.pack_violations.cmp(&b.pack_violations))
+                .then_with(|| a.orig_obj.total_cmp(&b.orig_obj))
+                .then_with(|| a.selected.cmp(&b.selected))
+        });
+    }
+}
+
+/// Multipliers with the best Lagrangian bound of an ascent, and its step size.
+struct BestBound {
+    value: f64,
+    lambda: Vec<f64>,
+    mu: Vec<f64>,
+    step_scale: f64,
+    /// Steps since the bound or the step size last changed.
+    stalled: usize,
+}
+
+impl BestBound {
+    /// Notes the bound at `lambda` and `mu` and halves the step size after eight steps without a
+    /// better one. Returns `true` on an improvement.
+    fn observe(&mut self, bound: f64, lambda: &Vec<f64>, mu: &Vec<f64>) -> bool {
+        if bound > self.value + 1e-6 * (1.0 + self.value.abs()) {
+            self.value = bound;
+            self.lambda.clone_from(lambda);
+            self.mu.clone_from(mu);
+            self.stalled = 0;
+            return true;
+        }
+        self.stalled = self.stalled.saturating_add(1);
+        if self.stalled >= 8 {
+            self.step_scale *= 0.5;
+            self.stalled = 0;
+        }
+
+        false
+    }
+}
+
+struct CoverSearch<'a> {
+    model: &'a cover_model::CoverModel,
+    row_weights: Option<Vec<f64>>,
+    cancel: Option<&'a clock::CancelToken>,
+    pool: SolutionPool,
+}
+
+impl CoverSearch<'_> {
+    fn is_stopped(&self, frame: &clock::ClockFrame<'_>) -> bool {
+        frame.is_expired() || clock::CancelToken::any_cancelled(self.cancel)
+    }
+
+    /// Rows and columns of the cover model.
+    fn size(&self) -> usize {
+        self.model
+            .cover_cols
+            .len()
+            .saturating_add(self.model.cover_rows.len())
+            .saturating_add(self.model.pack_rows.len())
+    }
+
+    fn run_greedy(&mut self, rc: &[f64], frame: &mut clock::ClockFrame<'_>) {
+        let weights = self.row_weights.as_deref();
+        let sol = greedy::run_greedy_and_prune(self.model, rc, weights, frame, self.cancel);
+        self.pool.record(sol);
+    }
+
+    /// Runs a greedy cover on the reduced costs of the LP duals, and starts the ascent from those
+    /// duals if they give the better bound.
+    fn try_lp_duals(
+        &mut self,
+        lambda: &mut Vec<f64>,
+        mu: &mut Vec<f64>,
+        frame: &mut clock::ClockFrame<'_>,
+    ) {
+        let model = self.model;
+        let (cover_duals, pack_duals) = (&model.cover_row_duals, &model.pack_row_duals);
+        let mut rc = vec![0.0_f64; model.cover_cols.len()];
+        compute_reduced_costs(model, cover_duals, pack_duals, &mut rc, frame);
+        self.run_greedy(&rc, frame);
+
+        let start_bound = lagrangian_lb(model, lambda, mu, &mut rc, frame);
+        let dual_bound = lagrangian_lb(model, cover_duals, pack_duals, &mut rc, frame);
+        if dual_bound > start_bound {
+            lambda.clone_from(cover_duals);
+            mu.clone_from(pack_duals);
         }
     }
 
-    let pert_wu = u64::try_from(n_cov.saturating_add(m_cov).saturating_add(m_pack))
-        .unwrap_or(1)
-        .saturating_mul(64)
-        .max(256);
-    let pert_budget_sub = clock::DetClock::work_units_to_sub_ticks(pert_wu);
-    let mut pert_frame = frame.push_frame_sub_ticks(pert_budget_sub);
-    let mut pert_rc = vec![0.0_f64; n_cov];
-    for _ in 0_usize.. {
-        if pert_frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
+    /// Subgradient ascent on the Lagrangian bound, with a greedy cover at every improvement and
+    /// whenever twice the work of the last one has passed.
+    fn ascend(
+        &mut self,
+        mut lambda: Vec<f64>,
+        mut mu: Vec<f64>,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> BestBound {
+        let model = self.model;
+        let size = u64::try_from(self.size()).unwrap_or(1);
+        let cost_scale = model.costs.iter().map(|c| c.abs()).fold(1.0_f64, f64::max);
+        let mut best = BestBound {
+            value: f64::NEG_INFINITY,
+            lambda: lambda.clone(),
+            mu: mu.clone(),
+            step_scale: 1.0,
+            stalled: 0,
+        };
+        let mut rc = vec![0.0_f64; model.cover_cols.len()];
+        let mut cov_grad = vec![0.0_f64; model.cover_rows.len()];
+        let mut pack_grad = vec![0.0_f64; model.pack_rows.len()];
+        let mut last_greedy_sub = frame.elapsed_sub_ticks();
+        let mut greedy_cooldown_sub =
+            clock::DetClock::work_units_to_sub_ticks(size.saturating_mul(2).max(16));
+
+        for step in 0_usize.. {
+            if self.is_stopped(frame) {
+                break;
+            }
+            compute_reduced_costs(model, &lambda, &mu, &mut rc, frame);
+            let bound = bound_and_gradient(model, &lambda, &mu, &rc, &mut cov_grad, &mut pack_grad);
+            frame.record(clock::CounterFamily::Polish, size);
+
+            let improved = best.observe(bound, &lambda, &mu);
+            if best.step_scale <= 1e-4 {
+                break;
+            }
+            let begun = frame.elapsed_sub_ticks();
+            if step == 0 || improved || begun.saturating_sub(last_greedy_sub) >= greedy_cooldown_sub
+            {
+                self.run_greedy(&rc, frame);
+                last_greedy_sub = frame.elapsed_sub_ticks();
+                greedy_cooldown_sub = last_greedy_sub
+                    .saturating_sub(begun)
+                    .saturating_mul(2)
+                    .max(1);
+            }
+
+            let norm2 = projected_norm2(&cov_grad, &lambda) + projected_norm2(&pack_grad, &mu);
+            if norm2 <= 1e-12 {
+                break;
+            }
+            let least_gap = cost_scale.max(1.0);
+            let target_gap = match self.pool.best_ub {
+                Some(ub) => (ub - bound).max(least_gap),
+                None if cost_scale.is_finite() => least_gap,
+                None => 1.0,
+            };
+            let alpha = (best.step_scale * target_gap / norm2).min(cost_scale * 4.0);
+            step_along(&mut lambda, &cov_grad, alpha);
+            step_along(&mut mu, &pack_grad, alpha);
         }
-        let prev_len = pool.len();
-        compute_reduced_costs(model, &best_lambda, &best_mu, &mut pert_rc, &mut pert_frame);
-        for slot in &mut pert_rc {
-            let jit = 0.9 + 0.2 * rng.next_f64();
-            *slot *= jit;
+
+        best
+    }
+
+    /// Runs greedy covers on jittered reduced costs of the best multipliers until one adds nothing
+    /// new to a pool with a feasible solution.
+    fn perturb(
+        &mut self,
+        best: &BestBound,
+        rng: &mut clock::DeterministicRng,
+        frame: &mut clock::ClockFrame<'_>,
+    ) {
+        let model = self.model;
+        let n_cov = model.cover_cols.len();
+        let budget_wu = u64::try_from(self.size())
+            .unwrap_or(1)
+            .saturating_mul(64)
+            .max(256);
+        let mut frame =
+            frame.push_frame_sub_ticks(clock::DetClock::work_units_to_sub_ticks(budget_wu));
+        let mut rc = vec![0.0_f64; n_cov];
+        while !self.is_stopped(&frame) {
+            let known = self.pool.solutions.len();
+            compute_reduced_costs(model, &best.lambda, &best.mu, &mut rc, &mut frame);
+            for slot in &mut rc {
+                *slot *= 0.9 + 0.2 * rng.next_f64();
+            }
+            frame.record(
+                clock::CounterFamily::Polish,
+                u64::try_from(n_cov.div_ceil(8).max(1)).unwrap_or(1),
+            );
+            self.run_greedy(&rc, &mut frame);
+            if self.pool.solutions.len() == known && self.pool.best_ub.is_some() {
+                break;
+            }
         }
-        pert_frame.record(
-            clock::CounterFamily::Polish,
-            u64::try_from(n_cov.div_ceil(8).max(1)).unwrap_or(1),
-        );
-        let sol = greedy::run_greedy_and_prune(
-            model,
-            &pert_rc,
-            row_weights.as_deref(),
-            &mut pert_frame,
-            cancel,
-        );
-        record_sol(sol, &mut pool, &mut best_ub);
-        if pool.len() == prev_len && best_ub.is_some() {
-            break;
+        let _ = frame.finish();
+    }
+}
+
+/// Lagrangian bound at the multipliers whose reduced costs are `rc`, and its subgradient.
+fn bound_and_gradient(
+    model: &cover_model::CoverModel,
+    lambda: &[f64],
+    mu: &[f64],
+    rc: &[f64],
+    cov_grad: &mut [f64],
+    pack_grad: &mut [f64],
+) -> f64 {
+    let mut bound = 0.0_f64;
+    for (i, (row, grad)) in model.cover_rows.iter().zip(cov_grad.iter_mut()).enumerate() {
+        *grad = effective_rhs(row);
+        bound += lambda.get(i).copied().unwrap_or(0.0) * *grad;
+    }
+    for (p, (row, grad)) in model.pack_rows.iter().zip(pack_grad.iter_mut()).enumerate() {
+        let cap = row.cap as f64;
+        bound -= mu.get(p).copied().unwrap_or(0.0) * cap;
+        *grad = -cap;
+    }
+    for (col, &r_c) in rc.iter().enumerate() {
+        if r_c >= 0.0 || r_c.is_nan() {
+            continue;
+        }
+        bound += r_c;
+        for occ in model.cover_occurrences(col) {
+            if let Some(grad) = cov_grad.get_mut(occ.row) {
+                *grad -= occ.signed_weight() as f64;
+            }
+        }
+        for &(p_idx, weight) in model.pack_occurrences(col) {
+            if let Some(grad) = pack_grad.get_mut(p_idx) {
+                *grad += weight as f64;
+            }
         }
     }
-    let _ = pert_frame.finish();
 
-    pool
+    bound
+}
+
+/// Squared norm of the gradient without the components that push a zero multiplier below zero.
+fn projected_norm2(grad: &[f64], multipliers: &[f64]) -> f64 {
+    grad.iter()
+        .zip(multipliers)
+        .map(|(&g, &m)| if g < 0.0 && m <= 0.0 { 0.0 } else { g * g })
+        .sum()
+}
+
+fn step_along(multipliers: &mut [f64], grad: &[f64], alpha: f64) {
+    for (m, &g) in multipliers.iter_mut().zip(grad) {
+        *m = (*m + alpha * g).max(0.0);
+    }
 }

@@ -1,7 +1,5 @@
 //! Deterministic scoring, cooldown scheduling, dive-arm selection, and tree dispatch.
 
-use std::cmp::Ordering;
-
 use milp_core::{clock, util};
 use milp_model::kernel::dive;
 use milp_model::kernel::regime;
@@ -254,140 +252,109 @@ impl super::HeurScheduler {
         if req.heur_policy.enabled.is_off() || req.regime.is_gap_closed() {
             return None;
         }
-        let incumbent_state = req.regime.incumbent_state();
-        let effective_pool_len = self.incumbent_pool_len.max(req.incumbent_pool_len);
 
-        let mut best_lns: Option<account::PlannedTreeRule> = None;
-        let mut best_std: Option<account::PlannedTreeRule> = None;
-
-        for candidate_rule in heur::RuleFamily::ALL {
-            let (rule, score_acc) = match candidate_rule {
-                // Collapse all 8 periodic Dive arms into one unified-selector entry.
-                heur::RuleFamily::Dive(dive::DiveArm::Fractional) => {
-                    let Some(arm) = self.select_dive_arm(false, u8::MAX) else {
-                        continue;
-                    };
-                    let chosen = heur::RuleFamily::Dive(arm);
-                    let mut acc = self.account(chosen);
-                    if self.dive_family_account.tree_calls > 0 {
-                        acc.consecutive_misses = self.dive_family_account.consecutive_misses;
-                        acc.last_lp_axis_sub_ticks =
-                            self.dive_family_account.last_lp_axis_sub_ticks;
-                    }
-                    (chosen, acc)
-                }
-                heur::RuleFamily::Dive(_) => continue,
-                other => (other, self.account(other)),
-            };
-            let lns_class = rule.lns_class();
-            if req.class_filter.is_some_and(|filter| lns_class != filter) {
-                continue;
-            }
-            if !account::is_rule_policy_enabled(rule, req.heur_policy)
-                || !self.is_rule_enabled(rule)
-            {
-                continue;
-            }
-            if !account::RuleEligibility::of(rule).is_eligible(incumbent_state) {
-                continue;
-            }
-            if rule == heur::RuleFamily::Crossover && effective_pool_len < 2 {
-                continue;
-            }
-            if rule == heur::RuleFamily::Rens
-                && req.frac_snapshot_freshness != account::SnapshotFreshness::Fresh
-            {
-                continue;
-            }
-
-            let expected_cost_sub_ticks = match lns_class {
-                heur::LnsClass::Lns => req.cost_model.lns_need_sub_ticks(rule).max(1),
-                heur::LnsClass::Standard => req.cost_model.min_useful_sub_ticks(rule).max(1),
-            };
-            let due_lp_sub = account::tree_lp_axis_sub_ticks(
-                lns_class == heur::LnsClass::Lns,
-                req.node_lp_sub_ticks,
-                req.root_lp_sub_ticks,
-            );
-            if !self.is_tree_rule_due(
-                rule,
-                due_lp_sub,
-                expected_cost_sub_ticks,
-                &req.heur_policy.submip,
-            ) {
-                continue;
-            }
-
-            let cap_sub_ticks = match lns_class {
-                heur::LnsClass::Lns => {
-                    let rem = self.credits.lns_sub_ticks;
-                    if rem < expected_cost_sub_ticks {
-                        continue;
-                    }
-                    rem
-                }
-                heur::LnsClass::Standard => {
-                    let rem = self.credits.std_sub_ticks;
-                    if rem < expected_cost_sub_ticks {
-                        continue;
-                    }
-                    rem
-                }
-            };
-
-            let base_cooldown = Self::base_cooldown_sub_ticks(
-                rule,
-                expected_cost_sub_ticks,
-                &req.heur_policy.submip,
-            );
-            let score = self.score_account_for_rule(
-                score_acc,
-                rule,
-                req.regime,
-                account::RuleScoreContext {
-                    lp_axis_sub_ticks: due_lp_sub,
-                    cooldown_sub_ticks: base_cooldown,
-                    expected_cost_sub_ticks,
-                },
-            );
-            let planned = account::PlannedTreeRule {
-                rule,
-                cap_sub_ticks,
-                score,
-            };
-            let wins_over = |cur: &account::PlannedTreeRule| {
-                planned.score.total_cmp(&cur.score) == Ordering::Greater
-                    || (planned.score.total_cmp(&cur.score) == Ordering::Equal
-                        && planned.rule.index() < cur.rule.index())
-            };
-            match lns_class {
-                heur::LnsClass::Standard => {
-                    if best_std.as_ref().is_none_or(wins_over) {
-                        best_std = Some(planned);
-                    }
-                }
-                heur::LnsClass::Lns => {
-                    if best_lns.as_ref().is_none_or(wins_over) {
-                        best_lns = Some(planned);
-                    }
-                }
-            }
-        }
-
-        match (best_lns, best_std) {
-            (Some(lns), Some(std)) => {
-                if std.score.total_cmp(&lns.score) == Ordering::Greater
-                    || (std.score.total_cmp(&lns.score) == Ordering::Equal
-                        && std.rule.index() < lns.rule.index())
-                {
-                    Some(std)
+        heur::RuleFamily::ALL
+            .into_iter()
+            .filter_map(|family| self.tree_entry(family))
+            .filter(|&(rule, _)| self.admits_tree_rule(rule, req))
+            .filter_map(|(rule, acc)| self.plan_tree_rule(rule, acc, req))
+            .reduce(|best, planned| {
+                if planned.outranks(&best) {
+                    planned
                 } else {
-                    Some(lns)
+                    best
                 }
+            })
+    }
+
+    /// The rule and account that stand for `family` in the tree selection. All periodic dive arms
+    /// share one entry, the arm that is up next.
+    fn tree_entry(
+        &self,
+        family: heur::RuleFamily,
+    ) -> Option<(heur::RuleFamily, account::RuleAccount)> {
+        match family {
+            heur::RuleFamily::Dive(dive::DiveArm::Fractional) => {
+                let rule = heur::RuleFamily::Dive(self.select_dive_arm(false, u8::MAX)?);
+                let mut acc = self.account(rule);
+                if self.dive_family_account.tree_calls > 0 {
+                    acc.consecutive_misses = self.dive_family_account.consecutive_misses;
+                    acc.last_lp_axis_sub_ticks = self.dive_family_account.last_lp_axis_sub_ticks;
+                }
+                Some((rule, acc))
             }
-            (lns, None) => lns,
-            (None, std) => std,
+            heur::RuleFamily::Dive(_) => None,
+            other => Some((other, self.account(other))),
         }
+    }
+
+    /// Whether `rule` is asked for, enabled, and has its inputs.
+    fn admits_tree_rule(
+        &self,
+        rule: heur::RuleFamily,
+        req: &account::TreeSelectionRequest<'_>,
+    ) -> bool {
+        let has_inputs = match rule {
+            heur::RuleFamily::Crossover => self.incumbent_pool_len.max(req.incumbent_pool_len) >= 2,
+            heur::RuleFamily::Rens => {
+                req.frac_snapshot_freshness == account::SnapshotFreshness::Fresh
+            }
+            _ => true,
+        };
+
+        has_inputs
+            && req
+                .class_filter
+                .is_none_or(|filter| rule.lns_class() == filter)
+            && account::is_rule_policy_enabled(rule, req.heur_policy)
+            && self.is_rule_enabled(rule)
+            && account::RuleEligibility::of(rule).is_eligible(req.regime.incumbent_state())
+    }
+
+    /// Scores `rule` if it is due and its class has the credit for one useful call.
+    fn plan_tree_rule(
+        &self,
+        rule: heur::RuleFamily,
+        acc: account::RuleAccount,
+        req: &account::TreeSelectionRequest<'_>,
+    ) -> Option<account::PlannedTreeRule> {
+        let is_lns = rule.lns_class() == heur::LnsClass::Lns;
+        let (need, cap_sub_ticks) = if is_lns {
+            let need = req.cost_model.lns_need_sub_ticks(rule);
+            (need, self.credits.lns_sub_ticks)
+        } else {
+            let need = req.cost_model.min_useful_sub_ticks(rule);
+            (need, self.credits.std_sub_ticks)
+        };
+        let expected_cost_sub_ticks = need.max(1);
+        let submip = &req.heur_policy.submip;
+        let lp_axis_sub_ticks =
+            account::tree_lp_axis_sub_ticks(is_lns, req.node_lp_sub_ticks, req.root_lp_sub_ticks);
+        if !self.is_tree_rule_due(rule, lp_axis_sub_ticks, expected_cost_sub_ticks, submip)
+            || cap_sub_ticks < expected_cost_sub_ticks
+        {
+            return None;
+        }
+        let score = self.score_account_for_rule(
+            acc,
+            rule,
+            req.regime,
+            account::RuleScoreContext {
+                lp_axis_sub_ticks,
+                cooldown_sub_ticks: Self::base_cooldown_sub_ticks(
+                    rule,
+                    expected_cost_sub_ticks,
+                    submip,
+                ),
+                expected_cost_sub_ticks,
+            },
+        );
+
+        Some(account::PlannedTreeRule {
+            rule,
+            cap_sub_ticks,
+            score,
+        })
     }
 
     /// Evaluates whether live-node warm-basis diving is credit-funded at the current node.

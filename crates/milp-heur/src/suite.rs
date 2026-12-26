@@ -12,6 +12,7 @@
 //! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis,
 //!   Technische Universitat Berlin.
 
+mod allowance;
 mod execute;
 mod post_rule;
 
@@ -127,6 +128,18 @@ pub struct StageWorkSummary {
     pub sub_mip_sub_ticks: u64,
     /// Sub-ticks spent in LP-backed heuristic rules (pump, diving, LNS sub-MIPs).
     pub heur_lp_sub_ticks: u64,
+}
+
+impl StageWorkSummary {
+    /// Adds a run that spent `total` sub-ticks, `heur_lp` of them on LPs.
+    const fn add(&mut self, total: u64, heur_lp: u64) {
+        self.total_sub_ticks = self.total_sub_ticks.saturating_add(total);
+        self.heur_lp_sub_ticks = self.heur_lp_sub_ticks.saturating_add(heur_lp);
+    }
+
+    const fn add_sub_mip(&mut self, sub_ticks: u64) {
+        self.sub_mip_sub_ticks = self.sub_mip_sub_ticks.saturating_add(sub_ticks);
+    }
 }
 
 /// Stateful heuristic portfolio orchestrator combining the unified

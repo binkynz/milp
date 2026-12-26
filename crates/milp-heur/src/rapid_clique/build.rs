@@ -6,122 +6,146 @@ use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, structure};
 
 use super::{clauses, tracker};
+use crate::verify;
 
-impl tracker::ClauseTracker {
-    pub(super) fn build(
-        km: &model::Model,
-        st: &structure::Structure,
-        frame: &mut clock::ClockFrame<'_>,
-    ) -> Option<Self> {
-        let ncols = km.num_cols();
-        let cols = km.columns();
-        let mut set = clauses::ClauseSet::default();
+/// Preferred hub of a guard column: the guard value that needs it, the hub, and its enabling value.
+type GuardHub = Option<(i64, usize, i64)>;
 
-        for (r, row) in km.linear_rows().iter().enumerate() {
-            if frame.is_expired() {
-                return None;
-            }
-            let terms = km.linear_terms(r);
-            if terms.len() < 2 {
-                continue;
-            }
-            frame.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(terms.len().div_ceil(8)).unwrap_or(1),
-            );
-            push_unit_binary_clause(cols, terms, row.range, &mut set);
+/// Collects every binary row, clique and cardinality as clauses; `None` on an expired frame.
+fn collect_clauses(
+    km: &model::Model,
+    st: &structure::Structure,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Option<clauses::ClauseSet> {
+    let cols = km.columns();
+    let mut set = clauses::ClauseSet::default();
+    for (r, row) in km.linear_rows().iter().enumerate() {
+        if frame.is_expired() {
+            return None;
         }
-
-        for clq in st.cliques.records() {
-            if frame.is_expired() {
-                return None;
-            }
-            if clq.members.len() < 2 {
-                continue;
-            }
-            frame.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(clq.members.len().div_ceil(8)).unwrap_or(1),
-            );
-            let start = set.lits.len();
-            for m in &clq.members {
-                let col = m.column.slot();
-                if col < ncols {
-                    set.lits.push(clauses::ClauseLit {
-                        col,
-                        true_val: match m.polarity {
-                            structure::BinaryPolarity::One => 1,
-                            structure::BinaryPolarity::Zero => 0,
-                        },
-                    });
-                }
-            }
-            if set.lits.len().saturating_sub(start) < 2 {
-                set.lits.truncate(start);
-                continue;
-            }
-            let min_true = match clq.sense {
-                structure::CliqueSense::AtMostOne => 0,
-                structure::CliqueSense::ExactlyOne => 1,
-            };
-            set.seal(start, min_true, 1);
+        let terms = km.linear_terms(r);
+        if terms.len() < 2 {
+            continue;
         }
-
-        for (slot_idx, card) in km.cardinalities().iter().enumerate() {
-            if frame.is_expired() {
-                return None;
-            }
-            let members = km.cardinality_columns(slot_idx);
-            if members.len() < 2 || card.rhs < 1 {
-                continue;
-            }
-            frame.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(members.len().div_ceil(8)).unwrap_or(1),
-            );
-            let start = set.lits.len();
-            set.lits
-                .extend(
-                    members
-                        .iter()
-                        .filter(|c| c.slot() < ncols)
-                        .map(|c| clauses::ClauseLit {
-                            col: c.slot(),
-                            true_val: 1,
-                        }),
-                );
-            let open_count = set.lits.len().saturating_sub(start);
-            if open_count < 2 {
-                set.lits.truncate(start);
-                continue;
-            }
-            let rhs = usize::try_from(card.rhs).unwrap_or(usize::MAX);
-            let (min_true, max_true) = match card.sense {
-                problem::constraint::CardinalitySense::AtMost => (0, rhs.min(open_count)),
-                problem::constraint::CardinalitySense::AtLeast => (rhs, open_count),
-                problem::constraint::CardinalitySense::Equal => (rhs, rhs),
-            };
-            if min_true == 0 && max_true >= open_count {
-                set.lits.truncate(start);
-                continue;
-            }
-            set.seal(start, min_true, max_true);
-        }
-
         frame.record(
             clock::CounterFamily::Detection,
-            u64::try_from(
-                set.len()
-                    .saturating_mul(2)
-                    .saturating_add(ncols)
-                    .div_ceil(8)
-                    .max(1),
-            )
-            .unwrap_or(1),
+            u64::try_from(terms.len().div_ceil(8)).unwrap_or(1),
         );
-        let incidence = clauses::Incidence::build(&set, ncols);
-        let col_total_deg: Vec<usize> = (0..ncols).map(|col| incidence.degree(col)).collect();
-        let mut col_couple_deg = col_total_deg.clone();
+        push_unit_binary_clause(cols, terms, row.range, &mut set);
+    }
+    push_clique_clauses(km.num_cols(), st, &mut set, frame)?;
+    push_cardinality_clauses(km, &mut set, frame)?;
+
+    Some(set)
+}
+
+fn push_clique_clauses(
+    ncols: usize,
+    st: &structure::Structure,
+    set: &mut clauses::ClauseSet,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Option<()> {
+    for clq in st.cliques.records() {
+        if frame.is_expired() {
+            return None;
+        }
+        if clq.members.len() < 2 {
+            continue;
+        }
+        frame.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(clq.members.len().div_ceil(8)).unwrap_or(1),
+        );
+        let start = set.lits.len();
+        for m in &clq.members {
+            let col = m.column.slot();
+            if col < ncols {
+                set.lits.push(clauses::ClauseLit {
+                    col,
+                    true_val: match m.polarity {
+                        structure::BinaryPolarity::One => 1,
+                        structure::BinaryPolarity::Zero => 0,
+                    },
+                });
+            }
+        }
+        if set.lits.len().saturating_sub(start) < 2 {
+            set.lits.truncate(start);
+            continue;
+        }
+        let min_true = match clq.sense {
+            structure::CliqueSense::AtMostOne => 0,
+            structure::CliqueSense::ExactlyOne => 1,
+        };
+        set.seal(start, min_true, 1);
+    }
+
+    Some(())
+}
+
+fn push_cardinality_clauses(
+    km: &model::Model,
+    set: &mut clauses::ClauseSet,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Option<()> {
+    let ncols = km.num_cols();
+    for (slot_idx, card) in km.cardinalities().iter().enumerate() {
+        if frame.is_expired() {
+            return None;
+        }
+        let members = km.cardinality_columns(slot_idx);
+        if members.len() < 2 || card.rhs < 1 {
+            continue;
+        }
+        frame.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(members.len().div_ceil(8)).unwrap_or(1),
+        );
+        let start = set.lits.len();
+        set.lits.extend(
+            members
+                .iter()
+                .filter(|c| c.slot() < ncols)
+                .map(|c| clauses::ClauseLit {
+                    col: c.slot(),
+                    true_val: 1,
+                }),
+        );
+        let open_count = set.lits.len().saturating_sub(start);
+        if open_count < 2 {
+            set.lits.truncate(start);
+            continue;
+        }
+        let rhs = usize::try_from(card.rhs).unwrap_or(usize::MAX);
+        let (min_true, max_true) = match card.sense {
+            problem::constraint::CardinalitySense::AtMost => (0, rhs.min(open_count)),
+            problem::constraint::CardinalitySense::AtLeast => (rhs, open_count),
+            problem::constraint::CardinalitySense::Equal => (rhs, rhs),
+        };
+        if min_true == 0 && max_true >= open_count {
+            set.lits.truncate(start);
+            continue;
+        }
+        set.seal(start, min_true, max_true);
+    }
+
+    Some(())
+}
+
+/// Static column scores that order branching literals.
+struct ColumnScores {
+    /// Clauses the column appears in.
+    total_deg: Vec<usize>,
+    /// [`Self::total_deg`] plus that of every partner in a two-literal clause.
+    couple_deg: Vec<usize>,
+    /// Weight of the covering clauses the column or such a partner appears in.
+    span: Vec<usize>,
+}
+
+impl ColumnScores {
+    fn build(set: &clauses::ClauseSet, incidence: &clauses::Incidence, ncols: usize) -> Self {
+        let total_deg: Vec<usize> = (0..ncols).map(|col| incidence.degree(col)).collect();
+        let mut couple_deg = total_deg.clone();
         let mut direct_span = vec![0_usize; ncols];
         for cl in &set.clauses {
             if cl.min_true > 0 {
@@ -133,43 +157,90 @@ impl tracker::ClauseTracker {
                 }
             }
         }
-        let mut col_span_score = direct_span.clone();
+        let mut span = direct_span.clone();
         for cl in &set.clauses {
             if let &[a, b] = set.lits_of(cl) {
-                let da = col_total_deg.get(a.col).copied().unwrap_or(0);
-                let db = col_total_deg.get(b.col).copied().unwrap_or(0);
-                if let Some(slot) = col_couple_deg.get_mut(a.col) {
-                    *slot = slot.saturating_add(db);
-                }
-                if let Some(slot) = col_couple_deg.get_mut(b.col) {
-                    *slot = slot.saturating_add(da);
-                }
-                let sa = direct_span.get(a.col).copied().unwrap_or(0);
-                let sb = direct_span.get(b.col).copied().unwrap_or(0);
-                if let Some(slot) = col_span_score.get_mut(a.col) {
-                    *slot = slot.saturating_add(sb);
-                }
-                if let Some(slot) = col_span_score.get_mut(b.col) {
-                    *slot = slot.saturating_add(sa);
-                }
+                add_partner_score(&mut couple_deg, &total_deg, a.col, b.col);
+                add_partner_score(&mut span, &direct_span, a.col, b.col);
             }
         }
 
-        let mut col_guard_hub: Vec<Option<(i64, usize, i64)>> = vec![None; ncols];
-        let mut col_guard_best_deg = vec![0_usize; ncols];
-        let mut register_guard = |a_col: usize, a_trig: i64, b_col: usize, b_req: i64| {
-            let deg_a = col_total_deg.get(a_col).copied().unwrap_or(0);
-            let deg_b = col_total_deg.get(b_col).copied().unwrap_or(0);
-            let cdeg_b = col_couple_deg.get(b_col).copied().unwrap_or(0);
-            if deg_b > deg_a
-                && cdeg_b > col_guard_best_deg.get(a_col).copied().unwrap_or(0)
-                && let Some(best_deg) = col_guard_best_deg.get_mut(a_col)
-                && let Some(slot) = col_guard_hub.get_mut(a_col)
-            {
-                *best_deg = cdeg_b;
-                *slot = Some((a_trig, b_col, b_req));
-            }
+        Self {
+            total_deg,
+            couple_deg,
+            span,
+        }
+    }
+
+    /// Static tie-break score of each clause: the scores of its columns, summed.
+    fn clause_ties(&self, set: &clauses::ClauseSet) -> Vec<usize> {
+        let column_score = |col: usize| {
+            self.span
+                .get(col)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(self.couple_deg.get(col).copied().unwrap_or(0))
         };
+        set.clauses
+            .iter()
+            .map(|cl| {
+                set.lits_of(cl)
+                    .iter()
+                    .map(|l| column_score(l.col))
+                    .fold(0_usize, usize::saturating_add)
+            })
+            .collect()
+    }
+}
+
+/// Adds the `base` score of each column of a pair to the `total` of the other.
+fn add_partner_score(total: &mut [usize], base: &[usize], a: usize, b: usize) {
+    for (col, partner) in [(a, b), (b, a)] {
+        if let Some(slot) = total.get_mut(col) {
+            *slot = slot.saturating_add(base.get(partner).copied().unwrap_or(0));
+        }
+    }
+}
+
+/// Picks for each guard column the best-connected hub that one of its values requires.
+struct GuardHubs<'a> {
+    scores: &'a ColumnScores,
+    hub_of: Vec<GuardHub>,
+    best_deg: Vec<usize>,
+}
+
+impl<'a> GuardHubs<'a> {
+    fn new(scores: &'a ColumnScores, ncols: usize) -> Self {
+        Self {
+            scores,
+            hub_of: vec![None; ncols],
+            best_deg: vec![0; ncols],
+        }
+    }
+
+    /// Offers `b_col = b_req` as the hub that `a_col = a_trig` requires.
+    fn register(&mut self, a_col: usize, a_trig: i64, b_col: usize, b_req: i64) {
+        let total_deg = &self.scores.total_deg;
+        let deg_a = total_deg.get(a_col).copied().unwrap_or(0);
+        let deg_b = total_deg.get(b_col).copied().unwrap_or(0);
+        let cdeg_b = self.scores.couple_deg.get(b_col).copied().unwrap_or(0);
+        if deg_b > deg_a
+            && cdeg_b > self.best_deg.get(a_col).copied().unwrap_or(0)
+            && let Some(best_deg) = self.best_deg.get_mut(a_col)
+            && let Some(slot) = self.hub_of.get_mut(a_col)
+        {
+            *best_deg = cdeg_b;
+            *slot = Some((a_trig, b_col, b_req));
+        }
+    }
+
+    /// Registers both directions of every two-member clique; `None` on an expired frame.
+    fn register_cliques(
+        &mut self,
+        st: &structure::Structure,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<()> {
+        let ncols = self.hub_of.len();
         let mut clq_ops = 0_u64;
         for clq in st.cliques.records() {
             clq_ops += 1;
@@ -196,12 +267,24 @@ impl tracker::ClauseTracker {
             };
             let t0 = pol_val(m0.polarity);
             let t1 = pol_val(m1.polarity);
-            register_guard(c0, t0, c1, 1 - t1);
-            register_guard(c1, t1, c0, 1 - t0);
+            self.register(c0, t0, c1, 1 - t1);
+            self.register(c1, t1, c0, 1 - t0);
         }
         if clq_ops > 0 {
             frame.record(clock::CounterFamily::Detection, clq_ops);
         }
+
+        Some(())
+    }
+
+    /// Registers every implication between binaries; `None` on an expired frame.
+    fn register_implications(
+        &mut self,
+        km: &model::Model,
+        st: &structure::Structure,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<()> {
+        let (ncols, cols) = (self.hub_of.len(), km.columns());
         let mut edge_ops = 0_u64;
         for edge in st.implications.edges() {
             edge_ops += 1;
@@ -220,78 +303,100 @@ impl tracker::ClauseTracker {
             {
                 continue;
             }
-            let a_trig = match (edge.trigger.side, edge.trigger.value) {
-                (domain::Side::Lower, 1) => 1_i64,
-                (domain::Side::Upper, 0) => 0_i64,
-                _ => continue,
-            };
-            let b_req = match (edge.implied.side, edge.implied.value) {
-                (domain::Side::Lower, 1) => 1_i64,
-                (domain::Side::Upper, 0) => 0_i64,
-                _ => continue,
-            };
-            register_guard(c_a, a_trig, c_b, b_req);
+            if let (Some(a_trig), Some(b_req)) = (
+                verify::binary_literal_value(edge.trigger),
+                verify::binary_literal_value(edge.implied),
+            ) {
+                self.register(c_a, a_trig, c_b, b_req);
+            }
         }
         if edge_ops > 0 {
             frame.record(clock::CounterFamily::Detection, edge_ops);
         }
 
-        let mut hub_enable_val: Vec<Option<i64>> = vec![None; ncols];
-        let mut hub_cover_clauses: Vec<Vec<usize>> = vec![Vec::new(); ncols];
-        for (col, guard_opt) in col_guard_hub.iter().enumerate() {
-            let Some((trig_val, hub_col, hub_req_val)) = *guard_opt else {
-                continue;
-            };
-            let existing = hub_enable_val.get(hub_col).copied().flatten();
-            if existing.is_some_and(|v| v != hub_req_val) {
-                continue;
-            }
-            if existing.is_none()
-                && let Some(slot) = hub_enable_val.get_mut(hub_col)
-            {
-                *slot = Some(hub_req_val);
-            }
-            if let Some(target_list) = hub_cover_clauses.get_mut(hub_col) {
-                for &(cid, lit_tv) in incidence.of(col) {
-                    if lit_tv == trig_val && set.get(cid).is_some_and(|c| c.min_true > 0) {
-                        target_list.push(cid);
-                    }
+        Some(())
+    }
+}
+
+/// Lists for each hub the covering clauses its guards could satisfy, with the hub value that
+/// enables them. A hub without such clauses has no enabling value.
+fn hub_covers(
+    col_guard_hub: &[GuardHub],
+    set: &clauses::ClauseSet,
+    incidence: &clauses::Incidence,
+    frame: &mut clock::ClockFrame<'_>,
+) -> (Vec<Option<i64>>, Vec<Vec<usize>>) {
+    let ncols = col_guard_hub.len();
+    let mut hub_enable_val: Vec<Option<i64>> = vec![None; ncols];
+    let mut hub_cover_clauses: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+    for (col, guard_opt) in col_guard_hub.iter().enumerate() {
+        let Some((trig_val, hub_col, hub_req_val)) = *guard_opt else {
+            continue;
+        };
+        let existing = hub_enable_val.get(hub_col).copied().flatten();
+        if existing.is_some_and(|v| v != hub_req_val) {
+            continue;
+        }
+        if existing.is_none()
+            && let Some(slot) = hub_enable_val.get_mut(hub_col)
+        {
+            *slot = Some(hub_req_val);
+        }
+        if let Some(target_list) = hub_cover_clauses.get_mut(hub_col) {
+            for &(cid, lit_tv) in incidence.of(col) {
+                if lit_tv == trig_val && set.get(cid).is_some_and(|c| c.min_true > 0) {
+                    target_list.push(cid);
                 }
             }
         }
-        for (u, list) in hub_cover_clauses.iter_mut().enumerate() {
-            if list.is_empty() {
-                if let Some(ev) = hub_enable_val.get_mut(u) {
-                    *ev = None;
-                }
-                continue;
+    }
+    for (u, list) in hub_cover_clauses.iter_mut().enumerate() {
+        if list.is_empty() {
+            if let Some(ev) = hub_enable_val.get_mut(u) {
+                *ev = None;
             }
-            frame.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(list.len().div_ceil(8).max(1)).unwrap_or(1),
-            );
-            list.sort_unstable();
-            list.dedup();
+            continue;
         }
+        frame.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(list.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
+        list.sort_unstable();
+        list.dedup();
+    }
 
-        let tie_scores: Vec<usize> = set
-            .clauses
-            .iter()
-            .map(|cl| {
-                set.lits_of(cl)
-                    .iter()
-                    .map(|l| {
-                        col_span_score
-                            .get(l.col)
-                            .copied()
-                            .unwrap_or(0)
-                            .saturating_add(col_couple_deg.get(l.col).copied().unwrap_or(0))
-                    })
-                    .fold(0_usize, usize::saturating_add)
-            })
-            .collect();
+    (hub_enable_val, hub_cover_clauses)
+}
 
-        let order = clauses::ClauseOrder::build(&tie_scores)?;
+impl tracker::ClauseTracker {
+    pub(super) fn build(
+        km: &model::Model,
+        st: &structure::Structure,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<Self> {
+        let ncols = km.num_cols();
+        let set = collect_clauses(km, st, frame)?;
+        frame.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(
+                set.len()
+                    .saturating_mul(2)
+                    .saturating_add(ncols)
+                    .div_ceil(8)
+                    .max(1),
+            )
+            .unwrap_or(1),
+        );
+        let incidence = clauses::Incidence::build(&set, ncols);
+        let scores = ColumnScores::build(&set, &incidence, ncols);
+        let mut guards = GuardHubs::new(&scores, ncols);
+        guards.register_cliques(st, frame)?;
+        guards.register_implications(km, st, frame)?;
+        let col_guard_hub = guards.hub_of;
+        let (hub_enable_val, hub_cover_clauses) =
+            hub_covers(&col_guard_hub, &set, &incidence, frame);
+
+        let order = clauses::ClauseOrder::build(&scores.clause_ties(&set))?;
         let open_queue = clauses::OpenQueue::build(&set, &order);
         let num_clauses = set.len();
         frame.record(
@@ -303,9 +408,9 @@ impl tracker::ClauseTracker {
                 clauses: set,
                 order,
                 incidence,
-                col_total_deg,
-                col_couple_deg,
-                col_span_score,
+                col_total_deg: scores.total_deg,
+                col_couple_deg: scores.couple_deg,
+                col_span_score: scores.span,
                 open_queue,
                 covered_heap: BinaryHeap::new(),
             },

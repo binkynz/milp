@@ -16,7 +16,8 @@ use milp_model::policy;
 use crate as heur;
 use crate::{interval_sweep, pool, row_eval, submip, verify};
 
-const POLISH_TARGET_FIXING_PER_MILLE: u32 = 500;
+const POLISH_TARGET_FIXING_PER_MILLE: usize = 500;
+const POLISH_LONE_FIXING_PER_MILLE: usize = 650;
 const POLISH_MAX_PASSES: usize = 2;
 
 /// Tuning parameters governing [`run_polish`].
@@ -89,51 +90,137 @@ pub(crate) fn run_polish_detailed(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<(Option<heur::PrimalCandidate>, u64), heur::HeurError> {
-    let pool = req.pool;
-    let incumbent = req.incumbent;
-    let heur_policy = req.heur_policy;
-    let lp_policy = req.lp_policy;
-    let cfg = req.cfg;
     if clock.is_frame_expired()
         || clock::CancelToken::any_cancelled(cancel)
-        || cfg.mode == policy::PolishMode::Off
+        || req.cfg.mode == policy::PolishMode::Off
     {
         return Ok((None, 0));
     }
-
-    let base_vals = if let Some(best_entry) = pool.best() {
-        best_entry.candidate.values.as_slice()
-    } else if let Some(inc) = incumbent {
-        inc
-    } else {
+    let pooled = req.pool.best().map(|e| e.candidate.values.as_slice());
+    let Some(start) = pooled.or(req.incumbent) else {
         return Ok((None, 0));
     };
 
-    let rule = Some(heur::RuleFamily::Polish);
-    let active_slot = req.cfg.active_slot;
-    let obj_coeffs = verify::objective_coeffs_i64_at(km, active_slot);
-    let mut best_obj = verify::evaluate_level_objective_exact(km, active_slot, base_vals);
-    let mut best_cand: Option<heur::PrimalCandidate> = None;
-    let mut total_lp_solves = 0_u64;
+    let mut polisher = Polisher {
+        km,
+        obj_coeffs: verify::objective_coeffs_i64_at(km, req.cfg.active_slot),
+        start,
+        best_obj: verify::evaluate_level_objective_exact(km, req.cfg.active_slot, start),
+        best: None,
+        req,
+        cancel,
+    };
+    polisher.sweep_start(clock)?;
+    let lp_solves = polisher.run_passes(clock)?;
 
-    // 1. Fast local coordinate interval sweep polish over incumbent.
-    let all_int = base_vals.iter().enumerate().all(|(c, v)| {
-        km.columns().get(c).is_some_and(|s| {
-            s.integrality == problem::column::Integrality::Continuous || v.is_integer()
-        })
-    });
-    let init_scan_ops = verify::objective_coeffs_ops(km, active_slot)
-        .saturating_add(u64::try_from(km.level_terms(active_slot).len()).unwrap_or(0))
-        .saturating_add(
-            u64::try_from(km.num_cols().saturating_mul(if all_int { 3 } else { 1 })).unwrap_or(0),
-        );
-    clock.record(clock::CounterFamily::Scan, init_scan_ops.div_ceil(8).max(1));
-    if all_int {
-        let mut int_seed: Vec<i64> = base_vals
+    Ok((polisher.best, lp_solves))
+}
+
+/// How many sub-MIP passes run and the share of integers each fixes.
+struct PassPlan {
+    passes: usize,
+    fixing_per_mille: usize,
+}
+
+impl PassPlan {
+    /// The plan of `req`, or `None` when no pass runs. [`policy::PolishMode::Auto`] needs a second
+    /// pooled point or local branching, and fixes more in a single pass without the former.
+    fn new(req: &PolishRequest<'_>, has_partner: bool) -> Option<Self> {
+        let submip = &req.heur_policy.submip;
+        if submip.enabled != policy::Switch::On {
+            return None;
+        }
+        let consensus = Self {
+            passes: POLISH_MAX_PASSES,
+            fixing_per_mille: POLISH_TARGET_FIXING_PER_MILLE,
+        };
+
+        match req.cfg.mode {
+            policy::PolishMode::On => Some(consensus),
+            policy::PolishMode::Auto if has_partner || req.pool.entries().len() >= 2 => {
+                Some(consensus)
+            }
+            policy::PolishMode::Auto if submip.local_branching_enabled == policy::Switch::On => {
+                Some(Self {
+                    passes: 1,
+                    fixing_per_mille: POLISH_LONE_FIXING_PER_MILLE,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The best point so far and what improves it.
+struct Polisher<'a> {
+    km: &'a model::Model,
+    req: PolishRequest<'a>,
+    cancel: Option<&'a clock::CancelToken>,
+    obj_coeffs: Vec<i64>,
+    start: &'a [number::Rational],
+    best_obj: number::Rational,
+    /// The best point found, once one beats `start`.
+    best: Option<heur::PrimalCandidate>,
+}
+
+impl Polisher<'_> {
+    fn keep_if_better(&mut self, cand: Option<heur::PrimalCandidate>) {
+        if let Some(cand) = cand
+            && cand.objective < self.best_obj
+        {
+            self.best_obj = cand.objective.clone();
+            self.best = Some(cand);
+        }
+    }
+
+    /// Moves the start one coordinate at a time, if its integer columns are integral.
+    fn sweep_start(&mut self, clock: &mut clock::DetClock) -> Result<(), heur::HeurError> {
+        let km = self.km;
+        let active_slot = self.req.cfg.active_slot;
+        let all_int = self.start.iter().enumerate().all(|(c, v)| {
+            km.columns().get(c).is_some_and(|s| {
+                s.integrality == problem::column::Integrality::Continuous || v.is_integer()
+            })
+        });
+        let col_ops = km.num_cols().saturating_mul(if all_int { 3 } else { 1 });
+        let scan_ops = verify::objective_coeffs_ops(km, active_slot)
+            .saturating_add(u64::try_from(km.level_terms(active_slot).len()).unwrap_or(0))
+            .saturating_add(u64::try_from(col_ops).unwrap_or(0));
+        clock.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
+        if !all_int {
+            return Ok(());
+        }
+
+        let mut vals: Vec<i64> = self
+            .start
             .iter()
-            .map(|r| r.as_i128().and_then(|v| i64::try_from(v).ok()).unwrap_or(0))
+            .map(|r| verify::rational_to_i64(r).unwrap_or(0))
             .collect();
-        let boxes: Vec<trail::ColBox> = km
+        if !self.sweep_values(&mut vals, clock) {
+            return Ok(());
+        }
+        let cand = verify::complete_and_verify_target(
+            km,
+            &vals,
+            self.req.lp_policy,
+            verify::completion_stage::CompletionTarget::new(
+                heur::CandidateSource::Polish,
+                Some(heur::RuleFamily::Polish),
+                false,
+                active_slot,
+            ),
+            self.cancel,
+            clock,
+        )?;
+        self.keep_if_better(cand);
+
+        Ok(())
+    }
+
+    /// Sweeps `vals` in a frame of its own. Returns `false` when that frame expired.
+    fn sweep_values(&self, vals: &mut [i64], clock: &mut clock::DetClock) -> bool {
+        let boxes: Vec<trail::ColBox> = self
+            .km
             .columns()
             .iter()
             .map(|s| trail::ColBox {
@@ -142,183 +229,127 @@ pub(crate) fn run_polish_detailed(
                 integrality: s.integrality,
             })
             .collect();
-        let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-        let fallback_sweep =
-            clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(8).max(4_096));
-        let init_sweep_cap = clock
+        let nnz = u64::try_from(self.km.total_nnz().max(1)).unwrap_or(1);
+        let fallback_cap =
+            clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(8).max(4_096));
+        let cap = clock
             .frame_budget_remaining_sub_ticks()
-            .map_or(fallback_sweep, |rem| (rem / 4).max(1));
-        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(init_sweep_cap));
-        if let Some(mut inc) = row_eval::IncrementalRows::from_model(km, &int_seed, &mut frame) {
-            let _ = interval_sweep::sweep_in_place(
-                km,
+            .map_or(fallback_cap, |rem| (rem / 4).max(1));
+        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(cap));
+        if let Some(mut rows) = row_eval::IncrementalRows::from_model(self.km, vals, &mut frame) {
+            interval_sweep::sweep_in_place(
+                self.km,
                 &boxes,
-                &mut int_seed,
-                &mut inc,
-                &obj_coeffs,
+                vals,
+                &mut rows,
+                &self.obj_coeffs,
                 2,
                 &mut frame,
             );
         }
-        let expired = frame.is_expired();
-        let _ = frame.finish();
 
-        if !expired
-            && let Some(cand) = verify::complete_and_verify_target(
-                km,
-                &int_seed,
-                lp_policy,
-                verify::completion_stage::CompletionTarget::new(
-                    heur::CandidateSource::Polish,
-                    rule,
-                    false,
-                    active_slot,
-                ),
-                cancel,
-                clock,
-            )?
-            && cand.objective < best_obj
-        {
-            best_obj = cand.objective.clone();
-            best_cand = Some(cand);
-        }
+        !frame.is_expired()
     }
 
-    // 2. Bounded pool-consensus / partial-fix polishing sub-MIP passes.
-    //    `PolishMode::Auto` activates sub-MIP passes only when sub-MIPs are enabled
-    //    and either a diverse pool partner exists (consensus fixing) or local
-    //    branching polishing is enabled (using tighter single-pass fixing).
-    let partner_vals = pool
-        .diverse_partner(km)
-        .map(|p| p.candidate.values.as_slice());
-    let (run_submip_passes, eff_passes, eff_fixing_pm) = match cfg.mode {
-        policy::PolishMode::Off => (false, 0, POLISH_TARGET_FIXING_PER_MILLE),
-        policy::PolishMode::On => (
-            heur_policy.submip.enabled == policy::Switch::On,
-            POLISH_MAX_PASSES,
-            POLISH_TARGET_FIXING_PER_MILLE,
-        ),
-        policy::PolishMode::Auto => {
-            let has_pool_consensus = partner_vals.is_some() || pool.entries().len() >= 2;
-            let allowed = heur_policy.submip.enabled == policy::Switch::On
-                && (has_pool_consensus
-                    || heur_policy.submip.local_branching_enabled == policy::Switch::On);
-            let passes = if has_pool_consensus {
-                POLISH_MAX_PASSES
-            } else {
-                1
-            };
-            let fix_pm = if has_pool_consensus {
-                POLISH_TARGET_FIXING_PER_MILLE
-            } else {
-                POLISH_TARGET_FIXING_PER_MILLE.max(650)
-            };
-            (allowed, passes, fix_pm)
-        }
-        _ => (false, 0, POLISH_TARGET_FIXING_PER_MILLE),
-    };
-
-    if !run_submip_passes {
-        return Ok((best_cand, total_lp_solves));
-    }
-
-    for pass in 0..eff_passes {
-        if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
-        }
-        let active_ref = best_cand
-            .as_ref()
-            .map_or(base_vals, |c| c.values.as_slice());
-
-        let mut int_candidates: Vec<(i64, usize, i64)> = Vec::new();
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
-        );
-        for (c, spec) in km.columns().iter().enumerate() {
-            if spec.integrality != problem::column::Integrality::Integer {
-                continue;
-            }
-            let Some(v) = active_ref
-                .get(c)
-                .and_then(|r| r.as_i128())
-                .and_then(|iv| i64::try_from(iv).ok())
-            else {
-                continue;
-            };
-            let partner_match = partner_vals
-                .and_then(|pv| pv.get(c))
-                .and_then(|r| r.as_i128())
-                .is_some_and(|pv| pv == i128::from(v));
-            let obj_w = obj_coeffs.get(c).copied().unwrap_or(0).abs();
-            // Fix consensus coordinates first, or rotate free slices across passes.
-            let priority = if partner_match {
-                i64::MIN / 2
-            } else if (c + pass).is_multiple_of(2) {
-                -obj_w
-            } else {
-                obj_w
-            };
-            int_candidates.push((priority, c, v));
-        }
-
-        if int_candidates.len() < 2 {
-            break;
-        }
-        int_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(km.num_cols().div_ceil(4).max(1)).unwrap_or(1),
-        );
-
-        let target_fix = (int_candidates
-            .len()
-            .saturating_mul(usize::try_from(eff_fixing_pm.min(900)).unwrap_or(500)))
-            / 1_000;
-        let fix_count = target_fix
-            .max(1)
-            .min(int_candidates.len().saturating_sub(1));
-
-        let fixed: Vec<(problem::column::Id, i64)> = int_candidates
-            .iter()
-            .take(fix_count)
-            .filter_map(|&(_, c, v)| km.columns().get(c).map(|s| (s.id, v)))
-            .collect();
-
-        let spec = submip::SubMipSpec {
-            fixed_integers: fixed,
-            tightened_bounds: Vec::new(),
-            extra_rows: Vec::new(),
-            override_objective: None,
-            cutoff_objective_upper: Some(best_obj.clone()),
-            source: heur::CandidateSource::Polish,
-            rule,
-            active_slot,
-            stop_mode: submip::SubMipStopMode::ContinueImproving,
+    /// Solves sub-MIPs with part of the best point fixed. Returns the LP solves they took.
+    fn run_passes(&mut self, clock: &mut clock::DetClock) -> Result<u64, heur::HeurError> {
+        let req = self.req;
+        let partner = req
+            .pool
+            .diverse_partner(self.km)
+            .map(|p| p.candidate.values.as_slice());
+        let Some(plan) = PassPlan::new(&req, partner.is_some()) else {
+            return Ok(0);
         };
 
-        let sub_out = submip::run_submip_with_extras(
-            km,
-            &spec,
-            submip::SubMipExtraInput::with_presolver(
+        let mut lp_solves = 0_u64;
+        for pass in 0..plan.passes {
+            if clock.is_frame_expired() || clock::CancelToken::any_cancelled(self.cancel) {
+                break;
+            }
+            let Some(fixed_integers) = self.pass_fixings(partner, pass, &plan, clock) else {
+                break;
+            };
+            let spec = submip::SubMipSpec {
+                fixed_integers,
+                tightened_bounds: Vec::new(),
+                extra_rows: Vec::new(),
+                override_objective: None,
+                cutoff_objective_upper: Some(self.best_obj.clone()),
+                source: heur::CandidateSource::Polish,
+                rule: Some(heur::RuleFamily::Polish),
+                active_slot: req.cfg.active_slot,
+                stop_mode: submip::SubMipStopMode::ContinueImproving,
+            };
+            let extras = submip::SubMipExtraInput::with_presolver(
                 None,
                 submip::SubMipSearchMode::Optimality,
                 req.sub_presolver,
             )
-            .with_sub_solver(req.sub_solver),
-            heur_policy,
-            lp_policy,
-            cancel,
-            clock,
-        )?;
-        total_lp_solves = total_lp_solves.saturating_add(sub_out.lp_solves);
-        if let Some(cand) = sub_out.candidate
-            && cand.objective < best_obj
-        {
-            best_obj = cand.objective.clone();
-            best_cand = Some(cand);
+            .with_sub_solver(req.sub_solver);
+            let out = submip::run_submip_with_extras(
+                self.km,
+                &spec,
+                extras,
+                req.heur_policy,
+                req.lp_policy,
+                self.cancel,
+                clock,
+            )?;
+            lp_solves = lp_solves.saturating_add(out.lp_solves);
+            self.keep_if_better(out.candidate);
         }
+
+        Ok(lp_solves)
     }
 
-    Ok((best_cand, total_lp_solves))
+    /// Integer columns that `pass` fixes at the best point: those that agree with `partner` first,
+    /// the others by cost in an order that alternates between passes. `None` when fewer than two
+    /// columns have a value.
+    fn pass_fixings(
+        &self,
+        partner: Option<&[number::Rational]>,
+        pass: usize,
+        plan: &PassPlan,
+        clock: &mut clock::DetClock,
+    ) -> Option<Vec<(problem::column::Id, i64)>> {
+        let point = self.best.as_ref().map_or(self.start, |c| &c.values);
+        clock.record_scan(self.km.num_cols().div_ceil(16).max(1));
+        let mut cands: Vec<(i64, problem::column::Id, i64)> = Vec::new();
+        for (c, spec) in self.km.columns().iter().enumerate() {
+            if spec.integrality != problem::column::Integrality::Integer {
+                continue;
+            }
+            let Some(val) = point.get(c).and_then(verify::rational_to_i64) else {
+                continue;
+            };
+            let partner_val = partner
+                .and_then(|p| p.get(c))
+                .and_then(verify::rational_to_i64);
+            let cost = self.obj_coeffs.get(c).copied().unwrap_or(0).abs();
+            let priority = if partner_val == Some(val) {
+                i64::MIN / 2
+            } else if (c + pass).is_multiple_of(2) {
+                -cost
+            } else {
+                cost
+            };
+            cands.push((priority, spec.id, val));
+        }
+        if cands.len() < 2 {
+            return None;
+        }
+        cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        clock.record_scan(self.km.num_cols().div_ceil(4).max(1));
+        let fix_count = (cands.len().saturating_mul(plan.fixing_per_mille) / 1_000)
+            .clamp(1, cands.len().saturating_sub(1));
+
+        Some(
+            cands
+                .into_iter()
+                .take(fix_count)
+                .map(|(_, col, val)| (col, val))
+                .collect(),
+        )
+    }
 }

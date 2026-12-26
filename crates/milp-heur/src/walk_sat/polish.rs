@@ -3,9 +3,10 @@
 use milp_core::{clock, problem, util};
 use milp_model::kernel::model;
 
+use super::rows;
 use super::scoring;
 use super::seed;
-use crate::{row_eval, verify};
+use crate::{adapter_budget, row_eval, verify};
 
 impl<'a> super::WalkSatState<'a> {
     pub(super) fn try_two_opt_escape(
@@ -21,12 +22,22 @@ impl<'a> super::WalkSatState<'a> {
                 frame,
             ));
         }
-        let Some(eq_zeros) = self.scratch.eq_zeros.as_ref() else {
+        let Some(eq_zeros) = self.scratch.eq_zeros.take() else {
             return false;
         };
-        if eq_zeros.rows.is_empty() {
-            return false;
-        }
+        let moved = !eq_zeros.rows.is_empty() && self.try_pairs(&eq_zeros, max_pairs, frame);
+        self.scratch.eq_zeros = Some(eq_zeros);
+
+        moved
+    }
+
+    /// Takes the first improving pair among the zero columns of each equality row.
+    fn try_pairs(
+        &mut self,
+        eq_zeros: &rows::EqZeroTable,
+        max_pairs: usize,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> bool {
         let mut checked = 0_usize;
         let mut pair_scan_ops = 0_u64;
         for &(_row, start, len) in &eq_zeros.rows {
@@ -50,97 +61,94 @@ impl<'a> super::WalkSatState<'a> {
                         continue;
                     }
                     checked += 1;
-                    frame.record(
-                        clock::CounterFamily::Polish,
-                        scoring::column_touches(self.prob.km, c_a)
-                            .saturating_add(scoring::column_touches(self.prob.km, c_b)),
-                    );
-
-                    let old_a = self.vals.get(c_a).copied().unwrap_or(0);
-                    let old_b = self.vals.get(c_b).copied().unwrap_or(0);
-                    let new_a = old_a.saturating_add(1);
                     let step_b = if a_coeff == b_coeff { -1_i64 } else { 1_i64 };
-                    let new_b = old_b.saturating_add(step_b);
-                    let ok_a =
-                        self.prob.boxes.get(c_a).is_some_and(|bx| {
-                            verify::in_endpoint_box_i64(bx.lower, bx.upper, new_a)
-                        });
-                    let ok_b =
-                        self.prob.boxes.get(c_b).is_some_and(|bx| {
-                            verify::in_endpoint_box_i64(bx.lower, bx.upper, new_b)
-                        });
-                    if !ok_a || !ok_b {
-                        continue;
-                    }
-
-                    let dv_a = self.inc.delta_weighted_violation(
-                        self.prob.km,
-                        c_a,
-                        old_a,
-                        new_a,
-                        &self.penalty.lin_weights,
-                    );
-                    if let Some(sa) = self.vals.get_mut(c_a) {
-                        *sa = new_a;
-                    }
-                    self.inc
-                        .update_column(self.prob.km, c_a, old_a, new_a, &self.vals, frame);
-                    let dv_b = self.inc.delta_weighted_violation(
-                        self.prob.km,
-                        c_b,
-                        old_b,
-                        new_b,
-                        &self.penalty.lin_weights,
-                    );
-                    let do_a = row_eval::IncrementalRows::delta_objective(
-                        self.prob.obj_coeffs,
-                        c_a,
-                        old_a,
-                        new_a,
-                    );
-                    let do_b = row_eval::IncrementalRows::delta_objective(
-                        self.prob.obj_coeffs,
-                        c_b,
-                        old_b,
-                        new_b,
-                    );
-
-                    let dv = dv_a.saturating_add(dv_b);
-                    let d_obj = do_a.saturating_add(do_b);
-                    if dv < 0 || (dv == 0 && d_obj < 0) {
-                        if let Some(sb) = self.vals.get_mut(c_b) {
-                            *sb = new_b;
-                        }
-                        self.inc
-                            .update_column(self.prob.km, c_b, old_b, new_b, &self.vals, frame);
-                        if let Some(ref mut cut) = self.penalty.cutoff {
-                            let oc_a = self.prob.obj_coeffs.get(c_a).copied().unwrap_or(0);
-                            let oc_b = self.prob.obj_coeffs.get(c_b).copied().unwrap_or(0);
-                            cut.act = cut.act.saturating_add(i128::from(oc_a)).saturating_add(
-                                i128::from(oc_b).saturating_mul(i128::from(step_b)),
-                            );
-                        }
-                        let rel_a = self.reland_col(c_a);
-                        let rel_b = self.reland_col(c_b);
-                        frame.record(
-                            clock::CounterFamily::Polish,
-                            rel_a.saturating_add(rel_b).saturating_add(pair_scan_ops),
-                        );
+                    if self.try_pair(c_a, (c_b, step_b), pair_scan_ops, frame) {
                         return true;
                     }
-
-                    if let Some(sa) = self.vals.get_mut(c_a) {
-                        *sa = old_a;
-                    }
-                    self.inc
-                        .update_column(self.prob.km, c_a, new_a, old_a, &self.vals, frame);
                 }
             }
         }
-
         frame.record(clock::CounterFamily::Polish, pair_scan_ops.max(1));
 
         false
+    }
+
+    /// Raises `c_a` by one and moves `c_b` by `step_b` when that lowers the weighted violation, or
+    /// the objective at equal violation. `scan_ops` is charged along with an accepted move.
+    fn try_pair(
+        &mut self,
+        c_a: usize,
+        (c_b, step_b): (usize, i64),
+        scan_ops: u64,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> bool {
+        let km = self.prob.km;
+        frame.record(
+            clock::CounterFamily::Polish,
+            scoring::column_touches(km, c_a).saturating_add(scoring::column_touches(km, c_b)),
+        );
+        let old_a = self.vals.get(c_a).copied().unwrap_or(0);
+        let old_b = self.vals.get(c_b).copied().unwrap_or(0);
+        let new_a = old_a.saturating_add(1);
+        let new_b = old_b.saturating_add(step_b);
+        let fits = |col: usize, value: i64| {
+            self.prob
+                .boxes
+                .get(col)
+                .is_some_and(|bx| verify::in_endpoint_box_i64(bx.lower, bx.upper, value))
+        };
+        if !fits(c_a, new_a) || !fits(c_b, new_b) {
+            return false;
+        }
+
+        let weights = &self.penalty.lin_weights;
+        let dv_a = self
+            .inc
+            .delta_weighted_violation(km, c_a, old_a, new_a, weights);
+        if let Some(sa) = self.vals.get_mut(c_a) {
+            *sa = new_a;
+        }
+        self.inc
+            .update_column(km, c_a, old_a, new_a, &self.vals, frame);
+        let dv_b = self
+            .inc
+            .delta_weighted_violation(km, c_b, old_b, new_b, weights);
+        let obj_coeffs = self.prob.obj_coeffs;
+        let d_obj = row_eval::IncrementalRows::delta_objective(obj_coeffs, c_a, old_a, new_a)
+            .saturating_add(row_eval::IncrementalRows::delta_objective(
+                obj_coeffs, c_b, old_b, new_b,
+            ));
+        let dv = dv_a.saturating_add(dv_b);
+        if dv > 0 || (dv == 0 && d_obj >= 0) {
+            if let Some(sa) = self.vals.get_mut(c_a) {
+                *sa = old_a;
+            }
+            self.inc
+                .update_column(km, c_a, new_a, old_a, &self.vals, frame);
+            return false;
+        }
+
+        if let Some(sb) = self.vals.get_mut(c_b) {
+            *sb = new_b;
+        }
+        self.inc
+            .update_column(km, c_b, old_b, new_b, &self.vals, frame);
+        if let Some(ref mut cut) = self.penalty.cutoff {
+            let oc_a = obj_coeffs.get(c_a).copied().unwrap_or(0);
+            let oc_b = obj_coeffs.get(c_b).copied().unwrap_or(0);
+            cut.act = cut
+                .act
+                .saturating_add(i128::from(oc_a))
+                .saturating_add(i128::from(oc_b).saturating_mul(i128::from(step_b)));
+        }
+        let rel_a = self.reland_col(c_a);
+        let rel_b = self.reland_col(c_b);
+        frame.record(
+            clock::CounterFamily::Polish,
+            rel_a.saturating_add(rel_b).saturating_add(scan_ops),
+        );
+
+        true
     }
 
     /// Polishes the current feasible point and returns a copy of it, charging both copies.
@@ -209,113 +217,102 @@ impl<'a> super::WalkSatState<'a> {
         // zero under `lin_weights` is exactly "no row becomes violated"; this avoids an `O(rows)`
         // unit-weight table per call.
         for _pass in 0..2 {
-            let mut improved = false;
-            let mut scan_ops = 0_u64;
-            for col in 0..self.prob.km.num_cols() {
-                scan_ops = scan_ops.saturating_add(1);
-                if scan_ops >= 64 {
-                    p_frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-                    scan_ops = 0;
-                }
-                if p_frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                    if scan_ops > 0 {
-                        p_frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
-                    }
-                    let _ = p_frame.finish();
-                    return;
-                }
-                if !self.penalty.scores.is_movable(col) {
-                    continue;
-                }
-                let cost = self.prob.obj_coeffs.get(col).copied().unwrap_or(0);
-                if cost == 0 {
-                    continue;
-                }
-                let Some(spec) = self.prob.km.columns().get(col) else {
-                    continue;
-                };
-                if spec.integrality != problem::column::Integrality::Integer {
-                    continue;
-                }
-                let mut has_untracked_row = false;
-                for e in self.prob.km.col_linear_entries(spec.id) {
-                    scan_ops = scan_ops.saturating_add(1);
-                    if scan_ops >= 64 {
-                        p_frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-                        scan_ops = 0;
-                        if p_frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                            let _ = p_frame.finish();
-                            return;
-                        }
-                    }
-                    if self.inc.is_linear_active(e.row_slot)
-                        && self.inc.linear_activity(e.row_slot).is_none()
-                    {
-                        has_untracked_row = true;
-                        break;
-                    }
-                }
-                if has_untracked_row {
-                    continue;
-                }
-                let Some(cbox) = self.prob.boxes.get(col) else {
-                    continue;
-                };
-                let (blo, bhi) = verify::box_bounds_i64(cbox);
-                let cur = self.vals.get(col).copied().unwrap_or(blo);
-                let extreme = if cost > 0 { blo } else { bhi };
-                let step = if cost > 0 {
-                    cur.saturating_sub(1).clamp(blo, bhi)
-                } else {
-                    cur.saturating_add(1).clamp(blo, bhi)
-                };
-                for cand in [extreme, step] {
-                    if cand == cur {
-                        continue;
-                    }
-                    let dv = self.inc.delta_weighted_violation(
-                        self.prob.km,
-                        col,
-                        cur,
-                        cand,
-                        &self.penalty.lin_weights,
-                    );
-                    p_frame.record(
-                        clock::CounterFamily::Polish,
-                        scoring::column_touches(self.prob.km, col),
-                    );
-                    if dv == 0 {
-                        if let Some(slot_ref) = self.vals.get_mut(col) {
-                            *slot_ref = cand;
-                        }
-                        self.inc.update_column(
-                            self.prob.km,
-                            col,
-                            cur,
-                            cand,
-                            &self.vals,
-                            &mut p_frame,
-                        );
-                        if let Some(ref mut cut) = self.penalty.cutoff {
-                            let shift = i128::from(cand) - i128::from(cur);
-                            cut.act = cut
-                                .act
-                                .saturating_add(i128::from(cost).saturating_mul(shift));
-                        }
-                        self.reland_after_move(col, &mut p_frame);
-                        improved = true;
-                        break;
-                    }
-                }
-            }
-            if scan_ops > 0 {
-                p_frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
-            }
-            if !improved {
+            let mut scan = adapter_budget::BatchedScan::new(8);
+            let improved = self.polish_pass(cancel, &mut scan, &mut p_frame);
+            scan.flush(p_frame.clock_mut());
+            if improved != Some(true) {
                 break;
             }
         }
         let _ = p_frame.finish();
+    }
+
+    /// Moves each priced integer column once; returns whether any moved, or `None` when stopped.
+    fn polish_pass(
+        &mut self,
+        cancel: Option<&clock::CancelToken>,
+        scan: &mut adapter_budget::BatchedScan,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<bool> {
+        let km = self.prob.km;
+        let mut improved = false;
+        for (col, spec) in km.columns().iter().enumerate() {
+            scan.add(1, frame.clock_mut());
+            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+                return None;
+            }
+            let cost = self.prob.obj_coeffs.get(col).copied().unwrap_or(0);
+            if !self.penalty.scores.is_movable(col)
+                || cost == 0
+                || spec.integrality != problem::column::Integrality::Integer
+            {
+                continue;
+            }
+            let mut has_untracked_row = false;
+            for e in km.col_linear_entries(spec.id) {
+                if scan.add(1, frame.clock_mut())
+                    && (frame.is_expired() || clock::CancelToken::any_cancelled(cancel))
+                {
+                    return None;
+                }
+                if self.inc.is_linear_active(e.row_slot)
+                    && self.inc.linear_activity(e.row_slot).is_none()
+                {
+                    has_untracked_row = true;
+                    break;
+                }
+            }
+            if !has_untracked_row {
+                improved |= self.polish_column(col, cost, frame);
+            }
+        }
+
+        Some(improved)
+    }
+
+    /// Moves `col` to its cheaper bound, else one step toward it, when no row becomes violated.
+    fn polish_column(&mut self, col: usize, cost: i64, frame: &mut clock::ClockFrame<'_>) -> bool {
+        let km = self.prob.km;
+        let Some(cbox) = self.prob.boxes.get(col) else {
+            return false;
+        };
+        let (blo, bhi) = verify::box_bounds_i64(cbox);
+        let cur = self.vals.get(col).copied().unwrap_or(blo);
+        let (extreme, step) = if cost > 0 {
+            (blo, cur.saturating_sub(1).clamp(blo, bhi))
+        } else {
+            (bhi, cur.saturating_add(1).clamp(blo, bhi))
+        };
+        for cand in [extreme, step] {
+            if cand == cur {
+                continue;
+            }
+            let dv =
+                self.inc
+                    .delta_weighted_violation(km, col, cur, cand, &self.penalty.lin_weights);
+            frame.record(
+                clock::CounterFamily::Polish,
+                scoring::column_touches(km, col),
+            );
+            if dv != 0 {
+                continue;
+            }
+            if let Some(slot_ref) = self.vals.get_mut(col) {
+                *slot_ref = cand;
+            }
+            self.inc
+                .update_column(km, col, cur, cand, &self.vals, frame);
+            if let Some(ref mut cut) = self.penalty.cutoff {
+                let shift = i128::from(cand) - i128::from(cur);
+                cut.act = cut
+                    .act
+                    .saturating_add(i128::from(cost).saturating_mul(shift));
+            }
+            self.reland_after_move(col, frame);
+            return true;
+        }
+
+        false
     }
 
     pub(super) fn perturb_out_of_int_assignment(

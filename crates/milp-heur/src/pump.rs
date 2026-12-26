@@ -10,16 +10,16 @@
 //! Mathematical Programming 104:91-104, and Achterberg and Berthold (2007),
 //! *Improving the Feasibility Pump*, Discrete Optimization 4(1):77-86.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use milp_core::{clock, domain, problem, space, util};
-use milp_model::kernel::{model, structure, trail};
+use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
 
 use crate::adapter_budget;
-use crate::{self as heur, pump_lp, verify, walk_sat};
+use crate::verify::completion_stage::{self, RuleOutcome, setup};
+use crate::{self as heur, pump_lp, verify};
 
 mod repair;
 mod round;
@@ -122,23 +122,356 @@ fn solve_original_in_search_frame(
     )
 }
 
-/// The point the pump starts from, or how it ends without one.
-fn starting_point(
-    solved: clock::Budgeted<Option<Vec<f64>>>,
-) -> Result<Vec<f64>, clock::Budgeted<verify::completion_stage::RuleOutcome>> {
-    match solved {
-        clock::Budgeted::Complete(Some(point))
-        | clock::Budgeted::Incomplete {
-            partial: Some(Some(point)),
+/// Builds the projection LP of `req` and loads the basis it starts from.
+///
+/// [`pump_lp::ProjectionLp`] replaces objectives in place (non-trailed on simplex), so `live_lp`
+/// only lends its lowered model and warm basis.
+fn start_engine(
+    km: &model::Model,
+    req: &PumpRequest<'_>,
+    active_slot: usize,
+    live_lp: Option<&mut session::LpSession>,
+    clock: &mut clock::DetClock,
+) -> Result<pump_lp::ProjectionLp, heur::HeurError> {
+    let (mut lp_engine, live_basis) = if let Some(live) = live_lp {
+        let lowered_arc = req
+            .lowered
+            .map_or_else(|| Arc::clone(live.lowered()), Arc::clone);
+        let engine = pump_lp::ProjectionLp::from_lowered(lowered_arc, *req.lp_policy);
+        let captured = req
+            .warm_basis
+            .is_none()
+            .then(|| live.capture_basis(basis::CaptureWeights::Include));
+        (engine, captured)
+    } else {
+        let engine = match req.lowered {
+            Some(lowered) => {
+                pump_lp::ProjectionLp::from_lowered(Arc::clone(lowered), *req.lp_policy)
+            }
+            None => pump_lp::ProjectionLp::new(km, *req.lp_policy)?,
+        };
+        (engine, None)
+    };
+    // Building the projection LP session sweeps every column, row, and nonzero once
+    // (scaling and the crash basis).
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(
+            km.total_nnz()
+                .saturating_add(num_rows(km))
+                .saturating_add(km.num_cols()),
+        )
+        .unwrap_or(u64::MAX),
+    );
+    if active_slot > 0 {
+        lp_engine.activate_objective(active_slot)?;
+    }
+    if let Some(basis_state) = req.warm_basis.or(live_basis.as_ref()) {
+        lp_engine.load_basis_or_adapt(basis_state)?;
+    }
+
+    Ok(lp_engine)
+}
+
+fn num_rows(km: &model::Model) -> usize {
+    km.num_linear().saturating_add(km.num_cardinalities())
+}
+
+/// Tightens the projection LP to the boxes of `trail`; returns whether any side moved.
+fn tighten_engine(
+    km: &model::Model,
+    trail: &trail::Trail,
+    lp_engine: &mut pump_lp::ProjectionLp,
+    clock: &mut clock::DetClock,
+) -> Result<bool, session::SessionError> {
+    let mut tightened = false;
+    for spec in km.columns() {
+        let Some(cbox) = trail.box_of(spec.id) else {
+            continue;
+        };
+        let lo = cbox
+            .lower
+            .finite()
+            .filter(|&v| spec.lower.finite().is_none_or(|s| v > s));
+        let hi = cbox
+            .upper
+            .finite()
+            .filter(|&v| spec.upper.finite().is_none_or(|s| v < s));
+        if lo.is_some() || hi.is_some() {
+            tightened = true;
+            lp_engine.tighten_column_bounds(
+                spec.id,
+                lo.map_or(domain::Endpoint::Free, domain::Endpoint::Finite),
+                hi.map_or(domain::Endpoint::Free, domain::Endpoint::Finite),
+            )?;
         }
-        | clock::Budgeted::Cancelled {
-            partial: Some(Some(point)),
-        } => Ok(point),
-        clock::Budgeted::Complete(None) => Err(clock::Budgeted::Complete(
-            verify::completion_stage::RuleOutcome::None,
-        )),
-        clock::Budgeted::Incomplete { .. } => Err(clock::Budgeted::Incomplete { partial: None }),
-        clock::Budgeted::Cancelled { .. } => Err(clock::Budgeted::Cancelled { partial: None }),
+    }
+    clock.record_scan(km.num_cols());
+
+    Ok(tightened)
+}
+
+fn projection_pivots_cap(km: &model::Model, lp_policy: &policy::LpBridgePolicy) -> u32 {
+    let proj_pivots = u32::try_from(num_rows(km).saturating_mul(2).max(km.num_cols() / 8))
+        .unwrap_or(u32::MAX)
+        .max(2_000);
+
+    lp_policy.max_node_pivots.get().min(proj_pivots)
+}
+
+fn projection_work_cap(lp_policy: &policy::LpBridgePolicy, cfg: PumpConfig) -> clock::QuantizedCap {
+    let frame_wu = clock::DetClock::sub_ticks_to_work_units(frame_total_budget(lp_policy, cfg));
+    let hint_wu = cfg
+        .lp_cost_hint_sub_ticks
+        .map_or(0, clock::DetClock::sub_ticks_to_work_units)
+        .min((frame_wu / 3).max(16_384));
+    let proj_work_wu = (frame_wu / 6).max(16_384).max(hint_wu);
+
+    clock::QuantizedCap::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(proj_work_wu))
+        .min(lp_policy.node_work_cap.as_cap())
+}
+
+/// The local rule frame, or one node LP for an unbudgeted run.
+fn frame_total_budget(lp_policy: &policy::LpBridgePolicy, cfg: PumpConfig) -> u64 {
+    cfg.frame_budget_sub_ticks
+        .unwrap_or_else(|| lp_policy.node_work_cap.sub_ticks())
+}
+
+/// The point the pump starts from: the caller's relaxation iterate, else the relaxation optimum.
+///
+/// The loaded basis is dual feasible for the original objective only, and `tightened` boxes leave
+/// it primal infeasible: a relaxation iterate then still solves the original LP, which restores
+/// primal feasibility before the distance objective replaces it.
+fn starting_point(
+    km: &model::Model,
+    req: &PumpRequest<'_>,
+    tightened: bool,
+    lp_engine: &mut pump_lp::ProjectionLp,
+    frame: &adapter_budget::FrameBudget,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<clock::Budgeted<Option<Vec<f64>>>, heur::HeurError> {
+    let solved = if tightened || req.relaxation.is_none() {
+        let pivots_cap = projection_pivots_cap(km, req.lp_policy);
+        let search_rem = frame.search_left(clock);
+        solve_original_in_search_frame(lp_engine, pivots_cap, search_rem, cancel, clock)?
+    } else {
+        clock::Budgeted::Complete(Some(Vec::new()))
+    };
+    let Some(rel) = req.relaxation else {
+        return Ok(solved);
+    };
+
+    Ok(solved.map(|point| {
+        point.map(|_| {
+            let seeded: Vec<f64> = km
+                .columns()
+                .iter()
+                .map(|spec| rel.value(spec.id).unwrap_or(0.0))
+                .collect();
+            clock.record_scan(seeded.len().max(1));
+            seeded
+        })
+    }))
+}
+
+/// The active objective in the forms the pump blends, with the integer classes it rounds.
+struct PumpProfile {
+    obj_coeffs: Vec<f64>,
+    obj_i64: Vec<i64>,
+    obj_norm: f64,
+    has_nonzero_obj: bool,
+    has_binaries: bool,
+    has_general_ints: bool,
+}
+
+impl PumpProfile {
+    fn new(km: &model::Model, active_slot: usize, clock: &mut clock::DetClock) -> Self {
+        let obj_coeffs = verify::objective_coeffs_f64_at(km, active_slot);
+        let obj_i64 = verify::objective_coeffs_i64_at(km, active_slot);
+        let num_ints = km
+            .columns()
+            .iter()
+            .filter(|s| s.integrality == problem::column::Integrality::Integer)
+            .count()
+            .max(1);
+        let raw_obj_norm: f64 = obj_coeffs.iter().map(|c| c * c).sum::<f64>().sqrt();
+        let has_nonzero_obj = raw_obj_norm > 1e-10;
+        let obj_norm = if has_nonzero_obj {
+            (raw_obj_norm / (num_ints as f64).sqrt()).max(1e-9)
+        } else {
+            1.0
+        };
+        let has_binaries = km.columns().iter().any(|s| s.binary);
+        let has_general_ints = km
+            .columns()
+            .iter()
+            .any(|s| s.integrality == problem::column::Integrality::Integer && !s.binary);
+        // Two dense objective vectors, the objective norm, and two column-class sweeps.
+        clock.record(
+            clock::CounterFamily::Scan,
+            verify::objective_coeffs_ops(km, active_slot)
+                .saturating_mul(2)
+                .saturating_add(util::sat_u64(km.num_cols().saturating_mul(3))),
+        );
+
+        Self {
+            obj_coeffs,
+            obj_i64,
+            obj_norm,
+            has_nonzero_obj,
+            has_binaries,
+            has_general_ints,
+        }
+    }
+
+    /// Whether each stage in turn rounds binaries only: binaries come first where the model also
+    /// has general integers.
+    const fn stages(&self) -> &'static [bool] {
+        if self.has_binaries && self.has_general_ints {
+            &[true, false]
+        } else {
+            &[false]
+        }
+    }
+}
+
+fn stage_budget(
+    km: &model::Model,
+    req: &PumpRequest<'_>,
+    frame: &adapter_budget::FrameBudget,
+) -> stage::PumpStageBudget {
+    let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
+    let frame_total_budget = frame_total_budget(req.lp_policy, req.cfg);
+    let max_prop_sub = clock::DetClock::work_units_to_sub_ticks(262_144);
+    let nnz_prop_sub = clock::DetClock::work_units_to_sub_ticks((nnz / 4).clamp(512, 262_144));
+
+    stage::PumpStageBudget {
+        frame_start: frame.start_sub_ticks,
+        frame_total_budget,
+        mixed_split: frame.split,
+        pivots_cap: projection_pivots_cap(km, req.lp_policy),
+        rounds_limit: req.heur_policy.dive_and_pump.feasibility_pump_rounds.get(),
+        prop_round_cap: (frame_total_budget / 4)
+            .min(max_prop_sub)
+            .min(nnz_prop_sub)
+            .max(1),
+        mid_repair_budget_sub: clock::DetClock::work_units_to_sub_ticks(
+            nnz.saturating_mul(16).max(8_192),
+        )
+        .min((frame_total_budget / 3).max(1)),
+        nnz,
+    }
+}
+
+/// What the restarts of one pump run work on and collect.
+struct PumpRun {
+    trail: trail::Trail,
+    prop: propagation::Propagation,
+    lp_engine: pump_lp::ProjectionLp,
+    seed_lp: Vec<f64>,
+    comp_state: repair::PumpCompletionState,
+    findings: verify::completion_stage::Findings,
+}
+
+/// Runs the pump from the starting point, then once more from a perturbed one.
+fn run_restarts(
+    ctx: &stage::PumpStageCtx<'_>,
+    budget: &stage::PumpStageBudget,
+    frame: &adapter_budget::FrameBudget,
+    stages: &[bool],
+    run: &mut PumpRun,
+    clock: &mut clock::DetClock,
+) -> Result<stage::StageEnd, heur::HeurError> {
+    let km = ctx.verify_ctx.km;
+    let cancel = ctx.verify_ctx.cancel;
+    let mut restart_rng =
+        clock::DeterministicRng::new(0x4650_3230_5273_7472_u64, 0, 0, clock.worker());
+    let mut cur_lp = run.seed_lp.clone();
+    let mut mid_repair_spent_sub = 0_u64;
+
+    for restart in 0..2_u32 {
+        if !run.findings.is_empty()
+            || clock.is_frame_expired()
+            || clock::CancelToken::any_cancelled(cancel)
+            || frame.total_left(clock) == Some(0)
+            || frame.search_left(clock) == Some(0)
+        {
+            break;
+        }
+        if restart > 0 {
+            cur_lp = round::perturb_seed_primals(&run.seed_lp, &run.trail, km, &mut restart_rng);
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(run.seed_lp.len().div_ceil(8).max(1)).unwrap_or(1),
+            );
+        }
+
+        for &binary_only in stages {
+            if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
+                break;
+            }
+            let mut stage_mut = stage::PumpStageMut {
+                trial_trail: &mut run.trail,
+                prop: &mut run.prop,
+                lp_engine: &mut run.lp_engine,
+                cur_lp: &mut cur_lp,
+                comp_state: &mut run.comp_state,
+                best_cand: &mut run.findings.best,
+                skeletons: &mut run.findings.skeletons,
+                mid_repair_spent_sub: &mut mid_repair_spent_sub,
+            };
+            match stage::run_pump_stage(ctx, budget, &mut stage_mut, restart, binary_only, clock)? {
+                stage::StageEnd::Finished => {}
+                end => return Ok(end),
+            }
+        }
+    }
+
+    Ok(stage::StageEnd::Finished)
+}
+
+/// Work limits of the run. It splits off a completion reserve only when it completes inline.
+fn frame_budget(
+    km: &model::Model,
+    cfg: PumpConfig,
+    defer_completion: bool,
+    start_sub_ticks: u64,
+) -> adapter_budget::FrameBudget {
+    let split = if defer_completion {
+        None
+    } else {
+        adapter_budget::split_pump_frame_budget(km, cfg.frame_budget_sub_ticks)
+    };
+
+    adapter_budget::FrameBudget {
+        start_sub_ticks,
+        total_sub_ticks: cfg.frame_budget_sub_ticks,
+        split,
+    }
+}
+
+/// The starting propagation of a run whose frame ends at `end_sub_ticks`.
+fn base_request<'a>(
+    km: &'a model::Model,
+    st: &'a structure::Structure,
+    opts: &PumpSuiteOpts<'a>,
+    built_trail: Option<trail::Trail>,
+    end_sub_ticks: u64,
+    clock: &clock::DetClock,
+) -> setup::BaseRequest<'a> {
+    setup::BaseRequest {
+        km,
+        st,
+        shared_model: opts.shared_model,
+        root_prop: opts.root_prop,
+        local_boxes: opts.local_boxes,
+        active_slot: opts.active_slot,
+        built_trail,
+        first_run: setup::FirstRun::CappedUntil {
+            cap_sub_ticks: setup::initial_propagation_cap_sub_ticks(clock, km),
+            end_sub_ticks,
+        },
     }
 }
 
@@ -155,438 +488,160 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     live_lp: Option<&mut session::LpSession>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<clock::Budgeted<verify::completion_stage::RuleOutcome>, heur::HeurError> {
-    let frame_start = clock.spent_sub_ticks();
-    let relaxation = req.relaxation;
-    let heur_policy = req.heur_policy;
-    let lp_policy = req.lp_policy;
-    let cfg = req.cfg;
+) -> Result<clock::Budgeted<RuleOutcome>, heur::HeurError> {
+    let start_sub_ticks = clock.spent_sub_ticks();
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
         return Ok(adapter_budget::cut_short(cancel, None));
     }
-    if heur_policy.dive_and_pump.feasibility_pump_enabled == policy::Switch::Off {
-        return Ok(clock::Budgeted::Complete(
-            verify::completion_stage::RuleOutcome::None,
-        ));
+    if req.heur_policy.dive_and_pump.feasibility_pump_enabled == policy::Switch::Off {
+        return Ok(clock::Budgeted::Complete(RuleOutcome::None));
     }
-
-    let rule = Some(heur::RuleFamily::FeasibilityPump);
-    let comp_target = verify::completion_stage::CompletionTarget::new(
+    let comp_target = completion_stage::CompletionTarget::new(
         heur::CandidateSource::FeasibilityPump,
-        rule,
+        Some(heur::RuleFamily::FeasibilityPump),
         opts.defer_completion,
         opts.active_slot,
     );
-    let owned_st;
-    let st = match st_opt {
-        Some(existing) => existing,
-        None => {
-            owned_st = structure::Structure::extract_from_model(km, clock);
-            if clock.is_frame_expired() {
-                return Ok(adapter_budget::cut_short(cancel, None));
-            }
-            &owned_st
-        }
+    let ready = match RuleOutcome::start_or_end(completion_stage::prepare_completion_context(
+        km,
+        st_opt,
+        comp_target,
+        cancel,
+        clock,
+    )) {
+        Ok(ready) => ready,
+        Err(end) => return Ok(end),
     };
-
-    let ncols = km.num_cols();
-    if ncols == 0 {
-        return Ok(clock::Budgeted::Complete(
-            verify::completion_stage::RuleOutcome::None,
-        ));
-    }
-
-    let mut trial_trail = if opts.local_boxes.is_some() {
-        let Some(fresh) =
-            verify::completion_stage::setup::trail_from_model_and_boxes(km, opts.local_boxes)?
-        else {
-            return Ok(clock::Budgeted::Complete(
-                verify::completion_stage::RuleOutcome::None,
-            ));
-        };
+    let mut built_trail = None;
+    if opts.local_boxes.is_some() {
+        built_trail = setup::trail_from_model_and_boxes(km, opts.local_boxes)?;
+        if built_trail.is_none() {
+            return Ok(clock::Budgeted::Complete(RuleOutcome::None));
+        }
         clock.record(
             clock::CounterFamily::Scan,
             verify::trail_setup_ops(km, opts.local_boxes),
         );
-        Some(fresh)
-    } else {
-        None
+    }
+
+    let mut lp_engine = start_engine(km, &req, opts.active_slot, live_lp, clock)?;
+    let tightened = match &built_trail {
+        Some(trail) => tighten_engine(km, trail, &mut lp_engine, clock)?,
+        None => false,
+    };
+    lp_engine.set_projection_work_cap(projection_work_cap(req.lp_policy, req.cfg));
+    let frame = frame_budget(km, req.cfg, opts.defer_completion, start_sub_ticks);
+    let solved = starting_point(km, &req, tightened, &mut lp_engine, &frame, cancel, clock)?;
+    let interrupted = !solved.is_complete();
+    let seed_lp = match RuleOutcome::start_or_end(solved) {
+        Ok(point) => point,
+        Err(end) => return Ok(end),
     };
 
-    // ProjectionLp replaces objectives in place (non-trailed on simplex), so reuse
-    // live_lp strictly read-only for its lowered model and warm basis without mutating it.
-    let (mut lp_engine, live_basis) = if let Some(live) = live_lp {
-        let lowered_arc = req
-            .lowered
-            .map_or_else(|| Arc::clone(live.lowered()), Arc::clone);
-        let engine = pump_lp::ProjectionLp::from_lowered(lowered_arc, *lp_policy);
-        let captured = req
-            .warm_basis
-            .is_none()
-            .then(|| live.capture_basis(basis::CaptureWeights::Include));
-        (engine, captured)
-    } else {
-        let engine = match req.lowered {
-            Some(lowered) => pump_lp::ProjectionLp::from_lowered(Arc::clone(lowered), *lp_policy),
-            None => pump_lp::ProjectionLp::new(km, *lp_policy)?,
-        };
-        (engine, None)
-    };
-    // Building the projection LP session sweeps every column, row, and nonzero once
-    // (scaling and the crash basis).
-    let nrows = km.num_linear().saturating_add(km.num_cardinalities());
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.total_nnz().saturating_add(nrows).saturating_add(ncols))
-            .unwrap_or(u64::MAX),
-    );
-    if opts.active_slot > 0 {
-        lp_engine.activate_objective(opts.active_slot)?;
-    }
-    if let Some(basis_state) = req.warm_basis.or(live_basis.as_ref()) {
-        lp_engine.load_basis_or_adapt(basis_state)?;
-    }
-    let mut tightened = false;
-    if opts.local_boxes.is_some()
-        && let Some(ref cur_trail) = trial_trail
-    {
-        for spec in km.columns() {
-            if let Some(cbox) = cur_trail.box_of(spec.id) {
-                let lo = cbox
-                    .lower
-                    .finite()
-                    .filter(|&v| spec.lower.finite().is_none_or(|s| v > s));
-                let hi = cbox
-                    .upper
-                    .finite()
-                    .filter(|&v| spec.upper.finite().is_none_or(|s| v < s));
-                if lo.is_some() || hi.is_some() {
-                    tightened = true;
-                    lp_engine.tighten_column_bounds(
-                        spec.id,
-                        lo.map_or(domain::Endpoint::Free, domain::Endpoint::Finite),
-                        hi.map_or(domain::Endpoint::Free, domain::Endpoint::Finite),
-                    )?;
-                }
-            }
-        }
-        clock.record_scan(ncols);
-    }
-    let proj_pivots = u32::try_from(nrows.saturating_mul(2).max(ncols / 8))
-        .unwrap_or(u32::MAX)
-        .max(2_000);
-    let pivots_cap = lp_policy.max_node_pivots.get().min(proj_pivots);
-    let frame_wu = cfg.frame_budget_sub_ticks.map_or_else(
-        || clock::DetClock::sub_ticks_to_work_units(lp_policy.node_work_cap.sub_ticks()),
-        clock::DetClock::sub_ticks_to_work_units,
-    );
-    let hint_wu = cfg
-        .lp_cost_hint_sub_ticks
-        .map_or(0, clock::DetClock::sub_ticks_to_work_units)
-        .min((frame_wu / 3).max(16_384));
-    let proj_work_wu = (frame_wu / 6).max(16_384).max(hint_wu);
-    let proj_work_cap =
-        clock::QuantizedCap::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(proj_work_wu))
-            .min(lp_policy.node_work_cap.as_cap());
-    lp_engine.set_projection_work_cap(proj_work_cap);
-
-    let mixed_split = (!opts.defer_completion)
-        .then(|| adapter_budget::split_pump_frame_budget(km, cfg.frame_budget_sub_ticks))
-        .flatten();
-
-    let mut init_interrupted = false;
-    // The loaded basis is dual feasible for the original objective only, and tightened boxes leave
-    // it primal infeasible: restore primal feasibility before the distance objective replaces it.
-    if tightened && relaxation.is_some() {
-        let search_rem = search_remaining(mixed_split, frame_start, clock);
-        let solved =
-            solve_original_in_search_frame(&mut lp_engine, pivots_cap, search_rem, cancel, clock)?;
-        init_interrupted |= !solved.is_complete();
-        if let Err(end) = starting_point(solved) {
-            return Ok(end);
-        }
-    }
-    let initial_lp = if let Some(rel) = relaxation {
-        let seeded: Vec<f64> = km
-            .columns()
-            .iter()
-            .map(|spec| rel.value(spec.id).unwrap_or(0.0))
-            .collect();
-        clock.record_scan(seeded.len().max(1));
-        seeded
-    } else {
-        let search_rem = search_remaining(mixed_split, frame_start, clock);
-        let solved =
-            solve_original_in_search_frame(&mut lp_engine, pivots_cap, search_rem, cancel, clock)?;
-        init_interrupted |= !solved.is_complete();
-        match starting_point(solved) {
-            Ok(point) => point,
-            Err(end) => return Ok(end),
-        }
-    };
-
-    let obj_coeffs = verify::objective_coeffs_f64_at(km, opts.active_slot);
-    let obj_i64 = verify::objective_coeffs_i64_at(km, opts.active_slot);
-    let num_ints = km
-        .columns()
-        .iter()
-        .filter(|s| s.integrality == problem::column::Integrality::Integer)
-        .count()
-        .max(1);
-    let raw_obj_norm: f64 = obj_coeffs.iter().map(|c| c * c).sum::<f64>().sqrt();
-    let has_nonzero_obj = raw_obj_norm > 1e-10;
-    let obj_norm = if has_nonzero_obj {
-        (raw_obj_norm / (num_ints as f64).sqrt()).max(1e-9)
-    } else {
-        1.0
-    };
-
-    let has_binaries = km.columns().iter().any(|s| s.binary);
-    let has_general_ints = km
-        .columns()
-        .iter()
-        .any(|s| s.integrality == problem::column::Integrality::Integer && !s.binary);
-    // Two dense objective vectors, the objective norm, and two column-class sweeps.
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::objective_coeffs_ops(km, opts.active_slot)
-            .saturating_mul(2)
-            .saturating_add(util::sat_u64(ncols.saturating_mul(3))),
-    );
-
-    let rounds_limit = heur_policy.dive_and_pump.feasibility_pump_rounds.get();
-
-    let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-    let frame_total_budget = cfg
-        .frame_budget_sub_ticks
-        .unwrap_or_else(|| lp_policy.node_work_cap.sub_ticks());
-    let frame_rem_now =
-        frame_total_budget.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start));
-    if frame_rem_now == 0 || clock.is_frame_expired() {
+    let profile = PumpProfile::new(km, opts.active_slot, clock);
+    let budget = stage_budget(km, &req, &frame);
+    if frame.left_of(budget.frame_total_budget, clock) == 0 || clock.is_frame_expired() {
         return Ok(adapter_budget::cut_short(cancel, None));
     }
-    let base = match verify::completion_stage::setup::base_propagation(
-        verify::completion_stage::setup::BaseRequest {
-            km,
-            st,
-            shared_model: opts.shared_model,
-            root_prop: opts.root_prop,
-            local_boxes: opts.local_boxes,
-            active_slot: opts.active_slot,
-            built_trail: trial_trail.take(),
-            first_run: verify::completion_stage::setup::FirstRun::CappedUntil {
-                cap_sub_ticks: verify::completion_stage::setup::initial_propagation_cap_sub_ticks(
-                    clock, km,
-                ),
-                end_sub_ticks: frame_start.saturating_add(frame_total_budget),
-            },
-        },
-        clock,
-    )? {
-        verify::completion_stage::setup::BaseState::Ready(base) => base,
-        verify::completion_stage::setup::BaseState::Infeasible => {
-            return Ok(clock::Budgeted::Complete(
-                verify::completion_stage::RuleOutcome::None,
-            ));
-        }
-        verify::completion_stage::setup::BaseState::NoBudget => {
-            return Ok(adapter_budget::cut_short(cancel, None));
-        }
+    let end_sub_ticks = start_sub_ticks.saturating_add(budget.frame_total_budget);
+    let base_req = base_request(km, &ready.st, &opts, built_trail, end_sub_ticks, clock);
+    let base = match RuleOutcome::start_or_end(
+        setup::base_propagation(base_req, clock)?.into_budgeted(cancel),
+    ) {
+        Ok(base) => base,
+        Err(end) => return Ok(end),
     };
-    init_interrupted |= !base.settled;
-    let (mut prop, mut trial_trail) = (base.prop, base.trail);
-    let level_id = km
-        .levels()
-        .get(opts.active_slot)
-        .map_or(problem::objective::LevelId::new(0), |l| l.id);
-    let max_prop_sub = clock::DetClock::work_units_to_sub_ticks(262_144);
-    let nnz_prop_sub = clock::DetClock::work_units_to_sub_ticks((nnz / 4).clamp(512, 262_144));
-    let prop_round_cap = (frame_total_budget / 4)
-        .min(max_prop_sub)
-        .min(nnz_prop_sub)
-        .max(1);
-
-    let seed_lp = initial_lp.clone();
     clock.record_scan(seed_lp.len().max(1));
-    let mut cur_lp = initial_lp;
-    let mut best_cand: Option<heur::PrimalCandidate> = None;
-    let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-    let has_continuous = verify::has_continuous_columns(km);
-    let mut comp_state = repair::PumpCompletionState {
-        tried: BTreeSet::new(),
-        best_near: None,
-    };
+
     let verify_ctx = repair::PumpVerifyCtx {
         km,
-        lp_policy,
+        lp_policy: req.lp_policy,
         comp_target,
-        lp_cost_hint_sub_ticks: cfg.lp_cost_hint_sub_ticks,
+        lp_cost_hint_sub_ticks: req.cfg.lp_cost_hint_sub_ticks,
         cancel,
     };
-    let mut restart_rng =
-        clock::DeterministicRng::new(0x4650_3230_5273_7472_u64, 0, 0, clock.worker());
-
-    // Stage 0: BinaryOnly (if problem mixes binaries + general ints); Stage 1: AllIntegers.
-    let stages: &[bool] = if has_binaries && has_general_ints {
-        &[true, false]
-    } else {
-        &[false]
+    let ctx = stage::PumpStageCtx {
+        verify_ctx: &verify_ctx,
+        st: &ready.st,
+        opts: &opts,
+        cfg: &req.cfg,
+        obj_i64: &profile.obj_i64,
+        obj_coeffs: &profile.obj_coeffs,
+        obj_norm: profile.obj_norm,
+        level_id: ready.level_id,
+        has_nonzero_obj: profile.has_nonzero_obj,
+        has_general_ints: profile.has_general_ints,
+        has_continuous: verify::has_continuous_columns(km),
+    };
+    let interrupted = interrupted || !base.settled;
+    let run = PumpRun {
+        trail: base.trail,
+        prop: base.prop,
+        lp_engine,
+        seed_lp,
+        comp_state: repair::PumpCompletionState::default(),
+        findings: completion_stage::Findings::default(),
     };
 
-    let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-    let mid_repair_budget_sub =
-        clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(16).max(8_192))
-            .min((frame_total_budget / 3).max(1));
-    let mut mid_repair_spent_sub = 0_u64;
-    let mut truncated = false;
+    search_and_repair(
+        &ctx,
+        &budget,
+        &frame,
+        profile.stages(),
+        run,
+        interrupted,
+        clock,
+    )
+}
 
-    'restarts: for restart in 0..2_u32 {
-        if best_cand.is_some()
-            || !skeletons.is_empty()
-            || clock.is_frame_expired()
-            || clock::CancelToken::any_cancelled(cancel)
-        {
-            break;
+/// Runs the restarts, then repairs the nearest point they left when they found nothing.
+fn search_and_repair(
+    ctx: &stage::PumpStageCtx<'_>,
+    budget: &stage::PumpStageBudget,
+    frame: &adapter_budget::FrameBudget,
+    stages: &[bool],
+    mut run: PumpRun,
+    setup_interrupted: bool,
+    clock: &mut clock::DetClock,
+) -> Result<clock::Budgeted<RuleOutcome>, heur::HeurError> {
+    let cancel = ctx.verify_ctx.cancel;
+    let stopped = |clock: &clock::DetClock| {
+        clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel)
+    };
+    let truncated = match run_restarts(ctx, budget, frame, stages, &mut run, clock)? {
+        stage::StageEnd::Candidate(cand) => {
+            return Ok(RuleOutcome::Candidate(cand).budgeted(stopped(clock), cancel));
         }
-        let frame_rem = cfg
-            .frame_budget_sub_ticks
-            .map(|total| total.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start)));
-        let search_rem = search_remaining(mixed_split, frame_start, clock);
-        if frame_rem == Some(0) || search_rem == Some(0) {
-            break;
-        }
-        if restart > 0 {
-            cur_lp = round::perturb_seed_primals(&seed_lp, &trial_trail, km, &mut restart_rng);
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(seed_lp.len().div_ceil(8).max(1)).unwrap_or(1),
-            );
-        }
-
-        for &binary_only in stages {
-            if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            let stage_ctx = stage::PumpStageCtx {
-                verify_ctx: &verify_ctx,
-                st,
-                opts: &opts,
-                cfg: &cfg,
-                obj_i64: &obj_i64,
-                obj_coeffs: &obj_coeffs,
-                obj_norm,
-                level_id,
-                has_nonzero_obj,
-                has_general_ints,
-                has_continuous,
-            };
-            let stage_budget = stage::PumpStageBudget {
-                frame_start,
-                frame_total_budget,
-                mixed_split,
-                pivots_cap,
-                rounds_limit,
-                prop_round_cap,
-                mid_repair_budget_sub,
-                nnz: nnz_u64,
-            };
-            let mut stage_mut = stage::PumpStageMut {
-                trial_trail: &mut trial_trail,
-                prop: &mut prop,
-                lp_engine: &mut lp_engine,
-                cur_lp: &mut cur_lp,
-                comp_state: &mut comp_state,
-                best_cand: &mut best_cand,
-                skeletons: &mut skeletons,
-                mid_repair_spent_sub: &mut mid_repair_spent_sub,
-            };
-            match stage::run_pump_stage(
-                &stage_ctx,
-                &stage_budget,
-                &mut stage_mut,
-                restart,
-                binary_only,
-                clock,
-            )? {
-                stage::StageEnd::Candidate(cand) => {
-                    let interrupted =
-                        clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
-                    return Ok(verify::completion_stage::RuleOutcome::Candidate(cand)
-                        .budgeted(interrupted, cancel));
-                }
-                stage::StageEnd::TruncatedProjection => {
-                    truncated = true;
-                    break 'restarts;
-                }
-                stage::StageEnd::Finished => {}
-            }
-        }
-    }
-
+        stage::StageEnd::TruncatedProjection => true,
+        stage::StageEnd::Finished => false,
+    };
     // Later rounds stop on these too, so a spent search share shows here whatever ended the loop.
-    let mut interrupted = init_interrupted
+    let interrupted = setup_interrupted
         || truncated
-        || search_remaining(mixed_split, frame_start, clock) == Some(0)
-        || cfg
-            .frame_budget_sub_ticks
-            .is_some_and(|total| total <= clock.spent_sub_ticks().saturating_sub(frame_start));
+        || frame.search_left(clock) == Some(0)
+        || frame.total_left(clock) == Some(0);
 
-    if best_cand.is_none()
-        && skeletons.is_empty()
-        && !clock.is_frame_expired()
-        && !clock::CancelToken::any_cancelled(cancel)
-        && let Some((_, near_vals)) = comp_state.best_near
+    if run.findings.is_empty()
+        && !stopped(clock)
+        && let Some((_, near_vals)) = run.comp_state.best_near
     {
         let repair_cap_sub =
-            clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(64).max(32_768))
-                .min(frame_total_budget.max(1));
-        if repair_cap_sub > 0 {
-            let mut rframe = clock.push_frame_sub_ticks(repair_cap_sub);
-            let repair_out = walk_sat::run_walk_sat_from_seed_in_suite(
-                km,
-                Some(st),
-                near_vals,
-                lp_policy,
-                walk_sat::WalkSatSuiteOpts {
-                    cfg: walk_sat::WalkSatConfig::default()
-                        .with_frame_budget(Some(repair_cap_sub))
-                        .with_lp_cost_hint(cfg.lp_cost_hint_sub_ticks),
-                    local_boxes: opts.local_boxes,
-                    defer_completion: opts.defer_completion,
-                    active_slot: opts.active_slot,
-                    pre_lp_seed: None,
-                },
-                cancel,
-                rframe.clock_mut(),
-            )?;
-            let _ = rframe.finish();
-            match repair_out {
-                verify::completion_stage::RuleOutcome::Candidate(cand) => {
-                    let interrupted =
-                        clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
-                    return Ok(verify::completion_stage::RuleOutcome::Candidate(cand)
-                        .budgeted(interrupted, cancel));
-                }
-                verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
-                    for skel in list {
-                        verify::completion_stage::skeleton::push_unique_skeleton(
-                            &mut skeletons,
-                            skel,
-                            clock,
-                        );
-                    }
-                }
-                verify::completion_stage::RuleOutcome::None => {}
+            clock::DetClock::work_units_to_sub_ticks(budget.nnz.saturating_mul(64).max(32_768))
+                .min(budget.frame_total_budget.max(1));
+        match ctx.walk_from(near_vals, repair_cap_sub, clock)? {
+            RuleOutcome::Candidate(cand) => {
+                return Ok(RuleOutcome::Candidate(cand).budgeted(stopped(clock), cancel));
+            }
+            found => {
+                run.findings.record(found, clock);
             }
         }
     }
 
-    interrupted |= clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
-
-    Ok(
-        verify::completion_stage::RuleOutcome::from_found(best_cand, skeletons)
-            .budgeted(interrupted, cancel),
-    )
+    Ok(run
+        .findings
+        .into_outcome()
+        .budgeted(interrupted || stopped(clock), cancel))
 }
 
 #[cfg(test)]

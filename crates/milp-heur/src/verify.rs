@@ -5,7 +5,7 @@
 //! integrality, linear rows, indicators, and cardinalities in arbitrary-precision
 //! exact arithmetic before entering the incumbent pool.
 
-use milp_core::{clock, invariant, problem};
+use milp_core::{clock, domain, invariant, problem};
 use milp_exact::number;
 use milp_model::kernel::{model, trail};
 use milp_model::lp_bridge::{basis, completion};
@@ -356,6 +356,42 @@ pub fn rational_to_f64(value: &number::Rational) -> Option<f64> {
     f.is_finite().then_some(f)
 }
 
+/// The value as an `i64` when it is integral and fits.
+#[must_use]
+pub(crate) fn rational_to_i64(value: &number::Rational) -> Option<i64> {
+    value.as_i128().and_then(|v| i64::try_from(v).ok())
+}
+
+/// The neighbor of `cand_val` toward `lp_v`, or the one on its other side when the box ends there.
+#[must_use]
+pub(crate) fn alternative_value(cand_val: i64, lp_v: f64, lo: i64, hi: i64) -> i64 {
+    let toward = if lp_v >= cand_val as f64 {
+        cand_val.saturating_add(1)
+    } else {
+        cand_val.saturating_sub(1)
+    }
+    .clamp(lo, hi);
+    if toward != cand_val {
+        return toward;
+    }
+
+    if cand_val > lo {
+        cand_val.saturating_sub(1)
+    } else {
+        cand_val.saturating_add(1)
+    }
+    .clamp(lo, hi)
+}
+
+/// Value at which `lit` fixes a binary column, or `None` when it leaves the column free.
+#[must_use]
+pub(crate) const fn binary_literal_value(lit: trail::Literal) -> Option<i64> {
+    match (lit.side, lit.value) {
+        (domain::Side::Lower, 1) => Some(1),
+        (domain::Side::Upper, 0) => Some(0),
+        _ => None,
+    }
+}
 #[cfg(test)]
 mod tests {
 

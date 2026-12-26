@@ -4,7 +4,7 @@ use num_traits::Zero as _;
 
 use milp_core::{clock, problem, util};
 use milp_model::kernel::model;
-use milp_model::lp_bridge::{completion, session};
+use milp_model::lp_bridge::{basis, completion, session};
 use milp_model::policy;
 
 use super::working;
@@ -194,6 +194,88 @@ pub(crate) fn completion_overhead_sub_ticks(
 /// With a live LP the integers are fixed on its trail and re-solved warm
 /// ([`milp_model::lp_bridge::completion_working::complete_on_working_lp`]); the cold reduced completion runs without one or
 /// when the warm vertex cannot be certified.
+/// One skeleton completion under way: the integers it fixes and the limits it runs under.
+struct CompletionAttempt<'a> {
+    km: &'a model::Model,
+    active_slot: usize,
+    fixed: Vec<(problem::column::Id, i64)>,
+    lp_policy: &'a policy::LpBridgePolicy,
+    work_cap: clock::QuantizedCap,
+    cancel: Option<&'a clock::CancelToken>,
+}
+
+/// Status of one completion LP and the basis a later attempt resumes from.
+type CompletionSolve = (
+    completion::CompletionStatus,
+    Option<verify::CompletionBasis>,
+);
+
+impl CompletionAttempt<'_> {
+    /// Re-solves the caller's working LP with the integers fixed on its trail. `None` leaves the
+    /// skeleton to the reduced LP: the warm vertex was not certified, but work remains.
+    fn solve_warm(
+        &self,
+        lp: &mut session::LpSession,
+        warm: Option<&basis::BasisState>,
+        attempt: &mut clock::ClockFrame<'_>,
+    ) -> Result<Option<CompletionSolve>, heur::HeurError> {
+        let done = working::run_on_working_lp(
+            lp,
+            working::WorkingSolveInput {
+                km: self.km,
+                active_slot: self.active_slot,
+                fixed: &self.fixed,
+                budget: policy::DetBudget::from_sub_ticks(
+                    attempt
+                        .budget_remaining_sub_ticks()
+                        .unwrap_or(self.work_cap.sub_ticks()),
+                ),
+                warm,
+                cancel: self.cancel,
+            },
+            attempt.clock_mut(),
+        )?;
+        let resume_basis = done.resume_basis.map(verify::CompletionBasis::Working);
+        if matches!(done.status, completion::CompletionStatus::Undecided)
+            && resume_basis.is_none()
+            && !attempt.is_expired()
+            && !clock::CancelToken::any_cancelled(self.cancel)
+        {
+            return Ok(None);
+        }
+
+        Ok(Some((done.status, resume_basis)))
+    }
+
+    /// Solves the reduced LP over the continuous columns.
+    fn solve_cold(
+        &self,
+        warm: Option<&completion::ColdCompletionBasis>,
+        attempt: &mut clock::ClockFrame<'_>,
+    ) -> Result<CompletionSolve, heur::HeurError> {
+        let (_, pivot_cap) = super::completion_budgets(self.km, self.lp_policy, None);
+        let work_cap = attempt
+            .budget_remaining_sub_ticks()
+            .map_or(self.work_cap, clock::QuantizedCap::from_sub_ticks);
+        let req = completion::CompletionRequest::new(self.km, &self.fixed, self.lp_policy)
+            .with_objective(self.active_slot);
+        let done = completion::try_solve_exact_completion_resumable(
+            &req,
+            completion::CompletionBudget {
+                work_cap,
+                pivot_cap,
+            },
+            warm,
+            self.cancel,
+            attempt.clock_mut(),
+        )?;
+
+        Ok((
+            done.status,
+            done.resume_basis.map(verify::CompletionBasis::Cold),
+        ))
+    }
+}
 pub(crate) fn complete_pending_skeleton(
     km: &model::Model,
     skeleton: &super::PendingSkeleton,
@@ -221,9 +303,7 @@ pub(crate) fn complete_pending_skeleton(
     }
 
     // The attempt frame holds the fixing scan too, so the grant bounds the whole attempt.
-    let eff_work = ctx.work_cap;
-    let cancel = ctx.cancel;
-    let mut attempt = clock.push_frame(eff_work);
+    let mut attempt = clock.push_frame(ctx.work_cap);
     let mut fixed = Vec::new();
     for (slot_idx, spec) in km.columns().iter().enumerate() {
         if spec.integrality == problem::column::Integrality::Integer
@@ -238,7 +318,14 @@ pub(crate) fn complete_pending_skeleton(
         clock::CounterFamily::Scan,
         util::sat_u64(km.num_cols().saturating_add(fixed.len()).max(1)),
     );
-    let mut resume_basis = None;
+    let run = CompletionAttempt {
+        km,
+        active_slot: skeleton.active_slot,
+        fixed,
+        lp_policy: ctx.lp_policy,
+        work_cap: ctx.work_cap,
+        cancel: ctx.cancel,
+    };
     let (working_warm, cold_warm) = match ctx.warm {
         Some(verify::CompletionBasis::Working(state)) => (Some(state), None),
         Some(verify::CompletionBasis::Cold(state)) => (None, Some(state)),
@@ -246,60 +333,13 @@ pub(crate) fn complete_pending_skeleton(
     };
     // A reduced-LP basis resumes on the reduced LP only; a working basis needs the live LP.
     let live_lp = ctx.live_lp.filter(|_| cold_warm.is_none());
-    let warm_status = match live_lp {
-        Some(lp) => {
-            let done = working::run_on_working_lp(
-                lp,
-                working::WorkingSolveInput {
-                    km,
-                    active_slot: skeleton.active_slot,
-                    fixed: &fixed,
-                    budget: policy::DetBudget::from_sub_ticks(
-                        attempt
-                            .budget_remaining_sub_ticks()
-                            .unwrap_or(eff_work.sub_ticks()),
-                    ),
-                    warm: working_warm,
-                    cancel,
-                },
-                attempt.clock_mut(),
-            )?;
-            resume_basis = done.resume_basis.map(verify::CompletionBasis::Working);
-            match done.status {
-                completion::CompletionStatus::Undecided
-                    if resume_basis.is_none()
-                        && !attempt.is_expired()
-                        && !clock::CancelToken::any_cancelled(ctx.cancel) =>
-                {
-                    None
-                }
-                status => Some(status),
-            }
-        }
+    let warm_solve = match live_lp {
+        Some(lp) => run.solve_warm(lp, working_warm, &mut attempt)?,
         None => None,
     };
-    let status = match warm_status {
-        Some(status) => status,
-        None => {
-            let (_, default_pivots) = super::completion_budgets(km, ctx.lp_policy, None);
-            let rem_work = attempt
-                .budget_remaining_sub_ticks()
-                .map_or(eff_work, clock::QuantizedCap::from_sub_ticks);
-            let req = completion::CompletionRequest::new(km, &fixed, ctx.lp_policy)
-                .with_objective(skeleton.active_slot);
-            let done = completion::try_solve_exact_completion_resumable(
-                &req,
-                completion::CompletionBudget {
-                    work_cap: rem_work,
-                    pivot_cap: default_pivots,
-                },
-                cold_warm,
-                cancel,
-                attempt.clock_mut(),
-            )?;
-            resume_basis = done.resume_basis.map(verify::CompletionBasis::Cold);
-            done.status
-        }
+    let (status, resume_basis) = match warm_solve {
+        Some(solve) => solve,
+        None => run.solve_cold(cold_warm, &mut attempt)?,
     };
     let expired = resume_basis.is_some() || attempt.is_expired();
     let _ = attempt.finish();

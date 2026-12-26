@@ -14,7 +14,10 @@ use milp_model::kernel::{model, structure, trail};
 use milp_model::policy;
 
 use crate as heur;
-use crate::{adapter_budget, interval_sweep, row_eval, verify};
+use crate::verify::completion_stage::{
+    CompletionTarget, Findings, RuleOutcome, prepare_completion_context, setup, skeleton,
+};
+use crate::{adapter_budget, interval_sweep, verify};
 
 /// Number of deterministic rounding polarity strategies explored when budget holds.
 pub const ROUNDING_MODES: usize = 3;
@@ -29,134 +32,66 @@ pub(crate) struct RoundingSuiteOpts<'a> {
     pub(crate) active_slot: usize,
 }
 
-pub(crate) fn run_rounding_in_suite(
-    km: &model::Model,
-    st_opt: Option<&structure::Structure>,
-    relaxation: Option<&space::Relaxed>,
-    lp_policy: &policy::LpBridgePolicy,
-    opts: RoundingSuiteOpts<'_>,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
-    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
-    let frame_start = clock.spent_sub_ticks();
-    let stage = opts.stage;
-    let source = if stage == heur::ExecutionStage::PreLp {
-        heur::CandidateSource::PreLpTrivial
-    } else {
-        heur::CandidateSource::Rounding
-    };
-    let rule = Some(heur::RuleFamily::Rounding);
-    let target = verify::completion_stage::CompletionTarget::new(
-        source,
-        rule,
-        opts.defer_completion,
-        opts.active_slot,
-    );
-    let owned_st;
-    let st = match st_opt {
-        Some(existing) => existing,
-        None => {
-            owned_st = structure::Structure::extract_from_model(km, clock);
-            if clock.is_frame_expired() {
-                return Ok(verify::completion_stage::RuleOutcome::None);
-            }
-            &owned_st
-        }
-    };
-
-    let ncols = km.num_cols();
-    if ncols == 0 {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
-
-    let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
-    let relaxed = verify::relaxation_values(km, relaxation);
-    // Dense objective vector plus one relaxation lookup per column.
-    clock.record(
-        clock::CounterFamily::Scan,
-        verify::objective_coeffs_ops(km, opts.active_slot).saturating_add(util::sat_u64(ncols)),
-    );
-    let mut best: Option<heur::PrimalCandidate> = None;
-    let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-
-    // Fast path: check already-integral LP relaxation directly before model propagation.
-    if relaxation.is_some() {
-        match mode_loop::try_direct_integral_lp(
+impl<'a> RoundingSuiteOpts<'a> {
+    const fn base_request(
+        &self,
+        km: &'a model::Model,
+        st: &'a structure::Structure,
+        init_prop_cap: u64,
+    ) -> setup::BaseRequest<'a> {
+        setup::BaseRequest {
             km,
-            &relaxed,
-            opts.local_boxes,
-            lp_policy,
-            target,
-            cancel,
-            clock,
-        )? {
-            verify::completion_stage::RuleOutcome::Candidate(cand) => {
-                best = Some(cand);
-            }
-            verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
-                for skel in list {
-                    verify::completion_stage::skeleton::push_unique_skeleton(
-                        &mut skeletons,
-                        skel,
-                        clock,
-                    );
-                }
-            }
-            verify::completion_stage::RuleOutcome::None => {}
+            st,
+            shared_model: self.shared_model,
+            root_prop: self.root_prop,
+            local_boxes: self.local_boxes,
+            active_slot: self.active_slot,
+            built_trail: None,
+            first_run: setup::FirstRun::CappedKeepPropagator(init_prop_cap),
         }
     }
 
-    let level_id = km
-        .levels()
-        .get(opts.active_slot)
-        .map_or(problem::objective::LevelId::new(0), |l| l.id);
+    fn target(&self) -> CompletionTarget {
+        let source = if self.stage == heur::ExecutionStage::PreLp {
+            heur::CandidateSource::PreLpTrivial
+        } else {
+            heur::CandidateSource::Rounding
+        };
 
-    let mixed_split = (!opts.defer_completion)
-        .then(|| {
-            adapter_budget::split_mixed_integer_frame_budget(
+        CompletionTarget::new(
+            source,
+            Some(heur::RuleFamily::Rounding),
+            self.defer_completion,
+            self.active_slot,
+        )
+    }
+
+    fn frame_budget(
+        &self,
+        km: &model::Model,
+        lp_policy: &policy::LpBridgePolicy,
+        clock: &clock::DetClock,
+    ) -> adapter_budget::FrameBudget {
+        adapter_budget::FrameBudget {
+            start_sub_ticks: clock.spent_sub_ticks(),
+            total_sub_ticks: self.frame_budget_sub_ticks,
+            split: adapter_budget::split_inline_frame_budget(
                 km,
                 lp_policy,
-                opts.frame_budget_sub_ticks,
-            )
-        })
-        .flatten();
-    let search_budget = mixed_split
-        .map(|(search_cap, _)| search_cap)
-        .or(opts.frame_budget_sub_ticks);
-    let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
+                self.frame_budget_sub_ticks,
+                self.defer_completion,
+            ),
+        }
+    }
+}
 
-    let policy_init_cap = (lp_policy.node_work_cap.sub_ticks() / 8).max(1);
-    let frame_init_cap = search_budget.map_or(policy_init_cap, |b| (b / 4).max(1));
-    let init_prop_cap = clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(4))
-        .max(clock::DetClock::work_units_to_sub_ticks(128))
-        .min(policy_init_cap)
-        .min(frame_init_cap)
-        .max(1);
-    let verify::completion_stage::setup::BaseState::Ready(base) =
-        verify::completion_stage::setup::base_propagation(
-            verify::completion_stage::setup::BaseRequest {
-                km,
-                st,
-                shared_model: opts.shared_model,
-                root_prop: opts.root_prop,
-                local_boxes: opts.local_boxes,
-                active_slot: opts.active_slot,
-                built_trail: None,
-                first_run: verify::completion_stage::setup::FirstRun::CappedKeepPropagator(
-                    init_prop_cap,
-                ),
-            },
-            clock,
-        )?
-    else {
-        return Ok(finish_rounding_outcome(best, skeletons));
-    };
-    let (mut prop, root_trail, initial_prop_ok) = (base.prop, base.trail, base.settled);
-
-    // Order integer columns least-fractional first with stronger lock-imbalance tie-break.
+/// Orders integer columns least-fractional first with stronger lock-imbalance tie-break.
+fn fractional_order(
+    km: &model::Model,
+    st: &structure::Structure,
+    relaxed: &[f64],
+    clock: &mut clock::DetClock,
+) -> Vec<(u64, usize)> {
     let mut order: Vec<(u64, usize)> = km
         .columns()
         .iter()
@@ -182,168 +117,227 @@ pub(crate) fn run_rounding_in_suite(
     let order_len = util::sat_u64(order.len());
     clock.record(
         clock::CounterFamily::Scan,
-        util::sat_u64(ncols).saturating_add(
+        util::sat_u64(km.num_cols()).saturating_add(
             order_len.saturating_mul(u64::from(usize::BITS - order.len().leading_zeros())),
         ),
     );
 
-    let policy_prop_cap = (lp_policy.node_work_cap.sub_ticks() / 3).max(1);
-    let total_prop_budget_sub_ticks = mode_loop::rounding_prop_budget_sub_ticks(
-        ncols,
-        km.total_nnz(),
-        search_budget,
-        lp_policy.node_work_cap.sub_ticks(),
-    )
-    .min(policy_prop_cap);
-    let mut total_prop_spent_sub_ticks = 0_u64;
-    let root_prop_mark = prop.mark();
-    let mut vals = vec![0_i64; ncols];
+    order
+}
+
+/// Work caps of one rounding run, scaled to the model and the search share of its frame.
+struct RoundingCaps {
+    /// First propagation of the root boxes.
+    init_prop: u64,
+    /// Propagation of all modes together.
+    mode_prop: u64,
+    /// Interval sweep of one mode, so that it cannot exhaust the rounding budget and block LP
+    /// completion or subsequent rounding strategies.
+    sweep: u64,
+}
+
+impl RoundingCaps {
+    fn new(
+        km: &model::Model,
+        lp_policy: &policy::LpBridgePolicy,
+        search_budget: Option<u64>,
+    ) -> Self {
+        let work_cap = |work_units: u64, min_work_units: u64, policy_div: u64, frame_div: u64| {
+            let policy_cap = (lp_policy.node_work_cap.sub_ticks() / policy_div).max(1);
+            let frame_cap = search_budget.map_or(policy_cap, |b| (b / frame_div).max(1));
+            clock::DetClock::work_units_to_sub_ticks(work_units)
+                .max(clock::DetClock::work_units_to_sub_ticks(min_work_units))
+                .min(policy_cap)
+                .min(frame_cap)
+                .max(1)
+        };
+        let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
+        let policy_prop_cap = (lp_policy.node_work_cap.sub_ticks() / 3).max(1);
+        Self {
+            init_prop: work_cap(nnz.saturating_mul(4), 128, 8, 4),
+            mode_prop: mode_loop::rounding_prop_budget_sub_ticks(
+                km.num_cols(),
+                km.total_nnz(),
+                search_budget,
+                lp_policy.node_work_cap.sub_ticks(),
+            )
+            .min(policy_prop_cap),
+            sweep: work_cap(nnz.saturating_mul(2), 512, 6, 3),
+        }
+    }
+}
+
+/// Repairs `vals` inside `boxes` by a coordinate interval sweep of at most `cap_sub_ticks`.
+/// Returns `true` when every row holds, with continuous columns widened to their boxes.
+fn sweep_rounded_point(
+    ctx: &mode_loop::RoundingModeCtx<'_>,
+    boxes: &[trail::ColBox],
+    vals: &mut [i64],
+    cap_sub_ticks: u64,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let mut frame = clock.push_frame_sub_ticks(cap_sub_ticks);
+    interval_sweep::sweep_widened(ctx.km, boxes, vals, ctx.obj_coeffs, 2, &mut frame)
+        .is_some_and(|inc| inc.is_all_satisfied())
+}
+
+pub(crate) fn run_rounding_in_suite(
+    km: &model::Model,
+    st_opt: Option<&structure::Structure>,
+    relaxation: Option<&space::Relaxed>,
+    lp_policy: &policy::LpBridgePolicy,
+    opts: RoundingSuiteOpts<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<RuleOutcome, heur::HeurError> {
+    let budget = opts.frame_budget(km, lp_policy, clock);
+    let target = opts.target();
+    let Some(Some(ready)) =
+        prepare_completion_context(km, st_opt, target, cancel, clock).into_partial()
+    else {
+        return Ok(RuleOutcome::None);
+    };
+    let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
+    let relaxed = verify::relaxation_values(km, relaxation);
+    // Dense objective vector plus one relaxation lookup per column.
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::objective_coeffs_ops(km, opts.active_slot)
+            .saturating_add(util::sat_u64(ready.ncols)),
+    );
+    let mut found = Findings::default();
+
+    // Fast path: check already-integral LP relaxation directly before model propagation.
+    if relaxation.is_some() {
+        let outcome = mode_loop::try_direct_integral_lp(
+            km,
+            &relaxed,
+            opts.local_boxes,
+            lp_policy,
+            target,
+            cancel,
+            clock,
+        )?;
+        found.record(outcome, clock);
+    }
+
+    let search_budget = budget
+        .split
+        .map(|(search_cap, _)| search_cap)
+        .or(opts.frame_budget_sub_ticks);
+    let caps = RoundingCaps::new(km, lp_policy, search_budget);
+    let setup::BaseState::Ready(mut base) =
+        setup::base_propagation(opts.base_request(km, &ready.st, caps.init_prop), clock)?
+    else {
+        return Ok(found.into_outcome());
+    };
+    let order = fractional_order(km, &ready.st, &relaxed, clock);
+    let mut run = mode_loop::RoundingModeCtx {
+        km,
+        st: &ready.st,
+        level_id: ready.level_id,
+        relaxed: &relaxed,
+        obj_coeffs: &obj_coeffs,
+        order: &order,
+        mode: 0,
+        prop_budget_sub_ticks: caps.mode_prop,
+        initial_prop_ok: base.settled,
+    };
+    let root_prop_mark = base.prop.mark();
+    let mut vals = vec![0_i64; ready.ncols];
 
     for mode in 0..ROUNDING_MODES {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
-        let search_rem = mixed_split.map(|(search_cap, _)| {
-            search_cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start))
-        });
+        let search_rem = budget.search_left(clock);
         if search_rem == Some(0) {
             break;
         }
-        let mut cur_trail = root_trail.clone();
-        prop.rollback_to(root_prop_mark);
-        prop.record_pending_work(clock);
-
-        if mode > 0 {
-            vals.fill(0);
-        }
+        run.mode = mode;
+        run.initial_prop_ok = base.settled && run.prop_budget_sub_ticks > 0;
+        base.prop.rollback_to(root_prop_mark);
+        base.prop.record_pending_work(clock);
+        vals.fill(0);
         // Trail copy plus the dense value vector fill.
         clock.record(
             clock::CounterFamily::Scan,
-            verify::completion_stage::setup::trail_clone_ops(&root_trail)
-                .saturating_add(util::sat_u64(ncols)),
+            setup::trail_clone_ops(&base.trail).saturating_add(util::sat_u64(ready.ncols)),
         );
-        let rem_prop_budget =
-            total_prop_budget_sub_ticks.saturating_sub(total_prop_spent_sub_ticks);
-        let mode_ctx = mode_loop::RoundingModeCtx {
-            km,
-            st,
-            level_id,
-            relaxed: &relaxed,
-            obj_coeffs: &obj_coeffs,
-            order: &order,
-            mode,
-            prop_budget_sub_ticks: rem_prop_budget,
-            initial_prop_ok: initial_prop_ok && rem_prop_budget > 0,
-        };
-        let mut mode_frame = clock.push_frame_sub_ticks(search_rem.unwrap_or(u64::MAX / 4));
-        let mode_clk = mode_frame.clock_mut();
-        let before_mode_sub = mode_clk.view().spent_sub_ticks();
-        let mode_ok = mode_loop::round_mode_columns(
-            &mode_ctx,
-            &mut cur_trail,
-            &mut prop,
+
+        let mut frame = clock.push_frame_sub_ticks(search_rem.unwrap_or(u64::MAX / 4));
+        let rounded = round_and_sweep(
+            &mut run,
+            &mut base,
             &mut vals,
+            caps.sweep,
             cancel,
-            mode_clk,
+            frame.clock_mut(),
         )?;
-        total_prop_spent_sub_ticks = total_prop_spent_sub_ticks.saturating_add(
-            mode_clk
-                .view()
-                .spent_sub_ticks()
-                .saturating_sub(before_mode_sub),
-        );
-        if !mode_ok {
-            let mode_expired = mode_frame.is_expired();
-            let _ = mode_frame.finish();
-            if mode_expired {
-                break;
-            }
-            continue;
-        }
+        let mode_expired = frame.is_expired();
+        drop(frame);
 
-        // Apply coordinate interval sweep repair within a bounded sub-frame so one mode cannot
-        // exhaust the rounding budget and block LP completion or subsequent rounding strategies.
-        let policy_sweep_cap = (lp_policy.node_work_cap.sub_ticks() / 6).max(1);
-        let frame_sweep_cap = search_budget.map_or(policy_sweep_cap, |b| (b / 3).max(1));
-        let sweep_cap_sub = clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(2))
-            .max(clock::DetClock::work_units_to_sub_ticks(512))
-            .min(policy_sweep_cap)
-            .min(frame_sweep_cap)
-            .max(1);
-        let mut sweep_frame = mode_clk.push_frame_sub_ticks(sweep_cap_sub);
-        let all_satisfied = if let Some(mut inc) =
-            row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut sweep_frame)
+        if let Some(all_satisfied) = rounded
+            && can_emit(
+                km,
+                &vals,
+                all_satisfied,
+                opts.defer_completion,
+                cancel,
+                clock,
+            )
         {
-            if !inc.is_all_satisfied() {
-                let _ = interval_sweep::sweep_in_place(
-                    km,
-                    cur_trail.boxes(),
-                    &mut vals,
-                    &mut inc,
-                    &obj_coeffs,
-                    2,
-                    &mut sweep_frame,
-                );
-            }
-            inc.is_all_satisfied()
-        } else {
-            false
-        };
-        let _ = sweep_frame.finish();
-        let mode_search_expired = mode_frame.is_expired();
-        let _ = mode_frame.finish();
-
-        let can_emit = !clock.is_frame_expired()
-            || opts.defer_completion
-            || !verify::has_continuous_columns(km);
-        if can_emit
-            && !clock::CancelToken::any_cancelled(cancel)
-            && (all_satisfied
-                || (verify::has_continuous_columns(km)
-                    && verify::pure_integer_rows_satisfied(km, &vals, clock)))
-        {
-            match verify::completion_stage::skeleton::complete_or_defer_i64(
-                km, &vals, lp_policy, target, cancel, clock,
-            )? {
-                verify::completion_stage::RuleOutcome::Candidate(cand) => {
-                    let better = best
-                        .as_ref()
-                        .is_none_or(|prev| cand.objective < prev.objective);
-                    if better {
-                        best = Some(cand);
-                    }
-                }
-                verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
-                    for skel in list {
-                        verify::completion_stage::skeleton::push_unique_skeleton(
-                            &mut skeletons,
-                            skel,
-                            clock,
-                        );
-                    }
-                }
-                verify::completion_stage::RuleOutcome::None => {}
-            }
+            let outcome =
+                skeleton::complete_or_defer_i64(km, &vals, lp_policy, target, cancel, clock)?;
+            found.record(outcome, clock);
         }
-        if mode_search_expired || clock.is_frame_expired() {
+        if mode_expired || clock.is_frame_expired() {
             break;
         }
     }
 
-    Ok(finish_rounding_outcome(best, skeletons))
+    Ok(found.into_outcome())
 }
 
-fn finish_rounding_outcome(
-    best: Option<heur::PrimalCandidate>,
-    skeletons: Vec<verify::PendingSkeleton>,
-) -> verify::completion_stage::RuleOutcome {
-    if let Some(cand) = best {
-        verify::completion_stage::RuleOutcome::Candidate(cand)
-    } else if !skeletons.is_empty() {
-        verify::completion_stage::RuleOutcome::PendingSkeletons(skeletons)
-    } else {
-        verify::completion_stage::RuleOutcome::None
+/// Rounds every column in the current mode and repairs the point. Returns whether all its rows
+/// hold, or `None` when rounding did not finish.
+fn round_and_sweep(
+    run: &mut mode_loop::RoundingModeCtx<'_>,
+    base: &mut setup::Base,
+    vals: &mut [i64],
+    sweep_cap: u64,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<bool>, heur::HeurError> {
+    let mut trail = base.trail.clone();
+    let started = clock.spent_sub_ticks();
+    let rounded =
+        mode_loop::round_mode_columns(run, &mut trail, &mut base.prop, vals, cancel, clock)?;
+    run.prop_budget_sub_ticks = run
+        .prop_budget_sub_ticks
+        .saturating_sub(clock.spent_sub_ticks().saturating_sub(started));
+
+    Ok(rounded.then(|| sweep_rounded_point(run, trail.boxes(), vals, sweep_cap, clock)))
+}
+
+/// Whether a rounded point is worth certifying or completing: its rows hold, or on a mixed model
+/// at least the pure-integer ones do. No inline LP completion starts on a spent frame.
+fn can_emit(
+    km: &model::Model,
+    vals: &[i64],
+    all_satisfied: bool,
+    defer_completion: bool,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let mixed = verify::has_continuous_columns(km);
+    if mixed && !defer_completion && clock.is_frame_expired()
+        || clock::CancelToken::any_cancelled(cancel)
+    {
+        return false;
     }
+
+    all_satisfied || (mixed && verify::pure_integer_rows_satisfied(km, vals, clock))
 }
 
 #[cfg(test)]

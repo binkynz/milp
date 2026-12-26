@@ -3,6 +3,8 @@
 use milp_core::{clock, domain, problem, util};
 use milp_model::kernel::model;
 
+use super::stores;
+
 /// Scan ops for evaluating one row of `len` terms: the integrality/widening pass and the
 /// exact activity pass at the base-row `len / 4` term rate, plus one op for the per-row
 /// range build and violated-list bookkeeping.
@@ -28,8 +30,8 @@ pub fn count_widened_row_violations(
         }
         let terms = km.linear_terms(r);
         clock.record(clock::CounterFamily::Scan, row_eval_ops(terms.len()));
-        let (widened, sum, ovf) = eval_widened_terms(km, row.range, terms, vals);
-        if ovf || super::range_exact_violation_i128(widened.can_range, sum) > 0 {
+        let eval = eval_widened_terms(km, row.range, terms, vals);
+        if eval.overflowed || super::range_exact_violation_i128(eval.can_range, eval.act) > 0 {
             viols = viols.saturating_add(1);
         }
     }
@@ -43,16 +45,8 @@ pub fn count_widened_row_violations(
             clock::CounterFamily::Scan,
             row_eval_ops(terms.len().saturating_add(1)),
         );
-        let (widened, sum, ovf) = eval_widened_terms(km, ind.range, terms, vals);
-        let lit_v = vals.get(ind.literal.slot()).copied().unwrap_or(0);
-        let lit_active = ind.active_on.matches_i64(lit_v);
-        if indicator_violated_at(
-            ind.mode,
-            lit_active,
-            (!ovf).then_some(sum),
-            widened.can_range,
-            widened.must_range,
-        ) {
+        let eval = eval_widened_terms(km, ind.range, terms, vals);
+        if stores::IndicatorRow::new(ind, vals, &eval).is_violated() {
             viols = viols.saturating_add(1);
         }
     }
@@ -61,16 +55,9 @@ pub fn count_widened_row_violations(
         if clock.is_frame_expired() {
             return clock::Budgeted::Incomplete { partial: None };
         }
-        let ccols = km.cardinality_columns(card_slot);
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ccols.len().div_ceil(8).max(1)).unwrap_or(1),
-        );
-        let mut ones = 0_i128;
-        for c in ccols {
-            ones = ones.saturating_add(i128::from(vals.get(c.slot()).copied().unwrap_or(0)));
-        }
-        if super::IncrementalRows::card_violated(card, ones) {
+        let members = km.cardinality_columns(card_slot);
+        clock.record_scan(members.len().div_ceil(8).max(1));
+        if cardinality_excess(card, count_ones(members, vals)) > 0 {
             viols = viols.saturating_add(1);
         }
     }
@@ -87,209 +74,210 @@ pub(super) fn terms_all_integer(cols: &[model::ColumnSpec], terms: &[model::CsrT
     })
 }
 
-pub(super) struct WidenedRangeInfo {
-    pub(super) can_range: (Option<i128>, Option<i128>),
-    pub(super) must_range: Option<(Option<i128>, Option<i128>)>,
+/// Sum of the member values of a cardinality constraint.
+pub(super) fn count_ones(members: &[problem::column::Id], vals: &[i64]) -> i128 {
+    members.iter().fold(0_i128, |ones, c| {
+        ones.saturating_add(i128::from(vals.get(c.slot()).copied().unwrap_or(0)))
+    })
 }
 
-/// Returns whether an indicator constraint is violated for `lit_active` and integer-part
-/// activity `act` (`None` on checked `i128` overflow, which fails closed as violated).
-///
-/// Unknown future [`problem::constraint::IndicatorMode`] variants fail closed as violated.
-pub(super) fn indicator_violated_at(
-    mode: problem::constraint::IndicatorMode,
-    lit_active: bool,
-    act: Option<i128>,
-    can_range: (Option<i128>, Option<i128>),
-    must_range: Option<(Option<i128>, Option<i128>)>,
-) -> bool {
-    let Some(act) = act else {
-        return true;
-    };
-    let can_hold = super::range_exact_violation_i128(can_range, act) == 0;
-    let must_hold = must_range.is_some_and(|mr| super::range_exact_violation_i128(mr, act) == 0);
+/// How far `ones` is from satisfying `card`.
+pub(super) fn cardinality_excess(card: &model::CardinalitySpec, ones: i128) -> i128 {
+    let over = ones.saturating_sub(i128::from(card.rhs));
 
-    match mode {
-        problem::constraint::IndicatorMode::If => lit_active && !can_hold,
-        problem::constraint::IndicatorMode::OnlyIf => !lit_active && must_hold,
-        problem::constraint::IndicatorMode::Iff => {
-            (lit_active && !can_hold) || (!lit_active && must_hold)
-        }
-        // Fail closed for future `#[non_exhaustive]` variants.
-        _ => true,
+    match card.sense {
+        problem::constraint::CardinalitySense::AtMost => over.max(0),
+        problem::constraint::CardinalitySense::AtLeast => over.saturating_neg().max(0),
+        problem::constraint::CardinalitySense::Equal => over.saturating_abs(),
     }
 }
 
-pub(super) fn eval_widened_terms(
+/// Integer part of a row at a point, and the ranges it is held to.
+pub(super) struct RowEval {
+    /// Partial sum when it `overflowed`.
+    pub(super) act: i128,
+    pub(super) overflowed: bool,
+    /// Integer activities that some values of the continuous columns complete to a held row.
+    pub(super) can_range: stores::Bounds,
+    /// Integer activities that all of them do, if any.
+    pub(super) must_range: Option<stores::Bounds>,
+}
+
+/// Evaluates a row at `vals`, widened by its continuous columns if `mode` asks for that.
+pub(super) fn eval_row(
+    km: &model::Model,
+    mode: super::RowFilterMode,
+    range: domain::Range,
+    terms: &[model::CsrTerm],
+    vals: &[i64],
+) -> RowEval {
+    if mode == super::RowFilterMode::WidenedContinuous {
+        return eval_widened_terms(km, range, terms, vals);
+    }
+    let (lo, hi) = range.bounds();
+    let exact = (lo.map(i128::from), hi.map(i128::from));
+    let (act, overflowed) = eval_terms_checked(km, mode, terms, vals);
+
+    RowEval {
+        act,
+        overflowed,
+        can_range: exact,
+        must_range: Some(exact),
+    }
+}
+
+/// Exact range of the continuous part of a row; `None` when a side is unbounded or overflows.
+struct ContinuousSpan {
+    min: Option<i128>,
+    max: Option<i128>,
+}
+
+impl ContinuousSpan {
+    fn add(&mut self, coeff: i64, spec: &model::ColumnSpec) {
+        let at = |bound: domain::Endpoint| {
+            let bound = i128::from(bound.finite()?);
+            i128::from(coeff).checked_mul(bound)
+        };
+        let (lo, hi) = if coeff > 0 {
+            (at(spec.lower), at(spec.upper))
+        } else {
+            (at(spec.upper), at(spec.lower))
+        };
+        let sum = |a: Option<i128>, b: Option<i128>| a?.checked_add(b?);
+        self.min = sum(self.min, lo);
+        self.max = sum(self.max, hi);
+    }
+
+    /// The `can_range` and `must_range` this part leaves for a row in `range`.
+    fn widen(&self, range: domain::Range) -> (stores::Bounds, Option<stores::Bounds>) {
+        let (lo, hi) = range.bounds();
+        let open = Side::At(None);
+        let can_lo = lo
+            .zip(self.max)
+            .map_or(open, |(l, part)| Side::lower(l, part));
+        let can_hi = hi
+            .zip(self.min)
+            .map_or(open, |(h, part)| Side::upper(h, part));
+        let can_range = match (can_lo, can_hi) {
+            (Side::At(lo), Side::At(hi)) => (lo, hi),
+            _ => (Some(i128::MAX), Some(i128::MIN)),
+        };
+
+        let must_lo = lo.map_or(open, |l| {
+            self.min
+                .map_or(Side::Unreachable, |part| Side::lower(l, part))
+        });
+        let must_hi = hi.map_or(open, |h| {
+            self.max
+                .map_or(Side::Unreachable, |part| Side::upper(h, part))
+        });
+        let must_range = match (must_lo, must_hi) {
+            (Side::At(lo), Side::At(hi)) if !lo.zip(hi).is_some_and(|(l, h)| l > h) => {
+                Some((lo, hi))
+            }
+            _ => None,
+        };
+
+        (can_range, must_range)
+    }
+}
+
+/// One side of an activity range after moving a part of the row to the other side.
+#[derive(Clone, Copy)]
+enum Side {
+    /// The bound, or `None` when every `i128` meets it.
+    At(Option<i128>),
+    /// No `i128` meets the bound.
+    Unreachable,
+}
+
+impl Side {
+    /// `bound - part` as a lower bound.
+    fn lower(bound: i64, part: i128) -> Self {
+        Self::shifted(bound, part, part < 0)
+    }
+
+    /// `bound - part` as an upper bound.
+    fn upper(bound: i64, part: i128) -> Self {
+        Self::shifted(bound, part, part > 0)
+    }
+
+    fn shifted(bound: i64, part: i128, overflow_excludes_all: bool) -> Self {
+        match i128::from(bound).checked_sub(part) {
+            None if overflow_excludes_all => Self::Unreachable,
+            shifted => Self::At(shifted),
+        }
+    }
+}
+
+/// `act` after a column with `coeff` moves by `delta`, or `None` on overflow.
+pub(super) fn moved_activity(act: i128, coeff: i64, delta: i128) -> Option<i128> {
+    act.checked_add(i128::from(coeff).checked_mul(delta)?)
+}
+
+fn eval_widened_terms(
     km: &model::Model,
     range: domain::Range,
     terms: &[model::CsrTerm],
     vals: &[i64],
-) -> (WidenedRangeInfo, i128, bool) {
-    let cols = km.columns();
+) -> RowEval {
     let mut act = 0_i128;
-    let mut int_ovf = false;
-    let mut cont_min: Option<i128> = Some(0);
-    let mut cont_max: Option<i128> = Some(0);
-
+    let mut overflowed = false;
+    let mut continuous = ContinuousSpan {
+        min: Some(0),
+        max: Some(0),
+    };
     for term in terms {
-        if term.coeff == 0 {
-            continue;
-        }
         let slot = term.column.slot();
-        let Some(spec) = cols.get(slot) else {
+        let Some(spec) = km.columns().get(slot).filter(|_| term.coeff != 0) else {
             continue;
         };
-        if spec.integrality == problem::column::Integrality::Integer {
-            if int_ovf {
-                continue;
+        if spec.integrality != problem::column::Integrality::Integer {
+            continuous.add(term.coeff, spec);
+        } else if !overflowed {
+            let val = vals.get(slot).copied().unwrap_or(0);
+            match moved_activity(act, term.coeff, i128::from(val)) {
+                Some(next) => act = next,
+                None => overflowed = true,
             }
-            let v = vals.get(slot).copied().unwrap_or(0);
-            if let Some(prod) = i128::from(term.coeff).checked_mul(i128::from(v))
-                && let Some(next) = act.checked_add(prod)
-            {
-                act = next;
-            } else {
-                int_ovf = true;
-            }
-        } else {
-            let c = i128::from(term.coeff);
-            let endpoint_prod = |bound: domain::Endpoint| -> Option<i128> {
-                match bound {
-                    domain::Endpoint::Finite(v) => c.checked_mul(i128::from(v)),
-                    domain::Endpoint::Free => None,
-                }
-            };
-            let (t_lo, t_hi) = if c > 0 {
-                (endpoint_prod(spec.lower), endpoint_prod(spec.upper))
-            } else {
-                (endpoint_prod(spec.upper), endpoint_prod(spec.lower))
-            };
-            cont_min = match (cont_min, t_lo) {
-                (Some(a), Some(b)) => a.checked_add(b),
-                _ => None,
-            };
-            cont_max = match (cont_max, t_hi) {
-                (Some(a), Some(b)) => a.checked_add(b),
-                _ => None,
-            };
         }
     }
+    let (can_range, must_range) = continuous.widen(range);
 
-    let (lo, hi) = range.bounds();
-    let mut can_unsat = false;
-    let eff_lo = match (lo, cont_max) {
-        (Some(l), Some(cm)) => {
-            let l128 = i128::from(l);
-            match l128.checked_sub(cm) {
-                Some(v) => Some(v),
-                None if cm < 0 => {
-                    can_unsat = true;
-                    Some(i128::MAX)
-                }
-                None => None,
-            }
-        }
-        _ => None,
-    };
-    let eff_hi = match (hi, cont_min) {
-        (Some(h), Some(cm)) => {
-            let h128 = i128::from(h);
-            match h128.checked_sub(cm) {
-                Some(v) => Some(v),
-                None if cm > 0 => {
-                    can_unsat = true;
-                    Some(i128::MIN)
-                }
-                None => None,
-            }
-        }
-        _ => None,
-    };
-    let can_range = if can_unsat {
-        (Some(i128::MAX), Some(i128::MIN))
-    } else {
-        (eff_lo, eff_hi)
-    };
-
-    let must_lo = match (lo, cont_min) {
-        (Some(l), Some(cm)) => {
-            let l128 = i128::from(l);
-            match l128.checked_sub(cm) {
-                Some(v) => Some(Some(v)),
-                None if cm < 0 => None,
-                None => Some(None),
-            }
-        }
-        (Some(_), None) => None,
-        (None, _) => Some(None),
-    };
-    let must_hi = match (hi, cont_max) {
-        (Some(h), Some(cm)) => {
-            let h128 = i128::from(h);
-            match h128.checked_sub(cm) {
-                Some(v) => Some(Some(v)),
-                None if cm > 0 => None,
-                None => Some(None),
-            }
-        }
-        (Some(_), None) => None,
-        (None, _) => Some(None),
-    };
-    let must_range = match (must_lo, must_hi) {
-        (Some(ml), Some(mh)) if !ml.zip(mh).is_some_and(|(a, b)| a > b) => Some((ml, mh)),
-        _ => None,
-    };
-
-    (
-        WidenedRangeInfo {
-            can_range,
-            must_range,
-        },
+    RowEval {
         act,
-        int_ovf,
-    )
+        overflowed,
+        can_range,
+        must_range,
+    }
 }
 
-pub(super) fn eval_int_terms_checked(
+/// Exact activity of `terms` at `vals`, without the continuous columns if `mode` widens rows by
+/// them. Returns the partial sum and `true` on overflow.
+pub(super) fn eval_terms_checked(
     km: &model::Model,
+    mode: super::RowFilterMode,
     terms: &[model::CsrTerm],
     vals: &[i64],
 ) -> (i128, bool) {
-    let cols = km.columns();
-    let mut sum = 0_i128;
+    let is_widened = mode == super::RowFilterMode::WidenedContinuous;
+    let mut act = 0_i128;
     for term in terms {
-        if cols
-            .get(term.column.slot())
-            .is_some_and(|s| s.integrality != problem::column::Integrality::Integer)
+        let slot = term.column.slot();
+        if is_widened
+            && km
+                .columns()
+                .get(slot)
+                .is_some_and(|s| s.integrality != problem::column::Integrality::Integer)
         {
             continue;
         }
-        let v = vals.get(term.column.slot()).copied().unwrap_or(0);
-        if let Some(prod) = i128::from(term.coeff).checked_mul(i128::from(v))
-            && let Some(next) = sum.checked_add(prod)
-        {
-            sum = next;
-        } else {
-            return (sum, true);
-        }
+        let val = vals.get(slot).copied().unwrap_or(0);
+        let Some(next) = moved_activity(act, term.coeff, i128::from(val)) else {
+            return (act, true);
+        };
+        act = next;
     }
 
-    (sum, false)
-}
-
-pub(super) fn eval_terms_checked(terms: &[model::CsrTerm], vals: &[i64]) -> (i128, bool) {
-    let mut sum = 0_i128;
-    for term in terms {
-        let v = vals.get(term.column.slot()).copied().unwrap_or(0);
-        if let Some(prod) = i128::from(term.coeff).checked_mul(i128::from(v))
-            && let Some(next) = sum.checked_add(prod)
-        {
-            sum = next;
-        } else {
-            return (sum, true);
-        }
-    }
-
-    (sum, false)
+    (act, false)
 }

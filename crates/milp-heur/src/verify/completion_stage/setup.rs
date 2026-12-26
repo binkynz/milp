@@ -5,7 +5,7 @@ use std::sync::Arc;
 use milp_core::{clock, invariant, problem, util};
 use milp_model::kernel::{model, propagation, structure, trail};
 
-use crate::verify;
+use crate::{adapter_budget, verify};
 
 /// Immutable snapshot of a settled root [`propagation::Propagation`] and [`trail::Trail`] pair
 /// shared across heuristic rules running on the same model and objective slot.
@@ -226,6 +226,63 @@ pub(crate) enum BaseState {
     NoBudget,
 }
 
+impl BaseState {
+    /// The base, `Complete(None)` when the boxes admit no point, or a run cut short.
+    pub(crate) fn into_budgeted(
+        self,
+        cancel: Option<&clock::CancelToken>,
+    ) -> clock::Budgeted<Option<Box<Base>>> {
+        match self {
+            Self::Ready(base) => clock::Budgeted::Complete(Some(base)),
+            Self::Infeasible => clock::Budgeted::Complete(None),
+            Self::NoBudget => adapter_budget::cut_short(cancel, None),
+        }
+    }
+}
+
+/// Runs the first propagation within the cap `first_run` allows; `None` when no work is left.
+fn run_first_propagation(
+    prop: &mut propagation::Propagation,
+    trail: &mut trail::Trail,
+    st: &structure::Structure,
+    level_id: problem::objective::LevelId,
+    first_run: FirstRun,
+    clock: &mut clock::DetClock,
+) -> Option<propagation::PropagateOutcome> {
+    let cap = match first_run {
+        FirstRun::Skip | FirstRun::ToFrameEnd => {
+            return Some(prop.propagate(trail, st, level_id, None, clock));
+        }
+        FirstRun::Capped(cap) | FirstRun::CappedKeepPropagator(cap) => cap,
+        FirstRun::CappedUntil {
+            cap_sub_ticks,
+            end_sub_ticks,
+        } => {
+            let left = end_sub_ticks.saturating_sub(clock.spent_sub_ticks());
+            if left == 0 || clock.is_frame_expired() {
+                return None;
+            }
+            cap_sub_ticks.min(left).max(1)
+        }
+    };
+    let mut frame = clock.push_frame_sub_ticks(cap);
+    let outcome = prop.propagate(trail, st, level_id, None, frame.clock_mut());
+    let _ = frame.finish();
+
+    Some(outcome)
+}
+
+/// Identifier of the objective level in `active_slot`, or level 0 when the slot is empty.
+#[must_use]
+pub(crate) fn objective_level_id(
+    km: &model::Model,
+    active_slot: usize,
+) -> problem::objective::LevelId {
+    km.levels()
+        .get(active_slot)
+        .map_or(problem::objective::LevelId::new(0), |level| level.id)
+}
+
 /// Builds the propagator and trail a rule starts from: a copy of the settled root snapshot when it
 /// applies, otherwise a fresh pair propagated as [`BaseRequest::first_run`] asks. All setup work is
 /// charged to `clock`; a setup that cannot fit the active frame is declined before it is built.
@@ -278,41 +335,20 @@ pub(crate) fn base_propagation(
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
     clock.record(clock::CounterFamily::Scan, prop.setup_ops());
 
-    let cap = match first_run {
-        FirstRun::Skip => {
-            return Ok(BaseState::Ready(Box::new(Base {
-                prop,
-                trail,
-                settled: false,
-                first_run_sub_ticks: 0,
-            })));
-        }
-        FirstRun::ToFrameEnd => None,
-        FirstRun::Capped(cap) | FirstRun::CappedKeepPropagator(cap) => Some(cap),
-        FirstRun::CappedUntil {
-            cap_sub_ticks,
-            end_sub_ticks,
-        } => {
-            let left = end_sub_ticks.saturating_sub(clock.spent_sub_ticks());
-            if left == 0 || clock.is_frame_expired() {
-                return Ok(BaseState::NoBudget);
-            }
-            Some(cap_sub_ticks.min(left).max(1))
-        }
-    };
-    let level_id = km
-        .levels()
-        .get(active_slot)
-        .map_or(problem::objective::LevelId::new(0), |level| level.id);
+    if first_run == FirstRun::Skip {
+        return Ok(BaseState::Ready(Box::new(Base {
+            prop,
+            trail,
+            settled: false,
+            first_run_sub_ticks: 0,
+        })));
+    }
     let started = clock.spent_sub_ticks();
-    let outcome = match cap {
-        Some(cap) => {
-            let mut frame = clock.push_frame_sub_ticks(cap);
-            let outcome = prop.propagate(&mut trail, st, level_id, None, frame.clock_mut());
-            let _ = frame.finish();
-            outcome
-        }
-        None => prop.propagate(&mut trail, st, level_id, None, clock),
+    let level_id = objective_level_id(km, active_slot);
+    let Some(outcome) =
+        run_first_propagation(&mut prop, &mut trail, st, level_id, first_run, clock)
+    else {
+        return Ok(BaseState::NoBudget);
     };
     let first_run_sub_ticks = clock.spent_sub_ticks().saturating_sub(started);
     let settled = match outcome {

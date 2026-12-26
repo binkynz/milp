@@ -327,6 +327,16 @@ pub struct PlannedTreeRule {
     pub score: f64,
 }
 
+impl PlannedTreeRule {
+    /// Whether this rule goes first: by score, then by canonical index.
+    pub(super) fn outranks(&self, other: &Self) -> bool {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.rule.index().cmp(&self.rule.index()))
+            .is_gt()
+    }
+}
+
 /// Credit-funded live-node warm-basis diving grant emitted at an active B&B node.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

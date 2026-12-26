@@ -22,188 +22,24 @@ pub(super) fn assign_and_propagate(
     queue.push((col, val));
     touched_cids.clear();
 
-    let res: Result<clock::Budgeted<bool>, invariant::Error> = 'prop: {
-        let mut ops = 0_usize;
-
-        while let Some((c, v)) = queue.pop() {
-            // Charge the cascade as it grows so a long chain of forced literals observes
-            // the frame deadline instead of paying for the whole chain after the fact.
-            if ops >= super::CASCADE_CHARGE_CHUNK {
-                frame.record(clock::CounterFamily::Polish, util::sat_u64(ops.div_ceil(8)));
-                ops = 0;
-            }
-            if frame.is_expired() {
-                frame.record(
-                    clock::CounterFamily::Polish,
-                    u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
-                );
-                break 'prop Ok(clock::Budgeted::Incomplete { partial: None });
-            }
-            if let Some(prev) = tracker.trail.lit_state.get(c).copied().flatten() {
-                if prev == v {
-                    continue;
-                }
-                frame.record(
-                    clock::CounterFamily::Polish,
-                    u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
-                );
-                break 'prop Ok(clock::Budgeted::Complete(false));
-            }
-            let Some(col_spec) = km.columns().get(c) else {
-                continue;
-            };
-            let side = if v == 1 {
-                domain::Side::Lower
-            } else {
-                domain::Side::Upper
-            };
-            let lit = trail::Literal {
-                column: col_spec.id,
-                side,
-                value: v,
-            };
-            let pushed =
-                verify::push_decision_checked(cur_trail, lit, &"rapid_clique::push_decision");
-            if !matches!(pushed, Ok(true)) {
-                frame.record(
-                    clock::CounterFamily::Polish,
-                    u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
-                );
-                break 'prop pushed.map(clock::Budgeted::Complete);
-            }
-            if let Some(slot) = tracker.trail.lit_state.get_mut(c) {
-                *slot = Some(v);
-                tracker.trail.lit_undo.push(c);
-            }
-            if tracker.hubs.hub_enable_val.get(c).copied().flatten() == Some(v)
-                && let Some(cover_cids) = tracker.hubs.hub_cover_clauses.get(c)
-            {
-                ops = ops.saturating_add(cover_cids.len());
-                for &cid2 in cover_cids {
-                    if let Some(cnt) = tracker.hubs.hub_cover_count.get_mut(cid2) {
-                        *cnt = cnt.saturating_add(1);
-                        tracker.hubs.hub_undo_log.push(cid2);
-                    }
-                }
-            }
-
-            let incidents = tracker.graph.incidence.of(c);
-            ops = ops.saturating_add(incidents.len().max(1));
-            for &(cid, true_val) in incidents {
-                let Some(cl) = tracker.graph.clauses.clauses.get_mut(cid) else {
-                    continue;
-                };
-                tracker.trail.undo_log.push(super::UndoEntry {
-                    clause_idx: cid,
-                    prev_true: cl.true_count,
-                    prev_open: cl.open_count,
-                });
-                cl.open_count = cl.open_count.saturating_sub(1);
-                if v == true_val {
-                    cl.true_count = cl.true_count.saturating_add(1);
-                }
-                if cl.is_conflict() {
-                    frame.record(
-                        clock::CounterFamily::Polish,
-                        u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
-                    );
-                    break 'prop Ok(clock::Budgeted::Complete(false));
-                }
-                if cl.open_count > 0 && cl.true_count == cl.max_true {
-                    ops = ops.saturating_add(cl.len());
-                    for &other_lit in clauses::lits_in(&tracker.graph.clauses.lits, cl) {
-                        if tracker
-                            .trail
-                            .lit_state
-                            .get(other_lit.col)
-                            .copied()
-                            .flatten()
-                            .is_none()
-                        {
-                            queue
-                                .push((other_lit.col, if other_lit.true_val == 1 { 0 } else { 1 }));
-                        }
-                    }
-                } else if cl.open_count > 0
-                    && cl.true_count.saturating_add(cl.open_count) == cl.min_true
-                {
-                    ops = ops.saturating_add(cl.len());
-                    for &other_lit in clauses::lits_in(&tracker.graph.clauses.lits, cl) {
-                        if tracker
-                            .trail
-                            .lit_state
-                            .get(other_lit.col)
-                            .copied()
-                            .flatten()
-                            .is_none()
-                        {
-                            queue.push((other_lit.col, other_lit.true_val));
-                        }
-                    }
-                } else if cl.needs_branch() {
-                    touched_cids.push(cid);
-                }
-            }
-
-            if let Some(ng_list) = tracker.nogoods.col_to_nogoods.get(c) {
-                ops = ops.saturating_add(ng_list.len());
-                for &(nid, true_val) in ng_list {
-                    if let Some(ng) = tracker.nogoods.nogoods.clauses.get_mut(nid) {
-                        ng.open_count = ng.open_count.saturating_sub(1);
-                        if v == true_val {
-                            ng.true_count = ng.true_count.saturating_add(1);
-                        }
-                        if ng.is_conflict() {
-                            frame.record(
-                                clock::CounterFamily::Polish,
-                                u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
-                            );
-                            break 'prop Ok(clock::Budgeted::Complete(false));
-                        }
-                        if ng.true_count == 0 && ng.open_count == 1 {
-                            for &other_lit in clauses::lits_in(&tracker.nogoods.nogoods.lits, ng) {
-                                if tracker
-                                    .trail
-                                    .lit_state
-                                    .get(other_lit.col)
-                                    .copied()
-                                    .flatten()
-                                    .is_none()
-                                {
-                                    queue.push((other_lit.col, other_lit.true_val));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        touched_cids.sort_unstable();
-        touched_cids.dedup();
-        for &cid in &touched_cids {
-            if let Some(cl) = tracker.graph.clauses.get(cid)
-                && cl.needs_branch()
-                && let Some(key) = tracker.graph.order.key(cid, cl)
-            {
-                if cl.min_true > 0
-                    && tracker.hubs.hub_cover_count.get(cid).copied().unwrap_or(0) > 0
-                {
-                    tracker.graph.covered_heap.push(Reverse(key));
-                } else {
-                    tracker.graph.open_queue.push(key);
-                }
-            }
-        }
-
+    let mut ops = 0_usize;
+    let res = run_cascade(
+        tracker,
+        km,
+        cur_trail,
+        &mut queue,
+        &mut touched_cids,
+        &mut ops,
+        frame,
+    );
+    if matches!(res, Ok(clock::Budgeted::Complete(true))) {
+        requeue_touched(tracker, &mut touched_cids);
         tracker.trail.synced_entries = cur_trail.entries().len();
-        frame.record(
-            clock::CounterFamily::Polish,
-            u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
-        );
-
-        Ok(clock::Budgeted::Complete(true))
-    };
+    }
+    frame.record(
+        clock::CounterFamily::Polish,
+        u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
+    );
 
     tracker.trail.prop_queue = queue;
     tracker.trail.touched_cids = touched_cids;
@@ -211,6 +47,187 @@ pub(super) fn assign_and_propagate(
     res
 }
 
+/// Assigns the queued literals and everything they force, listing the clauses left open in
+/// `touched_cids`. Operations not charged yet are left in `ops`.
+fn run_cascade(
+    tracker: &mut super::ClauseTracker,
+    km: &model::Model,
+    cur_trail: &mut trail::Trail,
+    queue: &mut Vec<(usize, i64)>,
+    touched_cids: &mut Vec<usize>,
+    ops: &mut usize,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Result<clock::Budgeted<bool>, invariant::Error> {
+    while let Some((c, v)) = queue.pop() {
+        // Charge the cascade as it grows so a long chain of forced literals observes
+        // the frame deadline instead of paying for the whole chain after the fact.
+        if *ops >= super::CASCADE_CHARGE_CHUNK {
+            frame.record(clock::CounterFamily::Polish, util::sat_u64(ops.div_ceil(8)));
+            *ops = 0;
+        }
+        if frame.is_expired() {
+            return Ok(clock::Budgeted::Incomplete { partial: None });
+        }
+        if let Some(prev) = tracker.trail.lit_state.get(c).copied().flatten() {
+            if prev == v {
+                continue;
+            }
+            return Ok(clock::Budgeted::Complete(false));
+        }
+        let Some(col_spec) = km.columns().get(c) else {
+            continue;
+        };
+        let side = if v == 1 {
+            domain::Side::Lower
+        } else {
+            domain::Side::Upper
+        };
+        let lit = trail::Literal {
+            column: col_spec.id,
+            side,
+            value: v,
+        };
+        if !verify::push_decision_checked(cur_trail, lit, &"rapid_clique::push_decision")? {
+            return Ok(clock::Budgeted::Complete(false));
+        }
+        if let Some(slot) = tracker.trail.lit_state.get_mut(c) {
+            *slot = Some(v);
+            tracker.trail.lit_undo.push(c);
+        }
+        if !update_clauses(tracker, c, v, queue, touched_cids, ops)
+            || !update_nogoods(tracker, c, v, queue, ops)
+        {
+            return Ok(clock::Budgeted::Complete(false));
+        }
+    }
+
+    Ok(clock::Budgeted::Complete(true))
+}
+
+/// Queues every unassigned literal of `lits` at the value that makes it `truth`.
+fn force_open_lits(
+    lits: &[clauses::ClauseLit],
+    truth: bool,
+    lit_state: &[Option<i64>],
+    queue: &mut Vec<(usize, i64)>,
+) {
+    for lit in lits {
+        if lit_state.get(lit.col).copied().flatten().is_none() {
+            let val = if truth {
+                lit.true_val
+            } else {
+                1 - lit.true_val
+            };
+            queue.push((lit.col, val));
+        }
+    }
+}
+
+/// Counts `c = v` in the hubs and clauses it appears in, queueing the literals they now force.
+/// Returns `false` when a clause is violated.
+fn update_clauses(
+    tracker: &mut super::ClauseTracker,
+    c: usize,
+    v: i64,
+    queue: &mut Vec<(usize, i64)>,
+    touched_cids: &mut Vec<usize>,
+    ops: &mut usize,
+) -> bool {
+    if tracker.hubs.hub_enable_val.get(c).copied().flatten() == Some(v)
+        && let Some(cover_cids) = tracker.hubs.hub_cover_clauses.get(c)
+    {
+        *ops = ops.saturating_add(cover_cids.len());
+        for &cid2 in cover_cids {
+            if let Some(cnt) = tracker.hubs.hub_cover_count.get_mut(cid2) {
+                *cnt = cnt.saturating_add(1);
+                tracker.hubs.hub_undo_log.push(cid2);
+            }
+        }
+    }
+
+    let incidents = tracker.graph.incidence.of(c);
+    *ops = ops.saturating_add(incidents.len().max(1));
+    for &(cid, true_val) in incidents {
+        let Some(cl) = tracker.graph.clauses.clauses.get_mut(cid) else {
+            continue;
+        };
+        tracker.trail.undo_log.push(super::UndoEntry {
+            clause_idx: cid,
+            prev_true: cl.true_count,
+            prev_open: cl.open_count,
+        });
+        cl.open_count = cl.open_count.saturating_sub(1);
+        if v == true_val {
+            cl.true_count = cl.true_count.saturating_add(1);
+        }
+        if cl.is_conflict() {
+            return false;
+        }
+        let at_max = cl.true_count == cl.max_true;
+        if cl.open_count > 0
+            && (at_max || cl.true_count.saturating_add(cl.open_count) == cl.min_true)
+        {
+            *ops = ops.saturating_add(cl.len());
+            let lits = clauses::lits_in(&tracker.graph.clauses.lits, cl);
+            force_open_lits(lits, !at_max, &tracker.trail.lit_state, queue);
+        } else if cl.needs_branch() {
+            touched_cids.push(cid);
+        }
+    }
+
+    true
+}
+
+/// Counts `c = v` in the nogoods it appears in, queueing the literals they now force. Returns
+/// `false` when a nogood is violated.
+fn update_nogoods(
+    tracker: &mut super::ClauseTracker,
+    c: usize,
+    v: i64,
+    queue: &mut Vec<(usize, i64)>,
+    ops: &mut usize,
+) -> bool {
+    let Some(ng_list) = tracker.nogoods.col_to_nogoods.get(c) else {
+        return true;
+    };
+    *ops = ops.saturating_add(ng_list.len());
+    for &(nid, true_val) in ng_list {
+        let Some(ng) = tracker.nogoods.nogoods.clauses.get_mut(nid) else {
+            continue;
+        };
+        ng.open_count = ng.open_count.saturating_sub(1);
+        if v == true_val {
+            ng.true_count = ng.true_count.saturating_add(1);
+        }
+        if ng.is_conflict() {
+            return false;
+        }
+        if ng.true_count == 0 && ng.open_count == 1 {
+            let lits = clauses::lits_in(&tracker.nogoods.nogoods.lits, ng);
+            force_open_lits(lits, true, &tracker.trail.lit_state, queue);
+        }
+    }
+
+    true
+}
+
+/// Queues the touched clauses that still need a branch, in index order.
+fn requeue_touched(tracker: &mut super::ClauseTracker, touched_cids: &mut Vec<usize>) {
+    touched_cids.sort_unstable();
+    touched_cids.dedup();
+    for &cid in &*touched_cids {
+        if let Some(cl) = tracker.graph.clauses.get(cid)
+            && cl.needs_branch()
+            && let Some(key) = tracker.graph.order.key(cid, cl)
+        {
+            if cl.min_true > 0 && tracker.hubs.hub_cover_count.get(cid).copied().unwrap_or(0) > 0 {
+                tracker.graph.covered_heap.push(Reverse(key));
+            } else {
+                tracker.graph.open_queue.push(key);
+            }
+        }
+    }
+}
 pub(super) fn assign_col(tracker: &mut super::ClauseTracker, col: usize, val: i64) -> bool {
     if let Some(prev) = tracker.trail.lit_state.get(col).copied().flatten() {
         return prev == val;

@@ -228,18 +228,9 @@ pub(crate) fn run_dive_with_live_lp(
         return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
-    let owned_st;
-    let st = match st_opt {
-        Some(existing) => existing,
-        None => {
-            owned_st = structure::Structure::extract_from_model(km, clock);
-            if clock.is_frame_expired() {
-                return Ok(verify::completion_stage::RuleOutcome::None);
-            }
-            &owned_st
-        }
+    let Some(st) = verify::completion_stage::structure_or_extract(km, st_opt, clock) else {
+        return Ok(verify::completion_stage::RuleOutcome::None);
     };
-
     if km.num_cols() == 0 {
         return Ok(verify::completion_stage::RuleOutcome::None);
     }
@@ -249,7 +240,7 @@ pub(crate) fn run_dive_with_live_lp(
         let live_hold = live.hold();
         let res = session_loop::run_dive_with_session(
             km,
-            st,
+            &st,
             req,
             opts,
             session_loop::DiveLpHandle {
@@ -269,7 +260,7 @@ pub(crate) fn run_dive_with_live_lp(
     };
     session_loop::run_dive_with_session(
         km,
-        st,
+        &st,
         req,
         opts,
         session_loop::DiveLpHandle {

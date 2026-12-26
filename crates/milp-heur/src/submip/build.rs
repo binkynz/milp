@@ -131,6 +131,16 @@ fn side_to_endpoint(side: problem::column::Side) -> domain::Endpoint {
     }
 }
 
+/// Objective the fixed columns contribute to level `slot`; `None` on overflow.
+fn fixed_objective(km: &model::Model, slot: usize, fixed_dense: &[Option<i64>]) -> Option<i128> {
+    km.level_terms(slot).iter().try_fold(0_i128, |sum, term| {
+        match fixed_dense.get(term.column.slot()).copied().flatten() {
+            Some(fixed) => sum.checked_add(i128::from(term.coeff).checked_mul(i128::from(fixed))?),
+            None => Some(sum),
+        }
+    })
+}
+
 pub(super) fn compute_cutoff_bound_i64(
     orig_km: &model::Model,
     fixed_dense: &[Option<i64>],
@@ -149,12 +159,7 @@ pub(super) fn compute_cutoff_bound_i64(
                 .get(t.column.slot())
                 .is_some_and(|c| c.integrality == problem::column::Integrality::Integer)
         });
-    let mut fixed_c: i128 = 0;
-    for term in orig_terms {
-        if let Some(fv) = fixed_dense.get(term.column.slot()).copied().flatten() {
-            fixed_c = fixed_c.checked_add(i128::from(term.coeff).checked_mul(i128::from(fv))?)?;
-        }
-    }
+    let fixed_c = fixed_objective(orig_km, spec.active_slot, fixed_dense)?;
     let total_offset = orig_lvl.offset.checked_add(fixed_c)?;
     let shifted = cutoff_upper.clone() - number::Rational::from(total_offset);
     let ceil_i128 = if let Some(whole) = shifted.as_i128() {
@@ -171,30 +176,33 @@ pub(super) fn compute_cutoff_bound_i64(
     i64::try_from(bound_i128).ok()
 }
 
+fn endpoint_to_side(endpoint: domain::Endpoint) -> problem::column::Side {
+    endpoint
+        .finite()
+        .map_or(problem::column::Side::Free, problem::column::Side::Finite)
+}
+
+/// Builds the sub-MIP that `spec` leaves of `km` with `extra_cols` appended. Returns `None` when the
+/// fixings admit no point, no column is left, or the frame expires.
 pub(super) fn build_sub_model(
     km: &model::Model,
     spec: &super::SubMipSpec,
     extra_cols: &[problem::column::Column],
     frame: &mut clock::ClockFrame<'_>,
 ) -> Result<Option<super::ProjectedSubModel>, heur::HeurError> {
-    let base_cols = km.num_cols();
-    let total_cols = base_cols.saturating_add(extra_cols.len());
-    let mut fixed_dense = vec![None; base_cols];
-    let mut lower_dense: Vec<domain::Endpoint> = km
-        .columns()
-        .iter()
-        .map(|c| c.lower)
-        .chain(extra_cols.iter().map(|c| side_to_endpoint(c.lower())))
-        .collect();
-    let mut upper_dense: Vec<domain::Endpoint> = km
-        .columns()
-        .iter()
-        .map(|c| c.upper)
-        .chain(extra_cols.iter().map(|c| side_to_endpoint(c.upper())))
-        .collect();
+    Ok(project_sub_model(km, spec, extra_cols, frame))
+}
 
+fn project_sub_model(
+    km: &model::Model,
+    spec: &super::SubMipSpec,
+    extra_cols: &[problem::column::Column],
+    frame: &mut clock::ClockFrame<'_>,
+) -> Option<super::ProjectedSubModel> {
     // Dense setup: the fixed table, lower/upper collects, crossing and fixed-value sweep,
     // old-to-new map, plus tightened bounds and fixed integers.
+    let base_cols = km.num_cols();
+    let total_cols = base_cols.saturating_add(extra_cols.len());
     let dense_setup_ops = base_cols
         .saturating_add(total_cols.saturating_mul(4))
         .saturating_add(spec.tightened_bounds.len())
@@ -203,380 +211,382 @@ pub(super) fn build_sub_model(
         clock::CounterFamily::Scan,
         util::sat_u64(dense_setup_ops.max(1)),
     );
-
-    for &(col, side, val) in &spec.tightened_bounds {
-        let slot = col.slot();
-        match side {
-            domain::Side::Lower => {
-                if let Some(lo_ref) = lower_dense.get_mut(slot)
-                    && lo_ref.finite().is_none_or(|cur| val > cur)
-                {
-                    *lo_ref = domain::Endpoint::Finite(val);
-                }
-            }
-            domain::Side::Upper => {
-                if let Some(hi_ref) = upper_dense.get_mut(slot)
-                    && hi_ref.finite().is_none_or(|cur| val < cur)
-                {
-                    *hi_ref = domain::Endpoint::Finite(val);
-                }
-            }
-        }
-    }
-
-    for (c, (lo_ep, hi_ep)) in lower_dense.iter().zip(upper_dense.iter()).enumerate() {
-        if let (Some(lo), Some(hi)) = (lo_ep.finite(), hi_ep.finite()) {
-            if lo > hi {
-                return Ok(None);
-            }
-            if lo == hi
-                && let Some(slot_ref) = fixed_dense.get_mut(c)
-                && slot_ref.is_none()
-            {
-                *slot_ref = Some(lo);
-            }
-        }
-    }
-
-    for &(col, val) in &spec.fixed_integers {
-        let slot = col.slot();
-        let Some(col_spec) = km.columns().get(slot) else {
-            continue;
-        };
-        let eff_lo = lower_dense.get(slot).copied().unwrap_or(col_spec.lower);
-        let eff_hi = upper_dense.get(slot).copied().unwrap_or(col_spec.upper);
-        if !verify::in_endpoint_box_i64(eff_lo, eff_hi, val) {
-            return Ok(None);
-        }
-        if let Some(slot_ref) = fixed_dense.get_mut(slot) {
-            if let Some(prev) = *slot_ref
-                && prev != val
-            {
-                return Ok(None);
-            }
-            *slot_ref = Some(val);
-        }
-        if let Some(lo_ref) = lower_dense.get_mut(slot) {
-            *lo_ref = domain::Endpoint::Finite(val);
-        }
-        if let Some(hi_ref) = upper_dense.get_mut(slot) {
-            *hi_ref = domain::Endpoint::Finite(val);
-        }
-    }
-
-    let mut b = problem::builder::Builder::new();
-    let mut old_to_new: Vec<Option<problem::column::Id>> = vec![None; total_cols];
-    let mut new_to_old: Vec<usize> = Vec::new();
-
-    for (c, col_spec) in km.columns().iter().enumerate() {
-        if frame.is_expired() {
-            return Ok(None);
-        }
-        if fixed_dense.get(c).copied().flatten().is_some() {
-            continue;
-        }
-        let eff_lo = lower_dense.get(c).copied().unwrap_or(col_spec.lower);
-        let eff_hi = upper_dense.get(c).copied().unwrap_or(col_spec.upper);
-        let lo_side = match eff_lo.finite() {
-            Some(v) => problem::column::Side::Finite(v),
-            None => problem::column::Side::Free,
-        };
-        let hi_side = match eff_hi.finite() {
-            Some(v) => problem::column::Side::Finite(v),
-            None => problem::column::Side::Free,
-        };
-        let Ok(col_def) = problem::column::Column::sided(lo_side, hi_side, col_spec.integrality)
-        else {
-            return Ok(None);
-        };
-        let Ok(new_id) = b.add_column(col_def) else {
-            return Ok(None);
-        };
-        if let Some(slot_ref) = old_to_new.get_mut(c) {
-            *slot_ref = Some(new_id);
-        }
-        new_to_old.push(c);
-    }
-
-    for (ei, &extra_col) in extra_cols.iter().enumerate() {
-        if frame.is_expired() {
-            return Ok(None);
-        }
-        let old_slot = base_cols.saturating_add(ei);
-        let Ok(new_id) = b.add_column(extra_col) else {
-            return Ok(None);
-        };
-        if let Some(slot_ref) = old_to_new.get_mut(old_slot) {
-            *slot_ref = Some(new_id);
-        }
-        new_to_old.push(old_slot);
-    }
-
-    if new_to_old.is_empty() {
-        return Ok(None);
-    }
-    frame.record(clock::CounterFamily::Setup, util::sat_u64(new_to_old.len()));
-
-    let mut tag_counter: u32 = 0;
-    let mut emitted_terms = 0_usize;
-    let mut emit_ctx = indicator::EmitCtx {
-        builder: &mut b,
-        fixed_dense: &fixed_dense,
-        lower_dense: &mut lower_dense,
-        upper_dense: &mut upper_dense,
-        old_to_new: &old_to_new,
-        new_to_old: &new_to_old,
-        tag_counter: &mut tag_counter,
-        emitted_terms: &mut emitted_terms,
-    };
+    let mut boxes = DenseBoxes::new(km, extra_cols);
+    boxes.apply(km, spec)?;
+    let mut out = SubModelEmitter::with_columns(km, extra_cols, boxes, frame)?;
 
     for (r, row) in km.linear_rows().iter().enumerate() {
-        if frame.is_expired() {
-            return Ok(None);
-        }
-        let raw_terms = km.linear_terms(r);
-        frame.record(
-            clock::CounterFamily::Scan,
-            util::sat_u64(raw_terms.len().max(1)),
-        );
-        let Some((mapped, shifted)) = shift_linear_terms_and_range(
-            raw_terms.iter().map(|t| (t.column.slot(), t.coeff)),
-            row.range,
-            emit_ctx.fixed_dense,
-            emit_ctx.old_to_new,
-        ) else {
-            return Ok(None);
-        };
-        if mapped.is_empty() {
-            if !shifted.contains(0) {
-                return Ok(None);
-            }
-            continue;
-        }
-        if !emit_ctx.emit_linear_if_active(mapped, shifted, frame) {
-            return Ok(None);
-        }
+        let terms = km.linear_terms(r).iter();
+        out.add_row(terms.map(|t| (t.column.slot(), t.coeff)), row.range, frame)?;
     }
-
     for extra in &spec.extra_rows {
+        let terms = extra.terms.iter();
+        out.add_row(terms.map(|&(c, w)| (c.slot(), w)), extra.range, frame)?;
+    }
+    for (slot, ind) in km.indicators().iter().enumerate() {
+        out.add_indicator(km, slot, ind, frame)?;
+    }
+    for (slot, card) in km.cardinalities().iter().enumerate() {
+        out.add_cardinality(km.cardinality_columns(slot), card, frame)?;
+    }
+    out.add_objective(km, spec, frame)?;
+
+    out.finish(km, spec, frame)
+}
+
+/// Boxes and fixed values of the base and extra columns, by old slot.
+struct DenseBoxes {
+    /// Base columns only.
+    fixed: Vec<Option<i64>>,
+    lower: Vec<domain::Endpoint>,
+    upper: Vec<domain::Endpoint>,
+}
+
+impl DenseBoxes {
+    fn new(km: &model::Model, extra_cols: &[problem::column::Column]) -> Self {
+        let base = km.columns().iter();
+        let extra = extra_cols.iter();
+        Self {
+            fixed: vec![None; km.num_cols()],
+            lower: base
+                .clone()
+                .map(|c| c.lower)
+                .chain(extra.clone().map(|c| side_to_endpoint(c.lower())))
+                .collect(),
+            upper: base
+                .map(|c| c.upper)
+                .chain(extra.map(|c| side_to_endpoint(c.upper())))
+                .collect(),
+        }
+    }
+
+    /// Applies the tightened bounds and fixings of `spec`; `None` when they cross.
+    fn apply(&mut self, km: &model::Model, spec: &super::SubMipSpec) -> Option<()> {
+        for &(col, side, val) in &spec.tightened_bounds {
+            let (bound, tightens): (_, fn(i64, i64) -> bool) = match side {
+                domain::Side::Lower => (self.lower.get_mut(col.slot()), |val, cur| val > cur),
+                domain::Side::Upper => (self.upper.get_mut(col.slot()), |val, cur| val < cur),
+            };
+            if let Some(bound) = bound
+                && bound.finite().is_none_or(|cur| tightens(val, cur))
+            {
+                *bound = domain::Endpoint::Finite(val);
+            }
+        }
+
+        for (c, (lower, upper)) in self.lower.iter().zip(&self.upper).enumerate() {
+            let (Some(lo), Some(hi)) = (lower.finite(), upper.finite()) else {
+                continue;
+            };
+            if lo > hi {
+                return None;
+            }
+            if lo == hi
+                && let Some(fixed) = self.fixed.get_mut(c)
+            {
+                *fixed = Some(lo);
+            }
+        }
+
+        for &(col, val) in &spec.fixed_integers {
+            let slot = col.slot();
+            if slot >= km.num_cols() {
+                continue;
+            }
+            if self.fixed_value(slot).is_some_and(|prev| prev != val) {
+                return None;
+            }
+            self.fix(slot, val)?;
+            if let Some(fixed) = self.fixed.get_mut(slot) {
+                *fixed = Some(val);
+            }
+        }
+
+        Some(())
+    }
+
+    fn fixed_value(&self, slot: usize) -> Option<i64> {
+        self.fixed.get(slot).copied().flatten()
+    }
+
+    /// Shrinks the box of `slot` to `val`; `None` when it lies outside.
+    fn fix(&mut self, slot: usize, val: i64) -> Option<()> {
+        let lower = self.lower.get_mut(slot)?;
+        let upper = self.upper.get_mut(slot)?;
+        if !verify::in_endpoint_box_i64(*lower, *upper, val) {
+            return None;
+        }
+        *lower = domain::Endpoint::Finite(val);
+        *upper = domain::Endpoint::Finite(val);
+
+        Some(())
+    }
+}
+
+/// Sub-model under construction. Its methods return `None` when the sub-MIP is infeasible or
+/// cannot be built.
+struct SubModelEmitter {
+    builder: problem::builder::Builder,
+    boxes: DenseBoxes,
+    old_to_new: Vec<Option<problem::column::Id>>,
+    new_to_old: Vec<usize>,
+    tag_counter: u32,
+    emitted_terms: usize,
+}
+
+impl SubModelEmitter {
+    /// Starts a sub-model with every column that is not fixed.
+    fn with_columns(
+        km: &model::Model,
+        extra_cols: &[problem::column::Column],
+        boxes: DenseBoxes,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<Self> {
+        let mut builder = problem::builder::Builder::new();
+        let mut old_to_new = vec![None; km.num_cols().saturating_add(extra_cols.len())];
+        let mut new_to_old = Vec::new();
+        for (old_slot, new_id) in old_to_new.iter_mut().enumerate() {
+            if frame.is_expired() {
+                return None;
+            }
+            if boxes.fixed_value(old_slot).is_some() {
+                continue;
+            }
+            let column = match km.columns().get(old_slot) {
+                Some(spec) => problem::column::Column::sided(
+                    endpoint_to_side(boxes.lower.get(old_slot).copied().unwrap_or(spec.lower)),
+                    endpoint_to_side(boxes.upper.get(old_slot).copied().unwrap_or(spec.upper)),
+                    spec.integrality,
+                )
+                .ok()?,
+                None => *extra_cols.get(old_slot.checked_sub(km.num_cols())?)?,
+            };
+            *new_id = Some(builder.add_column(column).ok()?);
+            new_to_old.push(old_slot);
+        }
+        if new_to_old.is_empty() {
+            return None;
+        }
+        frame.record(clock::CounterFamily::Setup, util::sat_u64(new_to_old.len()));
+
+        Some(Self {
+            builder,
+            boxes,
+            old_to_new,
+            new_to_old,
+            tag_counter: 0,
+            emitted_terms: 0,
+        })
+    }
+
+    fn new_id(&self, old_slot: usize) -> Option<problem::column::Id> {
+        self.old_to_new.get(old_slot).copied().flatten()
+    }
+
+    fn next_origin(&mut self) -> problem::constraint::Origin {
+        let origin =
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(self.tag_counter));
+        self.tag_counter = self.tag_counter.saturating_add(1);
+
+        origin
+    }
+
+    /// Counts an emitted constraint of `terms` terms.
+    fn note_emitted(&mut self, terms: usize, frame: &mut clock::ClockFrame<'_>) {
+        self.emitted_terms = self.emitted_terms.saturating_add(terms);
+        frame.record(clock::CounterFamily::Setup, 1);
+    }
+
+    /// Projects a linear row given by old slots.
+    fn add_row(
+        &mut self,
+        terms: impl ExactSizeIterator<Item = (usize, i64)>,
+        range: domain::Range,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<()> {
         if frame.is_expired() {
-            return Ok(None);
+            return None;
         }
         frame.record(
             clock::CounterFamily::Scan,
-            util::sat_u64(extra.terms.len().max(1)),
+            util::sat_u64(terms.len().max(1)),
         );
-        let Some((mapped, shifted)) = shift_linear_terms_and_range(
-            extra.terms.iter().map(|&(c, w)| (c.slot(), w)),
-            extra.range,
-            emit_ctx.fixed_dense,
-            emit_ctx.old_to_new,
-        ) else {
-            return Ok(None);
-        };
+        let (mapped, shifted) =
+            shift_linear_terms_and_range(terms, range, &self.boxes.fixed, &self.old_to_new)?;
+
+        self.emit_linear(mapped, shifted, frame)
+    }
+
+    /// Emits a row over new columns unless the boxes already imply it.
+    fn emit_linear(
+        &mut self,
+        mapped: Vec<(problem::column::Id, i64)>,
+        range: domain::Range,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<()> {
         if mapped.is_empty() {
-            if !shifted.contains(0) {
-                return Ok(None);
-            }
-            continue;
+            return range.contains(0).then_some(());
         }
-        if !emit_ctx.emit_linear_if_active(mapped, shifted, frame) {
-            return Ok(None);
+        match classify_linear_row(
+            &self.boxes.lower,
+            &self.boxes.upper,
+            &self.new_to_old,
+            &mapped,
+            range,
+        ) {
+            RowActivityStatus::Infeasible => return None,
+            RowActivityStatus::Redundant => return Some(()),
+            RowActivityStatus::Active => {}
         }
+        let origin = self.next_origin();
+        let terms = mapped.len();
+        self.builder.add_linear_domain(mapped, range, origin).ok()?;
+        self.note_emitted(terms, frame);
+
+        Some(())
     }
 
-    for (ind_slot, ind) in km.indicators().iter().enumerate() {
-        if frame.is_expired() {
-            return Ok(None);
-        }
-        if !indicator::project_indicator(km, ind_slot, ind, &mut emit_ctx, frame) {
-            return Ok(None);
-        }
-    }
+    fn add_cardinality(
+        &mut self,
+        members: &[problem::column::Id],
+        card: &model::CardinalitySpec,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<()> {
+        use problem::constraint::CardinalitySense;
 
-    for (card_slot, card) in km.cardinalities().iter().enumerate() {
         if frame.is_expired() {
-            return Ok(None);
+            return None;
         }
-        let members = km.cardinality_columns(card_slot);
         frame.record(
             clock::CounterFamily::Scan,
             util::sat_u64(members.len().max(1)),
         );
         let mut fixed_ones: u32 = 0;
         let mut open_cols = Vec::new();
-        for col_id in members {
-            if let Some(fv) = fixed_dense.get(col_id.slot()).copied().flatten() {
-                if fv > 0 {
-                    fixed_ones = fixed_ones.saturating_add(1);
-                }
-            } else if let Some(nc) = old_to_new.get(col_id.slot()).copied().flatten() {
-                open_cols.push(nc);
+        for col in members {
+            if let Some(fixed) = self.boxes.fixed_value(col.slot()) {
+                fixed_ones = fixed_ones.saturating_add(u32::from(fixed > 0));
+            } else {
+                open_cols.extend(self.new_id(col.slot()));
             }
         }
         if open_cols.is_empty() {
-            let rhs = card.rhs;
             let holds = match card.sense {
-                problem::constraint::CardinalitySense::AtMost => fixed_ones <= rhs,
-                problem::constraint::CardinalitySense::AtLeast => fixed_ones >= rhs,
-                problem::constraint::CardinalitySense::Equal => fixed_ones == rhs,
+                CardinalitySense::AtMost => fixed_ones <= card.rhs,
+                CardinalitySense::AtLeast => fixed_ones >= card.rhs,
+                CardinalitySense::Equal => fixed_ones == card.rhs,
             };
-            if !holds {
-                return Ok(None);
-            }
-            continue;
+            return holds.then_some(());
         }
         let Some(rem_rhs) = card.rhs.checked_sub(fixed_ones) else {
-            if matches!(
-                card.sense,
-                problem::constraint::CardinalitySense::AtMost
-                    | problem::constraint::CardinalitySense::Equal
-            ) {
-                return Ok(None);
-            }
-            continue;
+            return (card.sense == CardinalitySense::AtLeast).then_some(());
         };
-        if matches!(
-            card.sense,
-            problem::constraint::CardinalitySense::AtLeast
-                | problem::constraint::CardinalitySense::Equal
-        ) && open_cols.len() < usize::try_from(rem_rhs).unwrap_or(usize::MAX)
+        if card.sense != CardinalitySense::AtMost
+            && open_cols.len() < usize::try_from(rem_rhs).unwrap_or(usize::MAX)
         {
-            return Ok(None);
+            return None;
         }
-        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(tag_counter));
-        tag_counter = tag_counter.saturating_add(1);
-        emitted_terms = emitted_terms.saturating_add(open_cols.len());
-        if b.add_cardinality(open_cols, card.sense, rem_rhs, origin)
-            .is_err()
-        {
-            return Ok(None);
-        }
-        frame.record(clock::CounterFamily::Setup, 1);
+        let origin = self.next_origin();
+        let terms = open_cols.len();
+        self.builder
+            .add_cardinality(open_cols, card.sense, rem_rhs, origin)
+            .ok()?;
+        self.note_emitted(terms, frame);
+
+        Some(())
     }
 
-    let obj_terms: Vec<(problem::column::Id, i64)> = if let Some(ref ovr) = spec.override_objective
-    {
-        ovr.iter()
-            .filter_map(|&(col, coeff)| {
-                old_to_new
-                    .get(col.slot())
-                    .copied()
-                    .flatten()
-                    .map(|nc| (nc, coeff))
-            })
-            .collect()
-    } else if spec.active_slot < km.levels().len() {
-        km.level_terms(spec.active_slot)
-            .iter()
-            .filter_map(|t| {
-                old_to_new
-                    .get(t.column.slot())
-                    .copied()
-                    .flatten()
-                    .map(|nc| (nc, t.coeff))
-            })
-            .collect()
+    /// Adds the objective of `spec` as the only level, with its cutoff as a row.
+    fn add_objective(
+        &mut self,
+        km: &model::Model,
+        spec: &super::SubMipSpec,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<()> {
+        let map = |slot: usize, coeff: i64| self.new_id(slot).map(|id| (id, coeff));
+        let terms: Vec<(problem::column::Id, i64)> = match &spec.override_objective {
+            Some(terms) => terms
+                .iter()
+                .filter_map(|&(col, coeff)| map(col.slot(), coeff))
+                .collect(),
+            None if spec.active_slot < km.levels().len() => km
+                .level_terms(spec.active_slot)
+                .iter()
+                .filter_map(|t| map(t.column.slot(), t.coeff))
+                .collect(),
+            None => Vec::new(),
+        };
+        if terms.is_empty() {
+            if !fixed_objective_meets_cutoff(km, &self.boxes.fixed, spec) {
+                return None;
+            }
+        } else if let Some(bound) = compute_cutoff_bound_i64(km, &self.boxes.fixed, spec) {
+            self.emit_linear(terms.clone(), domain::Range::AtMost(bound), frame)?;
+        }
+
+        let objective = self.builder.objective(terms).ok()?;
+        self.builder
+            .level(problem::objective::Level::new(
+                objective,
+                0_i128,
+                None,
+                problem::objective::HoldRule::Exact,
+                None,
+                problem::objective::Position::Last,
+            ))
+            .ok()?;
+
+        Some(())
+    }
+
+    fn finish(
+        self,
+        km: &model::Model,
+        spec: &super::SubMipSpec,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<super::ProjectedSubModel> {
+        let sub_prob = self.builder.build().ok()?;
+        let obj_source_terms = spec
+            .override_objective
+            .as_ref()
+            .map_or_else(|| km.level_terms(spec.active_slot).len(), Vec::len);
+        let build_ops = obj_source_terms
+            .saturating_add(self.emitted_terms)
+            .saturating_add(self.new_to_old.len().saturating_mul(2));
+        frame.record(clock::CounterFamily::Scan, util::sat_u64(build_ops.max(1)));
+
+        Some(super::ProjectedSubModel {
+            sub_prob,
+            fixed_dense: self.boxes.fixed,
+            new_to_old: self.new_to_old,
+        })
+    }
+}
+
+/// Whether an objective without open columns meets the cutoff of `spec`, strictly so on the last
+/// level. An overflow counts as meeting it.
+fn fixed_objective_meets_cutoff(
+    km: &model::Model,
+    fixed_dense: &[Option<i64>],
+    spec: &super::SubMipSpec,
+) -> bool {
+    let (None, Some(cutoff), Some(level)) = (
+        &spec.override_objective,
+        &spec.cutoff_objective_upper,
+        km.levels().get(spec.active_slot),
+    ) else {
+        return true;
+    };
+    let Some(value) = fixed_objective(km, spec.active_slot, fixed_dense)
+        .and_then(|fixed| level.offset.checked_add(fixed))
+        .map(number::Rational::from)
+    else {
+        return true;
+    };
+
+    if level.position == problem::objective::Position::Last {
+        value < *cutoff
     } else {
-        Vec::new()
-    };
-
-    if spec.override_objective.is_none()
-        && let Some(ref cutoff_upper) = spec.cutoff_objective_upper
-        && let Some(orig_lvl) = km.levels().get(spec.active_slot)
-    {
-        if obj_terms.is_empty() {
-            let mut fixed_c: i128 = 0;
-            let mut overflow = false;
-            for term in km.level_terms(spec.active_slot) {
-                if let Some(fv) = fixed_dense.get(term.column.slot()).copied().flatten() {
-                    match i128::from(term.coeff)
-                        .checked_mul(i128::from(fv))
-                        .and_then(|p| fixed_c.checked_add(p))
-                    {
-                        Some(sum) => fixed_c = sum,
-                        None => {
-                            overflow = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !overflow && let Some(total_const) = orig_lvl.offset.checked_add(fixed_c) {
-                let const_r = number::Rational::from(total_const);
-                let ok = if orig_lvl.position == problem::objective::Position::Last {
-                    const_r < *cutoff_upper
-                } else {
-                    const_r <= *cutoff_upper
-                };
-                if !ok {
-                    return Ok(None);
-                }
-            }
-        } else if let Some(bound_i64) = compute_cutoff_bound_i64(km, &fixed_dense, spec) {
-            let cutoff_range = domain::Range::AtMost(bound_i64);
-            match classify_linear_row(
-                &lower_dense,
-                &upper_dense,
-                &new_to_old,
-                &obj_terms,
-                cutoff_range,
-            ) {
-                RowActivityStatus::Infeasible => return Ok(None),
-                RowActivityStatus::Redundant => {}
-                RowActivityStatus::Active => {
-                    let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(
-                        tag_counter,
-                    ));
-                    emitted_terms = emitted_terms.saturating_add(obj_terms.len());
-                    if b.add_linear_domain(obj_terms.clone(), cutoff_range, origin)
-                        .is_err()
-                    {
-                        return Ok(None);
-                    }
-                    frame.record(clock::CounterFamily::Setup, 1);
-                }
-            }
-        }
+        value <= *cutoff
     }
-
-    let Ok(obj_id) = b.objective(obj_terms) else {
-        return Ok(None);
-    };
-    if b.level(problem::objective::Level::new(
-        obj_id,
-        0_i128,
-        None,
-        problem::objective::HoldRule::Exact,
-        None,
-        problem::objective::Position::Last,
-    ))
-    .is_err()
-    {
-        return Ok(None);
-    }
-
-    let Ok(prob) = b.build() else {
-        return Ok(None);
-    };
-    let obj_source_terms = spec
-        .override_objective
-        .as_ref()
-        .map_or_else(|| km.level_terms(spec.active_slot).len(), Vec::len);
-    frame.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(
-            obj_source_terms
-                .saturating_add(emitted_terms)
-                .saturating_add(new_to_old.len().saturating_mul(2))
-                .max(1),
-        )
-        .unwrap_or(u64::MAX),
-    );
-
-    Ok(Some(super::ProjectedSubModel {
-        sub_prob: prob,
-        fixed_dense,
-        new_to_old,
-    }))
 }

@@ -96,486 +96,472 @@ pub(super) fn run_greedy_and_prune(
     frame: &mut clock::ClockFrame<'_>,
     cancel: Option<&clock::CancelToken>,
 ) -> CoverSolution {
-    let n_cov = model.cover_cols.len();
-    let m_cov = model.cover_rows.len();
-    let m_pack = model.pack_rows.len();
-
-    let mut selected = vec![false; n_cov];
-    let mut cov_sum = vec![0_i128; m_cov];
-    let mut rem_def = vec![0_i128; m_cov];
-    let mut uncovered_count = 0_usize;
     let init_ops: usize = model
         .cover_rows
         .iter()
         .map(|r| r.terms.len().max(1))
         .sum::<usize>()
         .saturating_mul(3)
-        .saturating_add(n_cov.saturating_mul(2))
-        .saturating_add(m_pack);
+        .saturating_add(model.cover_cols.len().saturating_mul(2))
+        .saturating_add(model.pack_rows.len());
     frame.record(
         clock::CounterFamily::Scan,
         u64::try_from(init_ops.div_ceil(8).max(1)).unwrap_or(1),
     );
 
-    for (r_idx, r_spec) in model.cover_rows.iter().enumerate() {
-        let mut init_cov = 0_i128;
-        for &t in &r_spec.terms {
-            if !t.sense_one {
-                init_cov = init_cov.saturating_add(i128::from(t.weight));
-            }
-        }
-        if let Some(cs) = cov_sum.get_mut(r_idx) {
-            *cs = init_cov;
-        }
-        let def = i128::from(r_spec.rhs).saturating_sub(init_cov).max(0);
-        if let Some(ds) = rem_def.get_mut(r_idx) {
-            *ds = def;
-        }
-        if def > 0 {
-            uncovered_count = uncovered_count.saturating_add(1);
-        }
-    }
-
-    let mut rem_slack: Vec<i64> = model.pack_rows.iter().map(|p| p.cap).collect();
-    let mut pack_cursor = vec![0_usize; m_pack];
-    let mut pack_blocked = vec![0_u32; n_cov];
-    let mut unblocked_coverers = vec![0_usize; m_cov];
-    let mut forced_queue = Vec::new();
-
-    for (p_idx, p_spec) in model.pack_rows.iter().enumerate() {
-        let cap = p_spec.cap;
-        while let Some(&(col, w)) = pack_cursor
-            .get(p_idx)
-            .and_then(|&cur| p_spec.terms.get(cur))
-        {
-            if w <= cap {
-                break;
-            }
-            if let Some(cur) = pack_cursor.get_mut(p_idx) {
-                *cur = cur.saturating_add(1);
-            }
-            if let Some(pb) = pack_blocked.get_mut(col) {
-                *pb = pb.saturating_add(1);
-            }
-        }
-    }
-
-    for (r_idx, r_spec) in model.cover_rows.iter().enumerate() {
-        let mut cnt = 0_usize;
-        for &t in &r_spec.terms {
-            if t.sense_one && pack_blocked.get(t.col).copied().unwrap_or(0) == 0 {
-                cnt = cnt.saturating_add(1);
-            }
-        }
-        if let Some(slot) = unblocked_coverers.get_mut(r_idx) {
-            *slot = cnt;
-        }
-        if cnt == 1 && rem_def.get(r_idx).copied().unwrap_or(0) > 0 {
-            forced_queue.push(r_idx);
-        }
-    }
-
-    let mut gain = vec![0_i64; n_cov];
-    let mut weighted_gain = vec![0.0_f64; n_cov];
-    let mut col_ver = vec![0_u32; n_cov];
-    let mut heap = BinaryHeap::with_capacity(n_cov);
-    for col in 0..n_cov {
-        let mut g = 0_i64;
-        let mut wg = 0.0_f64;
-        if let Some(adj) = model.col_cover_rows.get(col) {
-            for &occ in adj {
-                if occ.sense_one {
-                    let def = rem_def.get(occ.row).copied().unwrap_or(0);
-                    let contrib =
-                        i64::try_from(i128::from(occ.weight).min(def)).unwrap_or(i64::MAX);
-                    g = g.saturating_add(contrib);
-                    let rw = row_weights
-                        .and_then(|w| w.get(occ.row).copied())
-                        .unwrap_or(1.0);
-                    wg += (contrib as f64) * rw;
-                }
-            }
-        }
-        if let Some(slot) = gain.get_mut(col) {
-            *slot = g;
-        }
-        if let Some(wslot) = weighted_gain.get_mut(col) {
-            *wslot = wg;
-        }
-        if g > 0
-            && let Some(&orig_slot) = model.cover_cols.get(col)
-        {
-            let r_c = rc.get(col).copied().unwrap_or(0.0);
-            let o_c = model.costs.get(col).copied().unwrap_or(0.0);
-            heap.push(GreedyCandidate {
-                unblocked: pack_blocked.get(col).copied().unwrap_or(0) == 0,
-                score: greedy_score(r_c, wg),
-                gain: g,
-                orig_cost: o_c,
-                col_idx: col,
-                orig_slot,
-                ver: 0,
-            });
-        }
-    }
-
-    while uncovered_count > 0 && !frame.is_expired() && !clock::CancelToken::any_cancelled(cancel) {
-        let mut picked: Option<usize> = None;
-        while let Some(f_row) = forced_queue.pop() {
-            if rem_def.get(f_row).copied().unwrap_or(0) <= 0 {
-                continue;
-            }
-            if let Some(r_spec) = model.cover_rows.get(f_row) {
-                for &t in &r_spec.terms {
-                    if t.sense_one
-                        && !selected.get(t.col).copied().unwrap_or(true)
-                        && pack_blocked.get(t.col).copied().unwrap_or(1) == 0
-                        && gain.get(t.col).copied().unwrap_or(0) > 0
-                    {
-                        picked = Some(t.col);
-                        break;
-                    }
-                }
-            }
-            if picked.is_some() {
-                break;
-            }
-        }
-
-        if picked.is_none() {
-            let mut fallback_pick: Option<usize> = None;
-            while let Some(top) = heap.pop() {
-                let cur_ver = col_ver.get(top.col_idx).copied().unwrap_or(u32::MAX);
-                let cur_sel = selected.get(top.col_idx).copied().unwrap_or(true);
-                let cur_gain = gain.get(top.col_idx).copied().unwrap_or(0);
-                if top.ver == cur_ver && !cur_sel && cur_gain > 0 {
-                    if breaks_blocked_complement(model, top.col_idx, &cov_sum, &unblocked_coverers)
-                    {
-                        if fallback_pick.is_none() {
-                            fallback_pick = Some(top.col_idx);
-                        }
-                        continue;
-                    }
-                    picked = Some(top.col_idx);
-                    break;
-                }
-            }
-            if picked.is_none() {
-                picked = fallback_pick;
-            }
-        }
-
-        let Some(chosen) = picked else {
+    let mut cover = GreedyCover::new(model, rc, row_weights);
+    while cover.uncovered_count > 0
+        && !frame.is_expired()
+        && !clock::CancelToken::any_cancelled(cancel)
+    {
+        let Some(chosen) = cover.pick_forced().or_else(|| cover.pick_best()) else {
             break;
         };
-
-        if let Some(s) = selected.get_mut(chosen) {
-            *s = true;
-        }
-        let chosen_was_unblocked = pack_blocked.get(chosen).copied().unwrap_or(0) == 0;
-        let mut ops = 1_u64;
-
-        if chosen_was_unblocked && let Some(adj) = model.col_cover_rows.get(chosen) {
-            for &occ in adj {
-                if occ.sense_one
-                    && let Some(uc) = unblocked_coverers.get_mut(occ.row)
-                {
-                    *uc = uc.saturating_sub(1);
-                    if *uc == 1 && rem_def.get(occ.row).copied().unwrap_or(0) > 0 {
-                        forced_queue.push(occ.row);
-                    }
-                }
-            }
-        }
-
-        if let Some(adj) = model.col_cover_rows.get(chosen) {
-            for &occ in adj {
-                let r_idx = occ.row;
-                let signed_delta = if occ.sense_one {
-                    i128::from(occ.weight)
-                } else {
-                    -i128::from(occ.weight)
-                };
-                let new_cs = cov_sum
-                    .get(r_idx)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(signed_delta);
-                if let Some(cs) = cov_sum.get_mut(r_idx) {
-                    *cs = new_cs;
-                }
-                let old_def = rem_def.get(r_idx).copied().unwrap_or(0);
-                let rhs = i128::from(model.cover_rows.get(r_idx).map_or(0, |r| r.rhs));
-                let new_def = rhs.saturating_sub(new_cs).max(0);
-                if old_def == new_def {
-                    continue;
-                }
-                if let Some(dslot) = rem_def.get_mut(r_idx) {
-                    *dslot = new_def;
-                }
-                if old_def > 0 && new_def == 0 {
-                    uncovered_count = uncovered_count.saturating_sub(1);
-                } else if old_def == 0 && new_def > 0 {
-                    uncovered_count = uncovered_count.saturating_add(1);
-                    if unblocked_coverers.get(r_idx).copied().unwrap_or(0) == 1 {
-                        forced_queue.push(r_idx);
-                    }
-                }
-                if let Some(r_spec) = model.cover_rows.get(r_idx) {
-                    ops = ops.saturating_add(u64::try_from(r_spec.terms.len()).unwrap_or(1));
-                    let rw = row_weights
-                        .and_then(|w| w.get(r_idx).copied())
-                        .unwrap_or(1.0);
-                    for &ot in &r_spec.terms {
-                        if !ot.sense_one || selected.get(ot.col).copied().unwrap_or(true) {
-                            continue;
-                        }
-                        let w128 = i128::from(ot.weight);
-                        let delta_g =
-                            i64::try_from(w128.min(new_def).saturating_sub(w128.min(old_def)))
-                                .unwrap_or(i64::MAX);
-                        if delta_g == 0 {
-                            continue;
-                        }
-                        let new_g = gain
-                            .get(ot.col)
-                            .copied()
-                            .unwrap_or(0)
-                            .saturating_add(delta_g)
-                            .max(0);
-                        if let Some(gslot) = gain.get_mut(ot.col) {
-                            *gslot = new_g;
-                        }
-                        let new_wg = (weighted_gain.get(ot.col).copied().unwrap_or(0.0)
-                            + (delta_g as f64) * rw)
-                            .max(0.0);
-                        if let Some(wgslot) = weighted_gain.get_mut(ot.col) {
-                            *wgslot = new_wg;
-                        }
-                        let next_ver = col_ver.get(ot.col).copied().unwrap_or(0).saturating_add(1);
-                        if let Some(vslot) = col_ver.get_mut(ot.col) {
-                            *vslot = next_ver;
-                        }
-                        if new_g > 0
-                            && let Some(&orig_slot) = model.cover_cols.get(ot.col)
-                        {
-                            let r_c = rc.get(ot.col).copied().unwrap_or(0.0);
-                            let o_c = model.costs.get(ot.col).copied().unwrap_or(0.0);
-                            heap.push(GreedyCandidate {
-                                unblocked: pack_blocked.get(ot.col).copied().unwrap_or(0) == 0,
-                                score: greedy_score(r_c, new_wg),
-                                gain: new_g,
-                                orig_cost: o_c,
-                                col_idx: ot.col,
-                                orig_slot,
-                                ver: next_ver,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(p_adj) = model.col_pack_rows.get(chosen) {
-            for &(p_idx, weight) in p_adj {
-                let new_slack = rem_slack
-                    .get(p_idx)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_sub(weight);
-                if let Some(sslot) = rem_slack.get_mut(p_idx) {
-                    *sslot = new_slack;
-                }
-                if let Some(p_spec) = model.pack_rows.get(p_idx) {
-                    while let Some(&(other, w)) = pack_cursor
-                        .get(p_idx)
-                        .and_then(|&cur| p_spec.terms.get(cur))
-                    {
-                        if w <= new_slack {
-                            break;
-                        }
-                        if let Some(cur) = pack_cursor.get_mut(p_idx) {
-                            *cur = cur.saturating_add(1);
-                        }
-                        ops = ops.saturating_add(1);
-                        if selected.get(other).copied().unwrap_or(true) {
-                            continue;
-                        }
-                        let prev_b = pack_blocked.get(other).copied().unwrap_or(0);
-                        if let Some(pb) = pack_blocked.get_mut(other) {
-                            *pb = pb.saturating_add(1);
-                        }
-                        if prev_b == 0 {
-                            if let Some(c_adj) = model.col_cover_rows.get(other) {
-                                for &occ in c_adj {
-                                    if occ.sense_one
-                                        && let Some(uc) = unblocked_coverers.get_mut(occ.row)
-                                    {
-                                        *uc = uc.saturating_sub(1);
-                                        if *uc == 1
-                                            && rem_def.get(occ.row).copied().unwrap_or(0) > 0
-                                        {
-                                            forced_queue.push(occ.row);
-                                        }
-                                    }
-                                }
-                            }
-                            let cur_g = gain.get(other).copied().unwrap_or(0);
-                            if cur_g > 0
-                                && let Some(&orig_slot) = model.cover_cols.get(other)
-                            {
-                                let next_ver =
-                                    col_ver.get(other).copied().unwrap_or(0).saturating_add(1);
-                                if let Some(vslot) = col_ver.get_mut(other) {
-                                    *vslot = next_ver;
-                                }
-                                let r_c = rc.get(other).copied().unwrap_or(0.0);
-                                let o_c = model.costs.get(other).copied().unwrap_or(0.0);
-                                let cur_wg =
-                                    weighted_gain.get(other).copied().unwrap_or(cur_g as f64);
-                                heap.push(GreedyCandidate {
-                                    unblocked: false,
-                                    score: greedy_score(r_c, cur_wg),
-                                    gain: cur_g,
-                                    orig_cost: o_c,
-                                    col_idx: other,
-                                    orig_slot,
-                                    ver: next_ver,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let ops = cover.select(chosen);
         frame.record(clock::CounterFamily::Polish, ops);
     }
+    cover.prune(frame);
 
-    // Two-phase 1-drop redundancy pruning:
-    // 1. Resolve any violated packing / set-partitioning rows first.
-    // 2. Eliminate remaining redundant selections in descending objective-improvement order.
-    let mut sel_cols: Vec<usize> = (0..n_cov)
-        .filter(|&c| selected.get(c).copied().unwrap_or(false))
-        .collect();
+    cover.into_solution()
+}
 
-    let can_drop = |col: usize, cov_sum: &[i128]| -> bool {
-        model.col_cover_rows.get(col).is_some_and(|adj| {
-            adj.iter().all(|&occ| {
-                if !occ.sense_one {
-                    return true;
-                }
-                let cs = cov_sum.get(occ.row).copied().unwrap_or(0);
-                let rhs = i128::from(model.cover_rows.get(occ.row).map_or(0, |r| r.rhs));
-                cs.saturating_sub(i128::from(occ.weight)) >= rhs
-            })
-        })
-    };
-    let apply_drop =
-        |col: usize, selected: &mut [bool], cov_sum: &mut [i128], rem_slack: &mut [i64]| {
-            if let Some(s) = selected.get_mut(col) {
-                *s = false;
-            }
-            if let Some(adj) = model.col_cover_rows.get(col) {
-                for &occ in adj {
-                    let delta = if occ.sense_one {
-                        -i128::from(occ.weight)
-                    } else {
-                        i128::from(occ.weight)
-                    };
-                    if let Some(cs) = cov_sum.get_mut(occ.row) {
-                        *cs = cs.saturating_add(delta);
-                    }
-                }
-            }
-            if let Some(p_adj) = model.col_pack_rows.get(col) {
-                for &(p_idx, weight) in p_adj {
-                    if let Some(ss) = rem_slack.get_mut(p_idx) {
-                        *ss = ss.saturating_add(weight);
-                    }
-                }
-            }
+/// Selection under construction with the row and column state that prices the next pick.
+struct GreedyCover<'a> {
+    model: &'a cover_model::CoverModel,
+    rc: &'a [f64],
+    row_weights: Option<&'a [f64]>,
+    selected: Vec<bool>,
+    /// Left-hand side of each cover row under the selection.
+    cov_sum: Vec<i128>,
+    /// What each cover row still misses.
+    rem_def: Vec<i128>,
+    uncovered_count: usize,
+    rem_slack: Vec<i64>,
+    /// Terms of each packing row, heaviest first, that no longer fit its slack.
+    pack_cursor: Vec<usize>,
+    /// Packing rows each column no longer fits.
+    pack_blocked: Vec<u32>,
+    /// Unselected, unblocked columns each cover row can still take.
+    unblocked_coverers: Vec<usize>,
+    /// Cover rows that came down to one such column.
+    forced_queue: Vec<usize>,
+    gain: Vec<i64>,
+    weighted_gain: Vec<f64>,
+    /// Heap entries of a column with an older version are stale.
+    col_ver: Vec<u32>,
+    heap: BinaryHeap<GreedyCandidate>,
+}
+
+impl<'a> GreedyCover<'a> {
+    fn new(
+        model: &'a cover_model::CoverModel,
+        rc: &'a [f64],
+        row_weights: Option<&'a [f64]>,
+    ) -> Self {
+        let n_cov = model.cover_cols.len();
+        let cov_sum: Vec<i128> = model
+            .cover_rows
+            .iter()
+            .map(cover_model::CoverRow::complemented_weight)
+            .collect();
+        let rem_def: Vec<i128> = model
+            .cover_rows
+            .iter()
+            .zip(&cov_sum)
+            .map(|(row, &sum)| i128::from(row.rhs).saturating_sub(sum).max(0))
+            .collect();
+        let mut cover = Self {
+            model,
+            rc,
+            row_weights,
+            selected: vec![false; n_cov],
+            uncovered_count: rem_def.iter().filter(|&&def| def > 0).count(),
+            cov_sum,
+            rem_def,
+            rem_slack: model.pack_rows.iter().map(|p| p.cap).collect(),
+            pack_cursor: vec![0; model.pack_rows.len()],
+            pack_blocked: vec![0; n_cov],
+            unblocked_coverers: vec![0; model.cover_rows.len()],
+            forced_queue: Vec::new(),
+            gain: vec![0; n_cov],
+            weighted_gain: vec![0.0; n_cov],
+            col_ver: vec![0; n_cov],
+            heap: BinaryHeap::with_capacity(n_cov),
         };
+        for p_idx in 0..model.pack_rows.len() {
+            while let Some(col) = cover.next_oversized(p_idx) {
+                cover.block(col);
+            }
+        }
+        cover.count_coverers();
+        for col in 0..n_cov {
+            cover.init_gain(col);
+        }
 
-    if rem_slack.iter().any(|&s| s < 0) {
-        sel_cols.sort_by(|&a, &b| {
-            let viol_a = model.col_pack_rows.get(a).map_or(0_usize, |adj| {
-                adj.iter()
-                    .filter(|&&(p, _)| rem_slack.get(p).copied().unwrap_or(0) < 0)
-                    .count()
-            });
-            let viol_b = model.col_pack_rows.get(b).map_or(0_usize, |adj| {
-                adj.iter()
-                    .filter(|&&(p, _)| rem_slack.get(p).copied().unwrap_or(0) < 0)
-                    .count()
-            });
-            let ca = model.costs.get(a).copied().unwrap_or(0.0);
-            let cb = model.costs.get(b).copied().unwrap_or(0.0);
-            viol_b
-                .cmp(&viol_a)
-                .then_with(|| cb.total_cmp(&ca))
-                .then_with(|| b.cmp(&a))
+        cover
+    }
+
+    fn count_coverers(&mut self) {
+        for (r_idx, row) in self.model.cover_rows.iter().enumerate() {
+            let count = row
+                .terms
+                .iter()
+                .filter(|t| t.sense_one && self.is_unblocked(t.col))
+                .count();
+            if let Some(slot) = self.unblocked_coverers.get_mut(r_idx) {
+                *slot = count;
+            }
+            if count == 1 && self.deficit(r_idx) > 0 {
+                self.forced_queue.push(r_idx);
+            }
+        }
+    }
+
+    fn init_gain(&mut self, col: usize) {
+        let mut gain = 0_i64;
+        let mut weighted = 0.0_f64;
+        for occ in self.model.cover_occurrences(col) {
+            if !occ.sense_one {
+                continue;
+            }
+            let covered = i128::from(occ.weight).min(self.deficit(occ.row));
+            let contrib = i64::try_from(covered).unwrap_or(i64::MAX);
+            gain = gain.saturating_add(contrib);
+            weighted += (contrib as f64) * self.row_weight(occ.row);
+        }
+        if let Some(slot) = self.gain.get_mut(col) {
+            *slot = gain;
+        }
+        if let Some(slot) = self.weighted_gain.get_mut(col) {
+            *slot = weighted;
+        }
+        self.push_candidate(col, 0);
+    }
+
+    fn deficit(&self, row: usize) -> i128 {
+        self.rem_def.get(row).copied().unwrap_or(0)
+    }
+
+    fn row_weight(&self, row: usize) -> f64 {
+        self.row_weights
+            .and_then(|w| w.get(row).copied())
+            .unwrap_or(1.0)
+    }
+
+    fn is_selected(&self, col: usize) -> bool {
+        self.selected.get(col).copied().unwrap_or(true)
+    }
+
+    fn is_unblocked(&self, col: usize) -> bool {
+        self.pack_blocked.get(col).copied().unwrap_or(0) == 0
+    }
+
+    fn gain_of(&self, col: usize) -> i64 {
+        self.gain.get(col).copied().unwrap_or(0)
+    }
+
+    /// Queues `col` with its current score unless it covers nothing.
+    fn push_candidate(&mut self, col: usize, ver: u32) {
+        let gain = self.gain_of(col);
+        if gain <= 0 {
+            return;
+        }
+        let Some(&orig_slot) = self.model.cover_cols.get(col) else {
+            return;
+        };
+        let rc = self.rc.get(col).copied().unwrap_or(0.0);
+        let weighted = self.weighted_gain.get(col).copied().unwrap_or(gain as f64);
+        self.heap.push(GreedyCandidate {
+            unblocked: self.is_unblocked(col),
+            score: greedy_score(rc, weighted),
+            gain,
+            orig_cost: self.model.cost(col),
+            col_idx: col,
+            orig_slot,
+            ver,
         });
-        for &col in &sel_cols {
+    }
+
+    /// Replaces the queued entry of `col` after its gain or blocking changed.
+    fn requeue(&mut self, col: usize) {
+        let Some(slot) = self.col_ver.get_mut(col) else {
+            return;
+        };
+        *slot = slot.saturating_add(1);
+        let ver = *slot;
+        self.push_candidate(col, ver);
+    }
+
+    /// The last useful column of a row that has no other left.
+    fn pick_forced(&mut self) -> Option<usize> {
+        while let Some(row) = self.forced_queue.pop() {
+            if self.deficit(row) <= 0 {
+                continue;
+            }
+            let last = self.model.cover_rows.get(row).and_then(|spec| {
+                spec.terms.iter().find(|t| {
+                    t.sense_one
+                        && !self.is_selected(t.col)
+                        && self.is_unblocked(t.col)
+                        && self.gain_of(t.col) > 0
+                })
+            });
+            if let Some(term) = last {
+                return Some(term.col);
+            }
+        }
+
+        None
+    }
+
+    /// The best queued column, preferring one that leaves no row uncoverable.
+    fn pick_best(&mut self) -> Option<usize> {
+        let mut fallback: Option<usize> = None;
+        while let Some(top) = self.heap.pop() {
+            let col = top.col_idx;
+            let is_current = self.col_ver.get(col) == Some(&top.ver);
+            if !is_current || self.is_selected(col) || self.gain_of(col) <= 0 {
+                continue;
+            }
+            if !breaks_blocked_complement(self.model, col, &self.cov_sum, &self.unblocked_coverers)
+            {
+                return Some(col);
+            }
+            fallback.get_or_insert(col);
+        }
+
+        fallback
+    }
+
+    /// Selects `chosen` and updates every row and column it touches. Returns the operations spent.
+    fn select(&mut self, chosen: usize) -> u64 {
+        let model = self.model;
+        if let Some(on) = self.selected.get_mut(chosen) {
+            *on = true;
+        }
+        if self.is_unblocked(chosen) {
+            self.withdraw_coverer(chosen);
+        }
+        let mut ops = 1_u64;
+        for &occ in model.cover_occurrences(chosen) {
+            ops = ops.saturating_add(self.cover_row(occ));
+        }
+        for &(p_idx, weight) in model.pack_occurrences(chosen) {
+            ops = ops.saturating_add(self.fill_pack_row(p_idx, weight));
+        }
+
+        ops
+    }
+
+    /// Takes `col` off the columns its rows can still count on.
+    fn withdraw_coverer(&mut self, col: usize) {
+        for occ in self.model.cover_occurrences(col) {
+            if !occ.sense_one {
+                continue;
+            }
+            let Some(left) = self.unblocked_coverers.get_mut(occ.row) else {
+                continue;
+            };
+            *left = left.saturating_sub(1);
+            if *left == 1 && self.deficit(occ.row) > 0 {
+                self.forced_queue.push(occ.row);
+            }
+        }
+    }
+
+    /// Applies the selection of one of its columns to a cover row and to the gains of the others.
+    fn cover_row(&mut self, occ: cover_model::CoverColOcc) -> u64 {
+        let Some(spec) = self.model.cover_rows.get(occ.row) else {
+            return 0;
+        };
+        let old_def = self.deficit(occ.row);
+        let Some(sum) = self.cov_sum.get_mut(occ.row) else {
+            return 0;
+        };
+        *sum = sum.saturating_add(occ.signed_weight());
+        let new_def = i128::from(spec.rhs).saturating_sub(*sum).max(0);
+        if old_def == new_def {
+            return 0;
+        }
+        if let Some(slot) = self.rem_def.get_mut(occ.row) {
+            *slot = new_def;
+        }
+        if old_def > 0 && new_def == 0 {
+            self.uncovered_count = self.uncovered_count.saturating_sub(1);
+        } else if old_def == 0 && new_def > 0 {
+            self.uncovered_count = self.uncovered_count.saturating_add(1);
+            if self.unblocked_coverers.get(occ.row) == Some(&1) {
+                self.forced_queue.push(occ.row);
+            }
+        }
+
+        let row_weight = self.row_weight(occ.row);
+        for t in &spec.terms {
+            if !t.sense_one || self.is_selected(t.col) {
+                continue;
+            }
+            let weight = i128::from(t.weight);
+            let delta = i64::try_from(weight.min(new_def).saturating_sub(weight.min(old_def)))
+                .unwrap_or(i64::MAX);
+            if delta != 0 {
+                self.shift_gain(t.col, delta, row_weight);
+            }
+        }
+
+        u64::try_from(spec.terms.len()).unwrap_or(1)
+    }
+
+    fn shift_gain(&mut self, col: usize, delta: i64, row_weight: f64) {
+        if let Some(gain) = self.gain.get_mut(col) {
+            *gain = gain.saturating_add(delta).max(0);
+        }
+        if let Some(weighted) = self.weighted_gain.get_mut(col) {
+            *weighted = (*weighted + (delta as f64) * row_weight).max(0.0);
+        }
+        self.requeue(col);
+    }
+
+    /// The next term of a packing row heavier than its slack, passing the cursor over it.
+    fn next_oversized(&mut self, p_idx: usize) -> Option<usize> {
+        let slack = self.rem_slack.get(p_idx).copied()?;
+        let cursor = self.pack_cursor.get_mut(p_idx)?;
+        let &(col, weight) = self.model.pack_rows.get(p_idx)?.terms.get(*cursor)?;
+        if weight <= slack {
+            return None;
+        }
+        *cursor = cursor.saturating_add(1);
+
+        Some(col)
+    }
+
+    /// Notes one more packing row that `col` does not fit. Returns `true` for the first one.
+    fn block(&mut self, col: usize) -> bool {
+        let Some(count) = self.pack_blocked.get_mut(col) else {
+            return false;
+        };
+        *count = count.saturating_add(1);
+
+        *count == 1
+    }
+
+    /// Takes `weight` off a packing row's slack and blocks the columns that no longer fit.
+    fn fill_pack_row(&mut self, p_idx: usize, weight: i64) -> u64 {
+        if let Some(slack) = self.rem_slack.get_mut(p_idx) {
+            *slack = slack.saturating_sub(weight);
+        }
+        let mut ops = 0_u64;
+        while let Some(other) = self.next_oversized(p_idx) {
+            ops = ops.saturating_add(1);
+            if !self.is_selected(other) && self.block(other) {
+                self.withdraw_coverer(other);
+                self.requeue(other);
+            }
+        }
+
+        ops
+    }
+
+    /// Two-phase 1-drop redundancy pruning: first resolves violated packing and set-partitioning
+    /// rows, then drops the other redundant selections, costliest first.
+    fn prune(&mut self, frame: &mut clock::ClockFrame<'_>) {
+        let model = self.model;
+        let mut chosen: Vec<usize> = (0..model.cover_cols.len())
+            .filter(|&c| self.selected.get(c).copied().unwrap_or(false))
+            .collect();
+        if self.rem_slack.iter().any(|&s| s < 0) {
+            chosen.sort_by(|&a, &b| {
+                self.overfull_rows(b)
+                    .cmp(&self.overfull_rows(a))
+                    .then_with(|| model.cost(b).total_cmp(&model.cost(a)))
+                    .then_with(|| b.cmp(&a))
+            });
+            for &col in &chosen {
+                if frame.is_expired() {
+                    break;
+                }
+                if self.overfull_rows(col) > 0 && self.is_redundant(col) {
+                    self.deselect(col);
+                }
+            }
+        }
+
+        chosen.sort_by(|&a, &b| {
+            model
+                .cost(b)
+                .total_cmp(&model.cost(a))
+                .then_with(|| model.cover_cols.get(b).cmp(&model.cover_cols.get(a)))
+        });
+        for col in chosen {
             if frame.is_expired() {
                 break;
             }
-            let hits_viol = model.col_pack_rows.get(col).is_some_and(|adj| {
-                adj.iter()
-                    .any(|&(p, _)| rem_slack.get(p).copied().unwrap_or(0) < 0)
-            });
-            if hits_viol && can_drop(col, &cov_sum) {
-                apply_drop(col, &mut selected, &mut cov_sum, &mut rem_slack);
+            if !self.selected.get(col).copied().unwrap_or(false) || model.cost(col) < 0.0 {
+                continue;
+            }
+            if self.is_redundant(col) {
+                self.deselect(col);
+            }
+            frame.record(
+                clock::CounterFamily::Polish,
+                u64::try_from(model.cover_occurrences(col).len().max(1)).unwrap_or(1),
+            );
+        }
+    }
+
+    fn overfull_rows(&self, col: usize) -> usize {
+        self.model
+            .pack_occurrences(col)
+            .iter()
+            .filter(|&&(p, _)| self.rem_slack.get(p).copied().unwrap_or(0) < 0)
+            .count()
+    }
+
+    /// Whether every row stays covered without `col`.
+    fn is_redundant(&self, col: usize) -> bool {
+        self.model.cover_occurrences(col).iter().all(|occ| {
+            let sum = self.cov_sum.get(occ.row).copied().unwrap_or(0);
+            let rhs = self.model.cover_rows.get(occ.row).map_or(0, |r| r.rhs);
+            !occ.sense_one || sum.saturating_sub(i128::from(occ.weight)) >= i128::from(rhs)
+        })
+    }
+
+    fn deselect(&mut self, col: usize) {
+        if let Some(on) = self.selected.get_mut(col) {
+            *on = false;
+        }
+        for occ in self.model.cover_occurrences(col) {
+            if let Some(sum) = self.cov_sum.get_mut(occ.row) {
+                *sum = sum.saturating_sub(occ.signed_weight());
+            }
+        }
+        for &(p_idx, weight) in self.model.pack_occurrences(col) {
+            if let Some(slack) = self.rem_slack.get_mut(p_idx) {
+                *slack = slack.saturating_add(weight);
             }
         }
     }
 
-    sel_cols.sort_by(|&a, &b| {
-        let ca = model.costs.get(a).copied().unwrap_or(0.0);
-        let cb = model.costs.get(b).copied().unwrap_or(0.0);
-        let id_a = model.cover_cols.get(a).copied();
-        let id_b = model.cover_cols.get(b).copied();
-        cb.total_cmp(&ca).then_with(|| id_b.cmp(&id_a))
-    });
-    for col in sel_cols {
-        if frame.is_expired() {
-            break;
-        }
-        if !selected.get(col).copied().unwrap_or(false) {
-            continue;
-        }
-        let cost = model.costs.get(col).copied().unwrap_or(0.0);
-        if cost < 0.0 {
-            continue;
-        }
-        if can_drop(col, &cov_sum) {
-            apply_drop(col, &mut selected, &mut cov_sum, &mut rem_slack);
-        }
-        frame.record(
-            clock::CounterFamily::Polish,
-            model
-                .col_cover_rows
-                .get(col)
-                .map_or(1, |adj| u64::try_from(adj.len()).unwrap_or(1).max(1)),
-        );
-    }
+    fn into_solution(self) -> CoverSolution {
+        let cover_violations = self
+            .cov_sum
+            .iter()
+            .zip(&self.model.cover_rows)
+            .filter(|&(&cs, r)| cs < i128::from(r.rhs))
+            .count();
+        let pack_violations = self.rem_slack.iter().filter(|&&s| s < 0).count();
+        let orig_obj: f64 = self
+            .selected
+            .iter()
+            .enumerate()
+            .filter(|&(_, &on)| on)
+            .map(|(c, _)| self.model.cost(c))
+            .sum();
 
-    let cover_violations = cov_sum
-        .iter()
-        .zip(&model.cover_rows)
-        .filter(|&(&cs, r)| cs < i128::from(r.rhs))
-        .count();
-    let pack_violations = rem_slack.iter().filter(|&&s| s < 0).count();
-    let orig_obj: f64 = selected
-        .iter()
-        .enumerate()
-        .filter(|&(_, &on)| on)
-        .map(|(c, _)| model.costs.get(c).copied().unwrap_or(0.0))
-        .sum();
-
-    CoverSolution {
-        selected,
-        cover_violations,
-        pack_violations,
-        orig_obj,
+        CoverSolution {
+            selected: self.selected,
+            cover_violations,
+            pack_violations,
+            orig_obj,
+        }
     }
 }

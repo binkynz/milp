@@ -16,6 +16,59 @@ pub(super) struct SeedScoresView<'a> {
     pub(super) cutoff: Option<rows::CutoffRow>,
 }
 
+/// Lands each movable column once.
+struct Seeder<'a> {
+    view: &'a SeedScoresView<'a>,
+    score_view: rows::ScoreView<'a>,
+    scores: &'a mut rows::JumpScores,
+    visited: rows::StampSet,
+    cancel: Option<&'a clock::CancelToken>,
+    /// Scoring work not charged yet.
+    work: u64,
+}
+
+impl Seeder<'_> {
+    fn stopped(&self, frame: &clock::ClockFrame<'_>) -> bool {
+        frame.is_expired() || clock::CancelToken::any_cancelled(self.cancel)
+    }
+
+    fn seed(&mut self, col: usize, frame: &mut clock::ClockFrame<'_>) {
+        if !frame.is_expired()
+            && self.scores.is_movable(col)
+            && self.visited.insert(col)
+            && let Some(cbox) = self.view.boxes.get(col)
+        {
+            let cur_v = self.view.seed_vals.get(col).copied().unwrap_or(0);
+            self.work =
+                self.work
+                    .saturating_add(self.scores.reland(&self.score_view, col, cur_v, cbox));
+            if self.work >= 64 {
+                self.flush(frame);
+            }
+        }
+    }
+
+    fn seed_all(
+        &mut self,
+        cols: impl IntoIterator<Item = usize>,
+        frame: &mut clock::ClockFrame<'_>,
+    ) {
+        for col in cols {
+            if self.stopped(frame) {
+                break;
+            }
+            self.seed(col, frame);
+        }
+    }
+
+    fn flush(&mut self, frame: &mut clock::ClockFrame<'_>) {
+        if self.work > 0 {
+            frame.record(clock::CounterFamily::Polish, self.work);
+            self.work = 0;
+        }
+    }
+}
+
 /// Seeds a landing score for every movable column before the walk loop begins.
 ///
 /// Incremental score updates skip columns without a landing, so columns first
@@ -31,112 +84,51 @@ pub(super) fn seed_jump_scores(
 ) {
     let km = view.km;
     let ncols = km.num_cols();
-    let init_view = rows::ScoreView {
-        km,
-        inc,
-        lin_weights: view.lin_weights,
-        obj_coeffs: view.obj_coeffs,
-        cutoff: view.cutoff,
+    let mut visited = rows::StampSet::new(ncols);
+    visited.reset();
+    let mut seeder = Seeder {
+        view,
+        score_view: rows::ScoreView {
+            km,
+            inc,
+            lin_weights: view.lin_weights,
+            obj_coeffs: view.obj_coeffs,
+            cutoff: view.cutoff,
+        },
+        scores,
+        visited,
+        cancel,
+        work: 0,
     };
-    let mut seed_visited = rows::StampSet::new(ncols);
-    seed_visited.reset();
-    let mut seed_work = 0_u64;
-    let seed_col = |c: usize,
-                    scores: &mut rows::JumpScores,
-                    seed_visited: &mut rows::StampSet,
-                    seed_work: &mut u64,
-                    f: &mut clock::ClockFrame<'_>| {
-        if f.is_expired() {
-            return;
-        }
-        if scores.is_movable(c)
-            && seed_visited.insert(c)
-            && let Some(cbox) = view.boxes.get(c)
-        {
-            let cur_v = view.seed_vals.get(c).copied().unwrap_or(0);
-            *seed_work = seed_work.saturating_add(scores.reland(&init_view, c, cur_v, cbox));
-            if *seed_work >= 64 {
-                f.record(clock::CounterFamily::Polish, *seed_work);
-                *seed_work = 0;
-            }
-        }
-    };
+
     for &r in inc.violated_linear_rows() {
-        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+        if seeder.stopped(frame) {
             break;
         }
-        for term in km.linear_terms(r) {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            seed_col(
-                term.column.slot(),
-                scores,
-                &mut seed_visited,
-                &mut seed_work,
-                frame,
-            );
-        }
+        seeder.seed_all(km.linear_terms(r).iter().map(|t| t.column.slot()), frame);
     }
     for &ind_slot in inc.violated_indicator_rows() {
-        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+        if seeder.stopped(frame) {
             break;
         }
         if let Some(ind) = km.indicators().get(ind_slot) {
-            seed_col(
-                ind.literal.slot(),
-                scores,
-                &mut seed_visited,
-                &mut seed_work,
-                frame,
-            );
+            seeder.seed(ind.literal.slot(), frame);
         }
-        for term in km.indicator_terms(ind_slot) {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            seed_col(
-                term.column.slot(),
-                scores,
-                &mut seed_visited,
-                &mut seed_work,
-                frame,
-            );
-        }
+        let terms = km.indicator_terms(ind_slot);
+        seeder.seed_all(terms.iter().map(|t| t.column.slot()), frame);
     }
     for &card_slot in inc.violated_cardinality_rows() {
-        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+        if seeder.stopped(frame) {
             break;
         }
-        for cid in km.cardinality_columns(card_slot) {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            seed_col(cid.slot(), scores, &mut seed_visited, &mut seed_work, frame);
-        }
+        let cols = km.cardinality_columns(card_slot);
+        seeder.seed_all(cols.iter().map(|c| c.slot()), frame);
     }
     if view.cutoff.is_some_and(rows::CutoffRow::is_violated) {
-        for t in km.level_terms(view.active_slot) {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            seed_col(
-                t.column.slot(),
-                scores,
-                &mut seed_visited,
-                &mut seed_work,
-                frame,
-            );
-        }
+        let terms = km.level_terms(view.active_slot);
+        seeder.seed_all(terms.iter().map(|t| t.column.slot()), frame);
     }
     scoring::charge_dense_scan(frame, ncols);
-    for c in 0..ncols {
-        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
-        }
-        seed_col(c, scores, &mut seed_visited, &mut seed_work, frame);
-    }
-    if seed_work > 0 {
-        frame.record(clock::CounterFamily::Polish, seed_work);
-    }
+    seeder.seed_all(0..ncols, frame);
+    seeder.flush(frame);
 }

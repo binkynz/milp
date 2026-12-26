@@ -7,9 +7,10 @@ use milp_model::kernel::model;
 use milp_model::lp_bridge::direct;
 use milp_model::policy;
 use milp_simplex::session::snapshot as simplex_snapshot;
-use milp_simplex::{bound, model as simplex_model, session as simplex_session};
+use milp_simplex::{model as simplex_model, session as simplex_session};
 
 use crate as heur;
+use crate::adapter_budget;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct InteriorPair {
@@ -21,7 +22,7 @@ pub(super) struct InteriorSession {
     pub(super) orig_col_map: Vec<simplex_model::column::Id>,
     pub(super) pairs: Vec<Option<InteriorPair>>,
     pub(super) simplex: Box<simplex_session::Session>,
-    pub(super) dispatch: super::dispatch::ProjectionDispatch,
+    pub(super) dispatch: super::ProjectionDispatch,
     pub(super) built_at_epoch: u64,
 }
 
@@ -39,39 +40,48 @@ fn side_role(ep: domain::Endpoint) -> simplex_model::column::SideRole {
     }
 }
 
-#[inline(never)]
-pub(super) fn build_interior_session(
-    km: &model::Model,
-    lp_policy: policy::LpBridgePolicy,
-    base: BaseSimplexView<'_>,
-    target: &[i64],
-    prev_lp: &[f64],
-    clock: &mut clock::DetClock,
-) -> Result<Option<Box<InteriorSession>>, heur::HeurError> {
-    let base_simplex = base.simplex;
-    if clock.is_frame_expired() {
-        return Ok(None);
+/// Bounds and steering of one steered column.
+fn steered(
+    lo: domain::Endpoint,
+    hi: domain::Endpoint,
+) -> Result<(domain::Bounds, simplex_model::column::Steering), direct::DirectError> {
+    let bounds = domain::Bounds::steered(lo, hi)?;
+
+    Ok((
+        bounds,
+        simplex_model::column::Steering::of(side_role(lo), side_role(hi)),
+    ))
+}
+
+impl BaseSimplexView<'_> {
+    /// Box of a model column as the base session has tightened it.
+    fn live_box(
+        &self,
+        col_slot: usize,
+        spec: &model::ColumnSpec,
+    ) -> (domain::Endpoint, domain::Endpoint) {
+        super::objective::live_col_bounds(self.simplex, self.col_map, col_slot, spec)
     }
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.num_cols().saturating_mul(2).div_ceil(8).max(1)).unwrap_or(1),
-    );
-    let mut pb = simplex_model::builder::Builder::new();
+}
+
+/// Columns of the interior LP: the model's own, then a target and a distance per wide integer.
+struct InteriorColumns {
+    orig_col_map: Vec<simplex_model::column::Id>,
+    pairs: Vec<Option<InteriorPair>>,
+    active_pairs: Vec<(usize, InteriorPair)>,
+}
+
+/// Adds the columns to `pb`; `None` when no integer needs a pair or the builder rejects one.
+fn add_columns(
+    km: &model::Model,
+    base: BaseSimplexView<'_>,
+    pb: &mut simplex_model::builder::Builder<simplex_model::builder::Pending>,
+) -> Result<Option<InteriorColumns>, direct::DirectError> {
     let mut orig_col_map = Vec::with_capacity(km.num_cols());
     for (col_slot, col_spec) in km.columns().iter().enumerate() {
-        let base_bounds = base
-            .col_map
-            .get(col_slot)
-            .copied()
-            .and_then(|base_sid| base_simplex.bounds(bound::Target::Column(base_sid)));
-        let (live_lo, live_hi) = super::objective::live_endpoint_bounds(col_spec, base_bounds);
-        let bounds =
-            domain::Bounds::steered(live_lo, live_hi).map_err(direct::DirectError::from)?;
-        let steering = simplex_model::column::Steering::of(side_role(live_lo), side_role(live_hi));
-        let sid = pb
-            .steered(bounds, steering)
-            .map_err(direct::DirectError::from)?;
-        orig_col_map.push(sid);
+        let (live_lo, live_hi) = base.live_box(col_slot, col_spec);
+        let (bounds, steering) = steered(live_lo, live_hi)?;
+        orig_col_map.push(pb.steered(bounds, steering)?);
     }
 
     let mut pairs: Vec<Option<InteriorPair>> = vec![None; km.num_cols()];
@@ -80,12 +90,7 @@ pub(super) fn build_interior_session(
         if !super::objective::is_wide_int(col_spec) {
             continue;
         }
-        let base_bounds = base
-            .col_map
-            .get(col_slot)
-            .copied()
-            .and_then(|base_sid| base_simplex.bounds(bound::Target::Column(base_sid)));
-        let (live_lo, live_hi) = super::objective::live_endpoint_bounds(col_spec, base_bounds);
+        let (live_lo, live_hi) = base.live_box(col_slot, col_spec);
         // The target takes the column's own box, the distance `0..=span` (open with either side).
         // Skip unit boxes (binary) and spans wider than half `BOUND_LIMIT` so `0..=span` stays
         // in range and matches `objective::is_wide_int`.
@@ -98,16 +103,8 @@ pub(super) fn build_interior_session(
             },
             _ => domain::Endpoint::Free,
         };
-        let t_bounds =
-            domain::Bounds::steered(live_lo, live_hi).map_err(direct::DirectError::from)?;
-        let t_steering =
-            simplex_model::column::Steering::of(side_role(live_lo), side_role(live_hi));
-        let d_bounds = domain::Bounds::steered(domain::Endpoint::Finite(0), span)
-            .map_err(direct::DirectError::from)?;
-        let d_steering = simplex_model::column::Steering::of(
-            simplex_model::column::SideRole::Owned,
-            side_role(span),
-        );
+        let (t_bounds, t_steering) = steered(live_lo, live_hi)?;
+        let (d_bounds, d_steering) = steered(domain::Endpoint::Finite(0), span)?;
         let Ok(target_col) = pb.steered(t_bounds, t_steering) else {
             return Ok(None);
         };
@@ -124,47 +121,41 @@ pub(super) fn build_interior_session(
         active_pairs.push((col_slot, pair));
     }
 
-    if active_pairs.is_empty() {
-        return Ok(None);
-    }
+    Ok((!active_pairs.is_empty()).then_some(InteriorColumns {
+        orig_col_map,
+        pairs,
+        active_pairs,
+    }))
+}
 
-    let empty_terms =
-        simplex_model::term::Terms::new(std::iter::empty()).map_err(direct::DirectError::from)?;
-    let (mut ob, _) = pb
-        .objective(empty_terms)
-        .map_err(|rej| direct::DirectError::Builder { error: rej.error() })?;
-
-    let mut row_scan_ops = 0_usize;
+/// Copies the nonempty linear and cardinality rows and returns how many there are; `None` when the
+/// frame expires.
+fn copy_rows(
+    km: &model::Model,
+    orig_col_map: &[simplex_model::column::Id],
+    ob: &mut simplex_model::builder::Builder<simplex_model::builder::Objectives>,
+    scan: &mut adapter_budget::BatchedScan,
+    clock: &mut clock::DetClock,
+) -> Result<Option<usize>, direct::DirectError> {
     let mut base_rows = 0_usize;
     for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
         let terms_slice = km.linear_terms(row_slot);
         if terms_slice.is_empty() {
             continue;
         }
-        row_scan_ops = row_scan_ops.saturating_add(terms_slice.len().max(1));
-        if row_scan_ops >= 64 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(row_scan_ops.div_ceil(8)).unwrap_or(1),
-            );
-            row_scan_ops = 0;
-            if clock.is_frame_expired() {
-                return Ok(None);
-            }
+        if scan.add(terms_slice.len(), clock) && clock.is_frame_expired() {
+            return Ok(None);
         }
         let mapped = terms_slice.iter().filter_map(|term| {
             orig_col_map
                 .get(term.column.slot())
-                .copied()
-                .map(|sid| (sid, term.coeff))
+                .map(|&sid| (sid, term.coeff))
         });
-        let terms =
-            simplex_model::term::Terms::from_values(mapped).map_err(direct::DirectError::from)?;
+        let terms = simplex_model::term::Terms::from_values(mapped)?;
         if terms.is_empty() {
             continue;
         }
-        ob.row(terms, row_spec.range)
-            .map_err(direct::DirectError::from)?;
+        ob.row(terms, row_spec.range)?;
         base_rows = base_rows.saturating_add(1);
     }
 
@@ -173,75 +164,143 @@ pub(super) fn build_interior_session(
         if cols_slice.is_empty() {
             continue;
         }
-        row_scan_ops = row_scan_ops.saturating_add(cols_slice.len().max(1));
-        if row_scan_ops >= 64 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(row_scan_ops.div_ceil(8)).unwrap_or(1),
-            );
-            row_scan_ops = 0;
-            if clock.is_frame_expired() {
-                return Ok(None);
-            }
+        if scan.add(cols_slice.len(), clock) && clock.is_frame_expired() {
+            return Ok(None);
         }
-        let mapped = cols_slice.iter().filter_map(|col| {
-            orig_col_map
-                .get(col.slot())
-                .copied()
-                .map(|sid| (sid, 1_i64))
-        });
-        let terms =
-            simplex_model::term::Terms::from_values(mapped).map_err(direct::DirectError::from)?;
+        let mapped = cols_slice
+            .iter()
+            .filter_map(|col| orig_col_map.get(col.slot()).map(|&sid| (sid, 1_i64)));
+        let terms = simplex_model::term::Terms::from_values(mapped)?;
         if terms.is_empty() {
             continue;
         }
-        ob.row(terms, card_spec.sense.to_domain_range(card_spec.rhs))
-            .map_err(direct::DirectError::from)?;
+        ob.row(terms, card_spec.sense.to_domain_range(card_spec.rhs))?;
         base_rows = base_rows.saturating_add(1);
     }
 
-    for &(col_slot, pair) in &active_pairs {
-        let Some(&x_col) = orig_col_map.get(col_slot) else {
+    Ok(Some(base_rows))
+}
+
+/// Adds `dist >= |x - target|` as two rows per pair; returns `false` when the builder rejects one.
+fn add_distance_rows(
+    cols: &InteriorColumns,
+    ob: &mut simplex_model::builder::Builder<simplex_model::builder::Objectives>,
+) -> Result<bool, direct::DirectError> {
+    for &(col_slot, pair) in &cols.active_pairs {
+        let Some(&x_col) = cols.orig_col_map.get(col_slot) else {
             continue;
         };
-        let pos_terms = simplex_model::term::Terms::from_values([
-            (pair.dist_col, 1_i64),
-            (x_col, -1_i64),
-            (pair.target_col, 1_i64),
-        ])
-        .map_err(direct::DirectError::from)?;
-        if ob.row(pos_terms, domain::Range::AtLeast(0)).is_err() {
-            return Ok(None);
-        }
-        let neg_terms = simplex_model::term::Terms::from_values([
-            (pair.dist_col, 1_i64),
-            (x_col, 1_i64),
-            (pair.target_col, -1_i64),
-        ])
-        .map_err(direct::DirectError::from)?;
-        if ob.row(neg_terms, domain::Range::AtLeast(0)).is_err() {
-            return Ok(None);
+        for (x_coeff, target_coeff) in [(-1_i64, 1_i64), (1_i64, -1_i64)] {
+            let terms = simplex_model::term::Terms::from_values([
+                (pair.dist_col, 1_i64),
+                (x_col, x_coeff),
+                (pair.target_col, target_coeff),
+            ])?;
+            if ob.row(terms, domain::Range::AtLeast(0)).is_err() {
+                return Ok(false);
+            }
         }
     }
-    let rem_ops = row_scan_ops.saturating_add(active_pairs.len().saturating_mul(2));
-    if rem_ops > 0 {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(rem_ops.div_ceil(8).max(1)).unwrap_or(1),
-        );
+
+    Ok(true)
+}
+
+/// Extends the base basis to the interior LP: every target starts at its lower bound with the
+/// distance basic, and the distance row on the side of `prev_lp` is basic.
+fn extended_statuses(
+    base_snap: &simplex_snapshot::Snapshot,
+    cols: &InteriorColumns,
+    base_rows: usize,
+    target: &[i64],
+    prev_lp: &[f64],
+) -> Vec<simplex_snapshot::Status> {
+    use simplex_snapshot::Status::{Basic, Lower};
+
+    let pairs = cols.active_pairs.len();
+    let mut statuses = Vec::with_capacity(
+        cols.orig_col_map
+            .len()
+            .saturating_add(base_rows)
+            .saturating_add(pairs.saturating_mul(4)),
+    );
+    statuses.extend((0..cols.orig_col_map.len()).map(|c_idx| {
+        u32::try_from(c_idx)
+            .ok()
+            .and_then(|u| base_snap.column_status_at(u))
+            .unwrap_or(Lower)
+    }));
+    statuses.extend((0..pairs).flat_map(|_| [Lower, Basic]));
+    statuses.extend((0..base_rows).map(|r_idx| {
+        u32::try_from(r_idx)
+            .ok()
+            .and_then(|u| base_snap.row_status_at(u))
+            .unwrap_or(Basic)
+    }));
+    statuses.extend(cols.active_pairs.iter().flat_map(|&(col_slot, _)| {
+        let t_v = target.get(col_slot).copied().unwrap_or(0) as f64;
+        let lp_v = prev_lp.get(col_slot).copied().unwrap_or(t_v);
+        if lp_v >= t_v {
+            [Lower, Basic]
+        } else {
+            [Basic, Lower]
+        }
+    }));
+
+    statuses
+}
+
+/// Builds the projection LP with explicit L1 distances for wide integers, warm-started from the
+/// base basis. `None` when no column needs one or the frame expires.
+#[inline(never)]
+pub(super) fn build_interior_session(
+    km: &model::Model,
+    lp_policy: policy::LpBridgePolicy,
+    base: BaseSimplexView<'_>,
+    target: &[i64],
+    prev_lp: &[f64],
+    clock: &mut clock::DetClock,
+) -> Result<Option<Box<InteriorSession>>, heur::HeurError> {
+    if clock.is_frame_expired() {
+        return Ok(None);
     }
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().saturating_mul(2).div_ceil(8).max(1)).unwrap_or(1),
+    );
+    let mut pb = simplex_model::builder::Builder::new();
+    let Some(cols) = add_columns(km, base, &mut pb)? else {
+        return Ok(None);
+    };
+
+    let empty_terms =
+        simplex_model::term::Terms::new(std::iter::empty()).map_err(direct::DirectError::from)?;
+    let (mut ob, _) = pb
+        .objective(empty_terms)
+        .map_err(|rej| direct::DirectError::Builder { error: rej.error() })?;
+    let mut scan = adapter_budget::BatchedScan::new(8);
+    let Some(base_rows) = copy_rows(km, &cols.orig_col_map, &mut ob, &mut scan, clock)? else {
+        return Ok(None);
+    };
+    if !add_distance_rows(&cols, &mut ob)? {
+        return Ok(None);
+    }
+    // The distance rows join the last partial batch, however long it gets.
+    scan.add(cols.active_pairs.len().saturating_mul(2), clock);
+    scan.flush(clock);
     if clock.is_frame_expired() {
         return Ok(None);
     }
 
     let interior_model = Arc::new(ob.build());
-    let mut int_simplex = simplex_session::Session::new(
-        Arc::clone(&interior_model),
-        super::objective::projection_simplex_policy(lp_policy, false),
-    );
-
-    let base_snap = base_simplex.basis(simplex_snapshot::Weights::Drop);
-    if usize::try_from(base_snap.columns()) == Ok(orig_col_map.len())
+    let new_session = || {
+        simplex_session::Session::new(
+            Arc::clone(&interior_model),
+            super::objective::projection_simplex_policy(lp_policy, false),
+        )
+    };
+    let mut int_simplex = new_session();
+    let base_snap = base.simplex.basis(simplex_snapshot::Weights::Drop);
+    if usize::try_from(base_snap.columns()) == Ok(cols.orig_col_map.len())
         && usize::try_from(base_snap.rows()) == Ok(base_rows)
     {
         let total = usize::try_from(interior_model.columns())
@@ -251,53 +310,21 @@ pub(super) fn build_interior_session(
             clock::CounterFamily::Scan,
             u64::try_from(total.div_ceil(8).max(1)).unwrap_or(1),
         );
-        let mut statuses = Vec::with_capacity(total);
-        for c_idx in 0..orig_col_map.len() {
-            let st = u32::try_from(c_idx)
-                .ok()
-                .and_then(|u| base_snap.column_status_at(u))
-                .unwrap_or(simplex_snapshot::Status::Lower);
-            statuses.push(st);
-        }
-        for _ in &active_pairs {
-            statuses.push(simplex_snapshot::Status::Lower);
-            statuses.push(simplex_snapshot::Status::Basic);
-        }
-        for r_idx in 0..base_rows {
-            let st = u32::try_from(r_idx)
-                .ok()
-                .and_then(|u| base_snap.row_status_at(u))
-                .unwrap_or(simplex_snapshot::Status::Basic);
-            statuses.push(st);
-        }
-        for &(col_slot, _) in &active_pairs {
-            let t_v = target.get(col_slot).copied().unwrap_or(0) as f64;
-            let lp_v = prev_lp.get(col_slot).copied().unwrap_or(t_v);
-            if lp_v >= t_v {
-                statuses.push(simplex_snapshot::Status::Lower);
-                statuses.push(simplex_snapshot::Status::Basic);
-            } else {
-                statuses.push(simplex_snapshot::Status::Basic);
-                statuses.push(simplex_snapshot::Status::Lower);
-            }
-        }
+        let statuses = extended_statuses(&base_snap, &cols, base_rows, target, prev_lp);
         if let Ok(snap) = simplex_snapshot::Snapshot::from_statuses(&interior_model, &statuses)
             && int_simplex.load(&snap).is_err()
         {
             // The synthesized basis snapshot is only an optional warm-start hint;
             // rebuild a fresh session so a rejected restore never leaves partial state.
-            int_simplex = simplex_session::Session::new(
-                Arc::clone(&interior_model),
-                super::objective::projection_simplex_policy(lp_policy, false),
-            );
+            int_simplex = new_session();
         }
     }
 
     Ok(Some(Box::new(InteriorSession {
-        orig_col_map,
-        pairs,
+        orig_col_map: cols.orig_col_map,
+        pairs: cols.pairs,
         simplex: Box::new(int_simplex),
-        dispatch: super::dispatch::ProjectionDispatch::default(),
+        dispatch: super::ProjectionDispatch::default(),
         built_at_epoch: base.bound_epoch,
     })))
 }

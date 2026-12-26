@@ -10,9 +10,52 @@ use super::prop;
 use crate as heur;
 use crate::neighborhood_util;
 use crate::submip;
-use crate::verify;
+use crate::verify::{self, completion_stage};
 
 pub(crate) mod sphere;
+
+/// Open integer columns by how far the relaxation is from the incumbent.
+#[derive(Default)]
+struct RinsCands {
+    agreed: Vec<(problem::column::Id, i64)>,
+    /// Distance, column, and incumbent value of the others.
+    soft: Vec<(f64, problem::column::Id, i64)>,
+    total_ints: usize,
+}
+
+impl RinsCands {
+    fn collect(
+        km: &model::Model,
+        relaxation: &space::Relaxed,
+        incumbent: &[number::Rational],
+        clock: &mut clock::DetClock,
+    ) -> Self {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+        );
+        let mut out = Self::default();
+        for (c, spec) in km.columns().iter().enumerate() {
+            if !super::is_open_integer(spec) {
+                continue;
+            }
+            out.total_ints = out.total_ints.saturating_add(1);
+            let inc_val = incumbent.get(c).and_then(verify::rational_to_i64);
+            let rx = relaxation.value(spec.id).filter(|rx| rx.is_finite());
+            let (Some(inc_val), Some(rx)) = (inc_val, rx) else {
+                continue;
+            };
+            let diff = (rx - (inc_val as f64)).abs();
+            if diff <= 1e-6 {
+                out.agreed.push((spec.id, inc_val));
+            } else {
+                out.soft.push((diff, spec.id, inc_val));
+            }
+        }
+
+        out
+    }
+}
 
 pub(crate) fn run_rins_with_context(
     km: &model::Model,
@@ -22,187 +65,52 @@ pub(crate) fn run_rins_with_context(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<submip::SubMipOutcome, heur::HeurError> {
-    let heur_policy = ctx.heur_policy;
-    let lp_policy = ctx.lp_policy;
     if clock.is_frame_expired()
         || clock::CancelToken::any_cancelled(cancel)
-        || heur_policy.submip.rins_enabled == policy::Switch::Off
+        || ctx.heur_policy.submip.rins_enabled == policy::Switch::Off
     {
         return Ok(submip::SubMipOutcome::default());
     }
 
-    let mut agreed = Vec::new();
-    let mut soft_pool: Vec<(f64, problem::column::Id, i64)> = Vec::new();
-    let mut total_ints = 0_usize;
-    let cols = km.columns();
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
-    );
-
-    let common = cols.len().min(incumbent.len());
-    let (head_cols, tail_cols) = cols.split_at(common);
-    let head_inc = incumbent.get(..common).unwrap_or(&[]);
-    for (spec, inc_r) in head_cols.iter().zip(head_inc.iter()) {
-        if spec.integrality != problem::column::Integrality::Integer {
-            continue;
-        }
-        if matches!((spec.lower.finite(), spec.upper.finite()), (Some(l), Some(h)) if l == h) {
-            continue;
-        }
-        total_ints = total_ints.saturating_add(1);
-        let Some(inc_val) = inc_r.as_i128().and_then(|v| i64::try_from(v).ok()) else {
-            continue;
-        };
-        let Some(rx) = relaxation.value(spec.id) else {
-            continue;
-        };
-        if !rx.is_finite() {
-            continue;
-        }
-        let diff = (rx - (inc_val as f64)).abs();
-        if diff <= 1e-6 {
-            agreed.push((spec.id, inc_val));
-        } else {
-            soft_pool.push((diff, spec.id, inc_val));
-        }
-    }
-    for spec in tail_cols {
-        if spec.integrality == problem::column::Integrality::Integer
-            && !matches!((spec.lower.finite(), spec.upper.finite()), (Some(l), Some(h)) if l == h)
-        {
-            total_ints = total_ints.saturating_add(1);
-        }
-    }
-
+    let RinsCands {
+        agreed,
+        mut soft,
+        total_ints,
+    } = RinsCands::collect(km, relaxation, incumbent, clock);
     if total_ints <= 1 {
         return Ok(submip::SubMipOutcome::default());
     }
-
-    let owned_st;
-    let st = match ctx.structure {
-        Some(existing) => existing,
-        None => {
-            owned_st = structure::Structure::extract_from_model(km, clock);
-            if clock.is_frame_expired() {
-                return Ok(submip::SubMipOutcome::default());
-            }
-            &owned_st
-        }
-    };
-
-    let level_id = km
-        .levels()
-        .get(ctx.active_slot)
-        .map_or(problem::objective::LevelId::new(0), |l| l.id);
-    let prop_budget = prop::prop_budget_sub_ticks(km, heur_policy);
-    let verify::completion_stage::setup::BaseState::Ready(base) =
-        verify::completion_stage::setup::base_propagation(
-            verify::completion_stage::setup::BaseRequest {
-                km,
-                st,
-                shared_model: ctx.shared_model,
-                root_prop: ctx.root_prop,
-                local_boxes: ctx.local_boxes,
-                active_slot: ctx.active_slot,
-                built_trail: None,
-                first_run: verify::completion_stage::setup::FirstRun::Capped(prop_budget),
-            },
-            clock,
-        )?
-    else {
+    let Some(st) = completion_stage::structure_or_extract(km, ctx.structure, clock) else {
         return Ok(submip::SubMipOutcome::default());
     };
-    let mut prop_spent = base.first_run_sub_ticks;
-    let (mut prop, mut trial_trail, mut prop_active) = (base.prop, base.trail, base.settled);
-
-    let mut fixed = Vec::new();
-    let mut unfixed_tracker = prop::UnfixedIntTracker::new(km, &trial_trail);
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
-    );
-    let target_pm = usize::try_from(heur_policy.submip.min_fixing_ratio_per_mille.get())
-        .unwrap_or(0)
-        .min(999);
-    let target = (total_ints.saturating_mul(target_pm))
-        .div_ceil(1_000)
-        .min(total_ints.saturating_sub(1));
-
-    let mut prop_ctx = prop::TrialPropCtx {
-        trial_trail: &mut trial_trail,
-        prop: &mut prop,
-        st,
-        level_id,
-        prop_active: &mut prop_active,
-        prop_budget,
-        prop_spent: &mut prop_spent,
-        clock,
+    let Some(mut trial) = prop::TrialFixings::start(km, &st, &ctx, cancel, clock)? else {
+        return Ok(submip::SubMipOutcome::default());
     };
-
-    let mut scan_ops = 0_usize;
-    for (col_id, inc_val) in agreed {
-        if clock::CancelToken::any_cancelled(cancel) {
-            return Ok(submip::SubMipOutcome::default());
-        }
-        if prop_ctx.clock.is_frame_expired() || unfixed_tracker.free_ints() <= 1 {
-            break;
-        }
-        scan_ops = scan_ops.saturating_add(1);
-        if scan_ops >= 64 {
-            prop_ctx.clock.record(clock::CounterFamily::Scan, 4);
-            scan_ops = 0;
-        }
-        let prev_entries = prop_ctx.trial_trail.entries().len();
-        if let Some(committed) = prop::try_commit_fixing(&mut prop_ctx, col_id, inc_val)? {
-            if committed {
-                fixed.push((col_id, inc_val));
-            }
-            unfixed_tracker.advance(km, prop_ctx.trial_trail, prev_entries);
-        }
+    if !trial.fix_all(agreed, clock)? {
+        return Ok(submip::SubMipOutcome::default());
     }
-    if scan_ops > 0 {
-        prop_ctx.clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(scan_ops.div_ceil(16).max(1)).unwrap_or(1),
-        );
-    }
-
-    if unfixed_tracker.free_ints() > 1 && fixed.len() < target {
-        neighborhood_util::record_sort_ops(soft_pool.len(), prop_ctx.clock);
-        soft_pool.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (diff, col_id, inc_val) in soft_pool {
-            if diff > super::MAX_COMPATIBLE_ROUND_DIFF
-                || fixed.len() >= target
-                || unfixed_tracker.free_ints() <= 1
-                || prop_ctx.clock.is_frame_expired()
-                || clock::CancelToken::any_cancelled(cancel)
-            {
+    let target = prop::fixing_target(total_ints, &ctx.heur_policy.submip);
+    if trial.free_ints() > 1 && trial.fixed.len() < target {
+        neighborhood_util::record_sort_ops(soft.len(), clock);
+        soft.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (diff, col, inc_val) in soft {
+            if diff > super::MAX_COMPATIBLE_ROUND_DIFF || !trial.wants_more(target, clock) {
                 break;
             }
-            let prev_entries = prop_ctx.trial_trail.entries().len();
-            if let Some(committed) = prop::try_commit_fixing(&mut prop_ctx, col_id, inc_val)? {
-                if committed {
-                    fixed.push((col_id, inc_val));
-                }
-                unfixed_tracker.advance(km, prop_ctx.trial_trail, prev_entries);
-            }
+            trial.fix(col, inc_val, clock)?;
         }
     }
-
-    if fixed.is_empty() || unfixed_tracker.free_ints() == 0 {
+    if trial.fixed.is_empty() || trial.free_ints() == 0 {
         return Ok(submip::SubMipOutcome::default());
     }
 
     let inc_obj = verify::evaluate_level_objective_exact(km, ctx.active_slot, incumbent);
-    let extra_rows = Vec::new();
     let mut tightened_bounds = Vec::new();
     super::append_local_box_tightenings(km, ctx.local_boxes, &mut tightened_bounds);
-
     let spec = submip::SubMipSpec {
-        fixed_integers: fixed,
+        fixed_integers: trial.fixed,
         tightened_bounds,
-        extra_rows,
+        extra_rows: Vec::new(),
         override_objective: None,
         cutoff_objective_upper: Some(inc_obj),
         source: heur::CandidateSource::Rins,
@@ -210,16 +118,37 @@ pub(crate) fn run_rins_with_context(
         active_slot: ctx.active_slot,
         stop_mode: submip::SubMipStopMode::ContinueImproving,
     };
+    let extras = ctx.extras(&[], submip::SubMipSearchMode::Optimality);
 
-    submip::run_submip_with_extras(
-        km,
-        &spec,
-        ctx.extras(&[], submip::SubMipSearchMode::Optimality),
-        heur_policy,
-        lp_policy,
-        cancel,
-        clock,
-    )
+    ctx.solve(km, &spec, extras, cancel, clock)
+}
+
+/// Integer columns where both points agree, and the number of all integer columns.
+fn agreed_candidates(
+    km: &model::Model,
+    st: &structure::Structure,
+    abs_costs: &[u64],
+    best: &[number::Rational],
+    partner: &[number::Rational],
+) -> (Vec<super::SafetyCand>, usize) {
+    let mut agreed = Vec::new();
+    let mut total_ints = 0_usize;
+    for (c, spec) in km.columns().iter().enumerate() {
+        if spec.integrality != problem::column::Integrality::Integer {
+            continue;
+        }
+        total_ints = total_ints.saturating_add(1);
+        let value_in = |point: &[number::Rational]| point.get(c).and_then(verify::rational_to_i64);
+        if let Some(val) = value_in(best)
+            && value_in(partner) == Some(val)
+        {
+            let cost = abs_costs.get(c).copied().unwrap_or(0);
+            let locks = super::restricting_locks(spec, val, st.locks.get(spec.id));
+            agreed.push((cost > 0, locks, cost, spec.id, val));
+        }
+    }
+
+    (agreed, total_ints)
 }
 
 pub(crate) fn run_crossover_with_context(
@@ -239,58 +168,14 @@ pub(crate) fn run_crossover_with_context(
     }
 
     let abs_costs = neighborhood_util::compute_abs_costs(km, ctx.active_slot, clock);
-    let owned_st;
-    let st = match ctx.structure {
-        Some(existing) => existing,
-        None => {
-            owned_st = structure::Structure::extract_from_model(km, clock);
-            if clock.is_frame_expired() {
-                return Ok(submip::SubMipOutcome::default());
-            }
-            &owned_st
-        }
+    let Some(st) = completion_stage::structure_or_extract(km, ctx.structure, clock) else {
+        return Ok(submip::SubMipOutcome::default());
     };
-
-    let mut agreed_cands: Vec<(bool, u32, u64, problem::column::Id, i64)> = Vec::new();
-    let mut total_ints = 0_usize;
-    let cols = km.columns();
     clock.record(
         clock::CounterFamily::Scan,
         u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
     );
-
-    let common = cols.len().min(best.len()).min(partner.len());
-    let (head_cols, tail_cols) = cols.split_at(common);
-    let head_best = best.get(..common).unwrap_or(&[]);
-    let head_partner = partner.get(..common).unwrap_or(&[]);
-    let mut cost_iter = abs_costs.iter();
-    for ((spec, r1), r2) in head_cols
-        .iter()
-        .zip(head_best.iter())
-        .zip(head_partner.iter())
-    {
-        let cost = cost_iter.next().copied().unwrap_or(0);
-        if spec.integrality != problem::column::Integrality::Integer {
-            continue;
-        }
-        total_ints = total_ints.saturating_add(1);
-        let Some(v1) = r1.as_i128().and_then(|v| i64::try_from(v).ok()) else {
-            continue;
-        };
-        let Some(v2) = r2.as_i128().and_then(|v| i64::try_from(v).ok()) else {
-            continue;
-        };
-        if v1 == v2 {
-            let locks = super::restricting_locks(spec, v1, st.locks.get(spec.id));
-            agreed_cands.push((cost > 0, locks, cost, spec.id, v1));
-        }
-    }
-    for spec in tail_cols {
-        if spec.integrality == problem::column::Integrality::Integer {
-            total_ints = total_ints.saturating_add(1);
-        }
-    }
-
+    let (mut agreed_cands, total_ints) = agreed_candidates(km, &st, &abs_costs, best, partner);
     if !prop::meets_fixing_ratio(
         total_ints,
         agreed_cands.len(),

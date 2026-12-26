@@ -130,6 +130,131 @@ pub(super) fn gather_ind_neighbors(
     ops
 }
 
+/// Start values of one column: from the relaxation or the locks, near zero, and at the cheaper
+/// bound.
+fn column_seeds(
+    cbox: &trail::ColBox,
+    obj_c: i64,
+    locks: structure::LockCounts,
+    relaxed: Option<f64>,
+) -> [i64; 3] {
+    let primary = match relaxed {
+        Some(rx) => verify::round_f64_in_box(cbox.lower, cbox.upper, rx),
+        None => verify::initial_integer_seed_in_box(cbox, obj_c, locks),
+    };
+    let (lower, upper) = (cbox.lower.finite(), cbox.upper.finite());
+    let only_up_free = locks.up == 0 && locks.down > 0;
+    let only_down_free = locks.down == 0 && locks.up > 0;
+    let z_base = verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0);
+    let zero = if obj_c == 0 && only_up_free {
+        upper.unwrap_or(z_base)
+    } else if obj_c == 0 && only_down_free {
+        lower.unwrap_or(z_base)
+    } else {
+        z_base
+    };
+    let cost = if obj_c > 0 || (obj_c == 0 && only_down_free) {
+        lower.unwrap_or(zero)
+    } else if obj_c < 0 || (obj_c == 0 && only_up_free) {
+        upper.unwrap_or(zero)
+    } else {
+        zero
+    };
+
+    [
+        primary,
+        zero,
+        verify::clamp_i64_to_box(cbox.lower, cbox.upper, cost),
+    ]
+}
+
+/// Which of the three seeds violate linear row `r` whatever the continuous columns take in their
+/// boxes. An activity that overflows counts as violated.
+fn row_violations(
+    km: &model::Model,
+    boxes: &[trail::ColBox],
+    seeds: &[Vec<i64>; 3],
+    r: usize,
+    range: domain::Range,
+) -> [bool; 3] {
+    let mut acts = [Some(0_i128); 3];
+    let mut cont_min: Option<i128> = Some(0);
+    let mut cont_max: Option<i128> = Some(0);
+    for term in km.linear_terms(r) {
+        if term.coeff == 0 {
+            continue;
+        }
+        let slot = term.column.slot();
+        let Some(spec) = km.columns().get(slot) else {
+            continue;
+        };
+        let c = i128::from(term.coeff);
+        if spec.integrality == problem::column::Integrality::Integer {
+            for (act, seed) in acts.iter_mut().zip(seeds) {
+                let v = i128::from(seed.get(slot).copied().unwrap_or(0));
+                *act = act.and_then(|a| a.checked_add(c.checked_mul(v)?));
+            }
+            continue;
+        }
+
+        let ep = |b: domain::Endpoint| c.checked_mul(i128::from(b.finite()?));
+        let (b_lo, b_hi) = boxes
+            .get(slot)
+            .map_or((spec.lower, spec.upper), |b| (b.lower, b.upper));
+        let (t_lo, t_hi) = if c > 0 {
+            (ep(b_lo), ep(b_hi))
+        } else {
+            (ep(b_hi), ep(b_lo))
+        };
+        cont_min = cont_min.zip(t_lo).and_then(|(a, b)| a.checked_add(b));
+        cont_max = cont_max.zip(t_hi).and_then(|(a, b)| a.checked_add(b));
+    }
+
+    let (lo, hi) = range.bounds();
+    let slack = |side: Option<i64>, cont: Option<i128>| {
+        side.zip(cont)
+            .map(|(s, cm)| i128::from(s).saturating_sub(cm))
+    };
+    let eff_range = (slack(lo, cont_max), slack(hi, cont_min));
+    acts.map(|act| act.is_none_or(|a| row_eval::range_exact_violation_i128(eff_range, a) > 0))
+}
+
+/// Violated linear rows of each seed; `None` when the frame expires.
+fn count_violations(
+    km: &model::Model,
+    boxes: &[trail::ColBox],
+    seeds: &[Vec<i64>; 3],
+    frame: &mut clock::ClockFrame<'_>,
+) -> Option<[usize; 3]> {
+    let mut viols = [0_usize; 3];
+    let mut term_ops = 0_u64;
+    for (r, row) in km.linear_rows().iter().enumerate() {
+        if frame.is_expired() {
+            return None;
+        }
+        let len = km.linear_terms(r).len().max(1);
+        term_ops = term_ops.saturating_add(u64::try_from(len).unwrap_or(1));
+        if term_ops >= 512 {
+            frame.record(clock::CounterFamily::Scan, term_ops.div_ceil(8));
+            term_ops = 0;
+            if frame.is_expired() {
+                return None;
+            }
+        }
+        let violated = row_violations(km, boxes, seeds, r, row.range);
+        for (count, is_violated) in viols.iter_mut().zip(violated) {
+            *count = count.saturating_add(usize::from(is_violated));
+        }
+    }
+    if term_ops > 0 {
+        frame.record(clock::CounterFamily::Scan, term_ops.div_ceil(8).max(1));
+    }
+
+    (!frame.is_expired()).then_some(viols)
+}
+
+/// The seed that violates the fewest linear rows, ties to the preferred one and then the cheaper.
+/// A frame that expires first leaves the relaxation or lock seed, possibly partly filled.
 pub(super) fn choose_best_seed(
     km: &model::Model,
     st: &structure::Structure,
@@ -140,10 +265,7 @@ pub(super) fn choose_best_seed(
     frame: &mut clock::ClockFrame<'_>,
 ) -> Vec<i64> {
     let ncols = km.num_cols();
-    let mut seed_primary = vec![0_i64; ncols];
-    let mut seed_zero = vec![0_i64; ncols];
-    let mut seed_cost = vec![0_i64; ncols];
-
+    let mut seeds = [vec![0_i64; ncols], vec![0_i64; ncols], vec![0_i64; ncols]];
     let mut col_ops = 0_u64;
     for (c, spec) in km.columns().iter().enumerate() {
         col_ops += 1;
@@ -151,45 +273,23 @@ pub(super) fn choose_best_seed(
             frame.record(clock::CounterFamily::Scan, 4);
             col_ops = 0;
             if frame.is_expired() {
-                return seed_primary;
+                let [primary, ..] = seeds;
+                return primary;
             }
         }
         let Some(cbox) = boxes.get(c) else {
             continue;
         };
-        let obj_c = obj_coeffs.get(c).copied().unwrap_or(0);
-        let locks = st.locks.get(spec.id);
-        let p_val = if has_relaxation {
-            let rx = relaxed.get(c).copied().unwrap_or(0.0);
-            verify::round_f64_in_box(cbox.lower, cbox.upper, rx)
-        } else {
-            verify::initial_integer_seed_in_box(cbox, obj_c, locks)
-        };
-        let z_base = verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0);
-        let z_val = if obj_c == 0 && locks.up == 0 && locks.down > 0 {
-            cbox.upper.finite().unwrap_or(z_base)
-        } else if obj_c == 0 && locks.down == 0 && locks.up > 0 {
-            cbox.lower.finite().unwrap_or(z_base)
-        } else {
-            z_base
-        };
-        let c_raw = if obj_c > 0 || (obj_c == 0 && locks.down == 0 && locks.up > 0) {
-            cbox.lower.finite().unwrap_or(z_val)
-        } else if obj_c < 0 || (obj_c == 0 && locks.up == 0 && locks.down > 0) {
-            cbox.upper.finite().unwrap_or(z_val)
-        } else {
-            z_val
-        };
-        let c_val = verify::clamp_i64_to_box(cbox.lower, cbox.upper, c_raw);
-
-        if let Some(dst) = seed_primary.get_mut(c) {
-            *dst = p_val;
-        }
-        if let Some(dst) = seed_zero.get_mut(c) {
-            *dst = z_val;
-        }
-        if let Some(dst) = seed_cost.get_mut(c) {
-            *dst = c_val;
+        let values = column_seeds(
+            cbox,
+            obj_coeffs.get(c).copied().unwrap_or(0),
+            st.locks.get(spec.id),
+            has_relaxation.then(|| relaxed.get(c).copied().unwrap_or(0.0)),
+        );
+        for (seed, value) in seeds.iter_mut().zip(values) {
+            if let Some(dst) = seed.get_mut(c) {
+                *dst = value;
+            }
         }
     }
     let rem_col = col_ops.div_ceil(16);
@@ -197,122 +297,30 @@ pub(super) fn choose_best_seed(
         frame.record(clock::CounterFamily::Scan, rem_col);
     }
 
-    if seed_primary == seed_zero && seed_zero == seed_cost {
-        return seed_primary;
-    }
-
-    let cols = km.columns();
-    let mut viols = [0_usize; 3];
-    let mut term_ops = 0_u64;
-
-    for (r, row) in km.linear_rows().iter().enumerate() {
-        if frame.is_expired() {
-            return seed_primary;
-        }
-        let terms = km.linear_terms(r);
-        term_ops = term_ops.saturating_add(u64::try_from(terms.len().max(1)).unwrap_or(1));
-        if term_ops >= 512 {
-            frame.record(clock::CounterFamily::Scan, term_ops.div_ceil(8));
-            term_ops = 0;
-            if frame.is_expired() {
-                return seed_primary;
-            }
-        }
-        let mut acts = [0_i128; 3];
-        let mut cont_min: Option<i128> = Some(0);
-        let mut cont_max: Option<i128> = Some(0);
-        let mut ovf = [false; 3];
-
-        for term in terms {
-            if term.coeff == 0 {
-                continue;
-            }
-            let slot = term.column.slot();
-            let Some(spec) = cols.get(slot) else {
-                continue;
-            };
-            let c = i128::from(term.coeff);
-            if spec.integrality == problem::column::Integrality::Integer {
-                let vs = [
-                    seed_primary.get(slot).copied().unwrap_or(0),
-                    seed_zero.get(slot).copied().unwrap_or(0),
-                    seed_cost.get(slot).copied().unwrap_or(0),
-                ];
-                for ((act_ref, ovf_ref), v) in acts.iter_mut().zip(ovf.iter_mut()).zip(vs) {
-                    if !*ovf_ref {
-                        if let Some(p) = c.checked_mul(i128::from(v))
-                            && let Some(next) = act_ref.checked_add(p)
-                        {
-                            *act_ref = next;
-                        } else {
-                            *ovf_ref = true;
-                        }
-                    }
-                }
-            } else {
-                let ep = |b: domain::Endpoint| match b {
-                    domain::Endpoint::Finite(v) => c.checked_mul(i128::from(v)),
-                    domain::Endpoint::Free => None,
-                };
-                let (b_lo, b_hi) = boxes
-                    .get(slot)
-                    .map_or((spec.lower, spec.upper), |b| (b.lower, b.upper));
-                let (t_lo, t_hi) = if c > 0 {
-                    (ep(b_lo), ep(b_hi))
-                } else {
-                    (ep(b_hi), ep(b_lo))
-                };
-                cont_min = match (cont_min, t_lo) {
-                    (Some(a), Some(b)) => a.checked_add(b),
-                    _ => None,
-                };
-                cont_max = match (cont_max, t_hi) {
-                    (Some(a), Some(b)) => a.checked_add(b),
-                    _ => None,
-                };
-            }
-        }
-
-        let (lo, hi) = row.range.bounds();
-        let eff_lo = match (lo, cont_max) {
-            (Some(l), Some(cm)) => Some(i128::from(l).saturating_sub(cm)),
-            _ => None,
-        };
-        let eff_hi = match (hi, cont_min) {
-            (Some(h), Some(cm)) => Some(i128::from(h).saturating_sub(cm)),
-            _ => None,
-        };
-        for ((v_count, act), is_ovf) in viols.iter_mut().zip(acts).zip(ovf) {
-            if is_ovf || row_eval::range_exact_violation_i128((eff_lo, eff_hi), act) > 0 {
-                *v_count = v_count.saturating_add(1);
-            }
-        }
-    }
-
-    if term_ops > 0 {
-        frame.record(clock::CounterFamily::Scan, term_ops.div_ceil(8).max(1));
-    }
-    if frame.is_expired() {
-        return seed_primary;
-    }
+    let all_equal = seeds.iter().zip(seeds.iter().skip(1)).all(|(a, b)| a == b);
+    let viols = if all_equal {
+        None
+    } else {
+        count_violations(km, boxes, &seeds, frame)
+    };
+    let Some(viols) = viols else {
+        let [primary, ..] = seeds;
+        return primary;
+    };
 
     frame.record(
         clock::CounterFamily::Scan,
         u64::try_from(ncols.saturating_mul(3).div_ceil(16).max(1)).unwrap_or(1),
     );
-    let obj_p = scoring::evaluate_i64_obj(obj_coeffs, &seed_primary);
-    let obj_z = scoring::evaluate_i64_obj(obj_coeffs, &seed_zero);
-    let obj_c = scoring::evaluate_i64_obj(obj_coeffs, &seed_cost);
-
-    let candidates = [
-        (viols[0], usize::from(!has_relaxation), obj_p, seed_primary),
-        (viols[1], 1_usize, obj_z, seed_zero),
-        (viols[2], usize::from(has_relaxation), obj_c, seed_cost),
-    ];
-    candidates
+    let preference = [usize::from(!has_relaxation), 1, usize::from(has_relaxation)];
+    viols
         .into_iter()
-        .min_by_key(|&(v, pref, o, _)| (v, pref, o))
-        .map_or_else(Vec::new, |(_, _, _, s)| s)
+        .zip(preference)
+        .zip(seeds)
+        .min_by_key(|((viol, pref), seed)| {
+            (*viol, *pref, scoring::evaluate_i64_obj(obj_coeffs, seed))
+        })
+        .map_or_else(Vec::new, |(_, seed)| seed)
 }
 
 pub(super) struct LpFreeSeedCtx<'a> {

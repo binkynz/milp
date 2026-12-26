@@ -5,7 +5,8 @@ use milp_exact::number;
 use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 use milp_model::policy;
 
-use crate::{submip, verify};
+use crate::verify::completion_stage::setup;
+use crate::{adapter_budget, submip, verify};
 
 pub(super) struct TrialPropCtx<'a> {
     pub(super) trial_trail: &'a mut trail::Trail,
@@ -234,6 +235,170 @@ pub(super) fn try_commit_interval(
     }
 }
 
+/// Integer fixings committed one at a time on a propagated trail of the neighborhood.
+pub(super) struct TrialFixings<'a> {
+    km: &'a model::Model,
+    st: &'a structure::Structure,
+    cancel: Option<&'a clock::CancelToken>,
+    level_id: problem::objective::LevelId,
+    trail: trail::Trail,
+    prop: propagation::Propagation,
+    prop_active: bool,
+    prop_budget: u64,
+    prop_spent: u64,
+    unfixed: UnfixedIntTracker,
+    pub(super) fixed: Vec<(problem::column::Id, i64)>,
+}
+
+impl<'a> TrialFixings<'a> {
+    /// Propagates the starting boxes. `None` when they admit no point or the setup does not fit.
+    pub(super) fn start(
+        km: &'a model::Model,
+        st: &'a structure::Structure,
+        ctx: &super::SubMipContext<'_>,
+        cancel: Option<&'a clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<Self>, invariant::Error> {
+        let prop_budget = prop_budget_sub_ticks(km, ctx.heur_policy);
+        let base_req = setup::BaseRequest {
+            km,
+            st,
+            shared_model: ctx.shared_model,
+            root_prop: ctx.root_prop,
+            local_boxes: ctx.local_boxes,
+            active_slot: ctx.active_slot,
+            built_trail: None,
+            first_run: setup::FirstRun::Capped(prop_budget),
+        };
+        let setup::BaseState::Ready(base) = setup::base_propagation(base_req, clock)? else {
+            return Ok(None);
+        };
+        let unfixed = UnfixedIntTracker::new(km, &base.trail);
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
+        );
+
+        Ok(Some(Self {
+            km,
+            st,
+            cancel,
+            level_id: setup::objective_level_id(km, ctx.active_slot),
+            trail: base.trail,
+            prop: base.prop,
+            prop_active: base.settled,
+            prop_budget,
+            prop_spent: base.first_run_sub_ticks,
+            unfixed,
+            fixed: Vec::new(),
+        }))
+    }
+
+    pub(super) const fn free_ints(&self) -> usize {
+        self.unfixed.free_ints()
+    }
+
+    /// Whether fixings are still propagated.
+    pub(super) const fn is_propagating(&self) -> bool {
+        self.prop_active
+    }
+
+    pub(super) const fn trail(&self) -> &trail::Trail {
+        &self.trail
+    }
+
+    fn trial_ctx<'b>(&'b mut self, clock: &'b mut clock::DetClock) -> TrialPropCtx<'b> {
+        TrialPropCtx {
+            trial_trail: &mut self.trail,
+            prop: &mut self.prop,
+            st: self.st,
+            level_id: self.level_id,
+            prop_active: &mut self.prop_active,
+            prop_budget: self.prop_budget,
+            prop_spent: &mut self.prop_spent,
+            clock,
+        }
+    }
+
+    /// Fixes `col` to `val` unless that conflicts.
+    pub(super) fn fix(
+        &mut self,
+        col: problem::column::Id,
+        val: i64,
+        clock: &mut clock::DetClock,
+    ) -> Result<(), invariant::Error> {
+        let prev_entries = self.trail.entries().len();
+        if let Some(is_new) = try_commit_fixing(&mut self.trial_ctx(clock), col, val)? {
+            if is_new {
+                self.fixed.push((col, val));
+            }
+            self.unfixed.advance(self.km, &self.trail, prev_entries);
+        }
+
+        Ok(())
+    }
+
+    /// Fixes every candidate in order while at least two integers are free. Returns `false` when
+    /// the run is cancelled.
+    pub(super) fn fix_all(
+        &mut self,
+        cands: impl IntoIterator<Item = (problem::column::Id, i64)>,
+        clock: &mut clock::DetClock,
+    ) -> Result<bool, invariant::Error> {
+        let mut scan = adapter_budget::BatchedScan::new(16);
+        for (col, val) in cands {
+            if clock::CancelToken::any_cancelled(self.cancel) {
+                return Ok(false);
+            }
+            if clock.is_frame_expired() || self.free_ints() <= 1 {
+                break;
+            }
+            scan.add(1, clock);
+            self.fix(col, val, clock)?;
+        }
+        scan.flush(clock);
+
+        Ok(true)
+    }
+
+    /// Whether to go on fixing toward `target` fixed columns.
+    pub(super) fn wants_more(&self, target: usize, clock: &clock::DetClock) -> bool {
+        self.fixed.len() < target
+            && self.free_ints() > 1
+            && !clock.is_frame_expired()
+            && !clock::CancelToken::any_cancelled(self.cancel)
+    }
+
+    /// Tightens the given sides of `col` unless that conflicts. Returns `true` if kept.
+    pub(super) fn tighten(
+        &mut self,
+        col: problem::column::Id,
+        new_lower: Option<i64>,
+        new_upper: Option<i64>,
+        clock: &mut clock::DetClock,
+    ) -> Result<bool, invariant::Error> {
+        let prev_entries = self.trail.entries().len();
+        let is_kept = try_commit_interval(&mut self.trial_ctx(clock), col, new_lower, new_upper)?;
+        if is_kept {
+            self.unfixed.advance(self.km, &self.trail, prev_entries);
+        }
+
+        Ok(is_kept)
+    }
+}
+
+/// Integers to fix out of `total_ints` for the policy's fixing ratio, leaving at least one free.
+pub(super) fn fixing_target(total_ints: usize, submip_policy: &policy::SubMipPolicy) -> usize {
+    let per_mille = usize::try_from(submip_policy.min_fixing_ratio_per_mille.get())
+        .unwrap_or(0)
+        .min(999);
+
+    total_ints
+        .saturating_mul(per_mille)
+        .div_ceil(1_000)
+        .min(total_ints.saturating_sub(1))
+}
+
 pub(super) fn meets_fixing_ratio(
     total_ints: usize,
     fixed_count: usize,
@@ -331,11 +496,7 @@ pub(super) fn derive_local_branching_radius(
         if !rx.is_finite() {
             continue;
         }
-        if let Some(iv) = incumbent
-            .get(c)
-            .and_then(|r| r.as_i128())
-            .and_then(|v| i64::try_from(v).ok())
-        {
+        if let Some(iv) = incumbent.get(c).and_then(verify::rational_to_i64) {
             let diff = ((rx - (iv as f64)).abs() / ((hi - lo) as f64).max(1.0)).clamp(0.0, 1.0);
             if diff > 0.05 {
                 frac_dist += diff;
@@ -355,116 +516,124 @@ pub(super) fn derive_local_branching_radius(
         .min(tracked_vars)
 }
 
+impl DistanceTerms {
+    /// Tracks a binary column at `val`; other values add nothing.
+    fn add_binary(&mut self, col: problem::column::Id, val: i64) {
+        let coeff = match val {
+            0 => 1,
+            1 => {
+                self.ones = self.ones.saturating_add(1);
+                -1
+            }
+            _ => return,
+        };
+        self.terms.push((col, coeff));
+        self.tracked_vars = self.tracked_vars.saturating_add(1);
+    }
+
+    /// Tracks whether a general integer over `[lo, hi]` leaves `val`, with a binary per direction.
+    /// `None` when a slack column cannot be built.
+    fn add_general(
+        &mut self,
+        base_cols: usize,
+        col: problem::column::Id,
+        (lo, hi): (i64, i64),
+        val: i64,
+    ) -> Option<()> {
+        let down_span = i128::from(val).checked_sub(i128::from(lo))?;
+        let up_span = i128::from(hi).checked_sub(i128::from(val))?;
+        let fits = |span: i128| span == 0 || domain::Coefficient::admits(span);
+        if !fits(down_span) || !fits(up_span) {
+            return Some(());
+        }
+
+        let mut slacks = Vec::with_capacity(2);
+        if down_span > 0 {
+            let coeff = i64::try_from(down_span).ok()?;
+            slacks.push(self.add_slack(base_cols, (col, coeff), domain::Range::AtLeast(val))?);
+        }
+        if up_span > 0 {
+            let coeff = i64::try_from(up_span.checked_neg()?).ok()?;
+            slacks.push(self.add_slack(base_cols, (col, coeff), domain::Range::AtMost(val))?);
+        }
+        if slacks.len() == 2 {
+            self.extra_rows.push(submip::SubMipExtraRow {
+                terms: slacks.into_iter().map(|slack| (slack, 1)).collect(),
+                range: domain::Range::AtMost(1),
+            });
+        }
+        self.tracked_vars = self.tracked_vars.saturating_add(1);
+
+        Some(())
+    }
+
+    /// Adds a binary that relaxes `col` in `range` by `coeff` when it is one.
+    fn add_slack(
+        &mut self,
+        base_cols: usize,
+        (col, coeff): (problem::column::Id, i64),
+        range: domain::Range,
+    ) -> Option<problem::column::Id> {
+        let slot = u32::try_from(base_cols.checked_add(self.extra_cols.len())?).ok()?;
+        let slack = problem::column::Id::new(slot);
+        self.extra_cols
+            .push(problem::column::Column::binary().ok()?);
+        self.extra_rows.push(submip::SubMipExtraRow {
+            terms: vec![(col, 1), (slack, coeff)],
+            range,
+        });
+        self.terms.push((slack, 1));
+
+        Some(slack)
+    }
+}
+
+/// Finite bounds of `spec` inside `local`, unless a side is open or the box holds one value.
+fn open_finite_box(spec: &model::ColumnSpec, local: Option<&trail::ColBox>) -> Option<(i64, i64)> {
+    let local_lo = local.and_then(|cbox| cbox.lower.finite());
+    let local_hi = local.and_then(|cbox| cbox.upper.finite());
+    let lo = spec.lower.finite().max(local_lo)?;
+    let hi = match (spec.upper.finite(), local_hi) {
+        (Some(root), Some(local)) => root.min(local),
+        (root, local) => root.or(local)?,
+    };
+
+    (lo < hi).then_some((lo, hi))
+}
+
+/// Terms measuring the distance to `incumbent` over the open bounded integer columns.
 pub(super) fn collect_distance_slacks(
     km: &model::Model,
     local_boxes: Option<&[trail::ColBox]>,
     incumbent: &[number::Rational],
 ) -> Option<DistanceTerms> {
-    let base_cols = km.num_cols();
-    let mut terms = Vec::new();
-    let mut ones = 0_i128;
-    let mut tracked_vars = 0_usize;
-    let mut extra_cols = Vec::new();
-    let mut extra_rows = Vec::new();
-
+    let mut out = DistanceTerms {
+        terms: Vec::new(),
+        ones: 0,
+        tracked_vars: 0,
+        extra_cols: Vec::new(),
+        extra_rows: Vec::new(),
+    };
     for (c, spec) in km.columns().iter().enumerate() {
         if spec.integrality != problem::column::Integrality::Integer {
             continue;
         }
-        let mut lo_ep = spec.lower;
-        let mut hi_ep = spec.upper;
-        if let Some(cbox) = local_boxes.and_then(|boxes| boxes.get(c)) {
-            if let Some(local_lo) = cbox.lower.finite()
-                && lo_ep.finite().is_none_or(|cur| local_lo > cur)
-            {
-                lo_ep = domain::Endpoint::Finite(local_lo);
-            }
-            if let Some(local_hi) = cbox.upper.finite()
-                && hi_ep.finite().is_none_or(|cur| local_hi < cur)
-            {
-                hi_ep = domain::Endpoint::Finite(local_hi);
-            }
-        }
-        let (Some(lo), Some(hi)) = (lo_ep.finite(), hi_ep.finite()) else {
+        let local = local_boxes.and_then(|boxes| boxes.get(c));
+        let Some((lo, hi)) = open_finite_box(spec, local) else {
             continue;
         };
-        if lo >= hi {
-            continue;
-        }
-        if lo == 0 && hi == 1 {
-            let Some(v) = incumbent
-                .get(c)
-                .and_then(|r| r.as_i128())
-                .and_then(|iv| i64::try_from(iv).ok())
-            else {
-                continue;
-            };
-            if v == 1 {
-                terms.push((spec.id, -1_i64));
-                ones = ones.saturating_add(1);
-                tracked_vars = tracked_vars.saturating_add(1);
-            } else if v == 0 {
-                terms.push((spec.id, 1_i64));
-                tracked_vars = tracked_vars.saturating_add(1);
+        let val = incumbent.get(c).and_then(verify::rational_to_i64);
+        if (lo, hi) == (0, 1) {
+            if let Some(val) = val {
+                out.add_binary(spec.id, val);
             }
             continue;
         }
-        let iv = incumbent
-            .get(c)
-            .and_then(|r| r.as_i128())
-            .and_then(|v| i64::try_from(v).ok())
-            .unwrap_or(lo)
-            .clamp(lo, hi);
-        let down_span = i128::from(iv).checked_sub(i128::from(lo))?;
-        let up_span = i128::from(hi).checked_sub(i128::from(iv))?;
-        let down_ok = down_span == 0 || domain::Coefficient::admits(down_span);
-        let up_ok = up_span == 0 || domain::Coefficient::admits(up_span);
-        if !down_ok || !up_ok {
-            continue;
-        }
-
-        let mut d_minus = None;
-        let mut d_plus = None;
-        if down_span > 0 {
-            let slot = u32::try_from(base_cols.checked_add(extra_cols.len())?).ok()?;
-            let d_id = problem::column::Id::new(slot);
-            extra_cols.push(problem::column::Column::binary().ok()?);
-            let span_i64 = i64::try_from(down_span).ok()?;
-            extra_rows.push(submip::SubMipExtraRow {
-                terms: vec![(spec.id, 1_i64), (d_id, span_i64)],
-                range: domain::Range::AtLeast(iv),
-            });
-            terms.push((d_id, 1_i64));
-            d_minus = Some(d_id);
-        }
-        if up_span > 0 {
-            let slot = u32::try_from(base_cols.checked_add(extra_cols.len())?).ok()?;
-            let d_id = problem::column::Id::new(slot);
-            extra_cols.push(problem::column::Column::binary().ok()?);
-            let neg_span_i64 = i64::try_from(up_span.checked_neg()?).ok()?;
-            extra_rows.push(submip::SubMipExtraRow {
-                terms: vec![(spec.id, 1_i64), (d_id, neg_span_i64)],
-                range: domain::Range::AtMost(iv),
-            });
-            terms.push((d_id, 1_i64));
-            d_plus = Some(d_id);
-        }
-        if let (Some(dm), Some(dp)) = (d_minus, d_plus) {
-            extra_rows.push(submip::SubMipExtraRow {
-                terms: vec![(dm, 1_i64), (dp, 1_i64)],
-                range: domain::Range::AtMost(1_i64),
-            });
-        }
-        tracked_vars = tracked_vars.saturating_add(1);
+        let val = val.unwrap_or(lo).clamp(lo, hi);
+        out.add_general(km.num_cols(), spec.id, (lo, hi), val)?;
     }
 
-    Some(DistanceTerms {
-        terms,
-        ones,
-        tracked_vars,
-        extra_cols,
-        extra_rows,
-    })
+    Some(out)
 }
 
 pub(super) fn build_strict_cutoff_rows(

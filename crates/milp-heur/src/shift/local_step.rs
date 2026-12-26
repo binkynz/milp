@@ -163,6 +163,44 @@ pub(super) struct IntegerStepView<'a> {
     pub(super) obj_coeffs: &'a [i64],
 }
 
+/// Adds `cand`, clamped to the box, unless it is the current value or already listed.
+fn push_candidate(candidates: &mut Vec<i64>, cbox: &trail::ColBox, cur_val: i64, cand: i64) {
+    let clamped = verify::clamp_i64_to_box(cbox.lower, cbox.upper, cand);
+    if clamped != cur_val && !candidates.contains(&clamped) {
+        candidates.push(clamped);
+    }
+}
+
+/// Adds the values around which a row of activity `act` and coefficient `a` meets either side of
+/// its `range`.
+fn push_row_breakpoints(
+    candidates: &mut Vec<i64>,
+    cbox: &trail::ColBox,
+    cur_val: i64,
+    range: (Option<i128>, Option<i128>),
+    act: i128,
+    a: i128,
+) {
+    for rhs in [range.0, range.1].into_iter().flatten() {
+        let Some(slack) = rhs.checked_sub(act) else {
+            continue;
+        };
+        let Some((step_floor, rem)) = euclid_div_rem_i128(slack, a) else {
+            continue;
+        };
+        let step_ceil = if rem == 0 {
+            step_floor
+        } else {
+            let step_dir = if a > 0 { 1_i128 } else { -1_i128 };
+            step_floor.checked_add(step_dir).unwrap_or(step_floor)
+        };
+        for delta in [step_floor, step_ceil] {
+            if let Ok(d_i64) = i64::try_from(delta) {
+                push_candidate(candidates, cbox, cur_val, cur_val.saturating_add(d_i64));
+            }
+        }
+    }
+}
 pub(super) fn best_integer_step_for_col(
     view: &IntegerStepView<'_>,
     col: usize,
@@ -192,10 +230,7 @@ pub(super) fn best_integer_step_for_col(
         cur_val.saturating_add(1),
         0,
     ] {
-        let clamped = verify::clamp_i64_to_box(cbox.lower, cbox.upper, cand);
-        if clamped != cur_val && !candidates.contains(&clamped) {
-            candidates.push(clamped);
-        }
+        push_candidate(candidates, cbox, cur_val, cand);
     }
 
     let entries = km.col_linear_entries(spec.id);
@@ -239,33 +274,7 @@ pub(super) fn best_integer_step_for_col(
                 coeff: entry.coeff,
             });
         }
-        let (r_lo, r_hi) = range;
-        for rhs in [r_lo, r_hi].into_iter().flatten() {
-            let Some(slack) = rhs.checked_sub(act) else {
-                continue;
-            };
-            let Some((step_floor, rem)) = euclid_div_rem_i128(slack, a) else {
-                continue;
-            };
-            let step_ceil = if rem == 0 {
-                step_floor
-            } else {
-                let step_dir = if a > 0 { 1_i128 } else { -1_i128 };
-                step_floor.checked_add(step_dir).unwrap_or(step_floor)
-            };
-            for delta in [step_floor, step_ceil] {
-                if let Ok(d_i64) = i64::try_from(delta) {
-                    let cand = verify::clamp_i64_to_box(
-                        cbox.lower,
-                        cbox.upper,
-                        cur_val.saturating_add(d_i64),
-                    );
-                    if cand != cur_val && !candidates.contains(&cand) {
-                        candidates.push(cand);
-                    }
-                }
-            }
-        }
+        push_row_breakpoints(candidates, cbox, cur_val, range, act, a);
     }
 
     let mut best: Option<(i128, i128, i64)> = None;

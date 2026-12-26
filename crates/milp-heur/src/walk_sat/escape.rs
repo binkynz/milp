@@ -7,16 +7,71 @@ use super::rows;
 use super::scoring;
 use crate::verify;
 
+/// One value change of one column.
+#[derive(Clone, Copy)]
+struct Step {
+    col: usize,
+    old: i64,
+    new: i64,
+}
+
+/// A pair of implied moves, ranked by violation saving, then by how much violated weight the
+/// partner hub covers, then by structural priority, then by the lower columns.
+#[derive(Clone, Copy)]
+struct GuardPair {
+    saving: i128,
+    cover: u64,
+    prio: u64,
+    first: Step,
+    second: Step,
+}
+
+impl GuardPair {
+    fn beats(&self, other: &Self) -> bool {
+        let rank = |p: &Self| (p.saving, p.cover, p.prio);
+        let cols = |p: &Self| (p.first.col, p.second.col);
+
+        rank(self) > rank(other) || (rank(self) == rank(other) && cols(self) < cols(other))
+    }
+}
+
+/// Polish operations of an escape search, charged 64 at a time.
+#[derive(Default)]
+struct EscapeScan {
+    ops: u64,
+}
+
+impl EscapeScan {
+    /// Counts one operation; returns `true` once the frame is spent.
+    fn tick(&mut self, frame: &mut clock::ClockFrame<'_>) -> bool {
+        self.ops = self.ops.saturating_add(1);
+        if self.ops >= 64 {
+            self.flush(frame);
+        }
+
+        frame.is_expired()
+    }
+
+    fn flush(&mut self, frame: &mut clock::ClockFrame<'_>) {
+        if self.ops > 0 {
+            frame.record(clock::CounterFamily::Polish, self.ops);
+            self.ops = 0;
+        }
+    }
+}
+
 impl<'a> super::WalkSatState<'a> {
     pub(super) fn try_implied_guard_escape(
         &mut self,
         rng: &mut clock::DeterministicRng,
         frame: &mut clock::ClockFrame<'_>,
     ) -> bool {
-        let lin_len = self.inc.violated_linear_rows().len();
-        let ind_len = self.inc.violated_indicator_rows().len();
-        let card_len = self.inc.violated_cardinality_rows().len();
-        let total = lin_len.saturating_add(ind_len).saturating_add(card_len);
+        let total = self
+            .inc
+            .violated_linear_rows()
+            .len()
+            .saturating_add(self.inc.violated_indicator_rows().len())
+            .saturating_add(self.inc.violated_cardinality_rows().len());
         if total == 0 || frame.is_expired() {
             return false;
         }
@@ -31,153 +86,172 @@ impl<'a> super::WalkSatState<'a> {
             .map_or(base_cap, |rem| (rem / 4).max(base_cap.min(rem / 2)))
             .max(1);
         let mut escape_frame = frame.push_frame_sub_ticks(gather_cap);
-        self.scratch.visited.reset();
-        let mut row_cols: Vec<usize> = Vec::new();
-        let mut sampled_lin: Option<usize> = None;
-        let mut scan_ops = 0_u64;
-        let record_scan = |ops: &mut u64, esc: &mut clock::ClockFrame<'_>| -> bool {
-            *ops = ops.saturating_add(1);
-            if *ops >= 64 {
-                esc.record(clock::CounterFamily::Polish, *ops);
-                *ops = 0;
-            }
-            esc.is_expired()
-        };
-
-        if lin_len > 0 {
-            let mut max_w = 0_u64;
-            let mut max_r: Option<usize> = None;
-            let mut tie_count = 0_u64;
-            for &r in self.inc.violated_linear_rows() {
-                if record_scan(&mut scan_ops, &mut escape_frame) {
-                    break;
-                }
-                let w = self.penalty.lin_weights.get(r).copied().unwrap_or(1);
-                if w > max_w {
-                    max_w = w;
-                    max_r = Some(r);
-                    tie_count = 1;
-                } else if w == max_w {
-                    tie_count = tie_count.saturating_add(1);
-                    if rng.next_bounded(tie_count) == 0 {
-                        max_r = Some(r);
-                    }
-                }
-            }
-            if let Some(r) = max_r {
-                sampled_lin = Some(r);
-                for term in self.prob.km.linear_terms(r) {
-                    if record_scan(&mut scan_ops, &mut escape_frame) {
-                        break;
-                    }
-                    let c = term.column.slot();
-                    if self.penalty.scores.is_movable(c)
-                        && !self.prob.guard.edges.get(c).is_none_or(Vec::is_empty)
-                        && self.scratch.visited.insert(c)
-                    {
-                        row_cols.push(c);
-                    }
-                }
-            }
+        let row_cols = self.guarded_columns(total, rng, &mut escape_frame);
+        if row_cols.is_empty() || escape_frame.is_expired() {
+            return false;
         }
+        let order = self.rank_by_cover(row_cols, rng, &mut escape_frame);
+        let mut best: Option<GuardPair> = None;
+        for col in order {
+            // First improvement: the best pair of the first column (in cover order) that has
+            // one is taken, so a call costs what it takes to find an improving pair.
+            if escape_frame.is_expired() || best.is_some() {
+                break;
+            }
+            self.find_guard_pair(col, &mut best, &mut escape_frame);
+        }
+        let _ = escape_frame.finish();
+
+        let Some(GuardPair { first, second, .. }) = best else {
+            frame.record(clock::CounterFamily::Polish, 1);
+            return false;
+        };
+        // Both halves keep every neighbour's jump score current, like a single jump.
+        let old_a = self.vals.get(first.col).copied().unwrap_or(0);
+        let moved_a = self.apply_value_move(first.col, old_a, first.new, frame);
+        let old_b = self.vals.get(second.col).copied().unwrap_or(0);
+        let moved_b = self.apply_value_move(second.col, old_b, second.new, frame);
+
+        moved_a || moved_b
+    }
+
+    /// Movable columns with guard edges in the violated rows: the heaviest linear row first, then
+    /// all `total` violated rows from a random one on.
+    fn guarded_columns(
+        &mut self,
+        total: usize,
+        rng: &mut clock::DeterministicRng,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Vec<usize> {
+        let km = self.prob.km;
+        self.scratch.visited.reset();
+        let mut out: Vec<usize> = Vec::new();
+        let mut scan = EscapeScan::default();
+        let heaviest = self.heaviest_violated_row(rng, &mut scan, frame);
+        if let Some(r) = heaviest {
+            let cols = km.linear_terms(r).iter().map(|t| t.column.slot());
+            self.gather_guarded(cols, &mut out, &mut scan, frame);
+        }
+
+        let lin_len = self.inc.violated_linear_rows().len();
+        let ind_len = self.inc.violated_indicator_rows().len();
         let sample_start = usize::try_from(rng.next_u64() % (total as u64)).unwrap_or(0);
         for off in 0..total {
-            if escape_frame.is_expired() {
+            if frame.is_expired() {
                 break;
             }
             let draw = (sample_start + off) % total;
             if draw < lin_len {
-                if let Some(&r) = self.inc.violated_linear_rows().get(draw)
-                    && sampled_lin != Some(r)
-                {
-                    for term in self.prob.km.linear_terms(r) {
-                        if record_scan(&mut scan_ops, &mut escape_frame) {
-                            break;
-                        }
-                        let c = term.column.slot();
-                        if self.penalty.scores.is_movable(c)
-                            && !self.prob.guard.edges.get(c).is_none_or(Vec::is_empty)
-                            && self.scratch.visited.insert(c)
-                        {
-                            row_cols.push(c);
-                        }
-                    }
+                let row = self.inc.violated_linear_rows().get(draw).copied();
+                if let Some(r) = row.filter(|_| row != heaviest) {
+                    let cols = km.linear_terms(r).iter().map(|t| t.column.slot());
+                    self.gather_guarded(cols, &mut out, &mut scan, frame);
                 }
             } else if draw < lin_len + ind_len {
-                if let Some(&ind_slot) = self.inc.violated_indicator_rows().get(draw - lin_len)
-                    && let Some(ind) = self.prob.km.indicators().get(ind_slot)
+                let slot = self.inc.violated_indicator_rows().get(draw - lin_len);
+                if let Some(&ind_slot) = slot
+                    && let Some(ind) = km.indicators().get(ind_slot)
                 {
-                    let _ = record_scan(&mut scan_ops, &mut escape_frame);
-                    let lc = ind.literal.slot();
-                    if self.penalty.scores.is_movable(lc)
-                        && !self.prob.guard.edges.get(lc).is_none_or(Vec::is_empty)
-                        && self.scratch.visited.insert(lc)
-                    {
-                        row_cols.push(lc);
-                    }
-                    for term in self.prob.km.indicator_terms(ind_slot) {
-                        if record_scan(&mut scan_ops, &mut escape_frame) {
-                            break;
-                        }
-                        let c = term.column.slot();
-                        if self.penalty.scores.is_movable(c)
-                            && !self.prob.guard.edges.get(c).is_none_or(Vec::is_empty)
-                            && self.scratch.visited.insert(c)
-                        {
-                            row_cols.push(c);
-                        }
-                    }
+                    let _ = scan.tick(frame);
+                    self.visit_guarded(ind.literal.slot(), &mut out);
+                    let terms = km.indicator_terms(ind_slot);
+                    let cols = terms.iter().map(|t| t.column.slot());
+                    self.gather_guarded(cols, &mut out, &mut scan, frame);
                 }
-            } else if let Some(&card_slot) = self
-                .inc
-                .violated_cardinality_rows()
-                .get(draw - lin_len - ind_len)
-            {
-                for cid in self.prob.km.cardinality_columns(card_slot) {
-                    if record_scan(&mut scan_ops, &mut escape_frame) {
-                        break;
-                    }
-                    let c = cid.slot();
-                    if self.penalty.scores.is_movable(c)
-                        && !self.prob.guard.edges.get(c).is_none_or(Vec::is_empty)
-                        && self.scratch.visited.insert(c)
-                    {
-                        row_cols.push(c);
-                    }
+            } else {
+                let slot = draw - lin_len - ind_len;
+                if let Some(&card_slot) = self.inc.violated_cardinality_rows().get(slot) {
+                    let cols = km.cardinality_columns(card_slot).iter().map(|c| c.slot());
+                    self.gather_guarded(cols, &mut out, &mut scan, frame);
                 }
             }
         }
-        if scan_ops > 0 {
-            escape_frame.record(clock::CounterFamily::Polish, scan_ops);
+        scan.flush(frame);
+
+        out
+    }
+
+    /// Violated linear row of the largest breakout weight, ties broken uniformly.
+    fn heaviest_violated_row(
+        &self,
+        rng: &mut clock::DeterministicRng,
+        scan: &mut EscapeScan,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<usize> {
+        let mut max_w = 0_u64;
+        let mut max_r: Option<usize> = None;
+        let mut tie_count = 0_u64;
+        for &r in self.inc.violated_linear_rows() {
+            if scan.tick(frame) {
+                break;
+            }
+            let w = self.penalty.lin_weights.get(r).copied().unwrap_or(1);
+            if w > max_w {
+                max_w = w;
+                max_r = Some(r);
+                tie_count = 1;
+            } else if w == max_w {
+                tie_count = tie_count.saturating_add(1);
+                if rng.next_bounded(tie_count) == 0 {
+                    max_r = Some(r);
+                }
+            }
         }
-        if row_cols.is_empty() || escape_frame.is_expired() {
-            let _ = escape_frame.finish();
-            return false;
+
+        max_r
+    }
+
+    fn gather_guarded(
+        &mut self,
+        cols: impl Iterator<Item = usize>,
+        out: &mut Vec<usize>,
+        scan: &mut EscapeScan,
+        frame: &mut clock::ClockFrame<'_>,
+    ) {
+        for col in cols {
+            if scan.tick(frame) {
+                break;
+            }
+            self.visit_guarded(col, out);
         }
-        self.refresh_hub_cover(&mut escape_frame);
-        let mut best_cov_for_col: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(row_cols.len());
-        for c in row_cols {
-            if escape_frame.is_expired() {
+    }
+
+    fn visit_guarded(&mut self, col: usize, out: &mut Vec<usize>) {
+        if self.penalty.scores.is_movable(col)
+            && !self.prob.guard.edges.get(col).is_none_or(Vec::is_empty)
+            && self.scratch.visited.insert(col)
+        {
+            out.push(col);
+        }
+    }
+
+    /// Orders `cols` by the best cover among their guard partners, then by structural priority,
+    /// then at random.
+    fn rank_by_cover(
+        &mut self,
+        cols: Vec<usize>,
+        rng: &mut clock::DeterministicRng,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> impl Iterator<Item = usize> + use<> {
+        self.refresh_hub_cover(frame);
+        let mut ranked: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(cols.len());
+        for c in cols {
+            if frame.is_expired() {
                 break;
             }
             let mut best_cov = 0_u64;
             if let Some(edges) = self.prob.guard.edges.get(c) {
-                escape_frame.record(
+                frame.record(
                     clock::CounterFamily::Polish,
                     u64::try_from(edges.len().div_ceil(16).max(1)).unwrap_or(1),
                 );
                 for edge in edges {
-                    let cov = self.scratch.hub_cover.get(edge.partner);
-                    if cov > best_cov {
-                        best_cov = cov;
-                    }
+                    best_cov = best_cov.max(self.scratch.hub_cover.get(edge.partner));
                 }
             }
-            let prio = self.prob.guard.prio.get(c).copied().unwrap_or(0);
-            let tie = rng.next_u64();
-            best_cov_for_col.push((c, best_cov, prio, tie));
+            ranked.push((c, best_cov, self.structural_prio(c), rng.next_u64()));
         }
-        best_cov_for_col.sort_unstable_by(|&(ca, cov_a, pa, ta), &(cb, cov_b, pb, tb)| {
+        ranked.sort_unstable_by(|&(ca, cov_a, pa, ta), &(cb, cov_b, pb, tb)| {
             cov_b
                 .cmp(&cov_a)
                 .then_with(|| pb.cmp(&pa))
@@ -185,176 +259,165 @@ impl<'a> super::WalkSatState<'a> {
                 .then_with(|| ca.cmp(&cb))
         });
 
-        let mut best: Option<(i128, u64, u64, usize, i64, usize, i64)> = None;
+        ranked.into_iter().map(|(c, ..)| c)
+    }
 
-        for &(c_a, _, _, _) in &best_cov_for_col {
-            if escape_frame.is_expired() {
+    fn structural_prio(&self, col: usize) -> u64 {
+        self.prob.guard.prio.get(col).copied().unwrap_or(0)
+    }
+
+    /// Scores the implied partner moves of each neighbor value of `col` into `best`.
+    fn find_guard_pair(
+        &mut self,
+        col: usize,
+        best: &mut Option<GuardPair>,
+        frame: &mut clock::ClockFrame<'_>,
+    ) {
+        let Some(cbox) = self.prob.boxes.get(col) else {
+            return;
+        };
+        let (lo, hi) = verify::box_bounds_i64(cbox);
+        let old = self.vals.get(col).copied().unwrap_or(0);
+        let targets: [Option<i64>; 2] = if hi.saturating_sub(lo) == 1 {
+            [Some(if old == lo { hi } else { lo }), None]
+        } else {
+            [
+                (old < hi).then_some(old.saturating_add(1)),
+                (old > lo).then_some(old.saturating_sub(1)),
+            ]
+        };
+        for new in targets.into_iter().flatten() {
+            self.score_partners(Step { col, old, new }, best, frame);
+        }
+    }
+
+    /// Scores every implied partner of `first`, which moves once: partners are scored on the moved
+    /// state, and `first` moves back at the end.
+    fn score_partners(
+        &mut self,
+        first: Step,
+        best: &mut Option<GuardPair>,
+        frame: &mut clock::ClockFrame<'_>,
+    ) {
+        let edges = self
+            .prob
+            .guard
+            .edges
+            .get(first.col)
+            .map_or(&[][..], Vec::as_slice);
+        let mut dv_first: Option<i128> = None;
+        for &edge in edges {
+            if frame.is_expired() {
                 break;
             }
-            // First improvement: the best pair of the first column (in cover order) that has
-            // one is taken, so a call costs what it takes to find an improving pair.
-            if best.is_some() {
-                break;
+            frame.record(clock::CounterFamily::Polish, 1);
+            let partner = edge.partner;
+            if partner == first.col || !self.penalty.scores.is_movable(partner) {
+                continue;
             }
-            let Some(cbox_a) = self.prob.boxes.get(c_a) else {
+            let Some(cbox) = self.prob.boxes.get(partner) else {
                 continue;
             };
-            let (lo_a, hi_a) = verify::box_bounds_i64(cbox_a);
-            let old_a = self.vals.get(c_a).copied().unwrap_or(0);
-            let cand_a_vals: [Option<i64>; 2] = if hi_a.saturating_sub(lo_a) == 1 {
-                [Some(if old_a == lo_a { hi_a } else { lo_a }), None]
-            } else {
-                [
-                    (old_a < hi_a).then_some(old_a.saturating_add(1)),
-                    (old_a > lo_a).then_some(old_a.saturating_sub(1)),
-                ]
+            let (lo, hi) = verify::box_bounds_i64(cbox);
+            let old = self.vals.get(partner).copied().unwrap_or(0);
+            let Some(new) =
+                guard::implied_partner_target(edge, (first.col, first.new), (old, lo, hi))
+                    .filter(|&new| new != old)
+            else {
+                continue;
             };
-            let edges_len = self.prob.guard.edges.get(c_a).map_or(0, Vec::len);
 
-            // `c_a` moves once per candidate value; each partner is scored on the moved state.
-            for new_a in cand_a_vals.into_iter().flatten() {
-                let mut dv_a: Option<i128> = None;
-                for e_idx in 0..edges_len {
-                    if escape_frame.is_expired() {
-                        break;
-                    }
-                    escape_frame.record(clock::CounterFamily::Polish, 1);
-                    let Some(edge) = self
-                        .prob
-                        .guard
-                        .edges
-                        .get(c_a)
-                        .and_then(|v| v.get(e_idx))
-                        .copied()
-                    else {
-                        break;
-                    };
-                    let c_b = edge.partner;
-                    if c_b == c_a || !self.penalty.scores.is_movable(c_b) {
-                        continue;
-                    }
-                    let Some(cbox_b) = self.prob.boxes.get(c_b) else {
-                        continue;
-                    };
-                    let (lo_b, hi_b) = verify::box_bounds_i64(cbox_b);
-                    let old_b = self.vals.get(c_b).copied().unwrap_or(0);
-                    let Some(new_b) =
-                        guard::implied_partner_target(edge, (c_a, new_a), (old_b, lo_b, hi_b))
-                    else {
-                        continue;
-                    };
-                    if new_b == old_b {
-                        continue;
-                    }
-                    let dv_a = match dv_a {
-                        Some(d) => d,
-                        None => {
-                            escape_frame.record(
-                                clock::CounterFamily::Polish,
-                                scoring::column_touches(self.prob.km, c_a),
-                            );
-                            let d = self.inc.delta_weighted_violation(
-                                self.prob.km,
-                                c_a,
-                                old_a,
-                                new_a,
-                                &self.penalty.lin_weights,
-                            );
-                            if let Some(sa) = self.vals.get_mut(c_a) {
-                                *sa = new_a;
-                            }
-                            self.inc.update_column(
-                                self.prob.km,
-                                c_a,
-                                old_a,
-                                new_a,
-                                &self.vals,
-                                &mut escape_frame,
-                            );
-                            dv_a = Some(d);
-                            d
-                        }
-                    };
-                    escape_frame.record(
-                        clock::CounterFamily::Polish,
-                        scoring::column_touches(self.prob.km, c_b),
-                    );
-                    let dv_b = self.inc.delta_weighted_violation(
-                        self.prob.km,
-                        c_b,
-                        old_b,
-                        new_b,
-                        &self.penalty.lin_weights,
-                    );
-                    let mut saving = -(dv_a.saturating_add(dv_b));
-                    if let Some(cut) = self.penalty.cutoff {
-                        let oc_a = self.prob.obj_coeffs.get(c_a).copied().unwrap_or(0);
-                        let oc_b = self.prob.obj_coeffs.get(c_b).copied().unwrap_or(0);
-                        let shift_a = i128::from(new_a) - i128::from(old_a);
-                        let shift_b = i128::from(new_b) - i128::from(old_b);
-                        let cut_after = cut
-                            .act
-                            .saturating_add(i128::from(oc_a).saturating_mul(shift_a))
-                            .saturating_add(i128::from(oc_b).saturating_mul(shift_b));
-                        let w = i128::from(cut.weight);
-                        let now_v = i128::try_from(cut.violation_at(cut.act)).unwrap_or(0);
-                        let aft_v = i128::try_from(cut.violation_at(cut_after)).unwrap_or(0);
-                        saving =
-                            saving.saturating_add(w.saturating_mul(now_v.saturating_sub(aft_v)));
-                    }
-
-                    if saving > 0 {
-                        escape_frame.record(clock::CounterFamily::Polish, 1);
-                        let b_cov = self.scratch.hub_cover.get(c_b);
-                        let prio = self
-                            .prob
-                            .guard
-                            .prio
-                            .get(c_a)
-                            .copied()
-                            .unwrap_or(0)
-                            .saturating_add(self.prob.guard.prio.get(c_b).copied().unwrap_or(0));
-                        let better = best.is_none_or(|(bs, bc_cov, bp, ba, _, bb, _)| {
-                            saving > bs
-                                || (saving == bs
-                                    && (b_cov > bc_cov
-                                        || (b_cov == bc_cov
-                                            && (prio > bp
-                                                || (prio == bp && (c_a, c_b) < (ba, bb))))))
-                        });
-                        if better {
-                            best = Some((saving, b_cov, prio, c_a, new_a, c_b, new_b));
-                        }
-                    }
+            let dv_a = match dv_first {
+                Some(dv) => dv,
+                None => {
+                    let dv = self.violation_delta(first, frame);
+                    self.set_value(first, frame);
+                    dv_first = Some(dv);
+                    dv
                 }
-                if dv_a.is_some() {
-                    if let Some(sa) = self.vals.get_mut(c_a) {
-                        *sa = old_a;
-                    }
-                    self.inc.update_column(
-                        self.prob.km,
-                        c_a,
-                        new_a,
-                        old_a,
-                        &self.vals,
-                        &mut escape_frame,
-                    );
+            };
+            let second = Step {
+                col: partner,
+                old,
+                new,
+            };
+            let dv_b = self.violation_delta(second, frame);
+            let saving = self
+                .cutoff_pair_saving(first, second)
+                .saturating_add(-(dv_a.saturating_add(dv_b)));
+            if saving > 0 {
+                frame.record(clock::CounterFamily::Polish, 1);
+                let pair = GuardPair {
+                    saving,
+                    cover: self.scratch.hub_cover.get(partner),
+                    prio: self
+                        .structural_prio(first.col)
+                        .saturating_add(self.structural_prio(partner)),
+                    first,
+                    second,
+                };
+                if best.as_ref().is_none_or(|b| pair.beats(b)) {
+                    *best = Some(pair);
                 }
             }
         }
-        let _ = escape_frame.finish();
+        if dv_first.is_some() {
+            let back = Step {
+                col: first.col,
+                old: first.new,
+                new: first.old,
+            };
+            self.set_value(back, frame);
+        }
+    }
 
-        let Some((_, _, _, c_a, new_a, c_b, new_b)) = best else {
-            frame.record(clock::CounterFamily::Polish, 1);
-            return false;
+    /// Weighted violation change of `step`, charged by the rows of its column.
+    fn violation_delta(&self, step: Step, frame: &mut clock::ClockFrame<'_>) -> i128 {
+        frame.record(
+            clock::CounterFamily::Polish,
+            scoring::column_touches(self.prob.km, step.col),
+        );
+        self.inc.delta_weighted_violation(
+            self.prob.km,
+            step.col,
+            step.old,
+            step.new,
+            &self.penalty.lin_weights,
+        )
+    }
+
+    /// Sets the value and the row activities without touching any jump score.
+    fn set_value(&mut self, step: Step, frame: &mut clock::ClockFrame<'_>) {
+        if let Some(cell) = self.vals.get_mut(step.col) {
+            *cell = step.new;
+        }
+        self.inc.update_column(
+            self.prob.km,
+            step.col,
+            step.old,
+            step.new,
+            &self.vals,
+            frame,
+        );
+    }
+
+    /// Weighted cutoff violation that both steps together save.
+    fn cutoff_pair_saving(&self, first: Step, second: Step) -> i128 {
+        let Some(cut) = self.penalty.cutoff else {
+            return 0;
         };
-        // Both halves keep every neighbour's jump score current, like a single jump.
-        let old_a = self.vals.get(c_a).copied().unwrap_or(0);
-        let moved_a = self.apply_value_move(c_a, old_a, new_a, frame);
-        let old_b = self.vals.get(c_b).copied().unwrap_or(0);
-        let moved_b = self.apply_value_move(c_b, old_b, new_b, frame);
+        let shift = |step: Step| {
+            let coeff = self.prob.obj_coeffs.get(step.col).copied().unwrap_or(0);
+            i128::from(coeff).saturating_mul(i128::from(step.new) - i128::from(step.old))
+        };
+        let cut_after = cut
+            .act
+            .saturating_add(shift(first))
+            .saturating_add(shift(second));
+        let now_v = i128::try_from(cut.violation_at(cut.act)).unwrap_or(0);
+        let aft_v = i128::try_from(cut.violation_at(cut_after)).unwrap_or(0);
 
-        moved_a || moved_b
+        i128::from(cut.weight).saturating_mul(now_v.saturating_sub(aft_v))
     }
 
     pub(super) fn escape_broken_row(
@@ -362,35 +425,49 @@ impl<'a> super::WalkSatState<'a> {
         rng: &mut clock::DeterministicRng,
         frame: &mut clock::ClockFrame<'_>,
     ) -> bool {
-        let lin_len = self.inc.violated_linear_rows().len();
-        let ind_len = self.inc.violated_indicator_rows().len();
-        let card_len = self.inc.violated_cardinality_rows().len();
         let cut_broken = usize::from(
             self.penalty
                 .cutoff
                 .is_some_and(rows::CutoffRow::is_violated),
         );
-        let total = lin_len
-            .saturating_add(ind_len)
-            .saturating_add(card_len)
+        let total = self
+            .inc
+            .violated_linear_rows()
+            .len()
+            .saturating_add(self.inc.violated_indicator_rows().len())
+            .saturating_add(self.inc.violated_cardinality_rows().len())
             .saturating_add(cut_broken);
         if total == 0 {
             return false;
         }
 
         let draw = usize::try_from(rng.next_u64() % (total as u64)).unwrap_or(0);
-        self.scratch.visited.reset();
-        let mut row_cols: Vec<usize> = Vec::new();
-        let mut scan_ops = 0_u64;
+        let row_cols = self.broken_row_columns(draw, frame);
+        if row_cols.is_empty() || frame.is_expired() {
+            return false;
+        }
 
+        match self.best_landing(row_cols, frame) {
+            Some(chosen) => self.apply_jump_move(chosen, frame),
+            None => false,
+        }
+    }
+
+    /// Movable columns of violated row `draw`, counted over linear, indicator and cardinality rows
+    /// and then the objective cutoff.
+    fn broken_row_columns(&mut self, draw: usize, frame: &mut clock::ClockFrame<'_>) -> Vec<usize> {
+        let km = self.prob.km;
+        let lin_len = self.inc.violated_linear_rows().len();
+        let ind_end = lin_len + self.inc.violated_indicator_rows().len();
+        let card_end = ind_end + self.inc.violated_cardinality_rows().len();
+        self.scratch.visited.reset();
+        let mut out: Vec<usize> = Vec::new();
+        let mut scan_ops = 0_u64;
         if draw < lin_len {
             if let Some(&r) = self.inc.violated_linear_rows().get(draw) {
-                for term in self.prob.km.linear_terms(r) {
+                for term in km.linear_terms(r) {
                     scan_ops = scan_ops.saturating_add(1);
-                    let c = term.column.slot();
-                    if self.penalty.scores.is_movable(c) && self.scratch.visited.insert(c) {
-                        row_cols.push(c);
-                    }
+                    self.visit_movable(term.column.slot(), &mut out);
                     if scan_ops.is_multiple_of(1_024) {
                         frame.record(clock::CounterFamily::Scan, 128);
                         if frame.is_expired() {
@@ -399,78 +476,69 @@ impl<'a> super::WalkSatState<'a> {
                     }
                 }
             }
-        } else if draw < lin_len + ind_len {
+        } else if draw < ind_end {
             if let Some(&ind_slot) = self.inc.violated_indicator_rows().get(draw - lin_len)
-                && let Some(ind) = self.prob.km.indicators().get(ind_slot)
+                && let Some(ind) = km.indicators().get(ind_slot)
             {
                 scan_ops = scan_ops.saturating_add(1);
-                let lc = ind.literal.slot();
-                if self.penalty.scores.is_movable(lc) && self.scratch.visited.insert(lc) {
-                    row_cols.push(lc);
-                }
-                for term in self.prob.km.indicator_terms(ind_slot) {
-                    scan_ops = scan_ops.saturating_add(1);
-                    let c = term.column.slot();
-                    if self.penalty.scores.is_movable(c) && self.scratch.visited.insert(c) {
-                        row_cols.push(c);
-                    }
-                    if scan_ops >= 64 {
-                        frame.record(clock::CounterFamily::Scan, 4);
-                        scan_ops = 0;
-                        if frame.is_expired() {
-                            break;
-                        }
-                    }
-                }
+                self.visit_movable(ind.literal.slot(), &mut out);
+                let terms = km.indicator_terms(ind_slot);
+                let cols = terms.iter().map(|t| t.column.slot());
+                self.gather_movable(cols, &mut out, &mut scan_ops, frame);
             }
-        } else if draw < lin_len + ind_len + card_len {
-            if let Some(&card_slot) = self
-                .inc
-                .violated_cardinality_rows()
-                .get(draw - lin_len - ind_len)
-            {
-                for cid in self.prob.km.cardinality_columns(card_slot) {
-                    scan_ops = scan_ops.saturating_add(1);
-                    let c = cid.slot();
-                    if self.penalty.scores.is_movable(c) && self.scratch.visited.insert(c) {
-                        row_cols.push(c);
-                    }
-                    if scan_ops >= 64 {
-                        frame.record(clock::CounterFamily::Scan, 4);
-                        scan_ops = 0;
-                        if frame.is_expired() {
-                            break;
-                        }
-                    }
-                }
+        } else if draw < card_end {
+            let slot = draw - ind_end;
+            if let Some(&card_slot) = self.inc.violated_cardinality_rows().get(slot) {
+                let cols = km.cardinality_columns(card_slot).iter().map(|c| c.slot());
+                self.gather_movable(cols, &mut out, &mut scan_ops, frame);
             }
         } else {
-            for t in self.prob.km.level_terms(self.prob.active_slot) {
-                scan_ops = scan_ops.saturating_add(1);
-                let c = t.column.slot();
-                if self.penalty.scores.is_movable(c) && self.scratch.visited.insert(c) {
-                    row_cols.push(c);
-                }
-                if scan_ops >= 64 {
-                    frame.record(clock::CounterFamily::Scan, 4);
-                    scan_ops = 0;
-                    if frame.is_expired() {
-                        break;
-                    }
-                }
-            }
+            let terms = km.level_terms(self.prob.active_slot);
+            let cols = terms.iter().map(|t| t.column.slot());
+            self.gather_movable(cols, &mut out, &mut scan_ops, frame);
         }
-
         if scan_ops > 0 {
             frame.record(clock::CounterFamily::Polish, scan_ops.div_ceil(16).max(1));
         }
-        if row_cols.is_empty() || frame.is_expired() {
-            return false;
-        }
 
+        out
+    }
+
+    fn gather_movable(
+        &mut self,
+        cols: impl Iterator<Item = usize>,
+        out: &mut Vec<usize>,
+        scan_ops: &mut u64,
+        frame: &mut clock::ClockFrame<'_>,
+    ) {
+        for col in cols {
+            *scan_ops = scan_ops.saturating_add(1);
+            self.visit_movable(col, out);
+            if *scan_ops >= 64 {
+                frame.record(clock::CounterFamily::Scan, 4);
+                *scan_ops = 0;
+                if frame.is_expired() {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn visit_movable(&mut self, col: usize, out: &mut Vec<usize>) {
+        if self.penalty.scores.is_movable(col) && self.scratch.visited.insert(col) {
+            out.push(col);
+        }
+    }
+
+    /// Relands `cols` and returns the one with the best jump score, ties to the lower column.
+    fn best_landing(
+        &mut self,
+        cols: Vec<usize>,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<usize> {
         let mut best: Option<(i128, usize)> = None;
         let mut rel_work = 0_u64;
-        for c in row_cols {
+        for c in cols {
             if frame.is_expired() {
                 break;
             }
@@ -479,16 +547,9 @@ impl<'a> super::WalkSatState<'a> {
                 frame.record(clock::CounterFamily::Polish, rel_work);
                 rel_work = 0;
             }
-            if self
-                .penalty
-                .scores
-                .landings
-                .get(c)
-                .copied()
-                .flatten()
-                .is_some()
-            {
-                let s = self.penalty.scores.scores.get(c).copied().unwrap_or(0);
+            let scores = &self.penalty.scores;
+            if scores.landings.get(c).copied().flatten().is_some() {
+                let s = scores.scores.get(c).copied().unwrap_or(0);
                 if best.is_none_or(|(bs, bc)| s > bs || (s == bs && c < bc)) {
                     best = Some((s, c));
                 }
@@ -498,10 +559,7 @@ impl<'a> super::WalkSatState<'a> {
             frame.record(clock::CounterFamily::Polish, rel_work);
         }
 
-        match best {
-            Some((_, chosen)) => self.apply_jump_move(chosen, frame),
-            None => false,
-        }
+        best.map(|(_, col)| col)
     }
 
     /// Best of up to [`super::JUMP_SAMPLE_SIZE`] uniform draws from the positive-score pool (all of

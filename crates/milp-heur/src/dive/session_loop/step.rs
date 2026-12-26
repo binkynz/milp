@@ -8,11 +8,13 @@ use milp_simplex::session::{snapshot as simplex_snapshot, trail as simplex_trail
 
 use super::super::branch;
 use super::super::tail;
+use super::{backjump, batch};
 use crate as heur;
+use crate::verify::completion_stage;
 
-pub(super) enum DiveStepOutcome {
+enum DiveStepOutcome {
     Accept(f64, Vec<f64>),
-    Early(crate::verify::completion_stage::RuleOutcome),
+    Early(completion_stage::RuleOutcome),
     Reject,
 }
 
@@ -24,21 +26,179 @@ pub(super) struct DiveLpStepEnv<'a> {
     pub(super) obj_coeffs: &'a [f64],
     pub(super) obj_i64: &'a [i64],
     pub(super) lp_policy: &'a policy::LpBridgePolicy,
-    pub(super) target: crate::verify::completion_stage::CompletionTarget,
+    pub(super) target: completion_stage::CompletionTarget,
     pub(super) lp_cost_hint_sub_ticks: Option<u64>,
     pub(super) lp_cutoff: Option<i64>,
     pub(super) cancel: Option<&'a clock::CancelToken>,
 }
 
-pub(super) struct DiveLpStepCtx<'a> {
-    pub(super) env: &'a DiveLpStepEnv<'a>,
-    pub(super) cur_obj: f64,
-    pub(super) cur_primal: &'a [f64],
-    pub(super) lp: &'a mut session::LpSession,
-    pub(super) synced_lp_len: &'a mut usize,
+impl<'a> DiveLpStepEnv<'a> {
+    /// The LP objective, recomputed from `primal` when the solve did not report a finite one.
+    pub(super) fn objective_of(
+        &self,
+        objective_approx: f64,
+        primal: &[f64],
+        clock: &mut clock::DetClock,
+    ) -> f64 {
+        if objective_approx.is_finite() {
+            return objective_approx;
+        }
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(self.obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
+
+        branch::obj_dot(self.obj_coeffs, primal)
+    }
+
+    pub(super) fn meets_cutoff(&self, obj: f64) -> bool {
+        self.lp_cutoff.is_none_or(|cut| obj <= (cut as f64) + 1e-6)
+    }
+
+    pub(super) fn tail_input<'b>(
+        &'b self,
+        cur_trail: &'b trail::Trail,
+        prop: &'b mut propagation::Propagation,
+        primal: &'b [f64],
+        sweep_cap: Option<u64>,
+    ) -> tail::TailCompleteInput<'b>
+    where
+        'a: 'b,
+    {
+        tail::TailCompleteInput {
+            km: self.km,
+            st: self.st,
+            level_id: self.level_id,
+            cur_trail,
+            prop,
+            primal,
+            obj_i64: self.obj_i64,
+            lp_policy: self.lp_policy,
+            target: self.target,
+            sweep_cap,
+            cancel: self.cancel,
+        }
+    }
 }
 
-pub(super) fn eval_dive_lp_step(
+/// Where the dive stands: its boxes, the LP holding them, and the LP optimum over them.
+pub(super) struct DiveNode<'a> {
+    pub(super) lp: &'a mut session::LpSession,
+    pub(super) trail: trail::Trail,
+    pub(super) prop: propagation::Propagation,
+    /// Trail entries the LP already holds.
+    pub(super) synced_lp_len: usize,
+    pub(super) primal: Vec<f64>,
+    pub(super) obj: f64,
+}
+
+/// A step the dive moved along.
+pub(super) struct AcceptedStep {
+    pub(super) decisions: Vec<batch::BatchDecision>,
+    /// Objective increase over the node the step left.
+    pub(super) gain: f64,
+    /// The node the step left, with no retry.
+    pub(super) record: backjump::StepRecord,
+}
+
+pub(super) enum StepTry {
+    Accepted(AcceptedStep),
+    /// The decisions survived propagation, if any, but not the LP.
+    Rejected(Vec<batch::BatchDecision>),
+    Early(completion_stage::RuleOutcome),
+}
+
+impl DiveNode<'_> {
+    /// Fixes `choices`, re-solves the LP, and moves to its optimum. Unless the step is accepted,
+    /// the node stays as it was.
+    pub(super) fn try_step(
+        &mut self,
+        env: &DiveLpStepEnv<'_>,
+        choices: &[branch::BranchChoice],
+        prop_cap: u64,
+        clock: &mut clock::DetClock,
+    ) -> Result<StepTry, heur::HeurError> {
+        let begun_sub_ticks = clock.spent_sub_ticks();
+        let lp_mark = self.lp.mark();
+        let prev_synced = self.synced_lp_len;
+        let mut scope = trail_scope::PropagationScope::new(&mut self.trail, &mut self.prop);
+        let (trail_mark, prop_mark) = (scope.mark(), scope.prop_mark());
+        let mut step = DiveLpStepCtx {
+            env,
+            cur_obj: self.obj,
+            cur_primal: &self.primal,
+            lp: &mut *self.lp,
+            synced_lp_len: &mut self.synced_lp_len,
+        };
+        let mut decisions = Vec::new();
+        let trial = fix_and_solve(
+            &mut step,
+            choices,
+            prop_cap,
+            &mut scope,
+            &mut decisions,
+            clock,
+        );
+
+        match finish_dive_lp_step(self.lp, lp_mark, scope, clock, trial)? {
+            DiveStepOutcome::Accept(next_obj, primal) => Ok(StepTry::Accepted(AcceptedStep {
+                decisions,
+                gain: (next_obj - self.obj).max(0.0),
+                record: backjump::StepRecord {
+                    lp_mark,
+                    trail_mark,
+                    prop_mark,
+                    synced_lp_len: prev_synced,
+                    primal: std::mem::replace(&mut self.primal, primal),
+                    obj: std::mem::replace(&mut self.obj, next_obj),
+                    begun_sub_ticks,
+                    retry: backjump::Retry::Exhausted,
+                },
+            })),
+            DiveStepOutcome::Early(found) => Ok(StepTry::Early(found)),
+            DiveStepOutcome::Reject => {
+                self.synced_lp_len = prev_synced.min(self.trail.entries().len());
+                Ok(StepTry::Rejected(decisions))
+            }
+        }
+    }
+}
+
+struct DiveLpStepCtx<'a> {
+    env: &'a DiveLpStepEnv<'a>,
+    cur_obj: f64,
+    cur_primal: &'a [f64],
+    lp: &'a mut session::LpSession,
+    synced_lp_len: &'a mut usize,
+}
+
+/// Fixes `choices` in `scope`, leaving the sides that survived in `decisions`, and solves the LP
+/// over the resulting boxes.
+fn fix_and_solve(
+    step: &mut DiveLpStepCtx<'_>,
+    choices: &[branch::BranchChoice],
+    prop_cap: u64,
+    scope: &mut trail_scope::PropagationScope<'_>,
+    decisions: &mut Vec<batch::BatchDecision>,
+    clock: &mut clock::DetClock,
+) -> Result<DiveStepOutcome, heur::HeurError> {
+    let batch_ctx = batch::BatchCtx {
+        km: step.env.km,
+        st: step.env.st,
+        level_id: step.env.level_id,
+        primal: step.cur_primal,
+        prop_cap,
+    };
+    let Some(fixed) = batch::fix_batch(&batch_ctx, choices, scope, clock)? else {
+        return Ok(DiveStepOutcome::Reject);
+    };
+    *decisions = fixed;
+    let (trail, prop) = scope.parts();
+
+    eval_dive_lp_step(step, trail, prop, clock)
+}
+
+fn eval_dive_lp_step(
     step: &mut DiveLpStepCtx<'_>,
     tr_ref: &mut trail::Trail,
     prop_ref: &mut propagation::Propagation,
@@ -55,50 +215,22 @@ pub(super) fn eval_dive_lp_step(
             primal,
             ..
         } => {
-            let next_obj = if objective_approx.is_finite() {
-                objective_approx
-            } else {
-                s_clk.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(env.obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
-                );
-                branch::obj_dot(env.obj_coeffs, &primal)
-            };
-            if env
-                .lp_cutoff
-                .is_none_or(|cut| next_obj <= (cut as f64) + 1e-6)
-            {
+            let next_obj = env.objective_of(objective_approx, &primal, s_clk);
+            if env.meets_cutoff(next_obj) {
                 Ok(DiveStepOutcome::Accept(next_obj, primal))
             } else {
                 Ok(DiveStepOutcome::Reject)
             }
         }
         session::LpOutcome::Unsolved { .. } => {
-            let mut tail_ctx = tail::TailCompleteInput {
-                km: env.km,
-                st: env.st,
-                level_id: env.level_id,
-                cur_trail: tr_ref,
-                prop: prop_ref,
-                primal: step.cur_primal,
-                obj_i64: env.obj_i64,
-                lp_policy: env.lp_policy,
-                target: env.target,
-                sweep_cap: None,
-                cancel: env.cancel,
-            };
-            Ok(
-                match tail::try_unsolved_step_tail(
-                    &mut tail_ctx,
-                    env.lp_cost_hint_sub_ticks,
-                    env.lp_cutoff,
-                    step.cur_obj,
-                    s_clk,
-                )? {
-                    Some(found) => DiveStepOutcome::Early(found),
-                    None => DiveStepOutcome::Reject,
-                },
-            )
+            let found = tail::try_unsolved_step_tail(
+                &mut env.tail_input(tr_ref, prop_ref, step.cur_primal, None),
+                env.lp_cost_hint_sub_ticks,
+                env.lp_cutoff,
+                step.cur_obj,
+                s_clk,
+            )?;
+            Ok(found.map_or(DiveStepOutcome::Reject, DiveStepOutcome::Early))
         }
         session::LpOutcome::Infeasible { .. } | session::LpOutcome::Cutoff { .. } => {
             Ok(DiveStepOutcome::Reject)
@@ -106,7 +238,7 @@ pub(super) fn eval_dive_lp_step(
     }
 }
 
-pub(super) fn finish_dive_lp_step(
+fn finish_dive_lp_step(
     lp: &mut session::LpSession,
     lp_mark: simplex_trail::Mark,
     scope: trail_scope::PropagationScope<'_>,

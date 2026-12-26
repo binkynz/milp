@@ -300,6 +300,43 @@ impl<'a> ScoreSlices<'a> {
     }
 }
 
+impl ScoreSlices<'_> {
+    /// Like [`Self::scan_chunk`], but only lists the columns in `touches` in `skipped`: a delta
+    /// cannot update them.
+    #[inline]
+    pub(super) fn scan_chunk_skipping(
+        &mut self,
+        chunk: &[model::CsrTerm],
+        col: usize,
+        touches: &[bool],
+        skipped: &mut Vec<usize>,
+        eval: impl Fn(i64, i128) -> i128,
+    ) {
+        for term in chunk {
+            let other = term.column.slot();
+            if other == col || !self.movable.get(other).copied().unwrap_or(false) {
+                continue;
+            }
+            if touches.get(other).copied().unwrap_or(false) {
+                skipped.push(other);
+            } else if term.coeff != 0
+                && let Some(o_shift) = self.landings.get(other).copied().flatten()
+            {
+                let ds = eval(term.coeff, o_shift);
+                if ds != 0 {
+                    rows::JumpScores::add_score_fields(
+                        self.scores_mut,
+                        self.good_cols,
+                        self.good_pos,
+                        other,
+                        ds,
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct LinearDeltaCtx {
     pub(super) col: usize,
     pub(super) before_cache: scoring::RowSavingCache,
@@ -323,98 +360,31 @@ pub(super) fn apply_linear_row_deltas(
     let both_invalid = !ctx.before_cache.is_valid() && !ctx.after_cache.is_valid();
     let mode = LinearDeltaMode::from_caches(ctx.before_cache, ctx.after_cache);
     let (col, w, bc, ac) = (ctx.col, ctx.w, ctx.before_cache, ctx.after_cache);
-    let mut carried = 0_u64;
-    if !ctx.has_ind_card {
-        if both_invalid {
-            charge_skipped_terms(terms.len(), 512, 2, frame);
-            return 0;
-        }
-        let mut s = ScoreSlices::from_scores(scores);
-        for chunk in terms.chunks(512) {
-            match mode {
-                LinearDeltaMode::Ge {
-                    b_gap,
-                    a_gap,
-                    vb,
-                    va,
-                } => s.scan_chunk(chunk, col, |c, sh| {
-                    fast_or_fallback(c, sh, w, bc, ac, |d64| {
-                        (
-                            va - a_gap.wrapping_sub(d64).max(0),
-                            vb - b_gap.wrapping_sub(d64).max(0),
-                        )
-                    })
-                }),
-                LinearDeltaMode::Le {
-                    b_gap,
-                    a_gap,
-                    vb,
-                    va,
-                } => s.scan_chunk(chunk, col, |c, sh| {
-                    fast_or_fallback(c, sh, w, bc, ac, |d64| {
-                        (
-                            va - a_gap.wrapping_add(d64).max(0),
-                            vb - b_gap.wrapping_add(d64).max(0),
-                        )
-                    })
-                }),
-                LinearDeltaMode::Eq { lo_b, lo_a, vb, va } => s.scan_chunk(chunk, col, |c, sh| {
-                    fast_or_fallback(c, sh, w, bc, ac, |d64| {
-                        (
-                            va - (lo_a.wrapping_sub(d64).unsigned_abs() as i64),
-                            vb - (lo_b.wrapping_sub(d64).unsigned_abs() as i64),
-                        )
-                    })
-                }),
-                ref other_mode => {
-                    s.scan_chunk(chunk, col, |c, sh| {
-                        other_mode.delta_saving(c, sh, w, bc, ac)
-                    });
-                }
-            }
-            let w_chunk = (chunk.len() as u64).saturating_mul(2);
-            if chunk.len() == 512 {
-                frame.record(clock::CounterFamily::Polish, w_chunk);
-                if frame.is_expired() {
-                    return 0;
-                }
-            } else {
-                carried = w_chunk;
-            }
-        }
-        return carried;
+    if both_invalid && !ctx.has_ind_card {
+        charge_skipped_terms(terms.len(), 512, 2, frame);
+        return 0;
     }
 
     let touches = scores.touches_ind_or_card.as_slice();
-    let s = ScoreSlices {
+    let mut s = ScoreSlices {
         movable: scores.movable.as_slice(),
         landings: scores.landings.as_slice(),
         scores_mut: &mut scores.scores,
         good_cols: &mut scores.good_cols,
         good_pos: &mut scores.good_pos,
     };
+    let mut carried = 0_u64;
     for chunk in terms.chunks(512) {
-        for term in chunk {
-            let other = term.column.slot();
-            if other != col && s.movable.get(other).copied().unwrap_or(false) {
-                if touches.get(other).copied().unwrap_or(false) {
-                    skipped_ind_card.push(other);
-                } else if !both_invalid
-                    && term.coeff != 0
-                    && let Some(o_shift) = s.landings.get(other).copied().flatten()
-                {
-                    let ds = mode.delta_saving(term.coeff, o_shift, w, bc, ac);
-                    if ds != 0 {
-                        rows::JumpScores::add_score_fields(
-                            s.scores_mut,
-                            s.good_cols,
-                            s.good_pos,
-                            other,
-                            ds,
-                        );
-                    }
+        if ctx.has_ind_card {
+            s.scan_chunk_skipping(chunk, col, touches, skipped_ind_card, |c, sh| {
+                if both_invalid {
+                    0
+                } else {
+                    mode.delta_saving(c, sh, w, bc, ac)
                 }
-            }
+            });
+        } else {
+            scan_mode_chunk(&mut s, chunk, &mode, ctx);
         }
         let w_chunk = (chunk.len() as u64).saturating_mul(2);
         if chunk.len() == 512 {
@@ -427,4 +397,54 @@ pub(super) fn apply_linear_row_deltas(
         }
     }
     carried
+}
+
+/// Scans one chunk with the kernel of `mode` chosen outside the term loop.
+#[inline]
+fn scan_mode_chunk(
+    s: &mut ScoreSlices<'_>,
+    chunk: &[model::CsrTerm],
+    mode: &LinearDeltaMode,
+    ctx: &LinearDeltaCtx,
+) {
+    let (col, w, bc, ac) = (ctx.col, ctx.w, ctx.before_cache, ctx.after_cache);
+    match *mode {
+        LinearDeltaMode::Ge {
+            b_gap,
+            a_gap,
+            vb,
+            va,
+        } => s.scan_chunk(chunk, col, |c, sh| {
+            fast_or_fallback(c, sh, w, bc, ac, |d64| {
+                (
+                    va - a_gap.wrapping_sub(d64).max(0),
+                    vb - b_gap.wrapping_sub(d64).max(0),
+                )
+            })
+        }),
+        LinearDeltaMode::Le {
+            b_gap,
+            a_gap,
+            vb,
+            va,
+        } => s.scan_chunk(chunk, col, |c, sh| {
+            fast_or_fallback(c, sh, w, bc, ac, |d64| {
+                (
+                    va - a_gap.wrapping_add(d64).max(0),
+                    vb - b_gap.wrapping_add(d64).max(0),
+                )
+            })
+        }),
+        LinearDeltaMode::Eq { lo_b, lo_a, vb, va } => s.scan_chunk(chunk, col, |c, sh| {
+            fast_or_fallback(c, sh, w, bc, ac, |d64| {
+                (
+                    va - (lo_a.wrapping_sub(d64).unsigned_abs() as i64),
+                    vb - (lo_b.wrapping_sub(d64).unsigned_abs() as i64),
+                )
+            })
+        }),
+        LinearDeltaMode::Band { .. } | LinearDeltaMode::General => {
+            s.scan_chunk(chunk, col, |c, sh| mode.delta_saving(c, sh, w, bc, ac));
+        }
+    }
 }

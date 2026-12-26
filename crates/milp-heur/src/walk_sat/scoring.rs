@@ -130,6 +130,8 @@ impl RowSavingCache {
     }
 }
 
+/// Adds the violation of one row as piecewise-linear events over the shifts `least..=most`.
+/// Returns `true` when a gap leaves the exact range, so the sweep no longer models the row.
 pub(super) fn push_linear_interval_events(
     range: (Option<i128>, Option<i128>),
     act: i128,
@@ -139,106 +141,63 @@ pub(super) fn push_linear_interval_events(
     most: i128,
     state: &mut SweepAccum<'_>,
 ) -> bool {
-    let mut skipped = false;
     let (r_lo, r_hi) = range;
-    if coeff > 0 {
-        if let Some(lo) = r_lo {
-            if let Some(gap) = lo.checked_sub(act) {
-                if gap.unsigned_abs() > super::JUMP_LARGEST_VIOL as u128 {
-                    skipped = true;
-                } else if let Some(end) = exact_interval_ceil(gap, coeff) {
-                    let bw = weight.saturating_mul(gap);
-                    let rw = weight.saturating_mul(-coeff);
-                    if least < end {
-                        state.start = state.start.saturating_add(bw);
-                        state.slope = state.slope.saturating_add(rw);
-                        if end <= most {
-                            state
-                                .events
-                                .push((end, bw.saturating_neg(), rw.saturating_neg()));
-                        }
-                    }
-                    push_cand_in_range(state.candidates, end.saturating_sub(1), least, most);
-                    push_cand_in_range(state.candidates, end, least, most);
-                } else {
-                    skipped = true;
-                }
-            } else {
-                skipped = true;
-            }
-        }
-        if let Some(hi) = r_hi {
-            if let Some(gap) = hi.checked_sub(act) {
-                if gap.unsigned_abs() > super::JUMP_LARGEST_VIOL as u128 {
-                    skipped = true;
-                } else if let Some(end) = exact_interval_floor(gap, coeff) {
-                    let bw = weight.saturating_mul(gap.saturating_neg());
-                    let rw = weight.saturating_mul(coeff);
-                    if least > end {
-                        state.start = state.start.saturating_add(bw);
-                        state.slope = state.slope.saturating_add(rw);
-                    } else if end < most {
-                        state.events.push((end.saturating_add(1), bw, rw));
-                    }
-                    push_cand_in_range(state.candidates, end, least, most);
-                    push_cand_in_range(state.candidates, end.saturating_add(1), least, most);
-                } else {
-                    skipped = true;
-                }
-            } else {
-                skipped = true;
-            }
-        }
+    let magnitude = coeff.abs();
+    // How far the shift must climb to clear the near side, and may climb before the far side.
+    let (near, far) = if coeff > 0 {
+        (
+            r_lo.map(|lo| lo.checked_sub(act)),
+            r_hi.map(|hi| hi.checked_sub(act)),
+        )
     } else {
-        let a = coeff.abs();
-        if let Some(hi) = r_hi {
-            if let Some(gap) = act.checked_sub(hi) {
-                if gap.unsigned_abs() > super::JUMP_LARGEST_VIOL as u128 {
-                    skipped = true;
-                } else if let Some(end) = exact_interval_ceil(gap, a) {
-                    let bw = weight.saturating_mul(gap);
-                    let rw = weight.saturating_mul(coeff);
-                    if least < end {
-                        state.start = state.start.saturating_add(bw);
-                        state.slope = state.slope.saturating_add(rw);
-                        if end <= most {
-                            state
-                                .events
-                                .push((end, bw.saturating_neg(), rw.saturating_neg()));
-                        }
-                    }
-                    push_cand_in_range(state.candidates, end.saturating_sub(1), least, most);
-                    push_cand_in_range(state.candidates, end, least, most);
-                } else {
-                    skipped = true;
+        (
+            r_hi.map(|hi| act.checked_sub(hi)),
+            r_lo.map(|lo| act.checked_sub(lo)),
+        )
+    };
+    let in_range = |gap: Option<i128>| gap.filter(|g| g.unsigned_abs() <= MAX_VIOL_U128);
+
+    let mut skipped = false;
+    if let Some(gap) = near {
+        if let Some(gap) = in_range(gap)
+            && let Some(end) = exact_interval_ceil(gap, magnitude)
+        {
+            let bw = weight.saturating_mul(gap);
+            let rw = weight.saturating_mul(-magnitude);
+            if least < end {
+                state.start = state.start.saturating_add(bw);
+                state.slope = state.slope.saturating_add(rw);
+                if end <= most {
+                    state
+                        .events
+                        .push((end, bw.saturating_neg(), rw.saturating_neg()));
                 }
-            } else {
-                skipped = true;
             }
-        }
-        if let Some(lo) = r_lo {
-            if let Some(gap) = act.checked_sub(lo) {
-                if gap.unsigned_abs() > super::JUMP_LARGEST_VIOL as u128 {
-                    skipped = true;
-                } else if let Some(end) = exact_interval_floor(gap, a) {
-                    let bw = weight.saturating_mul(gap.saturating_neg());
-                    let rw = weight.saturating_mul(-coeff);
-                    if least > end {
-                        state.start = state.start.saturating_add(bw);
-                        state.slope = state.slope.saturating_add(rw);
-                    } else if end < most {
-                        state.events.push((end.saturating_add(1), bw, rw));
-                    }
-                    push_cand_in_range(state.candidates, end, least, most);
-                    push_cand_in_range(state.candidates, end.saturating_add(1), least, most);
-                } else {
-                    skipped = true;
-                }
-            } else {
-                skipped = true;
-            }
+            push_cand_in_range(state.candidates, end.saturating_sub(1), least, most);
+            push_cand_in_range(state.candidates, end, least, most);
+        } else {
+            skipped = true;
         }
     }
+    if let Some(gap) = far {
+        if let Some(gap) = in_range(gap)
+            && let Some(end) = exact_interval_floor(gap, magnitude)
+        {
+            let bw = weight.saturating_mul(gap.saturating_neg());
+            let rw = weight.saturating_mul(magnitude);
+            if least > end {
+                state.start = state.start.saturating_add(bw);
+                state.slope = state.slope.saturating_add(rw);
+            } else if end < most {
+                state.events.push((end.saturating_add(1), bw, rw));
+            }
+            push_cand_in_range(state.candidates, end, least, most);
+            push_cand_in_range(state.candidates, end.saturating_add(1), least, most);
+        } else {
+            skipped = true;
+        }
+    }
+
     skipped
 }
 
@@ -304,13 +263,6 @@ pub(super) fn compute_best_jump_with_flag(
         );
     }
 
-    let filter_active = ctx.inc.mode() == row_eval::RowFilterMode::PureIntegerRows;
-    let active_linear = ctx.inc.linear.active.as_slice();
-    let overflowed = ctx.inc.linear.overflowed.as_slice();
-    let acts = ctx.inc.linear.acts.as_slice();
-    let ranges = ctx.inc.linear.ranges.as_slice();
-    let lin_weights = ctx.lin_weights;
-
     let events = &mut scratch.events;
     events.clear();
     let candidates = &mut scratch.candidates;
@@ -319,21 +271,55 @@ pub(super) fn compute_best_jump_with_flag(
         push_cand_in_range(candidates, s, least, most);
     }
 
-    let mut cur_viol_sum = 0_i128;
-    let mut any_inverted_or_skipped = false;
     let mut accum = SweepAccum {
         start: 0,
         slope: 0,
         events,
         candidates,
     };
+    let (cur_viol_sum, skipped) =
+        push_column_events(ctx, entries, col_oc, (least, most), &mut accum);
+    let (start, slope) = (accum.start, accum.slope);
 
+    if candidates.len() > 1 {
+        candidates.sort_unstable();
+        candidates.dedup();
+    }
+    if candidates.is_empty() {
+        return (None, 0, sweep_work);
+    }
+
+    if touches_ind_card || skipped {
+        return jump::eval_fallback_candidates(
+            ctx, col, cur_val, cbox, col_oc, candidates, sweep_work,
+        );
+    }
+
+    jump::sweep_events_best(start, slope, cur_viol_sum, events, candidates, sweep_work)
+}
+
+/// Adds the events of every linear row of a column and of the objective cutoff. Returns their
+/// current weighted violation and whether some row needs the exact fallback.
+fn push_column_events(
+    ctx: &rows::ScoreView<'_>,
+    entries: &[model::ColRowEntry],
+    col_oc: i64,
+    (least, most): (i128, i128),
+    accum: &mut SweepAccum<'_>,
+) -> (i128, bool) {
+    let filter_active = ctx.inc.mode() == row_eval::RowFilterMode::PureIntegerRows;
+    let active_linear = ctx.inc.linear.active.as_slice();
+    let overflowed = ctx.inc.linear.overflowed.as_slice();
+    let acts = ctx.inc.linear.acts.as_slice();
+    let ranges = ctx.inc.linear.ranges.as_slice();
+    let mut cur_viol_sum = 0_i128;
+    let mut skipped = false;
     for entry in entries {
         if entry.coeff == 0 {
             continue;
         }
         if entry.coeff.unsigned_abs() > MAX_COEFF_U64 {
-            any_inverted_or_skipped = true;
+            skipped = true;
             continue;
         }
         let r = entry.row_slot;
@@ -346,34 +332,30 @@ pub(super) fn compute_best_jump_with_flag(
             continue;
         }
         if overflowed.get(r).copied().unwrap_or(true) {
-            any_inverted_or_skipped = true;
+            skipped = true;
             continue;
         }
         let Some(&act) = acts.get(r) else {
-            any_inverted_or_skipped = true;
+            skipped = true;
             continue;
         };
         let range = ranges.get(r).copied().unwrap_or((None, None));
-        if let (Some(lo), Some(hi)) = range
-            && lo > hi
-        {
-            any_inverted_or_skipped = true;
-        }
+        skipped |= matches!(range, (Some(lo), Some(hi)) if lo > hi);
         let v0 = row_eval::range_exact_violation_i128(range, act);
         if v0 > MAX_VIOL_U128 {
-            any_inverted_or_skipped = true;
+            skipped = true;
             continue;
         }
-        let w = lin_weights.get(r).copied().unwrap_or(1);
+        let w = ctx.lin_weights.get(r).copied().unwrap_or(1);
         cur_viol_sum = cur_viol_sum.saturating_add(mul_weight_i128(w, v0 as i128));
-        any_inverted_or_skipped |= push_linear_interval_events(
+        skipped |= push_linear_interval_events(
             range,
             act,
             i128::from(entry.coeff),
             i128::from(w),
             least,
             most,
-            &mut accum,
+            accum,
         );
     }
 
@@ -384,37 +366,21 @@ pub(super) fn compute_best_jump_with_flag(
         let v0 = cut.violation_at(cut.act);
         if v0 <= MAX_VIOL_U128 {
             cur_viol_sum = cur_viol_sum.saturating_add(mul_weight_i128(cut.weight, v0 as i128));
-            any_inverted_or_skipped |= push_linear_interval_events(
+            skipped |= push_linear_interval_events(
                 (None, Some(cut.target)),
                 cut.act,
                 i128::from(col_oc),
                 i128::from(cut.weight),
                 least,
                 most,
-                &mut accum,
+                accum,
             );
         } else {
-            any_inverted_or_skipped = true;
+            skipped = true;
         }
     }
 
-    let (start, slope) = (accum.start, accum.slope);
-
-    if candidates.len() > 1 {
-        candidates.sort_unstable();
-        candidates.dedup();
-    }
-    if candidates.is_empty() {
-        return (None, 0, sweep_work);
-    }
-
-    if touches_ind_card || any_inverted_or_skipped {
-        return jump::eval_fallback_candidates(
-            ctx, col, cur_val, cbox, col_oc, candidates, sweep_work,
-        );
-    }
-
-    jump::sweep_events_best(start, slope, cur_viol_sum, events, candidates, sweep_work)
+    (cur_viol_sum, skipped)
 }
 
 pub(super) fn evaluate_i64_obj(obj_coeffs: &[i64], vals: &[i64]) -> i128 {

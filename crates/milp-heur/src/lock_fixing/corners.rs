@@ -5,13 +5,21 @@ use milp_model::kernel::{model, structure, trail};
 
 use crate::{row_eval, verify};
 
-pub(super) fn evaluate_five_box_corners(
+/// Most corners compared at once.
+const MAX_CORNERS: usize = 5;
+
+/// Scan operations charged at once while counting violations.
+const SCAN_CHUNK: usize = 256;
+
+/// The five corners of `boxes`: objective-guided, lower, upper, midpoint, and worst objective. Only
+/// the objective-guided one when `frame` expires.
+fn box_corners(
     km: &model::Model,
     st: &structure::Structure,
     obj_coeffs: &[i64],
     boxes: &[trail::ColBox],
     frame: &mut clock::ClockFrame<'_>,
-) -> Vec<i64> {
+) -> Vec<Vec<i64>> {
     let ncols = km.num_cols();
     let mut corner_lower = Vec::with_capacity(ncols);
     let mut corner_upper = Vec::with_capacity(ncols);
@@ -27,7 +35,7 @@ pub(super) fn evaluate_five_box_corners(
     let mut col_ops = 0_usize;
     for (c, spec) in km.columns().iter().enumerate() {
         if (c & 63) == 0 && frame.is_expired() {
-            return corner_obj_min;
+            return vec![corner_obj_min];
         }
         col_ops = col_ops.saturating_add(1);
         if col_ops >= 64 {
@@ -72,15 +80,24 @@ pub(super) fn evaluate_five_box_corners(
         );
     }
 
-    let mut unique: Vec<Vec<i64>> = Vec::with_capacity(5);
-    let mut compared = 0_usize;
-    for cand in [
+    vec![
         corner_obj_min,
         corner_lower,
         corner_upper,
         corner_mid,
         corner_obj_max,
-    ] {
+    ]
+}
+
+/// Drops repeated corners, charging one entry walk per comparison.
+fn unique_corners(
+    corners: Vec<Vec<i64>>,
+    ncols: usize,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Vec<Vec<i64>> {
+    let mut unique: Vec<Vec<i64>> = Vec::with_capacity(5);
+    let mut compared = 0_usize;
+    for cand in corners {
         compared = compared.saturating_add(unique.len());
         if !unique.contains(&cand) {
             unique.push(cand);
@@ -93,30 +110,72 @@ pub(super) fn evaluate_five_box_corners(
             util::sat_u64(compared.saturating_mul(ncols)),
         );
     }
-    if unique.len() <= 1 || frame.is_expired() {
-        return unique.into_iter().next().unwrap_or_default();
+
+    unique
+}
+
+/// Broken rows of each corner, exactly and with continuous columns widened to their bounds.
+struct CornerViolations {
+    exact: Vec<usize>,
+    /// Empty on pure-integer models.
+    widened: Vec<usize>,
+}
+
+/// Activities of one row at every corner; `None` after an overflow.
+type CornerSums = [Option<i128>; MAX_CORNERS];
+
+/// Adds `coeff` times column `slot` of each corner to its sum.
+fn add_corner_terms(sums: &mut CornerSums, corners: &[Vec<i64>], slot: usize, coeff: i128) {
+    for (sum, vals) in sums.iter_mut().zip(corners) {
+        let val = i128::from(vals.get(slot).copied().unwrap_or(0));
+        *sum = sum.and_then(|acc| acc.checked_add(coeff.checked_mul(val)?));
     }
+}
 
-    let k = unique.len();
+/// Counts one more broken row for every corner whose sum lies outside `range`.
+fn count_broken(counts: &mut [usize], sums: &CornerSums, range: (Option<i128>, Option<i128>)) {
+    for (count, sum) in counts.iter_mut().zip(sums) {
+        if sum.is_none_or(|act| row_eval::range_exact_violation_i128(range, act) > 0) {
+            *count = count.saturating_add(1);
+        }
+    }
+}
+
+/// Smallest and largest contribution of a term over its column's model bounds.
+fn term_bounds(spec: &model::ColumnSpec, coeff: i128) -> (Option<i128>, Option<i128>) {
+    let ep = |b: domain::Endpoint| b.finite().and_then(|v| coeff.checked_mul(i128::from(v)));
+    if coeff > 0 {
+        (ep(spec.lower), ep(spec.upper))
+    } else {
+        (ep(spec.upper), ep(spec.lower))
+    }
+}
+
+/// Adds two sums, `None` when either is unbounded or the result overflows.
+fn add_bounded(a: Option<i128>, b: Option<i128>) -> Option<i128> {
+    a?.checked_add(b?)
+}
+
+/// Counts the linear rows each corner breaks, leaving the scans not charged yet in `scanned_ops`.
+fn count_linear_violations(
+    km: &model::Model,
+    corners: &[Vec<i64>],
+    viols: &mut CornerViolations,
+    scanned_ops: &mut usize,
+    frame: &mut clock::ClockFrame<'_>,
+) {
     let cols = km.columns();
-    let mut unwidened_viols = vec![0_usize; k];
-    let mut widened_viols = vec![0_usize; k];
     let has_cont = verify::has_continuous_columns(km);
-    let mut scanned_ops = 0_usize;
-
     for (r, row) in km.linear_rows().iter().enumerate() {
         if frame.is_expired() {
             break;
         }
         let terms = km.linear_terms(r);
-        scanned_ops = scanned_ops.saturating_add(terms.len().max(1));
-        let mut acts = [0_i128; 5];
-        let mut ovf = [false; 5];
-        let mut int_acts = [0_i128; 5];
-        let mut int_ovf = [false; 5];
+        *scanned_ops = scanned_ops.saturating_add(terms.len().max(1));
+        let mut acts: CornerSums = [Some(0); MAX_CORNERS];
+        let mut int_acts: CornerSums = [Some(0); MAX_CORNERS];
         let mut cont_min: Option<i128> = Some(0);
         let mut cont_max: Option<i128> = Some(0);
-
         for term in terms {
             if term.coeff == 0 {
                 continue;
@@ -126,134 +185,95 @@ pub(super) fn evaluate_five_box_corners(
                 continue;
             };
             let c = i128::from(term.coeff);
-            let is_int = !has_cont || spec.integrality == problem::column::Integrality::Integer;
-            for ((((vec, a_ref), o_ref), ia_ref), io_ref) in unique
-                .iter()
-                .zip(acts.iter_mut())
-                .zip(ovf.iter_mut())
-                .zip(int_acts.iter_mut())
-                .zip(int_ovf.iter_mut())
-            {
-                let v = vec.get(slot).copied().unwrap_or(0);
-                let v_i128 = i128::from(v);
-                if !*o_ref {
-                    if let Some(prod) = c.checked_mul(v_i128)
-                        && let Some(next) = a_ref.checked_add(prod)
-                    {
-                        *a_ref = next;
-                    } else {
-                        *o_ref = true;
-                    }
-                }
-                if is_int && !*io_ref {
-                    if let Some(prod) = c.checked_mul(v_i128)
-                        && let Some(next) = ia_ref.checked_add(prod)
-                    {
-                        *ia_ref = next;
-                    } else {
-                        *io_ref = true;
-                    }
-                }
+            add_corner_terms(&mut acts, corners, slot, c);
+            if !has_cont {
+                continue;
             }
-            if !is_int {
-                let ep = |b: domain::Endpoint| match b {
-                    domain::Endpoint::Finite(v) => c.checked_mul(i128::from(v)),
-                    domain::Endpoint::Free => None,
-                };
-                let (t_lo, t_hi) = if c > 0 {
-                    (ep(spec.lower), ep(spec.upper))
-                } else {
-                    (ep(spec.upper), ep(spec.lower))
-                };
-                cont_min = match (cont_min, t_lo) {
-                    (Some(a), Some(b)) => a.checked_add(b),
-                    _ => None,
-                };
-                cont_max = match (cont_max, t_hi) {
-                    (Some(a), Some(b)) => a.checked_add(b),
-                    _ => None,
-                };
+            if spec.integrality == problem::column::Integrality::Integer {
+                add_corner_terms(&mut int_acts, corners, slot, c);
+            } else {
+                let (t_lo, t_hi) = term_bounds(spec, c);
+                cont_min = add_bounded(cont_min, t_lo);
+                cont_max = add_bounded(cont_max, t_hi);
             }
         }
 
         let (lo, hi) = row.range.bounds();
-        let exact_range = (lo.map(i128::from), hi.map(i128::from));
-        let widened_lo = match (lo, cont_max) {
-            (Some(l), Some(cm)) => Some(i128::from(l).saturating_sub(cm)),
-            _ => None,
-        };
-        let widened_hi = match (hi, cont_min) {
-            (Some(h), Some(cm)) => Some(i128::from(h).saturating_sub(cm)),
-            _ => None,
-        };
-        for idx in 0..k {
-            let is_ovf = ovf.get(idx).copied().unwrap_or(true);
-            let act = acts.get(idx).copied().unwrap_or(0);
-            if (is_ovf || row_eval::range_exact_violation_i128(exact_range, act) > 0)
-                && let Some(vc) = unwidened_viols.get_mut(idx)
-            {
-                *vc = vc.saturating_add(1);
-            }
-            if has_cont {
-                let is_iovf = int_ovf.get(idx).copied().unwrap_or(true);
-                let iact = int_acts.get(idx).copied().unwrap_or(0);
-                if (is_iovf
-                    || row_eval::range_exact_violation_i128((widened_lo, widened_hi), iact) > 0)
-                    && let Some(vc) = widened_viols.get_mut(idx)
-                {
-                    *vc = vc.saturating_add(1);
-                }
-            }
-        }
-        if scanned_ops >= 256 {
-            frame.record(
-                clock::CounterFamily::Scan,
-                util::sat_u64(scanned_ops.max(1)),
-            );
-            scanned_ops = 0;
-        }
+        let (lo, hi) = (lo.map(i128::from), hi.map(i128::from));
+        count_broken(&mut viols.exact, &acts, (lo, hi));
+        let widen = |rhs: Option<i128>, cont: Option<i128>| Some(rhs?.saturating_sub(cont?));
+        let widened = (widen(lo, cont_max), widen(hi, cont_min));
+        count_broken(&mut viols.widened, &int_acts, widened);
+        charge_full_chunk(scanned_ops, frame);
     }
+}
 
+/// Counts the cardinalities each corner breaks, continuing the batch in `scanned_ops`.
+fn count_cardinality_violations(
+    km: &model::Model,
+    corners: &[Vec<i64>],
+    viols: &mut CornerViolations,
+    scanned_ops: &mut usize,
+    frame: &mut clock::ClockFrame<'_>,
+) {
     for (card_slot, card) in km.cardinalities().iter().enumerate() {
         if frame.is_expired() {
             break;
         }
         let members = km.cardinality_columns(card_slot);
-        scanned_ops = scanned_ops.saturating_add(members.len().max(1));
-        if scanned_ops >= 256 {
-            frame.record(
-                clock::CounterFamily::Scan,
-                util::sat_u64(scanned_ops.max(1)),
-            );
-            scanned_ops = 0;
-        }
-        let mut ones = [0_i128; 5];
-        for cid in members {
-            let slot = cid.slot();
-            for (vec, o_ref) in unique.iter().zip(ones.iter_mut()) {
-                let v = vec.get(slot).copied().unwrap_or(0);
-                *o_ref = o_ref.saturating_add(i128::from(v));
-            }
-        }
+        *scanned_ops = scanned_ops.saturating_add(members.len().max(1));
+        charge_full_chunk(scanned_ops, frame);
         let rhs = i128::from(card.rhs);
-        for idx in 0..k {
-            let sum = ones.get(idx).copied().unwrap_or(0);
+        for (idx, vals) in corners.iter().enumerate() {
+            let sum = members.iter().fold(0_i128, |acc, cid| {
+                acc.saturating_add(i128::from(vals.get(cid.slot()).copied().unwrap_or(0)))
+            });
             let broken = match card.sense {
                 problem::constraint::CardinalitySense::AtMost => sum > rhs,
                 problem::constraint::CardinalitySense::AtLeast => sum < rhs,
                 problem::constraint::CardinalitySense::Equal => sum != rhs,
             };
             if broken {
-                if let Some(vc) = unwidened_viols.get_mut(idx) {
-                    *vc = vc.saturating_add(1);
-                }
-                if has_cont && let Some(vc) = widened_viols.get_mut(idx) {
-                    *vc = vc.saturating_add(1);
+                for counts in [&mut viols.exact, &mut viols.widened] {
+                    if let Some(count) = counts.get_mut(idx) {
+                        *count = count.saturating_add(1);
+                    }
                 }
             }
         }
     }
+}
 
+/// Charges the scans in `ops` once they fill a chunk.
+fn charge_full_chunk(ops: &mut usize, frame: &mut clock::ClockFrame<'_>) {
+    if *ops >= SCAN_CHUNK {
+        frame.record(clock::CounterFamily::Scan, util::sat_u64(*ops));
+        *ops = 0;
+    }
+}
+
+/// Corner of `boxes` that breaks the fewest rows, cheapest first among ties.
+pub(super) fn evaluate_five_box_corners(
+    km: &model::Model,
+    st: &structure::Structure,
+    obj_coeffs: &[i64],
+    boxes: &[trail::ColBox],
+    frame: &mut clock::ClockFrame<'_>,
+) -> Vec<i64> {
+    let corners = box_corners(km, st, obj_coeffs, boxes, frame);
+    let mut unique = unique_corners(corners, km.num_cols(), frame);
+    if unique.len() <= 1 || frame.is_expired() {
+        return unique.into_iter().next().unwrap_or_default();
+    }
+
+    let has_cont = verify::has_continuous_columns(km);
+    let mut viols = CornerViolations {
+        exact: vec![0; unique.len()],
+        widened: vec![0; if has_cont { unique.len() } else { 0 }],
+    };
+    let mut scanned_ops = 0_usize;
+    count_linear_violations(km, &unique, &mut viols, &mut scanned_ops, frame);
+    count_cardinality_violations(km, &unique, &mut viols, &mut scanned_ops, frame);
     frame.record(
         clock::CounterFamily::Scan,
         util::sat_u64(scanned_ops.max(1)),
@@ -262,12 +282,8 @@ pub(super) fn evaluate_five_box_corners(
     let mut best_idx = 0_usize;
     let mut best_key: Option<(usize, usize, i128, usize)> = None;
     for (idx, vals) in unique.iter().enumerate() {
-        let uv = unwidened_viols.get(idx).copied().unwrap_or(usize::MAX);
-        let wv = if has_cont {
-            widened_viols.get(idx).copied().unwrap_or(usize::MAX)
-        } else {
-            uv
-        };
+        let uv = viols.exact.get(idx).copied().unwrap_or(usize::MAX);
+        let wv = viols.widened.get(idx).copied().unwrap_or(uv);
         let obj: i128 = obj_coeffs
             .iter()
             .zip(vals.iter())

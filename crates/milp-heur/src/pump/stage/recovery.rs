@@ -1,11 +1,12 @@
 //! Interval repair, mid-pump escape, and fallback sweep recovery helpers for [`super::run_pump_stage`].
 
 use milp_core::clock;
-use milp_model::policy;
+use milp_model::kernel::trail;
 
 use super::super::repair;
 use crate as heur;
-use crate::{interval_sweep, row_eval, verify, walk_sat};
+use crate::verify::completion_stage::RuleOutcome;
+use crate::{interval_sweep, row_eval};
 
 pub(super) enum IntervalRepairOutcome {
     Continue,
@@ -41,6 +42,25 @@ fn may_complete(ctx: &super::PumpStageCtx<'_>, satisfied: bool, clock: &clock::D
     }
 }
 
+/// Sweeps `vals` for `passes`, then repairs the rows still violated. `None` when `frame` expires
+/// before the rows are built.
+fn sweep_and_repair(
+    ctx: &super::PumpStageCtx<'_>,
+    boxes: &[trail::ColBox],
+    vals: &mut [i64],
+    passes: usize,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Option<row_eval::IncrementalRows> {
+    let km = ctx.verify_ctx.km;
+    let mut inc = row_eval::IncrementalRows::from_model_widened_continuous(km, vals, frame)?;
+    let _ = interval_sweep::sweep_in_place(km, boxes, vals, &mut inc, ctx.obj_i64, passes, frame);
+    if !inc.is_all_satisfied() {
+        repair::quick_violated_local_repair(km, boxes, vals, &mut inc, ctx.obj_i64, frame);
+    }
+
+    Some(inc)
+}
+
 pub(super) fn try_interval_repair_step(
     ctx: &super::PumpStageCtx<'_>,
     budget: &super::PumpStageBudget,
@@ -48,11 +68,8 @@ pub(super) fn try_interval_repair_step(
     repair_state: &mut IntervalRepairState<'_>,
     clock: &mut clock::DetClock,
 ) -> Result<IntervalRepairOutcome, heur::HeurError> {
-    let km = ctx.verify_ctx.km;
     let mut repaired = repair_state.target.to_vec();
-    let r_rem = budget.mixed_split.map(|(search_cap, _)| {
-        search_cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(budget.frame_start))
-    });
+    let r_rem = budget.search_left(clock);
     let mut repaired_sat = false;
     if r_rem != Some(0) && !clock.is_frame_expired() {
         let sweep_t0 = clock.spent_sub_ticks();
@@ -65,28 +82,8 @@ pub(super) fn try_interval_repair_step(
             .map_or(fixed_sweep_cap, |sr| fixed_sweep_cap.min(sr))
             .max(1);
         let mut rframe = clock.push_frame_sub_ticks(sweep_cap);
-        if let Some(mut inc) =
-            row_eval::IncrementalRows::from_model_widened_continuous(km, &repaired, &mut rframe)
-        {
-            let _ = interval_sweep::sweep_in_place(
-                km,
-                state.trial_trail.boxes(),
-                &mut repaired,
-                &mut inc,
-                ctx.obj_i64,
-                1,
-                &mut rframe,
-            );
-            if !inc.is_all_satisfied() {
-                repair::quick_violated_local_repair(
-                    km,
-                    state.trial_trail.boxes(),
-                    &mut repaired,
-                    &mut inc,
-                    ctx.obj_i64,
-                    &mut rframe,
-                );
-            }
+        let boxes = state.trial_trail.boxes();
+        if let Some(inc) = sweep_and_repair(ctx, boxes, &mut repaired, 1, &mut rframe) {
             repaired_sat = inc.is_all_satisfied();
             let viol = inc.total_violated();
             state.comp_state.record_near(viol, &repaired);
@@ -109,44 +106,30 @@ pub(super) fn try_interval_repair_step(
             return Ok(IntervalRepairOutcome::BreakStage);
         }
     }
-    if may_complete(ctx, repaired_sat, clock) {
-        match repair::try_complete_pump_point(ctx.verify_ctx, &repaired, state.comp_state, clock)? {
-            repair::PumpCompletionOutcome::Candidate(cand) => {
-                if !ctx.opts.defer_completion && ctx.has_continuous {
-                    return Ok(IntervalRepairOutcome::ReturnCandidate(cand));
-                }
-                let better = state
-                    .best_cand
-                    .as_ref()
-                    .is_none_or(|prev| cand.objective < prev.objective);
-                if better {
-                    *state.best_cand = Some(cand);
-                }
-                if repair_state.alpha_ppm == 0 {
-                    return Ok(IntervalRepairOutcome::BreakStage);
-                }
-            }
-            repair::PumpCompletionOutcome::PendingSkeletons(list) => {
-                for skel in list {
-                    verify::completion_stage::skeleton::push_unique_skeleton(
-                        state.skeletons,
-                        skel,
-                        clock,
-                    );
-                }
-                if repair_state.alpha_ppm == 0 {
-                    return Ok(IntervalRepairOutcome::BreakStage);
-                }
-            }
-            repair::PumpCompletionOutcome::InfeasibleOrSkipped => {
-                if !ctx.opts.defer_completion && ctx.has_continuous {
-                    *repair_state.need_perturb = true;
-                }
-            }
-            repair::PumpCompletionOutcome::NotTried => {}
-        }
+    if !may_complete(ctx, repaired_sat, clock) {
+        return Ok(IntervalRepairOutcome::Continue);
     }
-    Ok(IntervalRepairOutcome::Continue)
+
+    match repair::try_complete_pump_point(ctx.verify_ctx, &repaired, state.comp_state, clock)? {
+        repair::PumpCompletionOutcome::Candidate(cand) => {
+            if ctx.completes_inline() {
+                return Ok(IntervalRepairOutcome::ReturnCandidate(cand));
+            }
+            state.keep_better(cand);
+        }
+        repair::PumpCompletionOutcome::PendingSkeletons(list) => state.defer(list, clock),
+        repair::PumpCompletionOutcome::InfeasibleOrSkipped => {
+            *repair_state.need_perturb |= ctx.completes_inline();
+            return Ok(IntervalRepairOutcome::Continue);
+        }
+        repair::PumpCompletionOutcome::NotTried => return Ok(IntervalRepairOutcome::Continue),
+    }
+
+    Ok(if repair_state.alpha_ppm == 0 {
+        IntervalRepairOutcome::BreakStage
+    } else {
+        IntervalRepairOutcome::Continue
+    })
 }
 
 pub(super) fn run_fallback_sweep(
@@ -156,7 +139,6 @@ pub(super) fn run_fallback_sweep(
     mut fallback: Vec<i64>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    let km = ctx.verify_ctx.km;
     let sweep_rem = budget.mixed_split.and_then(|(_, reserve)| {
         ctx.cfg.frame_budget_sub_ticks.map(|total| {
             total
@@ -167,28 +149,8 @@ pub(super) fn run_fallback_sweep(
     let mut fallback_sat = false;
     if sweep_rem != Some(0) {
         let mut fframe = clock.push_frame_sub_ticks(sweep_rem.unwrap_or(u64::MAX / 4));
-        if let Some(mut inc) =
-            row_eval::IncrementalRows::from_model_widened_continuous(km, &fallback, &mut fframe)
-        {
-            let _ = interval_sweep::sweep_in_place(
-                km,
-                state.trial_trail.boxes(),
-                &mut fallback,
-                &mut inc,
-                ctx.obj_i64,
-                3,
-                &mut fframe,
-            );
-            if !inc.is_all_satisfied() {
-                repair::quick_violated_local_repair(
-                    km,
-                    state.trial_trail.boxes(),
-                    &mut fallback,
-                    &mut inc,
-                    ctx.obj_i64,
-                    &mut fframe,
-                );
-            }
+        let boxes = state.trial_trail.boxes();
+        if let Some(inc) = sweep_and_repair(ctx, boxes, &mut fallback, 3, &mut fframe) {
             fallback_sat = inc.is_all_satisfied();
             state
                 .comp_state
@@ -196,37 +158,31 @@ pub(super) fn run_fallback_sweep(
         }
         let _ = fframe.finish();
     }
-    if may_complete(ctx, fallback_sat, clock) {
-        match repair::try_complete_pump_point(ctx.verify_ctx, &fallback, state.comp_state, clock)? {
-            repair::PumpCompletionOutcome::Candidate(cand) => {
-                if !ctx.opts.defer_completion && ctx.has_continuous {
-                    return Ok(Some(cand));
-                }
-                *state.best_cand = Some(cand);
-            }
-            repair::PumpCompletionOutcome::PendingSkeletons(list) => {
-                for skel in list {
-                    verify::completion_stage::skeleton::push_unique_skeleton(
-                        state.skeletons,
-                        skel,
-                        clock,
-                    );
-                }
-            }
-            repair::PumpCompletionOutcome::InfeasibleOrSkipped
-            | repair::PumpCompletionOutcome::NotTried => {}
-        }
+    if !may_complete(ctx, fallback_sat, clock) {
+        return Ok(None);
     }
+
+    match repair::try_complete_pump_point(ctx.verify_ctx, &fallback, state.comp_state, clock)? {
+        repair::PumpCompletionOutcome::Candidate(cand) => {
+            if ctx.completes_inline() {
+                return Ok(Some(cand));
+            }
+            *state.best_cand = Some(cand);
+        }
+        repair::PumpCompletionOutcome::PendingSkeletons(list) => state.defer(list, clock),
+        repair::PumpCompletionOutcome::InfeasibleOrSkipped
+        | repair::PumpCompletionOutcome::NotTried => {}
+    }
+
     Ok(None)
 }
 
+/// Jumps out of a cycle by local search from the nearest infeasible point known.
 pub(super) fn try_mid_pump_escape(
     ctx: &super::PumpStageCtx<'_>,
     budget: &super::PumpStageBudget,
-    lp_policy: &policy::LpBridgePolicy,
     input: MidPumpEscapeInput<'_>,
-    mid_repair_spent_sub: &mut u64,
-    skeletons: &mut Vec<verify::PendingSkeleton>,
+    state: &mut super::PumpStageMut<'_>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     let MidPumpEscapeInput {
@@ -235,8 +191,6 @@ pub(super) fn try_mid_pump_escape(
         best_stage_target,
         rem_mid_repair,
     } = input;
-    let km = ctx.verify_ctx.km;
-    let cancel = ctx.verify_ctx.cancel;
     let mut mid_seed = round_near.or_else(|| {
         best_stage_target
             .as_ref()
@@ -246,9 +200,11 @@ pub(super) fn try_mid_pump_escape(
     if mid_seed.is_none() && !clock.is_frame_expired() {
         let eval_cap = (budget.frame_total_budget / 16).max(1);
         let mut eframe = clock.push_frame_sub_ticks(eval_cap);
-        if let Some(inc) =
-            row_eval::IncrementalRows::from_model_widened_continuous(km, target, &mut eframe)
-        {
+        if let Some(inc) = row_eval::IncrementalRows::from_model_widened_continuous(
+            ctx.verify_ctx.km,
+            target,
+            &mut eframe,
+        ) {
             let v = inc.total_violated();
             if v > 0 {
                 mid_seed = Some((v, target.to_vec()));
@@ -256,50 +212,28 @@ pub(super) fn try_mid_pump_escape(
         }
         let _ = eframe.finish();
     }
-    if let Some((_, seed_vals)) = mid_seed {
-        let mid_cap = budget.mixed_split.map_or(rem_mid_repair, |(sc, _)| {
-            let search_rem =
-                sc.saturating_sub(clock.spent_sub_ticks().saturating_sub(budget.frame_start));
-            rem_mid_repair.min(search_rem)
-        });
-        if mid_cap > 0 && !clock.is_frame_expired() {
-            let mid_t0 = clock.spent_sub_ticks();
-            let mut mid_frame = clock.push_frame_sub_ticks(mid_cap);
-            let mid_out = walk_sat::run_walk_sat_from_seed_in_suite(
-                km,
-                Some(ctx.st),
-                seed_vals,
-                lp_policy,
-                walk_sat::WalkSatSuiteOpts {
-                    cfg: walk_sat::WalkSatConfig::default()
-                        .with_frame_budget(Some(mid_cap))
-                        .with_lp_cost_hint(ctx.cfg.lp_cost_hint_sub_ticks),
-                    local_boxes: ctx.opts.local_boxes,
-                    defer_completion: ctx.opts.defer_completion,
-                    active_slot: ctx.opts.active_slot,
-                    pre_lp_seed: None,
-                },
-                cancel,
-                mid_frame.clock_mut(),
-            )?;
-            let _ = mid_frame.finish();
-            *mid_repair_spent_sub =
-                mid_repair_spent_sub.saturating_add(clock.spent_sub_ticks().saturating_sub(mid_t0));
-            match mid_out {
-                verify::completion_stage::RuleOutcome::Candidate(cand) => {
-                    return Ok(Some(cand));
-                }
-                verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
-                    for skel in list {
-                        verify::completion_stage::skeleton::push_unique_skeleton(
-                            skeletons, skel, clock,
-                        );
-                    }
-                }
-                verify::completion_stage::RuleOutcome::None => {}
-            }
-        }
+    let Some((_, seed_vals)) = mid_seed else {
+        return Ok(None);
+    };
+    let mid_cap = budget
+        .search_left(clock)
+        .map_or(rem_mid_repair, |rem| rem_mid_repair.min(rem));
+    if mid_cap == 0 || clock.is_frame_expired() {
+        return Ok(None);
     }
+
+    let mid_t0 = clock.spent_sub_ticks();
+    let mid_out = ctx.walk_from(seed_vals, mid_cap, clock)?;
+    *state.mid_repair_spent_sub = state
+        .mid_repair_spent_sub
+        .saturating_add(clock.spent_sub_ticks().saturating_sub(mid_t0));
+
+    match mid_out {
+        RuleOutcome::Candidate(cand) => return Ok(Some(cand)),
+        RuleOutcome::PendingSkeletons(list) => state.defer(list, clock),
+        RuleOutcome::None => {}
+    }
+
     Ok(None)
 }
 

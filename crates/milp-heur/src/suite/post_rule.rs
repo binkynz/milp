@@ -1,47 +1,52 @@
 //! Post-rule completion resolution, lock-fixing sub-MIP follow-up, and cutoff jump polish.
 
-use milp_core::clock;
-use milp_model::kernel::{metrics, regime, structure, trail};
+use milp_core::{clock, problem, util};
+use milp_model::kernel::regime;
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
+use super::execute::{RuleCall, StageCtx, StageProgress};
 use crate as heur;
-use crate::{adapter, dive, scheduler, suite_dispatch, suite_pre_lp, verify};
-
-pub(super) struct CompletionPassCfg<'a> {
-    pub(super) total_rules: usize,
-    pub(super) idx: usize,
-    pub(super) rule: heur::RuleFamily,
-    pub(super) comp_seed: u64,
-    pub(super) attempt_comp_cap: u64,
-    pub(super) stage_comp_cap: u64,
-    pub(super) had_incumbent: bool,
-    pub(super) search_spent: u64,
-    pub(super) lock_fixing_partial: Option<&'a adapter::context::LockFixingPartialFixing>,
-}
+use crate::adapter::context::{HeurClockMark, LockFixingPartialFixing};
+use crate::verify::completion_stage::skeleton;
+use crate::{scheduler, submip, suite_dispatch, suite_pre_lp, verify};
 
 pub(super) struct CompletionPassOut {
     pub(super) candidate: Option<heur::PrimalCandidate>,
     pub(super) comp_spent: u64,
-    pub(super) comp_lp_sub: u64,
 }
 
-pub(super) struct CutoffJumpCtx<'a> {
-    pub(super) req: &'a super::SuiteStageRequest<'a>,
-    pub(super) st: &'a structure::Structure,
-    pub(super) hints: dive::DiveHints<'a>,
-    pub(super) local_boxes: Option<&'a [trail::ColBox]>,
-    pub(super) nnz: usize,
+/// A skeleton awaiting its continuous completion.
+struct CompletionAttempt {
+    skeleton: verify::PendingSkeleton,
+    /// Basis an earlier interrupted attempt reached.
+    warm: Option<verify::CompletionBasis>,
+    invested_sub_ticks: u64,
+}
+
+impl CompletionAttempt {
+    /// Parks an interrupted attempt again; a fresh one is dropped.
+    fn park(self, account: &mut verify::CompletionAccount) {
+        if let Some(basis) = self.warm {
+            account.park(verify::PendingCompletion {
+                skeleton: self.skeleton,
+                basis,
+                invested_sub_ticks: self.invested_sub_ticks,
+            });
+        }
+    }
 }
 
 impl super::HeurSuite {
+    /// Completes the skeletons `run` deferred, after an attempt parked earlier. Returns `None`
+    /// when there is nothing to complete or no work for it.
     pub(super) fn resolve_deferred_completions(
         &mut self,
-        req: &super::SuiteStageRequest<'_>,
+        ctx: &StageCtx<'_>,
+        call: RuleCall,
         live_lp: Option<&mut session::LpSession>,
-        skeletons: &mut Vec<verify::PendingSkeleton>,
-        cfg: &CompletionPassCfg<'_>,
-        comp_spent_total: &mut u64,
+        run: &mut heur::HeurExecResult,
+        progress: &mut StageProgress,
         clock: &mut clock::DetClock,
     ) -> Result<Option<CompletionPassOut>, heur::HeurError> {
         let has_resume = self
@@ -49,17 +54,14 @@ impl super::HeurSuite {
             .completion
             .resumable(live_lp.is_some())
             .is_some();
-        if (skeletons.is_empty() && !has_resume)
-            || clock.is_frame_expired()
-            || clock::CancelToken::any_cancelled(req.cancel)
-        {
+        if (run.skeletons.is_empty() && !has_resume) || ctx.is_stopped(clock) {
             return Ok(None);
         }
 
-        verify::completion_stage::skeleton::rank_skeletons_by_int_obj(
-            req.model,
-            req.active_slot,
-            skeletons,
+        skeleton::rank_skeletons_by_int_obj(
+            ctx.req.model,
+            ctx.req.active_slot,
+            &mut run.skeletons,
             clock,
         );
         let resumed = if has_resume {
@@ -67,261 +69,251 @@ impl super::HeurSuite {
         } else {
             None
         };
-        let mut attempts: Vec<(
-            verify::PendingSkeleton,
-            Option<verify::CompletionBasis>,
-            u64,
-        )> = Vec::with_capacity(skeletons.len().saturating_add(1));
-        attempts.extend(resumed.map(|p| (p.skeleton, Some(p.basis), p.invested_sub_ticks)));
-        attempts.extend(skeletons.drain(..).map(|skel| (skel, None, 0)));
-        let rem_comp = cfg.stage_comp_cap.saturating_sub(*comp_spent_total);
-        // Keep one attempt in reserve for each later rule of the stage.
-        let later_rules = u64::try_from(cfg.total_rules.saturating_sub(cfg.idx).saturating_sub(1))
-            .unwrap_or(u64::MAX);
+        let mut attempts = Vec::with_capacity(run.skeletons.len().saturating_add(1));
+        attempts.extend(resumed.map(|p| CompletionAttempt {
+            skeleton: p.skeleton,
+            warm: Some(p.basis),
+            invested_sub_ticks: p.invested_sub_ticks,
+        }));
+        attempts.extend(run.skeletons.drain(..).map(|skeleton| CompletionAttempt {
+            skeleton,
+            warm: None,
+            invested_sub_ticks: 0,
+        }));
+
+        let partial = run.lock_fixing_partial.as_ref();
+        let comp_cap = self.completion_pass_cap(ctx, call, partial, progress, clock);
+        if comp_cap == 0 {
+            if let Some(first) = attempts.into_iter().next() {
+                first.park(&mut self.lp_ctx.completion);
+            }
+            return Ok(None);
+        }
+        let mark = HeurClockMark::start(clock);
+        let mut frame = clock.push_frame_sub_ticks(comp_cap);
+        let stop_on_first = !ctx.has_incumbent && progress.discovered.is_empty();
+        let candidate = self.run_attempts(ctx, attempts, live_lp, stop_on_first, &mut frame)?;
+        let _ = frame.finish();
+        let (comp_spent, comp_lp_sub) = mark.finish(clock);
+        progress.comp_spent = progress.comp_spent.saturating_add(comp_spent);
+        self.last_stage_work.add(comp_spent, comp_lp_sub);
+
+        Ok(Some(CompletionPassOut {
+            candidate,
+            comp_spent,
+        }))
+    }
+
+    /// Work the completions after `call` may spend.
+    fn completion_pass_cap(
+        &self,
+        ctx: &StageCtx<'_>,
+        call: RuleCall,
+        partial: Option<&LockFixingPartialFixing>,
+        progress: &StageProgress,
+        clock: &clock::DetClock,
+    ) -> u64 {
+        let caps = &ctx.completion;
+        let left = caps.stage.saturating_sub(progress.comp_spent);
         // The completion leaves the following fixing sub-MIP the budget it is owed.
         let submip_owed = suite_pre_lp::lock_fixing_submip_budget(
             &self.heur_policy,
-            req,
-            cfg.rule,
-            cfg.lock_fixing_partial,
-            cfg.search_spent,
+            ctx.req,
+            call.rule,
+            partial,
+            progress.search_spent,
         );
         let headroom = clock
             .frame_budget_remaining_sub_ticks()
             .map_or(u64::MAX, |rem| rem.saturating_sub(submip_owed.unwrap_or(0)));
-        let comp_cap = rem_comp
-            .saturating_sub(cfg.attempt_comp_cap.saturating_mul(later_rules))
-            .max(cfg.attempt_comp_cap.min(rem_comp))
-            .min(headroom);
-        if comp_cap > 0 {
-            let weights = clock.weights();
-            let comp_mark = crate::adapter::context::HeurClockMark::start(clock);
-            let mut comp_frame = clock.push_frame_sub_ticks(comp_cap);
-            let mut best_comp: Option<heur::PrimalCandidate> = None;
-            let mut best_comp_rank = None;
-            let mut live_lp = live_lp;
-            for (skel, warm, invested) in attempts {
-                let overhead = verify::completion_stage::skeleton::completion_overhead_sub_ticks(
-                    req.model,
-                    live_lp.as_deref(),
-                    warm.as_ref(),
-                    weights,
-                );
-                // An attempt whose fixed overhead does not fit makes no progress.
-                if comp_frame.is_expired()
-                    || comp_frame
-                        .budget_remaining_sub_ticks()
-                        .is_some_and(|rem| rem <= overhead)
-                    || clock::CancelToken::any_cancelled(req.cancel)
-                {
-                    if let Some(basis) = warm {
-                        self.lp_ctx.completion.park(verify::PendingCompletion {
-                            skeleton: skel,
-                            basis,
-                            invested_sub_ticks: invested,
-                        });
-                    }
-                    break;
-                }
-                let attempt_t0 = comp_frame.elapsed_sub_ticks();
-                let grant = self
-                    .lp_ctx
-                    .completion
-                    .grant_sub_ticks(cfg.comp_seed, invested)
-                    .saturating_add(overhead);
-                let attempt = verify::completion_stage::skeleton::complete_pending_skeleton(
-                    req.model,
-                    &skel,
-                    verify::completion_stage::skeleton::SkeletonCompletionCtx {
-                        lp_policy: &self.lp_policy,
-                        live_lp: live_lp.as_deref_mut(),
-                        warm: warm.as_ref(),
-                        work_cap: clock::QuantizedCap::from_sub_ticks(grant),
-                        cancel: req.cancel,
-                    },
-                    comp_frame.clock_mut(),
-                )?;
-                let attempt_spent = comp_frame.elapsed_sub_ticks().saturating_sub(attempt_t0);
-                self.lp_ctx
-                    .completion
-                    .record(invested, attempt_spent, attempt.end);
-                if let Some(basis) = attempt.resume_basis {
-                    self.lp_ctx.completion.park(verify::PendingCompletion {
-                        skeleton: skel,
-                        basis,
-                        invested_sub_ticks: invested.saturating_add(attempt_spent),
-                    });
-                }
-                if let Some(c) = attempt.candidate {
-                    let cand_rank = verify::evaluate_all_objectives(req.model, &c.values);
-                    if best_comp_rank.as_ref().is_none_or(|prev| cand_rank < *prev) {
-                        best_comp = Some(c);
-                        best_comp_rank = Some(cand_rank);
-                        if !cfg.had_incumbent {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = comp_frame.finish();
-            let (comp_spent, comp_lp_sub) = comp_mark.finish(clock);
-            *comp_spent_total = comp_spent_total.saturating_add(comp_spent);
-            return Ok(Some(CompletionPassOut {
-                candidate: best_comp,
-                comp_spent,
-                comp_lp_sub,
-            }));
-        } else if let Some((skeleton, Some(basis), invested_sub_ticks)) =
-            attempts.into_iter().next()
-        {
-            self.lp_ctx.completion.park(verify::PendingCompletion {
-                skeleton,
-                basis,
-                invested_sub_ticks,
-            });
-        }
+        // Keep one attempt in reserve for each later rule of the stage.
+        let reserve = caps.attempt.saturating_mul(util::sat_u64(call.later_rules));
 
-        Ok(None)
+        left.saturating_sub(reserve)
+            .max(caps.attempt.min(left))
+            .min(headroom)
     }
 
+    /// Completes `attempts` in order until `frame` cannot hold the next one. Returns the best
+    /// candidate, or the first one with `stop_on_first`.
+    fn run_attempts(
+        &mut self,
+        ctx: &StageCtx<'_>,
+        attempts: Vec<CompletionAttempt>,
+        mut live_lp: Option<&mut session::LpSession>,
+        stop_on_first: bool,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+        let req = ctx.req;
+        let account = &mut self.lp_ctx.completion;
+        let weights = frame.clock_mut().weights();
+        let mut best = None;
+        let mut best_rank = None;
+        for attempt in attempts {
+            let overhead = skeleton::completion_overhead_sub_ticks(
+                req.model,
+                live_lp.as_deref(),
+                attempt.warm.as_ref(),
+                weights,
+            );
+            // An attempt whose fixed overhead does not fit makes no progress.
+            if frame.is_expired()
+                || frame
+                    .budget_remaining_sub_ticks()
+                    .is_some_and(|rem| rem <= overhead)
+                || clock::CancelToken::any_cancelled(req.cancel)
+            {
+                attempt.park(account);
+                break;
+            }
+            let begun = frame.elapsed_sub_ticks();
+            let invested = attempt.invested_sub_ticks;
+            let grant = account
+                .grant_sub_ticks(ctx.completion.seed, invested)
+                .saturating_add(overhead);
+            let done = skeleton::complete_pending_skeleton(
+                req.model,
+                &attempt.skeleton,
+                skeleton::SkeletonCompletionCtx {
+                    lp_policy: &self.lp_policy,
+                    live_lp: live_lp.as_deref_mut(),
+                    warm: attempt.warm.as_ref(),
+                    work_cap: clock::QuantizedCap::from_sub_ticks(grant),
+                    cancel: req.cancel,
+                },
+                frame.clock_mut(),
+            )?;
+            let spent = frame.elapsed_sub_ticks().saturating_sub(begun);
+            account.record(invested, spent, done.end);
+            if let Some(basis) = done.resume_basis {
+                account.park(verify::PendingCompletion {
+                    skeleton: attempt.skeleton,
+                    basis,
+                    invested_sub_ticks: invested.saturating_add(spent),
+                });
+            }
+            let Some(cand) = done.candidate else {
+                continue;
+            };
+            let rank = verify::evaluate_all_objectives(req.model, &cand.values);
+            if best_rank.as_ref().is_none_or(|prev| rank < *prev) {
+                best = Some(cand);
+                best_rank = Some(rank);
+                if stop_on_first {
+                    break;
+                }
+            }
+        }
+
+        Ok(best)
+    }
+
+    /// Solves the sub-MIP on the first half of the free integers that lock fixing fixed, and on
+    /// half of those when the first one is infeasible in presolve.
     pub(super) fn maybe_run_lock_fixing_submip(
         &mut self,
-        req: &super::SuiteStageRequest<'_>,
+        ctx: &StageCtx<'_>,
         rule: heur::RuleFamily,
-        lock_partial_fixing: Option<adapter::context::LockFixingPartialFixing>,
-        search_spent: &mut u64,
-        rule_spent_total: &mut u64,
+        partial: &LockFixingPartialFixing,
+        rule_spent: &mut u64,
+        progress: &mut StageProgress,
         clock: &mut clock::DetClock,
     ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-        let Some(avail_fix_budget) = suite_pre_lp::lock_fixing_submip_budget(
+        let Some(budget) = suite_pre_lp::lock_fixing_submip_budget(
             &self.heur_policy,
-            req,
+            ctx.req,
             rule,
-            lock_partial_fixing.as_ref(),
-            *search_spent,
+            Some(partial),
+            progress.search_spent,
         ) else {
             return Ok(None);
         };
-        let Some(pf) = lock_partial_fixing else {
-            return Ok(None);
-        };
-        if clock.is_frame_expired() || clock::CancelToken::any_cancelled(req.cancel) {
+        if ctx.is_stopped(clock) {
             return Ok(None);
         }
-        let keep = pf.fixed.len().min(pf.free_integers.div_ceil(2));
-        let Some(prefix) = pf.fixed.get(..keep) else {
+        let keep = partial.fixed.len().min(partial.free_integers.div_ceil(2));
+        let Some(prefix) = partial.fixed.get(..keep) else {
             return Ok(None);
         };
 
-        let (sub_out, fix_spent, fix_lp_sub) = suite_pre_lp::run_pre_lp_fixing_submip(
-            req,
-            &self.heur_policy,
-            &self.lp_policy,
-            prefix,
-            avail_fix_budget,
-            clock,
-        )?;
-        *search_spent = search_spent.saturating_add(fix_spent);
-        *rule_spent_total = rule_spent_total.saturating_add(fix_spent);
-        self.last_stage_work.total_sub_ticks = self
-            .last_stage_work
-            .total_sub_ticks
-            .saturating_add(fix_spent);
-        self.last_stage_work.sub_mip_sub_ticks = self
-            .last_stage_work
-            .sub_mip_sub_ticks
-            .saturating_add(fix_spent);
-        self.last_stage_work.heur_lp_sub_ticks = self
-            .last_stage_work
-            .heur_lp_sub_ticks
-            .saturating_add(fix_lp_sub);
-        if let Some(sub_cand) = sub_out.candidate {
-            return Ok(Some(sub_cand));
-        }
-
-        if sub_out.presolve_infeasible
-            && prefix.len() > 1
-            && !clock.is_frame_expired()
-            && !clock::CancelToken::any_cancelled(req.cancel)
+        let (first, spent) = self.run_fixing_submip(ctx, prefix, budget, progress, clock)?;
+        *rule_spent = rule_spent.saturating_add(spent);
+        let retry_cap = budget.saturating_sub(spent);
+        if first.candidate.is_some()
+            || !first.presolve_infeasible
+            || prefix.len() <= 1
+            || retry_cap == 0
+            || ctx.is_stopped(clock)
         {
-            let retry_cap = avail_fix_budget.saturating_sub(fix_spent);
-            if retry_cap > 0
-                && let Some(half_prefix) = prefix.get(..prefix.len() / 2)
-            {
-                let (retry_out, retry_spent, retry_lp_sub) =
-                    suite_pre_lp::run_pre_lp_fixing_submip(
-                        req,
-                        &self.heur_policy,
-                        &self.lp_policy,
-                        half_prefix,
-                        retry_cap,
-                        clock,
-                    )?;
-                *search_spent = search_spent.saturating_add(retry_spent);
-                *rule_spent_total = rule_spent_total.saturating_add(retry_spent);
-                self.last_stage_work.total_sub_ticks = self
-                    .last_stage_work
-                    .total_sub_ticks
-                    .saturating_add(retry_spent);
-                self.last_stage_work.sub_mip_sub_ticks = self
-                    .last_stage_work
-                    .sub_mip_sub_ticks
-                    .saturating_add(retry_spent);
-                self.last_stage_work.heur_lp_sub_ticks = self
-                    .last_stage_work
-                    .heur_lp_sub_ticks
-                    .saturating_add(retry_lp_sub);
-                if let Some(retry_cand) = retry_out.candidate {
-                    return Ok(Some(retry_cand));
-                }
-            }
+            return Ok(first.candidate);
         }
+        let Some(half) = prefix.get(..prefix.len() / 2) else {
+            return Ok(None);
+        };
+        let (retry, spent) = self.run_fixing_submip(ctx, half, retry_cap, progress, clock)?;
+        *rule_spent = rule_spent.saturating_add(spent);
 
-        Ok(None)
+        Ok(retry.candidate)
     }
 
+    /// Solves the sub-MIP with `fixed` and returns its outcome with the work spent.
+    fn run_fixing_submip(
+        &mut self,
+        ctx: &StageCtx<'_>,
+        fixed: &[(problem::column::Id, i64)],
+        cap_sub_ticks: u64,
+        progress: &mut StageProgress,
+        clock: &mut clock::DetClock,
+    ) -> Result<(submip::SubMipOutcome, u64), heur::HeurError> {
+        let (out, spent, lp_sub) = suite_pre_lp::run_pre_lp_fixing_submip(
+            ctx.req,
+            &self.heur_policy,
+            &self.lp_policy,
+            fixed,
+            cap_sub_ticks,
+            clock,
+        )?;
+        progress.search_spent = progress.search_spent.saturating_add(spent);
+        self.last_stage_work.add(spent, lp_sub);
+        self.last_stage_work.add_sub_mip(spent);
+
+        Ok((out, spent))
+    }
+
+    /// Short CutoffJump run around a new incumbent, within what is left of the stage budget.
     pub(super) fn maybe_run_post_inc_cutoff_jump(
         &mut self,
-        ctx: &CutoffJumpCtx<'_>,
-        search_spent: &mut u64,
-        stage_delta: &mut scheduler::SchedulerDelta,
-        discovered: &mut Vec<heur::PrimalCandidate>,
+        ctx: &StageCtx<'_>,
+        progress: &mut StageProgress,
         clock: &mut clock::DetClock,
     ) -> Result<(), heur::HeurError> {
-        let CutoffJumpCtx {
-            req,
-            st,
-            hints,
-            local_boxes,
-            nnz,
-        } = *ctx;
-        let rem_for_jump = req
+        let rule = heur::RuleFamily::CutoffJump;
+        let req = ctx.req;
+        let left = req
             .stage_budget_sub_ticks
-            .map(|cap| cap.saturating_sub(*search_spent));
-        if rem_for_jump == Some(0) {
+            .map(|cap| cap.saturating_sub(progress.search_spent));
+        if left == Some(0) {
             return Ok(());
         }
-        let nnz_u64 = u64::try_from(nnz).unwrap_or(1);
+        let nnz = util::sat_u64(req.model.total_nnz().max(1));
         let gap_factor = (0.25 + 0.75 * req.regime.steering().normalized_gap).clamp(0.25, 1.0);
         let scaled_nnz_sub = scheduler::account::scale_sub_ticks(
-            clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(4)),
+            clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(4)),
             gap_factor,
         );
         let short_raw = scaled_nnz_sub.max(clock::DetClock::work_units_to_sub_ticks(512));
         let jump_cap = self.scheduler.scale_rule_budget(
-            heur::RuleFamily::CutoffJump,
-            rem_for_jump
-                .map_or(short_raw, |rem| short_raw.min(rem))
-                .max(1),
+            rule,
+            left.map_or(short_raw, |rem| short_raw.min(rem)).max(1),
         );
         if jump_cap == 0 {
             return Ok(());
         }
-        let jump_budget = policy::DetBudget::from_sub_ticks(jump_cap);
-        let (jump_res, jump_spent, jump_lp_sub) = suite_dispatch::dispatch_rule_in_frame(
+
+        let (mut run, spent, lp_sub) = suite_dispatch::dispatch_rule_in_frame(
             suite_dispatch::RuleDispatchSpec {
-                rule: heur::RuleFamily::CutoffJump,
-                budget: jump_budget,
+                rule,
+                budget: policy::DetBudget::from_sub_ticks(jump_cap),
                 heur_policy: &self.heur_policy,
                 lp_policy: self.lp_policy,
                 defer_completion: false,
@@ -329,66 +321,21 @@ impl super::HeurSuite {
                 use_live_lp: false,
             },
             req,
-            st,
-            suite_dispatch::DispatchShared {
-                pool: &self.pool,
-                shared_model: self.lp_ctx.shared_model.as_ref(),
-                root_prop: self.lp_ctx.root_prop.as_ref(),
-                warm_basis: self.lp_ctx.warm_basis.as_ref(),
-                lowered: self.lp_ctx.lowered.as_ref(),
-                root_point: suite_dispatch::root_point_hint(
-                    hints,
-                    self.lp_ctx.root_point.as_deref(),
-                ),
-                pseudocosts: hints.pseudocosts,
-                local_boxes,
-                pre_lp_seed: self.lp_ctx.pre_lp_seed.as_deref(),
-                live_lp: None,
-                root_row_duals: None,
-                lp_cost_hint_sub_ticks: self.lp_ctx.lp_cost_hint_sub_ticks,
-            },
+            ctx.st,
+            self.dispatch_shared(ctx),
             clock,
         )?;
-        *search_spent = search_spent.saturating_add(jump_spent);
-        self.last_stage_work.total_sub_ticks = self
-            .last_stage_work
-            .total_sub_ticks
-            .saturating_add(jump_spent);
-        self.last_stage_work.heur_lp_sub_ticks = self
-            .last_stage_work
-            .heur_lp_sub_ticks
-            .saturating_add(jump_lp_sub);
+        progress.search_spent = progress.search_spent.saturating_add(spent);
+        self.last_stage_work.add(spent, lp_sub);
 
-        let jump_cand = match jump_res.outcome {
-            heur::HeurOutcome::Candidate(c) => Some(c),
-            heur::HeurOutcome::Multiple(mut list) => list.pop(),
-            heur::HeurOutcome::NoCandidate => None,
-        };
-        let (jump_outcome, jump_frac) = if let Some(jc) = jump_cand {
-            let (inserted, jump_improved, frac) = self.insert_and_score_candidate(req, jc.clone());
-            if inserted && jump_improved {
-                discovered.push(jc);
-                (scheduler::IncumbentOutcome::FoundIncumbent, frac)
-            } else {
-                (scheduler::IncumbentOutcome::NoImprovement, 0.0)
+        let (mut improved, mut gap_closed_frac) = (false, 0.0);
+        if let Some(cand) = run.outcome.take_candidate() {
+            (_, improved, gap_closed_frac) = self.insert_and_score_candidate(req, cand.clone());
+            if improved {
+                progress.discovered.push(cand);
             }
-        } else {
-            (scheduler::IncumbentOutcome::NoImprovement, 0.0)
-        };
-        let node_lp_sub = req.metrics.phase_sub_ticks(metrics::Phase::NodeLp);
-        let root_lp_sub = req.metrics.phase_sub_ticks(metrics::Phase::RootLp);
-        let jump_lp_axis = scheduler::tree_lp_axis_sub_ticks(false, node_lp_sub, root_lp_sub);
-        stage_delta.record_rule_outcome(
-            req.stage,
-            Some(heur::RuleFamily::CutoffJump),
-            jump_outcome,
-            jump_frac,
-            jump_spent,
-            jump_lp_axis,
-        );
-        if req.stage == heur::ExecutionStage::Tree {
-            stage_delta.record_tree_work(jump_spent);
         }
+        progress.record_outcome(ctx, rule, (improved, gap_closed_frac), spent);
 
         Ok(())
     }

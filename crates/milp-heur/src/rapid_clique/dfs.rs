@@ -4,7 +4,7 @@
 use milp_core::{clock, invariant, problem, util};
 use milp_model::kernel::{model, propagation, structure, trail};
 
-use super::tracker;
+use super::{clauses, tracker};
 use crate::{self as heur, adapter_budget, verify};
 
 pub(super) struct DfsContext<'a> {
@@ -35,6 +35,27 @@ impl DfsState<'_> {
         if let Some(snap) = self.best_partial.as_mut() {
             snap.note_rollback(self.cur_trail.entries().len());
         }
+    }
+
+    /// Copies the trail boxes into the partial snapshot when this is the deepest assignment yet.
+    fn track_deepest(&mut self, clock: &mut clock::DetClock) {
+        let fixed_here = self.cur_trail.entries().len();
+        if self
+            .best_partial
+            .as_ref()
+            .is_some_and(|snap| fixed_here <= snap.fixed)
+        {
+            return;
+        }
+        let copied = if let Some(snap) = self.best_partial.as_mut() {
+            snap.refresh(self.cur_trail)
+        } else {
+            let snap = PartialSnapshot::capture(self.cur_trail);
+            let ops = snap.capture_ops();
+            *self.best_partial = Some(snap);
+            ops
+        };
+        clock.record(clock::CounterFamily::Scan, copied);
     }
 }
 
@@ -138,6 +159,22 @@ type BranchMarks = (
     propagation::Checkpoint,
 );
 
+impl BranchLitKey {
+    /// Decision to try first and the one to fall back to. A clause at its maximum forces its open
+    /// literals false, one below its minimum prefers a true literal, any other the cheaper value.
+    fn branch_values(self, at_max: bool, below_min: bool) -> ((usize, i64), Option<(usize, i64)>) {
+        if at_max {
+            return ((self.col, flip(self.true_val)), None);
+        }
+        let first = if !below_min && self.cost_score >= 0 {
+            (self.col, flip(self.true_val))
+        } else {
+            self.redirect_hub.unwrap_or((self.col, self.true_val))
+        };
+
+        (first, Some((first.0, flip(first.1))))
+    }
+}
 /// Assigns `col_idx = val` on top of the current state. `Complete(None)` is a refuted branch; a
 /// branch the frame cut short is undone too, but costs no backtrack.
 fn try_push_branch(
@@ -198,6 +235,346 @@ fn rollback_frame(
     state.backtracks_left = state.backtracks_left.saturating_sub(1);
 }
 
+/// What the search works on next.
+enum Target {
+    /// The trail violates a clause.
+    Conflict,
+    /// A learned nogood forces this literal.
+    UnitNogood((usize, i64)),
+    /// The most urgent open clause.
+    Clause(usize),
+    /// Every clause is satisfied.
+    Leaf,
+}
+
+/// Where one step left the search.
+enum Step {
+    /// A decision was added to the stack.
+    Descended,
+    /// The current state, or the whole stack, admits no solution.
+    Refuted,
+    Solved,
+    CutShort,
+}
+
+/// The other value of a binary.
+const fn flip(val: i64) -> i64 {
+    if val == 1 { 0 } else { 1 }
+}
+
+/// Decision stack and reusable buffers of one search.
+struct Search<'r, 'c, 's> {
+    ctx: &'r DfsContext<'c>,
+    state: &'r mut DfsState<'s>,
+    stack: Vec<DfsFrame>,
+    branch_lits: Vec<BranchLitKey>,
+    hub_cache: Vec<(usize, usize)>,
+    conflict_path: Vec<(usize, i64)>,
+}
+
+impl Search<'_, '_, '_> {
+    /// Syncs the clauses with the trail and picks what to work on; incomplete on an expired frame.
+    fn next_target(&mut self, clock: &mut clock::DetClock) -> clock::Budgeted<Target> {
+        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+        let tracker = &mut *self.state.tracker;
+        let clock::Budgeted::Complete(synced) =
+            tracker.sync_from_trail(self.state.cur_trail, &mut frame)
+        else {
+            return clock::Budgeted::Incomplete { partial: None };
+        };
+        if !synced {
+            return clock::Budgeted::Complete(Target::Conflict);
+        }
+        if let Some(forced) = tracker.find_unit_nogood() {
+            return clock::Budgeted::Complete(Target::UnitNogood(forced));
+        }
+        let next = tracker.next_open_clause(&mut frame);
+        let _ = frame.finish();
+
+        next.map(|cid| cid.map_or(Target::Leaf, Target::Clause))
+    }
+
+    /// Certifies the leaf on pure-integer models, else asks the propagator whether it is
+    /// consistent. A conflict leaves the state as it was.
+    fn check_leaf(&mut self, clock: &mut clock::DetClock) -> Result<Step, invariant::Error> {
+        let (ctx, state) = (self.ctx, &mut *self.state);
+        if !verify::has_continuous_columns(ctx.km) {
+            let (vals, all_linear_sat) = super::seed_and_sweep_boxes(
+                ctx.km,
+                ctx.st,
+                state.cur_trail.boxes(),
+                ctx.obj_coeffs,
+                ctx.cancel,
+                clock,
+            );
+            if all_linear_sat
+                && let Ok(Some(cand)) = verify::check::verify_integer_values_at(
+                    ctx.km,
+                    &vals,
+                    ctx.active_slot,
+                    heur::CandidateSource::Rounding,
+                    ctx.rule,
+                    clock,
+                )
+            {
+                *state.leaf_cand = Some(cand);
+                return Ok(Step::Solved);
+            }
+        }
+        let leaf_tmark = state.cur_trail.mark();
+        let leaf_pmark = state.prop.mark();
+        let leaf_umark = state.tracker.undo_mark();
+        match state
+            .prop
+            .propagate(state.cur_trail, ctx.st, ctx.level_id, None, clock)
+        {
+            propagation::PropagateOutcome::Consistent { .. } => return Ok(Step::Solved),
+            propagation::PropagateOutcome::Conflict { .. } => {}
+            propagation::PropagateOutcome::BudgetExpired { .. } => return Ok(Step::CutShort),
+            propagation::PropagateOutcome::Invariant(err) => return Err(err),
+        }
+        state.rollback_trail(leaf_tmark);
+        state.prop.rollback_to(leaf_pmark);
+        state.prop.record_pending_work(clock);
+        state
+            .tracker
+            .rollback_to_undo(leaf_umark, state.cur_trail.entries().len());
+
+        Ok(Step::Refuted)
+    }
+
+    /// Tries `decision`, keeping `alt` for the way back up.
+    fn descend(
+        &mut self,
+        decision: (usize, i64),
+        alt: Option<(usize, i64)>,
+        clock: &mut clock::DetClock,
+    ) -> Result<Step, invariant::Error> {
+        if self.state.backtracks_left == 0 || clock.is_frame_expired() {
+            return Ok(Step::CutShort);
+        }
+        let (col, val) = decision;
+        let clock::Budgeted::Complete(pushed) =
+            try_push_branch(self.ctx, self.state, col, val, clock)?
+        else {
+            return Ok(Step::CutShort);
+        };
+        let Some((trail_mark, undo_mark, prop_mark)) = pushed else {
+            return Ok(Step::Refuted);
+        };
+        self.stack.push(DfsFrame {
+            trail_mark,
+            undo_mark,
+            prop_mark,
+            decision,
+            alt,
+        });
+
+        Ok(Step::Descended)
+    }
+
+    /// Branches on the best literal of clause `cid`, then on its complement.
+    fn branch_on_clause(
+        &mut self,
+        cid: usize,
+        clock: &mut clock::DetClock,
+    ) -> Result<Step, invariant::Error> {
+        let Some(&cl) = self.state.tracker.graph.clauses.get(cid) else {
+            return Ok(Step::Solved);
+        };
+        let at_max = cl.true_count >= cl.max_true;
+        let below_min = cl.true_count < cl.min_true;
+        let ops = self
+            .collect_branch_lits(cid, &cl, at_max)
+            .saturating_add(if below_min { self.price_new_hubs() } else { 0 });
+        clock.record(
+            clock::CounterFamily::Polish,
+            u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
+
+        self.branch_lits.sort_unstable();
+        let Some(&best) = self.branch_lits.first() else {
+            return Ok(if cl.is_conflict() {
+                Step::Refuted
+            } else {
+                Step::Solved
+            });
+        };
+        let (first, second) = best.branch_values(at_max, below_min);
+        let step = self.descend(first, second, clock)?;
+        match (step, second) {
+            (Step::Refuted, Some(other)) => self.descend(other, None, clock),
+            (step, _) => Ok(step),
+        }
+    }
+
+    /// Lists the free literals of a clause as branching keys and returns the entries read.
+    fn collect_branch_lits(&mut self, cid: usize, cl: &clauses::Clause, at_max: bool) -> usize {
+        let (ctx, state) = (self.ctx, &*self.state);
+        let lits = state.tracker.graph.clauses.lits_of(cl);
+        let mut ops = lits.len();
+        self.branch_lits.clear();
+        self.branch_lits.extend(
+            lits.iter()
+                .filter_map(|&lit| branch_lit_key(ctx, state, cid, lit, at_max, &mut ops)),
+        );
+
+        ops
+    }
+
+    /// Prefers, among literals that need a closed hub, the hub covering most of what is still
+    /// uncovered. Skipped when a literal without one is as cheap. Returns the entries read.
+    fn price_new_hubs(&mut self) -> usize {
+        let min_cost = |needs_new_hub: u8| {
+            self.branch_lits
+                .iter()
+                .filter(|k| k.needs_new_hub == needs_new_hub)
+                .map(|k| k.cost_score)
+                .min()
+        };
+        let active_beats_new_hub = matches!(
+            (min_cost(0), min_cost(1)),
+            (Some(active_c), Some(new_c)) if active_c <= new_c
+        );
+        if active_beats_new_hub {
+            return 0;
+        }
+
+        let mut ops = 0_usize;
+        let tracker = &*self.state.tracker;
+        self.hub_cache.clear();
+        for k in &mut self.branch_lits {
+            let Some((hub_col, _)) = k.redirect_hub.filter(|_| k.needs_new_hub == 1) else {
+                continue;
+            };
+            let span = match self.hub_cache.iter().find(|&&(h, _)| h == hub_col) {
+                Some(&(_, cached)) => cached,
+                None => {
+                    let covers = tracker.hubs.hub_cover_clauses.get(hub_col);
+                    ops = ops.saturating_add(covers.map_or(0, Vec::len));
+                    let s = tracker.uncovered_hub_span(hub_col);
+                    self.hub_cache.push((hub_col, s));
+                    s
+                }
+            };
+            k.uncovered_span_inv = usize::MAX.saturating_sub(span);
+        }
+
+        ops
+    }
+
+    /// Unwinds to the deepest decision whose alternative still holds, learning the refuted path.
+    fn backtrack(&mut self, clock: &mut clock::DetClock) -> Result<Step, invariant::Error> {
+        self.conflict_path.clear();
+        self.conflict_path
+            .extend(self.stack.iter().map(|f| f.decision));
+        while let Some(frame) = self.stack.pop() {
+            rollback_frame(
+                self.state,
+                frame.trail_mark,
+                frame.undo_mark,
+                frame.prop_mark,
+                clock,
+            );
+            if !self.conflict_path.is_empty() {
+                let mut ng_frame =
+                    clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+                self.state
+                    .tracker
+                    .add_nogood(&self.conflict_path, &mut ng_frame);
+                let _ = ng_frame.finish();
+                self.conflict_path.clear();
+            }
+            if let Some(alt) = frame.alt {
+                match self.descend(alt, None, clock)? {
+                    Step::Refuted => {}
+                    step => return Ok(step),
+                }
+                self.conflict_path
+                    .extend(self.stack.iter().map(|f| f.decision));
+                self.conflict_path.push(alt);
+            }
+        }
+
+        Ok(Step::Refuted)
+    }
+}
+
+/// Branching key of `lit` in clause `cid`, or `None` when its column cannot take the literal.
+fn branch_lit_key(
+    ctx: &DfsContext<'_>,
+    state: &DfsState<'_>,
+    cid: usize,
+    lit: clauses::ClauseLit,
+    at_max: bool,
+    ops: &mut usize,
+) -> Option<BranchLitKey> {
+    let cols = ctx.km.columns();
+    let graph = &state.tracker.graph;
+    let even_restart = ctx.restart.is_multiple_of(2);
+    let spec = cols.get(lit.col)?;
+    let cbox = state.cur_trail.box_of(spec.id)?;
+    let (lo, hi) = (cbox.lower.finite()?, cbox.upper.finite()?);
+    if lo >= hi || lit.true_val < lo || lit.true_val > hi {
+        return None;
+    }
+    let obj_c = ctx.obj_coeffs.get(lit.col).copied().unwrap_or(0);
+    let prod = obj_c.saturating_mul(lit.true_val);
+    let cost_score = if even_restart { prod } else { -prod };
+    let packing_pressure = if at_max {
+        0
+    } else {
+        *ops = ops.saturating_add(graph.incidence.degree(lit.col));
+        state
+            .tracker
+            .open_packing_pressure(cid, lit.col, lit.true_val)
+    };
+    let couple_deg = graph.col_couple_deg.get(lit.col).copied().unwrap_or(0);
+    let total_deg = graph.col_total_deg.get(lit.col).copied().unwrap_or(0);
+    let mut span_score = graph.col_span_score.get(lit.col).copied().unwrap_or(0);
+
+    let mut needs_new_hub = 0_u8;
+    let mut redirect_hub = None;
+    if !at_max
+        && let Some(&(trig_val, hub_col, hub_req_val)) = state
+            .tracker
+            .hubs
+            .col_guard_hub
+            .get(lit.col)
+            .and_then(Option::as_ref)
+        && trig_val == lit.true_val
+        && let Some(hub_spec) = cols.get(hub_col)
+        && let Some(hub_box) = state.cur_trail.box_of(hub_spec.id)
+        && let (Some(h_lo), Some(h_hi)) = (hub_box.lower.finite(), hub_box.upper.finite())
+    {
+        span_score = span_score.max(graph.col_span_score.get(hub_col).copied().unwrap_or(0));
+        if h_lo < h_hi && hub_req_val >= h_lo && hub_req_val <= h_hi {
+            needs_new_hub = 1;
+            redirect_hub = Some((hub_col, hub_req_val));
+        }
+    }
+
+    let tie_col = if even_restart {
+        lit.col
+    } else {
+        usize::MAX.saturating_sub(lit.col)
+    };
+
+    Some(BranchLitKey {
+        cost_score,
+        needs_new_hub,
+        uncovered_span_inv: usize::MAX,
+        packing_pressure,
+        span_score_inv: usize::MAX.saturating_sub(span_score),
+        couple_deg_inv: usize::MAX.saturating_sub(couple_deg),
+        total_deg_inv: usize::MAX.saturating_sub(total_deg),
+        tie_col,
+        col: lit.col,
+        true_val: lit.true_val,
+        redirect_hub,
+    })
+}
+
 /// Searches for an assignment that satisfies every clause, left on the trail when
 /// `Complete(true)`; `Complete(false)` means that the search refuted every branch it opened.
 ///
@@ -208,376 +585,37 @@ pub(super) fn dfs_clauses(
     state: &mut DfsState<'_>,
     clock: &mut clock::DetClock,
 ) -> Result<clock::Budgeted<bool>, invariant::Error> {
-    let mut stack: Vec<DfsFrame> = Vec::new();
-    let mut branch_lits: Vec<BranchLitKey> = Vec::new();
-    let mut hub_cache: Vec<(usize, usize)> = Vec::new();
-    let mut conflict_path: Vec<(usize, i64)> = Vec::new();
-    let even_restart = ctx.restart.is_multiple_of(2);
-    let cols = ctx.km.columns();
-
-    'dfs: loop {
+    let mut search = Search {
+        ctx,
+        state,
+        stack: Vec::new(),
+        branch_lits: Vec::new(),
+        hub_cache: Vec::new(),
+        conflict_path: Vec::new(),
+    };
+    loop {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(ctx.cancel) {
             return Ok(adapter_budget::cut_short(ctx.cancel, None));
         }
+        search.state.track_deepest(clock);
 
-        let fixed_here = state.cur_trail.entries().len();
-        if state
-            .best_partial
-            .as_ref()
-            .is_none_or(|snap| fixed_here > snap.fixed)
-        {
-            let copied = if let Some(snap) = state.best_partial.as_mut() {
-                snap.refresh(state.cur_trail)
-            } else {
-                let snap = PartialSnapshot::capture(state.cur_trail);
-                let ops = snap.capture_ops();
-                *state.best_partial = Some(snap);
-                ops
-            };
-            clock.record(clock::CounterFamily::Scan, copied);
-        }
-
-        let mut descend_pushed = false;
-        let (mut synced, unit_nogood, next_cid) = {
-            let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-            let clock::Budgeted::Complete(synced) =
-                state.tracker.sync_from_trail(state.cur_trail, &mut frame)
-            else {
-                return Ok(adapter_budget::cut_short(ctx.cancel, None));
-            };
-            let unit_ng = if synced {
-                state.tracker.find_unit_nogood()
-            } else {
-                None
-            };
-            let cid = if synced && unit_ng.is_none() {
-                let clock::Budgeted::Complete(cid) = state.tracker.next_open_clause(&mut frame)
-                else {
-                    return Ok(adapter_budget::cut_short(ctx.cancel, None));
-                };
-                cid
-            } else {
-                None
-            };
-            let _ = frame.finish();
-            (synced, unit_ng, cid)
+        let clock::Budgeted::Complete(target) = search.next_target(clock) else {
+            return Ok(adapter_budget::cut_short(ctx.cancel, None));
         };
-        if synced && unit_nogood.is_none() && next_cid.is_none() {
-            if !verify::has_continuous_columns(ctx.km) {
-                let (vals, all_linear_sat) = super::seed_and_sweep_boxes(
-                    ctx.km,
-                    ctx.st,
-                    state.cur_trail.boxes(),
-                    ctx.obj_coeffs,
-                    ctx.cancel,
-                    clock,
-                );
-                if all_linear_sat
-                    && let Ok(Some(cand)) = verify::check::verify_integer_values_at(
-                        ctx.km,
-                        &vals,
-                        ctx.active_slot,
-                        heur::CandidateSource::Rounding,
-                        ctx.rule,
-                        clock,
-                    )
-                {
-                    *state.leaf_cand = Some(cand);
-                    return Ok(clock::Budgeted::Complete(true));
-                }
-            }
-            let leaf_tmark = state.cur_trail.mark();
-            let leaf_pmark = state.prop.mark();
-            let leaf_umark = state.tracker.undo_mark();
-            match state
-                .prop
-                .propagate(state.cur_trail, ctx.st, ctx.level_id, None, clock)
-            {
-                propagation::PropagateOutcome::Consistent { .. } => {
-                    return Ok(clock::Budgeted::Complete(true));
-                }
-                propagation::PropagateOutcome::Conflict { .. } => {}
-                propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    return Ok(adapter_budget::cut_short(ctx.cancel, None));
-                }
-                propagation::PropagateOutcome::Invariant(err) => return Err(err),
-            }
-            state.rollback_trail(leaf_tmark);
-            state.prop.rollback_to(leaf_pmark);
-            state.prop.record_pending_work(clock);
-            state
-                .tracker
-                .rollback_to_undo(leaf_umark, state.cur_trail.entries().len());
-            synced = false;
+        let mut step = match target {
+            Target::Conflict => Step::Refuted,
+            Target::UnitNogood(forced) => search.descend(forced, None, clock)?,
+            Target::Clause(cid) => search.branch_on_clause(cid, clock)?,
+            Target::Leaf => search.check_leaf(clock)?,
+        };
+        if matches!(step, Step::Refuted) {
+            step = search.backtrack(clock)?;
         }
-
-        if let Some((u_col, u_val)) = unit_nogood {
-            if state.backtracks_left == 0 || clock.is_frame_expired() {
-                return Ok(adapter_budget::cut_short(ctx.cancel, None));
-            }
-            let clock::Budgeted::Complete(pushed) =
-                try_push_branch(ctx, state, u_col, u_val, clock)?
-            else {
-                return Ok(adapter_budget::cut_short(ctx.cancel, None));
-            };
-            if let Some((trail_mark, undo_mark, prop_mark)) = pushed {
-                stack.push(DfsFrame {
-                    trail_mark,
-                    undo_mark,
-                    prop_mark,
-                    decision: (u_col, u_val),
-                    alt: None,
-                });
-                continue 'dfs;
-            }
-        } else if synced && let Some(cid) = next_cid {
-            let Some(cl) = state.tracker.graph.clauses.get(cid) else {
-                return Ok(clock::Budgeted::Complete(true));
-            };
-            let at_max = cl.true_count >= cl.max_true;
-            let below_min = cl.true_count < cl.min_true;
-            let clause_valid_now = !cl.is_conflict();
-
-            let lits = state.tracker.graph.clauses.lits_of(cl);
-            let mut branch_ops = lits.len();
-            let incidence = &state.tracker.graph.incidence;
-            let col_couple_deg = &state.tracker.graph.col_couple_deg;
-            let col_total_deg = &state.tracker.graph.col_total_deg;
-            let col_span_score = &state.tracker.graph.col_span_score;
-            let col_guard_hub = &state.tracker.hubs.col_guard_hub;
-            branch_lits.clear();
-            branch_lits.extend(lits.iter().filter_map(|lit| {
-                let spec = cols.get(lit.col)?;
-                let cbox = state.cur_trail.box_of(spec.id)?;
-                let (lo, hi) = (cbox.lower.finite()?, cbox.upper.finite()?);
-                if lo >= hi || lit.true_val < lo || lit.true_val > hi {
-                    return None;
-                }
-                let obj_c = ctx.obj_coeffs.get(lit.col).copied().unwrap_or(0);
-                let prod = obj_c.saturating_mul(lit.true_val);
-                let cost_score = if even_restart { prod } else { -prod };
-                let packing_pressure = if at_max {
-                    0
-                } else {
-                    branch_ops = branch_ops.saturating_add(incidence.degree(lit.col));
-                    state
-                        .tracker
-                        .open_packing_pressure(cid, lit.col, lit.true_val)
-                };
-                let couple_deg = col_couple_deg.get(lit.col).copied().unwrap_or(0);
-                let total_deg = col_total_deg.get(lit.col).copied().unwrap_or(0);
-                let mut span_score = col_span_score.get(lit.col).copied().unwrap_or(0);
-
-                let mut needs_new_hub = 0_u8;
-                let mut redirect_hub = None;
-                if !at_max
-                    && let Some(&(trig_val, hub_col, hub_req_val)) =
-                        col_guard_hub.get(lit.col).and_then(Option::as_ref)
-                    && trig_val == lit.true_val
-                    && let Some(hub_spec) = cols.get(hub_col)
-                    && let Some(hub_box) = state.cur_trail.box_of(hub_spec.id)
-                    && let (Some(h_lo), Some(h_hi)) =
-                        (hub_box.lower.finite(), hub_box.upper.finite())
-                {
-                    span_score = span_score.max(col_span_score.get(hub_col).copied().unwrap_or(0));
-                    if h_lo < h_hi && hub_req_val >= h_lo && hub_req_val <= h_hi {
-                        needs_new_hub = 1;
-                        redirect_hub = Some((hub_col, hub_req_val));
-                    }
-                }
-
-                let tie_col = if even_restart {
-                    lit.col
-                } else {
-                    usize::MAX.saturating_sub(lit.col)
-                };
-
-                Some(BranchLitKey {
-                    cost_score,
-                    needs_new_hub,
-                    uncovered_span_inv: usize::MAX,
-                    packing_pressure,
-                    span_score_inv: usize::MAX.saturating_sub(span_score),
-                    couple_deg_inv: usize::MAX.saturating_sub(couple_deg),
-                    total_deg_inv: usize::MAX.saturating_sub(total_deg),
-                    tie_col,
-                    col: lit.col,
-                    true_val: lit.true_val,
-                    redirect_hub,
-                })
-            }));
-            if below_min && !branch_lits.is_empty() {
-                let mut min_new_hub_cost: Option<i64> = None;
-                let mut min_active_cost: Option<i64> = None;
-                for k in &branch_lits {
-                    if k.needs_new_hub == 1 {
-                        min_new_hub_cost =
-                            Some(min_new_hub_cost.map_or(k.cost_score, |m| m.min(k.cost_score)));
-                    } else {
-                        min_active_cost =
-                            Some(min_active_cost.map_or(k.cost_score, |m| m.min(k.cost_score)));
-                    }
-                }
-                let active_beats_new_hub = matches!(
-                    (min_active_cost, min_new_hub_cost),
-                    (Some(active_c), Some(new_c)) if active_c <= new_c
-                );
-                if !active_beats_new_hub {
-                    hub_cache.clear();
-                    for k in &mut branch_lits {
-                        if k.needs_new_hub == 1
-                            && let Some((hub_col, _)) = k.redirect_hub
-                        {
-                            let span = match hub_cache.iter().find(|&&(h, _)| h == hub_col) {
-                                Some(&(_, cached)) => cached,
-                                None => {
-                                    let cov_len = state
-                                        .tracker
-                                        .hubs
-                                        .hub_cover_clauses
-                                        .get(hub_col)
-                                        .map_or(0, Vec::len);
-                                    branch_ops = branch_ops.saturating_add(cov_len);
-                                    let s = state.tracker.uncovered_hub_span(hub_col);
-                                    hub_cache.push((hub_col, s));
-                                    s
-                                }
-                            };
-                            k.uncovered_span_inv = usize::MAX.saturating_sub(span);
-                        }
-                    }
-                }
-            }
-            clock.record(
-                clock::CounterFamily::Polish,
-                u64::try_from(branch_ops.div_ceil(8).max(1)).unwrap_or(1),
-            );
-
-            if branch_lits.is_empty() {
-                if clause_valid_now {
-                    return Ok(clock::Budgeted::Complete(true));
-                }
-            } else {
-                branch_lits.sort_unstable();
-
-                let (first, second) = if at_max {
-                    let only_false = branch_lits
-                        .first()
-                        .copied()
-                        .map(|k| (k.col, if k.true_val == 1 { 0 } else { 1 }));
-                    (only_false, None)
-                } else if below_min {
-                    let best_lit = branch_lits.first().copied();
-                    match best_lit.and_then(|k| k.redirect_hub) {
-                        Some((hub_col, hub_req_val)) => (
-                            Some((hub_col, hub_req_val)),
-                            Some((hub_col, if hub_req_val == 1 { 0 } else { 1 })),
-                        ),
-                        None => {
-                            let f = best_lit.map(|k| (k.col, k.true_val));
-                            let s =
-                                f.map(|(col, true_val)| (col, if true_val == 1 { 0 } else { 1 }));
-                            (f, s)
-                        }
-                    }
-                } else {
-                    let best_lit = branch_lits.first().copied();
-                    let prefer_true = best_lit.is_some_and(|k| k.cost_score < 0);
-                    if prefer_true
-                        && let Some(Some((hub_col, hub_req_val))) = best_lit.map(|k| k.redirect_hub)
-                    {
-                        (
-                            Some((hub_col, hub_req_val)),
-                            Some((hub_col, if hub_req_val == 1 { 0 } else { 1 })),
-                        )
-                    } else {
-                        let f = best_lit.map(|k| {
-                            let fv = if k.true_val == 1 { 0 } else { 1 };
-                            (k.col, if prefer_true { k.true_val } else { fv })
-                        });
-                        let s = best_lit.map(|k| {
-                            let fv = if k.true_val == 1 { 0 } else { 1 };
-                            (k.col, if prefer_true { fv } else { k.true_val })
-                        });
-                        (f, s)
-                    }
-                };
-
-                let candidates = [first, second];
-                for (pos, cand) in candidates.into_iter().enumerate() {
-                    let Some((col_idx, val)) = cand else {
-                        continue;
-                    };
-                    if state.backtracks_left == 0 || clock.is_frame_expired() {
-                        return Ok(adapter_budget::cut_short(ctx.cancel, None));
-                    }
-                    let clock::Budgeted::Complete(pushed) =
-                        try_push_branch(ctx, state, col_idx, val, clock)?
-                    else {
-                        return Ok(adapter_budget::cut_short(ctx.cancel, None));
-                    };
-                    if let Some((trail_mark, undo_mark, prop_mark)) = pushed {
-                        let alt = if pos == 0 { second } else { None };
-                        stack.push(DfsFrame {
-                            trail_mark,
-                            undo_mark,
-                            prop_mark,
-                            decision: (col_idx, val),
-                            alt,
-                        });
-                        descend_pushed = true;
-                        break;
-                    }
-                }
-            }
+        match step {
+            Step::Descended => {}
+            Step::Refuted => return Ok(clock::Budgeted::Complete(false)),
+            Step::Solved => return Ok(clock::Budgeted::Complete(true)),
+            Step::CutShort => return Ok(adapter_budget::cut_short(ctx.cancel, None)),
         }
-
-        if descend_pushed {
-            continue 'dfs;
-        }
-
-        conflict_path.clear();
-        conflict_path.extend(stack.iter().map(|f| f.decision));
-        while let Some(frame) = stack.pop() {
-            rollback_frame(
-                state,
-                frame.trail_mark,
-                frame.undo_mark,
-                frame.prop_mark,
-                clock,
-            );
-            if !conflict_path.is_empty() {
-                let mut ng_frame =
-                    clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-                state.tracker.add_nogood(&conflict_path, &mut ng_frame);
-                let _ = ng_frame.finish();
-                conflict_path.clear();
-            }
-            if let Some((alt_col, alt_val)) = frame.alt {
-                if state.backtracks_left == 0 || clock.is_frame_expired() {
-                    return Ok(adapter_budget::cut_short(ctx.cancel, None));
-                }
-                let clock::Budgeted::Complete(pushed) =
-                    try_push_branch(ctx, state, alt_col, alt_val, clock)?
-                else {
-                    return Ok(adapter_budget::cut_short(ctx.cancel, None));
-                };
-                if let Some((trail_mark, undo_mark, prop_mark)) = pushed {
-                    stack.push(DfsFrame {
-                        trail_mark,
-                        undo_mark,
-                        prop_mark,
-                        decision: (alt_col, alt_val),
-                        alt: None,
-                    });
-                    continue 'dfs;
-                }
-                conflict_path.clear();
-                conflict_path.extend(stack.iter().map(|f| f.decision));
-                conflict_path.push((alt_col, alt_val));
-            }
-        }
-
-        return Ok(clock::Budgeted::Complete(false));
     }
 }

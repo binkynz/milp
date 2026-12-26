@@ -75,329 +75,305 @@ pub(super) fn record_deferred(
     true
 }
 
+/// Literal of a clique member as `(side, value)` when it holds and when it does not.
+const fn literal_sides(
+    polarity: structure::BinaryPolarity,
+) -> ((domain::Side, i64), (domain::Side, i64)) {
+    match polarity {
+        structure::BinaryPolarity::One => ((domain::Side::Lower, 1), (domain::Side::Upper, 0)),
+        structure::BinaryPolarity::Zero => ((domain::Side::Upper, 0), (domain::Side::Lower, 1)),
+    }
+}
+
+const fn implication(
+    trigger: (domain::Side, i64),
+    implied: (domain::Side, i64),
+) -> rows::GuardRule {
+    rows::GuardRule::Implication {
+        trigger_side: trigger.0,
+        trigger_val: trigger.1,
+        implied_side: implied.0,
+        implied_val: implied.1,
+    }
+}
+
+/// Collects guard edges, charging the scan in batches that carry over from step to step.
+struct GuardBuilder<'a> {
+    km: &'a model::Model,
+    st: &'a structure::Structure,
+    scores: &'a rows::JumpScores,
+    edges: Vec<Vec<rows::ImpliedGuardEdge>>,
+    scan_ops: u64,
+}
+
+/// Scan batch of the per-edge steps.
+const EDGE_BATCH: u64 = 64;
+/// Scan batch of the per-row steps.
+const ROW_BATCH: u64 = 256;
+
+impl GuardBuilder<'_> {
+    /// Counts `ops` and charges them once they fill `batch`; returns `true` when that spent the
+    /// frame.
+    fn scan(&mut self, ops: usize, batch: u64, frame: &mut clock::ClockFrame<'_>) -> bool {
+        self.scan_ops = self.scan_ops.saturating_add(util::sat_u64(ops));
+        if self.scan_ops < batch {
+            return false;
+        }
+        frame.record(clock::CounterFamily::Scan, self.scan_ops.div_ceil(8));
+        self.scan_ops = 0;
+
+        frame.is_expired()
+    }
+
+    fn push(&mut self, from: usize, partner: usize, rule: rows::GuardRule) {
+        if let Some(list) = self.edges.get_mut(from) {
+            list.push(rows::ImpliedGuardEdge { partner, rule });
+        }
+    }
+
+    /// Whether an edge between the two columns could move both.
+    fn links(&self, a: usize, b: usize) -> bool {
+        a != b && self.scores.is_movable(a) && self.scores.is_movable(b)
+    }
+
+    /// Column priorities from row counts, raised by the short covering and equality rows.
+    fn base_priorities(&mut self, frame: &mut clock::ClockFrame<'_>) -> Vec<u64> {
+        let km = self.km;
+        let mut prio = vec![0_u64; km.num_cols()];
+        for (p, spec) in prio.iter_mut().zip(km.columns()) {
+            if self.scan(1, EDGE_BATCH, frame) {
+                break;
+            }
+            let deg = km
+                .col_linear_entries(spec.id)
+                .len()
+                .saturating_add(km.literal_indicator_slots(spec.id).len().saturating_mul(2))
+                .saturating_add(km.col_cardinality_slots(spec.id).len().saturating_mul(4));
+            *p = util::sat_u64(deg);
+        }
+
+        for (r, row) in km.linear_rows().iter().enumerate() {
+            if frame.is_expired() {
+                break;
+            }
+            let (lo_r, hi_r) = row.range.bounds();
+            let covers =
+                lo_r.is_some_and(|l| l > 0) || matches!((lo_r, hi_r), (Some(l), Some(u)) if l == u);
+            if !covers {
+                self.scan(1, ROW_BATCH, frame);
+                continue;
+            }
+            let terms = km.linear_terms(r);
+            let wt = u64::try_from(1_000_usize.checked_div(terms.len().max(1)).unwrap_or(1))
+                .unwrap_or(1);
+            for term in terms {
+                if let Some(p) = prio.get_mut(term.column.slot()) {
+                    *p = p.saturating_add(wt);
+                }
+                if self.scan(1, ROW_BATCH, frame) {
+                    break;
+                }
+            }
+        }
+
+        prio
+    }
+
+    fn add_clique_pairs(&mut self, frame: &mut clock::ClockFrame<'_>) {
+        // Most cliques are pairs, so the incident clique count sizes each edge list up front.
+        for (list, spec) in self.edges.iter_mut().zip(self.km.columns()) {
+            list.reserve_exact(self.st.cliques.cliques_of(spec.id).len());
+        }
+        for clq in self.st.cliques.records() {
+            if self.scan(1, EDGE_BATCH, frame) {
+                break;
+            }
+            let [m0, m1] = clq.members.as_slice() else {
+                continue;
+            };
+            let (c0, c1) = (m0.column.slot(), m1.column.slot());
+            if !self.links(c0, c1) {
+                continue;
+            }
+            let (on0, off0) = literal_sides(m0.polarity);
+            let (on1, off1) = literal_sides(m1.polarity);
+            let exactly_one = clq.sense == structure::CliqueSense::ExactlyOne;
+            self.push(c0, c1, implication(on0, off1));
+            if exactly_one {
+                self.push(c0, c1, implication(off0, on1));
+            }
+            self.push(c1, c0, implication(on1, off0));
+            if exactly_one {
+                self.push(c1, c0, implication(off1, on0));
+            }
+        }
+    }
+
+    fn add_implications(&mut self, frame: &mut clock::ClockFrame<'_>) {
+        for edge in self.st.implications.edges() {
+            if self.scan(1, EDGE_BATCH, frame) {
+                break;
+            }
+            let (c0, c1) = (edge.trigger.column.slot(), edge.implied.column.slot());
+            if self.links(c0, c1) {
+                let rule = implication(
+                    (edge.trigger.side, edge.trigger.value),
+                    (edge.implied.side, edge.implied.value),
+                );
+                self.push(c0, c1, rule);
+            }
+        }
+    }
+
+    fn add_variable_bounds(&mut self, frame: &mut clock::ClockFrame<'_>) {
+        for spec in self.km.columns() {
+            if frame.is_expired() {
+                break;
+            }
+            for vub in self.st.vubs.entries_of(spec.id) {
+                if self.scan(1, EDGE_BATCH, frame) {
+                    break;
+                }
+                let (c_var, c_bin) = (vub.variable.slot(), vub.binary.slot());
+                if !self.links(c_var, c_bin) {
+                    continue;
+                }
+                let rule = |partner_is_var| rows::GuardRule::Vub {
+                    factor: vub.factor,
+                    offset: vub.offset,
+                    partner_is_var,
+                };
+                self.push(c_bin, c_var, rule(true));
+                self.push(c_var, c_bin, rule(false));
+            }
+        }
+    }
+
+    fn add_indicators(&mut self, frame: &mut clock::ClockFrame<'_>) {
+        let km = self.km;
+        for (i_slot, ind) in km.indicators().iter().enumerate() {
+            if frame.is_expired() {
+                break;
+            }
+            let lit_c = ind.literal.slot();
+            if !self.scores.is_movable(lit_c) {
+                continue;
+            }
+            for term in km.indicator_terms(i_slot) {
+                let p_c = term.column.slot();
+                if !self.links(p_c, lit_c) {
+                    continue;
+                }
+                if self.scan(1, EDGE_BATCH, frame) {
+                    break;
+                }
+                self.push(p_c, lit_c, rows::GuardRule::IndicatorToggle);
+                self.push(lit_c, p_c, rows::GuardRule::IndicatorToggle);
+            }
+        }
+    }
+
+    /// Marks the columns of linear rows with more than two terms.
+    fn long_row_columns(&mut self, frame: &mut clock::ClockFrame<'_>) -> Vec<bool> {
+        let km = self.km;
+        let mut in_long_row = vec![false; km.num_cols()];
+        for r in 0..km.num_linear() {
+            if frame.is_expired() {
+                break;
+            }
+            let terms = km.linear_terms(r);
+            if terms.len() > 2 {
+                for term in terms {
+                    if let Some(flag) = in_long_row.get_mut(term.column.slot()) {
+                        *flag = true;
+                    }
+                }
+            }
+            self.scan(terms.len().max(1), ROW_BATCH, frame);
+        }
+
+        in_long_row
+    }
+
+    /// Reverses the edges, marks the hubs, and adds each column's best partner to its priority. A
+    /// hub has two or more guard partners, one of them in a linear row of more than two terms.
+    fn into_graph(mut self, frame: &mut clock::ClockFrame<'_>, base_prio: &[u64]) -> GuardGraph {
+        let ncols = self.km.num_cols();
+        let in_long_row = self.long_row_columns(frame);
+        let mut prio = base_prio.to_vec();
+        let mut is_hub = vec![false; ncols];
+        let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+        let mut edges = std::mem::take(&mut self.edges);
+        for (u, list) in edges.iter().enumerate() {
+            if frame.is_expired() {
+                break;
+            }
+            let mut max_partner = 0_u64;
+            let mut long_partner = false;
+            for edge in list {
+                let x = edge.partner;
+                max_partner = max_partner.max(base_prio.get(x).copied().unwrap_or(0));
+                long_partner |= in_long_row.get(x).copied().unwrap_or(false);
+                if let Some(sources) = reverse.get_mut(x)
+                    && sources.last() != Some(&u)
+                {
+                    sources.push(u);
+                }
+            }
+            if let Some(h) = is_hub.get_mut(u) {
+                *h = list.len() >= 2 && long_partner;
+            }
+            if let Some(p) = prio.get_mut(u) {
+                *p = p.saturating_add(max_partner);
+            }
+            self.scan(list.len().max(1), ROW_BATCH, frame);
+        }
+
+        for list in &mut edges {
+            if frame.is_expired() || self.scan(list.len().max(1), EDGE_BATCH, frame) {
+                break;
+            }
+            if list.len() > 1 {
+                list.sort_unstable_by(|a, b| {
+                    let pa = prio.get(a.partner).copied().unwrap_or(0);
+                    let pb = prio.get(b.partner).copied().unwrap_or(0);
+                    pb.cmp(&pa).then_with(|| a.partner.cmp(&b.partner))
+                });
+            }
+        }
+        if self.scan_ops > 0 {
+            frame.record(clock::CounterFamily::Scan, self.scan_ops.div_ceil(8).max(1));
+        }
+
+        GuardGraph {
+            edges,
+            prio,
+            reverse,
+            is_hub,
+        }
+    }
+}
+
 pub(super) fn build_guard_graph_and_prios(
     km: &model::Model,
     st: &structure::Structure,
     scores: &rows::JumpScores,
     frame: &mut clock::ClockFrame<'_>,
 ) -> GuardGraph {
-    let ncols = km.num_cols();
-    let cols = km.columns();
-    let mut guard_edges = vec![Vec::new(); ncols];
-    let mut base_prio = vec![0_u64; ncols];
-    let mut scan_ops = 0_u64;
-
-    for (c, spec) in cols.iter().enumerate() {
-        scan_ops = scan_ops.saturating_add(1);
-        if scan_ops >= 64 {
-            frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-            scan_ops = 0;
-            if frame.is_expired() {
-                break;
-            }
-        }
-        let deg = km
-            .col_linear_entries(spec.id)
-            .len()
-            .saturating_add(km.literal_indicator_slots(spec.id).len().saturating_mul(2))
-            .saturating_add(km.col_cardinality_slots(spec.id).len().saturating_mul(4));
-        if let Some(p) = base_prio.get_mut(c) {
-            *p = util::sat_u64(deg);
-        }
-    }
-
-    for (r, row) in km.linear_rows().iter().enumerate() {
-        if frame.is_expired() {
-            break;
-        }
-        let (lo_r, hi_r) = row.range.bounds();
-        if lo_r.is_some_and(|l| l > 0) || matches!((lo_r, hi_r), (Some(l), Some(u)) if l == u) {
-            let terms = km.linear_terms(r);
-            let wt = u64::try_from(1_000_usize.checked_div(terms.len().max(1)).unwrap_or(1))
-                .unwrap_or(1);
-            for term in terms {
-                scan_ops = scan_ops.saturating_add(1);
-                if let Some(p) = base_prio.get_mut(term.column.slot()) {
-                    *p = p.saturating_add(wt);
-                }
-                if scan_ops >= 256 {
-                    frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-                    scan_ops = 0;
-                    if frame.is_expired() {
-                        break;
-                    }
-                }
-            }
-        } else {
-            scan_ops = scan_ops.saturating_add(1);
-            if scan_ops >= 256 {
-                frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-                scan_ops = 0;
-            }
-        }
-    }
-
-    let lit_side_val = |pol: structure::BinaryPolarity| match pol {
-        structure::BinaryPolarity::One => (domain::Side::Lower, 1_i64, domain::Side::Upper, 0_i64),
-        structure::BinaryPolarity::Zero => (domain::Side::Upper, 0_i64, domain::Side::Lower, 1_i64),
+    let mut builder = GuardBuilder {
+        km,
+        st,
+        scores,
+        edges: vec![Vec::new(); km.num_cols()],
+        scan_ops: 0,
     };
-    // Most cliques are pairs, so the incident clique count sizes each edge list up front.
-    for (list, spec) in guard_edges.iter_mut().zip(cols) {
-        list.reserve_exact(st.cliques.cliques_of(spec.id).len());
-    }
-    for clq in st.cliques.records() {
-        scan_ops = scan_ops.saturating_add(1);
-        if scan_ops >= 64 {
-            frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-            scan_ops = 0;
-            if frame.is_expired() {
-                break;
-            }
-        }
-        if clq.members.len() != 2 {
-            continue;
-        }
-        let (Some(m0), Some(m1)) = (clq.members.first(), clq.members.get(1)) else {
-            continue;
-        };
-        let (c0, c1) = (m0.column.slot(), m1.column.slot());
-        if c0 == c1 || !scores.is_movable(c0) || !scores.is_movable(c1) {
-            continue;
-        }
-        let (on0_s, on0_v, off0_s, off0_v) = lit_side_val(m0.polarity);
-        let (on1_s, on1_v, off1_s, off1_v) = lit_side_val(m1.polarity);
-        if let Some(list) = guard_edges.get_mut(c0) {
-            list.push(rows::ImpliedGuardEdge {
-                partner: c1,
-                rule: rows::GuardRule::Implication {
-                    trigger_side: on0_s,
-                    trigger_val: on0_v,
-                    implied_side: off1_s,
-                    implied_val: off1_v,
-                },
-            });
-            if clq.sense == structure::CliqueSense::ExactlyOne {
-                list.push(rows::ImpliedGuardEdge {
-                    partner: c1,
-                    rule: rows::GuardRule::Implication {
-                        trigger_side: off0_s,
-                        trigger_val: off0_v,
-                        implied_side: on1_s,
-                        implied_val: on1_v,
-                    },
-                });
-            }
-        }
-        if let Some(list) = guard_edges.get_mut(c1) {
-            list.push(rows::ImpliedGuardEdge {
-                partner: c0,
-                rule: rows::GuardRule::Implication {
-                    trigger_side: on1_s,
-                    trigger_val: on1_v,
-                    implied_side: off0_s,
-                    implied_val: off0_v,
-                },
-            });
-            if clq.sense == structure::CliqueSense::ExactlyOne {
-                list.push(rows::ImpliedGuardEdge {
-                    partner: c0,
-                    rule: rows::GuardRule::Implication {
-                        trigger_side: off1_s,
-                        trigger_val: off1_v,
-                        implied_side: on0_s,
-                        implied_val: on0_v,
-                    },
-                });
-            }
-        }
-    }
+    let base_prio = builder.base_priorities(frame);
+    builder.add_clique_pairs(frame);
+    builder.add_implications(frame);
+    builder.add_variable_bounds(frame);
+    builder.add_indicators(frame);
 
-    for edge in st.implications.edges() {
-        scan_ops = scan_ops.saturating_add(1);
-        if scan_ops >= 64 {
-            frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-            scan_ops = 0;
-            if frame.is_expired() {
-                break;
-            }
-        }
-        let (c0, c1) = (edge.trigger.column.slot(), edge.implied.column.slot());
-        if c0 == c1 || !scores.is_movable(c0) || !scores.is_movable(c1) {
-            continue;
-        }
-        if let Some(list) = guard_edges.get_mut(c0) {
-            list.push(rows::ImpliedGuardEdge {
-                partner: c1,
-                rule: rows::GuardRule::Implication {
-                    trigger_side: edge.trigger.side,
-                    trigger_val: edge.trigger.value,
-                    implied_side: edge.implied.side,
-                    implied_val: edge.implied.value,
-                },
-            });
-        }
-    }
-
-    for spec in cols {
-        if frame.is_expired() {
-            break;
-        }
-        for vub in st.vubs.entries_of(spec.id) {
-            scan_ops = scan_ops.saturating_add(1);
-            if scan_ops >= 64 {
-                frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-                scan_ops = 0;
-                if frame.is_expired() {
-                    break;
-                }
-            }
-            let c_var = vub.variable.slot();
-            let c_bin = vub.binary.slot();
-            if c_var == c_bin || !scores.is_movable(c_var) || !scores.is_movable(c_bin) {
-                continue;
-            }
-            if let Some(list) = guard_edges.get_mut(c_bin) {
-                list.push(rows::ImpliedGuardEdge {
-                    partner: c_var,
-                    rule: rows::GuardRule::Vub {
-                        factor: vub.factor,
-                        offset: vub.offset,
-                        partner_is_var: true,
-                    },
-                });
-            }
-            if let Some(list) = guard_edges.get_mut(c_var) {
-                list.push(rows::ImpliedGuardEdge {
-                    partner: c_bin,
-                    rule: rows::GuardRule::Vub {
-                        factor: vub.factor,
-                        offset: vub.offset,
-                        partner_is_var: false,
-                    },
-                });
-            }
-        }
-    }
-
-    for (i_slot, ind) in km.indicators().iter().enumerate() {
-        if frame.is_expired() {
-            break;
-        }
-        let lit_c = ind.literal.slot();
-        if !scores.is_movable(lit_c) {
-            continue;
-        }
-        for term in km.indicator_terms(i_slot) {
-            let p_c = term.column.slot();
-            if p_c == lit_c || !scores.is_movable(p_c) {
-                continue;
-            }
-            scan_ops = scan_ops.saturating_add(1);
-            if scan_ops >= 64 {
-                frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-                scan_ops = 0;
-                if frame.is_expired() {
-                    break;
-                }
-            }
-            if let Some(list) = guard_edges.get_mut(p_c) {
-                list.push(rows::ImpliedGuardEdge {
-                    partner: lit_c,
-                    rule: rows::GuardRule::IndicatorToggle,
-                });
-            }
-            if let Some(list) = guard_edges.get_mut(lit_c) {
-                list.push(rows::ImpliedGuardEdge {
-                    partner: p_c,
-                    rule: rows::GuardRule::IndicatorToggle,
-                });
-            }
-        }
-    }
-
-    // A hub has two or more guard partners, one of them in a linear row of more than two terms.
-    let mut in_long_row = vec![false; ncols];
-    for (r, _) in km.linear_rows().iter().enumerate() {
-        if frame.is_expired() {
-            break;
-        }
-        let terms = km.linear_terms(r);
-        scan_ops = scan_ops.saturating_add(u64::try_from(terms.len().max(1)).unwrap_or(1));
-        if terms.len() > 2 {
-            for term in terms {
-                if let Some(flag) = in_long_row.get_mut(term.column.slot()) {
-                    *flag = true;
-                }
-            }
-        }
-        if scan_ops >= 256 {
-            frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-            scan_ops = 0;
-        }
-    }
-    let mut col_struct_prio = base_prio.clone();
-    let mut is_hub = vec![false; ncols];
-    let mut guard_in: Vec<Vec<usize>> = vec![Vec::new(); ncols];
-    for (u, edges) in guard_edges.iter().enumerate() {
-        if frame.is_expired() {
-            break;
-        }
-        scan_ops = scan_ops.saturating_add(u64::try_from(edges.len().max(1)).unwrap_or(1));
-        let mut max_partner = 0_u64;
-        let mut long_partner = false;
-        for edge in edges {
-            let x = edge.partner;
-            max_partner = max_partner.max(base_prio.get(x).copied().unwrap_or(0));
-            long_partner |= in_long_row.get(x).copied().unwrap_or(false);
-            if let Some(list) = guard_in.get_mut(x)
-                && list.last() != Some(&u)
-            {
-                list.push(u);
-            }
-        }
-        if let Some(h) = is_hub.get_mut(u) {
-            *h = edges.len() >= 2 && long_partner;
-        }
-        if let Some(p) = col_struct_prio.get_mut(u) {
-            *p = p.saturating_add(max_partner);
-        }
-        if scan_ops >= 256 {
-            frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-            scan_ops = 0;
-        }
-    }
-
-    for list in &mut guard_edges {
-        if frame.is_expired() {
-            break;
-        }
-        scan_ops = scan_ops.saturating_add(u64::try_from(list.len().max(1)).unwrap_or(1));
-        if scan_ops >= 64 {
-            frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-            scan_ops = 0;
-            if frame.is_expired() {
-                break;
-            }
-        }
-        if list.len() > 1 {
-            list.sort_unstable_by(|a, b| {
-                let pa = col_struct_prio.get(a.partner).copied().unwrap_or(0);
-                let pb = col_struct_prio.get(b.partner).copied().unwrap_or(0);
-                pb.cmp(&pa).then_with(|| a.partner.cmp(&b.partner))
-            });
-        }
-    }
-
-    if scan_ops > 0 {
-        frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
-    }
-
-    GuardGraph {
-        edges: guard_edges,
-        prio: col_struct_prio,
-        reverse: guard_in,
-        is_hub,
-    }
+    builder.into_graph(frame, &base_prio)
 }
 
 pub(super) fn implied_partner_target(

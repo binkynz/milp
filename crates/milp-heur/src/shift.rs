@@ -14,13 +14,13 @@ mod start;
 use std::sync::Arc;
 
 use milp_core::{clock, problem, space};
-use milp_model::kernel::{model, structure, trail};
+use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;
 
-use crate as heur;
-use crate::adapter_budget;
-use crate::row_eval;
-use crate::verify;
+use crate::verify::completion_stage::{
+    CompletionTarget, Findings, RuleOutcome, prepare_completion_context, setup, skeleton,
+};
+use crate::{self as heur, adapter_budget, row_eval, verify};
 
 const DEFAULT_MAX_STARTS: usize = 8;
 const DEFAULT_REPAIR_PASSES: usize = 4;
@@ -51,6 +51,220 @@ pub(crate) struct ShiftSuiteOpts<'a> {
     pub(crate) active_slot: usize,
 }
 
+/// Read-only inputs shared by every start.
+struct ShiftCtx<'a> {
+    km: &'a model::Model,
+    st: &'a structure::Structure,
+    relaxation: Option<&'a space::Relaxed>,
+    lp_policy: &'a policy::LpBridgePolicy,
+    target: CompletionTarget,
+    level_id: problem::objective::LevelId,
+    base_trail: &'a trail::Trail,
+    /// Whether `base_trail` is at its propagation fixpoint.
+    base_settled: bool,
+    base_prop_mark: propagation::Checkpoint,
+    trail_reset_ops: u64,
+    obj_coeffs: &'a [i64],
+    relaxed_vec: &'a [f64],
+    has_continuous: bool,
+    budget: adapter_budget::FrameBudget,
+    cancel: Option<&'a clock::CancelToken>,
+}
+
+/// Mutable search state carried from start to start.
+struct ShiftState {
+    prop: propagation::Propagation,
+    scratch: start::ShiftScratch,
+    /// Fewest violated rows seen, with their point.
+    best_partial: Option<(usize, Vec<i64>)>,
+}
+
+/// The repaired point of one start, held in [`start::ShiftScratch::vals`].
+struct StartPoint {
+    violated_rows: usize,
+    /// Exact violations on pure-integer models, when the slice sufficed to count them.
+    int_violations: Option<usize>,
+    slice_expired: bool,
+}
+
+/// Seeds, propagates and repairs one start inside `slice` sub-ticks. `None` when the slice ended
+/// before the row activities were built.
+fn search_start(
+    ctx: &ShiftCtx<'_>,
+    start_idx: usize,
+    slice: u64,
+    state: &mut ShiftState,
+    clock: &mut clock::DetClock,
+) -> Result<Option<StartPoint>, heur::HeurError> {
+    let (km, cancel) = (ctx.km, ctx.cancel);
+    let ShiftState {
+        prop,
+        scratch,
+        best_partial,
+    } = state;
+    let has_relaxation = ctx.relaxation.is_some();
+    let mut frame = clock.push_frame_sub_ticks(slice);
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+    );
+    start::seed_start_values(
+        &start::SeedCtx {
+            km,
+            st: ctx.st,
+            base_trail: ctx.base_trail,
+            obj_coeffs: ctx.obj_coeffs,
+            relaxed_vec: ctx.relaxed_vec,
+            has_relaxation,
+            start_idx,
+        },
+        &mut scratch.vals,
+        &mut frame,
+    );
+
+    // True shift-and-propagate: iterative variable fixing + domain
+    // propagation with reversible trail backtracking bounded by `DetClock`.
+    scratch.active_trail.rollback_to(scratch.active_base_mark);
+    frame.record(clock::CounterFamily::Scan, ctx.trail_reset_ops);
+    prop.rollback_to(ctx.base_prop_mark);
+    prop.record_pending_work(frame.clock_mut());
+    if ctx.base_settled && !frame.is_expired() && !clock::CancelToken::any_cancelled(cancel) {
+        let mut prop_ctx = prop_pass::ShiftPropCtx {
+            km,
+            st: ctx.st,
+            level_id: ctx.level_id,
+            obj_coeffs: ctx.obj_coeffs,
+            relaxed: ctx.relaxed_vec,
+            confidence_order: has_relaxation && matches!(start_idx, 0 | 5),
+        };
+        let _ = prop_pass::run_prop_fixing_pass(
+            &mut prop_ctx,
+            &mut scratch.active_trail,
+            prop,
+            &mut scratch.vals,
+            &mut scratch.prop_scratch,
+            cancel,
+            &mut frame,
+        )?;
+    }
+
+    let Some(mut inc) =
+        row_eval::IncrementalRows::from_model_widened_continuous(km, &scratch.vals, &mut frame)
+    else {
+        return Ok(None);
+    };
+    start::run_repair_loop(
+        &start::RepairCtx {
+            km,
+            base_trail: ctx.base_trail,
+            eval_boxes: ctx.base_trail.boxes(),
+            obj_coeffs: ctx.obj_coeffs,
+            repair_passes: DEFAULT_REPAIR_PASSES,
+            width_sync_stride: DEFAULT_WIDTH_SYNC_STRIDE,
+        },
+        &mut inc,
+        scratch,
+        cancel,
+        &mut frame,
+    );
+    let violated_rows = inc.total_violated();
+    start::update_best_partial(best_partial, violated_rows, &scratch.vals);
+    let int_violations = if ctx.has_continuous {
+        None
+    } else {
+        verify::check::count_pure_int_violations_metered(km, &scratch.vals, frame.clock_mut())
+    };
+
+    Ok(Some(StartPoint {
+        violated_rows,
+        int_violations,
+        slice_expired: frame.is_expired(),
+    }))
+}
+
+/// Completes the current point, else the least violated one.
+fn complete_current_or_partial(
+    ctx: &ShiftCtx<'_>,
+    state: &ShiftState,
+    clock: &mut clock::DetClock,
+) -> Result<RuleOutcome, heur::HeurError> {
+    skeleton::complete_current_or_partial_i64(
+        ctx.km,
+        &state.scratch.vals,
+        state.best_partial.as_ref().map(|(_, p)| p.as_slice()),
+        ctx.lp_policy,
+        ctx.target,
+        ctx.cancel,
+        clock,
+    )
+}
+
+/// Runs every start while the budget lasts. Returns `true` when some start did not run to its end.
+fn run_starts(
+    ctx: &ShiftCtx<'_>,
+    state: &mut ShiftState,
+    found: &mut Findings,
+    clock: &mut clock::DetClock,
+) -> Result<bool, heur::HeurError> {
+    let (starts, cancel) = (DEFAULT_MAX_STARTS, ctx.cancel);
+    let mut interrupted = false;
+    for start_idx in 0..starts {
+        let search_rem = ctx.budget.search_left(clock);
+        if clock.is_frame_expired()
+            || search_rem == Some(0)
+            || clock::CancelToken::any_cancelled(cancel)
+        {
+            return Ok(true);
+        }
+        let avail = match (search_rem, clock.frame_budget_remaining_sub_ticks()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let slice = avail.map_or(u64::MAX / 4, |a| {
+            start::start_slice_sub_ticks(a, start_idx, starts, ctx.relaxation)
+        });
+        let Some(point) = search_start(ctx, start_idx, slice, state, clock)? else {
+            interrupted = true;
+            if clock::CancelToken::any_cancelled(cancel) {
+                break;
+            }
+            // A start whose slice ran out leaves the rest of the rule frame to later starts.
+            if start_idx.saturating_add(1) < starts && !clock.is_frame_expired() {
+                continue;
+            }
+            found.record(complete_current_or_partial(ctx, state, clock)?, clock);
+            break;
+        };
+        interrupted |= point.slice_expired;
+
+        if clock::CancelToken::any_cancelled(cancel) {
+            break;
+        }
+        if clock.is_frame_expired() {
+            found.record(complete_current_or_partial(ctx, state, clock)?, clock);
+            break;
+        }
+        // The slice may end while a repaired point is still being improved: it stands as it is.
+        if !ctx.has_continuous
+            && point.violated_rows > 0
+            && (point.slice_expired || point.int_violations.is_none_or(|v| v > 0))
+        {
+            continue;
+        }
+        let outcome = skeleton::complete_or_defer_i64(
+            ctx.km,
+            &state.scratch.vals,
+            ctx.lp_policy,
+            ctx.target,
+            cancel,
+            clock,
+        )?;
+        found.record(outcome, clock);
+    }
+
+    Ok(interrupted)
+}
+
 /// Runs the shift starts and keeps the best verified point, else the skeletons to complete.
 ///
 /// [`clock::Budgeted::Complete`] means that every start ran to its end inside its slice; a run cut
@@ -64,47 +278,31 @@ pub(crate) fn run_shift_in_suite(
     opts: ShiftSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<clock::Budgeted<verify::completion_stage::RuleOutcome>, heur::HeurError> {
-    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(adapter_budget::cut_short(cancel, None));
-    }
-
-    let cfg = opts.cfg;
-    let frame_start = clock.spent_sub_ticks();
-    let mixed_split = (!opts.defer_completion)
-        .then(|| {
-            adapter_budget::split_mixed_integer_frame_budget(
-                km,
-                lp_policy,
-                cfg.frame_budget_sub_ticks,
-            )
-        })
-        .flatten();
-    let rule = Some(heur::RuleFamily::Shift);
-    let target = verify::completion_stage::CompletionTarget::new(
+) -> Result<clock::Budgeted<RuleOutcome>, heur::HeurError> {
+    let total_sub_ticks = opts.cfg.frame_budget_sub_ticks;
+    let budget = adapter_budget::FrameBudget {
+        start_sub_ticks: clock.spent_sub_ticks(),
+        total_sub_ticks,
+        split: adapter_budget::split_inline_frame_budget(
+            km,
+            lp_policy,
+            total_sub_ticks,
+            opts.defer_completion,
+        ),
+    };
+    let target = CompletionTarget::new(
         heur::CandidateSource::Rounding,
-        rule,
+        Some(heur::RuleFamily::Shift),
         opts.defer_completion,
         opts.active_slot,
     );
-    let owned_st;
-    let st = match st_opt {
-        Some(existing) => existing,
-        None => {
-            owned_st = structure::Structure::extract_from_model(km, clock);
-            if clock.is_frame_expired() {
-                return Ok(adapter_budget::cut_short(cancel, None));
-            }
-            &owned_st
-        }
+    let ready = match RuleOutcome::start_or_end(prepare_completion_context(
+        km, st_opt, target, cancel, clock,
+    )) {
+        Ok(ready) => ready,
+        Err(end) => return Ok(end),
     };
-
-    let ncols = km.num_cols();
-    if ncols == 0 {
-        return Ok(clock::Budgeted::Complete(
-            verify::completion_stage::RuleOutcome::None,
-        ));
-    }
+    let (st, ncols) = (&*ready.st, ready.ncols);
     clock.record(
         clock::CounterFamily::Scan,
         u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
@@ -120,13 +318,9 @@ pub(crate) fn run_shift_in_suite(
         verify::objective_coeffs_ops(km, opts.active_slot)
             .saturating_add(u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(1)),
     );
-    let level_id = km
-        .levels()
-        .get(opts.active_slot)
-        .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    let base = match verify::completion_stage::setup::base_propagation(
-        verify::completion_stage::setup::BaseRequest {
+    let base = setup::base_propagation(
+        setup::BaseRequest {
             km,
             st,
             shared_model: opts.shared_model,
@@ -134,259 +328,57 @@ pub(crate) fn run_shift_in_suite(
             local_boxes: opts.local_boxes,
             active_slot: opts.active_slot,
             built_trail: None,
-            first_run: verify::completion_stage::setup::FirstRun::Capped(
-                verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km),
-            ),
+            first_run: setup::FirstRun::Capped(setup::initial_propagation_cap_sub_ticks(clock, km)),
         },
         clock,
-    )? {
-        verify::completion_stage::setup::BaseState::Ready(base) => base,
-        verify::completion_stage::setup::BaseState::Infeasible => {
-            return Ok(clock::Budgeted::Complete(
-                verify::completion_stage::RuleOutcome::None,
-            ));
-        }
-        verify::completion_stage::setup::BaseState::NoBudget => {
-            return Ok(adapter_budget::cut_short(cancel, None));
-        }
+    )?;
+    let base = match RuleOutcome::start_or_end(base.into_budgeted(cancel)) {
+        Ok(base) => base,
+        Err(end) => return Ok(end),
     };
-    let (mut prop, base_trail, initial_prop_ok) = (base.prop, base.trail, base.settled);
-    let base_prop_mark = prop.mark();
-
     clock.record(
         clock::CounterFamily::Scan,
         u64::try_from(km.num_linear().div_ceil(8).max(1)).unwrap_or(1),
     );
-    let mut best: Option<heur::PrimalCandidate> = None;
-    let mut best_partial: Option<(usize, Vec<i64>)> = None;
-    let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-    let mut scratch = start::ShiftScratch::new(ncols, &base_trail);
-    let eval_boxes = base_trail.boxes();
-    let has_continuous = verify::has_continuous_columns(km);
-    let has_relaxation = relaxation.is_some();
-    let starts = DEFAULT_MAX_STARTS;
+
+    let ctx = ShiftCtx {
+        km,
+        st,
+        relaxation,
+        lp_policy,
+        target,
+        level_id: ready.level_id,
+        base_trail: &base.trail,
+        base_settled: base.settled,
+        base_prop_mark: base.prop.mark(),
+        trail_reset_ops: verify::trail_setup_ops(km, opts.local_boxes),
+        obj_coeffs: &obj_coeffs,
+        relaxed_vec: &relaxed_vec,
+        has_continuous: verify::has_continuous_columns(km),
+        budget,
+        cancel,
+    };
+    let mut state = ShiftState {
+        prop: base.prop,
+        scratch: start::ShiftScratch::new(ncols, &base.trail),
+        best_partial: None,
+    };
+    let mut found = Findings::default();
     // Set once a budget or cancellation keeps some start from running to its end.
-    let mut interrupted = !initial_prop_ok;
+    let mut interrupted = !base.settled;
+    interrupted |= run_starts(&ctx, &mut state, &mut found, clock)?;
 
-    for start_idx in 0..starts {
-        let search_rem = mixed_split.map(|(cap, _)| {
-            cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start))
-        });
-        if clock.is_frame_expired()
-            || search_rem == Some(0)
-            || clock::CancelToken::any_cancelled(cancel)
-        {
-            interrupted = true;
-            break;
-        }
-        let avail = match (search_rem, clock.frame_budget_remaining_sub_ticks()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let slice = avail.map_or(u64::MAX / 4, |a| {
-            start::start_slice_sub_ticks(a, start_idx, starts, relaxation)
-        });
-        let mut frame = clock.push_frame_sub_ticks(slice);
-        frame.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
-        );
-        start::seed_start_values(
-            &start::SeedCtx {
-                km,
-                st,
-                base_trail: &base_trail,
-                obj_coeffs: &obj_coeffs,
-                relaxed_vec: &relaxed_vec,
-                has_relaxation,
-                start_idx,
-            },
-            &mut scratch.vals,
-            &mut frame,
-        );
-
-        // True shift-and-propagate: iterative variable fixing + domain
-        // propagation with reversible trail backtracking bounded by `DetClock`.
-        scratch.active_trail.rollback_to(scratch.active_base_mark);
-        frame.record(
-            clock::CounterFamily::Scan,
-            verify::trail_setup_ops(km, opts.local_boxes),
-        );
-        prop.rollback_to(base_prop_mark);
-        prop.record_pending_work(frame.clock_mut());
-        if initial_prop_ok && !frame.is_expired() && !clock::CancelToken::any_cancelled(cancel) {
-            let mut prop_ctx = prop_pass::ShiftPropCtx {
-                km,
-                st,
-                level_id,
-                obj_coeffs: &obj_coeffs,
-                relaxed: &relaxed_vec,
-                confidence_order: has_relaxation && matches!(start_idx, 0 | 5),
-            };
-            let _ = prop_pass::run_prop_fixing_pass(
-                &mut prop_ctx,
-                &mut scratch.active_trail,
-                &mut prop,
-                &mut scratch.vals,
-                &mut scratch.prop_scratch,
-                cancel,
-                &mut frame,
-            )?;
-        }
-
-        let Some(mut inc) =
-            row_eval::IncrementalRows::from_model_widened_continuous(km, &scratch.vals, &mut frame)
-        else {
-            interrupted = true;
-            let _ = frame.finish();
-            // A start whose slice ran out leaves the rest of the rule frame to later starts.
-            if start_idx.saturating_add(1) < starts
-                && !clock.is_frame_expired()
-                && !clock::CancelToken::any_cancelled(cancel)
-            {
-                continue;
-            }
-            if !clock::CancelToken::any_cancelled(cancel) {
-                let emitted = verify::completion_stage::skeleton::complete_current_or_partial_i64(
-                    km,
-                    &scratch.vals,
-                    best_partial.as_ref().map(|(_, p)| p.as_slice()),
-                    lp_policy,
-                    target,
-                    cancel,
-                    clock,
-                )?;
-                record_shift_outcome(emitted, &mut best, &mut skeletons, clock);
-            }
-            break;
-        };
-
-        start::run_repair_loop(
-            &start::RepairCtx {
-                km,
-                base_trail: &base_trail,
-                eval_boxes,
-                obj_coeffs: &obj_coeffs,
-                repair_passes: DEFAULT_REPAIR_PASSES,
-                width_sync_stride: DEFAULT_WIDTH_SYNC_STRIDE,
-            },
-            &mut inc,
-            &mut scratch,
-            cancel,
-            &mut frame,
-        );
-
-        let inc_viol = inc.total_violated();
-        start::update_best_partial(&mut best_partial, inc_viol, &scratch.vals);
-
-        let int_viols = if has_continuous {
-            None
-        } else {
-            verify::check::count_pure_int_violations_metered(km, &scratch.vals, frame.clock_mut())
-        };
-        let search_frame_expired = frame.is_expired();
-        interrupted |= search_frame_expired;
-        let _ = frame.finish();
-
-        if clock::CancelToken::any_cancelled(cancel) {
-            break;
-        }
-        if clock.is_frame_expired() {
-            let emitted = verify::completion_stage::skeleton::complete_current_or_partial_i64(
-                km,
-                &scratch.vals,
-                best_partial.as_ref().map(|(_, p)| p.as_slice()),
-                lp_policy,
-                target,
-                cancel,
-                clock,
-            )?;
-            record_shift_outcome(emitted, &mut best, &mut skeletons, clock);
-            break;
-        }
-        // The slice may end while a repaired point is still being improved: it stands as it is.
-        if !has_continuous
-            && inc_viol > 0
-            && (search_frame_expired || int_viols.is_none_or(|v| v > 0))
-        {
-            continue;
-        }
-
-        match verify::completion_stage::skeleton::complete_or_defer_i64(
-            km,
-            &scratch.vals,
-            lp_policy,
-            target,
-            cancel,
-            clock,
-        )? {
-            verify::completion_stage::RuleOutcome::Candidate(cand) => {
-                let better = best
-                    .as_ref()
-                    .is_none_or(|prev| cand.objective < prev.objective);
-                if better {
-                    best = Some(cand);
-                }
-            }
-            verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
-                for skel in list {
-                    verify::completion_stage::skeleton::push_unique_skeleton(
-                        &mut skeletons,
-                        skel,
-                        clock,
-                    );
-                }
-            }
-            verify::completion_stage::RuleOutcome::None => {}
-        }
-    }
-
-    if best.is_none()
-        && skeletons.is_empty()
+    if found.is_empty()
         && !clock::CancelToken::any_cancelled(cancel)
-        && let Some((_, ref partial_vals)) = best_partial
+        && let Some((_, partial_vals)) = &state.best_partial
     {
-        let emitted = verify::completion_stage::skeleton::complete_or_defer_i64(
-            km,
-            partial_vals,
-            lp_policy,
-            target,
-            cancel,
-            clock,
-        )?;
-        record_shift_outcome(emitted, &mut best, &mut skeletons, clock);
+        let outcome =
+            skeleton::complete_or_defer_i64(km, partial_vals, lp_policy, target, cancel, clock)?;
+        found.record(outcome, clock);
     }
-
     interrupted |= clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
 
-    Ok(
-        verify::completion_stage::RuleOutcome::from_found(best, skeletons)
-            .budgeted(interrupted, cancel),
-    )
-}
-
-fn record_shift_outcome(
-    outcome: verify::completion_stage::RuleOutcome,
-    best: &mut Option<heur::PrimalCandidate>,
-    skeletons: &mut Vec<verify::PendingSkeleton>,
-    clock: &mut clock::DetClock,
-) {
-    match outcome {
-        verify::completion_stage::RuleOutcome::Candidate(cand) => {
-            let better = best
-                .as_ref()
-                .is_none_or(|prev| cand.objective < prev.objective);
-            if better {
-                *best = Some(cand);
-            }
-        }
-        verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
-            for skel in list {
-                verify::completion_stage::skeleton::push_unique_skeleton(skeletons, skel, clock);
-            }
-        }
-        verify::completion_stage::RuleOutcome::None => {}
-    }
+    Ok(found.into_outcome().budgeted(interrupted, cancel))
 }
 
 #[cfg(test)]

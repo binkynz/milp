@@ -341,7 +341,7 @@ fn map_proj_to_orig_and_verify(
         if cs.integrality != problem::column::Integrality::Integer {
             continue;
         }
-        let val = if let Some(iv) = r.as_i128().and_then(|v| i64::try_from(v).ok()) {
+        let val = if let Some(iv) = verify::rational_to_i64(r) {
             if !verify::in_endpoint_box_i64(cs.lower, cs.upper, iv) {
                 all_ints_exact = false;
             }

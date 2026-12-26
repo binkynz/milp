@@ -3,7 +3,151 @@
 use milp_core::{clock, domain, invariant, problem, util};
 use milp_model::kernel::{model, propagation, structure, trail};
 
-use crate::verify;
+use crate::{adapter_budget, verify};
+
+impl super::OrderMetrics {
+    /// Counts the rows of every column and looks for a nonzero integer cost.
+    fn add_columns(&mut self, km: &model::Model, clock: &mut clock::DetClock) {
+        let mut scan = adapter_budget::BatchedScan::new(1);
+        for (c, spec) in km.columns().iter().enumerate() {
+            if (c & 63) == 0 && clock.is_frame_expired() {
+                break;
+            }
+            scan.add(1, clock);
+            if spec.integrality == problem::column::Integrality::Integer
+                && self.obj_coeffs.get(c).copied().unwrap_or(0) != 0
+            {
+                self.has_nonzero_int_cost = true;
+            }
+            let deg = km
+                .col_linear_entries(spec.id)
+                .len()
+                .saturating_add(km.literal_indicator_slots(spec.id).len())
+                .saturating_add(km.col_indicator_payload_entries(spec.id).len())
+                .saturating_add(km.col_cardinality_slots(spec.id).len());
+            if let Some(slot) = self.unweighted_deg.get_mut(c) {
+                *slot = util::sat_u64(deg);
+            }
+        }
+        scan.flush(clock);
+    }
+
+    /// Weighs the linear rows by tightness and length. Two-variable rows couple their columns, and
+    /// each column's span collects the covering weight of the other.
+    fn add_linear_rows(&mut self, km: &model::Model, clock: &mut clock::DetClock) {
+        let mut direct_cover_wt = vec![0_u64; km.num_cols()];
+        let mut two_var_rows: Vec<(usize, usize)> = Vec::new();
+        let mut scan = adapter_budget::BatchedScan::new(4);
+        for (r_slot, row) in km.linear_rows().iter().enumerate() {
+            if clock.is_frame_expired() {
+                break;
+            }
+            let (lo_r, hi_r) = row.range.bounds();
+            let tight_wt: u64 = match (lo_r, hi_r) {
+                (Some(l), Some(u)) if u.saturating_sub(l) <= 1 => 4,
+                _ => 1,
+            };
+            let dir: i128 = match (lo_r, hi_r) {
+                (Some(_), None) => 1,
+                (None, Some(_)) => -1,
+                (Some(l), Some(_)) if l > 0 => 1,
+                (Some(_), Some(u)) if u < 0 => -1,
+                _ => 0,
+            };
+            let terms = km.linear_terms(r_slot);
+            let slack_wt = u64::try_from(1_000_usize.checked_div(terms.len().max(1)).unwrap_or(1))
+                .unwrap_or(1)
+                .saturating_mul(tight_wt);
+            scan.add(terms.len().max(1), clock);
+            for term in terms {
+                let slot_idx = term.column.slot();
+                add_weight(&mut self.row_deg, slot_idx, tight_wt);
+                add_weight(&mut self.slack_score, slot_idx, slack_wt);
+                if lo_r.is_some_and(|l| l > 0) {
+                    add_weight(&mut direct_cover_wt, slot_idx, slack_wt);
+                }
+                if let Some(pcell) = self.pull.get_mut(slot_idx) {
+                    *pcell = pcell.saturating_add(dir.saturating_mul(i128::from(term.coeff)));
+                }
+            }
+            if let &[t0, t1] = terms {
+                let (s0, s1) = (t0.column.slot(), t1.column.slot());
+                let d0 = self.unweighted_deg.get(s0).copied().unwrap_or(0);
+                let d1 = self.unweighted_deg.get(s1).copied().unwrap_or(0);
+                add_weight(&mut self.coupling_deg, s0, d1.max(1));
+                add_weight(&mut self.coupling_deg, s1, d0.max(1));
+                two_var_rows.push((s0, s1));
+            }
+        }
+        scan.flush(clock);
+
+        for (idx, &(s0, s1)) in two_var_rows.iter().enumerate() {
+            if (idx & 63) == 0 && clock.is_frame_expired() {
+                break;
+            }
+            scan.add(1, clock);
+            let w0 = direct_cover_wt.get(s0).copied().unwrap_or(0);
+            let w1 = direct_cover_wt.get(s1).copied().unwrap_or(0);
+            add_weight(&mut self.span_score, s0, w1);
+            add_weight(&mut self.span_score, s1, w0);
+        }
+        scan.flush(clock);
+    }
+
+    /// Weighs cardinalities as tight, long rows of unit coefficients.
+    fn add_cardinalities(&mut self, km: &model::Model, clock: &mut clock::DetClock) {
+        let mut scan = adapter_budget::BatchedScan::new(4);
+        for (c_slot, card) in km.cardinalities().iter().enumerate() {
+            if clock.is_frame_expired() {
+                break;
+            }
+            let dir: i128 = match card.sense {
+                problem::constraint::CardinalitySense::AtLeast
+                | problem::constraint::CardinalitySense::Equal => 1,
+                problem::constraint::CardinalitySense::AtMost => -1,
+            };
+            let cols_slice = km.cardinality_columns(c_slot);
+            scan.add(cols_slice.len().max(1), clock);
+            let card_couple = util::sat_u64(cols_slice.len().saturating_mul(4));
+            for &col in cols_slice {
+                let slot_idx = col.slot();
+                add_weight(&mut self.row_deg, slot_idx, 4);
+                add_weight(&mut self.coupling_deg, slot_idx, card_couple);
+                add_weight(&mut self.slack_score, slot_idx, 2_000);
+                if let Some(pcell) = self.pull.get_mut(slot_idx) {
+                    *pcell = pcell.saturating_add(dir);
+                }
+            }
+        }
+        scan.flush(clock);
+    }
+
+    /// Couples each indicator literal to the columns of its row.
+    fn add_indicators(&mut self, km: &model::Model, clock: &mut clock::DetClock) {
+        let mut scan = adapter_budget::BatchedScan::new(4);
+        for (ind_slot, ind) in km.indicators().iter().enumerate() {
+            if clock.is_frame_expired() {
+                break;
+            }
+            let terms = km.indicator_terms(ind_slot);
+            scan.add(terms.len().saturating_add(1), clock);
+            let ind_couple = util::sat_u64(terms.len().saturating_mul(2).max(2));
+            add_weight(&mut self.row_deg, ind.literal.slot(), 2);
+            add_weight(&mut self.coupling_deg, ind.literal.slot(), ind_couple);
+            for term in terms {
+                add_weight(&mut self.row_deg, term.column.slot(), 1);
+                add_weight(&mut self.coupling_deg, term.column.slot(), 2);
+            }
+        }
+        scan.flush(clock);
+    }
+}
+
+fn add_weight(cells: &mut [u64], slot: usize, weight: u64) {
+    if let Some(cell) = cells.get_mut(slot) {
+        *cell = cell.saturating_add(weight);
+    }
+}
 
 pub(super) fn compute_order_metrics(
     km: &model::Model,
@@ -11,247 +155,28 @@ pub(super) fn compute_order_metrics(
     clock: &mut clock::DetClock,
 ) -> super::OrderMetrics {
     let ncols = km.num_cols();
-    let obj_coeffs = verify::objective_coeffs_i64_at(km, active_slot);
-    let mut unweighted_deg = vec![0_u64; ncols];
-    let mut row_deg = vec![0_u64; ncols];
-    let mut coupling_deg = vec![0_u64; ncols];
-    let mut slack_score = vec![0_u64; ncols];
-    let mut direct_cover_wt = vec![0_u64; ncols];
-    let mut span_score = vec![0_u64; ncols];
-    let mut pull = vec![0_i128; ncols];
+    let mut metrics = super::OrderMetrics {
+        obj_coeffs: verify::objective_coeffs_i64_at(km, active_slot),
+        unweighted_deg: vec![0; ncols],
+        row_deg: vec![0; ncols],
+        coupling_deg: vec![0; ncols],
+        slack_score: vec![0; ncols],
+        span_score: vec![0; ncols],
+        pull: vec![0; ncols],
+        has_nonzero_int_cost: false,
+    };
     // Dense objective vector plus seven dense `ncols` metric tables.
     clock.record(
         clock::CounterFamily::Scan,
         verify::objective_coeffs_ops(km, active_slot)
             .saturating_add(util::sat_u64(ncols.saturating_mul(7))),
     );
+    metrics.add_columns(km, clock);
+    metrics.add_linear_rows(km, clock);
+    metrics.add_cardinalities(km, clock);
+    metrics.add_indicators(km, clock);
 
-    let mut has_nonzero_int_cost = false;
-    let mut col_ops = 0_usize;
-    for (c, spec) in km.columns().iter().enumerate() {
-        if (c & 63) == 0 && clock.is_frame_expired() {
-            break;
-        }
-        col_ops = col_ops.saturating_add(1);
-        if col_ops >= 64 {
-            clock.record_scan(col_ops);
-            col_ops = 0;
-        }
-        if spec.integrality == problem::column::Integrality::Integer
-            && obj_coeffs.get(c).copied().unwrap_or(0) != 0
-        {
-            has_nonzero_int_cost = true;
-        }
-        let deg = km
-            .col_linear_entries(spec.id)
-            .len()
-            .saturating_add(km.literal_indicator_slots(spec.id).len())
-            .saturating_add(km.col_indicator_payload_entries(spec.id).len())
-            .saturating_add(km.col_cardinality_slots(spec.id).len());
-        if let Some(slot) = unweighted_deg.get_mut(c) {
-            *slot = util::sat_u64(deg);
-        }
-    }
-    if col_ops > 0 {
-        clock.record_scan(col_ops);
-    }
-
-    let mut two_var_rows: Vec<(usize, usize)> = Vec::new();
-    let mut row_ops = 0_usize;
-    for (r_slot, row) in km.linear_rows().iter().enumerate() {
-        if clock.is_frame_expired() {
-            break;
-        }
-        let (lo_r, hi_r) = row.range.bounds();
-        let tight_wt: u64 = match (lo_r, hi_r) {
-            (Some(l), Some(u)) if u.saturating_sub(l) <= 1 => 4,
-            _ => 1,
-        };
-        let dir: i128 = match (lo_r, hi_r) {
-            (Some(_), None) => 1,
-            (None, Some(_)) => -1,
-            (Some(l), Some(_)) if l > 0 => 1,
-            (Some(_), Some(u)) if u < 0 => -1,
-            _ => 0,
-        };
-        let terms = km.linear_terms(r_slot);
-        let slack_wt = u64::try_from(1_000_usize.checked_div(terms.len().max(1)).unwrap_or(1))
-            .unwrap_or(1)
-            .saturating_mul(tight_wt);
-        row_ops = row_ops.saturating_add(terms.len().max(1));
-        if row_ops >= 64 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
-            );
-            row_ops = 0;
-        }
-        let has_lo_pos = lo_r.is_some_and(|l| l > 0);
-        for term in terms {
-            let slot_idx = term.column.slot();
-            if let Some(cell) = row_deg.get_mut(slot_idx) {
-                *cell = cell.saturating_add(tight_wt);
-            }
-            if let Some(scell) = slack_score.get_mut(slot_idx) {
-                *scell = scell.saturating_add(slack_wt);
-            }
-        }
-        if dir != 0 {
-            for term in terms {
-                if let Some(pcell) = pull.get_mut(term.column.slot()) {
-                    *pcell = pcell.saturating_add(dir.saturating_mul(i128::from(term.coeff)));
-                }
-            }
-        }
-        if has_lo_pos {
-            for term in terms {
-                if let Some(dcell) = direct_cover_wt.get_mut(term.column.slot()) {
-                    *dcell = dcell.saturating_add(slack_wt);
-                }
-            }
-        }
-        if terms.len() == 2
-            && let (Some(t0), Some(t1)) = (terms.first(), terms.get(1))
-        {
-            let s0 = t0.column.slot();
-            let s1 = t1.column.slot();
-            let d0 = unweighted_deg.get(s0).copied().unwrap_or(0);
-            let d1 = unweighted_deg.get(s1).copied().unwrap_or(0);
-            if let Some(c0) = coupling_deg.get_mut(s0) {
-                *c0 = c0.saturating_add(d1.max(1));
-            }
-            if let Some(c1) = coupling_deg.get_mut(s1) {
-                *c1 = c1.saturating_add(d0.max(1));
-            }
-            two_var_rows.push((s0, s1));
-        }
-    }
-    if row_ops > 0 {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
-        );
-        row_ops = 0;
-    }
-
-    for (idx, &(s0, s1)) in two_var_rows.iter().enumerate() {
-        if (idx & 63) == 0 && clock.is_frame_expired() {
-            break;
-        }
-        row_ops = row_ops.saturating_add(1);
-        if row_ops >= 64 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
-            );
-            row_ops = 0;
-        }
-        let w0 = direct_cover_wt.get(s0).copied().unwrap_or(0);
-        let w1 = direct_cover_wt.get(s1).copied().unwrap_or(0);
-        if let Some(sp0) = span_score.get_mut(s0) {
-            *sp0 = sp0.saturating_add(w1);
-        }
-        if let Some(sp1) = span_score.get_mut(s1) {
-            *sp1 = sp1.saturating_add(w0);
-        }
-    }
-    if row_ops > 0 {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
-        );
-        row_ops = 0;
-    }
-
-    for (c_slot, card) in km.cardinalities().iter().enumerate() {
-        if clock.is_frame_expired() {
-            break;
-        }
-        let dir: i128 = match card.sense {
-            problem::constraint::CardinalitySense::AtLeast
-            | problem::constraint::CardinalitySense::Equal => 1,
-            problem::constraint::CardinalitySense::AtMost => -1,
-        };
-        let cols_slice = km.cardinality_columns(c_slot);
-        row_ops = row_ops.saturating_add(cols_slice.len().max(1));
-        if row_ops >= 64 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
-            );
-            row_ops = 0;
-        }
-        let card_couple = util::sat_u64(cols_slice.len().saturating_mul(4));
-        for &col in cols_slice {
-            let slot_idx = col.slot();
-            if let Some(cell) = row_deg.get_mut(slot_idx) {
-                *cell = cell.saturating_add(4);
-            }
-            if let Some(ccell) = coupling_deg.get_mut(slot_idx) {
-                *ccell = ccell.saturating_add(card_couple);
-            }
-            if let Some(scell) = slack_score.get_mut(slot_idx) {
-                *scell = scell.saturating_add(2_000);
-            }
-            if let Some(pcell) = pull.get_mut(slot_idx) {
-                *pcell = pcell.saturating_add(dir);
-            }
-        }
-    }
-    if row_ops > 0 {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
-        );
-        row_ops = 0;
-    }
-
-    for (ind_slot, ind) in km.indicators().iter().enumerate() {
-        if clock.is_frame_expired() {
-            break;
-        }
-        let terms = km.indicator_terms(ind_slot);
-        row_ops = row_ops.saturating_add(terms.len().saturating_add(1));
-        if row_ops >= 64 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
-            );
-            row_ops = 0;
-        }
-        let ind_couple = util::sat_u64(terms.len().saturating_mul(2).max(2));
-        if let Some(cell) = row_deg.get_mut(ind.literal.slot()) {
-            *cell = cell.saturating_add(2);
-        }
-        if let Some(ccell) = coupling_deg.get_mut(ind.literal.slot()) {
-            *ccell = ccell.saturating_add(ind_couple);
-        }
-        for term in terms {
-            if let Some(cell) = row_deg.get_mut(term.column.slot()) {
-                *cell = cell.saturating_add(1);
-            }
-            if let Some(ccell) = coupling_deg.get_mut(term.column.slot()) {
-                *ccell = ccell.saturating_add(2);
-            }
-        }
-    }
-    if row_ops > 0 {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
-        );
-    }
-
-    super::OrderMetrics {
-        obj_coeffs,
-        unweighted_deg,
-        row_deg,
-        coupling_deg,
-        slack_score,
-        span_score,
-        pull,
-        has_nonzero_int_cost,
-    }
+    metrics
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

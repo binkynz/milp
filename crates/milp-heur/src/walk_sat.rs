@@ -17,6 +17,9 @@ use milp_core::{clock, space};
 use milp_model::kernel::{model, structure, trail};
 use milp_model::policy;
 
+use crate::verify::completion_stage::{
+    CompletionTarget, RuleOutcome, prepare_completion_context, skeleton,
+};
 use crate::{self as heur, row_eval, verify};
 
 mod breakout;
@@ -161,7 +164,7 @@ pub(crate) fn run_walk_sat_in_suite(
     opts: WalkSatSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
+) -> Result<RuleOutcome, heur::HeurError> {
     run_walk_sat_inner(
         km,
         st_opt,
@@ -181,7 +184,7 @@ pub(crate) fn run_walk_sat_from_seed_in_suite(
     opts: WalkSatSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
+) -> Result<RuleOutcome, heur::HeurError> {
     run_walk_sat_inner(
         km,
         st_opt,
@@ -193,56 +196,67 @@ pub(crate) fn run_walk_sat_from_seed_in_suite(
     )
 }
 
-pub(super) fn run_walk_sat_inner(
+/// One pass of a walk run.
+#[derive(Clone, Copy)]
+struct PassPlan {
+    row_mode: row_eval::RowFilterMode,
+    seed: PassSeed,
+    rng_salt: u64,
+    on_failed_completion: pass::FailedCompletion,
+}
+
+/// Passes of a run, in order. Each gets the unspent search budget and ends on its idle rule; the
+/// first candidate stops the schedule.
+fn pass_schedule(is_mixed_feas: bool, starts_from_lp: bool) -> Vec<PassPlan> {
+    // Later passes of a mixed run model the continuous columns more exactly.
+    let on_failed_completion = if is_mixed_feas {
+        pass::FailedCompletion::EndPass
+    } else {
+        pass::FailedCompletion::Perturb
+    };
+    let mut plans = vec![PassPlan {
+        row_mode: row_eval::RowFilterMode::WidenedContinuous,
+        seed: PassSeed::Walk,
+        rng_salt: 0,
+        on_failed_completion,
+    }];
+    if starts_from_lp {
+        plans.push(PassPlan {
+            row_mode: row_eval::RowFilterMode::WidenedContinuous,
+            seed: PassSeed::LpFree,
+            rng_salt: 0x0001_0001,
+            on_failed_completion,
+        });
+    }
+    if is_mixed_feas {
+        plans.push(PassPlan {
+            row_mode: row_eval::RowFilterMode::AllColumns,
+            seed: PassSeed::Zero,
+            rng_salt: 0x0002_0002,
+            on_failed_completion: pass::FailedCompletion::Perturb,
+        });
+        plans.push(PassPlan {
+            row_mode: row_eval::RowFilterMode::PureIntegerRows,
+            seed: PassSeed::Walk,
+            rng_salt: 0x0003_0003,
+            on_failed_completion: pass::FailedCompletion::Perturb,
+        });
+    }
+
+    plans
+}
+
+/// The boxes the walk moves in; `None` when some box is empty.
+fn walk_boxes(
     km: &model::Model,
-    st_opt: Option<&structure::Structure>,
-    seed: WalkSatSeed<'_>,
-    lp_policy: &policy::LpBridgePolicy,
-    opts: WalkSatSuiteOpts<'_>,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
-    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
-
-    let cfg = opts.cfg;
-    let frame_start = clock.spent_sub_ticks();
-    let mode = cfg.mode;
-    let rule = match mode {
-        WalkSatMode::Feasibility => Some(heur::RuleFamily::FeasibilityJump),
-        WalkSatMode::Cutoff { .. } => Some(heur::RuleFamily::CutoffJump),
-    };
-    let target = verify::completion_stage::CompletionTarget::new(
-        heur::CandidateSource::Rounding,
-        rule,
-        opts.defer_completion,
-        opts.active_slot,
-    );
-    let owned_st;
-    let st = match st_opt {
-        Some(existing) => existing,
-        None => {
-            owned_st = structure::Structure::extract_from_model(km, clock);
-            if clock.is_frame_expired() {
-                return Ok(verify::completion_stage::RuleOutcome::None);
-            }
-            &owned_st
-        }
-    };
-
-    let ncols = km.num_cols();
-    if ncols == 0 {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
-
-    let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
+    local_boxes: Option<&[trail::ColBox]>,
+) -> Option<Vec<trail::ColBox>> {
     let boxes: Vec<trail::ColBox> = km
         .columns()
         .iter()
         .enumerate()
         .map(|(c, s)| {
-            opts.local_boxes
+            local_boxes
                 .and_then(|lb| lb.get(c))
                 .copied()
                 .unwrap_or(trail::ColBox {
@@ -252,368 +266,370 @@ pub(super) fn run_walk_sat_inner(
                 })
         })
         .collect();
-    if boxes.iter().any(|b| {
+    let crossed = boxes.iter().any(|b| {
         matches!(
             (b.lower.finite(), b.upper.finite()),
             (Some(lo), Some(hi)) if lo > hi
         )
-    }) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
+    });
 
-    let is_mixed = verify::has_continuous_columns(km);
-    let in_loop_completion = if is_mixed && !opts.defer_completion {
-        Some(pass::InLoopCompletion {
-            lp_policy,
-            source: target.source,
-            rule: target.rule,
-            active_slot: opts.active_slot,
-        })
-    } else {
-        None
+    (!crossed).then_some(boxes)
+}
+
+/// What the passes of one walk run share.
+struct WalkRun<'a> {
+    km: &'a model::Model,
+    st: &'a structure::Structure,
+    lp_policy: &'a policy::LpBridgePolicy,
+    opts: &'a WalkSatSuiteOpts<'a>,
+    target: CompletionTarget,
+    cancel: Option<&'a clock::CancelToken>,
+    boxes: Vec<trail::ColBox>,
+    obj_coeffs: Vec<i64>,
+    is_mixed: bool,
+    frame_start: u64,
+    search_cap_sub_ticks: Option<u64>,
+    has_completion_reserve: bool,
+    memo: guard::RunMemo,
+    pending: Vec<verify::PendingSkeleton>,
+}
+
+pub(super) fn run_walk_sat_inner(
+    km: &model::Model,
+    st_opt: Option<&structure::Structure>,
+    seed: WalkSatSeed<'_>,
+    lp_policy: &policy::LpBridgePolicy,
+    opts: WalkSatSuiteOpts<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<RuleOutcome, heur::HeurError> {
+    let frame_start = clock.spent_sub_ticks();
+    let rule = match opts.cfg.mode {
+        WalkSatMode::Feasibility => heur::RuleFamily::FeasibilityJump,
+        WalkSatMode::Cutoff { .. } => heur::RuleFamily::CutoffJump,
     };
+    let target = CompletionTarget::new(
+        heur::CandidateSource::Rounding,
+        Some(rule),
+        opts.defer_completion,
+        opts.active_slot,
+    );
+    let Some(Some(ready)) =
+        prepare_completion_context(km, st_opt, target, cancel, clock).into_partial()
+    else {
+        return Ok(RuleOutcome::None);
+    };
+    let Some(boxes) = walk_boxes(km, opts.local_boxes) else {
+        return Ok(RuleOutcome::None);
+    };
+
     let completion_reserve = if opts.defer_completion {
         None
     } else {
-        walk_completion_reserve_sub(km, lp_policy, cfg)
+        walk_completion_reserve_sub(km, lp_policy, opts.cfg)
     };
     let search_cap_sub_ticks = match (
-        cfg.frame_budget_sub_ticks.filter(|&b| b > 0),
+        opts.cfg.frame_budget_sub_ticks.filter(|&b| b > 0),
         completion_reserve,
     ) {
         (Some(total), Some(reserve)) => Some(total.saturating_sub(reserve).max(1)),
         (total, _) => total,
     };
-    let has_completion_reserve = completion_reserve.is_some() || opts.defer_completion;
-
-    let has_lp_relaxation = matches!(seed, WalkSatSeed::Relaxation(Some(_)));
-    let seed_vals = match seed {
-        WalkSatSeed::Explicit(explicit) if explicit.len() == ncols => explicit
-            .into_iter()
-            .zip(boxes.iter())
-            .map(|(v, b)| verify::clamp_i64_to_box(b.lower, b.upper, v))
-            .collect(),
-        WalkSatSeed::Explicit(_) => {
-            let relaxed = verify::relaxation_values(km, None);
-            let mut sframe = clock.push_frame_sub_ticks(
-                pass::remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
-                    .unwrap_or(u64::MAX / 4)
-                    .max(1),
-            );
-            sframe.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
-            );
-            let chosen =
-                seed::choose_best_seed(km, st, &boxes, &obj_coeffs, &relaxed, false, &mut sframe);
-            let _ = sframe.finish();
-            chosen
-        }
-        WalkSatSeed::Relaxation(relaxation) => {
-            let relaxed = verify::relaxation_values(km, relaxation);
-            let mut sframe = clock.push_frame_sub_ticks(
-                pass::remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
-                    .unwrap_or(u64::MAX / 4)
-                    .max(1),
-            );
-            sframe.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
-            );
-            let chosen = seed::choose_best_seed(
-                km,
-                st,
-                &boxes,
-                &obj_coeffs,
-                &relaxed,
-                relaxation.is_some(),
-                &mut sframe,
-            );
-            let _ = sframe.finish();
-            chosen
-        }
+    let run = WalkRun {
+        km,
+        st: &ready.st,
+        lp_policy,
+        opts: &opts,
+        target,
+        cancel,
+        boxes,
+        obj_coeffs: verify::objective_coeffs_i64_at(km, opts.active_slot),
+        is_mixed: verify::has_continuous_columns(km),
+        frame_start,
+        search_cap_sub_ticks,
+        has_completion_reserve: completion_reserve.is_some() || opts.defer_completion,
+        memo: guard::RunMemo::default(),
+        pending: Vec::new(),
     };
 
-    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
+    run.search(seed, clock)
+}
+
+impl WalkRun<'_> {
+    fn stopped(&self, clock: &clock::DetClock) -> bool {
+        clock.is_frame_expired() || clock::CancelToken::any_cancelled(self.cancel)
     }
 
-    let is_mixed_feas = is_mixed && matches!(mode, WalkSatMode::Feasibility);
-    let is_feas = matches!(mode, WalkSatMode::Feasibility);
-    let relaxed_schedule: &[(
-        row_eval::RowFilterMode,
-        PassSeed,
-        u64,
-        pass::FailedCompletion,
-    )] = if is_mixed_feas {
-        &[
-            (
-                row_eval::RowFilterMode::WidenedContinuous,
-                PassSeed::Walk,
-                0,
-                pass::FailedCompletion::EndPass,
-            ),
-            (
-                row_eval::RowFilterMode::WidenedContinuous,
-                PassSeed::LpFree,
-                0x0001_0001,
-                pass::FailedCompletion::EndPass,
-            ),
-            (
-                row_eval::RowFilterMode::AllColumns,
-                PassSeed::Zero,
-                0x0002_0002,
-                pass::FailedCompletion::Perturb,
-            ),
-            (
-                row_eval::RowFilterMode::PureIntegerRows,
-                PassSeed::Walk,
-                0x0003_0003,
-                pass::FailedCompletion::Perturb,
-            ),
-        ]
-    } else {
-        &[
-            (
-                row_eval::RowFilterMode::WidenedContinuous,
-                PassSeed::Walk,
-                0,
-                pass::FailedCompletion::Perturb,
-            ),
-            (
-                row_eval::RowFilterMode::WidenedContinuous,
-                PassSeed::LpFree,
-                0x0001_0001,
-                pass::FailedCompletion::Perturb,
-            ),
-        ]
-    };
-    let lp_free_schedule: &[(
-        row_eval::RowFilterMode,
-        PassSeed,
-        u64,
-        pass::FailedCompletion,
-    )] = if is_mixed_feas {
-        &[
-            (
-                row_eval::RowFilterMode::WidenedContinuous,
-                PassSeed::Walk,
-                0,
-                pass::FailedCompletion::EndPass,
-            ),
-            (
-                row_eval::RowFilterMode::AllColumns,
-                PassSeed::Zero,
-                0x0002_0002,
-                pass::FailedCompletion::Perturb,
-            ),
-            (
-                row_eval::RowFilterMode::PureIntegerRows,
-                PassSeed::Walk,
-                0x0003_0003,
-                pass::FailedCompletion::Perturb,
-            ),
-        ]
-    } else {
-        &[(
-            row_eval::RowFilterMode::WidenedContinuous,
-            PassSeed::Walk,
-            0,
-            pass::FailedCompletion::Perturb,
-        )]
-    };
-    // Each pass gets the unspent search budget and ends on its idle rule; the first candidate
-    // stops the schedule. Under `RelaxedPassReserve::ReserveLpFree`, Pass 0 is capped at one
-    // third so the LP-free fallback (including any partial `pre_lp_seed`) still receives two-thirds
-    // if the LP-guided pass fails or stagnates.
-    let schedule = if is_feas && has_lp_relaxation {
-        relaxed_schedule
-    } else {
-        lp_free_schedule
-    };
+    fn is_feasibility(&self) -> bool {
+        self.opts.cfg.mode == WalkSatMode::Feasibility
+    }
 
-    let mut pending_skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-    let mut memo = guard::RunMemo::default();
-    for (pass_idx, &(row_mode, pass_seed, rng_salt, on_failed_completion)) in
-        schedule.iter().enumerate()
-    {
-        if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
+    /// Search work left before the completion reserve, `None` when it is spent.
+    fn search_left(&self, clock: &clock::DetClock) -> Option<u64> {
+        let left =
+            pass::remaining_search_budget(self.search_cap_sub_ticks, self.frame_start, clock)
+                .unwrap_or(u64::MAX / 4);
+
+        (left > 0).then_some(left)
+    }
+
+    /// Runs the scheduled passes, then a breakout repair of the seed, then hands over whatever
+    /// skeletons wait for a completion.
+    fn search(
+        mut self,
+        seed: WalkSatSeed<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<RuleOutcome, heur::HeurError> {
+        let has_lp_relaxation = matches!(seed, WalkSatSeed::Relaxation(Some(_)));
+        let seed_vals = self.start_values(seed, clock);
+        if self.stopped(clock) {
+            return Ok(RuleOutcome::None);
         }
-        let rem_search =
-            match pass::remaining_search_budget(search_cap_sub_ticks, frame_start, clock) {
-                Some(0) => break,
-                Some(rem) => rem,
-                None => u64::MAX / 4,
+
+        let is_feas = self.is_feasibility();
+        let starts_from_lp = is_feas && has_lp_relaxation;
+        let plans = pass_schedule(self.is_mixed && is_feas, starts_from_lp);
+        for (pass_idx, plan) in plans.iter().enumerate() {
+            if self.stopped(clock) {
+                break;
+            }
+            let Some(rem_search) = self.search_left(clock) else {
+                break;
             };
-        let pass_cap_sub_ticks = if pass_idx == 0
-            && is_feas
-            && has_lp_relaxation
-            && cfg.relaxed_reserve == RelaxedPassReserve::ReserveLpFree
+            // Under `RelaxedPassReserve::ReserveLpFree`, Pass 0 is capped at one third so the
+            // LP-free fallback (including any partial `pre_lp_seed`) still receives two-thirds if
+            // the LP-guided pass fails or stagnates.
+            let reserves_lp_free = pass_idx == 0
+                && starts_from_lp
+                && self.opts.cfg.relaxed_reserve == RelaxedPassReserve::ReserveLpFree;
+            let pass_cap = match self.search_cap_sub_ticks {
+                Some(cap) if reserves_lp_free => rem_search.min((cap / 3).max(1)),
+                _ => rem_search,
+            };
+            let Some(pass_vals) = self.pass_values(plan.seed, &seed_vals, rem_search, clock) else {
+                continue;
+            };
+            if let Some(cand) = self.run_pass(plan, pass_vals, pass_cap, clock)? {
+                return Ok(RuleOutcome::Candidate(cand));
+            }
+            if !self.pending.is_empty() {
+                return Ok(self.into_pending(clock));
+            }
+        }
+
+        if is_feas
+            && !self.stopped(clock)
+            && let Some(cap) = self.search_left(clock)
+            && let Some(repaired) = self.repair_seed(&seed_vals, cap, clock)
+            && let Some(cand) = self.settle_skeleton(repaired, clock)?
         {
-            search_cap_sub_ticks.map_or(rem_search, |cap| rem_search.min((cap / 3).max(1)))
-        } else {
-            rem_search
-        };
-        let pass_vals = match pass_seed {
-            PassSeed::Walk => seed_vals.clone(),
-            PassSeed::LpFree => {
-                let Some(lp_free) = seed::select_lp_free_seed(
-                    &seed::LpFreeSeedCtx {
-                        km,
-                        st,
-                        boxes: &boxes,
-                        obj_coeffs: &obj_coeffs,
-                        seed_vals: &seed_vals,
-                        pre_lp_seed: opts.pre_lp_seed,
-                        rem_search,
-                    },
-                    clock,
-                ) else {
-                    continue;
-                };
-                lp_free
+            return Ok(RuleOutcome::Candidate(cand));
+        }
+        self.promote_deferred(clock);
+
+        Ok(self.into_pending(clock))
+    }
+
+    /// Integer values the run starts from: an explicit seed that fits the model, else the best of
+    /// the relaxation, lock and box seeds.
+    fn start_values(&self, seed: WalkSatSeed<'_>, clock: &mut clock::DetClock) -> Vec<i64> {
+        let ncols = self.km.num_cols();
+        let relaxation = match seed {
+            WalkSatSeed::Explicit(explicit) if explicit.len() == ncols => {
+                return explicit
+                    .into_iter()
+                    .zip(self.boxes.iter())
+                    .map(|(v, b)| verify::clamp_i64_to_box(b.lower, b.upper, v))
+                    .collect();
             }
+            WalkSatSeed::Explicit(_) => None,
+            WalkSatSeed::Relaxation(relaxation) => relaxation,
+        };
+        let relaxed = verify::relaxation_values(self.km, relaxation);
+        let cap = pass::remaining_search_budget(self.search_cap_sub_ticks, self.frame_start, clock)
+            .unwrap_or(u64::MAX / 4)
+            .max(1);
+        let mut sframe = clock.push_frame_sub_ticks(cap);
+        sframe.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
+        );
+
+        seed::choose_best_seed(
+            self.km,
+            self.st,
+            &self.boxes,
+            &self.obj_coeffs,
+            &relaxed,
+            relaxation.is_some(),
+            &mut sframe,
+        )
+    }
+
+    /// Start point of one pass; `None` when no LP-free seed differs from the run's seed.
+    fn pass_values(
+        &self,
+        seed: PassSeed,
+        seed_vals: &[i64],
+        rem_search: u64,
+        clock: &mut clock::DetClock,
+    ) -> Option<Vec<i64>> {
+        match seed {
+            PassSeed::Walk => Some(seed_vals.to_vec()),
+            PassSeed::LpFree => seed::select_lp_free_seed(
+                &seed::LpFreeSeedCtx {
+                    km: self.km,
+                    st: self.st,
+                    boxes: &self.boxes,
+                    obj_coeffs: &self.obj_coeffs,
+                    seed_vals,
+                    pre_lp_seed: self.opts.pre_lp_seed,
+                    rem_search,
+                },
+                clock,
+            ),
             PassSeed::Zero => {
-                charge_clock_dense_scan(clock, ncols);
-                boxes
-                    .iter()
-                    .map(|b| verify::clamp_i64_to_box(b.lower, b.upper, 0))
-                    .collect()
+                charge_clock_dense_scan(clock, self.km.num_cols());
+                Some(
+                    self.boxes
+                        .iter()
+                        .map(|b| verify::clamp_i64_to_box(b.lower, b.upper, 0))
+                        .collect(),
+                )
             }
-        };
+        }
+    }
+
+    fn run_pass(
+        &mut self,
+        plan: &PassPlan,
+        pass_vals: Vec<i64>,
+        pass_cap_sub_ticks: u64,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+        let in_loop_completion =
+            (self.is_mixed && !self.opts.defer_completion).then_some(pass::InLoopCompletion {
+                lp_policy: self.lp_policy,
+                source: self.target.source,
+                rule: self.target.rule,
+                active_slot: self.opts.active_slot,
+            });
         let ctx = pass::WalkPassContext {
-            km,
-            st,
-            active_slot: opts.active_slot,
-            boxes: &boxes,
-            obj_coeffs: &obj_coeffs,
-            cfg,
-            row_mode,
+            km: self.km,
+            st: self.st,
+            active_slot: self.opts.active_slot,
+            boxes: &self.boxes,
+            obj_coeffs: &self.obj_coeffs,
+            cfg: self.opts.cfg,
+            row_mode: plan.row_mode,
             pass_cap_sub_ticks,
-            has_completion_reserve,
-            rng_salt,
-            on_failed_completion,
+            has_completion_reserve: self.has_completion_reserve,
+            rng_salt: plan.rng_salt,
+            on_failed_completion: plan.on_failed_completion,
         };
         let ended = pass::run_walk_sat_pass_with_completion(
             &ctx,
             pass_vals,
             in_loop_completion,
-            &mut memo,
-            cancel,
+            &mut self.memo,
+            self.cancel,
             clock,
         )?;
         // A pass cut short still hands over the point it holds, and one that holds none leaves the
         // rest of the search budget to the later passes.
         match ended.into_partial().unwrap_or(pass::WalkPassOutcome::None) {
-            pass::WalkPassOutcome::Candidate(cand) => {
-                return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
-            }
-            pass::WalkPassOutcome::Skeleton(vals)
-                if first_try(km, &vals, &mut memo.tried_int_hashes, clock) =>
-            {
-                let res = pass::complete_walk_skeleton_outcome(
-                    km, &vals, lp_policy, target, cancel, clock,
-                )?;
-                if let Some(cand) = pass::record_skeleton_outcome(
-                    km,
-                    vals,
-                    target,
-                    res,
-                    &mut memo,
-                    &mut pending_skeletons,
-                    clock,
-                ) {
-                    return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
-                }
-            }
-            pass::WalkPassOutcome::Skeleton(_) | pass::WalkPassOutcome::None => {}
-        }
-        if !pending_skeletons.is_empty() {
-            if is_mixed_feas {
-                verify::completion_stage::skeleton::rank_skeletons_by_int_obj(
-                    km,
-                    opts.active_slot,
-                    &mut pending_skeletons,
-                    clock,
-                );
-            }
-            return Ok(verify::completion_stage::RuleOutcome::PendingSkeletons(
-                pending_skeletons,
-            ));
+            pass::WalkPassOutcome::Candidate(cand) => Ok(Some(cand)),
+            pass::WalkPassOutcome::Skeleton(vals) => self.settle_skeleton(vals, clock),
+            pass::WalkPassOutcome::None => Ok(None),
         }
     }
 
-    if pending_skeletons.is_empty()
-        && is_feas
-        && !clock.is_frame_expired()
-        && !clock::CancelToken::any_cancelled(cancel)
-        && let Some(b_cap) = pass::remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
-            .map_or(Some(u64::MAX / 4), |r| (r > 0).then_some(r))
-        && let Some(repaired) = {
-            breakout::run_breakout_repair(
-                &breakout::BreakoutTarget {
-                    km,
-                    boxes: &boxes,
-                    obj_coeffs: &obj_coeffs,
-                    idle_sweeps: JUMP_IDLE_SWEEPS,
-                    cancel,
-                },
-                &seed_vals,
-                b_cap,
-                clock,
-            )
+    /// Completes `vals`, or adds it to the pending skeletons, unless the run already tried it.
+    fn settle_skeleton(
+        &mut self,
+        vals: Vec<i64>,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+        if !first_try(self.km, &vals, &mut self.memo.tried_int_hashes, clock) {
+            return Ok(None);
         }
-        && first_try(km, &repaired, &mut memo.tried_int_hashes, clock)
-    {
-        let res =
-            pass::complete_walk_skeleton_outcome(km, &repaired, lp_policy, target, cancel, clock)?;
-        if let Some(cand) = pass::record_skeleton_outcome(
-            km,
-            repaired,
-            target,
-            res,
-            &mut memo,
-            &mut pending_skeletons,
+        let res = pass::complete_walk_skeleton_outcome(
+            self.km,
+            &vals,
+            self.lp_policy,
+            self.target,
+            self.cancel,
             clock,
-        ) {
-            return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
-        }
+        )?;
+
+        Ok(pass::record_skeleton_outcome(
+            self.km,
+            vals,
+            self.target,
+            res,
+            &mut self.memo,
+            &mut self.pending,
+            clock,
+        ))
     }
 
-    if pending_skeletons.is_empty() && !memo.deferred_skeletons.is_empty() {
+    fn repair_seed(
+        &self,
+        seed_vals: &[i64],
+        cap_sub_ticks: u64,
+        clock: &mut clock::DetClock,
+    ) -> Option<Vec<i64>> {
+        breakout::run_breakout_repair(
+            &breakout::BreakoutTarget {
+                km: self.km,
+                boxes: &self.boxes,
+                obj_coeffs: &self.obj_coeffs,
+                idle_sweeps: JUMP_IDLE_SWEEPS,
+                cancel: self.cancel,
+            },
+            seed_vals,
+            cap_sub_ticks,
+            clock,
+        )
+    }
+
+    /// Queues the skeletons whose inline completion ran out of budget, when nothing else waits.
+    fn promote_deferred(&mut self, clock: &mut clock::DetClock) {
+        if !self.pending.is_empty() || self.memo.deferred_skeletons.is_empty() {
+            return;
+        }
         clock.record(
             clock::CounterFamily::Scan,
-            u64::try_from(memo.deferred_skeletons.len()).unwrap_or(1),
+            u64::try_from(self.memo.deferred_skeletons.len()).unwrap_or(1),
         );
         // `deferred_skeletons` is already bounded and hash-deduplicated on insertion.
-        for (skel_hash, vals) in memo.deferred_skeletons.drain(..) {
-            if !memo.tried_int_hashes.contains(&skel_hash) {
-                pending_skeletons.push(verify::PendingSkeleton {
-                    values: vals,
-                    source: target.source,
-                    rule: target.rule,
-                    active_slot: opts.active_slot,
+        for (skel_hash, values) in self.memo.deferred_skeletons.drain(..) {
+            if !self.memo.tried_int_hashes.contains(&skel_hash) {
+                self.pending.push(verify::PendingSkeleton {
+                    values,
+                    source: self.target.source,
+                    rule: self.target.rule,
+                    active_slot: self.target.active_slot,
                 });
             }
         }
     }
 
-    if !pending_skeletons.is_empty() {
-        if is_mixed_feas {
-            verify::completion_stage::skeleton::rank_skeletons_by_int_obj(
-                km,
-                opts.active_slot,
-                &mut pending_skeletons,
+    fn into_pending(mut self, clock: &mut clock::DetClock) -> RuleOutcome {
+        if self.pending.is_empty() {
+            return RuleOutcome::None;
+        }
+        if self.is_mixed && self.is_feasibility() {
+            skeleton::rank_skeletons_by_int_obj(
+                self.km,
+                self.target.active_slot,
+                &mut self.pending,
                 clock,
             );
         }
-        return Ok(verify::completion_stage::RuleOutcome::PendingSkeletons(
-            pending_skeletons,
-        ));
-    }
 
-    Ok(verify::completion_stage::RuleOutcome::None)
+        RuleOutcome::PendingSkeletons(self.pending)
+    }
 }
 
 /// Records the integer assignment of `vals` and reports whether it is new to this run.

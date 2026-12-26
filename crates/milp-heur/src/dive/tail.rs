@@ -131,14 +131,12 @@ fn backtrack_tail_decisions(
     Ok(None)
 }
 
-fn tail_propagated_round(
-    ctx: &mut TailPropCtx<'_>,
+/// Slots of the open integer columns, those closest to an integer value in `primal` first.
+fn rounding_order(
+    ctx: &TailPropCtx<'_>,
     primal: &[f64],
-    avail_sub_ticks: u64,
-    cancel: Option<&clock::CancelToken>,
     frame: &mut clock::ClockFrame<'_>,
-) -> Result<(), invariant::Error> {
-    let ncols = ctx.km.num_cols();
+) -> Vec<usize> {
     let mut order: Vec<(f64, usize)> = Vec::new();
     for (c, spec) in ctx.km.columns().iter().enumerate() {
         if spec.integrality != problem::column::Integrality::Integer {
@@ -163,10 +161,10 @@ fn tail_propagated_round(
     // One op per column inspected plus one per candidate pushed.
     frame.record(
         clock::CounterFamily::Scan,
-        util::sat_u64(ncols.saturating_add(order.len()).max(1)),
+        util::sat_u64(ctx.km.num_cols().saturating_add(order.len()).max(1)),
     );
     if order.is_empty() {
-        return Ok(());
+        return Vec::new();
     }
     order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     // Comparison sort: `len * ceil(log2 len)` comparisons.
@@ -176,105 +174,102 @@ fn tail_propagated_round(
         order_len.saturating_mul(u64::from(usize::BITS - order.len().leading_zeros())),
     );
 
+    order.into_iter().map(|(_, c)| c).collect()
+}
+
+/// Fixes the open integer columns to their rounded values one at a time, propagating each and
+/// backtracking to the other neighbor on a conflict, until the work share runs out.
+fn tail_propagated_round(
+    ctx: &mut TailPropCtx<'_>,
+    primal: &[f64],
+    avail_sub_ticks: u64,
+    cancel: Option<&clock::CancelToken>,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Result<(), invariant::Error> {
+    let order = rounding_order(ctx, primal, frame);
+    if order.is_empty() {
+        return Ok(());
+    }
+
     let nnz = u64::try_from(ctx.km.total_nnz().max(1)).unwrap_or(1);
     let max_sub = clock::DetClock::work_units_to_sub_ticks(262_144);
     let nnz_sub = clock::DetClock::work_units_to_sub_ticks((nnz / 2).clamp(1_024, 262_144));
     let rem_cap = (avail_sub_ticks / 4).min(max_sub).max(1);
     let prop_cap = nnz_sub.min(rem_cap).max(1);
     let mut pframe = frame.push_frame_sub_ticks(prop_cap);
-
     let mut decisions: Vec<TailDecision> = Vec::new();
     let mut idx = 0_usize;
-
-    while idx < order.len() {
+    while let Some(&col) = order.get(idx) {
         if pframe.is_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
-        let Some(&(_, c)) = order.get(idx) else {
+        let Some(next) = round_column(ctx, primal, (idx, col), &mut decisions, &mut pframe)? else {
             break;
         };
-        let Some(spec) = ctx.km.columns().get(c) else {
-            idx = idx.saturating_add(1);
-            continue;
-        };
-        let Some(cbox) = ctx.work_trail.box_of(spec.id) else {
-            idx = idx.saturating_add(1);
-            continue;
-        };
-        let (lo, hi) = verify::box_bounds_i64(&cbox);
-        if lo > hi {
-            if let Some(next_idx) = backtrack_tail_decisions(ctx, &mut decisions, &mut pframe)? {
-                idx = next_idx;
-                continue;
-            }
-            break;
-        }
-        if lo == hi {
-            idx = idx.saturating_add(1);
-            continue;
-        }
-
-        let rx = primal.get(c).copied().unwrap_or(0.0);
-        let primary = verify::round_f64_in_box(cbox.lower, cbox.upper, rx).clamp(lo, hi);
-        let alt_raw = if rx >= primary as f64 {
-            primary.saturating_add(1)
-        } else {
-            primary.saturating_sub(1)
-        }
-        .clamp(lo, hi);
-        let alt = if alt_raw == primary {
-            if primary > lo {
-                primary.saturating_sub(1)
-            } else {
-                primary.saturating_add(1)
-            }
-            .clamp(lo, hi)
-        } else {
-            alt_raw
-        };
-
-        let (step, t_mark, p_mark) = attempt_tail_fix(ctx, spec.id, primary, &mut pframe)?;
-        match step {
-            TailStepOutcome::Consistent => {
-                if alt != primary {
-                    decisions.push(TailDecision {
-                        t_mark,
-                        p_mark,
-                        col: spec.id,
-                        alt_val: alt,
-                        order_idx: idx,
-                    });
-                }
-                idx = idx.saturating_add(1);
-            }
-            TailStepOutcome::BudgetExpired => break,
-            TailStepOutcome::Conflict => {
-                if pframe.is_expired() {
-                    break;
-                }
-                if alt != primary {
-                    let (alt_step, ..) = attempt_tail_fix(ctx, spec.id, alt, &mut pframe)?;
-                    match alt_step {
-                        TailStepOutcome::Consistent => {
-                            idx = idx.saturating_add(1);
-                            continue;
-                        }
-                        TailStepOutcome::BudgetExpired => break,
-                        TailStepOutcome::Conflict => {}
-                    }
-                }
-                if let Some(next_idx) = backtrack_tail_decisions(ctx, &mut decisions, &mut pframe)?
-                {
-                    idx = next_idx;
-                    continue;
-                }
-                break;
-            }
-        }
+        idx = next;
     }
 
     let _ = pframe.finish();
     Ok(())
+}
+
+/// Fixes the column `col` at position `idx` of the rounding order. Returns the position to go on
+/// from, or `None` when no decision is left to change or the frame expired.
+fn round_column(
+    ctx: &mut TailPropCtx<'_>,
+    primal: &[f64],
+    (idx, col): (usize, usize),
+    decisions: &mut Vec<TailDecision>,
+    pframe: &mut clock::ClockFrame<'_>,
+) -> Result<Option<usize>, invariant::Error> {
+    let next = Some(idx.saturating_add(1));
+    let Some(spec) = ctx.km.columns().get(col) else {
+        return Ok(next);
+    };
+    let Some(cbox) = ctx.work_trail.box_of(spec.id) else {
+        return Ok(next);
+    };
+    let (lo, hi) = verify::box_bounds_i64(&cbox);
+    if lo > hi {
+        return backtrack_tail_decisions(ctx, decisions, pframe);
+    }
+    if lo == hi {
+        return Ok(next);
+    }
+
+    let rx = primal.get(col).copied().unwrap_or(0.0);
+    let primary = verify::round_f64_in_box(cbox.lower, cbox.upper, rx).clamp(lo, hi);
+    let alt = verify::alternative_value(primary, rx, lo, hi);
+    let (step, t_mark, p_mark) = attempt_tail_fix(ctx, spec.id, primary, pframe)?;
+    match step {
+        TailStepOutcome::Consistent => {
+            if alt != primary {
+                decisions.push(TailDecision {
+                    t_mark,
+                    p_mark,
+                    col: spec.id,
+                    alt_val: alt,
+                    order_idx: idx,
+                });
+            }
+            return Ok(next);
+        }
+        TailStepOutcome::BudgetExpired => return Ok(None),
+        TailStepOutcome::Conflict => {}
+    }
+    if pframe.is_expired() {
+        return Ok(None);
+    }
+    if alt != primary {
+        let (alt_step, ..) = attempt_tail_fix(ctx, spec.id, alt, pframe)?;
+        match alt_step {
+            TailStepOutcome::Consistent => return Ok(next),
+            TailStepOutcome::BudgetExpired => return Ok(None),
+            TailStepOutcome::Conflict => {}
+        }
+    }
+
+    backtrack_tail_decisions(ctx, decisions, pframe)
 }
 
 fn round_values_from_trail(

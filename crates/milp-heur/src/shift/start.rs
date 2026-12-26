@@ -3,7 +3,7 @@
 
 use std::collections::BinaryHeap;
 
-use milp_core::{clock, space};
+use milp_core::{clock, problem, space};
 use milp_model::kernel::{model, structure, trail};
 
 use super::{local_step, prop_pass};
@@ -136,6 +136,48 @@ pub(super) struct RepairCtx<'a> {
     pub(super) width_sync_stride: usize,
 }
 
+/// Rows, indicators and cardinalities that column `id` appears in, at least one.
+fn incidence_len(km: &model::Model, id: problem::column::Id) -> u64 {
+    let deg = km
+        .col_linear_entries(id)
+        .len()
+        .saturating_add(km.literal_indicator_slots(id).len())
+        .saturating_add(km.col_indicator_payload_entries(id).len())
+        .saturating_add(km.col_cardinality_slots(id).len());
+
+    u64::try_from(deg.max(1)).unwrap_or(1)
+}
+
+/// Queues the best improving step of `col` from its current value, if it has one.
+fn queue_best_step(
+    view: &local_step::IntegerStepView<'_>,
+    col: usize,
+    cbox: &trail::ColBox,
+    scratch: &mut ShiftScratch,
+    frame: &mut clock::ClockFrame<'_>,
+) {
+    let (Some(&cur_v), Some(&stamp)) = (scratch.vals.get(col), scratch.col_stamps.get(col)) else {
+        return;
+    };
+    if let Some((score_improvement, neg_obj_gain, next_val)) = local_step::best_integer_step_for_col(
+        view,
+        col,
+        cur_v,
+        cbox,
+        &mut scratch.cand_buf,
+        &mut scratch.row_cache,
+        frame,
+    ) {
+        scratch.heap.push(local_step::ShiftQueueItem {
+            score_improvement,
+            neg_obj_gain,
+            rev_col: view.km.num_cols().saturating_sub(col),
+            stamp,
+            col,
+            next_val,
+        });
+    }
+}
 /// Runs the sparse `O(deg)` priority-queue local shift repair loop reusing
 /// `scratch` buffers across starts.
 pub(super) fn run_repair_loop(
@@ -167,25 +209,7 @@ pub(super) fn run_repair_loop(
             break;
         }
         frame.record(clock::CounterFamily::Polish, 1);
-        let cur_v = scratch.vals.get(c).copied().unwrap_or(0);
-        if let Some((improv, neg_obj, next_v)) = local_step::best_integer_step_for_col(
-            &step_view,
-            c,
-            cur_v,
-            cbox,
-            &mut scratch.cand_buf,
-            &mut scratch.row_cache,
-            frame,
-        ) {
-            scratch.heap.push(local_step::ShiftQueueItem {
-                score_improvement: improv,
-                neg_obj_gain: neg_obj,
-                rev_col: ncols.saturating_sub(c),
-                stamp: 0,
-                col: c,
-                next_val: next_v,
-            });
-        }
+        queue_best_step(&step_view, c, cbox, scratch, frame);
     }
 
     let max_moves = ncols.saturating_mul(ctx.repair_passes).max(16);
@@ -208,44 +232,20 @@ pub(super) fn run_repair_loop(
             inc,
             obj_coeffs: ctx.obj_coeffs,
         };
-        for &dc in &scratch.dirty.cols {
+        let dirty_cols = std::mem::take(&mut scratch.dirty.cols);
+        for &dc in &dirty_cols {
             if frame.is_expired() {
                 break;
             }
-            let eval_work = cols.get(dc).map_or(1, |spec| {
-                let deg = ctx
-                    .km
-                    .col_linear_entries(spec.id)
-                    .len()
-                    .saturating_add(ctx.km.literal_indicator_slots(spec.id).len())
-                    .saturating_add(ctx.km.col_indicator_payload_entries(spec.id).len())
-                    .saturating_add(ctx.km.col_cardinality_slots(spec.id).len());
-                u64::try_from(deg.max(1)).unwrap_or(1)
-            });
+            let eval_work = cols
+                .get(dc)
+                .map_or(1, |spec| incidence_len(ctx.km, spec.id));
             frame.record(clock::CounterFamily::Polish, eval_work);
-            if let (Some(&cur_v), Some(cbox), Some(&stamp)) = (
-                scratch.vals.get(dc),
-                ctx.eval_boxes.get(dc),
-                scratch.col_stamps.get(dc),
-            ) && let Some((improv, neg_obj, next_v)) = local_step::best_integer_step_for_col(
-                &step_view,
-                dc,
-                cur_v,
-                cbox,
-                &mut scratch.cand_buf,
-                &mut scratch.row_cache,
-                frame,
-            ) {
-                scratch.heap.push(local_step::ShiftQueueItem {
-                    score_improvement: improv,
-                    neg_obj_gain: neg_obj,
-                    rev_col: ncols.saturating_sub(dc),
-                    stamp,
-                    col: dc,
-                    next_val: next_v,
-                });
+            if let Some(cbox) = ctx.eval_boxes.get(dc) {
+                queue_best_step(&step_view, dc, cbox, scratch, frame);
             }
         }
+        scratch.dirty.cols = dirty_cols;
         scratch.dirty.clear_and_advance();
 
         let Some(top) = scratch.heap.pop() else {

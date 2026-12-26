@@ -40,6 +40,21 @@ pub(crate) fn split_mixed_integer_frame_budget(
     split_mixed_integer_frame_budget_with_hint(km, lp_policy, frame_budget_sub_ticks, None)
 }
 
+/// [`split_mixed_integer_frame_budget`] for a rule that completes its points itself; a rule that
+/// defers completion reserves nothing.
+pub(crate) fn split_inline_frame_budget(
+    km: &model::Model,
+    lp_policy: &policy::LpBridgePolicy,
+    frame_budget_sub_ticks: Option<u64>,
+    defer_completion: bool,
+) -> Option<(u64, u64)> {
+    if defer_completion {
+        return None;
+    }
+
+    split_mixed_integer_frame_budget(km, lp_policy, frame_budget_sub_ticks)
+}
+
 /// Splits a Feasibility Pump frame like [`split_mixed_integer_frame_budget`], but always reserves a
 /// quarter: the pump completes points inside its search share as it finds them, and a larger
 /// reserve only costs it the projections it needs to reach one.
@@ -74,4 +89,66 @@ pub(crate) fn split_mixed_integer_frame_budget_with_hint(
     );
 
     Some(COMPLETION_RESERVE.split(total, completion_min))
+}
+
+/// Work limits of one rule call, measured from the work spent when it started.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameBudget {
+    pub(crate) start_sub_ticks: u64,
+    /// Local rule frame budget, if any.
+    pub(crate) total_sub_ticks: Option<u64>,
+    /// Search share and completion reserve of a mixed-integer frame that completes inline.
+    pub(crate) split: Option<(u64, u64)>,
+}
+
+impl FrameBudget {
+    /// What is left of the first `cap` sub-ticks of the call.
+    #[must_use]
+    pub(crate) const fn left_of(&self, cap: u64, clock: &clock::DetClock) -> u64 {
+        cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(self.start_sub_ticks))
+    }
+
+    /// What is left of the whole frame; `None` when it is unbudgeted.
+    #[must_use]
+    pub(crate) fn total_left(&self, clock: &clock::DetClock) -> Option<u64> {
+        self.total_sub_ticks.map(|total| self.left_of(total, clock))
+    }
+
+    /// Search work left before the completion reserve; `None` when the frame is not split.
+    #[must_use]
+    pub(crate) fn search_left(&self, clock: &clock::DetClock) -> Option<u64> {
+        self.split.map(|(cap, _)| self.left_of(cap, clock))
+    }
+}
+
+/// Scan operations charged in batches, one unit per `per_unit` entries.
+pub(crate) struct BatchedScan {
+    ops: usize,
+    per_unit: usize,
+}
+
+impl BatchedScan {
+    const BATCH: usize = 64;
+
+    pub(crate) const fn new(per_unit: usize) -> Self {
+        Self { ops: 0, per_unit }
+    }
+
+    /// Adds `ops` entries and charges the batch once it is full. Returns `true` if it charged.
+    pub(crate) fn add(&mut self, ops: usize, clock: &mut clock::DetClock) -> bool {
+        self.ops = self.ops.saturating_add(ops);
+        let full = self.ops >= Self::BATCH;
+        if full {
+            self.flush(clock);
+        }
+        full
+    }
+
+    /// Charges what is left of the batch.
+    pub(crate) fn flush(&mut self, clock: &mut clock::DetClock) {
+        if self.ops > 0 {
+            clock.record_scan(self.ops.div_ceil(self.per_unit).max(1));
+            self.ops = 0;
+        }
+    }
 }

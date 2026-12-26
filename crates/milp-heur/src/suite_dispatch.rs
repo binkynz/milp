@@ -152,113 +152,113 @@ pub(super) fn select_rules_for_stage(
     heur_policy: &policy::HeurPolicy,
     sel: StageSelectionInput,
 ) -> Vec<heur::RuleFamily> {
-    let mut out = Vec::new();
-    let wu = clock::DetClock::work_units_to_sub_ticks;
-    let std_cost = wu(u64::try_from(sel.nnz.max(1)).unwrap_or(1).max(1_024));
-
     match sel.stage {
-        heur::ExecutionStage::PreLp => {
-            out.extend_from_slice(&[
-                heur::RuleFamily::Rounding,
-                heur::RuleFamily::LockFixing,
-                heur::RuleFamily::DepGraph,
-                heur::RuleFamily::RapidClique,
-                heur::RuleFamily::Shift,
-                heur::RuleFamily::IntervalSweep,
-                heur::RuleFamily::SetCover,
-                heur::RuleFamily::FeasibilityJump,
-            ]);
+        heur::ExecutionStage::PreLp => vec![
+            heur::RuleFamily::Rounding,
+            heur::RuleFamily::LockFixing,
+            heur::RuleFamily::DepGraph,
+            heur::RuleFamily::RapidClique,
+            heur::RuleFamily::Shift,
+            heur::RuleFamily::IntervalSweep,
+            heur::RuleFamily::SetCover,
+            heur::RuleFamily::FeasibilityJump,
+        ],
+        heur::ExecutionStage::Root => select_root_rules(scheduler, pool, &sel),
+        heur::ExecutionStage::Tree => select_tree_rules(scheduler, pool, heur_policy, &sel),
+        heur::ExecutionStage::Polish if sel.has_incumbent => vec![heur::RuleFamily::Polish],
+        heur::ExecutionStage::Polish => Vec::new(),
+    }
+}
+
+fn select_root_rules(
+    scheduler: &scheduler::HeurScheduler,
+    pool: &pool::CandidatePool,
+    sel: &StageSelectionInput,
+) -> Vec<heur::RuleFamily> {
+    let dive = scheduler
+        .select_dive_arm(false, u8::MAX)
+        .map(heur::RuleFamily::Dive);
+    let mut out = Vec::new();
+    if sel.has_lp {
+        out.push(heur::RuleFamily::Rounding);
+    }
+    if sel.has_incumbent {
+        out.extend_from_slice(&[
+            heur::RuleFamily::LockFixing,
+            heur::RuleFamily::Shift,
+            heur::RuleFamily::DepGraph,
+            heur::RuleFamily::RapidClique,
+            heur::RuleFamily::SetCover,
+            heur::RuleFamily::FeasibilityPump,
+        ]);
+        out.extend(dive);
+        out.extend_from_slice(&[heur::RuleFamily::CutoffJump, heur::RuleFamily::Rins]);
+        if pool.entries().len() >= 2 {
+            out.push(heur::RuleFamily::Crossover);
         }
-        heur::ExecutionStage::Root => {
-            if sel.has_lp {
-                out.push(heur::RuleFamily::Rounding);
-            }
-            if sel.has_incumbent {
-                out.extend_from_slice(&[
-                    heur::RuleFamily::LockFixing,
-                    heur::RuleFamily::Shift,
-                    heur::RuleFamily::DepGraph,
-                    heur::RuleFamily::RapidClique,
-                    heur::RuleFamily::SetCover,
-                    heur::RuleFamily::FeasibilityPump,
-                ]);
-                if let Some(arm) = scheduler.select_dive_arm(false, u8::MAX) {
-                    out.push(heur::RuleFamily::Dive(arm));
-                }
-                out.extend_from_slice(&[heur::RuleFamily::CutoffJump, heur::RuleFamily::Rins]);
-                if pool.entries().len() >= 2 {
-                    out.push(heur::RuleFamily::Crossover);
-                }
-                out.extend_from_slice(&[heur::RuleFamily::Dins, heur::RuleFamily::LocalBranching]);
-            } else {
-                out.extend_from_slice(&[
-                    heur::RuleFamily::LockFixing,
-                    heur::RuleFamily::FeasibilityJump,
-                    heur::RuleFamily::FeasibilityPump,
-                ]);
-                if let Some(arm) = scheduler.select_dive_arm(false, u8::MAX) {
-                    out.push(heur::RuleFamily::Dive(arm));
-                }
-                if sel.has_lp {
-                    out.push(heur::RuleFamily::Rens);
-                }
-                out.extend_from_slice(&[
-                    heur::RuleFamily::Shift,
-                    heur::RuleFamily::DepGraph,
-                    heur::RuleFamily::RapidClique,
-                    heur::RuleFamily::SetCover,
-                ]);
-            }
+        out.extend_from_slice(&[heur::RuleFamily::Dins, heur::RuleFamily::LocalBranching]);
+    } else {
+        out.extend_from_slice(&[
+            heur::RuleFamily::LockFixing,
+            heur::RuleFamily::FeasibilityJump,
+            heur::RuleFamily::FeasibilityPump,
+        ]);
+        out.extend(dive);
+        if sel.has_lp {
+            out.push(heur::RuleFamily::Rens);
         }
-        heur::ExecutionStage::Tree => {
-            let cost_model = SuiteTreeCostModel {
-                std_cost,
-                lns_prior: sel.lns_prior,
-                scheduler,
-                submip: &heur_policy.submip,
-            };
-            let frac_freshness = if sel.has_lp && (!sel.has_incumbent || sel.has_local_inc) {
-                scheduler::SnapshotFreshness::Fresh
-            } else {
-                scheduler::SnapshotFreshness::Stale
-            };
-            let std_pick = scheduler.select_best_tree_rule(&scheduler::TreeSelectionRequest {
-                class_filter: Some(heur::LnsClass::Standard),
+        out.extend_from_slice(&[
+            heur::RuleFamily::Shift,
+            heur::RuleFamily::DepGraph,
+            heur::RuleFamily::RapidClique,
+            heur::RuleFamily::SetCover,
+        ]);
+    }
+
+    out
+}
+
+/// The best ready standard rule and, unless the incumbent is only the search's, the best LNS rule.
+fn select_tree_rules(
+    scheduler: &scheduler::HeurScheduler,
+    pool: &pool::CandidatePool,
+    heur_policy: &policy::HeurPolicy,
+    sel: &StageSelectionInput,
+) -> Vec<heur::RuleFamily> {
+    let nnz = u64::try_from(sel.nnz.max(1)).unwrap_or(1).max(1_024);
+    let cost_model = SuiteTreeCostModel {
+        std_cost: clock::DetClock::work_units_to_sub_ticks(nnz),
+        lns_prior: sel.lns_prior,
+        scheduler,
+        submip: &heur_policy.submip,
+    };
+    let is_local = !sel.has_incumbent || sel.has_local_inc;
+    let classes = [
+        Some(heur::LnsClass::Standard),
+        is_local.then_some(heur::LnsClass::Lns),
+    ];
+
+    classes
+        .into_iter()
+        .flatten()
+        .filter_map(|class| {
+            scheduler.select_best_tree_rule(&scheduler::TreeSelectionRequest {
+                class_filter: Some(class),
                 node_lp_sub_ticks: sel.node_lp_sub,
                 root_lp_sub_ticks: sel.root_lp_sub,
-                frac_snapshot_freshness: frac_freshness,
+                frac_snapshot_freshness: if sel.has_lp && is_local {
+                    scheduler::SnapshotFreshness::Fresh
+                } else {
+                    scheduler::SnapshotFreshness::Stale
+                },
                 regime: &sel.regime,
                 heur_policy,
                 cost_model: &cost_model,
                 incumbent_pool_len: pool.entries().len(),
-            });
-            if let Some(planned) = std_pick {
-                out.push(planned.rule);
-            }
-            if !sel.has_incumbent || sel.has_local_inc {
-                let lns_pick = scheduler.select_best_tree_rule(&scheduler::TreeSelectionRequest {
-                    class_filter: Some(heur::LnsClass::Lns),
-                    node_lp_sub_ticks: sel.node_lp_sub,
-                    root_lp_sub_ticks: sel.root_lp_sub,
-                    frac_snapshot_freshness: frac_freshness,
-                    regime: &sel.regime,
-                    heur_policy,
-                    cost_model: &cost_model,
-                    incumbent_pool_len: pool.entries().len(),
-                });
-                if let Some(planned) = lns_pick {
-                    out.push(planned.rule);
-                }
-            }
-        }
-        heur::ExecutionStage::Polish => {
-            if sel.has_incumbent {
-                out.push(heur::RuleFamily::Polish);
-            }
-        }
-    }
-
-    out
+            })
+        })
+        .map(|planned| planned.rule)
+        .collect()
 }
 
 pub(super) fn rule_inputs_ready(

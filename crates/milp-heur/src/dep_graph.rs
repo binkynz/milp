@@ -16,6 +16,9 @@ use milp_core::{clock, domain, invariant, problem};
 use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 use milp_model::policy;
 
+use crate::verify::completion_stage::{
+    CompletionTarget, Findings, RuleOutcome, prepare_completion_context, setup, skeleton,
+};
 use crate::{self as heur, adapter_budget, verify};
 
 mod graph;
@@ -237,6 +240,340 @@ impl DegreeBuckets {
         clock::Budgeted::Complete(None)
     }
 }
+/// Read-only inputs of one restart.
+struct PassCtx<'a> {
+    km: &'a model::Model,
+    st: &'a structure::Structure,
+    graph: &'a graph::SparseGraph,
+    level_id: problem::objective::LevelId,
+    restart: usize,
+    cancel: Option<&'a clock::CancelToken>,
+}
+
+/// Unfixed binaries by live degree: a heap on the first restart, buckets on later ones.
+struct BranchQueue {
+    cursor: TrailSyncCursor,
+    buckets: DegreeBuckets,
+    use_buckets: bool,
+    heap: BinaryHeap<Reverse<(u32, i64, usize)>>,
+    touched: Vec<usize>,
+}
+
+impl BranchQueue {
+    fn new(ctx: &PassCtx<'_>, clock: &mut clock::DetClock) -> Self {
+        let ncols = ctx.km.num_cols();
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ncols.saturating_mul(3).div_ceil(8).max(1)).unwrap_or(1),
+        );
+        Self {
+            cursor: TrailSyncCursor::new(ncols, ctx.graph),
+            buckets: DegreeBuckets::new(ncols),
+            use_buckets: ctx.restart >= 1,
+            heap: BinaryHeap::new(),
+            touched: Vec::new(),
+        }
+    }
+
+    /// Queues every binary `trail` leaves free; incomplete when the trail was not fully read.
+    fn fill(
+        &mut self,
+        ctx: &PassCtx<'_>,
+        trail: &trail::Trail,
+        clock: &mut clock::DetClock,
+    ) -> clock::Budgeted<()> {
+        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+        let synced = self.read_trail(ctx.graph, trail, &mut frame);
+        for &c in &ctx.graph.binary_cols {
+            if frame.is_expired() {
+                break;
+            }
+            frame.record(clock::CounterFamily::Scan, 1);
+            if self.cursor.is_fixed_binary.get(c).copied().unwrap_or(false) {
+                continue;
+            }
+            let deg = self.cursor.live_degree.get(c).copied().unwrap_or(0);
+            if self.use_buckets {
+                self.buckets.insert(c, deg);
+            } else {
+                let obj = ctx.graph.obj_coeffs.get(c).copied().unwrap_or(0);
+                let score_obj = if ctx.restart == 0 { obj } else { -obj };
+                self.heap.push(Reverse((deg, score_obj, c)));
+            }
+        }
+        let _ = frame.finish();
+
+        synced
+    }
+
+    fn read_trail(
+        &mut self,
+        graph: &graph::SparseGraph,
+        trail: &trail::Trail,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> clock::Budgeted<()> {
+        self.cursor.sync_from_trail(
+            graph,
+            trail,
+            &mut self.touched,
+            &mut self.buckets,
+            self.use_buckets,
+            frame,
+        )
+    }
+
+    /// Takes a column of least live degree; `Complete(None)` means that none is left.
+    fn pop_next(
+        &mut self,
+        graph: &graph::SparseGraph,
+        clock: &mut clock::DetClock,
+    ) -> clock::Budgeted<Option<usize>> {
+        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+        let picked = if self.use_buckets {
+            self.buckets.pop_min(&mut frame)
+        } else {
+            clock::Budgeted::Complete(self.pop_heap(graph, &mut frame))
+        };
+        let _ = frame.finish();
+
+        picked
+    }
+
+    /// Pops the heap down to its first free column, requeuing entries with an outdated degree.
+    fn pop_heap(
+        &mut self,
+        graph: &graph::SparseGraph,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<usize> {
+        while let Some(Reverse((deg, _obj, col))) = self.heap.pop() {
+            frame.record(clock::CounterFamily::Polish, 1);
+            if self
+                .cursor
+                .is_fixed_binary
+                .get(col)
+                .copied()
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            if self.cursor.live_degree.get(col).copied().unwrap_or(0) == deg {
+                return Some(col);
+            }
+            self.push_heap(graph, col);
+        }
+
+        None
+    }
+
+    fn push_heap(&mut self, graph: &graph::SparseGraph, col: usize) {
+        let deg = self.cursor.live_degree.get(col).copied().unwrap_or(0);
+        let obj = graph.obj_coeffs.get(col).copied().unwrap_or(0);
+        self.heap.push(Reverse((deg, obj, col)));
+    }
+
+    /// Requeues the columns whose degree the newest trail entries changed; incomplete when the
+    /// trail was not fully read.
+    fn sync(
+        &mut self,
+        graph: &graph::SparseGraph,
+        trail: &trail::Trail,
+        clock: &mut clock::DetClock,
+    ) -> clock::Budgeted<()> {
+        self.touched.clear();
+        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+        let synced = self.read_trail(graph, trail, &mut frame);
+        let mut touched = std::mem::take(&mut self.touched);
+        for c in touched.drain(..) {
+            if !self.use_buckets && !self.cursor.is_fixed_binary.get(c).copied().unwrap_or(true) {
+                self.push_heap(graph, c);
+            }
+        }
+        self.touched = touched;
+        let _ = frame.finish();
+
+        synced
+    }
+}
+
+/// How fixing one column ended.
+enum FixStep {
+    /// The column is absent, unbounded, or already fixed.
+    Skipped,
+    /// One of its values propagated without conflict.
+    Fixed,
+    /// Both values conflict.
+    Refuted,
+    /// The budget ended a propagation.
+    BudgetExpired,
+}
+
+/// Fixes `col_slot` to its preferred value, else to the other one, and propagates.
+fn fix_column(
+    ctx: &PassCtx<'_>,
+    col_slot: usize,
+    trail: &mut trail::Trail,
+    prop: &mut propagation::Propagation,
+    clock: &mut clock::DetClock,
+) -> Result<FixStep, heur::HeurError> {
+    let Some(col_spec) = ctx.km.columns().get(col_slot) else {
+        return Ok(FixStep::Skipped);
+    };
+    let Some(cbox) = trail.box_of(col_spec.id) else {
+        return Ok(FixStep::Skipped);
+    };
+    let (Some(lo), Some(hi)) = (cbox.lower.finite(), cbox.upper.finite()) else {
+        return Ok(FixStep::Skipped);
+    };
+    if lo == hi {
+        return Ok(FixStep::Skipped);
+    }
+
+    let locks = ctx.st.locks.get(col_spec.id);
+    let obj_c = ctx.graph.obj_coeffs.get(col_slot).copied().unwrap_or(0);
+    let prefer_zero = match ctx.restart % 3 {
+        0 => (locks.up < locks.down && obj_c >= 0) || obj_c > 0,
+        1 => locks.up <= locks.down,
+        _ => obj_c >= 0,
+    };
+    let first_val = if prefer_zero { lo } else { hi };
+    let second_val = if first_val == lo { hi } else { lo };
+
+    for &try_val in &[first_val, second_val] {
+        let mut scope = trail_scope::PropagationScope::new(trail, prop);
+        let side = if try_val >= hi {
+            domain::Side::Lower
+        } else {
+            domain::Side::Upper
+        };
+        let lit = trail::Literal {
+            column: col_spec.id,
+            side,
+            value: try_val,
+        };
+        match scope.trail_mut().push_decision(lit) {
+            Ok(trail::TightenOutcome::Tightened | trail::TightenOutcome::Unchanged) => {
+                let (tr_ref, prop_ref) = scope.parts();
+                match prop_ref.propagate(tr_ref, ctx.st, ctx.level_id, None, clock) {
+                    propagation::PropagateOutcome::Consistent { .. } => {
+                        scope.commit();
+                        return Ok(FixStep::Fixed);
+                    }
+                    propagation::PropagateOutcome::Conflict { .. } => {
+                        scope.rollback_and_record(clock);
+                    }
+                    propagation::PropagateOutcome::BudgetExpired { .. } => {
+                        scope.rollback_and_record(clock);
+                        return Ok(FixStep::BudgetExpired);
+                    }
+                    propagation::PropagateOutcome::Invariant(err) => {
+                        scope.rollback();
+                        return Err(err.into());
+                    }
+                }
+            }
+            Ok(trail::TightenOutcome::Conflict) => {
+                scope.rollback();
+            }
+            Err(_) => {
+                scope.rollback();
+                return Err(invariant::Error::new(&"dep_graph::push_decision").into());
+            }
+        }
+    }
+
+    Ok(FixStep::Refuted)
+}
+
+/// How one restart ended.
+struct PassEnd {
+    /// The trail holds a propagated assignment.
+    consistent: bool,
+    /// A budget or cancellation cut some step short.
+    interrupted: bool,
+}
+
+/// Fixes binaries in queue order until none is left, a column is refuted, or the budget ends.
+fn run_fixing_pass(
+    ctx: &PassCtx<'_>,
+    trail: &mut trail::Trail,
+    prop: &mut propagation::Propagation,
+    clock: &mut clock::DetClock,
+) -> Result<PassEnd, heur::HeurError> {
+    let mut queue = BranchQueue::new(ctx, clock);
+    let mut interrupted = !queue.fill(ctx, trail, clock).is_complete();
+    while !clock.is_frame_expired() && !clock::CancelToken::any_cancelled(ctx.cancel) {
+        let clock::Budgeted::Complete(next_col) = queue.pop_next(ctx.graph, clock) else {
+            interrupted = true;
+            break;
+        };
+        let Some(col_slot) = next_col else {
+            break;
+        };
+        match fix_column(ctx, col_slot, trail, prop, clock)? {
+            FixStep::Skipped => {}
+            FixStep::Fixed => {
+                interrupted |= !queue.sync(ctx.graph, trail, clock).is_complete();
+            }
+            FixStep::Refuted => {
+                return Ok(PassEnd {
+                    consistent: false,
+                    interrupted,
+                });
+            }
+            FixStep::BudgetExpired => {
+                return Ok(PassEnd {
+                    consistent: false,
+                    interrupted: true,
+                });
+            }
+        }
+    }
+
+    Ok(PassEnd {
+        consistent: true,
+        interrupted,
+    })
+}
+
+/// Integer point inside the boxes of `trail`, on the side the objective and locks prefer.
+fn point_in_boxes(
+    ctx: &PassCtx<'_>,
+    trail: &trail::Trail,
+    clock: &mut clock::DetClock,
+) -> Vec<i64> {
+    let ncols = ctx.km.num_cols();
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(1),
+    );
+    let mut cand_vals = vec![0_i64; ncols];
+    for (slot_idx, spec) in ctx.km.columns().iter().enumerate() {
+        let Some(cbox) = trail.box_of(spec.id) else {
+            continue;
+        };
+        let obj_c = ctx.graph.obj_coeffs.get(slot_idx).copied().unwrap_or(0);
+        let seed = verify::initial_integer_seed_in_box(&cbox, obj_c, ctx.st.locks.get(spec.id));
+        if let Some(target) = cand_vals.get_mut(slot_idx) {
+            *target = seed;
+        }
+    }
+
+    cand_vals
+}
+
+/// Builds the dependency graph in its own frame; `None` when the frame expires first.
+fn build_graph(
+    km: &model::Model,
+    st: &structure::Structure,
+    active_slot: usize,
+    clock: &mut clock::DetClock,
+) -> Option<graph::SparseGraph> {
+    let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+    let graph = graph::SparseGraph::build(km, st, active_slot, &mut frame);
+    let _ = frame.finish();
+
+    graph
+}
 
 /// Fixes binaries in order of least live degree, propagating each, and keeps the best verified
 /// point over the restarts, else the skeletons to complete.
@@ -250,73 +587,42 @@ pub(crate) fn run_dep_graph_in_suite(
     opts: DepGraphSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<clock::Budgeted<verify::completion_stage::RuleOutcome>, heur::HeurError> {
-    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(adapter_budget::cut_short(cancel, None));
-    }
-
-    let rule = Some(heur::RuleFamily::DepGraph);
-    let target = verify::completion_stage::CompletionTarget::new(
+) -> Result<clock::Budgeted<RuleOutcome>, heur::HeurError> {
+    let target = CompletionTarget::new(
         heur::CandidateSource::Rounding,
-        rule,
+        Some(heur::RuleFamily::DepGraph),
         opts.defer_completion,
         opts.active_slot,
     );
-    let owned_st;
-    let st = match st_opt {
-        Some(existing) => existing,
-        None => {
-            owned_st = structure::Structure::extract_from_model(km, clock);
-            if clock.is_frame_expired() {
-                return Ok(adapter_budget::cut_short(cancel, None));
-            }
-            &owned_st
-        }
+    let ready = match RuleOutcome::start_or_end(prepare_completion_context(
+        km, st_opt, target, cancel, clock,
+    )) {
+        Ok(ready) => ready,
+        Err(end) => return Ok(end),
     };
+    let st = &*ready.st;
 
-    let ncols = km.num_cols();
-    if ncols == 0 {
-        return Ok(clock::Budgeted::Complete(
-            verify::completion_stage::RuleOutcome::None,
-        ));
-    }
-
-    let level_id = km
-        .levels()
-        .get(opts.active_slot)
-        .map_or(problem::objective::LevelId::new(0), |l| l.id);
-
-    let prop_setup_ops = verify::completion_stage::setup::effective_prop_setup_ops(
+    let prop_setup_ops = setup::effective_prop_setup_ops(
         km,
         opts.shared_model,
         opts.root_prop,
         opts.local_boxes,
         opts.active_slot,
     );
-    if !verify::completion_stage::setup::setup_fits_frame(clock, prop_setup_ops) {
+    if !setup::setup_fits_frame(clock, prop_setup_ops) {
         return Ok(adapter_budget::cut_short(cancel, None));
     }
-
-    let graph = {
-        let mut setup_frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        let Some(g) = graph::SparseGraph::build(km, st, opts.active_slot, &mut setup_frame) else {
-            let _ = setup_frame.finish();
-            return Ok(adapter_budget::cut_short(cancel, None));
-        };
-        let _ = setup_frame.finish();
-        g
+    let Some(graph) = build_graph(km, st, opts.active_slot, clock) else {
+        return Ok(adapter_budget::cut_short(cancel, None));
     };
-
     if graph.binary_cols.is_empty() {
-        return Ok(clock::Budgeted::Complete(
-            verify::completion_stage::RuleOutcome::None,
-        ));
+        return Ok(clock::Budgeted::Complete(RuleOutcome::None));
     }
 
     // Propagate the root once (or clone the settled root snapshot); every restart then undoes
     // back to this fixpoint through the trail and propagator undo logs.
-    let base = match verify::completion_stage::setup::base_propagation(
-        verify::completion_stage::setup::BaseRequest {
+    let base = setup::base_propagation(
+        setup::BaseRequest {
             km,
             st,
             shared_model: opts.shared_model,
@@ -324,32 +630,23 @@ pub(crate) fn run_dep_graph_in_suite(
             local_boxes: opts.local_boxes,
             active_slot: opts.active_slot,
             built_trail: None,
-            first_run: verify::completion_stage::setup::FirstRun::ToFrameEnd,
+            first_run: setup::FirstRun::ToFrameEnd,
         },
         clock,
-    )? {
-        verify::completion_stage::setup::BaseState::Ready(base) => base,
-        verify::completion_stage::setup::BaseState::Infeasible => {
-            return Ok(clock::Budgeted::Complete(
-                verify::completion_stage::RuleOutcome::None,
-            ));
-        }
-        verify::completion_stage::setup::BaseState::NoBudget => {
-            return Ok(adapter_budget::cut_short(cancel, None));
-        }
+    )?;
+    let base = match RuleOutcome::start_or_end(base.into_budgeted(cancel)) {
+        Ok(base) => base,
+        Err(end) => return Ok(end),
     };
     let (mut prop, mut cur_trail) = (base.prop, base.trail);
     let root_mark = cur_trail.mark();
     let root_len = cur_trail.len();
     let root_prop_mark = prop.mark();
 
-    let mut best: Option<heur::PrimalCandidate> = None;
-    let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-    let max_passes = DEFAULT_MAX_RESTARTS;
+    let mut found = Findings::default();
     // Set once a budget or cancellation keeps some restart from fixing every binary.
     let mut interrupted = false;
-
-    for restart in 0..max_passes {
+    for restart in 0..DEFAULT_MAX_RESTARTS {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             interrupted = true;
             break;
@@ -367,234 +664,31 @@ pub(crate) fn run_dep_graph_in_suite(
             interrupted = true;
             break;
         }
-        let mut cursor = TrailSyncCursor::new(ncols, &graph);
-        let mut buckets = DegreeBuckets::new(ncols);
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ncols.saturating_mul(3).div_ceil(8).max(1)).unwrap_or(1),
-        );
-        let use_buckets = restart >= 1;
-        let mut heap: BinaryHeap<Reverse<(u32, i64, usize)>> = BinaryHeap::new();
-        let mut touched = Vec::new();
-
-        {
-            let mut pass_frame =
-                clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-            let synced = cursor.sync_from_trail(
-                &graph,
-                &cur_trail,
-                &mut touched,
-                &mut buckets,
-                use_buckets,
-                &mut pass_frame,
-            );
-            interrupted |= !synced.is_complete();
-
-            for &c in &graph.binary_cols {
-                if pass_frame.is_expired() {
-                    break;
-                }
-                pass_frame.record(clock::CounterFamily::Scan, 1);
-                if cursor.is_fixed_binary.get(c).copied().unwrap_or(false) {
-                    continue;
-                }
-                let deg = cursor.live_degree.get(c).copied().unwrap_or(0);
-                if use_buckets {
-                    buckets.insert(c, deg);
-                } else {
-                    let obj = graph.obj_coeffs.get(c).copied().unwrap_or(0);
-                    let score_obj = if restart == 0 { obj } else { -obj };
-                    heap.push(Reverse((deg, score_obj, c)));
-                }
-            }
-            let _ = pass_frame.finish();
-        }
-
-        let mut failed = false;
-        while !clock.is_frame_expired() && !clock::CancelToken::any_cancelled(cancel) {
-            let next_col = {
-                let mut pick_frame =
-                    clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-                let picked = if use_buckets {
-                    buckets.pop_min(&mut pick_frame)
-                } else {
-                    let mut chosen = None;
-                    while let Some(Reverse((deg, _obj, col))) = heap.pop() {
-                        pick_frame.record(clock::CounterFamily::Polish, 1);
-                        if cursor.is_fixed_binary.get(col).copied().unwrap_or(true) {
-                            continue;
-                        }
-                        let actual_deg = cursor.live_degree.get(col).copied().unwrap_or(0);
-                        if actual_deg != deg {
-                            let obj = graph.obj_coeffs.get(col).copied().unwrap_or(0);
-                            heap.push(Reverse((actual_deg, obj, col)));
-                            continue;
-                        }
-                        chosen = Some(col);
-                        break;
-                    }
-                    clock::Budgeted::Complete(chosen)
-                };
-                let _ = pick_frame.finish();
-                picked
-            };
-
-            let clock::Budgeted::Complete(next_col) = next_col else {
-                interrupted = true;
-                break;
-            };
-            let Some(col_slot) = next_col else {
-                break;
-            };
-            let Some(col_spec) = km.columns().get(col_slot) else {
-                continue;
-            };
-            let Some(cbox) = cur_trail.box_of(col_spec.id) else {
-                continue;
-            };
-            let (Some(lo), Some(hi)) = (cbox.lower.finite(), cbox.upper.finite()) else {
-                continue;
-            };
-            if lo == hi {
-                continue;
-            }
-
-            let locks = st.locks.get(col_spec.id);
-            let obj_c = graph.obj_coeffs.get(col_slot).copied().unwrap_or(0);
-            let prefer_zero = match restart % 3 {
-                0 => (locks.up < locks.down && obj_c >= 0) || obj_c > 0,
-                1 => locks.up <= locks.down,
-                _ => obj_c >= 0,
-            };
-            let first_val = if prefer_zero { lo } else { hi };
-            let second_val = if first_val == lo { hi } else { lo };
-
-            let mut progressed = false;
-            for &try_val in &[first_val, second_val] {
-                let mut scope = trail_scope::PropagationScope::new(&mut cur_trail, &mut prop);
-                let side = if try_val >= hi {
-                    domain::Side::Lower
-                } else {
-                    domain::Side::Upper
-                };
-                let lit = trail::Literal {
-                    column: col_spec.id,
-                    side,
-                    value: try_val,
-                };
-                match scope.trail_mut().push_decision(lit) {
-                    Ok(trail::TightenOutcome::Tightened | trail::TightenOutcome::Unchanged) => {
-                        let (tr_ref, prop_ref) = scope.parts();
-                        match prop_ref.propagate(tr_ref, st, level_id, None, clock) {
-                            propagation::PropagateOutcome::Consistent { .. } => {
-                                scope.commit();
-                                progressed = true;
-                                break;
-                            }
-                            propagation::PropagateOutcome::Conflict { .. } => {
-                                scope.rollback_and_record(clock);
-                            }
-                            propagation::PropagateOutcome::BudgetExpired { .. } => {
-                                scope.rollback_and_record(clock);
-                                interrupted = true;
-                                failed = true;
-                                break;
-                            }
-                            propagation::PropagateOutcome::Invariant(err) => {
-                                scope.rollback();
-                                return Err(err.into());
-                            }
-                        }
-                    }
-                    Ok(trail::TightenOutcome::Conflict) => {
-                        scope.rollback();
-                    }
-                    Err(_) => {
-                        scope.rollback();
-                        return Err(invariant::Error::new(&"dep_graph::push_decision").into());
-                    }
-                }
-            }
-
-            if failed || !progressed {
-                failed = true;
-                break;
-            }
-
-            touched.clear();
-            let mut sync_frame =
-                clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-            let synced = cursor.sync_from_trail(
-                &graph,
-                &cur_trail,
-                &mut touched,
-                &mut buckets,
-                use_buckets,
-                &mut sync_frame,
-            );
-            interrupted |= !synced.is_complete();
-            for c in touched.drain(..) {
-                if !use_buckets && !cursor.is_fixed_binary.get(c).copied().unwrap_or(true) {
-                    let deg = cursor.live_degree.get(c).copied().unwrap_or(0);
-                    let obj = graph.obj_coeffs.get(c).copied().unwrap_or(0);
-                    heap.push(Reverse((deg, obj, c)));
-                }
-            }
-            let _ = sync_frame.finish();
-        }
-
-        if failed {
+        let ctx = PassCtx {
+            km,
+            st,
+            graph: &graph,
+            level_id: ready.level_id,
+            restart,
+            cancel,
+        };
+        let pass = run_fixing_pass(&ctx, &mut cur_trail, &mut prop, clock)?;
+        interrupted |= pass.interrupted;
+        if !pass.consistent {
             continue;
         }
 
         // The trail holds a propagated assignment even when the pass was cut short, so its point is
         // worth certifying either way.
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(1),
-        );
-        let mut cand_vals = vec![0_i64; ncols];
-        for (slot_idx, spec) in km.columns().iter().enumerate() {
-            let Some(cbox) = cur_trail.box_of(spec.id) else {
-                continue;
-            };
-            let obj_c = graph.obj_coeffs.get(slot_idx).copied().unwrap_or(0);
-            let seed = verify::initial_integer_seed_in_box(&cbox, obj_c, st.locks.get(spec.id));
-            if let Some(target) = cand_vals.get_mut(slot_idx) {
-                *target = seed;
-            }
-        }
-
-        match verify::completion_stage::skeleton::complete_or_defer_i64(
-            km, &cand_vals, lp_policy, target, cancel, clock,
-        )? {
-            verify::completion_stage::RuleOutcome::Candidate(cand) => {
-                let better = best
-                    .as_ref()
-                    .is_none_or(|prev| cand.objective < prev.objective);
-                if better {
-                    best = Some(cand);
-                }
-            }
-            verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
-                for skel in list {
-                    verify::completion_stage::skeleton::push_unique_skeleton(
-                        &mut skeletons,
-                        skel,
-                        clock,
-                    );
-                }
-            }
-            verify::completion_stage::RuleOutcome::None => {}
-        }
+        let cand_vals = point_in_boxes(&ctx, &cur_trail, clock);
+        let outcome =
+            skeleton::complete_or_defer_i64(km, &cand_vals, lp_policy, target, cancel, clock)?;
+        found.record(outcome, clock);
     }
 
     interrupted |= clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
 
-    Ok(
-        verify::completion_stage::RuleOutcome::from_found(best, skeletons)
-            .budgeted(interrupted, cancel),
-    )
+    Ok(found.into_outcome().budgeted(interrupted, cancel))
 }
 
 #[cfg(test)]

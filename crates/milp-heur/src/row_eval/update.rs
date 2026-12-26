@@ -1,11 +1,31 @@
 //! Incremental `O(deg)` column update and violation-delta evaluation for [`super::IncrementalRows`].
 
-use milp_core::{clock, problem};
+use milp_core::{clock, problem, util};
 use milp_model::kernel::model;
 
-use super::widened;
+use super::{stores, widened};
+
+/// Weight of one violated indicator or one unit of cardinality excess against a unit of linear
+/// violation.
+const LOGIC_WEIGHT: i128 = 16;
 
 impl super::IncrementalRows {
+    /// The column at slot `col` and its change of value, or `None` when no tracked row changes.
+    fn tracked_move<'a>(
+        &self,
+        km: &'a model::Model,
+        col: usize,
+        old_val: i64,
+        new_val: i64,
+    ) -> Option<(&'a model::ColumnSpec, i128)> {
+        let spec = km.columns().get(col)?;
+        let is_tracked = self.mode == super::RowFilterMode::AllColumns
+            || spec.integrality != problem::column::Integrality::Continuous;
+
+        (old_val != new_val && is_tracked)
+            .then(|| (spec, i128::from(new_val) - i128::from(old_val)))
+    }
+
     /// Updates column `col` from `old_val` to `new_val` (`vals[col]` already updated)
     /// in strictly `O(deg(col))` while charging `frame`.
     pub fn update_column(
@@ -17,192 +37,89 @@ impl super::IncrementalRows {
         vals: &[i64],
         frame: &mut clock::ClockFrame<'_>,
     ) {
-        if old_val == new_val {
-            return;
-        }
-        let Some(spec) = km.columns().get(col) else {
+        let Some((spec, delta)) = self.tracked_move(km, col, old_val, new_val) else {
             return;
         };
-        if self.mode != super::RowFilterMode::AllColumns
-            && spec.integrality == problem::column::Integrality::Continuous
-        {
-            return;
-        }
-        let delta = i128::from(new_val) - i128::from(old_val);
-        let col_id = spec.id;
-
-        let lin_entries = km.col_linear_entries(col_id);
-        let lit_inds = km.literal_indicator_slots(col_id);
-        let pay_inds = km.col_indicator_payload_entries(col_id);
-        let cards = km.col_cardinality_slots(col_id);
-        let touches = lin_entries
+        let linear = km.col_linear_entries(spec.id);
+        let literal = km.literal_indicator_slots(spec.id);
+        let payload = km.col_indicator_payload_entries(spec.id);
+        let cards = km.col_cardinality_slots(spec.id);
+        let touches = linear
             .len()
-            .saturating_add(lit_inds.len())
-            .saturating_add(pay_inds.len())
+            .saturating_add(literal.len())
+            .saturating_add(payload.len())
             .saturating_add(cards.len())
             .max(1);
+        frame.record(clock::CounterFamily::Polish, util::sat_u64(touches));
+
+        for entry in linear {
+            self.move_linear_row(km, entry, delta, vals, frame);
+        }
+        for &slot in literal {
+            if let Some(ind) = km.indicators().get(slot)
+                && let Some(mut row) = self.indicators.get(slot)
+            {
+                row.lit_active = ind.active_on.matches_i64(new_val);
+                self.indicators.set(slot, row);
+            }
+        }
+        for entry in payload {
+            let slot = entry.row_slot;
+            let Some(mut row) = self.indicators.get(slot) else {
+                continue;
+            };
+            row.act = if let Some(act) = row.act {
+                widened::moved_activity(act, entry.coeff, delta)
+            } else {
+                let (act, overflowed) = self.recompute(km, km.indicator_terms(slot), vals, frame);
+                (!overflowed).then_some(act)
+            };
+            self.indicators.set(slot, row);
+        }
+        for &slot in cards {
+            if let Some(card) = km.cardinalities().get(slot) {
+                let ones = self.cards.ones.get(slot).copied().unwrap_or(0);
+                self.cards.set(slot, card, ones.saturating_add(delta));
+            }
+        }
+    }
+
+    /// Moves the activity of one linear row, recomputing it when it had overflowed.
+    fn move_linear_row(
+        &mut self,
+        km: &model::Model,
+        entry: &model::ColRowEntry,
+        delta: i128,
+        vals: &[i64],
+        frame: &mut clock::ClockFrame<'_>,
+    ) {
+        let slot = entry.row_slot;
+        if !self.is_linear_active(slot) {
+            return;
+        }
+        let (act, overflowed) = if self.linear.overflowed.get(slot).copied().unwrap_or(false) {
+            self.recompute(km, km.linear_terms(slot), vals, frame)
+        } else {
+            let act = self.linear.acts.get(slot).copied().unwrap_or(0);
+            widened::moved_activity(act, entry.coeff, delta)
+                .map_or((act, true), |moved| (moved, false))
+        };
+        self.linear.set(slot, act, overflowed);
+    }
+
+    fn recompute(
+        &self,
+        km: &model::Model,
+        terms: &[model::CsrTerm],
+        vals: &[i64],
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> (i128, bool) {
         frame.record(
             clock::CounterFamily::Polish,
-            u64::try_from(touches).unwrap_or(1),
+            util::sat_u64(terms.len().max(1)),
         );
 
-        let filter_active = self.mode == super::RowFilterMode::PureIntegerRows;
-        let active_linear = self.linear.active.as_slice();
-        for entry in lin_entries {
-            let r = entry.row_slot;
-            if filter_active && !active_linear.get(r).copied().unwrap_or(false) {
-                continue;
-            }
-            let viol = if self.linear.overflowed.get(r).copied().unwrap_or(false) {
-                let row_terms = km.linear_terms(r);
-                frame.record(
-                    clock::CounterFamily::Polish,
-                    u64::try_from(row_terms.len().max(1)).unwrap_or(1),
-                );
-                let (exact, ovf) = if self.mode == super::RowFilterMode::WidenedContinuous {
-                    widened::eval_int_terms_checked(km, row_terms, vals)
-                } else {
-                    widened::eval_terms_checked(row_terms, vals)
-                };
-                if let Some(a) = self.linear.acts.get_mut(r) {
-                    *a = exact;
-                }
-                if let Some(o) = self.linear.overflowed.get_mut(r) {
-                    *o = ovf;
-                }
-                ovf || super::range_exact_violation_i128(
-                    self.linear.ranges.get(r).copied().unwrap_or((None, None)),
-                    exact,
-                ) > 0
-            } else if let Some(d_act) = i128::from(entry.coeff).checked_mul(delta)
-                && let Some(cur) = self.linear.acts.get(r).copied()
-                && let Some(next) = cur.checked_add(d_act)
-            {
-                if let Some(a) = self.linear.acts.get_mut(r) {
-                    *a = next;
-                }
-                super::range_exact_violation_i128(
-                    self.linear.ranges.get(r).copied().unwrap_or((None, None)),
-                    next,
-                ) > 0
-            } else {
-                if let Some(o) = self.linear.overflowed.get_mut(r) {
-                    *o = true;
-                }
-                true
-            };
-
-            self.linear.violated.set(r, viol);
-        }
-
-        for &ind_slot in lit_inds {
-            if !self.is_indicator_active(ind_slot) {
-                continue;
-            }
-            if let Some(ind) = km.indicators().get(ind_slot) {
-                let lit_active = ind.active_on.matches_i64(new_val);
-                if let Some(la) = self.indicators.lit_active.get_mut(ind_slot) {
-                    *la = lit_active;
-                }
-                let ovf = self
-                    .indicators
-                    .overflowed
-                    .get(ind_slot)
-                    .copied()
-                    .unwrap_or(false);
-                let act =
-                    (!ovf).then_some(self.indicators.acts.get(ind_slot).copied().unwrap_or(0));
-                let can_range = self
-                    .indicators
-                    .can_ranges
-                    .get(ind_slot)
-                    .copied()
-                    .unwrap_or((None, None));
-                let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
-                let viol = widened::indicator_violated_at(
-                    ind.mode, lit_active, act, can_range, must_range,
-                );
-                self.indicators.violated.set(ind_slot, viol);
-            }
-        }
-
-        for entry in pay_inds {
-            let ind_slot = entry.row_slot;
-            if !self.is_indicator_active(ind_slot) {
-                continue;
-            }
-            if self
-                .indicators
-                .overflowed
-                .get(ind_slot)
-                .copied()
-                .unwrap_or(false)
-            {
-                let ind_terms = km.indicator_terms(ind_slot);
-                frame.record(
-                    clock::CounterFamily::Polish,
-                    u64::try_from(ind_terms.len().max(1)).unwrap_or(1),
-                );
-                let (exact, ovf) = if self.mode == super::RowFilterMode::WidenedContinuous {
-                    widened::eval_int_terms_checked(km, ind_terms, vals)
-                } else {
-                    widened::eval_terms_checked(ind_terms, vals)
-                };
-                if let Some(a) = self.indicators.acts.get_mut(ind_slot) {
-                    *a = exact;
-                }
-                if let Some(o) = self.indicators.overflowed.get_mut(ind_slot) {
-                    *o = ovf;
-                }
-            } else if let Some(d_act) = i128::from(entry.coeff).checked_mul(delta)
-                && let Some(cur) = self.indicators.acts.get(ind_slot).copied()
-                && let Some(next) = cur.checked_add(d_act)
-            {
-                if let Some(a) = self.indicators.acts.get_mut(ind_slot) {
-                    *a = next;
-                }
-            } else if let Some(o) = self.indicators.overflowed.get_mut(ind_slot) {
-                *o = true;
-            }
-            if let Some(ind) = km.indicators().get(ind_slot) {
-                let lit_active = self
-                    .indicators
-                    .lit_active
-                    .get(ind_slot)
-                    .copied()
-                    .unwrap_or(false);
-                let ovf = self
-                    .indicators
-                    .overflowed
-                    .get(ind_slot)
-                    .copied()
-                    .unwrap_or(false);
-                let act =
-                    (!ovf).then_some(self.indicators.acts.get(ind_slot).copied().unwrap_or(0));
-                let can_range = self
-                    .indicators
-                    .can_ranges
-                    .get(ind_slot)
-                    .copied()
-                    .unwrap_or((None, None));
-                let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
-                let viol = widened::indicator_violated_at(
-                    ind.mode, lit_active, act, can_range, must_range,
-                );
-                self.indicators.violated.set(ind_slot, viol);
-            }
-        }
-
-        for &card_slot in cards {
-            if let Some(o) = self.cards.ones.get_mut(card_slot) {
-                *o = o.saturating_add(delta);
-            }
-            if let Some(card) = km.cardinalities().get(card_slot) {
-                let ones = self.cards.ones.get(card_slot).copied().unwrap_or(0);
-                let viol = Self::card_violated(card, ones);
-                self.cards.violated.set(card_slot, viol);
-            }
-        }
+        widened::eval_terms_checked(km, self.mode, terms, vals)
     }
 
     /// Evaluates net weighted violation delta (negative means strict improvement)
@@ -216,163 +133,72 @@ impl super::IncrementalRows {
         new_val: i64,
         lin_weights: &[u64],
     ) -> i128 {
-        if old_val == new_val {
-            return 0;
-        }
-        let Some(spec) = km.columns().get(col) else {
+        let Some((spec, delta)) = self.tracked_move(km, col, old_val, new_val) else {
             return 0;
         };
-        if self.mode != super::RowFilterMode::AllColumns
-            && spec.integrality == problem::column::Integrality::Continuous
-        {
-            return 0;
-        }
-        let delta = i128::from(new_val) - i128::from(old_val);
-        let col_id = spec.id;
-        let mut net: i128 = 0;
-
-        let filter_active = self.mode == super::RowFilterMode::PureIntegerRows;
-        let active_linear = self.linear.active.as_slice();
-        let overflowed = self.linear.overflowed.as_slice();
-        let acts = self.linear.acts.as_slice();
-        let ranges = self.linear.ranges.as_slice();
-
-        for entry in km.col_linear_entries(col_id) {
-            let r = entry.row_slot;
-            if filter_active && !active_linear.get(r).copied().unwrap_or(false) {
-                continue;
-            }
-            if overflowed.get(r).copied().unwrap_or(true) {
-                continue;
-            }
-            let cur = acts.get(r).copied().unwrap_or(0);
-            let range = ranges.get(r).copied().unwrap_or((None, None));
-            let old_v = super::range_exact_violation_i128(range, cur);
-            let new_v = if let Some(d_act) = i128::from(entry.coeff).checked_mul(delta)
-                && let Some(new_act) = cur.checked_add(d_act)
-            {
-                super::range_exact_violation_i128(range, new_act)
-            } else {
-                u128::MAX
+        let linear = km.col_linear_entries(spec.id).iter().map(|entry| {
+            let weight = lin_weights.get(entry.row_slot).copied().unwrap_or(1);
+            self.linear_change(entry, delta, weight)
+        });
+        let literal = km.literal_indicator_slots(spec.id).iter().map(|&slot| {
+            let Some((ind, row)) = km.indicators().get(slot).zip(self.indicators.get(slot)) else {
+                return 0;
             };
-            if new_v == old_v {
-                continue;
-            }
-            let signed_diff = if new_v >= old_v {
-                i128::try_from(new_v - old_v).unwrap_or(i128::MAX / 4)
-            } else {
-                -i128::try_from(old_v - new_v).unwrap_or(i128::MAX / 4)
+            let at = |val: i64| stores::IndicatorRow {
+                lit_active: ind.active_on.matches_i64(val),
+                ..row
             };
-            let w = lin_weights.get(r).copied().unwrap_or(1);
-            let weighted = if w == 1 {
-                signed_diff
-            } else {
-                i128::from(w).saturating_mul(signed_diff)
-            };
-            net = net.saturating_add(weighted);
-        }
-
-        for &ind_slot in km.literal_indicator_slots(col_id) {
-            if !self.is_indicator_active(ind_slot) {
-                continue;
-            }
-            if let Some(ind) = km.indicators().get(ind_slot) {
-                let ovf = self
-                    .indicators
-                    .overflowed
-                    .get(ind_slot)
-                    .copied()
-                    .unwrap_or(false);
-                let act =
-                    (!ovf).then_some(self.indicators.acts.get(ind_slot).copied().unwrap_or(0));
-                let can_range = self
-                    .indicators
-                    .can_ranges
-                    .get(ind_slot)
-                    .copied()
-                    .unwrap_or((None, None));
-                let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
-                let old_lit_active = ind.active_on.matches_i64(old_val);
-                let new_lit_active = ind.active_on.matches_i64(new_val);
-                let old_bad = i128::from(widened::indicator_violated_at(
-                    ind.mode,
-                    old_lit_active,
-                    act,
-                    can_range,
-                    must_range,
-                ));
-                let new_bad = i128::from(widened::indicator_violated_at(
-                    ind.mode,
-                    new_lit_active,
-                    act,
-                    can_range,
-                    must_range,
-                ));
-                net = net.saturating_add((new_bad - old_bad).saturating_mul(16));
-            }
-        }
-
-        for entry in km.col_indicator_payload_entries(col_id) {
-            let ind_slot = entry.row_slot;
-            if !self.is_indicator_active(ind_slot) {
-                continue;
-            }
-            if let Some(ind) = km.indicators().get(ind_slot) {
-                let lit_active = self
-                    .indicators
-                    .lit_active
-                    .get(ind_slot)
-                    .copied()
-                    .unwrap_or(false);
-                let old_act = self.indicators.acts.get(ind_slot).copied().unwrap_or(0);
-                let old_ovf = self
-                    .indicators
-                    .overflowed
-                    .get(ind_slot)
-                    .copied()
-                    .unwrap_or(false);
-                let old_opt = (!old_ovf).then_some(old_act);
-                let new_opt = if old_ovf {
-                    None
-                } else {
-                    i128::from(entry.coeff)
-                        .checked_mul(delta)
-                        .and_then(|d_act| old_act.checked_add(d_act))
+            indicator_change(&at(old_val), &at(new_val))
+        });
+        let payload = km.col_indicator_payload_entries(spec.id).iter().map(|e| {
+            self.indicators.get(e.row_slot).map_or(0, |row| {
+                let moved = stores::IndicatorRow {
+                    act: row
+                        .act
+                        .and_then(|act| widened::moved_activity(act, e.coeff, delta)),
+                    ..row
                 };
-                let can_range = self
-                    .indicators
-                    .can_ranges
-                    .get(ind_slot)
-                    .copied()
-                    .unwrap_or((None, None));
-                let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
-                let old_bad = i128::from(widened::indicator_violated_at(
-                    ind.mode, lit_active, old_opt, can_range, must_range,
-                ));
-                let new_bad = i128::from(widened::indicator_violated_at(
-                    ind.mode, lit_active, new_opt, can_range, must_range,
-                ));
-                net = net.saturating_add((new_bad - old_bad).saturating_mul(16));
-            }
-        }
+                indicator_change(&row, &moved)
+            })
+        });
+        let cards = km.col_cardinality_slots(spec.id).iter().map(|&slot| {
+            km.cardinalities().get(slot).map_or(0, |card| {
+                let ones = self.cards.ones.get(slot).copied().unwrap_or(0);
+                let before = widened::cardinality_excess(card, ones);
+                let after = widened::cardinality_excess(card, ones.saturating_add(delta));
+                (after - before).saturating_mul(LOGIC_WEIGHT)
+            })
+        });
 
-        for &card_slot in km.col_cardinality_slots(col_id) {
-            if let Some(card) = km.cardinalities().get(card_slot) {
-                let old_ones = self.cards.ones.get(card_slot).copied().unwrap_or(0);
-                let new_ones = old_ones.saturating_add(delta);
-                let rhs = i128::from(card.rhs);
-                let card_viol = |ones: i128| -> i128 {
-                    match card.sense {
-                        problem::constraint::CardinalitySense::AtMost => (ones - rhs).max(0),
-                        problem::constraint::CardinalitySense::AtLeast => (rhs - ones).max(0),
-                        problem::constraint::CardinalitySense::Equal => (ones - rhs).abs(),
-                    }
-                };
-                net = net
-                    .saturating_add((card_viol(new_ones) - card_viol(old_ones)).saturating_mul(16));
-            }
-        }
-
-        net
+        linear
+            .chain(literal)
+            .chain(payload)
+            .chain(cards)
+            .fold(0, i128::saturating_add)
     }
+
+    /// Weighted change in the violation of one linear row; a row that has overflowed counts none.
+    fn linear_change(&self, entry: &model::ColRowEntry, delta: i128, weight: u64) -> i128 {
+        let Some(act) = self.linear_activity(entry.row_slot) else {
+            return 0;
+        };
+        let range = self.linear_range(entry.row_slot);
+        let before = super::range_exact_violation_i128(range, act);
+        let after = widened::moved_activity(act, entry.coeff, delta).map_or(u128::MAX, |moved| {
+            super::range_exact_violation_i128(range, moved)
+        });
+        let size = i128::try_from(after.abs_diff(before)).unwrap_or(i128::MAX / 4);
+        let change = if after >= before { size } else { -size };
+        if weight == 1 {
+            return change;
+        }
+
+        i128::from(weight).saturating_mul(change)
+    }
+}
+
+/// Weighted change in the violation of one indicator.
+fn indicator_change(before: &stores::IndicatorRow, after: &stores::IndicatorRow) -> i128 {
+    (i128::from(after.is_violated()) - i128::from(before.is_violated()))
+        .saturating_mul(LOGIC_WEIGHT)
 }

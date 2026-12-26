@@ -15,12 +15,15 @@ mod tracker;
 
 use std::sync::Arc;
 
-use milp_core::{clock, problem};
-use milp_model::kernel::{model, structure, trail};
+use milp_core::{clock, util};
+use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;
 
 use crate as heur;
-use crate::{interval_sweep, row_eval, verify};
+use crate::verify::completion_stage::{
+    CompletionTarget, Findings, RuleOutcome, prepare_completion_context, setup, skeleton,
+};
+use crate::{interval_sweep, verify};
 
 pub(crate) struct RapidCliqueSuiteOpts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
@@ -32,6 +35,80 @@ pub(crate) struct RapidCliqueSuiteOpts<'a> {
 
 const DEFAULT_MAX_RESTARTS: usize = 2;
 
+/// Builds the clause tracker in its own frame; `None` when the frame expires first.
+fn build_tracker(
+    km: &model::Model,
+    st: &structure::Structure,
+    clock: &mut clock::DetClock,
+) -> Option<tracker::ClauseTracker> {
+    let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+    let built = tracker::ClauseTracker::build(km, st, &mut frame);
+    let _ = frame.finish();
+
+    built
+}
+
+/// Search work one restart may spend.
+fn restart_cap_sub_ticks(km: &model::Model) -> u64 {
+    let total = util::sat_u64(km.total_nnz().max(1))
+        .saturating_mul(4_096)
+        .max(4_194_304);
+
+    (total / util::sat_u64(DEFAULT_MAX_RESTARTS)).max(2_097_152)
+}
+
+/// Where one restart left the search.
+struct RestartEnd {
+    /// Every clause is satisfied.
+    solved: bool,
+    /// Leaf the search certified itself.
+    leaf: Option<heur::PrimalCandidate>,
+    /// Boxes to round when there is no such leaf: the solved ones, else the deepest partial
+    /// assignment.
+    boxes: Option<Vec<trail::ColBox>>,
+}
+
+/// Searches from `cur_trail` for at most `cap_sub_ticks`.
+fn run_restart(
+    ctx: &dfs::DfsContext<'_>,
+    tracker: &mut tracker::ClauseTracker,
+    mut cur_trail: trail::Trail,
+    prop: &mut propagation::Propagation,
+    cap_sub_ticks: u64,
+    clock: &mut clock::DetClock,
+) -> Result<RestartEnd, heur::HeurError> {
+    let mut best_partial: Option<dfs::PartialSnapshot> = None;
+    let mut leaf: Option<heur::PrimalCandidate> = None;
+    let mut state = dfs::DfsState {
+        tracker,
+        cur_trail: &mut cur_trail,
+        prop,
+        backtracks_left: usize::MAX,
+        best_partial: &mut best_partial,
+        leaf_cand: &mut leaf,
+    };
+    let mut frame = clock.push_frame_sub_ticks(cap_sub_ticks);
+    let searched = dfs::dfs_clauses(ctx, &mut state, frame.clock_mut());
+    let _ = frame.finish();
+    let solved = matches!(searched?, clock::Budgeted::Complete(true));
+
+    let boxes = if leaf.is_some() {
+        None
+    } else if solved {
+        let boxes = cur_trail.boxes().to_vec();
+        clock.record_scan(boxes.len());
+        Some(boxes)
+    } else {
+        best_partial.map(|snap| snap.boxes)
+    };
+
+    Ok(RestartEnd {
+        solved,
+        leaf,
+        boxes,
+    })
+}
+
 pub(crate) fn run_rapid_clique_in_suite(
     km: &model::Model,
     st_opt: Option<&structure::Structure>,
@@ -39,179 +116,88 @@ pub(crate) fn run_rapid_clique_in_suite(
     opts: RapidCliqueSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
-    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
-
-    let rule = Some(heur::RuleFamily::RapidClique);
-    let target = verify::completion_stage::CompletionTarget::new(
+) -> Result<RuleOutcome, heur::HeurError> {
+    let target = CompletionTarget::new(
         heur::CandidateSource::Rounding,
-        rule,
+        Some(heur::RuleFamily::RapidClique),
         opts.defer_completion,
         opts.active_slot,
     );
-    let owned_st;
-    let st = match st_opt {
-        Some(existing) => existing,
-        None => {
-            owned_st = structure::Structure::extract_from_model(km, clock);
-            if clock.is_frame_expired() {
-                return Ok(verify::completion_stage::RuleOutcome::None);
-            }
-            &owned_st
-        }
+    let Some(Some(ready)) =
+        prepare_completion_context(km, st_opt, target, cancel, clock).into_partial()
+    else {
+        return Ok(RuleOutcome::None);
     };
-
-    let ncols = km.num_cols();
-    if ncols == 0 {
-        return Ok(verify::completion_stage::RuleOutcome::None);
-    }
-
-    let mut tracker = {
-        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        let Some(t) = tracker::ClauseTracker::build(km, st, &mut frame) else {
-            let _ = frame.finish();
-            return Ok(verify::completion_stage::RuleOutcome::None);
-        };
-        let _ = frame.finish();
-        t
+    let st = &*ready.st;
+    let Some(mut tracker) = build_tracker(km, st, clock) else {
+        return Ok(RuleOutcome::None);
     };
-
     if tracker.graph.clauses.is_empty() {
-        return Ok(verify::completion_stage::RuleOutcome::None);
+        return Ok(RuleOutcome::None);
     }
 
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
-    let level_id = km
-        .levels()
-        .get(opts.active_slot)
-        .map_or(problem::objective::LevelId::new(0), |l| l.id);
-
-    let verify::completion_stage::setup::BaseState::Ready(base) =
-        verify::completion_stage::setup::base_propagation(
-            verify::completion_stage::setup::BaseRequest {
-                km,
-                st,
-                shared_model: opts.shared_model,
-                root_prop: opts.root_prop,
-                local_boxes: opts.local_boxes,
-                active_slot: opts.active_slot,
-                built_trail: None,
-                first_run: verify::completion_stage::setup::FirstRun::ToFrameEnd,
-            },
-            clock,
-        )?
+    let setup::BaseState::Ready(base) = setup::base_propagation(
+        setup::BaseRequest {
+            km,
+            st,
+            shared_model: opts.shared_model,
+            root_prop: opts.root_prop,
+            local_boxes: opts.local_boxes,
+            active_slot: opts.active_slot,
+            built_trail: None,
+            first_run: setup::FirstRun::ToFrameEnd,
+        },
+        clock,
+    )?
     else {
-        return Ok(verify::completion_stage::RuleOutcome::None);
+        return Ok(RuleOutcome::None);
     };
     let (mut prop, base_trail) = (base.prop, base.trail);
     let base_prop_mark = prop.mark();
-    let mut best: Option<heur::PrimalCandidate> = None;
-    let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-    let passes = DEFAULT_MAX_RESTARTS;
+    let mut found = Findings::default();
 
-    for restart in 0..passes {
+    for restart in 0..DEFAULT_MAX_RESTARTS {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
-        let mut cur_trail = base_trail.clone();
+        let cur_trail = base_trail.clone();
         prop.rollback_to(base_prop_mark);
         prop.record_pending_work(clock);
         tracker.reset_states_from_trail(&cur_trail, clock);
-
-        let mut best_partial: Option<dfs::PartialSnapshot> = None;
-        let mut leaf_cand: Option<heur::PrimalCandidate> = None;
-        let dfs_cap_sub = u64::try_from(km.total_nnz().max(1))
-            .unwrap_or(1)
-            .saturating_mul(4_096)
-            .max(4_194_304);
-        let per_pass_cap_sub = if passes > 1 {
-            (dfs_cap_sub / u64::try_from(passes).unwrap_or(1)).max(2_097_152)
-        } else {
-            dfs_cap_sub
-        };
-        let backtracks_left = usize::MAX;
-        let mut state = dfs::DfsState {
-            tracker: &mut tracker,
-            cur_trail: &mut cur_trail,
-            prop: &mut prop,
-            backtracks_left,
-            best_partial: &mut best_partial,
-            leaf_cand: &mut leaf_cand,
-        };
-        let dfs_ctx = dfs::DfsContext {
+        let ctx = dfs::DfsContext {
             km,
             st,
-            level_id,
+            level_id: ready.level_id,
             active_slot: opts.active_slot,
             obj_coeffs: &obj_coeffs,
-            rule,
+            rule: target.rule,
             restart,
             cancel,
         };
-        let solved = {
-            let mut dfs_frame = clock.push_frame_sub_ticks(per_pass_cap_sub);
-            let ok = dfs::dfs_clauses(&dfs_ctx, &mut state, dfs_frame.clock_mut());
-            let _ = dfs_frame.finish();
-            // A search cut short leaves its deepest partial assignment to complete instead.
-            matches!(ok?, clock::Budgeted::Complete(true))
-        };
-
-        let cand_outcome = if let Some(cand) = leaf_cand {
-            verify::completion_stage::RuleOutcome::Candidate(cand)
-        } else {
-            let eval_boxes = if solved {
-                let boxes = cur_trail.boxes().to_vec();
-                clock.record_scan(boxes.len());
-                boxes
-            } else if let Some(snap) = best_partial {
-                snap.boxes
-            } else {
-                continue;
-            };
-
-            let (vals, _) = seed_and_sweep_boxes(km, st, &eval_boxes, &obj_coeffs, cancel, clock);
-            verify::completion_stage::skeleton::complete_or_defer_i64(
-                km, &vals, lp_policy, target, cancel, clock,
-            )?
-        };
-
-        match cand_outcome {
-            verify::completion_stage::RuleOutcome::Candidate(cand) => {
-                let better = best
-                    .as_ref()
-                    .is_none_or(|prev| cand.objective < prev.objective);
-                if better {
-                    best = Some(cand);
-                }
+        let end = run_restart(
+            &ctx,
+            &mut tracker,
+            cur_trail,
+            &mut prop,
+            restart_cap_sub_ticks(km),
+            clock,
+        )?;
+        let outcome = match (end.leaf, end.boxes) {
+            (Some(cand), _) => RuleOutcome::Candidate(cand),
+            (None, Some(boxes)) => {
+                let (vals, _) = seed_and_sweep_boxes(km, st, &boxes, &obj_coeffs, cancel, clock);
+                skeleton::complete_or_defer_i64(km, &vals, lp_policy, target, cancel, clock)?
             }
-            verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
-                for skel in list {
-                    verify::completion_stage::skeleton::push_unique_skeleton(
-                        &mut skeletons,
-                        skel,
-                        clock,
-                    );
-                }
-            }
-            verify::completion_stage::RuleOutcome::None => {}
-        }
-        if solved && obj_coeffs.iter().all(|&c| c == 0) && (best.is_some() || !skeletons.is_empty())
-        {
+            (None, None) => continue,
+        };
+        found.record(outcome, clock);
+        if end.solved && obj_coeffs.iter().all(|&c| c == 0) && !found.is_empty() {
             break;
         }
     }
 
-    if let Some(cand) = best {
-        Ok(verify::completion_stage::RuleOutcome::Candidate(cand))
-    } else if !skeletons.is_empty() {
-        Ok(verify::completion_stage::RuleOutcome::PendingSkeletons(
-            skeletons,
-        ))
-    } else {
-        Ok(verify::completion_stage::RuleOutcome::None)
-    }
+    Ok(found.into_outcome())
 }
 
 pub(super) fn seed_and_sweep_boxes(
@@ -241,16 +227,9 @@ pub(super) fn seed_and_sweep_boxes(
     let mut all_linear_sat = false;
     if !clock.is_frame_expired() && !clock::CancelToken::any_cancelled(cancel) {
         let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        if let Some(mut inc) =
-            row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
-        {
-            if !inc.is_all_satisfied() {
-                let _ = interval_sweep::sweep_in_place(
-                    km, boxes, &mut vals, &mut inc, obj_coeffs, 2, &mut frame,
-                );
-            }
-            all_linear_sat = inc.is_all_satisfied();
-        }
+        all_linear_sat =
+            interval_sweep::sweep_widened(km, boxes, &mut vals, obj_coeffs, 2, &mut frame)
+                .is_some_and(|inc| inc.is_all_satisfied());
         let _ = frame.finish();
     }
 

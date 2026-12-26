@@ -395,6 +395,17 @@ pub enum HeurOutcome {
     Multiple(Vec<PrimalCandidate>),
 }
 
+impl HeurOutcome {
+    /// Takes the candidate, the last one of several.
+    pub(crate) fn take_candidate(&mut self) -> Option<PrimalCandidate> {
+        match std::mem::replace(self, Self::NoCandidate) {
+            Self::Candidate(cand) => Some(cand),
+            Self::Multiple(mut list) => list.pop(),
+            Self::NoCandidate => None,
+        }
+    }
+}
+
 /// Immutable context bundle passed to [`PrimalHeuristic::run`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug)]

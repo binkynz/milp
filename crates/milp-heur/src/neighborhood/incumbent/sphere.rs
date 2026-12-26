@@ -52,7 +52,7 @@ pub(crate) fn run_dins_with_context(
             continue;
         }
         total_ints = total_ints.saturating_add(1);
-        let Some(v_best) = best_r.as_i128().and_then(|v| i64::try_from(v).ok()) else {
+        let Some(v_best) = verify::rational_to_i64(best_r) else {
             continue;
         };
         let rx = relaxation.value(spec.id).unwrap_or(v_best as f64);

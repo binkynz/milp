@@ -9,7 +9,7 @@ mod stores;
 mod update;
 mod widened;
 
-use milp_core::{clock, problem};
+use milp_core::clock;
 use milp_model::kernel::model;
 
 pub use self::widened::count_widened_row_violations;
@@ -82,194 +82,19 @@ impl IncrementalRows {
         mode: RowFilterMode,
         frame: &mut clock::ClockFrame<'_>,
     ) -> Option<Self> {
-        let cols = km.columns();
-        let num_lin = km.num_linear();
-        let num_ind = km.num_indicators();
-        let num_card = km.num_cardinalities();
-
-        let mut active_linear = if mode == RowFilterMode::PureIntegerRows {
-            vec![false; num_lin]
-        } else {
-            Vec::new()
-        };
-        let mut acts = vec![0_i128; num_lin];
-        let mut overflowed = vec![false; num_lin];
-        let mut ranges = Vec::with_capacity(num_lin);
-        let mut violated_linear = stores::IndexedSet::with_universe(num_lin);
-        let mut has_active_constraints = mode != RowFilterMode::PureIntegerRows || num_card > 0;
-        // Dense per-row tables: activities, overflow flags, violated positions, and the
-        // active filter when rows are restricted.
-        frame.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(
-                num_lin
-                    .saturating_mul(3)
-                    .saturating_add(active_linear.len())
-                    .max(1),
-            )
-            .unwrap_or(u64::MAX),
-        );
-
-        for (slot, row) in km.linear_rows().iter().enumerate() {
-            if frame.is_expired() {
-                return None;
-            }
-            let terms = km.linear_terms(slot);
-            frame.record(
-                clock::CounterFamily::Scan,
-                widened::row_eval_ops(terms.len()),
-            );
-            if mode == RowFilterMode::PureIntegerRows && !widened::terms_all_integer(cols, terms) {
-                ranges.push((None, None));
-                continue;
-            }
-            has_active_constraints = true;
-            if let Some(flag) = active_linear.get_mut(slot) {
-                *flag = true;
-            }
-            let (eff_range, sum, ovf) = if mode == RowFilterMode::WidenedContinuous {
-                let (widened, sum, ovf) = widened::eval_widened_terms(km, row.range, terms, vals);
-                (widened.can_range, sum, ovf)
-            } else {
-                let (lo, hi) = row.range.bounds();
-                let (sum, ovf) = widened::eval_terms_checked(terms, vals);
-                ((lo.map(i128::from), hi.map(i128::from)), sum, ovf)
-            };
-            ranges.push(eff_range);
-            if let Some(slot_ref) = acts.get_mut(slot) {
-                *slot_ref = sum;
-            }
-            if let Some(ovf_ref) = overflowed.get_mut(slot) {
-                *ovf_ref = ovf;
-            }
-            let viol = if ovf {
-                1
-            } else {
-                range_exact_violation_i128(eff_range, sum)
-            };
-            if viol > 0 {
-                violated_linear.insert(slot);
-            }
-        }
-
-        let mut active_ind = if mode == RowFilterMode::PureIntegerRows {
-            vec![false; num_ind]
-        } else {
-            Vec::new()
-        };
-        let mut ind_acts = vec![0_i128; num_ind];
-        let mut ind_overflowed = vec![false; num_ind];
-        let mut ind_can_ranges = Vec::with_capacity(num_ind);
-        let mut ind_must_ranges = Vec::with_capacity(num_ind);
-        let mut ind_lit_active = vec![false; num_ind];
-        let mut violated_indicators = stores::IndexedSet::with_universe(num_ind);
-        for (slot, ind) in km.indicators().iter().enumerate() {
-            if frame.is_expired() {
-                return None;
-            }
-            let terms = km.indicator_terms(slot);
-            frame.record(
-                clock::CounterFamily::Scan,
-                widened::row_eval_ops(terms.len().saturating_add(1)),
-            );
-            if mode == RowFilterMode::PureIntegerRows {
-                let lit_int = cols
-                    .get(ind.literal.slot())
-                    .is_some_and(|c| c.integrality == problem::column::Integrality::Integer);
-                if !lit_int || !widened::terms_all_integer(cols, terms) {
-                    ind_can_ranges.push((None, None));
-                    ind_must_ranges.push(None);
-                    continue;
-                }
-                has_active_constraints = true;
-                if let Some(flag) = active_ind.get_mut(slot) {
-                    *flag = true;
-                }
-            }
-            let (widened, sum, ovf) = if mode == RowFilterMode::WidenedContinuous {
-                widened::eval_widened_terms(km, ind.range, terms, vals)
-            } else {
-                let (lo, hi) = ind.range.bounds();
-                let exact = (lo.map(i128::from), hi.map(i128::from));
-                let (sum, ovf) = widened::eval_terms_checked(terms, vals);
-                (
-                    widened::WidenedRangeInfo {
-                        can_range: exact,
-                        must_range: Some(exact),
-                    },
-                    sum,
-                    ovf,
-                )
-            };
-            ind_can_ranges.push(widened.can_range);
-            ind_must_ranges.push(widened.must_range);
-            if let Some(a) = ind_acts.get_mut(slot) {
-                *a = sum;
-            }
-            if let Some(o) = ind_overflowed.get_mut(slot) {
-                *o = ovf;
-            }
-            let lit_v = vals.get(ind.literal.slot()).copied().unwrap_or(0);
-            let lit_active = ind.active_on.matches_i64(lit_v);
-            if let Some(la) = ind_lit_active.get_mut(slot) {
-                *la = lit_active;
-            }
-            if widened::indicator_violated_at(
-                ind.mode,
-                lit_active,
-                (!ovf).then_some(sum),
-                widened.can_range,
-                widened.must_range,
-            ) {
-                violated_indicators.insert(slot);
-            }
-        }
-
-        let mut card_ones = vec![0_i128; num_card];
-        let mut violated_cards = stores::IndexedSet::with_universe(num_card);
-        for (slot, card) in km.cardinalities().iter().enumerate() {
-            if frame.is_expired() {
-                return None;
-            }
-            let cols = km.cardinality_columns(slot);
-            frame.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(cols.len().div_ceil(8).max(1)).unwrap_or(1),
-            );
-            let mut ones = 0_i128;
-            for c in cols {
-                ones = ones.saturating_add(i128::from(vals.get(c.slot()).copied().unwrap_or(0)));
-            }
-            if let Some(o) = card_ones.get_mut(slot) {
-                *o = ones;
-            }
-            if Self::card_violated(card, ones) {
-                violated_cards.insert(slot);
-            }
-        }
+        let linear = stores::LinearEvalStore::build(km, vals, mode, frame)?;
+        let indicators = stores::IndicatorEvalStore::build(km, vals, mode, frame)?;
+        let cards = stores::CardEvalStore::build(km, vals, frame)?;
+        let has_active_constraints = mode != RowFilterMode::PureIntegerRows
+            || km.num_cardinalities() > 0
+            || linear.active.contains(&true)
+            || indicators.rows.iter().any(Option::is_some);
 
         Some(Self {
             mode,
-            linear: stores::LinearEvalStore {
-                active: active_linear,
-                acts,
-                overflowed,
-                ranges,
-                violated: violated_linear,
-            },
-            indicators: stores::IndicatorEvalStore {
-                active: active_ind,
-                acts: ind_acts,
-                overflowed: ind_overflowed,
-                can_ranges: ind_can_ranges,
-                must_ranges: ind_must_ranges,
-                lit_active: ind_lit_active,
-                violated: violated_indicators,
-            },
-            cards: stores::CardEvalStore {
-                ones: card_ones,
-                violated: violated_cards,
-            },
+            linear,
+            indicators,
+            cards,
             has_active_constraints,
         })
     }
@@ -294,20 +119,6 @@ impl IncrementalRows {
         }
 
         self.linear.active.get(row_slot).copied().unwrap_or(false)
-    }
-
-    /// Returns `true` when indicator `ind_slot` is tracked under the active filter mode.
-    #[must_use]
-    pub fn is_indicator_active(&self, ind_slot: usize) -> bool {
-        if self.mode != RowFilterMode::PureIntegerRows {
-            return ind_slot < self.indicators.acts.len();
-        }
-
-        self.indicators
-            .active
-            .get(ind_slot)
-            .copied()
-            .unwrap_or(false)
     }
 
     /// Returns total violated constraints across linear, indicator, and cardinality rows.
@@ -395,15 +206,6 @@ impl IncrementalRows {
         let c = i128::from(obj_coeffs.get(col).copied().unwrap_or(0));
 
         c.saturating_mul(i128::from(new_val) - i128::from(old_val))
-    }
-
-    pub(super) fn card_violated(card: &model::CardinalitySpec, ones: i128) -> bool {
-        let rhs = i128::from(card.rhs);
-        !match card.sense {
-            problem::constraint::CardinalitySense::AtMost => ones <= rhs,
-            problem::constraint::CardinalitySense::AtLeast => ones >= rhs,
-            problem::constraint::CardinalitySense::Equal => ones == rhs,
-        }
     }
 }
 

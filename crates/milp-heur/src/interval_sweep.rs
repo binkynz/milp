@@ -8,10 +8,13 @@
 use std::sync::Arc;
 
 use milp_core::{clock, problem, space, util};
-use milp_model::kernel::{model, propagation, structure, trail};
+use milp_model::kernel::{model, structure, trail};
 use milp_model::policy;
 
 use crate as heur;
+use crate::verify::completion_stage::{
+    CompletionTarget, RuleOutcome, prepare_completion_context, setup, skeleton,
+};
 use crate::{row_eval, verify};
 
 const DEFAULT_MAX_PASSES: usize = 4;
@@ -107,6 +110,24 @@ fn feasible_linear_interval_for_spec(
     Some((i64::try_from(lo_128).ok()?, i64::try_from(hi_128).ok()?))
 }
 
+/// Builds the rows at `vals`, widened by the boxes of the continuous columns, and sweeps the point
+/// inside `boxes` when some row fails. `None` when `frame` expires before the rows are built.
+pub(crate) fn sweep_widened(
+    km: &model::Model,
+    boxes: &[trail::ColBox],
+    vals: &mut [i64],
+    obj_coeffs: &[i64],
+    max_passes: usize,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Option<row_eval::IncrementalRows> {
+    let mut inc = row_eval::IncrementalRows::from_model_widened_continuous(km, vals, frame)?;
+    if !inc.is_all_satisfied() {
+        let _ = sweep_in_place(km, boxes, vals, &mut inc, obj_coeffs, max_passes, frame);
+    }
+
+    Some(inc)
+}
+
 /// Repairs and polishes `vals` in place within `boxes` across up to
 /// `max_passes` coordinate sweeps metered onto `frame`, returning `true` if
 /// all integer-trackable constraints are satisfied at termination.
@@ -121,102 +142,31 @@ pub fn sweep_in_place(
 ) -> bool {
     frame.record(
         clock::CounterFamily::Scan,
-        u64::try_from(km.num_linear().div_ceil(8).max(1)).unwrap_or(1),
+        util::sat_u64(km.num_linear().div_ceil(8).max(1)),
     );
-    let has_cards = km.num_cardinalities() > 0;
-    let has_inds = km.num_indicators() > 0;
 
     for _pass in 0..max_passes.max(1) {
-        if frame.is_expired() {
-            return inc.is_all_satisfied();
-        }
         let mut improved = false;
-
-        for (col, spec) in km.columns().iter().enumerate() {
+        for (spec, cbox) in km.columns().iter().zip(boxes) {
             if frame.is_expired() {
                 return inc.is_all_satisfied();
             }
             if spec.integrality != problem::column::Integrality::Integer {
                 continue;
             }
-            let Some(cbox) = boxes.get(col) else {
-                continue;
-            };
+            let col = spec.id.slot();
             let cur_v = vals.get(col).copied().unwrap_or(0);
-            let obj_c = obj_coeffs.get(col).copied().unwrap_or(0);
-
-            if has_cards || has_inds {
-                let extra_touches = (if has_cards {
-                    km.col_cardinality_slots(spec.id).len()
-                } else {
-                    0
-                })
-                .saturating_add(if has_inds {
-                    km.col_indicator_payload_entries(spec.id)
-                        .len()
-                        .saturating_add(km.literal_indicator_slots(spec.id).len())
-                } else {
-                    0
-                });
-                if extra_touches > 0 {
-                    frame.record(
-                        clock::CounterFamily::Polish,
-                        u64::try_from(extra_touches).unwrap_or(1),
-                    );
-                }
+            let logic_touches = km
+                .col_cardinality_slots(spec.id)
+                .len()
+                .saturating_add(km.col_indicator_payload_entries(spec.id).len())
+                .saturating_add(km.literal_indicator_slots(spec.id).len());
+            if logic_touches > 0 {
+                frame.record(clock::CounterFamily::Polish, util::sat_u64(logic_touches));
             }
-            let (blo, bhi) = verify::box_bounds_i64(cbox);
-            if let Some((ilo, ihi)) =
-                feasible_linear_interval_for_spec(km, spec, cur_v, blo, bhi, inc, frame)
-            {
-                let target = if obj_c > 0 {
-                    ilo
-                } else if obj_c < 0 {
-                    ihi
-                } else if ilo <= cur_v && cur_v <= ihi {
-                    cur_v
-                } else if cur_v < ilo {
-                    ilo
-                } else {
-                    ihi
-                };
-                if target != cur_v {
-                    let net_v = inc.delta_weighted_violation(km, col, cur_v, target, &[]);
-                    if net_v <= 0 {
-                        if let Some(slot) = vals.get_mut(col) {
-                            *slot = target;
-                        }
-                        inc.update_column(km, col, cur_v, target, vals, frame);
-                        improved = true;
-                        continue;
-                    }
-                }
-            }
-
-            let step_cands = [blo, bhi, cur_v.saturating_sub(1), cur_v.saturating_add(1)];
-            let mut seen = [0_i64; 4];
-            let mut seen_len = 0_usize;
-            let mut best_cand: Option<(i128, i128, i64)> = None;
-            for cand in step_cands {
-                let clamped = verify::clamp_i64_to_box(cbox.lower, cbox.upper, cand);
-                if clamped == cur_v || seen.get(..seen_len).is_some_and(|s| s.contains(&clamped)) {
-                    continue;
-                }
-                if let Some(slot) = seen.get_mut(seen_len) {
-                    *slot = clamped;
-                    seen_len = seen_len.saturating_add(1);
-                }
-                let dv = inc.delta_weighted_violation(km, col, cur_v, clamped, &[]);
-                let do_cost =
-                    row_eval::IncrementalRows::delta_objective(obj_coeffs, col, cur_v, clamped);
-                if dv < 0 || (dv == 0 && inc.total_violated() == 0 && do_cost < 0) {
-                    let score = (-dv, -do_cost);
-                    if best_cand.is_none_or(|(bv, bo, _)| score > (bv, bo)) {
-                        best_cand = Some((score.0, score.1, clamped));
-                    }
-                }
-            }
-            if let Some((_, _, next_v)) = best_cand {
+            let next = interval_move(km, spec, cbox, cur_v, inc, obj_coeffs, frame)
+                .or_else(|| best_step(km, col, cbox, cur_v, inc, obj_coeffs));
+            if let Some(next_v) = next {
                 if let Some(slot) = vals.get_mut(col) {
                     *slot = next_v;
                 }
@@ -224,13 +174,78 @@ pub fn sweep_in_place(
                 improved = true;
             }
         }
-
         if !improved {
             break;
         }
     }
 
     inc.is_all_satisfied()
+}
+
+/// The cheapest value that satisfies every linear row of `spec`, or the closest one for a column
+/// without a cost. `None` when that is no move or adds violation.
+fn interval_move(
+    km: &model::Model,
+    spec: &model::ColumnSpec,
+    cbox: &trail::ColBox,
+    cur_v: i64,
+    inc: &row_eval::IncrementalRows,
+    obj_coeffs: &[i64],
+    frame: &mut clock::ClockFrame<'_>,
+) -> Option<i64> {
+    let (box_lo, box_hi) = verify::box_bounds_i64(cbox);
+    let (lo, hi) = feasible_linear_interval_for_spec(km, spec, cur_v, box_lo, box_hi, inc, frame)?;
+    let col = spec.id.slot();
+    let cost = obj_coeffs.get(col).copied().unwrap_or(0);
+    let target = if cost > 0 {
+        lo
+    } else if cost < 0 {
+        hi
+    } else if lo <= cur_v && cur_v <= hi {
+        cur_v
+    } else if cur_v < lo {
+        lo
+    } else {
+        hi
+    };
+
+    (target != cur_v && inc.delta_weighted_violation(km, col, cur_v, target, &[]) <= 0)
+        .then_some(target)
+}
+
+/// The step to a bound or a neighbor that removes the most violation, or that lowers the cost once
+/// every row holds.
+fn best_step(
+    km: &model::Model,
+    col: usize,
+    cbox: &trail::ColBox,
+    cur_v: i64,
+    inc: &row_eval::IncrementalRows,
+    obj_coeffs: &[i64],
+) -> Option<i64> {
+    let (box_lo, box_hi) = verify::box_bounds_i64(cbox);
+    let steps = [
+        box_lo,
+        box_hi,
+        cur_v.saturating_sub(1),
+        cur_v.saturating_add(1),
+    ]
+    .map(|step| verify::clamp_i64_to_box(cbox.lower, cbox.upper, step));
+    let mut best: Option<((i128, i128), i64)> = None;
+    for (idx, &step) in steps.iter().enumerate() {
+        if step == cur_v || steps.get(..idx).is_some_and(|s| s.contains(&step)) {
+            continue;
+        }
+        let violation = inc.delta_weighted_violation(km, col, cur_v, step, &[]);
+        let cost = row_eval::IncrementalRows::delta_objective(obj_coeffs, col, cur_v, step);
+        let improves = violation < 0 || (violation == 0 && inc.is_all_satisfied() && cost < 0);
+        let score = (-violation, -cost);
+        if improves && best.is_none_or(|(top, _)| score > top) {
+            best = Some((score, step));
+        }
+    }
+
+    best.map(|(_, step)| step)
 }
 
 pub(crate) struct IntervalSweepSuiteOpts<'a> {
@@ -248,165 +263,188 @@ pub(crate) fn run_interval_sweep_in_suite(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
+    let target = CompletionTarget::new(
+        heur::CandidateSource::Rounding,
+        Some(heur::RuleFamily::IntervalSweep),
+        false,
+        opts.active_slot,
+    );
+    let Some(Some(ready)) =
+        prepare_completion_context(km, st_opt, target, cancel, clock).into_partial()
+    else {
         return Ok(None);
-    }
-    let rule = Some(heur::RuleFamily::IntervalSweep);
-    let owned_st;
-    let st = match st_opt {
-        Some(existing) => existing,
-        None => {
-            owned_st = structure::Structure::extract_from_model(km, clock);
-            if clock.is_frame_expired() {
-                return Ok(None);
-            }
-            &owned_st
-        }
     };
-
-    let ncols = km.num_cols();
-    if ncols == 0 {
-        return Ok(None);
-    }
-
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
     let relaxed = verify::relaxation_values(km, relaxation);
     clock.record(
         clock::CounterFamily::Scan,
         verify::objective_coeffs_ops(km, opts.active_slot)
-            .saturating_add(util::sat_u64(ncols))
+            .saturating_add(util::sat_u64(ready.ncols))
             .div_ceil(8)
             .max(1),
     );
-    let owned_trail: trail::Trail;
-    let base_trail: &trail::Trail = if let Some(snap) =
-        opts.root_prop.filter(|s| s.matches(km, opts.active_slot))
+    let fresh;
+    let root_trail = if let Some(snap) = opts
+        .root_prop
+        .filter(|snap| snap.matches(km, opts.active_slot))
     {
         snap.trail()
     } else {
-        if !verify::completion_stage::setup::setup_fits_frame(
-            clock,
-            verify::completion_stage::setup::propagation_setup_ops(km, opts.shared_model, None),
-        ) {
+        let request = setup::BaseRequest {
+            km,
+            st: &ready.st,
+            shared_model: opts.shared_model,
+            root_prop: None,
+            local_boxes: None,
+            active_slot: opts.active_slot,
+            built_trail: None,
+            first_run: setup::FirstRun::ToFrameEnd,
+        };
+        let setup::BaseState::Ready(base) = setup::base_propagation(request, clock)? else {
             return Ok(None);
-        }
-        let km_arc =
-            verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
-        let mut prop = propagation::Propagation::new(km_arc);
-        clock.record(clock::CounterFamily::Scan, prop.setup_ops());
-        let mut fresh_trail = trail::Trail::from_model(km);
-        clock.record(
-            clock::CounterFamily::Scan,
-            verify::trail_setup_ops(km, None),
-        );
-        let level_id = km
-            .levels()
-            .get(opts.active_slot)
-            .map_or(problem::objective::LevelId::new(0), |l| l.id);
-
-        match prop.propagate(&mut fresh_trail, st, level_id, None, clock) {
-            propagation::PropagateOutcome::Consistent { .. } => {}
-            propagation::PropagateOutcome::Conflict { .. }
-            | propagation::PropagateOutcome::BudgetExpired { .. } => return Ok(None),
-            propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
-        }
-        owned_trail = fresh_trail;
-        &owned_trail
+        };
+        fresh = base.trail;
+        &fresh
+    };
+    let seeds = SweepSeeds {
+        km,
+        st: &ready.st,
+        root_trail,
+        relaxed: &relaxed,
+        obj_coeffs: &obj_coeffs,
     };
 
     let mut best: Option<heur::PrimalCandidate> = None;
-
     for seed_idx in 0..DEFAULT_MAX_SEEDS {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
-        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        frame.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
-        );
-        let mut vals = vec![0_i64; ncols];
-
-        for (c, spec) in km.columns().iter().enumerate() {
-            if frame.is_expired() {
-                break;
-            }
-            let cbox = base_trail.box_of(spec.id).unwrap_or(trail::ColBox {
-                lower: spec.lower,
-                upper: spec.upper,
-                integrality: spec.integrality,
-            });
-            let init_v = match seed_idx {
-                0 => verify::round_f64_in_box(
-                    cbox.lower,
-                    cbox.upper,
-                    relaxed.get(c).copied().unwrap_or(0.0),
-                ),
-                1 => verify::initial_integer_seed_in_box(
-                    &cbox,
-                    obj_coeffs.get(c).copied().unwrap_or(0),
-                    st.locks.get(spec.id),
-                ),
-                _ => verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0),
-            };
-            if let Some(target) = vals.get_mut(c) {
-                *target = init_v;
-            }
-        }
-
-        let Some(mut inc) =
-            row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
-        else {
-            let _ = frame.finish();
+        let Some(swept) = seeds.sweep(seed_idx, clock) else {
             break;
         };
-
-        let ok = sweep_in_place(
-            km,
-            base_trail.boxes(),
-            &mut vals,
-            &mut inc,
-            &obj_coeffs,
-            DEFAULT_MAX_PASSES,
-            &mut frame,
-        );
-        let expired = frame.is_expired();
-        let _ = frame.finish();
-
-        let target = verify::completion_stage::CompletionTarget::new(
-            heur::CandidateSource::Rounding,
-            rule,
-            false,
-            opts.active_slot,
-        );
-        let found = if verify::has_continuous_columns(km) {
-            if expired {
-                continue;
-            }
-            verify::complete_and_verify_target(km, &vals, lp_policy, target, cancel, clock)?
-        } else if ok {
-            // Starts no LP, so the point is certified even when its sweep spent the frame.
-            match verify::completion_stage::skeleton::complete_or_defer_i64(
-                km, &vals, lp_policy, target, cancel, clock,
-            )? {
-                verify::completion_stage::RuleOutcome::Candidate(cand) => Some(cand),
-                verify::completion_stage::RuleOutcome::PendingSkeletons(_)
-                | verify::completion_stage::RuleOutcome::None => None,
-            }
-        } else {
-            continue;
-        };
-        if let Some(cand) = found {
-            let better = best
+        if let Some(cand) = complete_swept(km, &swept, lp_policy, target, cancel, clock)?
+            && best
                 .as_ref()
-                .is_none_or(|prev| cand.objective < prev.objective);
-            if better {
-                best = Some(cand);
-            }
+                .is_none_or(|prev| cand.objective < prev.objective)
+        {
+            best = Some(cand);
         }
     }
 
     Ok(best)
+}
+
+/// Starting points of the sweep inside the propagated root boxes.
+struct SweepSeeds<'a> {
+    km: &'a model::Model,
+    st: &'a structure::Structure,
+    root_trail: &'a trail::Trail,
+    relaxed: &'a [f64],
+    obj_coeffs: &'a [i64],
+}
+
+/// A swept point.
+struct Swept {
+    vals: Vec<i64>,
+    /// Whether every row holds, with continuous columns widened to their boxes.
+    holds: bool,
+    /// Whether the sweep spent its frame.
+    expired: bool,
+}
+
+impl SweepSeeds<'_> {
+    /// Sweeps the point of `seed_idx`. `None` when the frame expires before its rows are built.
+    fn sweep(&self, seed_idx: usize, clock: &mut clock::DetClock) -> Option<Swept> {
+        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+        let mut vals = self.values(seed_idx, &mut frame);
+        let mut inc =
+            row_eval::IncrementalRows::from_model_widened_continuous(self.km, &vals, &mut frame)?;
+        let holds = sweep_in_place(
+            self.km,
+            self.root_trail.boxes(),
+            &mut vals,
+            &mut inc,
+            self.obj_coeffs,
+            DEFAULT_MAX_PASSES,
+            &mut frame,
+        );
+
+        Some(Swept {
+            vals,
+            holds,
+            expired: frame.is_expired(),
+        })
+    }
+
+    /// Seed 0 rounds the relaxation, seed 1 follows costs and locks, and the last one stays as
+    /// close to zero as the boxes allow.
+    fn values(&self, seed_idx: usize, frame: &mut clock::ClockFrame<'_>) -> Vec<i64> {
+        frame.record(
+            clock::CounterFamily::Scan,
+            util::sat_u64(self.km.num_cols().div_ceil(16).max(1)),
+        );
+        let mut vals = vec![0_i64; self.km.num_cols()];
+        if frame.is_expired() {
+            return vals;
+        }
+        for (c, (spec, val)) in self.km.columns().iter().zip(&mut vals).enumerate() {
+            let cbox = self.root_trail.box_of(spec.id).unwrap_or(trail::ColBox {
+                lower: spec.lower,
+                upper: spec.upper,
+                integrality: spec.integrality,
+            });
+            *val = match seed_idx {
+                0 => verify::round_f64_in_box(
+                    cbox.lower,
+                    cbox.upper,
+                    self.relaxed.get(c).copied().unwrap_or(0.0),
+                ),
+                1 => verify::initial_integer_seed_in_box(
+                    &cbox,
+                    self.obj_coeffs.get(c).copied().unwrap_or(0),
+                    self.st.locks.get(spec.id),
+                ),
+                _ => verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0),
+            };
+        }
+
+        vals
+    }
+}
+
+/// Completes a mixed point whose sweep finished, or certifies a pure-integer one whose rows hold.
+fn complete_swept(
+    km: &model::Model,
+    swept: &Swept,
+    lp_policy: &policy::LpBridgePolicy,
+    target: CompletionTarget,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    if verify::has_continuous_columns(km) {
+        if swept.expired {
+            return Ok(None);
+        }
+        return verify::complete_and_verify_target(
+            km,
+            &swept.vals,
+            lp_policy,
+            target,
+            cancel,
+            clock,
+        );
+    }
+    if !swept.holds {
+        return Ok(None);
+    }
+
+    // Starts no LP, so the point is certified even when its sweep spent the frame.
+    let outcome =
+        skeleton::complete_or_defer_i64(km, &swept.vals, lp_policy, target, cancel, clock)?;
+    Ok(match outcome {
+        RuleOutcome::Candidate(cand) => Some(cand),
+        RuleOutcome::PendingSkeletons(_) | RuleOutcome::None => None,
+    })
 }
 
 #[cfg(test)]

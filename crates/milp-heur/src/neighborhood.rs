@@ -65,12 +65,38 @@ impl<'a> SubMipContext<'a> {
             .with_extra_cols(extra_cols)
             .with_sub_solver(self.sub_solver)
     }
+
+    fn solve(
+        &self,
+        km: &model::Model,
+        spec: &submip::SubMipSpec,
+        extras: submip::SubMipExtraInput<'_>,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<submip::SubMipOutcome, heur::HeurError> {
+        submip::run_submip_with_extras(
+            km,
+            spec,
+            extras,
+            self.heur_policy,
+            self.lp_policy,
+            cancel,
+            clock,
+        )
+    }
 }
 
-fn sort_safety_cands(
-    cands: &mut [(bool, u32, u64, problem::column::Id, i64)],
-    clock: &mut clock::DetClock,
-) {
+/// Whether `spec` is an integer column with more than one value.
+fn is_open_integer(spec: &model::ColumnSpec) -> bool {
+    spec.integrality == problem::column::Integrality::Integer
+        && !matches!((spec.lower.finite(), spec.upper.finite()), (Some(l), Some(h)) if l == h)
+}
+
+/// An integer column to fix: whether it has a cost, its restricting locks, its cost, the column,
+/// and the value.
+type SafetyCand = (bool, u32, u64, problem::column::Id, i64);
+
+fn sort_safety_cands(cands: &mut [SafetyCand], clock: &mut clock::DetClock) {
     neighborhood_util::record_sort_ops(cands.len(), clock);
     cands.sort_by(|a, b| {
         a.0.cmp(&b.0)
@@ -119,15 +145,7 @@ fn relax_and_retry_submip(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<submip::SubMipOutcome, heur::HeurError> {
-    let mut out = submip::run_submip_with_extras(
-        km,
-        spec,
-        extras,
-        ctx.heur_policy,
-        ctx.lp_policy,
-        cancel,
-        clock,
-    )?;
+    let mut out = ctx.solve(km, spec, extras, cancel, clock)?;
 
     while submip_proved_empty(&out)
         && !clock.is_frame_expired()
@@ -149,15 +167,7 @@ fn relax_and_retry_submip(
             break;
         }
         spec.fixed_integers.truncate(next_len);
-        let retry = submip::run_submip_with_extras(
-            km,
-            spec,
-            extras,
-            ctx.heur_policy,
-            ctx.lp_policy,
-            cancel,
-            clock,
-        )?;
+        let retry = ctx.solve(km, spec, extras, cancel, clock)?;
         out = accumulate_retry_outcome(&out, retry);
     }
 

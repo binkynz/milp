@@ -1,9 +1,9 @@
 //! Guard-to-hub clique coverage tracker for lock-based fixing heuristics.
 
-use milp_core::{clock, domain, util};
+use milp_core::{clock, util};
 use milp_model::kernel::{model, structure, trail};
 
-use crate::verify;
+use crate::{adapter_budget, verify};
 
 pub(super) struct GuardCoverTracker {
     pub(super) hub_enable_val: Vec<Option<i64>>,
@@ -18,66 +18,71 @@ pub(super) struct GuardCoverTracker {
     pub(super) synced_entries: usize,
 }
 
-impl GuardCoverTracker {
-    pub(super) fn build(
-        km: &model::Model,
+/// Linear rows of every column.
+fn linear_degrees(km: &model::Model, clock: &mut clock::DetClock) -> Vec<usize> {
+    let mut degs = vec![0_usize; km.num_cols()];
+    let mut scan = adapter_budget::BatchedScan::new(16);
+    for (c, (spec, deg)) in km.columns().iter().zip(&mut degs).enumerate() {
+        if (c & 63) == 0 && clock.is_frame_expired() {
+            break;
+        }
+        scan.add(1, clock);
+        *deg = km.col_linear_entries(spec.id).len();
+    }
+    scan.flush(clock);
+
+    degs
+}
+
+/// Picks for each guard column the hub of highest degree that one of its values requires.
+struct GuardPicker {
+    degs: Vec<usize>,
+    /// Guard value, hub, and the hub value it requires.
+    guard_of: Vec<Option<(i64, usize, i64)>>,
+    best_hub_deg: Vec<usize>,
+}
+
+impl GuardPicker {
+    fn new(degs: Vec<usize>) -> Self {
+        Self {
+            guard_of: vec![None; degs.len()],
+            best_hub_deg: vec![0; degs.len()],
+            degs,
+        }
+    }
+
+    fn deg(&self, col: usize) -> usize {
+        self.degs.get(col).copied().unwrap_or(0)
+    }
+
+    /// Offers `u_col = u_en` as the hub that `x_col = x_en` requires.
+    fn register(&mut self, x_col: usize, x_en: i64, u_col: usize, u_en: i64) {
+        let u_deg = self.deg(u_col);
+        if u_deg > self.best_hub_deg.get(x_col).copied().unwrap_or(0)
+            && let Some(bd) = self.best_hub_deg.get_mut(x_col)
+            && let Some(slot) = self.guard_of.get_mut(x_col)
+        {
+            *bd = u_deg;
+            *slot = Some((x_en, u_col, u_en));
+        }
+    }
+
+    /// Reads two-member cliques; the column of higher degree is the hub.
+    fn add_cliques(
+        &mut self,
         st: &structure::Structure,
+        scan: &mut adapter_budget::BatchedScan,
         clock: &mut clock::DetClock,
-    ) -> Self {
-        let ncols = km.num_cols();
-        let cols = km.columns();
-        let mut degs = vec![0_usize; ncols];
-        let mut ops = 0_usize;
-        for (c, spec) in cols.iter().enumerate() {
-            if (c & 63) == 0 && clock.is_frame_expired() {
-                break;
-            }
-            ops = ops.saturating_add(1);
-            if ops >= 64 {
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(ops.div_ceil(16).max(1)).unwrap_or(1),
-                );
-                ops = 0;
-            }
-            if let Some(d) = degs.get_mut(c) {
-                *d = km.col_linear_entries(spec.id).len();
-            }
-        }
-        if ops > 0 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(ops.div_ceil(16).max(1)).unwrap_or(1),
-            );
-        }
-
-        let mut col_guard: Vec<Option<(i64, usize, i64)>> = vec![None; ncols];
-        let mut best_hub_deg = vec![0_usize; ncols];
-        let mut batch_ops = 0_usize;
-
-        let mut register_guard = |x_col: usize, x_en: i64, u_col: usize, u_en: i64| {
-            let u_deg = degs.get(u_col).copied().unwrap_or(0);
-            if u_deg > best_hub_deg.get(x_col).copied().unwrap_or(0)
-                && let Some(bd) = best_hub_deg.get_mut(x_col)
-                && let Some(slot) = col_guard.get_mut(x_col)
-            {
-                *bd = u_deg;
-                *slot = Some((x_en, u_col, u_en));
-            }
+    ) {
+        let pol_val = |pol: structure::BinaryPolarity| match pol {
+            structure::BinaryPolarity::Zero => 0_i64,
+            structure::BinaryPolarity::One => 1_i64,
         };
-
         for (idx, clq) in st.cliques.records().iter().enumerate() {
             if (idx & 63) == 0 && clock.is_frame_expired() {
                 break;
             }
-            batch_ops = batch_ops.saturating_add(1);
-            if batch_ops >= 64 {
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
-                );
-                batch_ops = 0;
-            }
+            scan.add(1, clock);
             if clq.members.len() != 2 {
                 continue;
             }
@@ -86,31 +91,29 @@ impl GuardCoverTracker {
             };
             let c0 = m0.column.slot();
             let c1 = m1.column.slot();
-            let d0 = degs.get(c0).copied().unwrap_or(0);
-            let d1 = degs.get(c1).copied().unwrap_or(0);
-            let pol_val = |pol: structure::BinaryPolarity| match pol {
-                structure::BinaryPolarity::Zero => 0_i64,
-                structure::BinaryPolarity::One => 1_i64,
-            };
+            let (d0, d1) = (self.deg(c0), self.deg(c1));
             if d1 > d0 {
-                register_guard(c0, pol_val(m0.polarity), c1, pol_val(m1.polarity.negated()));
+                self.register(c0, pol_val(m0.polarity), c1, pol_val(m1.polarity.negated()));
             } else if d0 > d1 {
-                register_guard(c1, pol_val(m1.polarity), c0, pol_val(m0.polarity.negated()));
+                self.register(c1, pol_val(m1.polarity), c0, pol_val(m0.polarity.negated()));
             }
         }
+    }
 
+    /// Reads implications between binaries towards a column of higher degree.
+    fn add_implications(
+        &mut self,
+        km: &model::Model,
+        st: &structure::Structure,
+        scan: &mut adapter_budget::BatchedScan,
+        clock: &mut clock::DetClock,
+    ) {
+        let cols = km.columns();
         for (idx, edge) in st.implications.edges().iter().enumerate() {
             if (idx & 63) == 0 && clock.is_frame_expired() {
                 break;
             }
-            batch_ops = batch_ops.saturating_add(1);
-            if batch_ops >= 64 {
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
-                );
-                batch_ops = 0;
-            }
+            scan.add(1, clock);
             let x_col = edge.trigger.column.slot();
             let u_col = edge.implied.column.slot();
             if x_col == u_col
@@ -119,48 +122,51 @@ impl GuardCoverTracker {
             {
                 continue;
             }
-            let dx = degs.get(x_col).copied().unwrap_or(0);
-            let du = degs.get(u_col).copied().unwrap_or(0);
-            if du <= dx {
+            if self.deg(u_col) <= self.deg(x_col) {
                 continue;
             }
-            let x_en = match (edge.trigger.side, edge.trigger.value) {
-                (domain::Side::Lower, 1) => 1_i64,
-                (domain::Side::Upper, 0) => 0_i64,
-                _ => continue,
-            };
-            let u_en = match (edge.implied.side, edge.implied.value) {
-                (domain::Side::Lower, 1) => 1_i64,
-                (domain::Side::Upper, 0) => 0_i64,
-                _ => continue,
-            };
-            register_guard(x_col, x_en, u_col, u_en);
+            if let (Some(x_en), Some(u_en)) = (
+                verify::binary_literal_value(edge.trigger),
+                verify::binary_literal_value(edge.implied),
+            ) {
+                self.register(x_col, x_en, u_col, u_en);
+            }
         }
-        if batch_ops > 0 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
-            );
-            batch_ops = 0;
-        }
+    }
+}
 
-        let mut hub_enable_val: Vec<Option<i64>> = vec![None; ncols];
-        let mut hub_rows: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+/// Covering rows that each hub's guards could satisfy, by tracked row index.
+struct HubRows {
+    enable_val: Vec<Option<i64>>,
+    rows: Vec<Vec<usize>>,
+    num_tracked: usize,
+}
+
+impl HubRows {
+    fn collect(
+        km: &model::Model,
+        guard_of: &[Option<(i64, usize, i64)>],
+        clock: &mut clock::DetClock,
+    ) -> Self {
+        let ncols = km.num_cols();
+        let mut hubs = Self {
+            enable_val: vec![None; ncols],
+            rows: vec![Vec::new(); ncols],
+            num_tracked: 0,
+        };
         let mut row_to_tracked: Vec<Option<usize>> = vec![None; km.num_linear()];
-        let mut num_tracked = 0_usize;
-
-        for (x_col, guard_opt) in col_guard.iter().enumerate() {
+        let mut scan = adapter_budget::BatchedScan::new(8);
+        for (x_col, guard_opt) in guard_of.iter().enumerate() {
             if clock.is_frame_expired() {
                 break;
             }
             let Some((x_en, u_col, u_en)) = *guard_opt else {
                 continue;
             };
-            let Some(x_spec) = cols.get(x_col) else {
+            let Some(x_spec) = km.columns().get(x_col) else {
                 continue;
             };
             let entries = km.col_linear_entries(x_spec.id);
-            batch_ops = batch_ops.saturating_add(entries.len().max(1));
             for entry in entries {
                 let pushes_up = (entry.coeff > 0 && x_en == 1) || (entry.coeff < 0 && x_en == 0);
                 if !pushes_up {
@@ -173,96 +179,91 @@ impl GuardCoverTracker {
                 if !lo_r.is_some_and(|l| l > 0) {
                     continue;
                 }
-                let existing = hub_enable_val.get(u_col).copied().flatten();
+                let existing = hubs.enable_val.get(u_col).copied().flatten();
                 if existing.is_some_and(|v| v != u_en) {
                     continue;
                 }
                 if existing.is_none()
-                    && let Some(slot) = hub_enable_val.get_mut(u_col)
+                    && let Some(slot) = hubs.enable_val.get_mut(u_col)
                 {
                     *slot = Some(u_en);
                 }
-                let tr = match row_to_tracked.get_mut(entry.row_slot) {
-                    Some(Some(id)) => *id,
-                    Some(slot) => {
-                        let id = num_tracked;
-                        num_tracked = num_tracked.saturating_add(1);
-                        *slot = Some(id);
-                        id
-                    }
-                    None => continue,
+                let Some(tracked) = row_to_tracked.get_mut(entry.row_slot) else {
+                    continue;
                 };
-                if let Some(list) = hub_rows.get_mut(u_col) {
+                let tr = *tracked.get_or_insert_with(|| {
+                    let id = hubs.num_tracked;
+                    hubs.num_tracked = hubs.num_tracked.saturating_add(1);
+                    id
+                });
+                if let Some(list) = hubs.rows.get_mut(u_col) {
                     list.push(tr);
                 }
             }
-            if batch_ops >= 64 {
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
-                );
-                batch_ops = 0;
-            }
+            scan.add(entries.len().max(1), clock);
         }
-        if batch_ops > 0 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
-            );
-            batch_ops = 0;
-        }
+        scan.flush(clock);
 
+        hubs
+    }
+
+    /// Drops hubs with fewer than two rows, and every hub left once the frame expires. Returns the
+    /// columns that remain hubs.
+    fn prune(&mut self, clock: &mut clock::DetClock) -> Vec<usize> {
         let mut hub_cols = Vec::new();
-        for (u, list) in hub_rows.iter_mut().enumerate() {
+        let mut scan = adapter_budget::BatchedScan::new(8);
+        for (u, (list, enable_val)) in self.rows.iter_mut().zip(&mut self.enable_val).enumerate() {
             if clock.is_frame_expired() {
                 list.clear();
-                if let Some(ev) = hub_enable_val.get_mut(u) {
-                    *ev = None;
-                }
+                *enable_val = None;
                 continue;
             }
             let list_len = list.len();
+            let mut ops = 1_usize;
             if list_len > 1 {
                 let lg = usize::try_from(usize::BITS.saturating_sub(list_len.leading_zeros()))
                     .unwrap_or(1)
                     .max(1);
-                batch_ops = batch_ops.saturating_add(list_len.saturating_mul(lg));
+                ops = list_len.saturating_mul(lg);
                 list.sort_unstable();
                 list.dedup();
-            } else {
-                batch_ops = batch_ops.saturating_add(1);
             }
             if list.len() < 2 {
                 list.clear();
-                if let Some(ev) = hub_enable_val.get_mut(u) {
-                    *ev = None;
-                }
+                *enable_val = None;
             } else {
                 hub_cols.push(u);
-                batch_ops = batch_ops.saturating_add(list.len());
+                ops = ops.saturating_add(list.len());
             }
-            if batch_ops >= 64 {
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
-                );
-                batch_ops = 0;
-            }
+            scan.add(ops, clock);
         }
-        if batch_ops > 0 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
-            );
-        }
+        scan.flush(clock);
+
+        hub_cols
+    }
+}
+
+impl GuardCoverTracker {
+    pub(super) fn build(
+        km: &model::Model,
+        st: &structure::Structure,
+        clock: &mut clock::DetClock,
+    ) -> Self {
+        let mut picker = GuardPicker::new(linear_degrees(km, clock));
+        let mut scan = adapter_budget::BatchedScan::new(8);
+        picker.add_cliques(st, &mut scan, clock);
+        picker.add_implications(km, st, &mut scan, clock);
+        scan.flush(clock);
+        let mut hubs = HubRows::collect(km, &picker.guard_of, clock);
+        let hub_cols = hubs.prune(clock);
 
         Self {
-            hub_enable_val,
-            hub_rows,
+            hub_enable_val: hubs.enable_val,
+            hub_rows: hubs.rows,
             hub_cols,
-            row_covered: vec![0; num_tracked],
-            hub_active: vec![false; ncols],
-            uncovered_rows: num_tracked,
+            row_covered: vec![0; hubs.num_tracked],
+            hub_active: vec![false; km.num_cols()],
+            uncovered_rows: hubs.num_tracked,
             undo_log: Vec::new(),
             hub_undo: Vec::new(),
             base_entries_len: 0,

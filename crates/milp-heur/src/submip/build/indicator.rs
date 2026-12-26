@@ -3,58 +3,6 @@
 use milp_core::{clock, domain, problem, util};
 use milp_model::kernel::model;
 
-use crate::verify;
-
-pub(super) struct EmitCtx<'a> {
-    pub(super) builder: &'a mut problem::builder::Builder,
-    pub(super) fixed_dense: &'a [Option<i64>],
-    pub(super) lower_dense: &'a mut [domain::Endpoint],
-    pub(super) upper_dense: &'a mut [domain::Endpoint],
-    pub(super) old_to_new: &'a [Option<problem::column::Id>],
-    pub(super) new_to_old: &'a [usize],
-    pub(super) tag_counter: &'a mut u32,
-    pub(super) emitted_terms: &'a mut usize,
-}
-
-impl EmitCtx<'_> {
-    pub(super) fn next_origin(&mut self) -> problem::constraint::Origin {
-        let origin =
-            problem::constraint::Origin::Model(problem::constraint::Tag::new(*self.tag_counter));
-        *self.tag_counter = self.tag_counter.saturating_add(1);
-        origin
-    }
-
-    pub(super) fn emit_linear_if_active(
-        &mut self,
-        mapped: Vec<(problem::column::Id, i64)>,
-        range: domain::Range,
-        frame: &mut clock::ClockFrame<'_>,
-    ) -> bool {
-        match super::classify_linear_row(
-            self.lower_dense,
-            self.upper_dense,
-            self.new_to_old,
-            &mapped,
-            range,
-        ) {
-            super::RowActivityStatus::Infeasible => return false,
-            super::RowActivityStatus::Redundant => return true,
-            super::RowActivityStatus::Active => {}
-        }
-        let origin = self.next_origin();
-        *self.emitted_terms = self.emitted_terms.saturating_add(mapped.len());
-        if self
-            .builder
-            .add_linear_domain(mapped, range, origin)
-            .is_err()
-        {
-            return false;
-        }
-        frame.record(clock::CounterFamily::Setup, 1);
-        true
-    }
-}
-
 fn negate_indicator_range(
     km: &model::Model,
     new_to_old: &[usize],
@@ -78,122 +26,125 @@ fn negate_indicator_range(
     }
 }
 
-pub(super) fn project_indicator(
-    km: &model::Model,
-    ind_slot: usize,
-    ind: &model::IndicatorSpec,
-    ctx: &mut EmitCtx<'_>,
-    frame: &mut clock::ClockFrame<'_>,
-) -> bool {
-    let payload = km.indicator_terms(ind_slot);
-    frame.record(
-        clock::CounterFamily::Scan,
-        util::sat_u64(payload.len().saturating_add(1)),
-    );
-    let Some((mapped, shifted)) = super::shift_linear_terms_and_range(
-        payload.iter().map(|t| (t.column.slot(), t.coeff)),
-        ind.range,
-        ctx.fixed_dense,
-        ctx.old_to_new,
-    ) else {
-        return false;
-    };
+const fn is_known_mode(mode: problem::constraint::IndicatorMode) -> bool {
+    matches!(
+        mode,
+        problem::constraint::IndicatorMode::If
+            | problem::constraint::IndicatorMode::OnlyIf
+            | problem::constraint::IndicatorMode::Iff
+    )
+}
 
-    if let Some(fixed_lit) = ctx.fixed_dense.get(ind.literal.slot()).copied().flatten() {
-        if !matches!(
-            ind.mode,
-            problem::constraint::IndicatorMode::If
-                | problem::constraint::IndicatorMode::OnlyIf
-                | problem::constraint::IndicatorMode::Iff
-        ) {
-            return false;
-        }
-        let active = ind.active_on.matches_i64(fixed_lit);
-        if active && ind.mode.includes_if() {
-            if mapped.is_empty() {
-                return shifted.contains(0);
-            }
-            return ctx.emit_linear_if_active(mapped, shifted, frame);
-        }
-        if !active && ind.mode.includes_only_if() {
-            if mapped.is_empty() {
-                return !shifted.contains(0);
-            }
-            let Some(neg_range) = negate_indicator_range(km, ctx.new_to_old, &mapped, shifted)
-            else {
-                return false;
-            };
-            return ctx.emit_linear_if_active(mapped, neg_range, frame);
-        }
-        return true;
-    }
+/// Terms and range of an indicator row over the new columns.
+struct Payload {
+    terms: Vec<(problem::column::Id, i64)>,
+    range: domain::Range,
+}
 
-    let Some(new_lit) = ctx.old_to_new.get(ind.literal.slot()).copied().flatten() else {
-        return true;
-    };
-    if mapped.is_empty() {
-        if !matches!(
-            ind.mode,
-            problem::constraint::IndicatorMode::If
-                | problem::constraint::IndicatorMode::OnlyIf
-                | problem::constraint::IndicatorMode::Iff
-        ) {
-            return false;
+impl super::SubModelEmitter {
+    pub(super) fn add_indicator(
+        &mut self,
+        km: &model::Model,
+        ind_slot: usize,
+        ind: &model::IndicatorSpec,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<()> {
+        if frame.is_expired() {
+            return None;
         }
-        let payload_holds = shifted.contains(0);
-        let forced_val = if ind.mode.includes_if() && !payload_holds {
-            Some(ind.active_on.other().value())
-        } else if ind.mode.includes_only_if() && payload_holds {
-            Some(ind.active_on.value())
-        } else {
-            None
+        let raw_terms = km.indicator_terms(ind_slot);
+        frame.record(
+            clock::CounterFamily::Scan,
+            util::sat_u64(raw_terms.len().saturating_add(1)),
+        );
+        let (terms, range) = super::shift_linear_terms_and_range(
+            raw_terms.iter().map(|t| (t.column.slot(), t.coeff)),
+            ind.range,
+            &self.boxes.fixed,
+            &self.old_to_new,
+        )?;
+        let payload = Payload { terms, range };
+        if let Some(literal) = self.boxes.fixed_value(ind.literal.slot()) {
+            return self.add_decided_payload(km, ind, literal, payload, frame);
+        }
+        let Some(literal) = self.new_id(ind.literal.slot()) else {
+            return Some(());
         };
-        if let Some(val) = forced_val {
-            let lit_slot = ind.literal.slot();
-            let eff_lo = ctx
-                .lower_dense
-                .get(lit_slot)
-                .copied()
-                .unwrap_or(domain::Endpoint::Free);
-            let eff_hi = ctx
-                .upper_dense
-                .get(lit_slot)
-                .copied()
-                .unwrap_or(domain::Endpoint::Free);
-            if !verify::in_endpoint_box_i64(eff_lo, eff_hi, val) {
-                return false;
-            }
-            if let Some(lo_ref) = ctx.lower_dense.get_mut(lit_slot) {
-                *lo_ref = domain::Endpoint::Finite(val);
-            }
-            if let Some(hi_ref) = ctx.upper_dense.get_mut(lit_slot) {
-                *hi_ref = domain::Endpoint::Finite(val);
-            }
-            let origin = ctx.next_origin();
-            *ctx.emitted_terms = ctx.emitted_terms.saturating_add(1);
-            if ctx
-                .builder
-                .add_linear_domain(vec![(new_lit, 1)], domain::Range::Equal(val), origin)
-                .is_err()
-            {
-                return false;
-            }
-            frame.record(clock::CounterFamily::Setup, 1);
+        if payload.terms.is_empty() {
+            return self.add_decided_literal(ind, literal, range, frame);
         }
-        return true;
+
+        let origin = self.next_origin();
+        let size = payload.terms.len().saturating_add(1);
+        self.builder
+            .add_indicator_domain(
+                literal,
+                ind.active_on,
+                ind.mode,
+                payload.terms,
+                payload.range,
+                origin,
+            )
+            .ok()?;
+        self.note_emitted(size, frame);
+
+        Some(())
     }
 
-    let origin = ctx.next_origin();
-    *ctx.emitted_terms = ctx
-        .emitted_terms
-        .saturating_add(mapped.len().saturating_add(1));
-    if ctx
-        .builder
-        .add_indicator_domain(new_lit, ind.active_on, ind.mode, mapped, shifted, origin)
-        .is_err()
-    {
-        return false;
+    /// Emits the row, or its negation, that an indicator with a fixed literal leaves.
+    fn add_decided_payload(
+        &mut self,
+        km: &model::Model,
+        ind: &model::IndicatorSpec,
+        literal: i64,
+        payload: Payload,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<()> {
+        let Payload { terms, range } = payload;
+        if !is_known_mode(ind.mode) {
+            return None;
+        }
+        let is_active = ind.active_on.matches_i64(literal);
+        if is_active && ind.mode.includes_if() {
+            return self.emit_linear(terms, range, frame);
+        }
+        if is_active || !ind.mode.includes_only_if() {
+            return Some(());
+        }
+        if terms.is_empty() {
+            return (!range.contains(0)).then_some(());
+        }
+        let negated = negate_indicator_range(km, &self.new_to_old, &terms, range)?;
+
+        self.emit_linear(terms, negated, frame)
     }
-    frame.record(clock::CounterFamily::Setup, 1);
-    true
+
+    /// Fixes the literal of an indicator whose row has no open column, if the row decides it.
+    fn add_decided_literal(
+        &mut self,
+        ind: &model::IndicatorSpec,
+        literal: problem::column::Id,
+        range: domain::Range,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<()> {
+        if !is_known_mode(ind.mode) {
+            return None;
+        }
+        let row_holds = range.contains(0);
+        let forced = if ind.mode.includes_if() && !row_holds {
+            ind.active_on.other().value()
+        } else if ind.mode.includes_only_if() && row_holds {
+            ind.active_on.value()
+        } else {
+            return Some(());
+        };
+        self.boxes.fix(ind.literal.slot(), forced)?;
+        let origin = self.next_origin();
+        self.builder
+            .add_linear_domain(vec![(literal, 1)], domain::Range::Equal(forced), origin)
+            .ok()?;
+        self.note_emitted(1, frame);
+
+        Some(())
+    }
 }

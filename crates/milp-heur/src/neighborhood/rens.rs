@@ -8,12 +8,87 @@ use super::prop;
 use crate as heur;
 use crate::neighborhood_util;
 use crate::submip;
-use crate::verify;
+use crate::verify::{self, completion_stage};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RensFractionalMode {
-    Tighten,
-    LeaveOpen,
+/// A column whose relaxation value is fractional.
+struct FractionalCand {
+    diff: f64,
+    cost: u64,
+    col: problem::column::Id,
+    rounded: i64,
+    floor: i64,
+    ceil: i64,
+}
+
+/// Open integer columns of the model by their relaxation value.
+#[derive(Default)]
+struct RensCands {
+    integral: Vec<super::SafetyCand>,
+    fractional: Vec<FractionalCand>,
+    total_ints: usize,
+}
+
+impl RensCands {
+    fn collect(
+        km: &model::Model,
+        relaxation: &space::Relaxed,
+        abs_costs: &[u64],
+        clock: &mut clock::DetClock,
+    ) -> Self {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+        );
+        let mut out = Self::default();
+        for spec in km.columns().iter().filter(|s| super::is_open_integer(s)) {
+            out.total_ints = out.total_ints.saturating_add(1);
+            let Some(rx) = relaxation.value(spec.id).filter(|rx| rx.is_finite()) else {
+                continue;
+            };
+            let in_box = |x: f64| verify::round_f64_in_box(spec.lower, spec.upper, x);
+            let diff = (rx - rx.round()).abs();
+            let rounded = in_box(rx.round());
+            let cost = abs_costs.get(spec.id.slot()).copied().unwrap_or(0);
+            if diff <= 1e-6 {
+                out.integral.push((cost > 0, 0, cost, spec.id, rounded));
+            } else {
+                let floor = in_box(rx.floor());
+                out.fractional.push(FractionalCand {
+                    diff,
+                    cost,
+                    col: spec.id,
+                    rounded,
+                    floor,
+                    ceil: in_box(rx.ceil()).max(floor),
+                });
+            }
+        }
+
+        out
+    }
+
+    /// Orders the integral columns for fixing: safest first while no incumbent is known,
+    /// costliest first otherwise.
+    fn sort_integral(
+        &mut self,
+        km: &model::Model,
+        st: &structure::Structure,
+        discovery: bool,
+        clock: &mut clock::DetClock,
+    ) {
+        if !discovery {
+            neighborhood_util::record_sort_ops(self.integral.len(), clock);
+            self.integral
+                .sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.3.cmp(&b.3)));
+            return;
+        }
+        for (_, locks, _, col, val) in &mut self.integral {
+            if let Some(spec) = km.columns().get(col.slot()) {
+                *locks = super::restricting_locks(spec, *val, st.locks.get(*col));
+            }
+        }
+        super::sort_safety_cands(&mut self.integral, clock);
+    }
 }
 
 pub(crate) fn run_rens_with_context(
@@ -23,264 +98,78 @@ pub(crate) fn run_rens_with_context(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<submip::SubMipOutcome, heur::HeurError> {
-    let heur_policy = ctx.heur_policy;
-    let lp_policy = ctx.lp_policy;
     if clock.is_frame_expired()
         || clock::CancelToken::any_cancelled(cancel)
-        || heur_policy.submip.rens_enabled == policy::Switch::Off
+        || ctx.heur_policy.submip.rens_enabled == policy::Switch::Off
     {
         return Ok(submip::SubMipOutcome::default());
     }
 
     let abs_costs = neighborhood_util::compute_abs_costs(km, ctx.active_slot, clock);
-
-    let mut integral_cands: Vec<(bool, u32, u64, problem::column::Id, i64)> = Vec::new();
-    let mut frac_cands: Vec<(f64, u64, problem::column::Id, i64, i64, i64)> = Vec::new();
-    let mut total_ints = 0_usize;
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
-    );
-
-    for spec in km.columns() {
-        if spec.integrality != problem::column::Integrality::Integer {
-            continue;
-        }
-        if matches!((spec.lower.finite(), spec.upper.finite()), (Some(l), Some(h)) if l == h) {
-            continue;
-        }
-        total_ints = total_ints.saturating_add(1);
-        let Some(rx) = relaxation.value(spec.id) else {
-            continue;
-        };
-        if !rx.is_finite() {
-            continue;
-        }
-        let rounded = rx.round();
-        let diff = (rx - rounded).abs();
-        let rounded_val = verify::round_f64_in_box(spec.lower, spec.upper, rounded);
-        let cost = abs_costs.get(spec.id.slot()).copied().unwrap_or(0);
-        if diff <= 1e-6 {
-            integral_cands.push((cost > 0, 0, cost, spec.id, rounded_val));
-        } else {
-            let fl = verify::round_f64_in_box(spec.lower, spec.upper, rx.floor());
-            let ce = verify::round_f64_in_box(spec.lower, spec.upper, rx.ceil()).max(fl);
-            frac_cands.push((diff, cost, spec.id, rounded_val, fl, ce));
-        }
-    }
-
-    if total_ints <= 1 {
+    let mut cands = RensCands::collect(km, relaxation, &abs_costs, clock);
+    if cands.total_ints <= 1 {
         return Ok(submip::SubMipOutcome::default());
     }
-
-    let owned_st;
-    let st = match ctx.structure {
-        Some(existing) => existing,
-        None => {
-            owned_st = structure::Structure::extract_from_model(km, clock);
-            if clock.is_frame_expired() {
-                return Ok(submip::SubMipOutcome::default());
-            }
-            &owned_st
-        }
+    let Some(st) = completion_stage::structure_or_extract(km, ctx.structure, clock) else {
+        return Ok(submip::SubMipOutcome::default());
+    };
+    let Some(mut trial) = prop::TrialFixings::start(km, &st, &ctx, cancel, clock)? else {
+        return Ok(submip::SubMipOutcome::default());
     };
 
     let discovery = ctx.incumbent_state.is_absent();
-    if discovery {
-        for cand in &mut integral_cands {
-            if let Some(spec) = km.columns().get(cand.3.slot()) {
-                cand.1 = super::restricting_locks(spec, cand.4, st.locks.get(cand.3));
-            }
-        }
-    }
-
-    let level_id = km
-        .levels()
-        .get(ctx.active_slot)
-        .map_or(problem::objective::LevelId::new(0), |l| l.id);
-    let prop_budget = prop::prop_budget_sub_ticks(km, heur_policy);
-    let verify::completion_stage::setup::BaseState::Ready(base) =
-        verify::completion_stage::setup::base_propagation(
-            verify::completion_stage::setup::BaseRequest {
-                km,
-                st,
-                shared_model: ctx.shared_model,
-                root_prop: ctx.root_prop,
-                local_boxes: ctx.local_boxes,
-                active_slot: ctx.active_slot,
-                built_trail: None,
-                first_run: verify::completion_stage::setup::FirstRun::Capped(prop_budget),
-            },
-            clock,
-        )?
-    else {
+    cands.sort_integral(km, &st, discovery, clock);
+    let integral = cands.integral.iter().map(|&(.., col, val)| (col, val));
+    if !trial.fix_all(integral, clock)? {
         return Ok(submip::SubMipOutcome::default());
+    }
+    let has_no_cost = |&(col, _): &(problem::column::Id, i64)| {
+        abs_costs.get(col.slot()).copied().unwrap_or(0) == 0
     };
-    let mut prop_spent = base.first_run_sub_ticks;
-    let (mut prop, mut trial_trail, mut prop_active) = (base.prop, base.trail, base.settled);
+    let mut ladder = RelaxationLadder {
+        discovery,
+        hard_fixed_len: trial.fixed.len(),
+        zero_cost_hard_len: trial
+            .fixed
+            .iter()
+            .rposition(has_no_cost)
+            .map_or(0, |last| last.saturating_add(1)),
+        base_tightened_len: 0,
+        opened_intervals: false,
+    };
+    let target = prop::fixing_target(cands.total_ints, &ctx.heur_policy.submip);
+    round_fractional(&mut trial, &mut cands.fractional, target, clock)?;
 
-    let mut fixed = Vec::new();
     let mut tightened_bounds = Vec::new();
     super::append_local_box_tightenings(km, ctx.local_boxes, &mut tightened_bounds);
-    let base_tightened_len = tightened_bounds.len();
-    let mut unfixed_tracker = prop::UnfixedIntTracker::new(km, &trial_trail);
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
-    );
-    let target_pm = usize::try_from(heur_policy.submip.min_fixing_ratio_per_mille.get())
-        .unwrap_or(0)
-        .min(999);
-    let target = (total_ints.saturating_mul(target_pm))
-        .div_ceil(1_000)
-        .min(total_ints.saturating_sub(1));
-
-    if discovery {
-        super::sort_safety_cands(&mut integral_cands, clock);
-    } else {
-        neighborhood_util::record_sort_ops(integral_cands.len(), clock);
-        integral_cands.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.3.cmp(&b.3)));
-    }
-    let mut prop_ctx = prop::TrialPropCtx {
-        trial_trail: &mut trial_trail,
-        prop: &mut prop,
-        st,
-        level_id,
-        prop_active: &mut prop_active,
-        prop_budget,
-        prop_spent: &mut prop_spent,
+    ladder.base_tightened_len = tightened_bounds.len();
+    tighten_fractional(
+        &mut trial,
+        &cands.fractional,
+        &mut tightened_bounds,
+        cancel,
         clock,
-    };
-
-    let mut scan_ops = 0_usize;
-    let mut zero_cost_hard_len = 0_usize;
-    for (has_cost, _, _, col_id, val) in integral_cands {
-        if clock::CancelToken::any_cancelled(cancel) {
-            return Ok(submip::SubMipOutcome::default());
-        }
-        if prop_ctx.clock.is_frame_expired() || unfixed_tracker.free_ints() <= 1 {
-            break;
-        }
-        scan_ops = scan_ops.saturating_add(1);
-        if scan_ops >= 64 {
-            prop_ctx.clock.record(clock::CounterFamily::Scan, 4);
-            scan_ops = 0;
-        }
-        let prev_entries = prop_ctx.trial_trail.entries().len();
-        if let Some(committed) = prop::try_commit_fixing(&mut prop_ctx, col_id, val)? {
-            if committed {
-                fixed.push((col_id, val));
-                if !has_cost {
-                    zero_cost_hard_len = fixed.len();
-                }
-            }
-            unfixed_tracker.advance(km, prop_ctx.trial_trail, prev_entries);
-        }
+    )?;
+    if trial.free_ints() == 0 {
+        return complete_settled_trial(km, &st, &trial, &ctx, cancel, clock);
     }
-    if scan_ops > 0 {
-        prop_ctx.clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(scan_ops.div_ceil(16).max(1)).unwrap_or(1),
-        );
-    }
-    let hard_fixed_len = fixed.len();
-
-    if *prop_ctx.prop_active && unfixed_tracker.free_ints() > 1 && fixed.len() < target {
-        frac_cands.sort_by(|a, b| {
-            a.0.total_cmp(&b.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-        for &(_, _, col_id, rounded_val, _, _) in &frac_cands {
-            if !*prop_ctx.prop_active
-                || fixed.len() >= target
-                || unfixed_tracker.free_ints() <= 1
-                || prop_ctx.clock.is_frame_expired()
-                || clock::CancelToken::any_cancelled(cancel)
-            {
-                break;
-            }
-            let prev_entries = prop_ctx.trial_trail.entries().len();
-            if let Some(committed) = prop::try_commit_fixing(&mut prop_ctx, col_id, rounded_val)? {
-                if committed {
-                    fixed.push((col_id, rounded_val));
-                }
-                unfixed_tracker.advance(km, prop_ctx.trial_trail, prev_entries);
-            }
-        }
-    }
-
-    for &(_, _, col_id, _, fl, ce) in &frac_cands {
-        if prop_ctx.clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
-        }
-        let Some(cbox) = prop_ctx.trial_trail.box_of(col_id) else {
-            continue;
-        };
-        if cbox.fixed_value().is_some() {
-            continue;
-        }
-        if fl == ce && unfixed_tracker.free_ints() <= 1 {
-            continue;
-        }
-        let new_lower = cbox.lower.finite().is_none_or(|lo| fl > lo).then_some(fl);
-        let new_upper = cbox.upper.finite().is_none_or(|hi| ce < hi).then_some(ce);
-        if new_lower.is_none() && new_upper.is_none() {
-            continue;
-        }
-        let prev_entries = prop_ctx.trial_trail.entries().len();
-        if prop::try_commit_interval(&mut prop_ctx, col_id, new_lower, new_upper)? {
-            if let Some(lo) = new_lower {
-                tightened_bounds.push((col_id, domain::Side::Lower, lo));
-            }
-            if let Some(hi) = new_upper {
-                tightened_bounds.push((col_id, domain::Side::Upper, hi));
-            }
-            unfixed_tracker.advance(km, prop_ctx.trial_trail, prev_entries);
-        }
-    }
-
-    if unfixed_tracker.free_ints() == 0 {
-        let vals: Vec<i64> = km
-            .columns()
-            .iter()
-            .map(|cs| {
-                prop_ctx.trial_trail.box_of(cs.id).map_or(0, |b| {
-                    verify::initial_integer_seed_in_box(&b, 0, st.locks.get(cs.id))
-                })
-            })
-            .collect();
-        let engine_before = clock.family_count(clock::CounterFamily::Engine);
-        let fact_before = clock.family_count(clock::CounterFamily::Factorisation);
-        let cand = verify::complete_and_verify_target(
-            km,
-            &vals,
-            lp_policy,
-            verify::completion_stage::CompletionTarget::new(
-                heur::CandidateSource::Rens,
-                Some(heur::RuleFamily::Rens),
-                false,
-                ctx.active_slot,
-            ),
-            cancel,
-            clock,
-        )?;
-        let solved_lp = clock.family_count(clock::CounterFamily::Engine) > engine_before
-            || clock.family_count(clock::CounterFamily::Factorisation) > fact_before;
-        return Ok(submip::SubMipOutcome {
-            candidate: cand,
-            lp_solves: u64::from(solved_lp),
-            presolve_infeasible: false,
-            ..Default::default()
-        });
-    }
-
-    if fixed.is_empty() && tightened_bounds.is_empty() {
+    if trial.fixed.is_empty() && tightened_bounds.is_empty() {
         return Ok(submip::SubMipOutcome::default());
     }
 
-    let mut spec = submip::SubMipSpec {
-        fixed_integers: fixed,
+    let (stop_mode, search_mode) = if discovery {
+        (
+            submip::SubMipStopMode::StopOnFirst,
+            submip::SubMipSearchMode::FeasibilityFirst,
+        )
+    } else {
+        (
+            submip::SubMipStopMode::ContinueImproving,
+            submip::SubMipSearchMode::Optimality,
+        )
+    };
+    let spec = submip::SubMipSpec {
+        fixed_integers: trial.fixed,
         tightened_bounds,
         extra_rows: Vec::new(),
         override_objective: None,
@@ -288,81 +177,188 @@ pub(crate) fn run_rens_with_context(
         source: heur::CandidateSource::Rens,
         rule: Some(heur::RuleFamily::Rens),
         active_slot: ctx.active_slot,
-        stop_mode: if discovery {
-            submip::SubMipStopMode::StopOnFirst
-        } else {
-            submip::SubMipStopMode::ContinueImproving
-        },
+        stop_mode,
     };
 
-    let submip_extras = ctx.extras(
-        &[],
-        if discovery {
-            submip::SubMipSearchMode::FeasibilityFirst
-        } else {
-            submip::SubMipSearchMode::Optimality
-        },
-    );
-    let mut out = submip::run_submip_with_extras(
+    ladder.solve(km, spec, &ctx, search_mode, cancel, clock)
+}
+
+/// Fixes the fractional columns closest to an integer until `target` columns are fixed. Runs only
+/// while fixings are propagated.
+fn round_fractional(
+    trial: &mut prop::TrialFixings<'_>,
+    cands: &mut [FractionalCand],
+    target: usize,
+    clock: &mut clock::DetClock,
+) -> Result<(), heur::HeurError> {
+    if !trial.is_propagating() || trial.free_ints() <= 1 || trial.fixed.len() >= target {
+        return Ok(());
+    }
+    cands.sort_by(|a, b| {
+        a.diff
+            .total_cmp(&b.diff)
+            .then_with(|| b.cost.cmp(&a.cost))
+            .then_with(|| a.col.cmp(&b.col))
+    });
+    for cand in cands {
+        if !trial.is_propagating() || !trial.wants_more(target, clock) {
+            break;
+        }
+        trial.fix(cand.col, cand.rounded, clock)?;
+    }
+
+    Ok(())
+}
+
+/// Tightens the columns still open to the two integers around their relaxation value.
+fn tighten_fractional(
+    trial: &mut prop::TrialFixings<'_>,
+    cands: &[FractionalCand],
+    tightened_bounds: &mut Vec<(problem::column::Id, domain::Side, i64)>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<(), heur::HeurError> {
+    for &FractionalCand {
+        col, floor, ceil, ..
+    } in cands
+    {
+        if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
+            break;
+        }
+        let Some(cbox) = trial.trail().box_of(col) else {
+            continue;
+        };
+        if cbox.fixed_value().is_some() || (floor == ceil && trial.free_ints() <= 1) {
+            continue;
+        }
+        let new_lower = (cbox.lower.finite().is_none_or(|lo| floor > lo)).then_some(floor);
+        let new_upper = (cbox.upper.finite().is_none_or(|hi| ceil < hi)).then_some(ceil);
+        if new_lower.is_none() && new_upper.is_none() {
+            continue;
+        }
+        if trial.tighten(col, new_lower, new_upper, clock)? {
+            tightened_bounds.extend(new_lower.map(|lo| (col, domain::Side::Lower, lo)));
+            tightened_bounds.extend(new_upper.map(|hi| (col, domain::Side::Upper, hi)));
+        }
+    }
+
+    Ok(())
+}
+
+/// Completes the point of a trial that fixed every integer column, without a sub-MIP.
+fn complete_settled_trial(
+    km: &model::Model,
+    st: &structure::Structure,
+    trial: &prop::TrialFixings<'_>,
+    ctx: &super::SubMipContext<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<submip::SubMipOutcome, heur::HeurError> {
+    let vals: Vec<i64> = km
+        .columns()
+        .iter()
+        .map(|cs| {
+            trial.trail().box_of(cs.id).map_or(0, |b| {
+                verify::initial_integer_seed_in_box(&b, 0, st.locks.get(cs.id))
+            })
+        })
+        .collect();
+    let lp_work = |clock: &clock::DetClock| {
+        (
+            clock.family_count(clock::CounterFamily::Engine),
+            clock.family_count(clock::CounterFamily::Factorisation),
+        )
+    };
+    let before = lp_work(clock);
+    let candidate = verify::complete_and_verify_target(
         km,
-        &spec,
-        submip_extras,
-        heur_policy,
-        lp_policy,
+        &vals,
+        ctx.lp_policy,
+        completion_stage::CompletionTarget::new(
+            heur::CandidateSource::Rens,
+            Some(heur::RuleFamily::Rens),
+            false,
+            ctx.active_slot,
+        ),
         cancel,
         clock,
     )?;
 
-    let mut frac_mode = RensFractionalMode::Tighten;
-    // In discovery mode, bound the relaxation ladder (`hard -> zero-cost -> open/half`).
-    // When an incumbent already exists, allow at most one rollback from speculative fractional
-    // rounding back to hard-integral fixings, avoiding wider sub-MIPs that near the full model.
-    let max_retries = if discovery { 3_usize } else { 1_usize };
-    for _ in 0..max_retries {
-        if out.candidate.is_some()
-            || !out.presolve_infeasible
-            || clock.is_frame_expired()
-            || clock::CancelToken::any_cancelled(cancel)
-        {
-            break;
+    Ok(submip::SubMipOutcome {
+        candidate,
+        lp_solves: u64::from(lp_work(clock) != before),
+        presolve_infeasible: false,
+        ..Default::default()
+    })
+}
+
+/// Wider and wider versions of a RENS sub-MIP, for when presolve proves one infeasible.
+struct RelaxationLadder {
+    /// Whether no incumbent is known.
+    discovery: bool,
+    /// Fixings of columns that are integral in the relaxation; the later ones were rounded.
+    hard_fixed_len: usize,
+    /// Prefix of those that ends at the last column without a cost.
+    zero_cost_hard_len: usize,
+    /// Tightenings of the local boxes, which precede those of the fractional columns.
+    base_tightened_len: usize,
+    /// Whether the fractional columns got their full boxes back.
+    opened_intervals: bool,
+}
+
+impl RelaxationLadder {
+    /// Solves `spec`, widening it while presolve proves it infeasible. With an incumbent it allows
+    /// one rollback, from speculative rounding to the hard-integral fixings, and avoids wider
+    /// sub-MIPs that near the full model.
+    fn solve(
+        &mut self,
+        km: &model::Model,
+        mut spec: submip::SubMipSpec,
+        ctx: &super::SubMipContext<'_>,
+        search_mode: submip::SubMipSearchMode,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<submip::SubMipOutcome, heur::HeurError> {
+        let extras = ctx.extras(&[], search_mode);
+        let mut out = ctx.solve(km, &spec, extras, cancel, clock)?;
+        let max_retries = if self.discovery { 3 } else { 1 };
+        for _ in 0..max_retries {
+            if out.candidate.is_some()
+                || !out.presolve_infeasible
+                || clock.is_frame_expired()
+                || clock::CancelToken::any_cancelled(cancel)
+                || !self.widen(&mut spec)
+            {
+                break;
+            }
+            let mut retry = ctx.solve(km, &spec, extras, cancel, clock)?;
+            retry.lp_solves = retry.lp_solves.saturating_add(out.lp_solves);
+            out = retry;
         }
-        let relaxed = match frac_mode {
-            _ if spec.fixed_integers.len() > hard_fixed_len => {
-                spec.fixed_integers.truncate(hard_fixed_len);
-                !spec.fixed_integers.is_empty() || !spec.tightened_bounds.is_empty()
-            }
-            _ if !discovery => false,
-            _ if zero_cost_hard_len > 0 && spec.fixed_integers.len() > zero_cost_hard_len => {
-                spec.fixed_integers.truncate(zero_cost_hard_len);
-                !spec.fixed_integers.is_empty() || !spec.tightened_bounds.is_empty()
-            }
-            RensFractionalMode::Tighten if spec.tightened_bounds.len() > base_tightened_len => {
-                frac_mode = RensFractionalMode::LeaveOpen;
-                spec.tightened_bounds.truncate(base_tightened_len);
-                !spec.fixed_integers.is_empty() || !spec.tightened_bounds.is_empty()
-            }
-            _ if spec.fixed_integers.len() > 1 => {
-                frac_mode = RensFractionalMode::LeaveOpen;
-                spec.fixed_integers.truncate(spec.fixed_integers.len() / 2);
-                true
-            }
-            _ => false,
-        };
-        if !relaxed {
-            break;
-        }
-        let mut retry = submip::run_submip_with_extras(
-            km,
-            &spec,
-            submip_extras,
-            heur_policy,
-            lp_policy,
-            cancel,
-            clock,
-        )?;
-        retry.lp_solves = retry.lp_solves.saturating_add(out.lp_solves);
-        out = retry;
+
+        Ok(out)
     }
 
-    Ok(out)
+    /// Drops the least certain restrictions of `spec`. Returns `false` when none can go or nothing
+    /// would be left.
+    fn widen(&mut self, spec: &mut submip::SubMipSpec) -> bool {
+        let fixed = spec.fixed_integers.len();
+        if fixed > self.hard_fixed_len {
+            spec.fixed_integers.truncate(self.hard_fixed_len);
+        } else if !self.discovery {
+            return false;
+        } else if self.zero_cost_hard_len > 0 && fixed > self.zero_cost_hard_len {
+            spec.fixed_integers.truncate(self.zero_cost_hard_len);
+        } else if !self.opened_intervals && spec.tightened_bounds.len() > self.base_tightened_len {
+            self.opened_intervals = true;
+            spec.tightened_bounds.truncate(self.base_tightened_len);
+        } else if fixed > 1 {
+            self.opened_intervals = true;
+            spec.fixed_integers.truncate(fixed / 2);
+        } else {
+            return false;
+        }
+
+        !spec.fixed_integers.is_empty() || !spec.tightened_bounds.is_empty()
+    }
 }
