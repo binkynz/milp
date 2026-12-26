@@ -527,20 +527,14 @@ pub(super) fn build_derived_vub_index(
         separate::BaseSlices::new(bases),
         crate::vub::derive::DerivedWorkMeter::new(vub_budget, &mut ops, input.cancel),
     )?;
-    let merge_rem = vub_budget.saturating_sub(ops);
-    let merged = if merge_rem > 0 {
-        built.merge_vub_table_budgeted(
-            input.model.problem,
-            &input.model.structure.vubs,
-            merge_rem,
-            &mut ops,
-            input.cancel,
-        )
-    } else if clock::CancelToken::any_cancelled(input.cancel) {
-        None
-    } else {
-        Some(())
-    };
+    // `ops` already holds the work spent on the bases, so the merge stops at the same total.
+    let merged = built.merge_vub_table_budgeted(
+        input.model.problem,
+        &input.model.structure.vubs,
+        vub_budget,
+        &mut ops,
+        input.cancel,
+    );
     charge_round_work(
         vub_frame,
         clock::CounterFamily::Scan,
@@ -569,10 +563,11 @@ pub(super) fn build_derived_vub_index(
 mod tests {
     use milp_core::problem::{builder, constraint, objective};
     use milp_core::{clock, domain};
-    use milp_model::kernel::{model, structure};
+    use milp_model::kernel::{cut_proof, model, structure};
 
     use crate::control as scheduler;
     use crate::control::round;
+    use crate::vub::{self, derive};
     use crate::{env, exact, settings};
 
     #[test]
@@ -618,5 +613,78 @@ mod tests {
         assert!(build().is_some_and(|index| index.has_any(&prob)));
         cancel.cancel();
         assert!(build().is_none());
+    }
+
+    #[test]
+    fn static_bounds_merge_after_bases_spend_over_half_the_budget() {
+        const PAIRS: u32 = 30;
+        const BUDGET: u64 = 100;
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut b = builder::Builder::new();
+        let y = b.add_binary().expect("y");
+        for i in 0..PAIRS {
+            let x = b.add_continuous(0, 100).expect("x");
+            b.add_linear_domain(vec![(x, 1), (y, -50)], domain::Range::AtMost(0), tag(i))
+                .expect("pair row");
+        }
+        let z = b.add_continuous(0, 100).expect("z");
+        let z_row = b
+            .add_linear_domain(vec![(z, 1), (y, -30)], domain::Range::AtMost(0), tag(PAIRS))
+            .expect("static row");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(z, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = vec![0.5_f64; prob.columns().len()];
+        // Only the static table knows the bound on `z`: its row is left out of the bases.
+        let mut bases = env::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        bases.retain(|base| base.derivation.terms().all(|(col, _)| col != z));
+        let bound = structure::VubEntry {
+            variable: z,
+            binary: y,
+            factor: 30,
+            offset: 0,
+            validity: prob.validity(),
+        };
+        let mut st = structure::Structure::new();
+        st.vubs.insert(bound);
+        let scope = env::SeparationScope::root(prob.validity(), objective::LevelId::new(0));
+
+        let mut bases_ops = 0_u64;
+        vub::DerivedVubIndex::from_bases_budgeted(
+            &prob,
+            &col_sides,
+            scope,
+            env::BaseSlices::new(&bases),
+            derive::DerivedWorkMeter::new(BUDGET, &mut bases_ops, None),
+        )
+        .expect("bases");
+        assert!((BUDGET / 2..BUDGET).contains(&bases_ops), "{bases_ops}");
+
+        let input = round::CutRoundInput::new(
+            env::ModelContext::new(&prob, &st),
+            env::RelaxationState::new(&col_sides, &row_sides, &point),
+            scope,
+            scheduler::RoundBudget::new(16, 1_024, BUDGET),
+            settings::CutSettings::default(),
+        );
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let index = super::build_derived_vub_index(&input, &bases, 1, &mut clk, &mut 0_u64)
+            .expect("not cancelled");
+        assert!(index.table.entries_of(z).contains(&bound));
+        let (rows, _) = index.lookup(bound).expect("static row premise");
+        assert_eq!(
+            rows,
+            &[(
+                cut_proof::RowPremise::problem(z_row, domain::Side::Upper, 1, 0),
+                1
+            )]
+        );
     }
 }

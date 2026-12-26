@@ -244,6 +244,9 @@ impl DerivedVubIndex {
         work: &mut u64,
         cancel: Option<&clock::CancelToken>,
     ) -> Option<()> {
+        if clock::CancelToken::any_cancelled(cancel) {
+            return None;
+        }
         let mut missing_by_pair: BTreeMap<(column::Id, column::Id), Vec<structure::VubEntry>> =
             BTreeMap::new();
         // Existing table records keyed by `(variable, binary, factor, offset)`, seeded once per
