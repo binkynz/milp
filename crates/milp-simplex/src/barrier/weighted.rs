@@ -7,7 +7,7 @@
 
 use milp_core::index::Key as _;
 
-use super::{kernel, symbolic};
+use super::{kernel, lanes, pass, symbolic};
 use crate::{session, slot, sparse};
 
 const SITE: &&str = &"barrier::weighted";
@@ -26,6 +26,8 @@ pub(super) struct Weighted {
     apart: sparse::Lines<slot::Row, f64>,
     // The column left out at each position, or `ROW`.
     column: Vec<u32>,
+    // The position of each column left out, or `ROW`.
+    outside: Vec<u32>,
     // Positions whose column of the factor reaches a column left out.
     coupled: Vec<bool>,
 }
@@ -59,6 +61,7 @@ impl Weighted {
         let mut start = vec![0_usize; dimension + 1];
         let mut apart: Vec<Vec<(slot::Row, f64)>> = vec![Vec::new(); dimension];
         let mut columns = vec![ROW; dimension];
+        let mut outside = vec![ROW; kept.len()];
         for (column, &keep) in (0_u32..).zip(kept) {
             let mut line = Vec::new();
             for (row, value) in by_column.line(column).into_iter().flatten() {
@@ -76,6 +79,7 @@ impl Weighted {
             let at = kernel::at(symbolic.position(), vertex, SITE)?;
             vertex += 1;
             *kernel::at_mut(&mut columns, at as usize, SITE)? = column;
+            *kernel::at_mut(&mut outside, column as usize, SITE)? = at;
             for &(row, value) in &line {
                 kernel::at_mut(&mut apart, row.slot(), SITE)?
                     .push((slot::Row::from_slot(at), value));
@@ -106,6 +110,7 @@ impl Weighted {
             apart: sparse::Lines::from_lines(apart),
             coupled: coupled(&columns, symbolic)?,
             column: columns,
+            outside,
         })
     }
 
@@ -114,6 +119,13 @@ impl Weighted {
         let column = self.column.get(at).filter(|&&column| column != ROW)?;
 
         Some(*column as usize)
+    }
+
+    /// The position of `column` if it is left out.
+    pub(super) fn position(&self, column: usize) -> Option<usize> {
+        let position = self.outside.get(column).filter(|&&at| at != ROW)?;
+
+        Some(*position as usize)
     }
 
     /// Adds the entries of position `at` from the diagonal on into `into`, at the places `local`
@@ -173,33 +185,30 @@ impl Weighted {
         Ok((kind, count))
     }
 
-    /// The product of the matrix with `x`, with `shift` on the diagonal of the rows.
-    pub(super) fn product(
+    /// The product of the matrix with every lane of `x`, with `shift` on the diagonal of the rows.
+    pub(super) fn product<const N: usize>(
         &self,
         (weights, shift): (&[f64], f64),
-        x: &[f64],
-    ) -> Result<Vec<f64>, session::InvariantError> {
+        x: &[lanes::Lanes<N>],
+    ) -> Result<Vec<lanes::Lanes<N>>, session::InvariantError> {
         let mut image = Vec::with_capacity(x.len());
         for (at, own) in x.iter().enumerate() {
             let mut sum = match self.left_out(at) {
-                Some(column) => -own / kernel::at(weights, column, SITE)?,
-                None => shift * own,
+                Some(column) => {
+                    let weight = kernel::at(weights, column, SITE)?;
+                    own.map(|own| -own / weight)
+                }
+                None => lanes::scaled(*own, shift),
             };
             for (other, value) in self.apart(at)? {
-                sum += value * kernel::at(x, other.slot(), SITE)?;
+                let other = kernel::at(x, other.slot(), SITE)?;
+                sum = lanes::plus(sum, lanes::scaled(other, value));
             }
             image.push(sum);
         }
-        for (column, weight) in (0..self.by_column.count()).zip(weights) {
-            let mut sum = 0.0;
-            for (row, value) in self.by_column.line(column).into_iter().flatten() {
-                sum += value * kernel::at(x, row.slot(), SITE)?;
-            }
-            sum *= weight;
-            for (row, value) in self.by_column.line(column).into_iter().flatten() {
-                *kernel::at_mut(&mut image, row.slot(), SITE)? += value * sum;
-            }
-        }
+        pass::through(&self.by_column, x, &mut image, |column, _, sum| {
+            Ok(lanes::scaled(sum, kernel::at(weights, column, SITE)?))
+        })?;
         Ok(image)
     }
 
@@ -219,13 +228,12 @@ fn coupled(
     symbolic: &symbolic::Symbolic,
 ) -> Result<Vec<bool>, session::InvariantError> {
     let mut coupled = vec![false; columns.len()];
-    for bounds in symbolic.panels().windows(2) {
+    for (panel, bounds) in symbolic.panels().windows(2).enumerate() {
         let &[begin, end] = bounds else {
             return Err(session::InvariantError { at: SITE });
         };
-        let (first, last) = symbolic.bounds(end - 1)?;
         let mut reaches = false;
-        for &row in kernel::span(symbolic.index(), first, last, SITE)? {
+        for &row in symbolic.below(panel)? {
             reaches |= kernel::at(columns, row as usize, SITE)? != ROW;
         }
         for at in (begin..end).rev() {
@@ -293,10 +301,11 @@ mod tests {
                 rhs.resize((rows + long) as usize, 0.0);
                 let wanted = fixture::picked(&rhs, symbolic.order());
                 let mut inner = wanted.clone();
-                let mut local = Vec::new();
-                factor.forward(&symbolic, &mut inner, &mut local).unwrap();
-                factor.backward(&symbolic, &mut inner, &mut local).unwrap();
-                let image = matrix.product((&weights, 0.0), &inner).unwrap();
+                let (single, _) = inner.as_chunks_mut::<1>();
+                factor.forward(&symbolic, single).unwrap();
+                factor.backward(&symbolic, single).unwrap();
+                let image = matrix.product((&weights, 0.0), single).unwrap();
+                let image = image.into_flattened();
                 let mut y = fixture::picked(&inner, symbolic.position());
                 y.truncate(rows as usize);
                 let mut product = problem::gather(&by_column, &y).unwrap();

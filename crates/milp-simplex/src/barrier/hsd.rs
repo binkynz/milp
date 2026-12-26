@@ -394,9 +394,14 @@ fn advance(
         numeric::Ended::Overflow => return Ok(Step::Failed),
         numeric::Ended::Expired => return Ok(Step::Expired),
     }
-    let newton = direction::Newton::new(form, solver, point, clock)?;
     let predictor = products::Products::towards(point, 0.0, None);
-    let affine = newton.solve(residual, 1.0, &predictor, clock)?;
+    let (newton, affine) = direction::Newton::new(
+        form,
+        solver,
+        point,
+        direction::Aim::new(residual, 1.0, &predictor),
+        clock,
+    )?;
     let reach = point.reach(&affine).min(1.0);
     let short = 1.0 - reach;
     let centring = short * short * short.min(MAX_CENTRING);
@@ -404,7 +409,10 @@ fn advance(
     let ahead = residual.product < AHEAD * residual.largest() / start;
     let aim = if ahead { 1.0 } else { centring } * residual.product;
     let corrector = products::Products::towards(point, aim, Some(&affine));
-    let mut combined = newton.solve(residual, 1.0 - centring, &corrector, clock)?;
+    let mut combined = newton.solve(
+        direction::Aim::new(residual, 1.0 - centring, &corrector),
+        clock,
+    )?;
     let mut length = (BOUNDARY * point.reach(&combined)).min(1.0);
 
     // Extra solves with the same factor pay for themselves while they lengthen the step.
@@ -415,7 +423,7 @@ fn advance(
         }
         let hoped = (length + STEP_GAIN).min(1.0);
         let outlying = products::Products::centred(point, &combined, hoped, aim);
-        let correction = newton.solve(residual, 0.0, &outlying, clock)?;
+        let correction = newton.solve(direction::Aim::new(residual, 0.0, &outlying), clock)?;
         let corrected = combined.moved(&correction, 1.0);
         let longer = (BOUNDARY * point.reach(&corrected)).min(1.0);
         if longer.is_nan() || longer < length + LEAST_GAIN * STEP_GAIN {
@@ -425,7 +433,7 @@ fn advance(
     }
     if length < CRAMPED_STEP {
         let halfway = products::Products::towards(point, 0.5 * residual.product, None);
-        let safer = newton.solve(residual, 0.5, &halfway, clock)?;
+        let safer = newton.solve(direction::Aim::new(residual, 0.5, &halfway), clock)?;
         let longer = (BOUNDARY * point.reach(&safer)).min(1.0);
         if 0.5 * longer > length {
             (combined, length) = (safer, longer);

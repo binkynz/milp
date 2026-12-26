@@ -22,7 +22,7 @@ mod plan;
 
 use milp_core::clock;
 
-use super::{dense, kernel, symbolic, weighted};
+use super::{dense, kernel, lanes, symbolic, weighted};
 use crate::session;
 
 const SITE: &&str = &"barrier::numeric";
@@ -168,22 +168,29 @@ impl Factor {
         done.charge(clock)
     }
 
-    /// Solves `L x = x` in place using caller-provided `local` scratch.
-    pub(super) fn forward(
+    /// Solves `L x = x` in place for every lane.
+    pub(super) fn forward<const N: usize>(
         &self,
         symbolic: &symbolic::Symbolic,
-        x: &mut [f64],
-        local: &mut Vec<f64>,
+        x: &mut [lanes::Lanes<N>],
     ) -> Result<(), session::InvariantError> {
-        for bounds in symbolic.panels().windows(2) {
-            let (begin, end, below) = shape(symbolic, bounds)?;
+        let mut local = Vec::new();
+        for (panel, bounds) in symbolic.panels().windows(2).enumerate() {
+            let (begin, end) = columns(bounds)?;
+            let below = symbolic.below(panel)?;
             let own = kernel::span(x, begin, end, SITE)?;
-            if own.iter().all(|&entry| entry == 0.0) {
+            // A lane without an entry here is left as it is, down to the signs of its zeros.
+            let live: [bool; N] =
+                std::array::from_fn(|at| !lanes::lane(own, at).all(|entry| entry == 0.0));
+            if !live.contains(&true) {
                 continue;
             }
+            let all = !live.contains(&false);
             if let &[entry] = own {
-                for (&row, value) in below.iter().zip(self.column(symbolic, begin)?) {
-                    *kernel::at_mut(x, row as usize, SITE)? -= entry * value;
+                for (&row, &value) in below.iter().zip(self.column(symbolic, begin)?) {
+                    let into = kernel::at_mut(x, row as usize, SITE)?;
+                    let less = lanes::minus(*into, lanes::scaled(entry, value));
+                    *into = if all { less } else { chosen(live, less, *into) };
                 }
                 continue;
             }
@@ -191,19 +198,20 @@ impl Factor {
             // column covers the end of this.
             local.clear();
             local.extend_from_slice(own);
-            local.resize(end - begin + below.len(), 0.0);
+            local.resize(end - begin + below.len(), [0.0; N]);
             for first in (begin..end).step_by(dense::WIDTH) {
                 let last = (first + dense::WIDTH).min(end);
-                let mut sources: [dense::Weighted<'_>; dense::WIDTH] = [(&[], 0.0); dense::WIDTH];
+                let mut sources: [(&[f64], lanes::Lanes<N>); dense::WIDTH] =
+                    [(&[], [0.0; N]); dense::WIDTH];
                 for (source, column) in sources.iter_mut().zip(first..last) {
                     let inside = last - 1 - column;
                     let values = self.column(symbolic, column)?;
-                    let entry = kernel::at(local, column - begin, SITE)?;
+                    let entry = kernel::at(&local, column - begin, SITE)?;
                     let group = local
                         .get_mut(column + 1 - begin..last - begin)
                         .ok_or(session::InvariantError { at: SITE })?;
-                    for (other, value) in group.iter_mut().zip(values) {
-                        *other -= entry * value;
+                    for (other, &value) in group.iter_mut().zip(values) {
+                        *other = lanes::minus(*other, lanes::scaled(entry, value));
                     }
                     *source = (kernel::span(values, inside, values.len(), SITE)?, entry);
                 }
@@ -211,35 +219,46 @@ impl Factor {
                     .get_mut(last - begin..)
                     .ok_or(session::InvariantError { at: SITE })?;
                 let sources = kernel::span(&sources, 0, last - first, SITE)?;
-                dense::subtract(rest, sources, 0, false)?;
+                lanes::subtract(rest, sources)?;
             }
             let (own, added) = local
                 .split_at_checked(end - begin)
                 .ok_or(session::InvariantError { at: SITE })?;
-            x.get_mut(begin..end)
-                .ok_or(session::InvariantError { at: SITE })?
-                .copy_from_slice(own);
-            for (&row, added) in below.iter().zip(added) {
-                *kernel::at_mut(x, row as usize, SITE)? += added;
+            let into = x
+                .get_mut(begin..end)
+                .ok_or(session::InvariantError { at: SITE })?;
+            if all {
+                into.copy_from_slice(own);
+            } else {
+                for (into, &own) in into.iter_mut().zip(own) {
+                    *into = chosen(live, own, *into);
+                }
+            }
+            for (&row, &added) in below.iter().zip(added) {
+                let into = kernel::at_mut(x, row as usize, SITE)?;
+                let more = lanes::plus(*into, added);
+                *into = if all { more } else { chosen(live, more, *into) };
             }
         }
         Ok(())
     }
 
-    /// Solves `D Lᵀ x = x` in place using caller-provided `local` scratch.
-    pub(super) fn backward(
+    /// Solves `D Lᵀ x = x` in place for every lane.
+    pub(super) fn backward<const N: usize>(
         &self,
         symbolic: &symbolic::Symbolic,
-        x: &mut [f64],
-        local: &mut Vec<f64>,
+        x: &mut [lanes::Lanes<N>],
     ) -> Result<(), session::InvariantError> {
-        for bounds in symbolic.panels().windows(2).rev() {
-            let (begin, end, below) = shape(symbolic, bounds)?;
+        let mut local = Vec::new();
+        for (panel, bounds) in symbolic.panels().windows(2).enumerate().rev() {
+            let (begin, end) = columns(bounds)?;
+            let below = symbolic.below(panel)?;
             if end - begin == 1 {
-                let mut own =
-                    kernel::at(x, begin, SITE)? / kernel::at(&self.whole.pivot, begin, SITE)?;
-                for (&row, value) in below.iter().zip(self.column(symbolic, begin)?) {
-                    own -= value * kernel::at(x, row as usize, SITE)?;
+                let pivot = kernel::at(&self.whole.pivot, begin, SITE)?;
+                let mut own = kernel::at(x, begin, SITE)?.map(|own| own / pivot);
+                for (&row, &value) in below.iter().zip(self.column(symbolic, begin)?) {
+                    let known = kernel::at(x, row as usize, SITE)?;
+                    own = lanes::minus(own, lanes::scaled(known, value));
                 }
                 *kernel::at_mut(x, begin, SITE)? = own;
                 continue;
@@ -253,14 +272,14 @@ impl Factor {
                 let (head, after) = local
                     .split_at_mut_checked(column + 1 - begin)
                     .ok_or(session::InvariantError { at: SITE })?;
-                let known = dense::dot(self.column(symbolic, column)?, after);
+                let known = lanes::dot(self.column(symbolic, column)?, after);
                 let pivot = kernel::at(&self.whole.pivot, column, SITE)?;
                 let own = kernel::at_mut(head, column - begin, SITE)?;
-                *own = *own / pivot - known;
+                *own = lanes::minus(own.map(|own| own / pivot), known);
             }
             x.get_mut(begin..end)
                 .ok_or(session::InvariantError { at: SITE })?
-                .copy_from_slice(kernel::span(local, 0, end - begin, SITE)?);
+                .copy_from_slice(kernel::span(&local, 0, end - begin, SITE)?);
         }
         Ok(())
     }
@@ -310,7 +329,7 @@ impl Store {
         let begin = kernel::at(symbolic.panels(), panel, SITE)?;
         let end = kernel::at(symbolic.panels(), panel + 1, SITE)?;
         let mut done = Done {
-            count: self.block.open(symbolic, begin, end)?,
+            count: self.block.open(symbolic.below(panel)?, begin, end)?,
             dependent: 0,
             finite: false,
         };
@@ -345,8 +364,8 @@ impl Store {
             let used = kernel::at(&self.queue.used, slot - self.panel, SITE)?;
             let columns = kernel::at(symbolic.panels(), slot, SITE)?
                 ..kernel::at(symbolic.panels(), slot + 1, SITE)?;
-            let (first, last) = symbolic.bounds(columns.end - 1)?;
-            let rows = kernel::span(symbolic.index(), first + used, last, SITE)?;
+            let below = symbolic.below(slot)?;
+            let rows = kernel::span(below, used, below.len(), SITE)?;
             let inside = rows.partition_point(|&row| (row as usize) < end);
 
             self.block.aim(rows)?;
@@ -462,12 +481,9 @@ impl Store {
         panel: usize,
         used: usize,
     ) -> Result<(), session::InvariantError> {
-        let last = kernel::at(symbolic.panels(), panel + 1, SITE)? - 1;
-        let (begin, end) = symbolic.bounds(last)?;
-        if begin + used >= end {
+        let Some(&row) = symbolic.below(panel)?.get(used) else {
             return Ok(());
-        }
-        let row = kernel::at(symbolic.index(), begin + used, SITE)?;
+        };
         let owner = symbolic.owner(row as usize)? as usize;
         let Some(head) = self.queue.head.get_mut(owner - self.panel) else {
             self.queue.left.push((panel, used));
@@ -481,21 +497,26 @@ impl Store {
     }
 }
 
-// First column of a panel, the column after its last, and its rows below them.
-fn shape<'a>(
-    symbolic: &'a symbolic::Symbolic,
-    bounds: &[usize],
-) -> Result<(usize, usize, &'a [u32]), session::InvariantError> {
-    let &[begin, end] = bounds else {
-        return Err(session::InvariantError { at: SITE });
-    };
-    let (first, last) = symbolic.bounds(end - 1)?;
+// The lanes of `new` that are `live`, and those of `old` that are not.
+fn chosen<const N: usize>(
+    live: [bool; N],
+    mut new: lanes::Lanes<N>,
+    old: lanes::Lanes<N>,
+) -> lanes::Lanes<N> {
+    for ((new, old), live) in new.iter_mut().zip(old).zip(live) {
+        if !live {
+            *new = old;
+        }
+    }
+    new
+}
 
-    Ok((
-        begin,
-        end,
-        kernel::span(symbolic.index(), first, last, SITE)?,
-    ))
+// First column of a panel and the column after its last.
+fn columns(bounds: &[usize]) -> Result<(usize, usize), session::InvariantError> {
+    match bounds {
+        &[begin, end] => Ok((begin, end)),
+        _ => Err(session::InvariantError { at: SITE }),
+    }
 }
 
 impl Block {
@@ -506,15 +527,13 @@ impl Block {
         }
     }
 
-    // Starts the block of columns `begin..end`, all zero.
+    // Starts the block of columns `begin..end` with the rows `below` them, all zero.
     fn open(
         &mut self,
-        symbolic: &symbolic::Symbolic,
+        below: &[u32],
         begin: usize,
         end: usize,
     ) -> Result<u64, session::InvariantError> {
-        let (first, last) = symbolic.bounds(end - 1)?;
-        let below = kernel::span(symbolic.index(), first, last, SITE)?;
         self.begin = begin;
         self.width = end - begin;
         self.height = self.width + below.len();
@@ -638,7 +657,7 @@ mod tests {
 
     use milp_core::index::Key as _;
 
-    use crate::barrier::{fixture, graph, numeric, problem, symbolic, weighted};
+    use crate::barrier::{fixture, graph, lanes, numeric, problem, symbolic, weighted};
     use crate::{slot, sparse};
 
     struct System {
@@ -687,13 +706,9 @@ mod tests {
         fn solve(&self, rhs: &[f64]) -> Vec<f64> {
             let order = self.symbolic.order();
             let mut inner = fixture::picked(rhs, order);
-            let mut local = Vec::new();
-            self.factor
-                .forward(&self.symbolic, &mut inner, &mut local)
-                .unwrap();
-            self.factor
-                .backward(&self.symbolic, &mut inner, &mut local)
-                .unwrap();
+            let (single, _) = inner.as_chunks_mut::<1>();
+            self.factor.forward(&self.symbolic, single).unwrap();
+            self.factor.backward(&self.symbolic, single).unwrap();
 
             fixture::picked(&inner, self.symbolic.position())
         }
@@ -756,6 +771,45 @@ mod tests {
 
                 assert!(error < 1e-8, "{rows} rows, {per_column} each: {error}");
                 assert_eq!(system.factor.dependent(), 0);
+            }
+        }
+    }
+
+    // Right-hand sides with entries everywhere, at the end alone, and nowhere but for the signs of
+    // their zeros, so that lanes differ in the panels they skip.
+    #[test]
+    fn systems_solved_side_by_side_come_out_as_on_their_own_to_the_bit() {
+        for (rows, per_column) in [(1, 1), (65, 65), (200, 2), (300, 3), (300, 40)] {
+            let mut system = random(rows, per_column, u64::from(rows));
+            assert_eq!(system.refactor(0.5), numeric::Ended::Factored);
+            let full: Vec<f64> = (0..rows)
+                .map(|row| f64::from(row % 5) / 3.0 - 0.7)
+                .collect();
+            let late: Vec<f64> = (0..rows)
+                .map(|row| if row + 3 < rows { -0.0 } else { 1.1 })
+                .collect();
+            let none = vec![-0.0; rows as usize];
+            let solved = |x: &mut [[f64; 1]]| {
+                system.factor.forward(&system.symbolic, x).unwrap();
+                system.factor.backward(&system.symbolic, x).unwrap();
+            };
+            for (left, right) in [
+                (&full, &late),
+                (&late, &full),
+                (&none, &late),
+                (&full, &full),
+            ] {
+                let mut both: Vec<[f64; 2]> =
+                    left.iter().zip(right).map(|(&a, &b)| [a, b]).collect();
+                system.factor.forward(&system.symbolic, &mut both).unwrap();
+                system.factor.backward(&system.symbolic, &mut both).unwrap();
+                for (lane, own) in [left, right].into_iter().enumerate() {
+                    let mut alone = own.clone();
+                    solved(alone.as_chunks_mut::<1>().0);
+                    let found: Vec<u64> = lanes::lane(&both, lane).map(f64::to_bits).collect();
+                    let known: Vec<u64> = alone.into_iter().map(f64::to_bits).collect();
+                    assert_eq!(found, known, "{rows} rows, {per_column} each, lane {lane}");
+                }
             }
         }
     }

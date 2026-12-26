@@ -1,7 +1,9 @@
 //! Interior iterate of the embedding, its residuals, and boundary step lengths.
 
-use crate::barrier::{form, kernel, problem};
+use crate::barrier::{form, kernel, pass};
 use crate::session;
+
+const SITE: &&str = &"barrier::point";
 
 /// Primal value and slack of one column with their multipliers.
 ///
@@ -83,13 +85,19 @@ impl Point {
     }
 
     pub(super) fn residual(&self, form: &form::Form) -> Result<Residual, session::InvariantError> {
-        let x: Vec<f64> = self.primal().collect();
-        let mut primal = problem::gather(&form.by_row, &x)?;
+        let mut rows = vec![[0.0]; form.equations()];
+        let mut dual = Vec::with_capacity(self.cells.len());
+        let mut x = self.primal();
+        let (y, _) = self.y.as_chunks::<1>();
+        pass::through(&form.by_column, y, &mut rows, |_, _, [lifted]| {
+            dual.push(lifted);
+            Ok([x.next().ok_or(session::InvariantError { at: SITE })?])
+        })?;
+        let mut primal = rows.into_flattened();
         for (entry, rhs) in primal.iter_mut().zip(&form.rhs) {
             *entry = rhs * self.tau - *entry;
         }
 
-        let mut dual = problem::gather(&form.by_column, &self.y)?;
         let mut upper = Vec::with_capacity(self.cells.len());
         let mut gap = self.kappa - kernel::dot(&form.rhs, &self.y);
         let mut product = self.tau * self.kappa;

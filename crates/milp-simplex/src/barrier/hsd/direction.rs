@@ -21,17 +21,37 @@ pub(super) struct Newton<'a> {
     curvature: f64,
 }
 
+/// What a direction is asked to do.
+#[derive(Clone, Copy)]
+pub(super) struct Aim<'a> {
+    residual: &'a point::Residual,
+    progress: f64,
+    products: &'a products::Products,
+}
+
+// Right-hand sides of the reduced system, and what the upper sides add to the gap.
+struct Reduced {
+    f: Vec<f64>,
+    g: Vec<f64>,
+    gap: f64,
+}
+
 impl<'a> Newton<'a> {
+    /// The system at `point` and its first direction. Solving for both at once reads the factor
+    /// once.
     pub(super) fn new(
         form: &'a form::Form,
         solver: &'a kkt::Solver,
         point: &'a point::Point,
+        first: Aim<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<Newton<'a>, session::InvariantError> {
+    ) -> Result<(Newton<'a>, point::Point), session::InvariantError> {
         let lifted: Vec<f64> = columns(form, point)
             .map(|(cost, side, cell)| cost - cell.v / cell.w * side)
             .collect();
-        let border = solver.solve(form, &lifted, &form.rhs, clock)?;
+        let reduced = first.reduce(form, point);
+        let systems = [(&*lifted, &*form.rhs), (&*reduced.f, &*reduced.g)];
+        let [border, part] = solver.solve_each(form, systems, clock)?;
         let curvature = columns(form, point)
             .zip(&border.x)
             .map(|((_, side, cell), x)| {
@@ -40,44 +60,38 @@ impl<'a> Newton<'a> {
             .sum::<f64>()
             + point.kappa / point.tau;
 
-        Ok(Newton {
+        let newton = Newton {
             form,
             solver,
             point,
             border,
             curvature,
-        })
+        };
+        let direction = newton.expand(first, reduced.gap, &part);
+        Ok((newton, direction))
     }
 
-    /// Direction that removes the share `progress` of the linear residuals and changes the
-    /// complementarity products as `products` asks.
+    /// The direction that does what `aim` asks.
     pub(super) fn solve(
         &self,
-        residual: &point::Residual,
-        progress: f64,
-        products: &products::Products,
+        aim: Aim<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<point::Point, session::InvariantError> {
+        let Reduced { f, g, gap } = aim.reduce(self.form, self.point);
+        let part = self.solver.solve(self.form, &f, &g, clock)?;
+
+        Ok(self.expand(aim, gap, &part))
+    }
+
+    // The whole direction from the solution `part` of its reduced system.
+    fn expand(&self, aim: Aim<'_>, gap: f64, part: &kkt::Solution) -> point::Point {
+        let Aim {
+            residual,
+            progress,
+            products,
+        } = aim;
         let form = self.form;
         let point = self.point;
-        let mut f = Vec::with_capacity(point.cells.len());
-        let mut gap = progress * residual.gap;
-        for ((((_, side, cell), dual), over), wanted) in columns(form, point)
-            .zip(&residual.dual)
-            .zip(&residual.upper)
-            .zip(&products.pairs)
-        {
-            let held = (wanted.upper - cell.v * progress * over) / cell.w;
-            f.push(progress * dual - wanted.lower / cell.x + held);
-            gap += side * held;
-        }
-        let g: Vec<f64> = residual
-            .primal
-            .iter()
-            .map(|entry| progress * entry)
-            .collect();
-        let part = self.solver.solve(form, &f, &g, clock)?;
-
         let lifted: f64 = columns(form, point)
             .zip(&part.x)
             .map(|((cost, side, cell), x)| (cost + cell.v / cell.w * side) * x)
@@ -105,7 +119,7 @@ impl<'a> Newton<'a> {
             })
             .collect();
 
-        Ok(point::Point {
+        point::Point {
             cells,
             y: part
                 .y
@@ -115,7 +129,49 @@ impl<'a> Newton<'a> {
                 .collect(),
             tau,
             kappa: (products.scalar - point.kappa * tau) / point.tau,
-        })
+        }
+    }
+}
+
+impl<'a> Aim<'a> {
+    /// Remove the share `progress` of the linear residuals and change the complementarity products
+    /// as `products` asks.
+    pub(super) fn new(
+        residual: &'a point::Residual,
+        progress: f64,
+        products: &'a products::Products,
+    ) -> Aim<'a> {
+        Aim {
+            residual,
+            progress,
+            products,
+        }
+    }
+
+    fn reduce(self, form: &form::Form, point: &point::Point) -> Reduced {
+        let Aim {
+            residual,
+            progress,
+            products,
+        } = self;
+        let mut f = Vec::with_capacity(point.cells.len());
+        let mut gap = progress * residual.gap;
+        for ((((_, side, cell), dual), over), wanted) in columns(form, point)
+            .zip(&residual.dual)
+            .zip(&residual.upper)
+            .zip(&products.pairs)
+        {
+            let held = (wanted.upper - cell.v * progress * over) / cell.w;
+            f.push(progress * dual - wanted.lower / cell.x + held);
+            gap += side * held;
+        }
+        let g = residual
+            .primal
+            .iter()
+            .map(|entry| progress * entry)
+            .collect();
+
+        Reduced { f, g, gap }
     }
 }
 
@@ -168,10 +224,17 @@ mod tests {
                 let ended = solver.refactor(&point.diagonal(), shifts, &mut clock);
                 assert_eq!(ended, Ok(numeric::Ended::Factored));
 
-                let newton = direction::Newton::new(&form, &solver, &point, &mut clock).unwrap();
                 let residual = point.residual(&form).unwrap();
                 let wanted = products::Products::towards(&point, 0.25, None);
-                let step = newton.solve(&residual, 1.0, &wanted, &mut clock).unwrap();
+                let aim = direction::Aim::new(&residual, 1.0, &wanted);
+                let began = clock.spent_sub_ticks();
+                let (newton, step) =
+                    direction::Newton::new(&form, &solver, &point, aim, &mut clock).unwrap();
+                let both = clock.spent_sub_ticks() - began;
+                // On its own the direction is the same to the bit, and its solve costs a share.
+                assert_eq!(newton.solve(aim, &mut clock).unwrap(), step);
+                let one = clock.spent_sub_ticks() - began - both;
+                assert!(one > 0 && one < both, "{one} of {both}");
                 let after = point.moved(&step, 1.0).residual(&form).unwrap();
                 let size = 1.0 + kernel::largest(&step.y);
 

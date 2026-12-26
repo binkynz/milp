@@ -30,10 +30,12 @@ pub(super) struct Symbolic {
     order: Vec<u32>,
     position: Vec<u32>,
     start: Vec<usize>,
-    index: Vec<u32>,
     // First column of every panel, then the dimension. Columns of a panel have patterns that
     // differ only by the panel's own rows.
     panels: Vec<usize>,
+    // The rows below every panel one after the other, and where those of each panel begin.
+    below: Vec<u32>,
+    first: Vec<usize>,
     // The panel each column belongs to.
     owner: Vec<u32>,
     // The panel that eliminates the first row below each panel, or `ROOT`.
@@ -162,19 +164,15 @@ impl Profile {
         if !filled {
             return Ok(None);
         }
-        let mut index = Vec::with_capacity(total);
-        for (bounds, below) in self.panels.windows(2).zip(&below) {
-            let &[begin, end] = bounds else {
+        let mut first = Vec::with_capacity(self.panels.len());
+        let mut rows = 0;
+        first.push(rows);
+        for (&end, below) in self.panels.iter().skip(1).zip(&below) {
+            if below.len() != kernel::at(&self.counts, end - 1, SITE)? {
                 return Err(session::InvariantError { at: SITE });
-            };
-            let end = kernel::narrow(end, SITE)?;
-            for column in kernel::narrow(begin, SITE)?..end {
-                index.extend(column + 1..end);
-                index.extend_from_slice(below);
             }
-        }
-        if index.len() != total {
-            return Err(session::InvariantError { at: SITE });
+            rows += below.len();
+            first.push(rows);
         }
 
         let (parent, work) = self.collapse(&below)?;
@@ -187,7 +185,8 @@ impl Profile {
             order: self.order.clone(),
             position: self.position.clone(),
             start,
-            index,
+            below: below.concat(),
+            first,
             operations: self.operations,
         }))
     }
@@ -240,7 +239,7 @@ impl Symbolic {
     }
 
     pub(super) fn entries(&self) -> usize {
-        self.index.len()
+        self.start.last().copied().unwrap_or(0)
     }
 
     /// Multiply-add estimate of one numeric factorization.
@@ -273,8 +272,12 @@ impl Symbolic {
         kernel::at(&self.owner, column, SITE)
     }
 
-    pub(super) fn index(&self) -> &[u32] {
-        &self.index
+    /// The rows below `panel`, ascending. They are the last ones of each of its columns.
+    pub(super) fn below(&self, panel: usize) -> Result<&[u32], session::InvariantError> {
+        let begin = kernel::at(&self.first, panel, SITE)?;
+        let end = kernel::at(&self.first, panel + 1, SITE)?;
+
+        kernel::span(&self.below, begin, end, SITE)
     }
 
     /// The panel above `panel` in the elimination tree, or `None` at a root.
@@ -511,10 +514,15 @@ mod tests {
             .collect()
     }
 
-    fn column(symbolic: &symbolic::Symbolic, at: usize) -> &[u32] {
+    fn column(symbolic: &symbolic::Symbolic, at: usize) -> Vec<u32> {
+        let panel = symbolic.owner(at).unwrap() as usize;
+        let end = *symbolic.panels().get(panel + 1).unwrap() as u32;
+        let mut rows: Vec<u32> = (at as u32 + 1..end).collect();
+        rows.extend_from_slice(symbolic.below(panel).unwrap());
         let (begin, end) = symbolic.bounds(at).unwrap();
+        assert_eq!(rows.len(), end - begin);
 
-        kernel::span(symbolic.index(), begin, end, &"index").unwrap()
+        rows
     }
 
     #[test]
@@ -585,8 +593,8 @@ mod tests {
             let mut total = 0;
             for (panel, &work) in symbolic.work().iter().enumerate() {
                 let last = *symbolic.panels().get(panel + 1).unwrap() - 1;
-                let above = column(&symbolic, last).first();
-                let above = above.map(|&row| symbolic.owner(row as usize).unwrap() as usize);
+                let above = column(&symbolic, last).first().copied();
+                let above = above.map(|row| symbolic.owner(row as usize).unwrap() as usize);
                 prop_assert_eq!(symbolic.parent(panel).unwrap(), above);
                 total += if above.is_none() { work } else { 0 };
             }
@@ -594,7 +602,8 @@ mod tests {
 
             // Within a panel each column has the next one's rows and that column itself.
             for at in (1..30).filter(|at| !symbolic.panels().contains(at)) {
-                let (next, rest) = column(&symbolic, at - 1).split_first().unwrap();
+                let before = column(&symbolic, at - 1);
+                let (next, rest) = before.split_first().unwrap();
                 prop_assert_eq!(*next as usize, at);
                 prop_assert_eq!(rest, column(&symbolic, at));
             }
