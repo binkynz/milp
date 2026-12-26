@@ -262,7 +262,7 @@ fn only_a_standing_cutoff_has_a_proof() {
                     .tighten_column(*column, domain::Side::Upper, 0)
                     .unwrap();
             }
-            let outcome = path.solve(Some(1));
+            let outcome = path.solve(None);
             assert!(matches!(outcome, session::LpOutcome::Infeasible { .. }));
             assert!(path.lp.last_farkas_ray().is_some());
         },

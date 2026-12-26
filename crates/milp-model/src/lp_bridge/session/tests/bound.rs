@@ -514,7 +514,13 @@ fn sampled_optima_have_proofs_of_every_kind() {
         run(case, &mut met);
     }
     assert!(met.kinds.iter().all(|&count| count >= 10), "{met:?}");
-    assert!(met.optima >= 100 && met.dominated >= 50, "{met:?}");
+    assert!(
+        met.optima >= 100
+            && met.dominated >= 10
+            && met.cutoffs >= 50
+            && met.dominated + met.cutoffs >= 150,
+        "{met:?}"
+    );
 }
 
 // The first closed LP whose optimum rests on a row, solved.
