@@ -37,12 +37,6 @@ pub(super) enum FixOrder {
     DescendingRatio,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BoundSense {
-    Upper,
-    Lower,
-}
-
 #[derive(Clone)]
 struct VarBound {
     binary: column::Id,
@@ -52,18 +46,22 @@ struct VarBound {
     rows: Vec<(cp::RowPremise, i128)>,
 }
 
+/// Binary literal with its positive knapsack weight or cut coefficient.
+type Item = (structure::BinaryLiteral, i128);
+
 pub(super) struct BinaryKnapsack {
-    pub(super) weights: Vec<(structure::BinaryLiteral, i128)>,
+    pub(super) weights: Vec<Item>,
     pub(super) capacity: i128,
     pub(super) row_premises: Vec<(cp::RowPremise, i128)>,
     pub(super) bound_premises: Vec<(cp::ColumnPremise, i128)>,
     pub(super) validity: validity::Validity,
 }
 
+#[derive(Clone, Copy)]
 struct CoverPartition<'a> {
-    cand: &'a [(structure::BinaryLiteral, i128)],
-    f0: &'a [(structure::BinaryLiteral, i128)],
-    f1: &'a [(structure::BinaryLiteral, i128)],
+    cand: &'a [Item],
+    f0: &'a [Item],
+    f1: &'a [Item],
 }
 
 /// Separates lifted 0-1 knapsack cover inequalities across `bases`.
@@ -144,141 +142,132 @@ pub fn separate(
     separate::SeparationResult::completed(cuts, work)
 }
 
-fn is_fixed_col(env: &separate::SeparationEnv<'_>, col: column::Id) -> bool {
-    env.relaxation
-        .col_sides
-        .get(col.slot())
-        .is_some_and(|sides| matches!((sides.exact_lower(), sides.exact_upper()), (Some(lo), Some(hi)) if lo == hi))
-}
-
 fn extract_knapsack(
     env: &separate::SeparationEnv<'_>,
     base: &separate::BaseInequality,
     bound_sub_on: bool,
 ) -> Option<BinaryKnapsack> {
-    let mut capacity = base.derivation.upper();
-    let mut validity =
-        separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)?;
-    let mut row_premises = base.rows.clone();
-    let mut bound_premises = Vec::new();
-    let mut net_bin_coeff: BTreeMap<column::Id, i128> = BTreeMap::new();
     let fix_tol = crate::settings::ppm_to_f64(env.control.settings.knapsack.fix_tol);
+    let mut knapsack = BinaryKnapsack {
+        weights: Vec::new(),
+        capacity: base.derivation.upper(),
+        row_premises: base.rows.clone(),
+        bound_premises: Vec::new(),
+        validity: env.join_scope(base.validity)?,
+    };
+    let mut net_bin_coeff: BTreeMap<column::Id, i128> = BTreeMap::new();
 
     for (col, coeff) in base.derivation.terms() {
-        let info = env.model.problem.columns().get(col)?;
-        let sides = env.relaxation.col_sides.get(col.slot())?;
-        if let (Some(lo), Some(hi)) = (sides.exact_lower(), sides.exact_upper())
-            && lo == hi
-        {
-            capacity = capacity.checked_sub(coeff.checked_mul(i128::from(lo))?)?;
-            let side = if coeff > 0 {
-                domain::Side::Lower
-            } else {
-                domain::Side::Upper
-            };
-            bound_premises.push((cp::ColumnPremise::new(col, side, lo), coeff.checked_abs()?));
-            continue;
-        }
-        if info.integrality() == column::Integrality::Integer
-            && sides.exact_lower() == Some(0)
-            && sides.exact_upper() == Some(1)
-        {
-            let entry = net_bin_coeff.entry(col).or_insert(0);
-            *entry = entry.checked_add(coeff)?;
-            continue;
-        }
-
-        if bound_sub_on
-            && let Some(sub) = select_var_bound(env, col, coeff, *sides, fix_tol)
-            && let Some(next_val) =
-                separate::join_validity(validity, sub.validity, env.scope.lineage)
-            && let Some(delta_bin) = coeff.checked_mul(sub.factor)
-            && let Some(delta_rhs) = coeff.checked_mul(sub.offset)
-            && let Some(next_cap) = capacity.checked_sub(delta_rhs)
-            && let Some(abs_c) = coeff.checked_abs()
-            && let Some(next_net) = net_bin_coeff
-                .get(&sub.binary)
-                .copied()
-                .unwrap_or(0)
-                .checked_add(delta_bin)
-        {
-            let mut scaled_rows = Vec::with_capacity(sub.rows.len());
-            let mut rows_ok = !env.is_certified_vipr() || !sub.rows.is_empty();
-            for &(rp, w) in &sub.rows {
-                if let Some(mult) = abs_c.checked_mul(w) {
-                    scaled_rows.push((rp, mult));
-                } else {
-                    rows_ok = false;
-                    break;
-                }
+        let sides = *env.relaxation.col_sides.get(col.slot())?;
+        if env.fixed_value(col).is_none() {
+            if env.is_binary(col) {
+                let entry = net_bin_coeff.entry(col).or_insert(0);
+                *entry = entry.checked_add(coeff)?;
+                continue;
             }
-            if rows_ok {
-                validity = next_val;
-                capacity = next_cap;
-                net_bin_coeff.insert(sub.binary, next_net);
-                row_premises.extend(scaled_rows);
+            if bound_sub_on
+                && let Some(bound) = select_var_bound(env, col, coeff, sides, fix_tol)
+                && knapsack
+                    .substitute(env, coeff, &bound, &mut net_bin_coeff)
+                    .is_some()
+            {
                 continue;
             }
         }
-
-        // Continuous or general integer variable without usable VUB/VLB: relax to constant bound.
-        if coeff > 0 {
-            let lo = sides.exact_lower()?;
-            capacity = capacity.checked_sub(coeff.checked_mul(i128::from(lo))?)?;
-            bound_premises.push((cp::ColumnPremise::new(col, domain::Side::Lower, lo), coeff));
-        } else {
-            let hi = sides.exact_upper()?;
-            let abs_c = coeff.checked_neg()?;
-            capacity = capacity.checked_add(abs_c.checked_mul(i128::from(hi))?)?;
-            bound_premises.push((cp::ColumnPremise::new(col, domain::Side::Upper, hi), abs_c));
-        }
+        // A fixed column, or a continuous or general integer one without a usable variable bound.
+        knapsack.relax_to_bound(col, coeff, sides)?;
     }
 
-    let mut weights = Vec::with_capacity(net_bin_coeff.len());
     for (col, coeff) in net_bin_coeff {
-        if coeff == 0 {
-            continue;
-        }
-        if !separate::is_global_binary_column(env.model.problem, col) {
-            validity = separate::join_validity(validity, env.scope.validity, env.scope.lineage)?;
-        }
-        if coeff > 0 {
-            weights.push((
-                structure::BinaryLiteral::new(col, structure::BinaryPolarity::One),
-                coeff,
-            ));
-            separate::push_local_binary_premises(
-                env.model.problem,
-                col,
-                false,
-                coeff,
-                &mut bound_premises,
-            );
-        } else {
-            let abs_c = coeff.checked_neg()?;
-            capacity = capacity.checked_add(abs_c)?;
-            weights.push((
-                structure::BinaryLiteral::new(col, structure::BinaryPolarity::Zero),
-                abs_c,
-            ));
-            bound_premises.push((cp::ColumnPremise::new(col, domain::Side::Upper, 1), abs_c));
-            separate::push_local_binary_premises(
-                env.model.problem,
-                col,
-                true,
-                abs_c,
-                &mut bound_premises,
-            );
+        if coeff != 0 {
+            knapsack.push_weight(env, col, coeff)?;
         }
     }
 
-    (weights.len() >= 2 && capacity >= 0).then_some(BinaryKnapsack {
-        weights,
-        capacity,
-        row_premises,
-        bound_premises,
-        validity,
-    })
+    (knapsack.weights.len() >= 2 && knapsack.capacity >= 0).then_some(knapsack)
+}
+
+impl BinaryKnapsack {
+    /// Replaces a term by its variable bound, leaving the knapsack unchanged on failure.
+    fn substitute(
+        &mut self,
+        env: &separate::SeparationEnv<'_>,
+        coeff: i128,
+        bound: &VarBound,
+        net_bin_coeff: &mut BTreeMap<column::Id, i128>,
+    ) -> Option<()> {
+        let validity = separate::join_validity(self.validity, bound.validity, env.scope.lineage)?;
+        let capacity = self
+            .capacity
+            .checked_sub(coeff.checked_mul(bound.offset)?)?;
+        let net = net_bin_coeff
+            .get(&bound.binary)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(coeff.checked_mul(bound.factor)?)?;
+        if env.is_certified_vipr() && bound.rows.is_empty() {
+            return None;
+        }
+        let rows = separate::scaled_rows(&bound.rows, coeff.checked_abs()?)?;
+
+        self.validity = validity;
+        self.capacity = capacity;
+        self.row_premises.extend(rows);
+        net_bin_coeff.insert(bound.binary, net);
+        Some(())
+    }
+
+    /// Moves a term to the right-hand side at the constant bound that minimizes it.
+    fn relax_to_bound(
+        &mut self,
+        col: column::Id,
+        coeff: i128,
+        sides: exact::BoundSides,
+    ) -> Option<()> {
+        let (side, bound) = if coeff > 0 {
+            (domain::Side::Lower, sides.exact_lower()?)
+        } else {
+            (domain::Side::Upper, sides.exact_upper()?)
+        };
+        self.capacity = self
+            .capacity
+            .checked_sub(coeff.checked_mul(i128::from(bound))?)?;
+        self.bound_premises.push((
+            cp::ColumnPremise::new(col, side, bound),
+            coeff.checked_abs()?,
+        ));
+        Some(())
+    }
+
+    /// Adds a binary column, complementing it when `coeff` is negative.
+    fn push_weight(
+        &mut self,
+        env: &separate::SeparationEnv<'_>,
+        col: column::Id,
+        coeff: i128,
+    ) -> Option<()> {
+        self.validity = env.join_scope_unless_binary(self.validity, std::iter::once(col))?;
+        let weight = coeff.checked_abs()?;
+        let is_neg = coeff < 0;
+        let polarity = if is_neg {
+            self.capacity = self.capacity.checked_add(weight)?;
+            self.bound_premises
+                .push((cp::ColumnPremise::new(col, domain::Side::Upper, 1), weight));
+            structure::BinaryPolarity::Zero
+        } else {
+            structure::BinaryPolarity::One
+        };
+        self.weights
+            .push((structure::BinaryLiteral::new(col, polarity), weight));
+        separate::push_local_binary_premises(
+            env.model.problem,
+            col,
+            is_neg,
+            weight,
+            &mut self.bound_premises,
+        );
+        Some(())
+    }
 }
 
 fn select_var_bound(
@@ -288,128 +277,120 @@ fn select_var_bound(
     sides: exact::BoundSides,
     fix_tol: f64,
 ) -> Option<VarBound> {
-    let sense = if coeff < 0 {
-        BoundSense::Upper
-    } else if coeff > 0 {
-        BoundSense::Lower
-    } else {
-        return None;
+    let (side, entries) = match coeff.cmp(&0) {
+        Ordering::Less => (domain::Side::Upper, env.vubs().entries_of(col)),
+        Ordering::Greater => (
+            domain::Side::Lower,
+            env.vlbs().map_or(&[][..], |table| table.entries_of(col)),
+        ),
+        Ordering::Equal => return None,
     };
-    let const_bound = match sense {
-        BoundSense::Upper => sides.exact_upper(),
-        BoundSense::Lower => sides.exact_lower(),
-    };
-    let mut best: Option<(f64, i128, VarBound)> = None;
 
-    let mut consider_candidate = |cand: VarBound| {
-        if cand.binary == col
-            || cand.factor == 0
-            || (env.is_certified_vipr() && cand.rows.is_empty())
-        {
-            return;
+    let mut best: Option<(f64, i128, VarBound)> = None;
+    for &entry in entries {
+        if entry.variable != col || entry.binary == col {
+            continue;
         }
-        let lit = structure::BinaryLiteral::new(cand.binary, structure::BinaryPolarity::One);
-        let b_lp = separate::literal_value(lit, env.relaxation.point);
-        let bound_lp = (cand.factor as f64) * b_lp + (cand.offset as f64);
-        if !bound_lp.is_finite() {
-            return;
-        }
-        let extreme = match sense {
-            BoundSense::Upper => {
-                let low = cand.offset.min(cand.offset.saturating_add(cand.factor));
-                if let Some(hi) = const_bound
-                    && (bound_lp > (hi as f64) + fix_tol || low >= i128::from(hi))
-                {
-                    return;
-                }
-                low
-            }
-            BoundSense::Lower => {
-                let high = cand.offset.max(cand.offset.saturating_add(cand.factor));
-                if let Some(lo) = const_bound
-                    && (bound_lp < (lo as f64) - fix_tol || high <= i128::from(lo))
-                {
-                    return;
-                }
-                high
-            }
+        let Some((value, extreme)) = rate_var_bound(env, entry, side, sides, fix_tol) else {
+            continue;
+        };
+        let Some(bound) = prove_var_bound(env, entry, side) else {
+            continue;
         };
         let is_better = best
             .as_ref()
-            .is_none_or(|(best_lp, best_ext, best_vb)| match sense {
-                BoundSense::Upper => match bound_lp.total_cmp(best_lp) {
-                    Ordering::Less => true,
-                    Ordering::Equal => (extreme, cand.binary) < (*best_ext, best_vb.binary),
-                    Ordering::Greater => false,
-                },
-                BoundSense::Lower => match bound_lp.total_cmp(best_lp) {
-                    Ordering::Greater => true,
-                    Ordering::Equal => {
-                        extreme > *best_ext
-                            || (extreme == *best_ext && cand.binary < best_vb.binary)
-                    }
-                    Ordering::Less => false,
-                },
+            .is_none_or(|(best_value, best_extreme, known)| {
+                let by_bound = value
+                    .total_cmp(best_value)
+                    .then_with(|| extreme.cmp(best_extreme));
+                match side {
+                    domain::Side::Upper => by_bound,
+                    domain::Side::Lower => by_bound.reverse(),
+                }
+                .then_with(|| bound.binary.cmp(&known.binary))
+                .is_lt()
             });
         if is_better {
-            best = Some((bound_lp, extreme, cand));
-        }
-    };
-
-    let table_entries: &[structure::VubEntry] = match sense {
-        BoundSense::Upper => env.vubs().entries_of(col),
-        BoundSense::Lower => env.vlbs().map_or(&[], |t| t.entries_of(col)),
-    };
-    for &entry in table_entries {
-        if entry.variable != col
-            || entry.factor == 0
-            || !structure::is_valid_at(entry.validity, env.scope.level, env.scope.lineage)
-            || !separate::is_binary_column(
-                env.model.problem,
-                env.relaxation.col_sides,
-                entry.binary,
-            )
-            || is_fixed_col(env, entry.binary)
-        {
-            continue;
-        }
-        let premise = match sense {
-            BoundSense::Upper => env.derived_vub_premise(entry),
-            BoundSense::Lower => env.derived_vlb_premise(entry),
-        };
-        let (rows, row_val) = match premise {
-            Some((rows, row_val)) if !rows.is_empty() => (rows, row_val),
-            _ if !env.is_certified_vipr() => (Vec::new(), entry.validity),
-            _ => continue,
-        };
-        let Some(entry_scope) = separate::join_validity(entry.validity, row_val, env.scope.lineage)
-        else {
-            continue;
-        };
-        let scope = if separate::is_global_binary_column(env.model.problem, entry.binary) {
-            Some(entry_scope)
-        } else {
-            separate::join_validity(entry_scope, env.scope.validity, env.scope.lineage)
-        };
-        if let Some(validity) = scope {
-            consider_candidate(VarBound {
-                binary: entry.binary,
-                factor: entry.factor,
-                offset: entry.offset,
-                validity,
-                rows,
-            });
+            best = Some((value, extreme, bound));
         }
     }
 
-    best.map(|(_, _, vb)| vb)
+    best.map(|(_, _, bound)| bound)
+}
+
+/// Value of a variable bound at the relaxation point and its loosest value over the binary.
+///
+/// `None` when the bound is unusable or no better than the constant bound of the column.
+fn rate_var_bound(
+    env: &separate::SeparationEnv<'_>,
+    entry: structure::VubEntry,
+    side: domain::Side,
+    sides: exact::BoundSides,
+    fix_tol: f64,
+) -> Option<(f64, i128)> {
+    if entry.factor == 0
+        || !env.is_active(entry.validity)
+        || !env.is_binary(entry.binary)
+        || env.fixed_value(entry.binary).is_some()
+    {
+        return None;
+    }
+    let value = (entry.factor as f64) * env.relaxation.value(entry.binary) + (entry.offset as f64);
+    if !value.is_finite() {
+        return None;
+    }
+    let at_one = entry.offset.saturating_add(entry.factor);
+    let (extreme, is_dominated) = match side {
+        domain::Side::Upper => {
+            let low = entry.offset.min(at_one);
+            let dominated = sides
+                .exact_upper()
+                .is_some_and(|hi| value > (hi as f64) + fix_tol || low >= i128::from(hi));
+            (low, dominated)
+        }
+        domain::Side::Lower => {
+            let high = entry.offset.max(at_one);
+            let dominated = sides
+                .exact_lower()
+                .is_some_and(|lo| value < (lo as f64) - fix_tol || high <= i128::from(lo));
+            (high, dominated)
+        }
+    };
+
+    (!is_dominated).then_some((value, extreme))
+}
+
+/// Attaches row premises and validity to a variable bound.
+fn prove_var_bound(
+    env: &separate::SeparationEnv<'_>,
+    entry: structure::VubEntry,
+    side: domain::Side,
+) -> Option<VarBound> {
+    let premise = match side {
+        domain::Side::Upper => env.derived_vub_premise(entry),
+        domain::Side::Lower => env.derived_vlb_premise(entry),
+    };
+    let (rows, row_validity) = match premise {
+        Some((rows, row_validity)) if !rows.is_empty() => (rows, row_validity),
+        _ if !env.is_certified_vipr() => (Vec::new(), entry.validity),
+        _ => return None,
+    };
+    let joined = separate::join_validity(entry.validity, row_validity, env.scope.lineage)?;
+
+    Some(VarBound {
+        binary: entry.binary,
+        factor: entry.factor,
+        offset: entry.offset,
+        validity: env.join_scope_unless_binary(joined, std::iter::once(entry.binary))?,
+        rows,
+    })
 }
 
 fn consider_knapsack_cut(
     env: &separate::SeparationEnv<'_>,
     fix_tol: f64,
     min_efficacy: f64,
-    best: &mut Option<(f64, i128, cut::Cut)>,
+    best: &mut Option<RankedCut>,
     candidate: Option<cut::Cut>,
 ) {
     let Some(cut) = candidate else {
@@ -444,6 +425,9 @@ fn consider_knapsack_cut(
     }
 }
 
+/// Best cut so far with its score and coefficient mass.
+type RankedCut = (f64, i128, cut::Cut);
+
 fn separate_knapsack(
     env: &separate::SeparationEnv<'_>,
     base_lookup: &mut separate::SupportBaseLookup<'_>,
@@ -455,136 +439,158 @@ fn separate_knapsack(
     let min_efficacy = cfg.min_efficacy.approximate();
     let max_f1 = cfg.max_f1.as_usize();
 
-    let mut capacity = knapsack.capacity;
     let gcd = integer::gcd_all_i128(knapsack.weights.iter().map(|&(_, w)| w));
     let scale = i128::try_from(gcd).ok().filter(|&g| g > 1).unwrap_or(1);
-    if scale > 1 {
-        capacity = capacity.div_euclid(scale);
-    }
+    let capacity = knapsack.capacity.div_euclid(scale);
+    let weights: Vec<Item> = knapsack
+        .weights
+        .iter()
+        .map(|&(lit, weight)| (lit, weight / scale))
+        .collect();
 
     let mut f0 = Vec::new();
-    let mut f1_cand = Vec::new();
+    let mut at_one = Vec::new();
     let mut frac = Vec::new();
-    for &(lit, raw_weight) in &knapsack.weights {
-        let weight = raw_weight / scale;
-        let val = separate::literal_value(lit, env.relaxation.point);
-        if val < fix_tol {
-            f0.push((lit, weight));
-        } else if val > 1.0 - fix_tol {
-            f1_cand.push((lit, weight));
+    for &item in &weights {
+        let value = separate::literal_value(item.0, env.relaxation.point);
+        if value < fix_tol {
+            f0.push(item);
+        } else if value > 1.0 - fix_tol {
+            at_one.push(item);
         } else {
-            frac.push((lit, weight));
+            frac.push(item);
         }
     }
 
-    let mut best_plain: Option<(f64, i128, cut::Cut)> = None;
-
-    if !f1_cand.is_empty() && !frac.is_empty() {
-        for fix_order in [FixOrder::AscendingWeight, FixOrder::DescendingRatio] {
-            let mut f1_sorted = f1_cand.clone();
-            match fix_order {
-                FixOrder::AscendingWeight => f1_sorted
-                    .sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0))),
-                FixOrder::DescendingRatio => f1_sorted.sort_by(|left, right| {
-                    let lr = (1.0 - separate::literal_value(left.0, env.relaxation.point)).max(0.0)
-                        / (left.1 as f64);
-                    let rr = (1.0 - separate::literal_value(right.0, env.relaxation.point))
-                        .max(0.0)
-                        / (right.1 as f64);
-                    rr.total_cmp(&lr)
-                        .then_with(|| left.1.cmp(&right.1))
-                        .then_with(|| left.0.cmp(&right.0))
-                }),
-            }
-            let mut rem_sum: i128 = frac
-                .iter()
-                .chain(f1_sorted.iter())
-                .fold(0_i128, |acc, &(_, w)| acc.saturating_add(w));
-            let mut res_cap = capacity;
-            let mut f1 = Vec::new();
-            let mut cand = frac.clone();
-            for (lit, w) in f1_sorted {
-                if f1.len() < max_f1
-                    && w <= res_cap
-                    && let Some(next_cap) = res_cap.checked_sub(w)
-                    && rem_sum.saturating_sub(w) > next_cap
-                {
-                    f1.push((lit, w));
-                    res_cap = next_cap;
-                    rem_sum = rem_sum.saturating_sub(w);
-                } else {
-                    cand.push((lit, w));
-                }
-            }
-            if !f1.is_empty() {
-                for order in [CoverOrder::Density, CoverOrder::Value] {
-                    let cand_cut = lift::lift_cover(
-                        env,
-                        knapsack,
-                        CoverPartition {
-                            cand: &cand,
-                            f0: &f0,
-                            f1: &f1,
-                        },
-                        res_cap,
-                        order,
-                        work,
-                    );
-                    consider_knapsack_cut(env, fix_tol, min_efficacy, &mut best_plain, cand_cut);
-                }
-            }
-        }
-    }
-
-    let mut scaled_weights = Vec::with_capacity(knapsack.weights.len());
-    for &(lit, raw_weight) in &knapsack.weights {
-        scaled_weights.push((lit, raw_weight / scale));
-    }
-
-    let all_cand: Vec<(structure::BinaryLiteral, i128)> = frac.into_iter().chain(f1_cand).collect();
-    if !all_cand.is_empty() {
+    let mut best_plain: Option<RankedCut> = None;
+    let mut lift_both = |part: CoverPartition<'_>, capacity: i128, work: &mut u64| {
         for order in [CoverOrder::Density, CoverOrder::Value] {
-            let cand_cut = lift::lift_cover(
-                env,
-                knapsack,
-                CoverPartition {
-                    cand: &all_cand,
-                    f0: &f0,
-                    f1: &[],
-                },
-                capacity,
-                order,
-                work,
-            );
-            consider_knapsack_cut(env, fix_tol, min_efficacy, &mut best_plain, cand_cut);
+            let found = lift::lift_cover(env, knapsack, part, capacity, order, work);
+            consider_knapsack_cut(env, fix_tol, min_efficacy, &mut best_plain, found);
+        }
+    };
+    if !at_one.is_empty() && !frac.is_empty() {
+        let total = frac
+            .iter()
+            .chain(&at_one)
+            .fold(0_i128, |acc, &(_, w)| acc.saturating_add(w));
+        for order in [FixOrder::AscendingWeight, FixOrder::DescendingRatio] {
+            let point = env.relaxation.point;
+            let fixing = Fixing::greedy(point, at_one.clone(), order, (total, capacity), max_f1);
+            if fixing.f1.is_empty() {
+                continue;
+            }
+            let cand: Vec<Item> = frac.iter().copied().chain(fixing.released).collect();
+            let part = CoverPartition {
+                cand: &cand,
+                f0: &f0,
+                f1: &fixing.f1,
+            };
+            lift_both(part, fixing.capacity, work);
         }
     }
+    let cand: Vec<Item> = frac.into_iter().chain(at_one).collect();
+    if !cand.is_empty() {
+        let part = CoverPartition {
+            cand: &cand,
+            f0: &f0,
+            f1: &[],
+        };
+        lift_both(part, capacity, work);
+    }
 
-    let mut best_gub: Option<(f64, i128, cut::Cut)> = None;
+    let mut best_gub: Option<RankedCut> = None;
     knapsack_gub::separate_gub_knapsack(
         env,
         base_lookup,
         knapsack,
-        &scaled_weights,
+        &weights,
         capacity,
         work,
-        &mut |cand_cut| consider_knapsack_cut(env, fix_tol, min_efficacy, &mut best_gub, cand_cut),
+        &mut |found| consider_knapsack_cut(env, fix_tol, min_efficacy, &mut best_gub, found),
     );
 
-    match (best_plain, best_gub) {
-        (Some((ps, pstr, plain)), Some((gs, gstr, gub))) => {
-            if gub.terms() == plain.terms() && gub.upper() == plain.upper() {
-                vec![plain]
-            } else if gs.total_cmp(&ps) == Ordering::Greater
-                || (gs.total_cmp(&ps) == Ordering::Equal && gstr > pstr)
+    merge_best(best_plain, best_gub)
+}
+
+/// Orders the two best cuts by score, dropping the grouped one when both agree.
+fn merge_best(plain: Option<RankedCut>, gub: Option<RankedCut>) -> Vec<cut::Cut> {
+    let (Some((plain_score, plain_mass, _)), Some((gub_score, gub_mass, _))) = (&plain, &gub)
+    else {
+        return plain
+            .or(gub)
+            .map(|(_, _, found)| found)
+            .into_iter()
+            .collect();
+    };
+    let gub_first = gub_score
+        .total_cmp(plain_score)
+        .then_with(|| gub_mass.cmp(plain_mass))
+        .is_gt();
+    let mut cuts: Vec<cut::Cut> = [plain, gub]
+        .into_iter()
+        .flatten()
+        .map(|(_, _, found)| found)
+        .collect();
+    cuts.dedup_by(|gub, plain| gub.terms() == plain.terms() && gub.upper() == plain.upper());
+    if gub_first && cuts.len() == 2 {
+        cuts.reverse();
+    }
+
+    cuts
+}
+
+/// Items at one that leave the knapsack before covering, with what they leave behind.
+struct Fixing {
+    f1: Vec<Item>,
+    /// Items that have to stay for a cover to exist, or that exceed the limit.
+    released: Vec<Item>,
+    capacity: i128,
+}
+
+impl Fixing {
+    /// Fixes `items` in `order` while the rest, of the given total weight, still exceeds the
+    /// remaining capacity.
+    fn greedy(
+        point: &[f64],
+        mut items: Vec<Item>,
+        order: FixOrder,
+        (mut total, mut capacity): (i128, i128),
+        max_f1: usize,
+    ) -> Self {
+        let ratio = |&(lit, weight): &Item| match order {
+            FixOrder::AscendingWeight => 0.0,
+            FixOrder::DescendingRatio => {
+                (1.0 - separate::literal_value(lit, point)).max(0.0) / (weight as f64)
+            }
+        };
+        items.sort_by(|l, r| {
+            ratio(r)
+                .total_cmp(&ratio(l))
+                .then_with(|| l.1.cmp(&r.1))
+                .then_with(|| l.0.cmp(&r.0))
+        });
+        let mut f1 = Vec::new();
+        let mut released = Vec::new();
+        for item in items {
+            let rest = total.saturating_sub(item.1);
+            if f1.len() < max_f1
+                && item.1 <= capacity
+                && let Some(left) = capacity.checked_sub(item.1)
+                && rest > left
             {
-                vec![gub, plain]
+                f1.push(item);
+                capacity = left;
+                total = rest;
             } else {
-                vec![plain, gub]
+                released.push(item);
             }
         }
-        (Some((_, _, plain)), None) => vec![plain],
-        (None, Some((_, _, gub))) => vec![gub],
-        (None, None) => Vec::new(),
+
+        Self {
+            f1,
+            released,
+            capacity,
+        }
     }
 }

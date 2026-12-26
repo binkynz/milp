@@ -1,5 +1,6 @@
 //! Pure-integer row representation, VUB/VLB elimination, and exact Letchford-Lodi strengthening.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use milp_core::domain;
@@ -9,6 +10,7 @@ use milp_model::kernel::{cut, cut_proof as cp, structure};
 
 use crate::env as separate;
 use crate::exact;
+use crate::vub;
 
 #[derive(Clone, Debug)]
 pub(super) struct PureRow {
@@ -24,126 +26,53 @@ impl PureRow {
         env: &separate::SeparationEnv<'_>,
         base: &separate::BaseInequality,
     ) -> Option<Self> {
+        let problem = env.model.problem;
         let mut integers: BTreeMap<column::Id, i128> = BTreeMap::new();
         let mut upper = base.derivation.upper();
         let mut row_premises = base.rows.clone();
         let mut bound_premises = Vec::new();
-        let mut validity =
-            separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)?;
+        let mut validity = env.join_scope(base.validity)?;
 
         for (col, coeff) in base.derivation.terms() {
-            let info = env.model.problem.columns().get(col)?;
-            let sides = env.relaxation.col_sides.get(col.slot())?;
-            match info.integrality() {
-                column::Integrality::Integer => {
-                    let entry = integers.entry(col).or_insert(0);
-                    *entry = entry.checked_add(coeff)?;
-                }
-                column::Integrality::Continuous => {
-                    if coeff < 0
-                        && let Some((vub, vub_rows, next_val)) =
-                            pick_vub_for_elimination(env, col, validity)
-                    {
-                        let y_val = env.relaxation.value(vub.binary);
-                        let vub_val = (vub.factor as f64) * y_val + (vub.offset as f64);
-                        let use_fixed_hi =
-                            sides.exact_upper().is_some_and(|hi| (hi as f64) < vub_val);
-                        if !use_fixed_hi {
-                            let abs_coeff = coeff.abs();
-                            for (rp, w) in vub_rows {
-                                row_premises.push((rp, abs_coeff.checked_mul(w)?));
-                            }
-                            if !separate::is_global_binary_column(env.model.problem, vub.binary) {
-                                let bin_weight = abs_coeff.checked_mul(vub.factor.abs())?;
+            let (kept, kept_coeff, constant) =
+                if problem.columns().get(col)?.integrality() == column::Integrality::Integer {
+                    (col, coeff, 0)
+                } else {
+                    let weight = coeff.checked_abs()?;
+                    match pick_elimination(env, col, coeff, validity)? {
+                        Elimination::Variable(bound) => {
+                            let entry = bound.entry;
+                            row_premises.extend(separate::scaled_rows(&bound.rows, weight)?);
+                            if !separate::is_global_binary_column(problem, entry.binary) {
                                 separate::push_local_binary_premises(
-                                    env.model.problem,
-                                    vub.binary,
+                                    problem,
+                                    entry.binary,
                                     true,
-                                    bin_weight,
+                                    weight.checked_mul(entry.factor.abs())?,
                                     &mut bound_premises,
                                 );
                             }
-                            validity = next_val;
-                            let entry = integers.entry(vub.binary).or_insert(0);
-                            *entry = entry.checked_add(coeff.checked_mul(vub.factor)?)?;
-                            upper = upper.checked_sub(coeff.checked_mul(vub.offset)?)?;
-                            continue;
+                            validity = bound.validity;
+                            (
+                                entry.binary,
+                                coeff.checked_mul(entry.factor)?,
+                                coeff.checked_mul(entry.offset)?,
+                            )
                         }
-                    } else if coeff > 0
-                        && let Some((vlb, vlb_rows, next_val)) =
-                            pick_vlb_for_elimination(env, col, validity)
-                    {
-                        let y_val = env.relaxation.value(vlb.binary);
-                        let vlb_val = (vlb.factor as f64) * y_val + (vlb.offset as f64);
-                        let use_fixed_lo =
-                            sides.exact_lower().is_some_and(|lo| (lo as f64) > vlb_val);
-                        if !use_fixed_lo {
-                            for (rp, w) in vlb_rows {
-                                row_premises.push((rp, coeff.checked_mul(w)?));
-                            }
-                            if !separate::is_global_binary_column(env.model.problem, vlb.binary) {
-                                let bin_weight = coeff.checked_mul(vlb.factor.abs())?;
-                                separate::push_local_binary_premises(
-                                    env.model.problem,
-                                    vlb.binary,
-                                    true,
-                                    bin_weight,
-                                    &mut bound_premises,
-                                );
-                            }
-                            validity = next_val;
-                            let entry = integers.entry(vlb.binary).or_insert(0);
-                            *entry = entry.checked_add(coeff.checked_mul(vlb.factor)?)?;
-                            upper = upper.checked_sub(coeff.checked_mul(vlb.offset)?)?;
-                            continue;
+                        Elimination::Constant(side, bound) => {
+                            bound_premises.push((cp::ColumnPremise::new(col, side, bound), weight));
+                            (col, 0, coeff.checked_mul(i128::from(bound))?)
                         }
                     }
-
-                    if coeff > 0
-                        && let Some(lo) = sides.exact_lower()
-                    {
-                        let c = coeff.checked_mul(i128::from(lo))?;
-                        upper = upper.checked_sub(c)?;
-                        bound_premises
-                            .push((cp::ColumnPremise::new(col, domain::Side::Lower, lo), coeff));
-                    } else if coeff < 0
-                        && let Some(hi) = sides.exact_upper()
-                    {
-                        let c = coeff.checked_mul(i128::from(hi))?;
-                        upper = upper.checked_sub(c)?;
-                        bound_premises.push((
-                            cp::ColumnPremise::new(col, domain::Side::Upper, hi),
-                            coeff.abs(),
-                        ));
-                    } else {
-                        return None;
-                    }
-                }
-            }
+                };
+            let entry = integers.entry(kept).or_insert(0);
+            *entry = entry.checked_add(kept_coeff)?;
+            upper = upper.checked_sub(constant)?;
         }
 
-        let int_vars: Vec<exact::shifted::ShiftedIntVar> = integers
-            .into_iter()
-            .filter(|&(_, c)| c != 0)
-            .map(|(col, coeff)| {
-                let sides = env.relaxation.col_sides.get(col.slot())?;
-                let val = env.relaxation.value(col);
-                exact::shifted::ShiftedIntVar::new(
-                    col,
-                    sides.exact_lower(),
-                    sides.exact_upper(),
-                    coeff,
-                    val,
-                )
-            })
-            .collect::<Option<Vec<_>>>()?;
-
-        if int_vars.is_empty() {
-            return None;
-        }
-
-        Some(Self {
-            integers: int_vars,
+        let integers = env.shifted_integers(integers)?;
+        (!integers.is_empty()).then_some(Self {
+            integers,
             upper,
             row_premises,
             bound_premises,
@@ -152,7 +81,7 @@ impl PureRow {
     }
 
     pub(super) fn step_ops(&self) -> u64 {
-        u64::try_from(self.integers.len().div_ceil(4).max(1)).unwrap_or(1)
+        exact::sweep_ops(self.integers.len())
     }
 
     pub(super) fn shifted_upper(&self) -> Option<i128> {
@@ -296,79 +225,79 @@ impl PureRow {
     }
 }
 
-pub(super) type ResolvedVub<'a> = (
-    &'a structure::VubEntry,
-    Vec<(cp::RowPremise, i128)>,
-    validity::Validity,
-);
-
-pub(super) fn pick_vub_for_elimination<'a>(
-    env: &separate::SeparationEnv<'a>,
-    col: column::Id,
+/// Variable bound that replaces a continuous column, with its proof.
+pub(super) struct VariableBound {
+    pub(super) entry: structure::VubEntry,
+    /// Value of the bound at the relaxation point.
+    pub(super) value: f64,
+    rows: Vec<(cp::RowPremise, i128)>,
     validity: validity::Validity,
-) -> Option<ResolvedVub<'a>> {
-    for vub in crate::vub::ranked_vubs_of_col(
-        env.vubs(),
-        col,
-        env.relaxation.point,
-        env.scope.level,
-        env.scope.lineage,
-    ) {
-        if vub.factor == 0
-            || !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, vub.binary)
-        {
-            continue;
-        }
-        let Some(joined) = separate::join_validity(validity, vub.validity, env.scope.lineage)
-        else {
-            continue;
-        };
-        let (vub_rows, row_val) = match env.derived_vub_premise(*vub) {
-            Some(found) => found,
-            None if !env.is_certified_vipr() => (Vec::new(), joined),
-            None => continue,
-        };
-        let Some(next_val) = separate::join_validity(joined, row_val, env.scope.lineage) else {
-            continue;
-        };
-        return Some((vub, vub_rows, next_val));
-    }
-
-    None
 }
 
-pub(super) fn pick_vlb_for_elimination<'a>(
-    env: &separate::SeparationEnv<'a>,
+/// Bound that removes a continuous column from a row.
+pub(super) enum Elimination {
+    Variable(VariableBound),
+    Constant(domain::Side, i64),
+}
+
+/// Bound of `col` minimizing its term, variable unless the constant one is strictly tighter.
+pub(super) fn pick_elimination(
+    env: &separate::SeparationEnv<'_>,
     col: column::Id,
+    coeff: i128,
     validity: validity::Validity,
-) -> Option<ResolvedVub<'a>> {
-    let vlbs = env.vlbs()?;
-    for vlb in crate::vub::ranked_vlbs_of_col(
-        vlbs,
-        col,
-        env.relaxation.point,
-        env.scope.level,
-        env.scope.lineage,
-    ) {
-        if vlb.factor == 0
-            || !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, vlb.binary)
-        {
-            continue;
+) -> Option<Elimination> {
+    let sides = env.relaxation.col_sides.get(col.slot())?;
+    let (side, constant) = match coeff.cmp(&0) {
+        Ordering::Less => (domain::Side::Upper, sides.exact_upper()),
+        Ordering::Greater => (domain::Side::Lower, sides.exact_lower()),
+        Ordering::Equal => return None,
+    };
+    if let Some(bound) = pick_variable_bound(env, col, side, validity) {
+        let is_beaten = constant.is_some_and(|constant| match side {
+            domain::Side::Upper => (constant as f64) < bound.value,
+            domain::Side::Lower => (constant as f64) > bound.value,
+        });
+        if !is_beaten {
+            return Some(Elimination::Variable(bound));
         }
-        let Some(joined) = separate::join_validity(validity, vlb.validity, env.scope.lineage)
-        else {
-            continue;
-        };
-        let (vlb_rows, row_val) = match env.derived_vlb_premise(*vlb) {
-            Some(found) => found,
-            None if !env.is_certified_vipr() => (Vec::new(), joined),
-            None => continue,
-        };
-        let Some(next_val) = separate::join_validity(joined, row_val, env.scope.lineage) else {
-            continue;
-        };
-        return Some((vlb, vlb_rows, next_val));
     }
 
-    None
+    Some(Elimination::Constant(side, constant?))
+}
+
+fn pick_variable_bound(
+    env: &separate::SeparationEnv<'_>,
+    col: column::Id,
+    side: domain::Side,
+    validity: validity::Validity,
+) -> Option<VariableBound> {
+    let (point, level, lineage) = (env.relaxation.point, env.scope.level, env.scope.lineage);
+    let ranked = match side {
+        domain::Side::Upper => vub::ranked_vubs_of_col(env.vubs(), col, point, level, lineage),
+        domain::Side::Lower => vub::ranked_vlbs_of_col(env.vlbs()?, col, point, level, lineage),
+    };
+    ranked.into_iter().find_map(|&entry| {
+        if entry.factor == 0 || !env.is_binary(entry.binary) {
+            return None;
+        }
+        let joined = separate::join_validity(validity, entry.validity, lineage)?;
+        let premise = match side {
+            domain::Side::Upper => env.derived_vub_premise(entry),
+            domain::Side::Lower => env.derived_vlb_premise(entry),
+        };
+        let (rows, row_validity) = match premise {
+            Some(found) => found,
+            None if !env.is_certified_vipr() => (Vec::new(), joined),
+            None => return None,
+        };
+
+        Some(VariableBound {
+            entry,
+            value: (entry.factor as f64) * env.relaxation.value(entry.binary)
+                + (entry.offset as f64),
+            rows,
+            validity: separate::join_validity(joined, row_validity, lineage)?,
+        })
+    })
 }

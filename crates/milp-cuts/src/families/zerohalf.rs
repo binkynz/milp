@@ -47,6 +47,9 @@ struct ParitySystem<'a> {
     base_words_len: usize,
 }
 
+/// Bound shift of every integer column of the screened bases, with its distance at the point.
+type Shifts = BTreeMap<column::Id, (exact::Shift, f64)>;
+
 struct ScreenedBase<'a> {
     base: &'a separate::BaseInequality,
     slack: f64,
@@ -63,121 +66,22 @@ pub fn separate(
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
 
-    let max_base_len = env.control.settings.structural.max_base_len.as_usize();
-    let max_matrix_rows = env.control.settings.structural.zerohalf_max_rows.as_usize();
-    let min_eff = env.control.settings.structural.min_efficacy.approximate();
-
     let mut work = 0_u64;
-    let mut shifts: BTreeMap<column::Id, (exact::Shift, f64)> = BTreeMap::new();
-    let mut screened: Vec<ScreenedBase<'_>> = Vec::new();
-    let mut skipped_bases = 0_usize;
-
-    for base in bases {
-        if env.is_cancelled() {
-            return separate::SeparationResult::cancelled(Vec::new(), work);
-        }
-        if base.derivation.is_empty() || base.derivation.len() > max_base_len {
-            skipped_bases = skipped_bases.saturating_add(1);
-            if skipped_bases.is_multiple_of(8) {
-                work = work.saturating_add(1);
-            }
-            if work >= env.control.budget {
-                break;
-            }
-            continue;
-        }
-        work = work.saturating_add(u64::try_from(base.derivation.len()).unwrap_or(0));
-        if let Some(sb) = emit::screen_base_for_mod2(env, base, &mut shifts) {
-            screened.push(sb);
-        }
-        if work >= env.control.budget {
-            break;
-        }
-    }
-
+    let mut shifts = Shifts::new();
+    let Some(screened) = screen_bases(env, bases, &mut shifts, &mut work) else {
+        return separate::SeparationResult::cancelled(Vec::new(), work);
+    };
     if screened.is_empty() {
         return separate::SeparationResult::completed(Vec::new(), work);
     }
-
-    screened.sort_by(|l, r| {
-        l.slack
-            .total_cmp(&r.slack)
-            .then_with(|| l.base.derivation.len().cmp(&r.base.derivation.len()))
-    });
-
     let Some(odd_deg) = count_odd_degrees(env, &screened, &mut work) else {
         return separate::SeparationResult::cancelled(Vec::new(), work);
     };
-
-    let elim_budget = if env.control.budget == u64::MAX {
-        u64::MAX
-    } else {
-        (env.control.budget / 2).max(MIN_ELIM_BUDGET.min(env.control.budget))
-    };
-
-    let mut selected_bases: Vec<ScreenedBase<'_>> = Vec::new();
-    let mut active_odd: BTreeSet<column::Id> = BTreeSet::new();
-    let mut odd_cols_buf: Vec<column::Id> = Vec::new();
-    for (sb_idx, sb) in screened.into_iter().enumerate() {
-        if env.is_cancelled()
-            || work >= env.control.budget
-            || selected_bases.len() >= max_matrix_rows
-        {
-            break;
-        }
-        if sb_idx.is_multiple_of(8) {
-            work = work.saturating_add(1);
-        }
-        odd_cols_buf.clear();
-        let mut new_cols = 0_usize;
-        let mut has_unabsorbable_odd = false;
-        for (col, coeff) in sb.base.derivation.terms() {
-            if coeff.rem_euclid(2) == 0 || !is_integer_col(env, col) {
-                continue;
-            }
-            let deg = odd_deg.get(&col).copied().unwrap_or(0);
-            let shift_opt = shifts.get(&col).copied();
-            if shift_opt.is_none() && deg < MIN_ODD_DEGREE {
-                has_unabsorbable_odd = true;
-                break;
-            }
-            if deg >= MIN_ODD_DEGREE && shift_opt.is_none_or(|(_, dist)| dist > SHIFT_DIST_TOL) {
-                if !active_odd.contains(&col) {
-                    new_cols = new_cols.saturating_add(1);
-                }
-                odd_cols_buf.push(col);
-            }
-        }
-        if has_unabsorbable_odd {
-            continue;
-        }
-        let next_rows = util::sat_u64(selected_bases.len().saturating_add(1));
-        let next_cols = util::sat_u64(active_odd.len().saturating_add(new_cols));
-        let cost = next_rows
-            .saturating_mul(next_cols)
-            .saturating_mul(1_u64.saturating_add(next_rows / ELIM_COST_ROW_DIVISOR));
-        if !selected_bases.is_empty() && cost > elim_budget {
-            let cur_cols = util::sat_u64(active_odd.len());
-            if next_rows
-                .saturating_mul(cur_cols)
-                .saturating_mul(1_u64.saturating_add(next_rows / ELIM_COST_ROW_DIVISOR))
-                > elim_budget
-            {
-                break;
-            }
-            continue;
-        }
-        for &col in &odd_cols_buf {
-            active_odd.insert(col);
-        }
-        selected_bases.push(sb);
-    }
-
+    let (selected_bases, odd_cols) =
+        select_matrix_rows(env, screened, &shifts, &odd_deg, &mut work);
     if selected_bases.is_empty() {
         return separate::SeparationResult::completed(Vec::new(), work);
     }
-
-    let odd_cols: Vec<column::Id> = active_odd.into_iter().collect();
     let Some(system) = build_parity_system(env, &selected_bases, &shifts, &odd_cols, &mut work)
     else {
         return separate::SeparationResult::cancelled(Vec::new(), work);
@@ -199,7 +103,7 @@ pub fn separate(
         all_bases: bases,
         usable_bases: &system.bases,
         shifts: &shifts,
-        min_eff,
+        min_eff: env.control.settings.structural.min_efficacy.approximate(),
     };
     for (_, set) in candidate_sets {
         if env.is_cancelled() {
@@ -222,6 +126,118 @@ pub fn separate(
     }
 }
 
+/// Collects the bases usable modulo 2 by ascending slack, or returns `None` once cancelled.
+fn screen_bases<'a>(
+    env: &separate::SeparationEnv<'_>,
+    bases: separate::BaseSlices<'a>,
+    shifts: &mut Shifts,
+    work: &mut u64,
+) -> Option<Vec<ScreenedBase<'a>>> {
+    let max_base_len = env.control.settings.structural.max_base_len.as_usize();
+    let mut screened: Vec<ScreenedBase<'_>> = Vec::new();
+    let mut skipped = 0_usize;
+    for base in bases {
+        if env.is_cancelled() {
+            return None;
+        }
+        if base.derivation.is_empty() || base.derivation.len() > max_base_len {
+            skipped = skipped.saturating_add(1);
+            if skipped.is_multiple_of(8) {
+                *work = work.saturating_add(1);
+            }
+        } else {
+            *work = work.saturating_add(util::sat_u64(base.derivation.len()));
+            screened.extend(emit::screen_base_for_mod2(env, base, shifts));
+        }
+        if *work >= env.control.budget {
+            break;
+        }
+    }
+    screened.sort_by(|l, r| {
+        l.slack
+            .total_cmp(&r.slack)
+            .then_with(|| l.base.derivation.len().cmp(&r.base.derivation.len()))
+    });
+
+    Some(screened)
+}
+
+/// Picks bases while the elimination they imply stays affordable, with the odd columns they span.
+fn select_matrix_rows<'a>(
+    env: &separate::SeparationEnv<'_>,
+    screened: Vec<ScreenedBase<'a>>,
+    shifts: &Shifts,
+    odd_deg: &BTreeMap<column::Id, usize>,
+    work: &mut u64,
+) -> (Vec<ScreenedBase<'a>>, Vec<column::Id>) {
+    let max_rows = env.control.settings.structural.zerohalf_max_rows.as_usize();
+    let elim_budget = if env.control.budget == u64::MAX {
+        u64::MAX
+    } else {
+        (env.control.budget / 2).max(MIN_ELIM_BUDGET.min(env.control.budget))
+    };
+    let elim_cost = |rows: usize, cols: usize| {
+        let rows = util::sat_u64(rows);
+        rows.saturating_mul(util::sat_u64(cols))
+            .saturating_mul(1_u64.saturating_add(rows / ELIM_COST_ROW_DIVISOR))
+    };
+
+    let mut selected: Vec<ScreenedBase<'_>> = Vec::new();
+    let mut active_odd: BTreeSet<column::Id> = BTreeSet::new();
+    for (idx, screened_base) in screened.into_iter().enumerate() {
+        if env.must_stop(*work) || selected.len() >= max_rows {
+            break;
+        }
+        if idx.is_multiple_of(8) {
+            *work = work.saturating_add(1);
+        }
+        let Some(odd_cols) = unpinned_odd_cols(env, screened_base.base, shifts, odd_deg) else {
+            continue;
+        };
+        let new_cols = odd_cols
+            .iter()
+            .filter(|col| !active_odd.contains(col))
+            .count();
+        let next_rows = selected.len().saturating_add(1);
+        let next_cols = active_odd.len().saturating_add(new_cols);
+        if !selected.is_empty() && elim_cost(next_rows, next_cols) > elim_budget {
+            if elim_cost(next_rows, active_odd.len()) > elim_budget {
+                break;
+            }
+            continue;
+        }
+        active_odd.extend(odd_cols);
+        selected.push(screened_base);
+    }
+
+    (selected, active_odd.into_iter().collect())
+}
+
+/// Odd columns of `base` that need a matrix column, or `None` when one can neither cancel against
+/// another base nor be pinned to a bound.
+fn unpinned_odd_cols(
+    env: &separate::SeparationEnv<'_>,
+    base: &separate::BaseInequality,
+    shifts: &Shifts,
+    odd_deg: &BTreeMap<column::Id, usize>,
+) -> Option<Vec<column::Id>> {
+    let mut odd_cols = Vec::new();
+    for (col, coeff) in base.derivation.terms() {
+        if coeff.rem_euclid(2) == 0 || !separate::is_integer_column(env.model.problem, col) {
+            continue;
+        }
+        let can_cancel = odd_deg.get(&col).is_some_and(|&deg| deg >= MIN_ODD_DEGREE);
+        match shifts.get(&col) {
+            None if can_cancel => odd_cols.push(col),
+            None => return None,
+            Some(&(_, dist)) if can_cancel && dist > SHIFT_DIST_TOL => odd_cols.push(col),
+            Some(_) => {}
+        }
+    }
+
+    Some(odd_cols)
+}
+
 /// Counts, per integer column, the screened bases where its coefficient is odd. Bases left once
 /// the budget is spent are not counted; `None` means cancelled.
 fn count_odd_degrees(
@@ -241,7 +257,7 @@ fn count_odd_degrees(
             u64::try_from(sb.base.derivation.len().div_ceil(8).max(1)).unwrap_or(1),
         );
         for (col, coeff) in sb.base.derivation.terms() {
-            if coeff.rem_euclid(2) != 0 && is_integer_col(env, col) {
+            if coeff.rem_euclid(2) != 0 && separate::is_integer_column(env.model.problem, col) {
                 *odd_deg.entry(col).or_insert(0) += 1;
             }
         }
@@ -255,7 +271,7 @@ fn count_odd_degrees(
 fn build_parity_system<'a>(
     env: &separate::SeparationEnv<'_>,
     selected: &[ScreenedBase<'a>],
-    shifts: &BTreeMap<column::Id, (exact::Shift, f64)>,
+    shifts: &Shifts,
     odd_cols: &[column::Id],
     work: &mut u64,
 ) -> Option<ParitySystem<'a>> {
@@ -282,7 +298,7 @@ fn build_parity_system<'a>(
         let mut valid = true;
 
         for (col, coeff) in sb.base.derivation.terms() {
-            if coeff.rem_euclid(2) == 0 || !is_integer_col(env, col) {
+            if coeff.rem_euclid(2) == 0 || !separate::is_integer_column(env.model.problem, col) {
                 continue;
             }
             if let Ok(slot) = odd_cols.binary_search(&col) {
@@ -337,14 +353,6 @@ fn build_parity_system<'a>(
         init_slacks,
         base_words_len,
     })
-}
-
-fn is_integer_col(env: &separate::SeparationEnv<'_>, col: column::Id) -> bool {
-    env.model
-        .problem
-        .columns()
-        .get(col)
-        .is_some_and(|c| c.integrality() == column::Integrality::Integer)
 }
 
 #[cfg(test)]

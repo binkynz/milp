@@ -1,6 +1,5 @@
 //! Metered DP helpers and reusable scratch buffers for GUB-partitioned knapsack cover lifting.
 
-use milp_core::util;
 use milp_model::kernel::structure;
 
 use crate::families::knapsack;
@@ -34,10 +33,6 @@ fn reset_dp_table(table: &mut Vec<Option<i128>>, dp_len: usize) {
     }
 }
 
-pub(super) fn dp_scan_ops(len: usize) -> u64 {
-    util::sat_u64(len.div_ceil(8).max(1))
-}
-
 pub(super) fn up_lift_group_items(
     dp: &[Option<i128>],
     window: &GubLiftWindow,
@@ -48,7 +43,7 @@ pub(super) fn up_lift_group_items(
     let dp_prefix = dp.get(..=rhs_usize)?;
     let mut added = false;
     for &(lit, w) in items {
-        let alpha = dp_up_lift_prefix(dp_prefix, window.rhs, window.cap_cur, w)?;
+        let alpha = knapsack::lift::dp_up_lift(dp_prefix, window.rhs, window.cap_cur, w)?;
         if window.has_f1 && alpha >= window.dp_len_i128 {
             return None;
         }
@@ -59,25 +54,6 @@ pub(super) fn up_lift_group_items(
     }
 
     Some(added)
-}
-
-#[inline]
-fn dp_up_lift_prefix(
-    dp_prefix: &[Option<i128>],
-    rhs: i128,
-    cap_cur: i128,
-    weight: i128,
-) -> Option<i128> {
-    if weight > cap_cur {
-        return rhs.checked_add(1);
-    }
-    let rem = cap_cur.checked_sub(weight)?;
-    let k_max = dp_prefix
-        .iter()
-        .rposition(|opt| opt.is_some_and(|dw| dw <= rem))?;
-    let k_i128 = i128::try_from(k_max).ok()?;
-
-    rhs.checked_sub(k_i128)
 }
 
 pub(super) fn rebuild_dp_without_group_into(
@@ -98,7 +74,7 @@ pub(super) fn rebuild_dp_without_group_into(
     for &(_, beta, weight) in f1_lifted {
         if let Ok(step) = usize::try_from(beta) {
             knapsack::lift::dp_insert(out, step, weight);
-            *work = work.saturating_add(dp_scan_ops(dp_len));
+            *work = work.saturating_add(knapsack::lift::dp_scan_ops(dp_len));
         }
     }
 }
@@ -117,7 +93,7 @@ pub(super) fn gub_dp_insert_with_scratch(
         if step == 0 || step >= dp_len {
             return;
         }
-        *work = work.saturating_add(dp_scan_ops(dp_len - step));
+        *work = work.saturating_add(knapsack::lift::dp_scan_ops(dp_len - step));
         knapsack::lift::dp_insert(dp, step, weight);
         return;
     }
@@ -132,7 +108,7 @@ pub(super) fn gub_dp_insert_with_scratch(
         if step == 0 || step >= dp_len {
             continue;
         }
-        *work = work.saturating_add(dp_scan_ops(dp_len - step));
+        *work = work.saturating_add(knapsack::lift::dp_scan_ops(dp_len - step));
         let Some((_, next_tail)) = next.split_at_mut_checked(step) else {
             continue;
         };

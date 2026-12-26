@@ -15,11 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::space::validity;
 use milp_core::util;
-use milp_model::kernel::{cut, cut_proof as cp, structure};
+use milp_model::kernel::structure;
 
 use crate::env as separate;
-
-const MIN_VIOL: f64 = 1e-6;
 
 /// Most two-literal cliques (`x <= y` edges) emitted per call. A shared literal can violate
 /// hundreds of near-orthogonal edges at once, which would otherwise fill the round's cut cap.
@@ -40,301 +38,210 @@ pub fn separate(
     let Some(graph) = graph::ConflictAdj::from_structure_and_bases(env, bases, &mut work) else {
         return separate::SeparationResult::cancelled(Vec::new(), work);
     };
-    let min_eff = env.control.settings.structural.min_efficacy.approximate();
-    let min_viol = env
-        .control
-        .settings
-        .structural
-        .min_violation
-        .approximate()
-        .max(MIN_VIOL);
+    let mut sink = emit::CutSink::new(env);
+    separate_stored(&graph, &mut sink, &mut work);
 
-    let mut cuts = Vec::new();
-    let mut seen_cuts: BTreeMap<i128, BTreeSet<Vec<structure::BinaryLiteral>>> = BTreeMap::new();
+    let candidates = fractional_literals(env, &graph, sink.min_violation);
+    separate_lifted(&graph, &candidates, &mut sink, &mut work);
+    if !env.must_stop(work) {
+        emit::separate_odd_cycles(&graph, &candidates, &mut sink, &mut work);
+    }
 
-    // Pass 1: direct cliques stored in `Structure::cliques` and binary packing bases. Violated
-    // edges wait until every clique is scanned so the cap keeps the most violated ones.
+    if env.is_cancelled() {
+        separate::SeparationResult::cancelled(sink.cuts, work)
+    } else {
+        separate::SeparationResult::completed(sink.cuts, work)
+    }
+}
+
+/// Emits the violated cliques stored in the graph. Violated edges wait until every clique is
+/// scanned so the cap keeps the most violated ones.
+fn separate_stored(graph: &graph::ConflictAdj, sink: &mut emit::CutSink<'_>, work: &mut u64) {
+    let env = sink.env;
     let mut edges: Vec<(f64, validity::Validity, &graph::IndexedClique)> = Vec::new();
     for entry in &graph.cliques {
-        if env.is_cancelled() {
-            return separate::SeparationResult::cancelled(cuts, work);
-        }
-        if work >= env.control.budget {
+        if env.must_stop(*work) {
             break;
         }
-        work = work.saturating_add(1);
-        let Some(scope) =
-            separate::join_validity(env.scope.validity, entry.validity, env.scope.lineage)
-        else {
+        *work = work.saturating_add(1);
+        let Some(scope) = env.join_scope(entry.validity) else {
             continue;
         };
-        let sum: f64 = entry
-            .members
-            .iter()
-            .map(|&lit| separate::literal_value(lit, env.relaxation.point))
-            .sum();
-        if sum > 1.0 + min_viol {
-            if entry.members.len() == 2 {
-                edges.push((sum, scope, entry));
-            } else {
-                cuts.extend(stored_clique_cut(
-                    env,
-                    entry,
-                    scope,
-                    min_eff,
-                    &mut seen_cuts,
-                ));
-            }
+        let sum = env.literal_sum(&entry.members);
+        if sum <= 1.0 + sink.min_violation {
+            continue;
+        }
+        if entry.members.len() == 2 {
+            edges.push((sum, scope, entry));
+        } else {
+            sink.emit_stored(entry, scope);
         }
     }
+
     edges.sort_by(|l, r| {
         r.0.total_cmp(&l.0)
             .then_with(|| l.2.members.cmp(&r.2.members))
     });
-    let mut emitted_edges = 0_usize;
+    let mut emitted = 0_usize;
     for (_, scope, entry) in edges {
-        if emitted_edges >= MAX_EDGE_CUTS {
+        if emitted >= MAX_EDGE_CUTS || env.is_cancelled() {
             break;
         }
-        if env.is_cancelled() {
-            return separate::SeparationResult::cancelled(cuts, work);
-        }
-        if let Some(cut_obj) = stored_clique_cut(env, entry, scope, min_eff, &mut seen_cuts) {
-            cuts.push(cut_obj);
-            emitted_edges += 1;
+        if sink.emit_stored(entry, scope) {
+            emitted += 1;
         }
     }
+}
 
-    // Pass 2: greedily grow maximal cliques from highest fractional literal pairs via clique incidence.
-    let mut cand_entries: Vec<(structure::BinaryLiteral, f64, &[u32])> = graph
+/// Literal with a positive value at the relaxation point.
+#[derive(Clone, Copy)]
+struct Candidate<'g> {
+    lit: structure::BinaryLiteral,
+    value: f64,
+    /// Graph cliques containing `lit`.
+    cliques: &'g [u32],
+}
+
+/// Graph literals above `min_violation`, by descending value.
+fn fractional_literals<'g>(
+    env: &separate::SeparationEnv<'_>,
+    graph: &'g graph::ConflictAdj,
+    min_violation: f64,
+) -> Vec<Candidate<'g>> {
+    let mut candidates: Vec<Candidate<'g>> = graph
         .lit_to_cliques
         .iter()
-        .filter_map(|(&lit, c_ids)| {
-            let v = separate::literal_value(lit, env.relaxation.point);
-            (v > min_viol).then_some((lit, v, c_ids.as_slice()))
+        .map(|(&lit, cliques)| Candidate {
+            lit,
+            value: separate::literal_value(lit, env.relaxation.point),
+            cliques,
         })
+        .filter(|cand| cand.value > min_violation)
         .collect();
-    util::sort_by_score_desc(&mut cand_entries, |entry| entry.1, |entry| entry.0);
+    util::sort_by_score_desc(&mut candidates, |cand| cand.value, |cand| cand.lit);
 
-    let cand_vals: BTreeMap<structure::BinaryLiteral, (f64, &[u32])> = cand_entries
-        .iter()
-        .map(|&(lit, v, c_ids)| (lit, (v, c_ids)))
-        .collect();
-    struct SeedEdge<'a> {
-        weight: f64,
-        u: structure::BinaryLiteral,
-        u_cliques: &'a [u32],
-        v: structure::BinaryLiteral,
-        v_cliques: &'a [u32],
-        scope: validity::Validity,
-    }
-    let mut seed_edges: Vec<SeedEdge<'_>> = Vec::new();
-    let mut seen_pairs: BTreeSet<(structure::BinaryLiteral, structure::BinaryLiteral)> =
-        BTreeSet::new();
-    for &(u, val_u, u_cliques) in &cand_entries {
-        if env.is_cancelled() || work >= env.control.budget {
-            break;
-        }
-        for &c_idx in u_cliques {
-            if env.is_cancelled() || work >= env.control.budget {
-                break;
+    candidates
+}
+
+/// Pair of conflicting candidates that seeds a greedy clique.
+struct SeedEdge<'g> {
+    weight: f64,
+    ends: [Candidate<'g>; 2],
+    scope: validity::Validity,
+}
+
+/// Collects every pair of candidates that shares a clique, by descending total value.
+fn seed_edges<'g>(
+    env: &separate::SeparationEnv<'_>,
+    graph: &graph::ConflictAdj,
+    candidates: &[Candidate<'g>],
+    work: &mut u64,
+) -> Vec<SeedEdge<'g>> {
+    let by_lit: BTreeMap<structure::BinaryLiteral, Candidate<'g>> =
+        candidates.iter().map(|&cand| (cand.lit, cand)).collect();
+    let mut seen: BTreeSet<(structure::BinaryLiteral, structure::BinaryLiteral)> = BTreeSet::new();
+    let mut seeds = Vec::new();
+    'scan: for &first in candidates {
+        for &clique_idx in first.cliques {
+            if env.must_stop(*work) {
+                break 'scan;
             }
-            let Some(clique) = graph.cliques.get(c_idx as usize) else {
+            let Some(clique) = graph.cliques.get(clique_idx as usize) else {
                 continue;
             };
-            let Some(joined) =
-                separate::join_validity(env.scope.validity, clique.validity, env.scope.lineage)
-            else {
+            let Some(scope) = env.join_scope(clique.validity) else {
                 continue;
             };
-            for (m_idx, &v) in clique.members.iter().enumerate() {
-                if m_idx.is_multiple_of(4) {
-                    work = work.saturating_add(1);
-                    if work >= env.control.budget || env.is_cancelled() {
-                        break;
+            for (idx, &lit) in clique.members.iter().enumerate() {
+                if idx.is_multiple_of(4) {
+                    *work = work.saturating_add(1);
+                    if env.must_stop(*work) {
+                        break 'scan;
                     }
                 }
-                if v <= u || v.column == u.column {
+                if lit <= first.lit || lit.column == first.lit.column {
                     continue;
                 }
-                if let Some(&(val_v, v_cliques)) = cand_vals.get(&v)
-                    && seen_pairs.insert((u, v))
+                if let Some(&second) = by_lit.get(&lit)
+                    && seen.insert((first.lit, lit))
                 {
-                    seed_edges.push(SeedEdge {
-                        weight: val_u + val_v,
-                        u,
-                        u_cliques,
-                        v,
-                        v_cliques,
-                        scope: joined,
+                    seeds.push(SeedEdge {
+                        weight: first.value + second.value,
+                        ends: [first, second],
+                        scope,
                     });
                 }
             }
         }
     }
-    seed_edges.sort_by(|l, r| {
+    seeds.sort_by(|l, r| {
         r.weight
             .total_cmp(&l.weight)
-            .then_with(|| l.u.cmp(&r.u))
-            .then_with(|| l.v.cmp(&r.v))
+            .then_with(|| l.ends.map(|end| end.lit).cmp(&r.ends.map(|end| end.lit)))
     });
 
-    let mut clique = Vec::new();
-    let mut clique_cliques: Vec<&[u32]> = Vec::new();
-    for edge in seed_edges {
-        let SeedEdge {
-            weight: _,
-            u,
-            u_cliques,
-            v,
-            v_cliques,
-            scope: start_scope,
-        } = edge;
-        if env.is_cancelled() {
-            return separate::SeparationResult::cancelled(cuts, work);
-        }
-        if work >= env.control.budget {
+    seeds
+}
+
+/// Greedily grows maximal cliques from the highest fractional literal pairs via clique incidence.
+fn separate_lifted(
+    graph: &graph::ConflictAdj,
+    candidates: &[Candidate<'_>],
+    sink: &mut emit::CutSink<'_>,
+    work: &mut u64,
+) {
+    let env = sink.env;
+    for seed in seed_edges(env, graph, candidates, work) {
+        if env.must_stop(*work) {
             break;
         }
-        clique.clear();
-        clique.push(u);
-        clique.push(v);
-        clique_cliques.clear();
-        clique_cliques.push(u_cliques);
-        clique_cliques.push(v_cliques);
-        let mut scope = start_scope;
-        let mut sum = separate::literal_value(u, env.relaxation.point)
-            + separate::literal_value(v, env.relaxation.point);
-
-        for &(cand, cand_val, cand_cliques) in &cand_entries {
-            if env.is_cancelled() || work >= env.control.budget {
-                break;
-            }
-            if cand == u || cand == v {
-                continue;
-            }
-            work = work.saturating_add(u64::try_from(clique.len()).unwrap_or(1));
-            let mut next_scope = scope;
-            let fits = clique
-                .iter()
-                .zip(clique_cliques.iter())
-                .all(|(&member, &m_cliques)| {
-                    if member.column != cand.column
-                        && let Some(edge) = graph.edge_between_slices(m_cliques, cand_cliques)
-                        && let Some(joined) =
-                            separate::join_validity(next_scope, edge.validity, env.scope.lineage)
-                    {
-                        next_scope = joined;
-                        true
-                    } else {
-                        false
-                    }
-                });
-            if fits {
-                clique.push(cand);
-                clique_cliques.push(cand_cliques);
-                scope = next_scope;
-                sum += cand_val;
-            }
+        let (mut members, scope, sum) = grow_clique(env, graph, candidates, &seed, work);
+        if members.len() >= 3 && sum > 1.0 + sink.min_violation {
+            members.sort();
+            sink.emit_lifted(graph, members, scope);
         }
-
-        if clique.len() >= 3 && sum > 1.0 + min_viol {
-            clique.sort();
-            let common_rows = emit::shared_clique_rows(&graph, &clique);
-            if !seen_cuts
-                .get(&1)
-                .is_some_and(|set| set.contains(clique.as_slice()))
-            {
-                if !common_rows.is_empty() {
-                    if let Some(cut_obj) = emit::build_clique_cut(
-                        env,
-                        &clique,
-                        emit::CliqueProofSpec {
-                            rows: &common_rows,
-                            col_premises: &[],
-                            divisor: 1,
-                            validity: scope,
-                            round_mode: cp::RoundMode::IntegerRounded,
-                        },
-                        min_eff,
-                    ) {
-                        cuts.push(cut_obj);
-                    }
-                } else if clique.len() == 3 {
-                    if let Some(cut_obj) =
-                        emit::build_triangle_clique_cut(env, &clique, &graph, min_eff)
-                    {
-                        cuts.push(cut_obj);
-                    }
-                } else if !env.is_certified_vipr()
-                    && let Some(cut_obj) = emit::build_clique_cut(
-                        env,
-                        &clique,
-                        emit::CliqueProofSpec {
-                            rows: &[],
-                            col_premises: &[],
-                            divisor: 1,
-                            validity: scope,
-                            round_mode: cp::RoundMode::IntegerRounded,
-                        },
-                        min_eff,
-                    )
-                {
-                    cuts.push(cut_obj);
-                }
-                seen_cuts.entry(1).or_default().insert(clique.clone());
-            }
-        }
-    }
-
-    // Pass 3: separate violated odd-cycle cuts via shortest-path BFS on the bipartite double cover.
-    if !env.is_cancelled() && work < env.control.budget {
-        let odd_cuts = emit::separate_odd_cycles(
-            env,
-            &graph,
-            &cand_entries,
-            min_viol,
-            min_eff,
-            &mut seen_cuts,
-            &mut work,
-        );
-        cuts.extend(odd_cuts);
-    }
-
-    if env.is_cancelled() {
-        separate::SeparationResult::cancelled(cuts, work)
-    } else {
-        separate::SeparationResult::completed(cuts, work)
     }
 }
 
-/// Builds the cut of a stored clique unless an identical clique was already emitted.
-fn stored_clique_cut(
+/// Adds candidates in order while they conflict with every member, returning the clique with its
+/// validity and total value.
+fn grow_clique(
     env: &separate::SeparationEnv<'_>,
-    entry: &graph::IndexedClique,
-    scope: validity::Validity,
-    min_eff: f64,
-    seen_cuts: &mut BTreeMap<i128, BTreeSet<Vec<structure::BinaryLiteral>>>,
-) -> Option<cut::Cut> {
-    let seen = seen_cuts.entry(1).or_default();
-    if seen.contains(entry.members.as_slice()) {
-        return None;
+    graph: &graph::ConflictAdj,
+    candidates: &[Candidate<'_>],
+    seed: &SeedEdge<'_>,
+    work: &mut u64,
+) -> (Vec<structure::BinaryLiteral>, validity::Validity, f64) {
+    let mut members = seed.ends.to_vec();
+    let mut scope = seed.scope;
+    let mut sum = seed.weight;
+    for &cand in candidates {
+        if env.must_stop(*work) {
+            break;
+        }
+        if seed.ends.iter().any(|end| end.lit == cand.lit) {
+            continue;
+        }
+        *work = work.saturating_add(util::sat_u64(members.len()));
+        let joined = members.iter().try_fold(scope, |scope, member| {
+            if member.lit.column == cand.lit.column {
+                return None;
+            }
+            let edge = graph.edge_between_slices(member.cliques, cand.cliques)?;
+            separate::join_validity(scope, edge.validity, env.scope.lineage)
+        });
+        if let Some(joined) = joined {
+            members.push(cand);
+            scope = joined;
+            sum += cand.value;
+        }
     }
-    let cut_obj = emit::build_clique_cut(
-        env,
-        &entry.members,
-        emit::CliqueProofSpec {
-            rows: &entry.rows,
-            col_premises: &entry.col_premises,
-            divisor: entry.divisor,
-            validity: scope,
-            round_mode: cp::RoundMode::IntegerRounded,
-        },
-        min_eff,
-    )?;
-    seen.insert(entry.members.clone());
 
-    Some(cut_obj)
+    (
+        members.into_iter().map(|member| member.lit).collect(),
+        scope,
+        sum,
+    )
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ pub(crate) mod remainder;
 
 use std::collections::BTreeMap;
 
-use milp_core::problem::{self, column, objective};
+use milp_core::problem::{self, column, constraint, objective};
 use milp_core::row_origin;
 use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain, util};
@@ -297,6 +297,72 @@ impl<'a> SeparationEnv<'a> {
     pub fn is_cancelled(&self) -> bool {
         clock::CancelToken::any_cancelled(self.control.cancel)
     }
+
+    /// Whether this pass must stop: `work` used up the budget or cancellation was signaled.
+    pub(crate) fn must_stop(&self, work: u64) -> bool {
+        work >= self.control.budget || self.is_cancelled()
+    }
+
+    /// Whether `col` is an integer variable with exact `{0, 1}` relaxation bounds.
+    pub(crate) fn is_binary(&self, col: column::Id) -> bool {
+        is_binary_column(self.model.problem, self.relaxation.col_sides, col)
+    }
+
+    /// Total value of `lits` at the relaxation point.
+    pub(crate) fn literal_sum(&self, lits: &[structure::BinaryLiteral]) -> f64 {
+        lits.iter()
+            .map(|&lit| literal_value(lit, self.relaxation.point))
+            .sum()
+    }
+
+    /// Value of `col` when its exact relaxation bounds coincide.
+    pub(crate) fn fixed_value(&self, col: column::Id) -> Option<i64> {
+        self.relaxation.col_sides.get(col.slot())?.fixed_value()
+    }
+
+    /// Shifts every column of nonzero coefficient to its nearer bound, or returns `None` when one
+    /// has no bounds.
+    pub(crate) fn shifted_integers(
+        &self,
+        coeffs: BTreeMap<column::Id, i128>,
+    ) -> Option<Vec<exact::shifted::ShiftedIntVar>> {
+        coeffs
+            .into_iter()
+            .filter(|&(_, coeff)| coeff != 0)
+            .map(|(col, coeff)| {
+                let sides = self.relaxation.col_sides.get(col.slot())?;
+                exact::shifted::ShiftedIntVar::new(
+                    col,
+                    sides.exact_lower(),
+                    sides.exact_upper(),
+                    coeff,
+                    self.relaxation.value(col),
+                )
+            })
+            .collect()
+    }
+
+    /// Whether a fact of the given `validity` holds at the active level and node.
+    pub(crate) fn is_active(&self, validity: validity::Validity) -> bool {
+        structure::is_valid_at(validity, self.scope.level, self.scope.lineage)
+    }
+
+    /// Joins `validity` with the validity of the active scope.
+    pub(crate) fn join_scope(&self, validity: validity::Validity) -> Option<validity::Validity> {
+        join_validity(validity, self.scope.validity, self.scope.lineage)
+    }
+
+    /// Joins `validity` with the active scope unless every one of `cols` is globally binary.
+    pub(crate) fn join_scope_unless_binary(
+        &self,
+        validity: validity::Validity,
+        mut cols: impl Iterator<Item = column::Id>,
+    ) -> Option<validity::Validity> {
+        if cols.all(|col| is_global_binary_column(self.model.problem, col)) {
+            return Some(validity);
+        }
+        self.join_scope(validity)
+    }
 }
 
 /// Execution completion status of a separator call.
@@ -384,6 +450,68 @@ pub fn literal_restore(
     }
 }
 
+/// Rewrites `sum members <= 1` over raw columns, returning its terms and right-hand side.
+pub(crate) fn clique_row(
+    members: &[structure::BinaryLiteral],
+) -> Option<(Vec<(column::Id, i128)>, i128)> {
+    let mut terms = Vec::with_capacity(members.len());
+    let mut upper = 1_i128;
+    for &lit in members {
+        let (term, constant) = literal_restore(lit, 1)?;
+        upper = upper.checked_sub(constant)?;
+        terms.push(term);
+    }
+
+    Some((terms, upper))
+}
+
+/// Row premises proving an implication about `lit`, with their validity joined to `validity`.
+///
+/// Without a usable `support` row the premises are empty, which only an uncertified run accepts.
+pub(crate) fn implication_rows(
+    env: &SeparationEnv<'_>,
+    lookup: Option<&SupportBaseLookup<'_>>,
+    support: Option<constraint::Id>,
+    lit: structure::BinaryLiteral,
+    validity: validity::Validity,
+) -> Option<(Vec<(cp::RowPremise, i128)>, validity::Validity)> {
+    if let (Some(lookup), Some(support_id)) = (lookup, support)
+        && let Some((rows, row_val)) = lookup.row_premises_from_support(env, support_id, &[lit])
+        && !rows.is_empty()
+    {
+        let joined = join_validity(validity, row_val, env.scope.lineage)?;
+        return Some((rows, joined));
+    }
+
+    (!env.is_certified_vipr()).then(|| (Vec::new(), validity))
+}
+
+/// Row premises with every weight multiplied by `factor`.
+pub(crate) fn scaled_rows(
+    rows: &[(cp::RowPremise, i128)],
+    factor: i128,
+) -> Option<Vec<(cp::RowPremise, i128)>> {
+    rows.iter()
+        .map(|&(premise, weight)| Some((premise, weight.checked_mul(factor)?)))
+        .collect()
+}
+
+/// Returns `true` when `col` exists in `problem` and is an integer variable.
+pub(crate) fn is_integer_column(problem: &problem::Problem, col: column::Id) -> bool {
+    problem
+        .columns()
+        .get(col)
+        .is_some_and(|c| c.integrality() == column::Integrality::Integer)
+}
+
+/// Returns `true` when `col` exists in `problem` and is a continuous variable.
+pub(crate) fn is_continuous_column(problem: &problem::Problem, col: column::Id) -> bool {
+    problem
+        .columns()
+        .get(col)
+        .is_some_and(|c| c.integrality() == column::Integrality::Continuous)
+}
+
 /// Returns `true` when `col` is an integer variable with exact `{0, 1}` relaxation bounds.
 #[must_use]
 pub fn is_binary_column(
@@ -466,6 +594,19 @@ pub fn finalize_cut_with_fallback(
         proof,
         |col, side| remainder::lookup_remainder_sub(env, bases, col, side),
     )
+}
+
+/// Finalizes `deriv` without base substitutions, keeping the cut only when its efficacy at the
+/// relaxation point is at least `min_efficacy`.
+pub(crate) fn finalize_separated(
+    deriv: &exact::Derivation,
+    slot: cut::SeparatorSlot,
+    env: &SeparationEnv<'_>,
+    proof: cp::CutProof,
+    min_efficacy: f64,
+) -> Option<cut::Cut> {
+    finalize_cut_with_fallback(deriv, slot, env, BaseSlices::default(), proof)
+        .filter(|cut| env.relaxation.is_separated_by(cut, min_efficacy))
 }
 
 /// Inputs for [`finalize_repaired`] when repairing a high-dynamism derivation via tiny-term

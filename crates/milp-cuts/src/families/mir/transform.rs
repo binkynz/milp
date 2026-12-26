@@ -8,7 +8,7 @@ use milp_core::space::validity;
 use milp_core::util;
 use milp_model::kernel::{cut, cut_proof, structure};
 
-use super::vlb;
+use super::var_bound;
 use crate::env as separate;
 use crate::exact;
 
@@ -96,13 +96,163 @@ pub(super) enum BaseTransformOutcome {
     Failed,
 }
 
-impl BaseTransformOutcome {
-    fn into_transformed(self) -> Option<MirTransformed> {
-        match self {
-            Self::Transformed(transformed) => Some(transformed),
-            Self::NeedsVlbRescue | Self::Failed => None,
+/// Why a base row has no transformed form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransformFailure {
+    /// A variable lower bound could still make the row usable.
+    NeedsVlbRescue,
+    Unusable,
+}
+
+/// Base row whose terms are replaced one by one through variable and constant bounds.
+struct Transformation<'a> {
+    resolver: var_bound::Resolver<'a>,
+    vlb_usage: VlbUsage,
+    integers: BTreeMap<column::Id, i128>,
+    slacks: Vec<(i128, SlackOrigin)>,
+    row_premises: Vec<(cut_proof::RowPremise, i128)>,
+    col_premises: Vec<(cut_proof::ColumnPremise, i128)>,
+    upper: i128,
+    validity: validity::Validity,
+}
+
+impl Transformation<'_> {
+    fn add_term(&mut self, col: column::Id, coeff: i128) -> Result<(), TransformFailure> {
+        let env = self.resolver.env;
+        let (Some(info), Some(sides)) = (
+            env.model.problem.columns().get(col),
+            env.relaxation.col_sides.get(col.slot()),
+        ) else {
+            return Err(TransformFailure::Unusable);
+        };
+        let val = env.relaxation.value(col);
+        let (lower, upper) = (sides.exact_lower(), sides.exact_upper());
+        let term = var_bound::Term {
+            col,
+            coeff,
+            val,
+            bound_room: match (lower, upper) {
+                (Some(lo), Some(hi)) => (val - (lo as f64)).min((hi as f64) - val),
+                (Some(lo), None) => val - (lo as f64),
+                (None, Some(hi)) => (hi as f64) - val,
+                (None, None) => f64::INFINITY,
+            },
+        };
+        let is_continuous = info.integrality() == column::Integrality::Continuous;
+        let allows_vlb = self.vlb_usage == VlbUsage::Fallback && is_continuous;
+        for (side, is_allowed) in [
+            (domain::Side::Upper, true),
+            (domain::Side::Lower, allows_vlb),
+        ] {
+            if is_allowed && let Some(resolved) = self.resolver.resolve(&term, side, self.validity)
+            {
+                return self
+                    .substitute(&term, side, resolved)
+                    .ok_or(TransformFailure::Unusable);
+            }
+        }
+        if !is_continuous {
+            return self
+                .add_integer(col, coeff)
+                .ok_or(TransformFailure::Unusable);
+        }
+
+        let shift = match (lower, upper) {
+            (Some(lo), Some(hi)) => exact::Shift::nearer(lo, hi, val),
+            (Some(lo), None) => exact::Shift::Lower(lo),
+            (None, Some(hi)) => exact::Shift::Upper(hi),
+            (None, None) => return Err(self.failure_over([col])),
+        };
+        self.shift_term(col, coeff, shift)
+            .ok_or(TransformFailure::Unusable)
+    }
+
+    /// Failure of a row that depends on the constant bounds of `cols`.
+    fn failure_over(&self, cols: impl IntoIterator<Item = column::Id>) -> TransformFailure {
+        let has_vlb =
+            self.vlb_usage == VlbUsage::Disabled
+                && self.resolver.env.vlbs().is_some_and(|vlbs| {
+                    cols.into_iter().any(|col| !vlbs.entries_of(col).is_empty())
+                });
+        if has_vlb {
+            TransformFailure::NeedsVlbRescue
+        } else {
+            TransformFailure::Unusable
         }
     }
+
+    fn add_integer(&mut self, col: column::Id, coeff: i128) -> Option<()> {
+        let entry = self.integers.entry(col).or_insert(0);
+        *entry = entry.checked_add(coeff)?;
+        Some(())
+    }
+
+    /// Replaces a term by its variable bound and the slack to that bound.
+    fn substitute(
+        &mut self,
+        term: &var_bound::Term,
+        side: domain::Side,
+        resolved: var_bound::ResolvedBound,
+    ) -> Option<()> {
+        let problem = self.resolver.env.model.problem;
+        let entry = resolved.entry;
+        self.upper = self.upper.checked_sub(resolved.off_delta)?;
+        if self.resolver.mode == PremiseMode::Exact
+            && !separate::is_global_binary_column(problem, entry.binary)
+        {
+            separate::push_local_binary_premises(
+                problem,
+                entry.binary,
+                entry.factor < 0,
+                term.coeff.checked_abs()?.checked_mul(entry.factor.abs())?,
+                &mut self.col_premises,
+            );
+        }
+        self.validity = resolved.validity;
+        self.row_premises.extend(resolved.row_premises);
+        self.col_premises.extend(resolved.col_premises);
+        self.add_integer(entry.binary, resolved.bin_delta)?;
+        let slack_coeff = term.coeff.checked_abs()?.checked_neg()?;
+        match side {
+            domain::Side::Upper if term.coeff > 0 => {
+                let origin = SlackOrigin::Vub {
+                    col: term.col,
+                    vub: entry,
+                };
+                self.slacks.push((slack_coeff, origin));
+            }
+            domain::Side::Lower if term.coeff < 0 => {
+                let origin = SlackOrigin::Vlb {
+                    col: term.col,
+                    vlb: entry,
+                };
+                self.slacks.push((slack_coeff, origin));
+            }
+            domain::Side::Upper | domain::Side::Lower => {}
+        }
+        Some(())
+    }
+
+    /// Measures a continuous term from its constant bound, dropping a nonnegative remainder.
+    fn shift_term(&mut self, col: column::Id, coeff: i128, shift: exact::Shift) -> Option<()> {
+        let (shifted, constant) = shift.apply(coeff)?;
+        self.upper = self.upper.checked_sub(constant)?;
+        if shifted < 0 {
+            self.slacks
+                .push((shifted, SlackOrigin::Bound { col, shift }));
+        } else if shifted > 0 && self.resolver.mode == PremiseMode::Exact {
+            self.col_premises.push((shift.premise(col), shifted));
+        }
+        Some(())
+    }
+}
+
+/// Mixed-integer rounding of a transformed row over its raw columns.
+struct RoundedRow {
+    terms: Vec<(column::Id, i128)>,
+    upper: i128,
+    row_premises: Vec<(cut_proof::RowPremise, i128)>,
+    col_premises: Vec<(cut_proof::ColumnPremise, i128)>,
 }
 
 impl MirTransformed {
@@ -111,7 +261,11 @@ impl MirTransformed {
         bases: separate::BaseSlices<'_>,
         base: &separate::BaseInequality,
     ) -> BaseTransformOutcome {
-        Self::from_base_with_mode_inner(env, bases, base, PremiseMode::Exact, VlbUsage::Disabled)
+        match Self::from_base_with_usage(env, bases, base, PremiseMode::Exact, VlbUsage::Disabled) {
+            Ok(transformed) => BaseTransformOutcome::Transformed(transformed),
+            Err(TransformFailure::NeedsVlbRescue) => BaseTransformOutcome::NeedsVlbRescue,
+            Err(TransformFailure::Unusable) => BaseTransformOutcome::Failed,
+        }
     }
 
     pub(super) fn from_base_with_vlb(
@@ -119,8 +273,7 @@ impl MirTransformed {
         bases: separate::BaseSlices<'_>,
         base: &separate::BaseInequality,
     ) -> Option<Self> {
-        Self::from_base_with_mode_inner(env, bases, base, PremiseMode::Exact, VlbUsage::Fallback)
-            .into_transformed()
+        Self::from_base_with_usage(env, bases, base, PremiseMode::Exact, VlbUsage::Fallback).ok()
     }
 
     pub(super) fn from_base_with_mode(
@@ -129,300 +282,49 @@ impl MirTransformed {
         base: &separate::BaseInequality,
         mode: PremiseMode,
     ) -> Option<Self> {
-        Self::from_base_with_mode_inner(env, bases, base, mode, VlbUsage::Disabled)
-            .into_transformed()
+        Self::from_base_with_usage(env, bases, base, mode, VlbUsage::Disabled).ok()
     }
 
-    fn from_base_with_mode_inner(
+    fn from_base_with_usage(
         env: &separate::SeparationEnv<'_>,
         bases: separate::BaseSlices<'_>,
         base: &separate::BaseInequality,
         mode: PremiseMode,
         vlb_usage: VlbUsage,
-    ) -> BaseTransformOutcome {
-        let mut integers: BTreeMap<column::Id, i128> = BTreeMap::new();
-        let mut slacks = Vec::new();
-        let mut row_premises = if mode == PremiseMode::Exact {
-            base.rows.clone()
-        } else {
-            Vec::new()
+    ) -> Result<Self, TransformFailure> {
+        let mut row = Transformation {
+            resolver: var_bound::Resolver { env, bases, mode },
+            vlb_usage,
+            integers: BTreeMap::new(),
+            slacks: Vec::new(),
+            row_premises: match mode {
+                PremiseMode::Exact => base.rows.clone(),
+                PremiseMode::SteeringOnly => Vec::new(),
+            },
+            col_premises: Vec::new(),
+            upper: base.derivation.upper(),
+            validity: env
+                .join_scope(base.validity)
+                .ok_or(TransformFailure::Unusable)?,
         };
-        let mut col_premises = Vec::new();
-        let mut upper = base.derivation.upper();
-        let Some(mut validity) =
-            separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)
-        else {
-            return BaseTransformOutcome::Failed;
-        };
-
         for (col, coeff) in base.derivation.terms() {
-            let Some(info) = env.model.problem.columns().get(col) else {
-                return BaseTransformOutcome::Failed;
-            };
-            let Some(sides) = env.relaxation.col_sides.get(col.slot()) else {
-                return BaseTransformOutcome::Failed;
-            };
-            let val = env.relaxation.value(col);
-
-            let bound_room = match (sides.exact_lower(), sides.exact_upper()) {
-                (Some(lo), Some(hi)) => (val - (lo as f64)).min((hi as f64) - val),
-                (Some(lo), None) => val - (lo as f64),
-                (None, Some(hi)) => (hi as f64) - val,
-                (None, None) => f64::INFINITY,
-            };
-            let y_candidates = crate::vub::ranked_vubs_of_col(
-                env.vubs(),
-                col,
-                env.relaxation.point,
-                env.scope.level,
-                env.scope.lineage,
-            );
-            let mut vub_resolved = None;
-            for vub in y_candidates {
-                if !separate::is_binary_column(
-                    env.model.problem,
-                    env.relaxation.col_sides,
-                    vub.binary,
-                ) {
-                    continue;
-                }
-                let y_val = env.relaxation.value(vub.binary);
-                // Works uniformly for both `factor > 0` (`y`) and `factor < 0` (`y_comp = 1 - y`).
-                let room = (vub.factor as f64) * y_val + (vub.offset as f64) - val;
-                if !room.is_finite() || room < -1e-6 || room >= bound_room {
-                    continue;
-                }
-                let Some(next_val) =
-                    separate::join_validity(validity, vub.validity, env.scope.lineage)
-                else {
-                    continue;
-                };
-                let (Some(bin_delta), Some(off_delta)) =
-                    (coeff.checked_mul(vub.factor), coeff.checked_mul(vub.offset))
-                else {
-                    continue;
-                };
-                if mode == PremiseMode::Exact {
-                    let Some(abs_coeff) = coeff.checked_abs() else {
-                        continue;
-                    };
-                    if let Some((vub_rows, row_val)) =
-                        crate::vub::find_vub_row_premise(env, bases, *vub)
-                        && !vub_rows.is_empty()
-                    {
-                        let Some(joined) =
-                            separate::join_validity(next_val, row_val, env.scope.lineage)
-                        else {
-                            continue;
-                        };
-                        let Some(scaled_rows) = vub_rows
-                            .into_iter()
-                            .map(|(rp, w)| abs_coeff.checked_mul(w).map(|sw| (rp, sw)))
-                            .collect::<Option<Vec<_>>>()
-                        else {
-                            continue;
-                        };
-                        vub_resolved =
-                            Some((vub, joined, scaled_rows, Vec::new(), bin_delta, off_delta));
-                        break;
-                    } else if !env.is_certified_vipr() {
-                        let (joined, extra_cols) = match env
-                            .derived_vub_implication_premise(*vub)
-                            .and_then(|(col_prem, imp_val)| {
-                                separate::join_validity(next_val, imp_val, env.scope.lineage)
-                                    .map(|joined| (joined, vec![(col_prem, abs_coeff)]))
-                            }) {
-                            Some(res) => res,
-                            None => (next_val, Vec::new()),
-                        };
-                        vub_resolved =
-                            Some((vub, joined, Vec::new(), extra_cols, bin_delta, off_delta));
-                        break;
-                    }
-                    continue;
-                } else {
-                    vub_resolved =
-                        Some((vub, next_val, Vec::new(), Vec::new(), bin_delta, off_delta));
-                    break;
-                }
-            }
-
-            if let Some((vub, joined_val, scaled_rows, extra_cols, bin_delta, off_delta)) =
-                vub_resolved
-            {
-                let Some(next_upper) = upper.checked_sub(off_delta) else {
-                    return BaseTransformOutcome::Failed;
-                };
-                if mode == PremiseMode::Exact
-                    && !separate::is_global_binary_column(env.model.problem, vub.binary)
-                {
-                    let Some(abs_coeff) = coeff.checked_abs() else {
-                        return BaseTransformOutcome::Failed;
-                    };
-                    let Some(bin_weight) = abs_coeff.checked_mul(vub.factor.abs()) else {
-                        return BaseTransformOutcome::Failed;
-                    };
-                    separate::push_local_binary_premises(
-                        env.model.problem,
-                        vub.binary,
-                        vub.factor < 0,
-                        bin_weight,
-                        &mut col_premises,
-                    );
-                }
-                validity = joined_val;
-                if mode == PremiseMode::Exact {
-                    row_premises.extend(scaled_rows);
-                    col_premises.extend(extra_cols);
-                }
-                let binary_entry = integers.entry(vub.binary).or_insert(0);
-                let Some(sum_bin) = binary_entry.checked_add(bin_delta) else {
-                    return BaseTransformOutcome::Failed;
-                };
-                *binary_entry = sum_bin;
-                upper = next_upper;
-                if coeff > 0 {
-                    slacks.push((-coeff, SlackOrigin::Vub { col, vub: *vub }));
-                }
-                continue;
-            }
-
-            if vlb_usage == VlbUsage::Fallback
-                && info.integrality() == column::Integrality::Continuous
-                && let Some(resolved) = vlb::try_resolve_vlb(
-                    env,
-                    vlb::ContinuousTerm {
-                        col,
-                        coeff,
-                        val,
-                        bound_room,
-                    },
-                    mode,
-                    validity,
-                )
-            {
-                let Some(next_upper) = upper.checked_sub(resolved.off_delta) else {
-                    return BaseTransformOutcome::Failed;
-                };
-                if mode == PremiseMode::Exact
-                    && !separate::is_global_binary_column(env.model.problem, resolved.entry.binary)
-                {
-                    let Some(abs_coeff) = coeff.checked_abs() else {
-                        return BaseTransformOutcome::Failed;
-                    };
-                    let Some(bin_weight) = abs_coeff.checked_mul(resolved.entry.factor.abs())
-                    else {
-                        return BaseTransformOutcome::Failed;
-                    };
-                    separate::push_local_binary_premises(
-                        env.model.problem,
-                        resolved.entry.binary,
-                        resolved.entry.factor < 0,
-                        bin_weight,
-                        &mut col_premises,
-                    );
-                }
-                validity = resolved.validity;
-                if mode == PremiseMode::Exact {
-                    row_premises.extend(resolved.row_premises);
-                }
-                let binary_entry = integers.entry(resolved.entry.binary).or_insert(0);
-                let Some(sum_bin) = binary_entry.checked_add(resolved.bin_delta) else {
-                    return BaseTransformOutcome::Failed;
-                };
-                *binary_entry = sum_bin;
-                upper = next_upper;
-                if coeff < 0 {
-                    slacks.push((
-                        coeff,
-                        SlackOrigin::Vlb {
-                            col,
-                            vlb: resolved.entry,
-                        },
-                    ));
-                }
-                continue;
-            }
-
-            match info.integrality() {
-                column::Integrality::Integer => {
-                    let entry = integers.entry(col).or_insert(0);
-                    let Some(sum_int) = entry.checked_add(coeff) else {
-                        return BaseTransformOutcome::Failed;
-                    };
-                    *entry = sum_int;
-                }
-                column::Integrality::Continuous => {
-                    let shift = match (sides.exact_lower(), sides.exact_upper()) {
-                        (Some(lo), Some(hi)) => exact::Shift::nearer(lo, hi, val),
-                        (Some(lo), None) => exact::Shift::Lower(lo),
-                        (None, Some(hi)) => exact::Shift::Upper(hi),
-                        (None, None) => {
-                            if vlb_usage == VlbUsage::Disabled
-                                && env
-                                    .vlbs()
-                                    .is_some_and(|vlbs| !vlbs.entries_of(col).is_empty())
-                            {
-                                return BaseTransformOutcome::NeedsVlbRescue;
-                            }
-                            return BaseTransformOutcome::Failed;
-                        }
-                    };
-                    let Some((shifted, constant)) = shift.apply(coeff) else {
-                        return BaseTransformOutcome::Failed;
-                    };
-                    let Some(next_upper) = upper.checked_sub(constant) else {
-                        return BaseTransformOutcome::Failed;
-                    };
-                    upper = next_upper;
-                    if shifted < 0 {
-                        slacks.push((shifted, SlackOrigin::Bound { col, shift }));
-                    } else if shifted > 0 && mode == PremiseMode::Exact {
-                        col_premises.push((shift.premise(col), shifted));
-                    }
-                }
-            }
+            row.add_term(col, coeff)?;
         }
 
-        let Some(int_vars) = integers
-            .into_iter()
-            .filter(|&(_, c)| c != 0)
-            .map(|(col, coeff)| {
-                let sides = env.relaxation.col_sides.get(col.slot())?;
-                let val = env.relaxation.value(col);
-                exact::shifted::ShiftedIntVar::new(
-                    col,
-                    sides.exact_lower(),
-                    sides.exact_upper(),
-                    coeff,
-                    val,
-                )
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
-            return BaseTransformOutcome::Failed;
-        };
-
-        if int_vars.is_empty() {
-            if vlb_usage == VlbUsage::Disabled
-                && env.vlbs().is_some_and(|vlbs| {
-                    base.derivation
-                        .terms()
-                        .any(|(c, _)| !vlbs.entries_of(c).is_empty())
-                })
-            {
-                return BaseTransformOutcome::NeedsVlbRescue;
-            }
-            return BaseTransformOutcome::Failed;
+        let integers = env
+            .shifted_integers(std::mem::take(&mut row.integers))
+            .ok_or(TransformFailure::Unusable)?;
+        if integers.is_empty() {
+            return Err(row.failure_over(base.derivation.terms().map(|(col, _)| col)));
         }
 
-        BaseTransformOutcome::Transformed(Self {
-            integers: int_vars,
-            slacks,
-            row_premises,
-            col_premises,
-            upper,
-            validity,
+        Ok(Self {
+            integers,
+            slacks: row.slacks,
+            row_premises: row.row_premises,
+            col_premises: row.col_premises,
+            upper: row.upper,
+            validity: row.validity,
         })
     }
 
@@ -461,86 +363,21 @@ impl MirTransformed {
         divisor: i128,
         work: &mut u64,
     ) -> Option<cut::Cut> {
-        let mut shifted_terms = Vec::with_capacity(self.integers.len());
-        let mut upper = self.upper;
-        let mut row_premises = self.row_premises.clone();
-        let mut col_premises = self.col_premises.clone();
-        for v in &self.integers {
-            let (s_coeff, constant) = v.shift.apply(v.coeff)?;
-            upper = upper.checked_sub(constant)?;
-            shifted_terms.push((v, s_coeff));
-        }
-
-        let rounding = exact::MirRounding::new(upper, divisor)?;
-        let pure_vipr_cg = env.is_certified_vipr() && self.slacks.is_empty();
-        if env.is_certified_vipr() && !self.slacks.is_empty() && divisor >= 2 {
-            return None;
-        }
-        let cg_unscaled = pure_vipr_cg && rounding.rem_comp() > 1;
-        let scale_rem = if cg_unscaled { 1 } else { rounding.rem_comp() };
-        if scale_rem > 1 {
-            for (_, w) in &mut row_premises {
-                *w = w.checked_mul(scale_rem)?;
-            }
-            for (_, w) in &mut col_premises {
-                *w = w.checked_mul(scale_rem)?;
-            }
-        }
-        let mut restored_terms = Vec::new();
-        let mut final_upper = if cg_unscaled {
-            upper.div_euclid(divisor)
-        } else {
-            rounding.rhs()?
-        };
-        for (v, s_coeff) in shifted_terms {
-            let rounded = if cg_unscaled {
-                if s_coeff.rem_euclid(divisor) > upper.rem_euclid(divisor) {
-                    return None;
-                }
-                s_coeff.div_euclid(divisor)
-            } else {
-                rounding.integer_coeff(s_coeff)?
-            };
-            let (coeff_x, constant) = v.shift.restore(rounded)?;
-            final_upper = final_upper.checked_sub(constant)?;
-            if coeff_x != 0 {
-                restored_terms.push((v.col, coeff_x));
-            }
-            let (shift_side, shift_val) = match v.shift {
-                exact::Shift::Lower(lo) => (domain::Side::Lower, lo),
-                exact::Shift::Upper(hi) => (domain::Side::Upper, hi),
-            };
-            if rounded != 0 {
-                col_premises.push((v.shift.premise(v.col), rounded.abs()));
-            } else if s_coeff != 0
-                && !separate::column_bound_is_global(
-                    env.model.problem,
-                    v.col,
-                    shift_side,
-                    shift_val,
-                )
-            {
-                let cw = s_coeff.checked_abs()?.checked_mul(scale_rem)?;
-                col_premises.push((v.shift.premise(v.col), cw));
-            }
-        }
-        for &(s_coeff, origin) in &self.slacks {
-            let restored = origin.restore(s_coeff)?;
-            final_upper = final_upper.checked_sub(restored.constant)?;
-            restored_terms.extend(restored.terms);
-            if let Some(premise) = restored.premise {
-                col_premises.push((premise, s_coeff.abs()));
-            }
-        }
+        let RoundedRow {
+            terms,
+            upper,
+            row_premises,
+            col_premises,
+        } = self.rounded_row(env, divisor)?;
 
         // Slack restoration plus the sort-merge canonicalisation of the restored terms, the
         // premise lists copied into the proof, and one finalisation sweep of the result.
         *work = work
-            .saturating_add(exact::merge_ops(restored_terms.len()))
+            .saturating_add(exact::merge_ops(terms.len()))
             .saturating_add(util::sat_u64(
                 row_premises.len().saturating_add(col_premises.len()),
             ));
-        let deriv = exact::Derivation::raw_exact(restored_terms, final_upper)?;
+        let deriv = exact::Derivation::raw_exact(terms, upper)?;
         let finalize_ops = util::sat_u64(deriv.len());
         *work = work.saturating_add(finalize_ops);
         let round_mode = if self.slacks.is_empty() {
@@ -557,54 +394,124 @@ impl MirTransformed {
                 round_mode,
             ),
         );
-        if let Some(cut) = separate::finalize_cut_with_fallback(
-            &deriv,
-            cut::SeparatorSlot::Mir,
-            env,
-            bases,
-            proof.clone(),
-        ) && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
+        let is_stable = |found: &cut::Cut| {
+            found
+                .dynamism()
+                .is_some_and(|dynamism| dynamism <= super::MAX_DYNAMISM)
+        };
+        let is_violated =
+            |found: &cut::Cut| env.relaxation.is_separated_by(found, super::MIN_EFFICACY);
+        let slot = cut::SeparatorSlot::Mir;
+        if let Some(found) =
+            separate::finalize_cut_with_fallback(&deriv, slot, env, bases, proof.clone())
+                .filter(is_stable)
         {
-            return env
-                .relaxation
-                .is_separated_by(&cut, super::MIN_EFFICACY)
-                .then_some(cut);
+            return Some(found).filter(is_violated);
         }
 
-        if let Some(cut) = separate::finalize_repaired(
-            &deriv,
-            cut::SeparatorSlot::Mir,
-            env,
-            separate::RepairContext {
-                bound_sides: env.relaxation.col_sides,
-                bases,
-                max_dynamism: super::MAX_DYNAMISM,
-                validity: self.validity,
-                row_premises,
-                col_premises,
-                divisor,
-                round_mode,
-            },
-            work,
-        ) && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
-            && env.relaxation.is_separated_by(&cut, super::MIN_EFFICACY)
+        let repair = separate::RepairContext {
+            bound_sides: env.relaxation.col_sides,
+            bases,
+            max_dynamism: super::MAX_DYNAMISM,
+            validity: self.validity,
+            row_premises,
+            col_premises,
+            divisor,
+            round_mode,
+        };
+        if let Some(found) = separate::finalize_repaired(&deriv, slot, env, repair, work)
+            .filter(|found| is_stable(found) && is_violated(found))
         {
-            return Some(cut);
+            return Some(found);
         }
 
         *work = work.saturating_add(finalize_ops);
-        let cut = separate::finalize_cut_bounded_dynamism_with_fallback(
+        separate::finalize_cut_bounded_dynamism_with_fallback(
             &deriv,
-            cut::SeparatorSlot::Mir,
+            slot,
             env,
             bases,
             proof,
             super::MAX_DYNAMISM,
-        )?;
+        )
+        .filter(is_violated)
+    }
 
-        env.relaxation
-            .is_separated_by(&cut, super::MIN_EFFICACY)
-            .then_some(cut)
+    /// Rounds the shifted integers by `divisor` and restores shifts and slacks.
+    fn rounded_row(&self, env: &separate::SeparationEnv<'_>, divisor: i128) -> Option<RoundedRow> {
+        let mut upper = self.upper;
+        let mut shifted_terms = Vec::with_capacity(self.integers.len());
+        for var in &self.integers {
+            let (s_coeff, constant) = var.shift.apply(var.coeff)?;
+            upper = upper.checked_sub(constant)?;
+            shifted_terms.push((var, s_coeff));
+        }
+
+        let rounding = exact::MirRounding::new(upper, divisor)?;
+        if env.is_certified_vipr() && !self.slacks.is_empty() && divisor >= 2 {
+            return None;
+        }
+        // A pure integer row in a certified run rounds as a plain Chvátal-Gomory cut.
+        let cg_unscaled =
+            env.is_certified_vipr() && self.slacks.is_empty() && rounding.rem_comp() > 1;
+        let scale_rem = if cg_unscaled { 1 } else { rounding.rem_comp() };
+        let mut row = RoundedRow {
+            terms: Vec::new(),
+            upper: if cg_unscaled {
+                upper.div_euclid(divisor)
+            } else {
+                rounding.rhs()?
+            },
+            row_premises: self.row_premises.clone(),
+            col_premises: self.col_premises.clone(),
+        };
+        if scale_rem > 1 {
+            for (_, weight) in &mut row.row_premises {
+                *weight = weight.checked_mul(scale_rem)?;
+            }
+            for (_, weight) in &mut row.col_premises {
+                *weight = weight.checked_mul(scale_rem)?;
+            }
+        }
+
+        for (var, s_coeff) in shifted_terms {
+            let rounded = if cg_unscaled {
+                if s_coeff.rem_euclid(divisor) > upper.rem_euclid(divisor) {
+                    return None;
+                }
+                s_coeff.div_euclid(divisor)
+            } else {
+                rounding.integer_coeff(s_coeff)?
+            };
+            let (coeff, constant) = var.shift.restore(rounded)?;
+            row.upper = row.upper.checked_sub(constant)?;
+            if coeff != 0 {
+                row.terms.push((var.col, coeff));
+            }
+            let (side, bound) = match var.shift {
+                exact::Shift::Lower(lo) => (domain::Side::Lower, lo),
+                exact::Shift::Upper(hi) => (domain::Side::Upper, hi),
+            };
+            if rounded != 0 {
+                row.col_premises
+                    .push((var.shift.premise(var.col), rounded.abs()));
+            } else if s_coeff != 0
+                && !separate::column_bound_is_global(env.model.problem, var.col, side, bound)
+            {
+                let weight = s_coeff.checked_abs()?.checked_mul(scale_rem)?;
+                row.col_premises.push((var.shift.premise(var.col), weight));
+            }
+        }
+        for &(s_coeff, origin) in &self.slacks {
+            let restored = origin.restore(s_coeff)?;
+            row.upper = row.upper.checked_sub(restored.constant)?;
+            row.terms.extend(restored.terms);
+            if let Some(premise) = restored.premise {
+                row.col_premises.push((premise, s_coeff.abs()));
+            }
+        }
+
+        Some(row)
     }
 }
 

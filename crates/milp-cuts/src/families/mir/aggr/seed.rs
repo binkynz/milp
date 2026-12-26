@@ -1,12 +1,64 @@
 //! Seed row continuous-variable elimination and penalty scoring for MIR aggregation.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use milp_core::problem::column;
-use milp_exact::integer;
+use milp_core::util;
 
 use crate::env as separate;
+use crate::exact;
+
+/// Continuous column of a row that some tight row can cancel.
+#[derive(Clone, Copy)]
+pub(super) struct Target {
+    pub(super) col: column::Id,
+    pub(super) coeff: i128,
+    /// Whether the column has no usable bound at all, with its distance from the nearer one.
+    penalty: Option<(bool, f64)>,
+}
+
+/// Cancellable continuous columns of `base`, worst bounded first.
+pub(super) fn ranked_targets(
+    env: &separate::SeparationEnv<'_>,
+    base: &separate::BaseInequality,
+    index: &BTreeMap<column::Id, super::PartnerBuckets>,
+) -> Vec<Target> {
+    let mut targets: Vec<Target> = base
+        .derivation
+        .terms()
+        .filter(|&(col, coeff)| {
+            separate::is_continuous_column(env.model.problem, col)
+                && index
+                    .get(&col)
+                    .is_some_and(|bucket| !bucket.opposing(coeff).is_empty())
+        })
+        .map(|(col, coeff)| Target {
+            col,
+            coeff,
+            penalty: continuous_penalty(env, col, coeff, env.relaxation.value(col)),
+        })
+        .collect();
+    targets.sort_by(|l, r| {
+        let (l_unbounded, l_score) = l.penalty.unwrap_or((false, 0.0));
+        let (r_unbounded, r_score) = r.penalty.unwrap_or((false, 0.0));
+        r_unbounded
+            .cmp(&l_unbounded)
+            .then_with(|| r_score.total_cmp(&l_score))
+            .then_with(|| r.coeff.unsigned_abs().cmp(&l.coeff.unsigned_abs()))
+            .then_with(|| l.col.cmp(&r.col))
+    });
+
+    targets
+}
+
+/// Row under aggregation with the partners already added to it.
+struct Elimination<'a> {
+    env: &'a separate::SeparationEnv<'a>,
+    bases: separate::BaseSlices<'a>,
+    index: &'a BTreeMap<column::Id, super::PartnerBuckets>,
+    current: separate::BaseInequality,
+    used: Vec<usize>,
+}
 
 pub(super) fn aggregate_seed(
     env: &separate::SeparationEnv<'_>,
@@ -16,171 +68,114 @@ pub(super) fn aggregate_seed(
     work: &mut u64,
     seed_deadline: u64,
 ) -> Option<separate::BaseInequality> {
-    let mut current = seed.clone();
-    let mut used = Vec::new();
-    let mut best_overall: Option<(f64, separate::BaseInequality)> = None;
-
+    let mut row = Elimination {
+        env,
+        bases,
+        index,
+        current: seed.clone(),
+        used: Vec::new(),
+    };
+    let mut best: Option<(f64, separate::BaseInequality)> = None;
     for _step in 0..super::AGGR_CHAIN_DEPTH {
         if *work >= seed_deadline || env.is_cancelled() {
             break;
         }
-        *work = work.saturating_add(
-            u64::try_from(current.derivation.len())
-                .unwrap_or(1)
-                .div_ceil(4)
-                .max(1),
-        );
-        let mut targets: Vec<(bool, f64, column::Id, i128)> = Vec::new();
-        for (col, coeff) in current.derivation.terms() {
-            if !env
-                .model
-                .problem
-                .columns()
-                .get(col)
-                .is_some_and(|c| c.integrality() == column::Integrality::Continuous)
-            {
-                continue;
-            }
-            let Some(bucket) = index.get(&col) else {
-                continue;
-            };
-            let partners = if coeff >= 0 { &bucket.neg } else { &bucket.pos };
-            if partners.is_empty() {
-                continue;
-            }
-            let val = env.relaxation.value(col);
-            if let Some((is_unbounded, score)) = continuous_penalty(env, col, coeff, val) {
-                targets.push((is_unbounded, score, col, coeff));
-            }
+        let Some((partner_idx, next)) = row.best_step(work, seed_deadline) else {
+            break;
+        };
+        row.used.push(partner_idx);
+        if next.eff_sq > 0.0
+            && best
+                .as_ref()
+                .is_none_or(|&(eff_sq, _)| next.eff_sq > eff_sq)
+        {
+            best = Some((next.eff_sq, next.base.clone()));
         }
-        targets.sort_by(|l, r| {
-            r.0.cmp(&l.0)
-                .then_with(|| r.1.total_cmp(&l.1))
-                .then_with(|| r.3.abs().cmp(&l.3.abs()))
-                .then_with(|| l.2.cmp(&r.2))
-        });
+        row.current = next.base;
+    }
 
-        let total_targets = targets.len();
-        let mut best_step: Option<(f64, usize, usize, usize, separate::BaseInequality)> = None;
-        for (t_pos, (_, _, col, coeff)) in targets.into_iter().enumerate() {
-            if *work >= seed_deadline || env.is_cancelled() {
+    best.map(|(_, base)| base)
+}
+
+impl Elimination<'_> {
+    /// Best row reached by cancelling one badly bounded column with one partner, which is
+    /// returned by index.
+    fn best_step(&self, work: &mut u64, deadline: u64) -> Option<(usize, super::ScoredBase)> {
+        let env = self.env;
+        *work = work.saturating_add(exact::sweep_ops(self.current.derivation.len()));
+        let mut targets = ranked_targets(env, &self.current, self.index);
+        targets.retain(|target| target.penalty.is_some());
+
+        let mut best: Option<(usize, super::ScoredBase)> = None;
+        for (pos, target) in targets.iter().enumerate() {
+            if *work >= deadline || env.is_cancelled() {
                 break;
             }
-            let rem_targets = u64::try_from(total_targets.saturating_sub(t_pos))
-                .unwrap_or(1)
-                .max(1);
-            let target_share = seed_deadline.saturating_sub(*work).div_ceil(rem_targets);
-            let target_deadline = (*work).saturating_add(target_share).min(seed_deadline);
-            let Some(bucket) = index.get(&col) else {
+            let target_deadline =
+                super::fair_deadline(*work, deadline, targets.len().saturating_sub(pos));
+            let Some(bucket) = self.index.get(&target.col) else {
                 continue;
             };
-            let candidates = if coeff >= 0 { &bucket.neg } else { &bucket.pos };
-            for partner in candidates {
+            for partner in bucket.opposing(target.coeff) {
                 if *work >= target_deadline || env.is_cancelled() {
                     break;
                 }
                 *work = work.saturating_add(1);
-                if used.contains(&partner.base_idx) {
+                if self.used.contains(&partner.base_idx) {
                     continue;
                 }
-                let Some(partner_base) = bases.get(partner.base_idx) else {
+                let Some(combined) = self.combine(target.coeff, partner, work) else {
                     continue;
                 };
-                let g = integer::gcd_u128(coeff.unsigned_abs(), partner.coeff.unsigned_abs());
-                let Ok(g_i128) = i128::try_from(g) else {
-                    continue;
-                };
-                if g_i128 <= 0 {
-                    continue;
-                }
-                let f_cur = partner.coeff.abs() / g_i128;
-                let f_part = coeff.abs() / g_i128;
-                if f_cur <= 0 || f_part <= 0 {
-                    continue;
-                }
-                let Some(scaled_cur) = current.derivation.scale(f_cur) else {
-                    continue;
-                };
-                let Some(next_deriv) = scaled_cur.plus(&partner_base.derivation, f_part) else {
-                    continue;
-                };
-                if next_deriv.is_empty() {
-                    continue;
-                }
-                let Some(joined_val) = separate::join_validity(
-                    current.validity,
-                    partner_base.validity,
-                    env.scope.lineage,
-                ) else {
-                    continue;
-                };
-                *work = work.saturating_add(u64::try_from(next_deriv.len()).unwrap_or(1));
-                let mut next_rows =
-                    Vec::with_capacity(current.rows.len() + partner_base.rows.len());
-                let mut overflowed = false;
-                for &(rp, w) in &current.rows {
-                    if let Some(nw) = w.checked_mul(f_cur) {
-                        next_rows.push((rp, nw));
-                    } else {
-                        overflowed = true;
-                        break;
-                    }
-                }
-                for &(rp, w) in &partner_base.rows {
-                    if let Some(nw) = w.checked_mul(f_part) {
-                        next_rows.push((rp, nw));
-                    } else {
-                        overflowed = true;
-                        break;
-                    }
-                }
-                if overflowed {
-                    continue;
-                }
-                let cand_base = separate::BaseInequality {
-                    derivation: next_deriv,
-                    rows: next_rows,
-                    validity: joined_val,
-                };
-                let (eff_sq, bad_after) = super::score_aggregated_candidate(
-                    env,
-                    bases,
-                    &cand_base,
-                    work,
-                    target_deadline,
-                );
-                let cand_len = cand_base.derivation.len();
-                let replace = best_step
-                    .as_ref()
-                    .is_none_or(|&(b_eff, b_bad, b_len, b_idx, _)| {
-                        eff_sq.total_cmp(&b_eff) == Ordering::Greater
-                            || (eff_sq.total_cmp(&b_eff) == Ordering::Equal
-                                && (bad_after < b_bad
-                                    || (bad_after == b_bad
-                                        && (cand_len < b_len
-                                            || (cand_len == b_len && partner.base_idx < b_idx)))))
-                    });
-                if replace {
-                    best_step = Some((eff_sq, bad_after, cand_len, partner.base_idx, cand_base));
+                let found =
+                    super::score_candidate(env, self.bases, combined, work, target_deadline);
+                let is_better = best.as_ref().is_none_or(|(best_idx, known)| {
+                    found
+                        .cmp_rank(known)
+                        .then_with(|| partner.base_idx.cmp(best_idx))
+                        .is_lt()
+                });
+                if is_better {
+                    best = Some((partner.base_idx, found));
                 }
             }
         }
 
-        let Some((step_eff, _, _, partner_idx, next)) = best_step else {
-            break;
-        };
-        used.push(partner_idx);
-        if step_eff > 0.0
-            && best_overall
-                .as_ref()
-                .is_none_or(|&(b_eff, _)| step_eff > b_eff)
-        {
-            best_overall = Some((step_eff, next.clone()));
-        }
-        current = next;
+        best
     }
 
-    best_overall.map(|(_, best)| best)
+    /// Adds the multiple of `partner` that cancels a column of coefficient `coeff`.
+    fn combine(
+        &self,
+        coeff: i128,
+        partner: &super::Partner,
+        work: &mut u64,
+    ) -> Option<separate::BaseInequality> {
+        let other = self.bases.get(partner.base_idx)?;
+        let (own_mult, other_mult) = super::cancelling_multipliers(coeff, partner.coeff)?;
+        let derivation = self
+            .current
+            .derivation
+            .scale(own_mult)?
+            .plus(&other.derivation, other_mult)?;
+        if derivation.is_empty() {
+            return None;
+        }
+        let validity = separate::join_validity(
+            self.current.validity,
+            other.validity,
+            self.env.scope.lineage,
+        )?;
+        *work = work.saturating_add(util::sat_u64(derivation.len()));
+        let mut rows = separate::scaled_rows(&self.current.rows, own_mult)?;
+        rows.extend(separate::scaled_rows(&other.rows, other_mult)?);
+
+        Some(separate::BaseInequality {
+            derivation,
+            rows,
+            validity,
+        })
+    }
 }
 
 pub(super) fn continuous_penalty(

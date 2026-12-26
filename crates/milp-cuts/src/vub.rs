@@ -3,6 +3,8 @@
 pub(crate) mod derive;
 pub(crate) mod ensure;
 
+use std::cmp::Ordering;
+
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
@@ -11,16 +13,7 @@ use milp_model::kernel::{cut_proof as cp, structure};
 pub use self::derive::DerivedVubIndex;
 use crate::env;
 
-/// Sense of a variable-bound inequality relating a column to a binary variable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum BoundSense {
-    /// Variable upper bound (`x <= factor * y + offset`).
-    Upper,
-    /// Variable lower bound (`x >= factor * y + offset`).
-    Lower,
-}
-
-/// Returns all valid variable-bound entries for `col` under `sense`, ordered deterministically
+/// Returns all valid variable-bound entries for `col` on `side`, ordered deterministically
 /// by ascending LP slack (breaking ties by binary column, factor magnitude, offset, and index).
 #[must_use]
 fn ranked_var_bounds_of_col<'a>(
@@ -29,9 +22,9 @@ fn ranked_var_bounds_of_col<'a>(
     point: &[f64],
     level: objective::LevelId,
     lineage: Option<&space_node::Lineage>,
-    sense: BoundSense,
+    side: domain::Side,
 ) -> Vec<&'a structure::VubEntry> {
-    let is_vlb = matches!(sense, BoundSense::Lower);
+    let is_vlb = side == domain::Side::Lower;
     let x_val = point.get(col.slot()).copied().unwrap_or(0.0);
     let mut ranked: Vec<_> = bounds
         .entries_of(col)
@@ -116,7 +109,7 @@ pub(crate) fn ranked_vubs_of_col<'a>(
     level: objective::LevelId,
     lineage: Option<&space_node::Lineage>,
 ) -> Vec<&'a structure::VubEntry> {
-    ranked_var_bounds_of_col(vubs, col, point, level, lineage, BoundSense::Upper)
+    ranked_var_bounds_of_col(vubs, col, point, level, lineage, domain::Side::Upper)
 }
 
 /// Returns all valid VLB entries `variable >= factor * binary + offset` for `col` ordered
@@ -129,7 +122,7 @@ pub(crate) fn ranked_vlbs_of_col<'a>(
     level: objective::LevelId,
     lineage: Option<&space_node::Lineage>,
 ) -> Vec<&'a structure::VubEntry> {
-    ranked_var_bounds_of_col(vlbs, col, point, level, lineage, BoundSense::Lower)
+    ranked_var_bounds_of_col(vlbs, col, point, level, lineage, domain::Side::Lower)
 }
 
 /// Iterates all valid [`structure::VubEntry`] items registered across problem columns.
@@ -143,6 +136,25 @@ pub(crate) fn iter_all_vubs<'a>(
         .flat_map(move |(col, _)| vubs.entries_of(col).iter())
 }
 
+/// Rewrites `factor * binary + offset` as `lo + (hi - lo) * literal` with `lo < hi`, or `None` when
+/// `factor` is zero or the end point overflows.
+pub(crate) fn literal_interval(
+    entry: &structure::VubEntry,
+) -> Option<(structure::BinaryLiteral, i128, i128)> {
+    let end = entry.offset.checked_add(entry.factor)?;
+    let (polarity, lo, hi) = match entry.factor.cmp(&0) {
+        Ordering::Greater => (structure::BinaryPolarity::One, entry.offset, end),
+        Ordering::Less => (structure::BinaryPolarity::Zero, end, entry.offset),
+        Ordering::Equal => return None,
+    };
+
+    Some((
+        structure::BinaryLiteral::new(entry.binary, polarity),
+        lo,
+        hi,
+    ))
+}
+
 /// Searches `bases` for an exact single-row support inequality proving `x <= factor * b + offset`.
 #[must_use]
 pub(crate) fn find_vub_row_premise(
@@ -154,104 +166,84 @@ pub(crate) fn find_vub_row_premise(
         return derived.lookup(vub).map(|(rows, val)| (rows.to_vec(), val));
     }
     for base in bases {
-        if base.derivation.len() != 2 {
-            continue;
-        }
-        let mut it = base.derivation.terms();
-        let (Some((c0, a0)), Some((c1, a1)), None) = (it.next(), it.next(), it.next()) else {
+        let Some([first, second]) = base.two_terms() else {
             continue;
         };
-        let (ax, ab) = if c0 == vub.variable && c1 == vub.binary {
-            (a0, a1)
-        } else if c1 == vub.variable && c0 == vub.binary {
-            (a1, a0)
-        } else {
-            continue;
-        };
-        if ax <= 0 {
-            continue;
-        }
-        let Some(expected_ab) = ax.checked_mul(vub.factor).and_then(i128::checked_neg) else {
-            continue;
-        };
-        let Some(expected_rhs) = ax.checked_mul(vub.offset) else {
-            continue;
-        };
-        if ab == expected_ab
-            && base.derivation.upper() == expected_rhs
-            && let Some(scaled) = scale_vub_rows(&base.rows, ax)
-        {
-            return Some((scaled, base.validity));
-        }
-    }
-
-    // Fallback check against original problem linear rows (e.g., if bases was filtered).
-    for (cid, con) in env.model.problem.constraints().iter() {
-        let constraint::ConstraintKind::Linear(lin) = con.kind() else {
-            continue;
-        };
-        if lin.terms().len() != 2 {
-            continue;
-        }
-        let (Some(&(c0, a0)), Some(&(c1, a1))) = (lin.terms().first(), lin.terms().get(1)) else {
-            continue;
-        };
-        let (ax, ab) = if c0 == vub.variable && c1 == vub.binary {
-            (i128::from(a0), i128::from(a1))
-        } else if c1 == vub.variable && c0 == vub.binary {
-            (i128::from(a1), i128::from(a0))
+        let (ax, ab) = if (first.0, second.0) == (vub.variable, vub.binary) {
+            (first.1, second.1)
+        } else if (second.0, first.0) == (vub.variable, vub.binary) {
+            (second.1, first.1)
         } else {
             continue;
         };
         if ax > 0
-            && let (_, Some(hi)) = lin.range().bounds()
-            && let Some(expected_ab) = ax.checked_mul(vub.factor).and_then(i128::checked_neg)
-            && let Some(expected_hi) = ax.checked_mul(vub.offset)
-            && ab == expected_ab
-            && i128::from(hi) == expected_hi
-            && let Ok(div_i64) = i64::try_from(ax)
+            && is_scaled_vub(vub, ax, ab, base.derivation.upper())
+            && let Some(rows) = divided_rows(&base.rows, ax)
+            && has_integral_rhs(&rows)
         {
-            return Some((
-                vec![(
-                    cp::RowPremise::problem(cid, domain::Side::Upper, div_i64, hi),
-                    1,
-                )],
-                env.model.problem.validity(),
-            ));
-        }
-        if ax < 0
-            && let (Some(lo), _) = lin.range().bounds()
-            && let Some(neg_ax) = ax.checked_neg()
-            && let Some(expected_ab) = neg_ax.checked_mul(vub.factor)
-            && let Some(expected_lo) = ax.checked_mul(vub.offset)
-            && ab == expected_ab
-            && i128::from(lo) == expected_lo
-            && let Ok(div_i64) = i64::try_from(neg_ax)
-        {
-            return Some((
-                vec![(
-                    cp::RowPremise::problem(cid, domain::Side::Lower, div_i64, lo),
-                    1,
-                )],
-                env.model.problem.validity(),
-            ));
+            return Some((rows, base.validity));
         }
     }
 
-    None
+    // Fallback check against original problem linear rows (e.g., if bases was filtered).
+    let problem = env.model.problem;
+    problem.constraints().iter().find_map(|(cid, con)| {
+        let constraint::ConstraintKind::Linear(row) = con.kind() else {
+            return None;
+        };
+        let premise = linear_row_premise(cid, row, vub)?;
+        Some((vec![(premise, 1)], problem.validity()))
+    })
 }
 
-fn scale_vub_rows_unscaled(
+/// Whether `ax * x + ab * b <= rhs` (or `>=` for negative `ax`) is `|ax|` times `vub`.
+fn is_scaled_vub(vub: structure::VubEntry, ax: i128, ab: i128, rhs: i128) -> bool {
+    ax.checked_mul(vub.factor).and_then(i128::checked_neg) == Some(ab)
+        && ax.checked_mul(vub.offset) == Some(rhs)
+}
+
+/// Premise of the two-column `row` when one of its sides is an exact multiple of `vub`.
+fn linear_row_premise(
+    cid: constraint::Id,
+    row: &constraint::LinearConstraint,
+    vub: structure::VubEntry,
+) -> Option<cp::RowPremise> {
+    let &[(c0, a0), (c1, a1)] = row.terms() else {
+        return None;
+    };
+    let (ax, ab) = if (c0, c1) == (vub.variable, vub.binary) {
+        (i128::from(a0), i128::from(a1))
+    } else if (c1, c0) == (vub.variable, vub.binary) {
+        (i128::from(a1), i128::from(a0))
+    } else {
+        return None;
+    };
+    let (lower, upper) = row.range().bounds();
+    let (side, bound) = match ax.cmp(&0) {
+        Ordering::Greater => (domain::Side::Upper, upper?),
+        Ordering::Less => (domain::Side::Lower, lower?),
+        Ordering::Equal => return None,
+    };
+    if !is_scaled_vub(vub, ax, ab, i128::from(bound)) {
+        return None;
+    }
+    let divisor = i64::try_from(ax.checked_abs()?).ok()?;
+
+    Some(cp::RowPremise::problem(cid, side, divisor, bound))
+}
+
+/// Premises proving a base row divided by `divisor`, or `None` unless it is one plain problem row.
+///
+/// Each premise keeps its undivided right-hand side beside the divisor, the form `derive_cut` and
+/// `coarsen` read.
+pub(crate) fn divided_rows(
     rows: &[(cp::RowPremise, i128)],
     divisor: i128,
 ) -> Option<Vec<(cp::RowPremise, i128)>> {
-    if divisor <= 0 {
-        return None;
-    }
     if divisor == 1 {
         return Some(rows.to_vec());
     }
-    if let [
+    let &[
         (
             cp::RowPremise::Problem {
                 constraint,
@@ -262,56 +254,24 @@ fn scale_vub_rows_unscaled(
             1,
         ),
     ] = rows
-        && let Ok(div_i64) = i64::try_from(divisor)
-    {
-        // Preserve the unscaled axiom RHS alongside `divisor` so every consumer reads
-        // `RowPremise::Problem` consistently with `derive_cut` and `coarsen`.
-        return Some(vec![(
-            cp::RowPremise::problem(*constraint, *side, div_i64, *value),
-            1,
-        )]);
-    }
+    else {
+        return None;
+    };
+    let divisor = i64::try_from(divisor).ok().filter(|&d| d > 0)?;
 
-    None
+    Some(vec![(
+        cp::RowPremise::problem(constraint, side, divisor, value),
+        1,
+    )])
 }
 
-/// Divides exact single-row VUB premise weights by integer variable coefficient `divisor > 1`,
-/// preserving the unscaled axiom RHS alongside `divisor`.
-#[must_use]
-fn scale_vub_rows(
-    rows: &[(cp::RowPremise, i128)],
-    divisor: i128,
-) -> Option<Vec<(cp::RowPremise, i128)>> {
-    if divisor <= 0 {
-        return None;
-    }
-    if divisor == 1 {
-        return Some(rows.to_vec());
-    }
-    if let [
-        (
-            cp::RowPremise::Problem {
-                constraint,
-                side,
-                divisor: 1,
-                value,
-            },
-            1,
-        ),
-    ] = rows
-    {
-        let rhs128 = i128::from(*value);
-        if rhs128 % divisor == 0
-            && let Ok(div_i64) = i64::try_from(divisor)
-        {
-            return Some(vec![(
-                cp::RowPremise::problem(*constraint, *side, div_i64, *value),
-                1,
-            )]);
-        }
-    }
-
-    None
+/// Whether no divided row premise rounds its right-hand side.
+fn has_integral_rhs(rows: &[(cp::RowPremise, i128)]) -> bool {
+    !matches!(
+        rows,
+        [(cp::RowPremise::Problem { divisor, value, .. }, 1)]
+            if *divisor > 1 && value % divisor != 0
+    )
 }
 
 #[cfg(test)]

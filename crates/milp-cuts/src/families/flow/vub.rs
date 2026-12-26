@@ -1,9 +1,9 @@
 //! Variable upper/lower bound indexing across structure VUBs, binary implications, and 2-row
 //! bases for generalized flow cover separation.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+use milp_core::domain;
 use milp_core::problem::column;
 use milp_core::space::validity;
 use milp_model::kernel::cut_proof;
@@ -79,15 +79,27 @@ impl VarBoundsIndex {
     }
 }
 
-fn record_vub(
-    raw: &mut BTreeMap<(column::Id, structure::BinaryLiteral), VarBoundLink>,
+type LinkMap = BTreeMap<(column::Id, structure::BinaryLiteral), VarBoundLink>;
+
+fn record_vub(raw: &mut LinkMap, env: &separate::SeparationEnv<'_>, rec: BoundRecord<'_>) {
+    record_bound(raw, env, rec, domain::Side::Upper);
+}
+
+fn record_vlb(raw: &mut LinkMap, env: &separate::SeparationEnv<'_>, rec: BoundRecord<'_>) {
+    record_bound(raw, env, rec, domain::Side::Lower);
+}
+
+/// Keeps `rec` as the bound of its column and literal on `side` when it beats the held one.
+fn record_bound(
+    raw: &mut LinkMap,
     env: &separate::SeparationEnv<'_>,
     rec: BoundRecord<'_>,
+    side: domain::Side,
 ) {
     if rec.hi <= rec.lo || rec.col == rec.lit.column {
         return;
     }
-    let entry = raw.entry((rec.col, rec.lit)).or_insert(VarBoundLink {
+    let link = raw.entry((rec.col, rec.lit)).or_insert(VarBoundLink {
         literal: rec.lit,
         vub: None,
         vlb: None,
@@ -97,128 +109,90 @@ fn record_vub(
         vlb_cols: Vec::new(),
         validity: rec.scope,
     });
-    let Some(joined) = separate::join_validity(entry.validity, rec.scope, env.scope.lineage) else {
+    let Some(joined) = separate::join_validity(link.validity, rec.scope, env.scope.lineage) else {
         return;
     };
-    let replace = match entry.vub {
-        Some((prev_0, prev_1)) if prev_0 <= rec.lo && prev_1 <= rec.hi => {
-            prev_0 == rec.lo
-                && prev_1 == rec.hi
-                && entry.vub_rows.is_empty()
-                && !rec.rows.is_empty()
-        }
-        Some((prev_0, prev_1)) if rec.lo <= prev_0 && rec.hi <= prev_1 => true,
-        Some((prev_0, prev_1)) => prefers_incomparable(
-            (prev_0, prev_1),
-            !entry.vub_rows.is_empty(),
-            (rec.lo, rec.hi),
-            !rec.rows.is_empty(),
-            rec.lit,
-            env.relaxation.point,
-            true,
-        ),
-        None => true,
+    let (held, rows, cols) = match side {
+        domain::Side::Upper => (&mut link.vub, &mut link.vub_rows, &mut link.vub_cols),
+        domain::Side::Lower => (&mut link.vlb, &mut link.vlb_rows, &mut link.vlb_cols),
     };
-    if replace {
-        entry.validity = joined;
-        entry.vub = Some((rec.lo, rec.hi));
-        entry.vub_rows.clear();
-        entry.vub_rows.extend_from_slice(rec.rows);
-        std::mem::swap(&mut entry.vub_cols, rec.cols);
-    }
-}
-
-fn eval_bound_at(b0: i128, b1: i128, y_star: f64) -> f64 {
-    let y = if y_star.is_finite() {
-        y_star.clamp(0.0, 1.0)
-    } else {
-        0.5
+    let cand = RankedBound {
+        ends: (rec.lo, rec.hi),
+        has_rows: !rec.rows.is_empty(),
     };
-    (b0 as f64) * (1.0 - y) + (b1 as f64) * y
-}
-
-fn prefers_incomparable(
-    prev: (i128, i128),
-    prev_has_rows: bool,
-    cand: (i128, i128),
-    cand_has_rows: bool,
-    lit: structure::BinaryLiteral,
-    point: &[f64],
-    is_upper: bool,
-) -> bool {
-    let y_star = separate::literal_value(lit, point);
-    let prev_val = eval_bound_at(prev.0, prev.1, y_star);
-    let cand_val = eval_bound_at(cand.0, cand.1, y_star);
-    match cand_val.total_cmp(&prev_val) {
-        Ordering::Less => is_upper,
-        Ordering::Greater => !is_upper,
-        Ordering::Equal => {
-            if cand_has_rows != prev_has_rows {
-                return cand_has_rows;
-            }
-            let cand_span = cand.1.abs_diff(cand.0);
-            let prev_span = prev.1.abs_diff(prev.0);
-            match cand_span.cmp(&prev_span) {
-                Ordering::Less => is_upper,
-                Ordering::Greater => !is_upper,
-                Ordering::Equal => {
-                    if is_upper {
-                        cand.0 < prev.0
-                    } else {
-                        cand.0 > prev.0
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn record_vlb(
-    raw: &mut BTreeMap<(column::Id, structure::BinaryLiteral), VarBoundLink>,
-    env: &separate::SeparationEnv<'_>,
-    rec: BoundRecord<'_>,
-) {
-    if rec.hi <= rec.lo || rec.col == rec.lit.column {
-        return;
-    }
-    let entry = raw.entry((rec.col, rec.lit)).or_insert(VarBoundLink {
-        literal: rec.lit,
-        vub: None,
-        vlb: None,
-        vub_rows: Vec::new(),
-        vub_cols: Vec::new(),
-        vlb_rows: Vec::new(),
-        vlb_cols: Vec::new(),
-        validity: rec.scope,
+    let is_better = held.is_none_or(|ends| {
+        let held = RankedBound {
+            ends,
+            has_rows: !rows.is_empty(),
+        };
+        cand.beats(
+            held,
+            separate::literal_value(rec.lit, env.relaxation.point),
+            side,
+        )
     });
-    let Some(joined) = separate::join_validity(entry.validity, rec.scope, env.scope.lineage) else {
-        return;
-    };
-    let replace = match entry.vlb {
-        Some((prev_0, prev_1)) if prev_0 >= rec.lo && prev_1 >= rec.hi => {
-            prev_0 == rec.lo
-                && prev_1 == rec.hi
-                && entry.vlb_rows.is_empty()
-                && !rec.rows.is_empty()
+    if is_better {
+        link.validity = joined;
+        *held = Some(cand.ends);
+        rows.clear();
+        rows.extend_from_slice(rec.rows);
+        std::mem::swap(cols, rec.cols);
+    }
+}
+
+/// Values of a variable bound at literal zero and one, and whether rows prove it.
+#[derive(Clone, Copy)]
+struct RankedBound {
+    ends: (i128, i128),
+    has_rows: bool,
+}
+
+impl RankedBound {
+    /// Whether `self` replaces `held`: a bound at least as tight at both ends wins, equal bounds
+    /// only by being proven by rows. Bounds that cross compare at the literal value `y_star`,
+    /// then by row proof, span, and value at zero.
+    fn beats(self, held: Self, y_star: f64, side: domain::Side) -> bool {
+        if self.ends == held.ends {
+            return self.has_rows && !held.has_rows;
         }
-        Some((prev_0, prev_1)) if rec.lo >= prev_0 && rec.hi >= prev_1 => true,
-        Some((prev_0, prev_1)) => prefers_incomparable(
-            (prev_0, prev_1),
-            !entry.vlb_rows.is_empty(),
-            (rec.lo, rec.hi),
-            !rec.rows.is_empty(),
-            rec.lit,
-            env.relaxation.point,
-            false,
-        ),
-        None => true,
-    };
-    if replace {
-        entry.validity = joined;
-        entry.vlb = Some((rec.lo, rec.hi));
-        entry.vlb_rows.clear();
-        entry.vlb_rows.extend_from_slice(rec.rows);
-        std::mem::swap(&mut entry.vlb_cols, rec.cols);
+        if held.dominates(self, side) {
+            return false;
+        }
+        if self.dominates(held, side) {
+            return true;
+        }
+        let by_value = self.value_at(y_star).total_cmp(&held.value_at(y_star));
+        if by_value.is_eq() && self.has_rows != held.has_rows {
+            return self.has_rows;
+        }
+        let order = by_value
+            .then_with(|| self.span().cmp(&held.span()))
+            .then_with(|| self.ends.0.cmp(&held.ends.0));
+        match side {
+            domain::Side::Upper => order.is_lt(),
+            domain::Side::Lower => order.is_gt(),
+        }
+    }
+
+    /// Whether `self` is at least as tight as `other` at both ends.
+    const fn dominates(self, other: Self, side: domain::Side) -> bool {
+        match side {
+            domain::Side::Upper => self.ends.0 <= other.ends.0 && self.ends.1 <= other.ends.1,
+            domain::Side::Lower => self.ends.0 >= other.ends.0 && self.ends.1 >= other.ends.1,
+        }
+    }
+
+    fn value_at(self, y_star: f64) -> f64 {
+        let y = if y_star.is_finite() {
+            y_star.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        (self.ends.0 as f64) * (1.0 - y) + (self.ends.1 as f64) * y
+    }
+
+    const fn span(self) -> u128 {
+        self.ends.1.abs_diff(self.ends.0)
     }
 }
 

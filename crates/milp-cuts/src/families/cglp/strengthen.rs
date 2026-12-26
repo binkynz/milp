@@ -29,30 +29,259 @@ enum ArmChoice {
     Second,
 }
 
-struct ReconcileState {
-    beta_0: i128,
-    beta_1: i128,
-    arm0_cols: Vec<(cut_proof::ColumnPremise, i128)>,
-    arm1_cols: Vec<(cut_proof::ColumnPremise, i128)>,
-}
-
+/// Bound use that moves the coefficient of one arm onto that of the other.
 #[derive(Clone, Copy)]
 struct BoundFix {
     arm: ArmChoice,
     side: domain::Side,
     bound: i64,
+    /// Multiplier of the bound.
     gap: i128,
+    /// Change to the right-hand side of `arm`.
+    shift: i128,
+    /// Coefficient shared by both arms afterwards.
+    coeff: i128,
 }
 
+impl BoundFix {
+    fn closing((a0, a1): (i128, i128), side: domain::Side, bound: i64) -> Option<Self> {
+        let gap = a1.checked_sub(a0)?.checked_abs()?;
+        let (first_moves, coeff) = match side {
+            domain::Side::Lower => (a0 > a1, a0.min(a1)),
+            domain::Side::Upper => (a0 < a1, a0.max(a1)),
+        };
+
+        Some(Self {
+            arm: if first_moves {
+                ArmChoice::First
+            } else {
+                ArmChoice::Second
+            },
+            side,
+            bound,
+            gap,
+            shift: bound_shift(side, bound, gap)?,
+            coeff,
+        })
+    }
+}
+
+/// Change of a right-hand side when `weight` times the bound on `side` is added to the row.
+fn bound_shift(side: domain::Side, bound: i64, weight: i128) -> Option<i128> {
+    let shift = weight.checked_mul(i128::from(bound))?;
+    match side {
+        domain::Side::Lower => shift.checked_neg(),
+        domain::Side::Upper => Some(shift),
+    }
+}
+
+/// One arm of the disjunction as an integer combination of its bound, rows, and column bounds.
+struct ArmSum {
+    /// Multiplier of the arm's side of the disjunction.
+    split: i128,
+    coeffs: BTreeMap<column::Id, i128>,
+    rhs: i128,
+    premises: Vec<(cut_proof::SplitPremise, i128)>,
+}
+
+impl ArmSum {
+    /// Starts from `split` times the arm's side `sign * col <= rhs`.
+    fn new(split: i128, col: column::Id, sign: i128, rhs: i128) -> Option<Self> {
+        Some(Self {
+            split,
+            coeffs: BTreeMap::from([(col, split.checked_mul(sign)?)]),
+            rhs: split.checked_mul(rhs)?,
+            premises: vec![(cut_proof::SplitPremise::Assumed, split)],
+        })
+    }
+
+    fn coeff(&self, col: column::Id) -> i128 {
+        self.coeffs.get(&col).copied().unwrap_or(0)
+    }
+
+    fn add_row(&mut self, row: &cglp::LocalRow, weight: i128) -> Option<()> {
+        for &(col, coeff) in &row.terms {
+            let entry = self.coeffs.entry(col).or_insert(0);
+            *entry = entry.checked_add(weight.checked_mul(i128::from(coeff))?)?;
+        }
+        self.rhs = self
+            .rhs
+            .checked_add(weight.checked_mul(i128::from(row.rhs))?)?;
+        self.premises
+            .push((cut_proof::SplitPremise::Row(row.premise), weight));
+        Some(())
+    }
+
+    fn add_bound(
+        &mut self,
+        col: column::Id,
+        side: domain::Side,
+        bound: i64,
+        weight: i128,
+    ) -> Option<()> {
+        self.rhs = self.rhs.checked_add(bound_shift(side, bound, weight)?)?;
+        let premise = cut_proof::ColumnPremise::new(col, side, bound);
+        self.premises
+            .push((cut_proof::SplitPremise::Column(premise), weight));
+        Some(())
+    }
+
+    /// Adds the bound multipliers of the solution for `column`, returning its new coefficient.
+    fn add_slacks(
+        &mut self,
+        column: SubColumn,
+        mults: &cglp_solve::ArmMultipliers,
+        scale: f64,
+    ) -> Option<i128> {
+        let mut coeff = self.coeff(column.id);
+        for (side, bound, weights) in [
+            (domain::Side::Lower, column.sides.exact_lower(), &mults.lo),
+            (domain::Side::Upper, column.sides.exact_upper(), &mults.hi),
+        ] {
+            let weight = weights.get(column.sub_idx).copied();
+            let Some(weight) = weight.and_then(|value| to_int_mult(scale, value)) else {
+                continue;
+            };
+            self.add_bound(column.id, side, bound?, weight)?;
+            coeff = match side {
+                domain::Side::Lower => coeff.checked_sub(weight)?,
+                domain::Side::Upper => coeff.checked_add(weight)?,
+            };
+        }
+
+        Some(coeff)
+    }
+}
+
+/// Column of the submatrix with its state at the relaxation point.
 #[derive(Clone, Copy)]
-struct ReconcileCandidate {
+struct SubColumn {
+    sub_idx: usize,
+    id: column::Id,
+    sides: exact::BoundSides,
+    value: f64,
+}
+
+struct ArmPair {
+    first: ArmSum,
+    second: ArmSum,
+}
+
+impl ArmPair {
+    /// Rationalizes the row multipliers, returning both arms with their joined validity.
+    fn combine(
+        env: &separate::SeparationEnv<'_>,
+        disj: cglp::Disjunction,
+        sub: &cglp::Submatrix,
+        mults: &cglp_solve::RawMultipliers,
+    ) -> Option<(Self, validity::Validity)> {
+        let u0 = to_int_mult(mults.scale, mults.arm0.bound)?;
+        let v0 = to_int_mult(mults.scale, mults.arm1.bound)?;
+        let neg_ceil = i128::from(disj.ceil).checked_neg()?;
+        let mut arms = Self {
+            first: ArmSum::new(u0, disj.col, 1, i128::from(disj.floor))?,
+            second: ArmSum::new(v0, disj.col, -1, neg_ceil)?,
+        };
+        let mut validity = env.scope.validity;
+        for (idx, row) in sub.rows.iter().enumerate() {
+            let mut is_used = false;
+            for (arm, weights) in [
+                (&mut arms.first, &mults.arm0.rows),
+                (&mut arms.second, &mults.arm1.rows),
+            ] {
+                let weight = weights.get(idx).copied();
+                if let Some(weight) = weight.and_then(|value| to_int_mult(mults.scale, value)) {
+                    arm.add_row(row, weight)?;
+                    is_used = true;
+                }
+            }
+            if is_used {
+                validity = separate::join_validity(validity, row.validity, env.scope.lineage)?;
+            }
+        }
+
+        Some((arms, validity))
+    }
+
+    const fn arm_mut(&mut self, choice: ArmChoice) -> &mut ArmSum {
+        match choice {
+            ArmChoice::First => &mut self.first,
+            ArmChoice::Second => &mut self.second,
+        }
+    }
+
+    fn apply(&mut self, col: column::Id, fix: &BoundFix) -> Option<()> {
+        self.arm_mut(fix.arm)
+            .add_bound(col, fix.side, fix.bound, fix.gap)
+    }
+
+    /// Adds the bound multipliers of the solution for `column` to both arms.
+    fn add_slacks(
+        &mut self,
+        column: SubColumn,
+        mults: &cglp_solve::RawMultipliers,
+    ) -> Option<(i128, i128)> {
+        let a0 = self.first.add_slacks(column, &mults.arm0, mults.scale)?;
+        let a1 = self.second.add_slacks(column, &mults.arm1, mults.scale)?;
+
+        Some((a0, a1))
+    }
+
+    /// Right-hand sides of both arms after `fix`.
+    fn rhs_after(&self, fix: Option<&BoundFix>) -> Option<(i128, i128)> {
+        let (r0, r1) = (self.first.rhs, self.second.rhs);
+        match fix {
+            None => Some((r0, r1)),
+            Some(fix) => match fix.arm {
+                ArmChoice::First => Some((r0.checked_add(fix.shift)?, r1)),
+                ArmChoice::Second => Some((r0, r1.checked_add(fix.shift)?)),
+            },
+        }
+    }
+
+    /// Makes the arms agree on `column` through whichever bound loses less at the relaxation
+    /// point, preferring the lower one.
+    fn reconcile(&mut self, column: SubColumn, coeffs: (i128, i128)) -> Option<i128> {
+        if coeffs.0 == coeffs.1 {
+            return Some(coeffs.0);
+        }
+        let closing = |side, bound: Option<i64>| BoundFix::closing(coeffs, side, bound?);
+        let score = |fix: &BoundFix| {
+            let rhs = match fix.arm {
+                ArmChoice::First => self.first.rhs,
+                ArmChoice::Second => self.second.rhs,
+            };
+            (fix.coeff as f64) * column.value - (rhs.saturating_add(fix.shift) as f64)
+        };
+        let fix = match (
+            closing(domain::Side::Lower, column.sides.exact_lower()),
+            closing(domain::Side::Upper, column.sides.exact_upper()),
+        ) {
+            (Some(lower), Some(upper)) => {
+                if score(&lower).total_cmp(&score(&upper)) == Ordering::Less {
+                    upper
+                } else {
+                    lower
+                }
+            }
+            (lower, upper) => lower.or(upper)?,
+        };
+        self.apply(column.id, &fix)?;
+
+        Some(fix.coeff)
+    }
+}
+
+/// Integer multiple of the split added to a column, with the bound use that closes the rest.
+#[derive(Clone, Copy)]
+struct Strengthening {
     score: f64,
     mult: i128,
     coeff: i128,
     fix: Option<BoundFix>,
 }
 
-impl ReconcileCandidate {
+impl Strengthening {
     fn beats(&self, best: Option<&Self>) -> bool {
         best.is_none_or(|prev| {
             self.score > prev.score + SCORE_TIE_TOL
@@ -60,35 +289,6 @@ impl ReconcileCandidate {
                     && self.mult.abs() < prev.mult.abs())
         })
     }
-}
-
-#[derive(Clone, Copy)]
-struct BoundSideArm {
-    bound: i64,
-    arm: ArmChoice,
-}
-
-enum SideChoice {
-    Lower(BoundSideArm),
-    Upper(BoundSideArm),
-}
-
-struct ArmRowsData {
-    u0_int: i128,
-    v0_int: i128,
-    raw0: BTreeMap<column::Id, i128>,
-    raw1: BTreeMap<column::Id, i128>,
-    arm0_rows: Vec<(cut_proof::SplitPremise, i128)>,
-    arm1_rows: Vec<(cut_proof::SplitPremise, i128)>,
-    joined_validity: validity::Validity,
-    state: ReconcileState,
-}
-
-struct IntegerColCandidate {
-    sub_idx: usize,
-    col: column::Id,
-    raw0: i128,
-    raw1: i128,
 }
 
 fn to_int_mult(scale: f64, value: f64) -> Option<i128> {
@@ -100,277 +300,57 @@ fn to_int_mult(scale: f64, value: f64) -> Option<i128> {
     Some(rounded as i128)
 }
 
-fn apply_bound_premise(
-    state: &mut ReconcileState,
-    arm: ArmChoice,
-    side: domain::Side,
-    col: column::Id,
-    bound: i64,
-    weight: i128,
-) -> Option<()> {
-    if weight == 0 {
-        return Some(());
-    }
-    let delta = weight.checked_mul(i128::from(bound))?;
-    let premise = cut_proof::ColumnPremise::new(col, side, bound);
-    match (arm, side) {
-        (ArmChoice::First, domain::Side::Lower) => {
-            state.beta_0 = state.beta_0.checked_sub(delta)?;
-            state.arm0_cols.push((premise, weight));
-        }
-        (ArmChoice::First, domain::Side::Upper) => {
-            state.beta_0 = state.beta_0.checked_add(delta)?;
-            state.arm0_cols.push((premise, weight));
-        }
-        (ArmChoice::Second, domain::Side::Lower) => {
-            state.beta_1 = state.beta_1.checked_sub(delta)?;
-            state.arm1_cols.push((premise, weight));
-        }
-        (ArmChoice::Second, domain::Side::Upper) => {
-            state.beta_1 = state.beta_1.checked_add(delta)?;
-            state.arm1_cols.push((premise, weight));
-        }
+/// Best strengthening of the integer `column` among no multiple and the two that nearly balance
+/// the arms.
+fn select_strengthening(arms: &ArmPair, column: SubColumn) -> Option<Strengthening> {
+    let (u0, v0) = (arms.first.split, arms.second.split);
+    let (raw0, raw1) = (arms.first.coeff(column.id), arms.second.coeff(column.id));
+    let sum_uv = u0.checked_add(v0)?;
+    let mut mults = vec![0_i128];
+    if let Some(diff) = raw1.checked_sub(raw0) {
+        let floor = diff.div_euclid(sum_uv);
+        mults.extend(
+            [Some(floor), floor.checked_add(1)]
+                .into_iter()
+                .flatten()
+                .filter(|&mult| mult != 0),
+        );
     }
 
-    Some(())
-}
-
-fn apply_direct_column_slacks(
-    col: column::Id,
-    sub_idx: usize,
-    raw: (i128, i128),
-    sides: exact::BoundSides,
-    mults: &cglp_solve::RawMultipliers,
-    state: &mut ReconcileState,
-) -> Option<(i128, i128)> {
-    let s0l = mults
-        .arm0
-        .lo
-        .get(sub_idx)
-        .copied()
-        .and_then(|v| to_int_mult(mults.scale, v))
-        .unwrap_or(0);
-    let s0h = mults
-        .arm0
-        .hi
-        .get(sub_idx)
-        .copied()
-        .and_then(|v| to_int_mult(mults.scale, v))
-        .unwrap_or(0);
-    let s1l = mults
-        .arm1
-        .lo
-        .get(sub_idx)
-        .copied()
-        .and_then(|v| to_int_mult(mults.scale, v))
-        .unwrap_or(0);
-    let s1h = mults
-        .arm1
-        .hi
-        .get(sub_idx)
-        .copied()
-        .and_then(|v| to_int_mult(mults.scale, v))
-        .unwrap_or(0);
-
-    let a0 = raw.0.checked_sub(s0l)?.checked_add(s0h)?;
-    let a1 = raw.1.checked_sub(s1l)?.checked_add(s1h)?;
-    if s0l > 0 {
-        let lo = sides.exact_lower()?;
-        apply_bound_premise(state, ArmChoice::First, domain::Side::Lower, col, lo, s0l)?;
-    }
-    if s0h > 0 {
-        let hi = sides.exact_upper()?;
-        apply_bound_premise(state, ArmChoice::First, domain::Side::Upper, col, hi, s0h)?;
-    }
-    if s1l > 0 {
-        let lo = sides.exact_lower()?;
-        apply_bound_premise(state, ArmChoice::Second, domain::Side::Lower, col, lo, s1l)?;
-    }
-    if s1h > 0 {
-        let hi = sides.exact_upper()?;
-        apply_bound_premise(state, ArmChoice::Second, domain::Side::Upper, col, hi, s1h)?;
-    }
-
-    Some((a0, a1))
-}
-
-fn collect_arm_rows(
-    env: &separate::SeparationEnv<'_>,
-    disj: cglp::Disjunction,
-    sub: &cglp::Submatrix,
-    mults: &cglp_solve::RawMultipliers,
-) -> Option<ArmRowsData> {
-    let u0_int = to_int_mult(mults.scale, mults.arm0.bound)?;
-    let v0_int = to_int_mult(mults.scale, mults.arm1.bound)?;
-    let mut raw0: BTreeMap<column::Id, i128> = BTreeMap::new();
-    let mut raw1: BTreeMap<column::Id, i128> = BTreeMap::new();
-    let mut beta_0 = u0_int.checked_mul(i128::from(disj.floor))?;
-    let mut beta_1 = v0_int.checked_mul(i128::from(disj.ceil))?.checked_neg()?;
-    let mut arm0_rows = Vec::new();
-    let mut arm1_rows = Vec::new();
-    let mut joined_validity = env.scope.validity;
-
-    for (i, row) in sub.rows.iter().enumerate() {
-        let mut row_used = false;
-        if let Some(&uf) = mults.arm0.rows.get(i)
-            && let Some(ui) = to_int_mult(mults.scale, uf)
-        {
-            row_used = true;
-            for &(col, coeff) in &row.terms {
-                let entry = raw0.entry(col).or_insert(0);
-                *entry = entry.checked_add(ui.checked_mul(i128::from(coeff))?)?;
-            }
-            beta_0 = beta_0.checked_add(ui.checked_mul(i128::from(row.rhs))?)?;
-            arm0_rows.push((cut_proof::SplitPremise::Row(row.premise), ui));
+    let mut best: Option<Strengthening> = None;
+    let mut consider = |mult: i128, coeff: i128, fix: Option<BoundFix>| {
+        let Some((r0, r1)) = arms.rhs_after(fix.as_ref()) else {
+            return;
+        };
+        let entry = Strengthening {
+            score: (coeff as f64) * column.value - (r0.max(r1) as f64),
+            mult,
+            coeff,
+            fix,
+        };
+        if entry.beats(best.as_ref()) {
+            best = Some(entry);
         }
-        if let Some(&vf) = mults.arm1.rows.get(i)
-            && let Some(vi) = to_int_mult(mults.scale, vf)
-        {
-            row_used = true;
-            for &(col, coeff) in &row.terms {
-                let entry = raw1.entry(col).or_insert(0);
-                *entry = entry.checked_add(vi.checked_mul(i128::from(coeff))?)?;
-            }
-            beta_1 = beta_1.checked_add(vi.checked_mul(i128::from(row.rhs))?)?;
-            arm1_rows.push((cut_proof::SplitPremise::Row(row.premise), vi));
-        }
-        if row_used {
-            joined_validity =
-                separate::join_validity(joined_validity, row.validity, env.scope.lineage)?;
-        }
-    }
-
-    *raw0.entry(disj.col).or_insert(0) = raw0
-        .get(&disj.col)
-        .copied()
-        .unwrap_or(0)
-        .checked_add(u0_int)?;
-    *raw1.entry(disj.col).or_insert(0) = raw1
-        .get(&disj.col)
-        .copied()
-        .unwrap_or(0)
-        .checked_sub(v0_int)?;
-
-    Some(ArmRowsData {
-        u0_int,
-        v0_int,
-        raw0,
-        raw1,
-        arm0_rows,
-        arm1_rows,
-        joined_validity,
-        state: ReconcileState {
-            beta_0,
-            beta_1,
-            arm0_cols: Vec::new(),
-            arm1_cols: Vec::new(),
-        },
-    })
-}
-
-fn select_integer_strengthening(
-    cand: &IntegerColCandidate,
-    sides: exact::BoundSides,
-    x_val: f64,
-    u0_int: i128,
-    v0_int: i128,
-    state: &ReconcileState,
-) -> Option<ReconcileCandidate> {
-    let sum_uv = u0_int.checked_add(v0_int)?;
-    let mut cands_m = vec![0_i128];
-    if let Some(diff) = cand.raw1.checked_sub(cand.raw0) {
-        let m_floor = diff.div_euclid(sum_uv);
-        if m_floor != 0 {
-            cands_m.push(m_floor);
-        }
-        if let Some(m_ceil) = m_floor.checked_add(1)
-            && m_ceil != 0
-        {
-            cands_m.push(m_ceil);
-        }
-    }
-
-    let mut best: Option<ReconcileCandidate> = None;
-    for m in cands_m {
+    };
+    for mult in mults {
         let (Some(a0), Some(a1)) = (
-            m.checked_mul(u0_int).and_then(|d| cand.raw0.checked_add(d)),
-            m.checked_mul(v0_int).and_then(|d| cand.raw1.checked_sub(d)),
+            mult.checked_mul(u0).and_then(|d| raw0.checked_add(d)),
+            mult.checked_mul(v0).and_then(|d| raw1.checked_sub(d)),
         ) else {
             continue;
         };
         if a0 == a1 {
-            let entry = ReconcileCandidate {
-                score: (a0 as f64) * x_val - (state.beta_0.max(state.beta_1) as f64),
-                mult: m,
-                coeff: a0,
-                fix: None,
-            };
-            if entry.beats(best.as_ref()) {
-                best = Some(entry);
-            }
+            consider(mult, a0, None);
             continue;
         }
-        let Some(gap) = a1.checked_sub(a0).and_then(i128::checked_abs) else {
-            continue;
-        };
-        if let Some(lo) = sides.exact_lower()
-            && let Some(delta_rhs) = gap.checked_mul(i128::from(lo))
-        {
-            let arm = if a0 > a1 {
-                ArmChoice::First
-            } else {
-                ArmChoice::Second
-            };
-            let nb = match arm {
-                ArmChoice::First => (state.beta_0.checked_sub(delta_rhs), Some(state.beta_1)),
-                ArmChoice::Second => (Some(state.beta_0), state.beta_1.checked_sub(delta_rhs)),
-            };
-            if let (Some(nb0), Some(nb1)) = nb {
-                let coeff = a0.min(a1);
-                let entry = ReconcileCandidate {
-                    score: (coeff as f64) * x_val - (nb0.max(nb1) as f64),
-                    mult: m,
-                    coeff,
-                    fix: Some(BoundFix {
-                        arm,
-                        side: domain::Side::Lower,
-                        bound: lo,
-                        gap,
-                    }),
-                };
-                if entry.beats(best.as_ref()) {
-                    best = Some(entry);
-                }
-            }
-        }
-        if let Some(hi) = sides.exact_upper()
-            && let Some(delta_rhs) = gap.checked_mul(i128::from(hi))
-        {
-            let arm = if a0 < a1 {
-                ArmChoice::First
-            } else {
-                ArmChoice::Second
-            };
-            let nb = match arm {
-                ArmChoice::First => (state.beta_0.checked_add(delta_rhs), Some(state.beta_1)),
-                ArmChoice::Second => (Some(state.beta_0), state.beta_1.checked_add(delta_rhs)),
-            };
-            if let (Some(nb0), Some(nb1)) = nb {
-                let coeff = a0.max(a1);
-                let entry = ReconcileCandidate {
-                    score: (coeff as f64) * x_val - (nb0.max(nb1) as f64),
-                    mult: m,
-                    coeff,
-                    fix: Some(BoundFix {
-                        arm,
-                        side: domain::Side::Upper,
-                        bound: hi,
-                        gap,
-                    }),
-                };
-                if entry.beats(best.as_ref()) {
-                    best = Some(entry);
-                }
+        for (side, bound) in [
+            (domain::Side::Lower, column.sides.exact_lower()),
+            (domain::Side::Upper, column.sides.exact_upper()),
+        ] {
+            if let Some(bound) = bound
+                && let Some(fix) = BoundFix::closing((a0, a1), side, bound)
+            {
+                consider(mult, fix.coeff, Some(fix));
             }
         }
     }
@@ -384,207 +364,78 @@ pub(super) fn rationalize_and_strengthen(
     sub: &cglp::Submatrix,
     mults: &cglp_solve::RawMultipliers,
 ) -> Option<cut::Cut> {
-    let mut arms = collect_arm_rows(env, disj, sub, mults)?;
+    let (mut arms, validity) = ArmPair::combine(env, disj, sub, mults)?;
     let mut alpha: Vec<(column::Id, i128)> = Vec::with_capacity(sub.cols.len());
     let mut disj_terms: Vec<(column::Id, i128)> = vec![(disj.col, 1)];
-    let mut int_indices: Vec<IntegerColCandidate> = Vec::new();
+    let mut integers: Vec<SubColumn> = Vec::new();
 
-    for (j, &col) in sub.cols.iter().enumerate() {
-        let r0 = arms.raw0.get(&col).copied().unwrap_or(0);
-        let r1 = arms.raw1.get(&col).copied().unwrap_or(0);
-        let is_int = env
-            .model
-            .problem
-            .columns()
-            .get(col)
-            .is_some_and(|c| c.integrality() == column::Integrality::Integer);
-        if col != disj.col && is_int {
-            int_indices.push(IntegerColCandidate {
-                sub_idx: j,
-                col,
-                raw0: r0,
-                raw1: r1,
-            });
+    for (sub_idx, &id) in sub.cols.iter().enumerate() {
+        let column = SubColumn {
+            sub_idx,
+            id,
+            sides: *env.relaxation.col_sides.get(id.slot())?,
+            value: env.relaxation.value(id),
+        };
+        if id != disj.col && separate::is_integer_column(env.model.problem, id) {
+            integers.push(column);
             continue;
         }
-        let sides = *env.relaxation.col_sides.get(col.slot())?;
-        let (a0, a1) = apply_direct_column_slacks(col, j, (r0, r1), sides, mults, &mut arms.state)?;
-        let val = env.relaxation.value(col);
-        let reconciled = reconcile_column(col, a0, a1, sides, val, &mut arms.state)?;
-        if reconciled != 0 {
-            alpha.push((col, reconciled));
-        }
+        let coeffs = arms.add_slacks(column, mults)?;
+        alpha.push((id, arms.reconcile(column, coeffs)?));
     }
 
-    for cand in int_indices {
-        let sides = *env.relaxation.col_sides.get(cand.col.slot())?;
-        let x_val = env.relaxation.value(cand.col);
-        let best = select_integer_strengthening(
-            &cand,
-            sides,
-            x_val,
-            arms.u0_int,
-            arms.v0_int,
-            &arms.state,
-        );
-        let Some(chosen) = best else {
-            let (a0, a1) = apply_direct_column_slacks(
-                cand.col,
-                cand.sub_idx,
-                (cand.raw0, cand.raw1),
-                sides,
-                mults,
-                &mut arms.state,
-            )?;
+    for column in integers {
+        let coeff = if let Some(chosen) = select_strengthening(&arms, column) {
+            if chosen.mult != 0 {
+                disj_terms.push((column.id, chosen.mult));
+            }
+            if let Some(fix) = chosen.fix {
+                arms.apply(column.id, &fix)?;
+            }
+            chosen.coeff
+        } else {
+            let (a0, a1) = arms.add_slacks(column, mults)?;
             if a0 != a1 {
                 return None;
             }
-            if a0 != 0 {
-                alpha.push((cand.col, a0));
-            }
-            continue;
+            a0
         };
-
-        if chosen.mult != 0 {
-            disj_terms.push((cand.col, chosen.mult));
-        }
-        if let Some(fix) = chosen.fix {
-            apply_bound_premise(
-                &mut arms.state,
-                fix.arm,
-                fix.side,
-                cand.col,
-                fix.bound,
-                fix.gap,
-            )?;
-        }
-        if chosen.coeff != 0 {
-            alpha.push((cand.col, chosen.coeff));
-        }
+        alpha.push((column.id, coeff));
     }
-
+    alpha.retain(|&(_, coeff)| coeff != 0);
     if alpha.is_empty() {
         return None;
     }
 
-    let final_beta = arms.state.beta_0.max(arms.state.beta_1);
-    let mut w0 = vec![(cut_proof::SplitPremise::Assumed, arms.u0_int)];
-    w0.extend(arms.arm0_rows);
-    for (p, w) in arms.state.arm0_cols {
-        w0.push((cut_proof::SplitPremise::Column(p), w));
-    }
-    let mut w1 = vec![(cut_proof::SplitPremise::Assumed, arms.v0_int)];
-    w1.extend(arms.arm1_rows);
-    for (p, w) in arms.state.arm1_cols {
-        w1.push((cut_proof::SplitPremise::Column(p), w));
-    }
-
-    let deriv = exact::Derivation::raw_exact(alpha, final_beta)?;
+    let deriv = exact::Derivation::raw_exact(alpha, arms.first.rhs.max(arms.second.rhs))?;
     let split_proof = cut_proof::SplitProof::new(
         disj_terms,
         i128::from(disj.floor),
         [
-            cut_proof::SplitArm::new(1, w0),
-            cut_proof::SplitArm::new(1, w1),
+            cut_proof::SplitArm::new(1, arms.first.premises),
+            cut_proof::SplitArm::new(1, arms.second.premises),
         ],
     );
-    let proof = cut_proof::CutProof::split(env.scope.guard(arms.joined_validity), split_proof);
-    let cut = separate::finalize_cut_with_fallback(
+    let proof = cut_proof::CutProof::split(env.scope.guard(validity), split_proof);
+
+    separate::finalize_cut_with_fallback(
         &deriv,
         cut::SeparatorSlot::Cglp,
         env,
         separate::BaseSlices::default(),
         proof,
-    )?;
-
-    let cfg = env.control.settings.cglp;
-    if cut.support() > cfg.max_support.as_usize() {
-        return None;
-    }
-    let max_dyn = u128::from(cfg.max_dynamism);
-    if cut.dynamism().is_none_or(|d| d > max_dyn) {
-        return None;
-    }
-    let min_eff = cfg.min_efficacy.approximate().max(MIN_EFFICACY_RATIO);
-    let eff = cut.efficacy(env.relaxation.point);
-
-    (eff.is_finite() && eff >= min_eff).then_some(cut)
+    )
+    .filter(|found| is_worth_keeping(env, found))
 }
 
-fn reconcile_column(
-    col: column::Id,
-    a0: i128,
-    a1: i128,
-    sides: exact::BoundSides,
-    x_val: f64,
-    state: &mut ReconcileState,
-) -> Option<i128> {
-    if a0 == a1 {
-        return Some(a0);
-    }
-    let gap = a1.checked_sub(a0)?.checked_abs()?;
-    let can_lo = sides.exact_lower().map(|bound| BoundSideArm {
-        bound,
-        arm: if a0 > a1 {
-            ArmChoice::First
-        } else {
-            ArmChoice::Second
-        },
-    });
-    let can_hi = sides.exact_upper().map(|bound| BoundSideArm {
-        bound,
-        arm: if a0 < a1 {
-            ArmChoice::First
-        } else {
-            ArmChoice::Second
-        },
-    });
+fn is_worth_keeping(env: &separate::SeparationEnv<'_>, found: &cut::Cut) -> bool {
+    let cfg = env.control.settings.cglp;
+    let max_dynamism = u128::from(cfg.max_dynamism);
+    let min_efficacy = cfg.min_efficacy.approximate().max(MIN_EFFICACY_RATIO);
+    let efficacy = found.efficacy(env.relaxation.point);
 
-    let chosen = match (can_lo, can_hi) {
-        (Some(lo), Some(hi)) => {
-            let lo_score = (a0.min(a1) as f64) * x_val
-                - (match lo.arm {
-                    ArmChoice::First => state.beta_0 - gap.saturating_mul(i128::from(lo.bound)),
-                    ArmChoice::Second => state.beta_1 - gap.saturating_mul(i128::from(lo.bound)),
-                } as f64);
-            let hi_score = (a0.max(a1) as f64) * x_val
-                - (match hi.arm {
-                    ArmChoice::First => state.beta_0 + gap.saturating_mul(i128::from(hi.bound)),
-                    ArmChoice::Second => state.beta_1 + gap.saturating_mul(i128::from(hi.bound)),
-                } as f64);
-            if lo_score.total_cmp(&hi_score) != Ordering::Less {
-                SideChoice::Lower(lo)
-            } else {
-                SideChoice::Upper(hi)
-            }
-        }
-        (Some(lo), None) => SideChoice::Lower(lo),
-        (None, Some(hi)) => SideChoice::Upper(hi),
-        (None, None) => return None,
-    };
-
-    match chosen {
-        SideChoice::Lower(side_arm) => {
-            apply_bound_premise(
-                state,
-                side_arm.arm,
-                domain::Side::Lower,
-                col,
-                side_arm.bound,
-                gap,
-            )?;
-            Some(a0.min(a1))
-        }
-        SideChoice::Upper(side_arm) => {
-            apply_bound_premise(
-                state,
-                side_arm.arm,
-                domain::Side::Upper,
-                col,
-                side_arm.bound,
-                gap,
-            )?;
-            Some(a0.max(a1))
-        }
-    }
+    found.support() <= cfg.max_support.as_usize()
+        && found.dynamism().is_some_and(|d| d <= max_dynamism)
+        && efficacy.is_finite()
+        && efficacy >= min_efficacy
 }

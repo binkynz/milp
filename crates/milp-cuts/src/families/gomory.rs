@@ -21,17 +21,17 @@ mod multipliers;
 use std::collections::BTreeMap;
 
 use milp_core::clock;
-use milp_core::problem::{column, constraint};
+use milp_core::problem::column;
 use milp_core::row_origin;
 use milp_core::space::validity;
 use milp_core::util;
 use milp_exact::integer;
-use milp_model::kernel::{cut, structure};
+use milp_model::kernel::cut;
 use milp_model::lp_bridge::{basis, session};
 
 use crate::env as separate;
 use crate::families::gomory::tableau as gomory_tableau;
-use crate::settings;
+use crate::{exact, settings};
 
 pub(super) const BOUND_MAGNITUDE_LIMIT: i64 = 1_i64 << 50;
 
@@ -162,6 +162,24 @@ impl<'a> GomoryMeter<'a> {
             .is_some_and(clock::DetClock::is_frame_expired)
     }
 
+    /// Whether the pass was cancelled or its frame expired.
+    fn must_stop(&self, env: &separate::SeparationEnv<'_>) -> bool {
+        env.is_cancelled() || self.is_expired()
+    }
+
+    /// Ends the pass with `cuts`, reporting cancellation when it was signaled.
+    fn finish(
+        &self,
+        env: &separate::SeparationEnv<'_>,
+        cuts: Vec<cut::Cut>,
+    ) -> separate::SeparationResult {
+        if env.is_cancelled() {
+            separate::SeparationResult::cancelled(cuts, self.work)
+        } else {
+            separate::SeparationResult::completed(cuts, self.work)
+        }
+    }
+
     pub(super) fn frame_remaining_ops(&self) -> Option<u64> {
         let clk = self.clock.as_deref()?;
         let rem_sub = clk.frame_budget_remaining_sub_ticks()?;
@@ -207,226 +225,26 @@ pub(crate) fn separate_session_clocked(
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
 
-    let cfg = env.control.settings.gomory;
-    let away = crate::settings::ppm_to_f64(cfg.away);
-    let max_cand = cfg.candidates.as_usize();
-
     let mut active_cuts: BTreeMap<row_origin::RowRef, separate::ActiveCutSnapshot<'_>> =
         BTreeMap::new();
     let mut dynamic_to_cut: BTreeMap<basis::DynamicRowId, row_origin::RowRef> = BTreeMap::new();
     for (dyn_id, snap) in &mapping.active_cut_rows {
         dynamic_to_cut.insert(*dyn_id, snap.row_ref);
-        if structure::is_valid_at(snap.validity, env.scope.level, env.scope.lineage)
-            && (cfg.scope == settings::GomoryScope::Node
-                || snap.validity.region() == validity::Region::Global)
-        {
+        if admits_cut_row(env, snap.validity) {
             active_cuts.insert(snap.row_ref, snap.clone());
         }
     }
 
-    let col_statuses: Vec<Option<basis::BasisStatus>>;
-    let row_statuses: Vec<Option<basis::BasisStatus>>;
-    let mut cand_pos = Vec::new();
-    let mut inv_rows: Vec<(CandidateRow, Vec<(gomory_tableau::TableauRowOrigin, f64)>)> =
-        Vec::new();
-
-    {
-        let Some(mut tab) = lp_session.tableau(env.model.problem) else {
-            return separate::SeparationResult::completed(Vec::new(), 0);
-        };
-        col_statuses = tab.col_statuses().to_vec();
-        row_statuses = tab.constraint_row_statuses().to_vec();
-
-        let header = tab.header();
-        let base_header_budget = env
-            .control
-            .budget
-            .checked_div(3)
-            .unwrap_or(env.control.budget)
-            .max(env.control.budget.min(64));
-        let header_budget = meter
-            .frame_remaining_ops()
-            .map_or(base_header_budget, |rem| {
-                if rem >= env.control.budget {
-                    base_header_budget
-                } else {
-                    base_header_budget.min((rem / 3).max(rem.min(8)))
-                }
-            });
-        for (scan_idx, (pos, basic)) in header.into_iter().enumerate() {
-            if scan_idx % 8 == 0 {
-                meter.charge(1);
-                if meter.work >= header_budget || env.is_cancelled() || meter.is_expired() {
-                    break;
-                }
-            }
-            let pos_slot = pos.slot();
-            let Some(basic_var) = basic else {
-                continue;
-            };
-            let (var, frac, weight) = match basic_var {
-                session::LpTableauBasic::Column(col) => {
-                    let Some(cdef) = env.model.problem.columns().get(col) else {
-                        continue;
-                    };
-                    if cdef.integrality() != column::Integrality::Integer {
-                        continue;
-                    }
-                    let val = env.relaxation.value(col);
-                    let frac = (val - val.round()).abs();
-                    if !frac.is_finite() || frac < away {
-                        continue;
-                    }
-                    (
-                        gomory_tableau::TableauVar::Column(col),
-                        frac,
-                        tab.edge_weight(&pos).unwrap_or(1.0),
-                    )
-                }
-                session::LpTableauBasic::ProblemRow(cid) => {
-                    let Some(con) = env.model.problem.constraints().get(cid) else {
-                        continue;
-                    };
-                    let frac = match con.kind() {
-                        constraint::ConstraintKind::Linear(lin) => {
-                            let terms = lin.terms();
-                            // Integrality sweep, gcd fold, and activity sum each touch every term.
-                            meter.charge(util::sat_u64(terms.len()));
-                            if env.is_cancelled() || meter.is_expired() {
-                                break;
-                            }
-                            let all_int = !terms.is_empty()
-                                && terms.iter().all(|&(c, _)| {
-                                    env.model.problem.columns().get(c).is_some_and(|col| {
-                                        col.integrality() == column::Integrality::Integer
-                                    })
-                                });
-                            if !all_int {
-                                continue;
-                            }
-                            let gcd_u64 = terms.iter().fold(0_u64, |acc, &(_, v)| {
-                                integer::gcd_u64(acc, v.unsigned_abs())
-                            });
-                            let div_f = (gcd_u64.max(1)) as f64;
-                            let act: f64 = terms
-                                .iter()
-                                .map(|&(c, v)| (v as f64) * env.relaxation.value(c))
-                                .sum();
-                            let scaled = act / div_f;
-                            (scaled - scaled.round()).abs()
-                        }
-                        constraint::ConstraintKind::Cardinality(card) => {
-                            let cols = card.columns();
-                            meter.charge(util::sat_u64(cols.len()));
-                            if env.is_cancelled() || meter.is_expired() {
-                                break;
-                            }
-                            let all_int = !cols.is_empty()
-                                && cols.iter().all(|&c| {
-                                    env.model.problem.columns().get(c).is_some_and(|col| {
-                                        col.integrality() == column::Integrality::Integer
-                                    })
-                                });
-                            if !all_int {
-                                continue;
-                            }
-                            let act: f64 = cols.iter().map(|&c| env.relaxation.value(c)).sum();
-                            (act - act.round()).abs()
-                        }
-                        _ => continue,
-                    };
-                    if !frac.is_finite() || frac < away {
-                        continue;
-                    }
-                    (
-                        gomory_tableau::TableauVar::ProblemRow(cid),
-                        frac,
-                        tab.edge_weight(&pos).unwrap_or(1.0),
-                    )
-                }
-            };
-            let score = frac / weight.max(1e-6).sqrt();
-            cand_pos.push((
-                CandidateRow {
-                    position_slot: pos_slot,
-                    var,
-                    score,
-                },
-                pos,
-            ));
-        }
-
-        util::sort_by_score_desc(&mut cand_pos, |(c, _)| c.score, |(c, _)| c.position_slot);
-        cand_pos.truncate(max_cand);
-
-        let base_inv_budget = env
-            .control
-            .budget
-            .saturating_mul(3)
-            .checked_div(5)
-            .unwrap_or(env.control.budget)
-            .max(env.control.budget.min(128));
-        let inv_budget = meter.frame_remaining_ops().map_or(base_inv_budget, |rem| {
-            if meter.work.saturating_add(rem) >= env.control.budget {
-                base_inv_budget
-            } else {
-                base_inv_budget.min(meter.work.saturating_add(rem.saturating_mul(3) / 5))
-            }
-        });
-        for (cand, pos_ref) in &cand_pos {
-            if env.is_cancelled() || meter.is_expired() || meter.work >= inv_budget {
-                break;
-            }
-            if let Some(raw_buf) = tab.inverse_row(pos_ref)
-                && !raw_buf.is_empty()
-            {
-                meter.charge(u64::try_from(raw_buf.len()).unwrap_or(0).saturating_mul(2));
-                if env.is_cancelled() || meter.is_expired() {
-                    break;
-                }
-                let mut mapped = Vec::with_capacity(raw_buf.len());
-                for (orig, rho_val) in raw_buf {
-                    match orig {
-                        session::LpTableauRowOrigin::Problem(cid) => {
-                            mapped.push((gomory_tableau::TableauRowOrigin::Problem(cid), rho_val));
-                        }
-                        session::LpTableauRowOrigin::Dynamic(dyn_id) => {
-                            if let Some(&rref) = dynamic_to_cut.get(&dyn_id) {
-                                mapped.push((gomory_tableau::TableauRowOrigin::Cut(rref), rho_val));
-                            }
-                        }
-                    }
-                }
-                if !mapped.is_empty() {
-                    inv_rows.push((*cand, mapped));
-                }
-            }
-        }
-    }
-
-    if env.is_cancelled() {
-        return separate::SeparationResult::cancelled(Vec::new(), meter.work);
-    }
-    if meter.is_expired() {
-        return separate::SeparationResult::completed(Vec::new(), meter.work);
-    }
-
-    let limits = gomory_tableau::GomoryLimits {
-        away_rhs: crate::settings::ppm_to_f64(cfg.away_rhs),
-        min_eff: cfg.min_efficacy.approximate(),
-        max_support: support_limit(env),
-        max_range: u128::from(cfg.max_range),
+    let Some(mut tab) = lp_session.tableau(env.model.problem) else {
+        return separate::SeparationResult::completed(Vec::new(), 0);
     };
-    let statuses = gomory_tableau::TableauStatuses {
-        active_cuts: &active_cuts,
-        col_statuses: &col_statuses,
-        row_statuses: &row_statuses,
-    };
-    let ctx = gomory_tableau::GomoryContext {
-        env,
-        statuses,
-        limits,
-    };
+    let col_statuses = tab.col_statuses().to_vec();
+    let row_statuses = tab.constraint_row_statuses().to_vec();
+    let candidates = rank_candidates(env, &tab, &mut meter);
+    let inv_rows = read_inverse_rows(env, &mut tab, &candidates, &dynamic_to_cut, &mut meter);
+    if meter.must_stop(env) {
+        return meter.finish(env, Vec::new());
+    }
 
     // Level-scoped Gomory cuts read the model's own column boxes; build that view once per pass
     // (one sweep over the columns) instead of once per rounding trial.
@@ -435,40 +253,200 @@ pub(crate) fn separate_session_clocked(
     } else {
         derive::level_bound_sides(env, &mut meter)
     };
-    if env.is_cancelled() {
-        return separate::SeparationResult::cancelled(Vec::new(), meter.work);
-    }
-    if meter.is_expired() {
-        return separate::SeparationResult::completed(Vec::new(), meter.work);
+    if meter.must_stop(env) {
+        return meter.finish(env, Vec::new());
     }
     let bound_sides = level_sides.as_deref().unwrap_or(env.relaxation.col_sides);
+    let ctx = gomory_tableau::GomoryContext {
+        env,
+        statuses: gomory_tableau::TableauStatuses {
+            active_cuts: &active_cuts,
+            col_statuses: &col_statuses,
+            row_statuses: &row_statuses,
+        },
+        limits: limits_of(env),
+    };
 
+    derive_cuts(&ctx, inv_rows, bound_sides, meter)
+}
+
+/// Whether an active cut of the given `validity` may take part in this pass's aggregations.
+fn admits_cut_row(env: &separate::SeparationEnv<'_>, validity: validity::Validity) -> bool {
+    env.is_active(validity)
+        && (env.control.settings.gomory.scope == settings::GomoryScope::Node
+            || validity.region() == validity::Region::Global)
+}
+
+fn limits_of(env: &separate::SeparationEnv<'_>) -> gomory_tableau::GomoryLimits {
+    let cfg = env.control.settings.gomory;
+    gomory_tableau::GomoryLimits {
+        away_rhs: crate::settings::ppm_to_f64(cfg.away_rhs),
+        min_eff: cfg.min_efficacy.approximate(),
+        max_support: support_limit(env),
+        max_range: u128::from(cfg.max_range),
+    }
+}
+
+/// Basis rows with a fractional integer basic variable, best score first, up to the pass limit.
+fn rank_candidates<'e>(
+    env: &separate::SeparationEnv<'_>,
+    tab: &session::LpTableau<'e>,
+    meter: &mut GomoryMeter<'_>,
+) -> Vec<(CandidateRow, session::LpTableauPosition<'e>)> {
+    let cfg = env.control.settings.gomory;
+    let away = crate::settings::ppm_to_f64(cfg.away);
+    let header = tab.header();
+    let budget = env.control.budget;
+    let base_budget = budget.checked_div(3).unwrap_or(budget).max(budget.min(64));
+    let header_budget = match meter.frame_remaining_ops() {
+        Some(rem) if rem < budget => base_budget.min((rem / 3).max(rem.min(8))),
+        _ => base_budget,
+    };
+    let mut candidates = Vec::new();
+    for (scan_idx, (pos, basic)) in header.into_iter().enumerate() {
+        if scan_idx % 8 == 0 {
+            meter.charge(1);
+            if meter.work >= header_budget || meter.must_stop(env) {
+                break;
+            }
+        }
+        let Some(basic) = basic else {
+            continue;
+        };
+        let (var, distance) = match basic {
+            session::LpTableauBasic::Column(col) => (
+                gomory_tableau::TableauVar::Column(col),
+                column_distance(env, col),
+            ),
+            session::LpTableauBasic::ProblemRow(cid) => {
+                let var = gomory_tableau::TableauVar::ProblemRow(cid);
+                let Some(terms) = gomory_tableau::constraint_terms(env.model.problem, cid) else {
+                    continue;
+                };
+                // Integrality sweep, gcd fold, and activity sum each touch every term.
+                meter.charge(util::sat_u64(terms.len()));
+                if meter.must_stop(env) {
+                    break;
+                }
+                (var, row_distance(env, terms))
+            }
+        };
+        let Some(frac) = distance.filter(|f| f.is_finite() && *f >= away) else {
+            continue;
+        };
+        let weight = tab.edge_weight(&pos).unwrap_or(1.0);
+        let row = CandidateRow {
+            position_slot: pos.slot(),
+            var,
+            score: frac / weight.max(1e-6).sqrt(),
+        };
+        candidates.push((row, pos));
+    }
+
+    util::sort_by_score_desc(&mut candidates, |(c, _)| c.score, |(c, _)| c.position_slot);
+    candidates.truncate(cfg.candidates.as_usize());
+
+    candidates
+}
+
+/// Distance of an integer column from its nearest integer, or `None` for a continuous column.
+fn column_distance(env: &separate::SeparationEnv<'_>, col: column::Id) -> Option<f64> {
+    let val = env.relaxation.value(col);
+
+    separate::is_integer_column(env.model.problem, col).then(|| (val - val.round()).abs())
+}
+
+/// Distance of a row's activity from the nearest value integer columns can reach, or `None` when
+/// the row is empty or has a continuous column.
+fn row_distance(
+    env: &separate::SeparationEnv<'_>,
+    terms: gomory_tableau::RowTerms<'_>,
+) -> Option<f64> {
+    if terms.is_empty() || !terms.all(|c, _| separate::is_integer_column(env.model.problem, c)) {
+        return None;
+    }
+    let gcd = terms.fold(0_u64, |acc, _, v| integer::gcd_u64(acc, v.unsigned_abs()));
+    let act = terms.fold(0.0_f64, |acc, c, v| {
+        acc + (v as f64) * env.relaxation.value(c)
+    });
+    let scaled = act / (gcd.max(1) as f64);
+
+    Some((scaled - scaled.round()).abs())
+}
+
+/// Row multipliers of one candidate's `B^{-1}` row.
+type InverseRow = Vec<(gomory_tableau::TableauRowOrigin, f64)>;
+
+/// Reads the `B^{-1}` row of each candidate until three fifths of the pass budget are spent.
+fn read_inverse_rows<'e>(
+    env: &separate::SeparationEnv<'_>,
+    tab: &mut session::LpTableau<'e>,
+    candidates: &[(CandidateRow, session::LpTableauPosition<'e>)],
+    dynamic_to_cut: &BTreeMap<basis::DynamicRowId, row_origin::RowRef>,
+    meter: &mut GomoryMeter<'_>,
+) -> Vec<(CandidateRow, InverseRow)> {
+    let budget = env.control.budget;
+    let base_budget = budget
+        .saturating_mul(3)
+        .checked_div(5)
+        .unwrap_or(budget)
+        .max(budget.min(128));
+    let inv_budget = match meter.frame_remaining_ops() {
+        Some(rem) if meter.work.saturating_add(rem) < budget => {
+            base_budget.min(meter.work.saturating_add(rem.saturating_mul(3) / 5))
+        }
+        _ => base_budget,
+    };
+    let mut rows = Vec::new();
+    for (cand, pos) in candidates {
+        if meter.must_stop(env) || meter.work >= inv_budget {
+            break;
+        }
+        let Some(raw) = tab.inverse_row(pos).filter(|raw| !raw.is_empty()) else {
+            continue;
+        };
+        meter.charge(u64::try_from(raw.len()).unwrap_or(0).saturating_mul(2));
+        if meter.must_stop(env) {
+            break;
+        }
+        let mut mapped = Vec::with_capacity(raw.len());
+        for (origin, rho) in raw {
+            match origin {
+                session::LpTableauRowOrigin::Problem(cid) => {
+                    mapped.push((gomory_tableau::TableauRowOrigin::Problem(cid), rho));
+                }
+                session::LpTableauRowOrigin::Dynamic(dyn_id) => {
+                    if let Some(&rref) = dynamic_to_cut.get(&dyn_id) {
+                        mapped.push((gomory_tableau::TableauRowOrigin::Cut(rref), rho));
+                    }
+                }
+            }
+        }
+        if !mapped.is_empty() {
+            rows.push((*cand, mapped));
+        }
+    }
+
+    rows
+}
+
+fn derive_cuts(
+    ctx: &gomory_tableau::GomoryContext<'_>,
+    inv_rows: Vec<(CandidateRow, InverseRow)>,
+    bound_sides: &[exact::BoundSides],
+    mut meter: GomoryMeter<'_>,
+) -> separate::SeparationResult {
+    let env = ctx.env;
     let mut cuts = Vec::new();
     let mut row_norms: BTreeMap<gomory_tableau::TableauRowOrigin, u64> = BTreeMap::new();
-    for (cand, raw_rho) in inv_rows {
-        if env.is_cancelled() {
-            return separate::SeparationResult::cancelled(cuts, meter.work);
+    for (cand, rho) in inv_rows {
+        if meter.must_stop(env) {
+            return meter.finish(env, cuts);
         }
-        if meter.is_expired() {
-            return separate::SeparationResult::completed(cuts, meter.work);
-        }
-        match derive::derive_gmi_cut(
-            &ctx,
-            cand,
-            &raw_rho,
-            bound_sides,
-            &mut row_norms,
-            &mut meter,
-        ) {
+        match derive::derive_gmi_cut(ctx, cand, &rho, bound_sides, &mut row_norms, &mut meter) {
             DeriveOutcome::Cut(c) => cuts.push(*c),
             DeriveOutcome::NoCut | DeriveOutcome::SkippedBudget => {}
-            DeriveOutcome::Stopped => {
-                return if env.is_cancelled() {
-                    separate::SeparationResult::cancelled(cuts, meter.work)
-                } else {
-                    separate::SeparationResult::completed(cuts, meter.work)
-                };
-            }
+            DeriveOutcome::Stopped => return meter.finish(env, cuts),
         }
         if meter.work >= env.control.budget {
             break;
@@ -489,31 +467,19 @@ pub fn separate_explicit_row(
     row_statuses: &[Option<basis::BasisStatus>],
     active_cuts: &[separate::ActiveCutSnapshot<'_>],
 ) -> Option<cut::Cut> {
-    let cfg = env.control.settings.gomory;
     let active_map: BTreeMap<row_origin::RowRef, separate::ActiveCutSnapshot<'_>> = active_cuts
         .iter()
-        .filter(|ac| {
-            structure::is_valid_at(ac.validity, env.scope.level, env.scope.lineage)
-                && (cfg.scope == settings::GomoryScope::Node
-                    || ac.validity.region() == validity::Region::Global)
-        })
+        .filter(|ac| admits_cut_row(env, ac.validity))
         .map(|ac| (ac.row_ref, ac.clone()))
         .collect();
-    let limits = gomory_tableau::GomoryLimits {
-        away_rhs: crate::settings::ppm_to_f64(cfg.away_rhs),
-        min_eff: cfg.min_efficacy.approximate(),
-        max_support: support_limit(env),
-        max_range: u128::from(cfg.max_range),
-    };
-    let statuses = gomory_tableau::TableauStatuses {
-        active_cuts: &active_map,
-        col_statuses,
-        row_statuses,
-    };
     let ctx = gomory_tableau::GomoryContext {
         env,
-        statuses,
-        limits,
+        statuses: gomory_tableau::TableauStatuses {
+            active_cuts: &active_map,
+            col_statuses,
+            row_statuses,
+        },
+        limits: limits_of(env),
     };
     let mut meter = GomoryMeter::new(env.control.budget, None);
     let level_sides = derive::level_bound_sides(env, &mut meter);

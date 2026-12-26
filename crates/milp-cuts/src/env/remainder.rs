@@ -1,187 +1,145 @@
 //! Exact variable-bound remainder substitution lookup for dynamism coarsening.
 
+use std::iter;
+
 use milp_core::domain;
 use milp_core::problem::column;
 use milp_core::space::validity;
-use milp_model::kernel::structure;
+use milp_model::kernel::{cut_proof as cp, structure};
 
 use crate::{exact, vub};
 
-fn join_local_binary_validity(
-    env: &super::SeparationEnv<'_>,
-    bin: column::Id,
-    base_val: validity::Validity,
-) -> Option<validity::Validity> {
-    if super::is_global_binary_column(env.model.problem, bin) {
-        return Some(base_val);
-    }
-    super::join_validity(base_val, env.scope.validity, env.scope.lineage)
-}
+type RowPremises = Vec<(cp::RowPremise, i128)>;
 
+/// Finds a variable bound of `col` on `side`, trying the bound tables before two-term `bases`.
 pub(crate) fn lookup_remainder_sub(
     env: &super::SeparationEnv<'_>,
     bases: super::BaseSlices<'_>,
     col: column::Id,
     side: domain::Side,
 ) -> Option<exact::RemainderSub> {
-    if side == domain::Side::Upper {
-        for &vub_entry in env.vubs().entries_of(col) {
-            if vub_entry.factor == 0
-                || !structure::is_valid_at(vub_entry.validity, env.scope.level, env.scope.lineage)
-                || !super::is_binary_column(
-                    env.model.problem,
-                    env.relaxation.col_sides,
-                    vub_entry.binary,
-                )
-            {
-                continue;
-            }
-            let Some((rows, row_val)) = vub::find_vub_row_premise(env, bases, vub_entry) else {
-                continue;
-            };
-            let Some(raw_val) =
-                super::join_validity(vub_entry.validity, row_val, env.scope.lineage)
-            else {
-                continue;
-            };
-            let Some(val) = join_local_binary_validity(env, vub_entry.binary, raw_val) else {
-                continue;
-            };
-            let Some(vub_mag) = vub_entry.factor.checked_abs() else {
-                continue;
-            };
-            let mut col_premises = Vec::new();
-            super::push_local_binary_premises(
-                env.model.problem,
-                vub_entry.binary,
-                vub_entry.factor < 0,
-                vub_mag,
-                &mut col_premises,
-            );
-            return Some(exact::RemainderSub {
-                side: domain::Side::Upper,
-                binary: vub_entry.binary,
-                factor: vub_entry.factor,
-                offset: vub_entry.offset,
-                row_premises: rows,
-                col_premises,
-                validity: val,
-            });
-        }
-    } else if let Some(vlbs) = env.vlbs() {
-        for &vlb_entry in vlbs.entries_of(col) {
-            if vlb_entry.factor == 0
-                || !structure::is_valid_at(vlb_entry.validity, env.scope.level, env.scope.lineage)
-                || !super::is_binary_column(
-                    env.model.problem,
-                    env.relaxation.col_sides,
-                    vlb_entry.binary,
-                )
-            {
-                continue;
-            }
-            let Some((rows, row_val)) = env.derived_vlb_premise(vlb_entry) else {
-                continue;
-            };
-            let Some(raw_val) =
-                super::join_validity(vlb_entry.validity, row_val, env.scope.lineage)
-            else {
-                continue;
-            };
-            let Some(val) = join_local_binary_validity(env, vlb_entry.binary, raw_val) else {
-                continue;
-            };
-            let Some(vlb_mag) = vlb_entry.factor.checked_abs() else {
-                continue;
-            };
-            let mut col_premises = Vec::new();
-            super::push_local_binary_premises(
-                env.model.problem,
-                vlb_entry.binary,
-                vlb_entry.factor < 0,
-                vlb_mag,
-                &mut col_premises,
-            );
-            return Some(exact::RemainderSub {
-                side: domain::Side::Lower,
-                binary: vlb_entry.binary,
-                factor: vlb_entry.factor,
-                offset: vlb_entry.offset,
-                row_premises: rows,
-                col_premises,
-                validity: val,
-            });
-        }
-    }
+    let table = match side {
+        domain::Side::Upper => Some(env.vubs()),
+        domain::Side::Lower => env.vlbs(),
+    };
+    table
+        .into_iter()
+        .flat_map(|table| table.entries_of(col))
+        .find_map(|entry| table_sub(env, bases, *entry, side))
+        .or_else(|| {
+            let (link, rows) = bases
+                .iter()
+                .find_map(|base| BaseLink::read(env, base, col, side))?;
+            link.into_sub(env, rows)
+        })
+}
 
-    for base in bases {
-        if !structure::is_valid_at(base.validity, env.scope.level, env.scope.lineage) {
-            continue;
+fn table_sub(
+    env: &super::SeparationEnv<'_>,
+    bases: super::BaseSlices<'_>,
+    entry: structure::VubEntry,
+    side: domain::Side,
+) -> Option<exact::RemainderSub> {
+    if entry.factor == 0 || !env.is_active(entry.validity) || !env.is_binary(entry.binary) {
+        return None;
+    }
+    let (rows, row_val) = match side {
+        domain::Side::Upper => vub::find_vub_row_premise(env, bases, entry),
+        domain::Side::Lower => env.derived_vlb_premise(entry),
+    }?;
+    let joined = super::join_validity(entry.validity, row_val, env.scope.lineage)?;
+    let validity = env.join_scope_unless_binary(joined, iter::once(entry.binary))?;
+
+    remainder_sub(env, side, structure::VubEntry { validity, ..entry }, rows)
+}
+
+/// Two-term base `±col + coeff * binary <= upper` read as a variable bound of `col`.
+struct BaseLink {
+    side: domain::Side,
+    col: column::Id,
+    binary: column::Id,
+    coeff: i128,
+    upper: i128,
+    validity: validity::Validity,
+}
+
+impl BaseLink {
+    fn read<'a>(
+        env: &super::SeparationEnv<'_>,
+        base: &'a super::BaseInequality,
+        col: column::Id,
+        side: domain::Side,
+    ) -> Option<(Self, &'a RowPremises)> {
+        if !env.is_active(base.validity) {
+            return None;
         }
-        let mut iter = base.derivation.terms();
-        let (Some((c0, a0)), Some((c1, a1)), None) = (iter.next(), iter.next(), iter.next()) else {
-            continue;
-        };
-        let (a_var, bin, a_bin) = if c0 == col {
+        let [(c0, a0), (c1, a1)] = base.two_terms()?;
+        let (col_coeff, binary, coeff) = if c0 == col {
             (a0, c1, a1)
         } else if c1 == col {
             (a1, c0, a0)
         } else {
-            continue;
+            return None;
         };
-        if !super::is_binary_column(env.model.problem, env.relaxation.col_sides, bin) {
-            continue;
+        let is_bound = matches!(
+            (side, col_coeff),
+            (domain::Side::Upper, 1) | (domain::Side::Lower, -1)
+        );
+        if !is_bound || !env.is_binary(binary) {
+            return None;
         }
-        let Some(val) = join_local_binary_validity(env, bin, base.validity) else {
-            continue;
+        let validity = env.join_scope_unless_binary(base.validity, iter::once(binary))?;
+        let link = Self {
+            side,
+            col,
+            binary,
+            coeff,
+            upper: base.derivation.upper(),
+            validity,
         };
-        let mut col_premises = Vec::new();
-        match (side, a_var) {
-            (domain::Side::Upper, 1) => {
-                // `col + a_bin * bin <= upper` => `col <= (-a_bin) * bin + upper`.
-                let factor = a_bin.checked_neg()?;
-                let mag = factor.checked_abs()?;
-                super::push_local_binary_premises(
-                    env.model.problem,
-                    bin,
-                    factor < 0,
-                    mag,
-                    &mut col_premises,
-                );
-                return Some(exact::RemainderSub {
-                    side: domain::Side::Upper,
-                    binary: bin,
-                    factor,
-                    offset: base.derivation.upper(),
-                    row_premises: base.rows.clone(),
-                    col_premises,
-                    validity: val,
-                });
-            }
-            (domain::Side::Lower, -1) => {
-                // `-col + a_bin * bin <= upper` => `col >= a_bin * bin - upper`.
-                let offset = base.derivation.upper().checked_neg()?;
-                let mag = a_bin.checked_abs()?;
-                super::push_local_binary_premises(
-                    env.model.problem,
-                    bin,
-                    a_bin < 0,
-                    mag,
-                    &mut col_premises,
-                );
-                return Some(exact::RemainderSub {
-                    side: domain::Side::Lower,
-                    binary: bin,
-                    factor: a_bin,
-                    offset,
-                    row_premises: base.rows.clone(),
-                    col_premises,
-                    validity: val,
-                });
-            }
-            _ => {}
-        }
+
+        Some((link, &base.rows))
     }
 
-    None
+    fn into_sub(
+        self,
+        env: &super::SeparationEnv<'_>,
+        rows: &RowPremises,
+    ) -> Option<exact::RemainderSub> {
+        let (factor, offset) = match self.side {
+            // `col + coeff * binary <= upper` => `col <= (-coeff) * binary + upper`.
+            domain::Side::Upper => (self.coeff.checked_neg()?, self.upper),
+            // `-col + coeff * binary <= upper` => `col >= coeff * binary - upper`.
+            domain::Side::Lower => (self.coeff, self.upper.checked_neg()?),
+        };
+        let entry = structure::VubEntry::new(self.col, self.binary, factor, offset, self.validity);
+
+        remainder_sub(env, self.side, entry, rows.clone())
+    }
+}
+
+fn remainder_sub(
+    env: &super::SeparationEnv<'_>,
+    side: domain::Side,
+    entry: structure::VubEntry,
+    row_premises: RowPremises,
+) -> Option<exact::RemainderSub> {
+    let mut col_premises = Vec::new();
+    super::push_local_binary_premises(
+        env.model.problem,
+        entry.binary,
+        entry.factor < 0,
+        entry.factor.checked_abs()?,
+        &mut col_premises,
+    );
+
+    Some(exact::RemainderSub {
+        side,
+        binary: entry.binary,
+        factor: entry.factor,
+        offset: entry.offset,
+        row_premises,
+        col_premises,
+        validity: entry.validity,
+    })
 }

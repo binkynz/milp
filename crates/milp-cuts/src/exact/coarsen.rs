@@ -29,6 +29,25 @@ pub(super) struct CoarsenSpec {
     pub(super) target: TargetIntegrality,
 }
 
+impl CoarsenSpec {
+    /// Describes a step that rounds the right-hand side down when `rounded`, over columns that are
+    /// all integer when `all_integer`.
+    pub(super) const fn new(rounded: bool, all_integer: bool) -> Self {
+        Self {
+            step: if rounded {
+                CoarsenStep::Rounded
+            } else {
+                CoarsenStep::Exact
+            },
+            target: if all_integer {
+                TargetIntegrality::AllInteger
+            } else {
+                TargetIntegrality::Mixed
+            },
+        }
+    }
+}
+
 pub(super) fn update_proof_for_coarsening(
     proof: &pf::CutProof,
     div: i128,
@@ -145,175 +164,127 @@ fn rational_verdict(
     upper: i128,
     comb: &pf::CombinedProof,
 ) -> bool {
-    let unit_row::BoundScope {
-        problem,
-        bound_sides,
-        is_global,
-    } = scope;
-    let Ok(div_rat) = number::Rational::new(comb.divisor, 1) else {
-        return false;
-    };
-
-    let mut base_terms: BTreeMap<usize, number::Rational> = BTreeMap::new();
-    let mut base_rhs = number::Rational::zero();
-
-    for &(rp, weight) in &comb.rows {
-        if weight == 0 {
-            continue;
-        }
-        if weight < 0 {
-            return false;
-        }
-        let (cid, side, row_div) = match rp {
-            pf::RowPremise::Problem {
-                constraint,
-                side,
-                divisor,
-                ..
-            } => (constraint, side, divisor),
-            pf::RowPremise::Cut { .. } => return false,
-        };
-        if row_div <= 0 {
-            return false;
-        }
-        let Some(con) = problem.constraints().get(cid) else {
-            return false;
-        };
-        let (lo, hi, lin_terms, card_cols) = match con.kind() {
-            constraint::ConstraintKind::Linear(lin) => {
-                let (lo, hi) = lin.range().bounds();
-                (lo, hi, Some(lin.terms()), None)
-            }
-            constraint::ConstraintKind::Cardinality(card) => {
-                let (lo, hi) = card.range().bounds();
-                (lo, hi, None, Some(card.columns()))
-            }
-            constraint::ConstraintKind::Indicator(_) | _ => return false,
-        };
-        let Some(axiom_rhs_i64) = (match side {
-            domain::Side::Upper => hi,
-            domain::Side::Lower => lo,
-        }) else {
-            return false;
-        };
-        let Ok(raw_mult) = number::Rational::new(weight, i128::from(row_div)) else {
-            return false;
-        };
-        let signed = match side {
-            domain::Side::Upper => raw_mult,
-            domain::Side::Lower => raw_mult.negated(),
-        };
-        let Ok(axiom_rhs) = number::Rational::new(i128::from(axiom_rhs_i64), 1) else {
-            return false;
-        };
-        base_rhs = &base_rhs + &(&signed * &axiom_rhs);
-        if let Some(lterms) = lin_terms {
-            for &(col, coeff) in lterms {
-                if coeff == 0 {
-                    continue;
-                }
-                let Ok(c_rat) = number::Rational::new(i128::from(coeff), 1) else {
-                    return false;
-                };
-                let prod = &signed * &c_rat;
-                let entry = base_terms
-                    .entry(col.slot())
-                    .or_insert_with(number::Rational::zero);
-                *entry = &*entry + &prod;
-            }
-        } else if let Some(cols) = card_cols {
-            for &col in cols {
-                let entry = base_terms
-                    .entry(col.slot())
-                    .or_insert_with(number::Rational::zero);
-                *entry = &*entry + &signed;
-            }
-        }
-    }
-
-    let mut target_by_col: BTreeMap<usize, number::Rational> = BTreeMap::new();
+    let columns = scope.problem.columns();
+    let mut target: BTreeMap<column::Id, number::Rational> = BTreeMap::new();
     for &(col, coeff) in terms {
-        if coeff == 0 {
-            continue;
-        }
-        let Ok(c_rat) = number::Rational::new(coeff, 1) else {
-            return false;
-        };
-        let entry = target_by_col
-            .entry(col.slot())
-            .or_insert_with(number::Rational::zero);
-        *entry = &*entry + &c_rat;
+        add_term(&mut target, col, &number::Rational::from(coeff));
     }
-    target_by_col.retain(|_, v| !v.is_zero());
-    if target_by_col.is_empty() {
+    target.retain(|_, coeff| !coeff.is_zero());
+    if target.is_empty() || target.keys().any(|&col| columns.get(col).is_none()) {
         return false;
     }
-    let mut all_int = true;
-    for &col_slot in target_by_col.keys() {
-        let Ok(slot_u32) = u32::try_from(col_slot) else {
-            return false;
-        };
-        let Some(col_info) = problem.columns().get(column::Id::new(slot_u32)) else {
-            return false;
-        };
-        if col_info.integrality() != column::Integrality::Integer {
-            all_int = false;
-        }
-    }
-
-    let Some(mut rhs_acc) = base_rhs.checked_div(&div_rat) else {
+    let Some(rhs) = implied_rhs(scope, &target, comb) else {
         return false;
     };
-    // `comb.columns` is intentionally ignored because missing column deltas are derived from active bounds.
-    for (col_slot, scaled_delta) in util::merge_scaled_deltas(&base_terms, &target_by_col, &div_rat)
-    {
+    if comb.round != pf::RoundMode::IntegerRounded && comb.divisor <= 1 {
+        return rhs <= number::Rational::from(upper);
+    }
+    let is_integral = target.keys().all(|&col| {
+        columns
+            .get(col)
+            .is_some_and(|info| info.integrality() == column::Integrality::Integer)
+    });
+
+    // For integer `upper`, `floor(rhs) <= upper` iff `rhs < upper + 1`.
+    is_integral
+        && upper
+            .checked_add(1)
+            .is_some_and(|next| rhs < number::Rational::from(next))
+}
+
+fn add_term(
+    terms: &mut BTreeMap<column::Id, number::Rational>,
+    col: column::Id,
+    coeff: &number::Rational,
+) {
+    *terms.entry(col).or_insert_with(number::Rational::zero) += coeff;
+}
+
+/// Unrounded right-hand side that the rows of `comb` and the active bounds prove for `target`.
+///
+/// `comb.columns` is intentionally ignored because missing column deltas are derived from active
+/// bounds.
+fn implied_rhs(
+    scope: unit_row::BoundScope<'_>,
+    target: &BTreeMap<column::Id, number::Rational>,
+    comb: &pf::CombinedProof,
+) -> Option<number::Rational> {
+    let divisor = number::Rational::from(comb.divisor);
+    let (row_terms, row_rhs) = weighted_row_sum(scope.problem, &comb.rows)?;
+    let mut rhs = row_rhs.checked_div(&divisor)?;
+    for (col, scaled_delta) in util::merge_scaled_deltas(&row_terms, target, &divisor) {
         if scaled_delta.is_zero() {
             continue;
         }
-        let Some(mult) = scaled_delta.checked_div(&div_rat) else {
-            return false;
-        };
-        let Ok(slot_u32) = u32::try_from(col_slot) else {
-            return false;
-        };
-        let col_id = column::Id::new(slot_u32);
-        let Some(col_info) = problem.columns().get(col_id) else {
-            return false;
-        };
+        let mult = scaled_delta.checked_div(&divisor)?;
         let side = if mult.is_positive() {
             domain::Side::Upper
         } else {
             domain::Side::Lower
         };
-        let Some(b_val_i64) =
-            col_bound_for_scope(col_info, bound_sides.get(col_slot), is_global, side)
-        else {
-            return false;
-        };
-        let Ok(b_val) = number::Rational::new(i128::from(b_val_i64), 1) else {
-            return false;
-        };
-        rhs_acc = &rhs_acc + &(&mult * &b_val);
+        let bound = col_bound_for_scope(
+            scope.problem.columns().get(col)?,
+            scope.bound_sides.get(col.slot()),
+            scope.is_global,
+            side,
+        )?;
+        rhs += &mult * &number::Rational::from(bound);
     }
 
-    let Ok(upper_rat) = number::Rational::new(upper, 1) else {
-        return false;
-    };
-    if comb.round == pf::RoundMode::IntegerRounded || comb.divisor > 1 {
-        if !all_int {
-            return false;
+    Some(rhs)
+}
+
+/// Sums the problem rows behind `premises`, each oriented as an upper bound.
+fn weighted_row_sum(
+    problem: &problem::Problem,
+    premises: &[(pf::RowPremise, i128)],
+) -> Option<(BTreeMap<column::Id, number::Rational>, number::Rational)> {
+    let mut terms = BTreeMap::new();
+    let mut rhs = number::Rational::zero();
+    for &(premise, weight) in premises {
+        if weight == 0 {
+            continue;
         }
-        // For integer `upper`, `floor(rhs_acc) <= upper` iff `rhs_acc < upper + 1`.
-        let Some(next_upper) = upper.checked_add(1) else {
-            return false;
+        let pf::RowPremise::Problem {
+            constraint: row,
+            side,
+            divisor,
+            ..
+        } = premise
+        else {
+            return None;
         };
-        let Ok(next_rat) = number::Rational::new(next_upper, 1) else {
-            return false;
+        if weight < 0 || divisor <= 0 {
+            return None;
+        }
+        let mult = number::Rational::new(weight, i128::from(divisor)).ok()?;
+        let signed = match side {
+            domain::Side::Upper => mult,
+            domain::Side::Lower => mult.negated(),
         };
-        rhs_acc < next_rat
-    } else {
-        rhs_acc <= upper_rat
+        let (lower, upper) = match problem.constraints().get(row)?.kind() {
+            constraint::ConstraintKind::Linear(lin) => {
+                for &(col, coeff) in lin.terms().iter().filter(|(_, coeff)| *coeff != 0) {
+                    add_term(&mut terms, col, &(&signed * &number::Rational::from(coeff)));
+                }
+                lin.range().bounds()
+            }
+            constraint::ConstraintKind::Cardinality(card) => {
+                for &col in card.columns() {
+                    add_term(&mut terms, col, &signed);
+                }
+                card.range().bounds()
+            }
+            constraint::ConstraintKind::Indicator(_) | _ => return None,
+        };
+        let axiom = match side {
+            domain::Side::Upper => upper,
+            domain::Side::Lower => lower,
+        }?;
+        rhs += &signed * &number::Rational::from(axiom);
     }
+
+    Some((terms, rhs))
 }
 
 /// Checks `comb` as given, and when all cut variables are integer also searches a bounded set of

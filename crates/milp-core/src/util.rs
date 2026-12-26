@@ -8,9 +8,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::{io, iter};
 
+use crate::clock;
+#[cfg(feature = "bigint")]
+use crate::domain;
 #[cfg(feature = "bigint")]
 use crate::problem::column;
-use crate::{clock, domain};
 
 #[cfg(test)]
 mod tests;

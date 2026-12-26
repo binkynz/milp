@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 use milp_core::problem::{self, column, objective};
 
+use crate::exact;
+
 pub(super) enum ObjectiveProjection {
     Dense {
         coeffs: Vec<f64>,
@@ -38,8 +40,7 @@ pub(super) fn objective_vector(
     }
     let col_count = problem.columns().len();
     if obj.terms().len().saturating_mul(16) < col_count {
-        *work_ops = work_ops
-            .saturating_add(u64::try_from(obj.terms().len().div_ceil(4).max(1)).unwrap_or(1));
+        *work_ops = work_ops.saturating_add(exact::sweep_ops(obj.terms().len()));
         let mut by_col: BTreeMap<column::Id, f64> = BTreeMap::new();
         for &(col, coeff) in obj.terms() {
             let val = coeff as f64;
@@ -140,8 +141,7 @@ pub(super) fn objective_parallelism(
                     }
                 }
             } else {
-                *work_ops = work_ops
-                    .saturating_add(u64::try_from(cut_terms.len().div_ceil(4).max(1)).unwrap_or(1));
+                *work_ops = work_ops.saturating_add(exact::sweep_ops(cut_terms.len()));
                 for &(c_cut, a_cut) in cut_terms {
                     if let Ok(pos) = terms.binary_search_by_key(&c_cut, |&(c, _)| c)
                         && let Some(&(_, a_obj)) = terms.get(pos)

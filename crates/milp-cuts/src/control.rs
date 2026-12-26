@@ -93,6 +93,18 @@ pub(crate) struct RoundStaticCache {
     pub(crate) cons_presence: Option<ConservationPresence>,
 }
 
+impl RoundStaticCache {
+    /// Installs the outcome of a facility projection, `None` when it has yet to run, and drops
+    /// everything built from the previous one.
+    fn set_projection(&mut self, projected: Option<Vec<env::BaseInequality>>) {
+        self.proj_ran = projected.is_some();
+        self.projected_bases = projected.unwrap_or_default();
+        self.combined_bases.clear();
+        self.combined_sig = (0, 0);
+        self.derived_vubs = None;
+    }
+}
+
 /// Per-family adaptive tracking metrics stored inside [`CutSchedulerState`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FamilyTrack {

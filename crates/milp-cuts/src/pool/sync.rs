@@ -10,6 +10,91 @@ use milp_model::kernel::structure;
 
 use crate::exact;
 
+/// Matches worker records against the desired cuts. Cuts in `delta.added` are not yet in `kept`.
+struct DeltaSync<'a> {
+    desired: &'a [row_origin::StampedPoolRef],
+    delta: super::WorkerSyncDelta,
+    kept: Vec<super::WorkerCutRecord>,
+}
+
+impl DeltaSync<'_> {
+    /// Keeps `rec` when `target` is the desired stamp of its row and has the same generation.
+    fn settle(
+        &mut self,
+        rec: super::WorkerCutRecord,
+        target: Option<row_origin::StampedPoolRef>,
+    ) -> bool {
+        let is_current = target.is_some_and(|target| target.generation == rec.stamped.generation);
+        if is_current {
+            self.kept.push(rec);
+        } else {
+            self.delta.generation_mismatch_detected |= target.is_some();
+            self.delta.forgotten.push(rec.stamped);
+        }
+
+        is_current
+    }
+
+    /// Merges two lists sorted by row.
+    fn by_merge(&mut self, records: Vec<super::WorkerCutRecord>) {
+        let mut rest = self.desired;
+        for rec in records {
+            let row_ref = rec.stamped.row_ref;
+            while let Some((&target, tail)) = rest.split_first()
+                && target.row_ref < row_ref
+            {
+                self.delta.added.push(target);
+                rest = tail;
+            }
+            let target = rest.first().copied().filter(|t| t.row_ref == row_ref);
+            let is_current = self.settle(rec, target);
+            if let Some(target) = target {
+                rest = rest.get(1..).unwrap_or(&[]);
+                if !is_current {
+                    self.delta.added.push(target);
+                }
+            }
+        }
+        self.delta.added.extend_from_slice(rest);
+    }
+
+    /// Looks every record up in the sorted desired list.
+    fn by_search(&mut self, records: Vec<super::WorkerCutRecord>) {
+        let desired = self.desired;
+        let mut matched = vec![false; desired.len()];
+        for rec in records {
+            let found = desired.binary_search_by_key(&rec.stamped.row_ref, |s| s.row_ref);
+            let target = found.ok().and_then(|idx| desired.get(idx).copied());
+            if self.settle(rec, target)
+                && let Ok(idx) = found
+                && let Some(flag) = matched.get_mut(idx)
+            {
+                *flag = true;
+            }
+        }
+        let missing = matched.into_iter().zip(desired).filter(|(flag, _)| !flag);
+        self.delta.added.extend(missing.map(|(_, &target)| target));
+    }
+
+    /// Looks every record up in a map of the unsorted desired list.
+    fn by_map(&mut self, records: Vec<super::WorkerCutRecord>) {
+        let desired = self.desired;
+        let by_row: BTreeMap<row_origin::RowRef, row_origin::StampedPoolRef> = desired
+            .iter()
+            .map(|&stamped| (stamped.row_ref, stamped))
+            .collect();
+        let mut present: BTreeSet<row_origin::StampedPoolRef> = BTreeSet::new();
+        for rec in records {
+            let stamped = rec.stamped;
+            if self.settle(rec, by_row.get(&stamped.row_ref).copied()) {
+                present.insert(stamped);
+            }
+        }
+        let missing = desired.iter().filter(|target| !present.contains(target));
+        self.delta.added.extend(missing);
+    }
+}
+
 impl super::CutPool {
     /// Marks `row_ref` as freshly active inside a relaxation solve (`age = 0`, state `ActiveInLp`).
     pub fn mark_active(&mut self, row_ref: row_origin::RowRef) {
@@ -63,107 +148,29 @@ impl super::CutPool {
         worker_cuts: &mut Vec<super::WorkerCutRecord>,
         desired_shared: &[row_origin::StampedPoolRef],
     ) -> super::WorkerSyncDelta {
-        let desired_sorted = desired_shared
-            .windows(2)
-            .all(|w| match (w.first(), w.get(1)) {
-                (Some(a), Some(b)) => a.row_ref < b.row_ref,
-                _ => true,
-            });
-        let mut delta = super::WorkerSyncDelta::default();
-        let mut kept = Vec::with_capacity(worker_cuts.len().max(desired_shared.len()));
-        if desired_sorted {
-            let worker_sorted = worker_cuts.windows(2).all(|w| match (w.first(), w.get(1)) {
-                (Some(a), Some(b)) => a.stamped.row_ref < b.stamped.row_ref,
-                _ => true,
-            });
-            if worker_sorted {
-                let mut di = 0_usize;
-                for rec in worker_cuts.drain(..) {
-                    while let Some(&target) = desired_shared.get(di) {
-                        if target.row_ref < rec.stamped.row_ref {
-                            delta.added.push(target);
-                            di = di.saturating_add(1);
-                        } else {
-                            break;
-                        }
-                    }
-                    match desired_shared.get(di) {
-                        Some(&target) if target.row_ref == rec.stamped.row_ref => {
-                            di = di.saturating_add(1);
-                            if target.generation == rec.stamped.generation {
-                                kept.push(rec);
-                            } else {
-                                delta.generation_mismatch_detected = true;
-                                delta.forgotten.push(rec.stamped);
-                                delta.added.push(target);
-                            }
-                        }
-                        _ => delta.forgotten.push(rec.stamped),
-                    }
-                }
-                if let Some(tail) = desired_shared.get(di..) {
-                    delta.added.extend_from_slice(tail);
-                }
-            } else {
-                let mut matched = vec![false; desired_shared.len()];
-                for rec in worker_cuts.drain(..) {
-                    match desired_shared.binary_search_by_key(&rec.stamped.row_ref, |s| s.row_ref) {
-                        Ok(idx) => match desired_shared.get(idx) {
-                            Some(&target) if target.generation == rec.stamped.generation => {
-                                if let Some(flag) = matched.get_mut(idx) {
-                                    *flag = true;
-                                }
-                                kept.push(rec);
-                            }
-                            _ => {
-                                delta.generation_mismatch_detected = true;
-                                delta.forgotten.push(rec.stamped);
-                            }
-                        },
-                        Err(_) => delta.forgotten.push(rec.stamped),
-                    }
-                }
-                for (flag, &target) in matched.into_iter().zip(desired_shared.iter()) {
-                    if !flag {
-                        delta.added.push(target);
-                    }
-                }
-            }
-            kept.extend(
-                delta
-                    .added
-                    .iter()
-                    .copied()
-                    .map(super::WorkerCutRecord::active),
-            );
-            *worker_cuts = kept;
-            return delta;
+        let mut sync = DeltaSync {
+            desired: desired_shared,
+            delta: super::WorkerSyncDelta::default(),
+            kept: Vec::with_capacity(worker_cuts.len().max(desired_shared.len())),
+        };
+        let records = std::mem::take(worker_cuts);
+        if !desired_shared.is_sorted_by(|a, b| a.row_ref < b.row_ref) {
+            sync.by_map(records);
+        } else if records.is_sorted_by(|a, b| a.stamped.row_ref < b.stamped.row_ref) {
+            sync.by_merge(records);
+        } else {
+            sync.by_search(records);
         }
-
-        let desired_map: BTreeMap<row_origin::RowRef, u64> = desired_shared
-            .iter()
-            .map(|s| (s.row_ref, s.generation))
-            .collect();
-        let mut present_matching: BTreeSet<row_origin::StampedPoolRef> = BTreeSet::new();
-        for rec in worker_cuts.drain(..) {
-            match desired_map.get(&rec.stamped.row_ref) {
-                Some(&expected_gen) if expected_gen == rec.stamped.generation => {
-                    present_matching.insert(rec.stamped);
-                    kept.push(rec);
-                }
-                Some(_) => {
-                    delta.generation_mismatch_detected = true;
-                    delta.forgotten.push(rec.stamped);
-                }
-                None => delta.forgotten.push(rec.stamped),
-            }
-        }
-        for &target in desired_shared {
-            if !present_matching.contains(&target) {
-                delta.added.push(target);
-                kept.push(super::WorkerCutRecord::active(target));
-            }
-        }
+        let DeltaSync {
+            delta, mut kept, ..
+        } = sync;
+        kept.extend(
+            delta
+                .added
+                .iter()
+                .copied()
+                .map(super::WorkerCutRecord::active),
+        );
         *worker_cuts = kept;
 
         delta

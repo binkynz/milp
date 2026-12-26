@@ -47,6 +47,25 @@ pub(super) struct FlowGroup<'a> {
     links: Vec<LinkUse<'a>>,
 }
 
+impl FlowGroup<'_> {
+    const fn empty(literal: structure::BinaryLiteral, y_star: f64) -> Self {
+        Self {
+            literal,
+            terms: Vec::new(),
+            capacity: 0,
+            offset_gap: 0,
+            vlb_jump: 0,
+            u0_shift: 0,
+            l0_shift: Some(0),
+            y_star,
+            from_u0_star: 0.0,
+            from_l0_star: Some(0.0),
+            lower_premises: Vec::new(),
+            links: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum SlackKind {
     LowerBound {
@@ -106,6 +125,16 @@ pub(super) enum TermSign {
     Positive,
 }
 
+impl TermSign {
+    const fn of(coeff: i128) -> Self {
+        if coeff > 0 {
+            Self::Positive
+        } else {
+            Self::Negative
+        }
+    }
+}
+
 pub(super) fn extract_flow_row<'a>(
     env: &separate::SeparationEnv<'_>,
     base: &separate::BaseInequality,
@@ -113,256 +142,304 @@ pub(super) fn extract_flow_row<'a>(
     shared: &mut SharedLiterals,
 ) -> Option<RelaxedFlowRow<'a>> {
     shared.collect(env, base, bounds_index);
-    let certified = env.is_certified_vipr();
-    let mut inflow_floors: Vec<LinkUse<'a>> = Vec::new();
-    let mut outflow_floors: Vec<LinkUse<'a>> = Vec::new();
-    let mut inflow_arcs: Vec<PendingArc<'a>> = Vec::new();
-    let mut outflow_arcs: Vec<PendingArc<'a>> = Vec::new();
-    let mut direct_in: BTreeMap<structure::BinaryLiteral, i128> = BTreeMap::new();
-    let mut direct_out: BTreeMap<structure::BinaryLiteral, i128> = BTreeMap::new();
-    let mut slacks: Vec<SlackKind> = Vec::new();
-    let mut row_premises: Vec<(cut_proof::RowPremise, i128)> = base.rows.clone();
-    let mut col_premises: Vec<(cut_proof::ColumnPremise, i128)> = Vec::new();
-    let mut rhs = base.derivation.upper();
-    let mut validity =
-        separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)?;
+    let mut builder = RowBuilder {
+        env,
+        certified: env.is_certified_vipr(),
+        inflow_arcs: Vec::new(),
+        outflow_arcs: Vec::new(),
+        direct_in: BTreeMap::new(),
+        direct_out: BTreeMap::new(),
+        row: RelaxedFlowRow {
+            inflows: Vec::new(),
+            outflows: Vec::new(),
+            slacks: Vec::new(),
+            rhs: base.derivation.upper(),
+            row_premises: base.rows.clone(),
+            col_premises: Vec::new(),
+            validity: env.join_scope(base.validity)?,
+            inflow_floors: Vec::new(),
+            outflow_floors: Vec::new(),
+        },
+    };
 
     for (col, coeff) in base.derivation.terms() {
-        let sides = env.relaxation.col_sides.get(col.slot())?;
-        if let (Some(lo), Some(hi)) = (sides.exact_lower(), sides.exact_upper())
-            && lo == hi
-        {
-            rhs = rhs.checked_sub(coeff.checked_mul(i128::from(lo))?)?;
-            let side = if coeff > 0 {
-                domain::Side::Lower
-            } else {
-                domain::Side::Upper
-            };
-            col_premises.push((cut_proof::ColumnPremise::new(col, side, lo), coeff.abs()));
+        let sides = *env.relaxation.col_sides.get(col.slot())?;
+        if let Some(value) = env.fixed_value(col) {
+            builder.fix(col, coeff, value)?;
             continue;
         }
-
-        let sign = if coeff > 0 {
-            TermSign::Positive
-        } else {
-            TermSign::Negative
+        let sign = TermSign::of(coeff);
+        let is_bin = env.is_binary(col);
+        let term = FlowTerm {
+            col,
+            mag: coeff.checked_abs()?,
+            sign,
+            sides,
         };
-        let is_bin = separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col);
-
-        if let Some(selected) =
-            select_bound_link(env, col, *sides, sign, is_bin, bounds_index, shared)
-            && let Some(joined) =
-                separate::join_validity(validity, selected.validity, env.scope.lineage)
+        if let Some(link) = select_bound_link(env, col, sides, sign, is_bin, bounds_index, shared)
+            && builder.relax_by_link(term, link)?
         {
-            if coeff > 0 {
-                let mag = coeff;
-                if let Some((u0, u1)) = selected.vub
-                    && let Some((l0, l1)) = clamped_lower(sides, selected.vlb, certified)
-                    && u0 >= l0
-                    && u1 >= l1
-                    && u1 > u0
-                {
-                    validity = joined;
-                    push_scaled_rows(&mut row_premises, &selected.vub_rows, mag)?;
-                    push_scaled_cols(&mut col_premises, &selected.vub_cols, mag)?;
-                    if selected.vlb.is_some() {
-                        push_scaled_rows(&mut row_premises, &selected.vlb_rows, mag)?;
-                        push_scaled_cols(&mut col_premises, &selected.vlb_cols, mag)?;
-                    }
-                    let l0_w = mag.checked_mul(l0)?;
-                    let l1_w = mag.checked_mul(l1)?;
-                    let u0_w = mag.checked_mul(u0)?;
-                    let u1_w = mag.checked_mul(u1)?;
-                    rhs = rhs.checked_sub(l0_w)?;
-                    if let Some(lo_i64) = sides.exact_lower()
-                        && i128::from(lo_i64) == l0
-                    {
-                        col_premises.push((
-                            cut_proof::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
-                            mag,
-                        ));
-                    }
-                    inflow_arcs.push(PendingArc {
-                        col,
-                        mag,
-                        literal: selected.literal,
-                        capacity: u1_w.checked_sub(u0_w)?,
-                        offset_gap: u0_w.checked_sub(l0_w)?,
-                        vlb_jump: l1_w.checked_sub(l0_w)?.max(0),
-                        u0_shift: u0_w,
-                        l0_shift: Some(l0_w),
-                        lower_premise: None,
-                        link: certified.then_some(LinkUse {
-                            link: selected,
-                            weight: mag,
-                            has_floor: selected.vlb.is_some_and(|(at_zero, _)| at_zero == l0),
-                        }),
-                    });
-                    continue;
-                }
-                if let Some((l0, l1)) = selected.vlb {
-                    let (eff_l0, eff_l1) = clamp_vlb(sides, l0, l1, certified);
-                    if eff_l1 > eff_l0 {
-                        validity = joined;
-                        push_scaled_rows(&mut row_premises, &selected.vlb_rows, mag)?;
-                        push_scaled_cols(&mut col_premises, &selected.vlb_cols, mag)?;
-                        if let Some(lo_i64) = sides.exact_lower()
-                            && i128::from(lo_i64) == eff_l0
-                            && eff_l0 > l0
-                        {
-                            col_premises.push((
-                                cut_proof::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
-                                mag,
-                            ));
-                        }
-                        let l0_w = mag.checked_mul(eff_l0)?;
-                        let jump = mag.checked_mul(eff_l1.checked_sub(eff_l0)?)?;
-                        rhs = rhs.checked_sub(l0_w)?;
-                        inflow_floors.extend(certified.then_some(LinkUse {
-                            link: selected,
-                            weight: mag,
-                            has_floor: true,
-                        }));
-                        let entry = direct_in.entry(selected.literal).or_insert(0);
-                        *entry = entry.checked_add(jump)?;
-                        continue;
-                    }
-                }
-            } else {
-                let mag = coeff.checked_neg()?;
-                if let Some((u0, u1)) = selected.vub {
-                    let (eff_u0, eff_u1) = clamp_vub(sides, u0, u1, certified);
-                    if eff_u1 > eff_u0 {
-                        validity = joined;
-                        push_scaled_rows(&mut row_premises, &selected.vub_rows, mag)?;
-                        push_scaled_cols(&mut col_premises, &selected.vub_cols, mag)?;
-                        if let Some(hi_i64) = sides.exact_upper()
-                            && i128::from(hi_i64) < u1
-                        {
-                            col_premises.push((
-                                cut_proof::ColumnPremise::new(col, domain::Side::Upper, hi_i64),
-                                mag,
-                            ));
-                        }
-                        let u0_w = mag.checked_mul(eff_u0)?;
-                        let u1_w = mag.checked_mul(eff_u1)?;
-                        rhs = rhs.checked_add(u0_w)?;
-                        let exact_l0 = sides.exact_lower().map(i128::from);
-                        let l0_shift = match exact_l0 {
-                            Some(l0) => Some(mag.checked_mul(l0.min(eff_u0))?),
-                            None => None,
-                        };
-                        let lower_premise = exact_l0.and_then(|l0| {
-                            (l0 <= eff_u0)
-                                .then(|| sides.exact_lower())
-                                .flatten()
-                                .map(|lo_i64| {
-                                    (
-                                        cut_proof::ColumnPremise::new(
-                                            col,
-                                            domain::Side::Lower,
-                                            lo_i64,
-                                        ),
-                                        mag,
-                                    )
-                                })
-                        });
-                        outflow_arcs.push(PendingArc {
-                            col,
-                            mag,
-                            literal: selected.literal,
-                            capacity: u1_w.checked_sub(u0_w)?,
-                            offset_gap: 0,
-                            vlb_jump: 0,
-                            u0_shift: u0_w,
-                            l0_shift,
-                            lower_premise,
-                            link: certified.then_some(LinkUse {
-                                link: selected,
-                                weight: mag,
-                                has_floor: false,
-                            }),
-                        });
-                        continue;
-                    }
-                }
-                if let Some((l0, l1)) = selected.vlb {
-                    let (eff_l0, eff_l1) = clamp_vlb(sides, l0, l1, certified);
-                    if eff_l1 > eff_l0 {
-                        validity = joined;
-                        push_scaled_rows(&mut row_premises, &selected.vlb_rows, mag)?;
-                        push_scaled_cols(&mut col_premises, &selected.vlb_cols, mag)?;
-                        if let Some(lo_i64) = sides.exact_lower()
-                            && i128::from(lo_i64) == eff_l0
-                            && eff_l0 > l0
-                        {
-                            col_premises.push((
-                                cut_proof::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
-                                mag,
-                            ));
-                        }
-                        let l0_w = mag.checked_mul(eff_l0)?;
-                        let jump = mag.checked_mul(eff_l1.checked_sub(eff_l0)?)?;
-                        rhs = rhs.checked_add(l0_w)?;
-                        outflow_floors.extend(certified.then_some(LinkUse {
-                            link: selected,
-                            weight: mag,
-                            has_floor: true,
-                        }));
-                        let entry = direct_out.entry(selected.literal).or_insert(0);
-                        *entry = entry.checked_add(jump)?;
-                        slacks.push(SlackKind::VlbResidual {
-                            column: col,
-                            magnitude: mag,
-                            literal: selected.literal,
-                            l0: l0_w,
-                            l_jump: jump,
-                        });
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if is_bin {
-            let lit = structure::BinaryLiteral::new(col, structure::BinaryPolarity::One);
-            if coeff > 0 {
-                let entry = direct_in.entry(lit).or_insert(0);
-                *entry = entry.checked_add(coeff)?;
-            } else {
-                let entry = direct_out.entry(lit).or_insert(0);
-                *entry = entry.checked_add(coeff.checked_neg()?)?;
-            }
             continue;
         }
-
-        // Sign-aware non-VUB relaxation: negative outflow accepts `(None, Some(hi))` without requiring
-        // an exact lower bound; positive inflow requires an exact lower bound.
+        if is_bin {
+            let literal = structure::BinaryLiteral::new(col, structure::BinaryPolarity::One);
+            builder.add_direct(literal, sign, term.mag)?;
+            continue;
+        }
+        // Sign-aware non-VUB relaxation: negative outflow accepts `(None, Some(hi))` without
+        // requiring an exact lower bound; positive inflow requires an exact lower bound.
         relax_non_vub(
             col,
             coeff,
             sides.exact_lower(),
             sides.exact_upper(),
-            &mut rhs,
-            &mut slacks,
-            &mut col_premises,
+            &mut builder.row.rhs,
+            &mut builder.row.slacks,
+            &mut builder.row.col_premises,
         )?;
     }
 
-    let inflows = build_groups(env, inflow_arcs, direct_in)?;
-    let outflows = build_groups(env, outflow_arcs, direct_out)?;
+    builder.finish()
+}
 
-    Some(RelaxedFlowRow {
-        inflows,
-        outflows,
-        slacks,
-        rhs,
-        row_premises,
-        col_premises,
-        validity,
-        inflow_floors,
-        outflow_floors,
-    })
+/// Unfixed row term `±mag * col`.
+#[derive(Clone, Copy)]
+struct FlowTerm {
+    col: column::Id,
+    mag: i128,
+    sign: TermSign,
+    sides: exact::BoundSides,
+}
+
+/// Flow row under construction, before its arcs are grouped by literal.
+struct RowBuilder<'a, 'e> {
+    env: &'e separate::SeparationEnv<'e>,
+    certified: bool,
+    inflow_arcs: Vec<PendingArc<'a>>,
+    outflow_arcs: Vec<PendingArc<'a>>,
+    direct_in: BTreeMap<structure::BinaryLiteral, i128>,
+    direct_out: BTreeMap<structure::BinaryLiteral, i128>,
+    row: RelaxedFlowRow<'a>,
+}
+
+impl<'a> RowBuilder<'a, '_> {
+    fn finish(self) -> Option<RelaxedFlowRow<'a>> {
+        Some(RelaxedFlowRow {
+            inflows: build_groups(self.env, self.inflow_arcs, self.direct_in)?,
+            outflows: build_groups(self.env, self.outflow_arcs, self.direct_out)?,
+            ..self.row
+        })
+    }
+
+    fn fix(&mut self, col: column::Id, coeff: i128, value: i64) -> Option<()> {
+        let product = coeff.checked_mul(i128::from(value))?;
+        self.row.rhs = self.row.rhs.checked_sub(product)?;
+        let side = if coeff > 0 {
+            domain::Side::Lower
+        } else {
+            domain::Side::Upper
+        };
+        self.push_bound(col, side, value, coeff.abs());
+        Some(())
+    }
+
+    fn push_bound(&mut self, col: column::Id, side: domain::Side, bound: i64, weight: i128) {
+        let premise = cut_proof::ColumnPremise::new(col, side, bound);
+        self.row.col_premises.push((premise, weight));
+    }
+
+    fn add_direct(
+        &mut self,
+        literal: structure::BinaryLiteral,
+        sign: TermSign,
+        mag: i128,
+    ) -> Option<()> {
+        let direct = match sign {
+            TermSign::Positive => &mut self.direct_in,
+            TermSign::Negative => &mut self.direct_out,
+        };
+        let entry = direct.entry(literal).or_insert(0);
+        *entry = entry.checked_add(mag)?;
+        Some(())
+    }
+
+    /// Relaxes `term` by the variable bounds of `link`, returning whether one applied.
+    fn relax_by_link(&mut self, term: FlowTerm, link: &'a flow_vub::VarBoundLink) -> Option<bool> {
+        let Some(joined) =
+            separate::join_validity(self.row.validity, link.validity, self.env.scope.lineage)
+        else {
+            return Some(false);
+        };
+        let is_arc = match term.sign {
+            TermSign::Positive => self.add_inflow_arc(term, link)?,
+            TermSign::Negative => self.add_outflow_arc(term, link)?,
+        };
+        let applied = is_arc || self.add_floor(term, link)?;
+        if applied {
+            self.row.validity = joined;
+        }
+
+        Some(applied)
+    }
+
+    fn push_vub_premises(&mut self, link: &flow_vub::VarBoundLink, mag: i128) -> Option<()> {
+        push_scaled_rows(&mut self.row.row_premises, &link.vub_rows, mag)?;
+        push_scaled_cols(&mut self.row.col_premises, &link.vub_cols, mag)
+    }
+
+    fn push_vlb_premises(&mut self, link: &flow_vub::VarBoundLink, mag: i128) -> Option<()> {
+        push_scaled_rows(&mut self.row.row_premises, &link.vlb_rows, mag)?;
+        push_scaled_cols(&mut self.row.col_premises, &link.vlb_cols, mag)
+    }
+
+    /// Adds an inflow between its lower bound and its variable upper bound, when those are ordered.
+    fn add_inflow_arc(&mut self, term: FlowTerm, link: &'a flow_vub::VarBoundLink) -> Option<bool> {
+        let FlowTerm {
+            col, mag, sides, ..
+        } = term;
+        let (Some((u0, u1)), Some((l0, l1))) =
+            (link.vub, clamped_lower(&sides, link.vlb, self.certified))
+        else {
+            return Some(false);
+        };
+        if u0 < l0 || u1 < l1 || u1 <= u0 {
+            return Some(false);
+        }
+        self.push_vub_premises(link, mag)?;
+        if link.vlb.is_some() {
+            self.push_vlb_premises(link, mag)?;
+        }
+        let l0_w = mag.checked_mul(l0)?;
+        let l1_w = mag.checked_mul(l1)?;
+        let u0_w = mag.checked_mul(u0)?;
+        let u1_w = mag.checked_mul(u1)?;
+        self.row.rhs = self.row.rhs.checked_sub(l0_w)?;
+        if let Some(lo) = sides.exact_lower().filter(|&lo| i128::from(lo) == l0) {
+            self.push_bound(col, domain::Side::Lower, lo, mag);
+        }
+        self.inflow_arcs.push(PendingArc {
+            col,
+            mag,
+            literal: link.literal,
+            capacity: u1_w.checked_sub(u0_w)?,
+            offset_gap: u0_w.checked_sub(l0_w)?,
+            vlb_jump: l1_w.checked_sub(l0_w)?.max(0),
+            u0_shift: u0_w,
+            l0_shift: Some(l0_w),
+            lower_premise: None,
+            link: self.certified.then_some(LinkUse {
+                link,
+                weight: mag,
+                has_floor: link.vlb.is_some_and(|(at_zero, _)| at_zero == l0),
+            }),
+        });
+
+        Some(true)
+    }
+
+    /// Adds an outflow below its variable upper bound, when that bound still switches it.
+    fn add_outflow_arc(
+        &mut self,
+        term: FlowTerm,
+        link: &'a flow_vub::VarBoundLink,
+    ) -> Option<bool> {
+        let FlowTerm {
+            col, mag, sides, ..
+        } = term;
+        let Some((u0, u1)) = link.vub else {
+            return Some(false);
+        };
+        let (eff_u0, eff_u1) = clamp_vub(&sides, u0, u1, self.certified);
+        if eff_u1 <= eff_u0 {
+            return Some(false);
+        }
+        self.push_vub_premises(link, mag)?;
+        if let Some(hi) = sides.exact_upper().filter(|&hi| i128::from(hi) < u1) {
+            self.push_bound(col, domain::Side::Upper, hi, mag);
+        }
+        let u0_w = mag.checked_mul(eff_u0)?;
+        let u1_w = mag.checked_mul(eff_u1)?;
+        self.row.rhs = self.row.rhs.checked_add(u0_w)?;
+        let l0_shift = match sides.exact_lower().map(i128::from) {
+            Some(l0) => Some(mag.checked_mul(l0.min(eff_u0))?),
+            None => None,
+        };
+        let lower_premise = sides
+            .exact_lower()
+            .filter(|&lo| i128::from(lo) <= eff_u0)
+            .map(|lo| {
+                let premise = cut_proof::ColumnPremise::new(col, domain::Side::Lower, lo);
+                (premise, mag)
+            });
+        self.outflow_arcs.push(PendingArc {
+            col,
+            mag,
+            literal: link.literal,
+            capacity: u1_w.checked_sub(u0_w)?,
+            offset_gap: 0,
+            vlb_jump: 0,
+            u0_shift: u0_w,
+            l0_shift,
+            lower_premise,
+            link: self.certified.then_some(LinkUse {
+                link,
+                weight: mag,
+                has_floor: false,
+            }),
+        });
+
+        Some(true)
+    }
+
+    /// Replaces a term by its variable lower bound, when that bound still switches it.
+    fn add_floor(&mut self, term: FlowTerm, link: &'a flow_vub::VarBoundLink) -> Option<bool> {
+        let FlowTerm {
+            col,
+            mag,
+            sign,
+            sides,
+        } = term;
+        let Some((l0, l1)) = link.vlb else {
+            return Some(false);
+        };
+        let (eff_l0, eff_l1) = clamp_vlb(&sides, l0, l1, self.certified);
+        if eff_l1 <= eff_l0 {
+            return Some(false);
+        }
+        self.push_vlb_premises(link, mag)?;
+        if let Some(lo) = sides.exact_lower().filter(|&lo| i128::from(lo) == eff_l0)
+            && eff_l0 > l0
+        {
+            self.push_bound(col, domain::Side::Lower, lo, mag);
+        }
+        let l0_w = mag.checked_mul(eff_l0)?;
+        let jump = mag.checked_mul(eff_l1.checked_sub(eff_l0)?)?;
+        let floor = self.certified.then_some(LinkUse {
+            link,
+            weight: mag,
+            has_floor: true,
+        });
+        self.add_direct(link.literal, sign, jump)?;
+        match sign {
+            TermSign::Positive => {
+                self.row.rhs = self.row.rhs.checked_sub(l0_w)?;
+                self.row.inflow_floors.extend(floor);
+            }
+            TermSign::Negative => {
+                self.row.rhs = self.row.rhs.checked_add(l0_w)?;
+                self.row.outflow_floors.extend(floor);
+                self.row.slacks.push(SlackKind::VlbResidual {
+                    column: col,
+                    magnitude: mag,
+                    literal: link.literal,
+                    l0: l0_w,
+                    l_jump: jump,
+                });
+            }
+        }
+
+        Some(true)
+    }
 }
 
 /// Sign-aware relaxation for continuous or non-binary non-VUB flow terms.
@@ -477,11 +554,7 @@ impl SharedLiterals {
     ) {
         self.keys.clear();
         for (col, coeff) in base.derivation.terms() {
-            let sign = if coeff > 0 {
-                TermSign::Positive
-            } else {
-                TermSign::Negative
-            };
+            let sign = TermSign::of(coeff);
             // `links(col)` holds at most one link per literal and never a literal on `col` itself,
             // so every valid link and the column's own literal are distinct per term.
             self.keys.extend(
@@ -608,20 +681,9 @@ fn build_groups<'a>(
         }
         let x_star = env.relaxation.value(arc.col);
         let y_star = separate::literal_value(arc.literal, env.relaxation.point);
-        let group = merged.entry(arc.literal).or_insert_with(|| FlowGroup {
-            literal: arc.literal,
-            terms: Vec::new(),
-            capacity: 0,
-            offset_gap: 0,
-            vlb_jump: 0,
-            u0_shift: 0,
-            l0_shift: Some(0),
-            y_star,
-            from_u0_star: 0.0,
-            from_l0_star: Some(0.0),
-            lower_premises: Vec::new(),
-            links: Vec::new(),
-        });
+        let group = merged
+            .entry(arc.literal)
+            .or_insert_with(|| FlowGroup::empty(arc.literal, y_star));
         group.terms.push((arc.col, arc.mag));
         group.links.extend(arc.link);
         group.capacity = group.capacity.checked_add(arc.capacity)?;
@@ -647,20 +709,9 @@ fn build_groups<'a>(
             continue;
         }
         let y_star = separate::literal_value(literal, env.relaxation.point);
-        let group = merged.entry(literal).or_insert_with(|| FlowGroup {
-            literal,
-            terms: Vec::new(),
-            capacity: 0,
-            offset_gap: 0,
-            vlb_jump: 0,
-            u0_shift: 0,
-            l0_shift: Some(0),
-            y_star,
-            from_u0_star: 0.0,
-            from_l0_star: Some(0.0),
-            lower_premises: Vec::new(),
-            links: Vec::new(),
-        });
+        let group = merged
+            .entry(literal)
+            .or_insert_with(|| FlowGroup::empty(literal, y_star));
         group.terms.push((literal.column, mag));
         group.capacity = group.capacity.checked_add(mag)?;
         group.vlb_jump = group.vlb_jump.checked_add(mag)?;

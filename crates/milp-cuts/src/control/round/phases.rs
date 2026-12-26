@@ -5,16 +5,44 @@ pub(super) mod classify;
 pub(super) mod families;
 pub(super) mod select;
 
-use milp_core::clock;
+use milp_core::{clock, util};
+use milp_model::kernel::cut;
 
-use super::prep;
+use super::{facility, prep};
 use crate::control as scheduler;
 use crate::env as separate;
 use crate::exact;
 
+/// Bases and variable-bound index of a round, empty when they live in the controller's cache.
+#[derive(Default)]
 pub(super) struct PreparedBases {
-    pub(super) local_bases: Vec<separate::BaseInequality>,
-    pub(super) local_derived_vubs: Option<crate::vub::DerivedVubIndex>,
+    local: Option<(
+        Vec<separate::BaseInequality>,
+        Option<crate::vub::DerivedVubIndex>,
+    )>,
+}
+
+impl PreparedBases {
+    /// The bases of the round, given those in the cache.
+    pub(super) fn bases<'a>(
+        &'a self,
+        cached: &'a [separate::BaseInequality],
+    ) -> &'a [separate::BaseInequality] {
+        self.local
+            .as_ref()
+            .map_or(cached, |(bases, _)| bases.as_slice())
+    }
+
+    /// The variable-bound index of the round, given the one in the cache.
+    pub(super) fn derived_vubs<'a>(
+        &'a self,
+        cached: Option<&'a scheduler::CachedDerivedVubs>,
+    ) -> Option<&'a crate::vub::DerivedVubIndex> {
+        match &self.local {
+            Some((_, index)) => index.as_ref(),
+            None => cached.map(|cached| &cached.index),
+        }
+    }
 }
 
 pub(super) struct BasePrepConfig {
@@ -22,6 +50,21 @@ pub(super) struct BasePrepConfig {
     pub(super) scan_rate: u64,
     pub(super) proj_op_limit: u64,
     pub(super) proj_needed: bool,
+}
+
+impl BasePrepConfig {
+    pub(super) fn new(input: &super::CutRoundInput<'_>, clock: &clock::DetClock) -> Self {
+        let scan_rate = prep::scan_rate(clock);
+        let reads_projection = |slot| input.settings.families.contains(slot);
+        Self {
+            can_cache: input.scope.lineage.is_none(),
+            scan_rate,
+            proj_op_limit: (input.budget.work_remaining / scan_rate / 4).max(64),
+            proj_needed: reads_projection(cut::SeparatorSlot::Knapsack)
+                || reads_projection(cut::SeparatorSlot::Mir)
+                || reads_projection(cut::SeparatorSlot::Flow),
+        }
+    }
 }
 
 pub(super) fn prepare_round_bases(
@@ -32,269 +75,222 @@ pub(super) fn prepare_round_bases(
     clock: &mut clock::DetClock,
     work_spent: &mut u64,
 ) -> PreparedBases {
-    let BasePrepConfig {
-        can_cache,
-        scan_rate,
-        proj_op_limit,
-        proj_needed,
-    } = cfg;
-    let prob_validity = input.model.problem.validity();
-    let mut local_bases: Vec<separate::BaseInequality> = Vec::new();
-    let mut local_derived_vubs: Option<crate::vub::DerivedVubIndex> = None;
-
-    let len2_sig = if can_cache {
-        let static_hit = controller.round_cache.problem_validity == Some(prob_validity)
-            && controller.round_cache.row_sides.as_slice() == input.relaxation.row_sides;
-        prep::charge_round_work(
-            clock,
-            clock::CounterFamily::Scan,
-            prep::side_sweep_ops(input.relaxation.row_sides.len()),
-            work_spent,
-        );
-        if !static_hit {
-            let collected = separate::collect_base_inequalities(
-                input.model.problem,
-                input.relaxation.row_sides,
-                prob_validity,
-            );
-            prep::charge_round_work(
-                clock,
-                clock::CounterFamily::Scan,
-                prep::base_collect_ops(&collected, input.model.problem.constraints().len()),
-                work_spent,
-            );
-            controller.round_cache.row_sides = input.relaxation.row_sides.to_vec();
-            prep::charge_round_work(
-                clock,
-                clock::CounterFamily::Scan,
-                prep::side_sweep_ops(input.relaxation.row_sides.len()),
-                work_spent,
-            );
-            controller.round_cache.problem_validity = Some(prob_validity);
-            controller.round_cache.static_bases = collected;
-            controller.round_cache.proj_ran = false;
-            controller.round_cache.projected_bases.clear();
-            controller.round_cache.combined_bases.clear();
-            controller.round_cache.combined_sig = (0, 0);
-            controller.round_cache.derived_vubs = None;
-            controller.round_cache.cons_presence = None;
-        }
-
-        if proj_needed && !clock.is_frame_expired() {
-            let proj_hit = controller.round_cache.proj_ran
-                && controller.round_cache.col_sides.as_slice() == input.relaxation.col_sides
-                && controller.round_cache.scope_validity == Some(input.scope.validity);
-            prep::charge_round_work(
-                clock,
-                clock::CounterFamily::Scan,
-                prep::side_sweep_ops(input.relaxation.col_sides.len()),
-                work_spent,
-            );
-            if !proj_hit {
-                let proj_sub_budget = input.budget.work_remaining / 4;
-                let mut proj_frame = clock.push_frame_sub_ticks(proj_sub_budget);
-                let (projected, proj_ops) = prep::project_facility_bases(
-                    input.model.problem,
-                    input.relaxation.col_sides,
-                    &controller.round_cache.static_bases,
-                    input.scope,
-                    proj_op_limit,
-                    input.cancel,
-                );
-                prep::charge_round_work(
-                    proj_frame.clock_mut(),
-                    clock::CounterFamily::Scan,
-                    proj_ops,
-                    work_spent,
-                );
-                let _ = proj_frame.finish();
-                if !clock::CancelToken::any_cancelled(input.cancel) {
-                    controller.round_cache.col_sides = input.relaxation.col_sides.to_vec();
-                    prep::charge_round_work(
-                        clock,
-                        clock::CounterFamily::Scan,
-                        prep::side_sweep_ops(input.relaxation.col_sides.len()),
-                        work_spent,
-                    );
-                    controller.round_cache.scope_validity = Some(input.scope.validity);
-                    controller.round_cache.projected_bases = projected;
-                    controller.round_cache.proj_ran = true;
-                    controller.round_cache.combined_bases.clear();
-                    controller.round_cache.combined_sig = (0, 0);
-                    controller.round_cache.derived_vubs = None;
-                }
-            }
-        } else if controller.round_cache.proj_ran {
-            let proj_stale = controller.round_cache.col_sides.as_slice()
-                != input.relaxation.col_sides
-                || controller.round_cache.scope_validity != Some(input.scope.validity);
-            prep::charge_round_work(
-                clock,
-                clock::CounterFamily::Scan,
-                prep::side_sweep_ops(input.relaxation.col_sides.len()),
-                work_spent,
-            );
-            if proj_stale {
-                controller.round_cache.proj_ran = false;
-                controller.round_cache.projected_bases.clear();
-                controller.round_cache.combined_bases.clear();
-                controller.round_cache.combined_sig = (0, 0);
-                controller.round_cache.derived_vubs = None;
-            }
-        }
-
-        if controller.round_cache.combined_bases.is_empty()
-            && (!controller.round_cache.static_bases.is_empty()
-                || !controller.round_cache.projected_bases.is_empty())
-        {
-            let mut combined = Vec::with_capacity(
-                controller
-                    .round_cache
-                    .static_bases
-                    .len()
-                    .saturating_add(controller.round_cache.projected_bases.len()),
-            );
-            combined.extend(controller.round_cache.static_bases.iter().cloned());
-            combined.extend(controller.round_cache.projected_bases.iter().cloned());
-            controller.round_cache.combined_sig = prep::len2_cut_signature(&combined);
-            // Deep copy of every base plus the signature sweep over the two-term bases.
-            prep::charge_round_work(
-                clock,
-                clock::CounterFamily::Scan,
-                prep::base_copy_ops(&combined),
-                work_spent,
-            );
-            controller.round_cache.combined_bases = combined;
-        }
-        controller.round_cache.combined_sig
-    } else {
-        let collected = separate::collect_base_inequalities(
-            input.model.problem,
-            input.relaxation.row_sides,
-            prob_validity,
-        );
-        prep::charge_round_work(
-            clock,
-            clock::CounterFamily::Scan,
-            prep::base_collect_ops(&collected, input.model.problem.constraints().len()),
-            work_spent,
-        );
-        local_bases = collected;
-        if proj_needed && !clock.is_frame_expired() {
-            let proj_sub_budget = input.budget.work_remaining / 4;
-            let mut proj_frame = clock.push_frame_sub_ticks(proj_sub_budget);
-            let (projected, proj_ops) = prep::project_facility_bases(
-                input.model.problem,
-                input.relaxation.col_sides,
-                &local_bases,
-                input.scope,
-                proj_op_limit,
-                input.cancel,
-            );
-            prep::charge_round_work(
-                proj_frame.clock_mut(),
-                clock::CounterFamily::Scan,
-                proj_ops,
-                work_spent,
-            );
-            let _ = proj_frame.finish();
-            local_bases.extend(projected);
-        }
-        prep::len2_cut_signature(&local_bases)
-    };
-
-    let bases_mut: &mut [separate::BaseInequality] = if can_cache {
-        controller.round_cache.combined_bases.as_mut_slice()
-    } else {
-        local_bases.as_mut_slice()
-    };
-    prep::prioritize_bases_by_slack(bases_mut, input.relaxation.point);
-    // Activity sweep over every base term, the comparison sort of the ranked bases, and the
-    // in-place permutation; the active-cut list is swept once alongside.
-    let slack_scan_ops = prep::base_copy_ops(bases_mut)
-        .saturating_add(exact::merge_ops(bases_mut.len()))
-        .saturating_add(u64::try_from(active_cuts.len()).unwrap_or(0).div_ceil(4));
-    prep::charge_round_work(
+    let mut stage = BasePrep {
+        input,
+        cfg,
         clock,
-        clock::CounterFamily::Scan,
-        slack_scan_ops,
         work_spent,
-    );
-
-    let bases: &[separate::BaseInequality] = if can_cache {
-        controller.round_cache.combined_bases.as_slice()
-    } else {
-        local_bases.as_slice()
     };
+    if stage.cfg.can_cache {
+        let cache = &mut controller.round_cache;
+        stage.refresh_static(cache);
+        stage.refresh_projection(cache);
+        stage.combine(cache);
+        stage.prioritize(&mut cache.combined_bases, active_cuts.len());
+        stage.refresh_derived_vubs(cache);
+        return PreparedBases::default();
+    }
 
-    let derived_vub_hit = can_cache
-        && controller
-            .round_cache
+    let mut bases = stage.collect();
+    if stage.can_project() {
+        let projected = stage.project(&bases);
+        bases.extend(projected);
+    }
+    stage.prioritize(&mut bases, active_cuts.len());
+    let derived_vubs = stage.build_derived_vubs(&bases);
+
+    PreparedBases {
+        local: Some((bases, derived_vubs)),
+    }
+}
+
+struct BasePrep<'a> {
+    input: &'a super::CutRoundInput<'a>,
+    cfg: BasePrepConfig,
+    clock: &'a mut clock::DetClock,
+    work_spent: &'a mut u64,
+}
+
+impl BasePrep<'_> {
+    fn charge(&mut self, ops: u64) {
+        prep::charge_scan(self.clock, ops, self.work_spent);
+    }
+
+    /// Charges one comparison or copy of `len` bound sides.
+    fn charge_sides(&mut self, len: usize) {
+        self.charge(prep::side_sweep_ops(len));
+    }
+
+    /// Rereads the problem rows into `cache` when the problem or a row side changed.
+    fn refresh_static(&mut self, cache: &mut scheduler::RoundStaticCache) {
+        let row_sides = self.input.relaxation.row_sides;
+        let validity = Some(self.input.model.problem.validity());
+        let is_hit = cache.problem_validity == validity && cache.row_sides == row_sides;
+        self.charge_sides(row_sides.len());
+        if is_hit {
+            return;
+        }
+        cache.static_bases = self.collect();
+        cache.row_sides = row_sides.to_vec();
+        self.charge_sides(row_sides.len());
+        cache.problem_validity = validity;
+        cache.set_projection(None);
+        cache.cons_presence = None;
+    }
+
+    /// Reruns the facility projection when it is wanted and a column side or the scope changed,
+    /// and drops a stale one when it is not.
+    fn refresh_projection(&mut self, cache: &mut scheduler::RoundStaticCache) {
+        let can_project = self.can_project();
+        if !can_project && !cache.proj_ran {
+            return;
+        }
+        let col_sides = self.input.relaxation.col_sides;
+        let scope_validity = Some(self.input.scope.validity);
+        let is_hit = cache.proj_ran
+            && cache.col_sides == col_sides
+            && cache.scope_validity == scope_validity;
+        self.charge_sides(col_sides.len());
+        if is_hit {
+            return;
+        }
+        if !can_project {
+            cache.set_projection(None);
+            return;
+        }
+        let projected = self.project(&cache.static_bases);
+        if clock::CancelToken::any_cancelled(self.input.cancel) {
+            return;
+        }
+        cache.col_sides = col_sides.to_vec();
+        self.charge_sides(col_sides.len());
+        cache.scope_validity = scope_validity;
+        cache.set_projection(Some(projected));
+    }
+
+    /// Rebuilds the combined list of static and projected bases once dropped.
+    fn combine(&mut self, cache: &mut scheduler::RoundStaticCache) {
+        if !cache.combined_bases.is_empty()
+            || (cache.static_bases.is_empty() && cache.projected_bases.is_empty())
+        {
+            return;
+        }
+        let combined: Vec<separate::BaseInequality> = cache
+            .static_bases
+            .iter()
+            .chain(&cache.projected_bases)
+            .cloned()
+            .collect();
+        cache.combined_sig = prep::len2_cut_signature(&combined);
+        // Deep copy of every base plus the signature sweep over the two-term bases.
+        self.charge(prep::base_copy_ops(&combined));
+        cache.combined_bases = combined;
+    }
+
+    /// Reindexes the variable bounds of the combined bases unless `cache` holds a current index.
+    fn refresh_derived_vubs(&mut self, cache: &mut scheduler::RoundStaticCache) {
+        let relaxation = self.input.relaxation;
+        let scope_validity = Some(self.input.scope.validity);
+        let certified = self.input.certified;
+        let sig = cache.combined_sig;
+        let side_count = relaxation
+            .row_sides
+            .len()
+            .saturating_add(relaxation.col_sides.len());
+        let is_hit = cache
             .derived_vubs
             .as_ref()
-            .is_some_and(|c| c.sig == len2_sig && c.certified == input.certified)
-        && controller.round_cache.row_sides.as_slice() == input.relaxation.row_sides
-        && controller.round_cache.col_sides.as_slice() == input.relaxation.col_sides
-        && controller.round_cache.scope_validity == Some(input.scope.validity);
-    if derived_vub_hit {
-        prep::charge_round_work(
-            clock,
-            clock::CounterFamily::Scan,
-            prep::side_sweep_ops(
-                input
-                    .relaxation
-                    .row_sides
-                    .len()
-                    .saturating_add(input.relaxation.col_sides.len()),
-            )
-            .max(1),
-            work_spent,
-        );
-    } else {
-        if can_cache {
-            controller.round_cache.derived_vubs = None;
+            .is_some_and(|held| held.sig == sig && held.certified == certified)
+            && cache.row_sides == relaxation.row_sides
+            && cache.col_sides == relaxation.col_sides
+            && cache.scope_validity == scope_validity;
+        if is_hit {
+            self.charge(prep::side_sweep_ops(side_count).max(1));
+            return;
         }
-        if !clock.is_frame_expired() {
-            let mut vub_frame = clock.push_frame_sub_ticks(input.budget.work_remaining);
-            let built_opt = prep::build_derived_vub_index(
-                input,
-                bases,
-                scan_rate,
-                vub_frame.clock_mut(),
-                work_spent,
-            );
-            let _ = vub_frame.finish();
-            if let Some(built) = built_opt {
-                if can_cache {
-                    controller.round_cache.row_sides = input.relaxation.row_sides.to_vec();
-                    controller.round_cache.col_sides = input.relaxation.col_sides.to_vec();
-                    prep::charge_round_work(
-                        clock,
-                        clock::CounterFamily::Scan,
-                        prep::side_sweep_ops(
-                            input
-                                .relaxation
-                                .row_sides
-                                .len()
-                                .saturating_add(input.relaxation.col_sides.len()),
-                        ),
-                        work_spent,
-                    );
-                    controller.round_cache.scope_validity = Some(input.scope.validity);
-                    controller.round_cache.derived_vubs = Some(super::super::CachedDerivedVubs {
-                        sig: len2_sig,
-                        certified: input.certified,
-                        index: built,
-                    });
-                } else {
-                    local_derived_vubs = Some(built);
-                }
-            }
+        cache.derived_vubs = None;
+        if let Some(index) = self.build_derived_vubs(&cache.combined_bases) {
+            cache.row_sides = relaxation.row_sides.to_vec();
+            cache.col_sides = relaxation.col_sides.to_vec();
+            self.charge_sides(side_count);
+            cache.scope_validity = scope_validity;
+            cache.derived_vubs = Some(scheduler::CachedDerivedVubs {
+                sig,
+                certified,
+                index,
+            });
         }
     }
-    PreparedBases {
-        local_bases,
-        local_derived_vubs,
+
+    fn collect(&mut self) -> Vec<separate::BaseInequality> {
+        let problem = self.input.model.problem;
+        let collected = separate::collect_base_inequalities(
+            problem,
+            self.input.relaxation.row_sides,
+            problem.validity(),
+        );
+        self.charge(prep::base_collect_ops(
+            &collected,
+            problem.constraints().len(),
+        ));
+
+        collected
+    }
+
+    fn can_project(&self) -> bool {
+        self.cfg.proj_needed && !self.clock.is_frame_expired()
+    }
+
+    fn project(&mut self, bases: &[separate::BaseInequality]) -> Vec<separate::BaseInequality> {
+        let input = self.input;
+        let mut frame = self
+            .clock
+            .push_frame_sub_ticks(input.budget.work_remaining / 4);
+        let (projected, ops) = facility::project_facility_bases(
+            input.model.problem,
+            input.relaxation.col_sides,
+            bases,
+            input.scope,
+            self.cfg.proj_op_limit,
+            input.cancel,
+        );
+        prep::charge_scan(frame.clock_mut(), ops, self.work_spent);
+        let _ = frame.finish();
+
+        projected
+    }
+
+    fn prioritize(&mut self, bases: &mut [separate::BaseInequality], active_cuts: usize) {
+        prep::prioritize_bases_by_slack(bases, self.input.relaxation.point);
+        // Activity sweep over every base term, the comparison sort of the ranked bases, and the
+        // in-place permutation; the active-cut list is swept once alongside.
+        self.charge(
+            prep::base_copy_ops(bases)
+                .saturating_add(exact::merge_ops(bases.len()))
+                .saturating_add(util::sat_u64(active_cuts).div_ceil(4)),
+        );
+    }
+
+    fn build_derived_vubs(
+        &mut self,
+        bases: &[separate::BaseInequality],
+    ) -> Option<crate::vub::DerivedVubIndex> {
+        if self.clock.is_frame_expired() {
+            return None;
+        }
+        let mut frame = self
+            .clock
+            .push_frame_sub_ticks(self.input.budget.work_remaining);
+        let built = prep::build_derived_vub_index(
+            self.input,
+            bases,
+            self.cfg.scan_rate,
+            frame.clock_mut(),
+            self.work_spent,
+        );
+        let _ = frame.finish();
+
+        built
     }
 }
 

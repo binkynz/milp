@@ -139,6 +139,36 @@ pub(in crate::control::round) struct FamilyPass<'a, 's, 'm> {
 }
 
 impl FamilyPass<'_, '_, '_> {
+    /// Runs the scheduled families and selects the cuts of the round among their candidates.
+    pub(in crate::control::round) fn run_and_select(
+        mut self,
+        schedule: FamilySchedule,
+        clock: &mut clock::DetClock,
+        work_spent: &mut u64,
+    ) -> (FamilyPassOutcome, pool_select::SelectedCuts) {
+        let limits = self.input.budget;
+        let budget = separator::CutPassBudget::new(
+            limits
+                .cuts_remaining
+                .saturating_mul(super::super::CANDIDATE_SURPLUS),
+            limits
+                .nnz_remaining
+                .saturating_mul(super::super::CANDIDATE_SURPLUS),
+            limits.work_remaining,
+        );
+        let mut sink =
+            separator::CandidateSink::new(self.input.certified, self.input.scope.validity)
+                .with_limits(budget.remaining_cuts(), budget.remaining_nnz());
+        let mut out = self.run(schedule, budget, *work_spent, &mut sink, clock);
+        *work_spent = work_spent.saturating_add(out.work_spent);
+        let selected = out.selected.take().unwrap_or_else(|| {
+            self.selection
+                .select(sink.into_cuts(), self.cut_pool, clock, work_spent)
+        });
+
+        (out, selected)
+    }
+
     /// Runs every scheduled family once within its own share of `budget`, then escalates starved
     /// families when a root round would otherwise end empty.
     ///

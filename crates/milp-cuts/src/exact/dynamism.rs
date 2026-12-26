@@ -9,6 +9,80 @@ use milp_model::kernel::{cut, cut_proof as pf};
 use milp_model::policy;
 
 use super::coarsen;
+use crate::env as separate;
+
+/// Largest power-of-two shift tried when relaxing coefficients.
+const MAX_RELAX_SHIFT: u32 = 80;
+
+/// One coefficient split as `quotient * div + remainder`, with the column bound that absorbs the
+/// remainder: a lower bound when it is positive, an upper bound when it is negative.
+struct RemainderStep {
+    quotient: i128,
+    remainder: i128,
+    side: domain::Side,
+    bound: i64,
+}
+
+impl RemainderStep {
+    /// Rounds `floor * div + remainder` (`0 < remainder < div`) towards the available bound that
+    /// moves the right-hand side least, preferring the lower bound on ties.
+    fn cheapest(floor: i128, remainder: i128, div: i128, sides: super::BoundSides) -> Option<Self> {
+        let excess = remainder.checked_sub(div)?;
+        let cost = |rem: i128, bound: i64| {
+            rem.unsigned_abs()
+                .saturating_mul(i128::from(bound).unsigned_abs())
+        };
+        match (sides.exact_lower(), sides.exact_upper()) {
+            (Some(lower), upper)
+                if upper.is_none_or(|upper| cost(remainder, lower) <= cost(excess, upper)) =>
+            {
+                Some(Self {
+                    quotient: floor,
+                    remainder,
+                    side: domain::Side::Lower,
+                    bound: lower,
+                })
+            }
+            (_, Some(upper)) => Some(Self {
+                quotient: floor.checked_add(1)?,
+                remainder: excess,
+                side: domain::Side::Upper,
+                bound: upper,
+            }),
+            (_, None) => None,
+        }
+    }
+}
+
+/// Guard of one relaxation step: the guard of `proof` joined with the substituted relations and,
+/// when a premise rests on a local column bound, with the node.
+fn step_guard(
+    ctx: &super::FallbackContext<'_>,
+    proof: &pf::CutProof,
+    substituted: Option<validity::Validity>,
+    premises: &[(pf::ColumnPremise, i128)],
+) -> Option<validity::ValidityGuard> {
+    let mut guard = proof.guard();
+    if let Some(validity) = substituted {
+        let joined = validity::ValidityGuard::from_authorized(validity, false);
+        guard = guard.join(joined, ctx.lineage)?;
+    }
+    let uses_local_bound = premises.iter().any(|&(premise, weight)| {
+        weight != 0
+            && !separate::column_bound_is_global(
+                ctx.problem,
+                premise.column,
+                premise.side,
+                premise.value,
+            )
+    });
+    if uses_local_bound {
+        let node = validity::ValidityGuard::from_authorized(ctx.node_validity?, false);
+        guard = guard.join(node, ctx.lineage)?;
+    }
+
+    Some(guard)
+}
 
 impl super::Derivation {
     /// Converts into an exact [`cut::Cut`] while guaranteeing coefficient dynamism is at most
@@ -50,255 +124,110 @@ impl super::Derivation {
         if max_dynamism == 0 || self.terms.is_empty() {
             return None;
         }
-        let (reduced, gcd_div, gcd_mode) = self.gcd_reduce(ctx.problem)?;
-        let all_reduced_int = reduced.all_integer(ctx.problem);
-        let gcd_proof = coarsen::update_proof_for_coarsening(
-            &proof,
-            gcd_div,
-            coarsen::CoarsenSpec {
-                step: if gcd_mode == pf::RoundMode::IntegerRounded {
-                    coarsen::CoarsenStep::Rounded
-                } else {
-                    coarsen::CoarsenStep::Exact
-                },
-                target: if all_reduced_int {
-                    coarsen::TargetIntegrality::AllInteger
-                } else {
-                    coarsen::TargetIntegrality::Mixed
-                },
-            },
-            &[],
-            &[],
-            ctx.certified,
-        )?;
+        let (reduced, gcd_proof) = self.gcd_reduce_with_proof(&ctx, &proof)?;
+        let built =
+            reduced.relax_until_bounded(slot, &ctx, &gcd_proof, max_dynamism, &mut fallback)?;
 
-        let built = reduced.build_cut_bounded_dynamism_with_fallback_inner(
-            slot,
-            ctx,
-            gcd_proof,
-            max_dynamism,
-            &mut fallback,
-        )?;
-        if matches!(ctx.certified, policy::CertifiedMode::Vipr) {
-            return super::verify_vipr_cut(&ctx, built);
-        }
-        Some(built)
+        ctx.certify(built)
     }
 
-    pub(super) fn build_cut_bounded_dynamism_with_fallback_inner(
+    /// Returns the cut of the smallest power-of-two relaxation that fits the LP engine with
+    /// dynamism at most `max_dynamism`.
+    pub(super) fn relax_until_bounded(
         &self,
         slot: cut::SeparatorSlot,
-        ctx: super::FallbackContext<'_>,
-        proof: pf::CutProof,
+        ctx: &super::FallbackContext<'_>,
+        proof: &pf::CutProof,
         max_dynamism: u128,
         fallback: &mut impl FnMut(column::Id, domain::Side) -> Option<super::RemainderSub>,
     ) -> Option<cut::Cut> {
-        if max_dynamism == 0 || self.terms.is_empty() {
-            return None;
-        }
-        let coeff_safe = 1_u128 << 40;
-        let rhs_safe = u128::from(domain::BOUND_LIMIT.unsigned_abs());
-        for shift in 0..=80_u32 {
-            let div = 1_i128 << shift;
-            let Some(sub_res) = self.substitute_unbounded_remainders(
-                ctx.bound_sides,
-                div,
-                &proof,
-                ctx.lineage,
-                fallback,
-            ) else {
-                continue;
-            };
-            let mut scaled = Vec::with_capacity(sub_res.deriv.terms.len());
-            let mut rhs = sub_res.deriv.upper;
-            let mut extra_cols = sub_res.extra_cols;
-            let mut failed = false;
-            for &(col, c) in &sub_res.deriv.terms {
-                let q_lo = c.div_euclid(div);
-                let Some(prod_lo) = q_lo.checked_mul(div) else {
-                    failed = true;
-                    break;
-                };
-                let r_lo = c - prod_lo;
-                if r_lo == 0 {
-                    if q_lo != 0 {
-                        scaled.push((col, q_lo));
-                    }
-                    continue;
-                }
-                let Some(sides) = ctx.bound_sides.get(col.slot()) else {
-                    failed = true;
-                    break;
-                };
-                let (q, rem, side, bound_val) = match (sides.exact_lower(), sides.exact_upper()) {
-                    (Some(lo), Some(hi)) => {
-                        let lo_cost = r_lo
-                            .unsigned_abs()
-                            .saturating_mul(i128::from(lo).unsigned_abs());
-                        let Some(r_hi) = r_lo.checked_sub(div) else {
-                            failed = true;
-                            break;
-                        };
-                        let hi_cost = r_hi
-                            .unsigned_abs()
-                            .saturating_mul(i128::from(hi).unsigned_abs());
-                        if lo_cost <= hi_cost {
-                            (q_lo, r_lo, domain::Side::Lower, lo)
-                        } else {
-                            let Some(q_hi) = q_lo.checked_add(1) else {
-                                failed = true;
-                                break;
-                            };
-                            (q_hi, r_hi, domain::Side::Upper, hi)
-                        }
-                    }
-                    (Some(lo), None) => (q_lo, r_lo, domain::Side::Lower, lo),
-                    (None, Some(hi)) => {
-                        let Some(r_hi) = r_lo.checked_sub(div) else {
-                            failed = true;
-                            break;
-                        };
-                        let Some(q_hi) = q_lo.checked_add(1) else {
-                            failed = true;
-                            break;
-                        };
-                        (q_hi, r_hi, domain::Side::Upper, hi)
-                    }
-                    (None, None) => {
-                        failed = true;
-                        break;
-                    }
-                };
-                if rem > 0 {
-                    let Some(delta) = rem.checked_mul(i128::from(bound_val)) else {
-                        failed = true;
-                        break;
-                    };
-                    let Some(next) = rhs.checked_sub(delta) else {
-                        failed = true;
-                        break;
-                    };
-                    rhs = next;
-                    extra_cols.push((pf::ColumnPremise::new(col, side, bound_val), rem));
-                } else {
-                    let Some(abs_r) = rem.checked_neg() else {
-                        failed = true;
-                        break;
-                    };
-                    let Some(delta) = abs_r.checked_mul(i128::from(bound_val)) else {
-                        failed = true;
-                        break;
-                    };
-                    let Some(next) = rhs.checked_add(delta) else {
-                        failed = true;
-                        break;
-                    };
-                    rhs = next;
-                    extra_cols.push((pf::ColumnPremise::new(col, side, bound_val), abs_r));
-                }
-                if q != 0 {
-                    scaled.push((col, q));
-                }
-            }
-            if failed || scaled.is_empty() {
-                continue;
-            }
-            let rhs_rem = rhs.rem_euclid(div);
-            let all_scaled_int = scaled.iter().all(|&(c, _)| {
-                ctx.problem
-                    .columns()
-                    .get(c)
-                    .is_some_and(|info| info.integrality() == column::Integrality::Integer)
-            });
-            let rhs_q = if all_scaled_int {
-                rhs.div_euclid(div)
+        (0..=MAX_RELAX_SHIFT).find_map(|shift| {
+            self.relax_by_divisor(slot, ctx, proof, 1_i128 << shift, fallback)
+                .filter(|cut| cut.dynamism().is_some_and(|d| d <= max_dynamism))
+        })
+    }
+
+    /// Divides every coefficient by `div`, moving remainders into the right-hand side.
+    fn relax_by_divisor(
+        &self,
+        slot: cut::SeparatorSlot,
+        ctx: &super::FallbackContext<'_>,
+        proof: &pf::CutProof,
+        div: i128,
+        fallback: &mut impl FnMut(column::Id, domain::Side) -> Option<super::RemainderSub>,
+    ) -> Option<cut::Cut> {
+        let sub = self.substitute_unbounded_remainders(
+            ctx.bound_sides,
+            div,
+            proof,
+            ctx.lineage,
+            fallback,
+        )?;
+        let mut premises = sub.extra_cols;
+        let scaled = sub
+            .deriv
+            .absorb_remainders(ctx.bound_sides, div, &mut premises)?;
+        let all_integer = scaled.all_integer(ctx.problem);
+        let has_remainder = scaled.upper.rem_euclid(div) != 0;
+        let floor = scaled.upper.div_euclid(div);
+        let relaxed = Self {
+            terms: scaled.terms,
+            upper: if all_integer {
+                floor
             } else {
-                let Some(ceil_q) = rhs.div_euclid(div).checked_add(i128::from(rhs_rem != 0)) else {
-                    continue;
+                floor.checked_add(i128::from(has_remainder))?
+            },
+        };
+        let (terms, upper) = relaxed.engine_row()?;
+
+        let guard = step_guard(ctx, proof, sub.validity, &premises)?;
+        let step_proof = proof.clone().narrow_validity(guard, ctx.lineage)?;
+        let relaxed_proof = coarsen::update_proof_for_coarsening(
+            &step_proof,
+            div,
+            coarsen::CoarsenSpec::new(has_remainder && all_integer, all_integer),
+            &sub.extra_rows,
+            &premises,
+            ctx.certified,
+        )?;
+
+        cut::Cut::new(slot, terms, upper, relaxed_proof)
+    }
+
+    /// Rounds every coefficient to a multiple of `div` and returns the quotients over the still
+    /// unscaled right-hand side, recording each column bound used in `premises`.
+    fn absorb_remainders(
+        &self,
+        bound_sides: &[super::BoundSides],
+        div: i128,
+        premises: &mut Vec<(pf::ColumnPremise, i128)>,
+    ) -> Option<Self> {
+        let mut terms = Vec::with_capacity(self.terms.len());
+        let mut upper = self.upper;
+        for &(col, coeff) in &self.terms {
+            let floor = coeff.div_euclid(div);
+            let remainder = coeff - floor.checked_mul(div)?;
+            let quotient = if remainder == 0 {
+                floor
+            } else {
+                let sides = bound_sides.get(col.slot())?;
+                let step = RemainderStep::cheapest(floor, remainder, div, *sides)?;
+                let bound = i128::from(step.bound);
+                let weight = step.remainder.checked_abs()?;
+                let delta = weight.checked_mul(bound)?;
+                upper = match step.side {
+                    domain::Side::Lower => upper.checked_sub(delta)?,
+                    domain::Side::Upper => upper.checked_add(delta)?,
                 };
-                ceil_q
+                premises.push((pf::ColumnPremise::new(col, step.side, step.bound), weight));
+                step.quotient
             };
-            let max_term_abs = scaled
-                .iter()
-                .map(|&(_, coeff)| coeff.unsigned_abs())
-                .max()
-                .unwrap_or(0);
-            if max_term_abs > coeff_safe || rhs_q.unsigned_abs() > rhs_safe {
-                continue;
-            }
-            let Some(cand) = Self::raw_exact(scaled, rhs_q) else {
-                continue;
-            };
-            let terms_i64: Vec<(column::Id, i64)> = cand
-                .terms
-                .iter()
-                .filter_map(|&(col, c)| i64::try_from(c).ok().map(|v| (col, v)))
-                .collect();
-            let Ok(rhs_i64) = i64::try_from(cand.upper) else {
-                continue;
-            };
-            if terms_i64.len() != cand.terms.len() {
-                continue;
-            }
-            let mut step_guard = proof.guard();
-            if let Some(val) = sub_res.validity {
-                let val = validity::ValidityGuard::from_authorized(val, false);
-                let Some(joined) = step_guard.join(val, ctx.lineage) else {
-                    continue;
-                };
-                step_guard = joined;
-            }
-            let uses_local_bound = extra_cols.iter().any(|&(col_prem, weight)| {
-                weight != 0
-                    && !crate::env::column_bound_is_global(
-                        ctx.problem,
-                        col_prem.column,
-                        col_prem.side,
-                        col_prem.value,
-                    )
-            });
-            if uses_local_bound {
-                let Some(node_val) = ctx.node_validity else {
-                    continue;
-                };
-                let node_val = validity::ValidityGuard::from_authorized(node_val, false);
-                let Some(joined) = step_guard.join(node_val, ctx.lineage) else {
-                    continue;
-                };
-                step_guard = joined;
-            }
-            let Some(step_proof) = proof.clone().narrow_validity(step_guard, ctx.lineage) else {
-                continue;
-            };
-            let Some(updated_proof) = coarsen::update_proof_for_coarsening(
-                &step_proof,
-                div,
-                coarsen::CoarsenSpec {
-                    step: if rhs_rem != 0 && all_scaled_int {
-                        coarsen::CoarsenStep::Rounded
-                    } else {
-                        coarsen::CoarsenStep::Exact
-                    },
-                    target: if all_scaled_int {
-                        coarsen::TargetIntegrality::AllInteger
-                    } else {
-                        coarsen::TargetIntegrality::Mixed
-                    },
-                },
-                &sub_res.extra_rows,
-                &extra_cols,
-                ctx.certified,
-            ) else {
-                continue;
-            };
-            if let Some(cut) = cut::Cut::new(slot, terms_i64, rhs_i64, updated_proof)
-                && cut.dynamism().is_some_and(|d| d <= max_dynamism)
-            {
-                return Some(cut);
+            if quotient != 0 {
+                terms.push((col, quotient));
             }
         }
 
-        None
+        Self::raw_exact(terms, upper)
     }
 
     fn substitute_unbounded_remainders(

@@ -8,6 +8,7 @@ use milp_model::policy;
 use super::super::prep;
 use crate::control as scheduler;
 use crate::env as separate;
+use crate::exact;
 use crate::pool;
 use crate::pool::select as pool_select;
 use crate::separator;
@@ -98,7 +99,7 @@ impl<'a> RoundSelection<'a> {
         let cand_nnz_ops = candidates
             .iter()
             .chain(hits)
-            .map(|c| u64::try_from(c.support()).unwrap_or(1).div_ceil(4).max(1))
+            .map(|c| exact::sweep_ops(c.support()))
             .fold(0_u64, u64::saturating_add);
         let mut sel_req = pool_select::SelectionRequest::new(
             input.model.problem,
@@ -121,9 +122,8 @@ impl<'a> RoundSelection<'a> {
             sel_req = sel_req.with_active_lp_footprint(input.orig_nnz, input.active_lp_nnz);
         }
         let selected = pool_select::select_cuts(&sel_req, candidates);
-        prep::charge_round_work(
+        prep::charge_scan(
             clock,
-            clock::CounterFamily::Scan,
             cand_nnz_ops.saturating_add(selected.work_ops),
             work_spent,
         );
@@ -188,12 +188,7 @@ pub(in crate::control::round) fn select_and_insert_cuts(
         let purge_ops =
             cut_pool.purge_dormant_to_nnz_cap(nnz_cap, Some(input.relaxation.point), &kept_rrefs);
         if purge_ops > 0 {
-            prep::charge_round_work(
-                round_clock,
-                clock::CounterFamily::Scan,
-                purge_ops,
-                work_spent,
-            );
+            prep::charge_scan(round_clock, purge_ops, work_spent);
         }
     }
 

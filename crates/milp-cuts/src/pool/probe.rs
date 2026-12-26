@@ -1,9 +1,11 @@
 //! Budgeted re-separation of [`super::PoolEntryState::Dormant`] cuts with fair, resumable cursors.
 
 use milp_core::problem::objective;
+use milp_core::row_origin;
 use milp_core::space::node as space_node;
-use milp_core::{row_origin, util};
 use milp_model::kernel::structure;
+
+use crate::exact;
 
 /// Reciprocal of the budget share held back for never-selected cuts on subtree probes.
 const UNSELECTED_SHARE: u64 = 4;
@@ -200,8 +202,7 @@ impl super::CutPool {
             let Some(entry) = slot.entry.as_ref() else {
                 continue;
             };
-            used_ops =
-                used_ops.saturating_add(util::sat_u64(entry.cut.support()).div_ceil(4).max(1));
+            used_ops = used_ops.saturating_add(exact::sweep_ops(entry.cut.support()));
             if !structure::is_valid_at(entry.cut.validity(), probe.level, probe.lineage) {
                 continue;
             }

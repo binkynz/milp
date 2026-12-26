@@ -19,9 +19,10 @@ use milp_model::kernel::cut;
 pub(crate) mod aggr;
 mod steering;
 mod transform;
-mod vlb;
+mod var_bound;
 
 use self::aggr as mir_aggr;
+use crate::exact;
 use crate::{env as separate, vub};
 
 pub use self::steering::collect_candidate_divisors_from_coeffs;
@@ -44,28 +45,18 @@ fn process_base_row(
 ) {
     let base_len = u64::try_from(base.derivation.len()).unwrap_or(0).max(1);
     *work = work.saturating_add(base_len);
-    match transform::MirTransformed::from_base_outcome(env, bases, base) {
-        transform::BaseTransformOutcome::Transformed(transformed) => {
-            *work = work.saturating_add(base_len.saturating_mul(5));
-            if let Some(cut) = separate_transformed(env, bases, &transformed, work, budget) {
-                cuts.push(cut);
-            }
-        }
-        transform::BaseTransformOutcome::NeedsVlbRescue => {
-            if *work >= budget {
-                return;
-            }
+    let transformed = match transform::MirTransformed::from_base_outcome(env, bases, base) {
+        transform::BaseTransformOutcome::Transformed(transformed) => Some(transformed),
+        transform::BaseTransformOutcome::NeedsVlbRescue if *work < budget => {
             *work = work.saturating_add(base_len);
-            if let Some(transformed) =
-                transform::MirTransformed::from_base_with_vlb(env, bases, base)
-            {
-                *work = work.saturating_add(base_len.saturating_mul(5));
-                if let Some(cut) = separate_transformed(env, bases, &transformed, work, budget) {
-                    cuts.push(cut);
-                }
-            }
+            transform::MirTransformed::from_base_with_vlb(env, bases, base)
         }
-        transform::BaseTransformOutcome::Failed => {}
+        transform::BaseTransformOutcome::NeedsVlbRescue
+        | transform::BaseTransformOutcome::Failed => None,
+    };
+    if let Some(transformed) = transformed {
+        *work = work.saturating_add(base_len.saturating_mul(5));
+        cuts.extend(separate_transformed(env, bases, &transformed, work, budget));
     }
 }
 
@@ -164,98 +155,105 @@ fn separate_transformed(
         work,
         steer_budget,
     );
-    let &(mut best_eff_sq, best_divisor, best_rescue) = candidates.first()?;
+    let &(best_eff_sq, best_divisor, best_rescue) = candidates.first()?;
 
-    let mut flipped_cols: BTreeSet<column::Id> = BTreeSet::new();
-    if let Some(r_idx) = best_rescue
-        && let Some(col) = steering.flip_in_place(r_idx)
+    let round_ops = exact::sweep_ops(transformed.integers.len());
+    let round_flipped = |flipped: &BTreeSet<column::Id>, divisor: i128, work: &mut u64| {
+        *work = work.saturating_add(round_ops);
+        transformed
+            .complemented_cols(flipped)?
+            .round(env, bases, divisor, work)
+    };
+    let may_round = |work: u64| work < budget && !env.is_cancelled();
+
+    let flipped = complement_greedily(
+        env,
+        &mut steering,
+        (best_eff_sq, best_divisor, best_rescue),
+        work,
+        budget,
+    );
+    if may_round(*work)
+        && let Some(found) = round_flipped(&flipped, best_divisor, work)
     {
-        flipped_cols.insert(col);
+        return Some(found);
     }
 
-    let mut comp_order: Vec<(f64, column::Id, usize)> = steering
+    let rescued = |rescue: Option<usize>| {
+        let var = steering.ints.get(rescue?)?;
+        Some(BTreeSet::from([var.col]))
+    };
+    if may_round(*work)
+        && let Some(only) = rescued(best_rescue)
+        && let Some(found) = round_flipped(&only, best_divisor, work)
+    {
+        return Some(found);
+    }
+    for &(_, divisor, rescue) in &candidates {
+        if !may_round(*work) {
+            break;
+        }
+        let found = round_flipped(&rescued(rescue).unwrap_or_default(), divisor, work);
+        if found.is_some() {
+            return found;
+        }
+    }
+
+    None
+}
+
+/// Applies the rescue flip of `best`, then every further complementation that improves its
+/// efficacy, returning the flipped columns.
+fn complement_greedily(
+    env: &separate::SeparationEnv<'_>,
+    steering: &mut steering::MirSteering,
+    best: (f64, i128, Option<usize>),
+    work: &mut u64,
+    budget: u64,
+) -> BTreeSet<column::Id> {
+    let (mut best_eff_sq, divisor, rescue) = best;
+    let mut flipped: BTreeSet<column::Id> = rescue
+        .and_then(|idx| steering.flip_in_place(idx))
+        .into_iter()
+        .collect();
+
+    let mut order: Vec<(f64, column::Id, usize)> = steering
         .ints
         .iter()
         .enumerate()
         .filter(|(idx, t)| {
-            t.complementable && t.is_interior && Some(*idx) != best_rescue && t.s_coeff != 0
+            t.complementable && t.is_interior && Some(*idx) != rescue && t.s_coeff != 0
         })
         .map(|(idx, t)| {
             let share = t.range.map_or(0.0, |rng| t.x_tilde / rng);
             (share, t.col, idx)
         })
         .collect();
-    util::sort_by_score_desc(&mut comp_order, |entry| entry.0, |entry| entry.1);
+    util::sort_by_score_desc(&mut order, |entry| entry.0, |entry| entry.1);
 
-    let eval_ops = u64::try_from(steering.ints.len().div_ceil(4).max(1)).unwrap_or(1);
-    let round_ops = u64::try_from(transformed.integers.len().div_ceil(4).max(1)).unwrap_or(1);
-    let comp_budget = (*work)
+    let eval_ops = exact::sweep_ops(steering.ints.len());
+    let deadline = (*work)
         .saturating_add(budget.saturating_sub(*work).div_ceil(2))
         .min(budget);
-
-    for (_, _, idx) in comp_order {
-        if env.is_cancelled() || *work >= comp_budget {
+    for (_, _, idx) in order {
+        if env.is_cancelled() || *work >= deadline {
             break;
         }
         let Some(col) = steering.flip_in_place(idx) else {
             continue;
         };
         *work = work.saturating_add(eval_ops);
-        if let Some(cand_eff_sq) = steering.evaluate(best_divisor, None)
-            && cand_eff_sq > best_eff_sq + COMPLEMENT_IMPROVE_TOL
+        if let Some(eff_sq) = steering.evaluate(divisor, None)
+            && eff_sq > best_eff_sq + COMPLEMENT_IMPROVE_TOL
         {
-            best_eff_sq = cand_eff_sq;
-            flipped_cols.insert(col);
+            best_eff_sq = eff_sq;
+            flipped.insert(col);
         } else {
             let _ = steering.flip_in_place(idx);
         }
     }
 
-    if *work < budget && !env.is_cancelled() {
-        *work = work.saturating_add(round_ops);
-        if let Some(exact_comp) = transformed.complemented_cols(&flipped_cols)
-            && let Some(cut) = exact_comp.round(env, bases, best_divisor, work)
-        {
-            return Some(cut);
-        }
-    }
-
-    if *work < budget
-        && !env.is_cancelled()
-        && let Some(r_idx) = best_rescue
-        && let Some(r_term) = steering.ints.get(r_idx)
-    {
-        *work = work.saturating_add(round_ops);
-        let mut rescue_only = BTreeSet::new();
-        rescue_only.insert(r_term.col);
-        if let Some(exact_rescue) = transformed.complemented_cols(&rescue_only)
-            && let Some(cut) = exact_rescue.round(env, bases, best_divisor, work)
-        {
-            return Some(cut);
-        }
-    }
-
-    for &(_, fallback_divisor, fallback_rescue) in &candidates {
-        if env.is_cancelled() || *work >= budget {
-            break;
-        }
-        *work = work.saturating_add(round_ops);
-        if let Some(r_idx) = fallback_rescue
-            && let Some(r_term) = steering.ints.get(r_idx)
-        {
-            let mut rescue_only = BTreeSet::new();
-            rescue_only.insert(r_term.col);
-            if let Some(exact_rescue) = transformed.complemented_cols(&rescue_only)
-                && let Some(cut) = exact_rescue.round(env, bases, fallback_divisor, work)
-            {
-                return Some(cut);
-            }
-        } else if let Some(cut) = transformed.round(env, bases, fallback_divisor, work) {
-            return Some(cut);
-        }
-    }
-
-    None
+    flipped
 }
 
 #[cfg(test)]

@@ -24,7 +24,6 @@ use milp_core::problem::column;
 use milp_core::space::validity;
 use milp_core::util;
 use milp_model::kernel::cut_proof;
-use milp_model::kernel::structure;
 
 use crate::env as separate;
 use crate::families::cglp::solve as cglp_solve;
@@ -153,133 +152,129 @@ fn collect_active_rows(
     env: &separate::SeparationEnv<'_>,
     bases: separate::BaseSlices<'_>,
 ) -> ActiveRows {
-    let mut rows = Vec::new();
-    let mut col_to_rows: BTreeMap<column::Id, Vec<usize>> = BTreeMap::new();
-    let mut work = 0_u64;
-    let scan_budget = (env.control.budget / 2).max(1);
-
-    let sort_cost = util::sat_u64(bases.len().div_ceil(8));
-    let ordered_indices: Vec<usize> = if sort_cost < scan_budget {
-        work = work.saturating_add(sort_cost);
-        let mut ranked: Vec<(usize, usize)> = bases
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, base)| {
-                let len = base.derivation.len();
-                (len > 0).then_some((len, idx))
-            })
-            .collect();
-        ranked.sort_unstable();
-        ranked.into_iter().map(|(_, idx)| idx).collect()
-    } else {
-        (0..bases.len()).collect()
+    let mut active = ActiveRows {
+        rows: Vec::new(),
+        col_to_rows: BTreeMap::new(),
+        work: 0,
+        cancelled: false,
     };
-
-    for base_idx in ordered_indices {
+    let scan_budget = (env.control.budget / 2).max(1);
+    for base_idx in scan_order(bases, scan_budget, &mut active.work) {
         if env.is_cancelled() {
-            return ActiveRows {
-                rows,
-                col_to_rows,
-                work,
-                cancelled: true,
-            };
+            active.cancelled = true;
+            return active;
         }
-        if work >= scan_budget {
+        if active.work >= scan_budget {
             break;
         }
         let Some(base) = bases.get(base_idx) else {
             continue;
         };
-        let [(premise, 1)] = base.rows.as_slice() else {
-            work = work.saturating_add(1);
-            continue;
-        };
-        if !structure::is_valid_at(base.validity, env.scope.level, env.scope.lineage)
-            || separate::join_validity(env.scope.validity, base.validity, env.scope.lineage)
-                .is_none()
-        {
-            work = work.saturating_add(1);
-            continue;
-        }
-        let len = base.derivation.len();
-        if len == 0 {
-            continue;
-        }
-
-        let Ok(rhs) = i64::try_from(base.derivation.upper()) else {
-            work = work.saturating_add(1);
-            continue;
-        };
-        if rhs.saturating_abs() > MAX_ROW_COEFF {
-            work = work.saturating_add(1);
-            continue;
-        }
-        let mut terms = Vec::with_capacity(len);
-        let mut max_abs = rhs.saturating_abs();
-        let mut act = 0.0_f64;
-        let mut ok = true;
-        for (col, coeff) in base.derivation.terms() {
-            work = work.saturating_add(1);
-            if work >= scan_budget {
-                ok = false;
-                break;
+        if let Some(row) = read_active_row(env, base, scan_budget, &mut active.work) {
+            let idx = active.rows.len();
+            for &(col, _) in &row.terms {
+                active.col_to_rows.entry(col).or_default().push(idx);
             }
-            let Ok(c_i64) = i64::try_from(coeff) else {
-                ok = false;
-                break;
-            };
-            if c_i64.saturating_abs() > MAX_ROW_COEFF {
-                ok = false;
-                break;
-            }
-            max_abs = max_abs.max(c_i64.saturating_abs());
-            act += (c_i64 as f64) * env.relaxation.value(col);
-            terms.push((col, c_i64));
-        }
-        if !ok || !act.is_finite() {
-            continue;
-        }
-        let slack = ((rhs as f64) - act).max(0.0);
-        if slack <= MAX_SLACK {
-            let idx = rows.len();
-            for &(c, _) in &terms {
-                col_to_rows.entry(c).or_default().push(idx);
-            }
-            rows.push(LocalRow {
-                premise: *premise,
-                terms,
-                rhs,
-                slack,
-                max_abs,
-                validity: base.validity,
-            });
+            active.rows.push(row);
         }
     }
 
-    for list in col_to_rows.values_mut() {
-        list.sort_by(|&l_idx, &r_idx| {
-            let l = rows.get(l_idx);
-            let r = rows.get(r_idx);
-            match (l, r) {
-                (Some(l), Some(r)) => {
-                    let lt = l.slack > TIGHT_SLACK;
-                    let rt = r.slack > TIGHT_SLACK;
-                    lt.cmp(&rt)
-                        .then_with(|| l.slack.total_cmp(&r.slack))
-                        .then_with(|| l.terms.len().cmp(&r.terms.len()))
-                        .then_with(|| l_idx.cmp(&r_idx))
-                }
-                _ => l_idx.cmp(&r_idx),
+    let rows = &active.rows;
+    for list in active.col_to_rows.values_mut() {
+        list.sort_by(|&l_idx, &r_idx| match (rows.get(l_idx), rows.get(r_idx)) {
+            (Some(l), Some(r)) => {
+                let lt = l.slack > TIGHT_SLACK;
+                let rt = r.slack > TIGHT_SLACK;
+                lt.cmp(&rt)
+                    .then_with(|| l.slack.total_cmp(&r.slack))
+                    .then_with(|| l.terms.len().cmp(&r.terms.len()))
+                    .then_with(|| l_idx.cmp(&r_idx))
             }
+            _ => l_idx.cmp(&r_idx),
         });
     }
 
-    ActiveRows {
-        rows,
-        col_to_rows,
-        work,
-        cancelled: false,
+    active
+}
+
+/// Base indices by ascending support while the sort is affordable, otherwise in stored order.
+fn scan_order(bases: separate::BaseSlices<'_>, scan_budget: u64, work: &mut u64) -> Vec<usize> {
+    let sort_cost = util::sat_u64(bases.len().div_ceil(8));
+    if sort_cost >= scan_budget {
+        return (0..bases.len()).collect();
     }
+    *work = work.saturating_add(sort_cost);
+    let mut ranked: Vec<(usize, usize)> = bases
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, base)| {
+            let len = base.derivation.len();
+            (len > 0).then_some((len, idx))
+        })
+        .collect();
+    ranked.sort_unstable();
+
+    ranked.into_iter().map(|(_, idx)| idx).collect()
+}
+
+/// Reads `base` as a nearly tight row of small coefficients over a single unscaled premise.
+fn read_active_row(
+    env: &separate::SeparationEnv<'_>,
+    base: &separate::BaseInequality,
+    scan_budget: u64,
+    work: &mut u64,
+) -> Option<LocalRow> {
+    let small = |value: i128| {
+        i64::try_from(value)
+            .ok()
+            .filter(|value| value.saturating_abs() <= MAX_ROW_COEFF)
+    };
+    let premise = match base.rows.as_slice() {
+        [(premise, 1)]
+            if env.is_active(base.validity) && env.join_scope(base.validity).is_some() =>
+        {
+            *premise
+        }
+        _ => {
+            *work = work.saturating_add(1);
+            return None;
+        }
+    };
+    let len = base.derivation.len();
+    if len == 0 {
+        return None;
+    }
+    let Some(rhs) = small(base.derivation.upper()) else {
+        *work = work.saturating_add(1);
+        return None;
+    };
+
+    let mut terms = Vec::with_capacity(len);
+    let mut max_abs = rhs.saturating_abs();
+    let mut activity = 0.0_f64;
+    for (col, coeff) in base.derivation.terms() {
+        *work = work.saturating_add(1);
+        if *work >= scan_budget {
+            return None;
+        }
+        let coeff = small(coeff)?;
+        max_abs = max_abs.max(coeff.saturating_abs());
+        activity += (coeff as f64) * env.relaxation.value(col);
+        terms.push((col, coeff));
+    }
+    if !activity.is_finite() {
+        return None;
+    }
+    let slack = ((rhs as f64) - activity).max(0.0);
+
+    (slack <= MAX_SLACK).then_some(LocalRow {
+        premise,
+        terms,
+        rhs,
+        slack,
+        max_abs,
+        validity: base.validity,
+    })
 }
 
 fn select_disjunctions(

@@ -239,9 +239,7 @@ fn separate_clique_implied(env: &separate::SeparationEnv<'_>, ctx: &mut CliqueIm
         if *ctx.work >= env.control.budget || env.is_cancelled() {
             break;
         }
-        *ctx.work = ctx
-            .work
-            .saturating_add(u64::try_from(rec.members.len().div_ceil(4).max(1)).unwrap_or(1));
+        *ctx.work = ctx.work.saturating_add(exact::sweep_ops(rec.members.len()));
         if rec.members.len() < 2
             || !structure::is_valid_at(rec.validity, env.scope.level, env.scope.lineage)
         {

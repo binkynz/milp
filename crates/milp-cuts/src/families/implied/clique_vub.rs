@@ -5,10 +5,14 @@ use std::collections::BTreeMap;
 use milp_core::domain;
 use milp_core::problem::column;
 use milp_core::space::validity;
-use milp_model::kernel::{cut_proof as pf, structure};
+use milp_model::kernel::{cut, cut_proof as pf, structure};
 
+use super::relations::VarBoundRelation;
 use crate::env as separate;
 use crate::exact;
+
+/// Clique literal, the variable bound anchored at it, and the capacity between its two bounds.
+type AnchoredLiteral<'a> = (structure::BinaryLiteral, &'a VarBoundRelation, i128);
 
 pub(super) struct CliqueAnchorTarget<'a> {
     pub(super) rec: &'a structure::CliqueRecord,
@@ -20,7 +24,7 @@ pub(super) struct CliqueAnchorTarget<'a> {
 fn vub_rows_exact_linear(
     env: &separate::SeparationEnv<'_>,
     col: column::Id,
-    rel: &super::relations::VarBoundRelation,
+    rel: &VarBoundRelation,
     scope: validity::Validity,
 ) -> bool {
     let Some(cap) = rel.hi_off.checked_sub(rel.lo_off) else {
@@ -55,18 +59,9 @@ fn clique_rows_exact_linear(
     if rows.is_empty() {
         return false;
     }
-    let mut terms = Vec::with_capacity(members.len());
-    let mut upper = 1_i128;
-    for &lit in members {
-        let Some((term, cnst)) = separate::literal_restore(lit, 1) else {
-            return false;
-        };
-        let Some(next_u) = upper.checked_sub(cnst) else {
-            return false;
-        };
-        upper = next_u;
-        terms.push(term);
-    }
+    let Some((terms, upper)) = separate::clique_row(members) else {
+        return false;
+    };
     let comb = pf::CombinedProof::new(rows.to_vec(), Vec::new(), 1, pf::RoundMode::Exact);
     exact::coarsen::is_combined_proof_certifiable(
         env.model.problem,
@@ -101,110 +96,104 @@ fn push_clique_other_member_bounds(
     }
 }
 
+/// Two clique literals `a` and `b` whose variable bounds share one anchor, with the capacity each
+/// adds to it.
+struct AnchoredPair<'a> {
+    rel_a: &'a VarBoundRelation,
+    rel_b: &'a VarBoundRelation,
+    lit_a: structure::BinaryLiteral,
+    lit_b: structure::BinaryLiteral,
+    cap_a: i128,
+    cap_b: i128,
+}
+
+impl AnchoredPair<'_> {
+    /// Proves the pair's cut by splitting on `lit_a.column`: `x <= 0` on arm 0, `x >= 1` on arm 1.
+    ///
+    /// `off_a` is the variable bound that applies while `lit_a` is off and `on_a` the one that
+    /// applies while it is on, when the clique forces `lit_b` off.
+    fn split_proof(
+        &self,
+        env: &separate::SeparationEnv<'_>,
+        target: &CliqueAnchorTarget<'_>,
+        off_a: &VarBoundRelation,
+        on_a: &VarBoundRelation,
+    ) -> Option<pf::CutProof> {
+        let lineage = env.scope.lineage;
+        let val = separate::join_validity(target.base_val, self.rel_a.validity, lineage)
+            .and_then(|v| separate::join_validity(v, self.rel_b.validity, lineage))?;
+        if env.is_certified_vipr()
+            && (!vub_rows_exact_linear(env, target.target_col, self.rel_a, val)
+                || !vub_rows_exact_linear(env, target.target_col, self.rel_b, val)
+                || !clique_rows_exact_linear(env, &target.rec.members, target.clique_rows, val))
+        {
+            return None;
+        }
+
+        let mut lit_off = split_premises(off_a);
+        lit_off.push((pf::SplitPremise::Assumed, self.cap_a));
+        let mut lit_on = split_premises(on_a);
+        for &(rp, w) in target.clique_rows {
+            lit_on.push((pf::SplitPremise::Row(rp), self.cap_b.checked_mul(w)?));
+        }
+        push_clique_other_member_bounds(
+            &target.rec.members,
+            self.lit_a,
+            self.lit_b,
+            self.cap_b,
+            &mut lit_on,
+        );
+        lit_on.push((pf::SplitPremise::Assumed, self.cap_b));
+        let arms = match self.lit_a.polarity {
+            structure::BinaryPolarity::One => [lit_off, lit_on],
+            structure::BinaryPolarity::Zero => [lit_on, lit_off],
+        };
+
+        Some(pf::CutProof::split(
+            env.scope.guard(val),
+            pf::SplitProof::new(
+                vec![(self.lit_a.column, 1)],
+                0,
+                arms.map(|premises| pf::SplitArm::new(1, premises)),
+            ),
+        ))
+    }
+}
+
+fn split_premises(rel: &VarBoundRelation) -> Vec<(pf::SplitPremise, i128)> {
+    let rows = rel
+        .rows
+        .iter()
+        .map(|&(rp, w)| (pf::SplitPremise::Row(rp), w));
+    let cols = rel
+        .cols
+        .iter()
+        .map(|&(cp, w)| (pf::SplitPremise::Column(cp), w));
+
+    rows.chain(cols).collect()
+}
+
 pub(super) fn emit_lower_anchored_clique_vub(
     env: &separate::SeparationEnv<'_>,
     target: &CliqueAnchorTarget<'_>,
     glob_lo: i64,
-    by_lit: &BTreeMap<structure::BinaryLiteral, &super::relations::VarBoundRelation>,
+    by_lit: &BTreeMap<structure::BinaryLiteral, &VarBoundRelation>,
     ctx: &mut super::CliqueImpliedCtx<'_>,
 ) {
-    let mut matched: Vec<&super::relations::VarBoundRelation> = Vec::new();
-    for m in &target.rec.members {
-        if let Some(rel) = by_lit.get(m)
-            && rel.lo_off == i128::from(glob_lo)
-        {
-            matched.push(rel);
-        }
-    }
-    let (Some(&rel_a), Some(&rel_b)) = (matched.first(), matched.get(1)) else {
+    let anchor = i128::from(glob_lo);
+    let mut matched = target
+        .rec
+        .members
+        .iter()
+        .filter_map(|m| by_lit.get(m).copied())
+        .filter(|rel| rel.lo_off == anchor);
+    let (Some(rel_a), Some(rel_b)) = (matched.next(), matched.next()) else {
         return;
     };
-    let Some(cap_a) = rel_a.hi_off.checked_sub(i128::from(glob_lo)) else {
+    let Some(proof) = lower_anchor_proof(env, target, anchor, rel_a, rel_b) else {
         return;
     };
-    let Some(cap_b) = rel_b.hi_off.checked_sub(i128::from(glob_lo)) else {
-        return;
-    };
-    let Some(deriv) =
-        exact::Derivation::raw_exact(vec![(target.target_col, 1)], i128::from(glob_lo))
-    else {
-        return;
-    };
-    let proof = if cap_a == 0 {
-        let Some(val) = separate::join_validity(target.base_val, rel_a.validity, env.scope.lineage)
-        else {
-            return;
-        };
-        rel_a.to_cut_proof(env.scope.guard(val))
-    } else if cap_b == 0 {
-        let Some(val) = separate::join_validity(target.base_val, rel_b.validity, env.scope.lineage)
-        else {
-            return;
-        };
-        rel_b.to_cut_proof(env.scope.guard(val))
-    } else if cap_a > 0 && cap_b > 0 {
-        let Some(val) = separate::join_validity(target.base_val, rel_a.validity, env.scope.lineage)
-            .and_then(|v| separate::join_validity(v, rel_b.validity, env.scope.lineage))
-        else {
-            return;
-        };
-        if env.is_certified_vipr()
-            && (!vub_rows_exact_linear(env, target.target_col, rel_a, val)
-                || !vub_rows_exact_linear(env, target.target_col, rel_b, val)
-                || !clique_rows_exact_linear(env, &target.rec.members, target.clique_rows, val))
-        {
-            return;
-        }
-        let mut p_zero: Vec<_> = rel_a
-            .rows
-            .iter()
-            .map(|&(rp, w)| (pf::SplitPremise::Row(rp), w))
-            .collect();
-        p_zero.extend(
-            rel_a
-                .cols
-                .iter()
-                .map(|&(cp, w)| (pf::SplitPremise::Column(cp), w)),
-        );
-        p_zero.push((pf::SplitPremise::Assumed, cap_a));
-        let mut p_one: Vec<_> = rel_b
-            .rows
-            .iter()
-            .map(|&(rp, w)| (pf::SplitPremise::Row(rp), w))
-            .collect();
-        p_one.extend(
-            rel_b
-                .cols
-                .iter()
-                .map(|&(cp, w)| (pf::SplitPremise::Column(cp), w)),
-        );
-        for &(rp, w) in target.clique_rows {
-            let Some(scaled) = cap_b.checked_mul(w) else {
-                return;
-            };
-            p_one.push((pf::SplitPremise::Row(rp), scaled));
-        }
-        push_clique_other_member_bounds(
-            &target.rec.members,
-            rel_a.lit,
-            rel_b.lit,
-            cap_b,
-            &mut p_one,
-        );
-        p_one.push((pf::SplitPremise::Assumed, cap_b));
-        let arms = match rel_a.lit.polarity {
-            structure::BinaryPolarity::One => {
-                [pf::SplitArm::new(1, p_zero), pf::SplitArm::new(1, p_one)]
-            }
-            structure::BinaryPolarity::Zero => {
-                [pf::SplitArm::new(1, p_one), pf::SplitArm::new(1, p_zero)]
-            }
-        };
-        pf::CutProof::split(
-            env.scope.guard(val),
-            pf::SplitProof::new(vec![(rel_a.lit.column, 1)], 0, arms),
-        )
-    } else {
+    let Some(deriv) = exact::Derivation::raw_exact(vec![(target.target_col, 1)], anchor) else {
         return;
     };
     ctx.cuts.extend(super::finalize_cut(
@@ -216,84 +205,62 @@ pub(super) fn emit_lower_anchored_clique_vub(
     ));
 }
 
+/// Proves that the target never exceeds `anchor`, since at most one of two clique literals is on.
+fn lower_anchor_proof(
+    env: &separate::SeparationEnv<'_>,
+    target: &CliqueAnchorTarget<'_>,
+    anchor: i128,
+    rel_a: &VarBoundRelation,
+    rel_b: &VarBoundRelation,
+) -> Option<pf::CutProof> {
+    let cap_a = rel_a.hi_off.checked_sub(anchor)?;
+    let cap_b = rel_b.hi_off.checked_sub(anchor)?;
+    if cap_a == 0 || cap_b == 0 {
+        let rel = if cap_a == 0 { rel_a } else { rel_b };
+        let val = separate::join_validity(target.base_val, rel.validity, env.scope.lineage)?;
+        return Some(rel.to_cut_proof(env.scope.guard(val)));
+    }
+    if cap_a < 0 || cap_b < 0 {
+        return None;
+    }
+    let pair = AnchoredPair {
+        rel_a,
+        rel_b,
+        lit_a: rel_a.lit,
+        lit_b: rel_b.lit,
+        cap_a,
+        cap_b,
+    };
+
+    pair.split_proof(env, target, rel_a, rel_b)
+}
+
 pub(super) fn emit_upper_anchored_clique_vub(
     env: &separate::SeparationEnv<'_>,
     target: &CliqueAnchorTarget<'_>,
     glob_hi: i64,
-    by_lit: &BTreeMap<structure::BinaryLiteral, &super::relations::VarBoundRelation>,
+    by_lit: &BTreeMap<structure::BinaryLiteral, &VarBoundRelation>,
     ctx: &mut super::CliqueImpliedCtx<'_>,
 ) {
-    let mut matched: Vec<(
-        structure::BinaryLiteral,
-        &super::relations::VarBoundRelation,
-        i128,
-    )> = Vec::new();
-    for m in &target.rec.members {
-        if let Some(rel) = by_lit.get(&m.negated())
+    let mut matched: Vec<AnchoredLiteral<'_>> = Vec::new();
+    for &m in &target.rec.members {
+        if let Some(&rel) = by_lit.get(&m.negated())
             && rel.hi_off == i128::from(glob_hi)
             && rel.hi_off > rel.lo_off
-            && let Some(cap) = i128::from(glob_hi).checked_sub(rel.lo_off)
-            && cap > 0
+            && let Some(cap) = rel.hi_off.checked_sub(rel.lo_off)
         {
-            matched.push((*m, rel, cap));
+            matched.push((m, rel, cap));
         }
     }
     if matched.len() < 2 {
         return;
     }
-
-    if matched.len() >= 3 && !env.is_certified_vipr() {
-        let mut val = target.base_val;
-        let mut all_rows = target.clique_rows.to_vec();
-        let mut all_cols = Vec::new();
-        let mut raw_terms: Vec<(column::Id, i128)> = vec![(target.target_col, 1)];
-        let mut upper = i128::from(glob_hi);
-        let mut ok = true;
-        for &(lit, rel, cap) in &matched {
-            let Some(next_v) = separate::join_validity(val, rel.validity, env.scope.lineage) else {
-                ok = false;
-                break;
-            };
-            val = next_v;
-            all_rows.extend(rel.rows.iter().copied());
-            all_cols.extend(rel.cols.iter().copied());
-            let Some(((col, coeff), cnst)) = separate::literal_restore(lit, cap) else {
-                ok = false;
-                break;
-            };
-            let Some(next_u) = upper.checked_sub(cnst) else {
-                ok = false;
-                break;
-            };
-            raw_terms.push((col, coeff));
-            upper = next_u;
-        }
-        if ok && let Some(deriv) = exact::Derivation::raw_exact(raw_terms, upper) {
-            let proof = if all_rows.is_empty() && all_cols.is_empty() {
-                pf::CutProof::uncertified(env.scope.guard(val))
-            } else {
-                let base_ev = pf::ProofEvidence::Combined(pf::CombinedProof::new(
-                    all_rows,
-                    all_cols,
-                    1,
-                    pf::RoundMode::Exact,
-                ));
-                pf::CutProof::relaxed(
-                    env.scope.guard(val),
-                    pf::RelaxedProof::new(
-                        Box::new(base_ev),
-                        1,
-                        Vec::new(),
-                        Vec::new(),
-                        pf::RoundMode::Exact,
-                    ),
-                )
-            };
-            if let Some(cut) = super::finalize_cut(env, &deriv, proof, ctx.min_viol, ctx.min_eff) {
-                ctx.cuts.push(cut);
-                return;
-            }
-        }
+    if matched.len() >= 3
+        && !env.is_certified_vipr()
+        && let Some(cut) = aggregated_upper_cut(env, target, glob_hi, &matched, ctx)
+    {
+        ctx.cuts.push(cut);
+        return;
     }
 
     matched.sort_by(|l, r| {
@@ -304,120 +271,80 @@ pub(super) fn emit_upper_anchored_clique_vub(
             .total_cmp(&score(l.0, l.2))
             .then_with(|| l.0.cmp(&r.0))
     });
-    let Some((lit_a, rel_a, cap_a)) = matched.first().copied() else {
+    let Some((&first, rest)) = matched.split_first() else {
         return;
     };
-    for &(lit_b, rel_b, cap_b) in matched.iter().skip(1) {
-        if *ctx.work >= env.control.budget || env.is_cancelled() {
+    for &other in rest {
+        if env.must_stop(*ctx.work) {
             break;
         }
         *ctx.work = ctx.work.saturating_add(1);
-        emit_upper_pair_split_cut(
-            env,
-            target,
-            glob_hi,
-            (lit_a, rel_a, cap_a),
-            (lit_b, rel_b, cap_b),
-            ctx,
-        );
+        emit_upper_pair_split_cut(env, target, glob_hi, first, other, ctx);
     }
+}
+
+/// Builds the cut over every matched literal at once, which no single split proves.
+fn aggregated_upper_cut(
+    env: &separate::SeparationEnv<'_>,
+    target: &CliqueAnchorTarget<'_>,
+    glob_hi: i64,
+    matched: &[AnchoredLiteral<'_>],
+    ctx: &super::CliqueImpliedCtx<'_>,
+) -> Option<cut::Cut> {
+    let mut validity = target.base_val;
+    let mut rows = target.clique_rows.to_vec();
+    let mut cols = Vec::new();
+    for (_, rel, _) in matched {
+        validity = separate::join_validity(validity, rel.validity, env.scope.lineage)?;
+        rows.extend(rel.rows.iter().copied());
+        cols.extend(rel.cols.iter().copied());
+    }
+    let literals = matched.iter().map(|&(lit, _, cap)| (lit, cap));
+    let deriv = upper_anchor_row(target.target_col, glob_hi, literals)?;
+    let guard = env.scope.guard(validity);
+    let proof = if rows.is_empty() && cols.is_empty() {
+        pf::CutProof::uncertified(guard)
+    } else {
+        let combined = pf::CombinedProof::new(rows, cols, 1, pf::RoundMode::Exact);
+        pf::CutProof::relaxed(
+            guard,
+            pf::RelaxedProof::new(
+                Box::new(pf::ProofEvidence::Combined(combined)),
+                1,
+                Vec::new(),
+                Vec::new(),
+                pf::RoundMode::Exact,
+            ),
+        )
+    };
+
+    super::finalize_cut(env, &deriv, proof, ctx.min_viol, ctx.min_eff)
 }
 
 fn emit_upper_pair_split_cut(
     env: &separate::SeparationEnv<'_>,
     target: &CliqueAnchorTarget<'_>,
     glob_hi: i64,
-    (lit_a, rel_a, cap_a): (
-        structure::BinaryLiteral,
-        &super::relations::VarBoundRelation,
-        i128,
-    ),
-    (lit_b, rel_b, cap_b): (
-        structure::BinaryLiteral,
-        &super::relations::VarBoundRelation,
-        i128,
-    ),
+    (lit_a, rel_a, cap_a): AnchoredLiteral<'_>,
+    (lit_b, rel_b, cap_b): AnchoredLiteral<'_>,
     ctx: &mut super::CliqueImpliedCtx<'_>,
 ) {
-    let Some(val) = separate::join_validity(target.base_val, rel_a.validity, env.scope.lineage)
-        .and_then(|v| separate::join_validity(v, rel_b.validity, env.scope.lineage))
+    let pair = AnchoredPair {
+        rel_a,
+        rel_b,
+        lit_a,
+        lit_b,
+        cap_a,
+        cap_b,
+    };
+    let Some(proof) = pair.split_proof(env, target, rel_b, rel_a) else {
+        return;
+    };
+    let Some(deriv) =
+        upper_anchor_row(target.target_col, glob_hi, [(lit_a, cap_a), (lit_b, cap_b)])
     else {
         return;
     };
-    if env.is_certified_vipr()
-        && (!vub_rows_exact_linear(env, target.target_col, rel_a, val)
-            || !vub_rows_exact_linear(env, target.target_col, rel_b, val)
-            || !clique_rows_exact_linear(env, &target.rec.members, target.clique_rows, val))
-    {
-        return;
-    }
-
-    let Some(((col_a, coeff_a), cnst_a)) = separate::literal_restore(lit_a, cap_a) else {
-        return;
-    };
-    let Some(((col_b, coeff_b), cnst_b)) = separate::literal_restore(lit_b, cap_b) else {
-        return;
-    };
-    let Some(upper) = i128::from(glob_hi)
-        .checked_sub(cnst_a)
-        .and_then(|u| u.checked_sub(cnst_b))
-    else {
-        return;
-    };
-    let raw_terms = vec![(target.target_col, 1), (col_a, coeff_a), (col_b, coeff_b)];
-    let Some(deriv) = exact::Derivation::raw_exact(raw_terms, upper) else {
-        return;
-    };
-
-    // Disjunction splits on `lit_a.column`: `x <= 0` on arm 0, `x >= 1` on arm 1.
-    let (prems_lit_zero, prems_lit_one) = {
-        let mut p_zero = Vec::new();
-        for &(rp, w) in &rel_b.rows {
-            p_zero.push((pf::SplitPremise::Row(rp), w));
-        }
-        p_zero.extend(
-            rel_b
-                .cols
-                .iter()
-                .map(|&(cp, w)| (pf::SplitPremise::Column(cp), w)),
-        );
-        p_zero.push((pf::SplitPremise::Assumed, cap_a));
-
-        let mut p_one = Vec::new();
-        for &(rp, w) in &rel_a.rows {
-            p_one.push((pf::SplitPremise::Row(rp), w));
-        }
-        p_one.extend(
-            rel_a
-                .cols
-                .iter()
-                .map(|&(cp, w)| (pf::SplitPremise::Column(cp), w)),
-        );
-        for &(rp, w) in target.clique_rows {
-            let Some(scaled) = cap_b.checked_mul(w) else {
-                return;
-            };
-            p_one.push((pf::SplitPremise::Row(rp), scaled));
-        }
-        push_clique_other_member_bounds(&target.rec.members, lit_a, lit_b, cap_b, &mut p_one);
-        p_one.push((pf::SplitPremise::Assumed, cap_b));
-
-        (p_zero, p_one)
-    };
-    let arms = match lit_a.polarity {
-        structure::BinaryPolarity::One => [
-            pf::SplitArm::new(1, prems_lit_zero),
-            pf::SplitArm::new(1, prems_lit_one),
-        ],
-        structure::BinaryPolarity::Zero => [
-            pf::SplitArm::new(1, prems_lit_one),
-            pf::SplitArm::new(1, prems_lit_zero),
-        ],
-    };
-    let proof = pf::CutProof::split(
-        env.scope.guard(val),
-        pf::SplitProof::new(vec![(lit_a.column, 1)], 0, arms),
-    );
     ctx.cuts.extend(super::finalize_cut(
         env,
         &deriv,
@@ -425,6 +352,23 @@ fn emit_upper_pair_split_cut(
         ctx.min_viol,
         ctx.min_eff,
     ));
+}
+
+/// Builds `target + sum cap * lit <= glob_hi`.
+fn upper_anchor_row(
+    target: column::Id,
+    glob_hi: i64,
+    literals: impl IntoIterator<Item = (structure::BinaryLiteral, i128)>,
+) -> Option<exact::Derivation> {
+    let mut terms: Vec<(column::Id, i128)> = vec![(target, 1)];
+    let mut upper = i128::from(glob_hi);
+    for (lit, cap) in literals {
+        let (term, constant) = separate::literal_restore(lit, cap)?;
+        terms.push(term);
+        upper = upper.checked_sub(constant)?;
+    }
+
+    exact::Derivation::raw_exact(terms, upper)
 }
 
 #[cfg(test)]

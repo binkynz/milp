@@ -27,11 +27,16 @@ use milp_exact::integer;
 use milp_model::kernel::{cut, cut_proof as pf};
 use milp_model::policy;
 
+use crate::env as separate;
+
 pub use self::bounds::{
     BoundSides, Shift, SideAuthority, read_col_bound_sides, read_row_bound_sides,
     read_session_col_bound_sides, read_session_row_bound_sides,
 };
 pub use self::mir::MirRounding;
+
+/// Largest coefficient magnitude the LP engine accepts without losing precision.
+const MAX_ENGINE_COEFF: u128 = 1 << 40;
 
 /// Exact problem, bound-side, lineage, validity, and certification context for fallback cut finalization.
 #[derive(Clone, Copy)]
@@ -41,6 +46,16 @@ pub(crate) struct FallbackContext<'a> {
     pub(crate) lineage: Option<&'a space_node::Lineage>,
     pub(crate) node_validity: Option<validity::Validity>,
     pub(crate) certified: policy::CertifiedMode,
+}
+
+impl FallbackContext<'_> {
+    /// Returns `built` with evidence a VIPR checker accepts, or unchanged outside VIPR mode.
+    fn certify(&self, built: cut::Cut) -> Option<cut::Cut> {
+        if matches!(self.certified, policy::CertifiedMode::Vipr) {
+            return verify_vipr_cut(self, built);
+        }
+        Some(built)
+    }
 }
 
 /// Exact variable-bound substitution (`var <=/>= factor * binary + offset`) used to absorb an
@@ -72,6 +87,11 @@ pub(super) struct SubstitutedRemainders {
 /// map, against the `25` to `90` ns per Cut operation that the separators average under the
 /// default family weights.
 const SORT_COMPARISONS_PER_CUT_OP: u64 = 16;
+
+/// Work charged for one sweep over `len` contiguous terms: a quarter operation each, at least one.
+pub(crate) fn sweep_ops(len: usize) -> u64 {
+    util::sat_u64(len.div_ceil(4).max(1))
+}
 
 /// Deterministic Cut-operation count for canonicalizing `len` raw `(column, coeff)` terms into a
 /// [`Derivation`]: one operation per term for the adjacent-merge sweep, plus the
@@ -281,63 +301,30 @@ impl Derivation {
         if self.terms.is_empty() {
             return None;
         }
-        let all_integer = self.all_integer(problem);
         let gcd = integer::gcd_all_i128(self.terms.iter().map(|&(_, v)| v));
         let divisor = i128::try_from(gcd).ok().filter(|&d| d > 0).unwrap_or(1);
-        if divisor <= 1 {
+        let is_exact = self.upper.rem_euclid(divisor) == 0;
+        if divisor == 1 || !(is_exact || self.all_integer(problem)) {
             return Some((self.clone(), 1, pf::RoundMode::Exact));
         }
+        let terms = self.terms.iter().map(|&(col, c)| (col, c / divisor));
+        let reduced = Self {
+            terms: terms.collect(),
+            upper: self.upper.div_euclid(divisor),
+        };
+        let mode = if is_exact {
+            pf::RoundMode::Exact
+        } else {
+            pf::RoundMode::IntegerRounded
+        };
 
-        if all_integer {
-            let reduced: Vec<(column::Id, i128)> = self
-                .terms
-                .iter()
-                .map(|&(col, coeff)| (col, coeff / divisor))
-                .collect();
-            let new_upper = self.upper.div_euclid(divisor);
-            let mode = if self.upper.rem_euclid(divisor) != 0 {
-                pf::RoundMode::IntegerRounded
-            } else {
-                pf::RoundMode::Exact
-            };
-
-            return Some((
-                Self {
-                    terms: reduced,
-                    upper: new_upper,
-                },
-                divisor,
-                mode,
-            ));
-        }
-
-        if self.upper.rem_euclid(divisor) == 0 {
-            let reduced: Vec<(column::Id, i128)> = self
-                .terms
-                .iter()
-                .map(|&(col, coeff)| (col, coeff / divisor))
-                .collect();
-
-            return Some((
-                Self {
-                    terms: reduced,
-                    upper: self.upper / divisor,
-                },
-                divisor,
-                pf::RoundMode::Exact,
-            ));
-        }
-
-        Some((self.clone(), 1, pf::RoundMode::Exact))
+        Some((reduced, divisor, mode))
     }
 
     pub(super) fn all_integer(&self, problem: &problem::Problem) -> bool {
-        self.terms.iter().all(|&(col, _)| {
-            problem
-                .columns()
-                .get(col)
-                .is_some_and(|c| c.integrality() == column::Integrality::Integer)
-        })
+        self.terms
+            .iter()
+            .all(|&(col, _)| separate::is_integer_column(problem, col))
     }
 
     /// Converts this inequality into an exact solver [`cut::Cut`].
@@ -372,83 +359,64 @@ impl Derivation {
         proof: pf::CutProof,
         mut fallback: impl FnMut(column::Id, domain::Side) -> Option<RemainderSub>,
     ) -> Option<cut::Cut> {
-        let (reduced, gcd_div, gcd_mode) = self.gcd_reduce(ctx.problem)?;
-        let all_reduced_int = reduced.all_integer(ctx.problem);
-        let gcd_proof = coarsen::update_proof_for_coarsening(
-            &proof,
-            gcd_div,
-            coarsen::CoarsenSpec {
-                step: if gcd_mode == pf::RoundMode::IntegerRounded {
-                    coarsen::CoarsenStep::Rounded
-                } else {
-                    coarsen::CoarsenStep::Exact
-                },
-                target: if all_reduced_int {
-                    coarsen::TargetIntegrality::AllInteger
-                } else {
-                    coarsen::TargetIntegrality::Mixed
-                },
-            },
-            &[],
-            &[],
-            ctx.certified,
-        )?;
-        let coeff_safe = 1_u128 << 40;
-        let rhs_safe = u128::from(domain::BOUND_LIMIT.unsigned_abs());
-        let built = if let Some(cut) =
-            reduced.try_build_cut(slot, gcd_proof.clone(), coeff_safe, rhs_safe)
-        {
-            cut
-        } else {
+        let (reduced, gcd_proof) = self.gcd_reduce_with_proof(&ctx, &proof)?;
+        let built = match reduced.try_build_cut(slot, &gcd_proof) {
+            Some(cut) => cut,
             // Exact power-of-two upward relaxation when coefficients exceed LP solver limits.
-            reduced.build_cut_bounded_dynamism_with_fallback_inner(
+            None => reduced.relax_until_bounded(
                 slot,
-                ctx,
-                gcd_proof,
-                coeff_safe,
+                &ctx,
+                &gcd_proof,
+                MAX_ENGINE_COEFF,
                 &mut fallback,
-            )?
+            )?,
         };
-        if matches!(ctx.certified, policy::CertifiedMode::Vipr) {
-            return verify_vipr_cut(&ctx, built);
-        }
-        Some(built)
+
+        ctx.certify(built)
     }
 
-    pub(super) fn try_build_cut(
+    /// Applies [`Self::gcd_reduce`] and carries `proof` across the division.
+    fn gcd_reduce_with_proof(
         &self,
-        slot: cut::SeparatorSlot,
-        proof: pf::CutProof,
-        coeff_safe: u128,
-        rhs_safe: u128,
-    ) -> Option<cut::Cut> {
-        if self.terms.is_empty() {
-            return None;
-        }
-        let max_term_abs = self
-            .terms
-            .iter()
-            .map(|&(_, c)| c.unsigned_abs())
-            .max()
-            .unwrap_or(0);
-        if max_term_abs > coeff_safe || self.upper.unsigned_abs() > rhs_safe {
-            return None;
-        }
-        let terms: Vec<(column::Id, i64)> = self
-            .terms
-            .iter()
-            .filter_map(|&(col, c)| i64::try_from(c).ok().map(|v| (col, v)))
-            .collect();
-        if terms.len() != self.terms.len() {
-            return None;
-        }
-        let rhs = i64::try_from(self.upper).ok()?;
+        ctx: &FallbackContext<'_>,
+        proof: &pf::CutProof,
+    ) -> Option<(Self, pf::CutProof)> {
+        let (reduced, divisor, mode) = self.gcd_reduce(ctx.problem)?;
+        let spec = coarsen::CoarsenSpec::new(
+            mode == pf::RoundMode::IntegerRounded,
+            reduced.all_integer(ctx.problem),
+        );
+        let reduced_proof =
+            coarsen::update_proof_for_coarsening(proof, divisor, spec, &[], &[], ctx.certified)?;
 
-        cut::Cut::new(slot, terms, rhs, proof)
+        Some((reduced, reduced_proof))
+    }
+
+    fn try_build_cut(&self, slot: cut::SeparatorSlot, proof: &pf::CutProof) -> Option<cut::Cut> {
+        let (terms, upper) = self.engine_row()?;
+
+        cut::Cut::new(slot, terms, upper, proof.clone())
+    }
+
+    /// Narrows this inequality to the `i64` row the LP engine accepts, or `None` when a
+    /// coefficient exceeds [`MAX_ENGINE_COEFF`] or `upper` exceeds [`domain::BOUND_LIMIT`].
+    fn engine_row(&self) -> Option<(Vec<(column::Id, i64)>, i64)> {
+        let max_upper = u128::from(domain::BOUND_LIMIT.unsigned_abs());
+        let max_term = self.terms.iter().map(|&(_, c)| c.unsigned_abs()).max()?;
+        if max_term > MAX_ENGINE_COEFF || self.upper.unsigned_abs() > max_upper {
+            return None;
+        }
+        let terms = self
+            .terms
+            .iter()
+            .map(|&(col, c)| i64::try_from(c).ok().map(|v| (col, v)))
+            .collect::<Option<Vec<_>>>()?;
+
+        Some((terms, i64::try_from(self.upper).ok()?))
     }
 }
 
-pub(super) fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Option<cut::Cut> {
+fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Option<cut::Cut> {
     match &built.proof().evidence {
         pf::ProofEvidence::Combined(comb) => {
             let terms_i128: Vec<(column::Id, i128)> = built
@@ -490,12 +458,9 @@ pub(super) fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Opt
             merged.retain(|_, c| *c != 0);
             if merged.is_empty()
                 || split.floor.checked_add(1).is_none()
-                || !merged.keys().all(|&col| {
-                    ctx.problem
-                        .columns()
-                        .get(col)
-                        .is_some_and(|info| info.integrality() == column::Integrality::Integer)
-                })
+                || !merged
+                    .keys()
+                    .all(|&col| separate::is_integer_column(ctx.problem, col))
                 || split.arms.iter().any(|arm| {
                     arm.divisor <= 0
                         || arm.premises.iter().any(|(premise, w)| {

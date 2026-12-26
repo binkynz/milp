@@ -55,17 +55,7 @@ impl super::CutLoopController {
                 cursor = cursor.saturating_add(1);
             }
         }
-        for slot in [
-            cut::SeparatorSlot::Gomory,
-            cut::SeparatorSlot::Knapsack,
-            cut::SeparatorSlot::Mir,
-            cut::SeparatorSlot::Clique,
-            cut::SeparatorSlot::ZeroHalf,
-            cut::SeparatorSlot::Flow,
-            cut::SeparatorSlot::StrongCg,
-            cut::SeparatorSlot::Implied,
-            cut::SeparatorSlot::Cglp,
-        ] {
+        for slot in super::round::SEPARATION_ORDER {
             if !used.contains(slot)
                 && let Some(dst) = order.get_mut(cursor)
             {
@@ -81,17 +71,9 @@ impl super::CutLoopController {
     /// Returns the deterministic execution order across all nine separator slots for this context.
     #[must_use]
     pub fn separation_order(&self) -> [cut::SeparatorSlot; cut::SeparatorSlot::ALL.len()] {
-        self.scheduling.family_order.unwrap_or([
-            cut::SeparatorSlot::Gomory,
-            cut::SeparatorSlot::Knapsack,
-            cut::SeparatorSlot::Mir,
-            cut::SeparatorSlot::Clique,
-            cut::SeparatorSlot::ZeroHalf,
-            cut::SeparatorSlot::Flow,
-            cut::SeparatorSlot::StrongCg,
-            cut::SeparatorSlot::Implied,
-            cut::SeparatorSlot::Cglp,
-        ])
+        self.scheduling
+            .family_order
+            .unwrap_or(super::round::SEPARATION_ORDER)
     }
 
     /// Seeds family streak/yield priors from cumulative [`crate::pool::CutPool`] accepted cut counts so
@@ -293,181 +275,174 @@ impl super::CutLoopController {
         total_round_work: u64,
         int_ratio_ppm: u64,
     ) -> [Option<u64>; cut::SeparatorSlot::ALL.len()] {
+        let mut alloc = [None; cut::SeparatorSlot::ALL.len()];
         let active: Vec<cut::SeparatorSlot> = cut::SeparatorSlot::ALL
             .into_iter()
             .filter(|&slot| remaining.contains(slot))
             .collect();
-        let mut alloc = [None; cut::SeparatorSlot::ALL.len()];
         if active.is_empty() || total_round_work == 0 {
             return alloc;
         }
+        let int_ratio = int_ratio_ppm.min(1_000_000);
+        let int_scale_pm = int_ratio.saturating_mul(int_ratio) / 1_000_000_000;
+        let scaled = |slot: cut::SeparatorSlot, amount: u64| {
+            if is_pure_integer(slot) {
+                amount.saturating_mul(int_scale_pm) / 1_000
+            } else {
+                amount
+            }
+        };
+        let funded_count = active
+            .iter()
+            .filter(|&&slot| !(is_pure_integer(slot) && int_ratio == 0) && !self.is_resting(slot))
+            .count();
+        let funded_count = util::sat_u64(funded_count).max(1);
+        let floor = (total_round_work / funded_count).min(super::MIN_FAMILY_FLOOR_WORK);
         let any_productive = cut::SeparatorSlot::ALL.into_iter().any(|slot| {
             let track = self.state.family_track(slot);
             active_in_round.contains(slot) && track.zero_streak == 0 && track.cooldown_left == 0
         });
-        let int_ratio_clamped = int_ratio_ppm.min(1_000_000);
-        let int_scale_pm = int_ratio_clamped.saturating_mul(int_ratio_clamped) / 1_000_000_000;
-        let funded_count = u64::try_from(
-            active
-                .iter()
-                .filter(|slot| {
-                    let track = self.state.family_track(**slot);
-                    let streak = track.zero_streak;
-                    let cd_left = track.cooldown_left;
-                    let resting = streak >= super::RETIRE_ZERO_ROUNDS
-                        || cd_left > 0
-                        || (**slot == cut::SeparatorSlot::Gomory && !self.allows_gomory());
-                    let pure_int_empty = matches!(
-                        slot,
-                        cut::SeparatorSlot::Clique
-                            | cut::SeparatorSlot::ZeroHalf
-                            | cut::SeparatorSlot::StrongCg
-                    ) && int_ratio_clamped == 0;
-                    !pure_int_empty && !resting
-                })
-                .count(),
-        )
-        .unwrap_or(1)
-        .max(1);
-        let per_floor = (total_round_work / funded_count).min(super::MIN_FAMILY_FLOOR_WORK);
-        let exploration = self.state.counters.rounds_completed < super::EXPLORATION_ROUNDS;
-        let explore_divisor = funded_count.clamp(1, super::EXPLORATION_FAMILY_DIVISOR_CAP);
-        let equal_share = (total_round_work / explore_divisor).max(per_floor);
-
-        // Smooth distribution: divide surplus proportionally by base weight + yield + dual gain
-        // while keeping active exploration families adequately funded in early rounds.
-        let mut weights: Vec<u64> = Vec::with_capacity(active.len());
-        let mut floors: Vec<u64> = Vec::with_capacity(active.len());
-        let mut weight_sum = 0_u64;
-        for &slot in &active {
-            let base_w = match slot {
-                cut::SeparatorSlot::Mir
-                | cut::SeparatorSlot::Knapsack
-                | cut::SeparatorSlot::Gomory => super::PRIMARY_FAMILY_SHARE_NUM,
-                cut::SeparatorSlot::Clique | cut::SeparatorSlot::ZeroHalf => {
-                    super::STRUCTURAL_FAMILY_SHARE
-                }
-                cut::SeparatorSlot::Flow | cut::SeparatorSlot::StrongCg => {
-                    super::CONDITIONAL_FAMILY_SHARE
-                }
-                cut::SeparatorSlot::Implied | cut::SeparatorSlot::Cglp => {
-                    super::AUXILIARY_FAMILY_SHARE
-                }
-            };
-            let is_pure_int = matches!(
-                slot,
-                cut::SeparatorSlot::Clique
-                    | cut::SeparatorSlot::ZeroHalf
-                    | cut::SeparatorSlot::StrongCg
-            );
-            let track = self.state.family_track(slot);
-            let streak_u32 = track.zero_streak;
-            let cd_left = track.cooldown_left;
-            let resting = streak_u32 >= super::RETIRE_ZERO_ROUNDS
-                || cd_left > 0
-                || (slot == cut::SeparatorSlot::Gomory && !self.allows_gomory());
-            let streak = u64::from(streak_u32);
-            let applied = track.applied;
-            let dual_gain = track.dual_gain;
-            let (raw_w, raw_floor) = if resting {
-                (0, 0)
-            } else if (self.state.counters.rounds_completed == 0
-                && streak_u32 < super::COOLDOWN_ZERO_ROUNDS)
-                || streak == 0
-            {
-                let bonus_cap = match self.shape.mode {
-                    super::ContextMode::Root => 16_u64,
-                    super::ContextMode::TreeNode { .. } => 128_u64,
-                };
-                let gain_bonus = (dual_gain / 25).min(400);
-                let bonus = applied
-                    .min(bonus_cap)
-                    .saturating_mul(25)
-                    .saturating_add(gain_bonus);
-                (base_w.saturating_mul(100).saturating_add(bonus), per_floor)
-            } else if any_productive {
-                let decay = 1_u64.saturating_add(streak.saturating_mul(streak).saturating_mul(8));
-                (base_w.saturating_mul(100) / decay, per_floor)
-            } else {
-                (base_w.saturating_mul(50), per_floor)
-            };
-            let (w_eff, fam_floor) = if is_pure_int {
-                (
-                    raw_w.saturating_mul(int_scale_pm) / 1_000,
-                    raw_floor.saturating_mul(int_scale_pm) / 1_000,
-                )
-            } else {
-                (raw_w, raw_floor)
-            };
-            weights.push(w_eff);
-            floors.push(fam_floor);
-            weight_sum = weight_sum.saturating_add(w_eff);
-        }
-
-        let reserved: u64 = floors.iter().copied().fold(0_u64, u64::saturating_add);
-        let last_positive = weights.iter().rposition(|&w| w > 0);
-        let rem = if last_positive.is_some() {
-            total_round_work.saturating_sub(reserved)
-        } else {
-            0
-        };
-
-        let mut distributed = 0_u64;
-        let mut raw_budgets: Vec<(cut::SeparatorSlot, u64)> = Vec::with_capacity(active.len());
-        let mut raw_sum = 0_u64;
-        for (idx, ((&slot, &w), &fam_floor)) in active.iter().zip(&weights).zip(&floors).enumerate()
-        {
-            let extra = if Some(idx) == last_positive {
-                rem.saturating_sub(distributed)
-            } else if weight_sum == 0 || w == 0 {
-                0
-            } else {
-                let share = rem.saturating_mul(w) / weight_sum;
-                distributed = distributed.saturating_add(share);
-                share
-            };
-            let mut budget = fam_floor.saturating_add(extra);
-            if exploration && w > 0 {
-                let is_pure_int = matches!(
+        let shares: Vec<FamilyShare> = active
+            .into_iter()
+            .map(|slot| {
+                let is_resting = self.is_resting(slot);
+                FamilyShare {
                     slot,
-                    cut::SeparatorSlot::Clique
-                        | cut::SeparatorSlot::ZeroHalf
-                        | cut::SeparatorSlot::StrongCg
-                );
-                let exp_floor = if is_pure_int {
-                    equal_share.saturating_mul(int_scale_pm) / 1_000
-                } else {
-                    equal_share
-                };
-                budget = budget.max(exp_floor).min(total_round_work);
+                    weight: scaled(slot, self.family_weight(slot, any_productive)),
+                    floor: scaled(slot, if is_resting { 0 } else { floor }),
+                }
+            })
+            .collect();
+
+        let mut budgets = split_work(&shares, total_round_work);
+        if self.state.counters.rounds_completed < super::EXPLORATION_ROUNDS {
+            // Early rounds keep every weighted family close to an equal share.
+            let divisor = funded_count.min(super::EXPLORATION_FAMILY_DIVISOR_CAP);
+            let equal_share = (total_round_work / divisor).max(floor);
+            for (budget, share) in budgets.iter_mut().zip(&shares) {
+                if share.weight > 0 {
+                    *budget = scaled(share.slot, equal_share)
+                        .max(*budget)
+                        .min(total_round_work);
+                }
             }
-            raw_sum = raw_sum.saturating_add(budget);
-            raw_budgets.push((slot, budget));
         }
 
-        if raw_sum > total_round_work && raw_sum > 0 {
-            let total_u128 = u128::from(total_round_work);
-            let sum_u128 = u128::from(raw_sum);
-            for (slot, budget) in raw_budgets {
-                let norm = u64::try_from(u128::from(budget).saturating_mul(total_u128) / sum_u128)
-                    .unwrap_or(budget);
-                if let Some(cell) = alloc.get_mut(slot.bit() as usize) {
-                    *cell = Some(self.funded(slot, norm, total_round_work));
-                }
-            }
-        } else {
-            for (slot, budget) in raw_budgets {
-                if let Some(cell) = alloc.get_mut(slot.bit() as usize) {
-                    *cell = Some(self.funded(slot, budget, total_round_work));
-                }
+        let sum = budgets.iter().copied().fold(0_u64, u64::saturating_add);
+        for (share, budget) in shares.iter().zip(budgets) {
+            let fitted = if sum > total_round_work {
+                let product = u128::from(budget).saturating_mul(u128::from(total_round_work));
+                u64::try_from(product / u128::from(sum)).unwrap_or(budget)
+            } else {
+                budget
+            };
+            if let Some(cell) = alloc.get_mut(share.slot.bit() as usize) {
+                *cell = Some(self.funded(share.slot, fitted, total_round_work));
             }
         }
 
         alloc
     }
 
+    /// Whether `slot` is retired, cooling down, or barred from this context.
+    fn is_resting(&self, slot: cut::SeparatorSlot) -> bool {
+        let track = self.state.family_track(slot);
+        track.zero_streak >= super::RETIRE_ZERO_ROUNDS
+            || track.cooldown_left > 0
+            || (slot == cut::SeparatorSlot::Gomory && !self.allows_gomory())
+    }
+
+    /// Share weight of `slot`: its base share, raised by past yield and dual gain while it
+    /// produces and decayed by its zero streak while another family of the round does.
+    fn family_weight(&self, slot: cut::SeparatorSlot, any_productive: bool) -> u64 {
+        if self.is_resting(slot) {
+            return 0;
+        }
+        let track = self.state.family_track(slot);
+        let base = base_share(slot);
+        let is_opening = self.state.counters.rounds_completed == 0
+            && track.zero_streak < super::COOLDOWN_ZERO_ROUNDS;
+        if is_opening || track.zero_streak == 0 {
+            let bonus_cap = match self.shape.mode {
+                super::ContextMode::Root => 16_u64,
+                super::ContextMode::TreeNode { .. } => 128_u64,
+            };
+            let gain_bonus = (track.dual_gain / 25).min(400);
+            let bonus = track
+                .applied
+                .min(bonus_cap)
+                .saturating_mul(25)
+                .saturating_add(gain_bonus);
+            base.saturating_mul(100).saturating_add(bonus)
+        } else if any_productive {
+            let streak = u64::from(track.zero_streak);
+            let decay = 1_u64.saturating_add(streak.saturating_mul(streak).saturating_mul(8));
+            base.saturating_mul(100) / decay
+        } else {
+            base.saturating_mul(50)
+        }
+    }
+
     fn funded(&self, slot: cut::SeparatorSlot, budget: u64, total_round_work: u64) -> u64 {
         budget.max(self.funding_floor(slot).min(total_round_work))
+    }
+}
+
+/// Claim of one family on the work of a round.
+struct FamilyShare {
+    slot: cut::SeparatorSlot,
+    weight: u64,
+    floor: u64,
+}
+
+/// Grants every share its floor and splits the rest of `total` by weight, the last weighted share
+/// taking the rounding remainder.
+fn split_work(shares: &[FamilyShare], total: u64) -> Vec<u64> {
+    let reserved = shares
+        .iter()
+        .map(|share| share.floor)
+        .fold(0_u64, u64::saturating_add);
+    let weight_sum = shares
+        .iter()
+        .map(|share| share.weight)
+        .fold(0_u64, u64::saturating_add);
+    let last_weighted = shares.iter().rposition(|share| share.weight > 0);
+    let surplus = total.saturating_sub(reserved);
+    let mut distributed = 0_u64;
+
+    shares
+        .iter()
+        .enumerate()
+        .map(|(idx, share)| {
+            let extra = if Some(idx) == last_weighted {
+                surplus.saturating_sub(distributed)
+            } else if share.weight == 0 {
+                0
+            } else {
+                surplus.saturating_mul(share.weight) / weight_sum
+            };
+            distributed = distributed.saturating_add(extra);
+            share.floor.saturating_add(extra)
+        })
+        .collect()
+}
+
+/// Whether `slot` separates only rows whose columns are all integer.
+const fn is_pure_integer(slot: cut::SeparatorSlot) -> bool {
+    matches!(
+        slot,
+        cut::SeparatorSlot::Clique | cut::SeparatorSlot::ZeroHalf | cut::SeparatorSlot::StrongCg
+    )
+}
+
+const fn base_share(slot: cut::SeparatorSlot) -> u64 {
+    match slot {
+        cut::SeparatorSlot::Mir | cut::SeparatorSlot::Knapsack | cut::SeparatorSlot::Gomory => {
+            super::PRIMARY_FAMILY_SHARE_NUM
+        }
+        cut::SeparatorSlot::Clique | cut::SeparatorSlot::ZeroHalf => super::STRUCTURAL_FAMILY_SHARE,
+        cut::SeparatorSlot::Flow | cut::SeparatorSlot::StrongCg => super::CONDITIONAL_FAMILY_SHARE,
+        cut::SeparatorSlot::Implied | cut::SeparatorSlot::Cglp => super::AUXILIARY_FAMILY_SHARE,
     }
 }
 

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use milp_core::problem::column;
 use milp_core::row_origin;
 use milp_model::kernel::cut;
 
@@ -317,6 +318,147 @@ fn evaluate(
     })
 }
 
+/// Largest cosine a candidate may have with cuts already in the relaxation or the round.
+struct SimilarityLimits {
+    regular: f64,
+    /// Applies from `near_best_score` on, when the best score is positive.
+    near_best: f64,
+    near_best_score: Option<f64>,
+    /// Applies once the relaxation reaches its soft footprint cap.
+    escalated: f64,
+}
+
+impl SimilarityLimits {
+    fn new(base_ortho: f64, best_score: f64) -> Self {
+        let cosine = |ortho: f64| {
+            (1.0 - ortho).clamp(super::MIN_COSINE_THRESHOLD, super::MAX_COSINE_THRESHOLD)
+        };
+        let escalated_ortho = (super::SOFT_CAP_ORTHO_MULTIPLIER * base_ortho)
+            .max(super::SOFT_CAP_ESCALATED_ORTHO)
+            .clamp(0.0, 0.99);
+        let regular = cosine(base_ortho);
+
+        Self {
+            regular,
+            near_best: (regular + super::NEAR_BEST_COSINE_BONUS)
+                .min(super::NEAR_BEST_COSINE_CAP)
+                .max(regular),
+            near_best_score: (best_score > 0.0)
+                .then_some(super::NEAR_BEST_EFFICACY_RATIO * best_score),
+            escalated: cosine(escalated_ortho),
+        }
+    }
+
+    fn for_score(&self, score: f64, at_soft_cap: bool) -> f64 {
+        if at_soft_cap {
+            self.escalated
+        } else if self.near_best_score.is_some_and(|least| score >= least) {
+            self.near_best
+        } else {
+            self.regular
+        }
+    }
+}
+
+/// Cuts picked and passed over so far in one round.
+struct Selection<'a> {
+    picked: Vec<(Candidate<'a>, score::CutHeader)>,
+    total_nnz: usize,
+    unselected_valid: Vec<cut::Cut>,
+    replaced_pool_refs: Vec<(row_origin::RowRef, cut::Cut)>,
+    replaced_seen: BTreeSet<row_origin::RowRef>,
+}
+
+impl<'a> Selection<'a> {
+    /// Whether another cut of `nnz` terms exceeds the round budgets or the hard footprint cap.
+    fn is_full(&self, budgets: &super::SelectionBudgets, nnz: usize) -> bool {
+        let footprint = &budgets.active_footprint;
+        let total_nnz = self.total_nnz.saturating_add(nnz);
+
+        self.picked.len() >= budgets.cuts_budget
+            || (total_nnz > budgets.nnz_budget && !self.picked.is_empty())
+            || footprint.active_lp_nnz.saturating_add(total_nnz) > footprint.hard_cap
+    }
+
+    /// Whether `cand` stays within `sim_limit` of every picked and every violated active cut.
+    fn admits(
+        &self,
+        cand: &cut::Cut,
+        entry: &PreparedEntry,
+        sim_limit: f64,
+        state: &mut EvalState<'_>,
+    ) -> bool {
+        let terms = cand.terms();
+        let active_checks = if entry.max_cos.is_none() {
+            state.violated_active_cuts.len()
+        } else {
+            0
+        };
+        state.dot_scratch.clear_loaded();
+        if self.picked.len().saturating_add(active_checks) >= score::DENSE_SCRATCH_MIN_CHECKS {
+            let _ = state.dot_scratch.load(terms, state.col_count);
+        }
+        let mut is_ortho = |other: &[(column::Id, i64)], header: &score::CutHeader| {
+            score::is_ortho(
+                terms,
+                &entry.header,
+                other,
+                header,
+                sim_limit,
+                &state.dot_scratch,
+                &mut state.work_ops,
+            )
+        };
+        let admits_picked = self
+            .picked
+            .iter()
+            .all(|(prev, header)| is_ortho(prev.cut().terms(), header));
+        let admits_active = match entry.max_cos {
+            Some(max_cos) => max_cos <= sim_limit,
+            None => state
+                .violated_active_cuts
+                .iter()
+                .all(|prev| is_ortho(prev.terms, &prev.header)),
+        };
+        state.dot_scratch.clear_loaded();
+
+        admits_picked && admits_active
+    }
+
+    fn accept(&mut self, cand: Candidate<'a>, entry: &PreparedEntry) {
+        self.note_replaced(entry.replaced, cand.cut());
+        self.total_nnz = self.total_nnz.saturating_add(entry.header.support);
+        self.picked.push((cand, entry.header));
+    }
+
+    /// Keeps a rejected new cut unless a picked one dominates it. A pool entry stays dormant.
+    fn reject(&mut self, cand: Candidate<'a>, entry: &PreparedEntry) {
+        let Candidate::New(cand) = cand else {
+            return;
+        };
+        let is_dominated = self.picked.iter().any(|(prev, header)| {
+            let prev = prev.cut();
+            header.digest == entry.header.digest
+                && header.support == entry.header.support
+                && prev.terms() == cand.terms()
+                && prev.validity() == cand.validity()
+                && prev.upper() <= cand.upper()
+        });
+        if !is_dominated {
+            self.note_replaced(entry.replaced, &cand);
+            self.unselected_valid.push(*cand);
+        }
+    }
+
+    fn note_replaced(&mut self, replaced: Option<row_origin::RowRef>, by: &cut::Cut) {
+        if let Some(row_ref) = replaced
+            && self.replaced_seen.insert(row_ref)
+        {
+            self.replaced_pool_refs.push((row_ref, by.clone()));
+        }
+    }
+}
+
 fn greedy_select(
     req: &super::SelectionRequest<'_>,
     candidates: Vec<Candidate<'_>>,
@@ -324,146 +466,37 @@ fn greedy_select(
     base_ortho: f64,
     state: &mut EvalState<'_>,
 ) -> super::SelectedCuts {
-    let cuts_budget = req.budgets.cuts_budget;
-    let nnz_budget = req.budgets.nnz_budget;
-    let reserve = cuts_budget.min(prepared.len());
-    let mut cand_slots: Vec<Option<Candidate<'_>>> = candidates.into_iter().map(Some).collect();
-    let mut picked: Vec<Candidate<'_>> = Vec::with_capacity(reserve);
-    let mut picked_headers: Vec<score::CutHeader> = Vec::with_capacity(reserve);
-    let mut unselected_valid: Vec<cut::Cut> = Vec::new();
-    let mut replaced_pool_refs: Vec<(row_origin::RowRef, cut::Cut)> = Vec::new();
-    let mut replaced_seen: BTreeSet<row_origin::RowRef> = BTreeSet::new();
-    let mut total_nnz = 0_usize;
-
     let best_score = prepared.first().map_or(0.0, |entry| entry.score);
-    let escalated_ortho = (super::SOFT_CAP_ORTHO_MULTIPLIER * base_ortho)
-        .max(super::SOFT_CAP_ESCALATED_ORTHO)
-        .clamp(0.0, 0.99);
-    let max_sim =
-        (1.0 - base_ortho).clamp(super::MIN_COSINE_THRESHOLD, super::MAX_COSINE_THRESHOLD);
-    let escalated_max_sim =
-        (1.0 - escalated_ortho).clamp(super::MIN_COSINE_THRESHOLD, super::MAX_COSINE_THRESHOLD);
-    let near_best_max_sim = (max_sim + super::NEAR_BEST_COSINE_BONUS)
-        .min(super::NEAR_BEST_COSINE_CAP)
-        .max(max_sim);
-
+    let limits = SimilarityLimits::new(base_ortho, best_score);
+    let footprint = &req.budgets.active_footprint;
+    let mut cand_slots: Vec<Option<Candidate<'_>>> = candidates.into_iter().map(Some).collect();
+    let mut selection = Selection {
+        picked: Vec::with_capacity(req.budgets.cuts_budget.min(prepared.len())),
+        total_nnz: 0,
+        unselected_valid: Vec::new(),
+        replaced_pool_refs: Vec::new(),
+        replaced_seen: BTreeSet::new(),
+    };
     for entry in prepared {
         let Some(cand) = cand_slots.get_mut(entry.idx).and_then(Option::take) else {
             continue;
         };
-        let nnz = entry.header.support;
-        let active_nnz_after = req
-            .budgets
-            .active_footprint
-            .active_lp_nnz
-            .saturating_add(total_nnz)
-            .saturating_add(nnz);
-        let at_soft_cap = req
-            .budgets
-            .active_footprint
-            .active_lp_nnz
-            .saturating_add(total_nnz)
-            >= req.budgets.active_footprint.soft_cap;
-        let exceeds_hard = active_nnz_after > req.budgets.active_footprint.hard_cap;
-        let over_budget = picked.len() >= cuts_budget
-            || (total_nnz.saturating_add(nnz) > nnz_budget && !picked.is_empty())
-            || exceeds_hard;
-
-        let orthogonal_ok = if over_budget {
-            false
-        } else {
-            let sim_limit = if at_soft_cap {
-                escalated_max_sim
-            } else if best_score > 0.0
-                && entry.score >= super::NEAR_BEST_EFFICACY_RATIO * best_score
-            {
-                near_best_max_sim
-            } else {
-                max_sim
-            };
-            let cand_terms = cand.cut().terms();
-            let active_checks = if entry.max_cos.is_none() {
-                state.violated_active_cuts.len()
-            } else {
-                0
-            };
-            state.dot_scratch.clear_loaded();
-            if picked.len().saturating_add(active_checks) >= score::DENSE_SCRATCH_MIN_CHECKS {
-                let _ = state.dot_scratch.load(cand_terms, state.col_count);
-            }
-            let orthogonal_accepted =
-                picked
-                    .iter()
-                    .zip(picked_headers.iter())
-                    .all(|(prev, prev_header)| {
-                        score::is_ortho(
-                            cand_terms,
-                            &entry.header,
-                            prev.cut().terms(),
-                            prev_header,
-                            sim_limit,
-                            &state.dot_scratch,
-                            &mut state.work_ops,
-                        )
-                    });
-            let orthogonal_active = match entry.max_cos {
-                Some(mc) => mc <= sim_limit,
-                None => state.violated_active_cuts.iter().all(|prev| {
-                    score::is_ortho(
-                        cand_terms,
-                        &entry.header,
-                        prev.terms,
-                        &prev.header,
-                        sim_limit,
-                        &state.dot_scratch,
-                        &mut state.work_ops,
-                    )
-                }),
-            };
-            state.dot_scratch.clear_loaded();
-            orthogonal_accepted && orthogonal_active
-        };
-
-        if !orthogonal_ok {
-            state.rejected_count = state.rejected_count.saturating_add(1);
-            // A rejected pool entry simply stays dormant.
-            let Candidate::New(cand) = cand else {
-                continue;
-            };
-            let dominated_by_accepted =
-                picked
-                    .iter()
-                    .zip(picked_headers.iter())
-                    .any(|(prev, prev_header)| {
-                        prev_header.digest == entry.header.digest
-                            && prev_header.support == entry.header.support
-                            && prev.cut().terms() == cand.terms()
-                            && prev.cut().validity() == cand.validity()
-                            && prev.cut().upper() <= cand.upper()
-                    });
-            if !dominated_by_accepted {
-                if let Some(rref) = entry.replaced
-                    && replaced_seen.insert(rref)
-                {
-                    replaced_pool_refs.push((rref, cand.as_ref().clone()));
-                }
-                unselected_valid.push(*cand);
-            }
-            continue;
-        }
-        if let Some(rref) = entry.replaced
-            && replaced_seen.insert(rref)
+        let at_soft_cap =
+            footprint.active_lp_nnz.saturating_add(selection.total_nnz) >= footprint.soft_cap;
+        let sim_limit = limits.for_score(entry.score, at_soft_cap);
+        if !selection.is_full(&req.budgets, entry.header.support)
+            && selection.admits(cand.cut(), &entry, sim_limit, state)
         {
-            replaced_pool_refs.push((rref, cand.cut().clone()));
+            selection.accept(cand, &entry);
+        } else {
+            state.rejected_count = state.rejected_count.saturating_add(1);
+            selection.reject(cand, &entry);
         }
-        total_nnz = total_nnz.saturating_add(nnz);
-        picked_headers.push(entry.header);
-        picked.push(cand);
     }
 
-    let mut accepted = Vec::with_capacity(picked.len());
+    let mut accepted = Vec::with_capacity(selection.picked.len());
     let mut reactivated = Vec::new();
-    for candidate in picked {
+    for (candidate, _) in selection.picked {
         match candidate {
             Candidate::New(cut) => accepted.push(*cut),
             Candidate::Pooled(stamped, _) => reactivated.push(stamped),
@@ -473,9 +506,9 @@ fn greedy_select(
     super::SelectedCuts {
         accepted,
         reactivated,
-        unselected_valid,
-        replaced_pool_refs,
-        total_nnz,
+        unselected_valid: selection.unselected_valid,
+        replaced_pool_refs: selection.replaced_pool_refs,
+        total_nnz: selection.total_nnz,
         rejected_count: state.rejected_count,
         work_ops: state.work_ops,
     }

@@ -6,6 +6,7 @@
 //! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, TU Berlin.
 
 mod driver;
+mod facility;
 mod phases;
 mod prep;
 

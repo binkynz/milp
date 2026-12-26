@@ -86,10 +86,6 @@ pub(super) fn collect_surrogate_bases(
     out
 }
 
-fn sweep_ops(base: &separate::BaseInequality) -> u64 {
-    util::sat_u64(base.derivation.len().div_ceil(4).max(1))
-}
-
 fn classify_rows<'a>(
     env: &separate::SeparationEnv<'_>,
     bases: separate::BaseSlices<'a>,
@@ -104,7 +100,7 @@ fn classify_rows<'a>(
         if *work >= budget || env.is_cancelled() {
             return None;
         }
-        *work = work.saturating_add(sweep_ops(base));
+        *work = work.saturating_add(exact::sweep_ops(base.derivation.len()));
         let mut loads = 0_usize;
         let mut is_switched = false;
         let mut is_nonnegative = true;
@@ -158,7 +154,7 @@ fn build_layer<'a>(
         if *work >= budget || env.is_cancelled() {
             return None;
         }
-        *work = work.saturating_add(sweep_ops(base));
+        *work = work.saturating_add(exact::sweep_ops(base.derivation.len()));
         let is_disjoint = positive_terms(base)
             .all(|(col, _)| layer.loads.get(col.slot()).is_some_and(Option::is_none));
         if !is_disjoint {
@@ -199,7 +195,7 @@ fn cancel_loads<'a>(
         if *work >= budget || env.is_cancelled() {
             return None;
         }
-        *work = work.saturating_add(sweep_ops(cover));
+        *work = work.saturating_add(exact::sweep_ops(cover.derivation.len()));
         // Zero as soon as one covered column is not a load of this layer.
         let mult = cover
             .derivation

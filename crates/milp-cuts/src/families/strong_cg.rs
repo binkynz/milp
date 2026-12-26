@@ -14,6 +14,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, VecDeque};
 
 use milp_core::problem::column;
+use milp_core::space::validity;
+use milp_core::util;
 use milp_model::kernel::cut;
 
 use crate::env as separate;
@@ -34,7 +36,6 @@ pub fn separate(
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
 
-    let max_base_len = env.control.settings.structural.max_base_len.as_usize();
     let mut work = 0_u64;
     let mut derived_slot = None;
     let Some(eff_env) = env.ensure_derived_vubs(
@@ -47,114 +48,19 @@ pub fn separate(
         return separate::SeparationResult::cancelled(Vec::new(), work);
     };
     let env = &eff_env;
-    let mut ranked: Vec<(f64, usize, usize, &separate::BaseInequality)> = Vec::new();
-
-    for (idx, base) in bases.iter().enumerate() {
-        if env.is_cancelled() {
-            return separate::SeparationResult::cancelled(Vec::new(), work);
-        }
-        if work >= env.control.budget {
-            break;
-        }
-        let len = base.derivation.len();
-        if len == 0 || len > max_base_len {
-            work = work.saturating_add(1);
-            continue;
-        }
-        let Some(base_val) =
-            separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)
-        else {
-            work = work.saturating_add(1);
-            continue;
-        };
-        work = work.saturating_add(u64::try_from(len).unwrap_or(1));
-        let mut eliminable = true;
-        let mut max_abs = 0_i128;
-        let mut activity = 0.0_f64;
-
-        for (col, coeff) in base.derivation.terms() {
-            let Some(info) = env.model.problem.columns().get(col) else {
-                eliminable = false;
-                break;
-            };
-            let x_val = env.relaxation.value(col);
-            match info.integrality() {
-                column::Integrality::Integer => {
-                    max_abs = max_abs.max(coeff.saturating_abs());
-                    activity += (coeff as f64) * x_val;
-                }
-                column::Integrality::Continuous => {
-                    let Some(sides) = env.relaxation.col_sides.get(col.slot()) else {
-                        eliminable = false;
-                        break;
-                    };
-                    if coeff < 0
-                        && let Some((vub, _, _)) =
-                            pure_row::pick_vub_for_elimination(env, col, base_val)
-                    {
-                        let y_val = env.relaxation.value(vub.binary);
-                        let vub_val = (vub.factor as f64) * y_val + (vub.offset as f64);
-                        if let Some(hi) = sides.exact_upper()
-                            && (hi as f64) < vub_val
-                        {
-                            activity += (coeff as f64) * (hi as f64);
-                        } else {
-                            max_abs =
-                                max_abs.max(coeff.saturating_mul(vub.factor).saturating_abs());
-                            activity += (coeff as f64) * vub_val;
-                        }
-                    } else if coeff > 0
-                        && let Some((vlb, _, _)) =
-                            pure_row::pick_vlb_for_elimination(env, col, base_val)
-                    {
-                        let y_val = env.relaxation.value(vlb.binary);
-                        let vlb_val = (vlb.factor as f64) * y_val + (vlb.offset as f64);
-                        if let Some(lo) = sides.exact_lower()
-                            && (lo as f64) > vlb_val
-                        {
-                            activity += (coeff as f64) * (lo as f64);
-                        } else {
-                            max_abs =
-                                max_abs.max(coeff.saturating_mul(vlb.factor).saturating_abs());
-                            activity += (coeff as f64) * vlb_val;
-                        }
-                    } else if coeff > 0
-                        && let Some(lo) = sides.exact_lower()
-                    {
-                        activity += (coeff as f64) * (lo as f64);
-                    } else if coeff < 0
-                        && let Some(hi) = sides.exact_upper()
-                    {
-                        activity += (coeff as f64) * (hi as f64);
-                    } else {
-                        eliminable = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if !eliminable || max_abs < MIN_MAX_ABS || !activity.is_finite() {
-            continue;
-        }
-        let slack = ((base.derivation.upper() as f64) - activity).max(0.0);
-        ranked.push((slack, len, idx, base));
-    }
-
-    ranked.sort_by(|l, r| {
-        l.0.total_cmp(&r.0)
-            .then_with(|| l.1.cmp(&r.1))
-            .then_with(|| l.2.cmp(&r.2))
-    });
+    let Some(ranked) = rank_bases(env, bases, &mut work) else {
+        return separate::SeparationResult::cancelled(Vec::new(), work);
+    };
 
     let mut cuts = Vec::new();
-    for (_, len, _, base) in ranked {
+    for base in ranked {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
         if work >= env.control.budget {
             break;
         }
-        work = work.saturating_add(u64::try_from(len.div_ceil(4).max(1)).unwrap_or(1));
+        work = work.saturating_add(exact::sweep_ops(base.derivation.len()));
         if let Some(row) = pure_row::PureRow::from_base(env, base)
             && let Some(cut_obj) = separate_pure_row(env, bases, &row, &mut work)
         {
@@ -167,6 +73,77 @@ pub fn separate(
     } else {
         separate::SeparationResult::completed(cuts, work)
     }
+}
+
+/// Usable bases by ascending slack, or `None` once cancelled.
+fn rank_bases<'a>(
+    env: &separate::SeparationEnv<'_>,
+    bases: separate::BaseSlices<'a>,
+    work: &mut u64,
+) -> Option<Vec<&'a separate::BaseInequality>> {
+    let max_base_len = env.control.settings.structural.max_base_len.as_usize();
+    let mut ranked: Vec<(f64, usize, usize, &separate::BaseInequality)> = Vec::new();
+    for (idx, base) in bases.iter().enumerate() {
+        if env.is_cancelled() {
+            return None;
+        }
+        if *work >= env.control.budget {
+            break;
+        }
+        let len = base.derivation.len();
+        let validity = env
+            .join_scope(base.validity)
+            .filter(|_| len > 0 && len <= max_base_len);
+        let Some(validity) = validity else {
+            *work = work.saturating_add(1);
+            continue;
+        };
+        *work = work.saturating_add(util::sat_u64(len));
+        if let Some(slack) = eliminated_slack(env, base, validity) {
+            ranked.push((slack, len, idx, base));
+        }
+    }
+    ranked.sort_by(|l, r| {
+        l.0.total_cmp(&r.0)
+            .then_with(|| l.1.cmp(&r.1))
+            .then_with(|| l.2.cmp(&r.2))
+    });
+
+    Some(ranked.into_iter().map(|(_, _, _, base)| base).collect())
+}
+
+/// Slack of `base` at the relaxation point after eliminating its continuous columns, or `None`
+/// when that is impossible or leaves only trivial coefficients.
+fn eliminated_slack(
+    env: &separate::SeparationEnv<'_>,
+    base: &separate::BaseInequality,
+    validity: validity::Validity,
+) -> Option<f64> {
+    let mut max_abs = 0_i128;
+    let mut activity = 0.0_f64;
+    for (col, coeff) in base.derivation.terms() {
+        let info = env.model.problem.columns().get(col)?;
+        let value = match info.integrality() {
+            column::Integrality::Integer => {
+                max_abs = max_abs.max(coeff.saturating_abs());
+                env.relaxation.value(col)
+            }
+            column::Integrality::Continuous => {
+                match pure_row::pick_elimination(env, col, coeff, validity)? {
+                    pure_row::Elimination::Variable(bound) => {
+                        let on_binary = coeff.saturating_mul(bound.entry.factor);
+                        max_abs = max_abs.max(on_binary.saturating_abs());
+                        bound.value
+                    }
+                    pure_row::Elimination::Constant(_, bound) => bound as f64,
+                }
+            }
+        };
+        activity += (coeff as f64) * value;
+    }
+
+    (max_abs >= MIN_MAX_ABS && activity.is_finite())
+        .then(|| ((base.derivation.upper() as f64) - activity).max(0.0))
 }
 
 pub(super) struct RemainderParams {

@@ -8,9 +8,11 @@
 //! - Kati Wolter (2006). Implementation of Cutting Plane Separators for Mixed Integer Programs.
 //!   Diplomarbeit, Technische Universität Berlin.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use milp_core::problem::column;
+use milp_core::util;
 use milp_exact::integer;
 
 use crate::{env as separate, exact, families::mir};
@@ -49,8 +51,152 @@ pub(super) struct Partner {
 
 #[derive(Default)]
 pub(super) struct PartnerBuckets {
-    pub(super) pos: Vec<Partner>,
-    pub(super) neg: Vec<Partner>,
+    pos: Vec<Partner>,
+    neg: Vec<Partner>,
+}
+
+impl PartnerBuckets {
+    /// Partners whose coefficient can cancel a term of coefficient `coeff`.
+    pub(super) fn opposing(&self, coeff: i128) -> &[Partner] {
+        if coeff >= 0 { &self.neg } else { &self.pos }
+    }
+}
+
+/// Row with badly bounded continuous columns that aggregation may cancel.
+pub(super) struct SeedRow {
+    unbounded: bool,
+    slack: f64,
+    bad_cont: usize,
+    len: usize,
+    pub(super) base_idx: usize,
+}
+
+/// Aggregated row with its best steering efficacy and count of badly bounded columns.
+pub(super) struct ScoredBase {
+    pub(super) eff_sq: f64,
+    pub(super) bad_cont: usize,
+    pub(super) base: separate::BaseInequality,
+}
+
+impl ScoredBase {
+    /// Orders better candidates first: efficacy, then badly bounded columns, then support.
+    pub(super) fn cmp_rank(&self, other: &Self) -> Ordering {
+        other
+            .eff_sq
+            .total_cmp(&self.eff_sq)
+            .then_with(|| self.bad_cont.cmp(&other.bad_cont))
+            .then_with(|| self.base.derivation.len().cmp(&other.base.derivation.len()))
+    }
+}
+
+/// Deadline that leaves each of `remaining` items an equal share of the work up to `deadline`.
+fn fair_deadline(work: u64, deadline: u64, remaining: usize) -> u64 {
+    let share = deadline
+        .saturating_sub(work)
+        .div_ceil(util::sat_u64(remaining).max(1));
+
+    work.saturating_add(share).min(deadline)
+}
+
+/// Smallest positive multipliers of two rows whose terms `a` and `b` of opposite sign cancel.
+fn cancelling_multipliers(a: i128, b: i128) -> Option<(i128, i128)> {
+    let gcd = i128::try_from(integer::gcd_u128(a.unsigned_abs(), b.unsigned_abs())).ok()?;
+    if gcd <= 0 {
+        return None;
+    }
+    let mult_a = b.checked_abs()? / gcd;
+    let mult_b = a.checked_abs()? / gcd;
+
+    (mult_a > 0 && mult_b > 0).then_some((mult_a, mult_b))
+}
+
+/// Indexes the tight rows by continuous column and ranks the rows worth aggregating.
+fn index_rows(
+    env: &separate::SeparationEnv<'_>,
+    bases: separate::BaseSlices<'_>,
+    work: &mut u64,
+) -> (BTreeMap<column::Id, PartnerBuckets>, Vec<SeedRow>) {
+    let mut index: BTreeMap<column::Id, PartnerBuckets> = BTreeMap::new();
+    let mut seeds: Vec<SeedRow> = Vec::new();
+    let mut conts: Vec<(column::Id, i128)> = Vec::new();
+    for (base_idx, base) in bases.iter().enumerate() {
+        if *work >= env.control.budget {
+            break;
+        }
+        let len = base.derivation.len();
+        *work = work.saturating_add(util::sat_u64(len.div_ceil(4)));
+        let mut activity = 0.0_f64;
+        let mut bad_cont = 0_usize;
+        let mut unbounded = false;
+        conts.clear();
+        for (col, coeff) in base.derivation.terms() {
+            let val = env.relaxation.value(col);
+            activity += (coeff as f64) * val;
+            if !separate::is_continuous_column(env.model.problem, col) {
+                continue;
+            }
+            conts.push((col, coeff));
+            if let Some((is_unbounded, _)) = seed::continuous_penalty(env, col, coeff, val) {
+                bad_cont = bad_cont.saturating_add(1);
+                unbounded |= is_unbounded;
+            }
+        }
+        let slack = ((base.derivation.upper() as f64) - activity).max(0.0);
+        if !slack.is_finite() {
+            continue;
+        }
+        if bad_cont > 0 {
+            seeds.push(SeedRow {
+                unbounded,
+                slack,
+                bad_cont,
+                len,
+                base_idx,
+            });
+        }
+        if slack >= TIGHT_SLACK {
+            continue;
+        }
+        for &(col, coeff) in &conts {
+            let partner = Partner {
+                base_idx,
+                coeff,
+                slack,
+                bad_cont,
+                cont_count: conts.len(),
+                len,
+            };
+            let bucket = index.entry(col).or_default();
+            if coeff >= 0 {
+                bucket.pos.push(partner);
+            } else {
+                bucket.neg.push(partner);
+            }
+        }
+    }
+
+    for bucket in index.values_mut() {
+        for partners in [&mut bucket.pos, &mut bucket.neg] {
+            partners.sort_by(|l, r| {
+                l.bad_cont
+                    .cmp(&r.bad_cont)
+                    .then_with(|| l.slack.total_cmp(&r.slack))
+                    .then_with(|| l.cont_count.cmp(&r.cont_count))
+                    .then_with(|| l.len.cmp(&r.len))
+                    .then_with(|| l.base_idx.cmp(&r.base_idx))
+            });
+        }
+    }
+    seeds.sort_by(|l, r| {
+        r.unbounded
+            .cmp(&l.unbounded)
+            .then_with(|| l.slack.total_cmp(&r.slack))
+            .then_with(|| l.bad_cont.cmp(&r.bad_cont))
+            .then_with(|| l.len.cmp(&r.len))
+            .then_with(|| l.base_idx.cmp(&r.base_idx))
+    });
+
+    (index, seeds)
 }
 
 pub(super) fn collect_aggregated_bases(
@@ -58,160 +204,70 @@ pub(super) fn collect_aggregated_bases(
     bases: separate::BaseSlices<'_>,
     work: &mut u64,
 ) -> Vec<separate::BaseInequality> {
-    let mut index: BTreeMap<column::Id, PartnerBuckets> = BTreeMap::new();
-    let mut seeds: Vec<(bool, f64, usize, usize, usize)> = Vec::new();
-    let mut cont_buf: Vec<(column::Id, i128)> = Vec::new();
-
-    for (base_idx, base) in bases.iter().enumerate() {
-        if *work >= env.control.budget {
-            break;
-        }
-        *work = work.saturating_add(
-            u64::try_from(base.derivation.len())
-                .unwrap_or(1)
-                .div_ceil(4),
-        );
-        let mut act = 0.0_f64;
-        let mut bad_cont = 0_usize;
-        let mut unbounded = false;
-        cont_buf.clear();
-        for (col, coeff) in base.derivation.terms() {
-            let val = env.relaxation.value(col);
-            act += (coeff as f64) * val;
-            if env
-                .model
-                .problem
-                .columns()
-                .get(col)
-                .is_some_and(|c| c.integrality() == column::Integrality::Continuous)
-            {
-                cont_buf.push((col, coeff));
-                if let Some((is_unbounded, _)) = seed::continuous_penalty(env, col, coeff, val) {
-                    bad_cont = bad_cont.saturating_add(1);
-                    if is_unbounded {
-                        unbounded = true;
-                    }
-                }
-            }
-        }
-        let slack = ((base.derivation.upper() as f64) - act).max(0.0);
-        if !slack.is_finite() {
-            continue;
-        }
-        if unbounded || bad_cont > 0 {
-            seeds.push((unbounded, slack, bad_cont, base.derivation.len(), base_idx));
-        }
-        if slack < TIGHT_SLACK && !cont_buf.is_empty() {
-            let cont_count = cont_buf.len();
-            let row_len = base.derivation.len();
-            for &(col, coeff) in &cont_buf {
-                let partner = Partner {
-                    base_idx,
-                    coeff,
-                    slack,
-                    bad_cont,
-                    cont_count,
-                    len: row_len,
-                };
-                let bucket = index.entry(col).or_default();
-                if coeff >= 0 {
-                    bucket.pos.push(partner);
-                } else {
-                    bucket.neg.push(partner);
-                }
-            }
-        }
-    }
-
-    let cmp_partner = |l: &Partner, r: &Partner| {
-        l.bad_cont
-            .cmp(&r.bad_cont)
-            .then_with(|| l.slack.total_cmp(&r.slack))
-            .then_with(|| l.cont_count.cmp(&r.cont_count))
-            .then_with(|| l.len.cmp(&r.len))
-            .then_with(|| l.base_idx.cmp(&r.base_idx))
-    };
-    for bucket in index.values_mut() {
-        bucket.pos.sort_by(cmp_partner);
-        bucket.neg.sort_by(cmp_partner);
-    }
-    seeds.sort_by(|l, r| {
-        r.0.cmp(&l.0)
-            .then_with(|| l.1.total_cmp(&r.1))
-            .then_with(|| l.2.cmp(&r.2))
-            .then_with(|| l.3.cmp(&r.3))
-            .then_with(|| l.4.cmp(&r.4))
-    });
-
+    let (index, seeds) = index_rows(env, bases, work);
     let rem_after_scan = env.control.budget.saturating_sub(*work);
-    let aggr_deadline = (*work).saturating_add(rem_after_scan.saturating_mul(2).div_ceil(3));
-    let total_seeds = seeds.len();
+    let deadline = (*work).saturating_add(rem_after_scan.saturating_mul(2).div_ceil(3));
     let mut aggregated = Vec::new();
-    for (seed_pos, &(_, _, _, _, seed_idx)) in seeds.iter().enumerate() {
-        if *work >= aggr_deadline || env.is_cancelled() {
+    for (pos, row) in seeds.iter().enumerate() {
+        if *work >= deadline || env.is_cancelled() {
             break;
         }
-        let Some(seed) = bases.get(seed_idx) else {
+        let Some(base) = bases.get(row.base_idx) else {
             continue;
         };
-        let rem_seeds = u64::try_from(total_seeds.saturating_sub(seed_pos))
-            .unwrap_or(1)
-            .max(1);
-        let seed_share = aggr_deadline.saturating_sub(*work).div_ceil(rem_seeds);
-        let seed_deadline = (*work).saturating_add(seed_share).min(aggr_deadline);
-        let Some(agg) = seed::aggregate_seed(env, seed, bases, &index, work, seed_deadline) else {
-            continue;
-        };
-        aggregated.push(agg);
+        let seed_deadline = fair_deadline(*work, deadline, seeds.len().saturating_sub(pos));
+        aggregated.extend(seed::aggregate_seed(
+            env,
+            base,
+            bases,
+            &index,
+            work,
+            seed_deadline,
+        ));
     }
 
-    if *work < env.control.budget && !env.is_cancelled() {
-        let triplets = triplet::collect_triplet_bases(env, bases, &index, &seeds, work);
-        aggregated.extend(triplets);
+    if !env.must_stop(*work) {
+        aggregated.extend(triplet::collect_triplet_bases(
+            env, bases, &index, &seeds, work,
+        ));
     }
 
     aggregated
 }
 
-pub(super) fn score_aggregated_candidate(
+pub(super) fn score_candidate(
     env: &separate::SeparationEnv<'_>,
     bases: separate::BaseSlices<'_>,
-    cand: &separate::BaseInequality,
+    base: separate::BaseInequality,
     work: &mut u64,
     budget: u64,
-) -> (f64, usize) {
-    let mut bad_cont = 0_usize;
-    for (col, coeff) in cand.derivation.terms() {
-        if env
-            .model
-            .problem
-            .columns()
-            .get(col)
-            .is_some_and(|c| c.integrality() == column::Integrality::Continuous)
-        {
-            let val = env.relaxation.value(col);
-            if seed::continuous_penalty(env, col, coeff, val).is_some() {
-                bad_cont = bad_cont.saturating_add(1);
-            }
-        }
-    }
+) -> ScoredBase {
+    let bad_cont = base
+        .derivation
+        .terms()
+        .filter(|&(col, coeff)| {
+            separate::is_continuous_column(env.model.problem, col)
+                && seed::continuous_penalty(env, col, coeff, env.relaxation.value(col)).is_some()
+        })
+        .count();
     let score_budget = (*work)
-        .saturating_add(
-            u64::try_from(cand.derivation.len().saturating_mul(6).max(24)).unwrap_or(24),
-        )
+        .saturating_add(util::sat_u64(
+            base.derivation.len().saturating_mul(6).max(24),
+        ))
         .min(budget);
-    let best_eff_sq = mir::transform::MirTransformed::from_base_with_mode(
+    let eff_sq = mir::transform::MirTransformed::from_base_with_mode(
         env,
         bases,
-        cand,
+        &base,
         mir::transform::PremiseMode::SteeringOnly,
     )
-    .and_then(|t| {
-        let st = mir::steering::MirSteering::from_transformed(&t, env.relaxation.point)?;
+    .and_then(|transformed| {
+        let steering =
+            mir::steering::MirSteering::from_transformed(&transformed, env.relaxation.point)?;
         let scored = mir::steering::select_divisor_steering(
             env,
-            &t,
-            &st,
+            &transformed,
+            &steering,
             &AGGR_SCORE_SCALES,
             work,
             score_budget,
@@ -220,7 +276,11 @@ pub(super) fn score_aggregated_candidate(
     })
     .unwrap_or(0.0);
 
-    (best_eff_sq, bad_cont)
+    ScoredBase {
+        eff_sq,
+        bad_cont,
+        base,
+    }
 }
 
 /// Looks up `(coeff(c1), coeff(c2))` in a single pass over column-sorted derivation terms.

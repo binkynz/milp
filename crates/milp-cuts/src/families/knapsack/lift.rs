@@ -14,7 +14,7 @@ struct DpLiftState {
     dp_len: usize,
     rhs: i128,
     cap_cur: i128,
-    lifted: Vec<(structure::BinaryLiteral, i128)>,
+    lifted: Vec<super::Item>,
 }
 
 enum UpLiftStatus {
@@ -26,7 +26,7 @@ enum UpLiftStatus {
 fn up_lift_slice(
     env: &separate::SeparationEnv<'_>,
     state: &mut DpLiftState,
-    items: &[(structure::BinaryLiteral, i128)],
+    items: &[super::Item],
     work: &mut u64,
 ) -> UpLiftStatus {
     for &(lit, w) in items {
@@ -70,26 +70,18 @@ pub(super) fn lift_cover(
     if capacity < 0 {
         return None;
     }
-    let cfg = env.control.settings.knapsack;
-    let super::CoverPartition { cand, f0, f1 } = part;
-    let mut ordered = cand.to_vec();
+    let point = env.relaxation.point;
+    let mut ordered = part.cand.to_vec();
     match order {
         super::CoverOrder::Density => ordered.sort_by(|left, right| {
-            let lr =
-                (1.0 - separate::literal_value(left.0, env.relaxation.point)) / (left.1 as f64);
-            let rr =
-                (1.0 - separate::literal_value(right.0, env.relaxation.point)) / (right.1 as f64);
+            let lr = (1.0 - separate::literal_value(left.0, point)) / (left.1 as f64);
+            let rr = (1.0 - separate::literal_value(right.0, point)) / (right.1 as f64);
             lr.total_cmp(&rr).then_with(|| left.0.cmp(&right.0))
         }),
-        super::CoverOrder::Value => ordered.sort_by(|left, right| {
-            separate::literal_value(right.0, env.relaxation.point)
-                .total_cmp(&separate::literal_value(left.0, env.relaxation.point))
-                .then_with(|| right.1.cmp(&left.1))
-                .then_with(|| left.0.cmp(&right.0))
-        }),
+        super::CoverOrder::Value => sort_by_value(point, &mut ordered),
     }
 
-    let taken: Vec<(structure::BinaryLiteral, i128)> = ordered
+    let taken: Vec<super::Item> = ordered
         .into_iter()
         .scan(0_i128, |weight, item| {
             let before = *weight;
@@ -104,136 +96,40 @@ pub(super) fn lift_cover(
         return None;
     }
 
-    let minimal = minimal_cover(env.relaxation.point, taken, capacity)?;
-    let size = i128::try_from(minimal.len()).ok()?;
-    let mut rhs = size.checked_sub(1)?;
+    let minimal = minimal_cover(point, taken, capacity)?;
     let cover_lits: BTreeSet<structure::BinaryLiteral> =
         minimal.iter().map(|&(lit, _)| lit).collect();
-    let sort_desc = |items: &mut [(structure::BinaryLiteral, i128)]| {
-        items.sort_by(|left, right| {
-            separate::literal_value(right.0, env.relaxation.point)
-                .total_cmp(&separate::literal_value(left.0, env.relaxation.point))
-                .then_with(|| right.1.cmp(&left.1))
-                .then_with(|| left.0.cmp(&right.0))
-        });
-    };
-    let mut rem_cand: Vec<(structure::BinaryLiteral, i128)> = cand
+    let mut rest: Vec<super::Item> = part
+        .cand
         .iter()
         .copied()
         .filter(|(lit, _)| !cover_lits.contains(lit))
         .collect();
-    sort_desc(&mut rem_cand);
-    let mut f0_sorted = f0.to_vec();
-    sort_desc(&mut f0_sorted);
-
-    let mut lifted: Vec<(structure::BinaryLiteral, i128)> =
-        minimal.iter().map(|&(lit, _)| (lit, 1_i128)).collect();
-    let cap_cur = capacity;
-
-    let max_dp_cover = cfg.max_dp_cover.as_usize();
-    let max_dp_rhs = cfg.max_dp_rhs.as_usize();
-    let max_f1 = cfg.max_f1.as_usize();
-    let dp_len = if f1.is_empty() {
-        minimal.len()
-    } else {
-        max_dp_rhs
+    sort_by_value(point, &mut rest);
+    let mut f0 = part.f0.to_vec();
+    sort_by_value(point, &mut f0);
+    let rest = super::CoverPartition {
+        cand: &rest,
+        f0: &f0,
+        f1: part.f1,
     };
 
-    if minimal.len() <= max_dp_cover
-        && f1.len() <= max_f1
-        && (f1.is_empty() || minimal.len() < dp_len)
-    {
-        // Follow the classic `N \ C \ F0 \ F1 -> F1 -> F0` lifting order so `dp` avoids
-        // `F0` inflation before `F1` down-lifting.
-        let mut state = DpLiftState {
-            dp: vec![Some(0); dp_len.min(1)],
-            dp_len,
-            rhs,
-            cap_cur,
-            lifted,
-        };
-        for &(_, w) in &minimal {
-            if env.is_cancelled() || *work >= env.control.budget {
-                return None;
-            }
-            *work = work.saturating_add(dp_insert_grow(&mut state.dp, state.dp_len, 1, w));
-        }
-        if matches!(
-            up_lift_slice(env, &mut state, &rem_cand, work),
-            UpLiftStatus::CancelledOrOverflow
-        ) {
-            return None;
-        }
-        for &(lit, w) in f1 {
-            if env.is_cancelled() || *work >= env.control.budget {
-                return None;
-            }
-            *work = work.saturating_add(dp_scan_ops(state.dp.len()));
-            state.cap_cur = state.cap_cur.checked_add(w)?;
-            if state.dp.len() == state.dp_len
-                && state
-                    .dp
-                    .last()
-                    .copied()
-                    .flatten()
-                    .is_some_and(|dw| dw <= state.cap_cur)
-            {
-                return None;
-            }
-            let m_max = (0..state.dp.len()).rfind(|&k| {
-                state
-                    .dp
-                    .get(k)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|dw| dw <= state.cap_cur)
-            })?;
-            let beta = i128::try_from(m_max).ok()?.saturating_sub(state.rhs).max(0);
-            state.rhs = state.rhs.checked_add(beta)?;
-            if beta > 0 {
-                state.lifted.push((lit, beta));
-                if let Ok(step) = usize::try_from(beta) {
-                    if *work >= env.control.budget {
-                        return None;
-                    }
-                    *work =
-                        work.saturating_add(dp_insert_grow(&mut state.dp, state.dp_len, step, w));
-                }
-            }
-        }
-        if matches!(
-            up_lift_slice(env, &mut state, &f0_sorted, work),
-            UpLiftStatus::CancelledOrOverflow
-        ) {
-            return None;
-        }
-        rhs = state.rhs;
-        lifted = state.lifted;
+    let cfg = env.control.settings.knapsack;
+    let dp_len = if part.f1.is_empty() {
+        minimal.len()
     } else {
-        if !f1.is_empty() {
-            return None;
-        }
-        let mut largest: Vec<i128> = minimal.iter().map(|&(_, weight)| weight).collect();
-        largest.sort_unstable_by(|left, right| right.cmp(left));
-        let prefix: Vec<i128> = largest
-            .iter()
-            .scan(0_i128, |sum, weight| {
-                *sum = sum.saturating_add(*weight);
-                Some(*sum)
-            })
-            .collect();
-        for (lit, w) in rem_cand.into_iter().chain(f0_sorted) {
-            let alpha = if w > capacity {
-                rhs.checked_add(1)?
-            } else {
-                let reached = prefix.iter().take_while(|sum| **sum <= w).count();
-                i128::try_from(reached).ok()?.min(rhs)
-            };
-            if alpha > 0 {
-                lifted.push((lit, alpha));
-            }
-        }
-    }
+        cfg.max_dp_rhs.as_usize()
+    };
+    let (lifted, rhs) = if minimal.len() <= cfg.max_dp_cover.as_usize()
+        && part.f1.len() <= cfg.max_f1.as_usize()
+        && (part.f1.is_empty() || minimal.len() < dp_len)
+    {
+        lift_by_dp(env, &minimal, rest, capacity, dp_len, work)?
+    } else if part.f1.is_empty() {
+        lift_by_prefix(&minimal, rest, capacity)?
+    } else {
+        return None;
+    };
 
     // Literal restoration with its premise pushes, the sort-merge canonicalisation of the lifted
     // terms, the premise copies into the proof, and one finalisation sweep.
@@ -256,12 +152,113 @@ pub(super) fn lift_cover(
     )
 }
 
+/// Orders items by descending value, then descending weight, then literal.
+fn sort_by_value(point: &[f64], items: &mut [super::Item]) {
+    items.sort_by(|left, right| {
+        separate::literal_value(right.0, point)
+            .total_cmp(&separate::literal_value(left.0, point))
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| left.0.cmp(&right.0))
+    });
+}
+
+/// Lifts sequentially over the exact table of minimal weights per left-hand side.
+///
+/// Follows the classic `N \ C \ F0 \ F1 -> F1 -> F0` order so the table avoids `F0` inflation
+/// before `F1` down-lifting.
+fn lift_by_dp(
+    env: &separate::SeparationEnv<'_>,
+    minimal: &[super::Item],
+    rest: super::CoverPartition<'_>,
+    capacity: i128,
+    dp_len: usize,
+    work: &mut u64,
+) -> Option<(Vec<super::Item>, i128)> {
+    let mut state = DpLiftState {
+        dp: vec![Some(0); dp_len.min(1)],
+        dp_len,
+        rhs: i128::try_from(minimal.len()).ok()?.checked_sub(1)?,
+        cap_cur: capacity,
+        lifted: minimal.iter().map(|&(lit, _)| (lit, 1)).collect(),
+    };
+    for &(_, w) in minimal {
+        if env.must_stop(*work) {
+            return None;
+        }
+        *work = work.saturating_add(dp_insert_grow(&mut state.dp, state.dp_len, 1, w));
+    }
+    if matches!(
+        up_lift_slice(env, &mut state, rest.cand, work),
+        UpLiftStatus::CancelledOrOverflow
+    ) {
+        return None;
+    }
+    for &(lit, w) in rest.f1 {
+        if env.must_stop(*work) {
+            return None;
+        }
+        *work = work.saturating_add(dp_scan_ops(state.dp.len()));
+        state.cap_cur = state.cap_cur.checked_add(w)?;
+        let beta = dp_down_lift(&state.dp, state.dp_len, state.rhs, state.cap_cur)?;
+        state.rhs = state.rhs.checked_add(beta)?;
+        if beta > 0 {
+            state.lifted.push((lit, beta));
+            if let Ok(step) = usize::try_from(beta) {
+                if *work >= env.control.budget {
+                    return None;
+                }
+                *work = work.saturating_add(dp_insert_grow(&mut state.dp, state.dp_len, step, w));
+            }
+        }
+    }
+    if matches!(
+        up_lift_slice(env, &mut state, rest.f0, work),
+        UpLiftStatus::CancelledOrOverflow
+    ) {
+        return None;
+    }
+
+    Some((state.lifted, state.rhs))
+}
+
+/// Lifts every item at once by how many of the largest cover weights it outweighs.
+fn lift_by_prefix(
+    minimal: &[super::Item],
+    rest: super::CoverPartition<'_>,
+    capacity: i128,
+) -> Option<(Vec<super::Item>, i128)> {
+    let rhs = i128::try_from(minimal.len()).ok()?.checked_sub(1)?;
+    let mut largest: Vec<i128> = minimal.iter().map(|&(_, weight)| weight).collect();
+    largest.sort_unstable_by(|left, right| right.cmp(left));
+    let prefix: Vec<i128> = largest
+        .iter()
+        .scan(0_i128, |sum, weight| {
+            *sum = sum.saturating_add(*weight);
+            Some(*sum)
+        })
+        .collect();
+    let mut lifted: Vec<super::Item> = minimal.iter().map(|&(lit, _)| (lit, 1)).collect();
+    for &(lit, w) in rest.cand.iter().chain(rest.f0) {
+        let alpha = if w > capacity {
+            rhs.checked_add(1)?
+        } else {
+            let reached = prefix.iter().take_while(|sum| **sum <= w).count();
+            i128::try_from(reached).ok()?.min(rhs)
+        };
+        if alpha > 0 {
+            lifted.push((lit, alpha));
+        }
+    }
+
+    Some((lifted, rhs))
+}
+
 pub(super) fn build_knapsack_cut(
     env: &separate::SeparationEnv<'_>,
     row_premises: &[(cp::RowPremise, i128)],
     bound_premises: &[(cp::ColumnPremise, i128)],
     base_validity: validity::Validity,
-    lifted: Vec<(structure::BinaryLiteral, i128)>,
+    lifted: Vec<super::Item>,
     rhs: i128,
 ) -> Option<cut::Cut> {
     let mut restored_terms = Vec::with_capacity(lifted.len());
@@ -329,16 +326,36 @@ pub(super) fn dp_up_lift(
         return rhs.checked_add(1);
     }
     let rem = cap_cur.checked_sub(weight)?;
-    let rhs_usize = usize::try_from(rhs).ok()?;
-    let k_max =
-        (0..=rhs_usize).rfind(|&k| dp.get(k).copied().flatten().is_some_and(|dw| dw <= rem))?;
-    let k_i128 = i128::try_from(k_max).ok()?;
+    let reachable = usize::try_from(rhs).ok()?.saturating_add(1);
+    let k_max = dp
+        .get(..reachable)
+        .unwrap_or(dp)
+        .iter()
+        .rposition(|opt| opt.is_some_and(|dw| dw <= rem))?;
 
-    rhs.checked_sub(k_i128)
+    rhs.checked_sub(i128::try_from(k_max).ok()?)
+}
+
+/// Coefficient of a variable restored from one, once `cap_cur` includes its weight.
+///
+/// `None` when a table that is already `full_len` long may be too short to bound the left side.
+pub(super) fn dp_down_lift(
+    dp: &[Option<i128>],
+    full_len: usize,
+    rhs: i128,
+    cap_cur: i128,
+) -> Option<i128> {
+    let fits = |opt: &Option<i128>| opt.is_some_and(|dw| dw <= cap_cur);
+    if dp.len() == full_len && dp.last().is_some_and(fits) {
+        return None;
+    }
+    let k_max = dp.iter().rposition(fits)?;
+
+    Some(i128::try_from(k_max).ok()?.saturating_sub(rhs).max(0))
 }
 
 // One op per 8 table slots swept, the rate of the other plain sweeps in the separators.
-fn dp_scan_ops(len: usize) -> u64 {
+pub(super) fn dp_scan_ops(len: usize) -> u64 {
     util::sat_u64(len.div_ceil(8).max(1))
 }
 
@@ -373,9 +390,9 @@ pub(super) fn dp_insert(dp: &mut [Option<i128>], step: usize, weight: i128) {
 
 fn minimal_cover(
     point: &[f64],
-    mut cover: Vec<(structure::BinaryLiteral, i128)>,
+    mut cover: Vec<super::Item>,
     capacity: i128,
-) -> Option<Vec<(structure::BinaryLiteral, i128)>> {
+) -> Option<Vec<super::Item>> {
     cover.sort_by(|left, right| {
         separate::literal_value(left.0, point)
             .total_cmp(&separate::literal_value(right.0, point))

@@ -34,6 +34,16 @@ impl BaseInequality {
             validity,
         }
     }
+
+    /// The terms of a two-column inequality in canonical order, or `None` for any other length.
+    #[must_use]
+    pub(crate) fn two_terms(&self) -> Option<[(column::Id, i128); 2]> {
+        let mut terms = self.derivation.terms();
+        match (terms.next(), terms.next(), terms.next()) {
+            (Some(first), Some(second), None) => Some([first, second]),
+            _ => None,
+        }
+    }
 }
 
 /// Borrowed view chaining two runs of base inequalities, iterated and indexed as `head` then

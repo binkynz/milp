@@ -45,28 +45,7 @@ impl BoundSides {
     /// Constructs exact column [`BoundSides`] directly from a problem column definition.
     #[must_use]
     pub fn from_column(col: &column::Column) -> Self {
-        let lo_auth = if col.lower().is_free() {
-            SideAuthority::Steering
-        } else {
-            SideAuthority::Exact
-        };
-        let hi_auth = if col.upper().is_free() {
-            SideAuthority::Steering
-        } else {
-            SideAuthority::Exact
-        };
-        let lo = col.lower().finite().unwrap_or(-domain::BOUND_LIMIT);
-        let hi = col.upper().finite().unwrap_or(domain::BOUND_LIMIT);
-        let bounds = domain::Bounds::new(lo.min(hi), lo.max(hi)).unwrap_or_else(|_| {
-            domain::Bounds::new(-domain::BOUND_LIMIT, domain::BOUND_LIMIT)
-                .unwrap_or(domain::Bounds::ZERO)
-        });
-
-        Self {
-            bounds,
-            lower_auth: lo_auth,
-            upper_auth: hi_auth,
-        }
+        Self::from_finite(col.lower().finite(), col.upper().finite())
     }
 
     /// Constructs exact row [`BoundSides`] from a canonical problem linear constraint.
@@ -81,20 +60,28 @@ impl BoundSides {
         Self::from_range(card.range())
     }
 
+    /// The single value left between two exact sides, if they meet.
+    pub(crate) fn fixed_value(&self) -> Option<i64> {
+        self.exact_lower()
+            .filter(|&lower| self.exact_upper() == Some(lower))
+    }
+
     fn from_range(range: domain::Range) -> Self {
-        let (lo_opt, hi_opt) = range.bounds();
-        let lo_auth = if lo_opt.is_some() {
-            SideAuthority::Exact
-        } else {
-            SideAuthority::Steering
+        let (lower, upper) = range.bounds();
+        Self::from_finite(lower, upper)
+    }
+
+    /// Exact sides where a bound is given, steering sides at the bound limit elsewhere.
+    fn from_finite(lower: Option<i64>, upper: Option<i64>) -> Self {
+        let authority = |bound: Option<i64>| {
+            if bound.is_some() {
+                SideAuthority::Exact
+            } else {
+                SideAuthority::Steering
+            }
         };
-        let hi_auth = if hi_opt.is_some() {
-            SideAuthority::Exact
-        } else {
-            SideAuthority::Steering
-        };
-        let lo = lo_opt.unwrap_or(-domain::BOUND_LIMIT);
-        let hi = hi_opt.unwrap_or(domain::BOUND_LIMIT);
+        let lo = lower.unwrap_or(-domain::BOUND_LIMIT);
+        let hi = upper.unwrap_or(domain::BOUND_LIMIT);
         let bounds = domain::Bounds::new(lo.min(hi), lo.max(hi)).unwrap_or_else(|_| {
             domain::Bounds::new(-domain::BOUND_LIMIT, domain::BOUND_LIMIT)
                 .unwrap_or(domain::Bounds::ZERO)
@@ -102,8 +89,8 @@ impl BoundSides {
 
         Self {
             bounds,
-            lower_auth: lo_auth,
-            upper_auth: hi_auth,
+            lower_auth: authority(lower),
+            upper_auth: authority(upper),
         }
     }
 

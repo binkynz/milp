@@ -52,155 +52,87 @@ pub(super) fn separate_gub_knapsack(
     env: &separate::SeparationEnv<'_>,
     base_lookup: &mut separate::SupportBaseLookup<'_>,
     knapsack_data: &knapsack::BinaryKnapsack,
-    weights: &[(structure::BinaryLiteral, i128)],
+    weights: &[knapsack::Item],
     capacity: i128,
     work: &mut u64,
     consider: &mut impl FnMut(Option<cut::Cut>),
 ) {
-    if capacity < 0 || env.is_cancelled() || *work >= env.control.budget {
+    if capacity < 0 || env.must_stop(*work) {
         return;
     }
     let Some(groups) = build_gub_groups(env, knapsack_data.validity, weights) else {
         return;
     };
-
-    let cfg = env.control.settings.knapsack;
-    let fix_tol = crate::settings::ppm_to_f64(cfg.fix_tol);
-    let max_f1 = cfg.max_f1.as_usize();
-
-    let mut multi_groups: Vec<usize> = Vec::new();
-    let mut single_f1_cand: Vec<(usize, (structure::BinaryLiteral, i128))> = Vec::new();
-    let mut single_frac: Vec<(usize, (structure::BinaryLiteral, i128))> = Vec::new();
-    for (g_idx, group) in groups.iter().enumerate() {
-        if group.items.len() >= 2 {
-            multi_groups.push(g_idx);
-        } else if let Some(&(lit, w)) = group.items.first() {
-            if separate::literal_value(lit, env.relaxation.point) > 1.0 - fix_tol {
-                single_f1_cand.push((g_idx, (lit, w)));
-            } else {
-                single_frac.push((g_idx, (lit, w)));
-            }
-        }
-    }
-
     let mut scratch = lift::GubLiftScratch::default();
-    let mut cand_group_indices: Vec<usize> = Vec::with_capacity(groups.len());
-
-    if !single_f1_cand.is_empty() {
-        let multi_max_sum: i128 = multi_groups
-            .iter()
-            .filter_map(|&gi| groups.get(gi))
-            .map(|g| g.items.iter().map(|&(_, w)| w).max().unwrap_or(0))
-            .fold(0_i128, i128::saturating_add);
-        let single_sum: i128 = single_frac
-            .iter()
-            .chain(single_f1_cand.iter())
-            .fold(0_i128, |acc, &(_, (_, w))| acc.saturating_add(w));
-        let base_rem_max_sum = multi_max_sum.saturating_add(single_sum);
-        let mut f1_items = Vec::with_capacity(single_f1_cand.len().min(max_f1));
-        let mut f1_sorted: Vec<(f64, usize, (structure::BinaryLiteral, i128))> =
-            Vec::with_capacity(single_f1_cand.len());
-
-        for fix_order in [
-            knapsack::FixOrder::AscendingWeight,
-            knapsack::FixOrder::DescendingRatio,
-        ] {
-            f1_sorted.clear();
-            match fix_order {
-                knapsack::FixOrder::AscendingWeight => {
-                    for &(gi, (lit, w)) in &single_f1_cand {
-                        f1_sorted.push((0.0, gi, (lit, w)));
-                    }
-                    f1_sorted.sort_by(|l, r| l.2.1.cmp(&r.2.1).then_with(|| l.2.0.cmp(&r.2.0)));
+    let mut lift_modes = |cand_indices: &[usize], f1: &[knapsack::Item], capacity: i128| {
+        for rep_mode in [GubRepMode::MaxLp, GubRepMode::MaxActiveWeight] {
+            for cover_order in [knapsack::CoverOrder::Density, knapsack::CoverOrder::Value] {
+                if env.must_stop(*work) {
+                    return;
                 }
-                knapsack::FixOrder::DescendingRatio => {
-                    for &(gi, (lit, w)) in &single_f1_cand {
-                        let ratio = (1.0 - separate::literal_value(lit, env.relaxation.point))
-                            .max(0.0)
-                            / (w as f64);
-                        f1_sorted.push((ratio, gi, (lit, w)));
-                    }
-                    f1_sorted.sort_by(|l, r| {
-                        r.0.total_cmp(&l.0)
-                            .then_with(|| l.2.1.cmp(&r.2.1))
-                            .then_with(|| l.2.0.cmp(&r.2.0))
-                    });
-                }
-            }
-            let mut rem_max_sum = base_rem_max_sum;
-            let mut res_cap = capacity;
-            f1_items.clear();
-            cand_group_indices.clear();
-            cand_group_indices.extend_from_slice(&multi_groups);
-            for &(gi, _) in &single_frac {
-                cand_group_indices.push(gi);
-            }
-            for &(_, gi, (lit, w)) in &f1_sorted {
-                if f1_items.len() < max_f1
-                    && w <= res_cap
-                    && let Some(next_cap) = res_cap.checked_sub(w)
-                    && rem_max_sum.saturating_sub(w) > next_cap
-                {
-                    f1_items.push((lit, w));
-                    res_cap = next_cap;
-                    rem_max_sum = rem_max_sum.saturating_sub(w);
-                } else {
-                    cand_group_indices.push(gi);
-                }
-            }
-            cand_group_indices.sort_unstable();
-            if !f1_items.is_empty() {
-                for rep_mode in [GubRepMode::MaxLp, GubRepMode::MaxActiveWeight] {
-                    for cover_order in [knapsack::CoverOrder::Density, knapsack::CoverOrder::Value]
-                    {
-                        if env.is_cancelled() || *work >= env.control.budget {
-                            return;
-                        }
-                        consider(lift::lift_gub_cover(
-                            env,
-                            base_lookup,
-                            knapsack_data,
-                            &groups,
-                            GubCoverInput {
-                                cand_indices: &cand_group_indices,
-                                f1: &f1_items,
-                                capacity: res_cap,
-                                rep_mode,
-                                cover_order,
-                            },
-                            &mut scratch,
-                            work,
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    cand_group_indices.clear();
-    cand_group_indices.extend(0..groups.len());
-    for rep_mode in [GubRepMode::MaxLp, GubRepMode::MaxActiveWeight] {
-        for cover_order in [knapsack::CoverOrder::Density, knapsack::CoverOrder::Value] {
-            if env.is_cancelled() || *work >= env.control.budget {
-                return;
-            }
-            consider(lift::lift_gub_cover(
-                env,
-                base_lookup,
-                knapsack_data,
-                &groups,
-                GubCoverInput {
-                    cand_indices: &cand_group_indices,
-                    f1: &[],
+                let input = GubCoverInput {
+                    cand_indices,
+                    f1,
                     capacity,
                     rep_mode,
                     cover_order,
-                },
-                &mut scratch,
-                work,
-            ));
+                };
+                consider(lift::lift_gub_cover(
+                    env,
+                    base_lookup,
+                    knapsack_data,
+                    &groups,
+                    input,
+                    &mut scratch,
+                    work,
+                ));
+            }
+        }
+    };
+
+    let cfg = env.control.settings.knapsack;
+    let at_one = 1.0 - crate::settings::ppm_to_f64(cfg.fix_tol);
+    // Only ungrouped items are fixed at one; every other group stays a candidate.
+    let mut kept_groups: Vec<usize> = Vec::new();
+    let mut fixable: Vec<knapsack::Item> = Vec::new();
+    let mut group_of: BTreeMap<structure::BinaryLiteral, usize> = BTreeMap::new();
+    let mut total = 0_i128;
+    for (g_idx, group) in groups.iter().enumerate() {
+        let heaviest = group.items.iter().map(|&(_, w)| w).max().unwrap_or(0);
+        total = total.saturating_add(heaviest);
+        match group.items.as_slice() {
+            &[item] if separate::literal_value(item.0, env.relaxation.point) > at_one => {
+                fixable.push(item);
+                group_of.insert(item.0, g_idx);
+            }
+            _ => kept_groups.push(g_idx),
         }
     }
+    if !fixable.is_empty() {
+        for order in [
+            knapsack::FixOrder::AscendingWeight,
+            knapsack::FixOrder::DescendingRatio,
+        ] {
+            let fixing = knapsack::Fixing::greedy(
+                env.relaxation.point,
+                fixable.clone(),
+                order,
+                (total, capacity),
+                cfg.max_f1.as_usize(),
+            );
+            if fixing.f1.is_empty() {
+                continue;
+            }
+            let released = fixing.released.iter();
+            let mut cand_indices = kept_groups.clone();
+            cand_indices.extend(released.filter_map(|(lit, _)| group_of.get(lit)));
+            cand_indices.sort_unstable();
+            lift_modes(&cand_indices, &fixing.f1, fixing.capacity);
+        }
+    }
+
+    let all_groups: Vec<usize> = (0..groups.len()).collect();
+    lift_modes(&all_groups, &[], capacity);
 }
 
 fn build_gub_groups(

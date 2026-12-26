@@ -59,117 +59,13 @@ pub(super) fn collect_relations(
         if idx.is_multiple_of(4) {
             *work = work.saturating_add(1);
         }
-        if edge.trigger.column == edge.implied.column {
-            continue;
-        }
-        if !structure::is_valid_at(edge.validity, env.scope.level, env.scope.lineage)
-            || !separate::is_binary_column(
-                env.model.problem,
-                env.relaxation.col_sides,
-                edge.trigger.column,
-            )
-        {
-            continue;
-        }
-        let Some((trig_col, trig_is_one)) = separate::edge_implied_binary_trigger(edge) else {
-            continue;
-        };
-        let pol = if trig_is_one {
-            structure::BinaryPolarity::One
-        } else {
-            structure::BinaryPolarity::Zero
-        };
-        let lit = structure::BinaryLiteral::new(trig_col, pol);
-        let Some(sides) = env.relaxation.col_sides.get(edge.implied.column.slot()) else {
-            continue;
-        };
-
-        match edge.implied.side {
-            domain::Side::Upper => {
-                let Some(hi) = sides.exact_upper() else {
-                    continue;
-                };
-                if edge.implied.value >= hi {
-                    continue;
-                }
-                let neg_lit = lit.negated();
-                *work = work.saturating_add(1);
-                let (rows, val) = if let Some(support_id) = edge.support
-                    && let Some((rows, row_val)) =
-                        lookup.row_premises_from_support(env, support_id, &[lit])
-                    && !rows.is_empty()
-                {
-                    let Some(val) =
-                        separate::join_validity(edge.validity, row_val, env.scope.lineage)
-                    else {
-                        continue;
-                    };
-                    (rows, val)
-                } else if !env.is_certified_vipr() {
-                    (Vec::new(), edge.validity)
-                } else {
-                    continue;
-                };
-                let cols = vec![(
-                    pf::ColumnPremise::new(edge.implied.column, domain::Side::Upper, hi),
-                    1,
-                )];
-                insert_vub_relation(
-                    &mut vubs,
-                    env,
-                    edge.implied.column,
-                    VarBoundRelation {
-                        lit: neg_lit,
-                        lo_off: i128::from(edge.implied.value),
-                        hi_off: i128::from(hi),
-                        rows,
-                        cols,
-                        validity: val,
-                    },
-                );
-            }
-            domain::Side::Lower => {
-                let Some(lo) = sides.exact_lower() else {
-                    continue;
-                };
-                if edge.implied.value <= lo {
-                    continue;
-                }
-                *work = work.saturating_add(1);
-                let (rows, val) = if let Some(support_id) = edge.support
-                    && let Some((rows, row_val)) =
-                        lookup.row_premises_from_support(env, support_id, &[lit])
-                    && !rows.is_empty()
-                {
-                    let Some(val) =
-                        separate::join_validity(edge.validity, row_val, env.scope.lineage)
-                    else {
-                        continue;
-                    };
-                    (rows, val)
-                } else if !env.is_certified_vipr() {
-                    (Vec::new(), edge.validity)
-                } else {
-                    continue;
-                };
-                let cols = vec![(
-                    pf::ColumnPremise::new(edge.implied.column, domain::Side::Lower, lo),
-                    1,
-                )];
-                insert_vlb_relation(
-                    &mut vlbs,
-                    env,
-                    edge.implied.column,
-                    VarBoundRelation {
-                        lit,
-                        lo_off: i128::from(lo),
-                        hi_off: i128::from(edge.implied.value),
-                        rows,
-                        cols,
-                        validity: val,
-                    },
-                );
-            }
+        let side = edge.implied.side;
+        if let Some(rel) = implication_relation(env, lookup, edge, work) {
+            let map = match side {
+                domain::Side::Upper => &mut vubs,
+                domain::Side::Lower => &mut vlbs,
+            };
+            insert_relation(map, env, (edge.implied.column, side), rel);
         }
     }
 
@@ -185,141 +81,19 @@ pub(super) fn collect_relations(
     };
     let env = &eff_env;
 
-    // 2. Registered static and derived VUB entries via `DerivedVubIndex`.
-    for vub in vub::iter_all_vubs(env.model.problem, env.vubs()) {
-        if env.is_cancelled() || *work >= build_budget {
-            return (vubs, vlbs);
-        }
-        *work = work.saturating_add(1);
-        if vub.variable == vub.binary || vub.factor == 0 {
-            continue;
-        }
-        if !structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
-            || !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, vub.binary)
-        {
-            continue;
-        }
-        let (rows, row_val) = match env.derived_vub_premise(*vub) {
-            Some((rows, row_val)) => (rows, row_val),
-            None if !env.is_certified_vipr() => (Vec::new(), vub.validity),
-            None => continue,
-        };
-        let Some(val) = separate::join_validity(vub.validity, row_val, env.scope.lineage) else {
-            continue;
-        };
-        let mut cols = Vec::new();
-        separate::push_local_binary_premises(
-            env.model.problem,
-            vub.binary,
-            vub.factor < 0,
-            vub.factor.abs(),
-            &mut cols,
-        );
-        let (lit, lo_off, hi_off) = if vub.factor > 0
-            && let Some(u1) = vub.offset.checked_add(vub.factor)
-        {
-            (
-                structure::BinaryLiteral::new(vub.binary, structure::BinaryPolarity::One),
-                vub.offset,
-                u1,
-            )
-        } else if vub.factor < 0
-            && let Some(u0) = vub.offset.checked_add(vub.factor)
-        {
-            (
-                structure::BinaryLiteral::new(vub.binary, structure::BinaryPolarity::Zero),
-                u0,
-                vub.offset,
-            )
-        } else {
-            continue;
-        };
-        if hi_off > lo_off {
-            insert_vub_relation(
-                &mut vubs,
-                env,
-                vub.variable,
-                VarBoundRelation {
-                    lit,
-                    lo_off,
-                    hi_off,
-                    rows,
-                    cols,
-                    validity: val,
-                },
-            );
-        }
-    }
-
-    // 3. Read pre-indexed derived VLBs directly from `DerivedVubIndex`.
-    if let Some(vlb_table) = env.vlbs() {
-        for vlb in vub::iter_all_vubs(env.model.problem, vlb_table) {
+    // 2. Registered static and derived VUB entries via `DerivedVubIndex`, then its VLBs.
+    let upper = Some((domain::Side::Upper, env.vubs(), &mut vubs));
+    let lower = env
+        .vlbs()
+        .map(|table| (domain::Side::Lower, table, &mut vlbs));
+    'tables: for (side, table, map) in [upper, lower].into_iter().flatten() {
+        for entry in vub::iter_all_vubs(env.model.problem, table) {
             if env.is_cancelled() || *work >= build_budget {
-                return (vubs, vlbs);
+                break 'tables;
             }
             *work = work.saturating_add(1);
-            if vlb.variable == vlb.binary || vlb.factor == 0 {
-                continue;
-            }
-            if !structure::is_valid_at(vlb.validity, env.scope.level, env.scope.lineage)
-                || !separate::is_binary_column(
-                    env.model.problem,
-                    env.relaxation.col_sides,
-                    vlb.binary,
-                )
-            {
-                continue;
-            }
-            let (rows, row_val) = match env.derived_vlb_premise(*vlb) {
-                Some((rows, row_val)) => (rows, row_val),
-                None if !env.is_certified_vipr() => (Vec::new(), vlb.validity),
-                None => continue,
-            };
-            let Some(val) = separate::join_validity(vlb.validity, row_val, env.scope.lineage)
-            else {
-                continue;
-            };
-            let mut cols = Vec::new();
-            separate::push_local_binary_premises(
-                env.model.problem,
-                vlb.binary,
-                vlb.factor < 0,
-                vlb.factor.abs(),
-                &mut cols,
-            );
-            let (lit, lo_off, hi_off) = if vlb.factor > 0
-                && let Some(l1) = vlb.offset.checked_add(vlb.factor)
-            {
-                (
-                    structure::BinaryLiteral::new(vlb.binary, structure::BinaryPolarity::One),
-                    vlb.offset,
-                    l1,
-                )
-            } else if vlb.factor < 0
-                && let Some(l0) = vlb.offset.checked_add(vlb.factor)
-            {
-                (
-                    structure::BinaryLiteral::new(vlb.binary, structure::BinaryPolarity::Zero),
-                    l0,
-                    vlb.offset,
-                )
-            } else {
-                continue;
-            };
-            if hi_off > lo_off {
-                insert_vlb_relation(
-                    &mut vlbs,
-                    env,
-                    vlb.variable,
-                    VarBoundRelation {
-                        lit,
-                        lo_off,
-                        hi_off,
-                        rows,
-                        cols,
-                        validity: val,
-                    },
-                );
+            if let Some(rel) = entry_relation(env, entry, side) {
+                insert_relation(map, env, (entry.variable, side), rel);
             }
         }
     }
@@ -327,68 +101,137 @@ pub(super) fn collect_relations(
     (vubs, vlbs)
 }
 
-fn insert_vub_relation(
-    vubs: &mut RelationMap,
+/// Reads an implication between a binary and a bound as a variable bound on its implied column.
+fn implication_relation(
     env: &separate::SeparationEnv<'_>,
-    col: column::Id,
-    rel: VarBoundRelation,
-) {
-    let list = vubs.entry(col).or_default();
-    let Some(prev) = list.iter_mut().find(|existing| existing.lit == rel.lit) else {
-        list.push(rel);
-        return;
-    };
-    let replace = if rel.lo_off <= prev.lo_off && rel.hi_off <= prev.hi_off {
-        rel.lo_off < prev.lo_off
-            || rel.hi_off < prev.hi_off
-            || (prev.rows.is_empty() && !rel.rows.is_empty())
-    } else if prev.lo_off <= rel.lo_off && prev.hi_off <= rel.hi_off {
-        false
+    lookup: &separate::SupportBaseLookup<'_>,
+    edge: &structure::ImplicationEdge,
+    work: &mut u64,
+) -> Option<VarBoundRelation> {
+    let implied = edge.implied;
+    if edge.trigger.column == implied.column
+        || !env.is_active(edge.validity)
+        || !env.is_binary(edge.trigger.column)
+    {
+        return None;
+    }
+    let (trig_col, trig_is_one) = separate::edge_implied_binary_trigger(edge)?;
+    let pol = if trig_is_one {
+        structure::BinaryPolarity::One
     } else {
-        let y_val = separate::literal_value(rel.lit, env.relaxation.point);
-        let new_rhs =
-            (rel.lo_off as f64) + ((rel.hi_off.saturating_sub(rel.lo_off)) as f64) * y_val;
-        let prev_rhs =
-            (prev.lo_off as f64) + ((prev.hi_off.saturating_sub(prev.lo_off)) as f64) * y_val;
-        match new_rhs.total_cmp(&prev_rhs) {
-            Ordering::Less => true,
-            Ordering::Greater => false,
-            Ordering::Equal => prev.rows.is_empty() && !rel.rows.is_empty(),
+        structure::BinaryPolarity::Zero
+    };
+    let trigger = structure::BinaryLiteral::new(trig_col, pol);
+    let sides = env.relaxation.col_sides.get(implied.column.slot())?;
+    let (lit, bound, lo, hi) = match implied.side {
+        domain::Side::Upper => {
+            let hi = sides.exact_upper()?;
+            (trigger.negated(), hi, implied.value, hi)
+        }
+        domain::Side::Lower => {
+            let lo = sides.exact_lower()?;
+            (trigger, lo, lo, implied.value)
         }
     };
-    if replace {
-        *prev = rel;
+    if lo >= hi {
+        return None;
     }
+    *work = work.saturating_add(1);
+    let (rows, validity) =
+        separate::implication_rows(env, Some(lookup), edge.support, trigger, edge.validity)?;
+
+    Some(VarBoundRelation {
+        lit,
+        lo_off: i128::from(lo),
+        hi_off: i128::from(hi),
+        rows,
+        cols: vec![(
+            pf::ColumnPremise::new(implied.column, implied.side, bound),
+            1,
+        )],
+        validity,
+    })
 }
 
-fn insert_vlb_relation(
-    vlbs: &mut RelationMap,
+/// Reads a variable-bound table entry on `side`, or `None` when it is unusable here.
+fn entry_relation(
     env: &separate::SeparationEnv<'_>,
-    col: column::Id,
+    entry: &structure::VubEntry,
+    side: domain::Side,
+) -> Option<VarBoundRelation> {
+    if entry.variable == entry.binary
+        || entry.factor == 0
+        || !env.is_active(entry.validity)
+        || !env.is_binary(entry.binary)
+    {
+        return None;
+    }
+    let premise = match side {
+        domain::Side::Upper => env.derived_vub_premise(*entry),
+        domain::Side::Lower => env.derived_vlb_premise(*entry),
+    };
+    let (rows, row_val) = match premise {
+        Some(found) => found,
+        None if !env.is_certified_vipr() => (Vec::new(), entry.validity),
+        None => return None,
+    };
+    let validity = separate::join_validity(entry.validity, row_val, env.scope.lineage)?;
+    let (lit, lo_off, hi_off) = vub::literal_interval(entry)?;
+    let mut cols = Vec::new();
+    separate::push_local_binary_premises(
+        env.model.problem,
+        entry.binary,
+        entry.factor < 0,
+        entry.factor.abs(),
+        &mut cols,
+    );
+
+    Some(VarBoundRelation {
+        lit,
+        lo_off,
+        hi_off,
+        rows,
+        cols,
+        validity,
+    })
+}
+
+/// Stores `rel` for `col`, keeping the tighter bound on `side` when its literal is already known.
+///
+/// Incomparable bounds are ranked at the relaxation point, and row evidence breaks ties.
+fn insert_relation(
+    map: &mut RelationMap,
+    env: &separate::SeparationEnv<'_>,
+    (col, side): (column::Id, domain::Side),
     rel: VarBoundRelation,
 ) {
-    let list = vlbs.entry(col).or_default();
+    let list = map.entry(col).or_default();
     let Some(prev) = list.iter_mut().find(|existing| existing.lit == rel.lit) else {
         list.push(rel);
         return;
     };
-    let replace = if rel.lo_off >= prev.lo_off && rel.hi_off >= prev.hi_off {
-        rel.lo_off > prev.lo_off
-            || rel.hi_off > prev.hi_off
-            || (prev.rows.is_empty() && !rel.rows.is_empty())
-    } else if prev.lo_off >= rel.lo_off && prev.hi_off >= rel.hi_off {
-        false
+    // `Greater` means the new value is the tighter one.
+    let tightness = |ord: Ordering| match side {
+        domain::Side::Upper => ord.reverse(),
+        domain::Side::Lower => ord,
+    };
+    let lo = tightness(rel.lo_off.cmp(&prev.lo_off));
+    let hi = tightness(rel.hi_off.cmp(&prev.hi_off));
+    let overall = if lo.is_ge() && hi.is_ge() {
+        lo.max(hi)
+    } else if lo.is_le() && hi.is_le() {
+        Ordering::Less
     } else {
         let y_val = separate::literal_value(rel.lit, env.relaxation.point);
-        let new_rhs =
-            (rel.lo_off as f64) + ((rel.hi_off.saturating_sub(rel.lo_off)) as f64) * y_val;
-        let prev_rhs =
-            (prev.lo_off as f64) + ((prev.hi_off.saturating_sub(prev.lo_off)) as f64) * y_val;
-        match new_rhs.total_cmp(&prev_rhs) {
-            Ordering::Greater => true,
-            Ordering::Less => false,
-            Ordering::Equal => prev.rows.is_empty() && !rel.rows.is_empty(),
-        }
+        let rhs_at = |r: &VarBoundRelation| {
+            (r.lo_off as f64) + ((r.hi_off.saturating_sub(r.lo_off)) as f64) * y_val
+        };
+        tightness(rhs_at(&rel).total_cmp(&rhs_at(prev)))
+    };
+    let replace = match overall {
+        Ordering::Greater => true,
+        Ordering::Equal => prev.rows.is_empty() && !rel.rows.is_empty(),
+        Ordering::Less => false,
     };
     if replace {
         *prev = rel;

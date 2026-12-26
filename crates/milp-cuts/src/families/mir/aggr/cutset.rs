@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use milp_core::problem::column;
-use milp_core::util;
 use milp_exact::integer;
 
 use super::chain;
@@ -67,7 +66,7 @@ pub(super) fn collect_cutset_bases(
     if *work >= budget || env.is_cancelled() {
         return out;
     }
-    *work = work.saturating_add(sweep_ops(index.cont_occ.len()));
+    *work = work.saturating_add(exact::sweep_ops(index.cont_occ.len()));
     let network = Network {
         bases,
         index,
@@ -107,10 +106,6 @@ pub(super) fn collect_cutset_bases(
     out
 }
 
-fn sweep_ops(len: usize) -> u64 {
-    util::sat_u64(len.div_ceil(4).max(1))
-}
-
 impl<'a> Network<'a> {
     // Tight equalities with a shared arc and a nonzero right-hand side, largest magnitude first.
     fn seeds(&self, work: &mut u64) -> VecDeque<NodeSet> {
@@ -132,7 +127,9 @@ impl<'a> Network<'a> {
             })
             .collect();
         order.sort_by(|l, r| r.0.cmp(&l.0).then_with(|| l.1.cmp(&r.1)));
-        *work = work.saturating_add(sweep_ops(self.arcs.len().saturating_add(order.len())));
+        *work = work.saturating_add(exact::sweep_ops(
+            self.arcs.len().saturating_add(order.len()),
+        ));
 
         order
             .into_iter()
@@ -160,7 +157,7 @@ impl<'a> Network<'a> {
     // Contracts the boundary arc with the largest slack, or returns `None` when no arc between two
     // bounds leaves the set or a coefficient would pass the exact limits.
     fn grow(&self, set: NodeSet, work: &mut u64) -> Option<NodeSet> {
-        *work = work.saturating_add(sweep_ops(set.terms.len()));
+        *work = work.saturating_add(exact::sweep_ops(set.terms.len()));
         let mut best: Option<(f64, i128, usize, i128)> = None;
         for (col, &coeff) in &set.terms {
             let Some(arc) = self.arcs.get(col) else {
@@ -182,7 +179,7 @@ impl<'a> Network<'a> {
         }
         let (_, coeff, eq_idx, other) = best?;
         let row = self.row(eq_idx)?;
-        *work = work.saturating_add(sweep_ops(row.len()));
+        *work = work.saturating_add(exact::sweep_ops(row.len()));
 
         let gcd = i128::try_from(integer::gcd_u128(
             coeff.unsigned_abs(),
@@ -206,7 +203,8 @@ impl<'a> Network<'a> {
             mut upper,
         } = set;
         if keep != 1 {
-            *work = work.saturating_add(sweep_ops(terms.len().saturating_add(members.len())));
+            *work =
+                work.saturating_add(exact::sweep_ops(terms.len().saturating_add(members.len())));
             for value in terms.values_mut().chain(members.values_mut()) {
                 *value = bounded(value.checked_mul(keep)?)?;
             }
@@ -250,8 +248,9 @@ impl<'a> Network<'a> {
             return;
         }
         for sign in [1_i128, -1] {
-            *work =
-                work.saturating_add(sweep_ops(set.terms.len().saturating_add(set.members.len())));
+            *work = work.saturating_add(exact::sweep_ops(
+                set.terms.len().saturating_add(set.members.len()),
+            ));
             out.extend(self.directed(env, set, sign));
         }
     }

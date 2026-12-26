@@ -1,13 +1,8 @@
-//! Base-inequality preparation, slack ranking, facility projection, and scan metering for
+//! Base-inequality preparation, slack ranking, and scan metering for
 //! [`super::CutRound`].
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use milp_core::clock;
-use milp_core::problem::{self, column};
-use milp_core::space::validity;
 use milp_core::util;
-use milp_model::kernel::cut_proof as cp;
 use milp_model::policy;
 
 use crate::env as separate;
@@ -41,11 +36,8 @@ pub(super) fn collect_cut_bases_metered(
         {
             continue;
         }
-        let ops = u64::try_from(cut_ref.terms().len())
-            .unwrap_or(1)
-            .div_ceil(4)
-            .max(1);
-        charge_round_work(clock, clock::CounterFamily::Scan, ops, work_spent);
+        let ops = exact::sweep_ops(cut_ref.terms().len());
+        charge_scan(clock, ops, work_spent);
         let mut act = 0.0_f64;
         let mut coeff_ok = true;
         for &(col, coeff) in cut_ref.terms() {
@@ -68,8 +60,8 @@ pub(super) fn collect_cut_bases_metered(
         }
     }
     if !ranked.is_empty() {
-        let sort_ops = u64::try_from(ranked.len()).unwrap_or(1).div_ceil(4).max(1);
-        charge_round_work(clock, clock::CounterFamily::Scan, sort_ops, work_spent);
+        let sort_ops = exact::sweep_ops(ranked.len());
+        charge_scan(clock, sort_ops, work_spent);
     }
     ranked.sort_unstable_by(|l, r| {
         l.0.total_cmp(&r.0)
@@ -99,26 +91,6 @@ pub(super) fn len2_cut_signature(cut_bases: &[separate::BaseInequality]) -> (usi
     }
 
     (count, hash)
-}
-
-#[derive(Clone, Copy)]
-struct FacilityVarSub {
-    bin: column::Id,
-    var_is_binary: bool,
-    a_var: i128,
-    a_bin: i128,
-    rhs: i128,
-    row: cp::RowPremise,
-    mult: i128,
-    validity: validity::Validity,
-}
-
-pub(super) fn is_unfixed_binary(
-    prob: &problem::Problem,
-    col_sides: &[exact::BoundSides],
-    col: column::Id,
-) -> bool {
-    separate::is_binary_column(prob, col_sides, col)
 }
 
 pub(super) fn prioritize_bases_by_slack(bases: &mut [separate::BaseInequality], point: &[f64]) {
@@ -195,12 +167,7 @@ pub(super) fn base_collect_ops(bases: &[separate::BaseInequality], constraint_co
 pub(super) fn base_copy_ops(bases: &[separate::BaseInequality]) -> u64 {
     bases
         .iter()
-        .map(|b| {
-            u64::try_from(b.derivation.len())
-                .unwrap_or(1)
-                .div_ceil(4)
-                .max(1)
-        })
+        .map(|b| exact::sweep_ops(b.derivation.len()))
         .fold(0_u64, u64::saturating_add)
 }
 
@@ -209,305 +176,20 @@ pub(super) fn side_sweep_ops(len: usize) -> u64 {
     util::sat_u64(len.div_ceil(8))
 }
 
+/// Charges `ops` scan operations to `clock` and adds their cost to `work_spent`.
 #[track_caller]
-pub(super) fn charge_round_work(
-    clock: &mut clock::DetClock,
-    family: clock::CounterFamily,
-    ops: u64,
-    work_spent: &mut u64,
-) {
+pub(super) fn charge_scan(clock: &mut clock::DetClock, ops: u64, work_spent: &mut u64) {
     if ops == 0 {
         return;
     }
-    clock.record(family, ops);
-    *work_spent = work_spent.saturating_add(clock.weights().charge_for(family, ops));
+    clock.record(clock::CounterFamily::Scan, ops);
+    *work_spent =
+        work_spent.saturating_add(clock.weights().charge_for(clock::CounterFamily::Scan, ops));
 }
 
-pub(super) fn project_facility_bases(
-    prob: &problem::Problem,
-    col_sides: &[exact::BoundSides],
-    bases: &[separate::BaseInequality],
-    scope: separate::SeparationScope<'_>,
-    op_limit: u64,
-    cancel: Option<&clock::CancelToken>,
-) -> (Vec<separate::BaseInequality>, u64) {
-    let mut subs_by_var: BTreeMap<column::Id, Vec<FacilityVarSub>> = BTreeMap::new();
-    let mut hub_degree: BTreeMap<column::Id, usize> = BTreeMap::new();
-    let mut ops = 0_u64;
-
-    for base in bases {
-        if clock::CancelToken::any_cancelled(cancel) || ops >= op_limit {
-            break;
-        }
-        ops = ops.saturating_add(1);
-        if base.derivation.len() != 2 {
-            continue;
-        }
-        let [(premise, mult)] = base.rows.as_slice() else {
-            continue;
-        };
-        if *mult <= 0 {
-            continue;
-        }
-        let Some(sub_validity) =
-            separate::join_validity(base.validity, scope.validity, scope.lineage)
-        else {
-            continue;
-        };
-        let mut terms = base.derivation.terms();
-        let (Some((c0, a0)), Some((c1, a1)), None) = (terms.next(), terms.next(), terms.next())
-        else {
-            continue;
-        };
-        if a0 == 0 || a1 == 0 {
-            continue;
-        }
-        let b0 = is_unfixed_binary(prob, col_sides, c0);
-        let b1 = is_unfixed_binary(prob, col_sides, c1);
-        let rhs = base.derivation.upper();
-        // A two-term base costs its two binary checks plus up to two ordered-map inserts.
-        ops = ops.saturating_add(2);
-
-        if b0 != b1 {
-            let (var, a_var, bin, a_bin) = if b1 {
-                (c0, a0, c1, a1)
-            } else {
-                (c1, a1, c0, a0)
-            };
-            subs_by_var.entry(var).or_default().push(FacilityVarSub {
-                bin,
-                var_is_binary: false,
-                a_var,
-                a_bin,
-                rhs,
-                row: *premise,
-                mult: *mult,
-                validity: sub_validity,
-            });
-        } else if b0 && b1 && rhs == 0 {
-            if a0 > 0 && a1 < 0 {
-                *hub_degree.entry(c1).or_insert(0) += 1;
-                subs_by_var.entry(c0).or_default().push(FacilityVarSub {
-                    bin: c1,
-                    var_is_binary: true,
-                    a_var: a0,
-                    a_bin: a1,
-                    rhs,
-                    row: *premise,
-                    mult: *mult,
-                    validity: sub_validity,
-                });
-            } else if a1 > 0 && a0 < 0 {
-                *hub_degree.entry(c0).or_insert(0) += 1;
-                subs_by_var.entry(c1).or_default().push(FacilityVarSub {
-                    bin: c0,
-                    var_is_binary: true,
-                    a_var: a1,
-                    a_bin: a0,
-                    rhs,
-                    row: *premise,
-                    mult: *mult,
-                    validity: sub_validity,
-                });
-            }
-        }
-    }
-
-    if subs_by_var.is_empty() || ops >= op_limit {
-        return (Vec::new(), ops);
-    }
-
-    subs_by_var.retain(|var, list| {
-        let var_deg = hub_degree.get(var).copied().unwrap_or(0);
-        list.retain(|sub| {
-            !sub.var_is_binary
-                || (var_deg == 0 && hub_degree.get(&sub.bin).copied().unwrap_or(0) >= 2)
-        });
-        !list.is_empty()
-    });
-    if subs_by_var.is_empty() {
-        return (Vec::new(), ops);
-    }
-
-    let mut seen_keys: BTreeMap<i128, BTreeSet<Vec<(column::Id, i128)>>> = BTreeMap::new();
-    for base in bases {
-        if clock::CancelToken::any_cancelled(cancel) || ops >= op_limit {
-            return (Vec::new(), ops);
-        }
-        ops = ops.saturating_add(
-            u64::try_from(base.derivation.len())
-                .unwrap_or(1)
-                .div_ceil(4)
-                .max(1),
-        );
-        if base.derivation.len() >= 2
-            && base
-                .derivation
-                .terms()
-                .all(|(c, _)| is_unfixed_binary(prob, col_sides, c))
-        {
-            // The key copy plus the ordered-set insert comparing keys term by term.
-            ops = ops.saturating_add(util::sat_u64(base.derivation.len()));
-            let terms: Vec<(column::Id, i128)> = base.derivation.terms().collect();
-            seen_keys
-                .entry(base.derivation.upper())
-                .or_default()
-                .insert(terms);
-        }
-    }
-
-    let mut projected = Vec::new();
-    for base in bases {
-        if clock::CancelToken::any_cancelled(cancel) || ops >= op_limit {
-            break;
-        }
-        let len = base.derivation.len();
-        if len < 2 {
-            continue;
-        }
-        ops = ops.saturating_add(util::sat_u64(len.saturating_add(base.rows.len())));
-        let Some(mut cur_validity) =
-            separate::join_validity(base.validity, scope.validity, scope.lineage)
-        else {
-            continue;
-        };
-
-        let mut net_terms: BTreeMap<column::Id, i128> = BTreeMap::new();
-        let mut upper = base.derivation.upper();
-        let mut rows = base.rows.clone();
-        let mut substituted = 0_usize;
-        let mut eliminated_non_binary = 0_usize;
-        let mut failed = false;
-
-        for (col, coeff) in base.derivation.terms() {
-            let col_is_bin = is_unfixed_binary(prob, col_sides, col);
-            let mut best_sub: Option<(bool, u128, i128, FacilityVarSub)> = None;
-            if let Some(cands) = subs_by_var.get(&col) {
-                ops = ops.saturating_add(util::sat_u64(cands.len()));
-                for &sub in cands {
-                    let sign_matches = (coeff < 0 && sub.a_var > 0) || (coeff > 0 && sub.a_var < 0);
-                    if !sign_matches || (col_is_bin && coeff > 0) {
-                        continue;
-                    }
-                    let (Some(abs_coeff), Some(abs_var)) =
-                        (coeff.checked_abs(), sub.a_var.checked_abs())
-                    else {
-                        continue;
-                    };
-                    if abs_var == 0 || abs_coeff % abs_var != 0 {
-                        continue;
-                    }
-                    let Some(scale) = abs_coeff.checked_div(abs_var) else {
-                        continue;
-                    };
-                    let Some(scaled_bin) = scale.checked_mul(sub.a_bin) else {
-                        continue;
-                    };
-                    let prefer_unit_scale = scale == 1;
-                    let mag = scaled_bin.unsigned_abs();
-                    let better = best_sub.as_ref().is_none_or(|(b_unit, b_mag, _, b_sub)| {
-                        (prefer_unit_scale, *b_mag) > (*b_unit, mag)
-                            || (prefer_unit_scale == *b_unit
-                                && *b_mag == mag
-                                && sub.bin < b_sub.bin)
-                    });
-                    if better {
-                        best_sub = Some((prefer_unit_scale, mag, scale, sub));
-                    }
-                }
-            }
-
-            if let Some((_, _, scale, sub)) = best_sub {
-                let Some(next_val) =
-                    separate::join_validity(cur_validity, sub.validity, scope.lineage)
-                else {
-                    failed = true;
-                    break;
-                };
-                let Some(delta_bin) = scale.checked_mul(sub.a_bin) else {
-                    failed = true;
-                    break;
-                };
-                let Some(delta_rhs) = scale.checked_mul(sub.rhs) else {
-                    failed = true;
-                    break;
-                };
-                let Some(next_upper) = upper.checked_add(delta_rhs) else {
-                    failed = true;
-                    break;
-                };
-                let Some(row_mult) = scale.checked_mul(sub.mult) else {
-                    failed = true;
-                    break;
-                };
-                let Some(next_bin_coeff) = net_terms
-                    .get(&sub.bin)
-                    .copied()
-                    .unwrap_or(0)
-                    .checked_add(delta_bin)
-                else {
-                    failed = true;
-                    break;
-                };
-                cur_validity = next_val;
-                upper = next_upper;
-                rows.push((sub.row, row_mult));
-                net_terms.insert(sub.bin, next_bin_coeff);
-                substituted = substituted.saturating_add(1);
-                if !col_is_bin {
-                    eliminated_non_binary = eliminated_non_binary.saturating_add(1);
-                }
-                continue;
-            }
-
-            let is_fixed_int = prob
-                .columns()
-                .get(col)
-                .is_some_and(|c| c.integrality() == column::Integrality::Integer)
-                && col_sides
-                    .get(col.slot())
-                    .and_then(|s| s.exact_lower().zip(s.exact_upper()))
-                    .is_some_and(|(lo, hi)| lo == hi);
-
-            if col_is_bin || is_fixed_int {
-                let Some(next_coeff) = net_terms.get(&col).copied().unwrap_or(0).checked_add(coeff)
-                else {
-                    failed = true;
-                    break;
-                };
-                net_terms.insert(col, next_coeff);
-            } else {
-                failed = true;
-                break;
-            }
-        }
-
-        if failed || (substituted < 2 && eliminated_non_binary == 0) || substituted == 0 {
-            continue;
-        }
-        let terms: Vec<(column::Id, i128)> =
-            net_terms.into_iter().filter(|&(_, v)| v != 0).collect();
-        let active_bin_terms = terms
-            .iter()
-            .filter(|&&(c, _)| is_unfixed_binary(prob, col_sides, c))
-            .count();
-        if terms.len() < 2
-            || active_bin_terms < 2
-            || upper >= 0
-            || !terms.iter().all(|&(_, v)| v < 0)
-            || seen_keys
-                .get(&upper)
-                .is_some_and(|set| set.contains(terms.as_slice()))
-        {
-            continue;
-        }
-        seen_keys.entry(upper).or_default().insert(terms.clone());
-        if let Some(deriv) = exact::Derivation::new(terms, upper) {
-            projected.push(separate::BaseInequality::new(deriv, rows, cur_validity));
-        }
-    }
-
-    (projected, ops)
+/// Work units one scan operation costs, at least one.
+pub(super) fn scan_rate(clock: &clock::DetClock) -> u64 {
+    u64::from(clock.weights().rate(clock::CounterFamily::Scan)).max(1)
 }
 
 /// Indexes the variable bounds of `bases` and the formulation, or returns `None` once cancelled.
@@ -535,9 +217,8 @@ pub(super) fn build_derived_vub_index(
         &mut ops,
         input.cancel,
     );
-    charge_round_work(
+    charge_scan(
         vub_frame,
-        clock::CounterFamily::Scan,
         ops.saturating_add(u64::try_from(bases.len()).unwrap_or(0).div_ceil(4))
             .max(1),
         work_spent,
@@ -554,7 +235,7 @@ pub(super) fn build_derived_vub_index(
             input.scope,
             crate::vub::derive::DerivedWorkMeter::new(imp_budget, &mut imp_work, input.cancel),
         )?;
-        charge_round_work(vub_frame, clock::CounterFamily::Scan, imp_ops, work_spent);
+        charge_scan(vub_frame, imp_ops, work_spent);
     }
     Some(built)
 }

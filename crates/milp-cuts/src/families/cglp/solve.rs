@@ -57,7 +57,11 @@ pub(super) struct RawMultipliers {
     pub(super) scale: f64,
 }
 
+/// Multiplier columns of one arm, whose side of the disjunction reads
+/// `split_coeff * x_k <= split_rhs`.
 struct ArmVars {
+    split_coeff: i64,
+    split_rhs: i64,
     row_vars: Vec<direct::AuxColId>,
     bound_var: direct::AuxColId,
     s_lo: Vec<Option<direct::AuxColId>>,
@@ -130,6 +134,85 @@ fn compute_objective_scaling(
     None
 }
 
+/// Bound that a slack multiplier may use, skipped when it would dominate the subproblem.
+fn slack_bound(
+    env: &separate::SeparationEnv<'_>,
+    col: column::Id,
+    side: domain::Side,
+) -> Option<i64> {
+    let sides = env.relaxation.col_sides.get(col.slot())?;
+    let bound = match side {
+        domain::Side::Lower => sides.exact_lower(),
+        domain::Side::Upper => sides.exact_upper(),
+    };
+    bound.filter(|value| value.saturating_abs() <= cglp::MAX_ROW_COEFF)
+}
+
+impl ArmVars {
+    const fn new(bound_var: direct::AuxColId, split_coeff: i64, split_rhs: i64) -> Self {
+        Self {
+            split_coeff,
+            split_rhs,
+            row_vars: Vec::new(),
+            bound_var,
+            s_lo: Vec::new(),
+            s_hi: Vec::new(),
+        }
+    }
+
+    /// Multipliers of column `idx` combine to its cut coefficient `alpha`.
+    fn coupling_row(
+        &self,
+        idx: usize,
+        entries: &[(usize, i64)],
+        is_split: bool,
+        alpha: direct::AuxColId,
+    ) -> Vec<(direct::AuxColId, i64)> {
+        let mut terms: Vec<(direct::AuxColId, i64)> = entries
+            .iter()
+            .filter_map(|&(row, coeff)| Some((*self.row_vars.get(row)?, coeff)))
+            .collect();
+        if is_split {
+            terms.push((self.bound_var, self.split_coeff));
+        }
+        terms.extend(self.s_lo.get(idx).copied().flatten().map(|var| (var, -1)));
+        terms.extend(self.s_hi.get(idx).copied().flatten().map(|var| (var, 1)));
+        terms.push((alpha, -1));
+
+        terms
+    }
+
+    /// Right-hand side reached by the multipliers, before subtracting the cut's own.
+    fn rhs_terms(
+        &self,
+        env: &separate::SeparationEnv<'_>,
+        sub: &cglp::Submatrix,
+    ) -> Vec<(direct::AuxColId, i64)> {
+        let mut terms: Vec<(direct::AuxColId, i64)> = sub
+            .rows
+            .iter()
+            .zip(&self.row_vars)
+            .map(|(row, &var)| (var, row.rhs))
+            .collect();
+        terms.push((self.bound_var, self.split_rhs));
+        for ((&col, lo), hi) in sub.cols.iter().zip(&self.s_lo).zip(&self.s_hi) {
+            if let Some(var) = *lo
+                && let Some(bound) = slack_bound(env, col, domain::Side::Lower)
+            {
+                terms.push((var, bound.saturating_neg()));
+            }
+            if let Some(var) = *hi
+                && let Some(bound) = slack_bound(env, col, domain::Side::Upper)
+            {
+                terms.push((var, bound));
+            }
+        }
+        terms.retain(|&(_, coeff)| coeff != 0);
+
+        terms
+    }
+}
+
 fn build_cglp_model(
     env: &separate::SeparationEnv<'_>,
     disj: cglp::Disjunction,
@@ -144,169 +227,80 @@ fn build_cglp_model(
     let alpha_bounds = domain::Bounds::new(-col_limit, col_limit).ok()?;
     let beta_bounds = domain::Bounds::new(-scaled_beta_limit, scaled_beta_limit).ok()?;
 
-    let m = sub.rows.len();
-    let n = sub.cols.len();
-    let mut arm0 = ArmVars {
-        row_vars: Vec::with_capacity(m),
-        bound_var: builder.column(col_upper).ok()?,
-        s_lo: Vec::with_capacity(n),
-        s_hi: Vec::with_capacity(n),
-    };
-    let mut arm1 = ArmVars {
-        row_vars: Vec::with_capacity(m),
-        bound_var: builder.column(col_upper).ok()?,
-        s_lo: Vec::with_capacity(n),
-        s_hi: Vec::with_capacity(n),
-    };
-    for _ in 0..m {
-        arm0.row_vars.push(builder.column(col_upper).ok()?);
-        arm1.row_vars.push(builder.column(col_upper).ok()?);
+    let mut arms = [
+        ArmVars::new(builder.column(col_upper).ok()?, 1, disj.floor),
+        ArmVars::new(
+            builder.column(col_upper).ok()?,
+            -1,
+            disj.ceil.checked_neg()?,
+        ),
+    ];
+    for _ in &sub.rows {
+        for arm in &mut arms {
+            arm.row_vars.push(builder.column(col_upper).ok()?);
+        }
     }
-
-    let mut alpha_vars = Vec::with_capacity(n);
+    let mut alpha_vars = Vec::with_capacity(sub.cols.len());
     for &col in &sub.cols {
         alpha_vars.push(builder.column(alpha_bounds).ok()?);
-        let sides = env.relaxation.col_sides.get(col.slot());
-        let has_lo = sides
-            .and_then(|s| s.exact_lower())
-            .is_some_and(|l| l.saturating_abs() <= cglp::MAX_ROW_COEFF);
-        let has_hi = sides
-            .and_then(|s| s.exact_upper())
-            .is_some_and(|h| h.saturating_abs() <= cglp::MAX_ROW_COEFF);
-        arm0.s_lo
-            .push(has_lo.then(|| builder.column(col_upper).ok()).flatten());
-        arm0.s_hi
-            .push(has_hi.then(|| builder.column(col_upper).ok()).flatten());
-        arm1.s_lo
-            .push(has_lo.then(|| builder.column(col_upper).ok()).flatten());
-        arm1.s_hi
-            .push(has_hi.then(|| builder.column(col_upper).ok()).flatten());
+        let has_lo = slack_bound(env, col, domain::Side::Lower).is_some();
+        let has_hi = slack_bound(env, col, domain::Side::Upper).is_some();
+        for arm in &mut arms {
+            arm.s_lo
+                .push(has_lo.then(|| builder.column(col_upper).ok()).flatten());
+            arm.s_hi
+                .push(has_hi.then(|| builder.column(col_upper).ok()).flatten());
+        }
     }
     let beta_var = builder.column(beta_bounds).ok()?;
 
     // Objective: minimize beta - alpha^T x* (<=> maximize alpha^T x* - beta).
     let mut obj_terms: Vec<(direct::AuxColId, i64)> = Vec::new();
-    for (j, &col) in sub.cols.iter().enumerate() {
-        let x_val = env.relaxation.value(col);
-        let scaled = (-x_val * scaling.eff_scale).round();
-        let c = i64_within_coeff_limit(scaled)?;
-        if c != 0
-            && let Some(&av) = alpha_vars.get(j)
-        {
-            obj_terms.push((av, c));
+    for (&col, &alpha) in sub.cols.iter().zip(&alpha_vars) {
+        let scaled = (-env.relaxation.value(col) * scaling.eff_scale).round();
+        let coeff = i64_within_coeff_limit(scaled)?;
+        if coeff != 0 {
+            obj_terms.push((alpha, coeff));
         }
     }
     obj_terms.push((beta_var, scaling.beta_cost));
     let mut built = builder.objective(obj_terms).ok()?;
 
     // Normalization constraint: sum(u) + sum(v) + u0 + v0 = NORM_TARGET.
-    let mut norm_terms: Vec<(direct::AuxColId, i64)> = Vec::new();
-    for &u in &arm0.row_vars {
-        norm_terms.push((u, 1));
-    }
-    for &v in &arm1.row_vars {
-        norm_terms.push((v, 1));
-    }
-    norm_terms.push((arm0.bound_var, 1));
-    norm_terms.push((arm1.bound_var, 1));
+    let norm_terms: Vec<(direct::AuxColId, i64)> = arms
+        .iter()
+        .flat_map(|arm| &arm.row_vars)
+        .chain(arms.iter().map(|arm| &arm.bound_var))
+        .map(|&var| (var, 1))
+        .collect();
     built
         .row(norm_terms, domain::Range::Equal(NORM_TARGET))
         .ok()?;
 
     // Column dual coupling constraints across arms 0 and 1.
-    let mut col_row_coeffs: BTreeMap<column::Id, Vec<(usize, i64)>> = BTreeMap::new();
-    for (r_idx, row) in sub.rows.iter().enumerate() {
-        for &(c, coeff) in &row.terms {
-            col_row_coeffs.entry(c).or_default().push((r_idx, coeff));
+    let mut col_entries: BTreeMap<column::Id, Vec<(usize, i64)>> = BTreeMap::new();
+    for (row_idx, row) in sub.rows.iter().enumerate() {
+        for &(col, coeff) in &row.terms {
+            col_entries.entry(col).or_default().push((row_idx, coeff));
         }
     }
-
-    for (j, &col) in sub.cols.iter().enumerate() {
-        let mut t0: Vec<(direct::AuxColId, i64)> = Vec::new();
-        let mut t1: Vec<(direct::AuxColId, i64)> = Vec::new();
-        if let Some(entries) = col_row_coeffs.get(&col) {
-            for &(r_idx, coeff) in entries {
-                if let Some(&uv) = arm0.row_vars.get(r_idx) {
-                    t0.push((uv, coeff));
-                }
-                if let Some(&vv) = arm1.row_vars.get(r_idx) {
-                    t1.push((vv, coeff));
-                }
-            }
+    for (idx, (col, &alpha)) in sub.cols.iter().zip(&alpha_vars).enumerate() {
+        let entries = col_entries.get(col).map_or(&[][..], Vec::as_slice);
+        for arm in &arms {
+            let terms = arm.coupling_row(idx, entries, *col == disj.col, alpha);
+            built.row(terms, domain::Range::Equal(0)).ok()?;
         }
-        if col == disj.col {
-            t0.push((arm0.bound_var, 1));
-            t1.push((arm1.bound_var, -1));
-        }
-        if let Some(Some(s)) = arm0.s_lo.get(j) {
-            t0.push((*s, -1));
-        }
-        if let Some(Some(s)) = arm0.s_hi.get(j) {
-            t0.push((*s, 1));
-        }
-        if let Some(Some(s)) = arm1.s_lo.get(j) {
-            t1.push((*s, -1));
-        }
-        if let Some(Some(s)) = arm1.s_hi.get(j) {
-            t1.push((*s, 1));
-        }
-        if let Some(&av) = alpha_vars.get(j) {
-            t0.push((av, -1));
-            t1.push((av, -1));
-        }
-        built.row(t0, domain::Range::Equal(0)).ok()?;
-        built.row(t1, domain::Range::Equal(0)).ok()?;
     }
 
     // Beta objective-gap constraints per arm.
-    let mut b0: Vec<(direct::AuxColId, i64)> = Vec::new();
-    let mut b1: Vec<(direct::AuxColId, i64)> = Vec::new();
-    for (r_idx, row) in sub.rows.iter().enumerate() {
-        if row.rhs != 0 {
-            if let Some(&uv) = arm0.row_vars.get(r_idx) {
-                b0.push((uv, row.rhs));
-            }
-            if let Some(&vv) = arm1.row_vars.get(r_idx) {
-                b1.push((vv, row.rhs));
-            }
-        }
-    }
-    if disj.floor != 0 {
-        b0.push((arm0.bound_var, disj.floor));
-    }
-    if disj.ceil != 0 {
-        b1.push((arm1.bound_var, disj.ceil.checked_neg()?));
-    }
-    for (j, &col) in sub.cols.iter().enumerate() {
-        let sides = env.relaxation.col_sides.get(col.slot());
-        if let Some(lo) = sides.and_then(|s| s.exact_lower())
-            && lo != 0
-            && let Some(neg_lo) = lo.checked_neg()
-        {
-            if let Some(Some(s)) = arm0.s_lo.get(j) {
-                b0.push((*s, neg_lo));
-            }
-            if let Some(Some(s)) = arm1.s_lo.get(j) {
-                b1.push((*s, neg_lo));
-            }
-        }
-        if let Some(hi) = sides.and_then(|s| s.exact_upper())
-            && hi != 0
-        {
-            if let Some(Some(s)) = arm0.s_hi.get(j) {
-                b0.push((*s, hi));
-            }
-            if let Some(Some(s)) = arm1.s_hi.get(j) {
-                b1.push((*s, hi));
-            }
-        }
-    }
     let neg_beta_step = scaling.beta_step.checked_neg()?;
-    b0.push((beta_var, neg_beta_step));
-    b1.push((beta_var, neg_beta_step));
-    built.row(b0, domain::Range::AtMost(0)).ok()?;
-    built.row(b1, domain::Range::AtMost(0)).ok()?;
+    for arm in &arms {
+        let mut terms = arm.rhs_terms(env, sub);
+        terms.push((beta_var, neg_beta_step));
+        built.row(terms, domain::Range::AtMost(0)).ok()?;
+    }
 
+    let [arm0, arm1] = arms;
     Some(CglpModelVars {
         model: built.build(),
         arm0,

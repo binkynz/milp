@@ -1,14 +1,16 @@
 //! Variable upper/lower bound index construction over implications, derived VLBs, and VUB tables.
 
 use std::collections::BTreeMap;
+use std::iter;
 
 use milp_core::domain;
-use milp_core::problem::{column, constraint};
+use milp_core::problem::column;
 use milp_core::space::validity;
 use milp_model::kernel::{cut_proof, structure};
 
 use crate::{env as separate, vub};
 
+type ColPremises = Vec<(cut_proof::ColumnPremise, i128)>;
 type RawBoundMap = BTreeMap<(column::Id, structure::BinaryLiteral), super::VarBoundLink>;
 
 impl super::VarBoundsIndex {
@@ -18,44 +20,11 @@ impl super::VarBoundsIndex {
         work: &mut u64,
     ) -> Option<Self> {
         let mut raw: RawBoundMap = BTreeMap::new();
-        let build_budget = u64::try_from(u128::from(env.control.budget) * 3 / 5)
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let imp_edges = env.model.structure.implications.edges();
-        let imp_budget = if !imp_edges.is_empty() {
-            u64::try_from(u128::from(build_budget) * 3 / 5)
-                .unwrap_or(u64::MAX)
-                .max(1)
-        } else {
-            0
-        };
-        // Initialize support lookup lazily only when an implication edge carries a support row.
-        let mut base_lookup: Option<separate::SupportBaseLookup<'_>> = None;
-        let mut cols_buf: Vec<(cut_proof::ColumnPremise, i128)> = Vec::new();
-        let is_vipr = env.is_certified_vipr();
+        let build_budget = three_fifths(env.control.budget);
 
         // 1. Structure binary-to-bound implications first (reserving >= 50% of build budget)
         //    so probing-derived disaggregated VUBs/VLBs are never starved by large base scans.
-        for (idx, edge) in imp_edges.iter().enumerate() {
-            if env.is_cancelled() {
-                return None;
-            }
-            if *work >= imp_budget {
-                break;
-            }
-            if idx.is_multiple_of(16) {
-                *work = work.saturating_add(1);
-            }
-            index_implication_edge(
-                edge,
-                env,
-                bases,
-                is_vipr,
-                &mut base_lookup,
-                &mut cols_buf,
-                &mut raw,
-            );
-        }
+        index_implications(env, bases, three_fifths(build_budget), work, &mut raw)?;
 
         let mut derived_slot = None;
         let env = &env.ensure_derived_vubs(
@@ -67,328 +36,300 @@ impl super::VarBoundsIndex {
         )?;
 
         // 2. Read pre-indexed derived VLBs using borrowed premise slices.
-        if let (Some(vlb_table), Some(derived)) = (env.vlbs(), env.derived_vubs()) {
-            let mut vlb_charged = 0_usize;
-            for vlb in vub::iter_all_vubs(env.model.problem, vlb_table) {
-                if env.is_cancelled() {
-                    return None;
-                }
-                if *work >= build_budget {
-                    break;
-                }
-                if !structure::is_valid_at(vlb.validity, env.scope.level, env.scope.lineage)
-                    || !separate::is_binary_column(
-                        env.model.problem,
-                        env.relaxation.col_sides,
-                        vlb.binary,
-                    )
-                {
-                    continue;
-                }
-                let Some((lit, lo, hi)) = vub_interval(vlb) else {
-                    continue;
-                };
-                if hi <= lo || vlb.variable == lit.column {
-                    continue;
-                }
-                if let Some(existing) = raw.get(&(vlb.variable, lit))
-                    && let Some((prev_0, prev_1)) = existing.vlb
-                    && prev_0 >= lo
-                    && prev_1 >= hi
-                {
-                    continue;
-                }
-                let Some((rows, row_val)) = derived.lookup_vlb(*vlb) else {
-                    continue;
-                };
-                if rows.is_empty() {
-                    continue;
-                }
-                if vlb_charged.is_multiple_of(16) {
-                    *work = work.saturating_add(1);
-                }
-                vlb_charged = vlb_charged.saturating_add(1);
-                let Some(scope) =
-                    prepare_vub_scope(env, vlb, row_val, vlb.factor > 0, &mut cols_buf)
-                else {
-                    continue;
-                };
-                super::record_vlb(
-                    &mut raw,
-                    env,
-                    super::BoundRecord {
-                        col: vlb.variable,
-                        lit,
-                        lo,
-                        hi,
-                        scope,
-                        rows,
-                        cols: &mut cols_buf,
-                    },
-                );
-            }
-        }
+        index_derived_vlbs(env, build_budget, work, &mut raw)?;
 
         // 3. Structure and derived VUB entries (`var <= factor * bin + offset`).
-        for (idx, vub) in vub::iter_all_vubs(env.model.problem, env.vubs()).enumerate() {
-            if env.is_cancelled() {
-                return None;
-            }
-            if *work >= build_budget {
-                break;
-            }
-            if idx.is_multiple_of(8) {
-                *work = work.saturating_add(1);
-            }
-            if !structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
-                || !separate::is_binary_column(
-                    env.model.problem,
-                    env.relaxation.col_sides,
-                    vub.binary,
-                )
-            {
-                continue;
-            }
-            let Some((lit, lo, hi)) = vub_interval(vub) else {
-                continue;
-            };
-            if hi <= lo || vub.variable == lit.column {
-                continue;
-            }
-            if let Some(existing) = raw.get(&(vub.variable, lit))
-                && let Some((prev_0, prev_1)) = existing.vub
-                && prev_0 <= lo
-                && prev_1 <= hi
-            {
-                continue;
-            }
-            cols_buf.clear();
-            let mut scope = vub.validity;
-            if !separate::is_global_binary_column(env.model.problem, vub.binary) {
-                let Some(joined) =
-                    separate::join_validity(scope, env.scope.validity, env.scope.lineage)
-                else {
-                    continue;
-                };
-                scope = joined;
-                separate::push_local_binary_premises(
-                    env.model.problem,
-                    vub.binary,
-                    vub.factor < 0,
-                    vub.factor.abs(),
-                    &mut cols_buf,
-                );
-            }
-            let (rows, row_val): (&[(cut_proof::RowPremise, i128)], validity::Validity) =
-                match env.derived_vubs().and_then(|d| d.lookup(*vub)) {
-                    Some((rows, row_val)) if !rows.is_empty() => (rows, row_val),
-                    _ if !is_vipr => (&[], scope),
-                    _ => continue,
-                };
-            let Some(scope) = separate::join_validity(scope, row_val, env.scope.lineage) else {
-                continue;
-            };
-            super::record_vub(
-                &mut raw,
-                env,
-                super::BoundRecord {
-                    col: vub.variable,
-                    lit,
-                    lo,
-                    hi,
-                    scope,
-                    rows,
-                    cols: &mut cols_buf,
-                },
-            );
-        }
+        index_vubs(env, build_budget, work, &mut raw)?;
 
         Some(build_flat_index(raw, env.model.problem.columns().len()))
     }
 }
 
-fn index_implication_edge<'a>(
+fn three_fifths(budget: u64) -> u64 {
+    u64::try_from(u128::from(budget) * 3 / 5)
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Indexes the implications of the structure, or returns `None` once cancelled.
+fn index_implications(
+    env: &separate::SeparationEnv<'_>,
+    bases: separate::BaseSlices<'_>,
+    budget: u64,
+    work: &mut u64,
+    raw: &mut RawBoundMap,
+) -> Option<()> {
+    // Initialize support lookup lazily only when an implication edge carries a support row.
+    let mut base_lookup: Option<separate::SupportBaseLookup<'_>> = None;
+    let mut cols_buf: ColPremises = Vec::new();
+    for (idx, edge) in env.model.structure.implications.edges().iter().enumerate() {
+        if env.is_cancelled() {
+            return None;
+        }
+        if *work >= budget {
+            break;
+        }
+        if idx.is_multiple_of(16) {
+            *work = work.saturating_add(1);
+        }
+        let Some(rec) = read_implication(edge, env) else {
+            continue;
+        };
+        let lookup = edge.support.is_some().then(|| {
+            &*base_lookup.get_or_insert_with(|| {
+                separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases)
+            })
+        });
+        let Some((rows, scope)) =
+            separate::implication_rows(env, lookup, edge.support, rec.lit, rec.scope)
+        else {
+            continue;
+        };
+        rec.push_premises(env, &mut cols_buf);
+        let record = super::BoundRecord {
+            col: edge.implied.column,
+            lit: rec.lit,
+            lo: i128::from(rec.lo),
+            hi: i128::from(rec.hi),
+            scope,
+            rows: &rows,
+            cols: &mut cols_buf,
+        };
+        super::record_bound(raw, env, record, edge.implied.side);
+    }
+
+    Some(())
+}
+
+/// Implication that tightens one bound of its implied column while a binary is on or off.
+struct ImpliedBound {
+    trigger: column::Id,
+    trigger_one: bool,
+    /// Literal that is on while the column keeps its plain bound (upper) or gains the implied one
+    /// (lower).
+    lit: structure::BinaryLiteral,
+    lo: i64,
+    hi: i64,
+    /// Plain relaxation bound that holds when the implication does not fire.
+    plain: cut_proof::ColumnPremise,
+    scope: validity::Validity,
+}
+
+fn read_implication(
     edge: &structure::ImplicationEdge,
     env: &separate::SeparationEnv<'_>,
-    bases: separate::BaseSlices<'a>,
-    is_vipr: bool,
-    base_lookup: &mut Option<separate::SupportBaseLookup<'a>>,
-    cols_buf: &mut Vec<(cut_proof::ColumnPremise, i128)>,
-    raw: &mut RawBoundMap,
-) {
-    if edge.trigger.column == edge.implied.column
-        || !structure::is_valid_at(edge.validity, env.scope.level, env.scope.lineage)
-        || !separate::is_binary_column(
-            env.model.problem,
-            env.relaxation.col_sides,
-            edge.trigger.column,
-        )
+) -> Option<ImpliedBound> {
+    let implied = edge.implied;
+    if edge.trigger.column == implied.column
+        || !env.is_active(edge.validity)
+        || !env.is_binary(edge.trigger.column)
+        || (edge.support.is_none() && env.is_certified_vipr())
     {
-        return;
+        return None;
     }
-    let Some((trig_col, trigger_one)) = separate::edge_implied_binary_trigger(edge) else {
-        return;
-    };
-    let Some(sides) = env.relaxation.col_sides.get(edge.implied.column.slot()) else {
-        return;
-    };
-    if edge.support.is_none() && is_vipr {
-        return;
-    }
-    let mut scope = edge.validity;
-    let is_local_trig = !separate::is_global_binary_column(env.model.problem, trig_col);
-    if is_local_trig {
-        let Some(joined) = separate::join_validity(scope, env.scope.validity, env.scope.lineage)
-        else {
-            return;
-        };
-        scope = joined;
-    }
-    let imp_lit_pol = if trigger_one {
-        structure::BinaryPolarity::Zero
-    } else {
+    let (trigger, trigger_one) = separate::edge_implied_binary_trigger(edge)?;
+    let sides = env.relaxation.col_sides.get(implied.column.slot())?;
+    let polarity = if trigger_one {
         structure::BinaryPolarity::One
+    } else {
+        structure::BinaryPolarity::Zero
     };
-    let (is_upper, glob_bound, lit, lo, hi) = match edge.implied.side {
+    let (polarity, bound, lo, hi) = match implied.side {
         domain::Side::Upper => {
-            let Some(glob_u) = sides.exact_upper() else {
-                return;
-            };
-            if edge.implied.value >= glob_u {
-                return;
-            }
-            (
-                true,
-                glob_u,
-                structure::BinaryLiteral::new(trig_col, imp_lit_pol),
-                i128::from(edge.implied.value),
-                i128::from(glob_u),
-            )
+            let hi = sides.exact_upper()?;
+            (polarity.negated(), hi, implied.value, hi)
         }
         domain::Side::Lower => {
-            let Some(glob_l) = sides.exact_lower() else {
-                return;
-            };
-            if edge.implied.value <= glob_l {
-                return;
-            }
-            (
-                false,
-                glob_l,
-                structure::BinaryLiteral::new(trig_col, imp_lit_pol.negated()),
-                i128::from(glob_l),
-                i128::from(edge.implied.value),
-            )
+            let lo = sides.exact_lower()?;
+            (polarity, lo, lo, implied.value)
         }
     };
-    if !separate::column_bound_is_global(
-        env.model.problem,
-        edge.implied.column,
-        edge.implied.side,
-        glob_bound,
-    ) {
-        let Some(joined) = separate::join_validity(scope, env.scope.validity, env.scope.lineage)
-        else {
-            return;
-        };
-        scope = joined;
+    if lo >= hi {
+        return None;
     }
-    let lookup = edge.support.is_some().then(|| {
-        &*base_lookup.get_or_insert_with(|| {
-            separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases)
-        })
-    });
-    let Some((rows, joined)) = resolve_implication_rows_opt(env, lookup, edge.support, lit, scope)
-    else {
-        return;
-    };
-    cols_buf.clear();
-    if is_local_trig {
-        separate::push_local_binary_premises(env.model.problem, trig_col, trigger_one, 1, cols_buf);
+    let mut scope = env.join_scope_unless_binary(edge.validity, iter::once(trigger))?;
+    if !separate::column_bound_is_global(env.model.problem, implied.column, implied.side, bound) {
+        scope = env.join_scope(scope)?;
     }
-    cols_buf.push((
-        cut_proof::ColumnPremise::new(edge.implied.column, edge.implied.side, glob_bound),
-        1,
-    ));
-    let rec = super::BoundRecord {
-        col: edge.implied.column,
-        lit,
+
+    Some(ImpliedBound {
+        trigger,
+        trigger_one,
+        lit: structure::BinaryLiteral::new(trigger, polarity),
         lo,
         hi,
-        scope: joined,
-        rows: &rows,
-        cols: cols_buf,
-    };
-    if is_upper {
-        super::record_vub(raw, env, rec);
-    } else {
-        super::record_vlb(raw, env, rec);
-    }
+        plain: cut_proof::ColumnPremise::new(implied.column, implied.side, bound),
+        scope,
+    })
 }
 
-fn vub_interval(entry: &structure::VubEntry) -> Option<(structure::BinaryLiteral, i128, i128)> {
-    if entry.factor > 0
-        && let Some(hi) = entry.offset.checked_add(entry.factor)
-    {
-        Some((
-            structure::BinaryLiteral::new(entry.binary, structure::BinaryPolarity::One),
-            entry.offset,
-            hi,
-        ))
-    } else if entry.factor < 0
-        && let Some(lo) = entry.offset.checked_add(entry.factor)
-    {
-        Some((
-            structure::BinaryLiteral::new(entry.binary, structure::BinaryPolarity::Zero),
-            lo,
-            entry.offset,
-        ))
-    } else {
-        None
-    }
-}
-
-fn prepare_vub_scope(
-    env: &separate::SeparationEnv<'_>,
-    entry: &structure::VubEntry,
-    row_val: validity::Validity,
-    need_upper_one: bool,
-    cols_buf: &mut Vec<(cut_proof::ColumnPremise, i128)>,
-) -> Option<validity::Validity> {
-    cols_buf.clear();
-    let mut scope = entry.validity;
-    if !separate::is_global_binary_column(env.model.problem, entry.binary) {
-        scope = separate::join_validity(scope, env.scope.validity, env.scope.lineage)?;
+impl ImpliedBound {
+    fn push_premises(&self, env: &separate::SeparationEnv<'_>, out: &mut ColPremises) {
+        out.clear();
         separate::push_local_binary_premises(
             env.model.problem,
-            entry.binary,
-            need_upper_one,
-            entry.factor.abs(),
-            cols_buf,
+            self.trigger,
+            self.trigger_one,
+            1,
+            out,
         );
+        out.push((self.plain, 1));
     }
-    separate::join_validity(scope, row_val, env.scope.lineage)
 }
 
-fn resolve_implication_rows_opt(
+/// Indexes the derived variable lower bounds, or returns `None` once cancelled.
+fn index_derived_vlbs(
     env: &separate::SeparationEnv<'_>,
-    base_lookup: Option<&separate::SupportBaseLookup<'_>>,
-    support: Option<constraint::Id>,
-    lit: structure::BinaryLiteral,
-    scope: validity::Validity,
-) -> Option<(Vec<(cut_proof::RowPremise, i128)>, validity::Validity)> {
-    if let (Some(lookup), Some(support_id)) = (base_lookup, support)
-        && let Some((rows, sr_val)) = lookup.row_premises_from_support(env, support_id, &[lit])
-        && !rows.is_empty()
-    {
-        let joined = separate::join_validity(scope, sr_val, env.scope.lineage)?;
-        return Some((rows, joined));
-    }
-    if !env.is_certified_vipr() {
-        return Some((Vec::new(), scope));
+    budget: u64,
+    work: &mut u64,
+    raw: &mut RawBoundMap,
+) -> Option<()> {
+    let (Some(table), Some(derived)) = (env.vlbs(), env.derived_vubs()) else {
+        return Some(());
+    };
+    let mut cols_buf: ColPremises = Vec::new();
+    let mut charged = 0_usize;
+    for vlb in vub::iter_all_vubs(env.model.problem, table) {
+        if env.is_cancelled() {
+            return None;
+        }
+        if *work >= budget {
+            break;
+        }
+        let Some((lit, lo, hi)) = usable_interval(env, vlb) else {
+            continue;
+        };
+        let is_dominated = raw
+            .get(&(vlb.variable, lit))
+            .and_then(|link| link.vlb)
+            .is_some_and(|(prev_0, prev_1)| prev_0 >= lo && prev_1 >= hi);
+        if is_dominated {
+            continue;
+        }
+        let Some((rows, row_val)) = derived
+            .lookup_vlb(*vlb)
+            .filter(|(rows, _)| !rows.is_empty())
+        else {
+            continue;
+        };
+        if charged.is_multiple_of(16) {
+            *work = work.saturating_add(1);
+        }
+        charged = charged.saturating_add(1);
+        let Some(scope) =
+            prepare_entry_scope(env, vlb, Some(row_val), vlb.factor > 0, &mut cols_buf)
+        else {
+            continue;
+        };
+        super::record_vlb(
+            raw,
+            env,
+            super::BoundRecord {
+                col: vlb.variable,
+                lit,
+                lo,
+                hi,
+                scope,
+                rows,
+                cols: &mut cols_buf,
+            },
+        );
     }
 
-    None
+    Some(())
+}
+
+/// Indexes the variable upper bounds, or returns `None` once cancelled.
+fn index_vubs(
+    env: &separate::SeparationEnv<'_>,
+    budget: u64,
+    work: &mut u64,
+    raw: &mut RawBoundMap,
+) -> Option<()> {
+    let mut cols_buf: ColPremises = Vec::new();
+    for (idx, vub) in vub::iter_all_vubs(env.model.problem, env.vubs()).enumerate() {
+        if env.is_cancelled() {
+            return None;
+        }
+        if *work >= budget {
+            break;
+        }
+        if idx.is_multiple_of(8) {
+            *work = work.saturating_add(1);
+        }
+        let Some((lit, lo, hi)) = usable_interval(env, vub) else {
+            continue;
+        };
+        let is_dominated = raw
+            .get(&(vub.variable, lit))
+            .and_then(|link| link.vub)
+            .is_some_and(|(prev_0, prev_1)| prev_0 <= lo && prev_1 <= hi);
+        if is_dominated {
+            continue;
+        }
+        let premise = env
+            .derived_vubs()
+            .and_then(|derived| derived.lookup(*vub))
+            .filter(|(rows, _)| !rows.is_empty());
+        if premise.is_none() && env.is_certified_vipr() {
+            continue;
+        }
+        let row_val = premise.map(|(_, row_val)| row_val);
+        let Some(scope) = prepare_entry_scope(env, vub, row_val, vub.factor < 0, &mut cols_buf)
+        else {
+            continue;
+        };
+        super::record_vub(
+            raw,
+            env,
+            super::BoundRecord {
+                col: vub.variable,
+                lit,
+                lo,
+                hi,
+                scope,
+                rows: premise.map_or(&[], |(rows, _)| rows),
+                cols: &mut cols_buf,
+            },
+        );
+    }
+
+    Some(())
+}
+
+/// Literal form of a table entry that is active here and controlled by another, binary column.
+fn usable_interval(
+    env: &separate::SeparationEnv<'_>,
+    entry: &structure::VubEntry,
+) -> Option<(structure::BinaryLiteral, i128, i128)> {
+    if !env.is_active(entry.validity) || !env.is_binary(entry.binary) {
+        return None;
+    }
+    vub::literal_interval(entry).filter(|(lit, _, _)| lit.column != entry.variable)
+}
+
+/// Replaces `cols_buf` with the premises of the controlling binary and returns the validity of the
+/// bound, joined with `row_val` when rows prove it.
+fn prepare_entry_scope(
+    env: &separate::SeparationEnv<'_>,
+    entry: &structure::VubEntry,
+    row_val: Option<validity::Validity>,
+    need_upper_one: bool,
+    cols_buf: &mut ColPremises,
+) -> Option<validity::Validity> {
+    cols_buf.clear();
+    let scope = env.join_scope_unless_binary(entry.validity, iter::once(entry.binary))?;
+    separate::push_local_binary_premises(
+        env.model.problem,
+        entry.binary,
+        need_upper_one,
+        entry.factor.abs(),
+        cols_buf,
+    );
+    match row_val {
+        Some(row_val) => separate::join_validity(scope, row_val, env.scope.lineage),
+        None => Some(scope),
+    }
 }
 
 fn build_flat_index(raw: RawBoundMap, num_cols: usize) -> super::VarBoundsIndex {

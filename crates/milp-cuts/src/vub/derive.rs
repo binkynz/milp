@@ -1,6 +1,6 @@
 //! Dynamic two-variable VUB/VLB index extraction from base inequalities and implications.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 
 use milp_core::clock;
 use milp_core::domain;
@@ -11,9 +11,12 @@ use milp_model::kernel::{cut_proof as cp, structure};
 
 use crate::env;
 use crate::exact;
+
 type DerivedVubKey = (column::Id, column::Id, i128, i128);
 type DerivedVubPremise = (Vec<(cp::RowPremise, i128)>, validity::Validity);
 type DerivedVubMap = BTreeMap<DerivedVubKey, DerivedVubPremise>;
+type EntriesByPair = BTreeMap<(column::Id, column::Id), Vec<structure::VubEntry>>;
+type ScopedKey = (DerivedVubKey, (u8, u32, validity::Region));
 type DerivedImpPremiseMap = BTreeMap<DerivedVubKey, (cp::ColumnPremise, validity::Validity)>;
 
 /// Work budget, mutable spend accumulator, and cancellation token for deriving VUB indices.
@@ -41,6 +44,26 @@ impl<'a> DerivedWorkMeter<'a> {
             cancel,
         }
     }
+
+    /// Opens scan item `idx`, charging one unit per `stride` items. Returns `false` once the
+    /// budget is spent and `None` once cancelled.
+    fn tick(&mut self, idx: usize, stride: usize) -> Option<bool> {
+        if clock::CancelToken::any_cancelled(self.cancel) {
+            return None;
+        }
+        if *self.work >= self.budget {
+            return Some(false);
+        }
+        if idx.is_multiple_of(stride) {
+            *self.work = self.work.saturating_add(1);
+        }
+
+        Some(true)
+    }
+}
+
+const fn key_of(entry: &structure::VubEntry) -> DerivedVubKey {
+    (entry.variable, entry.binary, entry.factor, entry.offset)
 }
 
 /// Dynamically derived two-variable VUB/VLB tables paired with exact support row premises.
@@ -87,149 +110,75 @@ impl DerivedVubIndex {
         col_sides: &[exact::BoundSides],
         scope: env::SeparationScope<'_>,
         bases: env::BaseSlices<'_>,
-        meter: DerivedWorkMeter<'_>,
+        mut meter: DerivedWorkMeter<'_>,
     ) -> Option<Self> {
-        let mut table = structure::VubTable::new();
-        let mut vlb_table = structure::VubTable::new();
-        let mut premises: DerivedVubMap = BTreeMap::new();
-        let mut vlb_premises: DerivedVubMap = BTreeMap::new();
-
-        'bases: for (idx, base) in bases.iter().enumerate() {
-            if clock::CancelToken::any_cancelled(meter.cancel) {
-                return None;
-            }
-            if *meter.work >= meter.budget {
+        let mut index = Self::default();
+        for (idx, base) in bases.iter().enumerate() {
+            if !meter.tick(idx, 8)? {
                 break;
             }
-            if idx.is_multiple_of(8) {
-                *meter.work = meter.work.saturating_add(1);
-            }
-            if base.derivation.len() != 2 {
-                continue;
-            }
-            let mut it = base.derivation.terms();
-            let (Some((c0, a0)), Some((c1, a1)), None) = (it.next(), it.next(), it.next()) else {
+            let Some([first, second]) = base.two_terms() else {
                 continue;
             };
-            if a0 == 0 || a1 == 0 {
+            if first.1 == 0 || second.1 == 0 {
                 continue;
             }
-            let b0 = env::is_binary_column(problem, col_sides, c0);
-            let b1 = env::is_binary_column(problem, col_sides, c1);
-            let pairs: [(column::Id, i128, column::Id, i128); 2];
-            let pair_count = match (b0, b1) {
-                (true, false) => {
-                    pairs = [(c0, a0, c1, a1), (c0, 0, c1, 0)];
-                    1_usize
-                }
-                (false, true) => {
-                    pairs = [(c1, a1, c0, a0), (c0, 0, c1, 0)];
-                    1_usize
-                }
-                (true, true) => {
-                    pairs = [(c0, a0, c1, a1), (c1, a1, c0, a0)];
-                    2_usize
-                }
-                (false, false) => continue,
-            };
-            let upper = base.derivation.upper();
-
-            for &(bin, a_bin, var, a_var) in pairs.iter().take(pair_count) {
-                let Some(abs_var) = a_var.checked_abs() else {
-                    continue;
-                };
-                if abs_var == 0 || a_bin == 0 {
+            for ((binary, a_bin), (variable, a_var)) in [(first, second), (second, first)] {
+                if !env::is_binary_column(problem, col_sides, binary) {
                     continue;
                 }
-                let is_divisible = upper % abs_var == 0 && a_bin % abs_var == 0;
-                if !is_divisible && !env::is_global_binary_column(problem, bin) {
-                    continue;
-                }
-                let Some(scaled_rows) = super::scale_vub_rows_unscaled(&base.rows, abs_var) else {
+                let is_global = env::is_global_binary_column(problem, binary);
+                let Some(rows) = pair_rows(base, a_bin, a_var, is_global) else {
                     continue;
                 };
                 // One ordered-map probe or insert plus the scaled premise rows copied into it;
                 // a pair the remaining budget cannot pay for ends the build, keeping the pairs
                 // already recorded, so the meter never passes its budget.
-                let record_ops = util::sat_u64(scaled_rows.len()).saturating_add(1);
+                let record_ops = util::sat_u64(rows.len()).saturating_add(1);
                 if meter.work.saturating_add(record_ops) > meter.budget {
-                    break 'bases;
+                    return Some(index);
                 }
                 *meter.work = meter.work.saturating_add(record_ops);
-                let Some(validity) = (if env::is_global_binary_column(problem, bin) {
+
+                let validity = if is_global {
                     Some(base.validity)
                 } else {
                     env::join_validity(base.validity, scope.validity, scope.lineage)
-                }) else {
-                    continue;
                 };
-
-                if a_var > 0 {
-                    let Some(u0) = util::ceil_div_i128(upper, abs_var) else {
-                        continue;
-                    };
-                    let Some(u1) = upper
-                        .checked_sub(a_bin)
-                        .and_then(|n| util::ceil_div_i128(n, abs_var))
-                    else {
-                        continue;
-                    };
-                    let Some(factor) = u1.checked_sub(u0) else {
-                        continue;
-                    };
-                    if factor == 0 {
-                        continue;
-                    }
-                    let key = (var, bin, factor, u0);
-                    if premises.contains_key(&key) {
-                        continue;
-                    }
-                    table.insert(structure::VubEntry {
-                        variable: var,
-                        binary: bin,
+                if let Some(validity) = validity
+                    && let Some((side, factor, offset)) =
+                        pair_bound(a_bin, a_var, base.derivation.upper())
+                {
+                    let entry = structure::VubEntry {
+                        variable,
+                        binary,
                         factor,
-                        offset: u0,
+                        offset,
                         validity,
-                    });
-                    premises.insert(key, (scaled_rows, base.validity));
-                } else {
-                    let Some(neg_upper) = upper.checked_neg() else {
-                        continue;
                     };
-                    let l0 = neg_upper.div_euclid(abs_var);
-                    let Some(l1_num) = a_bin.checked_sub(upper) else {
-                        continue;
-                    };
-                    let l1 = l1_num.div_euclid(abs_var);
-                    let Some(factor) = l1.checked_sub(l0) else {
-                        continue;
-                    };
-                    if factor == 0 {
-                        continue;
-                    }
-                    let key = (var, bin, factor, l0);
-                    if vlb_premises.contains_key(&key) {
-                        continue;
-                    }
-                    vlb_table.insert(structure::VubEntry {
-                        variable: var,
-                        binary: bin,
-                        factor,
-                        offset: l0,
-                        validity,
-                    });
-                    vlb_premises.insert(key, (scaled_rows, base.validity));
+                    index.record(side, entry, (rows, base.validity));
                 }
             }
         }
 
-        Some(Self {
-            table,
-            vlb_table,
-            premises,
-            vlb_premises,
-            imp_premises: BTreeMap::new(),
-        })
+        Some(index)
+    }
+
+    /// Adds `entry` with its row premise unless one with the same coefficients is held.
+    fn record(
+        &mut self,
+        side: domain::Side,
+        entry: structure::VubEntry,
+        premise: DerivedVubPremise,
+    ) {
+        let (table, premises) = match side {
+            domain::Side::Upper => (&mut self.table, &mut self.premises),
+            domain::Side::Lower => (&mut self.vlb_table, &mut self.vlb_premises),
+        };
+        if let btree_map::Entry::Vacant(slot) = premises.entry(key_of(&entry)) {
+            table.insert(entry);
+            slot.insert(premise);
+        }
     }
 
     /// Metered merge of static formulation [`structure::VubTable`] entries into `self.table`
@@ -247,133 +196,93 @@ impl DerivedVubIndex {
         if clock::CancelToken::any_cancelled(cancel) {
             return None;
         }
-        let mut missing_by_pair: BTreeMap<(column::Id, column::Id), Vec<structure::VubEntry>> =
-            BTreeMap::new();
+        let mut meter = DerivedWorkMeter::new(work_budget, work, cancel);
+        let unproved = self.insert_static_entries(problem, vubs, &mut meter)?;
+        if unproved.is_empty() || *meter.work >= meter.budget {
+            return Some(());
+        }
+
+        self.index_row_premises(problem, &unproved, &mut meter)
+    }
+
+    /// Adds the entries of `vubs` not yet held and returns those without a row premise.
+    fn insert_static_entries(
+        &mut self,
+        problem: &problem::Problem,
+        vubs: &structure::VubTable,
+        meter: &mut DerivedWorkMeter<'_>,
+    ) -> Option<EntriesByPair> {
+        let mut unproved = EntriesByPair::new();
         // Existing table records keyed by `(variable, binary, factor, offset)`, seeded once per
         // variable on first touch so each duplicate test is one ordered lookup rather than a scan
         // over every record already held for that variable.
         let mut held: BTreeMap<DerivedVubKey, Vec<validity::Validity>> = BTreeMap::new();
         let mut seeded: BTreeSet<column::Id> = BTreeSet::new();
         for (idx, vub) in super::iter_all_vubs(problem, vubs).enumerate() {
-            if clock::CancelToken::any_cancelled(cancel) {
-                return None;
-            }
-            if *work >= work_budget {
+            if !meter.tick(idx, 8)? {
                 break;
             }
-            if idx.is_multiple_of(8) {
-                *work = work.saturating_add(1);
-            }
-            let key = (vub.variable, vub.binary, vub.factor, vub.offset);
-            let already_present = self.premises.contains_key(&key) || {
-                if seeded.insert(vub.variable) {
-                    // Seeding copies each held record once, at the per-8-element rate this
-                    // meter charges for its other passes; the lookup below rides on the
-                    // per-record charge above, like the premise lookup beside it.
-                    let existing_entries = self.table.entries_of(vub.variable);
-                    *work = work.saturating_add(util::sat_u64(existing_entries.len().div_ceil(8)));
-                    for existing in existing_entries {
-                        held.entry((
-                            existing.variable,
-                            existing.binary,
-                            existing.factor,
-                            existing.offset,
-                        ))
+            let key = key_of(vub);
+            let is_proved = self.premises.contains_key(&key);
+            if !is_proved && seeded.insert(vub.variable) {
+                // Seeding copies each held record once, at the per-8-element rate this meter
+                // charges for its other passes; the lookup below rides on the per-record charge
+                // above, like the premise lookup beside it.
+                let existing_entries = self.table.entries_of(vub.variable);
+                *meter.work = meter
+                    .work
+                    .saturating_add(util::sat_u64(existing_entries.len().div_ceil(8)));
+                for existing in existing_entries {
+                    held.entry(key_of(existing))
                         .or_default()
                         .push(existing.validity);
-                    }
                 }
-                held.get(&key)
-                    .is_some_and(|scopes| scopes.contains(&vub.validity))
-            };
-            if !already_present {
+            }
+            let is_held = is_proved
+                || held
+                    .get(&key)
+                    .is_some_and(|scopes| scopes.contains(&vub.validity));
+            if !is_held {
                 self.table.insert(*vub);
                 held.entry(key).or_default().push(vub.validity);
             }
-            if !self.premises.contains_key(&key) {
-                missing_by_pair
+            if !is_proved {
+                unproved
                     .entry((vub.variable, vub.binary))
                     .or_default()
                     .push(*vub);
             }
         }
-        if missing_by_pair.is_empty() || *work >= work_budget {
-            return Some(());
-        }
 
-        // Index missing static VUB row premises in a single pass over 2-variable linear constraints.
-        let prob_val = problem.validity();
+        Some(unproved)
+    }
+
+    /// Finds premises for `unproved` entries in one pass over the two-column problem rows.
+    fn index_row_premises(
+        &mut self,
+        problem: &problem::Problem,
+        unproved: &EntriesByPair,
+        meter: &mut DerivedWorkMeter<'_>,
+    ) -> Option<()> {
         for (idx, (cid, con)) in problem.constraints().iter().enumerate() {
-            if clock::CancelToken::any_cancelled(cancel) {
-                return None;
-            }
-            if *work >= work_budget {
+            if !meter.tick(idx, 8)? {
                 break;
             }
-            if idx.is_multiple_of(8) {
-                *work = work.saturating_add(1);
-            }
-            let constraint::ConstraintKind::Linear(lin) = con.kind() else {
+            let constraint::ConstraintKind::Linear(row) = con.kind() else {
                 continue;
             };
-            if lin.terms().len() != 2 {
-                continue;
-            }
-            let (Some(&(c0, a0)), Some(&(c1, a1))) = (lin.terms().first(), lin.terms().get(1))
-            else {
+            let &[(c0, _), (c1, _)] = row.terms() else {
                 continue;
             };
-            let (lo_opt, hi_opt) = lin.range().bounds();
-            for (var, ax_i64, bin, ab_i64) in [(c0, a0, c1, a1), (c1, a1, c0, a0)] {
-                let Some(cands) = missing_by_pair.get(&(var, bin)) else {
-                    continue;
-                };
-                let ax = i128::from(ax_i64);
-                let ab = i128::from(ab_i64);
-                for &vub in cands {
-                    let key = (vub.variable, vub.binary, vub.factor, vub.offset);
-                    if self.premises.contains_key(&key) {
-                        continue;
-                    }
-                    if ax > 0
-                        && let Some(hi) = hi_opt
-                        && let Some(expected_ab) =
-                            ax.checked_mul(vub.factor).and_then(i128::checked_neg)
-                        && let Some(expected_hi) = ax.checked_mul(vub.offset)
-                        && ab == expected_ab
-                        && i128::from(hi) == expected_hi
-                        && let Ok(div_i64) = i64::try_from(ax)
-                    {
-                        self.premises.insert(
-                            key,
-                            (
-                                vec![(
-                                    cp::RowPremise::problem(cid, domain::Side::Upper, div_i64, hi),
-                                    1,
-                                )],
-                                prob_val,
-                            ),
-                        );
-                    } else if ax < 0
-                        && let Some(lo) = lo_opt
-                        && let Some(neg_ax) = ax.checked_neg()
-                        && let Some(expected_ab) = neg_ax.checked_mul(vub.factor)
-                        && let Some(expected_lo) = ax.checked_mul(vub.offset)
-                        && ab == expected_ab
-                        && i128::from(lo) == expected_lo
-                        && let Ok(div_i64) = i64::try_from(neg_ax)
-                    {
-                        self.premises.insert(
-                            key,
-                            (
-                                vec![(
-                                    cp::RowPremise::problem(cid, domain::Side::Lower, div_i64, lo),
-                                    1,
-                                )],
-                                prob_val,
-                            ),
-                        );
-                    }
+            let entries = [(c0, c1), (c1, c0)]
+                .into_iter()
+                .filter_map(|pair| unproved.get(&pair))
+                .flatten();
+            for &vub in entries {
+                if let btree_map::Entry::Vacant(slot) = self.premises.entry(key_of(&vub))
+                    && let Some(premise) = super::linear_row_premise(cid, row, vub)
+                {
+                    slot.insert((vec![(premise, 1)], problem.validity()));
                 }
             }
         }
@@ -388,161 +297,33 @@ impl DerivedVubIndex {
         model: env::ModelContext<'_>,
         col_sides: &[exact::BoundSides],
         scope: env::SeparationScope<'_>,
-        meter: DerivedWorkMeter<'_>,
+        mut meter: DerivedWorkMeter<'_>,
     ) -> Option<u64> {
         let problem = model.problem;
-        let st = model.structure;
+        let mut seen_vubs = scoped_keys(problem, &self.table);
+        let mut seen_vlbs = scoped_keys(problem, &self.vlb_table);
         let mut ops = 0_u64;
-        type ValidityOrdKey = (u8, u32, validity::Region);
-
-        fn validity_ord_key(v: validity::Validity) -> ValidityOrdKey {
-            let (kind, level) = match v.reach() {
-                validity::Reach::AllLevels => (0, 0),
-                validity::Reach::Level(id) => (1, id.get()),
-                validity::Reach::After(id) => (2, id.get()),
-            };
-
-            (kind, level, v.region())
-        }
-
-        let mut seen_vub: BTreeSet<(DerivedVubKey, ValidityOrdKey)> =
-            super::iter_all_vubs(problem, &self.table)
-                .map(|e| {
-                    (
-                        (e.variable, e.binary, e.factor, e.offset),
-                        validity_ord_key(e.validity),
-                    )
-                })
-                .collect();
-        let mut seen_vlb: BTreeSet<(DerivedVubKey, ValidityOrdKey)> =
-            super::iter_all_vubs(problem, &self.vlb_table)
-                .map(|e| {
-                    (
-                        (e.variable, e.binary, e.factor, e.offset),
-                        validity_ord_key(e.validity),
-                    )
-                })
-                .collect();
-
-        for (idx, edge) in st.implications.edges().iter().enumerate() {
-            if clock::CancelToken::any_cancelled(meter.cancel) {
-                return None;
-            }
-            if *meter.work >= meter.budget {
+        for (idx, edge) in model.structure.implications.edges().iter().enumerate() {
+            if !meter.tick(idx, 4)? {
                 break;
             }
             ops = ops.saturating_add(1);
-            if idx.is_multiple_of(4) {
-                *meter.work = meter.work.saturating_add(1);
-            }
-            if !structure::is_valid_at(edge.validity, scope.level, scope.lineage) {
-                continue;
-            }
-            let Some((trig_col, trig_on_one)) = env::edge_implied_binary_trigger(edge) else {
+            let Some((entry, global)) = implied_bound(problem, col_sides, scope, edge) else {
                 continue;
             };
-            if !env::is_binary_column(problem, col_sides, trig_col) {
-                continue;
-            }
-            let var = edge.implied.column;
-            if var == trig_col {
-                continue;
-            }
-            let Some(sides) = col_sides.get(var.slot()) else {
-                continue;
+            let side = edge.implied.side;
+            let (table, seen) = match side {
+                domain::Side::Upper => (&mut self.table, &mut seen_vubs),
+                domain::Side::Lower => (&mut self.vlb_table, &mut seen_vlbs),
             };
-            let Some(mut joined) = env::join_validity(edge.validity, scope.validity, scope.lineage)
-            else {
-                continue;
-            };
-            if !env::is_global_binary_column(problem, trig_col) {
-                let Some(local_joined) = env::join_validity(joined, scope.validity, scope.lineage)
-                else {
-                    continue;
-                };
-                joined = local_joined;
+            if seen.insert(scoped_key(&entry)) {
+                table.insert(entry);
             }
-            match edge.implied.side {
-                domain::Side::Upper => {
-                    let Some(glob_u) = sides.exact_upper() else {
-                        continue;
-                    };
-                    if edge.implied.value >= glob_u {
-                        continue;
-                    }
-                    if !env::column_bound_is_global(problem, var, domain::Side::Upper, glob_u) {
-                        let Some(local_joined) =
-                            env::join_validity(joined, scope.validity, scope.lineage)
-                        else {
-                            continue;
-                        };
-                        joined = local_joined;
-                    }
-                    let u_imp = i128::from(edge.implied.value);
-                    let u_glob = i128::from(glob_u);
-                    let Some((factor, offset)) = (if trig_on_one {
-                        u_imp.checked_sub(u_glob).map(|f| (f, u_glob))
-                    } else {
-                        u_glob.checked_sub(u_imp).map(|f| (f, u_imp))
-                    }) else {
-                        continue;
-                    };
-                    if factor == 0 {
-                        continue;
-                    }
-                    let key = (var, trig_col, factor, offset);
-                    if seen_vub.insert((key, validity_ord_key(joined))) {
-                        self.table.insert(structure::VubEntry {
-                            variable: var,
-                            binary: trig_col,
-                            factor,
-                            offset,
-                            validity: joined,
-                        });
-                    }
-                    self.imp_premises.entry(key).or_insert((
-                        cp::ColumnPremise::new(var, domain::Side::Upper, glob_u),
-                        edge.validity,
-                    ));
-                }
-                domain::Side::Lower => {
-                    let Some(glob_l) = sides.exact_lower() else {
-                        continue;
-                    };
-                    if edge.implied.value <= glob_l {
-                        continue;
-                    }
-                    if !env::column_bound_is_global(problem, var, domain::Side::Lower, glob_l) {
-                        let Some(local_joined) =
-                            env::join_validity(joined, scope.validity, scope.lineage)
-                        else {
-                            continue;
-                        };
-                        joined = local_joined;
-                    }
-                    let l_imp = i128::from(edge.implied.value);
-                    let l_glob = i128::from(glob_l);
-                    let Some((factor, offset)) = (if trig_on_one {
-                        l_imp.checked_sub(l_glob).map(|f| (f, l_glob))
-                    } else {
-                        l_glob.checked_sub(l_imp).map(|f| (f, l_imp))
-                    }) else {
-                        continue;
-                    };
-                    if factor == 0 {
-                        continue;
-                    }
-                    let key = (var, trig_col, factor, offset);
-                    if seen_vlb.insert((key, validity_ord_key(joined))) {
-                        self.vlb_table.insert(structure::VubEntry {
-                            variable: var,
-                            binary: trig_col,
-                            factor,
-                            offset,
-                            validity: joined,
-                        });
-                    }
-                }
+            if side == domain::Side::Upper {
+                self.imp_premises.entry(key_of(&entry)).or_insert((
+                    cp::ColumnPremise::new(entry.variable, side, global),
+                    edge.validity,
+                ));
             }
         }
 
@@ -563,7 +344,7 @@ impl DerivedVubIndex {
         vub: structure::VubEntry,
     ) -> Option<(&[(cp::RowPremise, i128)], validity::Validity)> {
         self.premises
-            .get(&(vub.variable, vub.binary, vub.factor, vub.offset))
+            .get(&key_of(&vub))
             .map(|(rows, val)| (rows.as_slice(), *val))
     }
 
@@ -572,7 +353,7 @@ impl DerivedVubIndex {
         vlb: structure::VubEntry,
     ) -> Option<(&[(cp::RowPremise, i128)], validity::Validity)> {
         self.vlb_premises
-            .get(&(vlb.variable, vlb.binary, vlb.factor, vlb.offset))
+            .get(&key_of(&vlb))
             .map(|(rows, val)| (rows.as_slice(), *val))
     }
 
@@ -580,10 +361,112 @@ impl DerivedVubIndex {
         &self,
         vub: structure::VubEntry,
     ) -> Option<(cp::ColumnPremise, validity::Validity)> {
-        self.imp_premises
-            .get(&(vub.variable, vub.binary, vub.factor, vub.offset))
-            .copied()
+        self.imp_premises.get(&key_of(&vub)).copied()
     }
+}
+
+/// Premises of `base` divided by the coefficient of its bounded variable, or `None` when dividing
+/// would round over a binary whose bounds are only local.
+fn pair_rows(
+    base: &env::BaseInequality,
+    a_bin: i128,
+    a_var: i128,
+    is_global_binary: bool,
+) -> Option<Vec<(cp::RowPremise, i128)>> {
+    let divisor = a_var.checked_abs()?;
+    let is_divisible = base.derivation.upper() % divisor == 0 && a_bin % divisor == 0;
+    if !is_divisible && !is_global_binary {
+        return None;
+    }
+
+    super::divided_rows(&base.rows, divisor)
+}
+
+/// Side, factor, and offset of the bound that `a_bin * b + a_var * x <= upper` puts on integer `x`,
+/// rounded separately at `b = 0` and `b = 1`.
+fn pair_bound(a_bin: i128, a_var: i128, upper: i128) -> Option<(domain::Side, i128, i128)> {
+    let divisor = a_var.checked_abs()?;
+    let (side, at_zero, at_one) = if a_var > 0 {
+        (
+            domain::Side::Upper,
+            util::ceil_div_i128(upper, divisor)?,
+            util::ceil_div_i128(upper.checked_sub(a_bin)?, divisor)?,
+        )
+    } else {
+        (
+            domain::Side::Lower,
+            upper.checked_neg()?.div_euclid(divisor),
+            a_bin.checked_sub(upper)?.div_euclid(divisor),
+        )
+    };
+    let factor = at_one.checked_sub(at_zero)?;
+
+    (factor != 0).then_some((side, factor, at_zero))
+}
+
+/// Variable bound equivalent to a binary-to-bound implication, with the global bound it relaxes to
+/// when the binary takes its other value.
+fn implied_bound(
+    problem: &problem::Problem,
+    col_sides: &[exact::BoundSides],
+    scope: env::SeparationScope<'_>,
+    edge: &structure::ImplicationEdge,
+) -> Option<(structure::VubEntry, i64)> {
+    if !structure::is_valid_at(edge.validity, scope.level, scope.lineage) {
+        return None;
+    }
+    let (binary, on_one) = env::edge_implied_binary_trigger(edge)?;
+    let implied = edge.implied;
+    if !env::is_binary_column(problem, col_sides, binary) || implied.column == binary {
+        return None;
+    }
+    let sides = col_sides.get(implied.column.slot())?;
+    let validity = env::join_validity(edge.validity, scope.validity, scope.lineage)?;
+    let (global, is_tighter) = match implied.side {
+        domain::Side::Upper => {
+            let global = sides.exact_upper()?;
+            (global, implied.value < global)
+        }
+        domain::Side::Lower => {
+            let global = sides.exact_lower()?;
+            (global, implied.value > global)
+        }
+    };
+    if !is_tighter {
+        return None;
+    }
+    let (at_zero, at_one) = if on_one {
+        (global, implied.value)
+    } else {
+        (implied.value, global)
+    };
+    let offset = i128::from(at_zero);
+    let entry = structure::VubEntry {
+        variable: implied.column,
+        binary,
+        factor: i128::from(at_one).checked_sub(offset)?,
+        offset,
+        validity,
+    };
+
+    Some((entry, global))
+}
+
+/// Identity of an entry including where it holds.
+fn scoped_key(entry: &structure::VubEntry) -> ScopedKey {
+    let (kind, level) = match entry.validity.reach() {
+        validity::Reach::AllLevels => (0, 0),
+        validity::Reach::Level(id) => (1, id.get()),
+        validity::Reach::After(id) => (2, id.get()),
+    };
+
+    (key_of(entry), (kind, level, entry.validity.region()))
+}
+
+fn scoped_keys(problem: &problem::Problem, table: &structure::VubTable) -> BTreeSet<ScopedKey> {
+    super::iter_all_vubs(problem, table)
+        .map(scoped_key)
+        .collect()
 }
 
 #[cfg(test)]

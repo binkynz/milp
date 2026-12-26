@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use milp_core::domain;
 use milp_core::problem::{column, constraint};
-use milp_core::space::validity;
 use milp_model::kernel::cut_proof as cp;
 
 use super::{cutset, surrogate, telescope};
+use crate::exact;
 use crate::{control as scheduler, env as separate};
 
 #[derive(Clone, Copy)]
@@ -60,13 +60,6 @@ pub(super) struct StartSeed {
     pub(super) base_idx: usize,
     pub(super) endpoint: Option<(column::Id, domain::Side, i64)>,
     pub(super) link_col: column::Id,
-}
-
-pub(super) struct ChainState<'a> {
-    pub(super) terms: &'a BTreeMap<column::Id, i128>,
-    pub(super) upper: i128,
-    pub(super) rows: &'a [(cp::RowPremise, i128)],
-    pub(super) validity: validity::Validity,
 }
 
 pub(super) type ChainCandidateKey = (Vec<(column::Id, i128)>, i128);
@@ -221,12 +214,7 @@ impl EqualityIndex {
             let Some(upper_base) = bases.get(pair.upper_idx) else {
                 continue;
             };
-            *work = work.saturating_add(
-                u64::try_from(upper_base.derivation.len())
-                    .unwrap_or(1)
-                    .div_ceil(4)
-                    .max(1),
-            );
+            *work = work.saturating_add(exact::sweep_ops(upper_base.derivation.len()));
             let mut act = 0.0_f64;
             let mut row_cont = Vec::new();
             for (col, coeff) in upper_base.derivation.terms() {
@@ -301,13 +289,7 @@ fn collect_chain_bases(
         return empty_with(None);
     };
     let has_deg2_int = index.cont_occ.iter().any(|(&col, occ)| {
-        occ.len() == 2
-            && env
-                .model
-                .problem
-                .columns()
-                .get(col)
-                .is_some_and(|c| c.integrality() != column::Integrality::Continuous)
+        occ.len() == 2 && !separate::is_continuous_column(env.model.problem, col)
     });
     let filtered;
     let (index, nonzero_obj_vec) = if has_deg2_int {
@@ -332,83 +314,12 @@ fn collect_chain_bases(
         nonzero_obj: nonzero_obj_vec.as_deref(),
     };
     let mut candidates: ChainCandidateMap = BTreeMap::new();
-
-    for (start_eq, pair) in index.pairs.iter().enumerate() {
+    let starts = (0..index.pairs.len()).flat_map(|eq_idx| start_seeds(env, index, eq_idx));
+    for seed in starts {
         if *work >= budget || env.is_cancelled() {
             break;
         }
-        if index.tight.get(start_eq).copied() != Some(RowTightness::Tight) {
-            continue;
-        }
-        let Some(row_cont) = index.conts.get(start_eq) else {
-            continue;
-        };
-        match row_cont.as_slice() {
-            [(c0, a0), (c1, a1)] => {
-                for &((z_start, a_start), (z_link, _)) in
-                    &[((*c0, *a0), (*c1, *a1)), ((*c1, *a1), (*c0, *a0))]
-                {
-                    if *work >= budget || env.is_cancelled() {
-                        break;
-                    }
-                    if !index
-                        .cont_occ
-                        .get(&z_link)
-                        .is_some_and(|occ| occ.len() == 2)
-                    {
-                        continue;
-                    }
-                    for (side, bound) in matching_endpoint_bounds(env, z_start) {
-                        if *work >= budget || env.is_cancelled() {
-                            break;
-                        }
-                        let use_upper = (side == domain::Side::Lower) == (a_start > 0);
-                        let base_idx = if use_upper {
-                            pair.upper_idx
-                        } else {
-                            pair.lower_idx
-                        };
-                        telescope::telescope_from_start(
-                            env,
-                            &chain_idx,
-                            StartSeed {
-                                eq_idx: start_eq,
-                                base_idx,
-                                endpoint: Some((z_start, side, bound)),
-                                link_col: z_link,
-                            },
-                            work,
-                            budget,
-                            &mut candidates,
-                        );
-                    }
-                }
-            }
-            [(z_link, _)] => {
-                if !index.cont_occ.get(z_link).is_some_and(|occ| occ.len() == 2) {
-                    continue;
-                }
-                for base_idx in [pair.upper_idx, pair.lower_idx] {
-                    if *work >= budget || env.is_cancelled() {
-                        break;
-                    }
-                    telescope::telescope_from_start(
-                        env,
-                        &chain_idx,
-                        StartSeed {
-                            eq_idx: start_eq,
-                            base_idx,
-                            endpoint: None,
-                            link_col: *z_link,
-                        },
-                        work,
-                        budget,
-                        &mut candidates,
-                    );
-                }
-            }
-            _ => {}
-        }
+        telescope::telescope_from_start(env, &chain_idx, seed, work, budget, &mut candidates);
     }
 
     let mut sorted: Vec<(f64, usize, usize, separate::BaseInequality)> = candidates
@@ -425,6 +336,56 @@ fn collect_chain_bases(
         bases: sorted.into_iter().map(|(_, _, _, base)| base).collect(),
         presence: Some(scheduler::ConservationPresence::Present),
         placement: Placement::Ahead,
+    }
+}
+
+/// Chain starts at a tight equality with one link, or with two of which one sits at a bound.
+fn start_seeds(
+    env: &separate::SeparationEnv<'_>,
+    index: &EqualityIndex,
+    eq_idx: usize,
+) -> Vec<StartSeed> {
+    let (Some(RowTightness::Tight), Some(pair), Some(conts)) = (
+        index.tight.get(eq_idx),
+        index.pairs.get(eq_idx),
+        index.conts.get(eq_idx),
+    ) else {
+        return Vec::new();
+    };
+    let is_link = |col: column::Id| {
+        index
+            .cont_occ
+            .get(&col)
+            .is_some_and(|occurrences| occurrences.len() == 2)
+    };
+    match *conts.as_slice() {
+        [first, second] => [(first, second.0), (second, first.0)]
+            .into_iter()
+            .filter(|&(_, link_col)| is_link(link_col))
+            .flat_map(|((start, coeff), link_col)| {
+                matching_endpoint_bounds(env, start)
+                    .into_iter()
+                    .map(move |(side, bound)| StartSeed {
+                        eq_idx,
+                        base_idx: if (side == domain::Side::Lower) == (coeff > 0) {
+                            pair.upper_idx
+                        } else {
+                            pair.lower_idx
+                        },
+                        endpoint: Some((start, side, bound)),
+                        link_col,
+                    })
+            })
+            .collect(),
+        [(link_col, _)] if is_link(link_col) => [pair.upper_idx, pair.lower_idx]
+            .map(|base_idx| StartSeed {
+                eq_idx,
+                base_idx,
+                endpoint: None,
+                link_col,
+            })
+            .to_vec(),
+        _ => Vec::new(),
     }
 }
 

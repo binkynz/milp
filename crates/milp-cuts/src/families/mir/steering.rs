@@ -274,7 +274,7 @@ pub(super) fn select_divisor_steering(
     });
     let rescue_indices: Vec<usize> = rescue_cands.into_iter().map(|(_, _, _, idx)| idx).collect();
 
-    let eval_ops = u64::try_from(steering.ints.len().div_ceil(4).max(1)).unwrap_or(1);
+    let eval_ops = exact::sweep_ops(steering.ints.len());
     let mut scored: Vec<(f64, i128, Option<usize>)> = Vec::new();
     let mut seen_divisors: BTreeSet<i128> = BTreeSet::new();
     'outer: for d in divisors {

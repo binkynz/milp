@@ -8,9 +8,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use milp_core::domain;
-use milp_core::problem::{column, constraint};
+use milp_core::problem::{self, column, constraint};
 use milp_core::row_origin;
-use milp_core::space::validity;
+use milp_core::space::{node as space_node, validity};
 use milp_model::kernel::cut_proof;
 use milp_model::kernel::structure;
 use milp_model::lp_bridge::basis;
@@ -122,6 +122,22 @@ pub(crate) struct GomoryContext<'a> {
     pub(crate) limits: GomoryLimits,
 }
 
+impl<'a> GomoryContext<'a> {
+    /// Whether cuts must hold across the whole objective level instead of only at this node.
+    fn is_level_scoped(&self) -> bool {
+        self.env.control.settings.gomory.scope == settings::GomoryScope::Level
+    }
+
+    /// Lineage along which premises may be joined; level-scoped cuts admit none.
+    pub(super) fn lineage(&self) -> Option<&'a space_node::Lineage> {
+        if self.is_level_scoped() {
+            None
+        } else {
+            self.env.scope.lineage
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum VarBoundKind {
     Vub,
@@ -142,20 +158,23 @@ pub(crate) enum VarShift {
     Vub(VubSubstitution),
 }
 
+/// Terms of a linear or cardinality constraint, or `None` for any other kind.
+pub(super) fn constraint_terms(
+    problem: &problem::Problem,
+    cid: constraint::Id,
+) -> Option<RowTerms<'_>> {
+    match problem.constraints().get(cid)?.kind() {
+        constraint::ConstraintKind::Linear(lin) => Some(RowTerms::Pairs(lin.terms())),
+        constraint::ConstraintKind::Cardinality(card) => Some(RowTerms::UnitCols(card.columns())),
+        _ => None,
+    }
+}
+
 /// Returns the number of linear terms in `origin` without copying or scanning the row.
 pub(crate) fn row_term_count(ctx: &GomoryContext<'_>, origin: TableauRowOrigin) -> usize {
     match origin {
         TableauRowOrigin::Problem(cid) => {
-            ctx.env
-                .model
-                .problem
-                .constraints()
-                .get(cid)
-                .map_or(0, |con| match con.kind() {
-                    constraint::ConstraintKind::Linear(lin) => lin.terms().len(),
-                    constraint::ConstraintKind::Cardinality(card) => card.columns().len(),
-                    _ => 0,
-                })
+            constraint_terms(ctx.env.model.problem, cid).map_or(0, RowTerms::len)
         }
         TableauRowOrigin::Cut(rref) => ctx
             .statuses
@@ -170,26 +189,14 @@ pub(crate) fn read_row_activity<'a>(
     ctx: &GomoryContext<'a>,
     origin: TableauRowOrigin,
 ) -> Option<RowActivityInfo<'a>> {
-    let scope = ctx.env.control.settings.gomory.scope;
     match origin {
         TableauRowOrigin::Problem(cid) => {
             let con = ctx.env.model.problem.constraints().get(cid)?;
-            let terms = match con.kind() {
-                constraint::ConstraintKind::Linear(lin) => RowTerms::Pairs(lin.terms()),
-                constraint::ConstraintKind::Cardinality(card) => RowTerms::UnitCols(card.columns()),
-                _ => return None,
-            };
+            let terms = constraint_terms(ctx.env.model.problem, cid)?;
             if terms.is_empty() {
                 return None;
             }
-            let all_int = terms.all(|c, _| {
-                ctx.env
-                    .model
-                    .problem
-                    .columns()
-                    .get(c)
-                    .is_some_and(|col| col.integrality() == column::Integrality::Integer)
-            });
+            let all_int = terms.all(|c, _| separate::is_integer_column(ctx.env.model.problem, c));
             let integrality = if all_int {
                 column::Integrality::Integer
             } else {
@@ -202,7 +209,7 @@ pub(crate) fn read_row_activity<'a>(
                 constraint::ConstraintKind::Cardinality(card) => card.range().bounds(),
                 _ => (None, None),
             };
-            let sides = if scope == settings::GomoryScope::Level {
+            let sides = if ctx.is_level_scoped() {
                 exact::BoundSides::new(
                     domain::Bounds::new(
                         orig_lo.unwrap_or(-domain::BOUND_LIMIT),
@@ -362,7 +369,7 @@ fn pick_shift(
 }
 
 fn column_bound_sides(ctx: &GomoryContext<'_>, col: column::Id) -> Option<exact::BoundSides> {
-    if ctx.env.control.settings.gomory.scope == settings::GomoryScope::Level {
+    if ctx.is_level_scoped() {
         let cdef = ctx.env.model.problem.columns().get(col)?;
         Some(exact::BoundSides::from_column(cdef))
     } else {
@@ -379,127 +386,132 @@ fn find_vub_substitution(
     bound_limit: i64,
     kind: VarBoundKind,
 ) -> Option<(VubSubstitution, f64)> {
-    let scope = ctx.env.control.settings.gomory.scope;
-    let effective_lineage = if scope == settings::GomoryScope::Level {
-        None
-    } else {
-        ctx.env.scope.lineage
-    };
-    let limit_i128 = i128::from(bound_limit);
-    let bound_room = match (sides.exact_lower(), sides.exact_upper()) {
+    let room = match (sides.exact_lower(), sides.exact_upper()) {
         (Some(lo), Some(hi)) => (val - (lo as f64)).min((hi as f64) - val),
         (Some(lo), None) => val - (lo as f64),
         (None, Some(hi)) => (hi as f64) - val,
         (None, None) => f64::INFINITY,
     };
-
+    let query = VarBoundQuery {
+        col,
+        cand_var,
+        val,
+        room,
+        limit: i128::from(bound_limit),
+    };
+    let scope = ctx.env.scope;
+    let point = ctx.env.relaxation.point;
     let candidates = match kind {
-        VarBoundKind::Vub => crate::vub::ranked_vubs_of_col(
-            ctx.env.vubs(),
-            col,
-            ctx.env.relaxation.point,
-            ctx.env.scope.level,
-            effective_lineage,
-        ),
-        VarBoundKind::Vlb => crate::vub::ranked_vlbs_of_col(
-            ctx.env.vlbs()?,
-            col,
-            ctx.env.relaxation.point,
-            ctx.env.scope.level,
-            effective_lineage,
-        ),
+        VarBoundKind::Vub => {
+            let vubs = ctx.env.vubs();
+            crate::vub::ranked_vubs_of_col(vubs, col, point, scope.level, ctx.lineage())
+        }
+        VarBoundKind::Vlb => {
+            let vlbs = ctx.env.vlbs()?;
+            crate::vub::ranked_vlbs_of_col(vlbs, col, point, scope.level, ctx.lineage())
+        }
     };
 
-    for entry in candidates {
-        if scope == settings::GomoryScope::Level
-            && entry.validity.region() != validity::Region::Global
+    candidates
+        .into_iter()
+        .find_map(|entry| query.substitute(ctx, *entry, kind))
+}
+
+/// Continuous column looking for a variable bound tighter than its simple bounds.
+struct VarBoundQuery {
+    col: column::Id,
+    cand_var: TableauVar,
+    val: f64,
+    /// Distance from `val` to the nearest simple bound.
+    room: f64,
+    limit: i128,
+}
+
+impl VarBoundQuery {
+    /// Builds the substitution by `entry` with its distance from the relaxation point, or `None`
+    /// when `entry` is unusable or no tighter than the simple bounds.
+    fn substitute(
+        &self,
+        ctx: &GomoryContext<'_>,
+        entry: structure::VubEntry,
+        kind: VarBoundKind,
+    ) -> Option<(VubSubstitution, f64)> {
+        let env = ctx.env;
+        let level_scoped = ctx.is_level_scoped();
+        let is_usable = |validity: validity::Validity| {
+            !level_scoped || validity.region() == validity::Region::Global
+        };
+        if !is_usable(entry.validity)
+            || entry.variable != self.col
+            || entry.binary == self.col
+            || entry.factor == 0
+            || TableauVar::Column(entry.binary) == self.cand_var
         {
-            continue;
+            return None;
         }
-        if entry.variable != col || entry.binary == col || entry.factor == 0 {
-            continue;
+        let factor_abs = entry.factor.checked_abs()?;
+        if factor_abs >= self.limit || entry.offset.checked_abs()? >= self.limit {
+            return None;
         }
-        if TableauVar::Column(entry.binary) == cand_var {
-            continue;
-        }
-        let (Some(factor_abs), Some(offset_abs)) =
-            (entry.factor.checked_abs(), entry.offset.checked_abs())
-        else {
-            continue;
-        };
-        if factor_abs >= limit_i128 || offset_abs >= limit_i128 {
-            continue;
-        }
-        let bin_valid = if scope == settings::GomoryScope::Level {
-            separate::is_global_binary_column(ctx.env.model.problem, entry.binary)
+        let is_global = separate::is_global_binary_column(env.model.problem, entry.binary);
+        let is_binary = if level_scoped {
+            is_global
         } else {
-            separate::is_binary_column(
-                ctx.env.model.problem,
-                ctx.env.relaxation.col_sides,
-                entry.binary,
-            )
+            env.is_binary(entry.binary)
         };
-        if !bin_valid {
-            continue;
+        if !is_binary {
+            return None;
         }
-        let y_val = ctx.env.relaxation.value(entry.binary);
         // Works uniformly for both `factor > 0` and complemented `factor < 0` (`y_comp = 1 - y`).
+        let y_val = env.relaxation.value(entry.binary);
         let bound_val = (entry.factor as f64) * y_val + (entry.offset as f64);
         let room = match kind {
-            VarBoundKind::Vub => bound_val - val,
-            VarBoundKind::Vlb => val - bound_val,
+            VarBoundKind::Vub => bound_val - self.val,
+            VarBoundKind::Vlb => self.val - bound_val,
         };
-        if !room.is_finite() || room < -1e-6 || room >= bound_room {
-            continue;
-        }
-        if kind == VarBoundKind::Vlb && room.max(0.0) >= bound_room {
-            continue;
+        if !room.is_finite()
+            || room < -1e-6
+            || room >= self.room
+            || (kind == VarBoundKind::Vlb && room.max(0.0) >= self.room)
+        {
+            return None;
         }
         let premise = match kind {
             VarBoundKind::Vub => {
-                crate::vub::find_vub_row_premise(ctx.env, separate::BaseSlices::default(), *entry)
+                crate::vub::find_vub_row_premise(env, separate::BaseSlices::default(), entry)
             }
-            VarBoundKind::Vlb => ctx.env.derived_vlb_premise(*entry),
+            VarBoundKind::Vlb => env.derived_vlb_premise(entry),
         };
         let (row_premises, row_val) = match premise {
             Some(found) => found,
-            None if !ctx.env.is_certified_vipr() => (Vec::new(), entry.validity),
-            None => continue,
+            None if !env.is_certified_vipr() => (Vec::new(), entry.validity),
+            None => return None,
         };
-        if scope == settings::GomoryScope::Level && row_val.region() != validity::Region::Global {
-            continue;
+        if !is_usable(row_val) {
+            return None;
         }
-        let Some(validity) = separate::join_validity(entry.validity, row_val, effective_lineage)
-        else {
-            continue;
-        };
+        let validity = separate::join_validity(entry.validity, row_val, ctx.lineage())?;
         let mut col_premises = Vec::new();
-        if scope == settings::GomoryScope::Node
-            && !separate::is_global_binary_column(ctx.env.model.problem, entry.binary)
-        {
+        if !level_scoped && !is_global {
             separate::push_local_binary_premises(
-                ctx.env.model.problem,
+                env.model.problem,
                 entry.binary,
                 entry.factor < 0,
                 factor_abs,
                 &mut col_premises,
             );
         }
+        let sub = VubSubstitution {
+            col: self.col,
+            kind,
+            vub: entry,
+            validity,
+            row_premises,
+            col_premises,
+        };
 
-        return Some((
-            VubSubstitution {
-                col,
-                kind,
-                vub: *entry,
-                validity,
-                row_premises,
-                col_premises,
-            },
-            room,
-        ));
+        Some((sub, room))
     }
-
-    None
 }
 
 pub(super) struct RowPremiseScale {
