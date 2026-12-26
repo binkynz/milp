@@ -12,6 +12,34 @@ use super::super::root_restart;
 use crate::branch::{reduced_costs, state, store};
 use crate::{self as search, barrier, commit, coordinator, root};
 
+/// Events up to the last one stamped before `limit`. Stage events carry no stamp, so later ones
+/// may or may not precede the limit.
+fn events_before(events: &[search::SearchEvent], limit: u64) -> &[search::SearchEvent] {
+    let stamped = |event: &search::SearchEvent| match event {
+        search::SearchEvent::IncumbentAccepted {
+            cumulative_sub_ticks,
+            ..
+        }
+        | search::SearchEvent::DualBoundImproved {
+            cumulative_sub_ticks,
+            ..
+        }
+        | search::SearchEvent::EpochCommitted {
+            cumulative_sub_ticks,
+            ..
+        } => Some(*cumulative_sub_ticks),
+        search::SearchEvent::StageEntered { .. } | search::SearchEvent::LexLevelSettled { .. } => {
+            None
+        }
+    };
+    let end = events
+        .iter()
+        .rposition(|event| stamped(event).is_some_and(|work| work < limit))
+        .map_or(0, |last| last + 1);
+
+    events.get(..end).unwrap_or(events)
+}
+
 #[test]
 fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() {
     use milp_core::{check, exec};
@@ -441,40 +469,47 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
                 check::check_problem(&prob, &inc.point.values, check::CheckMode::Integral).is_ok()
             );
 
-            // Check L vs 2*L prefix determinism across budgets spanning the restart boundary.
+            // Every limit, before and after the restart, must reproduce the unlimited run up to the
+            // limit. The epoch a limit interrupts commits truncated, so it is not compared.
             let total_work = out_full
                 .levels
                 .first()
                 .map_or(1_000_000, |l| l.work_spent_sub_ticks);
-            let l_cap = (total_work / 2).max(1_024);
-            let mut pol_l = pol;
-            pol_l.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(l_cap));
-            let mut pol_2l = pol;
-            pol_2l.execution.work_limit =
-                Some(policy::DetBudget::from_sub_ticks(l_cap.saturating_mul(2)));
-
-            let mut obs_l = CollectObserver::default();
-            let _ = drv
-                .solve(
-                    search::SearchRequest::new(&prob, &pol_l, execution.clone()),
-                    &mut obs_l,
-                )
-                .expect("solve L");
-            let mut obs_2l = CollectObserver::default();
-            let out_2l = drv
-                .solve(
-                    search::SearchRequest::new(&prob, &pol_2l, execution),
-                    &mut obs_2l,
-                )
-                .expect("solve 2L");
-
-            let common = obs_l.events.len().saturating_sub(1);
-            assert_eq!(
-                obs_l.events.get(..common),
-                obs_2l.events.get(..common),
-                "L vs 2*L event stream must match on common prefix ({trigger:?})"
+            let mut stops_after_restart = 0_usize;
+            for percent in [
+                5_u64, 10, 20, 35, 45, 50, 52, 60, 70, 80, 90, 95, 99, 100, 200,
+            ] {
+                let limit = total_work * percent / 100;
+                let mut limited = pol;
+                limited.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(limit));
+                let mut obs = CollectObserver::default();
+                let out = drv
+                    .solve(
+                        search::SearchRequest::new(&prob, &limited, execution.clone()),
+                        &mut obs,
+                    )
+                    .expect("limited solve");
+                if percent >= 100 {
+                    assert_eq!(out.status, search::SolveStatus::Optimal);
+                    assert_eq!(obs.events, obs_full.events);
+                    continue;
+                }
+                if out.metrics.restarts() >= 1 {
+                    stops_after_restart += 1;
+                }
+                let prefix = events_before(&obs.events, limit);
+                assert!(!prefix.is_empty());
+                assert_eq!(
+                    prefix,
+                    events_before(&obs_full.events, limit),
+                    "events before {percent}% of the work must not depend on the limit \
+                     ({trigger:?}, {execution:?})"
+                );
+            }
+            assert!(
+                stops_after_restart >= 5,
+                "limits must also stop past the restart"
             );
-            assert_eq!(out_2l.status, search::SolveStatus::Optimal);
         }
     }
 }
@@ -652,6 +687,7 @@ fn suspended_restart_root_preserves_pre_restart_symmetry_across_resume() {
                 symmetry_status: super::super::SymmetryDetectionStatus::Pending,
                 pre_restart_symmetry: super::super::PreRestartSymmetry::Present,
                 warm_basis: None,
+                carried_below: 0,
             },
             cut_schedule: root::RootCutSchedule::RunInStage3Resumable,
         },
@@ -700,6 +736,7 @@ fn suspended_restart_root_preserves_pre_restart_symmetry_across_resume() {
                 symmetry_status: super::super::SymmetryDetectionStatus::Pending,
                 pre_restart_symmetry: super::super::PreRestartSymmetry::Absent,
                 warm_basis: None,
+                carried_below: 0,
             },
             cut_schedule: root::RootCutSchedule::RunInStage3Resumable,
         },

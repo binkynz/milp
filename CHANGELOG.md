@@ -189,7 +189,13 @@ never internal refactors, threshold tuning, or private module reorganizations.
   orbital passes with no explored sibling branch, barrier conditioning repair retries the
   next-longest row when the longest fails to exchange, single-thread steering drops unused absolute
   per-pass tick caps in favor of LP-scaled shares, and multi-worker clause synchronization replays
-  bounded delta logs in steady state instead of copying the full store.
+  bounded delta logs in steady state instead of copying the full store. Added
+  `SelectionRequest::with_pool_hits` and `SelectedCuts::reactivated` so dormant cut-pool hits
+  compete fairly with new cuts on efficacy, dynamism, and orthogonality (preventing duplicate
+  entries in tree rounds), propagated cancellation through derived-VUB static merges, shared
+  barrier factorizations across spare workers in `session/race` without changing outcomes or work,
+  carried valid global cuts across non-symmetry root restarts, and mapped cold-completion engine
+  faults to `SolveError::Invariant` instead of `InvalidOptions`.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.

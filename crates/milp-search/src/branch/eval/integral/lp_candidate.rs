@@ -273,7 +273,15 @@ pub(super) fn node_lp_candidate(
             // where it can, instead of closing a subtree that may hold the optimum.
             let comp_req = completion::CompletionRequest::new(km, fixed, &req.lp_policy)
                 .with_objective(req.ctx.objective.active_slot);
-            match completion::solve_exact_completion(&comp_req, req.cancel, clock) {
+            let budget = completion::CompletionBudget {
+                work_cap: req.lp_policy.node_work_cap.as_cap(),
+                pivot_cap: req.lp_policy.max_node_pivots.get(),
+            };
+            match completion::try_solve_exact_completion_resumable(
+                &comp_req, budget, None, req.cancel, clock,
+            )?
+            .status
+            {
                 completion::CompletionStatus::OptimalExact { values } => {
                     NodeLpCandidate::Exact(values)
                 }

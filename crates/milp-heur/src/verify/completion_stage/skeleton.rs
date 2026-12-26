@@ -287,7 +287,7 @@ pub(crate) fn complete_pending_skeleton(
                 .map_or(eff_work, clock::QuantizedCap::from_sub_ticks);
             let req = completion::CompletionRequest::new(km, &fixed, ctx.lp_policy)
                 .with_objective(skeleton.active_slot);
-            let done = completion::solve_exact_completion_resumable(
+            let done = completion::try_solve_exact_completion_resumable(
                 &req,
                 completion::CompletionBudget {
                     work_cap: rem_work,
@@ -296,7 +296,7 @@ pub(crate) fn complete_pending_skeleton(
                 cold_warm,
                 cancel,
                 attempt.clock_mut(),
-            );
+            )?;
             resume_basis = done.resume_basis.map(verify::CompletionBasis::Cold);
             done.status
         }

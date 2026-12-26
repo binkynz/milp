@@ -11,11 +11,12 @@ use milp_model::lp_bridge::basis;
 use milp_model::policy;
 use milp_presolve::postsolve;
 
+use super::carry;
 use super::execute;
 use super::finalize;
 use crate as search;
 use crate::branch::{reduced_costs, state, store, trail};
-use crate::{barrier, commit, coordinator, root, warm};
+use crate::{barrier, commit, coordinator, cut_carry, root, warm};
 
 /// Outcome of [`apply_clean_frontier_restart`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,8 @@ pub(crate) struct SuspendedRestartRoot {
     pub(super) pre_restart_symmetry: super::PreRestartSymmetry,
     /// Starting basis for a root LP that the stop came before.
     pub(super) warm_basis: Option<postsolve::ProblemBasis>,
+    /// Generation below which the cut pool holds cuts carried from the previous formulation.
+    pub(super) carried_below: u64,
 }
 
 /// Previous root basis and cut schedule that [`apply_root_restart`] launches with.
@@ -122,9 +125,9 @@ pub(super) fn detect_restarted_symmetry_if_due(
 /// Re-presolves the original problem under the committed global fixings and re-runs the root
 /// stage on it, so the tree resumes from a cut root relaxation rather than a bare node.
 ///
-/// Cuts and clauses are dropped: they were derived on the previous reduced formulation, whose
-/// dual reductions the new presolve need not repeat. Pseudocosts only steer, so they carry over
-/// on every column both formulations keep unmerged.
+/// Global cuts carry over when [`carry::RestartMap`] proves them valid on the new formulation.
+/// Clauses are dropped. Pseudocosts only steer, so they carry over on every column both
+/// formulations keep unmerged.
 pub(crate) fn apply_root_restart(
     coord: &mut commit::CoordinatorState,
     ctx_arc: &mut Arc<state::LevelContext>,
@@ -180,6 +183,13 @@ pub(crate) fn apply_root_restart(
         }
         None => None,
     };
+    let (carried_cuts, carried_below) = carry::across(
+        &coord.tables.cuts.table,
+        ctx_arc,
+        &new_ctx,
+        mip_policy,
+        &mut clk,
+    );
     hooks
         .global_metrics
         .record_phase(metrics::Phase::RestartLexHandoff, clk.spent_sub_ticks());
@@ -202,9 +212,7 @@ pub(crate) fn apply_root_restart(
     coord.snapshots.last_frac_snapshot_rev = 0;
     coord.snapshots.last_rens_frac_snapshot_rev = 0;
     coord.restart.fixings_at_restart = 0;
-    coord.tables.cuts.table = Arc::new(pool::CutPool::with_capacity(
-        mip_policy.cuts.pool_capacity.as_usize(),
-    ));
+    coord.tables.cuts.table = Arc::new(carried_cuts);
 
     run_restarted_root(
         coord,
@@ -218,6 +226,7 @@ pub(crate) fn apply_root_restart(
             symmetry_status: sym_status,
             pre_restart_symmetry,
             warm_basis,
+            carried_below,
         },
     )
 }
@@ -240,6 +249,7 @@ pub(crate) fn run_restarted_root(
         mut sym_status,
         pre_restart_symmetry,
         warm_basis,
+        carried_below,
     ) = match resume {
         super::RestartRootResume::Suspended {
             pending,
@@ -251,12 +261,14 @@ pub(crate) fn run_restarted_root(
             pending.symmetry_status,
             pending.pre_restart_symmetry,
             pending.warm_basis,
+            pending.carried_below,
         ),
         super::RestartRootResume::Fresh {
             cut_schedule,
             symmetry_status,
             pre_restart_symmetry,
             warm_basis,
+            carried_below,
         } => (
             None,
             cut_schedule,
@@ -264,6 +276,7 @@ pub(crate) fn run_restarted_root(
             symmetry_status,
             pre_restart_symmetry,
             warm_basis,
+            carried_below,
         ),
     };
     if sym_status == super::SymmetryDetectionStatus::Pending {
@@ -321,6 +334,12 @@ pub(crate) fn run_restarted_root(
     )?;
     let root_lp_sub_ticks = prior_root_lp_sub_ticks
         .saturating_add(root_metrics.phase_sub_ticks(metrics::Phase::RootLp));
+    if matches!(root_out, root::RootStageOutcome::ReadyForTree(_)) && carried_below > 0 {
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+        cut_carry::retire_unused(Arc::make_mut(&mut cut_pool), carried_below, &mut clk);
+        hooks.global_clock.absorb(&mut clk);
+    }
     // Root-stage setup no phase window covers (lowering, propagation setup) is restart overhead.
     let unattributed = hooks
         .global_clock
@@ -409,6 +428,7 @@ pub(crate) fn run_restarted_root(
                         symmetry_status: sym_status,
                         pre_restart_symmetry,
                         warm_basis,
+                        carried_below,
                     }),
                 symmetry_status: sym_status,
             };

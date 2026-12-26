@@ -62,7 +62,7 @@ pub(super) fn run_resolve_loop(
             lp_cutoff: loop_ctx.lp_cutoff,
             cancel: tables.cancel,
         };
-        let (mut lp_outcome, cut_basis) = learning::solve_relax_with_stop(
+        let (lp_outcome, cut_basis) = learning::solve_relax_with_stop(
             relax_req,
             worker,
             tables.cut_pool.as_deref_mut(),
@@ -82,7 +82,6 @@ pub(super) fn run_resolve_loop(
         if artifacts.pre_cut_basis.is_none() && cut_basis.is_some() {
             artifacts.pre_cut_basis = cut_basis;
         }
-        let _ = &mut lp_outcome;
         artifacts.lp_close = None;
 
         match lp_outcome {

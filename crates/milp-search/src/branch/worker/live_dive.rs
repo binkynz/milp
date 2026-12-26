@@ -405,14 +405,17 @@ impl super::WorkerState {
                         frame.clock_mut(),
                     )
                 {
-                    found_candidate = live_dive_ops::verify_live_dive_integral(
+                    match live_dive_ops::verify_live_dive_integral(
                         req.spec,
                         &self.policies.mip.lp_bridge,
                         &self.relaxation.trail,
                         &cur_primal,
                         req.cancel,
                         frame.clock_mut(),
-                    );
+                    ) {
+                        Ok(cand) => found_candidate = cand,
+                        Err(err) => step_err = Some(err),
+                    }
                 }
                 break;
             }
@@ -437,14 +440,17 @@ impl super::WorkerState {
             }
 
             if choices.is_empty() {
-                found_candidate = live_dive_ops::verify_live_dive_integral(
+                match live_dive_ops::verify_live_dive_integral(
                     req.spec,
                     &self.policies.mip.lp_bridge,
                     &self.relaxation.trail,
                     &cur_primal,
                     req.cancel,
                     frame.clock_mut(),
-                );
+                ) {
+                    Ok(cand) => found_candidate = cand,
+                    Err(err) => step_err = Some(err),
+                }
                 break;
             }
 

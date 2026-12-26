@@ -333,7 +333,7 @@ pub(crate) fn evaluate_integral_node_with_scratch(
         )))
     };
 
-    let eval_res = candidate::CandidateEvaluator::evaluate(
+    let eval_res = candidate::CandidateEvaluator::try_evaluate(
         candidate::EvalRequest {
             ctx: req.ctx,
             lp_policy: &req.lp_policy,
@@ -347,7 +347,7 @@ pub(crate) fn evaluate_integral_node_with_scratch(
         point,
         req.cancel,
         clock,
-    );
+    )?;
 
     if let Some(inc) = eval_res.incumbent {
         let closure_proof = lp_candidate::confirm_leaf_closure(
@@ -439,6 +439,7 @@ pub(crate) fn evaluate_integral_node_with_scratch(
             cancelled: true,
             resume_basis: None,
         }),
+        Some(candidate::RejectionReason::Invariant(err)) => Err(err.into()),
         _ => Ok(IntegralNodeDisposition::Rejected),
     }
 }

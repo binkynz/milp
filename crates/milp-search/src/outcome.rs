@@ -402,24 +402,56 @@ impl From<milp_lp::LpError> for SearchError {
 
 impl From<branch::BranchError> for SearchError {
     fn from(error: branch::BranchError) -> Self {
-        let fault = match &error {
-            branch::BranchError::Session(err) => err.engine_fault(),
-            branch::BranchError::Basis(err) => err.engine_fault(),
-            _ => None,
-        };
-        Self::fault_or(fault, || Self::Branch { error })
+        match error {
+            branch::BranchError::Invariant(detail) => return Self::Invariant { detail },
+            branch::BranchError::Session(ref err) => {
+                if let Some(fault) = err.engine_fault() {
+                    return Self::Invariant {
+                        detail: fault.into(),
+                    };
+                }
+            }
+            branch::BranchError::Basis(ref err) => {
+                if let Some(fault) = err.engine_fault() {
+                    return Self::Invariant {
+                        detail: fault.into(),
+                    };
+                }
+            }
+            _ => {}
+        }
+        Self::Branch { error }
     }
 }
 
 impl From<heur::HeurError> for SearchError {
     fn from(error: heur::HeurError) -> Self {
-        let fault = match &error {
-            heur::HeurError::Verify(err) => err.engine_fault(),
-            heur::HeurError::LpSession(err) => err.engine_fault(),
-            heur::HeurError::LpDirect(err) => err.engine_fault(),
-            _ => None,
-        };
-        Self::fault_or(fault, || Self::Heur { error })
+        match error {
+            heur::HeurError::Invariant(detail) => return Self::Invariant { detail },
+            heur::HeurError::Verify(ref err) => {
+                if let Some(fault) = err.engine_fault() {
+                    return Self::Invariant {
+                        detail: fault.into(),
+                    };
+                }
+            }
+            heur::HeurError::LpSession(ref err) => {
+                if let Some(fault) = err.engine_fault() {
+                    return Self::Invariant {
+                        detail: fault.into(),
+                    };
+                }
+            }
+            heur::HeurError::LpDirect(ref err) => {
+                if let Some(fault) = err.engine_fault() {
+                    return Self::Invariant {
+                        detail: fault.into(),
+                    };
+                }
+            }
+            _ => {}
+        }
+        Self::Heur { error }
     }
 }
 
@@ -492,9 +524,11 @@ mod tests {
             basis_fault().into(),
             branch::BranchError::Session(fault.into()).into(),
             branch::BranchError::Basis(basis_fault()).into(),
+            branch::BranchError::Invariant(fault.into()).into(),
             heur::HeurError::LpSession(fault.into()).into(),
             heur::HeurError::LpDirect(fault.into()).into(),
             heur::HeurError::Verify(verify::VerifyError::SimplexInvariant { error: fault }).into(),
+            heur::HeurError::Invariant(fault.into()).into(),
         ];
         for err in raised {
             let search::SearchError::Invariant { detail } = err else {

@@ -9,7 +9,7 @@ use crate::{coordinator, holds, merged_runs};
 
 /// Whether `rec` keeps every feasible point: each feasible original point still has a reduced
 /// image with the same surviving column values.
-const fn keeps_every_feasible_point(rec: &record::Record) -> bool {
+pub(crate) const fn keeps_every_feasible_point(rec: &record::Record) -> bool {
     match rec {
         record::Record::ColumnFixed { fixing, .. }
         | record::Record::BoundTightened { fixing, .. } => matches!(
@@ -40,13 +40,13 @@ const fn keeps_every_feasible_point(rec: &record::Record) -> bool {
 
 /// Where a column goes when a cut moves between spaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Target {
+pub(crate) enum Target {
     Column(problem::column::Id),
     Value(i64),
 }
 
 /// Exact image per source column, `None` where a column has none.
-type Images = Vec<Option<Target>>;
+pub(crate) type Images = Vec<Option<Target>>;
 
 /// [`merged_runs::representatives`], charged to `clk`.
 fn merged_columns(ps: &postsolve::Postsolve, width: usize, clk: &mut clock::DetClock) -> Vec<bool> {
@@ -59,7 +59,7 @@ fn merged_columns(ps: &postsolve::Postsolve, width: usize, clk: &mut clock::DetC
 }
 
 /// Original image of every reduced column.
-fn lifted_images(ps: &postsolve::Postsolve, clk: &mut clock::DetClock) -> Images {
+pub(crate) fn lifted_images(ps: &postsolve::Postsolve, clk: &mut clock::DetClock) -> Images {
     let (Some(fates), Some(reduced)) = (ps.column_fates(), ps.reduced_width()) else {
         return Images::new();
     };
@@ -79,7 +79,7 @@ fn lifted_images(ps: &postsolve::Postsolve, clk: &mut clock::DetClock) -> Images
 
 /// Reduced image of every original column. A merged column's recorded value is the sum over its
 /// run, so it has none.
-fn lowered_images(ps: &postsolve::Postsolve, clk: &mut clock::DetClock) -> Images {
+pub(crate) fn lowered_images(ps: &postsolve::Postsolve, clk: &mut clock::DetClock) -> Images {
     let Some(fates) = ps.column_fates() else {
         return Images::new();
     };
@@ -115,23 +115,23 @@ fn moved(c: &cut::Cut, images: &[Option<Target>]) -> Option<cut::Cut> {
 }
 
 /// Moves mappable cuts into a fresh pool, parked dormant, until it holds `capacity` of them.
-fn remap(
-    src: &pool::CutPool,
+pub(crate) fn remap<'a>(
+    src: impl Iterator<Item = &'a cut::Cut>,
     images: &[Option<Target>],
     capacity: usize,
     clk: &mut clock::DetClock,
 ) -> pool::CutPool {
     let mut out = pool::CutPool::with_capacity(capacity);
     let mut nnz = 0_usize;
-    for entry in src.iter() {
+    for source in src {
         // A full pool would rescan itself for a victim on every further insertion.
         if out.len() >= capacity {
             break;
         }
-        nnz = nnz.saturating_add(entry.cut().support());
+        nnz = nnz.saturating_add(source.support());
         // Cuts that become identical share one entry, which is parked only once: a second round
         // would leave it looking like a cut that a root LP loaded.
-        if let Some(stamped) = moved(entry.cut(), images).and_then(|c| out.insert_dormant(c))
+        if let Some(stamped) = moved(source, images).and_then(|c| out.insert_dormant(c))
             && out.entry(stamped.row_ref).is_some_and(|e| !e.is_reusable())
         {
             // Parking a cut after activation lets root rounds re-offer it once violated, while
@@ -158,7 +158,8 @@ fn lift(
     if !ps.records().iter().all(keeps_every_feasible_point) {
         return pool::CutPool::with_capacity(capacity);
     }
-    remap(src, &lifted_images(ps, clk), capacity, clk)
+    let images = lifted_images(ps, clk);
+    remap(src.iter().map(pool::PoolEntry::cut), &images, capacity, clk)
 }
 
 /// Lowers working-space cuts into the reduced space of `ps`, folding fixed columns into the bound.
@@ -170,7 +171,8 @@ fn lower(
     capacity: usize,
     clk: &mut clock::DetClock,
 ) -> pool::CutPool {
-    remap(src, &lowered_images(ps, clk), capacity, clk)
+    let images = lowered_images(ps, clk);
+    remap(src.iter().map(pool::PoolEntry::cut), &images, capacity, clk)
 }
 
 /// The postsolve map under which a finished level's cuts may move on, or `None` to drop them.
@@ -255,7 +257,7 @@ pub(crate) fn retire_unused(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use proptest::prelude::*;
 
     use milp_core::problem::{column, constraint, objective};
@@ -272,7 +274,7 @@ mod tests {
 
     const BOX_LIMIT: usize = 4_096;
 
-    fn test_clock() -> clock::DetClock {
+    pub(crate) fn test_clock() -> clock::DetClock {
         clock::DetClock::new(
             clock::WorkerId::MAIN,
             policy::MipPolicy::default().execution.family_weights(),
@@ -296,7 +298,7 @@ mod tests {
     }
 
     /// Every feasible point of a small bounded all-integer problem, or `None` when it is not one.
-    fn feasible_points(prob: &problem::Problem) -> Option<Vec<Vec<i64>>> {
+    pub(crate) fn feasible_points(prob: &problem::Problem) -> Option<Vec<Vec<i64>>> {
         let mut points = vec![Vec::new()];
         for (_, col) in prob.columns().iter() {
             let (column::Side::Finite(lo), column::Side::Finite(hi)) = (col.lower(), col.upper())
@@ -324,7 +326,7 @@ mod tests {
         Some(points)
     }
 
-    fn activity(terms: &[(column::Id, i64)], point: &[i64]) -> i128 {
+    pub(crate) fn activity(terms: &[(column::Id, i64)], point: &[i64]) -> i128 {
         terms
             .iter()
             .map(|&(col, a)| i128::from(a) * i128::from(*point.get(col.slot()).expect("column")))
@@ -332,7 +334,7 @@ mod tests {
     }
 
     /// Random inequalities, each tight on `points`, over the columns of `prob`.
-    fn tight_cuts(
+    pub(crate) fn tight_cuts(
         prob: &problem::Problem,
         points: &[Vec<i64>],
         rng: &mut prng::SplitMix64,
@@ -418,7 +420,7 @@ mod tests {
     }
 
     /// A small all-integer model whose loose rows leave presolve something to do.
-    fn random_spec(rng: &mut prng::SplitMix64) -> oracle::SmallMilp {
+    pub(crate) fn random_spec(rng: &mut prng::SplitMix64) -> oracle::SmallMilp {
         let n = rng.range_usize(3, 6);
         let columns: Vec<_> = (0..n)
             .map(|_| {

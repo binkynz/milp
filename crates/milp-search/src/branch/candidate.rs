@@ -6,12 +6,12 @@ use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::problem::{self, column, constraint, objective, value};
 use milp_core::space::{self, lazy};
-use milp_core::{check, clock};
+use milp_core::{check, clock, invariant};
 use milp_exact::number;
 use milp_model::lp_bridge::{completion, verify};
 use milp_model::policy;
 
-use crate::branch::{candidate_lazy, state};
+use crate::branch::{self, candidate_lazy, state};
 
 /// Candidate representation supplied to [`CandidateEvaluator::evaluate`].
 #[non_exhaustive]
@@ -62,6 +62,8 @@ pub enum RejectionReason {
     PostsolveFailed,
     /// Evaluation halted on cooperative cancellation.
     Cancelled,
+    /// Structural engine invariant violation raised during continuous completion.
+    Invariant(invariant::Error),
 }
 
 /// Inputs bundled cleanly for [`CandidateEvaluator::evaluate`].
@@ -111,6 +113,11 @@ impl CandidateEvaluator {
     /// Verifies a reduced-space integral or rational point, or an original-space exact rational
     /// candidate, charging completion, exact verification, postsolve, and lazy checks to `clock`
     /// in proportion to the work each performs.
+    ///
+    /// Prefer [`Self::try_evaluate`] for [`CandidatePoint::ReducedIntegral`] callers that can
+    /// propagate engine invariant faults as [`branch::BranchError`]. This wrapper preserves any
+    /// completion invariant fault inside [`RejectionReason::Invariant`] instead of collapsing it
+    /// to an undecided completion outcome.
     #[must_use]
     pub fn evaluate(
         req: EvalRequest<'_>,
@@ -118,8 +125,31 @@ impl CandidateEvaluator {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> CandidateCheckResult {
+        match Self::evaluate_inner(req, cand, cancel, clock) {
+            Ok(res) => res,
+            Err(err) => rejected(RejectionReason::Invariant(err), Vec::new(), true, 0),
+        }
+    }
+
+    /// Equivalent to [`Self::evaluate`], but propagates structural engine invariant faults from
+    /// exact continuous completion as [`branch::BranchError::Invariant`].
+    pub fn try_evaluate(
+        req: EvalRequest<'_>,
+        cand: CandidatePoint,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<CandidateCheckResult, branch::BranchError> {
+        Self::evaluate_inner(req, cand, cancel, clock).map_err(branch::BranchError::Invariant)
+    }
+
+    fn evaluate_inner(
+        req: EvalRequest<'_>,
+        cand: CandidatePoint,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<CandidateCheckResult, invariant::Error> {
         if clock::CancelToken::any_cancelled(cancel) {
-            return rejected(RejectionReason::Cancelled, Vec::new(), false, 0);
+            return Ok(rejected(RejectionReason::Cancelled, Vec::new(), false, 0));
         }
 
         let prob = &req.ctx.problems.problem;
@@ -130,7 +160,12 @@ impl CandidateEvaluator {
         let (red_point, red_rationals, orig_rationals) = match cand {
             CandidatePoint::ReducedIntegral(pt) => {
                 if pt.values().len() != prob.columns().len() {
-                    return rejected(RejectionReason::PostsolveFailed, Vec::new(), false, 0);
+                    return Ok(rejected(
+                        RejectionReason::PostsolveFailed,
+                        Vec::new(),
+                        false,
+                        0,
+                    ));
                 }
                 let has_continuous = prob
                     .columns()
@@ -147,15 +182,23 @@ impl CandidateEvaluator {
                         .collect();
                     let comp_req = completion::CompletionRequest::new(km, &fixed, req.lp_policy)
                         .with_objective(req.ctx.objective.active_slot);
-                    match completion::solve_exact_completion(&comp_req, cancel, clock) {
+                    let budget = completion::CompletionBudget {
+                        work_cap: req.lp_policy.node_work_cap.as_cap(),
+                        pivot_cap: req.lp_policy.max_node_pivots.get(),
+                    };
+                    match completion::try_solve_exact_completion_resumable(
+                        &comp_req, budget, None, cancel, clock,
+                    )?
+                    .status
+                    {
                         completion::CompletionStatus::OptimalExact { values } => values,
                         other => {
-                            return rejected(
+                            return Ok(rejected(
                                 RejectionReason::Completion(other),
                                 Vec::new(),
                                 true,
                                 0,
-                            );
+                            ));
                         }
                     }
                 } else {
@@ -166,42 +209,57 @@ impl CandidateEvaluator {
                 };
 
                 if let Err(err) = verify::verify_exact_rational_candidate(km, &rationals, clock) {
-                    return rejected(
+                    return Ok(rejected(
                         RejectionReason::VerificationFailed(err),
                         Vec::new(),
                         completion_used,
                         0,
-                    );
+                    ));
                 }
 
                 let Ok(orig_rats) = req.ctx.problems.postsolve.uncrush_rational(&rationals) else {
-                    return rejected(
+                    return Ok(rejected(
                         RejectionReason::PostsolveFailed,
                         Vec::new(),
                         completion_used,
                         0,
-                    );
+                    ));
                 };
 
                 (Some(pt), Some(rationals), orig_rats)
             }
             CandidatePoint::ReducedRational(rationals) => {
                 if rationals.len() != prob.columns().len() {
-                    return rejected(RejectionReason::PostsolveFailed, Vec::new(), false, 0);
+                    return Ok(rejected(
+                        RejectionReason::PostsolveFailed,
+                        Vec::new(),
+                        false,
+                        0,
+                    ));
                 }
                 if let Err(err) = verify::verify_exact_rational_candidate(km, &rationals, clock) {
-                    return rejected(
+                    return Ok(rejected(
                         RejectionReason::VerificationFailed(err),
                         Vec::new(),
                         false,
                         0,
-                    );
+                    ));
                 }
                 let Some(red_pt) = rationals_to_point(prob, &rationals) else {
-                    return rejected(RejectionReason::PostsolveFailed, Vec::new(), false, 0);
+                    return Ok(rejected(
+                        RejectionReason::PostsolveFailed,
+                        Vec::new(),
+                        false,
+                        0,
+                    ));
                 };
                 let Ok(orig_rats) = req.ctx.problems.postsolve.uncrush_rational(&rationals) else {
-                    return rejected(RejectionReason::PostsolveFailed, Vec::new(), false, 0);
+                    return Ok(rejected(
+                        RejectionReason::PostsolveFailed,
+                        Vec::new(),
+                        false,
+                        0,
+                    ));
                 };
 
                 (Some(red_pt), Some(rationals), orig_rats)
@@ -220,41 +278,41 @@ impl CandidateEvaluator {
             match check::check_problem(orig_prob, &orig_rationals, check::CheckMode::Integral) {
                 Ok(lvls) => lvls,
                 Err(violation) => {
-                    return rejected(
+                    return Ok(rejected(
                         RejectionReason::ProblemViolation(violation.to_string()),
                         Vec::new(),
                         completion_used,
                         0,
-                    );
+                    ));
                 }
             };
 
         for (lvl_idx, held_max) in req.held_limits.iter().enumerate() {
             let Some(val) = orig_levels.get(lvl_idx) else {
-                return rejected(
+                return Ok(rejected(
                     RejectionReason::HeldLevelViolated { level: lvl_idx },
                     Vec::new(),
                     completion_used,
                     0,
-                );
+                ));
             };
             if val > held_max {
-                return rejected(
+                return Ok(rejected(
                     RejectionReason::HeldLevelViolated { level: lvl_idx },
                     Vec::new(),
                     completion_used,
                     0,
-                );
+                ));
             }
         }
 
         let Some(orig_point) = rationals_to_point(orig_prob, &orig_rationals) else {
-            return rejected(
+            return Ok(rejected(
                 RejectionReason::PostsolveFailed,
                 Vec::new(),
                 completion_used,
                 0,
-            );
+            ));
         };
 
         // Check registered integral lazy constraints; their reported work is charged to `clock`.
@@ -262,12 +320,12 @@ impl CandidateEvaluator {
             candidate_lazy::LazyEvaluator::check_integral(orig_prob, &orig_point, clock);
         if !lazy_verdict.held {
             let count = lazy_verdict.rows.len();
-            return rejected(
+            return Ok(rejected(
                 RejectionReason::LazyViolated { count },
                 lazy_verdict.rows,
                 completion_used,
                 lazy_verdict.spent_units,
-            );
+            ));
         }
 
         let active_orig_val = orig_levels
@@ -304,12 +362,12 @@ impl CandidateEvaluator {
             false
         };
         if dominated {
-            return rejected(
+            return Ok(rejected(
                 RejectionReason::Cutoff,
                 Vec::new(),
                 completion_used,
                 lazy_verdict.spent_units,
-            );
+            ));
         }
 
         let red_pt = red_point.unwrap_or_else(|| {
@@ -342,7 +400,7 @@ impl CandidateEvaluator {
             source: req.source,
         };
 
-        CandidateCheckResult {
+        Ok(CandidateCheckResult {
             incumbent: Some(state::IncumbentState {
                 candidate: inc_cand,
                 exact_proven: true,
@@ -351,7 +409,7 @@ impl CandidateEvaluator {
             rejection: None,
             completion_used,
             lazy_spent_units: lazy_verdict.spent_units,
-        }
+        })
     }
 }
 
@@ -689,6 +747,77 @@ mod tests {
         let inc = res_ok.incumbent.unwrap();
         assert!(inc.exact_proven);
         assert!(clk.spent_sub_ticks() > after_bad);
+    }
+
+    #[test]
+    fn try_evaluate_returns_ok_for_non_fatal_completion_outcomes() {
+        let mut mb = builder::Builder::new();
+        let x_int = mb.add_integer(1, 5).unwrap();
+        let y_cont = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x_int, 1), (y_cont, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x_int, 2), (y_cont, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let req = candidate::EvalRequest {
+            ctx: &ctx,
+            lp_policy: &lp_pol,
+            incumbent_bound: None,
+            incumbent_rank: None,
+            incumbent_exact_rank: None,
+            held_limits: &[],
+            cutoff_rule: candidate::CutoffRule::AtMost,
+            source: lazy::Source::Node,
+        };
+        let pt = candidate::CandidatePoint::ReducedIntegral(space::Point::new(vec![2, 0]));
+
+        // Normal feasible completion returns Ok(Some(incumbent)).
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let ok = candidate::CandidateEvaluator::try_evaluate(req, pt.clone(), None, &mut clk)
+            .expect("feasible try_evaluate");
+        assert!(ok.incumbent.is_some());
+        assert!(ok.completion_used);
+
+        // Cancelled evaluation returns Ok with RejectionReason::Cancelled.
+        let cancel = clock::CancelToken::new();
+        cancel.cancel();
+        let cancelled =
+            candidate::CandidateEvaluator::try_evaluate(req, pt.clone(), Some(&cancel), &mut clk)
+                .expect("cancelled try_evaluate");
+        assert_eq!(
+            cancelled.rejection,
+            Some(candidate::RejectionReason::Cancelled)
+        );
+
+        // Expired frame stops cold completion as Ok(RejectionReason::Completion(Undecided)).
+        let mut exp_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut frame = exp_clk.push_frame_sub_ticks(1);
+        frame.record(clock::CounterFamily::Scan, 1_024);
+        assert!(frame.is_expired());
+        let expired = candidate::CandidateEvaluator::try_evaluate(req, pt, None, frame.clock_mut())
+            .expect("expired try_evaluate");
+        assert_eq!(
+            expired.rejection,
+            Some(candidate::RejectionReason::Completion(
+                milp_model::lp_bridge::completion::CompletionStatus::Undecided
+            ))
+        );
+        let _ = frame.finish();
     }
 
     #[test]

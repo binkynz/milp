@@ -330,6 +330,7 @@ fn run_restarted_root_propagates_unbounded_with_ray() {
             symmetry_status: super::super::SymmetryDetectionStatus::Checked,
             pre_restart_symmetry: super::super::PreRestartSymmetry::Absent,
             warm_basis: None,
+            carried_below: 0,
         },
     )
     .expect("unbounded restarted root");
@@ -457,6 +458,7 @@ fn run_restarted_root_infeasible_with_incumbent_rebuilds_worker_slots() {
             symmetry_status: super::super::SymmetryDetectionStatus::Checked,
             pre_restart_symmetry: super::super::PreRestartSymmetry::Absent,
             warm_basis: None,
+            carried_below: 0,
         },
     )
     .expect("infeasible with incumbent restarted root");
@@ -563,6 +565,7 @@ fn run_restarted_root_preserves_stopped_and_suspended_under_par_root_worker_stop
             symmetry_status: super::super::SymmetryDetectionStatus::Checked,
             pre_restart_symmetry: super::super::PreRestartSymmetry::Absent,
             warm_basis: None,
+            carried_below: 0,
         },
     )
     .expect("restarted root under tight 4-worker limit");

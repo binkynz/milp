@@ -131,7 +131,7 @@ pub enum CompletionBasis {
 }
 
 /// Fixes integer variables from `vals` and completes continuous variables via
-/// metered exact LP completion (`solve_exact_completion_metered`), verifying all
+/// metered exact LP completion (`try_solve_exact_completion_resumable`), verifying all
 /// constraints after passing an `O(nnz_int_rows)` pure-integer pre-check.
 pub fn complete_and_verify_i64(
     km: &model::Model,
@@ -258,8 +258,17 @@ pub(crate) fn complete_and_verify_outcome(
         completion_stage::completion_budgets(km, lp_policy, target.work_cap_override_sub_ticks);
     let req = completion::CompletionRequest::new(km, &fixed, lp_policy)
         .with_objective(target.active_slot);
-    let status =
-        completion::solve_exact_completion_metered(&req, work_cap, pivot_cap, cancel, clock);
+    let status = completion::try_solve_exact_completion_resumable(
+        &req,
+        completion::CompletionBudget {
+            work_cap,
+            pivot_cap,
+        },
+        None,
+        cancel,
+        clock,
+    )?
+    .status;
 
     match status {
         completion::CompletionStatus::OptimalExact { values } => {
@@ -315,8 +324,17 @@ pub fn complete_fixed_integers(
 
     let (work_cap, pivot_cap) = completion_stage::completion_budgets(km, lp_policy, None);
     let req = completion::CompletionRequest::new(km, fixed, lp_policy).with_objective(0);
-    let status =
-        completion::solve_exact_completion_metered(&req, work_cap, pivot_cap, cancel, clock);
+    let status = completion::try_solve_exact_completion_resumable(
+        &req,
+        completion::CompletionBudget {
+            work_cap,
+            pivot_cap,
+        },
+        None,
+        cancel,
+        clock,
+    )?
+    .status;
 
     match status {
         completion::CompletionStatus::OptimalExact { values } => {

@@ -11,6 +11,7 @@ use crate as search;
 use crate::branch::{reduced_costs, state};
 use crate::{commit, root};
 
+mod carry;
 pub(crate) mod execute;
 pub(crate) mod finalize;
 pub(crate) mod root_restart;
@@ -82,6 +83,8 @@ pub(crate) enum RestartRootResume {
         pre_restart_symmetry: PreRestartSymmetry,
         /// Basis of the previous formulation's root, renamed onto the restarted one.
         warm_basis: Option<postsolve::ProblemBasis>,
+        /// Generation below which the cut pool holds cuts carried from that formulation.
+        carried_below: u64,
     },
     /// Resume a slice-suspended restarted root stage.
     Suspended {

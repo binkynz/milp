@@ -353,7 +353,7 @@ pub(super) fn verify_live_dive_integral(
     primal: &[f64],
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Option<state::IncumbentState> {
+) -> Result<Option<state::IncumbentState>, branch::BranchError> {
     let km = &spec.ctx.problems.kernel_model;
     let ncols = km.num_cols();
     clock.record_scan(ncols.max(1));
@@ -392,14 +392,14 @@ pub(super) fn verify_live_dive_integral(
         cutoff_rule,
         source: lazy::Source::Heuristic,
     };
-    let res = candidate::CandidateEvaluator::evaluate(
+    let res = candidate::CandidateEvaluator::try_evaluate(
         eval_req,
         candidate::CandidatePoint::ReducedIntegral(space::Point::new(int_vals)),
         cancel,
         clock,
-    );
+    )?;
 
-    res.incumbent
+    Ok(res.incumbent)
 }
 
 #[cfg(test)]
