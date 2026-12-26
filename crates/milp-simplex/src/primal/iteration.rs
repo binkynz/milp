@@ -72,6 +72,9 @@ impl primal::Primal {
                 }
             };
 
+            if self.settle_rounding(state, env.scaling, entering, clock)? {
+                continue;
+            }
             if state.partition().status(entering.var)? != entering.side {
                 state
                     .placement()
@@ -177,6 +180,25 @@ impl primal::Primal {
             clock,
             |clk| self.run.budget.poll_clock(clk),
         )
+    }
+
+    // Sets a phase-two reduced cost that is only rounding to the zero it stands for; true if so.
+    fn settle_rounding(
+        &self,
+        state: &mut state::State,
+        scaling: &scale::Scaling,
+        entering: pricing::Entering,
+        clock: &mut clock::DetClock,
+    ) -> Result<bool, session::InvariantError> {
+        if self.core.phase.mode() == phase::PhaseMode::PhaseI {
+            return Ok(false);
+        }
+        let (is_rounding, read) = pricing::rounding::is_rounding(state, scaling, entering.var)?;
+        clock.record(clock::CounterFamily::Engine, read);
+        if is_rounding {
+            state.set_reduced(entering.var, 0.0)?;
+        }
+        Ok(is_rounding)
     }
 
     fn choose_step(

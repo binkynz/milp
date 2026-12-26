@@ -157,6 +157,7 @@ impl primal::Primal {
             (scope, env.scaling.structurals()),
             phase1_tol,
             None,
+            None,
         )?;
         self.core.pricing.record_external_scans(scan_ops, clock);
         if improving {
@@ -172,6 +173,7 @@ impl primal::Primal {
                 state,
                 (scope, env.scaling.structurals()),
                 next_tol,
+                None,
                 None,
             )?;
             self.core.pricing.record_external_scans(scan_ops, clock);

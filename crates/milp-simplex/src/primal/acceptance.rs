@@ -153,8 +153,13 @@ pub(crate) fn verify_phase2_optimum(
         let structurals = ctx.scaling.structurals();
         let retry_guard = (ctx.dual_scope == DualCheckScope::RetryUnscaled)
             .then(|| unscaled::RetryDualGuard::new(state, ctx.scaling));
-        let (improving, scan_ops) =
-            has_improving_dual(state, (ctx.scope, structurals), dual_tol, retry_guard)?;
+        let (improving, scan_ops) = has_improving_dual(
+            state,
+            (ctx.scope, structurals),
+            dual_tol,
+            retry_guard,
+            Some(ctx.scaling),
+        )?;
         pricing.record_external_scans(scan_ops, clock);
         if improving {
             pricing.invalidate_shortlist(vars);
@@ -167,12 +172,14 @@ pub(crate) fn verify_phase2_optimum(
 }
 
 /// Checks whether any allowed non-fixed nonbasic variable still violates dual optimality beyond `dual_tol`,
-/// returning `(improving, vars_scanned)`.
+/// returning `(improving, vars_scanned)`. With `rounded`, the phase-two reduced costs that are only
+/// rounding are passed over, as pricing passes over them.
 pub(crate) fn has_improving_dual(
     state: &state::State,
     (scope, structurals): (partition::scope::ColumnScope<'_>, u32),
     dual_tol: f64,
     retry_guard: Option<unscaled::RetryDualGuard<'_>>,
+    rounded: Option<&scale::Scaling>,
 ) -> Result<(bool, u64), session::InvariantError> {
     let missing = session::InvariantError {
         at: &"primal_acceptance::has_improving_dual",
@@ -221,7 +228,15 @@ pub(crate) fn has_improving_dual(
         } else {
             false
         };
-        if improves {
+        if !improves {
+            continue;
+        }
+        let (is_rounding, read) = match rounded {
+            Some(scaling) => pricing::rounding::is_rounding(state, scaling, var)?,
+            None => (false, 0),
+        };
+        scanned = scanned.saturating_add(read);
+        if !is_rounding {
             return Ok((true, scanned));
         }
     }
