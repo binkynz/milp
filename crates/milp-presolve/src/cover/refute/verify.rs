@@ -55,10 +55,17 @@ pub(super) fn verify_disjunctive_cover(
         return true;
     }
 
-    let groups = cover::extract::extract_covering_groups(ws, clock);
+    let has_live_target_row = ws.form.rows.iter().any(|r| {
+        r.live && r.orig_id == Some(target_row) && (r.lower.is_some() || r.upper.is_some())
+    });
+    let mut groups = cover::extract::extract_covering_groups(ws, clock);
+    if !has_live_target_row {
+        groups.retain(|g| g.source == Some(target_row));
+    }
     if groups.is_empty() {
         return false;
     }
+    groups.sort_by_key(|g| g.source != Some(target_row));
     let mut verifier = Verifier {
         ws,
         implications,
@@ -175,6 +182,28 @@ impl Verifier<'_> {
         ControlFlow::Continue(complete.then_some(switches))
     }
 
+    /// Whether any active switch implies a bound on a column in a live row named `target_row`.
+    fn touches_target_row(&self, switches: &cover::margins::ProbedSwitches) -> bool {
+        for &(s_idx, _, _) in &switches.active {
+            let off = switches.off_maps.get(s_idx).into_iter().flatten();
+            let on = switches.on_maps.get(s_idx).into_iter().flatten();
+            for &(col, _) in off.chain(on) {
+                if let Some(r_inc) = self.ws.inc.row_inc.get(col as usize)
+                    && r_inc.iter().any(|&r_idx| {
+                        self.ws
+                            .form
+                            .rows
+                            .get(r_idx)
+                            .is_some_and(|row| row.live && row.orig_id == Some(self.target_row))
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Looks for a target row side out of reach under the remaining budget.
     fn check_rows(
         &self,
@@ -182,13 +211,22 @@ impl Verifier<'_> {
         switches: &cover::margins::ProbedSwitches,
         clock: &clock::DetClock,
     ) -> ControlFlow<bool> {
-        let table = switches.table(group.source);
-        let candidate_rows = cover::margins_cached::collect_candidate_rows(
+        if group.source != Some(self.target_row) && !self.touches_target_row(switches) {
+            return ControlFlow::Continue(());
+        }
+        let (col_effects, candidate_rows, _) = cover::margins_cached::build_col_switch_effects(
             self.ws,
             &switches.active,
             &switches.off_maps,
             &switches.on_maps,
         );
+        let positions = cover::margins::switch_positions(group.literals.len(), &switches.active);
+        let table = switches.table(group.source);
+        let indexed = cover::margins::IndexedSwitchEffects {
+            col_effects: &col_effects,
+            surviving_pos: &positions,
+        };
+        let mut scratch = cover::margins::MarginScratch::default();
         for r_idx in candidate_rows {
             if clock.is_frame_expired() {
                 return ControlFlow::Break(false);
@@ -200,8 +238,15 @@ impl Verifier<'_> {
                 continue;
             }
             for goal in cover::margins::row_goals(row) {
-                let margins =
-                    cover::margins::compute_cover_margins(self.ws, row, &table, None, goal);
+                let margins = cover::margins::compute_cover_margins_into(
+                    self.ws,
+                    row,
+                    &table,
+                    Some(indexed),
+                    None,
+                    goal,
+                    &mut scratch,
+                );
                 if margins.is_some_and(|m| cover::margins::is_violated(m.overall_reachable, goal)) {
                     return ControlFlow::Break(true);
                 }

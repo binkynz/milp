@@ -265,10 +265,12 @@ impl MarginStats {
     }
 }
 
+#[cfg(test)]
 pub(super) struct CoverMarginSummary {
     pub(super) overall_reachable: i128,
 }
 
+#[cfg(test)]
 pub(super) fn compute_cover_margins(
     ws: &working::Working,
     row: &working::WorkingRow,

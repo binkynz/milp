@@ -608,6 +608,19 @@ fn confirm_probe_both_infeasible(
     })
 }
 
+fn has_disjunctive_cover_target(
+    ws: &working::Working,
+    target_row: problem::constraint::Id,
+) -> bool {
+    ws.form.rows.iter().any(|r| {
+        r.live && r.orig_id == Some(target_row) && (r.lower.is_some() || r.upper.is_some())
+    }) || ws
+        .form
+        .cardinalities
+        .iter()
+        .any(|c| c.live && c.orig_id == Some(target_row))
+}
+
 /// Confirms the covering conflict on `row` under switch budget `budget_k`.
 fn confirm_disjunctive_cover(
     ws: &working::Working,
@@ -619,6 +632,9 @@ fn confirm_disjunctive_cover(
     // the row fails on its own.
     if probes::row_directly_infeasible(ws, record::RowRef::Original(row)) {
         return true;
+    }
+    if !has_disjunctive_cover_target(ws, row) {
+        return false;
     }
     let empty_imp = kernel::structure::ImplicationTable::new();
     cover::refute::verify_disjunctive_cover(ws, &empty_imp, row, budget_k, clock)

@@ -353,27 +353,6 @@ pub(super) fn merge_override_and_touch(
     true
 }
 
-pub(super) fn collect_candidate_rows(
-    ws: &working::Working,
-    active_switches: &[(usize, u32, i64)],
-    off_maps: &[super::SortedBounds],
-    on_maps: &[super::SortedBounds],
-) -> Vec<usize> {
-    let mut candidate_rows = Vec::new();
-    for &(s_idx, _, _) in active_switches {
-        let off = off_maps.get(s_idx).into_iter().flatten();
-        let on = on_maps.get(s_idx).into_iter().flatten();
-        for &(col, _) in off.chain(on) {
-            if let Some(r_inc) = ws.inc.row_inc.get(col as usize) {
-                candidate_rows.extend_from_slice(r_inc);
-            }
-        }
-    }
-    candidate_rows.sort_unstable();
-    candidate_rows.dedup();
-    candidate_rows
-}
-
 #[cfg(test)]
 mod tests {
     use milp_core::{clock, domain, problem};

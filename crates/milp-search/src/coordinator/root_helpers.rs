@@ -482,10 +482,10 @@ pub(super) fn emit_static_lex_cuts_into_coord(
         return;
     }
 
-    let proof = cut_proof::CutProof::combined(
-        validity::ValidityGuard::from_authorized(ctx.objective.base_validity, false),
-        cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
-    );
+    let proof = cut_proof::CutProof::uncertified(validity::ValidityGuard::from_authorized(
+        ctx.objective.base_validity,
+        false,
+    ));
     let mut inserted_cuts = 0_u64;
     let _moved = coord.tables.cuts.mutate_if(None, |pool_mut| {
         for pair in pairs {

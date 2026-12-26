@@ -1577,3 +1577,161 @@ fn extract_covering_groups_meters_detection_and_respects_frame_expiry() {
     let _ = frame.finish();
     assert_eq!(partial.len(), 1);
 }
+
+#[test]
+fn verify_disjunctive_cover_prioritizes_target_and_skips_unrelated_without_live_row() {
+    let tag = constraint::Tag::new(902);
+    let mut mb = builder::Builder::new();
+    let u0 = mb.add_binary().unwrap();
+    let u1 = mb.add_binary().unwrap();
+    let u2 = mb.add_binary().unwrap();
+    let v0 = mb.add_binary().unwrap();
+    let v1 = mb.add_binary().unwrap();
+    let v2 = mb.add_binary().unwrap();
+    let v3 = mb.add_binary().unwrap();
+    let v4 = mb.add_binary().unwrap();
+    let z0 = mb.add_integer(0, 10).unwrap();
+    let z1 = mb.add_integer(0, 10).unwrap();
+    let z2 = mb.add_integer(0, 10).unwrap();
+    let z3 = mb.add_integer(0, 10).unwrap();
+    let z4 = mb.add_integer(0, 10).unwrap();
+
+    // Unrelated group: smaller budget_k = 1, 3 literals.
+    let _unrelated = mb
+        .add_linear_domain(
+            vec![(u0, 1), (u1, 1), (u2, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    // Cross-group covering constraint: budget_k = 2, 5 literals, implies z_i = 10 * v_i.
+    // Fixing any single v_i = 0 leaves 4 free variables (max sum z_j = 40 >= 21, no tightening),
+    // so all 5 switches stay BothFeasible and refutation happens strictly in `check_rows`.
+    let _cross_group = mb
+        .add_linear_domain(
+            vec![(v0, 1), (v1, 1), (v2, 1), (v3, 1), (v4, 1)],
+            domain::Range::AtMost(2),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    for (vi, zi) in [(v0, z0), (v1, z1), (v2, z2), (v3, z3), (v4, z4)] {
+        mb.add_linear_domain(
+            vec![(zi, 1), (vi, -10)],
+            domain::Range::Equal(0),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    }
+    // Live linear target row refuted by `cross_group` (max sum z_i = 20 < 21 under budget 2).
+    let target_row = mb
+        .add_linear_domain(
+            vec![(z0, 1), (z1, 1), (z2, 1), (z3, 1), (z4, 1)],
+            domain::Range::AtLeast(21),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    // Native cardinality with no live linear row of the same id.
+    let a = mb.add_binary().unwrap();
+    let b = mb.add_binary().unwrap();
+    let c = mb.add_binary().unwrap();
+    let _card_target = mb
+        .add_cardinality(
+            vec![a, b, c],
+            constraint::CardinalitySense::AtMost,
+            1,
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    mb.objective(vec![(u0, 1)]).unwrap();
+    let prob = mb.build().unwrap();
+
+    let make_clk = || clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let empty_imp = milp_model::kernel::structure::ImplicationTable::new();
+    let mut clk = make_clk();
+    let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+
+    // 1. Cross-group witness still confirms `target_row` even with `unrelated` present.
+    assert!(cover::refute::verify_disjunctive_cover(
+        &ws, &empty_imp, target_row, 2, &mut clk,
+    ));
+
+    // 2. When `target_row` is removed from live linear rows, `cross_group` cannot confirm it.
+    let row_pos = ws
+        .form
+        .rows
+        .iter()
+        .position(|r| r.orig_id == Some(target_row))
+        .unwrap();
+    ws.form.rows.get_mut(row_pos).unwrap().live = false;
+
+    let mut clk_extract = make_clk();
+    let extract_before = clk_extract.spent_sub_ticks();
+    let _ = cover::extract::extract_covering_groups(&ws, &mut clk_extract);
+    let extract_cost = clk_extract.spent_sub_ticks().saturating_sub(extract_before);
+
+    let mut clk_missing = make_clk();
+    let miss_before = clk_missing.spent_sub_ticks();
+    assert!(!cover::refute::verify_disjunctive_cover(
+        &ws,
+        &empty_imp,
+        target_row,
+        2,
+        &mut clk_missing,
+    ));
+    assert_eq!(
+        clk_missing.spent_sub_ticks().saturating_sub(miss_before),
+        extract_cost
+    );
+
+    // 3. Direct `group.source == Some(target)` witness confirms when `target` is a live group.
+    // Force two members of `card_target` to 1 indirectly via linear rows so probing refutes `card_target`.
+    let mut mb2 = builder::Builder::new();
+    let x0 = mb2.add_binary().unwrap();
+    let x1 = mb2.add_binary().unwrap();
+    let x2 = mb2.add_binary().unwrap();
+    let y0 = mb2.add_binary().unwrap();
+    let y1 = mb2.add_binary().unwrap();
+    let y2 = mb2.add_binary().unwrap();
+    let aux0 = mb2.add_binary().unwrap();
+    let aux1 = mb2.add_binary().unwrap();
+    let _other = mb2
+        .add_linear_domain(
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    let card_target = mb2
+        .add_cardinality(
+            vec![y0, y1, y2],
+            constraint::CardinalitySense::AtMost,
+            1,
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    for (y, aux) in [(y0, aux0), (y1, aux1)] {
+        mb2.add_linear_domain(
+            vec![(y, 1), (aux, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb2.add_linear_domain(
+            vec![(y, 1), (aux, -1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    }
+    mb2.objective(vec![(x0, 1)]).unwrap();
+    let prob2 = mb2.build().unwrap();
+    let mut clk2 = make_clk();
+    let ws2 = working::Working::from_problem(&prob2, None, &mut clk2).unwrap();
+    assert!(cover::refute::verify_disjunctive_cover(
+        &ws2,
+        &empty_imp,
+        card_target,
+        1,
+        &mut clk2,
+    ));
+}

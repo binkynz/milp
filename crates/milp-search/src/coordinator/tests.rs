@@ -581,6 +581,45 @@ fn symmetry_breaking_cuts_are_never_carried_across_levels() {
     assert!(working.carried_cuts.is_empty());
 }
 
+#[test]
+fn static_lex_cuts_carry_uncertified_non_rank_one_proof() {
+    use milp_model::kernel::cut_proof;
+
+    let mip_policy = policy::MipPolicy::default();
+    let mut clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+    let prob = Arc::new(parallel_facilities(4));
+    let bundle = branch::state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+    let mut ctx = branch::state::LevelContext::new(bundle, 0, None).unwrap();
+    let det =
+        super::records::run_bounded_symmetry(&prob, &mip_policy, None, None, &mut clk).unwrap();
+    assert!(!det.propagator.static_lex_pairs().is_empty());
+    ctx.symmetry = Some(Arc::new(det.propagator));
+
+    let mut coord = super::commit::CoordinatorState::new(super::commit::CoordinatorInit {
+        mip_policy,
+        frontier: branch::store::FrontierQueue::new(mip_policy.branch.node_selection),
+        cut_pool: milp_cuts::pool::CutPool::with_capacity(64),
+        fixings: branch::reduced_costs::GlobalFixingTable::new(),
+        incumbent: None,
+        incumbent_kernel_pool: Vec::new(),
+        best_dual_bound: None,
+        held_limits: Vec::new(),
+        root_primals: None,
+    });
+    super::root_helpers::emit_static_lex_cuts_into_coord(&mut coord, &ctx, &mip_policy, &mut clk);
+    let lex_cuts = Arc::unwrap_or_clone(coord.tables.cuts.into_shared());
+    assert!(!lex_cuts.is_empty());
+    for entry in lex_cuts.iter() {
+        let proof = entry.cut().proof();
+        assert!(matches!(
+            proof.evidence,
+            cut_proof::ProofEvidence::Uncertified
+        ));
+        assert!(!proof.is_rank_one());
+    }
+}
+
 /// Reduced-space cuts left over from another level have the wrong columns even when the new
 /// level's own reduction is the identity.
 #[test]
