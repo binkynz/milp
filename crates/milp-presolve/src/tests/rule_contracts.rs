@@ -13,8 +13,16 @@ use milp_testkit::oracle;
 
 use crate::{emit, record, replay, working};
 
-fn test_clock() -> clock::DetClock {
+pub(super) fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
+}
+
+/// [`milp_testkit::proptest_config`] without the reject cap that stops high `PROPTEST_CASES` runs.
+pub(super) fn contract_config(cases: u32) -> proptest::test_runner::Config {
+    proptest::test_runner::Config {
+        max_local_rejects: u32::MAX,
+        ..milp_testkit::proptest_config(cases)
+    }
 }
 
 fn solo_ablation(active: ablation::PresolveRuleId) -> ablation::AblationOverrides {
@@ -117,7 +125,7 @@ fn big_int_to_i128(value: &num_rational::BigRational) -> Option<i128> {
     value.numer().to_string().parse::<i128>().ok()
 }
 
-fn assert_pure_int_contract(
+pub(super) fn assert_pure_int_contract(
     prob: &problem::Problem,
     spec: &oracle::SmallMilp,
     ablation: &ablation::AblationOverrides,
@@ -293,7 +301,7 @@ fn arb_range() -> impl Strategy<Value = domain::Range> {
     ]
 }
 
-fn arb_small_pure_int_milp() -> impl Strategy<Value = oracle::SmallMilp> {
+pub(super) fn arb_small_pure_int_milp() -> impl Strategy<Value = oracle::SmallMilp> {
     (3_usize..=5, 1_usize..=4, 0_usize..=2, 0_usize..=2).prop_flat_map(
         |(n_vars, n_rows, n_inds, n_cards)| {
             let cols_strat =
@@ -417,7 +425,7 @@ fn arb_small_pure_int_milp() -> impl Strategy<Value = oracle::SmallMilp> {
     )
 }
 
-fn arb_small_mixed_milp() -> impl Strategy<Value = oracle::SmallMilp> {
+pub(super) fn arb_small_mixed_milp() -> impl Strategy<Value = oracle::SmallMilp> {
     (2_usize..=4, 1_usize..=2, 1_usize..=3).prop_flat_map(|(n_bin, n_cont, n_rows)| {
         let total = n_bin + n_cont;
         let row_strat = prop::collection::vec(
@@ -664,7 +672,7 @@ fn disabling_all_rules_returns_unchanged_and_effort_zero_matches_disabled() {
 }
 
 proptest! {
-    #![proptest_config(milp_testkit::proptest_config(48))]
+    #![proptest_config(contract_config(48))]
 
     #[test]
     fn pure_integer_combined_and_ablation_preserve_exact_optima(spec in arb_small_pure_int_milp()) {
@@ -2195,9 +2203,9 @@ fn mixed_bound_substituted_fixed_column_with_unfolded_row_replays() {
         assert_mixed_replay_and_ablation(&prob, &ov, &format!("mixed:disable:{id}"));
     }
 
-    // Also lock down direct replay of a BoundSubstituted record on a fixed column
-    // whose companion linear row has not yet been folded.
-    let records = vec![
+    // Also lock down direct replay of a BoundSubstituted record on a fixed column, which needs the
+    // logged fold of its companion linear row.
+    let mut records = vec![
         record::Record::ColumnFixed {
             column: problem::column::Id::new(1),
             value: 1,
@@ -2237,6 +2245,9 @@ fn mixed_bound_substituted_fixed_column_with_unfolded_row_replays() {
         record::Record::IndicatorReduced {
             constraint: problem::constraint::Id::new(2),
         },
+        record::Record::RowFolded {
+            row: record::RowRef::Original(problem::constraint::Id::new(0)),
+        },
         record::Record::BoundSubstituted {
             column: problem::column::Id::new(2),
             row: problem::constraint::Id::new(2),
@@ -2249,8 +2260,13 @@ fn mixed_bound_substituted_fixed_column_with_unfolded_row_replays() {
     };
     let mut rclk = test_clock();
     let rep = replay::verify_replay(&prob, &records, Some(&contradiction), &mut rclk)
-        .expect("replay must fold fixed column from companion open row before BoundSubstituted");
+        .expect("logged fold of the companion row lets BoundSubstituted replay");
     assert!(rep.contradiction_confirmed);
+    records.remove(8);
+    assert_eq!(
+        replay::verify_replay(&prob, &records, Some(&contradiction), &mut rclk),
+        Err(replay::ReplayError::InvalidRecord { index: 8 })
+    );
 }
 
 #[test]
@@ -2386,7 +2402,7 @@ fn mixed_clique_contradiction_replay_folds_fixed_terms_after_scaled_substitution
     }
 }
 
-fn small_spec(
+pub(super) fn small_spec(
     columns: &[(i64, i64, problem::column::Integrality)],
     rows: Vec<(Vec<(usize, i64)>, domain::Range)>,
     indicators: Vec<oracle::IndicatorSpec>,

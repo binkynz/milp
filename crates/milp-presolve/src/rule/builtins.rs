@@ -78,7 +78,7 @@ impl WorkingSnapshot {
     fn capture(ws: &working::Working) -> Self {
         Self {
             counts: ws.log.counts,
-            records_len: ws.log.records.len(),
+            records_len: ws.log.reductions(),
         }
     }
 }
@@ -137,7 +137,7 @@ fn finish_yield(
             .counts
             .trivial_blocks_solved
             .saturating_sub(before.counts.trivial_blocks_solved),
-        records_added: ws.log.records.len().saturating_sub(before.records_len),
+        records_added: ws.log.reductions().saturating_sub(before.records_len),
     })
 }
 
@@ -170,7 +170,7 @@ impl PresolveRule for CleanRule {
         let before = WorkingSnapshot::capture(working);
         let status = match clean::run(working, ctx.acceptance, ctx.cancel, clock) {
             Ok(true) => super::RuleStatus::Completed {
-                progressed: working.log.records.len() > before.records_len
+                progressed: working.log.reductions() > before.records_len
                     || working.log.counts.bounds_tightened > before.counts.bounds_tightened
                     || working.log.counts.rows_removed > before.counts.rows_removed
                     || working.log.counts.cols_removed > before.counts.cols_removed,
@@ -392,6 +392,9 @@ impl PresolveRule for CliqueRule {
         clock: &mut clock::DetClock,
     ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
+        working
+            .log
+            .push_bookkeeping(record::Record::CliquePassStarted);
         let status = match clique::run(working, ctx.acceptance, ctx.cancel, clock) {
             Ok(analysis) => {
                 let progressed = analysis.modified;
@@ -431,7 +434,7 @@ impl PresolveRule for LinkGubsRule {
         let status = match clique::link_gubs(working, analysis, ctx.cancel, clock) {
             Ok(()) => super::RuleStatus::Completed {
                 progressed: (analysis.modified && !was_modified)
-                    || working.log.records.len() > before.records_len,
+                    || working.log.reductions() > before.records_len,
             },
             Err(c) => super::RuleStatus::Infeasible(c),
         };

@@ -133,9 +133,14 @@ fn record_touches(
             synthetic_row,
             ..
         } => cols.contains(&column.slot()) || syn_rows.contains(synthetic_row),
-        record::Record::RowRemoved { row } | record::Record::RowScaled { row, .. } => {
-            cons.contains(&row.slot())
+        record::Record::RowRemoved { row }
+        | record::Record::RowScaled { row, .. }
+        | record::Record::RowSideDropped { row, .. } => cons.contains(&row.slot()),
+        record::Record::RowFolded { row } => row_ref_touches(row, cons, syn_rows),
+        record::Record::SyntheticRowChanged { synthetic_row, .. } => {
+            syn_rows.contains(synthetic_row)
         }
+        record::Record::CliquePassStarted => false,
         record::Record::RowMerged { into, absorbed } => {
             cons.contains(&into.slot()) || cons.contains(&absorbed.slot())
         }
@@ -214,6 +219,15 @@ fn expand_record_dependencies(
         }
         record::Record::RowRemoved { row } | record::Record::RowScaled { row, .. } => {
             cons.insert(row.slot());
+        }
+        record::Record::RowFolded { row } => insert_row_ref(row, cons, syn_rows),
+        record::Record::SyntheticRowChanged { synthetic_row, .. } => {
+            syn_rows.insert(*synthetic_row);
+        }
+        record::Record::CliquePassStarted => {}
+        record::Record::RowSideDropped { row, cliques, .. } => {
+            cons.insert(row.slot());
+            cons.extend(cliques.iter().map(|c| c.row.slot()));
         }
         record::Record::IndicatorReduced { constraint }
         | record::Record::CardinalityReduced { constraint } => {

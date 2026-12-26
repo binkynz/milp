@@ -54,7 +54,6 @@ pub fn tighten_coefficients(
             continue;
         };
 
-        let orig_id = row_ref.orig_id;
         let mut lo = row_ref.lower;
         let mut hi = row_ref.upper;
         let terms_len = row_ref.terms.len();
@@ -120,13 +119,7 @@ pub fn tighten_coefficients(
                     changed = true;
                     ws.log.counts.coeffs_tightened =
                         ws.log.counts.coeffs_tightened.saturating_add(1);
-                    if let Some(id) = orig_id {
-                        ws.log.records.push(record::Record::CoefficientTightened {
-                            row: id,
-                            column: problem::column::Id::new(slot),
-                            coeff: step.new_coeff,
-                        });
-                    }
+                    ws.log_coefficient_tightened(r_idx, slot, step.new_coeff);
                 }
             }
 

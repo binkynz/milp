@@ -139,12 +139,5 @@ pub(in super::super) fn replay_equality_substitution_at_row(
     if try_apply_equality_substitution(ws, r_idx, col_slot, expected_denom, clock) {
         return Ok(());
     }
-    if matches!(
-        ws.fold_linear_row_in_place(r_idx),
-        Some(working::BoundUpdate::Updated)
-    ) && try_apply_equality_substitution(ws, r_idx, col_slot, expected_denom, clock)
-    {
-        return Ok(());
-    }
     Err(replay::ReplayError::InvalidRecord { index: idx })
 }

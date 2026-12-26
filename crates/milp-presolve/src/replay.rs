@@ -15,6 +15,7 @@ mod cardinality;
 mod contradiction;
 mod indicator;
 pub(super) mod ops;
+mod pass_cliques;
 mod steps;
 
 use milp_core::{clock, problem};
@@ -97,7 +98,8 @@ pub struct ReplayReport {
 /// `RowScaled`, `CoefficientTightened`, `ColumnsMerged`, `Substituted`,
 /// `ScaledSubstituted`, `SlackFolded`, `BoundSubstituted`, `RowMerged`,
 /// `SyntheticSubstituted`, `SyntheticRowMerged`, `ImpliedInteger`, `IndicatorReduced`,
-/// `CardinalityReduced`, and `ShadowMaterialized`.
+/// `CardinalityReduced`, `ShadowMaterialized`, `RowFolded`, `RowSideDropped`, and
+/// `SyntheticRowChanged` other than a removal.
 ///
 /// Because the remaining `Record` variants do not carry embedded proof certificates in
 /// the current record format, they are only syntactically and domain-checked (trusted
@@ -105,7 +107,7 @@ pub struct ReplayReport {
 /// - `ColumnFixed`: checks column slot and `Bounds::admits(value)` (ignores `fixing`/`witness`).
 /// - `BoundTightened`: checks non-empty admitted interval `lower <= upper` (ignores `fixing`).
 /// - `ColumnDominated`: delegates to `ColumnFixed` without a dominator witness.
-/// - `RowRemoved`: retires the row without re-proving tautology or clique subsumption.
+/// - `RowRemoved` and synthetic row removals: retires the row without re-proving tautology or clique subsumption.
 /// - `BinaryEquivalent`: checks two live distinct binary columns without re-proving equivalence.
 /// - `ProbingAggregated`: checks binary representative, admitted bounds/delta, and open-guard
 ///   substitution without re-proving that `binary = 0/1` implies `at_zero/at_one`.
@@ -160,21 +162,20 @@ fn verify_replay_with_config_inner(
     let mut checked = 0_usize;
     let mut last_ind_witness: Option<(u32, problem::constraint::Id)> = None;
     let clique_start_idx = match contradiction {
-        Some(record::Contradiction::Row { .. } | record::Contradiction::Column { .. }) => {
-            contradiction::trailing_clique_pass_start(records)
-        }
-        _ => None,
+        None | Some(record::Contradiction::Cardinality { .. }) => None,
+        Some(_) => records
+            .iter()
+            .rposition(|rec| matches!(rec, record::Record::CliquePassStarted)),
     };
     let mut clique_start = None;
+    let mut pass_cliques = pass_cliques::PassCliques::Outside;
 
     for (idx, rec) in records.iter().enumerate() {
         clock.record(clock::CounterFamily::Scan, 1);
         if clique_start_idx == Some(idx) {
-            clique_start = Some(contradiction::CliquePassStart::capture(
-                &ws,
-                records.len().saturating_sub(idx),
-            ));
+            clique_start = Some(contradiction::CliquePassStart::capture(&ws));
         }
+        pass_cliques = pass_cliques.advance(rec, &ws, clock);
         let prev_ind_witness = last_ind_witness.take();
         match rec {
             record::Record::ColumnFixed {
@@ -239,7 +240,13 @@ fn verify_replay_with_config_inner(
             }
             record::Record::CoefficientTightened { row, column, coeff } => {
                 steps::replay_coefficient_tightened_step(
-                    &mut ws, *row, *column, *coeff, idx, clock,
+                    &mut ws,
+                    *row,
+                    *column,
+                    *coeff,
+                    pass_cliques.cliques(),
+                    idx,
+                    clock,
                 )?;
             }
             record::Record::ColumnsMerged { into, absorbed } => {
@@ -279,6 +286,26 @@ fn verify_replay_with_config_inner(
                 if !ws.retire_row(r_idx) {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }
+            }
+            record::Record::CliquePassStarted => {}
+            record::Record::SyntheticRowChanged {
+                synthetic_row,
+                change,
+            } => {
+                steps::replay_synthetic_row_changed_step(
+                    &mut ws,
+                    *synthetic_row,
+                    *change,
+                    pass_cliques.cliques(),
+                    idx,
+                    clock,
+                )?;
+            }
+            record::Record::RowFolded { row } => {
+                steps::replay_row_folded_step(&mut ws, *row, idx)?;
+            }
+            record::Record::RowSideDropped { row, side, cliques } => {
+                ops::side::replay_row_side_dropped(&mut ws, *row, *side, cliques, idx, clock)?;
             }
             record::Record::RowMerged { into, absorbed } => {
                 let (Some(&k_idx), Some(&o_idx)) = (
@@ -401,13 +428,15 @@ fn verify_replay_with_config_inner(
     let mut contradiction_confirmed = false;
     let mut minimal_dependency = Vec::new();
     if let Some(c) = contradiction {
-        contradiction_confirmed = contradiction::confirm_contradiction(
-            &mut ws,
-            orig_problem,
-            c,
-            config.big_m_limit,
-            clock,
-        ) || clique_start.is_some_and(|start| start.confirm(c, clock));
+        // `confirm_contradiction` reduces `ws` further, so the pass start is tried first.
+        contradiction_confirmed = clique_start.is_some_and(|start| start.confirm(&ws, c, clock))
+            || contradiction::confirm_contradiction(
+                &mut ws,
+                orig_problem,
+                c,
+                config.big_m_limit,
+                clock,
+            );
         if !contradiction_confirmed {
             return Err(ReplayError::UnconfirmedContradiction(c.clone()));
         }
@@ -644,12 +673,16 @@ mod tests {
         b.objective(vec![(x1, 5), (x2, 5), (x5, 6)]).unwrap();
         let prob = b.build().unwrap();
 
-        let records = vec![
+        let fold = record::Record::RowFolded {
+            row: record::RowRef::Original(r0),
+        };
+        let mut records = vec![
             record::Record::CoefficientTightened {
                 row: r0,
                 column: x1,
                 coeff: 13,
             },
+            fold.clone(),
             record::Record::SlackFolded {
                 column: x5,
                 row: r0,
@@ -657,7 +690,19 @@ mod tests {
         ];
         let mut clk = test_clock();
         let rep = super::verify_replay(&prob, &records, None, &mut clk).unwrap();
-        assert_eq!(rep.records_checked, 2);
+        assert_eq!(rep.records_checked, 3);
+
+        // The fold is part of the log: replay does not guess it, nor accept it twice.
+        records.insert(1, fold);
+        assert_eq!(
+            super::verify_replay(&prob, &records, None, &mut clk),
+            Err(super::ReplayError::InvalidRecord { index: 2 })
+        );
+        records.drain(1..3);
+        assert_eq!(
+            super::verify_replay(&prob, &records, None, &mut clk),
+            Err(super::ReplayError::InvalidRecord { index: 1 })
+        );
     }
 
     #[test]
@@ -1654,9 +1699,15 @@ mod tests {
             ws_clq.log.records
         );
         let mut rclk_clq = test_clock();
-        let rep_clq = super::verify_replay(&prob_clq, &ws_clq.log.records, None, &mut rclk_clq)
+        assert!(
+            super::verify_replay(&prob_clq, &ws_clq.log.records, None, &mut rclk_clq).is_err(),
+            "cliques justify a coefficient only inside a logged pass"
+        );
+        let mut recs_clq = vec![record::Record::CliquePassStarted];
+        recs_clq.append(&mut ws_clq.log.records);
+        let rep_clq = super::verify_replay(&prob_clq, &recs_clq, None, &mut rclk_clq)
             .expect("clique-group tightening must replay");
-        assert_eq!(rep_clq.records_checked, ws_clq.log.records.len());
+        assert_eq!(rep_clq.records_checked, recs_clq.len());
     }
 
     #[test]

@@ -208,7 +208,7 @@ impl Postsolve {
         self.map.is_none()
     }
 
-    /// Returns chronological presolve reduction records.
+    /// Returns chronological presolve reduction records, without bookkeeping.
     #[must_use]
     pub fn records(&self) -> &[record::Record] {
         &self.records

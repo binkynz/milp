@@ -150,12 +150,28 @@ impl TransformLog {
 pub struct ReductionLog {
     /// Chronological reduction log.
     pub records: Vec<record::Record>,
+    /// Number of `records` that are bookkeeping rather than reductions.
+    pub bookkeeping: usize,
     /// Recorded exact contradiction if primal infeasibility occurred.
     pub contradiction: Option<record::Contradiction>,
     /// Accumulated summary counters.
     pub counts: record::Counts,
     /// Probe observations collected during switch/binary probing.
     pub probe_observations: Vec<record::ProbeObservation>,
+}
+
+impl ReductionLog {
+    /// Appends a bookkeeping record, which does not count as a reduction.
+    pub(crate) fn push_bookkeeping(&mut self, rec: record::Record) {
+        debug_assert!(rec.is_bookkeeping(), "{rec:?} is a reduction");
+        self.records.push(rec);
+        self.bookkeeping = self.bookkeeping.saturating_add(1);
+    }
+
+    /// Number of logged reductions, excluding bookkeeping.
+    pub(crate) fn reductions(&self) -> usize {
+        self.records.len().saturating_sub(self.bookkeeping)
+    }
 }
 
 /// Dirty row/column work queues and binary-structure invalidation flag.
@@ -285,6 +301,52 @@ impl super::Working {
             .and_then(|i_idx| self.form.indicators.get(i_idx))
             .and_then(|ind| ind.orig_id)
             .map(record::RowRef::Original)
+    }
+
+    /// Logs the division of row `r_idx` by `gcd`.
+    pub(crate) fn log_row_scaled(&mut self, r_idx: usize, gcd: u64) {
+        self.log_row_step(
+            r_idx,
+            |row| record::Record::RowScaled { row, gcd },
+            record::SyntheticRowChange::Scaled { gcd },
+        );
+    }
+
+    /// Logs the new coefficient `coeff` of column `slot` in row `r_idx`.
+    pub(crate) fn log_coefficient_tightened(&mut self, r_idx: usize, slot: u32, coeff: i64) {
+        let column = problem::column::Id::new(slot);
+        self.log_row_step(
+            r_idx,
+            |row| record::Record::CoefficientTightened { row, column, coeff },
+            record::SyntheticRowChange::CoefficientTightened { column, coeff },
+        );
+    }
+
+    /// Logs the removal of row `r_idx`.
+    pub(crate) fn log_row_removed(&mut self, r_idx: usize) {
+        self.log_row_step(
+            r_idx,
+            |row| record::Record::RowRemoved { row },
+            record::SyntheticRowChange::Removed,
+        );
+    }
+
+    /// Logs a step on row `r_idx`, except on indicator shadow rows, which no record names.
+    fn log_row_step(
+        &mut self,
+        r_idx: usize,
+        original: impl FnOnce(problem::constraint::Id) -> record::Record,
+        change: record::SyntheticRowChange,
+    ) {
+        if let Some(row) = self.form.rows.get(r_idx).and_then(|row| row.orig_id) {
+            self.log.records.push(original(row));
+        } else if let Some(&synthetic_row) = self.form.row_to_synthetic.get(&r_idx) {
+            self.log
+                .push_bookkeeping(record::Record::SyntheticRowChanged {
+                    synthetic_row,
+                    change,
+                });
+        }
     }
 }
 

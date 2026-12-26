@@ -463,7 +463,6 @@ pub(super) fn tighten_indicator_big_m(
                 continue;
             };
             let mut new_terms = row_ref.terms.clone();
-            let orig_id = row_ref.orig_id;
             if let Ok(pos) = new_terms.binary_search_by_key(&ind.literal, |&(s, _)| s)
                 && let Some(entry) = new_terms.get_mut(pos)
             {
@@ -477,13 +476,7 @@ pub(super) fn tighten_indicator_big_m(
             }
             ws.replace_row_terms(r_idx, new_terms);
             ws.log.counts.coeffs_tightened = ws.log.counts.coeffs_tightened.saturating_add(1);
-            if let Some(id) = orig_id {
-                ws.log.records.push(record::Record::CoefficientTightened {
-                    row: id,
-                    column: problem::column::Id::new(ind.literal),
-                    coeff: next_c64,
-                });
-            }
+            ws.log_coefficient_tightened(r_idx, ind.literal, next_c64);
             progress = true;
         }
     }

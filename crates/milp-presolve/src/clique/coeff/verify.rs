@@ -1,4 +1,4 @@
-//! Verification and redundant-side dropping using clique-partitioned row activity spans.
+//! Verification of coefficient tightening using clique-partitioned row activity spans.
 
 use milp_core::clock;
 
@@ -76,13 +76,14 @@ pub(super) fn compute_clique_row_span(
     Some((clique_least, open_least, clique_most, open_most))
 }
 
-/// Verifies whether clique-partitioned slack extracted from `ws` justifies tightening
-/// `col_slot` on open linear `row` to `new_coeff`.
+/// Verifies whether the slack `row` keeps under `cliques` justifies tightening `col_slot` to
+/// `new_coeff`.
 pub(super) fn verify_row_coeff_tighten_with_cliques(
     ws: &working::Working,
     row: &working::WorkingRow,
     col_slot: u32,
     new_coeff: i64,
+    cliques: &super::IndexedCliques,
     clock: &mut clock::DetClock,
 ) -> bool {
     if !row.live
@@ -124,21 +125,12 @@ pub(super) fn verify_row_coeff_tighten_with_cliques(
         return false;
     }
 
-    let extracted = super::super::extract_dedup_cliques(ws, false, None, clock);
-    if extracted.cliques.records().is_empty() {
-        return false;
-    }
-    let Some((col_cliques, tighten::ColumnIndexCoverage::Indexed)) =
-        tighten::index_clique_columns(ws.cols.boxes.len(), &extracted.cliques, None, clock)
-    else {
-        return false;
-    };
     let Some(groups) = super::assign_row_clique_groups(
         ws,
         row.orig_id,
         &row.terms,
-        &col_cliques,
-        &extracted.cliques,
+        &cliques.columns,
+        &cliques.table,
         None,
         clock,
     ) else {
@@ -189,109 +181,4 @@ pub(super) fn verify_row_coeff_tighten_with_cliques(
         old_a,
     )
     .is_some_and(|step| step.new_coeff == new_coeff)
-}
-
-/// Drops one side of a two-sided open linear row if proven redundant by either its
-/// box span or clique-backed activity bounds (preserving backing-row guards).
-pub(super) fn drop_redundant_row_side(
-    ws: &mut working::Working,
-    r_idx: usize,
-    clock: &mut clock::DetClock,
-) -> bool {
-    let Some(row_ref) = ws.form.rows.get(r_idx) else {
-        return false;
-    };
-    if !row_ref.live
-        || !matches!(row_ref.guard, working::Guard::Open)
-        || row_ref.shadow_of_indicator.is_some()
-        || row_ref.lower.is_none()
-        || row_ref.upper.is_none()
-    {
-        return false;
-    }
-    let (Some(lo), Some(hi)) = (row_ref.lower, row_ref.upper) else {
-        return false;
-    };
-    let row_orig_id = row_ref.orig_id;
-    let terms_len = row_ref.terms.len();
-    if let Some(span) = math::Span::over(&row_ref.terms, &ws.cols.boxes, &ws.cols.opens) {
-        let upper_red = span.open_most == 0 && span.most <= hi;
-        let lower_red = span.open_least == 0 && span.least >= lo;
-        if upper_red != lower_red
-            && let Some(r_mut) = ws.form.rows.get_mut(r_idx)
-        {
-            if upper_red {
-                r_mut.upper = None;
-            } else {
-                r_mut.lower = None;
-            }
-            ws.mark_row_dirty(r_idx);
-            return true;
-        }
-    }
-    if row_orig_id.is_none() || terms_len < 2 || ws.cliques.backing_rows.contains(&r_idx) {
-        return false;
-    }
-    let extracted = super::super::extract_dedup_cliques(ws, false, None, clock);
-    if extracted.cliques.records().is_empty() {
-        return false;
-    }
-    let Some((col_cliques, tighten::ColumnIndexCoverage::Indexed)) =
-        tighten::index_clique_columns(ws.cols.boxes.len(), &extracted.cliques, None, clock)
-    else {
-        return false;
-    };
-    let Some(row_terms_ref) = ws.form.rows.get(r_idx).map(|r| &r.terms) else {
-        return false;
-    };
-    let Some(groups) = super::assign_row_clique_groups(
-        ws,
-        row_orig_id,
-        row_terms_ref,
-        &col_cliques,
-        &extracted.cliques,
-        None,
-        clock,
-    ) else {
-        return false;
-    };
-    if groups.is_empty() {
-        return false;
-    }
-    let Some(backing) = tighten::clique_backing_rows(ws, &extracted.cliques, &groups, row_orig_id)
-    else {
-        return false;
-    };
-    let mut term_group: Vec<Option<usize>> = vec![None; row_terms_ref.len()];
-    for (g_idx, grp) in groups.iter().enumerate() {
-        for &(t_idx, _, _, _) in &grp.terms {
-            if let Some(slot) = term_group.get_mut(t_idx) {
-                *slot = Some(g_idx);
-            }
-        }
-    }
-    let Some((clique_least, open_least, clique_most, open_most)) =
-        compute_clique_row_span(ws, row_terms_ref, &term_group, &groups)
-    else {
-        return false;
-    };
-    let upper_red = open_most == 0 && clique_most <= hi;
-    let lower_red = open_least == 0 && clique_least >= lo;
-    if upper_red == lower_red {
-        return false;
-    }
-    if let Some(r_mut) = ws.form.rows.get_mut(r_idx)
-        && r_mut.live
-    {
-        if upper_red {
-            r_mut.upper = None;
-        } else {
-            r_mut.lower = None;
-        }
-        ws.mark_row_dirty(r_idx);
-        ws.cliques.weakened_rows.insert(r_idx);
-        ws.cliques.backing_rows.extend(backing);
-        return true;
-    }
-    false
 }

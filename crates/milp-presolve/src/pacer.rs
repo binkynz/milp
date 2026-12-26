@@ -91,7 +91,7 @@ impl RoundSnapshot {
         Self {
             live_nnz: ws.total_live_nnz(),
             live_cols: ws.col_count_live(),
-            records: ws.log.records.len(),
+            records: ws.log.reductions(),
             bounds_tightened: ws.log.counts.bounds_tightened,
             coeffs_tightened: ws.log.counts.coeffs_tightened,
             indicators_reduced: ws.log.counts.special.indicators_reduced,

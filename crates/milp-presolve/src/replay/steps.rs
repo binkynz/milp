@@ -3,7 +3,7 @@
 use milp_core::{clock, domain, problem};
 
 use super as replay;
-use super::super::{clean, record, working};
+use super::super::{clean, clique, record, working};
 
 pub(super) fn parse_admitted_column_slot(
     ws: &working::Working,
@@ -86,6 +86,7 @@ pub(super) fn replay_coefficient_tightened_step(
     row: problem::constraint::Id,
     column: problem::column::Id,
     coeff: i64,
+    cliques: Option<&clique::coeff::IndexedCliques>,
     idx: usize,
     clock: &mut clock::DetClock,
 ) -> Result<(), replay::ReplayError> {
@@ -98,7 +99,7 @@ pub(super) fn replay_coefficient_tightened_step(
         .get(row.slot())
         .and_then(|o| o.as_ref())
     {
-        if !replay::ops::replay_coefficient_tightened(ws, r_idx, col_slot, coeff, clock) {
+        if !replay::ops::replay_coefficient_tightened(ws, r_idx, col_slot, coeff, cliques, clock) {
             return Err(replay::ReplayError::InvalidRecord { index: idx });
         }
     } else if let Some(i_idx) = ws
@@ -114,6 +115,53 @@ pub(super) fn replay_coefficient_tightened_step(
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     }
     Ok(())
+}
+
+pub(super) fn replay_synthetic_row_changed_step(
+    ws: &mut working::Working,
+    synthetic_row: u32,
+    change: record::SyntheticRowChange,
+    cliques: Option<&clique::coeff::IndexedCliques>,
+    idx: usize,
+    clock: &mut clock::DetClock,
+) -> Result<(), replay::ReplayError> {
+    let invalid = replay::ReplayError::InvalidRecord { index: idx };
+    let Some(r_idx) = resolve_row_ref(ws, record::RowRef::Synthetic(synthetic_row)) else {
+        return Err(invalid);
+    };
+    let applied = match change {
+        record::SyntheticRowChange::Scaled { gcd } => {
+            return replay::ops::coeff::replay_linear_row_scaled(ws, r_idx, gcd, idx);
+        }
+        record::SyntheticRowChange::CoefficientTightened { column, coeff } => {
+            u32::try_from(column.slot()).is_ok_and(|slot| {
+                replay::ops::replay_coefficient_tightened(ws, r_idx, slot, coeff, cliques, clock)
+            })
+        }
+        record::SyntheticRowChange::Removed => ws.retire_row(r_idx),
+    };
+    if applied { Ok(()) } else { Err(invalid) }
+}
+
+/// Folds `row`, which must still hold a fixed column.
+pub(super) fn replay_row_folded_step(
+    ws: &mut working::Working,
+    row: record::RowRef,
+    idx: usize,
+) -> Result<(), replay::ReplayError> {
+    let invalid = replay::ReplayError::InvalidRecord { index: idx };
+    let Some(r_idx) = resolve_row_ref(ws, row) else {
+        return Err(invalid);
+    };
+    let has_fixed = ws.form.rows.get(r_idx).is_some_and(|r| {
+        r.terms
+            .iter()
+            .any(|&(slot, coeff)| coeff != 0 && ws.fixed_value(slot).is_some())
+    });
+    match ws.fold_linear_row_in_place(r_idx) {
+        Some(working::BoundUpdate::Updated) if has_fixed => Ok(()),
+        _ => Err(invalid),
+    }
 }
 
 pub(super) fn replay_synthetic_substituted_step(

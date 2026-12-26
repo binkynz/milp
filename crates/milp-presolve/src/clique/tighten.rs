@@ -2,7 +2,7 @@
 
 mod group;
 
-use milp_core::{clock, problem, space, util};
+use milp_core::{clock, domain, problem, space, util};
 use milp_model::kernel;
 
 use super::coeff;
@@ -41,18 +41,57 @@ pub(super) struct TermCoeffStep {
     pub(super) col_lower: i64,
 }
 
-/// Working rows backing every clique in `groups`, or `None` when a clique has no supporting
-/// row, is supported by `own` itself, or comes from a row that is dead or clique-weakened.
-pub(super) fn clique_backing_rows(
-    ws: &working::Working,
-    cliques: &kernel::structure::CliqueTable,
+/// Evidence that `groups` bound a row: each clique with its supporting row, or `None` when one has
+/// no support.
+fn clique_supports(
     groups: &[CliqueRowGroup],
-    own: Option<problem::constraint::Id>,
-) -> Option<Vec<usize>> {
-    let mut out = Vec::with_capacity(groups.len());
-    clique_backing_rows_into(ws, cliques, groups, own, &mut out).then_some(out)
+    cliques: &kernel::structure::CliqueTable,
+) -> Option<Vec<record::CliqueSupport>> {
+    groups
+        .iter()
+        .map(|g| {
+            Some(record::CliqueSupport {
+                row: cliques.records().get(g.c_idx)?.support?,
+                members: g
+                    .terms
+                    .iter()
+                    .map(|&(_, slot, polarity, _)| kernel::structure::BinaryLiteral {
+                        column: problem::column::Id::new(slot),
+                        polarity,
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
+/// Drops `side` of row `r_idx` and logs it with the cliques of `groups` that make it redundant.
+fn drop_side_logged(
+    ws: &mut working::Working,
+    r_idx: usize,
+    side: domain::Side,
+    groups: &[CliqueRowGroup],
+    cliques: &kernel::structure::CliqueTable,
+) -> bool {
+    let (Some(row), Some(supports)) = (
+        ws.form.rows.get(r_idx).and_then(|r| r.orig_id),
+        clique_supports(groups, cliques),
+    ) else {
+        return false;
+    };
+    if !ws.drop_row_side(r_idx, side) {
+        return false;
+    }
+    ws.log.push_bookkeeping(record::Record::RowSideDropped {
+        row,
+        side,
+        cliques: supports,
+    });
+    true
+}
+
+/// Collects into `out` the working rows backing every clique in `groups`; `false` when a clique has
+/// no supporting row, is supported by `own` itself, or comes from a dead or clique-weakened row.
 fn clique_backing_rows_into(
     ws: &working::Working,
     cliques: &kernel::structure::CliqueTable,
@@ -215,26 +254,13 @@ pub(super) fn tighten_with_cliques(
             let lower_redundant = row_lower.is_none_or(|lo| open_least == 0 && clique_least >= lo);
             let weakened = if upper_redundant && lower_redundant {
                 ws.retire_row_logged(r_idx)
-            } else if upper_redundant && row_upper.is_some() {
-                if ws.form.rows.get(r_idx).is_some_and(|r| r.live)
-                    && let Some(sides) = ws.form.row_sides_mut(r_idx)
-                {
-                    *sides.upper = None;
-                    ws.mark_row_dirty(r_idx);
-                    true
-                } else {
-                    false
-                }
-            } else if lower_redundant
-                && row_lower.is_some()
-                && ws.form.rows.get(r_idx).is_some_and(|r| r.live)
-                && let Some(sides) = ws.form.row_sides_mut(r_idx)
-            {
-                *sides.lower = None;
-                ws.mark_row_dirty(r_idx);
-                true
             } else {
-                false
+                let side = if upper_redundant && row_upper.is_some() {
+                    Some(domain::Side::Upper)
+                } else {
+                    (lower_redundant && row_lower.is_some()).then_some(domain::Side::Lower)
+                };
+                side.is_some_and(|side| drop_side_logged(ws, r_idx, side, &groups_buf, cliques))
             };
             if weakened {
                 ws.cliques.weakened_rows.insert(r_idx);

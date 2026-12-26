@@ -216,20 +216,34 @@ impl working::Working {
         self.set_row_live(r_idx, false)
     }
 
-    /// Retires linear row `r_idx`, increments `rows_removed`, and emits `RowRemoved` if original.
+    /// Retires linear row `r_idx`, increments `rows_removed`, and logs the removal.
     pub(crate) fn retire_row_logged(&mut self, r_idx: usize) -> bool {
-        let orig_id = self.form.rows.get(r_idx).and_then(|row| row.orig_id);
         if self.retire_row(r_idx) {
             self.log.counts.rows_removed = self.log.counts.rows_removed.saturating_add(1);
-            if let Some(id) = orig_id {
-                self.log
-                    .records
-                    .push(record::Record::RowRemoved { row: id });
-            }
+            self.log_row_removed(r_idx);
             true
         } else {
             false
         }
+    }
+
+    /// Clears `side` of live row `r_idx`; `false` when the row is dead or has no such side.
+    pub(crate) fn drop_row_side(&mut self, r_idx: usize, side: domain::Side) -> bool {
+        if !self.form.rows.get(r_idx).is_some_and(|row| row.live) {
+            return false;
+        }
+        let Some(sides) = self.form.row_sides_mut(r_idx) else {
+            return false;
+        };
+        let bound = match side {
+            domain::Side::Lower => sides.lower,
+            domain::Side::Upper => sides.upper,
+        };
+        if bound.take().is_none() {
+            return false;
+        }
+        self.mark_row_dirty(r_idx);
+        true
     }
 
     /// Revives linear row `r_idx`, restores `live_nnz`, and re-links any live shadow indicator.
@@ -587,15 +601,29 @@ impl working::Working {
 
     /// Rebuilds dirty incidence clean terms `(slot, coeff)` dropping zeros & duplicates.
     pub fn fold_linear_row_in_place(&mut self, r_idx: usize) -> Option<working::BoundUpdate> {
-        self.fold_fixed_row_terms_where(r_idx, |_| true)
+        self.fold_row(r_idx).map(|(update, _)| update)
     }
 
-    /// Folds only the fixed columns of live row `r_idx` whose slot satisfies `selected`.
-    pub(crate) fn fold_fixed_row_terms_where(
-        &mut self,
-        r_idx: usize,
-        selected: impl Fn(u32) -> bool,
-    ) -> Option<working::BoundUpdate> {
+    /// Folds live row `r_idx` and logs `RowFolded` when a fixed column left it, so that replay
+    /// sees the same terms and sides at every later record.
+    pub(crate) fn fold_linear_row_logged(&mut self, r_idx: usize) -> Option<working::BoundUpdate> {
+        let (update, folded_fixed) = self.fold_row(r_idx)?;
+        let shadow = self
+            .form
+            .rows
+            .get(r_idx)
+            .is_some_and(|row| row.shadow_of_indicator.is_some());
+        if folded_fixed
+            && !shadow
+            && let Some(row) = self.row_ref(r_idx)
+        {
+            self.log.push_bookkeeping(record::Record::RowFolded { row });
+        }
+        Some(update)
+    }
+
+    /// Folds live row `r_idx`; the flag tells whether a fixed column left it.
+    fn fold_row(&mut self, r_idx: usize) -> Option<(working::BoundUpdate, bool)> {
         let row = self.form.rows.get(r_idx)?;
         if !row.live {
             return None;
@@ -603,23 +631,25 @@ impl working::Working {
         let mut fixed_sum = 0_i128;
         let mut kept = Vec::with_capacity(row.terms.len());
         let mut changed = false;
+        let mut folded_fixed = false;
 
         for &(slot, coeff) in &row.terms {
             if coeff == 0 {
                 changed = true;
                 continue;
             }
-            if let Some(val) = self.fixed_value(slot).filter(|_| selected(slot)) {
+            if let Some(val) = self.fixed_value(slot) {
                 fixed_sum =
                     fixed_sum.checked_add(i128::from(coeff).checked_mul(i128::from(val))?)?;
                 changed = true;
+                folded_fixed = true;
             } else {
                 kept.push((slot, coeff));
             }
         }
 
         if !changed {
-            return Some(working::BoundUpdate::Unchanged);
+            return Some((working::BoundUpdate::Unchanged, false));
         }
         let row = self.form.rows.get_mut(r_idx)?;
         let next_lo = match row.lower {
@@ -656,7 +686,7 @@ impl working::Working {
                 .saturating_add(new_len);
         }
 
-        Some(working::BoundUpdate::Updated)
+        Some((working::BoundUpdate::Updated, folded_fixed))
     }
 }
 

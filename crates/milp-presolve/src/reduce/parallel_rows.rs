@@ -1,6 +1,6 @@
 //! Parallel row normalization, side interval merging, and replay support.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use milp_core::{clock, problem, util};
 use milp_exact::integer;
@@ -258,53 +258,6 @@ pub(crate) fn replay_merge_parallel_rows(
         (scaled_lo, scaled_hi),
         working::RecordLog::Suppress,
     )
-}
-
-/// Folds the fixed terms that keep two rows from being parallel, leaving shared proportional
-/// terms in place even when they are fixed.
-///
-/// Presolve folds fixed columns without logging it, so a merge may predate later fixings that
-/// replay already sees. Folding every fixed column would go past the merged state: it can empty
-/// both rows, or drop a term that a later substitution record still refers to.
-pub(crate) fn fold_terms_blocking_merge(
-    ws: &mut working::Working,
-    keeper_idx: usize,
-    other_idx: usize,
-) {
-    let (Some(k_row), Some(o_row)) = (ws.form.rows.get(keeper_idx), ws.form.rows.get(other_idx))
-    else {
-        return;
-    };
-    let other_coeffs: BTreeMap<u32, i64> = o_row.terms.iter().copied().collect();
-    let mut by_ratio: BTreeMap<(i128, i128), BTreeSet<u32>> = BTreeMap::new();
-    let mut free_ratio = None;
-    for &(slot, a) in &k_row.terms {
-        let Some(&b) = other_coeffs.get(&slot) else {
-            continue;
-        };
-        let g = i128::from(integer::gcd_u64(a.unsigned_abs(), b.unsigned_abs()));
-        if a == 0 || b == 0 || g == 0 {
-            continue;
-        }
-        let g = if b < 0 { -g } else { g };
-        let ratio = (i128::from(a) / g, i128::from(b) / g);
-        if ws.fixed_value(slot).is_none() {
-            free_ratio = Some(ratio);
-        }
-        by_ratio.entry(ratio).or_default().insert(slot);
-    }
-    // A free shared column forces the ratio; otherwise keep the widest proportional support.
-    let kept = match free_ratio {
-        Some(ratio) => by_ratio.remove(&ratio),
-        None => by_ratio.into_values().rev().max_by_key(BTreeSet::len),
-    };
-    let Some(kept) = kept else {
-        return;
-    };
-    for r_idx in [keeper_idx, other_idx] {
-        // An unrepresentable fold leaves the row unchanged, and the merge is then rejected.
-        let _ = ws.fold_fixed_row_terms_where(r_idx, |slot| !kept.contains(&slot));
-    }
 }
 
 fn normalized_row_signature(

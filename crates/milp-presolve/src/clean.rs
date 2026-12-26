@@ -99,7 +99,7 @@ fn process_dirty_rows(
         }
         clock.record_scan(row_ref.terms.len().max(1));
 
-        match ws.fold_linear_row_in_place(r_idx) {
+        match ws.fold_linear_row_logged(r_idx) {
             Some(working::BoundUpdate::Updated) => progress = true,
             Some(working::BoundUpdate::Infeasible) => {
                 return Err(trivial::contradiction_for_row(ws, r_idx, 0, 0));
@@ -114,7 +114,6 @@ fn process_dirty_rows(
         if !row_ref.live {
             continue;
         }
-        let orig_id = row_ref.orig_id;
         let is_open_guard = row_ref.guard == working::Guard::Open;
 
         if row_ref.terms.is_empty() {
@@ -178,11 +177,7 @@ fn process_dirty_rows(
                     r.upper = upper;
                 }
                 ws.replace_row_terms(r_idx, terms);
-                if let Some(id) = orig_id {
-                    ws.log
-                        .records
-                        .push(record::Record::RowScaled { row: id, gcd });
-                }
+                ws.log_row_scaled(r_idx, gcd);
                 progress = true;
             }
             math::ScaleResult::Unchanged | math::ScaleResult::Invalid => {}

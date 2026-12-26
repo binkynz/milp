@@ -9,58 +9,27 @@ use super::super::{
     clean, clique, component, cover, disjunctive, indicator, math, record, reduce, trivial, working,
 };
 
-/// Replayed state before the first record of the clique passes ending the log.
+/// Replayed state in which the last clique pass started.
 pub(super) struct CliquePassStart {
     state: working::Working,
-    logged: usize,
 }
 
 impl CliquePassStart {
-    /// Captures `ws`, which the clique passes then changed through `logged` records.
-    pub(super) fn capture(ws: &working::Working, logged: usize) -> Self {
+    pub(super) fn capture(ws: &working::Working) -> Self {
         Self {
             state: probes::clone_working(ws),
-            logged,
         }
     }
 
-    /// Confirms `c` by rerunning the clique passes from the captured state.
-    pub(super) fn confirm(&self, c: &record::Contradiction, clock: &mut clock::DetClock) -> bool {
-        let max_runs = self.logged.saturating_add(1);
-        probes::confirm_from_clique_pass_start(&self.state, c, max_runs, clock)
+    /// Confirms `c` by rerunning that pass, or by closing its implications over the final `ws`.
+    pub(super) fn confirm(
+        &self,
+        ws: &working::Working,
+        c: &record::Contradiction,
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        probes::confirm_from_clique_pass_start(&self.state, ws, c, clock)
     }
-}
-
-/// Index of the first record logged by the clique passes that end `records`, if any.
-///
-/// Rows retired by subsumption are skipped: they contribute no clique of their own.
-pub(super) fn trailing_clique_pass_start(records: &[record::Record]) -> Option<usize> {
-    let tail = records
-        .iter()
-        .rev()
-        .take_while(|rec| {
-            matches!(
-                rec,
-                record::Record::RowRemoved { .. }
-                    | record::Record::BinaryEquivalent { .. }
-                    | record::Record::CoefficientTightened { .. }
-                    | record::Record::ColumnFixed {
-                        fixing: record::Fixing::Implication,
-                        ..
-                    }
-                    | record::Record::BoundTightened {
-                        fixing: record::Fixing::Implication,
-                        ..
-                    }
-            )
-        })
-        .count();
-    let start = records.len().checked_sub(tail)?;
-    let skipped = records
-        .get(start..)?
-        .iter()
-        .position(|rec| !matches!(rec, record::Record::RowRemoved { .. }))?;
-    start.checked_add(skipped)
 }
 
 pub(super) fn confirm_contradiction(
@@ -84,12 +53,7 @@ fn column_touches_constraint(
     col_slot: usize,
 ) -> bool {
     if let Some(Some(r_idx)) = ws.form.orig_row_map.get(constraint.slot()).copied()
-        && let Some(rw) = ws.form.rows.get(r_idx)
-        && rw.live
-        && rw
-            .terms
-            .iter()
-            .any(|&(s, c)| s as usize == col_slot && c != 0)
+        && row_holds_column(ws, r_idx, col_slot)
     {
         return true;
     }
@@ -108,6 +72,16 @@ fn column_touches_constraint(
         card.live
             && card.orig_id == Some(constraint)
             && card.columns.iter().any(|&s| s as usize == col_slot)
+    })
+}
+
+fn row_holds_column(ws: &working::Working, r_idx: usize, col_idx: usize) -> bool {
+    ws.form.rows.get(r_idx).is_some_and(|rw| {
+        rw.live
+            && rw
+                .terms
+                .iter()
+                .any(|&(s, c)| s as usize == col_idx && c != 0)
     })
 }
 
@@ -209,6 +183,21 @@ fn confirm_contradiction_inner(
                 && col_touches_witness
                 && let Some(Some(r_idx)) = ws.form.orig_row_map.get(w_id.slot()).copied()
                 && single_row_contradicts_column(ws, r_idx, idx)
+            {
+                return true;
+            }
+            // A conflict on a synthesized or shadow row has no original constraint to name.
+            if row.is_none()
+                && ws.inc.row_inc.get(idx).is_some_and(|inc| {
+                    inc.iter().any(|&r_idx| {
+                        ws.form
+                            .rows
+                            .get(r_idx)
+                            .is_some_and(|rw| rw.orig_id.is_none())
+                            && row_holds_column(ws, r_idx, idx)
+                            && single_row_contradicts_column(ws, r_idx, idx)
+                    })
+                })
             {
                 return true;
             }
@@ -338,7 +327,9 @@ fn confirm_contradiction_inner(
             false
         }
         record::Contradiction::Row { row, .. } => {
-            if probes::row_directly_infeasible(ws, *row) {
+            if probes::row_directly_infeasible(ws, *row)
+                || probes::settled_indicator_infeasible(ws, *row)
+            {
                 return true;
             }
             let matches_row = |deduced: &record::Contradiction| matches!(deduced, record::Contradiction::Row { row: d_row, .. } if d_row == row);
@@ -392,13 +383,16 @@ fn confirm_contradiction_inner(
                     }
                 }
             }
-            {
+            // The block solver names the first row of a block without a point. A block it solved
+            // before retired its rows unlogged; here those rows stay live with no free column.
+            let free_only = probes::without_settled_constraints(ws, &target_only);
+            for blocks in [&target_only, &free_only] {
                 let mut snap = probes::clone_working(ws);
                 if matches!(
                     trivial::solve_trivial_components(
                         &mut snap,
                         orig_problem,
-                        &target_only,
+                        blocks,
                         space::Acceptance::Every,
                         None,
                         clock,
@@ -493,6 +487,11 @@ fn confirm_contradiction_inner(
             confirm_probe_both_infeasible(ws, *column, clock)
         }
         record::Contradiction::DisjunctiveCover { row, budget_k, .. } => {
+            // Fixings logged while the group was probed can leave no switch that moves `row`; then
+            // the row fails on its own.
+            if probes::row_directly_infeasible(ws, record::RowRef::Original(*row)) {
+                return true;
+            }
             let empty_imp = kernel::structure::ImplicationTable::new();
             if cover::refute::verify_disjunctive_cover(ws, &empty_imp, *row, *budget_k, clock) {
                 return true;
@@ -561,27 +560,38 @@ fn branch_refuted(
     }
 }
 
+/// Whether `implications` and propagation from `ws` refute both values of binary `column`.
+fn both_branches_refuted(
+    ws: &working::Working,
+    implications: &kernel::structure::ImplicationTable,
+    column: problem::column::Id,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let Some(col_slot) = binary_slot(ws, column) else {
+        return false;
+    };
+    let mut engine = disjunctive::SparseBranchEngine::new(ws, clock);
+    branch_refuted(ws, &mut engine, implications, col_slot, 0, clock)
+        && branch_refuted(ws, &mut engine, implications, col_slot, 1, clock)
+}
+
+/// Slot of `column` when it is an integer column within `[0, 1]`.
+fn binary_slot(ws: &working::Working, column: problem::column::Id) -> Option<u32> {
+    let slot = u32::try_from(column.slot()).ok()?;
+    let integer =
+        ws.cols.kinds.get(column.slot()).copied() == Some(problem::column::Integrality::Integer);
+    let binary = ws.is_binary(slot) || ws.fixed_value(slot).is_some_and(|v| v == 0 || v == 1);
+    (integer && binary).then_some(slot)
+}
+
 fn confirm_probe_both_infeasible(
     ws: &working::Working,
     column: problem::column::Id,
     clock: &mut clock::DetClock,
 ) -> bool {
-    let Ok(col_slot) = u32::try_from(column.slot()) else {
-        return false;
-    };
-    let col_idx = col_slot as usize;
-    let is_binary_or_fixed_bin = matches!(
-        ws.cols.kinds.get(col_idx),
-        Some(problem::column::Integrality::Integer)
-    ) && (ws.is_binary(col_slot)
-        || ws.fixed_value(col_slot).is_some_and(|v| v == 0 || v == 1));
-    if !is_binary_or_fixed_bin {
-        return false;
-    }
     let empty_imp = kernel::structure::ImplicationTable::new();
-    let mut engine = disjunctive::SparseBranchEngine::new(ws, clock);
-    if branch_refuted(ws, &mut engine, &empty_imp, col_slot, 0, clock)
-        && branch_refuted(ws, &mut engine, &empty_imp, col_slot, 1, clock)
+    if (binary_slot(ws, column).is_some() && probes::any_row_infeasible(ws))
+        || both_branches_refuted(ws, &empty_imp, column, clock)
     {
         return true;
     }
@@ -589,13 +599,9 @@ fn confirm_probe_both_infeasible(
         let mut snap = probes::clone_working(ws);
         if let Ok(ca) = clique::run(&mut snap, space::Acceptance::Every, None, clock)
             && (!ca.implications.edges().is_empty() || ca.modified)
+            && both_branches_refuted(&snap, &ca.implications, column, clock)
         {
-            let mut engine2 = disjunctive::SparseBranchEngine::new(&snap, clock);
-            if branch_refuted(&snap, &mut engine2, &ca.implications, col_slot, 0, clock)
-                && branch_refuted(&snap, &mut engine2, &ca.implications, col_slot, 1, clock)
-            {
-                return true;
-            }
+            return true;
         }
     }
     if !probes::has_unfolded_live_row(ws, clock) {
@@ -611,9 +617,7 @@ fn confirm_probe_both_infeasible(
     if ca.implications.edges().is_empty() && !ca.modified {
         return false;
     }
-    let mut engine_f2 = disjunctive::SparseBranchEngine::new(&snap, clock);
-    branch_refuted(&snap, &mut engine_f2, &ca.implications, col_slot, 0, clock)
-        && branch_refuted(&snap, &mut engine_f2, &ca.implications, col_slot, 1, clock)
+    both_branches_refuted(&snap, &ca.implications, column, clock)
 }
 
 pub(super) fn is_same_contradiction_column(

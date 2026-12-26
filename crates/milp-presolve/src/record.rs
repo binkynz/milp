@@ -6,7 +6,7 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use milp_core::{clock, invariant, problem};
+use milp_core::{clock, domain, invariant, problem};
 use milp_model::kernel;
 
 use super::postsolve;
@@ -53,6 +53,26 @@ pub enum RowRef {
     Synthetic(u32),
 }
 
+/// Step applied to a presolve-synthesized row.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SyntheticRowChange {
+    /// Divided by the gcd of its coefficients.
+    Scaled {
+        /// Exact divisor.
+        gcd: u64,
+    },
+    /// Coefficient tightened without losing a point.
+    CoefficientTightened {
+        /// Column of the coefficient.
+        column: problem::column::Id,
+        /// Coefficient after tightening.
+        coeff: i64,
+    },
+    /// Removed as redundant.
+    Removed,
+}
+
 /// Substitution mechanism applied to a presolve-synthesized row.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,6 +88,15 @@ pub enum SyntheticSubstitutionKind {
     SlackFold,
     /// Singleton bound substitution preserving residual row bounds.
     BoundSingleton,
+}
+
+/// Clique of row literals, proved by one other linear row.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CliqueSupport {
+    /// Linear row under which no two `members` hold together.
+    pub row: problem::constraint::Id,
+    /// Literals of the relaxed row that the clique covers.
+    pub members: Vec<kernel::structure::BinaryLiteral>,
 }
 
 /// One elementary exact reduction applied to the working problem.
@@ -227,6 +256,45 @@ pub enum Record {
         /// Retired parallel row.
         absorbed: RowRef,
     },
+    /// Fixed columns folded out of a linear row into its sides.
+    RowFolded {
+        /// Row whose fixed terms were folded.
+        row: RowRef,
+    },
+    /// Presolve-synthesized linear row rewritten or removed; the same step on an original row has
+    /// its own record.
+    SyntheticRowChanged {
+        /// Zero-based index of the synthesized row (`BinaryEquivalent` emission order).
+        synthetic_row: u32,
+        /// What happened to the row.
+        change: SyntheticRowChange,
+    },
+    /// Side of a two-sided row dropped because column domains and `cliques` imply it.
+    RowSideDropped {
+        /// Constraint that lost the side.
+        row: problem::constraint::Id,
+        /// Dropped side.
+        side: domain::Side,
+        /// Disjoint cliques bounding the activity of the row.
+        cliques: Vec<CliqueSupport>,
+    },
+    /// A clique pass started here: later conflicts may rest on the implications of this model.
+    CliquePassStarted,
+}
+
+impl Record {
+    /// Whether this record only keeps replay exact: it removes nothing from the model and
+    /// postsolve ignores it.
+    #[must_use]
+    pub const fn is_bookkeeping(&self) -> bool {
+        matches!(
+            self,
+            Self::RowFolded { .. }
+                | Self::SyntheticRowChanged { .. }
+                | Self::RowSideDropped { .. }
+                | Self::CliquePassStarted
+        )
+    }
 }
 
 /// Exact primal contradiction witness discovered during presolve.

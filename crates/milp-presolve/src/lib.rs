@@ -436,7 +436,7 @@ impl Presolve {
             ));
         }
 
-        if !any_modification && ws.log.records.is_empty() && !ws.xform.has_transforms() {
+        if !any_modification && ws.log.reductions() == 0 && !ws.xform.has_transforms() {
             return unchanged_outcome(problem, ws.log.counts, clock);
         }
 

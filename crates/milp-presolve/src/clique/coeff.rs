@@ -7,7 +7,7 @@ use milp_core::{clock, problem, util};
 use milp_model::kernel;
 
 use super::tighten;
-use crate::{math, record, working};
+use crate::{math, working};
 
 type GroupTermVec = Vec<(usize, u32, kernel::structure::BinaryPolarity, i128)>;
 
@@ -109,7 +109,6 @@ fn tighten_row_coefficients_from_state(
     let terms_len = row_ref.terms.len();
     let mut cur_lo = row_ref.lower;
     let mut cur_hi = row_ref.upper;
-    let orig_id = row_ref.orig_id;
     let term_group = &scratch.term_group;
     let owned_terms = &mut scratch.owned_terms;
     let mut has_owned = false;
@@ -208,13 +207,7 @@ fn tighten_row_coefficients_from_state(
             cur_lo = step.next_lower;
             cur_hi = step.next_upper;
             ws.log.counts.coeffs_tightened = ws.log.counts.coeffs_tightened.saturating_add(1);
-            if let Some(id) = orig_id {
-                ws.log.records.push(record::Record::CoefficientTightened {
-                    row: id,
-                    column: problem::column::Id::new(slot),
-                    coeff: step.new_coeff,
-                });
-            }
+            ws.log_coefficient_tightened(r_idx, slot, step.new_coeff);
             step_applied = true;
 
             if !tighten::update_tightened_clique_state(
@@ -260,16 +253,37 @@ fn tighten_row_coefficients_from_state(
     any_changed
 }
 
-/// Verifies whether clique-partitioned slack extracted from `ws` justifies tightening
-/// `col_slot` on open linear `row` to `new_coeff`.
+/// Cliques of one working state, indexed by column.
+pub(crate) struct IndexedCliques {
+    table: kernel::structure::CliqueTable,
+    columns: tighten::ColumnCliqueIndex,
+}
+
+impl IndexedCliques {
+    /// Extracts the cliques of `ws`; `None` when it has none.
+    pub(crate) fn extract(ws: &working::Working, clock: &mut clock::DetClock) -> Option<Self> {
+        let table = super::extract_dedup_cliques(ws, false, None, clock).cliques;
+        match tighten::index_clique_columns(ws.cols.boxes.len(), &table, None, clock) {
+            Some((columns, tighten::ColumnIndexCoverage::Indexed)) => Some(Self { table, columns }),
+            _ => None,
+        }
+    }
+}
+
+/// Verifies whether the slack `row` keeps under `cliques` justifies tightening `col_slot` to
+/// `new_coeff`.
+///
+/// `cliques` must predate every step of the run on `row`: a tightened row can itself become a
+/// clique that absorbs the one justifying the next step.
 pub(crate) fn verify_row_coeff_tighten_with_cliques(
     ws: &working::Working,
     row: &working::WorkingRow,
     col_slot: u32,
     new_coeff: i64,
+    cliques: &IndexedCliques,
     clock: &mut clock::DetClock,
 ) -> bool {
-    verify::verify_row_coeff_tighten_with_cliques(ws, row, col_slot, new_coeff, clock)
+    verify::verify_row_coeff_tighten_with_cliques(ws, row, col_slot, new_coeff, cliques, clock)
 }
 
 pub(super) fn assign_row_clique_groups(
@@ -319,14 +333,4 @@ pub(super) fn compute_clique_row_span(
     groups: &[tighten::CliqueRowGroup],
 ) -> Option<(i128, usize, i128, usize)> {
     verify::compute_clique_row_span(ws, terms, term_group, groups)
-}
-
-/// Drops one side of a two-sided open linear row if proven redundant by either its
-/// box span or clique-backed activity bounds (preserving backing-row guards).
-pub(crate) fn drop_redundant_row_side(
-    ws: &mut working::Working,
-    r_idx: usize,
-    clock: &mut clock::DetClock,
-) -> bool {
-    verify::drop_redundant_row_side(ws, r_idx, clock)
 }

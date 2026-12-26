@@ -3,6 +3,7 @@
 mod basis_crush;
 mod forward_map;
 mod presolve_lp;
+mod replay_exact;
 mod rule_contracts;
 mod white_box;
 

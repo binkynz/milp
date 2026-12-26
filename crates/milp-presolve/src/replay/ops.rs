@@ -9,6 +9,7 @@ pub(super) mod coeff;
 mod dep;
 pub(super) mod equality;
 pub(super) mod merge;
+pub(super) mod side;
 
 use milp_core::{clock, problem};
 
@@ -20,9 +21,10 @@ pub(super) fn replay_coefficient_tightened(
     r_idx: usize,
     col_slot: u32,
     new_coeff: i64,
+    cliques: Option<&clique::coeff::IndexedCliques>,
     clock: &mut clock::DetClock,
 ) -> bool {
-    coeff::replay_coefficient_tightened(ws, r_idx, col_slot, new_coeff, clock)
+    coeff::replay_coefficient_tightened(ws, r_idx, col_slot, new_coeff, cliques, clock)
 }
 
 pub(super) fn replay_indicator_coefficient_tightened(
@@ -52,17 +54,7 @@ pub(super) fn replay_row_merged_step(
     idx: usize,
     contradiction: Option<&record::Contradiction>,
 ) -> Result<Option<replay::ReplayReport>, replay::ReplayError> {
-    let mut merge_res = reduce::parallel_rows::replay_merge_parallel_rows(ws, k_idx, o_idx);
-    if matches!(merge_res, Ok(false)) {
-        reduce::parallel_rows::fold_terms_blocking_merge(ws, k_idx, o_idx);
-        merge_res = reduce::parallel_rows::replay_merge_parallel_rows(ws, k_idx, o_idx);
-    }
-    if matches!(merge_res, Ok(false)) {
-        let _ = ws.fold_linear_row_in_place(k_idx);
-        let _ = ws.fold_linear_row_in_place(o_idx);
-        merge_res = reduce::parallel_rows::replay_merge_parallel_rows(ws, k_idx, o_idx);
-    }
-    match merge_res {
+    match reduce::parallel_rows::replay_merge_parallel_rows(ws, k_idx, o_idx) {
         Ok(true) => Ok(None),
         Ok(false) => Err(replay::ReplayError::InvalidRecord { index: idx }),
         Err(err_c) => {
@@ -263,51 +255,6 @@ pub(super) fn replay_slack_fold(
     replay_slack_fold_at_row(ws, column, r_idx, clock, idx)
 }
 
-fn drop_blocking_redundant_incident_sides(
-    ws: &mut working::Working,
-    r_idx: usize,
-    col_slot: u32,
-    clock: &mut clock::DetClock,
-) -> bool {
-    let Some(dir) = ws.form.rows.get(r_idx).and_then(|r| {
-        if !is_open_linear_row(r) {
-            return None;
-        }
-        let &(_, a_piv) = r.terms.iter().find(|&&(s, c)| s == col_slot && c != 0)?;
-        let (_, dir) = reduce::subst::fold::fold_direction(a_piv, r.lower, r.upper)?;
-        Some(dir)
-    }) else {
-        return false;
-    };
-    let Some(inc) = ws.inc.row_inc.get(col_slot as usize) else {
-        return false;
-    };
-    let is_blocking_two_sided = |rows: &[working::WorkingRow], idx: usize| {
-        rows.get(idx).is_some_and(|other| {
-            let other_coeff = reduce::row_coeff(&other.terms, col_slot);
-            other_coeff != 0
-                && is_open_linear_row(other)
-                && other.lower.is_some()
-                && other.upper.is_some()
-                && reduce::subst::fold::row_blocks_fold(other, other_coeff, dir)
-        })
-    };
-    let candidates: Vec<usize> = inc
-        .iter()
-        .copied()
-        .filter(|&other_idx| other_idx != r_idx && is_blocking_two_sided(&ws.form.rows, other_idx))
-        .collect();
-    let mut dropped = false;
-    for other_idx in candidates {
-        if is_blocking_two_sided(&ws.form.rows, other_idx)
-            && clique::coeff::drop_redundant_row_side(ws, other_idx, clock)
-        {
-            dropped = true;
-        }
-    }
-    dropped
-}
-
 pub(super) fn replay_slack_fold_at_row(
     ws: &mut working::Working,
     column: problem::column::Id,
@@ -327,16 +274,7 @@ pub(super) fn replay_slack_fold_at_row(
     {
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     }
-    if try_apply_slack_fold(ws, r_idx, col_slot, clock)
-        || (matches!(
-            ws.fold_linear_row_in_place(r_idx),
-            Some(working::BoundUpdate::Updated)
-        ) && try_apply_slack_fold(ws, r_idx, col_slot, clock))
-        || (clique::coeff::drop_redundant_row_side(ws, r_idx, clock)
-            && try_apply_slack_fold(ws, r_idx, col_slot, clock))
-        || (drop_blocking_redundant_incident_sides(ws, r_idx, col_slot, clock)
-            && try_apply_slack_fold(ws, r_idx, col_slot, clock))
-    {
+    if try_apply_slack_fold(ws, r_idx, col_slot, clock) {
         return Ok(());
     }
     Err(replay::ReplayError::InvalidRecord { index: idx })
@@ -429,36 +367,6 @@ pub(super) fn replay_bound_substituted_at_row(
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     }
     if try_apply_bound_substituted(ws, r_idx, col_slot, clock) {
-        return Ok(());
-    }
-    if ws.fixed_value(col_slot).is_some()
-        && let Some(inc) = ws.inc.row_inc.get(col_slot as usize)
-    {
-        let others: Vec<usize> = inc
-            .iter()
-            .copied()
-            .filter(|&other_idx| {
-                other_idx != r_idx && ws.form.rows.get(other_idx).is_some_and(is_open_linear_row)
-            })
-            .collect();
-        let mut folded_other = false;
-        for other_idx in others {
-            if matches!(
-                ws.fold_linear_row_in_place(other_idx),
-                Some(working::BoundUpdate::Updated)
-            ) {
-                folded_other = true;
-            }
-        }
-        if folded_other && try_apply_bound_substituted(ws, r_idx, col_slot, clock) {
-            return Ok(());
-        }
-    }
-    if matches!(
-        ws.fold_linear_row_in_place(r_idx),
-        Some(working::BoundUpdate::Updated)
-    ) && try_apply_bound_substituted(ws, r_idx, col_slot, clock)
-    {
         return Ok(());
     }
     Err(replay::ReplayError::InvalidRecord { index: idx })
@@ -843,6 +751,7 @@ mod tests {
                 r0.slot(),
                 0,
                 0,
+                None,
                 &mut clk
             ));
             assert!(!super::coeff::replay_coefficient_tightened(
@@ -850,6 +759,7 @@ mod tests {
                 r0.slot(),
                 0,
                 3,
+                None,
                 &mut clk
             ));
             // Valid tightening reduces x coeff 3 -> 2 and rhs 3 -> 2.
@@ -858,6 +768,7 @@ mod tests {
                 r0.slot(),
                 0,
                 2,
+                None,
                 &mut clk
             ));
             let r0_row = ws.form.rows.get(r0.slot()).expect("r0");

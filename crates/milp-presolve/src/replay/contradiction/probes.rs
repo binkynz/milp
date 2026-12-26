@@ -2,7 +2,7 @@
 
 use milp_core::{clock, space};
 
-use crate::{clique, math, record, reduce, working};
+use crate::{clique, component, cover, indicator, math, record, reduce, working};
 
 pub(super) fn clone_working(ws: &working::Working) -> working::Working {
     working::Working {
@@ -16,26 +16,49 @@ pub(super) fn clone_working(ws: &working::Working) -> working::Working {
     }
 }
 
-/// Whether live row `row` alone admits no point: its activity range misses its sides, or its
-/// integer coefficients share a divisor no value between its sides has.
+/// Whether a live row named `row`, or the big-M shadow of indicator `row`, alone admits no point:
+/// its activity range misses its sides, or its integer coefficients share a divisor no value
+/// between its sides has.
 pub(super) fn row_directly_infeasible(ws: &working::Working, row: record::RowRef) -> bool {
-    let row_idx = match row {
-        record::RowRef::Original(orig_id) => {
-            ws.form.orig_row_map.get(orig_id.slot()).copied().flatten()
-        }
-        record::RowRef::Synthetic(syn_id) => {
-            ws.form.synthetic_row_map.get(syn_id as usize).copied()
-        }
-    };
-    let Some(r_idx) = row_idx else {
+    ws.form
+        .rows
+        .iter()
+        .enumerate()
+        .any(|(r_idx, rw)| rw.live && ws.row_ref(r_idx) == Some(row) && admits_no_activity(ws, rw))
+}
+
+/// Whether some live row alone admits no point, which refutes every branch from `ws`.
+pub(super) fn any_row_infeasible(ws: &working::Working) -> bool {
+    ws.form
+        .rows
+        .iter()
+        .any(|rw| rw.live && admits_no_activity(ws, rw))
+}
+
+/// Whether indicator `row`, whose trigger is fixed, alone admits no point.
+pub(super) fn settled_indicator_infeasible(ws: &working::Working, row: record::RowRef) -> bool {
+    let settled = ws.form.indicators.iter().enumerate().find_map(|(i, ind)| {
+        (ind.live && ind.orig_id.map(record::RowRef::Original) == Some(row))
+            .then(|| Some((i, ws.fixed_value(ind.literal)?)))
+            .flatten()
+    });
+    let Some((i_idx, trigger)) = settled else {
         return false;
     };
-    let Some(rw) = ws.form.rows.get(r_idx) else {
-        return false;
-    };
-    if !rw.live {
-        return false;
+    let mut snap = clone_working(ws);
+    match indicator::apply_fixed_trigger_indicator(
+        &mut snap,
+        i_idx,
+        trigger,
+        working::RecordLog::Suppress,
+    ) {
+        Err(record::Contradiction::Row { row: named, .. }) => named == row,
+        Err(_) => false,
+        Ok(_) => row_directly_infeasible(&snap, row),
     }
+}
+
+fn admits_no_activity(ws: &working::Working, rw: &working::WorkingRow) -> bool {
     math::Span::over(&rw.terms, &ws.cols.boxes, &ws.cols.opens)
         .is_some_and(|span| span.is_infeasible(rw.lower, rw.upper))
         || matches!(
@@ -49,6 +72,34 @@ pub(super) fn row_directly_infeasible(ws: &working::Working, row: record::RowRef
             ),
             math::ScaleResult::Infeasible
         )
+}
+
+/// `blocks` without the constraints whose columns are all fixed.
+pub(super) fn without_settled_constraints(
+    ws: &working::Working,
+    blocks: &component::Decomposition,
+) -> component::Decomposition {
+    let free = |slot: u32| ws.fixed_value(slot).is_none();
+    let free_term = |terms: &[(u32, i64)]| terms.iter().any(|&(s, c)| c != 0 && free(s));
+    let mut out = blocks.clone();
+    for block in &mut out.components {
+        block
+            .rows
+            .retain(|&r| ws.form.rows.get(r).is_some_and(|rw| free_term(&rw.terms)));
+        block.indicators.retain(|&i| {
+            ws.form
+                .indicators
+                .get(i)
+                .is_some_and(|ind| free(ind.literal) || free_term(&ind.terms))
+        });
+        block.cardinalities.retain(|&k| {
+            ws.form
+                .cardinalities
+                .get(k)
+                .is_some_and(|card| card.columns.iter().any(|&s| free(s)))
+        });
+    }
+    out
 }
 
 pub(super) fn has_unfolded_live_row(ws: &working::Working, clock: &mut clock::DetClock) -> bool {
@@ -116,10 +167,16 @@ pub(super) fn probe_fold_and_merge_row(
     )
 }
 
-fn rerun_clique_passes(
-    snap: &mut working::Working,
+/// Confirms `witness` from `entry`, the replayed state in which the last clique pass started.
+///
+/// That pass, and implication closures after it, work on cliques and implications extracted from
+/// `entry`, which the final state `ws` may no longer yield. Every state replayed from a prefix of
+/// the log is feasible whenever the original problem is, so a conflict deduced from `entry` refutes
+/// it just as one deduced from the final state does.
+pub(super) fn confirm_from_clique_pass_start(
+    entry: &working::Working,
+    ws: &working::Working,
     witness: &record::Contradiction,
-    max_runs: usize,
     clock: &mut clock::DetClock,
 ) -> bool {
     let matches_witness = |deduced: &record::Contradiction| match (witness, deduced) {
@@ -128,39 +185,39 @@ fn rerun_clique_passes(
         }
         _ => witness == deduced,
     };
-    for _ in 0..max_runs {
-        let modified = match clique::run(snap, space::Acceptance::Every, None, clock) {
-            Ok(mut analysis) => match clique::link_gubs(snap, &mut analysis, None, clock) {
-                Ok(()) => analysis.modified,
-                Err(deduced) => return matches_witness(&deduced),
-            },
-            Err(deduced) => return matches_witness(&deduced),
-        };
-        if !modified {
-            break;
-        }
-    }
-    false
-}
-
-/// Confirms `witness` by rerunning the clique passes from `entry`, the replayed state before
-/// their first logged record.
-///
-/// A clique pass contradicts on cliques extracted when it started, but logs fixings and
-/// equivalence rows before reaching the conflict. Those records change which cliques the final
-/// state yields, so the conflict may only be reproducible from where the pass began. Every state
-/// replayed from a prefix of the log is feasible whenever the original problem is, so a conflict
-/// deduced from `entry` refutes it just as one deduced from the final state does.
-pub(super) fn confirm_from_clique_pass_start(
-    entry: &working::Working,
-    witness: &record::Contradiction,
-    max_runs: usize,
-    clock: &mut clock::DetClock,
-) -> bool {
     let mut snap = clone_working(entry);
-    if rerun_clique_passes(&mut snap, witness, max_runs, clock) {
+    let mut analysis = match clique::run(&mut snap, space::Acceptance::Every, None, clock) {
+        Ok(analysis) => analysis,
+        Err(deduced) => return matches_witness(&deduced),
+    };
+    // Presolve may have skipped this step, so another conflict here says nothing about `witness`.
+    if clique::link_gubs(&mut snap, &mut analysis, None, clock)
+        .is_err_and(|deduced| matches_witness(&deduced))
+    {
         return true;
     }
-    let mut folded = clone_working(entry);
-    fold_live_rows(&mut folded, clock) && rerun_clique_passes(&mut folded, witness, max_runs, clock)
+    match *witness {
+        record::Contradiction::ProbeBothInfeasible { column, .. } => {
+            return super::both_branches_refuted(ws, &analysis.implications, column, clock);
+        }
+        record::Contradiction::DisjunctiveCover { row, budget_k, .. } => {
+            return cover::refute::verify_disjunctive_cover(
+                ws,
+                &analysis.implications,
+                row,
+                budget_k,
+                clock,
+            );
+        }
+        _ => {}
+    }
+    let mut last = clone_working(ws);
+    clique::settle_scc(
+        &mut last,
+        &mut analysis,
+        space::Acceptance::Every,
+        None,
+        clock,
+    )
+    .is_err_and(|deduced| matches_witness(&deduced))
 }

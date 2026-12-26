@@ -150,6 +150,7 @@ fn try_apply_coefficient_tightened(
     (lower, upper): (Option<i128>, Option<i128>),
     col_slot: u32,
     new_coeff: i64,
+    cliques: Option<&clique::coeff::IndexedCliques>,
     clock: &mut clock::DetClock,
 ) -> bool {
     let Some(mut row) = ws.form.rows.get(r_idx).cloned() else {
@@ -177,9 +178,11 @@ fn try_apply_coefficient_tightened(
         new_coeff,
         TightenScope::GeneralInt,
     ) && !indicator_shadow::matches_indicator_big_m_tighten(ws, &row, col_slot, new_coeff)
-        && !clique::coeff::verify_row_coeff_tighten_with_cliques(
-            ws, &row, col_slot, new_coeff, clock,
-        )
+        && !cliques.is_some_and(|cliques| {
+            clique::coeff::verify_row_coeff_tighten_with_cliques(
+                ws, &row, col_slot, new_coeff, cliques, clock,
+            )
+        })
     {
         return false;
     }
@@ -196,6 +199,7 @@ pub(super) fn replay_coefficient_tightened(
     r_idx: usize,
     col_slot: u32,
     new_coeff: i64,
+    cliques: Option<&clique::coeff::IndexedCliques>,
     clock: &mut clock::DetClock,
 ) -> bool {
     let row_sides = |ws: &working::Working| {
@@ -211,27 +215,7 @@ pub(super) fn replay_coefficient_tightened(
     let Some(sides) = row_sides(ws) else {
         return false;
     };
-    if try_apply_coefficient_tightened(ws, r_idx, sides, col_slot, new_coeff, clock) {
-        return true;
-    }
-    // Presolve drops a redundant side without logging it. Bounds tightened since then can make
-    // both sides redundant, so the log does not say which one went: either drop is exact, and
-    // only the side matching the recorded coefficient verifies.
-    if let (Some(lo), Some(hi)) = sides
-        && let Some(row) = ws.form.rows.get(r_idx)
-        && math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens)
-            .is_some_and(|span| span.always_satisfied(Some(lo), Some(hi)))
-    {
-        return [(Some(lo), None), (None, Some(hi))]
-            .into_iter()
-            .any(|one_sided| {
-                try_apply_coefficient_tightened(ws, r_idx, one_sided, col_slot, new_coeff, clock)
-            });
-    }
-    clique::coeff::drop_redundant_row_side(ws, r_idx, clock)
-        && row_sides(ws).is_some_and(|dropped| {
-            try_apply_coefficient_tightened(ws, r_idx, dropped, col_slot, new_coeff, clock)
-        })
+    try_apply_coefficient_tightened(ws, r_idx, sides, col_slot, new_coeff, cliques, clock)
 }
 
 pub(super) fn replay_indicator_coefficient_tightened(
@@ -306,6 +290,30 @@ fn match_scaled_payload(
     }
 }
 
+/// Divides live linear row `r_idx` by `gcd`, which must be exact.
+pub(in super::super) fn replay_linear_row_scaled(
+    ws: &mut working::Working,
+    r_idx: usize,
+    gcd: u64,
+    idx: usize,
+) -> Result<(), replay::ReplayError> {
+    let scaled = ws
+        .form
+        .rows
+        .get(r_idx)
+        .filter(|r| r.live)
+        .and_then(|r| match_scaled_payload(&r.terms, r.lower, r.upper, gcd, ws));
+    let Some((terms, lower, upper)) = scaled else {
+        return Err(replay::ReplayError::InvalidRecord { index: idx });
+    };
+    if let Some(dst) = ws.form.rows.get_mut(r_idx) {
+        dst.lower = lower;
+        dst.upper = upper;
+    }
+    ws.replace_row_terms(r_idx, terms);
+    Ok(())
+}
+
 pub(in super::super) fn replay_row_scaled_step(
     ws: &mut working::Working,
     row: problem::constraint::Id,
@@ -318,35 +326,7 @@ pub(in super::super) fn replay_row_scaled_step(
         .get(row.slot())
         .and_then(|o| o.as_ref())
     {
-        if !ws.form.rows.get(r_idx).is_some_and(|r| r.live) {
-            return Err(replay::ReplayError::InvalidRecord { index: idx });
-        }
-        let mut scaled = ws
-            .form
-            .rows
-            .get(r_idx)
-            .and_then(|r| match_scaled_payload(&r.terms, r.lower, r.upper, gcd, ws));
-        if scaled.is_none()
-            && matches!(
-                ws.fold_linear_row_in_place(r_idx),
-                Some(working::BoundUpdate::Updated)
-            )
-        {
-            scaled = ws
-                .form
-                .rows
-                .get(r_idx)
-                .and_then(|r| match_scaled_payload(&r.terms, r.lower, r.upper, gcd, ws));
-        }
-        let Some((terms, lower, upper)) = scaled else {
-            return Err(replay::ReplayError::InvalidRecord { index: idx });
-        };
-        if let Some(dst) = ws.form.rows.get_mut(r_idx) {
-            dst.lower = lower;
-            dst.upper = upper;
-        }
-        ws.replace_row_terms(r_idx, terms);
-        return Ok(());
+        return replay_linear_row_scaled(ws, r_idx, gcd, idx);
     }
 
     if let Some(i_idx) = ws

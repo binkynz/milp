@@ -615,7 +615,12 @@ pub fn emit_reduced(
             obj_offsets,
             runs,
         },
-        ws.log.records.clone(),
+        ws.log
+            .records
+            .iter()
+            .filter(|rec| !rec.is_bookkeeping())
+            .cloned()
+            .collect(),
     )
     .with_reduced(&red_problem);
 
