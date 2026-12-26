@@ -930,7 +930,7 @@ mod tests {
         let policy = policy::SimplexPolicy::default();
         recompute.primal(&mut inv, &scaling, &mut st).unwrap();
         let _ = recompute.take_passed();
-        let _ = inv.take_touched();
+        drop(inv.take_delta());
 
         // Dirty `state.moved` before `check_routine` by moving nonbasic x0 from Lower (0) to
         // Upper (6). Inside `check_routine`, the initial `primal()` settles `state.moved`
@@ -947,7 +947,7 @@ mod tests {
             .check_routine(&mut inv, &scaling, &mut st, &policy)
             .unwrap();
         assert_eq!(health, maintenance::Health::Clean);
-        let routine_touched = inv.take_touched();
+        let routine_touched = inv.take_delta().touched;
         assert!(
             routine_touched.linear.by_purpose.ftran.moved > 0,
             "expected normal sparse flip to use Purpose::Moved FTRAN"
@@ -990,14 +990,14 @@ mod tests {
 
         let mut recompute = recompute::Recompute::new(scaling.rows());
         let policy = policy::SimplexPolicy::default();
-        let _ = inv.take_touched();
+        drop(inv.take_delta());
         let _ = recompute.take_passed();
 
         let health = recompute
             .check_routine(&mut inv, &scaling, &mut st, &policy)
             .unwrap();
         assert_eq!(health, maintenance::Health::Clean);
-        let touched = inv.take_touched();
+        let touched = inv.take_delta().touched;
         let routine_passes = recompute.take_passed();
         assert_eq!(
             touched.linear.by_purpose.ftran.moved, 0,
@@ -1046,14 +1046,14 @@ mod tests {
         st.placement().rest(x1, partition::Status::Lower).unwrap();
         st.settle_moved();
 
-        let _ = inv.take_touched();
+        drop(inv.take_delta());
         let _ = recompute.take_passed();
 
         let health = recompute
             .check_routine(&mut inv, &scaling, &mut st, &policy)
             .unwrap();
         assert_eq!(health, maintenance::Health::Clean);
-        let touched = inv.take_touched();
+        let touched = inv.take_delta().touched;
         let routine_passes = recompute.take_passed();
         assert_eq!(
             touched.linear.by_purpose.ftran.moved, 0,
@@ -1094,14 +1094,14 @@ mod tests {
         inv.refactor(&mut st, &scaling, None).unwrap();
         let mut recompute = recompute::Recompute::new(scaling.rows());
         let policy = policy::SimplexPolicy::default();
-        let _ = inv.take_touched();
+        drop(inv.take_delta());
         let _ = recompute.take_passed();
 
         let health = recompute
             .check_routine(&mut inv, &scaling, &mut st, &policy)
             .unwrap();
         assert_eq!(health, maintenance::Health::Clean);
-        let touched = inv.take_touched();
+        let touched = inv.take_delta().touched;
         let routine_passes = recompute.take_passed();
         assert!(
             touched.linear.by_purpose.ftran.moved > 0,

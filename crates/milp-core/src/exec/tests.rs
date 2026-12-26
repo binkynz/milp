@@ -333,3 +333,41 @@ fn cancelled_epoch_releases_every_task_before_returning() {
         assert_eq!(Arc::strong_count(&owned), 1);
     }
 }
+
+#[test]
+fn execution_allocates_solve_ids_only_where_a_pool_is_shared() {
+    let pooled = pool_execution(1, 2);
+    let first = pooled.next_solve_id();
+    assert!(first.get() > u64::from(u32::MAX));
+    assert!(pooled.clone().next_solve_id() > first);
+
+    for unshared in [
+        exec::Execution::Inline,
+        exec::Execution::Dedicated(count(3)),
+    ] {
+        assert_eq!(unshared.next_solve_id(), exec::SolveId::new(0));
+        assert_eq!(unshared.next_solve_id(), exec::SolveId::new(0));
+    }
+}
+
+#[test]
+fn both_epoch_modes_collect_in_worker_order_and_name_the_panicking_worker() {
+    for execution in [pool_execution(2, 4), exec::Execution::Dedicated(count(4))] {
+        let ran = execution.execute_epoch(execution.next_solve_id(), None, |w| w.get() * 10);
+        assert_eq!(ran, Ok(vec![0, 10, 20, 30]));
+
+        for culprit in 0..4 {
+            let solve = execution.next_solve_id();
+            let failed = execution.execute_epoch(solve, None, move |w| {
+                assert!(w.get() != culprit, "deliberate panic");
+            });
+            assert_eq!(
+                failed,
+                Err(exec::ExecError::WorkerPanicked {
+                    solve,
+                    worker: clock::WorkerId::new(culprit),
+                })
+            );
+        }
+    }
+}

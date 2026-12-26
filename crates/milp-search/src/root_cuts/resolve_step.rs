@@ -43,9 +43,12 @@ pub(super) fn resolve_after_cuts_step(
     let t_lp = muts.det_clock.spent_sub_ticks();
     let rem_reopt = search::remaining_work_sub_ticks(lctx.mip_policy, muts.global_clock);
     let lp_req = purge::root_lp_request(lctx.mip_policy, prob.constraints().len(), None);
-    let lp_res = search::with_optional_stop_frame(muts.det_clock, rem_reopt, |active_clk| {
-        muts.lp.solve(lp_req, lctx.cancel, active_clk)
-    })?;
+    let lp_res = muts
+        .det_clock
+        .run_with_stop(rem_reopt, clock::ZeroStop::FloorToOne, |active_clk| {
+            muts.lp.solve(lp_req, lctx.cancel, active_clk)
+        })
+        .value?;
     muts.delta.lp_solves = muts.delta.lp_solves.saturating_add(1);
     muts.delta.simplex_pivots = muts
         .delta

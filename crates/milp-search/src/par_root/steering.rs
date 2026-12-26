@@ -1,5 +1,6 @@
 //! Single-thread steering heuristics that run while the opening root LP is paused.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use milp_core::{clock, space, util};
@@ -10,6 +11,7 @@ use milp_model::policy;
 
 use super::budgets;
 use crate::branch::state;
+use crate::node_tasks::candidates;
 use crate::{self as search, clock_merge, commit, node_tasks};
 
 mod schedule;
@@ -22,6 +24,68 @@ pub(super) struct SteeringRequest<'a> {
     pub(super) exact_held: &'a [number::Rational],
     pub(super) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
     pub(super) cancel: Option<&'a clock::CancelToken>,
+}
+
+// Keeps and announces the best point an episode verifies.
+struct SteeringVerifyHost<'a> {
+    ctx: &'a state::LevelContext,
+    mip_policy: &'a policy::MipPolicy,
+    exact_held: &'a [number::Rational],
+    cancel: Option<&'a clock::CancelToken>,
+    global_clock: &'a mut clock::GlobalClock,
+    delta: &'a mut metrics::MetricsDelta,
+    observer: &'a mut dyn search::SearchObserver,
+    found: &'a mut Option<search::IncumbentRecord>,
+}
+
+impl candidates::VerifyHost for SteeringVerifyHost<'_> {
+    fn remaining(&self, _clk: &clock::DetClock) -> Option<u64> {
+        search::remaining_work_sub_ticks(self.mip_policy, self.global_clock)
+    }
+
+    fn input(&self) -> node_tasks::HeurEvalInput<'_> {
+        node_tasks::HeurEvalInput {
+            ctx: self.ctx,
+            mip_policy: self.mip_policy,
+            incumbent_bound: self.found.as_ref().map(|b| &b.point.objective),
+            incumbent_rank: None,
+            held_limits: self.exact_held,
+            found_at_node: 0,
+            found_work_sub_ticks: self.global_clock.level_sub_ticks(),
+            discovery: search::Discovery::new(
+                heur::ExecutionStage::Root,
+                metrics::Phase::RootHeuristics,
+                self.global_clock.cumulative_sub_ticks(),
+            ),
+            cancel: self.cancel,
+        }
+    }
+
+    fn charge(&mut self, clk: &mut clock::DetClock) {
+        clock_merge::charge_phase(
+            clk,
+            self.global_clock,
+            self.delta,
+            metrics::Phase::RootHeuristics,
+        );
+    }
+
+    fn accept(&mut self, record: search::IncumbentRecord) -> ControlFlow<()> {
+        if self
+            .found
+            .as_ref()
+            .is_none_or(|old| record.point.objective < old.point.objective)
+        {
+            commit::announce_incumbent(
+                self.observer,
+                self.ctx.objective.active_level,
+                &record,
+                self.global_clock.cumulative_sub_ticks(),
+            );
+            search::adopt_incumbent(self.found, record);
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Runs one steering episode, sized by the root LP work so far, until a pass finds a point.
@@ -160,57 +224,17 @@ pub(super) fn run_episode(
         delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, spent_h);
         delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
         global_clock.absorb(det_clock);
-        for cand in cands {
-            let cand_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-            if cand_rem == Some(0) || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            let evaluated = search::with_optional_stop_frame(det_clock, cand_rem, |active_clk| {
-                node_tasks::incumbent_from_heur_candidate(
-                    node_tasks::HeurEvalInput {
-                        ctx,
-                        mip_policy,
-                        incumbent_bound: found.as_ref().map(|b| &b.point.objective),
-                        held_limits: exact_held,
-                        found_at_node: 0,
-                        found_work_sub_ticks: global_clock.level_sub_ticks(),
-                        discovery: search::Discovery::new(
-                            heur::ExecutionStage::Root,
-                            metrics::Phase::RootHeuristics,
-                            global_clock.cumulative_sub_ticks(),
-                        ),
-                        cancel,
-                    },
-                    cand,
-                    active_clk,
-                )
-            });
-            clock_merge::charge_phase(
-                det_clock,
-                global_clock,
-                delta,
-                metrics::Phase::RootHeuristics,
-            );
-            if matches!(
-                search::check_budget(mip_policy, global_clock, cancel),
-                clock::CheckOutcome::Stop(_)
-            ) {
-                break;
-            }
-            if let Some(rec) = evaluated
-                && found
-                    .as_ref()
-                    .is_none_or(|old| rec.point.objective < old.point.objective)
-            {
-                commit::announce_incumbent(
-                    observer,
-                    ctx.objective.active_level,
-                    &rec,
-                    global_clock.cumulative_sub_ticks(),
-                );
-                search::adopt_incumbent(&mut found, rec);
-            }
-        }
+        let mut host = SteeringVerifyHost {
+            ctx,
+            mip_policy,
+            exact_held,
+            cancel,
+            global_clock,
+            delta,
+            observer,
+            found: &mut found,
+        };
+        candidates::verify_candidates_bounded(det_clock, cands, cancel, &mut host);
         if matches!(
             search::check_budget(mip_policy, global_clock, cancel),
             clock::CheckOutcome::Stop(_)

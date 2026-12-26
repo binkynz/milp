@@ -26,15 +26,10 @@ pub(crate) struct Budget {
 
 impl Budget {
     // None where no frame is open.
-    pub(crate) fn from_clock(clock: &mut clock::DetClock) -> Option<Budget> {
-        if clock.frame_depth() == 0 {
-            return None;
-        }
+    pub(crate) fn from_clock(clock: &clock::DetClock) -> Option<Budget> {
+        let left = clock.effective_stop_remaining_sub_ticks()?;
         let planned = clock.frame_budget_remaining_sub_ticks();
         let weights = clock.weights();
-        let left = clock
-            .push_stop_frame_sub_ticks(u64::MAX)
-            .stop_remaining_sub_ticks();
         Some(Budget {
             planned,
             stop: planned.is_none_or(|planned| left < planned).then_some(left),
@@ -44,7 +39,7 @@ impl Budget {
 
     // Only the stop, for an evaluation no budget frame plans; none where no stop is nearer than
     // the budget.
-    pub(crate) fn stop_from_clock(clock: &mut clock::DetClock) -> Option<Budget> {
+    pub(crate) fn stop_from_clock(clock: &clock::DetClock) -> Option<Budget> {
         Budget::from_clock(clock)
             .filter(|budget| budget.stop.is_some())
             .map(|budget| Budget {
@@ -359,7 +354,7 @@ mod tests {
     #[test]
     fn a_stop_ends_work_and_leaves_what_is_planned_as_it_was() {
         let mut clk = clock();
-        assert!(effort::Budget::from_clock(&mut clk).is_none());
+        assert!(effort::Budget::from_clock(&clk).is_none());
 
         let none = effort::Effort::default();
         let mut some = effort::Effort::default();
@@ -369,7 +364,7 @@ mod tests {
         // Under one budget, no stop, a late one or a near one plans the same.
         let mut frame = clk.push_frame_sub_ticks(spent * 10);
         let clk = frame.clock_mut();
-        let read = |clk: &mut clock::DetClock| {
+        let read = |clk: &clock::DetClock| {
             let budget = effort::Budget::from_clock(clk).unwrap();
             let planned = [&none, &some]
                 .map(|done| budget.kernel_allowance::<wide::Wide>(counter::Pass::NONE, done));

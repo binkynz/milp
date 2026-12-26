@@ -1,5 +1,6 @@
 //! Parallel Stage-4 worker dispatch and metric-delta aggregation.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use milp_core::{clock, exec, space};
@@ -13,6 +14,7 @@ use super::budgets;
 use super::heur_pass;
 use super::schedule;
 use crate::branch::state;
+use crate::node_tasks::candidates;
 use crate::{self as search, commit, node_tasks, waves, worker_budget};
 
 pub(super) struct Stage4WorkerOutput {
@@ -60,6 +62,49 @@ pub(super) struct Stage4ParallelContext<'a> {
     pub(super) cancel: Option<&'a clock::CancelToken>,
     pub(super) relax: Stage4Relaxation<'a>,
     pub(super) plan: Stage4WorkPlan<'a>,
+}
+
+// Collects a worker's verified records on its own clock, each one tightening its cutoff.
+struct WorkerVerifyHost<'a> {
+    ctx: &'a state::LevelContext,
+    mip_policy: &'a policy::MipPolicy,
+    exact_held: &'a [number::Rational],
+    discovery: search::Discovery,
+    found_work_sub_ticks: u64,
+    stop_at: Option<u64>,
+    cancel: Option<&'a clock::CancelToken>,
+    bound: Option<number::Rational>,
+    verified: Vec<search::IncumbentRecord>,
+}
+
+impl candidates::VerifyHost for WorkerVerifyHost<'_> {
+    fn remaining(&self, clk: &clock::DetClock) -> Option<u64> {
+        self.stop_at
+            .map(|stop| stop.saturating_sub(clk.spent_sub_ticks()))
+    }
+
+    fn input(&self) -> node_tasks::HeurEvalInput<'_> {
+        node_tasks::HeurEvalInput {
+            ctx: self.ctx,
+            mip_policy: self.mip_policy,
+            incumbent_bound: self.bound.as_ref(),
+            incumbent_rank: None,
+            held_limits: self.exact_held,
+            found_at_node: 0,
+            found_work_sub_ticks: self.found_work_sub_ticks,
+            discovery: self.discovery,
+            cancel: self.cancel,
+        }
+    }
+
+    fn accept(&mut self, record: search::IncumbentRecord) -> ControlFlow<()> {
+        let objective = &record.point.objective;
+        if self.bound.as_ref().is_none_or(|bound| objective < bound) {
+            self.bound = Some(objective.clone());
+        }
+        self.verified.push(record);
+        ControlFlow::Continue(())
+    }
 }
 
 pub(super) fn run_parallel_stage4_workers(
@@ -253,53 +298,21 @@ pub(super) fn run_parallel_stage4_workers(
             let root_heur_sub_ticks = spent.saturating_sub(sub_mip_sub_ticks);
 
             let verify_t0 = clk.spent_sub_ticks();
-            let mut verified = Vec::new();
-            let mut local_bound = inc_bound.clone();
+            let mut host = WorkerVerifyHost {
+                ctx: &ctx_arc,
+                mip_policy: &mip_policy,
+                exact_held: &exact_held,
+                discovery,
+                found_work_sub_ticks,
+                stop_at: worker_stop,
+                cancel: cancel_owned.as_ref(),
+                bound: inc_bound.clone(),
+                verified: Vec::new(),
+            };
             if !stopped_by_stop_frame {
-                for cand in cands {
-                    let verify_stop =
-                        worker_stop.map(|ws| ws.saturating_sub(clk.spent_sub_ticks()));
-                    if verify_stop == Some(0) {
-                        stopped_by_stop_frame = true;
-                        break;
-                    }
-                    if clock::CancelToken::any_cancelled(cancel_owned.as_ref()) {
-                        break;
-                    }
-                    let (evaluated, eval_expired) = search::with_optional_stop_frame_expired(
-                        &mut clk,
-                        verify_stop,
-                        |active_clk| {
-                            node_tasks::incumbent_from_heur_candidate(
-                                node_tasks::HeurEvalInput {
-                                    ctx: &ctx_arc,
-                                    mip_policy: &mip_policy,
-                                    incumbent_bound: local_bound.as_ref(),
-                                    held_limits: &exact_held,
-                                    found_at_node: 0,
-                                    found_work_sub_ticks,
-                                    discovery,
-                                    cancel: cancel_owned.as_ref(),
-                                },
-                                cand,
-                                active_clk,
-                            )
-                        },
-                    );
-                    if verify_stop.is_some() && eval_expired {
-                        stopped_by_stop_frame = true;
-                        break;
-                    }
-                    if let Some(rec) = evaluated {
-                        if local_bound
-                            .as_ref()
-                            .is_none_or(|b| rec.point.objective < *b)
-                        {
-                            local_bound = Some(rec.point.objective.clone());
-                        }
-                        verified.push(rec);
-                    }
-                }
+                let cancel = cancel_owned.as_ref();
+                let end = candidates::verify_candidates_bounded(&mut clk, cands, cancel, &mut host);
+                stopped_by_stop_frame = end == candidates::VerifyEnd::Expired;
             }
             let verify_spent = clk.spent_sub_ticks().saturating_sub(verify_t0);
             let total_spent_sub_ticks = spent.saturating_add(verify_spent);
@@ -307,7 +320,7 @@ pub(super) fn run_parallel_stage4_workers(
 
             Ok(Stage4WorkerOutput {
                 worker: wid,
-                candidates: verified,
+                candidates: host.verified,
                 heur_delta: worker_delta,
                 total_spent_sub_ticks,
                 comp_spent_sub_ticks,

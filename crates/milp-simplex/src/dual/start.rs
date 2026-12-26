@@ -302,7 +302,7 @@ mod tests {
 
         // What iterating to the optimum touched beyond the prologue.
         fn finish(&mut self) -> counter::Touched {
-            let _ = self.dual.clocked.take_touched(self.basis.take_touched());
+            self.dual.take_touched(&mut self.basis);
             let exit = self
                 .dual
                 .iterate(
@@ -315,7 +315,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(exit, iteration::Exit::Optimal);
-            self.dual.clocked.take_touched(self.basis.take_touched())
+            self.dual.take_touched(&mut self.basis)
         }
 
         fn standing(&self) -> maintenance::Standing {

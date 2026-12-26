@@ -107,6 +107,51 @@ pub(super) struct LevelPassResult {
     pub(super) level_work: u64,
 }
 
+/// Cumulative work (in sub-ticks) at which a level must stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LimitState {
+    /// The nearer execution limit of the solve's and the level's policy.
+    exec_cap: Option<u64>,
+    /// The level's own work limit, counted from its start.
+    level_cap: Option<u64>,
+}
+
+impl LimitState {
+    fn new(
+        mip_policy: &policy::MipPolicy,
+        level_policy: &policy::MipPolicy,
+        level_start: u64,
+    ) -> LimitState {
+        let exec = |policy: &policy::MipPolicy| {
+            let limit = policy.execution.work_limit;
+            limit.map(policy::DetBudget::sub_ticks)
+        };
+        let level = level_policy.search.budgets.level_work_limit;
+        LimitState {
+            exec_cap: nearer(exec(mip_policy), exec(level_policy)),
+            level_cap: level.map(|limit| level_start.saturating_add(limit.sub_ticks())),
+        }
+    }
+
+    fn hard_cap(self) -> Option<u64> {
+        nearer(self.exec_cap, self.level_cap)
+    }
+
+    fn reached(self, cumulative: u64) -> bool {
+        self.hard_cap().is_some_and(|cap| cumulative >= cap)
+    }
+
+    /// The level limit of a slice starting at `cumulative`.
+    fn level_left(self, cumulative: u64) -> Option<policy::DetBudget> {
+        self.level_cap
+            .map(|cap| policy::DetBudget::from_sub_ticks(cap.saturating_sub(cumulative).max(1)))
+    }
+}
+
+fn nearer(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.into_iter().chain(b).min()
+}
+
 pub(super) fn run_level_block_passes(
     ctx: &LevelRunContext<'_>,
     blocks: &mut [super::ActiveBlock],
@@ -132,27 +177,7 @@ pub(super) fn run_level_block_passes(
     level_events.settle_fixed(observer, acc.cumulative_sub_ticks);
 
     let level_start_sub_ticks = acc.cumulative_sub_ticks;
-    let level_cap_sub = ctx
-        .level_policy
-        .search
-        .budgets
-        .level_work_limit
-        .map(|lim| level_start_sub_ticks.saturating_add(lim.sub_ticks()));
-    let exec_cap_sub = match (
-        ctx.mip_policy.execution.work_limit,
-        ctx.level_policy.execution.work_limit,
-    ) {
-        (Some(a), Some(b)) => Some(a.sub_ticks().min(b.sub_ticks())),
-        (Some(a), None) => Some(a.sub_ticks()),
-        (None, Some(b)) => Some(b.sub_ticks()),
-        (None, None) => None,
-    };
-    let hard_cap_sub = match (exec_cap_sub, level_cap_sub) {
-        (Some(e), Some(l)) => Some(e.min(l)),
-        (Some(e), None) => Some(e),
-        (None, Some(l)) => Some(l),
-        (None, None) => None,
-    };
+    let limits = LimitState::new(ctx.mip_policy, ctx.level_policy, level_start_sub_ticks);
 
     for block in blocks.iter_mut() {
         block.settled_optimal = false;
@@ -192,11 +217,7 @@ pub(super) fn run_level_block_passes(
                 fatal_stop = true;
                 break;
             }
-            let hard_reached_before =
-                search::execution_limit_reached(ctx.mip_policy, acc.cumulative_sub_ticks)
-                    || search::execution_limit_reached(ctx.level_policy, acc.cumulative_sub_ticks)
-                    || level_cap_sub.is_some_and(|cap| acc.cumulative_sub_ticks >= cap);
-            if hard_reached_before {
+            if limits.reached(acc.cumulative_sub_ticks) {
                 level_stop_reason = level_stop_reason.or(Some(clock::StopReason::WorkLimit));
                 fatal_stop = true;
                 break;
@@ -207,9 +228,7 @@ pub(super) fn run_level_block_passes(
                 block,
                 ctx.level_policy,
                 acc.cumulative_sub_ticks,
-                exec_cap_sub,
-                level_cap_sub,
-                hard_cap_sub,
+                limits,
             );
 
             let held_limits: Vec<space::hold::Hold> = block
@@ -252,13 +271,7 @@ pub(super) fn run_level_block_passes(
             )?;
             block.resumable = controlled.resumable;
             let res = controlled.result;
-            let hard_reached =
-                search::execution_limit_reached(ctx.mip_policy, res.telemetry.cumulative_sub_ticks)
-                    || search::execution_limit_reached(
-                        ctx.level_policy,
-                        res.telemetry.cumulative_sub_ticks,
-                    )
-                    || level_cap_sub.is_some_and(|cap| res.telemetry.cumulative_sub_ticks >= cap);
+            let hard_reached = limits.reached(res.telemetry.cumulative_sub_ticks);
             let stopped_by_hard_limit = matches!(
                 res.outcome.status,
                 search::SolveStatus::FeasibleStopped {
@@ -383,13 +396,7 @@ pub(super) fn run_level_block_passes(
                 }
                 search::SolveStatus::FeasibleStopped { reason }
                 | search::SolveStatus::UnsettledStopped { reason } => {
-                    let hard_reached =
-                        search::execution_limit_reached(ctx.mip_policy, acc.cumulative_sub_ticks)
-                            || search::execution_limit_reached(
-                                ctx.level_policy,
-                                acc.cumulative_sub_ticks,
-                            )
-                            || level_cap_sub.is_some_and(|cap| acc.cumulative_sub_ticks >= cap);
+                    let hard_reached = limits.reached(acc.cumulative_sub_ticks);
                     let continue_next_slice = match pass {
                         BlockPass::RootInit => {
                             matches!(reason, clock::StopReason::WorkLimit) && !hard_reached
@@ -463,21 +470,17 @@ fn slice_policy_for_pass(
     block: &super::ActiveBlock,
     level_policy: &policy::MipPolicy,
     cumulative_sub_ticks: u64,
-    exec_cap_sub: Option<u64>,
-    level_cap_sub: Option<u64>,
-    hard_cap_sub: Option<u64>,
+    limits: LimitState,
 ) -> (coordinator::SolvePhaseMode, policy::MipPolicy, bool) {
     match pass {
         BlockPass::RootInit => {
             let mut p = *level_policy;
-            p.execution.work_limit = exec_cap_sub.map(policy::DetBudget::from_sub_ticks);
-            p.search.budgets.level_work_limit = level_cap_sub.map(|cap| {
-                policy::DetBudget::from_sub_ticks(cap.saturating_sub(cumulative_sub_ticks).max(1))
-            });
+            p.execution.work_limit = limits.exec_cap.map(policy::DetBudget::from_sub_ticks);
+            p.search.budgets.level_work_limit = limits.level_left(cumulative_sub_ticks);
             (
                 coordinator::SolvePhaseMode::RootInit,
                 p,
-                hard_cap_sub.is_some(),
+                limits.hard_cap().is_some(),
             )
         }
         BlockPass::TreeQuantum(Some(q_ticks)) => {
@@ -487,22 +490,64 @@ fn slice_policy_for_pass(
                 block_nnz.saturating_mul(q_ticks),
             ));
             let target_sub = cumulative_sub_ticks.saturating_add(quantum_sub);
-            let hit_possible = hard_cap_sub.is_some_and(|cap| target_sub >= cap);
-            let exec_bounded = exec_cap_sub.map_or(target_sub, |cap| target_sub.min(cap));
+            let hit_possible = limits.hard_cap().is_some_and(|cap| target_sub >= cap);
+            let exec_bounded = limits
+                .exec_cap
+                .map_or(target_sub, |cap| target_sub.min(cap));
             let mut p = *level_policy;
             p.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(exec_bounded));
-            p.search.budgets.level_work_limit = level_cap_sub.map(|cap| {
-                policy::DetBudget::from_sub_ticks(cap.saturating_sub(cumulative_sub_ticks).max(1))
-            });
+            p.search.budgets.level_work_limit = limits.level_left(cumulative_sub_ticks);
             (coordinator::SolvePhaseMode::TreeQuantum, p, hit_possible)
         }
         BlockPass::TreeQuantum(None) => {
             let mut p = *level_policy;
-            p.execution.work_limit = exec_cap_sub.map(policy::DetBudget::from_sub_ticks);
-            p.search.budgets.level_work_limit = level_cap_sub.map(|cap| {
-                policy::DetBudget::from_sub_ticks(cap.saturating_sub(cumulative_sub_ticks).max(1))
-            });
-            (coordinator::SolvePhaseMode::Full, p, hard_cap_sub.is_some())
+            p.execution.work_limit = limits.exec_cap.map(policy::DetBudget::from_sub_ticks);
+            p.search.budgets.level_work_limit = limits.level_left(cumulative_sub_ticks);
+            (
+                coordinator::SolvePhaseMode::Full,
+                p,
+                limits.hard_cap().is_some(),
+            )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_model::policy;
+
+    fn limits(exec: [Option<u64>; 2], level: Option<u64>, start: u64) -> super::LimitState {
+        let budget = |ticks: Option<u64>| ticks.map(policy::DetBudget::from_sub_ticks);
+        let [mut solve, mut level_policy] = [policy::MipPolicy::default(); 2];
+        solve.execution.work_limit = budget(exec[0]);
+        level_policy.execution.work_limit = budget(exec[1]);
+        level_policy.search.budgets.level_work_limit = budget(level);
+        super::LimitState::new(&solve, &level_policy, start)
+    }
+
+    #[test]
+    fn the_nearest_of_the_three_limits_stops_the_level() {
+        let far = Some(1 << 50);
+        for (exec, level, start, cap) in [
+            ([Some(100), far], far, 0, Some(100)),
+            ([far, Some(100)], far, 0, Some(100)),
+            ([far, far], Some(60), 40, Some(100)),
+            ([Some(100), None], None, 0, Some(100)),
+            ([None, None], None, 7, None),
+        ] {
+            let limits = limits(exec, level, start);
+            assert_eq!(limits.hard_cap(), cap);
+            assert!(!limits.reached(99));
+            assert_eq!(limits.reached(100), cap.is_some());
+        }
+    }
+
+    // A slice is given what the level has left, and never an empty limit.
+    #[test]
+    fn a_slice_gets_the_rest_of_the_level_limit() {
+        let limits = limits([Some(500), None], Some(60), 40);
+        let left = |spent| limits.level_left(spent).map(policy::DetBudget::sub_ticks);
+        assert_eq!(left(70), Some(30));
+        assert_eq!(left(100), Some(1));
     }
 }

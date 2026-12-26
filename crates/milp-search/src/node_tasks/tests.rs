@@ -1958,3 +1958,155 @@ fn shared_incumbents_are_offered_once_wherever_they_are_inserted() {
         );
     }
 }
+
+// The tree verifies under the slot's remaining work like every other stage: a verdict reached at
+// the stop is dropped.
+#[test]
+fn a_tree_candidate_verified_at_the_stop_is_dropped() {
+    let problem = milp_testkit::test_model! {
+        vars: { x: bin, y: bin },
+        rows: [[(x, 1), (y, 1)] >= 1],
+        obj: min [(x, 1), (y, 1)],
+    };
+    let bundle = state::ProblemBundle::unreduced(Arc::new(problem)).unwrap();
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
+    let mip = policy::MipPolicy::default();
+    let view = bare_view(&ctx, mip);
+    // Every run starts from the same work already on the slot's clock.
+    let verified = |stop: Option<u64>| {
+        let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 0).unwrap();
+        slot.state.runtime.clock.charge_sub_ticks(1_000);
+        let before = slot.state.runtime.clock.spent_sub_ticks();
+        let point = heur::PrimalCandidate {
+            values: [1, 0].map(number::Rational::from).to_vec(),
+            objective: number::Rational::from(1),
+            source: heur::CandidateSource::Rounding,
+            rule: None,
+        };
+        let accepted = super::tree_heur_ctx::evaluate_tree_candidates(
+            &mut slot,
+            &view,
+            vec![point],
+            stop.map(|stop| before + stop),
+            None,
+        );
+        let spent = slot.state.runtime.clock.spent_sub_ticks() - before;
+        (accepted.len(), spent)
+    };
+
+    let (accepted, cost) = verified(None);
+    assert_eq!(accepted, 1);
+    assert!(cost > 0);
+    assert_eq!(verified(Some(cost)), (0, cost));
+    assert_eq!(verified(Some(cost + 1)), (1, cost));
+    assert_eq!(verified(Some(0)), (0, 0));
+}
+
+// A view with empty tables, no incumbent and no work limit.
+fn bare_view(
+    ctx: &Arc<state::LevelContext>,
+    mip_policy: policy::MipPolicy,
+) -> super::EpochSharedView {
+    super::EpochSharedView {
+        ctx: Arc::clone(ctx),
+        mip_policy,
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
+                table: Some(Arc::new(pool::CutPool::with_capacity(4))),
+                rev: 1,
+                last_writer: None,
+            },
+            clauses: super::snapshot::SharedTableSnapshot {
+                table: Some(Arc::new(conflict::ConflictStore::from_policy(
+                    &mip_policy.kernel,
+                ))),
+                rev: 1,
+                last_writer: None,
+            },
+            clause_log: crate::commit::clause_log::ClauseLog::default(),
+            pseudocosts: super::snapshot::SharedTableSnapshot {
+                table: Some(Arc::new(super::branch::PseudocostTable::new())),
+                rev: 1,
+                last_writer: None,
+            },
+        },
+        bounds: super::snapshot::EpochBoundsSnapshot {
+            global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            best_dual_bound: None,
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: Arc::new(Vec::new()),
+            nodes_explored: 0,
+        },
+        primals: super::snapshot::EpochPrimalSnapshots {
+            incumbent_kernel_pool: Arc::new(Vec::new()),
+            incumbent_rev: 0,
+            root_primals: None,
+            frac_snapshot: None,
+        },
+        clock_ctx: super::snapshot::EpochClockContext {
+            remaining_work_sub_ticks: None,
+            epoch_index: 1,
+            metrics: metrics::Metrics::new(),
+            level_sub_ticks_at_epoch_start: 0,
+            cumulative_sub_ticks_at_epoch_start: 0,
+        },
+        runtime: super::snapshot::EpochRuntimeMeta {
+            heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
+            search_regime: milp_model::kernel::regime::SearchRegime::default(),
+            topology: worker::ExecutionTopology::SingleWorker,
+            num_workers: 1,
+        },
+        #[cfg(feature = "vipr")]
+        vipr: super::snapshot::EpochViprContext {
+            snapshot: None,
+            leaf_model: None,
+        },
+    }
+}
+
+// A plan naming a worker the runner has no slot for breaks an invariant; the model is fine.
+#[test]
+fn an_epoch_without_the_workers_slot_is_an_invariant_error() {
+    let problem = milp_testkit::test_model! {
+        vars: { x: bin },
+        rows: [],
+        obj: min [(x, 1)],
+    };
+    let bundle = state::ProblemBundle::unreduced(Arc::new(problem)).unwrap();
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
+    let mip = policy::MipPolicy::default();
+    let lowered = Arc::new(
+        milp_model::lp_bridge::direct::lower_kernel_model(&ctx.problems.kernel_model).unwrap(),
+    );
+    let runner = barrier::BarrierRunner::new_with_lowered(
+        exec::Execution::Inline,
+        exec::SolveId::new(0),
+        &ctx,
+        lowered,
+        None,
+        &mip,
+        0,
+    )
+    .unwrap();
+    let plan = epoch::EpochPlan {
+        assignments: vec![epoch::WorkerEpochAssignment {
+            worker_id: clock::WorkerId::new(5),
+            kind: super::search::EpochTaskKind::NodeBatch,
+            node: None,
+            tree_heur: None,
+            tree_heur_cap_sub_ticks: None,
+            heur_mode: epoch::TreeHeurMode::SingleSlot,
+            apply_tree_cuts: false,
+            work_cap_sub_ticks: 1,
+        }],
+    };
+    let err = runner
+        .run_epoch(&plan, &Arc::new(bare_view(&ctx, mip)), None, None)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::SearchError::Invariant { detail } if detail.at() == "barrier::missing_worker_slot"
+    ));
+}

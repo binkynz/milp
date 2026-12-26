@@ -15,7 +15,6 @@
 //! - **Uncertified ray without a rebuild reason:** the dual pivots on; the primal stops.
 //! - **Hold:** the primal's restores its [`Unscaled`](unscaled::Unscaled) measurements and pending
 //!   diagnostics; the dual's leaves its measurements running.
-//! - **Diagnostics:** only the dual reports the factor work it clocked.
 //! - **Budget:** each engine keeps the open one beside the state its pivot loop borrows.
 
 use milp_core::clock;
@@ -24,7 +23,7 @@ use milp_exact::value;
 use crate::basis::{unscaled, verification, work};
 use crate::bound::vertex;
 use crate::cert;
-use crate::counter::{self, touched};
+use crate::counter::{self, delta, diagnostics as counter_diag, touched};
 use crate::solve::{self, solution};
 use crate::{model, scale, session, state};
 
@@ -130,15 +129,7 @@ impl Lifecycle {
     }
 }
 
-/// Operations of one flush that an engine's pricing counts apart from the basis.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Priced {
-    pub(crate) engine: u64,
-    pub(crate) scan: u64,
-    pub(crate) update: u64,
-}
-
-/// Counters already on the clock, kept for the session's tally.
+/// Work already drained from an engine, kept for the session's tally.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Clocked {
     pub(crate) touched: counter::Touched,
@@ -146,41 +137,26 @@ pub(crate) struct Clocked {
 }
 
 impl Clocked {
-    /// Keeps one flush's counters and records them on `clock`, once.
-    pub(crate) fn flush(
-        &mut self,
-        raw: counter::Touched,
-        deltas: touched::ClockWorkDeltas,
-        priced: Priced,
-        clock: &mut clock::DetClock,
-    ) {
-        self.touched.absorb(raw);
-        self.work.absorb(deltas);
-        let engine = raw
-            .solves()
-            .saturating_add(raw.linear.kernel)
-            .saturating_add(raw.passes.recomputed)
-            .saturating_add(priced.engine);
-        for (family, ops) in [
-            (clock::CounterFamily::Engine, engine),
-            (clock::CounterFamily::Scan, priced.scan),
-            (clock::CounterFamily::Factorisation, deltas.factor_ops()),
-            (
-                clock::CounterFamily::Update,
-                deltas.update_ops().saturating_add(priced.update),
-            ),
-        ] {
-            if ops > 0 {
-                clock.record(family, ops);
-            }
-        }
+    /// Records one drain on `clock` and keeps it.
+    pub(crate) fn flush(&mut self, delta: delta::WorkDelta, clock: &mut clock::DetClock) {
+        delta.record(clock);
+        self.keep(delta);
     }
 
-    /// Everything kept since the last call, with `raw` not yet on a clock.
-    pub(crate) fn take_touched(&mut self, raw: counter::Touched) -> counter::Touched {
-        let mut out = std::mem::take(&mut self.touched);
-        out.absorb(raw);
-        out
+    /// Keeps a drain for the tally. Work done between solves, with no clock at hand, is counted
+    /// this way alone.
+    pub(crate) fn keep(&mut self, delta: delta::WorkDelta) {
+        self.touched.absorb(delta.touched);
+        self.work.absorb(delta.steps);
+    }
+
+    pub(crate) fn take_touched(&mut self) -> counter::Touched {
+        std::mem::take(&mut self.touched)
+    }
+
+    /// Moves the kept factor and update entries into `diagnostics`.
+    pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
+        std::mem::take(&mut self.work).apply_to_diagnostics(diagnostics);
     }
 }
 
@@ -190,7 +166,7 @@ mod tests {
 
     use crate::basis::{lifecycle, verification, work};
     use crate::bound::vertex;
-    use crate::counter::{self, touched};
+    use crate::counter::{self, delta, diagnostics as counter_diag, touched};
     use crate::solve::{self, solution};
 
     // A new solve forgets the retry and the surrogate of the last one, and still pays its debt,
@@ -216,39 +192,35 @@ mod tests {
         assert_ne!(lifecycle.budget(pivots), owed);
     }
 
-    // A flush is recorded by family as it is kept, and the tally takes what was kept once.
+    // A flush reaches the clock once and the tally once; what is only kept reaches the tally.
     #[test]
     fn a_flush_is_clocked_once_and_tallied_once() {
-        let mut clock =
-            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let drained = || {
+            let mut touched = counter::Touched::default();
+            touched.linear.kernel = 7;
+            delta::WorkDelta {
+                touched,
+                steps: touched::ClockWorkDeltas {
+                    factor: 5,
+                    devex: 2,
+                    ..touched::ClockWorkDeltas::default()
+                },
+                ..delta::WorkDelta::default()
+            }
+        };
+        let clock = || clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let (mut flushed, mut by_hand) = (clock(), clock());
         let mut clocked = lifecycle::Clocked::default();
-        let mut raw = counter::Touched::default();
-        raw.linear.kernel = 7;
-        let deltas = touched::ClockWorkDeltas {
-            factor: 5,
-            devex: 2,
-            ..touched::ClockWorkDeltas::default()
-        };
-        let priced = lifecycle::Priced {
-            engine: 1,
-            scan: 3,
-            update: 4,
-        };
-        clocked.flush(raw, deltas, priced, &mut clock);
+        clocked.flush(drained(), &mut flushed);
+        clocked.keep(drained());
+        drained().record(&mut by_hand);
+        assert_eq!(flushed.spent_sub_ticks(), by_hand.spent_sub_ticks());
 
-        let mut by_hand =
-            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-        for (family, ops) in [
-            (clock::CounterFamily::Engine, 8),
-            (clock::CounterFamily::Scan, 3),
-            (clock::CounterFamily::Factorisation, 5),
-            (clock::CounterFamily::Update, 6),
-        ] {
-            by_hand.record(family, ops);
-        }
-        assert_eq!(clock.spent_sub_ticks(), by_hand.spent_sub_ticks());
-        assert_eq!(clocked.work, deltas);
-        assert_eq!(clocked.take_touched(raw).linear.kernel, 14);
-        assert_eq!(clocked.take_touched(raw).linear.kernel, 7);
+        assert_eq!(clocked.take_touched().linear.kernel, 14);
+        let mut diagnostics = counter_diag::Diagnostics::default();
+        clocked.drain_into(&mut diagnostics);
+        assert_eq!(diagnostics.algebra.factor, 10);
+        assert_eq!(diagnostics.devex.devex, 4);
+        assert_eq!(clocked, lifecycle::Clocked::default());
     }
 }

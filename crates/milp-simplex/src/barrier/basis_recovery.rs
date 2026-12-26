@@ -149,10 +149,11 @@ pub(super) fn land(
     }
 
     let mut frame = frame::Frame::new(session, pair, matching.owners())?;
-    if clock::CancelToken::any_cancelled(cancel)
-        || clock.is_frame_expired()
-        || frame.factor(cancel)? == frame::Factored::Cancelled
-    {
+    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        return Ok(None);
+    }
+    if frame.factor(cancel)? == frame::Factored::Cancelled {
+        frame.charge(clock);
         return Ok(None);
     }
     let mut limits = push::Limits {

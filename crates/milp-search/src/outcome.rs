@@ -428,6 +428,14 @@ impl From<heur::HeurError> for SearchError {
     fn from(error: heur::HeurError) -> Self {
         match error {
             heur::HeurError::Invariant(detail) => return Self::Invariant { detail },
+            heur::HeurError::SubSolve(source) => {
+                return match source.downcast::<Self>() {
+                    Ok(own) => *own,
+                    Err(source) => Self::Heur {
+                        error: heur::HeurError::SubSolve(source),
+                    },
+                };
+            }
             heur::HeurError::Verify(ref err) => {
                 if let Some(fault) = err.engine_fault() {
                     return Self::Invariant {
@@ -466,23 +474,56 @@ impl SearchError {
         })
     }
 
-    /// Turns an LP refusal the caller has a fallback for into `None`, leaving engine faults as
-    /// errors.
+    /// Whether the error is a fault that must end the solve.
+    ///
+    /// Only the listed errors are not: an LP or a certificate check that declined, a computation
+    /// that was stopped, and presolve integer-range overflow. A new error is a fault until it is
+    /// listed here.
+    pub(crate) fn is_fatal(&self) -> bool {
+        let expected = match self {
+            Self::Lp { .. }
+            | Self::Verify { .. }
+            | Self::Exec {
+                source: exec::ExecError::Cancelled { .. },
+            }
+            | Self::Presolve {
+                error: presolve_record::PresolveError::ArithmeticOverflow,
+            }
+            | Self::Branch {
+                error: branch::BranchError::Stopped { .. },
+            }
+            | Self::Heur {
+                error: heur::HeurError::Stopped { .. },
+            } => true,
+            Self::Branch {
+                error: branch::BranchError::Session(refused),
+            }
+            | Self::Heur {
+                error: heur::HeurError::LpSession(refused),
+            } => refused.engine_fault().is_none(),
+            Self::Branch {
+                error: branch::BranchError::Basis(refused),
+            } => refused.engine_fault().is_none(),
+            Self::Heur {
+                error: heur::HeurError::LpDirect(refused),
+            } => refused.engine_fault().is_none(),
+            Self::Heur {
+                error: heur::HeurError::Verify(refused),
+            } => refused.engine_fault().is_none(),
+            _ => false,
+        };
+
+        !expected
+    }
+
+    /// Turns a refusal the caller has a fallback for into `None`, passing on every fault.
     pub(crate) fn recoverable<T, E>(res: Result<T, E>) -> Result<Option<T>, Self>
     where
         Self: From<E>,
     {
         match res.map_err(Self::from) {
             Ok(value) => Ok(Some(value)),
-            Err(
-                fault @ (Self::Invariant { .. }
-                | Self::Branch {
-                    error: branch::BranchError::Invariant(_),
-                }
-                | Self::Heur {
-                    error: heur::HeurError::Invariant(_),
-                }),
-            ) => Err(fault),
+            Err(err) if err.is_fatal() => Err(err),
             Err(_) => Ok(None),
         }
     }
@@ -496,9 +537,12 @@ impl From<invariant::Error> for SearchError {
 
 #[cfg(test)]
 mod tests {
-    use milp_core::invariant;
+    use milp_core::{clock, exec, invariant};
     use milp_heur as heur;
+    use milp_model::kernel::model as kernel_model;
     use milp_model::lp_bridge::{basis, direct, session, verify};
+    use milp_model::policy;
+    use milp_presolve::record as presolve_record;
     use milp_simplex::model::builder;
     use milp_simplex::session::{self as simplex_session, rowset, snapshot};
 
@@ -564,5 +608,80 @@ mod tests {
         assert!(search::SearchError::recoverable(branch).is_err());
         let heur: Outcome<_> = Err(heur::HeurError::Invariant(own));
         assert!(search::SearchError::recoverable(heur).is_err());
+    }
+
+    fn worker_panicked() -> exec::ExecError {
+        exec::ExecError::WorkerPanicked {
+            solve: exec::SolveId::new(0),
+            worker: clock::WorkerId::MAIN,
+        }
+    }
+
+    // Each of these once came back as `Ok(None)`, as if the LP had declined.
+    #[test]
+    fn recoverable_passes_on_everything_but_the_expected_refusals() {
+        let model = || kernel_model::ModelError::OffsetOverflow;
+        let faults: Vec<search::SearchError> = vec![
+            worker_panicked().into(),
+            exec::ExecError::PoolShutDown.into(),
+            policy::PolicyError::PerMilleOutOfRange { value: 1_001 }.into(),
+            model().into(),
+            presolve_record::PresolveError::from(invariant::Error::new(&"outcome::tests")).into(),
+            branch::BranchError::from(policy::PolicyError::PerMilleOutOfRange { value: 1_001 })
+                .into(),
+            branch::BranchError::from(model()).into(),
+            branch::BranchError::EmptyCandidateSet.into(),
+            heur::HeurError::from(policy::PolicyError::PerMilleOutOfRange { value: 1_001 }).into(),
+            heur::HeurError::from(model()).into(),
+        ];
+        for fault in faults {
+            assert!(fault.is_fatal(), "{fault}");
+            let kept = fault.to_string();
+            match search::SearchError::recoverable::<(), _>(Err(fault)) {
+                Err(passed) => assert_eq!(passed.to_string(), kept),
+                Ok(_) => panic!("swallowed: {kept}"),
+            }
+        }
+    }
+
+    #[test]
+    fn recoverable_takes_refusals_and_stops_for_none() {
+        let limit = clock::StopReason::WorkLimit;
+        let refusals: Vec<search::SearchError> = vec![
+            session::SessionError::CutRejected.into(),
+            search::SearchError::Verify {
+                detail: String::new(),
+            },
+            exec::ExecError::Cancelled {
+                solve: exec::SolveId::new(0),
+            }
+            .into(),
+            presolve_record::PresolveError::ArithmeticOverflow.into(),
+            branch::BranchError::from(session::SessionError::CutRejected).into(),
+            branch::BranchError::Stopped { reason: limit }.into(),
+            heur::HeurError::from(session::SessionError::CutRejected).into(),
+            heur::HeurError::from(verify::VerifyError::BoundRejected).into(),
+            heur::HeurError::Stopped { reason: limit }.into(),
+        ];
+        for refusal in refusals {
+            assert!(!refusal.is_fatal(), "{refusal}");
+            assert!(matches!(
+                search::SearchError::recoverable::<(), _>(Err(refusal)),
+                Ok(None)
+            ));
+        }
+    }
+
+    // A fault inside a sub-MIP comes out of the heuristic that ran it as the error it was.
+    #[test]
+    fn a_sub_solve_fault_keeps_its_type_through_the_heuristics() {
+        let carried =
+            heur::HeurError::SubSolve(Box::new(search::SearchError::from(worker_panicked())));
+        assert!(matches!(
+            search::SearchError::from(carried),
+            search::SearchError::Exec {
+                source: exec::ExecError::WorkerPanicked { .. }
+            }
+        ));
     }
 }

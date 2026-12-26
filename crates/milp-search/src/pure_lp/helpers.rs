@@ -68,7 +68,9 @@ pub(super) fn run_in_stop_frame<T>(
     op: impl FnOnce(&mut clock::DetClock) -> T,
 ) -> T {
     let stop_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-    let res = search::with_optional_stop_frame(work_clock, stop_rem, op);
+    let res = work_clock
+        .run_with_stop(stop_rem, clock::ZeroStop::FloorToOne, op)
+        .value;
     clock_merge::merge_pending(work_clock, global_clock);
     res
 }

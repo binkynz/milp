@@ -2,24 +2,20 @@
 
 use milp_core::clock;
 
-use crate::basis::{self as shared_basis, lifecycle};
-use crate::counter::{self, diagnostics as counter_diag};
+use crate::basis as shared_basis;
+use crate::counter::{self, delta, diagnostics as counter_diag};
 
 impl super::Dual {
-    fn take_clock_work_deltas(
-        &mut self,
-        basis: &mut shared_basis::Basis,
-    ) -> counter::touched::ClockWorkDeltas {
-        let mut deltas = basis.take_clock_work_deltas();
-        let (dse_update, refresh, devex) = self.pricing.take_clock_work_deltas();
-        deltas.dse_update = dse_update;
-        deltas.refresh = refresh;
-        deltas.devex = devex;
-        deltas.chuzc = self.step.ratio.take_clock_work_deltas();
-        let (primal_update, dual_update) = self.telemetry.trace.take_clock_work_deltas();
-        deltas.primal_update = primal_update;
-        deltas.dual_update = dual_update;
-        deltas
+    fn take_delta(&mut self, basis: &mut shared_basis::Basis) -> delta::WorkDelta {
+        let mut delta = basis.take_delta();
+        delta.touched.linear.chuzr = self.pricing.take_examined();
+        delta.priced.engine = delta.touched.linear.chuzr;
+
+        let steps = &mut delta.steps;
+        (steps.dse_update, steps.refresh, steps.devex) = self.pricing.take_clock_work_deltas();
+        steps.chuzc = self.step.ratio.take_clock_work_deltas();
+        (steps.primal_update, steps.dual_update) = self.telemetry.trace.take_clock_work_deltas();
+        delta
     }
 
     fn drain_cycle_diagnostics(
@@ -43,29 +39,22 @@ impl super::Dual {
         clock: &mut clock::DetClock,
     ) {
         basis.settle_copied(clock);
-        let mut raw = basis.take_touched();
-        raw.linear.chuzr = self.pricing.take_examined();
-        let deltas = self.take_clock_work_deltas(basis);
-        let priced = lifecycle::Priced {
-            engine: raw.linear.chuzr,
-            ..lifecycle::Priced::default()
-        };
-        self.clocked.flush(raw, deltas, priced, clock);
+        let delta = self.take_delta(basis);
+        self.clocked.flush(delta, clock);
     }
 
     pub(crate) fn take_touched(&mut self, basis: &mut shared_basis::Basis) -> counter::Touched {
-        let mut raw = basis.take_touched();
-        raw.linear.chuzr = self.pricing.take_examined();
-        self.clocked.take_touched(raw)
+        let delta = self.take_delta(basis);
+        self.clocked.keep(delta);
+        self.clocked.take_touched()
     }
 
     pub(crate) fn take_diagnostics(
         &mut self,
         basis: &mut shared_basis::Basis,
     ) -> counter_diag::Diagnostics {
-        let work = std::mem::take(&mut self.clocked.work);
         let mut diagnostics = self.drain_cycle_diagnostics(basis);
-        work.apply_to_diagnostics(&mut diagnostics);
+        self.clocked.drain_into(&mut diagnostics);
         diagnostics.retried = self.telemetry.retried;
         self.telemetry.retried = counter_diag::Retried::default();
         diagnostics

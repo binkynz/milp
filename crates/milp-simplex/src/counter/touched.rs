@@ -307,6 +307,23 @@ impl ClockWorkDeltas {
             .saturating_add(self.devex)
     }
 
+    /// The entries under the session counters that total them.
+    pub(crate) fn counted(&self) -> Touched {
+        Touched {
+            linear: LinearTouched {
+                factor: self.factor,
+                update: self.update_ops(),
+                ..LinearTouched::default()
+            },
+            passes: PassTouched {
+                eliminated: self.eliminated,
+                replaced: self.replaced,
+                ..PassTouched::default()
+            },
+            ..Touched::default()
+        }
+    }
+
     pub(crate) fn apply_to_diagnostics(&self, diagnostics: &mut counter_diag::Diagnostics) {
         let add = |total: &mut u64, part: u64| *total = total.saturating_add(part);
         add(&mut diagnostics.algebra.factor, self.factor);

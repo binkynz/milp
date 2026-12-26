@@ -136,9 +136,12 @@ pub(super) fn ensure_lp_primals_step(
     let t_init = muts.det_clock.spent_sub_ticks();
     let rem_init = search::remaining_work_sub_ticks(lctx.mip_policy, muts.global_clock);
     let req = purge::root_lp_request(lctx.mip_policy, prob.constraints().len(), None);
-    let out = search::with_optional_stop_frame(muts.det_clock, rem_init, |active_clk| {
-        muts.lp.solve(req, lctx.cancel, active_clk)
-    })?;
+    let out = muts
+        .det_clock
+        .run_with_stop(rem_init, clock::ZeroStop::FloorToOne, |active_clk| {
+            muts.lp.solve(req, lctx.cancel, active_clk)
+        })
+        .value?;
     muts.delta.lp_solves = muts.delta.lp_solves.saturating_add(1);
     muts.delta.simplex_pivots = muts
         .delta

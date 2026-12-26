@@ -44,17 +44,19 @@ pub(super) fn try_settle_or_adopt_aux(
     }
     let global_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
     let settle_cap = settle_cap_from_policy(mip_policy.search.budgets.root_stage_cap);
-    let decision = search::with_optional_stop_frame(det_clock, global_rem, |active_clk| {
-        completion_working::settle_primary_or_adopt_aux(
-            primary_lp,
-            policy::PositiveCount::const_new(64),
-            settle_cap,
-            Some(settlement),
-            mip_policy.lp_bridge.aux_settle_adopt_settled,
-            cancel,
-            active_clk,
-        )
-    })?;
+    let decision = det_clock
+        .run_with_stop(global_rem, clock::ZeroStop::FloorToOne, |active_clk| {
+            completion_working::settle_primary_or_adopt_aux(
+                primary_lp,
+                policy::PositiveCount::const_new(64),
+                settle_cap,
+                Some(settlement),
+                mip_policy.lp_bridge.aux_settle_adopt_settled,
+                cancel,
+                active_clk,
+            )
+        })
+        .value?;
     delta.lp_solves = delta.lp_solves.saturating_add(1);
     delta.simplex_pivots = delta
         .simplex_pivots

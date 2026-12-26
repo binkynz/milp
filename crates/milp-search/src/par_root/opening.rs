@@ -152,10 +152,11 @@ fn certify_stopped_bound_with_budget(
     cancel: Option<&clock::CancelToken>,
     det_clock: &mut clock::DetClock,
 ) -> Result<Option<milp_simplex::bound::Safe>, session::SessionError> {
-    search::with_exact_stop_frame(det_clock, cert_rem, |active_clk| {
-        primary_lp.certify_stopped_bound(cancel, active_clk)
-    })
-    .0
+    det_clock
+        .run_with_stop(cert_rem, clock::ZeroStop::AlreadyExpired, |active_clk| {
+            primary_lp.certify_stopped_bound(cancel, active_clk)
+        })
+        .value
 }
 
 /// Certifies the bound of the stopped root LP within the remaining work and charges that work.

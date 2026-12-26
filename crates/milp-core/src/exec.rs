@@ -219,6 +219,16 @@ impl Execution {
         }
     }
 
+    /// Returns an epoch identifier that no other solve sharing this execution's threads is using.
+    ///
+    /// Only a [`ThreadPool`] is shared between solves; the other modes always return `0`.
+    pub fn next_solve_id(&self) -> SolveId {
+        match self {
+            Execution::Inline | Execution::Dedicated(_) => SolveId::new(0),
+            Execution::Pool { pool, .. } => pool.next_solve_id(),
+        }
+    }
+
     /// Returns an execution mode for a nested phase, capped at
     /// `min(self.workers(), max_workers)` logical workers.
     ///

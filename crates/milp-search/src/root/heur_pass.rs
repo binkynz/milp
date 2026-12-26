@@ -1,5 +1,6 @@
 //! Root heuristic pass execution, unboundedness certification, and reduced-cost table construction.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use milp_core::{clock, domain, problem, proof, space};
@@ -11,6 +12,7 @@ use milp_model::policy;
 
 use super::budgets;
 use crate::branch::{reduced_costs, state};
+use crate::node_tasks::candidates;
 use crate::{self as search, clock_merge, commit, node_tasks, pure_lp};
 
 pub(super) fn try_certify_unbounded_at_incumbent(
@@ -27,17 +29,19 @@ pub(super) fn try_certify_unbounded_at_incumbent(
     if rem == Some(0) {
         return Ok(None);
     }
-    let res = search::with_optional_stop_frame(main_clk, rem, |active_clk| {
-        pure_lp::ray::original_ray_at_with_held_levels(
-            ray.cloned(),
-            &ctx.problems.original_problem,
-            active_level,
-            held_levels,
-            Some(incumbent.point.values.as_slice()),
-            opts,
-            active_clk,
-        )
-    });
+    let res = main_clk
+        .run_with_stop(rem, clock::ZeroStop::FloorToOne, |active_clk| {
+            pure_lp::ray::original_ray_at_with_held_levels(
+                ray.cloned(),
+                &ctx.problems.original_problem,
+                active_level,
+                held_levels,
+                Some(incumbent.point.values.as_slice()),
+                opts,
+                active_clk,
+            )
+        })
+        .value;
     clock_merge::merge_pending(main_clk, global_clock);
     Ok(res?.ok())
 }
@@ -91,6 +95,67 @@ pub(super) struct RootHeurPassContext<'a> {
     pub(super) completion_headroom_cap: u64,
     pub(super) selected_rules: &'a [heur::RuleFamily],
     pub(super) cancel: Option<&'a clock::CancelToken>,
+}
+
+// Adopts and announces what a root pass verifies, each adoption tightening the cutoff.
+struct PassVerifyHost<'a> {
+    pass: &'a RootHeurPassContext<'a>,
+    global_clock: &'a mut clock::GlobalClock,
+    global_metrics: &'a mut metrics::Metrics,
+    suite: &'a mut suite::HeurSuite,
+    best: &'a mut Option<search::IncumbentRecord>,
+    verified: &'a mut Vec<search::IncumbentRecord>,
+    observer: &'a mut dyn search::SearchObserver,
+    improved: bool,
+}
+
+impl candidates::VerifyHost for PassVerifyHost<'_> {
+    fn remaining(&self, _clk: &clock::DetClock) -> Option<u64> {
+        search::remaining_work_sub_ticks(self.pass.mip_policy, self.global_clock)
+    }
+
+    fn input(&self) -> node_tasks::HeurEvalInput<'_> {
+        node_tasks::HeurEvalInput {
+            ctx: self.pass.ctx,
+            mip_policy: self.pass.mip_policy,
+            incumbent_bound: self.best.as_ref().map(|b| &b.point.objective),
+            incumbent_rank: None,
+            held_limits: self.pass.exact_held,
+            found_at_node: 0,
+            found_work_sub_ticks: self.global_clock.level_sub_ticks(),
+            discovery: search::Discovery::new(
+                heur::ExecutionStage::Root,
+                metrics::Phase::RootHeuristics,
+                self.global_clock.cumulative_sub_ticks(),
+            ),
+            cancel: self.pass.cancel,
+        }
+    }
+
+    fn charge(&mut self, clk: &mut clock::DetClock) {
+        let spent = clock_merge::merge_pending(clk, self.global_clock);
+        self.global_metrics
+            .record_phase(metrics::Phase::RootHeuristics, spent);
+    }
+
+    fn accept(&mut self, record: search::IncumbentRecord) -> ControlFlow<()> {
+        let ctx = self.pass.ctx;
+        budgets::record_verified_incumbent(self.verified, record.clone());
+        if let Some(crushed) = commit::crush_incumbent_for_pool(ctx, &record) {
+            self.suite.pool.insert(self.pass.km, crushed);
+        }
+        if budgets::is_better_incumbent(ctx, &record, self.best.as_ref()) {
+            self.improved = true;
+            commit::announce_incumbent(
+                self.observer,
+                ctx.objective.active_level,
+                &record,
+                self.global_clock.cumulative_sub_ticks(),
+            );
+            search::adopt_incumbent(self.best, record);
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 pub(super) fn run_root_heur_pass(
@@ -173,60 +238,18 @@ pub(super) fn run_root_heur_pass(
     }
     global_clock.absorb(main_clk);
 
-    let mut improved = false;
-    for cand in cands {
-        let cand_rem = search::remaining_work_sub_ticks(pass.mip_policy, global_clock);
-        if cand_rem == Some(0) || clock::CancelToken::any_cancelled(pass.cancel) {
-            break;
-        }
-        let evaluated = search::with_optional_stop_frame(main_clk, cand_rem, |active_clk| {
-            node_tasks::incumbent_from_heur_candidate(
-                node_tasks::HeurEvalInput {
-                    ctx: pass.ctx,
-                    mip_policy: pass.mip_policy,
-                    incumbent_bound: best_incumbent.as_ref().map(|b| &b.point.objective),
-                    held_limits: pass.exact_held,
-                    found_at_node: 0,
-                    found_work_sub_ticks: global_clock.level_sub_ticks(),
-                    discovery: search::Discovery::new(
-                        heur::ExecutionStage::Root,
-                        metrics::Phase::RootHeuristics,
-                        global_clock.cumulative_sub_ticks(),
-                    ),
-                    cancel: pass.cancel,
-                },
-                cand,
-                active_clk,
-            )
-        });
-        let eval_sub = clock_merge::merge_pending(main_clk, global_clock);
-        global_metrics.record_phase(metrics::Phase::RootHeuristics, eval_sub);
-        let eval_budget_ok = matches!(
-            search::check_budget(pass.mip_policy, global_clock, pass.cancel),
-            clock::CheckOutcome::Continue
-        );
-        if let Some(rec) = evaluated
-            && eval_budget_ok
-        {
-            budgets::record_verified_incumbent(verified_pool, rec.clone());
-            if let Some(crushed) = commit::crush_incumbent_for_pool(pass.ctx, &rec) {
-                suite_driver.pool.insert(pass.km, crushed);
-            }
-            if budgets::is_better_incumbent(pass.ctx, &rec, best_incumbent.as_ref()) {
-                improved = true;
-                commit::announce_incumbent(
-                    observer,
-                    pass.ctx.objective.active_level,
-                    &rec,
-                    global_clock.cumulative_sub_ticks(),
-                );
-                search::adopt_incumbent(best_incumbent, rec);
-            }
-        }
-        if !eval_budget_ok {
-            break;
-        }
-    }
+    let mut host = PassVerifyHost {
+        pass,
+        global_clock,
+        global_metrics,
+        suite: suite_driver,
+        best: best_incumbent,
+        verified: verified_pool,
+        observer,
+        improved: false,
+    };
+    candidates::verify_candidates_bounded(main_clk, cands, pass.cancel, &mut host);
+    let improved = host.improved;
 
     let total_spent = main_clk.spent_sub_ticks().saturating_sub(t_h);
 

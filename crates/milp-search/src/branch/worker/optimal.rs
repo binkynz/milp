@@ -8,7 +8,6 @@ use milp_model::lp_bridge::{basis, session};
 
 use super::learning;
 use super::step;
-use crate as search;
 use crate::branch::{self, eval, probe, select, spawn, store, trail};
 
 pub(super) fn fill_optimal_candidates(
@@ -410,8 +409,10 @@ fn handle_optimal_node_with_cands(
         select::LpSelectContext::new(objective_approx, lp_cutoff, spec.ctx.objective.offset)
             .with_objective(spec.ctx.objective)
             .with_resolve_pass(resolve_pass);
-    let sel_res =
-        search::with_optional_stop_frame(&mut worker.runtime.clock, sel_stop, |active_clk| {
+    let sel_res = worker
+        .runtime
+        .clock
+        .run_with_stop(sel_stop, clock::ZeroStop::FloorToOne, |active_clk| {
             worker
                 .policies
                 .branch_selector
@@ -422,7 +423,8 @@ fn handle_optimal_node_with_cands(
                     tables.cancel,
                     active_clk,
                 )
-        });
+        })
+        .value;
     let mut proof_bounds = select_rt.proof_bounds;
     if cert_pol.emit_vipr_certificate {
         proof_bounds = select::StrongBranchProofBounds::default();

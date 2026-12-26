@@ -60,17 +60,19 @@ pub(super) fn detect_ray_budgeted(
     if ray_rem == Some(0) {
         return Ok(None);
     }
-    let res = search::with_optional_stop_frame(det_clock, ray_rem, |active_clk| {
-        pure_lp::ray::detect_unbounded_ray_with_held_levels(
-            &ctx.problems.problem,
-            ctx.objective.active_level,
-            held_levels,
-            lowered,
-            mip_policy,
-            cancel,
-            active_clk,
-        )
-    });
+    let res = det_clock
+        .run_with_stop(ray_rem, clock::ZeroStop::FloorToOne, |active_clk| {
+            pure_lp::ray::detect_unbounded_ray_with_held_levels(
+                &ctx.problems.problem,
+                ctx.objective.active_level,
+                held_levels,
+                lowered,
+                mip_policy,
+                cancel,
+                active_clk,
+            )
+        })
+        .value;
     clock_merge::charge_phase(det_clock, global_clock, delta, metrics::Phase::RootLp);
     res
 }

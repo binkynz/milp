@@ -178,7 +178,7 @@ impl<'e> Tableau<'e> {
         let var = state.partition().basic_at(position)?;
 
         workspace.btran_tableau(basis.inverse_mut(), position)?;
-        counters.touched.absorb(basis.take_touched());
+        counters.touched.absorb(basis.take_delta().into_counts());
         match scaling.logical(var) {
             Some(row) => {
                 scaling

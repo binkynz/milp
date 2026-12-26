@@ -1,4 +1,4 @@
-use milp_core::{clock, invariant};
+use milp_core::{clock, exec, invariant};
 use milp_heur as heur;
 use milp_model::policy;
 use milp_presolve::record as presolve_record;
@@ -64,12 +64,6 @@ fn fatal_search_error_skips_recoverable_sub_solve_errors() {
         .is_none()
     );
     assert!(
-        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Model {
-            detail: "model failure".to_owned(),
-        })
-        .is_none()
-    );
-    assert!(
         super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Verify {
             detail: "verify failure".to_owned(),
         })
@@ -97,6 +91,27 @@ fn fatal_search_error_skips_recoverable_sub_solve_errors() {
         })
         .is_none()
     );
+}
+
+// A fault inside a sub-MIP is no "no solution found": it leaves the heuristic with its cause.
+#[test]
+fn fatal_search_error_passes_on_worker_and_model_faults() {
+    let panicked = exec::ExecError::WorkerPanicked {
+        solve: exec::SolveId::new(0),
+        worker: clock::WorkerId::MAIN,
+    };
+    for fault in [
+        search::SearchError::from(panicked),
+        search::SearchError::from(exec::ExecError::PoolShutDown),
+        search::SearchError::Model {
+            detail: "model failure".to_owned(),
+        },
+    ] {
+        let cause = fault.to_string();
+        let passed = super::SearchSubSolveRunner::fatal_search_error(fault).expect("a fault");
+        assert!(matches!(passed, heur::HeurError::SubSolve(_)), "{passed}");
+        assert_eq!(search::SearchError::from(passed).to_string(), cause);
+    }
 }
 
 fn build_sub_solve_knapsack(n: usize) -> milp_model::kernel::model::Model {

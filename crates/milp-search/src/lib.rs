@@ -6,7 +6,7 @@
 //! (`tie_passes`), persistent lexicographic working formulations (`holds`, `levels`), and
 //! parent-space progress events for decomposed levels (`level_events`).
 
-use milp_core::{clock, exec, problem, space, util};
+use milp_core::{clock, problem, space, util};
 use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::metrics;
@@ -411,54 +411,6 @@ pub(crate) fn load_basis_or_cold(
             Ok(false)
         }
         Err(err) => Err(err),
-    }
-}
-
-/// Runs `op` under an outer stop frame when `stop_sub_ticks` is `Some`, guaranteeing the frame
-/// expires at the remaining budget without altering inner heuristic planning.
-pub(crate) fn with_optional_stop_frame<T>(
-    clk: &mut clock::DetClock,
-    stop_sub_ticks: Option<u64>,
-    op: impl FnOnce(&mut clock::DetClock) -> T,
-) -> T {
-    with_optional_stop_frame_expired(clk, stop_sub_ticks, op).0
-}
-
-/// Runs `op` under an outer stop frame when `stop_sub_ticks` is `Some`, returning both the
-/// result and whether the frame was expired on exit.
-pub(crate) fn with_optional_stop_frame_expired<T>(
-    clk: &mut clock::DetClock,
-    stop_sub_ticks: Option<u64>,
-    op: impl FnOnce(&mut clock::DetClock) -> T,
-) -> (T, bool) {
-    with_exact_stop_frame(clk, stop_sub_ticks.map(|limit| limit.max(1)), op)
-}
-
-/// Like [`with_optional_stop_frame_expired`], but a zero `stop_sub_ticks` is honored as an
-/// already expired frame instead of being floored to one sub-tick.
-pub(crate) fn with_exact_stop_frame<T>(
-    clk: &mut clock::DetClock,
-    stop_sub_ticks: Option<u64>,
-    op: impl FnOnce(&mut clock::DetClock) -> T,
-) -> (T, bool) {
-    match stop_sub_ticks {
-        Some(limit) => {
-            let mut frame = clk.push_stop_frame_sub_ticks(limit);
-            let res = op(frame.clock_mut());
-            let expired = frame.is_expired();
-            let _ = frame.finish();
-            (res, expired)
-        }
-        None => (op(clk), false),
-    }
-}
-
-/// Returns an epoch identifier no other solve on `execution`'s pool is using.
-pub(crate) fn next_solve_id(execution: &exec::Execution) -> exec::SolveId {
-    match execution {
-        exec::Execution::Pool { pool, .. } => pool.next_solve_id(),
-        // Without a shared pool there is nothing to tell apart.
-        _ => exec::SolveId::new(0),
     }
 }
 

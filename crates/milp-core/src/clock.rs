@@ -32,6 +32,7 @@
 mod family;
 mod frame;
 mod global;
+mod reserve;
 #[cfg(test)]
 mod tests;
 mod typed_frame;
@@ -45,8 +46,9 @@ use crate::util;
 pub use self::family::{
     CounterFamily, FamilyWeights, NODE_BASE_OPS, SIMPLEX_PIVOT_OPS, UnweightedStats,
 };
-pub use self::frame::{ClockFrame, ClockStack, ClockView, DummyClockGuard};
+pub use self::frame::{ClockFrame, ClockStack, ClockView, DummyClockGuard, StopRun, ZeroStop};
 pub use self::global::{ClockDelta, DeterministicRng, GlobalClock};
+pub use self::reserve::ReservePolicy;
 pub use self::typed_frame::{BudgetFrame, StopFrame};
 
 /// Dense identifier of a logical solver worker (`0` is [`WorkerId::MAIN`]).
@@ -553,22 +555,44 @@ impl DetClock {
         }
     }
 
-    /// Runs `op` inside a [`StopFrame`] when `stop_sub_ticks` is `Some`, or directly otherwise.
+    /// Runs `op` inside a [`StopFrame`] when `stop_sub_ticks` is `Some`, or directly otherwise, and
+    /// reports whether that frame was expired on exit.
     ///
-    /// A zero stop is raised to one sub-tick, so `op` never starts inside a frame that this call
-    /// already expired.
-    pub fn with_optional_stop_frame<T>(
+    /// The stop bounds expiry only (see [`DetClock::push_stop_frame_sub_ticks`]), and `zero` says
+    /// what a stop of no work at all means.
+    pub fn run_with_stop<T>(
         &mut self,
         stop_sub_ticks: Option<u64>,
+        zero: ZeroStop,
         op: impl FnOnce(&mut DetClock) -> T,
-    ) -> T {
-        match stop_sub_ticks {
-            Some(limit) => {
-                let mut frame = self.push_typed_stop_frame_sub_ticks(limit.max(1));
-                op(frame.clock_mut())
-            }
-            None => op(self),
+    ) -> StopRun<T> {
+        let Some(stop) = stop_sub_ticks else {
+            return StopRun {
+                value: op(self),
+                expired: false,
+            };
+        };
+        let mut frame = self.push_typed_stop_frame_sub_ticks(zero.applied_to(stop));
+        let value = op(frame.clock_mut());
+
+        StopRun {
+            value,
+            expired: frame.is_expired(),
         }
+    }
+
+    /// Returns the work left before the innermost frame expires, whichever of its budget and stop
+    /// deadlines is nearer, in sub-ticks, or `None` when no frame is open.
+    ///
+    /// For forwarding a hard stop only, never for planning: the value may depend on the global
+    /// work limit, so a decision read from it would differ under a larger limit. Plan with
+    /// [`DetClock::frame_budget_remaining_sub_ticks`] instead.
+    #[must_use]
+    pub fn effective_stop_remaining_sub_ticks(&self) -> Option<u64> {
+        self.active
+            .stack
+            .current_deadline()
+            .map(|deadline| deadline.saturating_sub(self.active.sub_ticks))
     }
 
     /// Returns the deterministic work still available to planning decisions in the active

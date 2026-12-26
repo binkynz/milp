@@ -12,7 +12,7 @@
 
 use milp_core::clock;
 
-use crate::counter::{self, diagnostics as counter_diag};
+use crate::counter::{self, delta, diagnostics as counter_diag};
 use crate::factor::{self, policy as factor_policy, route};
 use crate::sparse::scattered;
 use crate::state::{partition, primal};
@@ -610,21 +610,12 @@ impl Basis {
         self.inverse.update(position)
     }
 
-    pub(crate) fn take_touched(&mut self) -> counter::Touched {
-        let mut touched = self.inverse.take_touched();
-        touched.linear.price = self.workspace.take_priced();
-        touched.passes.recomputed = self.maintenance.recompute.take_passed();
-        touched
-    }
-
-    pub(crate) fn take_clock_work_deltas(&mut self) -> counter::touched::ClockWorkDeltas {
-        let (factor, eliminated, replaced) = self.inverse.take_clock_work_deltas();
-        counter::touched::ClockWorkDeltas {
-            factor,
-            eliminated,
-            replaced,
-            ..counter::touched::ClockWorkDeltas::default()
-        }
+    /// The factor's, the pricing's and the recomputations' work since the last drain.
+    pub(crate) fn take_delta(&mut self) -> delta::WorkDelta {
+        let mut delta = self.inverse.take_delta();
+        delta.touched.linear.price = self.workspace.take_priced();
+        delta.touched.passes.recomputed = self.maintenance.recompute.take_passed();
+        delta
     }
 
     pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {

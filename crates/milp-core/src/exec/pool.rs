@@ -111,8 +111,7 @@ impl ThreadPool {
         }
 
         let num_workers = workers.as_usize();
-        let results: Arc<Mutex<Vec<Option<R>>>> =
-            Arc::new(Mutex::new((0..num_workers).map(|_| None).collect()));
+        let results: Arc<Slots<R>> = Arc::new(Slots::new(num_workers));
         let task_arc: Arc<F> = Arc::new(task);
         let cancel_arc: Option<clock::CancelToken> = cancel.cloned();
         let barrier = Arc::new(Condvar::new());
@@ -126,13 +125,7 @@ impl ThreadPool {
             tasks.push_back(QueuedTask {
                 worker,
                 cancel: cancel_ref,
-                run: Box::new(move || {
-                    let out = task_ref(worker);
-                    let mut guard = util::lock_unpoisoned(&results_ref);
-                    if let Some(slot) = guard.get_mut(worker.index()) {
-                        *slot = Some(out);
-                    }
-                }),
+                run: Box::new(move || results_ref.fill(worker, &*task_ref)),
             });
         }
 
@@ -169,22 +162,11 @@ impl ThreadPool {
                 .get(&solve)
                 .is_some_and(|queue| queue.health == QueueHealth::Poisoned)
         };
-        if !main_aborted {
-            let main_res = run_as_worker(|| task_arc(clock::WorkerId::MAIN));
-            match main_res {
-                Ok(out) => {
-                    let mut guard = util::lock_unpoisoned(&results);
-                    if let Some(slot) = guard.get_mut(clock::WorkerId::MAIN.index()) {
-                        *slot = Some(out);
-                    }
-                }
-                Err(_) => {
-                    let mut state = util::lock_unpoisoned(&self.inner.shared.state);
-                    if let Some(queue) = state.solves.get_mut(&solve) {
-                        queue.health = QueueHealth::Poisoned;
-                        queue.panicked_worker.get_or_insert(clock::WorkerId::MAIN);
-                    }
-                }
+        if !main_aborted && run_slot(&results, clock::WorkerId::MAIN, &*task_arc).is_err() {
+            let mut state = util::lock_unpoisoned(&self.inner.shared.state);
+            if let Some(queue) = state.solves.get_mut(&solve) {
+                queue.health = QueueHealth::Poisoned;
+                queue.panicked_worker.get_or_insert(clock::WorkerId::MAIN);
             }
         }
 
@@ -233,13 +215,44 @@ impl ThreadPool {
             });
         }
 
-        let mut guard = util::lock_unpoisoned(&results);
-        let collected: Option<Vec<R>> = guard.iter_mut().map(Option::take).collect();
-        match collected {
-            Some(values) => Ok(values),
-            None => Err(exec::ExecError::Cancelled { solve }),
+        results.collect(solve)
+    }
+}
+
+/// One result cell for each logical worker of a multi-worker epoch.
+struct Slots<R>(Mutex<Vec<Option<R>>>);
+
+impl<R> Slots<R> {
+    fn new(workers: usize) -> Slots<R> {
+        Slots(Mutex::new((0..workers).map(|_| None).collect()))
+    }
+
+    /// Runs `task` as `worker` and keeps its result. A panic passes through.
+    fn fill(&self, worker: clock::WorkerId, task: &impl Fn(clock::WorkerId) -> R) {
+        let out = task(worker);
+        if let Some(slot) = util::lock_unpoisoned(&self.0).get_mut(worker.index()) {
+            *slot = Some(out);
         }
     }
+
+    /// Takes every result in worker order. A cell left empty without a panic was skipped by
+    /// cancellation.
+    fn collect(&self, solve: exec::SolveId) -> Result<Vec<R>, exec::ExecError> {
+        util::lock_unpoisoned(&self.0)
+            .iter_mut()
+            .map(Option::take)
+            .collect::<Option<Vec<R>>>()
+            .ok_or(exec::ExecError::Cancelled { solve })
+    }
+}
+
+/// Runs `task` as `worker` of a multi-worker epoch and keeps its result, containing any panic.
+fn run_slot<R>(
+    slots: &Slots<R>,
+    worker: clock::WorkerId,
+    task: &impl Fn(clock::WorkerId) -> R,
+) -> thread::Result<()> {
+    run_as_worker(|| slots.fill(worker, task))
 }
 
 struct PoolInner {
@@ -457,57 +470,27 @@ where
     }
 
     let count = workers.as_usize();
-    let results: Mutex<Vec<Option<R>>> = Mutex::new((0..count).map(|_| None).collect());
+    let results = Slots::new(count);
     let panicked: Mutex<Option<clock::WorkerId>> = Mutex::new(None);
+    let run = |worker: clock::WorkerId| {
+        if !cancel.is_some_and(clock::CancelToken::is_cancelled)
+            && run_slot(&results, worker, task).is_err()
+        {
+            util::lock_unpoisoned(&panicked).get_or_insert(worker);
+        }
+    };
 
     thread::scope(|scope| {
         for w in 1..workers.get() {
-            let worker = clock::WorkerId::new(w);
-            let results_ref = &results;
-            let panicked_ref = &panicked;
-            scope.spawn(move || {
-                if cancel.is_some_and(clock::CancelToken::is_cancelled) {
-                    return;
-                }
-                match run_as_worker(|| task(worker)) {
-                    Ok(value) => {
-                        let mut guard = util::lock_unpoisoned(results_ref);
-                        if let Some(slot) = guard.get_mut(worker.index()) {
-                            *slot = Some(value);
-                        }
-                    }
-                    Err(_) => {
-                        let mut guard = util::lock_unpoisoned(panicked_ref);
-                        guard.get_or_insert(worker);
-                    }
-                }
-            });
+            let run = &run;
+            scope.spawn(move || run(clock::WorkerId::new(w)));
         }
-
-        if !cancel.is_some_and(clock::CancelToken::is_cancelled) {
-            match run_as_worker(|| task(clock::WorkerId::MAIN)) {
-                Ok(value) => {
-                    let mut guard = util::lock_unpoisoned(&results);
-                    if let Some(slot) = guard.get_mut(clock::WorkerId::MAIN.index()) {
-                        *slot = Some(value);
-                    }
-                }
-                Err(_) => {
-                    let mut guard = util::lock_unpoisoned(&panicked);
-                    guard.get_or_insert(clock::WorkerId::MAIN);
-                }
-            }
-        }
+        run(clock::WorkerId::MAIN);
     });
 
     if let Some(worker) = *util::lock_unpoisoned(&panicked) {
         return Err(exec::ExecError::WorkerPanicked { solve, worker });
     }
 
-    let mut guard = util::lock_unpoisoned(&results);
-    let collected: Option<Vec<R>> = guard.iter_mut().map(Option::take).collect();
-    match collected {
-        Some(values) => Ok(values),
-        None => Err(exec::ExecError::Cancelled { solve }),
-    }
+    results.collect(solve)
 }

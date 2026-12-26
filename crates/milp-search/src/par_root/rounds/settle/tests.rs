@@ -7,7 +7,6 @@ use milp_core::{clock, domain};
 use milp_model::lp_bridge::{completion_working, direct, session};
 use milp_model::policy;
 
-use crate as search;
 use crate::par_root;
 use crate::par_root::tests::fixtures;
 
@@ -42,18 +41,20 @@ fn settle_cap_ignores_global_remaining_and_preserves_prefix_determinism() {
         let mut lp = session::LpSession::from_lowered(Arc::clone(&lowered), pol.lp_bridge);
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
         let settle_cap = super::settle_cap_from_policy(pol.search.budgets.root_stage_cap);
-        let dec = search::with_optional_stop_frame(&mut clk, global_rem, |active_clk| {
-            completion_working::settle_primary_or_adopt_aux(
-                &mut lp,
-                policy::PositiveCount::const_new(64),
-                settle_cap,
-                None,
-                pol.lp_bridge.aux_settle_adopt_settled,
-                None,
-                active_clk,
-            )
-        })
-        .expect("settle");
+        let dec = clk
+            .run_with_stop(global_rem, clock::ZeroStop::FloorToOne, |active_clk| {
+                completion_working::settle_primary_or_adopt_aux(
+                    &mut lp,
+                    policy::PositiveCount::const_new(64),
+                    settle_cap,
+                    None,
+                    pol.lp_bridge.aux_settle_adopt_settled,
+                    None,
+                    active_clk,
+                )
+            })
+            .value
+            .expect("settle");
         (dec, clk.spent_sub_ticks())
     };
 

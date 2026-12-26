@@ -3,6 +3,7 @@
 //! Count deterministic solver events, passes, solve-purpose splits, histograms and exponent buckets
 //! without reading a clock.
 
+pub(crate) mod delta;
 pub mod diagnostics;
 pub(crate) mod touched;
 

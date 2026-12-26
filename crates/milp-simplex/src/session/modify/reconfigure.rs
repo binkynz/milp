@@ -137,12 +137,9 @@ impl session::Session {
     }
 
     fn flush_basis_touched_to_clock(&mut self, clock: &mut clock::DetClock) {
-        let touched = self.body.basis.take_touched();
-        let ops = touched.solves().saturating_add(touched.passes.recomputed);
-        if ops > 0 {
-            clock.record(clock::CounterFamily::Engine, ops);
-        }
-        self.stats.counters.touched.absorb(touched);
+        let delta = self.body.basis.take_delta();
+        delta.record(clock);
+        self.stats.counters.touched.absorb(delta.into_counts());
     }
 
     /// Captures the pre-polish policy and basis snapshot (with carried weights) before running

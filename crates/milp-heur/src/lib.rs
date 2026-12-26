@@ -82,6 +82,9 @@ pub enum HeurError {
         /// Deterministic termination reason.
         reason: clock::StopReason,
     },
+    /// The [`submip::SubSolveRunner`] failed for a reason that must end the whole solve.
+    #[error("sub-MIP solve failed: {0}")]
+    SubSolve(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// Structural solver invariant violation.
     #[error(transparent)]
     Invariant(#[from] invariant::Error),

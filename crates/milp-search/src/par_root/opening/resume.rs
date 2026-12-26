@@ -9,8 +9,8 @@ use milp_model::policy;
 use crate as search;
 use crate::par_root::budgets;
 
-/// Part of a resume (as one in this many) held back to certify the bound of a stopped LP.
-const CERTIFY_RESERVE_PARTS: u64 = 16;
+/// At most a sixteenth of a resume is held back to certify the bound of a stopped LP.
+const CERTIFY_RESERVE: clock::ReservePolicy = clock::ReservePolicy::NEED.at_most_one_in(16);
 /// Most work (in ticks) held back to certify the bound of a stopped LP.
 const CERTIFY_RESERVE_TICKS: u64 = 2_048;
 
@@ -56,10 +56,8 @@ pub(super) fn solve_pass2(
     det_clock: &mut clock::DetClock,
     delta: &mut metrics::MetricsDelta,
 ) -> Result<Pass2Solve, search::SearchError> {
-    Ok(search::with_optional_stop_frame(
-        det_clock,
-        rem_after,
-        |active_clk| {
+    Ok(det_clock
+        .run_with_stop(rem_after, clock::ZeroStop::FloorToOne, |active_clk| {
             if primary_lp.has_pending_presolve_warm() {
                 resume_presolved(primary_lp, req, cancel, active_clk, delta)
             } else {
@@ -72,8 +70,8 @@ pub(super) fn solve_pass2(
                     delta,
                 )
             }
-        },
-    )?)
+        })
+        .value?)
 }
 
 fn resume_presolved(
@@ -85,8 +83,8 @@ fn resume_presolved(
 ) -> Result<Pass2Solve, session::SessionError> {
     let start = active_clk.spent_sub_ticks();
     let total = req.work.sub_ticks().max(1);
-    let reserve = (total / CERTIFY_RESERVE_PARTS).min(budgets::ticks(CERTIFY_RESERVE_TICKS));
-    let presolved_work = policy::DetBudget::from_sub_ticks(total.saturating_sub(reserve).max(1));
+    let (presolved, _) = CERTIFY_RESERVE.split(total, budgets::ticks(CERTIFY_RESERVE_TICKS));
+    let presolved_work = policy::DetBudget::from_sub_ticks(presolved);
     let resumed =
         primary_lp.resume_presolve_warm(req.pivots, presolved_work, cancel, active_clk)?;
     delta.simplex_pivots = delta.simplex_pivots.saturating_add(resumed.red_pivots);

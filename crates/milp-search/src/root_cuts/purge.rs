@@ -238,9 +238,11 @@ pub(super) fn resolve_after_purge(
     let t_before = det_clock.spent_sub_ticks();
     let rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
     let req = root_lp_request(mip_policy, ctx.problems.problem.constraints().len(), None);
-    let outcome = search::with_optional_stop_frame(det_clock, rem, |active_clk| {
-        lp.solve(req, cancel, active_clk)
-    })?;
+    let outcome = det_clock
+        .run_with_stop(rem, clock::ZeroStop::FloorToOne, |active_clk| {
+            lp.solve(req, cancel, active_clk)
+        })
+        .value?;
     delta.lp_solves = delta.lp_solves.saturating_add(1);
     delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
     let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_before);

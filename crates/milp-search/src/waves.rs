@@ -63,7 +63,7 @@ where
         let run = Arc::clone(&run_worker);
         let wave_caps = wave.clone();
         let raw_res = spec.execution.execute_epoch(
-            search::next_solve_id(spec.execution),
+            spec.execution.next_solve_id(),
             spec.cancel,
             move |slot| {
                 let stop = wave_caps.get(slot.index()).copied()?;

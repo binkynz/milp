@@ -242,21 +242,10 @@ impl<'s> Frame<'s> {
 
     /// Charges the work since the last call to `clock`.
     pub(super) fn charge(&mut self, clock: &mut clock::DetClock) {
-        let mut touched = self.inverse.take_touched();
-        touched.linear.price = self.workspace.take_priced();
-        let (factor, eliminated, replaced) = self.inverse.take_clock_work_deltas();
-
-        clock.record(
-            clock::CounterFamily::Engine,
-            touched
-                .solves()
-                .saturating_add(touched.linear.kernel)
-                .saturating_add(std::mem::take(&mut self.scanned)),
-        );
-        clock.record(
-            clock::CounterFamily::Factorisation,
-            factor.saturating_add(eliminated).saturating_add(replaced),
-        );
+        let mut delta = self.inverse.take_delta();
+        delta.touched.linear.price = self.workspace.take_priced();
+        delta.priced.engine = std::mem::take(&mut self.scanned);
+        delta.record(clock);
     }
 }
 

@@ -757,6 +757,29 @@ fn the_counters_carry_the_factorisations_and_updates_the_diagnostics_measured() 
     assert!(factored > 0);
 }
 
+// Factor work the clock was charged for reaches the counters whichever engine did it.
+#[test]
+fn the_primal_counts_the_factor_work_it_clocked() {
+    let mut pivoted = 0;
+    for instance in generator::committed().into_iter().take(12) {
+        let mut engine = session::Session::new(
+            Arc::new(fixture::model(&instance)),
+            policy::SimplexPolicy::default(),
+        );
+        engine.set_method(policy::Method::Primal).unwrap();
+        let _ = engine.solve(super::request(None)).unwrap();
+        let (touched, diagnostics) = (engine.counters().touched, engine.diagnostics());
+
+        assert_eq!(touched.passes.replaced, diagnostics.algebra.replaced);
+        if engine.counters().pivots > 0 {
+            pivoted += 1;
+            assert!(touched.linear.factor > 0, "{}", instance.name);
+            assert!(touched.passes.replaced > 0, "{}", instance.name);
+        }
+    }
+    assert!(pivoted > 0);
+}
+
 // The eliminations' and the replacements' entries are the diagnostics' own too, left out of the
 // solves, and a solve that factorises a structural or updates its factor counts them.
 #[test]

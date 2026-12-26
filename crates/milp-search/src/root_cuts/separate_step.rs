@@ -79,19 +79,22 @@ pub(super) fn separate_and_apply_round(
             },
         ));
     }
-    let round_out = search::with_optional_stop_frame(muts.det_clock, round_rem, |active_clk| {
-        params.round_driver.run_with_controller(
-            cut_input,
-            &active_snaps,
-            Some(round::TableauInput {
-                session: muts.lp,
-                mapping: &mapping,
-            }),
-            muts.cut_pool,
-            &mut state.controller,
-            active_clk,
-        )
-    });
+    let round_out = muts
+        .det_clock
+        .run_with_stop(round_rem, clock::ZeroStop::FloorToOne, |active_clk| {
+            params.round_driver.run_with_controller(
+                cut_input,
+                &active_snaps,
+                Some(round::TableauInput {
+                    session: muts.lp,
+                    mapping: &mapping,
+                }),
+                muts.cut_pool,
+                &mut state.controller,
+                active_clk,
+            )
+        })
+        .value;
     muts.delta
         .record_phase_elapsed(metrics::Phase::RootCuts, t_cut, muts.det_clock);
     if let clock::CheckOutcome::Stop(reason) = purge::flush_clock_and_check(

@@ -26,7 +26,7 @@ pub use modify::{MethodGuard, PolishBackup, PolishBasisSource};
 use std::sync::{Arc, LazyLock};
 
 use milp_core::index::Key as _;
-use milp_core::{clock, invariant};
+use milp_core::{clock, exec, invariant};
 
 use crate::basis::{self as shared_basis, workspace};
 use crate::bound::proof;
@@ -70,6 +70,18 @@ impl InvariantError {
     /// Returns the static location label where the violated invariant was detected.
     pub fn at(&self) -> &'static str {
         self.at
+    }
+
+    /// Why an epoch did not finish, each cause at a site of its own.
+    pub(crate) fn epoch(error: &exec::ExecError) -> InvariantError {
+        let at = match error {
+            exec::ExecError::WorkerPanicked { .. } => &"epoch: a worker panicked",
+            exec::ExecError::PoolShutDown => &"epoch: the pool is shut down",
+            exec::ExecError::DuplicateSolve { .. } => &"epoch: the solve already runs one",
+            exec::ExecError::Cancelled { .. } => &"epoch: cancelled without a token",
+            _ => &"epoch: refused by the executor",
+        };
+        InvariantError { at }
     }
 }
 

@@ -121,6 +121,35 @@ pub(super) struct ClockLane {
     pub(super) stack: ClockStack,
 }
 
+/// What a stop of zero sub-ticks means to [`super::DetClock::run_with_stop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZeroStop {
+    /// Raise it to one sub-tick, so the operation starts inside a live frame and expires with its
+    /// first charge.
+    FloorToOne,
+    /// Take it literally: the operation starts inside a frame that is expired already.
+    AlreadyExpired,
+}
+
+impl ZeroStop {
+    pub(super) const fn applied_to(self, stop_sub_ticks: u64) -> u64 {
+        match self {
+            ZeroStop::FloorToOne if stop_sub_ticks == 0 => 1,
+            ZeroStop::FloorToOne | ZeroStop::AlreadyExpired => stop_sub_ticks,
+        }
+    }
+}
+
+/// Result of one [`super::DetClock::run_with_stop`] call.
+#[must_use = "an expired run was cut by its stop, so its value may be incomplete"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopRun<T> {
+    /// What the operation returned.
+    pub value: T,
+    /// Whether the frame had reached its deadline on exit; always `false` without a stop.
+    pub expired: bool,
+}
+
 /// Read-only algorithmic view over a worker's [`super::DetClock`].
 ///
 /// Intentionally exposes only cumulative work spent (`spent_sub_ticks`, `spent_ticks`,

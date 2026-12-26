@@ -472,7 +472,7 @@ pub(crate) fn solve_single_level_with_control(
             root_reduced_costs.as_ref(),
         );
     }
-    let solve_id = search::next_solve_id(execution);
+    let solve_id = execution.next_solve_id();
     let mut barrier_runner = barrier::BarrierRunner::new_with_lowered(
         execution.clone(),
         solve_id,

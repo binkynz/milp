@@ -13,7 +13,7 @@
 
 use milp_core::clock;
 
-use crate::counter::{self, diagnostics as counter_diag};
+use crate::counter::{delta, diagnostics as counter_diag};
 use crate::factor::{self, policy as factor_policy, route};
 use crate::sparse::scattered;
 use crate::{policy, scale, session, slot, state};
@@ -221,12 +221,20 @@ impl Inverse {
         self.factor.footprint()
     }
 
-    pub(crate) fn take_touched(&mut self) -> counter::Touched {
-        self.factor.take_touched()
+    pub(crate) fn take_delta(&mut self) -> delta::WorkDelta {
+        self.factor.take_delta()
     }
 
-    pub(crate) fn take_clock_work_deltas(&mut self) -> (u64, u64, u64) {
-        self.factor.take_clock_work_deltas()
+    /// A copy whose drains hold only the work done on the copy.
+    pub(crate) fn fork(&self) -> Inverse {
+        Inverse {
+            factor: self.factor.fork(),
+            status: self.status,
+            tested: self.tested,
+            schedule: self.schedule,
+            mismatch: self.mismatch,
+            distrust: self.distrust,
+        }
     }
 
     pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {

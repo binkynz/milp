@@ -21,7 +21,7 @@ mod submatrix;
 mod upper;
 mod upper_table;
 
-use crate::counter::{self, diagnostics as counter_diag};
+use crate::counter::{self, delta, diagnostics as counter_diag, touched};
 use crate::factor::route::queue;
 use crate::policy as simplex_policy;
 use crate::slot;
@@ -177,16 +177,26 @@ impl Factor {
             .saturating_add(self.factors.lower.nonzeros())
     }
 
-    pub(crate) fn take_touched(&mut self) -> counter::Touched {
-        std::mem::take(&mut self.stats.touched)
+    /// The solves' and factorisations' work since the last drain.
+    pub(crate) fn take_delta(&mut self) -> delta::WorkDelta {
+        delta::WorkDelta {
+            touched: std::mem::take(&mut self.stats.touched),
+            steps: touched::ClockWorkDeltas {
+                factor: std::mem::take(&mut self.stats.tally.factor),
+                eliminated: std::mem::take(&mut self.stats.tally.eliminated),
+                replaced: std::mem::take(&mut self.stats.tally.replaced),
+                ..touched::ClockWorkDeltas::default()
+            },
+            ..delta::WorkDelta::default()
+        }
     }
 
-    pub(crate) fn take_clock_work_deltas(&mut self) -> (u64, u64, u64) {
-        (
-            std::mem::take(&mut self.stats.tally.factor),
-            std::mem::take(&mut self.stats.tally.eliminated),
-            std::mem::take(&mut self.stats.tally.replaced),
-        )
+    /// A copy that starts with no work of its own; this factor still owes what it has done.
+    pub(crate) fn fork(&self) -> Factor {
+        let mut copy = self.clone();
+        copy.stats.touched = counter::Touched::default();
+        copy.stats.tally = Tally::default();
+        copy
     }
 
     pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
@@ -269,9 +279,12 @@ impl Factor {
 }
 
 impl Tally {
-    fn factorised(&mut self, built: u64, eliminated: u64) {
+    fn factorised(&mut self, built: u64) {
         self.factor = self.factor.saturating_add(built);
-        self.eliminated = self.eliminated.saturating_add(eliminated);
+    }
+
+    fn eliminated(&mut self, entries: u64) {
+        self.eliminated = self.eliminated.saturating_add(entries);
     }
 
     fn replaced(&mut self, entries: u64) {

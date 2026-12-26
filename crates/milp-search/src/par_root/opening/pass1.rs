@@ -1,7 +1,7 @@
 //! Pass-1 sequential opening LP warm-start, optional steering bound certification, and polish
 //! solve before pass-2 steering heuristics or parallel root rounds.
 
-use milp_core::clock;
+use milp_core::{clock, invariant};
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session};
 
@@ -48,17 +48,20 @@ pub(super) fn run_opening_pass1(
         rows,
         Some(burst_cap.unwrap_or(single_thread_burst)),
     );
-    let warm_out = search::with_optional_stop_frame(targets.det_clock, global_rem, |active_clk| {
-        if lp_presolve::is_spent(ctx, active_clk) {
-            return Ok(session::PresolveWarmOutcome::default());
-        }
-        targets.primary_lp.presolve_warm_start(
-            warm_req,
-            ctx.objective.active_slot,
-            cancel,
-            active_clk,
-        )
-    })?;
+    let warm_out = targets
+        .det_clock
+        .run_with_stop(global_rem, clock::ZeroStop::FloorToOne, |active_clk| {
+            if lp_presolve::is_spent(ctx, active_clk) {
+                return Ok(session::PresolveWarmOutcome::default());
+            }
+            targets.primary_lp.presolve_warm_start(
+                warm_req,
+                ctx.objective.active_slot,
+                cancel,
+                active_clk,
+            )
+        })
+        .value?;
     targets.delta.simplex_pivots = targets
         .delta
         .simplex_pivots
@@ -88,11 +91,14 @@ pub(super) fn run_opening_pass1(
             None
         } else {
             let rem = global_rem.map(|g| g.saturating_sub(warm_spent).max(1));
-            search::with_optional_stop_frame(targets.det_clock, rem, |active_clk| {
-                targets
-                    .primary_lp
-                    .certify_pending_presolve_bound(cancel, active_clk)
-            })?
+            targets
+                .det_clock
+                .run_with_stop(rem, clock::ZeroStop::FloorToOne, |active_clk| {
+                    targets
+                        .primary_lp
+                        .certify_pending_presolve_bound(cancel, active_clk)
+                })
+                .value?
         };
         let cert_spent = targets.det_clock.spent_sub_ticks().saturating_sub(t_cert);
         add_root_lp_work(targets.delta, cert_spent);
@@ -117,7 +123,7 @@ pub(super) fn run_opening_pass1(
         // Non-fatal warm-start hint; polish solve still proceeds if unapplied.
         let _ = targets.primary_lp.settle_pending_presolve_warm()?;
     }
-    let mut progress_pauses =
+    let progress_pauses =
         (runs_rounds && acc.best_incumbent.is_none()).then(pauses::ProgressPauses::default);
     let first_cap = if progress_pauses.is_some() {
         Some(pauses::ProgressPauses::first_cap_sub_ticks())
@@ -129,50 +135,13 @@ pub(super) fn run_opening_pass1(
     } else {
         1
     };
-    let mut polish_cap = first_cap.map(|cap| cap.saturating_sub(warm_spent).max(polish_floor));
-    let mut polish_rem = global_rem.map(|g| g.saturating_sub(warm_spent));
-    let out = loop {
-        let polish_req = root_cuts::purge::root_lp_request(mip_policy, rows, polish_cap);
-        let t_polish = targets.det_clock.spent_sub_ticks();
-        let out = search::with_optional_stop_frame(targets.det_clock, polish_rem, |active_clk| {
-            targets.primary_lp.solve(polish_req, cancel, active_clk)
-        })?;
-        targets.delta.lp_solves = targets.delta.lp_solves.saturating_add(1);
-        targets.delta.simplex_pivots = targets
-            .delta
-            .simplex_pivots
-            .saturating_add(targets.primary_lp.last_solve_pivots());
-        let polish_spent = targets.det_clock.spent_sub_ticks().saturating_sub(t_polish);
-        add_root_lp_work(targets.delta, polish_spent);
-        targets.global_clock.absorb(targets.det_clock);
-
-        let Some(pauses) = progress_pauses.as_mut() else {
-            break out;
-        };
-        let session::LpOutcome::Unsolved {
-            cause: milp_simplex::solve::Cause::Budget,
-            ref bound,
-        } = out
-        else {
-            break out;
-        };
-        if let Some(sb) = bound {
-            super::raise_dual_bound(req_in, targets, &mut acc, sb.value(), true);
-        }
-        if super::stop_reason(req_in, targets).is_some() {
-            break out;
-        }
-        let burst_spent = targets
-            .global_clock
-            .cumulative_sub_ticks()
-            .saturating_sub(burst_start);
-        let Some(next_cap) = pauses.resume_sub_ticks(acc.best_safe_bound.as_ref(), burst_spent)
-        else {
-            break out;
-        };
-        polish_cap = Some(next_cap);
-        polish_rem = search::remaining_work_sub_ticks(mip_policy, targets.global_clock);
+    let burst = OpeningBurst {
+        rows,
+        start_sub_ticks: burst_start,
+        first_cap: first_cap.map(|cap| cap.saturating_sub(warm_spent).max(polish_floor)),
+        first_stop: global_rem.map(|rem| rem.saturating_sub(warm_spent)),
     };
+    let out = solve_opening_lp(req_in, targets, &mut acc, &burst, progress_pauses)?;
     acc.best_basis = Some(
         targets
             .primary_lp
@@ -228,6 +197,73 @@ pub(super) fn run_opening_pass1(
     acc.last_lp_outcome = Some(out);
 
     Ok(Pass1Outcome::Continue(Box::new(acc)))
+}
+
+/// Where the opening LP burst starts and how far its first solve may go.
+struct OpeningBurst {
+    rows: usize,
+    start_sub_ticks: u64,
+    first_cap: Option<u64>,
+    first_stop: Option<u64>,
+}
+
+/// Solves the root LP up to its cap, going on from a pause while `pauses` finds the bound rising.
+fn solve_opening_lp(
+    req_in: &super::super::ParRootRequest<'_>,
+    targets: &mut super::super::ParRootTargets<'_>,
+    acc: &mut super::super::ParRootState,
+    burst: &OpeningBurst,
+    mut pauses: Option<pauses::ProgressPauses>,
+) -> Result<session::LpOutcome, search::SearchError> {
+    let mut cap = burst.first_cap;
+    let mut stop = burst.first_stop;
+    for _ in 0..=pauses::MAX_PAUSES {
+        let lp_req = root_cuts::purge::root_lp_request(req_in.mip_policy, burst.rows, cap);
+        let start = targets.det_clock.spent_sub_ticks();
+        let out = targets
+            .det_clock
+            .run_with_stop(stop, clock::ZeroStop::FloorToOne, |active_clk| {
+                targets.primary_lp.solve(lp_req, req_in.cancel, active_clk)
+            })
+            .value?;
+        targets.delta.lp_solves = targets.delta.lp_solves.saturating_add(1);
+        targets.delta.simplex_pivots = targets
+            .delta
+            .simplex_pivots
+            .saturating_add(targets.primary_lp.last_solve_pivots());
+        let spent = targets.det_clock.spent_sub_ticks().saturating_sub(start);
+        add_root_lp_work(targets.delta, spent);
+        targets.global_clock.absorb(targets.det_clock);
+
+        let Some(pauses) = pauses.as_mut() else {
+            return Ok(out);
+        };
+        let session::LpOutcome::Unsolved {
+            cause: milp_simplex::solve::Cause::Budget,
+            ref bound,
+        } = out
+        else {
+            return Ok(out);
+        };
+        if let Some(sb) = bound {
+            super::raise_dual_bound(req_in, targets, acc, sb.value(), true);
+        }
+        if super::stop_reason(req_in, targets).is_some() {
+            return Ok(out);
+        }
+        let burst_spent = targets
+            .global_clock
+            .cumulative_sub_ticks()
+            .saturating_sub(burst.start_sub_ticks);
+        let Some(next_cap) = pauses.resume_sub_ticks(acc.best_safe_bound.as_ref(), burst_spent)
+        else {
+            return Ok(out);
+        };
+        cap = Some(next_cap);
+        stop = search::remaining_work_sub_ticks(req_in.mip_policy, targets.global_clock);
+    }
+
+    Err(invariant::Error::new(&"par_root::opening::pauses_past_the_last").into())
 }
 
 fn add_root_lp_work(delta: &mut metrics::MetricsDelta, sub_ticks: u64) {

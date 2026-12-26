@@ -1,13 +1,14 @@
 //! Node-local box construction and relaxation context helpers for tree heuristics.
 
+use std::ops::ControlFlow;
+
 use milp_core::{clock, space};
 use milp_exact::number;
 use milp_heur::{self as heur, suite};
 use milp_model::kernel::{metrics, trail};
 
-use super::live_dive;
-use super::snapshot;
-use crate::branch::{self, candidate, reduced_costs, store};
+use super::{candidates, live_dive, snapshot};
+use crate::branch::{self, reduced_costs, store};
 use crate::{self as search};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,54 +138,63 @@ pub(super) fn record_tree_heur_metrics(
     }
 }
 
+// Collects what a tree stage verifies against the bounds its epoch started from.
+struct TreeVerifyHost<'a> {
+    view: &'a super::EpochSharedView,
+    stop_at: Option<u64>,
+    cancel: Option<&'a clock::CancelToken>,
+    accepted: Vec<search::IncumbentRecord>,
+}
+
+impl candidates::VerifyHost for TreeVerifyHost<'_> {
+    fn remaining(&self, clk: &clock::DetClock) -> Option<u64> {
+        self.stop_at
+            .map(|stop| stop.saturating_sub(clk.spent_sub_ticks()))
+    }
+
+    fn input(&self) -> super::HeurEvalInput<'_> {
+        let (bounds, clock_ctx) = (&self.view.bounds, &self.view.clock_ctx);
+        super::HeurEvalInput {
+            ctx: &self.view.ctx,
+            mip_policy: &self.view.mip_policy,
+            incumbent_bound: bounds.incumbent_bound.as_ref(),
+            incumbent_rank: bounds.incumbent_rank.as_ref(),
+            held_limits: bounds.held_limits.as_slice(),
+            found_at_node: bounds.nodes_explored,
+            found_work_sub_ticks: clock_ctx.level_sub_ticks_at_epoch_start,
+            discovery: search::Discovery::new(
+                heur::ExecutionStage::Tree,
+                metrics::Phase::TreeHeuristics,
+                clock_ctx.cumulative_sub_ticks_at_epoch_start,
+            ),
+            cancel: self.cancel,
+        }
+    }
+
+    fn accept(&mut self, record: search::IncumbentRecord) -> ControlFlow<()> {
+        self.accepted.push(record);
+        ControlFlow::Continue(())
+    }
+}
+
+/// Verifies a tree stage's candidates until the slot's clock reads `stop_at`, where the slot's
+/// remaining work is spent.
 pub(super) fn evaluate_tree_candidates(
     slot: &mut super::WorkerSlot,
     view: &super::EpochSharedView,
     cands: Vec<heur::PrimalCandidate>,
+    stop_at: Option<u64>,
     cancel: Option<&clock::CancelToken>,
 ) -> Vec<search::IncumbentRecord> {
-    let mut accepted = Vec::new();
-    for cand in cands {
-        let Ok(orig_rats) = view.ctx.problems.postsolve.uncrush_rational(&cand.values) else {
-            continue;
-        };
-        let eval_req = candidate::EvalRequest {
-            ctx: &view.ctx,
-            lp_policy: &view.mip_policy.lp_bridge,
-            incumbent_bound: view.bounds.incumbent_bound.as_ref(),
-            incumbent_rank: view.bounds.incumbent_rank.as_ref(),
-            incumbent_exact_rank: None,
-            held_limits: view.bounds.held_limits.as_slice(),
-            cutoff_rule: super::cutoff_rule_for_ctx(&view.ctx),
-            source: space::lazy::Source::Heuristic,
-        };
-        let eval_res = candidate::CandidateEvaluator::evaluate(
-            eval_req,
-            candidate::CandidatePoint::OriginalRational(orig_rats),
-            cancel,
-            &mut slot.state.runtime.clock,
-        );
-        if let Some(inc_state) = eval_res.incumbent
-            && let Some(rec) = super::incumbent_from_eval_candidate(
-                &view.ctx,
-                &inc_state.candidate,
-                cand.source,
-                cand.rule,
-                view.bounds.nodes_explored,
-                view.clock_ctx.level_sub_ticks_at_epoch_start,
-                search::Discovery::new(
-                    heur::ExecutionStage::Tree,
-                    metrics::Phase::TreeHeuristics,
-                    view.clock_ctx.cumulative_sub_ticks_at_epoch_start,
-                )
-                .refined_for_rule(cand.rule),
-            )
-        {
-            accepted.push(rec);
-        }
-    }
+    let mut host = TreeVerifyHost {
+        view,
+        stop_at,
+        cancel,
+        accepted: Vec::new(),
+    };
+    candidates::verify_candidates_bounded(&mut slot.state.runtime.clock, cands, cancel, &mut host);
 
-    accepted
+    host.accepted
 }
 
 pub(super) fn cumulative_node_lp_sub(

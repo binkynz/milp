@@ -173,15 +173,17 @@ pub(crate) fn run_bounded_symmetry(
     cancel: Option<&clock::CancelToken>,
     clk: &mut clock::DetClock,
 ) -> Result<milp_sym::SymmetryDetection, crate::SearchError> {
-    let det = search::with_optional_stop_frame(clk, remaining_cap, |active_clk| {
-        milp_sym::detect_symmetries(
-            problem,
-            mip_policy.symmetry,
-            milp_sym::DetectionContext::default(),
-            cancel,
-            active_clk,
-        )
-    })?;
+    let det = clk
+        .run_with_stop(remaining_cap, clock::ZeroStop::FloorToOne, |active_clk| {
+            milp_sym::detect_symmetries(
+                problem,
+                mip_policy.symmetry,
+                milp_sym::DetectionContext::default(),
+                cancel,
+                active_clk,
+            )
+        })
+        .value?;
 
     Ok(det)
 }

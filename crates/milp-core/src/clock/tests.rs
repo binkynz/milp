@@ -593,34 +593,85 @@ fn absorb_matches_a_single_delta_merge_and_flushes_once() {
 }
 
 #[test]
-fn optional_stop_frame_bounds_expiry_only_and_restores_the_stack() {
+fn run_with_stop_bounds_expiry_only_and_restores_the_stack() {
+    let mut clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        clock::FamilyWeights::unit_sub_ticks(),
+    );
+    for zero in [clock::ZeroStop::FloorToOne, clock::ZeroStop::AlreadyExpired] {
+        let unbounded = clk.run_with_stop(None, zero, |inner| inner.frame_depth());
+        assert_eq!((unbounded.value, unbounded.expired), (0, false));
+
+        let seen = clk.run_with_stop(Some(2), zero, |inner| {
+            inner.charge_sub_ticks(1);
+            let early = inner.is_frame_expired();
+            inner.charge_sub_ticks(1);
+            (
+                early,
+                inner.is_frame_expired(),
+                inner.frame_budget_remaining_sub_ticks(),
+            )
+        });
+        assert_eq!(seen.value, (false, true, None));
+        assert!(seen.expired);
+
+        let short = clk.run_with_stop(Some(2), zero, |inner| inner.charge_sub_ticks(1));
+        assert!(!short.expired);
+        assert_eq!(clk.frame_depth(), 0);
+    }
+}
+
+#[test]
+fn run_with_stop_reads_a_zero_stop_as_asked() {
     let mut clk = clock::DetClock::new(
         clock::WorkerId::MAIN,
         clock::FamilyWeights::unit_sub_ticks(),
     );
 
-    assert_eq!(
-        clk.with_optional_stop_frame(None, |inner| inner.frame_depth()),
-        0
-    );
-
-    let seen = clk.with_optional_stop_frame(Some(2), |inner| {
+    let floored = clk.run_with_stop(Some(0), clock::ZeroStop::FloorToOne, |inner| {
+        let on_entry = inner.is_frame_expired();
         inner.charge_sub_ticks(1);
-        let early = inner.is_frame_expired();
-        inner.charge_sub_ticks(1);
-        (
-            early,
-            inner.is_frame_expired(),
-            inner.frame_budget_remaining_sub_ticks(),
-        )
+        on_entry
     });
-    assert_eq!(seen, (false, true, None));
+    assert_eq!((floored.value, floored.expired), (false, true));
 
-    // A zero stop still admits one sub-tick of work.
-    let expired_on_entry = clk.with_optional_stop_frame(Some(0), |inner| inner.is_frame_expired());
-    assert!(!expired_on_entry);
-    assert_eq!(clk.frame_depth(), 0);
-    assert_eq!(clk.spent_sub_ticks(), 2);
+    let exact = clk.run_with_stop(Some(0), clock::ZeroStop::AlreadyExpired, |inner| {
+        inner.is_frame_expired()
+    });
+    assert_eq!((exact.value, exact.expired), (true, true));
+}
+
+#[test]
+fn effective_stop_remaining_reads_the_nearest_deadline_of_either_role() {
+    let mut clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        clock::FamilyWeights::unit_sub_ticks(),
+    );
+    assert_eq!(clk.effective_stop_remaining_sub_ticks(), None);
+
+    let mut budget = clk.push_frame_sub_ticks(10);
+    assert_eq!(
+        budget.clock_mut().effective_stop_remaining_sub_ticks(),
+        Some(10)
+    );
+    let mut stop = budget.push_stop_frame_sub_ticks(4);
+    stop.charge_sub_ticks(3);
+    assert_eq!(
+        stop.clock_mut().effective_stop_remaining_sub_ticks(),
+        Some(1)
+    );
+    // The planning budget never shows the stop.
+    assert_eq!(stop.budget_remaining_sub_ticks(), Some(7));
+    stop.charge_sub_ticks(5);
+    assert_eq!(
+        stop.clock_mut().effective_stop_remaining_sub_ticks(),
+        Some(0)
+    );
+    drop(stop);
+    assert_eq!(
+        budget.clock_mut().effective_stop_remaining_sub_ticks(),
+        Some(2)
+    );
 }
 
 #[test]

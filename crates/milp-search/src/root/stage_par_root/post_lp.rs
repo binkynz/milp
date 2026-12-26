@@ -68,21 +68,21 @@ pub(super) fn try_close_integral_root(
     let eval_disp = if eval_rem == Some(0) {
         None
     } else {
-        Some(search::with_optional_stop_frame(
-            rmut.main_clk,
-            eval_rem,
-            |active_clk| {
-                eval::evaluate_integral_node(
-                    int_req,
-                    state.prims,
-                    state.root_trail,
-                    state.primary_lp,
-                    Some(rmut.cut_pool),
-                    node_allocator,
-                    active_clk,
-                )
-            },
-        )?)
+        Some(
+            rmut.main_clk
+                .run_with_stop(eval_rem, clock::ZeroStop::FloorToOne, |active_clk| {
+                    eval::evaluate_integral_node(
+                        int_req,
+                        state.prims,
+                        state.root_trail,
+                        state.primary_lp,
+                        Some(rmut.cut_pool),
+                        node_allocator,
+                        active_clk,
+                    )
+                })
+                .value?,
+        )
     };
     let Some(eval::IntegralNodeDisposition::Accepted {
         incumbent,

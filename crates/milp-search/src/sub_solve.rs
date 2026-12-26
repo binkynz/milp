@@ -34,12 +34,16 @@ enum StopPolicy {
     StopOnFirstSafe,
 }
 
+/// One exact check, at most an eighth of the budget.
+const VERIFY_RESERVE: clock::ReservePolicy = clock::ReservePolicy::NEED.at_most_one_in(8);
+
 /// Work held back from the sub-solve so an incumbent found before the budget ran out can still be
 /// lifted and verified inside the call's own frame.
 fn verify_reserve_sub_ticks(km: &model::Model, budget_sub_ticks: u64) -> u64 {
     let size = util::sat_u64(km.total_nnz().saturating_add(km.num_cols()));
+    let need = clock::DetClock::work_units_to_sub_ticks(size.saturating_mul(4));
 
-    clock::DetClock::work_units_to_sub_ticks(size.saturating_mul(4)).min(budget_sub_ticks / 8)
+    VERIFY_RESERVE.reserve_for_verify(budget_sub_ticks, need)
 }
 
 /// Lifts and certifies `point` in projected coordinates, also once `frame` has spent its budget.
@@ -166,27 +170,26 @@ impl SearchSubSolveRunner {
         })
     }
 
+    /// The error a heuristic must pass on, or `None` when the sub-solve only came to nothing.
     fn fatal_search_error(err: search::SearchError) -> Option<heur::HeurError> {
-        match err {
+        if !err.is_fatal() {
+            return None;
+        }
+        Some(match err {
             search::SearchError::Invariant { detail }
             | search::SearchError::Presolve {
                 error: presolve_record::PresolveError::Invariant(detail),
             }
             | search::SearchError::Branch {
                 error: branch::BranchError::Invariant(detail),
-            }
-            | search::SearchError::Heur {
-                error: heur::HeurError::Invariant(detail),
-            } => Some(heur::HeurError::Invariant(detail)),
+            } => heur::HeurError::Invariant(detail),
             search::SearchError::InvalidPolicy { error }
             | search::SearchError::Branch {
                 error: branch::BranchError::InvalidPolicy(error),
-            }
-            | search::SearchError::Heur {
-                error: heur::HeurError::InvalidPolicy(error),
-            } => Some(heur::HeurError::InvalidPolicy(error)),
-            _ => None,
-        }
+            } => heur::HeurError::InvalidPolicy(error),
+            search::SearchError::Heur { error } => error,
+            other => heur::HeurError::SubSolve(Box::new(other)),
+        })
     }
 }
 

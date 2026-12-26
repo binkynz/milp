@@ -14,6 +14,9 @@ const PAUSE_TICKS: [u64; 3] = [
     budgets::SINGLE_THREAD_BURST_TICKS,
 ];
 
+/// Most pauses the burst goes on from: it ends at the last mark at the latest.
+pub(super) const MAX_PAUSES: usize = PAUSE_TICKS.len() - 1;
+
 /// Extends the opening LP past [`budgets::ROUNDS_START_TICKS`] only while its
 /// certified bound still rises.
 ///
@@ -98,5 +101,18 @@ mod tests {
             overrun.resume_sub_ticks(Some(&bound(0)), budgets::ticks(budgets::ROUNDS_START_TICKS)),
             None
         );
+    }
+
+    // However fast the bound rises, the burst goes on from `MAX_PAUSES` pauses and no more.
+    #[test]
+    fn a_rising_bound_goes_on_from_the_allowed_pauses_only() {
+        let mut pauses = super::ProgressPauses::default();
+        let resumed = (0_i64..10)
+            .take_while(|&bound| {
+                let bound = number::Rational::from(bound);
+                pauses.resume_sub_ticks(Some(&bound), 0).is_some()
+            })
+            .count();
+        assert_eq!(resumed, super::MAX_PAUSES);
     }
 }

@@ -314,11 +314,9 @@ impl Repair {
         if source.status() != inverse::Status::Factored {
             return Ok(None);
         }
-        let mut inverse = source.clone();
-        let _ = inverse.take_touched();
-
+        let mut inverse = source.fork();
         let repair = Repair::chosen(old, dropped, &mut inverse);
-        counters.touched.absorb(inverse.take_touched());
+        counters.touched.absorb(inverse.take_delta().into_counts());
         repair
     }
 

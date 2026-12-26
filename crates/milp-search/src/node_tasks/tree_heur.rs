@@ -45,6 +45,7 @@ pub(super) fn run_deferred_root_pass(
     }
 
     let t0 = slot.state.runtime.clock.spent_sub_ticks();
+    let stop_at = stop_cap.map(|stop| t0.saturating_add(stop));
     let mut h_frame = slot
         .state
         .runtime
@@ -95,7 +96,7 @@ pub(super) fn run_deferred_root_pass(
     // The one-shot pass is deferred root work, so the tree pools never pay for it.
     tree_heur_ctx::record_tree_heur_metrics(slot, metrics::Phase::RootHeuristics, spent, sw);
     out.heur_delta.cost_samples.extend(suite_delta.cost_samples);
-    out.candidates = tree_heur_ctx::evaluate_tree_candidates(slot, view, cands, cancel);
+    out.candidates = tree_heur_ctx::evaluate_tree_candidates(slot, view, cands, stop_at, cancel);
 
     let node_lp_sub = tree_heur_ctx::cumulative_node_lp_sub(slot, view);
     let root_lp_sub = view
@@ -311,6 +312,7 @@ pub(super) fn run_tree_heur_pass(
         regime::RegimeConfig::default(),
     );
     let t0 = slot.state.runtime.clock.spent_sub_ticks();
+    let stop_at = node_ctx.stop_sub_ticks.map(|stop| t0.saturating_add(stop));
     let mut h_frame = slot
         .state
         .runtime
@@ -357,7 +359,7 @@ pub(super) fn run_tree_heur_pass(
     let suite_delta = slot.heur_suite.take_last_delta();
     out.heur_delta.cost_samples.extend(suite_delta.cost_samples);
     tree_heur_ctx::record_tree_heur_metrics(slot, metrics::Phase::TreeHeuristics, spent, sw);
-    out.candidates = tree_heur_ctx::evaluate_tree_candidates(slot, view, cands, cancel);
+    out.candidates = tree_heur_ctx::evaluate_tree_candidates(slot, view, cands, stop_at, cancel);
 
     let node_lp_sub = tree_heur_ctx::cumulative_node_lp_sub(slot, view);
     let root_lp_sub = view

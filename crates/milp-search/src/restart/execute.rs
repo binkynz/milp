@@ -26,7 +26,7 @@ pub(crate) fn run_bounded_presolve(
     let t_pre = pre_clk.spent_sub_ticks();
     let rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
     // A restart may start with no budget left; presolve must then see an expired frame.
-    let (res, _) = search::with_exact_stop_frame(pre_clk, rem, |active_clk| {
+    let run = pre_clk.run_with_stop(rem, clock::ZeroStop::AlreadyExpired, |active_clk| {
         presolve::Presolve::run_with_ablation(
             problem,
             presolve_pol,
@@ -37,7 +37,7 @@ pub(crate) fn run_bounded_presolve(
             active_clk,
         )
     });
-    let out = res?;
+    let out = run.value?;
     let spent = pre_clk.spent_sub_ticks().saturating_sub(t_pre);
     global_clock.absorb(pre_clk);
 

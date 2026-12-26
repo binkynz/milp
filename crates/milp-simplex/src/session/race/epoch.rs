@@ -346,10 +346,6 @@ impl Order {
         let board = Arc::clone(arm.board());
         board.open();
         let shared = Arc::new((Mutex::new((Some(own), None)), Mutex::new((Some(arm), None))));
-        let solve = match execution {
-            exec::Execution::Pool { pool, .. } => pool.next_solve_id(),
-            _ => exec::SolveId::new(0),
-        };
         let task = {
             let shared = Arc::clone(&shared);
             let taken = (AtomicBool::new(false), AtomicBool::new(false));
@@ -378,7 +374,7 @@ impl Order {
                 board.help();
             }
         };
-        let ran = execution.execute_epoch(solve, None, task);
+        let ran = execution.execute_epoch(execution.next_solve_id(), None, task);
 
         let (own, simplex) = {
             let mut side = util::lock_unpoisoned(&shared.0);
@@ -390,8 +386,9 @@ impl Order {
         };
         *session = own.ok_or_else(super::invariant)?;
         let arm = arm.ok_or_else(super::invariant)?;
-        match (ran, simplex, barrier) {
-            (Ok(_), Some(simplex), Some(barrier)) => Ok((arm, [simplex, barrier])),
+        ran.map_err(|error| session::InvariantError::epoch(&error))?;
+        match (simplex, barrier) {
+            (Some(simplex), Some(barrier)) => Ok((arm, [simplex, barrier])),
             _ => Err(super::invariant().into()),
         }
     }

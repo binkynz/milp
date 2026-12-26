@@ -1,5 +1,6 @@
 //! Stage execution, parallel job racing, verification, and per-job invocation for `BeforeLpGate`.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use milp_core::{clock, exec};
@@ -10,6 +11,7 @@ use milp_model::{ablation, policy};
 
 use super::job;
 use crate::branch::state;
+use crate::node_tasks::candidates;
 use crate::{self as search, clock_merge, node_tasks};
 
 /// Remaining outer (root stage) cap after `pipeline_spent`. The root stage cap is a policy
@@ -43,6 +45,19 @@ pub(super) struct StageRunRequest<'a> {
 pub(super) struct StageRunOutput {
     pub(super) incumbent: Option<search::IncumbentRecord>,
     pub(super) seed: Option<Arc<[i64]>>,
+}
+
+/// The executor racing `workers` jobs: never wider than `execution`, and inline inside a worker of
+/// another epoch.
+pub(super) fn race_executor(
+    execution: &exec::Execution,
+    workers: usize,
+) -> Result<exec::Execution, search::SearchError> {
+    let count = u16::try_from(workers.max(1)).unwrap_or(u16::MAX);
+    let workers = exec::WorkerCount::new(count.min(execution.workers().get()))
+        .map_err(|source| search::SearchError::Exec { source })?;
+
+    Ok(execution.sub_executor(workers))
 }
 
 /// Runs the jobs of one stage, sequentially (stopping at the first verified incumbent) or
@@ -130,7 +145,8 @@ pub(super) fn run_stage(
         clip_to_budget(job_spec.frame_sub_ticks, share)
     };
 
-    if req.race_workers <= 1 || jobs.len() <= 1 {
+    let granted = race_executor(req.execution, req.race_workers)?.workers();
+    if granted == exec::WorkerCount::ONE || jobs.len() <= 1 {
         for (job_index, &rule) in jobs.iter().enumerate() {
             if clock::CancelToken::any_cancelled(req.cancel) {
                 break;
@@ -196,16 +212,9 @@ pub(super) fn run_stage(
         return Ok(out);
     }
 
-    let workers = req.race_workers.min(eligible_indices.len()).max(1);
-    let wcount = exec::WorkerCount::new(u16::try_from(workers).unwrap_or(1))
-        .map_err(|source| search::SearchError::Exec { source })?;
-    let race_exec = match req.execution {
-        exec::Execution::Pool { pool, .. } => exec::Execution::Pool {
-            pool: pool.clone(),
-            workers: wcount,
-        },
-        _ => exec::Execution::Dedicated(wcount),
-    };
+    let race_exec = race_executor(req.execution, req.race_workers.min(eligible_indices.len()))?;
+    // Each worker strides over the jobs, so the stride is the count the executor granted.
+    let workers = usize::from(race_exec.workers().get());
     let (km_arc, struct_arc, active_slot, policy_copy) = (
         Arc::clone(km),
         Arc::clone(&req.ctx.problems.structure),
@@ -219,38 +228,37 @@ pub(super) fn run_stage(
     );
     let stop_sub_ticks = search::remaining_work_sub_ticks(req.mip_policy, global_clock);
     let eligible_arc = Arc::new(eligible_indices);
-    let raw_res =
-        race_exec.execute_epoch(search::next_solve_id(&race_exec), req.cancel, move |wid| {
-            let mut outs = Vec::new();
-            let mut worker_spent = 0_u64;
-            for &job_index in eligible_arc.iter().skip(wid.index()).step_by(workers) {
-                let Some(&rule) = jobs.get(job_index) else {
-                    continue;
-                };
-                let job_stop = stop_sub_ticks.map(|rem| rem.saturating_sub(worker_spent));
-                if job_stop == Some(0) {
-                    break;
-                }
-                let job_spec = job_spec_for(rule);
-                let job_out = run_pre_lp_job(job::JobRequest {
-                    job_index,
-                    spec: job_spec,
-                    frame_cap_sub_ticks: frame_cap_for(job_spec, rule),
-                    stop_sub_ticks: job_stop,
-                    km: &km_arc,
-                    structure: &struct_arc,
-                    active_slot,
-                    mip_policy: &policy_copy,
-                    ablation: &ablation_arc,
-                    root_prop: root_prop_arc.as_ref(),
-                    seed: seed_arc.as_deref(),
-                    cancel: cancel_owned.as_ref(),
-                })?;
-                worker_spent = worker_spent.saturating_add(job_out.spent_sub_ticks);
-                outs.push(job_out);
+    let raw_res = race_exec.execute_epoch(race_exec.next_solve_id(), req.cancel, move |wid| {
+        let mut outs = Vec::new();
+        let mut worker_spent = 0_u64;
+        for &job_index in eligible_arc.iter().skip(wid.index()).step_by(workers) {
+            let Some(&rule) = jobs.get(job_index) else {
+                continue;
+            };
+            let job_stop = stop_sub_ticks.map(|rem| rem.saturating_sub(worker_spent));
+            if job_stop == Some(0) {
+                break;
             }
-            Ok::<_, search::SearchError>(outs)
-        });
+            let job_spec = job_spec_for(rule);
+            let job_out = run_pre_lp_job(job::JobRequest {
+                job_index,
+                spec: job_spec,
+                frame_cap_sub_ticks: frame_cap_for(job_spec, rule),
+                stop_sub_ticks: job_stop,
+                km: &km_arc,
+                structure: &struct_arc,
+                active_slot,
+                mip_policy: &policy_copy,
+                ablation: &ablation_arc,
+                root_prop: root_prop_arc.as_ref(),
+                seed: seed_arc.as_deref(),
+                cancel: cancel_owned.as_ref(),
+            })?;
+            worker_spent = worker_spent.saturating_add(job_out.spent_sub_ticks);
+            outs.push(job_out);
+        }
+        Ok::<_, search::SearchError>(outs)
+    });
     let mut job_outs: Vec<job::JobOutput> = match raw_res {
         Ok(list) => {
             let mut flat = Vec::new();
@@ -326,46 +334,61 @@ fn verify_first(
         clock::WorkerId::MAIN,
         req.mip_policy.execution.family_weights(),
     );
-    for cand in candidates {
-        let rem = search::remaining_work_sub_ticks(req.mip_policy, global_clock);
-        if rem == Some(0) || clock::CancelToken::any_cancelled(req.cancel) {
-            break;
-        }
-        let found = search::with_optional_stop_frame(&mut eval_clk, rem, |active_clk| {
-            node_tasks::incumbent_from_heur_candidate(
-                node_tasks::HeurEvalInput {
-                    ctx: req.ctx,
-                    mip_policy: req.mip_policy,
-                    incumbent_bound: None,
-                    held_limits: req.exact_held,
-                    found_at_node: 0,
-                    found_work_sub_ticks: global_clock.level_sub_ticks(),
-                    discovery: search::Discovery::new(
-                        heur::ExecutionStage::PreLp,
-                        metrics::Phase::RootHeuristics,
-                        global_clock.cumulative_sub_ticks(),
-                    ),
-                    cancel: req.cancel,
-                },
-                cand,
-                active_clk,
-            )
-        });
-        clock_merge::charge_phase(
-            &mut eval_clk,
-            global_clock,
-            delta,
-            metrics::Phase::RootHeuristics,
-        );
-        if limit_reached(req, global_clock) {
-            return None;
-        }
-        if found.is_some() {
-            return found;
+    let mut host = FirstVerified {
+        req,
+        delta,
+        global_clock,
+        found: None,
+    };
+    candidates::verify_candidates_bounded(&mut eval_clk, candidates, req.cancel, &mut host);
+
+    host.found
+}
+
+// Keeps the first verified record and stops there.
+struct FirstVerified<'a> {
+    req: &'a StageRunRequest<'a>,
+    delta: &'a mut metrics::MetricsDelta,
+    global_clock: &'a mut clock::GlobalClock,
+    found: Option<search::IncumbentRecord>,
+}
+
+impl candidates::VerifyHost for FirstVerified<'_> {
+    fn remaining(&self, _clk: &clock::DetClock) -> Option<u64> {
+        search::remaining_work_sub_ticks(self.req.mip_policy, self.global_clock)
+    }
+
+    fn input(&self) -> node_tasks::HeurEvalInput<'_> {
+        node_tasks::HeurEvalInput {
+            ctx: self.req.ctx,
+            mip_policy: self.req.mip_policy,
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: self.req.exact_held,
+            found_at_node: 0,
+            found_work_sub_ticks: self.global_clock.level_sub_ticks(),
+            discovery: search::Discovery::new(
+                heur::ExecutionStage::PreLp,
+                metrics::Phase::RootHeuristics,
+                self.global_clock.cumulative_sub_ticks(),
+            ),
+            cancel: self.req.cancel,
         }
     }
 
-    None
+    fn charge(&mut self, clk: &mut clock::DetClock) {
+        clock_merge::charge_phase(
+            clk,
+            self.global_clock,
+            self.delta,
+            metrics::Phase::RootHeuristics,
+        );
+    }
+
+    fn accept(&mut self, record: search::IncumbentRecord) -> ControlFlow<()> {
+        self.found = Some(record);
+        ControlFlow::Break(())
+    }
 }
 
 /// Runs one stage job (a single rule family) in a fresh suite on its own clock.

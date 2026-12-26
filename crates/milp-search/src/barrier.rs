@@ -54,6 +54,10 @@ fn worker_id_of(index: usize) -> Result<clock::WorkerId, search::SearchError> {
         })
 }
 
+fn missing_worker_slot() -> search::SearchError {
+    invariant::Error::new(&"barrier::missing_worker_slot").into()
+}
+
 /// Persistent worker pool and slot owner coordinating barrier epochs deterministically.
 pub(crate) struct BarrierRunner {
     execution: exec::Execution,
@@ -513,9 +517,7 @@ impl BarrierRunner {
                 return Ok(Vec::new());
             };
             let Some(slot_arc) = self.slots.get(assign.worker_id.index()) else {
-                return Err(search::SearchError::Model {
-                    detail: "missing worker slot".to_owned(),
-                });
+                return Err(missing_worker_slot());
             };
             let mut slot = util::lock_unpoisoned(slot_arc);
             let res =
@@ -536,9 +538,7 @@ impl BarrierRunner {
                     return Ok(None);
                 };
                 let Some(slot_arc) = slots_arc.get(wid.index()) else {
-                    return Err(search::SearchError::Model {
-                        detail: "missing worker slot in barrier".to_owned(),
-                    });
+                    return Err(missing_worker_slot());
                 };
                 let mut slot = util::lock_unpoisoned(slot_arc);
                 let res = node_tasks::execute::execute_worker_assignment(

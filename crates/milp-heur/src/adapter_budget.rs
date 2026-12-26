@@ -6,6 +6,13 @@ use milp_model::policy;
 
 use crate::{adapter, verify};
 
+/// A quarter of the frame at least, and one completion where half the frame covers it.
+const COMPLETION_RESERVE: clock::ReservePolicy = clock::ReservePolicy::NEED
+    .at_least_one_in(4)
+    .at_most_one_in(2);
+/// Always a quarter of the frame.
+const PUMP_RESERVE: clock::ReservePolicy = clock::ReservePolicy::NEED.at_least_one_in(4);
+
 /// Tags what an unfinished computation found with why it stopped: cancellation when it was
 /// signaled, else a spent budget.
 pub(crate) fn cut_short<T>(
@@ -44,9 +51,8 @@ pub(crate) fn split_pump_frame_budget(
     if !verify::has_continuous_columns(km) || total == 0 {
         return None;
     }
-    let reserve = total / 4;
 
-    Some((total.saturating_sub(reserve), reserve))
+    Some(PUMP_RESERVE.split(total, 0))
 }
 
 /// Splits a local rule frame budget using an optional measured `lp_cost_hint_sub_ticks`.
@@ -66,8 +72,6 @@ pub(crate) fn split_mixed_integer_frame_budget_with_hint(
         lp_policy.node_work_cap.sub_ticks(),
         lp_cost_hint_sub_ticks,
     );
-    let reserve = (total / 4).max(completion_min.min(total / 2));
-    let search_cap = total.saturating_sub(reserve).max(1);
 
-    Some((search_cap, reserve))
+    Some(COMPLETION_RESERVE.split(total, completion_min))
 }

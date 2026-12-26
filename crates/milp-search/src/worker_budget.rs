@@ -304,8 +304,11 @@ pub(crate) fn stage4_verify_reserve_sub_ticks(
         .saturating_add(km.num_cardinalities())
         .saturating_mul(4)
         .max(1);
-    weights
-        .charge_for(clock::CounterFamily::Scan, util::sat_u64(scan_ops))
+    let need = weights.charge_for(clock::CounterFamily::Scan, util::sat_u64(scan_ops));
+
+    // Granted on top of the role budgets, so no share of them caps it.
+    clock::ReservePolicy::NEED
+        .reserve_for_verify(u64::MAX, need)
         .max(1)
 }
 

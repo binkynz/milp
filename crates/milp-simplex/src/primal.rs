@@ -31,7 +31,7 @@ pub(crate) mod weights;
 use milp_core::clock;
 
 use crate::basis::{self, lifecycle, verification};
-use crate::counter::{self, diagnostics as counter_diag};
+use crate::counter::{self, delta, diagnostics as counter_diag};
 use crate::dual::iteration as dual_iter;
 use crate::model;
 use crate::state::{self, partition};
@@ -406,12 +406,14 @@ impl Primal {
     ) -> counter_diag::Diagnostics {
         let mut out = std::mem::take(&mut self.verify.pending_diagnostics);
         out.absorb(&self.drain_diagnostics(basis));
+        self.clocked.drain_into(&mut out);
         out
     }
 
     pub(crate) fn take_touched(&mut self, basis: &mut basis::Basis) -> counter::Touched {
-        let (raw, _, _) = self.drain_touched(basis);
-        self.clocked.take_touched(raw)
+        let delta = self.take_delta(basis);
+        self.clocked.keep(delta);
+        self.clocked.take_touched()
     }
 
     pub(crate) fn flush_touched_to_clock(
@@ -420,31 +422,22 @@ impl Primal {
         clock: &mut clock::DetClock,
     ) {
         basis.settle_copied(clock);
-        let (raw, ops, phase_scan) = self.drain_touched(basis);
-        let priced = lifecycle::Priced {
+        let delta = self.take_delta(basis);
+        self.clocked.flush(delta, clock);
+    }
+
+    // The work since the last drain, its CHUZR scans the pricing's and the phase's together.
+    fn take_delta(&mut self, basis: &mut basis::Basis) -> delta::WorkDelta {
+        let mut delta = basis.take_delta();
+        let ops = self.core.pricing.take_work_ops();
+        let phase_scan = self.core.phase.take_scan_work();
+        delta.touched.linear.chuzr = ops.chuzr_scans.saturating_add(phase_scan);
+        delta.priced = delta::Priced {
             engine: ops.unclocked_scans,
             scan: ops.unclocked_scans.saturating_add(phase_scan),
             update: ops.updates,
         };
-        self.clocked
-            .flush(raw, basis.take_clock_work_deltas(), priced, clock);
-    }
-
-    // The counters since the last drain, their CHUZR scans filled in from the pricing's operations
-    // and the phase's scans, which come with them.
-    fn drain_touched(
-        &mut self,
-        basis: &mut basis::Basis,
-    ) -> (counter::Touched, pricing::WorkOps, u64) {
-        let mut raw = basis.take_touched();
-        let ops = self.core.pricing.take_work_ops();
-        let phase_scan = self.core.phase.take_scan_work();
-        raw.linear.chuzr = raw
-            .linear
-            .chuzr
-            .saturating_add(ops.chuzr_scans)
-            .saturating_add(phase_scan);
-        (raw, ops, phase_scan)
+        delta
     }
 
     fn drain_diagnostics(&mut self, basis: &mut basis::Basis) -> counter_diag::Diagnostics {

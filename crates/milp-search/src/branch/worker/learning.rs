@@ -8,7 +8,6 @@ use milp_model::kernel::{conflict, metrics, model, structure, trail as kernel_tr
 use milp_model::lp_bridge::{basis, session};
 
 use super::sync;
-use crate as search;
 use crate::branch::{self, eval, explain, pseudocost, select, spawn, store, trail};
 
 pub(super) const INFER_DYNAMIC_CAP_PPM: u64 = 500_000;
@@ -40,9 +39,13 @@ pub(super) fn propagate_node_with_stop(
         &mut worker.pending,
         clauses,
     );
-    search::with_optional_stop_frame(&mut worker.runtime.clock, prop_stop, |active_clk| {
-        explain::tighten_and_propagate_node(&mut prop_st, active_clk)
-    })
+    worker
+        .runtime
+        .clock
+        .run_with_stop(prop_stop, clock::ZeroStop::FloorToOne, |active_clk| {
+            explain::tighten_and_propagate_node(&mut prop_st, active_clk)
+        })
+        .value
 }
 
 pub(super) fn solve_relax_with_stop(
@@ -63,16 +66,20 @@ pub(super) fn solve_relax_with_stop(
         &mut worker.policies.cut_scheduler,
         &mut worker.scratch.cut_round,
     );
-    search::with_optional_stop_frame(&mut worker.runtime.clock, lp_stop, |active_clk| {
-        eval::solve_relaxation_with_tree_cuts_and_basis(
-            relax_req,
-            &worker.relaxation.trail,
-            &mut worker.relaxation.lp,
-            relax_targets,
-            cut_state,
-            active_clk,
-        )
-    })
+    worker
+        .runtime
+        .clock
+        .run_with_stop(lp_stop, clock::ZeroStop::FloorToOne, |active_clk| {
+            eval::solve_relaxation_with_tree_cuts_and_basis(
+                relax_req,
+                &worker.relaxation.trail,
+                &mut worker.relaxation.lp,
+                relax_targets,
+                cut_state,
+                active_clk,
+            )
+        })
+        .value
 }
 
 pub(super) fn is_node_bound_dominated(

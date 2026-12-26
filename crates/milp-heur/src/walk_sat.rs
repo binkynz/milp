@@ -638,6 +638,9 @@ pub(super) enum PassSeed {
     Zero,
 }
 
+/// One completion, at most half the frame.
+const WALK_RESERVE: clock::ReservePolicy = clock::ReservePolicy::NEED.at_most_one_in(2);
+
 /// Work held back for the final LP completion of a mixed-integer walk: one priced completion,
 /// at most half the frame. Pure-integer models and unbudgeted calls hold nothing back.
 pub(super) fn walk_completion_reserve_sub(
@@ -656,7 +659,11 @@ pub(super) fn walk_completion_reserve_sub(
         cfg.lp_cost_hint_sub_ticks,
     );
 
-    Some(one_completion.min(total / 2).max(1))
+    Some(
+        WALK_RESERVE
+            .reserve_for_verify(total, one_completion)
+            .max(1),
+    )
 }
 
 /// Charges one dense pass over `len` entries directly on `clock` (see [`scoring::charge_dense_scan`]).

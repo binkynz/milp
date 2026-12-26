@@ -1597,3 +1597,31 @@ fn early_only_skips_walk_repair_bounds_deferred_plan_and_is_prefix_deterministic
         "found early incumbent must suppress deferred walk"
     );
 }
+
+// A race inside another epoch's worker, or on an inline solve, starts no threads of its own.
+#[test]
+fn a_race_never_runs_wider_than_the_execution_it_is_part_of() {
+    let width = |execution: &exec::Execution, workers| {
+        before_lp::stage::race_executor(execution, workers).unwrap()
+    };
+    let eight = exec::Execution::Dedicated(exec::WorkerCount::new(8).unwrap());
+
+    assert!(matches!(
+        width(&exec::Execution::Inline, 4),
+        exec::Execution::Inline
+    ));
+    assert!(matches!(
+        width(&eight, 4),
+        exec::Execution::Dedicated(count) if count.get() == 4
+    ));
+    assert!(matches!(width(&eight, 1), exec::Execution::Inline));
+
+    let nested = eight
+        .execute_epoch(eight.next_solve_id(), None, |_| {
+            let inner = exec::Execution::Dedicated(exec::WorkerCount::new(8).unwrap());
+            before_lp::stage::race_executor(&inner, 4)
+                .is_ok_and(|race| matches!(race, exec::Execution::Inline))
+        })
+        .unwrap();
+    assert_eq!(nested, vec![true; 8]);
+}

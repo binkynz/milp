@@ -1,10 +1,13 @@
 //! Canonical merge of one parallel root round, worker by worker in `WorkerId` order.
 
+use std::ops::ControlFlow;
+
 use milp_core::clock;
 use milp_heur as heur;
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session, verify};
 
+use crate::node_tasks::candidates;
 use crate::par_root::{self, root_lp};
 use crate::{self as search, clock_merge, commit, node_tasks, root_tasks, waves};
 
@@ -25,6 +28,65 @@ pub(super) struct RoundMerge<'a, 'r, 't> {
     pub(super) cut_loop_settled: bool,
     pub(super) aux: Option<(basis::AuxSettlement, Option<verify::RawReducedCostBundle>)>,
     pub(super) infeasible: bool,
+}
+
+// Adopts and announces a worker's candidates as the round's own.
+struct MergeVerifyHost<'a> {
+    req: &'a par_root::ParRootRequest<'a>,
+    acc: &'a mut par_root::ParRootState,
+    global_clock: &'a mut clock::GlobalClock,
+    delta: &'a mut metrics::MetricsDelta,
+    observer: &'a mut dyn search::SearchObserver,
+}
+
+impl candidates::VerifyHost for MergeVerifyHost<'_> {
+    fn remaining(&self, _clk: &clock::DetClock) -> Option<u64> {
+        search::remaining_work_sub_ticks(self.req.mip_policy, self.global_clock)
+    }
+
+    fn input(&self) -> node_tasks::HeurEvalInput<'_> {
+        node_tasks::HeurEvalInput {
+            ctx: self.req.ctx,
+            mip_policy: self.req.mip_policy,
+            incumbent_bound: self.acc.incumbent_objective(),
+            incumbent_rank: None,
+            held_limits: self.req.exact_held,
+            found_at_node: 0,
+            found_work_sub_ticks: self.global_clock.level_sub_ticks(),
+            discovery: search::Discovery::new(
+                heur::ExecutionStage::Root,
+                metrics::Phase::RootHeuristics,
+                self.global_clock.cumulative_sub_ticks(),
+            ),
+            cancel: self.req.cancel,
+        }
+    }
+
+    fn charge(&mut self, clk: &mut clock::DetClock) {
+        clock_merge::charge_phase(
+            clk,
+            self.global_clock,
+            self.delta,
+            metrics::Phase::RootHeuristics,
+        );
+    }
+
+    fn accept(&mut self, record: search::IncumbentRecord) -> ControlFlow<()> {
+        if self
+            .acc
+            .incumbent_objective()
+            .is_none_or(|prev| record.point.objective < *prev)
+        {
+            commit::announce_incumbent(
+                self.observer,
+                self.req.ctx.objective.active_level,
+                &record,
+                self.global_clock.cumulative_sub_ticks(),
+            );
+            self.acc.adopt_incumbent(record);
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 impl RoundMerge<'_, '_, '_> {
@@ -91,58 +153,20 @@ impl RoundMerge<'_, '_, '_> {
     }
 
     fn adopt_candidates(&mut self, candidates: Vec<heur::PrimalCandidate>) {
-        let ctx = self.req.ctx;
-        for cand in candidates {
-            let global_clock = &mut *self.targets.global_clock;
-            let cand_rem = search::remaining_work_sub_ticks(self.req.mip_policy, global_clock);
-            if cand_rem == Some(0) || clock::CancelToken::any_cancelled(self.req.cancel) {
-                break;
-            }
-            let det_clock = &mut *self.targets.det_clock;
-            let evaluated = search::with_optional_stop_frame(det_clock, cand_rem, |active_clk| {
-                node_tasks::incumbent_from_heur_candidate(
-                    node_tasks::HeurEvalInput {
-                        ctx,
-                        mip_policy: self.req.mip_policy,
-                        incumbent_bound: self.acc.incumbent_objective(),
-                        held_limits: self.req.exact_held,
-                        found_at_node: 0,
-                        found_work_sub_ticks: global_clock.level_sub_ticks(),
-                        discovery: search::Discovery::new(
-                            heur::ExecutionStage::Root,
-                            metrics::Phase::RootHeuristics,
-                            global_clock.cumulative_sub_ticks(),
-                        ),
-                        cancel: self.req.cancel,
-                    },
-                    cand,
-                    active_clk,
-                )
-            });
-            clock_merge::charge_phase(
-                det_clock,
-                global_clock,
-                self.targets.delta,
-                metrics::Phase::RootHeuristics,
-            );
-            if !self.within_budget() {
-                break;
-            }
-            if let Some(rec) = evaluated
-                && self
-                    .acc
-                    .incumbent_objective()
-                    .is_none_or(|prev| rec.point.objective < *prev)
-            {
-                commit::announce_incumbent(
-                    self.targets.observer,
-                    ctx.objective.active_level,
-                    &rec,
-                    self.targets.global_clock.cumulative_sub_ticks(),
-                );
-                self.acc.adopt_incumbent(rec);
-            }
-        }
+        let cancel = self.req.cancel;
+        let mut host = MergeVerifyHost {
+            req: self.req,
+            acc: self.acc,
+            global_clock: self.targets.global_clock,
+            delta: self.targets.delta,
+            observer: self.targets.observer,
+        };
+        candidates::verify_candidates_bounded(
+            self.targets.det_clock,
+            candidates,
+            cancel,
+            &mut host,
+        );
     }
 
     fn adopt_cut_loop(&mut self, lp: root_tasks::RootLpResult, live: bool) {

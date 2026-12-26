@@ -306,7 +306,10 @@ impl super::Factor {
         })?;
         let scanned = self.workspace.elimination.take_scanned();
         self.stats.touched.linear.kernel = self.stats.touched.linear.kernel.saturating_add(scanned);
-        let eliminated = self.workspace.elimination.take_eliminated();
+        // A cancelled elimination did this work too.
+        self.stats
+            .tally
+            .eliminated(self.workspace.elimination.take_eliminated());
         if completion == elimination::Completion::Cancelled {
             return Ok(elimination::Completion::Cancelled);
         }
@@ -330,7 +333,7 @@ impl super::Factor {
             self.factors.upper.nonzeros().saturating_add(rows),
             rebuild_cost,
         );
-        self.stats.tally.factorised(built, eliminated);
+        self.stats.tally.factorised(built);
         Ok(completion)
     }
 }

@@ -3,6 +3,7 @@
 use milp_core::index::{self, Key as _};
 
 use super::harness;
+use crate::counter::delta;
 use crate::factor::{self, route};
 use crate::model::generator;
 use crate::policy;
@@ -148,7 +149,7 @@ fn every_route_agrees_bitwise_on_denser_right_hand_sides() {
             rhs.tidy();
 
             for transposed in [false, true] {
-                factor.take_touched();
+                drop(factor.take_delta());
                 let solved: Vec<(Vec<u64>, u64)> = [
                     (policy::Hypersparsity::On, 0.0),
                     (policy::Hypersparsity::On, 0.2),
@@ -163,7 +164,7 @@ fn every_route_agrees_bitwise_on_denser_right_hand_sides() {
                     } else {
                         problem.solve_with_route(&mut factor, &rhs, route)
                     };
-                    let touched = factor.take_touched();
+                    let touched = factor.take_delta().touched;
                     (
                         harness::bits(&values),
                         touched.linear.ftran + touched.linear.btran,
@@ -195,12 +196,12 @@ fn reaching_and_walking_touch_less_than_sweeping_on_a_sparse_right_hand_side() {
     let mut factor = problem.factor();
     factor.factorise(&mut basic, &problem.matrix).unwrap();
     let rhs = problem.random_rows(&mut rng);
-    factor.take_touched();
+    drop(factor.take_delta());
 
     let mut touched = |density: f64| {
         let route = harness::forced_route(density, policy::Hypersparsity::On);
         problem.solve_with_route(&mut factor, &rhs, route);
-        factor.take_touched().linear.ftran
+        factor.take_delta().touched.linear.ftran
     };
     let reached = touched(0.0);
     let walked = touched(0.2);
@@ -295,7 +296,7 @@ fn kernel_scans_grow_linearly(build: fn(u32) -> harness::Problem) {
             factor::Factorised::Complete
         );
         problem.assert_nonsingular(&mut factor, &basic, &mut harness::Rng(3));
-        factor.take_touched().linear.kernel
+        factor.take_delta().touched.linear.kernel
     };
     let small = scans(100);
     let large = scans(400);
@@ -636,4 +637,27 @@ fn ftran_entering_matches_ftran_bitwise_across_routes_and_column_kinds() {
             assert_eq!(via_direct.schedule, via_rhs.schedule);
         }
     }
+}
+
+// A copy owes only what is done on it, and the factor it came from still owes its own work.
+#[test]
+fn a_fork_drains_only_its_own_work() {
+    let problem = harness::Problem::generated().into_iter().last().unwrap();
+    let mut rng = harness::Rng(11);
+    let mut basic = problem.walk(&mut rng, problem.rows);
+    let mut factor = problem.factor();
+    factor.factorise(&mut basic, &problem.matrix).unwrap();
+
+    let mut fork = factor.fork();
+    assert_eq!(fork.take_delta(), delta::WorkDelta::default());
+    let rhs = problem.random_rows(&mut rng);
+    let route = harness::forced_route(1.0, policy::Hypersparsity::On);
+    problem.solve_with_route(&mut fork, &rhs, route);
+    let solved = fork.take_delta();
+    assert!(solved.touched.linear.ftran > 0);
+    assert_eq!(solved.steps.factor_ops(), 0);
+
+    let owed = factor.take_delta();
+    assert!(owed.steps.factor_ops() > 0);
+    assert_eq!(owed.touched.linear.ftran, 0);
 }

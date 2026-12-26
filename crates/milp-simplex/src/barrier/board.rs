@@ -52,17 +52,11 @@ impl Hands {
         task: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), session::InvariantError> {
         match self {
-            Hands::Epochs(execution) => {
-                let solve = match execution {
-                    exec::Execution::Pool { pool, .. } => pool.next_solve_id(),
-                    _ => exec::SolveId::new(0),
-                };
-                execution
-                    .sub_executor(execution.workers())
-                    .execute_epoch(solve, None, move |_| task())
-                    .map(|_| ())
-                    .map_err(|_| session::InvariantError { at: SITE })
-            }
+            Hands::Epochs(execution) => execution
+                .sub_executor(execution.workers())
+                .execute_epoch(execution.next_solve_id(), None, move |_| task())
+                .map(|_| ())
+                .map_err(|error| session::InvariantError::epoch(&error)),
             Hands::Waiting(board, _) => board.share(Arc::new(task)),
         }
     }
@@ -249,6 +243,15 @@ mod tests {
             });
             assert_eq!(panicked, 0);
         }
+    }
+
+    #[test]
+    fn a_panic_in_an_epoch_is_told_apart_from_a_broken_board() {
+        let workers = exec::WorkerCount::new(2).unwrap();
+        let hands = board::Hands::Epochs(exec::Execution::Dedicated(workers));
+        let fault = hands.run(|| panic!("a task's fault")).unwrap_err();
+        assert_eq!(fault.at(), "epoch: a worker panicked");
+        assert_eq!(hands.run(|| {}), Ok(()));
     }
 
     #[test]
