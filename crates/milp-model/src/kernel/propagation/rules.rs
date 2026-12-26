@@ -2,14 +2,13 @@
 
 use milp_core::clock;
 use milp_core::domain;
-use milp_core::problem::{column, constraint, objective};
-use milp_core::space::node as space_node;
+use milp_core::problem::{column, constraint};
 use milp_core::util;
 
 use super::activity;
 use super::bounds;
 use super::engine;
-use crate::kernel::{structure, trail};
+use crate::kernel::trail;
 
 mod structural;
 
@@ -32,25 +31,13 @@ impl super::Propagation {
         if act.is_infeasible(spec.range) {
             return bounds::StepOutcome::constraint_conflict(spec.id);
         }
-        let (row_lo, row_hi) = spec.range.bounds();
         let max_sp = self
             .activities
             .linear_max_spreads
             .get(row_slot)
             .copied()
             .flatten();
-        let check_hi = row_hi.filter(|&u| {
-            act.free_min <= 1
-                && (act.free_max > 0 || act.max_finite > i128::from(u))
-                && (act.free_min > 0
-                    || max_sp.is_none_or(|ms| i128::from(u).saturating_sub(act.min_finite) < ms))
-        });
-        let check_lo = row_lo.filter(|&l| {
-            act.free_max <= 1
-                && (act.free_min > 0 || act.min_finite < i128::from(l))
-                && (act.free_max > 0
-                    || max_sp.is_none_or(|ms| act.max_finite.saturating_sub(i128::from(l)) < ms))
-        });
+        let (check_lo, check_hi) = tightening_sides(act, spec.range, max_sp);
         if check_hi.is_none() && check_lo.is_none() {
             return bounds::StepOutcome::Ok(0);
         }
@@ -58,6 +45,7 @@ impl super::Propagation {
             clock::CounterFamily::Propagation,
             util::sat_u64(spec.len.max(1)),
         );
+        let (row_lo, row_hi) = spec.range.bounds();
         let mut added = 0_usize;
         // The scan also measures the row's current maximum term spread, so the gate above
         // stays exact until a fixed column or a widening makes it stale again.
@@ -161,32 +149,15 @@ impl super::Propagation {
         let mut added = 0_usize;
 
         if ind.mode.includes_if() && payload_infeasible {
-            match self.apply_literal(
-                trail,
-                inactive_lit,
-                trail::TrailReason::Constraint { id: ind.id },
-                clock,
-            ) {
-                Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
-                Ok(bounds::ApplyOutcome::Conflict) => {
-                    return bounds::StepOutcome::constraint_conflict(ind.id);
-                }
-                Err(err) => return bounds::StepOutcome::Invariant(err),
+            match self.force_literal(ind.id, inactive_lit, trail, clock) {
+                bounds::StepOutcome::Ok(n) => added = added.saturating_add(n),
+                stop => return stop,
             }
         }
-
         if ind.mode.includes_only_if() && payload_guaranteed {
-            match self.apply_literal(
-                trail,
-                active_lit,
-                trail::TrailReason::Constraint { id: ind.id },
-                clock,
-            ) {
-                Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
-                Ok(bounds::ApplyOutcome::Conflict) => {
-                    return bounds::StepOutcome::constraint_conflict(ind.id);
-                }
-                Err(err) => return bounds::StepOutcome::Invariant(err),
+            match self.force_literal(ind.id, active_lit, trail, clock) {
+                bounds::StepOutcome::Ok(n) => added = added.saturating_add(n),
+                stop => return stop,
             }
         }
 
@@ -194,118 +165,110 @@ impl super::Propagation {
             if payload_infeasible {
                 return bounds::StepOutcome::constraint_conflict(ind.id);
             }
-            let Some(mut cur_act) = self.activities.ind_act.get(ind_slot).copied() else {
-                return bounds::StepOutcome::Ok(added);
-            };
-            let super::Propagation {
-                model,
-                sync,
-                activities,
-                queues,
-                ..
-            } = self;
-            for &term in model.indicator_terms(ind_slot) {
-                let Some(&cbox) = sync.boxes_cache.get(term.column.slot()) else {
-                    continue;
-                };
-                if let Some(lit) = bounds::derive_bound_literal(term, cbox, cur_act, ind.range) {
-                    match engine::apply_literal_parts(
-                        model,
-                        sync,
-                        activities,
-                        queues,
-                        trail,
-                        engine::LiteralStep {
-                            lit,
-                            reason: trail::TrailReason::Constraint { id: ind.id },
-                        },
-                        clock,
-                    ) {
-                        Ok(bounds::ApplyOutcome::Applied(n)) => {
-                            if n > 0 {
-                                added = added.saturating_add(n);
-                                if let Some(&updated_act) = activities.ind_act.get(ind_slot) {
-                                    cur_act = updated_act;
-                                }
-                            }
-                        }
-                        Ok(bounds::ApplyOutcome::Conflict) => {
-                            return bounds::StepOutcome::constraint_conflict(ind.id);
-                        }
-                        Err(err) => return bounds::StepOutcome::Invariant(err),
-                    }
-                }
+            match self.propagate_payload(ind_slot, ind.id, ind.range, trail, clock) {
+                bounds::StepOutcome::Ok(n) => added = added.saturating_add(n),
+                stop => return stop,
             }
         }
-
         if lit_is_inactive && ind.mode.includes_only_if() {
             if payload_guaranteed {
                 return bounds::StepOutcome::constraint_conflict(ind.id);
             }
-            let terms = self.model.indicator_terms(ind_slot);
-            let all_int = terms.iter().all(|t| {
-                t.coeff == 0
-                    || self
-                        .sync
-                        .boxes_cache
-                        .get(t.column.slot())
-                        .is_some_and(|b| b.integrality == column::Integrality::Integer)
-            });
-            let negated_range = if all_int {
-                match ind.range {
-                    domain::Range::AtLeast(lo) => lo.checked_sub(1).map(domain::Range::AtMost),
-                    domain::Range::AtMost(hi) => hi.checked_add(1).map(domain::Range::AtLeast),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(neg_range) = negated_range
-                && let Some(mut cur_act) = self.activities.ind_act.get(ind_slot).copied()
-            {
-                let super::Propagation {
-                    model,
-                    sync,
-                    activities,
-                    queues,
-                    ..
-                } = self;
-                for &term in model.indicator_terms(ind_slot) {
-                    let Some(&cbox) = sync.boxes_cache.get(term.column.slot()) else {
-                        continue;
-                    };
-                    if let Some(lit) = bounds::derive_bound_literal(term, cbox, cur_act, neg_range)
-                    {
-                        match engine::apply_literal_parts(
-                            model,
-                            sync,
-                            activities,
-                            queues,
-                            trail,
-                            engine::LiteralStep {
-                                lit,
-                                reason: trail::TrailReason::Constraint { id: ind.id },
-                            },
-                            clock,
-                        ) {
-                            Ok(bounds::ApplyOutcome::Applied(n)) => {
-                                if n > 0 {
-                                    added = added.saturating_add(n);
-                                    if let Some(&updated_act) = activities.ind_act.get(ind_slot) {
-                                        cur_act = updated_act;
-                                    }
-                                }
-                            }
-                            Ok(bounds::ApplyOutcome::Conflict) => {
-                                return bounds::StepOutcome::constraint_conflict(ind.id);
-                            }
-                            Err(err) => return bounds::StepOutcome::Invariant(err),
-                        }
-                    }
+            if let Some(negated) = self.negated_payload_range(ind_slot, ind.range) {
+                match self.propagate_payload(ind_slot, ind.id, negated, trail, clock) {
+                    bounds::StepOutcome::Ok(n) => added = added.saturating_add(n),
+                    stop => return stop,
                 }
             }
         }
 
+        bounds::StepOutcome::Ok(added)
+    }
+
+    fn force_literal(
+        &mut self,
+        id: constraint::Id,
+        lit: trail::Literal,
+        trail: &mut trail::Trail,
+        clock: &mut clock::DetClock,
+    ) -> bounds::StepOutcome {
+        match self.apply_literal(trail, lit, trail::TrailReason::Constraint { id }, clock) {
+            Ok(bounds::ApplyOutcome::Applied(n)) => bounds::StepOutcome::Ok(n),
+            Ok(bounds::ApplyOutcome::Conflict) => bounds::StepOutcome::constraint_conflict(id),
+            Err(err) => bounds::StepOutcome::Invariant(err),
+        }
+    }
+
+    /// Range the payload must take when the indicator is off, or `None` when the complement of
+    /// `range` is not a closed integer range.
+    fn negated_payload_range(
+        &self,
+        ind_slot: usize,
+        range: domain::Range,
+    ) -> Option<domain::Range> {
+        let boxes = &self.sync.boxes_cache;
+        let all_int = self.model.indicator_terms(ind_slot).iter().all(|t| {
+            t.coeff == 0
+                || boxes
+                    .get(t.column.slot())
+                    .is_some_and(|b| b.integrality == column::Integrality::Integer)
+        });
+        if !all_int {
+            return None;
+        }
+        match range {
+            domain::Range::AtLeast(lo) => lo.checked_sub(1).map(domain::Range::AtMost),
+            domain::Range::AtMost(hi) => hi.checked_add(1).map(domain::Range::AtLeast),
+            _ => None,
+        }
+    }
+
+    /// Tightens the payload columns of indicator `ind_slot` against `range`.
+    fn propagate_payload(
+        &mut self,
+        ind_slot: usize,
+        id: constraint::Id,
+        range: domain::Range,
+        trail: &mut trail::Trail,
+        clock: &mut clock::DetClock,
+    ) -> bounds::StepOutcome {
+        let super::Propagation {
+            model,
+            sync,
+            activities,
+            queues,
+            ..
+        } = self;
+        let Some(mut act) = activities.ind_act.get(ind_slot).copied() else {
+            return bounds::StepOutcome::Ok(0);
+        };
+        let mut added = 0_usize;
+        for &term in model.indicator_terms(ind_slot) {
+            let Some(&cbox) = sync.boxes_cache.get(term.column.slot()) else {
+                continue;
+            };
+            let Some(lit) = bounds::derive_bound_literal(term, cbox, act, range) else {
+                continue;
+            };
+            let step = engine::LiteralStep {
+                lit,
+                reason: trail::TrailReason::Constraint { id },
+            };
+            match engine::apply_literal_parts(model, sync, activities, queues, trail, step, clock) {
+                Ok(bounds::ApplyOutcome::Applied(n)) => {
+                    if n > 0 {
+                        added = added.saturating_add(n);
+                        if let Some(&updated) = activities.ind_act.get(ind_slot) {
+                            act = updated;
+                        }
+                    }
+                }
+                Ok(bounds::ApplyOutcome::Conflict) => {
+                    return bounds::StepOutcome::constraint_conflict(id);
+                }
+                Err(err) => return bounds::StepOutcome::Invariant(err),
+            }
+        }
         bounds::StepOutcome::Ok(added)
     }
 
@@ -417,16 +380,27 @@ impl super::Propagation {
 
         bounds::StepOutcome::Ok(added)
     }
+}
 
-    pub(super) fn propagate_structure_col(
-        &mut self,
-        col: column::Id,
-        trail: &mut trail::Trail,
-        st: &structure::Structure,
-        level: objective::LevelId,
-        lineage: Option<&space_node::Lineage>,
-        clock: &mut clock::DetClock,
-    ) -> bounds::StepOutcome {
-        self.propagate_structure_col_impl(col, trail, st, level, lineage, clock)
-    }
+/// Row sides `(lower, upper)` that can still tighten a term, given the row's largest term spread.
+#[inline]
+fn tightening_sides(
+    act: activity::RowActivity,
+    range: domain::Range,
+    max_spread: Option<i128>,
+) -> (Option<i64>, Option<i64>) {
+    let (row_lo, row_hi) = range.bounds();
+    let check_lo = row_lo.filter(|&l| {
+        act.free_max <= 1
+            && (act.free_min > 0 || act.min_finite < i128::from(l))
+            && (act.free_max > 0
+                || max_spread.is_none_or(|ms| act.max_finite.saturating_sub(i128::from(l)) < ms))
+    });
+    let check_hi = row_hi.filter(|&u| {
+        act.free_min <= 1
+            && (act.free_max > 0 || act.max_finite > i128::from(u))
+            && (act.free_min > 0
+                || max_spread.is_none_or(|ms| i128::from(u).saturating_sub(act.min_finite) < ms))
+    });
+    (check_lo, check_hi)
 }

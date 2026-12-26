@@ -44,6 +44,30 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
         ));
     }
 
+    check_columns(witness)?;
+    check_rows(witness)?;
+    let mut exact_obj = num_rational::BigRational::zero();
+    for (xv, &cost) in witness.primals.iter().zip(witness.costs) {
+        exact_obj += xv * int(cost);
+    }
+    if exact_obj != *witness.objective {
+        return Err(format!(
+            "exact c^T x = {exact_obj} != claimed objective {}",
+            witness.objective
+        ));
+    }
+
+    match witness.duals {
+        Some(duals) => check_duals(witness, duals),
+        None => Ok(()),
+    }
+}
+
+fn int(value: i64) -> num_rational::BigRational {
+    num_rational::BigRational::from_integer(num_bigint::BigInt::from(value))
+}
+
+fn check_columns(witness: &OptimalLpWitness<'_>) -> Result<(), String> {
     if witness.primals.len() != witness.bounds.len() {
         return Err(format!(
             "primal count {} != bound count {}",
@@ -55,19 +79,17 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
     for (idx, (r, &b)) in witness.primals.iter().zip(witness.bounds).enumerate() {
         match b {
             spec::LpBoundCheck::Bounded { lower, upper } => {
-                if *r < num_rational::BigRational::from_integer(num_bigint::BigInt::from(lower))
-                    || *r > num_rational::BigRational::from_integer(num_bigint::BigInt::from(upper))
-                {
+                if *r < int(lower) || *r > int(upper) {
                     return Err(format!("primal x[{idx}] = {r} outside [{lower}, {upper}]"));
                 }
             }
             spec::LpBoundCheck::AtLeast(lo) => {
-                if *r < num_rational::BigRational::from_integer(num_bigint::BigInt::from(lo)) {
+                if *r < int(lo) {
                     return Err(format!("primal x[{idx}] = {r} < {lo}"));
                 }
             }
             spec::LpBoundCheck::AtMost(hi) => {
-                if *r > num_rational::BigRational::from_integer(num_bigint::BigInt::from(hi)) {
+                if *r > int(hi) {
                     return Err(format!("primal x[{idx}] = {r} > {hi}"));
                 }
             }
@@ -75,52 +97,36 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
         }
     }
 
+    Ok(())
+}
+
+fn check_rows(witness: &OptimalLpWitness<'_>) -> Result<(), String> {
     for (idx, row) in witness.rows.iter().enumerate() {
         let mut act = num_rational::BigRational::zero();
         for &(col, coeff) in &row.terms {
             if let Some(xv) = witness.primals.get(col) {
-                act +=
-                    xv * num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff));
+                act += xv * int(coeff);
             }
         }
         let ok = match row.range {
-            domain::Range::Equal(v) => {
-                act == num_rational::BigRational::from_integer(num_bigint::BigInt::from(v))
-            }
-            domain::Range::AtLeast(v) => {
-                act >= num_rational::BigRational::from_integer(num_bigint::BigInt::from(v))
-            }
-            domain::Range::AtMost(v) => {
-                act <= num_rational::BigRational::from_integer(num_bigint::BigInt::from(v))
-            }
-            domain::Range::Between(b) => {
-                act >= num_rational::BigRational::from_integer(num_bigint::BigInt::from(b.lower()))
-                    && act
-                        <= num_rational::BigRational::from_integer(num_bigint::BigInt::from(
-                            b.upper(),
-                        ))
-            }
+            domain::Range::Equal(v) => act == int(v),
+            domain::Range::AtLeast(v) => act >= int(v),
+            domain::Range::AtMost(v) => act <= int(v),
+            domain::Range::Between(b) => act >= int(b.lower()) && act <= int(b.upper()),
         };
         if !ok {
             return Err(format!("row {idx} activity {act} violates {:?}", row.range));
         }
     }
 
-    let mut exact_obj = num_rational::BigRational::zero();
-    for (xv, &cost) in witness.primals.iter().zip(witness.costs) {
-        exact_obj += xv * num_rational::BigRational::from_integer(num_bigint::BigInt::from(cost));
-    }
-    if exact_obj != *witness.objective {
-        return Err(format!(
-            "exact c^T x = {exact_obj} != claimed objective {}",
-            witness.objective
-        ));
-    }
+    Ok(())
+}
 
-    let Some(duals) = witness.duals else {
-        return Ok(());
-    };
-
+/// Checks dual signs, then the reduced costs they imply.
+fn check_duals(
+    witness: &OptimalLpWitness<'_>,
+    duals: &[num_rational::BigRational],
+) -> Result<(), String> {
     let sign = if witness.sense == objective::Sense::Maximize {
         num_bigint::BigInt::from(-1)
     } else {
@@ -154,12 +160,21 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
         }
         for &(col, coeff) in &row.terms {
             if let Some(slot) = d_exact.get_mut(col) {
-                *slot -=
-                    y_i * num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff));
+                *slot -= y_i * int(coeff);
             }
         }
     }
 
+    check_reduced_costs(witness, &sign, &d_exact)
+}
+
+/// Checks computed minimization reduced costs against the claimed ones and against complementary
+/// slackness.
+fn check_reduced_costs(
+    witness: &OptimalLpWitness<'_>,
+    sign: &num_bigint::BigInt,
+    d_exact: &[num_rational::BigRational],
+) -> Result<(), String> {
     for (col, (&b, xv)) in witness.bounds.iter().zip(witness.primals).enumerate() {
         let Some(d_calc) = d_exact.get(col) else {
             continue;
@@ -180,18 +195,12 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
             spec::LpBoundCheck::AtMost(hi) => (false, 0, true, hi),
             spec::LpBoundCheck::Free => (false, 0, false, 0),
         };
-        if d_calc.is_positive()
-            && (!has_lo
-                || *xv != num_rational::BigRational::from_integer(num_bigint::BigInt::from(lo_val)))
-        {
+        if d_calc.is_positive() && (!has_lo || *xv != int(lo_val)) {
             return Err(format!(
                 "col {col} has positive reduced cost {d_calc} away from lower bound"
             ));
         }
-        if d_calc.is_negative()
-            && (!has_hi
-                || *xv != num_rational::BigRational::from_integer(num_bigint::BigInt::from(hi_val)))
-        {
+        if d_calc.is_negative() && (!has_hi || *xv != int(hi_val)) {
             return Err(format!(
                 "col {col} has negative reduced cost {d_calc} away from upper bound"
             ));

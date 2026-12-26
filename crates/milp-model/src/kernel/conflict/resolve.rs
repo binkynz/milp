@@ -47,7 +47,7 @@ impl super::ConflictStore {
     {
         let current_depth = trail.depth();
         *work_ops = work_ops.saturating_add(len_u64(conflict_literals.len()));
-        let mut resolvent = trail::normalize_disjunction(conflict_literals);
+        let resolvent = trail::normalize_disjunction(conflict_literals);
         if resolvent.is_empty() || resolvent.len() > self.max_width {
             return None;
         }
@@ -62,119 +62,163 @@ impl super::ConflictStore {
             });
         }
 
-        let mut depths = Vec::with_capacity(resolvent.len());
-        let mut next_depths = Vec::with_capacity(resolvent.len());
-        fill_falsified_depths(&resolvent, trail, &mut depths);
-        *work_ops = work_ops.saturating_add(len_u64(resolvent.len()));
-        let mut current_level_count = count_at_depth(&depths, current_depth);
+        let mut state = Resolvent::new(resolvent, current_depth, trail)?;
+        *work_ops = work_ops.saturating_add(len_u64(state.literals.len()));
         let mut resolved_clauses: Vec<trail::ClauseId> = Vec::new();
-        let mut combined: Vec<trail::Literal> = Vec::new();
-        let mut next_resolvent: Vec<trail::Literal> = Vec::new();
-        let (Some(first_lit), Some(last_lit)) = (resolvent.first(), resolvent.last()) else {
-            return None;
-        };
-        let mut min_col = first_lit.column;
-        let mut max_col = last_lit.column;
         let cols = km.columns();
         for entry in trail.entries().iter().rev() {
-            if entry.depth < current_depth || current_level_count <= 1 {
+            if entry.depth < current_depth || state.current_level_count <= 1 {
                 break;
             }
             *work_ops = work_ops.saturating_add(1);
 
-            if entry.column < min_col || entry.column > max_col {
-                continue;
-            }
-            let target_side = entry.side.other();
-            let pos =
-                resolvent.partition_point(|l| (l.column, l.side) < (entry.column, target_side));
-            let Some(&matched_lit) = resolvent.get(pos) else {
+            let Some(matched_lit) = state.falsified_by(entry) else {
                 continue;
             };
-            if matched_lit.column != entry.column || matched_lit.side != target_side {
-                continue;
-            }
-            // Only resolve at the exact trail step that first falsified `matched_lit`.
-            let falsified_at_entry = match target_side {
-                domain::Side::Upper => {
-                    entry.applied > matched_lit.value
-                        && entry
-                            .previous
-                            .finite()
-                            .is_none_or(|prev| prev <= matched_lit.value)
-                }
-                domain::Side::Lower => {
-                    entry.applied < matched_lit.value
-                        && entry
-                            .previous
-                            .finite()
-                            .is_none_or(|prev| prev >= matched_lit.value)
-                }
-            };
-            if !falsified_at_entry {
-                continue;
-            }
             // Trail steps tighten each `(column, side)` strictly monotonically, so `matched_lit`
-            // satisfies `falsified_at_entry` at most once during the reverse trail walk.
+            // is falsified by exactly one entry of the reverse trail walk.
             let derived_lit = trail::Literal::new(entry.column, entry.side, entry.applied);
             if derived_lit.negated_integer(cols).is_none() {
                 continue;
             }
 
-            let (used_clause_id, antecedent) = match entry.reason {
-                trail::TrailReason::Clause { id } => match self.clause_slice(id) {
-                    Some(clause) if !clause.is_empty() => {
-                        (Some(id), Some(Premise::Borrowed(clause)))
-                    }
-                    _ => (
-                        None,
-                        extra_reason(entry.column, entry.side, entry.applied, entry.reason)
-                            .map(Premise::Owned),
-                    ),
-                },
-                other => (
-                    None,
-                    extra_reason(entry.column, entry.side, entry.applied, other)
-                        .map(Premise::Owned),
-                ),
+            let clause = match entry.reason {
+                trail::TrailReason::Clause { id } => self
+                    .clause_slice(id)
+                    .filter(|clause| !clause.is_empty())
+                    .map(|clause| (id, clause)),
+                _ => None,
             };
-            let Some(premise) = antecedent else {
-                continue;
+            let premise = match clause {
+                Some((_, clause)) => Premise::Borrowed(clause),
+                None => match extra_reason(entry.column, entry.side, entry.applied, entry.reason) {
+                    Some(literals) => Premise::Owned(literals),
+                    None => continue,
+                },
             };
 
-            let input_count = merge_resolvent_into(
-                &resolvent,
-                matched_lit,
-                premise.as_slice(),
-                derived_lit,
-                &mut next_resolvent,
-                &mut combined,
-            );
+            let input_count = state.merge(matched_lit, premise.as_slice(), derived_lit);
             *work_ops = work_ops.saturating_add(len_u64(input_count));
-            if !next_resolvent.is_empty() && next_resolvent.len() <= self.max_width {
-                if let Some(cid) = used_clause_id {
-                    resolved_clauses.push(cid);
-                }
-                let new_cur_count = merge_falsified_depths(
-                    &resolvent,
-                    &depths,
-                    &next_resolvent,
-                    trail,
-                    current_depth,
-                    &mut next_depths,
-                );
-                *work_ops = work_ops.saturating_add(len_u64(next_resolvent.len()));
-                std::mem::swap(&mut resolvent, &mut next_resolvent);
-                std::mem::swap(&mut depths, &mut next_depths);
-                current_level_count = new_cur_count;
-                if let (Some(first_lit), Some(last_lit)) = (resolvent.first(), resolvent.last()) {
-                    min_col = first_lit.column;
-                    max_col = last_lit.column;
-                }
+            if !state.next.is_empty() && state.next.len() <= self.max_width {
+                resolved_clauses.extend(clause.map(|(id, _)| id));
+                state.advance(trail, current_depth);
+                *work_ops = work_ops.saturating_add(len_u64(state.literals.len()));
             }
         }
 
-        if depths.is_empty() || depths.len() != resolvent.len() {
+        state.into_learned(current_depth, resolved_clauses)
+    }
+}
+
+/// Working clause of a resolution walk with the falsification depth of every literal.
+struct Resolvent {
+    /// Strictly sorted by `(column, side)`.
+    literals: Vec<trail::Literal>,
+    depths: Vec<u32>,
+    current_level_count: usize,
+    min_col: column::Id,
+    max_col: column::Id,
+    /// Candidate resolvent produced by [`Self::merge`].
+    next: Vec<trail::Literal>,
+    next_depths: Vec<u32>,
+    combined: Vec<trail::Literal>,
+}
+
+impl Resolvent {
+    fn new(
+        literals: Vec<trail::Literal>,
+        current_depth: u32,
+        trail: &trail::Trail,
+    ) -> Option<Self> {
+        let min_col = literals.first()?.column;
+        let max_col = literals.last()?.column;
+        let mut depths = Vec::with_capacity(literals.len());
+        depths.extend(literals.iter().map(|&l| literal_falsified_depth(l, trail)));
+        Some(Self {
+            current_level_count: depths.iter().filter(|&&d| d == current_depth).count(),
+            next_depths: Vec::with_capacity(literals.len()),
+            literals,
+            depths,
+            min_col,
+            max_col,
+            next: Vec::new(),
+            combined: Vec::new(),
+        })
+    }
+
+    /// The literal that `entry` was the first trail step to falsify, if any.
+    #[inline]
+    fn falsified_by(&self, entry: &trail::TrailEntry) -> Option<trail::Literal> {
+        if entry.column < self.min_col || entry.column > self.max_col {
+            return None;
+        }
+        let side = entry.side.other();
+        let pos = self
+            .literals
+            .partition_point(|l| (l.column, l.side) < (entry.column, side));
+        let lit = *self.literals.get(pos)?;
+        if lit.column != entry.column || lit.side != side {
+            return None;
+        }
+        let previous = entry.previous.finite();
+        let first_falsified = match side {
+            domain::Side::Upper => {
+                entry.applied > lit.value && previous.is_none_or(|prev| prev <= lit.value)
+            }
+            domain::Side::Lower => {
+                entry.applied < lit.value && previous.is_none_or(|prev| prev >= lit.value)
+            }
+        };
+        first_falsified.then_some(lit)
+    }
+
+    /// Resolves `matched_lit` against `premise` into `next`, returning the literals merged.
+    fn merge(
+        &mut self,
+        matched_lit: trail::Literal,
+        premise: &[trail::Literal],
+        derived_lit: trail::Literal,
+    ) -> usize {
+        merge_resolvent_into(
+            &self.literals,
+            matched_lit,
+            premise,
+            derived_lit,
+            &mut self.next,
+            &mut self.combined,
+        )
+    }
+
+    /// Adopts the merged candidate.
+    fn advance(&mut self, trail: &trail::Trail, current_depth: u32) {
+        self.current_level_count = merge_falsified_depths(
+            &self.literals,
+            &self.depths,
+            &self.next,
+            trail,
+            current_depth,
+            &mut self.next_depths,
+        );
+        std::mem::swap(&mut self.literals, &mut self.next);
+        std::mem::swap(&mut self.depths, &mut self.next_depths);
+        if let (Some(first), Some(last)) = (self.literals.first(), self.literals.last()) {
+            self.min_col = first.column;
+            self.max_col = last.column;
+        }
+    }
+
+    /// Puts the asserting literal first: one at `current_depth`, else the first deepest one.
+    fn into_learned(
+        self,
+        current_depth: u32,
+        resolved_clauses: Vec<trail::ClauseId>,
+    ) -> Option<LearnedClause> {
+        let Self {
+            mut literals,
+            mut depths,
+            ..
+        } = self;
+        if depths.is_empty() || depths.len() != literals.len() {
             return None;
         }
         let asserting_pos = depths
@@ -191,28 +235,22 @@ impl super::ConflictStore {
                 }
                 best_pos
             });
-        if asserting_pos > 0 && asserting_pos < resolvent.len() {
-            resolvent.swap(0, asserting_pos);
+        if asserting_pos > 0 && asserting_pos < literals.len() {
+            literals.swap(0, asserting_pos);
             depths.swap(0, asserting_pos);
         }
-        let asserting = *resolvent.first()?;
+        let asserting = *literals.first()?;
 
-        let max_other_depth = depths
-            .get(1..)
-            .unwrap_or(&[])
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(0);
+        let backtrack_level = depths.iter().skip(1).copied().max().unwrap_or(0);
         depths.retain(|&d| d > 0);
         depths.sort_unstable();
         depths.dedup();
         let lbd = u16::try_from(depths.len().max(1)).unwrap_or(u16::MAX);
 
         Some(LearnedClause {
-            literals: resolvent,
+            literals,
             asserting,
-            backtrack_level: max_other_depth,
+            backtrack_level,
             lbd,
             resolved_clauses,
         })
@@ -242,11 +280,6 @@ fn literal_falsified_depth(lit: trail::Literal, trail: &trail::Trail) -> u32 {
     }
 
     trail.falsified_depth(lit)
-}
-
-fn fill_falsified_depths(resolvent: &[trail::Literal], trail: &trail::Trail, out: &mut Vec<u32>) {
-    out.clear();
-    out.extend(resolvent.iter().map(|&l| literal_falsified_depth(l, trail)));
 }
 
 fn merge_resolvent_into(
@@ -380,8 +413,4 @@ fn merge_falsified_depths(
 
 fn len_u64(len: usize) -> u64 {
     util::sat_u64(len)
-}
-
-fn count_at_depth(depths: &[u32], depth: u32) -> usize {
-    depths.iter().filter(|&&d| d == depth).count()
 }

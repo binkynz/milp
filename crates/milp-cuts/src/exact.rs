@@ -17,6 +17,8 @@ mod dynamism;
 mod mir;
 pub(crate) mod shifted;
 
+use std::iter;
+
 use milp_core::domain;
 use milp_core::problem::{self, column};
 use milp_core::space::{node as space_node, validity};
@@ -129,13 +131,7 @@ impl Derivation {
             return None;
         }
 
-        let mut g = upper.unsigned_abs();
-        for &(_, c) in &terms {
-            if g == 1 {
-                break;
-            }
-            g = integer::gcd_u128(g, c.unsigned_abs());
-        }
+        let g = integer::gcd_all_i128(iter::once(upper).chain(terms.iter().map(|&(_, c)| c)));
         let Ok(div) = i128::try_from(g) else {
             return Some(Self { terms, upper });
         };
@@ -286,17 +282,8 @@ impl Derivation {
             return None;
         }
         let all_integer = self.all_integer(problem);
-        let mut gcd_u128 = 0_u128;
-        for &(_, v) in &self.terms {
-            if gcd_u128 == 1 {
-                break;
-            }
-            gcd_u128 = integer::gcd_u128(gcd_u128, v.unsigned_abs());
-        }
-        let divisor = i128::try_from(gcd_u128)
-            .ok()
-            .filter(|&d| d > 0)
-            .unwrap_or(1);
+        let gcd = integer::gcd_all_i128(self.terms.iter().map(|&(_, v)| v));
+        let divisor = i128::try_from(gcd).ok().filter(|&d| d > 0).unwrap_or(1);
         if divisor <= 1 {
             return Some((self.clone(), 1, pf::RoundMode::Exact));
         }

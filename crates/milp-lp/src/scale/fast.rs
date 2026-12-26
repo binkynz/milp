@@ -28,18 +28,6 @@ pub(super) fn add_big_term<K: Ord>(
     }
 }
 
-#[inline]
-pub(super) fn checked_lcm_i128(acc: i128, den: i128) -> Option<i128> {
-    if den <= 1 || acc == den {
-        return Some(acc);
-    }
-    if acc == 1 {
-        return Some(den);
-    }
-    let g = i128::try_from(integer::gcd_i128(acc, den)).ok()?;
-    acc.checked_mul(den / g)
-}
-
 pub(super) fn promote_fast_to_map<K: Ord>(
     fast: impl IntoIterator<Item = (K, i128, i128)>,
     map: &mut BTreeMap<K, num_rational::BigRational>,
@@ -164,7 +152,7 @@ mod tests {
         let dup_res = scale::scale_rational_row_with_scale(dup_terms, lo, hi);
         assert_eq!(fast_res, dup_res);
 
-        // Large coprime denominators force checked_lcm_i128 overflow and promotion.
+        // Large coprime denominators force lcm_i128 overflow and promotion.
         let d1 = 1_000_000_000_000_000_000_000_000_000_000_000_000_i128;
         let d2 = 1_000_000_000_000_000_000_000_000_000_000_000_001_i128;
         let big_lcm_terms = [(0_usize, frac(1, d1)?), (1, frac(1, d2)?)];

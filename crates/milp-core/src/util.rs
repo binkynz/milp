@@ -1,11 +1,15 @@
 //! Shared low-level numeric, hashing, and timeout-forwarding primitives.
 
-use std::io;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::ops::{Mul, Neg, Sub};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use std::{io, iter};
 
-use crate::clock;
+use crate::problem::column;
+use crate::{clock, domain};
 
 #[cfg(test)]
 mod tests;
@@ -102,6 +106,75 @@ pub const fn ceil_div_i128(a: i128, b: i128) -> Option<i128> {
     } else {
         Some(q)
     }
+}
+
+/// Returns the largest value of `terms` over the bounds of `columns`, or `None` when a needed bound
+/// is missing or the activity leaves [`domain::Bounds`] range.
+#[must_use]
+pub fn checked_max_activity(
+    columns: &[column::Column],
+    terms: &[(column::Id, i64)],
+) -> Option<i64> {
+    let mut max_act: i128 = 0;
+    for &(col, coeff) in terms {
+        let info = columns.get(col.slot())?;
+        let side = if coeff > 0 {
+            info.upper()
+        } else {
+            info.lower()
+        };
+        let term = i128::from(coeff).checked_mul(i128::from(side.finite()?))?;
+        max_act = max_act.checked_add(term)?;
+    }
+
+    domain::Bounds::admits(max_act)
+        .then(|| i64::try_from(max_act).ok())
+        .flatten()
+}
+
+/// Sorts `items` by descending `score` under [`f64::total_cmp`], breaking ties by ascending `key`.
+pub fn sort_by_score_desc<T, K: Ord>(
+    items: &mut [T],
+    score: impl Fn(&T) -> f64,
+    key: impl Fn(&T) -> K,
+) {
+    items.sort_by(|a, b| {
+        score(b)
+            .total_cmp(&score(a))
+            .then_with(|| key(a).cmp(&key(b)))
+    });
+}
+
+/// Yields `(key, scale * target - base)` in ascending key order over the union of both maps, reading
+/// a missing entry as zero.
+pub fn merge_scaled_deltas<'a, K, V>(
+    base: &'a BTreeMap<K, V>,
+    target: &'a BTreeMap<K, V>,
+    scale: &'a V,
+) -> impl Iterator<Item = (K, V)> + 'a
+where
+    K: Copy + Ord,
+    &'a V: Mul<Output = V> + Neg<Output = V>,
+    V: Sub<&'a V, Output = V>,
+{
+    let mut base = base.iter().peekable();
+    let mut target = target.iter().peekable();
+    iter::from_fn(move || {
+        let order = match (base.peek(), target.peek()) {
+            (Some((b, _)), Some((t, _))) => b.cmp(t),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => return None,
+        };
+        match order {
+            Ordering::Less => base.next().map(|(&key, b)| (key, -b)),
+            Ordering::Greater => target.next().map(|(&key, t)| (key, t * scale)),
+            Ordering::Equal => {
+                let ((&key, b), (_, t)) = base.next().zip(target.next())?;
+                Some((key, t * scale - b))
+            }
+        }
+    })
 }
 
 /// Computes the exact integer square root `floor(sqrt(n))` without overflow for all `u64` inputs.

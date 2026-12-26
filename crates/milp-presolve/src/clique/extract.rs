@@ -2,12 +2,12 @@
 
 use std::collections::BTreeSet;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 use milp_model::kernel;
 
 use super::cover_index;
 use super::extract_cards;
-use crate::{math, working};
+use crate::working;
 
 pub(super) struct LinearImplicationCtx<'a> {
     pub(super) adj: &'a mut Vec<(u32, u32)>,
@@ -166,9 +166,9 @@ pub(super) fn record_scalar_bound_implications(
     let lb_num = if spec.a_var > 0 { rem_lo } else { rem_hi };
     if let Some(num) = lb_num
         && let Some(raw_lb) = if is_int {
-            math::RowMath::ceil_div(num, a_w)
+            util::ceil_div_i128(num, a_w)
         } else {
-            math::RowMath::floor_div(num, a_w)
+            util::floor_div_i128(num, a_w)
         }
         && domain::Bounds::admits(raw_lb)
         && let Ok(val) = i64::try_from(raw_lb)
@@ -189,9 +189,9 @@ pub(super) fn record_scalar_bound_implications(
     let ub_num = if spec.a_var > 0 { rem_hi } else { rem_lo };
     if let Some(num) = ub_num
         && let Some(raw_ub) = if is_int {
-            math::RowMath::floor_div(num, a_w)
+            util::floor_div_i128(num, a_w)
         } else {
-            math::RowMath::ceil_div(num, a_w)
+            util::ceil_div_i128(num, a_w)
         }
         && domain::Bounds::admits(raw_ub)
         && let Ok(val) = i64::try_from(raw_ub)

@@ -49,114 +49,132 @@ pub(super) fn unscale_big_primal_and_obj(
     } else {
         (None, x_b_nums)
     };
-    let mut fixed_x = rational::FixedDenomGcd::new(x_den.magnitude());
-    let mut last_cs_fg: Option<(i128, rational::FixedDenomGcd)> = None;
+    let mut unscaler = BigPrimalUnscaler {
+        fixed_x: rational::FixedDenomGcd::new(x_den.magnitude()),
+        x_den,
+        fixed_x_scaled: None,
+        scratch,
+    };
     let mut primals = Vec::with_capacity(col_to_basic.len());
     for ((&b_slot, &nb_val), cs) in col_to_basic.iter().zip(&nonbasic_vals).zip(col_scales) {
         if cs.is_zero() {
             return Err(crate::LpError::Overflow);
         }
         if b_slot == u32::MAX {
-            let x = if nb_val == 0 {
-                number::Rational::zero()
-            } else if cs.as_i128() == Some(1) {
-                number::Rational::from(i128::from(nb_val))
-            } else {
-                number::Rational::from(i128::from(nb_val))
-                    .checked_div(cs)
-                    .ok_or(crate::LpError::Overflow)?
-            };
-            primals.push(x);
-        } else {
-            let x_num = match &mut x_b_iter {
-                Some(iter) => iter
-                    .next()
-                    .ok_or_else(|| invariant::Error::engine(&"unscale::basic_primal"))?,
-                None => x_b_ref
-                    .get(b_slot as usize)
-                    .cloned()
-                    .ok_or_else(|| invariant::Error::engine(&"unscale::basic_primal"))?,
-            };
-            let val = if x_num.is_zero() {
-                number::Rational::zero()
-            } else if let Some((sn, sd)) = cs.as_ratio_i128() {
-                if sn == 1 && sd == 1 {
-                    number::Rational::from_bigint_parts_with_fixed_denom(x_num, false, &mut fixed_x)
-                        .map_err(|_| crate::LpError::Overflow)?
-                } else if sn == -1 && sd == 1 {
-                    number::Rational::from_bigint_parts_with_fixed_denom(x_num, true, &mut fixed_x)
-                        .map_err(|_| crate::LpError::Overflow)?
-                } else if sn == 1 {
-                    let num = mul_owned_bigint_i128_opt(x_num, sd);
-                    number::Rational::from_bigint_parts_with_fixed_denom(num, false, &mut fixed_x)
-                        .map_err(|_| crate::LpError::Overflow)?
-                } else if sn == -1 {
-                    let num = mul_owned_bigint_i128_opt(x_num, sd);
-                    number::Rational::from_bigint_parts_with_fixed_denom(num, true, &mut fixed_x)
-                        .map_err(|_| crate::LpError::Overflow)?
-                } else if sd == 1 {
-                    let fg = match &mut last_cs_fg {
-                        Some((cached_sn, cached_fg)) if *cached_sn == sn => cached_fg,
-                        slot => {
-                            let den_scaled = mul_bigint_i128_opt(&x_den, sn);
-                            let (_, fg) = slot
-                                .insert((sn, rational::FixedDenomGcd::new(den_scaled.magnitude())));
-                            fg
-                        }
-                    };
-                    number::Rational::from_bigint_parts_with_fixed_denom(x_num, sn < 0, fg)
-                        .map_err(|_| crate::LpError::Overflow)?
-                } else {
-                    let num = mul_owned_bigint_i128_opt(x_num, sd);
-                    let den = mul_bigint_i128_opt(&x_den, sn);
-                    number::Rational::from_bigint_parts_with_scratch(num, den, scratch)
-                        .map_err(|_| crate::LpError::Overflow)?
-                }
-            } else {
-                let cs_big = cs.to_big_rational();
-                let num = mul_owned_bigint_opt(x_num, cs_big.denom());
-                let den = &x_den * cs_big.numer();
-                number::Rational::from_bigint_parts_with_scratch(num, den, scratch)
-                    .map_err(|_| crate::LpError::Overflow)?
-            };
-            primals.push(val);
+            primals.push(unscale_nonbasic(nb_val, cs)?);
+            continue;
         }
+        let x_num = match &mut x_b_iter {
+            Some(iter) => iter.next(),
+            None => x_b_ref.get(b_slot as usize).cloned(),
+        }
+        .ok_or_else(|| invariant::Error::engine(&"unscale::basic_primal"))?;
+        primals.push(unscaler.basic(x_num, cs)?);
     }
-    let oriented = if objective_min_num.is_zero() {
-        number::Rational::zero()
-    } else if let Some((rn, rd)) = obj_ratio.as_ratio_i128() {
-        if rn == 1 && rd == 1 {
-            number::Rational::from_bigint_parts_with_fixed_denom(
-                objective_min_num,
-                false,
-                &mut fixed_x,
-            )
-            .map_err(|_| crate::LpError::Overflow)?
-        } else if rn == -1 && rd == 1 {
-            number::Rational::from_bigint_parts_with_fixed_denom(
-                objective_min_num,
-                true,
-                &mut fixed_x,
-            )
-            .map_err(|_| crate::LpError::Overflow)?
-        } else {
-            let num = mul_owned_bigint_i128_opt(objective_min_num, rn);
-            let den = mul_owned_bigint_i128_opt(x_den, rd);
-            number::Rational::from_bigint_parts_with_scratch(num, den, scratch)
-                .map_err(|_| crate::LpError::Overflow)?
-        }
-    } else {
-        let obj_ratio_big = obj_ratio.to_big_rational();
-        let num = mul_owned_bigint_opt(objective_min_num, obj_ratio_big.numer());
-        let den = if obj_ratio_big.denom().is_one() {
-            x_den
-        } else {
-            &x_den * obj_ratio_big.denom()
-        };
-        number::Rational::from_bigint_parts_with_scratch(num, den, scratch)
-            .map_err(|_| crate::LpError::Overflow)?
-    };
+    let (oriented, fixed_x) = unscaler.objective(objective_min_num, obj_ratio)?;
     Ok((primals, oriented + constant, Some(fixed_x)))
+}
+
+fn unscale_nonbasic(val: i64, cs: &number::Rational) -> Result<number::Rational, crate::LpError> {
+    if val == 0 {
+        return Ok(number::Rational::zero());
+    }
+    let val = number::Rational::from(i128::from(val));
+    if cs.as_i128() == Some(1) {
+        return Ok(val);
+    }
+    val.checked_div(cs).ok_or(crate::LpError::Overflow)
+}
+
+struct BigPrimalUnscaler<'a> {
+    x_den: num_bigint::BigInt,
+    fixed_x: rational::FixedDenomGcd,
+    /// `x_den` times the last integral column scale, keyed by that scale.
+    fixed_x_scaled: Option<(i128, rational::FixedDenomGcd)>,
+    scratch: &'a mut rational::GcdScratch,
+}
+
+impl BigPrimalUnscaler<'_> {
+    /// Reduces the basic value `x_num / x_den` divided by the column scale `cs`.
+    fn basic(
+        &mut self,
+        x_num: num_bigint::BigInt,
+        cs: &number::Rational,
+    ) -> Result<number::Rational, crate::LpError> {
+        if x_num.is_zero() {
+            return Ok(number::Rational::zero());
+        }
+        let Some((sn, sd)) = cs.as_ratio_i128() else {
+            let cs_big = cs.to_big_rational();
+            let num = mul_owned_bigint_opt(x_num, cs_big.denom());
+            let den = &self.x_den * cs_big.numer();
+            return number::Rational::from_bigint_parts_with_scratch(num, den, self.scratch)
+                .map_err(|_| crate::LpError::Overflow);
+        };
+        if sn != 1 && sn != -1 && sd != 1 {
+            let num = mul_owned_bigint_i128_opt(x_num, sd);
+            let den = mul_bigint_i128_opt(&self.x_den, sn);
+            return number::Rational::from_bigint_parts_with_scratch(num, den, self.scratch)
+                .map_err(|_| crate::LpError::Overflow);
+        }
+        let (num, fixed) = if sn == 1 || sn == -1 {
+            let num = if sd == 1 {
+                x_num
+            } else {
+                mul_owned_bigint_i128_opt(x_num, sd)
+            };
+            (num, &mut self.fixed_x)
+        } else {
+            let fixed = match &mut self.fixed_x_scaled {
+                Some((cached_sn, cached)) if *cached_sn == sn => cached,
+                slot => {
+                    let den = mul_bigint_i128_opt(&self.x_den, sn);
+                    let (_, fixed) =
+                        slot.insert((sn, rational::FixedDenomGcd::new(den.magnitude())));
+                    fixed
+                }
+            };
+            (x_num, fixed)
+        };
+        number::Rational::from_bigint_parts_with_fixed_denom(num, sn < 0, fixed)
+            .map_err(|_| crate::LpError::Overflow)
+    }
+
+    /// Reduces the objective `num / x_den` times `ratio`, handing back the divisor cache of
+    /// `x_den` for the duals.
+    fn objective(
+        mut self,
+        num: num_bigint::BigInt,
+        ratio: &number::Rational,
+    ) -> Result<(number::Rational, rational::FixedDenomGcd), crate::LpError> {
+        if num.is_zero() {
+            return Ok((number::Rational::zero(), self.fixed_x));
+        }
+        let reduced = match ratio.as_ratio_i128() {
+            Some((sign @ (1 | -1), 1)) => number::Rational::from_bigint_parts_with_fixed_denom(
+                num,
+                sign < 0,
+                &mut self.fixed_x,
+            ),
+            Some((rn, rd)) => number::Rational::from_bigint_parts_with_scratch(
+                mul_owned_bigint_i128_opt(num, rn),
+                mul_owned_bigint_i128_opt(self.x_den, rd),
+                self.scratch,
+            ),
+            None => {
+                let ratio_big = ratio.to_big_rational();
+                let num = mul_owned_bigint_opt(num, ratio_big.numer());
+                let den = if ratio_big.denom().is_one() {
+                    self.x_den
+                } else {
+                    &self.x_den * ratio_big.denom()
+                };
+                number::Rational::from_bigint_parts_with_scratch(num, den, self.scratch)
+            }
+        };
+        let objective = reduced.map_err(|_| crate::LpError::Overflow)?;
+        Ok((objective, self.fixed_x))
+    }
 }
 
 pub(super) fn unscale_big_duals_and_rcs(

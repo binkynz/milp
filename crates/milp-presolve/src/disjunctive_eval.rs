@@ -1,6 +1,6 @@
 //! Residual linear-activity propagation and pairwise Farkas checks for branch probing.
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 use milp_exact::integer;
 
 use super::{math, working};
@@ -189,9 +189,9 @@ pub(super) fn collect_row_implied(
                 };
                 if let Some(rem) = u.checked_sub(min_rest)
                     && let Some(raw_ub) = if is_int {
-                        math::RowMath::floor_div(rem, coeff)
+                        util::floor_div_i128(rem, coeff)
                     } else {
-                        math::RowMath::ceil_div(rem, coeff)
+                        util::ceil_div_i128(rem, coeff)
                     }
                     && let Ok(v64) = i64::try_from(raw_ub)
                     && domain::Bounds::admits(i128::from(v64))
@@ -213,9 +213,9 @@ pub(super) fn collect_row_implied(
                 };
                 if let Some(rem) = u.checked_sub(min_rest)
                     && let Some(raw_lb) = if is_int {
-                        math::RowMath::ceil_div(rem, coeff)
+                        util::ceil_div_i128(rem, coeff)
                     } else {
-                        math::RowMath::floor_div(rem, coeff)
+                        util::floor_div_i128(rem, coeff)
                     }
                     && let Ok(v64) = i64::try_from(raw_lb)
                     && domain::Bounds::admits(i128::from(v64))
@@ -241,9 +241,9 @@ pub(super) fn collect_row_implied(
                 };
                 if let Some(rem) = l.checked_sub(max_rest)
                     && let Some(raw_lb) = if is_int {
-                        math::RowMath::ceil_div(rem, coeff)
+                        util::ceil_div_i128(rem, coeff)
                     } else {
-                        math::RowMath::floor_div(rem, coeff)
+                        util::floor_div_i128(rem, coeff)
                     }
                     && let Ok(v64) = i64::try_from(raw_lb)
                     && domain::Bounds::admits(i128::from(v64))
@@ -265,9 +265,9 @@ pub(super) fn collect_row_implied(
                 };
                 if let Some(rem) = l.checked_sub(max_rest)
                     && let Some(raw_ub) = if is_int {
-                        math::RowMath::floor_div(rem, coeff)
+                        util::floor_div_i128(rem, coeff)
                     } else {
-                        math::RowMath::ceil_div(rem, coeff)
+                        util::ceil_div_i128(rem, coeff)
                     }
                     && let Ok(v64) = i64::try_from(raw_ub)
                     && domain::Bounds::admits(i128::from(v64))

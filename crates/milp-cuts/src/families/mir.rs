@@ -13,6 +13,7 @@
 use std::collections::BTreeSet;
 
 use milp_core::problem::column;
+use milp_core::util;
 use milp_model::kernel::cut;
 
 pub(crate) mod aggr;
@@ -184,7 +185,7 @@ fn separate_transformed(
             (share, t.col, idx)
         })
         .collect();
-    comp_order.sort_by(|l, r| r.0.total_cmp(&l.0).then_with(|| l.1.cmp(&r.1)));
+    util::sort_by_score_desc(&mut comp_order, |entry| entry.0, |entry| entry.1);
 
     let eval_ops = u64::try_from(steering.ints.len().div_ceil(4).max(1)).unwrap_or(1);
     let round_ops = u64::try_from(transformed.integers.len().div_ceil(4).max(1)).unwrap_or(1);

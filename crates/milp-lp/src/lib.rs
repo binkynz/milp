@@ -410,6 +410,15 @@ pub(crate) fn map_simplex_solve_err(err: simplex_solve::Error) -> LpError {
     }
 }
 
+/// Reports why the engine stopped short of a proof.
+pub(crate) const fn stop_reason(cause: simplex_solve::Cause) -> StopReason {
+    match cause {
+        simplex_solve::Cause::Budget => StopReason::WorkLimit,
+        simplex_solve::Cause::Cancelled => StopReason::Cancelled,
+        _ => StopReason::Aborted,
+    }
+}
+
 pub(crate) fn map_simplex_snapshot_err(err: simplex_session::snapshot::Error) -> LpError {
     match err {
         simplex_session::snapshot::Error::Invariant(fault) => map_simplex_invariant_err(fault),

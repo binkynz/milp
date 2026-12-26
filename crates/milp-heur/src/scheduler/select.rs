@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use milp_core::clock;
+use milp_core::{clock, util};
 use milp_model::kernel::dive;
 use milp_model::kernel::regime;
 use milp_model::policy;
@@ -14,18 +14,14 @@ impl super::HeurScheduler {
     /// Orders `rules` by hits plus a Laplace prior per unit of expected useful work (`LnsCostPrior`),
     /// breaking ties canonically by [`heur::RuleFamily::index`].
     pub fn rank_lns_rules(&self, rules: &mut [heur::RuleFamily], prior: account::LnsCostPrior) {
-        let key = |rule: heur::RuleFamily| {
+        let score_of = |&rule: &heur::RuleFamily| {
             let acc = self.account(rule);
             let useful = self.lns_useful_cost_sub_ticks(rule, prior).max(1);
             let num = (acc.successes as f64) + 0.5;
             let den = ((acc.calls as f64) + 1.0) * (useful as f64);
             num / den
         };
-        rules.sort_by(|&a, &b| {
-            key(b)
-                .total_cmp(&key(a))
-                .then_with(|| a.index().cmp(&b.index()))
-        });
+        util::sort_by_score_desc(rules, score_of, |rule| rule.index());
     }
 
     /// Selects the highest-scoring enabled [`dive::DiveArm`] using [`super::HeurScheduler`]'s unified
@@ -60,7 +56,7 @@ impl super::HeurScheduler {
     #[must_use]
     pub fn rank_dive_arms(&self, live: bool) -> [dive::DiveArm; 8] {
         let mut out = dive::DiveArm::ALL;
-        let score_of = |arm: dive::DiveArm| {
+        let score_of = |&arm: &dive::DiveArm| {
             let acc = if live {
                 self.live_dive_account(arm)
             } else {
@@ -68,11 +64,7 @@ impl super::HeurScheduler {
             };
             self.score_dive_arm_account(acc)
         };
-        out.sort_by(|&a, &b| {
-            score_of(b)
-                .total_cmp(&score_of(a))
-                .then_with(|| a.index().cmp(&b.index()))
-        });
+        util::sort_by_score_desc(&mut out, score_of, |arm| arm.index());
         out
     }
 

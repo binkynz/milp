@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use milp_core::problem::column;
+use milp_core::util;
 
 use super::transform;
 use crate::env as separate;
@@ -315,10 +316,6 @@ pub(super) fn select_divisor_steering(
         }
     }
 
-    scored.sort_by(|l, r| {
-        r.0.total_cmp(&l.0)
-            .then_with(|| l.1.cmp(&r.1))
-            .then_with(|| l.2.cmp(&r.2))
-    });
+    util::sort_by_score_desc(&mut scored, |entry| entry.0, |entry| (entry.1, entry.2));
     scored
 }

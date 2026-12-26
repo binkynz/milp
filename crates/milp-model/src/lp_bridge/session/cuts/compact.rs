@@ -139,7 +139,6 @@ impl session::LpSession {
         extra_drop: &[simplex_model::row::Id],
         drop_start_idx: usize,
     ) -> Result<session::DeactivateOutcome, session::SessionError> {
-        let active_obj = self.simplex.active_objective();
         let fallback_dropped: Option<BTreeSet<simplex_model::row::Id>> =
             if extra_drop.len() > 16 && !extra_drop.is_sorted() {
                 Some(extra_drop.iter().copied().collect())
@@ -160,102 +159,123 @@ impl session::LpSession {
         let cut_scan = util::sat_u64(self.cuts.cuts.len());
         let compact_scan = self.simplex.model().nonzeros().saturating_add(cut_scan);
 
-        let is_kept = |idx: usize, entry: &session::DynamicCutRow| {
-            entry.active && !(idx >= drop_start_idx && is_dropped(entry.row))
-        };
+        let kept: Vec<bool> = self
+            .cuts
+            .cuts
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| entry.active && !(idx >= drop_start_idx && is_dropped(entry.row)))
+            .collect();
 
-        if let Ok(rebuilt) = self
+        match self
             .simplex
             .rebuild(extra_drop, simplex_session::snapshot::Weights::Keep)
         {
-            let clear_restricted = rebuilt.start() != simplex_session::rebuilt::Start::Whole;
-            let (mut fresh_simplex, renumbering) = rebuilt.into_parts();
-            fresh_simplex
-                .activate(active_obj)
-                .map_err(|error| fault::activation(error, session::SessionError::CutRejected))?;
-
-            for (idx, entry) in self.cuts.cuts.iter().enumerate() {
-                if is_kept(idx, entry) && renumbering.get(entry.row).is_none() {
-                    return Err(session::SessionError::CutRejected);
-                }
-            }
-
-            let mut idx = 0_usize;
-            self.cuts.cuts.retain_mut(|entry| {
-                let cur_idx = idx;
-                idx = idx.saturating_add(1);
-                if !is_kept(cur_idx, entry) {
-                    return false;
-                }
-                if let Some(new_row) = renumbering.get(entry.row) {
-                    entry.row = new_row;
-                    true
-                } else {
-                    false
-                }
-            });
-            debug_assert!(self.cuts.cuts.windows(2).all(|pair| match pair {
-                [a, b] => a.row < b.row,
-                _ => true,
-            }));
-
-            self.simplex = fresh_simplex;
-            if clear_restricted {
-                self.row_origins.clear_restricted();
-            }
-            self.invalidate_solve_state(InvalidateReason::RowsCompacted);
-            self.diag.unrecorded_captures =
-                self.diag.unrecorded_captures.saturating_add(compact_scan);
-        } else {
-            let cut_refs = self.active_dynamic_cut_refs();
-            let cut_ref_count = util::sat_u64(cut_refs.len());
-            let prior_basis =
-                basis::BasisState::capture(&self.simplex, basis::CaptureWeights::Include)
-                    .with_cut_refs(cut_refs);
-            let capture_cost =
-                super::super::warm::capture_entries(&prior_basis).saturating_add(cut_ref_count);
-
-            let mut fresh = Self::from_lowered(Arc::clone(&self.lowered), self.policy);
-            fresh.execution = self.execution.clone();
-            fresh.basis.basis_epoch = self.basis.basis_epoch;
-            fresh.basis.structure_epoch = self.basis.structure_epoch;
-            fresh.basis.presolve_warm_state = session::PresolveWarmState::Attempted;
-            fresh
-                .simplex
-                .activate(active_obj)
-                .map_err(|error| fault::activation(error, session::SessionError::CutRejected))?;
-            fresh.row_origins.clear_restricted();
-            fresh.diag.solve_pivots = self.diag.solve_pivots;
-            fresh.diag.presolve_baseline_scale = self.diag.presolve_baseline_scale;
-            fresh.diag.solve_baseline_scale = self.diag.solve_baseline_scale;
-
-            for (idx, entry) in self.cuts.cuts.iter().enumerate() {
-                if is_kept(idx, entry) {
-                    let dyn_id =
-                        fresh.append_scoped_integer_row(&entry.terms, entry.range, entry.scope)?;
-                    if let Some(stamped) = entry.stamped {
-                        fresh.set_dynamic_cut_ref(dyn_id, stamped);
-                    }
-                }
-            }
-
-            fresh.invalidate_solve_state(InvalidateReason::RowsCompacted);
-            match fresh.load_basis_or_adapt(&prior_basis) {
-                Ok(()) => {}
-                Err(session::SessionError::Basis { error }) if error.is_incompatible() => {}
-                Err(err) => return Err(err),
-            }
-            fresh.diag.unrecorded_captures = self
-                .diag
-                .unrecorded_captures
-                .saturating_add(self.simplex.pending_copies())
-                .saturating_add(capture_cost)
-                .saturating_add(compact_scan);
-            *self = fresh;
+            Ok(rebuilt) => self.adopt_rebuilt(rebuilt, &kept, compact_scan)?,
+            Err(_) => self.rebuild_from_lowered(&kept, compact_scan)?,
         }
 
         Ok(session::DeactivateOutcome::Compacted {
             surviving: self.cuts.cuts.len(),
         })
+    }
+
+    /// Swaps in the engine's own compacted session and renumbers the kept cuts.
+    fn adopt_rebuilt(
+        &mut self,
+        rebuilt: simplex_session::rebuilt::Rebuilt,
+        kept: &[bool],
+        compact_scan: u64,
+    ) -> Result<(), session::SessionError> {
+        let clear_restricted = rebuilt.start() != simplex_session::rebuilt::Start::Whole;
+        let (mut fresh_simplex, renumbering) = rebuilt.into_parts();
+        fresh_simplex
+            .activate(self.simplex.active_objective())
+            .map_err(|error| fault::activation(error, session::SessionError::CutRejected))?;
+
+        for (entry, &keep) in self.cuts.cuts.iter().zip(kept) {
+            if keep && renumbering.get(entry.row).is_none() {
+                return Err(session::SessionError::CutRejected);
+            }
+        }
+
+        let mut keeps = kept.iter().copied();
+        self.cuts.cuts.retain_mut(|entry| {
+            if !keeps.next().unwrap_or(false) {
+                return false;
+            }
+            if let Some(new_row) = renumbering.get(entry.row) {
+                entry.row = new_row;
+                true
+            } else {
+                false
+            }
+        });
+        debug_assert!(self.cuts.cuts.windows(2).all(|pair| match pair {
+            [a, b] => a.row < b.row,
+            _ => true,
+        }));
+
+        self.simplex = fresh_simplex;
+        if clear_restricted {
+            self.row_origins.clear_restricted();
+        }
+        self.invalidate_solve_state(InvalidateReason::RowsCompacted);
+        self.diag.unrecorded_captures = self.diag.unrecorded_captures.saturating_add(compact_scan);
+        Ok(())
+    }
+
+    /// Reopens the session from its lowered model, appending the kept cuts and adapting the
+    /// current basis.
+    fn rebuild_from_lowered(
+        &mut self,
+        kept: &[bool],
+        compact_scan: u64,
+    ) -> Result<(), session::SessionError> {
+        let cut_refs = self.active_dynamic_cut_refs();
+        let cut_ref_count = util::sat_u64(cut_refs.len());
+        let prior_basis = basis::BasisState::capture(&self.simplex, basis::CaptureWeights::Include)
+            .with_cut_refs(cut_refs);
+        let capture_cost =
+            super::super::warm::capture_entries(&prior_basis).saturating_add(cut_ref_count);
+
+        let mut fresh = Self::from_lowered(Arc::clone(&self.lowered), self.policy);
+        fresh.execution = self.execution.clone();
+        fresh.basis.basis_epoch = self.basis.basis_epoch;
+        fresh.basis.structure_epoch = self.basis.structure_epoch;
+        fresh.basis.presolve_warm_state = session::PresolveWarmState::Attempted;
+        fresh
+            .simplex
+            .activate(self.simplex.active_objective())
+            .map_err(|error| fault::activation(error, session::SessionError::CutRejected))?;
+        fresh.row_origins.clear_restricted();
+        fresh.diag.solve_pivots = self.diag.solve_pivots;
+        fresh.diag.presolve_baseline_scale = self.diag.presolve_baseline_scale;
+        fresh.diag.solve_baseline_scale = self.diag.solve_baseline_scale;
+
+        for (entry, &keep) in self.cuts.cuts.iter().zip(kept) {
+            if !keep {
+                continue;
+            }
+            let dyn_id = fresh.append_scoped_integer_row(&entry.terms, entry.range, entry.scope)?;
+            if let Some(stamped) = entry.stamped {
+                fresh.set_dynamic_cut_ref(dyn_id, stamped);
+            }
+        }
+
+        fresh.invalidate_solve_state(InvalidateReason::RowsCompacted);
+        match fresh.load_basis_or_adapt(&prior_basis) {
+            Ok(()) => {}
+            Err(session::SessionError::Basis { error }) if error.is_incompatible() => {}
+            Err(err) => return Err(err),
+        }
+        fresh.diag.unrecorded_captures = self
+            .diag
+            .unrecorded_captures
+            .saturating_add(self.simplex.pending_copies())
+            .saturating_add(capture_cost)
+            .saturating_add(compact_scan);
+        *self = fresh;
+        Ok(())
     }
 }

@@ -288,24 +288,6 @@ impl Metrics {
             .saturating_sub(self.phase_sub_ticks(Phase::NodeOverhead))
     }
 
-    /// Quantized [`clock::WorkTicks`] summed across all recorded phases.
-    #[must_use]
-    pub fn total_work_ticks(&self) -> clock::WorkTicks {
-        clock::WorkTicks::from_sub_ticks(self.total_phase_sub_ticks())
-    }
-
-    /// Percentage share `0.0..=100.0` attributed to `phase`.
-    #[must_use]
-    pub fn phase_share_pct(&self, phase: Phase) -> f64 {
-        let total = self.total_phase_sub_ticks();
-        if total == 0 {
-            return 0.0;
-        }
-        let raw = self.phase_sub_ticks(phase);
-
-        (100.0 * (raw as f64) / (total as f64)).clamp(0.0, 100.0)
-    }
-
     /// Percentage shares across all 12 canonical phases.
     #[must_use]
     pub fn all_phase_shares_pct(&self) -> [f64; Phase::COUNT] {

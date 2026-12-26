@@ -307,82 +307,9 @@ pub(crate) fn reconstruct_basis_deferred_with_limit(
         return None;
     }
 
-    let mut cols = Vec::with_capacity(target.col_ids.len());
-    let mut col_statuses = Vec::with_capacity(target.col_ids.len());
-    for (&sid, &(lo_opt, hi_opt)) in target.col_ids.iter().zip(target.prime_bounds) {
-        let b = sess.bounds(simplex_bound::Target::Column(sid))?;
-        let st = basis_snap.status(sid)?;
-        cols.push(verify::ActiveCol {
-            lower: b.lower(),
-            upper: b.upper(),
-            free_lower: verify::SideFreedom::from_free(lo_opt.is_none()),
-            free_upper: verify::SideFreedom::from_free(hi_opt.is_none()),
-        });
-        col_statuses.push(st);
-    }
-
-    let mut rows_info = Vec::with_capacity(target.rows.len());
-    let mut row_statuses = Vec::with_capacity(target.rows.len());
-    for (row, opt_rid) in target.rows.iter().zip(target.row_ids) {
-        let mut info = verify::make_row_info(&row.terms, row.range, &cols)?;
-        let st = match opt_rid {
-            Some(rid) => {
-                if let Some(steering) = sess.model().steering(simplex_bound::Target::Row(*rid)) {
-                    info.free_lower = verify::SideFreedom::from_free(
-                        info.free_lower.is_free() || steering.lower.is_steering(),
-                    );
-                    info.free_upper = verify::SideFreedom::from_free(
-                        info.free_upper.is_free() || steering.upper.is_steering(),
-                    );
-                }
-                let rb = sess.bounds(simplex_bound::Target::Row(*rid))?;
-                if !info.free_lower.is_free() {
-                    info.box_lower = rb.lower();
-                }
-                if !info.free_upper.is_free() {
-                    info.box_upper = rb.upper();
-                }
-                basis_snap.row_status_at(rid.get())?
-            }
-            None => simplex_session::snapshot::Status::Basic,
-        };
-        rows_info.push(info);
-        row_statuses.push(st);
-    }
-
-    let mut col_to_basic = vec![u32::MAX; cols.len()];
-    let mut basic_cols = Vec::new();
-    let mut singly_steered = false;
-    let mut doubly_steered_nonzero = false;
-
-    for (c_idx, (col, &status)) in cols.iter().zip(&col_statuses).enumerate() {
-        match status {
-            simplex_session::snapshot::Status::Basic => {
-                let b_slot = u32::try_from(basic_cols.len()).ok()?;
-                let c_slot = u32::try_from(c_idx).ok()?;
-                if let Some(dst) = col_to_basic.get_mut(c_idx) {
-                    *dst = b_slot;
-                }
-                basic_cols.push(c_slot);
-            }
-            simplex_session::snapshot::Status::Lower if col.free_lower.is_free() => {
-                if !col.free_upper.is_free() {
-                    singly_steered = true;
-                } else if col.lower != 0 {
-                    doubly_steered_nonzero = true;
-                }
-            }
-            simplex_session::snapshot::Status::Upper if col.free_upper.is_free() => {
-                if !col.free_lower.is_free() {
-                    singly_steered = true;
-                } else if col.upper != 0 {
-                    doubly_steered_nonzero = true;
-                }
-            }
-            simplex_session::snapshot::Status::Lower | simplex_session::snapshot::Status::Upper => {
-            }
-        }
-    }
+    let (cols, col_statuses) = active_columns(target, sess, basis_snap)?;
+    let (rows_info, row_statuses) = active_rows(target, &cols, sess, basis_snap)?;
+    let partition = ColumnPartition::split(&cols, &col_statuses)?;
 
     let mut nonbasic_rows = Vec::new();
     for (r_idx, &status) in row_statuses.iter().enumerate() {
@@ -391,12 +318,14 @@ pub(crate) fn reconstruct_basis_deferred_with_limit(
         }
     }
 
-    let initial_steering = if singly_steered {
-        verify::SteeringMode::AllowSteered
-    } else {
-        verify::SteeringMode::ExactOnly
-    };
+    // Steered values are a last resort: the initial mode already allows the single-sided ones.
+    let (initial_steering, retry_steered) = partition.steering();
     let nonbasic_vals = verify::collect_nonbasic_vals(&cols, &col_statuses, initial_steering)?;
+    let ColumnPartition {
+        col_to_basic,
+        basic_cols,
+        ..
+    } = partition;
 
     let ctx = verify::EvalContext {
         cols: &cols,
@@ -423,22 +352,7 @@ pub(crate) fn reconstruct_basis_deferred_with_limit(
     if k == 0 {
         let one = num_bigint::BigInt::one();
         let duals = verify::dual::verify_duals_deferred(&ctx, &[], &one)?;
-        let (vals, obj) = if let Some(obj) =
-            verify::primal::verify_primals_deferred(&ctx, &nonbasic_vals, &[], &one)
-        {
-            (nonbasic_vals, obj)
-        } else {
-            if singly_steered || !doubly_steered_nonzero {
-                return None;
-            }
-            let steered = verify::collect_nonbasic_vals(
-                &cols,
-                &col_statuses,
-                verify::SteeringMode::AllowSteered,
-            )?;
-            let obj = verify::primal::verify_primals_deferred(&ctx, &steered, &[], &one)?;
-            (steered, obj)
-        };
+        let (vals, obj) = verify_slack_basis(&ctx, nonbasic_vals, retry_steered, &one)?;
         let primal = pack_deferred_primal(vals, col_to_basic, Vec::new(), one, obj);
         return Some(DeferredBasis { primal, duals });
     }
@@ -475,34 +389,171 @@ pub(crate) fn reconstruct_basis_deferred_with_limit(
         return Some(DeferredBasis { primal, duals });
     }
 
-    if !singly_steered && doubly_steered_nonzero {
-        let steered_vals = verify::collect_nonbasic_vals(
-            &cols,
-            &col_statuses,
-            verify::SteeringMode::AllowSteered,
-        )?;
-        let NonbasicRhs {
-            rhs: steered_rhs, ..
-        } = build_nonbasic_rhs(
-            &rows_info,
-            &nonbasic_rows,
-            &row_statuses,
-            &col_to_basic,
-            &steered_vals,
-            MatrixCollect::RhsOnly,
-        )?;
-        let solved = solve_primal_basis_system(k, &primal_rows, &steered_rhs, limit, abort)?;
-        let (mut x2_nums, mut x2_den) = solved.solution;
-        verify::normalize_positive_den(&mut x2_nums, &mut x2_den);
-        if let Some(obj) =
-            verify::primal::verify_primals_deferred(&ctx, &steered_vals, &x2_nums, &x2_den)
-        {
-            let primal = pack_deferred_primal(steered_vals, col_to_basic, x2_nums, x2_den, obj);
-            return Some(DeferredBasis { primal, duals });
+    if !retry_steered {
+        return None;
+    }
+    let steered_vals = steered_nonbasic_vals(&ctx)?;
+    let NonbasicRhs {
+        rhs: steered_rhs, ..
+    } = build_nonbasic_rhs(
+        &rows_info,
+        &nonbasic_rows,
+        &row_statuses,
+        &col_to_basic,
+        &steered_vals,
+        MatrixCollect::RhsOnly,
+    )?;
+    let solved = solve_primal_basis_system(k, &primal_rows, &steered_rhs, limit, abort)?;
+    let (mut x_nums, mut x_den) = solved.solution;
+    verify::normalize_positive_den(&mut x_nums, &mut x_den);
+    let obj = verify::primal::verify_primals_deferred(&ctx, &steered_vals, &x_nums, &x_den)?;
+    let primal = pack_deferred_primal(steered_vals, col_to_basic, x_nums, x_den, obj);
+    Some(DeferredBasis { primal, duals })
+}
+
+type Statuses = Vec<simplex_session::snapshot::Status>;
+
+/// Active box, open sides, and basis status of every column.
+fn active_columns(
+    target: &VerifyTarget<'_>,
+    sess: &simplex_session::Session,
+    basis_snap: &simplex_session::snapshot::Snapshot,
+) -> Option<(Vec<verify::ActiveCol>, Statuses)> {
+    let mut cols = Vec::with_capacity(target.col_ids.len());
+    let mut statuses = Vec::with_capacity(target.col_ids.len());
+    for (&sid, &(lo_opt, hi_opt)) in target.col_ids.iter().zip(target.prime_bounds) {
+        let b = sess.bounds(simplex_bound::Target::Column(sid))?;
+        let st = basis_snap.status(sid)?;
+        cols.push(verify::ActiveCol {
+            lower: b.lower(),
+            upper: b.upper(),
+            free_lower: verify::SideFreedom::from_free(lo_opt.is_none()),
+            free_upper: verify::SideFreedom::from_free(hi_opt.is_none()),
+        });
+        statuses.push(st);
+    }
+    Some((cols, statuses))
+}
+
+/// Active activity box and basis status of every row, treating steering stand-ins as open sides.
+fn active_rows<'a>(
+    target: &VerifyTarget<'a>,
+    cols: &[verify::ActiveCol],
+    sess: &simplex_session::Session,
+    basis_snap: &simplex_session::snapshot::Snapshot,
+) -> Option<(Vec<verify::RowInfo<'a>>, Statuses)> {
+    let mut rows = Vec::with_capacity(target.rows.len());
+    let mut statuses = Vec::with_capacity(target.rows.len());
+    for (row, opt_rid) in target.rows.iter().zip(target.row_ids) {
+        let mut info = verify::make_row_info(&row.terms, row.range, cols)?;
+        let st = match opt_rid {
+            Some(rid) => {
+                if let Some(steering) = sess.model().steering(simplex_bound::Target::Row(*rid)) {
+                    info.free_lower = verify::SideFreedom::from_free(
+                        info.free_lower.is_free() || steering.lower.is_steering(),
+                    );
+                    info.free_upper = verify::SideFreedom::from_free(
+                        info.free_upper.is_free() || steering.upper.is_steering(),
+                    );
+                }
+                let rb = sess.bounds(simplex_bound::Target::Row(*rid))?;
+                if !info.free_lower.is_free() {
+                    info.box_lower = rb.lower();
+                }
+                if !info.free_upper.is_free() {
+                    info.box_upper = rb.upper();
+                }
+                basis_snap.row_status_at(rid.get())?
+            }
+            None => simplex_session::snapshot::Status::Basic,
+        };
+        rows.push(info);
+        statuses.push(st);
+    }
+    Some((rows, statuses))
+}
+
+/// Basic slot of every column, and how nonbasic columns rest on open sides.
+struct ColumnPartition {
+    col_to_basic: Vec<u32>,
+    basic_cols: Vec<u32>,
+    /// Some column rests on an open side while its other side is closed.
+    singly_steered: bool,
+    /// Some fully open column rests on a non-zero stand-in.
+    doubly_steered_nonzero: bool,
+}
+
+impl ColumnPartition {
+    fn split(
+        cols: &[verify::ActiveCol],
+        statuses: &[simplex_session::snapshot::Status],
+    ) -> Option<Self> {
+        let mut out = Self {
+            col_to_basic: vec![u32::MAX; cols.len()],
+            basic_cols: Vec::new(),
+            singly_steered: false,
+            doubly_steered_nonzero: false,
+        };
+        for (c_idx, (col, &status)) in cols.iter().zip(statuses).enumerate() {
+            let (rests_open, other_open, value) = match status {
+                simplex_session::snapshot::Status::Basic => {
+                    let b_slot = u32::try_from(out.basic_cols.len()).ok()?;
+                    let c_slot = u32::try_from(c_idx).ok()?;
+                    if let Some(dst) = out.col_to_basic.get_mut(c_idx) {
+                        *dst = b_slot;
+                    }
+                    out.basic_cols.push(c_slot);
+                    continue;
+                }
+                simplex_session::snapshot::Status::Lower => {
+                    (col.free_lower, col.free_upper, col.lower)
+                }
+                simplex_session::snapshot::Status::Upper => {
+                    (col.free_upper, col.free_lower, col.upper)
+                }
+            };
+            if rests_open.is_free() {
+                out.singly_steered |= !other_open.is_free();
+                out.doubly_steered_nonzero |= other_open.is_free() && value != 0;
+            }
         }
+        Some(out)
     }
 
-    None
+    /// The steering mode to try first, and whether a retry at steered values can differ from it.
+    fn steering(&self) -> (verify::SteeringMode, bool) {
+        if self.singly_steered {
+            (verify::SteeringMode::AllowSteered, false)
+        } else {
+            (verify::SteeringMode::ExactOnly, self.doubly_steered_nonzero)
+        }
+    }
+}
+
+/// Verifies the point of a basis without basic columns, retrying at steered values when allowed.
+fn verify_slack_basis(
+    ctx: &verify::EvalContext<'_>,
+    nonbasic_vals: Vec<i64>,
+    retry_steered: bool,
+    one: &num_bigint::BigInt,
+) -> Option<(Vec<i64>, verify::primal::DeferredPrimalObj)> {
+    if let Some(obj) = verify::primal::verify_primals_deferred(ctx, &nonbasic_vals, &[], one) {
+        return Some((nonbasic_vals, obj));
+    }
+    if !retry_steered {
+        return None;
+    }
+    let steered = steered_nonbasic_vals(ctx)?;
+    let obj = verify::primal::verify_primals_deferred(ctx, &steered, &[], one)?;
+    Some((steered, obj))
+}
+
+fn steered_nonbasic_vals(ctx: &verify::EvalContext<'_>) -> Option<Vec<i64>> {
+    verify::collect_nonbasic_vals(
+        ctx.cols,
+        ctx.col_statuses,
+        verify::SteeringMode::AllowSteered,
+    )
 }
 
 fn pack_deferred_primal(

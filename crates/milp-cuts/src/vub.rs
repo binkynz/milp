@@ -6,7 +6,6 @@ pub(crate) mod ensure;
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
-use milp_core::util;
 use milp_model::kernel::{cut_proof as cp, structure};
 
 pub use self::derive::DerivedVubIndex;
@@ -240,13 +239,6 @@ pub(crate) fn find_vub_row_premise(
     }
 
     None
-}
-
-pub(super) fn ceil_div_i128(num: i128, den: i128) -> Option<i128> {
-    if den <= 0 {
-        return None;
-    }
-    util::ceil_div_i128(num, den)
 }
 
 fn scale_vub_rows_unscaled(

@@ -340,18 +340,7 @@ impl ProofDag {
                             level: *lvl_id,
                         });
                     }
-                    let Some((expected_lvl, expected_cutoff)) = cutoff else {
-                        return Err(ViprError::InvalidCutoff {
-                            step: step.id(),
-                            level: *lvl_id,
-                        });
-                    };
-                    if expected_lvl != *lvl_id {
-                        return Err(ViprError::InvalidCutoff {
-                            step: step.id(),
-                            level: *lvl_id,
-                        });
-                    }
+                    let expected_cutoff = bound_cutoff(cutoff, *lvl_id, step.id())?;
                     verify::verify_cutoff_assumption(
                         problem,
                         *lvl_id,
@@ -395,19 +384,8 @@ impl ProofDag {
             };
             match open_step.kind() {
                 ProofStepKind::Assumption(AssumptionKind::Cutoff(lvl_id)) => {
-                    let Some((expected_lvl, expected_cutoff)) = cutoff else {
-                        return Err(ViprError::InvalidCutoff {
-                            step: open_id,
-                            level: *lvl_id,
-                        });
-                    };
-                    if expected_lvl != *lvl_id {
-                        return Err(ViprError::InvalidCutoff {
-                            step: open_id,
-                            level: *lvl_id,
-                        });
-                    }
-                    verify::check_claim_under_cutoff(claim, expected_lvl, expected_cutoff)?;
+                    let expected_cutoff = bound_cutoff(cutoff, *lvl_id, open_id)?;
+                    verify::check_claim_under_cutoff(claim, *lvl_id, expected_cutoff)?;
                 }
                 _ => {
                     return Err(ViprError::UndischargedAssumption {
@@ -419,6 +397,18 @@ impl ProofDag {
         }
 
         verify::verify_claim_entailment(problem, root_step.constraint(), claim)
+    }
+}
+
+/// Returns the cutoff value bound to `level`, refusing a cutoff assumption `step` without one.
+fn bound_cutoff(
+    cutoff: Option<(objective::LevelId, &number::Rational)>,
+    level: objective::LevelId,
+    step: ProofStepId,
+) -> Result<&number::Rational, ViprError> {
+    match cutoff {
+        Some((bound_level, value)) if bound_level == level => Ok(value),
+        _ => Err(ViprError::InvalidCutoff { step, level }),
     }
 }
 

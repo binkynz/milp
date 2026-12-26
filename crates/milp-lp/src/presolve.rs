@@ -188,6 +188,68 @@ impl Attempt<'_> {
             crate::LpSolution::optimal_primals_only(obj, primals, pivots, work)
         }))
     }
+
+    /// Verifies the reduced optimum exactly, polishing its basis on what the call has left.
+    fn settle_optimum(
+        &self,
+        view: &ReducedView,
+        reduced: &mut ReducedLp,
+        red_pivots: u64,
+        opts: &crate::LpOptions,
+        cancel: Option<&clock::CancelToken>,
+        work_clock: &mut clock::DetClock,
+    ) -> Result<PresolvedRun, crate::LpError> {
+        let fallback = PresolvedRun::Fallback {
+            extra_pivots: red_pivots,
+        };
+        let polish_budget = remaining_presolve_budget_after_pivots(
+            opts,
+            red_pivots,
+            work_clock,
+            self.call_start_sub,
+        )
+        .unwrap_or(polish::ZERO_BUDGET);
+        let polish_ctx = polish::PolishContext {
+            target: reconstruct::VerifyTarget {
+                prime_bounds: &view.bounds,
+                rows: &view.rows,
+                col_ids: &view.col_ids,
+                row_ids: &view.row_ids,
+                costs_min: &view.costs,
+                need_duals: verify::NeedDuals::ScaledOnly,
+            },
+            mirror: None,
+            budget: Some(polish_budget),
+        };
+        let polished =
+            polish::verify_or_polish_optimal(&polish_ctx, &mut reduced.session, cancel, work_clock);
+        match crate::recoverable(polished)? {
+            Some(polish::VerifiedBasis::Optimal {
+                reconstructed,
+                extra_pivots,
+                ..
+            }) => {
+                let verify::PrimalCheck::Scaled {
+                    primal_nums,
+                    objective_min_num,
+                    common_den,
+                } = reconstructed.primal.into_scaled()?
+                else {
+                    return Ok(fallback);
+                };
+                self.optimal(
+                    &reduced.stack,
+                    (&primal_nums, &objective_min_num, &common_den),
+                    red_pivots.saturating_add(extra_pivots),
+                    work_clock,
+                )
+            }
+            Some(polish::VerifiedBasis::Unsolved {
+                reason: reason @ (crate::StopReason::WorkLimit | crate::StopReason::Cancelled),
+            }) => Ok(self.stopped(reason, red_pivots, work_clock)),
+            _ => Ok(fallback),
+        }
+    }
 }
 
 /// Attempts exact `i128` LP presolve, reduced-model solve with tight-tolerance polishing, and
@@ -253,97 +315,70 @@ pub(crate) fn try_solve_presolved(
         return Ok(attempt.stopped(crate::StopReason::WorkLimit, 0, work_clock));
     };
 
+    let end = solve_reduced(&view, &mut reduced, budget, opts, cancel, work_clock)?;
+    let red_pivots = reduced.session.counters().pivots;
+    match end {
+        ReducedEnd::Optimal => {
+            attempt.settle_optimum(&view, &mut reduced, red_pivots, opts, cancel, work_clock)
+        }
+        ReducedEnd::Infeasible => Ok(attempt.done(
+            red_pivots,
+            work_clock,
+            crate::LpSolution::infeasible_without_farkas,
+        )),
+        ReducedEnd::Stopped(reason) => Ok(attempt.stopped(reason, red_pivots, work_clock)),
+        ReducedEnd::Undecided => Ok(PresolvedRun::Fallback {
+            extra_pivots: red_pivots,
+        }),
+    }
+}
+
+/// How the engine left the reduced LP.
+enum ReducedEnd {
+    /// Optimal without a sign of unboundedness; still to be verified exactly.
+    Optimal,
+    Infeasible,
+    Stopped(crate::StopReason),
+    Undecided,
+}
+
+fn solve_reduced(
+    view: &ReducedView,
+    reduced: &mut ReducedLp,
+    budget: simplex_solve::Budget,
+    opts: &crate::LpOptions,
+    cancel: Option<&clock::CancelToken>,
+    work_clock: &mut clock::DetClock,
+) -> Result<ReducedEnd, crate::LpError> {
     let req = simplex_solve::Request::new(budget)
         .with_bound(simplex_policy::BoundEvaluationPolicy::Asked);
     let outcome = reduced
         .session
         .solve_with_clock(req, cancel, work_clock)
         .map_err(crate::map_simplex_solve_err)?;
-    let try_optimal = match outcome {
+    Ok(match outcome {
         simplex_solve::Outcome::Optimal(optimum) => {
-            let has_free_side = view
-                .bounds
-                .iter()
-                .any(|&(lo, hi)| lo.is_none() || hi.is_none());
-            !(has_free_side && reduced_has_unbounded_indicator(&view, &optimum)?)
-        }
-        simplex_solve::Outcome::Infeasible(_) => {
-            return Ok(attempt.done(
-                reduced.session.counters().pivots,
-                work_clock,
-                crate::LpSolution::infeasible_without_farkas,
-            ));
-        }
-        simplex_solve::Outcome::Unsolved(unsolved) => {
-            let reason = match unsolved.cause {
-                simplex_solve::Cause::Cancelled => Some(crate::StopReason::Cancelled),
-                simplex_solve::Cause::Budget
-                    if opts.work_limit.is_some() || opts.pivot_limit.is_some() =>
-                {
-                    Some(crate::StopReason::WorkLimit)
-                }
-                simplex_solve::Cause::Budget => Some(crate::StopReason::Aborted),
-                _ => None,
-            };
-            if let Some(reason) = reason {
-                let red_pivots = reduced.session.counters().pivots;
-                return Ok(attempt.stopped(reason, red_pivots, work_clock));
+            if recession::has_open_side(&view.bounds)
+                && reduced_has_unbounded_indicator(view, &optimum)?
+            {
+                ReducedEnd::Undecided
+            } else {
+                ReducedEnd::Optimal
             }
-            false
         }
-        _ => false,
-    };
-    let red_pivots = reduced.session.counters().pivots;
-    let fallback = PresolvedRun::Fallback {
-        extra_pivots: red_pivots,
-    };
-    if !try_optimal {
-        return Ok(fallback);
-    }
-
-    let polish_budget =
-        remaining_presolve_budget_after_pivots(opts, red_pivots, work_clock, call_start_sub)
-            .unwrap_or(polish::ZERO_BUDGET);
-    let polish_ctx = polish::PolishContext {
-        target: reconstruct::VerifyTarget {
-            prime_bounds: &view.bounds,
-            rows: &view.rows,
-            col_ids: &view.col_ids,
-            row_ids: &view.row_ids,
-            costs_min: &view.costs,
-            need_duals: verify::NeedDuals::ScaledOnly,
+        simplex_solve::Outcome::Infeasible(_) => ReducedEnd::Infeasible,
+        simplex_solve::Outcome::Unsolved(unsolved) => match unsolved.cause {
+            simplex_solve::Cause::Cancelled => ReducedEnd::Stopped(crate::StopReason::Cancelled),
+            simplex_solve::Cause::Budget
+                if opts.work_limit.is_some() || opts.pivot_limit.is_some() =>
+            {
+                ReducedEnd::Stopped(crate::StopReason::WorkLimit)
+            }
+            simplex_solve::Cause::Budget => ReducedEnd::Stopped(crate::StopReason::Aborted),
+            _ => ReducedEnd::Undecided,
         },
-        mirror: None,
-        budget: Some(polish_budget),
-    };
-    let polished =
-        polish::verify_or_polish_optimal(&polish_ctx, &mut reduced.session, cancel, work_clock);
-    match crate::recoverable(polished)? {
-        Some(polish::VerifiedBasis::Optimal {
-            reconstructed,
-            extra_pivots,
-            ..
-        }) => {
-            let verify::PrimalCheck::Scaled {
-                primal_nums,
-                objective_min_num,
-                common_den,
-            } = reconstructed.primal.into_scaled()?
-            else {
-                return Ok(fallback);
-            };
-            attempt.optimal(
-                &reduced.stack,
-                (&primal_nums, &objective_min_num, &common_den),
-                red_pivots.saturating_add(extra_pivots),
-                work_clock,
-            )
-        }
-        Some(polish::VerifiedBasis::Unsolved {
-            reason: reason @ (crate::StopReason::WorkLimit | crate::StopReason::Cancelled),
-        }) => Ok(attempt.stopped(reason, red_pivots, work_clock)),
-        _ => Ok(fallback),
-    }
+        _ => ReducedEnd::Undecided,
+    })
 }
 
 struct ReducedView {

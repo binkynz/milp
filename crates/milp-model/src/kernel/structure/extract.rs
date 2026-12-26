@@ -9,9 +9,12 @@ use milp_core::util;
 
 use crate::kernel::{model, structure_vub, trail};
 
+/// Trigger and implied literal of an implication as `(column, side, value)` triples.
+pub(super) type ImplicationKey = (column::Id, domain::Side, i64, column::Id, domain::Side, i64);
+
 pub(super) fn insert_unique_implication(
     table: &mut super::ImplicationTable,
-    seen: &mut BTreeSet<(column::Id, domain::Side, i64, column::Id, domain::Side, i64)>,
+    seen: &mut BTreeSet<ImplicationKey>,
     edge: super::ImplicationEdge,
 ) {
     if edge.trigger.column == edge.implied.column {
@@ -109,7 +112,7 @@ pub(super) struct TwoVarRowContext<'a> {
 pub(super) fn extract_two_var_vubs_and_implications(
     ctx: TwoVarRowContext<'_>,
     out: &mut super::Structure,
-    seen_imps: &mut BTreeSet<(column::Id, domain::Side, i64, column::Id, domain::Side, i64)>,
+    seen_imps: &mut BTreeSet<ImplicationKey>,
 ) {
     let (Some(t0), Some(t1)) = (ctx.terms.first(), ctx.terms.get(1)) else {
         return;

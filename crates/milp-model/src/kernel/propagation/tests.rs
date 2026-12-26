@@ -5,7 +5,6 @@ use milp_core::domain;
 use milp_core::problem::{builder, column, constraint, objective};
 use milp_exact::number;
 
-use super::bounds;
 use crate::kernel::{model, propagation, structure, trail};
 
 #[test]
@@ -1493,45 +1492,6 @@ fn rollback_to_preserves_clean_objective_cache_when_no_box_state_changed() {
     prop.rollback_to(mark_after);
     assert!(!prop.has_pending_work());
     assert!(!prop.is_objective_cutoff_clean(0, &inc, false));
-}
-
-#[test]
-fn div_floor_and_ceil_i128_match_euclid_reference() {
-    let nums = [
-        0_i128,
-        1,
-        -1,
-        6,
-        -6,
-        7,
-        -7,
-        i128::from(i64::MIN),
-        i128::from(i64::MIN) + 1,
-        i128::from(i64::MAX),
-        i128::from(i64::MIN) - 11,
-        i128::from(i64::MAX) + 11,
-    ];
-    for &n in &nums {
-        assert_eq!(bounds::div_floor_i128(n, 0), None);
-        assert_eq!(bounds::div_ceil_i128(n, -2), None);
-        for d in [
-            1_i128,
-            2,
-            3,
-            9,
-            i128::from(i64::MAX),
-            i128::from(i64::MAX) + 5,
-        ] {
-            let q = n.div_euclid(d);
-            let c = if n.rem_euclid(d) == 0 {
-                Some(q)
-            } else {
-                q.checked_add(1)
-            };
-            assert_eq!(bounds::div_floor_i128(n, d), Some(q), "floor {n}/{d}");
-            assert_eq!(bounds::div_ceil_i128(n, d), c, "ceil {n}/{d}");
-        }
-    }
 }
 
 #[test]

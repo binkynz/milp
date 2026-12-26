@@ -76,43 +76,7 @@ fn div_rem_inner(
         return;
     }
     if let [d] = *v {
-        // Normalize so `div_2by1` applies: `(u * 2^s) / (d * 2^s)` keeps the quotient and scales
-        // the remainder by `2^s`.
-        let s = d.leading_zeros();
-        let dn = d << s;
-        let inv = reciprocal(dn);
-        let mut rem = if s == 0 {
-            0
-        } else {
-            u.last().copied().unwrap_or(0) >> (64 - s)
-        };
-        if let Some(q) = quot.as_deref_mut() {
-            q.resize(u.len(), 0);
-        }
-        for i in (0..u.len()).rev() {
-            let ui = u.get(i).copied().unwrap_or(0);
-            let lo = if s == 0 {
-                ui
-            } else {
-                let below = i
-                    .checked_sub(1)
-                    .and_then(|j| u.get(j))
-                    .copied()
-                    .unwrap_or(0);
-                (ui << s) | (below >> (64 - s))
-            };
-            let (qi, ri) = div_2by1(rem, lo, dn, inv);
-            if let Some(q_slot) = quot.as_deref_mut().and_then(|q| q.get_mut(i)) {
-                *q_slot = qi;
-            }
-            rem = ri;
-        }
-        if let Some(q) = quot {
-            super::trim_limbs(q);
-        }
-        if rem != 0 {
-            rem_out.push(rem >> s);
-        }
+        div_rem_limb(u, d, quot, rem_out);
         return;
     }
 
@@ -122,85 +86,26 @@ fn div_rem_inner(
 
     scratch.vn.resize(n, 0);
     scratch.un.resize(m + n + 1, 0);
-    if shift == 0 {
-        scratch.vn.copy_from_slice(v);
-        if let Some(dst) = scratch.un.get_mut(..u.len()) {
-            dst.copy_from_slice(u);
-        }
-        if let Some(top) = scratch.un.get_mut(u.len()) {
-            *top = 0;
-        }
-    } else {
-        let rshift = 64 - shift;
-        let mut carry = 0_u64;
-        for (dst, &vi) in scratch.vn.iter_mut().zip(v) {
-            *dst = (vi << shift) | carry;
-            carry = vi >> rshift;
-        }
-        carry = 0;
-        for (dst, &ui) in scratch.un.iter_mut().zip(u) {
-            *dst = (ui << shift) | carry;
-            carry = ui >> rshift;
-        }
-        if let Some(top) = scratch.un.get_mut(u.len()) {
-            *top = carry;
-        }
-    }
+    shift_left_into(v, shift, &mut scratch.vn);
+    shift_left_into(u, shift, &mut scratch.un);
 
-    let v_top = scratch.vn.get(n - 1).copied().unwrap_or(0);
-    let v_next = scratch.vn.get(n - 2).copied().unwrap_or(0);
-    let v_top_u = u128::from(v_top);
-    let v_next_u = u128::from(v_next);
-    let v_inv = reciprocal(v_top);
-
+    let top = scratch.vn.get(n - 1).copied().unwrap_or(0);
+    let divisor = Divisor {
+        limbs: &scratch.vn,
+        top,
+        next: scratch.vn.get(n - 2).copied().unwrap_or(0),
+        inv: reciprocal(top),
+    };
     if let Some(q) = quot.as_deref_mut() {
         q.resize(m + 1, 0);
     }
     for j in (0..=m).rev() {
-        let u_hi = scratch.un.get(j + n).copied().unwrap_or(0);
-        let u_mid = scratch.un.get(j + n - 1).copied().unwrap_or(0);
-        let u_lo = scratch.un.get(j + n - 2).copied().unwrap_or(0);
-
-        let (mut qhat, mut rhat) = if u_hi >= v_top {
-            (u64::MAX, u128::from(u_mid) + v_top_u)
-        } else {
-            let (q, r) = div_2by1(u_hi, u_mid, v_top, v_inv);
-            (q, u128::from(r))
+        let Some(window) = scratch.un.get_mut(j..=j + n) else {
+            continue;
         };
-        while rhat <= u128::from(u64::MAX)
-            && u128::from(qhat) * v_next_u > ((rhat << 64) | u128::from(u_lo))
-        {
-            qhat = qhat.wrapping_sub(1);
-            rhat += v_top_u;
-        }
-
-        let borrow = scratch
-            .un
-            .get_mut(j..j + n)
-            .map_or(0, |u_win| sub_mul_limbs(u_win, &scratch.vn, qhat));
-        let underflow = if let Some(top) = scratch.un.get_mut(j + n) {
-            let (diff, b) = top.overflowing_sub(borrow as u64);
-            *top = diff;
-            b || (borrow >> 64) != 0
-        } else {
-            borrow != 0
-        };
-        if underflow {
-            qhat = qhat.wrapping_sub(1);
-            let mut carry = 0_u64;
-            if let Some(u_win) = scratch.un.get_mut(j..j + n) {
-                for (dst, &vi) in u_win.iter_mut().zip(&scratch.vn) {
-                    let s = u128::from(*dst) + u128::from(vi) + u128::from(carry);
-                    *dst = s as u64;
-                    carry = (s >> 64) as u64;
-                }
-            }
-            if let Some(top) = scratch.un.get_mut(j + n) {
-                *top = top.wrapping_add(carry);
-            }
-        }
+        let digit = divisor.reduce(window);
         if let Some(q_slot) = quot.as_deref_mut().and_then(|q| q.get_mut(j)) {
-            *q_slot = qhat;
+            *q_slot = digit;
         }
     }
     if let Some(q) = quot {
@@ -221,6 +126,119 @@ fn div_rem_inner(
         }
     }
     super::trim_limbs(rem_out);
+}
+
+/// Divides trimmed `u` by the nonzero limb `d`, storing the trimmed quotient and remainder.
+fn div_rem_limb(u: &[u64], d: u64, mut quot: Option<&mut Vec<u64>>, rem_out: &mut Vec<u64>) {
+    // Normalize so `div_2by1` applies: `(u * 2^s) / (d * 2^s)` keeps the quotient and scales
+    // the remainder by `2^s`.
+    let s = d.leading_zeros();
+    let dn = d << s;
+    let inv = reciprocal(dn);
+    let mut rem = if s == 0 {
+        0
+    } else {
+        u.last().copied().unwrap_or(0) >> (64 - s)
+    };
+    if let Some(q) = quot.as_deref_mut() {
+        q.resize(u.len(), 0);
+    }
+    for i in (0..u.len()).rev() {
+        let ui = u.get(i).copied().unwrap_or(0);
+        let lo = if s == 0 {
+            ui
+        } else {
+            let below = i
+                .checked_sub(1)
+                .and_then(|j| u.get(j))
+                .copied()
+                .unwrap_or(0);
+            (ui << s) | (below >> (64 - s))
+        };
+        let (qi, ri) = div_2by1(rem, lo, dn, inv);
+        if let Some(q_slot) = quot.as_deref_mut().and_then(|q| q.get_mut(i)) {
+            *q_slot = qi;
+        }
+        rem = ri;
+    }
+    if let Some(q) = quot {
+        super::trim_limbs(q);
+    }
+    if rem != 0 {
+        rem_out.push(rem >> s);
+    }
+}
+
+/// Writes `src << shift` for `shift < 64` into `dst`, with the shifted-out bits in the limb after
+/// it when `dst` has one.
+#[inline]
+fn shift_left_into(src: &[u64], shift: u32, dst: &mut [u64]) {
+    let mut carry = 0_u64;
+    if shift == 0 {
+        for (slot, &limb) in dst.iter_mut().zip(src) {
+            *slot = limb;
+        }
+    } else {
+        for (slot, &limb) in dst.iter_mut().zip(src) {
+            *slot = (limb << shift) | carry;
+            carry = limb >> (64 - shift);
+        }
+    }
+    if let Some(top) = dst.get_mut(src.len()) {
+        *top = carry;
+    }
+}
+
+/// Normalized divisor of at least two limbs with its two leading limbs and reciprocal.
+struct Divisor<'a> {
+    limbs: &'a [u64],
+    top: u64,
+    next: u64,
+    inv: u64,
+}
+
+impl Divisor<'_> {
+    /// Reduces `window`, one limb longer than the divisor, modulo it and returns the quotient
+    /// digit.
+    #[inline]
+    fn reduce(&self, window: &mut [u64]) -> u64 {
+        let Some((top, low)) = window.split_last_mut() else {
+            return 0;
+        };
+        let (u_lo, u_mid) = match low {
+            [.., lo, mid] => (*lo, *mid),
+            _ => (0, 0),
+        };
+        let top_wide = u128::from(self.top);
+        let (mut qhat, mut rhat) = if *top >= self.top {
+            (u64::MAX, u128::from(u_mid) + top_wide)
+        } else {
+            let (q, r) = div_2by1(*top, u_mid, self.top, self.inv);
+            (q, u128::from(r))
+        };
+        while rhat <= u128::from(u64::MAX)
+            && u128::from(qhat) * u128::from(self.next) > ((rhat << 64) | u128::from(u_lo))
+        {
+            qhat = qhat.wrapping_sub(1);
+            rhat += top_wide;
+        }
+
+        let borrow = sub_mul_limbs(low, self.limbs, qhat);
+        let (diff, underflow) = top.overflowing_sub(borrow as u64);
+        *top = diff;
+        if underflow || (borrow >> 64) != 0 {
+            qhat = qhat.wrapping_sub(1);
+            let mut carry = 0_u64;
+            for (dst, &vi) in low.iter_mut().zip(self.limbs) {
+                let s = u128::from(*dst) + u128::from(vi) + u128::from(carry);
+                *dst = s as u64;
+                carry = (s >> 64) as u64;
+            }
+            *top = top.wrapping_add(carry);
+        }
+
+        qhat
+    }
 }
 
 /// Returns the reciprocal `floor((2^128 - 1) / d) - 2^64` of a normalized `d >= 2^63`.

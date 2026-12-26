@@ -193,6 +193,75 @@ impl Vast {
         })
     }
 
+    /// Adds two single-limb values.
+    #[inline]
+    fn add_one_limb(&self, other: &Vast, other_neg: bool) -> Vast {
+        let a = self.limbs[0];
+        let b = other.limbs[0];
+        if self.sign.is_negative() == other_neg {
+            let sum = u128::from(a) + u128::from(b);
+            let lo = sum as u64;
+            let hi = (sum >> 64) as u64;
+            let mut limbs = [0_u64; LIMBS];
+            limbs[0] = lo;
+            limbs[1] = hi;
+            return Vast {
+                limbs,
+                len: if hi != 0 { 2 } else { 1 },
+                sign: self.sign,
+            };
+        }
+        let diff = a.abs_diff(b);
+        if diff == 0 {
+            return Vast::ZERO;
+        }
+        let mut limbs = [0_u64; LIMBS];
+        limbs[0] = diff;
+        Vast {
+            limbs,
+            len: 1,
+            sign: if a > b {
+                self.sign
+            } else {
+                Sign::from_negative(other_neg)
+            },
+        }
+    }
+
+    /// Adds two values of at most two limbs each.
+    #[inline]
+    fn add_two_limbs(&self, other: &Vast, other_neg: bool) -> Vast {
+        let a = u128::from(self.limbs[0]) | (u128::from(self.limbs[1]) << 64);
+        let b = u128::from(other.limbs[0]) | (u128::from(other.limbs[1]) << 64);
+        let (mag, neg, carry) = if self.sign.is_negative() == other_neg {
+            let (sum, ov) = a.overflowing_add(b);
+            (sum, self.sign.is_negative(), ov)
+        } else if a >= b {
+            (a - b, self.sign.is_negative(), false)
+        } else {
+            (b - a, other_neg, false)
+        };
+        if mag == 0 && !carry {
+            return Vast::ZERO;
+        }
+        let mut limbs = [0_u64; LIMBS];
+        limbs[0] = mag as u64;
+        limbs[1] = (mag >> 64) as u64;
+        let len = if carry {
+            limbs[2] = 1;
+            3
+        } else if limbs[1] != 0 {
+            2
+        } else {
+            1
+        };
+        Vast {
+            limbs,
+            len,
+            sign: Sign::from_negative(neg),
+        }
+    }
+
     #[inline]
     pub(super) fn add_signed(&self, other: &Vast, other_neg: bool) -> Option<Vast> {
         if self.len == 0 {
@@ -207,67 +276,10 @@ impl Vast {
         }
         let self_neg = self.sign.is_negative();
         if self.len == 1 && other.len == 1 {
-            let a = self.limbs[0];
-            let b = other.limbs[0];
-            if self_neg == other_neg {
-                let sum = u128::from(a) + u128::from(b);
-                let lo = sum as u64;
-                let hi = (sum >> 64) as u64;
-                let mut limbs = [0_u64; LIMBS];
-                limbs[0] = lo;
-                limbs[1] = hi;
-                return Some(Vast {
-                    limbs,
-                    len: if hi != 0 { 2 } else { 1 },
-                    sign: self.sign,
-                });
-            }
-            let diff = a.abs_diff(b);
-            if diff == 0 {
-                return Some(Vast::ZERO);
-            }
-            let mut limbs = [0_u64; LIMBS];
-            limbs[0] = diff;
-            return Some(Vast {
-                limbs,
-                len: 1,
-                sign: if a > b {
-                    self.sign
-                } else {
-                    Sign::from_negative(other_neg)
-                },
-            });
+            return Some(self.add_one_limb(other, other_neg));
         }
         if self.len <= 2 && other.len <= 2 {
-            let a = u128::from(self.limbs[0]) | (u128::from(self.limbs[1]) << 64);
-            let b = u128::from(other.limbs[0]) | (u128::from(other.limbs[1]) << 64);
-            let (mag, neg, carry) = if self_neg == other_neg {
-                let (sum, ov) = a.overflowing_add(b);
-                (sum, self_neg, ov)
-            } else if a >= b {
-                (a - b, self_neg, false)
-            } else {
-                (b - a, other_neg, false)
-            };
-            if mag == 0 && !carry {
-                return Some(Vast::ZERO);
-            }
-            let mut limbs = [0_u64; LIMBS];
-            limbs[0] = mag as u64;
-            limbs[1] = (mag >> 64) as u64;
-            let len = if carry {
-                limbs[2] = 1;
-                3
-            } else if limbs[1] != 0 {
-                2
-            } else {
-                1
-            };
-            return Some(Vast {
-                limbs,
-                len,
-                sign: Sign::from_negative(neg),
-            });
+            return Some(self.add_two_limbs(other, other_neg));
         }
         if self_neg == other_neg {
             let (out, len, overflow) = limb::Limbs::add_unsigned(

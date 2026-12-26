@@ -1,11 +1,12 @@
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 
-use crate::clock;
-use crate::util;
+use crate::problem::column::{self, Side};
+use crate::{clock, util};
 
 fn from_i128(x: i128) -> (i128, u128) {
     (if x < 0 { -1 } else { 0 }, x as u128)
@@ -368,4 +369,55 @@ fn lock_unpoisoned_recovers_the_value_left_by_a_panicking_holder() {
 
     *util::lock_unpoisoned(&mutex) += 1;
     assert_eq!(*util::lock_unpoisoned(&mutex), 3);
+}
+
+#[test]
+fn checked_max_activity_needs_the_active_bound_and_the_i64_domain() {
+    let integer =
+        |lower, upper| column::Column::sided(lower, upper, column::Integrality::Integer).unwrap();
+    let columns = [
+        integer(Side::Finite(-3), Side::Finite(5)),
+        integer(Side::Finite(-2), Side::Finite(7)),
+        integer(Side::Finite(0), Side::Finite(1 << 40)),
+        integer(Side::Finite(0), Side::Free),
+    ];
+    let [x, y, big, up] = [0, 1, 2, 3].map(column::Id::new);
+    let max = |terms: &[_]| util::checked_max_activity(&columns, terms);
+
+    assert_eq!(max(&[]), Some(0));
+    assert_eq!(max(&[(x, 2), (y, -4)]), Some(18));
+    assert_eq!(max(&[(up, -1), (x, 1)]), Some(5));
+    assert_eq!(max(&[(up, 1)]), None);
+    assert_eq!(max(&[(column::Id::new(4), 1)]), None);
+    assert_eq!(max(&[(big, 1 << 40)]), None);
+}
+
+#[test]
+fn sort_by_score_desc_breaks_ties_by_ascending_key() {
+    let mut items = [
+        (1.0, 3),
+        (2.0, 9),
+        (1.0, 1),
+        (f64::NAN, 4),
+        (-0.0, 5),
+        (0.0, 6),
+    ];
+    util::sort_by_score_desc(&mut items, |item| item.0, |item| item.1);
+    assert_eq!(items.map(|item| item.1), [4, 9, 1, 3, 6, 5]);
+}
+
+#[test]
+fn merge_scaled_deltas_covers_the_union_in_key_order() {
+    let merge = |base: &[(u32, i64)], target: &[(u32, i64)]| {
+        let base: BTreeMap<_, _> = base.iter().copied().collect();
+        let target: BTreeMap<_, _> = target.iter().copied().collect();
+        util::merge_scaled_deltas(&base, &target, &3).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        merge(&[(1, 5), (2, 6), (7, 1)], &[(0, 4), (2, 2), (9, -1)]),
+        [(0, 12), (1, -5), (2, 0), (7, -1), (9, -3)]
+    );
+    assert_eq!(merge(&[], &[(4, 1)]), [(4, 3)]);
+    assert_eq!(merge(&[(4, 1)], &[]), [(4, -1)]);
+    assert_eq!(merge(&[], &[]), []);
 }

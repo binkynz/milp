@@ -425,7 +425,6 @@ impl Model {
     /// returning `(verdict, nnz_touched)` and stopping on the first violation.
     #[must_use]
     pub fn check_candidate_counted(&self, values: &[i128]) -> (CandidateVerdict, u64) {
-        let mut nnz_touched = 0_u64;
         if values.len() != self.columns.len() {
             return (
                 CandidateVerdict::BoundViolated {
@@ -434,121 +433,91 @@ impl Model {
                 1,
             );
         }
+        let mut nnz_touched = 0_u64;
+        let verdict = self
+            .violated_bound(values, &mut nnz_touched)
+            .or_else(|| self.violated_linear(values, &mut nnz_touched))
+            .or_else(|| self.violated_indicator(values, &mut nnz_touched))
+            .or_else(|| self.violated_cardinality(values, &mut nnz_touched))
+            .unwrap_or(CandidateVerdict::Satisfied);
+        (verdict, nnz_touched)
+    }
 
-        for (slot, (spec, &val)) in self.columns.iter().zip(values.iter()).enumerate() {
-            nnz_touched = nnz_touched.saturating_add(1);
-            if let domain::Endpoint::Finite(lo) = spec.lower
-                && val < i128::from(lo)
-            {
-                return (
-                    CandidateVerdict::BoundViolated { column_slot: slot },
-                    nnz_touched,
-                );
-            }
-            if let domain::Endpoint::Finite(hi) = spec.upper
-                && val > i128::from(hi)
-            {
-                return (
-                    CandidateVerdict::BoundViolated { column_slot: slot },
-                    nnz_touched,
-                );
+    fn violated_bound(&self, values: &[i128], nnz_touched: &mut u64) -> Option<CandidateVerdict> {
+        for (column_slot, (spec, &val)) in self.columns.iter().zip(values).enumerate() {
+            *nnz_touched = nnz_touched.saturating_add(1);
+            let below = spec.lower.finite().is_some_and(|lo| val < i128::from(lo));
+            let above = spec.upper.finite().is_some_and(|hi| val > i128::from(hi));
+            if below || above {
+                return Some(CandidateVerdict::BoundViolated { column_slot });
             }
         }
+        None
+    }
 
+    fn violated_linear(&self, values: &[i128], nnz_touched: &mut u64) -> Option<CandidateVerdict> {
         for (slot, row) in self.constraints.linear_rows.iter().enumerate() {
             let terms = self.linear_terms(slot);
-            nnz_touched = nnz_touched.saturating_add(util::sat_u64(terms.len()).max(1));
-            let Some(act) = Self::evaluate_terms_exact(terms, values) else {
-                return (
-                    CandidateVerdict::LinearViolated {
-                        constraint_id: row.id,
-                    },
-                    nnz_touched,
-                );
-            };
-            if !row.range.contains(act) {
-                return (
-                    CandidateVerdict::LinearViolated {
-                        constraint_id: row.id,
-                    },
-                    nnz_touched,
-                );
+            *nnz_touched = nnz_touched.saturating_add(util::sat_u64(terms.len()).max(1));
+            let holds = Self::evaluate_terms_exact(terms, values)
+                .is_some_and(|act| row.range.contains(act));
+            if !holds {
+                return Some(CandidateVerdict::LinearViolated {
+                    constraint_id: row.id,
+                });
             }
         }
+        None
+    }
 
+    fn violated_indicator(
+        &self,
+        values: &[i128],
+        nnz_touched: &mut u64,
+    ) -> Option<CandidateVerdict> {
         for (slot, ind) in self.constraints.indicators.iter().enumerate() {
             let terms = self.indicator_terms(slot);
-            nnz_touched = nnz_touched.saturating_add(util::sat_u64(terms.len()).max(1));
-            let Some(&lit_val) = values.get(ind.literal.slot()) else {
-                return (
-                    CandidateVerdict::IndicatorViolated {
-                        constraint_id: ind.id,
-                    },
-                    nnz_touched,
-                );
-            };
-            let lit_active = lit_val == i128::from(ind.active_on.value());
-            let Some(payload_act) = Self::evaluate_terms_exact(terms, values) else {
-                return (
-                    CandidateVerdict::IndicatorViolated {
-                        constraint_id: ind.id,
-                    },
-                    nnz_touched,
-                );
-            };
-            let payload_holds = ind.range.contains(payload_act);
-            let ok = match ind.mode {
-                constraint::IndicatorMode::If => !lit_active || payload_holds,
-                constraint::IndicatorMode::OnlyIf => !payload_holds || lit_active,
-                constraint::IndicatorMode::Iff => lit_active == payload_holds,
-                _ => false,
-            };
-            if !ok {
-                return (
-                    CandidateVerdict::IndicatorViolated {
-                        constraint_id: ind.id,
-                    },
-                    nnz_touched,
-                );
+            *nnz_touched = nnz_touched.saturating_add(util::sat_u64(terms.len()).max(1));
+            let literal = values.get(ind.literal.slot());
+            let payload = Self::evaluate_terms_exact(terms, values);
+            let holds = literal.zip(payload).is_some_and(|(&lit_val, payload_act)| {
+                let lit_active = lit_val == i128::from(ind.active_on.value());
+                let payload_holds = ind.range.contains(payload_act);
+                match ind.mode {
+                    constraint::IndicatorMode::If => !lit_active || payload_holds,
+                    constraint::IndicatorMode::OnlyIf => !payload_holds || lit_active,
+                    constraint::IndicatorMode::Iff => lit_active == payload_holds,
+                    _ => false,
+                }
+            });
+            if !holds {
+                return Some(CandidateVerdict::IndicatorViolated {
+                    constraint_id: ind.id,
+                });
             }
         }
+        None
+    }
 
+    fn violated_cardinality(
+        &self,
+        values: &[i128],
+        nnz_touched: &mut u64,
+    ) -> Option<CandidateVerdict> {
         for (slot, card) in self.constraints.cardinalities.iter().enumerate() {
             let cols = self.cardinality_columns(slot);
-            nnz_touched = nnz_touched.saturating_add(util::sat_u64(cols.len()).max(1));
-            let mut sum = 0_i128;
-            for &col in cols {
-                let Some(&v) = values.get(col.slot()) else {
-                    return (
-                        CandidateVerdict::CardinalityViolated {
-                            constraint_id: card.id,
-                        },
-                        nnz_touched,
-                    );
-                };
-                sum = match sum.checked_add(v) {
-                    Some(next) => next,
-                    None => {
-                        return (
-                            CandidateVerdict::CardinalityViolated {
-                                constraint_id: card.id,
-                            },
-                            nnz_touched,
-                        );
-                    }
-                };
-            }
-            if !card.sense.to_domain_range(card.rhs).contains(sum) {
-                return (
-                    CandidateVerdict::CardinalityViolated {
-                        constraint_id: card.id,
-                    },
-                    nnz_touched,
-                );
+            *nnz_touched = nnz_touched.saturating_add(util::sat_u64(cols.len()).max(1));
+            let sum = cols.iter().try_fold(0_i128, |sum, col| {
+                values.get(col.slot()).and_then(|&v| sum.checked_add(v))
+            });
+            let range = card.sense.to_domain_range(card.rhs);
+            if !sum.is_some_and(|sum| range.contains(sum)) {
+                return Some(CandidateVerdict::CardinalityViolated {
+                    constraint_id: card.id,
+                });
             }
         }
-
-        (CandidateVerdict::Satisfied, nnz_touched)
+        None
     }
 }
 

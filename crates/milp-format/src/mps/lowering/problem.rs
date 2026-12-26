@@ -78,21 +78,39 @@ fn map_raw_err(err: mps::MpsRawError) -> mps::MpsProblemError {
     }
 }
 
+type DecimalTerms = Vec<(column::Id, decimal::Decimal)>;
+
+/// One non-free row awaiting its terms.
+struct PendingRow<'a> {
+    index: usize,
+    name: &'a str,
+    sides: mps::DecimalBounds,
+    terms: DecimalTerms,
+}
+
+/// Builder state shared by the stages of [`try_direct_problem`].
+struct DirectLowering<'a> {
+    model: &'a mps::Mps,
+    builder: builder::Builder,
+    col_ids: Vec<column::Id>,
+    is_binary: Vec<bool>,
+    constraint_labels: Vec<String>,
+    tag_counter: u32,
+}
+
 fn try_direct_problem(
     model: &mps::Mps,
     options: mps::LoweringOptions,
 ) -> Result<(problem::Problem, Vec<String>, Vec<String>), mps::MpsProblemError> {
     if let Err((col_name, row_idx, dangling)) = super::validate_column_entries(model) {
         return Err(if dangling {
-            mps::MpsProblemError::Dangling {
-                what: "row",
-                index: row_idx,
-            }
+            dangling_index("row", row_idx)
         } else {
             mps::MpsProblemError::DuplicateEntry { column: col_name }
         });
     }
-    if u32::try_from(model.columns().len()).is_err() {
+    let col_count = model.columns().len();
+    if u32::try_from(col_count).is_err() {
         return Err(mps::MpsProblemError::TooLarge);
     }
 
@@ -108,25 +126,67 @@ fn try_direct_problem(
             }
         }
     }
-
-    let kinds = model.kinds();
     let sides = model.sides()?;
-    let row_count = model.rows().len();
-    let col_count = model.columns().len();
-
-    let mut row_indicators: Vec<Vec<&mps::Indicator>> = vec![Vec::new(); row_count];
-    for ind in model.indicators() {
-        if ind.column >= col_count {
-            return Err(mps::MpsProblemError::Dangling {
-                what: "column",
-                index: ind.column,
-            });
+    let row_indicators = indicators_by_row(model)?;
+    for entry in model.sos().iter().flat_map(|sos| &sos.entries) {
+        if entry.column >= col_count {
+            return Err(dangling_index("column", entry.column));
         }
-        let Some(row) = model.rows().get(ind.row) else {
-            return Err(mps::MpsProblemError::Dangling {
-                what: "row",
-                index: ind.row,
-            });
+    }
+
+    let mut lowering = DirectLowering {
+        model,
+        builder: builder::Builder::new(),
+        col_ids: Vec::with_capacity(col_count),
+        is_binary: Vec::with_capacity(col_count),
+        constraint_labels: Vec::with_capacity(model.rows().len() + model.sos().len()),
+        tag_counter: 0,
+    };
+    lowering.add_columns(boxes)?;
+    let (rows, obj_terms) = lowering.pending_rows(sides)?;
+    for row in rows {
+        match row_indicators.get(row.index).map(Vec::as_slice) {
+            None | Some([]) => lowering.add_row(row, options.cardinality)?,
+            Some(indicators) => lowering.add_indicators(row, indicators)?,
+        }
+    }
+    for (sos_idx, sos) in model.sos().iter().enumerate() {
+        lowering.add_sos(sos_idx, sos)?;
+    }
+    if model.objective().is_some() {
+        let sense = match model.sense() {
+            mps::Sense::Minimise => objective::Sense::Minimize,
+            mps::Sense::Maximise => objective::Sense::Maximize,
+        };
+        lowering.builder.add_level(
+            sense,
+            obj_terms,
+            model.constant(),
+            objective::HoldRule::Exact,
+        )?;
+    }
+    let col_labels = model.columns().iter().map(|col| col.name.clone()).collect();
+
+    Ok((
+        lowering.builder.build()?,
+        col_labels,
+        lowering.constraint_labels,
+    ))
+}
+
+const fn dangling_index(what: &'static str, index: usize) -> mps::MpsProblemError {
+    mps::MpsProblemError::Dangling { what, index }
+}
+
+/// Groups the indicators by target row, refusing dangling references and free target rows.
+fn indicators_by_row(model: &mps::Mps) -> Result<Vec<Vec<&mps::Indicator>>, mps::MpsProblemError> {
+    let mut by_row: Vec<Vec<&mps::Indicator>> = vec![Vec::new(); model.rows().len()];
+    for ind in model.indicators() {
+        if ind.column >= model.columns().len() {
+            return Err(dangling_index("column", ind.column));
+        }
+        let (Some(row), Some(list)) = (model.rows().get(ind.row), by_row.get_mut(ind.row)) else {
+            return Err(dangling_index("row", ind.row));
         };
         if row.kind == mps::Kind::Free {
             return Err(mps::MpsProblemError::InvalidIndicator {
@@ -134,201 +194,181 @@ fn try_direct_problem(
                 reason: "indicator cannot target an N (free) row",
             });
         }
-        if let Some(list) = row_indicators.get_mut(ind.row) {
-            list.push(ind);
-        }
+        list.push(ind);
     }
 
-    for sos in model.sos() {
-        for entry in &sos.entries {
-            if entry.column >= col_count {
-                return Err(mps::MpsProblemError::Dangling {
-                    what: "column",
-                    index: entry.column,
+    Ok(by_row)
+}
+
+impl<'a> DirectLowering<'a> {
+    fn add_columns(&mut self, boxes: Vec<mps::DecimalBounds>) -> Result<(), mps::MpsProblemError> {
+        for ((lower, upper), kind) in boxes.into_iter().zip(self.model.kinds()) {
+            let integrality = match kind {
+                core_raw::RawVarKind::Integer => column::Integrality::Integer,
+                core_raw::RawVarKind::Continuous => column::Integrality::Continuous,
+            };
+            let col_binary = is_binary_box(lower.as_ref(), upper.as_ref(), integrality);
+            let bounds = scalar::Bounds::new(lower, upper).map_err(builder::Error::from)?;
+            self.col_ids
+                .push(self.builder.add_var(bounds, integrality)?);
+            self.is_binary.push(col_binary);
+        }
+
+        Ok(())
+    }
+
+    /// Collects every non-free row with its nonzero terms, plus the objective's terms.
+    fn pending_rows(
+        &self,
+        sides: Vec<mps::DecimalBounds>,
+    ) -> Result<(Vec<PendingRow<'a>>, DecimalTerms), mps::MpsProblemError> {
+        let ranged: BTreeSet<usize> = self.model.ranges().iter().map(|entry| entry.row).collect();
+        let mut row_slot: Vec<Option<usize>> = vec![None; self.model.rows().len()];
+        let mut rows: Vec<PendingRow<'a>> = Vec::new();
+        for ((index, row), sides) in self.model.rows().iter().enumerate().zip(sides) {
+            if row.kind == mps::Kind::Free {
+                continue;
+            }
+            let finite = match &sides {
+                (Some(_), Some(_)) => true,
+                (Some(_), None) | (None, Some(_)) => !ranged.contains(&index),
+                (None, None) => false,
+            };
+            if !finite {
+                return Err(mps::MpsProblemError::InfiniteRow {
+                    row: row.name.clone(),
                 });
             }
-        }
-    }
-
-    let mut builder = builder::Builder::new();
-    let mut col_ids = Vec::with_capacity(col_count);
-    let mut is_binary = Vec::with_capacity(col_count);
-    let mut col_labels = Vec::with_capacity(col_count);
-
-    for ((col, (lower, upper)), kind) in model.columns().iter().zip(boxes).zip(kinds) {
-        let integrality = match kind {
-            core_raw::RawVarKind::Integer => column::Integrality::Integer,
-            core_raw::RawVarKind::Continuous => column::Integrality::Continuous,
-        };
-        let bounds =
-            scalar::Bounds::new(lower.clone(), upper.clone()).map_err(builder::Error::from)?;
-        let col_binary = is_binary_box(lower.as_ref(), upper.as_ref(), integrality);
-        let id = builder.add_var(bounds, integrality)?;
-        col_ids.push(id);
-        is_binary.push(col_binary);
-        col_labels.push(col.name.clone());
-    }
-
-    let objective_row = model.objective();
-    let ranged: BTreeSet<usize> = model.ranges().iter().map(|entry| entry.row).collect();
-    let mut row_slot: Vec<Option<usize>> = vec![None; row_count];
-    let mut constraint_meta = Vec::new();
-
-    for (index, (row, (lower, upper))) in model.rows().iter().zip(sides).enumerate() {
-        if row.kind == mps::Kind::Free {
-            continue;
-        }
-        let is_ranged = ranged.contains(&index);
-        let finite = match (&lower, &upper) {
-            (Some(_), Some(_)) => true,
-            (Some(_), None) | (None, Some(_)) => !is_ranged,
-            (None, None) => false,
-        };
-        if !finite {
-            return Err(mps::MpsProblemError::InfiniteRow {
-                row: row.name.clone(),
+            if let Some(slot) = row_slot.get_mut(index) {
+                *slot = Some(rows.len());
+            }
+            rows.push(PendingRow {
+                index,
+                name: row.name.as_str(),
+                sides,
+                terms: Vec::new(),
             });
         }
-        if let Some(slot) = row_slot.get_mut(index) {
-            *slot = Some(constraint_meta.len());
+
+        let objective_row = self.model.objective();
+        let mut obj_terms = Vec::new();
+        for (column, &col_id) in self.model.columns().iter().zip(&self.col_ids) {
+            for entry in column.entries.iter().filter(|entry| !entry.value.is_zero()) {
+                if Some(entry.row) == objective_row {
+                    obj_terms.push((col_id, entry.value.clone()));
+                } else if let Some(Some(slot)) = row_slot.get(entry.row)
+                    && let Some(row) = rows.get_mut(*slot)
+                {
+                    row.terms.push((col_id, entry.value.clone()));
+                }
+            }
         }
-        constraint_meta.push((index, row.name.as_str(), lower, upper));
+
+        Ok((rows, obj_terms))
     }
 
-    let mut row_terms: Vec<Vec<(column::Id, decimal::Decimal)>> =
-        vec![Vec::new(); constraint_meta.len()];
-    let mut obj_terms: Vec<(column::Id, decimal::Decimal)> = Vec::new();
-
-    for (col_idx, column) in model.columns().iter().enumerate() {
-        let Some(&col_id) = col_ids.get(col_idx) else {
-            continue;
-        };
-        for entry in column.entries.iter().filter(|entry| !entry.value.is_zero()) {
-            if Some(entry.row) == objective_row {
-                obj_terms.push((col_id, entry.value.clone()));
-            } else if let Some(Some(slot)) = row_slot.get(entry.row)
-                && let Some(terms) = row_terms.get_mut(*slot)
-            {
-                terms.push((col_id, entry.value.clone()));
-            }
-        }
-    }
-
-    let mut constraint_labels = Vec::with_capacity(constraint_meta.len() + model.sos().len());
-    let mut tag_counter = 0_u32;
-
-    for ((row_idx, row_name, lower, upper), terms) in constraint_meta.into_iter().zip(row_terms) {
-        let range = decimal_bounds_to_range(lower, upper).ok_or_else(|| {
-            mps::MpsProblemError::InfiniteRow {
-                row: row_name.to_owned(),
-            }
-        })?;
-        let indicators_for_row = row_indicators.get(row_idx).map_or(&[][..], Vec::as_slice);
-        if !indicators_for_row.is_empty() {
-            for ind in indicators_for_row {
-                let Some(&lit) = col_ids.get(ind.column) else {
-                    return Err(mps::MpsProblemError::Dangling {
-                        what: "column",
-                        index: ind.column,
-                    });
-                };
-                let origin = next_origin(&mut tag_counter)?;
-                builder
-                    .add_indicator(
-                        lit,
-                        ind.active_on,
-                        constraint::IndicatorMode::If,
-                        terms.clone(),
-                        range.clone(),
-                        origin,
-                    )
-                    .map_err(|err| match err {
-                        builder::Error::InvalidIndicator { reason } => {
-                            mps::MpsProblemError::InvalidIndicator {
-                                row: row_name.to_owned(),
-                                reason,
-                            }
-                        }
-                        other => mps::MpsProblemError::Build(other),
-                    })?;
-                constraint_labels.push(row_name.to_owned());
-            }
-            continue;
-        }
-
-        let origin = next_origin(&mut tag_counter)?;
-        let promoted = if options.cardinality == mps::CardinalityLowering::SosAndLinear {
-            try_cardinality_from_linear(&terms, &range, &is_binary)?
+    /// Adds `row` as a linear constraint, or as a cardinality constraint when `lowering` promotes it.
+    fn add_row(
+        &mut self,
+        row: PendingRow<'_>,
+        lowering: mps::CardinalityLowering,
+    ) -> Result<(), mps::MpsProblemError> {
+        let range = row_range(row.name, row.sides)?;
+        let origin = next_origin(&mut self.tag_counter)?;
+        let promoted = if lowering == mps::CardinalityLowering::SosAndLinear {
+            try_cardinality_from_linear(&row.terms, &range, &self.is_binary)?
         } else {
             None
         };
         if let Some((cols, sense, rhs)) = promoted {
-            builder.add_cardinality(cols, sense, rhs, origin)?;
+            self.builder.add_cardinality(cols, sense, rhs, origin)?;
         } else {
-            builder.add_linear(terms, range, origin)?;
+            self.builder.add_linear(row.terms, range, origin)?;
         }
-        constraint_labels.push(row_name.to_owned());
+        self.constraint_labels.push(row.name.to_owned());
+
+        Ok(())
     }
 
-    for (sos_idx, sos) in model.sos().iter().enumerate() {
+    /// Adds one indicator constraint over `row` per entry of `indicators`.
+    fn add_indicators(
+        &mut self,
+        row: PendingRow<'_>,
+        indicators: &[&mps::Indicator],
+    ) -> Result<(), mps::MpsProblemError> {
+        let range = row_range(row.name, row.sides)?;
+        for ind in indicators {
+            let Some(&lit) = self.col_ids.get(ind.column) else {
+                return Err(dangling_index("column", ind.column));
+            };
+            let origin = next_origin(&mut self.tag_counter)?;
+            self.builder
+                .add_indicator(
+                    lit,
+                    ind.active_on,
+                    constraint::IndicatorMode::If,
+                    row.terms.clone(),
+                    range.clone(),
+                    origin,
+                )
+                .map_err(|err| match err {
+                    builder::Error::InvalidIndicator { reason } => {
+                        mps::MpsProblemError::InvalidIndicator {
+                            row: row.name.to_owned(),
+                            reason,
+                        }
+                    }
+                    other => mps::MpsProblemError::Build(other),
+                })?;
+            self.constraint_labels.push(row.name.to_owned());
+        }
+
+        Ok(())
+    }
+
+    /// Adds a binary SOS1 set as an at-most-one cardinality constraint.
+    fn add_sos(&mut self, sos_idx: usize, sos: &mps::Sos) -> Result<(), mps::MpsProblemError> {
+        let unsupported = |kind, reason| mps::MpsProblemError::UnsupportedSos {
+            name: sos.name.clone(),
+            kind,
+            reason,
+        };
         if sos.kind == mps::SosKind::S2 {
-            return Err(mps::MpsProblemError::UnsupportedSos {
-                name: sos.name.clone(),
-                kind: mps::SosKind::S2,
-                reason: "SOS2 constraints cannot be represented natively as Cardinality",
-            });
+            return Err(unsupported(
+                mps::SosKind::S2,
+                "SOS2 constraints cannot be represented natively as Cardinality",
+            ));
         }
         let mut member_cols = Vec::with_capacity(sos.entries.len());
         for entry in &sos.entries {
-            if is_binary.get(entry.column).copied() != Some(true) {
-                return Err(mps::MpsProblemError::UnsupportedSos {
-                    name: sos.name.clone(),
-                    kind: mps::SosKind::S1,
-                    reason: "SOS1 requires binary [0, 1] integer columns for native Cardinality lowering",
-                });
+            if self.is_binary.get(entry.column).copied() != Some(true) {
+                return Err(unsupported(
+                    mps::SosKind::S1,
+                    "SOS1 requires binary [0, 1] integer columns for native Cardinality lowering",
+                ));
             }
-            let Some(&col_id) = col_ids.get(entry.column) else {
-                return Err(mps::MpsProblemError::Dangling {
-                    what: "column",
-                    index: entry.column,
-                });
+            let Some(&col_id) = self.col_ids.get(entry.column) else {
+                return Err(dangling_index("column", entry.column));
             };
             member_cols.push(col_id);
         }
-        let origin = next_origin(&mut tag_counter)?;
-        builder
+        let origin = next_origin(&mut self.tag_counter)?;
+        self.builder
             .add_cardinality(member_cols, constraint::CardinalitySense::AtMost, 1, origin)
             .map_err(|err| match err {
                 builder::Error::InvalidCardinality { reason } => {
-                    mps::MpsProblemError::UnsupportedSos {
-                        name: sos.name.clone(),
-                        kind: mps::SosKind::S1,
-                        reason,
-                    }
+                    unsupported(mps::SosKind::S1, reason)
                 }
                 other => mps::MpsProblemError::Build(other),
             })?;
-        constraint_labels.push(if sos.name.is_empty() {
+        self.constraint_labels.push(if sos.name.is_empty() {
             format!("sos_{sos_idx}")
         } else {
             sos.name.clone()
         });
-    }
 
-    if objective_row.is_some() {
-        let sense = match model.sense() {
-            mps::Sense::Minimise => objective::Sense::Minimize,
-            mps::Sense::Maximise => objective::Sense::Maximize,
-        };
-        builder.add_level(
-            sense,
-            obj_terms,
-            model.constant(),
-            objective::HoldRule::Exact,
-        )?;
+        Ok(())
     }
-
-    Ok((builder.build()?, col_labels, constraint_labels))
 }
 
 fn next_origin(tag_counter: &mut u32) -> Result<constraint::Origin, mps::MpsProblemError> {
@@ -340,17 +380,21 @@ fn next_origin(tag_counter: &mut u32) -> Result<constraint::Origin, mps::MpsProb
     Ok(origin)
 }
 
-fn decimal_bounds_to_range(
-    lower: Option<decimal::Decimal>,
-    upper: Option<decimal::Decimal>,
-) -> Option<scalar::LinearRange<decimal::Decimal>> {
-    match (lower, upper) {
+fn row_range(
+    name: &str,
+    sides: mps::DecimalBounds,
+) -> Result<scalar::LinearRange<decimal::Decimal>, mps::MpsProblemError> {
+    let range = match sides {
         (Some(lo), Some(hi)) if lo == hi => Some(scalar::LinearRange::eq(lo)),
         (Some(lo), Some(hi)) => scalar::LinearRange::between(lo, hi).ok(),
         (Some(lo), None) => Some(scalar::LinearRange::ge(lo)),
         (None, Some(hi)) => Some(scalar::LinearRange::le(hi)),
         (None, None) => None,
-    }
+    };
+
+    range.ok_or_else(|| mps::MpsProblemError::InfiniteRow {
+        row: name.to_owned(),
+    })
 }
 
 fn is_binary_box(

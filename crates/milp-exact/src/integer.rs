@@ -16,7 +16,7 @@ use std::fmt;
 
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
-pub use self::bigint::{gcd_bigint, lcm_bigint};
+pub use self::bigint::{bigint_floor_div, gcd_bigint, lcm_bigint};
 pub use self::mersenne::{MERSENNE_61, mul_mod_mersenne};
 use crate::wide;
 
@@ -57,9 +57,12 @@ pub const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     binary_gcd!(a, b)
 }
 
-/// Computes `gcd(a, b)` for `u128` via the binary GCD algorithm.
+/// Computes `gcd(a, b)` for `u128` via the binary GCD algorithm, in 64-bit words when both fit.
 #[inline]
 pub const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    if (a | b) >> 64 == 0 {
+        return gcd_u64(a as u64, b as u64) as u128;
+    }
     binary_gcd!(a, b)
 }
 
@@ -73,6 +76,39 @@ pub const fn gcd_i64(a: i64, b: i64) -> u64 {
 #[inline]
 pub const fn gcd_i128(a: i128, b: i128) -> u128 {
     gcd_u128(a.unsigned_abs(), b.unsigned_abs())
+}
+
+/// Computes the non-negative `gcd` of the magnitudes of `values` (`0` when all are zero), stopping
+/// once it reaches `1`.
+#[inline]
+pub fn gcd_all_i128(values: impl IntoIterator<Item = i128>) -> u128 {
+    let mut gcd = 0;
+    for value in values {
+        gcd = gcd_u128(gcd, value.unsigned_abs());
+        if gcd == 1 {
+            break;
+        }
+    }
+    gcd
+}
+
+/// Computes `lcm(a, b)` (`0` if either operand is `0`), or `None` on overflow.
+#[inline]
+pub const fn lcm_u128(a: u128, b: u128) -> Option<u128> {
+    if b == 1 || a == b {
+        return Some(a);
+    }
+    if a == 1 {
+        return Some(b);
+    }
+    // `a != b`, so the divisor is positive.
+    (a / gcd_u128(a, b)).checked_mul(b)
+}
+
+/// Computes `lcm(|a|, |b|)` as a non-negative `i128`, or `None` on overflow.
+#[inline]
+pub fn lcm_i128(a: i128, b: i128) -> Option<i128> {
+    i128::try_from(lcm_u128(a.unsigned_abs(), b.unsigned_abs())?).ok()
 }
 
 /// Computes the multiplicative inverse of an odd `u64` modulo `2^64` via five Newton steps.
@@ -528,6 +564,50 @@ mod tests {
                 &wide_mod::Wide::from_i128(-2)
             ),
             None
+        );
+    }
+
+    #[test]
+    fn gcds_and_lcms_handle_zero_signs_mixed_widths_and_overflow() {
+        let wide = 3_u128 << 100;
+        assert_eq!(integer::gcd_u128(wide, 6), 6);
+        assert_eq!(integer::gcd_u128(u128::from(u64::MAX), 15), 15);
+        assert_eq!(integer::gcd_u128(0, wide), wide);
+
+        assert_eq!(integer::gcd_all_i128([]), 0);
+        assert_eq!(integer::gcd_all_i128([0, -12, 18]), 6);
+        assert_eq!(integer::gcd_all_i128([5, 3, 0]), 1);
+        assert_eq!(integer::gcd_all_i128([i128::MIN, 0]), 1 << 127);
+
+        assert_eq!(integer::lcm_u128(4, 6), Some(12));
+        assert_eq!(integer::lcm_u128(0, 7), Some(0));
+        assert_eq!(integer::lcm_u128(7, 0), Some(0));
+        assert_eq!(integer::lcm_u128(0, 0), Some(0));
+        assert_eq!(integer::lcm_u128(1 << 127, 2), Some(1 << 127));
+        assert_eq!(integer::lcm_u128(1 << 127, 3), None);
+        assert_eq!(integer::lcm_i128(-4, 6), Some(12));
+        assert_eq!(integer::lcm_i128(1 << 126, 3), None);
+        assert_eq!(integer::lcm_i128(i128::MIN, 2), None);
+    }
+
+    #[cfg(feature = "bigint")]
+    #[test]
+    fn bigint_floor_div_rounds_down_for_every_sign_pair_and_beyond_i128() {
+        for num in -13_i128..=13 {
+            for den in (-5_i128..=5).filter(|&d| d != 0) {
+                let (n, d) = if den < 0 { (-num, -den) } else { (num, den) };
+                assert_eq!(
+                    integer::bigint_floor_div(&num.into(), &den.into()),
+                    n.div_euclid(d).into(),
+                    "{num} / {den}"
+                );
+            }
+        }
+        let min = num_bigint::BigInt::from(i128::MIN);
+        assert_eq!(integer::bigint_floor_div(&min, &(-1).into()), -&min);
+        assert_eq!(
+            integer::bigint_floor_div(&(&min * 4_i64 - 1_i64), &4.into()),
+            min - 1_i64
         );
     }
 

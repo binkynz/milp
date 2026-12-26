@@ -7,6 +7,15 @@ use milp_core::space::node as space_node;
 use super::super::bounds;
 use crate::kernel::{structure, trail};
 
+/// Queue entry being propagated, by family and slot.
+#[derive(Clone, Copy)]
+enum Dirty {
+    Linear(usize),
+    Indicator(usize),
+    Cardinality(usize),
+    Structure(usize),
+}
+
 impl super::super::Propagation {
     /// Runs sparse fixpoint propagation over linear rows, native indicators,
     /// native cardinalities, cliques, and binary implications metered on `clock`.
@@ -51,109 +60,55 @@ impl super::super::Propagation {
             }
             self.add_pending_propagation(1);
 
-            if let Some(row_slot) = self.queues.linear_queue.pop_first() {
-                match self.propagate_linear_row(row_slot, trail, clock) {
-                    bounds::StepOutcome::Ok(added) => applied = applied.saturating_add(added),
-                    bounds::StepOutcome::BudgetExpired(added) => {
-                        self.queues.linear_queue.insert(row_slot);
-                        return super::super::PropagateOutcome::BudgetExpired {
-                            applied: applied.saturating_add(added),
-                        };
-                    }
-                    bounds::StepOutcome::Conflict {
-                        constraint,
-                        witness,
-                    } => {
-                        return super::super::PropagateOutcome::Conflict {
-                            constraint,
-                            witness,
-                        };
-                    }
-                    bounds::StepOutcome::Invariant(err) => {
-                        return super::super::PropagateOutcome::Invariant(err);
-                    }
-                }
-                continue;
-            }
-
-            if let Some(ind_slot) = self.queues.ind_queue.pop_first() {
-                match self.propagate_indicator(ind_slot, trail, clock) {
-                    bounds::StepOutcome::Ok(added) => applied = applied.saturating_add(added),
-                    bounds::StepOutcome::BudgetExpired(added) => {
-                        self.queues.ind_queue.insert(ind_slot);
-                        return super::super::PropagateOutcome::BudgetExpired {
-                            applied: applied.saturating_add(added),
-                        };
-                    }
-                    bounds::StepOutcome::Conflict {
-                        constraint,
-                        witness,
-                    } => {
-                        return super::super::PropagateOutcome::Conflict {
-                            constraint,
-                            witness,
-                        };
-                    }
-                    bounds::StepOutcome::Invariant(err) => {
-                        return super::super::PropagateOutcome::Invariant(err);
-                    }
-                }
-                continue;
-            }
-
-            if let Some(card_slot) = self.queues.card_queue.pop_first() {
-                match self.propagate_cardinality(card_slot, trail, clock) {
-                    bounds::StepOutcome::Ok(added) => applied = applied.saturating_add(added),
-                    bounds::StepOutcome::BudgetExpired(added) => {
-                        self.queues.card_queue.insert(card_slot);
-                        return super::super::PropagateOutcome::BudgetExpired {
-                            applied: applied.saturating_add(added),
-                        };
-                    }
-                    bounds::StepOutcome::Conflict {
-                        constraint,
-                        witness,
-                    } => {
-                        return super::super::PropagateOutcome::Conflict {
-                            constraint,
-                            witness,
-                        };
-                    }
-                    bounds::StepOutcome::Invariant(err) => {
-                        return super::super::PropagateOutcome::Invariant(err);
-                    }
-                }
-                continue;
-            }
-
-            if let Some(col_slot) = self.queues.col_struct_queue.pop_first()
-                && let Ok(slot_u32) = u32::try_from(col_slot)
+            let (step, dirty) = if let Some(slot) = self.queues.linear_queue.pop_first() {
+                let step = self.propagate_linear_row(slot, trail, clock);
+                (step, Dirty::Linear(slot))
+            } else if let Some(slot) = self.queues.ind_queue.pop_first() {
+                let step = self.propagate_indicator(slot, trail, clock);
+                (step, Dirty::Indicator(slot))
+            } else if let Some(slot) = self.queues.card_queue.pop_first() {
+                let step = self.propagate_cardinality(slot, trail, clock);
+                (step, Dirty::Cardinality(slot))
+            } else if let Some(slot) = self.queues.col_struct_queue.pop_first()
+                && let Ok(col) = u32::try_from(slot).map(column::Id::new)
             {
-                let col = column::Id::new(slot_u32);
-                match self.propagate_structure_col(col, trail, st, level, lineage, clock) {
-                    bounds::StepOutcome::Ok(added) => applied = applied.saturating_add(added),
-                    bounds::StepOutcome::BudgetExpired(added) => {
-                        self.queues.col_struct_queue.insert(col_slot);
-                        return super::super::PropagateOutcome::BudgetExpired {
-                            applied: applied.saturating_add(added),
-                        };
-                    }
-                    bounds::StepOutcome::Conflict {
+                let step = self.propagate_structure_col(col, trail, st, level, lineage, clock);
+                (step, Dirty::Structure(slot))
+            } else {
+                continue;
+            };
+            match step {
+                bounds::StepOutcome::Ok(added) => applied = applied.saturating_add(added),
+                bounds::StepOutcome::BudgetExpired(added) => {
+                    self.requeue(dirty);
+                    return super::super::PropagateOutcome::BudgetExpired {
+                        applied: applied.saturating_add(added),
+                    };
+                }
+                bounds::StepOutcome::Conflict {
+                    constraint,
+                    witness,
+                } => {
+                    return super::super::PropagateOutcome::Conflict {
                         constraint,
                         witness,
-                    } => {
-                        return super::super::PropagateOutcome::Conflict {
-                            constraint,
-                            witness,
-                        };
-                    }
-                    bounds::StepOutcome::Invariant(err) => {
-                        return super::super::PropagateOutcome::Invariant(err);
-                    }
+                    };
+                }
+                bounds::StepOutcome::Invariant(err) => {
+                    return super::super::PropagateOutcome::Invariant(err);
                 }
             }
         }
 
         super::super::PropagateOutcome::Consistent { applied }
+    }
+
+    fn requeue(&mut self, dirty: Dirty) {
+        match dirty {
+            Dirty::Linear(slot) => self.queues.linear_queue.insert(slot),
+            Dirty::Indicator(slot) => self.queues.ind_queue.insert(slot),
+            Dirty::Cardinality(slot) => self.queues.card_queue.insert(slot),
+            Dirty::Structure(slot) => self.queues.col_struct_queue.insert(slot),
+        }
     }
 }

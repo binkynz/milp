@@ -356,11 +356,7 @@ pub(crate) fn separate_session_clocked(
             ));
         }
 
-        cand_pos.sort_by(|(l, _), (r, _)| {
-            r.score
-                .total_cmp(&l.score)
-                .then_with(|| l.position_slot.cmp(&r.position_slot))
-        });
+        util::sort_by_score_desc(&mut cand_pos, |(c, _)| c.score, |(c, _)| c.position_slot);
         cand_pos.truncate(max_cand);
 
         let base_inv_budget = env

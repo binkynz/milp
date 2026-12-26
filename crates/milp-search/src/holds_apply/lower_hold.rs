@@ -9,7 +9,7 @@ use milp_core::{domain, problem, util};
 use milp_exact::{integer, number};
 
 use super::face_fixings;
-use crate::{self as search, bigint_math};
+use crate as search;
 
 pub(super) fn lower_single_hold(
     source: &problem::Problem,
@@ -220,7 +220,7 @@ fn try_elide_attached_row(
             .is_some_and(|col| col.integrality() == problem::column::Integrality::Integer)
     });
     let adj_ub_big = if unfixed_all_int {
-        bigint_math::floor_div(&rhs_num, &rhs_den)
+        integer::bigint_floor_div(&rhs_num, &rhs_den)
     } else if (&rhs_num % &rhs_den).is_zero() {
         &rhs_num / &rhs_den
     } else {
@@ -295,7 +295,7 @@ fn simplify_integer_hold_row(
     rhs_rat: &num_rational::BigRational,
 ) -> Option<(Vec<(problem::column::Id, i64)>, i64)> {
     let g = gcd_coeffs_bigint(terms);
-    let rhs = row_side(&bigint_math::floor_div(&floor_big_rational(rhs_rat), &g))?;
+    let rhs = row_side(&integer::bigint_floor_div(&floor_big_rational(rhs_rat), &g))?;
     let one = num_bigint::BigInt::from(1_i64);
 
     Some((scale_terms(terms, &one, &g)?, rhs))
@@ -360,7 +360,7 @@ fn gcd_coeffs_bigint(terms: &[(problem::column::Id, i64)]) -> num_bigint::BigInt
 }
 
 fn floor_big_rational(r: &num_rational::BigRational) -> num_bigint::BigInt {
-    bigint_math::floor_div(r.numer(), r.denom())
+    integer::bigint_floor_div(r.numer(), r.denom())
 }
 
 #[cfg(test)]

@@ -85,68 +85,14 @@ pub fn solve_leaf_lp(
             available: lowered.objective_ids.len(),
         })?;
 
-    let mut row_to_cid: BTreeMap<simplex_model::row::Id, problem::constraint::Id> = BTreeMap::new();
-    for (slot, spec) in km.linear_rows().iter().enumerate() {
-        if let Some(Some(rid)) = lowered.linear_row_map.get(slot) {
-            row_to_cid.insert(*rid, spec.id);
-        }
-    }
-    for (slot, spec) in km.cardinalities().iter().enumerate() {
-        if let Some(Some(rid)) = lowered.card_row_map.get(slot) {
-            row_to_cid.insert(*rid, spec.id);
-        }
-    }
+    let row_to_cid = constraint_rows(km, lowered);
+    let Some(mut sess) = open_leaf_session(request, obj_slot)? else {
+        return Ok(LeafSolveOutcome::NonCertifiable(
+            "conflicting leaf tightening",
+        ));
+    };
 
     let mut dummy = clock.enter_dummy();
-    let mut sess = session::Session::new(
-        Arc::clone(&lowered.simplex_model),
-        request.lp_policy.to_simplex_policy(),
-    );
-    if obj_slot > 0 {
-        let &oid = lowered.objective_ids.get(obj_slot).ok_or(
-            super::DirectError::InvalidObjectiveSlot {
-                slot: obj_slot,
-                available: lowered.objective_ids.len(),
-            },
-        )?;
-        sess.activate(oid).map_err(|error| {
-            fault::activation(
-                error,
-                super::DirectError::InvalidObjectiveSlot {
-                    slot: obj_slot,
-                    available: lowered.objective_ids.len(),
-                },
-            )
-        })?;
-    }
-    if let Some(warm) = request.warm_state {
-        match sess.load(&warm.snapshot) {
-            Ok(()) | Err(simplex_snapshot::Error::Foreign) => {}
-            Err(error) => {
-                let _ = dummy.finish();
-                return Err(super::DirectError::Snapshot { error });
-            }
-        }
-    }
-    for &(col, side, val) in request.tightenings {
-        let &sid = lowered
-            .col_map
-            .get(col.slot())
-            .ok_or(super::DirectError::UnexpectedOutcome)?;
-        match sess.tighten(sid, side, val).map_err(|error| match error {
-            bound::Error::Invariant(fault) => fault.into(),
-            _ => super::DirectError::UnexpectedOutcome,
-        })? {
-            bound::Tightened::Empty => {
-                let _ = dummy.finish();
-                return Ok(LeafSolveOutcome::NonCertifiable(
-                    "conflicting leaf tightening",
-                ));
-            }
-            bound::Tightened::Applied | bound::Tightened::Unchanged => {}
-        }
-    }
-
     let simplex_req = solve::Request::new(
         solve::Budget::new(solve::Pivots::new(request.lp_policy.max_node_pivots.get()))
             .with_work(request.lp_policy.node_work_cap.as_cap()),
@@ -198,6 +144,72 @@ pub fn solve_leaf_lp(
         }
         RawLeaf::NonCertifiable(reason) => Ok(LeafSolveOutcome::NonCertifiable(reason)),
     }
+}
+
+fn constraint_rows(
+    km: &model::Model,
+    lowered: &super::LoweredModel,
+) -> BTreeMap<simplex_model::row::Id, problem::constraint::Id> {
+    let linear = km
+        .linear_rows()
+        .iter()
+        .map(|spec| spec.id)
+        .zip(&lowered.linear_row_map);
+    let cards = km
+        .cardinalities()
+        .iter()
+        .map(|spec| spec.id)
+        .zip(&lowered.card_row_map);
+    linear
+        .chain(cards)
+        .filter_map(|(cid, rid)| rid.map(|rid| (rid, cid)))
+        .collect()
+}
+
+/// Session at the leaf's objective, warm basis, and boxes, or `None` when a tightening empties a
+/// box.
+fn open_leaf_session(
+    request: &LeafSolveRequest<'_>,
+    obj_slot: usize,
+) -> Result<Option<session::Session>, super::DirectError> {
+    let lowered = request.lowered;
+    let mut sess = session::Session::new(
+        Arc::clone(&lowered.simplex_model),
+        request.lp_policy.to_simplex_policy(),
+    );
+    if obj_slot > 0 {
+        let invalid_slot = || super::DirectError::InvalidObjectiveSlot {
+            slot: obj_slot,
+            available: lowered.objective_ids.len(),
+        };
+        let &oid = lowered
+            .objective_ids
+            .get(obj_slot)
+            .ok_or_else(invalid_slot)?;
+        sess.activate(oid)
+            .map_err(|error| fault::activation(error, invalid_slot()))?;
+    }
+    if let Some(warm) = request.warm_state {
+        match sess.load(&warm.snapshot) {
+            Ok(()) | Err(simplex_snapshot::Error::Foreign) => {}
+            Err(error) => return Err(super::DirectError::Snapshot { error }),
+        }
+    }
+    for &(col, side, val) in request.tightenings {
+        let &sid = lowered
+            .col_map
+            .get(col.slot())
+            .ok_or(super::DirectError::UnexpectedOutcome)?;
+        let tightened = sess.tighten(sid, side, val).map_err(|error| match error {
+            bound::Error::Invariant(fault) => fault.into(),
+            _ => super::DirectError::UnexpectedOutcome,
+        })?;
+        match tightened {
+            bound::Tightened::Empty => return Ok(None),
+            bound::Tightened::Applied | bound::Tightened::Unchanged => {}
+        }
+    }
+    Ok(Some(sess))
 }
 
 fn multipliers_to_constraint_rationals(

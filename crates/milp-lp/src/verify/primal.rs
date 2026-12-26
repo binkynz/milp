@@ -188,139 +188,131 @@ fn check_primals_i128_obj(
     x_b_nums: &[i128],
     x_den: i128,
 ) -> super::FastCheck<i128> {
+    let feasible = columns_admit_i128(ctx, nonbasic_vals, x_b_nums, x_den)
+        .and_then(|columns| Some(columns && rows_admit_i128(ctx, nonbasic_vals, x_b_nums, x_den)?));
+    match feasible {
+        Some(true) => objective_i128(ctx, nonbasic_vals, x_b_nums, x_den)
+            .map_or(super::FastCheck::Overflow, super::FastCheck::Verified),
+        Some(false) => super::FastCheck::Rejected,
+        None => super::FastCheck::Overflow,
+    }
+}
+
+/// Whether every column stays in its box, or `None` on overflow.
+fn columns_admit_i128(
+    ctx: &super::EvalContext<'_>,
+    nonbasic_vals: &[i64],
+    x_b_nums: &[i128],
+    x_den: i128,
+) -> Option<bool> {
     for ((col, &b_slot), &nb_val) in ctx.cols.iter().zip(ctx.col_to_basic).zip(nonbasic_vals) {
         if b_slot == u32::MAX {
             if (!col.free_lower.is_free() && nb_val < col.lower)
                 || (!col.free_upper.is_free() && nb_val > col.upper)
             {
-                return super::FastCheck::Rejected;
+                return Some(false);
             }
             continue;
         }
-        let Ok(b_idx) = usize::try_from(b_slot) else {
-            return super::FastCheck::Overflow;
-        };
-        let Some(&x_num) = x_b_nums.get(b_idx) else {
-            return super::FastCheck::Overflow;
-        };
-        if !col.free_lower.is_free() {
-            let Some(lo_scaled) = i128::from(col.lower).checked_mul(x_den) else {
-                return super::FastCheck::Overflow;
-            };
-            if x_num < lo_scaled {
-                return super::FastCheck::Rejected;
-            }
+        let x_num = basic_num(x_b_nums, b_slot)?;
+        if !col.free_lower.is_free() && x_num < i128::from(col.lower).checked_mul(x_den)? {
+            return Some(false);
         }
-        if !col.free_upper.is_free() {
-            let Some(hi_scaled) = i128::from(col.upper).checked_mul(x_den) else {
-                return super::FastCheck::Overflow;
-            };
-            if x_num > hi_scaled {
-                return super::FastCheck::Rejected;
-            }
+        if !col.free_upper.is_free() && x_num > i128::from(col.upper).checked_mul(x_den)? {
+            return Some(false);
         }
     }
+    Some(true)
+}
 
+/// Whether every row activity stays in its range, or `None` on overflow.
+fn rows_admit_i128(
+    ctx: &super::EvalContext<'_>,
+    nonbasic_vals: &[i64],
+    x_b_nums: &[i128],
+    x_den: i128,
+) -> Option<bool> {
     for row in ctx.rows {
         let Some(range) = row.range else {
             continue;
         };
-        let mut basic_acc = 0_i128;
-        let mut nonbasic_acc = 0_i128;
+        let mut activity = SplitSum::default();
         for &(c_idx, coeff) in row.terms {
-            let Some(&b_slot) = ctx.col_to_basic.get(c_idx) else {
-                return super::FastCheck::Overflow;
-            };
+            let &b_slot = ctx.col_to_basic.get(c_idx)?;
             if b_slot == u32::MAX {
-                let Some(&nb_val) = nonbasic_vals.get(c_idx) else {
-                    return super::FastCheck::Overflow;
-                };
-                if nb_val != 0 {
-                    let Some(prod) = i128::from(coeff).checked_mul(i128::from(nb_val)) else {
-                        return super::FastCheck::Overflow;
-                    };
-                    let Some(next) = nonbasic_acc.checked_add(prod) else {
-                        return super::FastCheck::Overflow;
-                    };
-                    nonbasic_acc = next;
-                }
+                activity.add_nonbasic(coeff, *nonbasic_vals.get(c_idx)?)?;
             } else {
-                let Ok(b_idx) = usize::try_from(b_slot) else {
-                    return super::FastCheck::Overflow;
-                };
-                let Some(&x_num) = x_b_nums.get(b_idx) else {
-                    return super::FastCheck::Overflow;
-                };
-                if x_num != 0 {
-                    let Some(prod) = i128::from(coeff).checked_mul(x_num) else {
-                        return super::FastCheck::Overflow;
-                    };
-                    let Some(next) = basic_acc.checked_add(prod) else {
-                        return super::FastCheck::Overflow;
-                    };
-                    basic_acc = next;
-                }
+                activity.add_basic(coeff, basic_num(x_b_nums, b_slot)?)?;
             }
         }
-        let Some(nb_scaled) = nonbasic_acc.checked_mul(x_den) else {
-            return super::FastCheck::Overflow;
-        };
-        let Some(act_scaled) = basic_acc.checked_add(nb_scaled) else {
-            return super::FastCheck::Overflow;
-        };
-        match range_admits_i128(range, act_scaled, x_den) {
-            Some(true) => {}
-            Some(false) => return super::FastCheck::Rejected,
-            None => return super::FastCheck::Overflow,
+        if !range_admits_i128(range, activity.over(x_den)?, x_den)? {
+            return Some(false);
         }
     }
+    Some(true)
+}
 
-    let mut obj_basic = 0_i128;
-    let mut obj_nonbasic = 0_i128;
-    for ((&c, &b_slot), &nb_val) in ctx
+/// Objective numerator over `x_den`, or `None` on overflow.
+fn objective_i128(
+    ctx: &super::EvalContext<'_>,
+    nonbasic_vals: &[i64],
+    x_b_nums: &[i128],
+    x_den: i128,
+) -> Option<i128> {
+    let mut objective = SplitSum::default();
+    for ((&cost, &b_slot), &nb_val) in ctx
         .costs_min
         .iter()
         .zip(ctx.col_to_basic)
         .zip(nonbasic_vals)
     {
-        if c == 0 {
+        if cost == 0 {
             continue;
         }
         if b_slot == u32::MAX {
-            if nb_val != 0 {
-                let Some(prod) = i128::from(c).checked_mul(i128::from(nb_val)) else {
-                    return super::FastCheck::Overflow;
-                };
-                let Some(next) = obj_nonbasic.checked_add(prod) else {
-                    return super::FastCheck::Overflow;
-                };
-                obj_nonbasic = next;
-            }
+            objective.add_nonbasic(cost, nb_val)?;
         } else {
-            let Ok(b_idx) = usize::try_from(b_slot) else {
-                return super::FastCheck::Overflow;
-            };
-            let Some(&x_num) = x_b_nums.get(b_idx) else {
-                return super::FastCheck::Overflow;
-            };
-            if x_num != 0 {
-                let Some(prod) = i128::from(c).checked_mul(x_num) else {
-                    return super::FastCheck::Overflow;
-                };
-                let Some(next) = obj_basic.checked_add(prod) else {
-                    return super::FastCheck::Overflow;
-                };
-                obj_basic = next;
-            }
+            objective.add_basic(cost, basic_num(x_b_nums, b_slot)?)?;
         }
     }
-    let Some(obj_nb_scaled) = obj_nonbasic.checked_mul(x_den) else {
-        return super::FastCheck::Overflow;
-    };
-    let Some(obj_num) = obj_nb_scaled.checked_add(obj_basic) else {
-        return super::FastCheck::Overflow;
-    };
-    super::FastCheck::Verified(obj_num)
+    objective.over(x_den)
+}
+
+#[inline]
+fn basic_num(x_b_nums: &[i128], b_slot: u32) -> Option<i128> {
+    x_b_nums.get(usize::try_from(b_slot).ok()?).copied()
+}
+
+/// Linear form split into basic numerators over the shared denominator and nonbasic integers.
+#[derive(Default)]
+struct SplitSum {
+    basic: i128,
+    nonbasic: i128,
+}
+
+impl SplitSum {
+    #[inline]
+    fn add_basic(&mut self, coeff: i64, x_num: i128) -> Option<()> {
+        if x_num != 0 {
+            let prod = i128::from(coeff).checked_mul(x_num)?;
+            self.basic = self.basic.checked_add(prod)?;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn add_nonbasic(&mut self, coeff: i64, val: i64) -> Option<()> {
+        if val != 0 {
+            let prod = i128::from(coeff).checked_mul(i128::from(val))?;
+            self.nonbasic = self.nonbasic.checked_add(prod)?;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn over(&self, den: i128) -> Option<i128> {
+        self.nonbasic.checked_mul(den)?.checked_add(self.basic)
+    }
 }
 
 fn range_admits_i128(range: domain::Range, act_scaled: i128, den: i128) -> Option<bool> {

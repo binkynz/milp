@@ -2,19 +2,29 @@
 
 use num_traits::ToPrimitive as _;
 
-use milp_core::{clock, invariant, scale as core_scale};
+use milp_core::{clock, exec, invariant, scale as core_scale};
 use milp_exact::number;
 use milp_simplex::{
     bound as simplex_bound, policy as simplex_policy, session as simplex_session,
     solve as simplex_solve,
 };
 
+use super::model;
 use crate::outcome;
 use crate::polish;
 use crate::presolve;
 use crate::recession;
 use crate::reconstruct;
 use crate::verify;
+
+/// Limits, clock origin, and engine wiring of one solve call.
+struct Call<'a> {
+    cancel: Option<&'a clock::CancelToken>,
+    execution: exec::Execution,
+    start_sub: u64,
+    pivots_before: u64,
+    budget: CallBudget,
+}
 
 impl super::ExactLpSession {
     pub(super) fn solve_inner(
@@ -23,7 +33,7 @@ impl super::ExactLpSession {
         work_clock: &mut clock::DetClock,
     ) -> Result<crate::LpSolution, crate::LpError> {
         let cancel = opts.cancel.as_ref();
-        let call_start_sub = work_clock.spent_sub_ticks();
+        let start_sub = work_clock.spent_sub_ticks();
         let solve_cap = opts
             .work_limit
             .map(clock::DetClock::work_units_to_sub_ticks)
@@ -31,6 +41,75 @@ impl super::ExactLpSession {
         let mut frame = work_clock.push_stop_frame_sub_ticks(solve_cap);
         let clk = frame.clock_mut();
 
+        let execution = self.configure(opts)?;
+        if clock::CancelToken::any_cancelled(cancel) {
+            self.record_elapsed(clk, start_sub);
+            return Ok(self.unsolved(crate::StopReason::Cancelled, None));
+        }
+        if opts.work_limit == Some(0) {
+            self.record_elapsed(clk, start_sub);
+            return Ok(self.unsolved(crate::StopReason::WorkLimit, None));
+        }
+        if self.may_presolve(opts)
+            && let Some(sol) = self.solve_presolved(opts, &execution, start_sub, clk)?
+        {
+            return Ok(sol);
+        }
+
+        self.phase = super::SessionPhase::Modified;
+        let mut call = Call {
+            cancel,
+            execution,
+            start_sub,
+            pivots_before: self.session.counters().pivots,
+            budget: CallBudget::from_options(opts),
+        };
+        call.budget
+            .record_work(clk.spent_sub_ticks().saturating_sub(start_sub));
+        let Some(budget) = call.budget.remaining_budget() else {
+            self.record_elapsed(clk, start_sub);
+            return Ok(self.unsolved(crate::StopReason::WorkLimit, None));
+        };
+
+        let mut req = simplex_solve::Request::new(budget)
+            .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
+        if let Some(ref cutoff) = opts.cutoff {
+            let scaled = self.model.objective().rescale.scale(cutoff);
+            req = req.with_cutoff(scaled.ceil_bigint().to_i64());
+        }
+
+        let anchor = self.session.mark();
+        let step_start = clk.spent_sub_ticks();
+        let outcome = self
+            .session
+            .solve_with_clock(req, cancel, clk)
+            .map_err(crate::map_simplex_solve_err)?;
+        call.budget
+            .record_work(clk.spent_sub_ticks().saturating_sub(step_start));
+
+        match outcome {
+            simplex_solve::Outcome::Optimal(view) => {
+                let optimum = Optimum::read(&view, &self.model, anchor)?;
+                self.settle_optimum(optimum, call, opts.duals, clk)
+            }
+            simplex_solve::Outcome::Infeasible(farkas) => {
+                self.record_elapsed(clk, start_sub);
+                self.infeasible_solution(&farkas, &self.session, self.model.row_ids())
+            }
+            simplex_solve::Outcome::Cutoff(safe) => {
+                self.record_elapsed(clk, start_sub);
+                self.cutoff_solution(safe)
+            }
+            simplex_solve::Outcome::Unsolved(unsolved) => self.settle_unsolved(unsolved, call, clk),
+            _ => {
+                self.record_elapsed(clk, start_sub);
+                Ok(self.unsolved(crate::StopReason::Aborted, None))
+            }
+        }
+    }
+
+    /// Applies the engine options and returns the executor nested solves run on.
+    fn configure(&mut self, opts: &crate::LpOptions) -> Result<exec::Execution, crate::LpError> {
         let method = opts.method.to_simplex();
         let scaling = opts.scaling.to_simplex();
         let seed = match opts.seed {
@@ -45,27 +124,11 @@ impl super::ExactLpSession {
         self.policy.perturbation.seed = seed;
         let execution = self.nested_execution();
         self.session.set_execution(execution.clone());
+        Ok(execution)
+    }
 
-        if clock::CancelToken::any_cancelled(cancel) {
-            self.record_elapsed(clk, call_start_sub);
-            return Ok(crate::LpSolution::unsolved_with_stop(
-                crate::StopReason::Cancelled,
-                None,
-                self.pivots(),
-                self.work_units(),
-            ));
-        }
-        if opts.work_limit == Some(0) {
-            self.record_elapsed(clk, call_start_sub);
-            return Ok(crate::LpSolution::unsolved_with_stop(
-                crate::StopReason::WorkLimit,
-                None,
-                self.pivots(),
-                self.work_units(),
-            ));
-        }
-
-        let clean_for_presolve = match opts.presolve {
+    fn may_presolve(&self, opts: &crate::LpOptions) -> bool {
+        match opts.presolve {
             crate::LpPresolve::Off => false,
             crate::LpPresolve::Auto => {
                 self.phase == super::SessionPhase::Clean
@@ -75,276 +138,202 @@ impl super::ExactLpSession {
                     && opts.cutoff.is_none()
             }
             crate::LpPresolve::Force => opts.cutoff.is_none() && self.trail.is_empty(),
-        };
+        }
+    }
 
-        if clean_for_presolve {
-            let input = presolve::PresolveInput {
-                model: self.session.model(),
-                policy: self.policy,
-                execution: &execution,
-                prime_bounds: self.model.prime_bounds(),
-                rows: self.model.rows(),
-                objective: self.model.objective(),
-                col_scales: self.model.col_scales(),
-            };
-            match presolve::try_solve_presolved(
-                &input,
-                opts,
-                cancel,
-                clk,
-                call_start_sub,
-                self.pivots(),
-            )? {
-                presolve::PresolvedRun::Done {
-                    solution,
-                    extra_pivots,
-                } => {
-                    self.phase = super::SessionPhase::Modified;
-                    self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
-                    self.record_elapsed(clk, call_start_sub);
-                    let mut final_sol = *solution;
-                    final_sol.set_work_units(self.work_units());
-                    return Ok(final_sol);
-                }
-                presolve::PresolvedRun::Fallback { extra_pivots } => {
-                    self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
-                }
+    /// Solves the presolved LP, or returns `None` when the original must be solved directly.
+    fn solve_presolved(
+        &mut self,
+        opts: &crate::LpOptions,
+        execution: &exec::Execution,
+        start_sub: u64,
+        clk: &mut clock::DetClock,
+    ) -> Result<Option<crate::LpSolution>, crate::LpError> {
+        let input = presolve::PresolveInput {
+            model: self.session.model(),
+            policy: self.policy,
+            execution,
+            prime_bounds: self.model.prime_bounds(),
+            rows: self.model.rows(),
+            objective: self.model.objective(),
+            col_scales: self.model.col_scales(),
+        };
+        let run = presolve::try_solve_presolved(
+            &input,
+            opts,
+            opts.cancel.as_ref(),
+            clk,
+            start_sub,
+            self.pivots(),
+        )?;
+        match run {
+            presolve::PresolvedRun::Done {
+                solution,
+                extra_pivots,
+            } => {
+                self.phase = super::SessionPhase::Modified;
+                self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
+                Ok(Some(self.finished(*solution, start_sub, clk)))
+            }
+            presolve::PresolvedRun::Fallback { extra_pivots } => {
+                self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
+                Ok(None)
             }
         }
+    }
 
-        self.phase = super::SessionPhase::Modified;
-        let mut call_budget = CallBudget::from_options(opts);
-        call_budget.record_work(clk.spent_sub_ticks().saturating_sub(call_start_sub));
-        let Some(budget) = call_budget.remaining_budget() else {
-            self.record_elapsed(clk, call_start_sub);
-            return Ok(crate::LpSolution::unsolved_with_stop(
-                crate::StopReason::WorkLimit,
-                None,
-                self.pivots(),
-                self.work_units(),
-            ));
+    /// Turns an engine optimum into a verified solution, ruling out unboundedness first.
+    fn settle_optimum(
+        &mut self,
+        optimum: Optimum,
+        mut call: Call<'_>,
+        duals: crate::LpDuals,
+        clk: &mut clock::DetClock,
+    ) -> Result<crate::LpSolution, crate::LpError> {
+        call.budget.record_pivots(self.pivots_since(&call));
+        let verdict = match optimum.ray {
+            Some(ray) => recession::RecessionVerdict::Ray(ray),
+            None if optimum.rests_outward => self.settle_recession(&mut call, clk)?,
+            None => recession::RecessionVerdict::Bounded,
         };
-
-        let mut req = simplex_solve::Request::new(budget)
-            .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
-        if let Some(ref cutoff) = opts.cutoff {
-            let scaled = self.model.objective().rescale.scale(cutoff);
-            let cutoff_i64 = scaled.ceil_bigint().to_i64();
-            req = req.with_cutoff(cutoff_i64);
-        }
-
-        let pivots_before = self.session.counters().pivots;
-        let anchor = self.session.mark();
-        let step_start = clk.spent_sub_ticks();
-        let outcome_raw = self
-            .session
-            .solve_with_clock(req, cancel, clk)
-            .map_err(crate::map_simplex_solve_err)?;
-        call_budget.record_work(clk.spent_sub_ticks().saturating_sub(step_start));
-
-        let post = match outcome_raw {
-            simplex_solve::Outcome::Optimal(view) => {
-                let vertex_confirmation = view.vertex_confirmation();
-                // A verified basis proves the exact optimum, so its safe bound is only worth
-                // evaluating once verification has failed.
-                let standing = view
-                    .defer(anchor)
-                    .map_err(crate::map_simplex_invariant_err)?;
-                let has_steered_side = self
-                    .model
-                    .prime_bounds()
-                    .iter()
-                    .any(|&(lo, hi)| lo.is_none() || hi.is_none())
-                    || view.row_ray_candidates().next().is_some();
-                let mut recession_stop = None;
-                let candidate_ray = if has_steered_side {
-                    let mirror = self.model.as_view();
-                    let ray_start = clk.spent_sub_ticks();
-                    let direct_ray = recession::extract_unbounded_ray_mirror(&mirror, &view)?;
-                    let needs_recession = direct_ray.is_none() && recession::rests_outward(&view);
-                    let solve_pivots = self.session.counters().pivots.saturating_sub(pivots_before);
-                    call_budget.record_pivots(solve_pivots);
-                    let ray = match direct_ray {
-                        Some(ray) => Some(ray),
-                        None if needs_recession => match call_budget.remaining_budget() {
-                            Some(ray_b) => {
-                                let (verdict, rec_pivots) = recession::settle_with_pivots(
-                                    &mirror,
-                                    (self.policy, &execution),
-                                    ray_b,
-                                    cancel,
-                                    clk,
-                                )?;
-                                self.pivots_offset = self.pivots_offset.saturating_add(rec_pivots);
-                                call_budget.record_pivots(rec_pivots);
-                                match verdict {
-                                    recession::RecessionVerdict::Ray(ray) => Some(ray),
-                                    recession::RecessionVerdict::Bounded => None,
-                                    recession::RecessionVerdict::Undecided { reason } => {
-                                        if matches!(
-                                            reason,
-                                            crate::StopReason::Cancelled
-                                                | crate::StopReason::WorkLimit
-                                        ) {
-                                            recession_stop = Some(reason);
-                                        }
-                                        None
-                                    }
-                                }
-                            }
-                            None => None,
-                        },
-                        None => None,
-                    };
-                    call_budget.record_work(clk.spent_sub_ticks().saturating_sub(ray_start));
-                    ray
+        let sol = match verdict {
+            recession::RecessionVerdict::Undecided {
+                reason: reason @ (crate::StopReason::Cancelled | crate::StopReason::WorkLimit),
+            } => {
+                self.record_elapsed(clk, call.start_sub);
+                let bound = standing_bound(
+                    &mut self.session,
+                    &optimum.standing,
+                    &self.model.objective().rescale,
+                )?;
+                return Ok(self.unsolved(reason, bound));
+            }
+            recession::RecessionVerdict::Ray(ray) => {
+                if optimum.confirmed && self.basis_reconstructs(call.cancel) {
+                    self.unbounded_solution(ray)
                 } else {
-                    let solve_pivots = self.session.counters().pivots.saturating_sub(pivots_before);
-                    call_budget.record_pivots(solve_pivots);
-                    None
-                };
-                if let Some(reason) = recession_stop {
-                    self.record_elapsed(clk, call_start_sub);
-                    let safe_dual_bound = standing_bound(
-                        &mut self.session,
-                        &standing,
-                        &self.model.objective().rescale,
-                    )?;
-                    return Ok(crate::LpSolution::unsolved_with_stop(
-                        reason,
-                        safe_dual_bound,
-                        self.pivots(),
-                        self.work_units(),
-                    ));
-                }
-                if let Some(ray) = candidate_ray {
-                    let costs_min = self.model.costs_min_vec();
-                    let target = reconstruct::VerifyTarget {
-                        prime_bounds: self.model.prime_bounds(),
-                        rows: self.model.rows(),
-                        col_ids: self.model.col_ids(),
-                        row_ids: self.model.row_ids(),
-                        costs_min: &costs_min,
-                        need_duals: verify::NeedDuals::ScaledOnly,
-                    };
-                    let init_snap = self.session.basis(simplex_session::snapshot::Weights::Drop);
-                    let confirmed_primal = vertex_confirmation
-                        == simplex_solve::solution::VertexConfirmation::Confirmed
-                        && reconstruct::reconstruct_basis_deferred(
-                            &target,
-                            &self.session,
-                            &init_snap,
-                            cancel,
-                        )
-                        .is_some();
-                    if confirmed_primal {
-                        PostOptimal::Unbounded(ray)
-                    } else {
-                        PostOptimal::Surrogate(ray)
-                    }
-                } else {
-                    PostOptimal::Finish(Box::new(standing))
+                    self.settle_surrogate_ray(ray, call.budget, call.cancel, clk)?
                 }
             }
-            simplex_solve::Outcome::Infeasible(farkas) => {
-                self.record_elapsed(clk, call_start_sub);
-                return self.infeasible_solution(&farkas, &self.session, self.model.row_ids());
-            }
-            simplex_solve::Outcome::Cutoff(safe) => {
-                self.record_elapsed(clk, call_start_sub);
-                let bound = self
-                    .model
-                    .objective()
-                    .rescale
-                    .unscale(&number::Rational::from_value(safe.value()))
-                    .map_err(|_| crate::LpError::Overflow)?;
-                return Ok(crate::LpSolution::new(
-                    crate::Status::Cutoff,
-                    Some(crate::StopReason::Completed),
-                    outcome::LpSolutionParts {
-                        safe_dual_bound: Some(bound),
-                        pivots: self.pivots(),
-                        work_units: self.work_units(),
-                        ..Default::default()
-                    },
-                ));
-            }
-            simplex_solve::Outcome::Unsolved(unsolved) => {
-                let solve_pivots = self.session.counters().pivots.saturating_sub(pivots_before);
-                call_budget.record_pivots(solve_pivots);
-                let stop_reason = match unsolved.cause {
-                    simplex_solve::Cause::Budget => crate::StopReason::WorkLimit,
-                    simplex_solve::Cause::Cancelled => crate::StopReason::Cancelled,
-                    _ => crate::StopReason::Aborted,
-                };
-                if stop_reason == crate::StopReason::Aborted
-                    && self
-                        .model
-                        .prime_bounds()
-                        .iter()
-                        .any(|&(lo, hi)| lo.is_none() || hi.is_none())
-                    && let Some(ray_b) = call_budget.remaining_budget()
-                {
-                    let mirror = self.model.as_view();
-                    let ray_start = clk.spent_sub_ticks();
-                    let (ray, rec_pivots) =
-                        recession::ray(&mirror, (self.policy, &execution), ray_b, cancel, clk)?;
-                    self.pivots_offset = self.pivots_offset.saturating_add(rec_pivots);
-                    call_budget.record_pivots(rec_pivots);
-                    call_budget.record_work(clk.spent_sub_ticks().saturating_sub(ray_start));
-                    if let Some(ray) = ray {
-                        let sol = self.settle_surrogate_ray(ray, call_budget, cancel, clk)?;
-                        self.record_elapsed(clk, call_start_sub);
-                        let mut out = sol;
-                        out.set_work_units(self.work_units());
-                        return Ok(out);
-                    }
-                }
-                self.record_elapsed(clk, call_start_sub);
-                let bound = unsolved
-                    .bound
-                    .map(|s| {
-                        self.model
-                            .objective()
-                            .rescale
-                            .unscale(&number::Rational::from_value(s.value()))
-                    })
-                    .transpose()
-                    .map_err(|_| crate::LpError::Overflow)?;
-                return Ok(crate::LpSolution::unsolved_with_stop(
-                    stop_reason,
-                    bound,
-                    self.pivots(),
-                    self.work_units(),
-                ));
-            }
-            _ => {
-                self.record_elapsed(clk, call_start_sub);
-                return Ok(crate::LpSolution::unsolved_with_stop(
-                    crate::StopReason::Aborted,
-                    None,
-                    self.pivots(),
-                    self.work_units(),
-                ));
-            }
-        };
-
-        let mut sol = match post {
-            PostOptimal::Unbounded(ray) => self.unbounded_solution(ray),
-            PostOptimal::Surrogate(ray) => {
-                self.settle_surrogate_ray(ray, call_budget, cancel, clk)?
-            }
-            PostOptimal::Finish(standing) => {
-                let need_duals = match opts.duals {
+            recession::RecessionVerdict::Bounded
+            | recession::RecessionVerdict::Undecided { .. } => {
+                let need_duals = match duals {
                     crate::LpDuals::Report => verify::NeedDuals::Yes,
                     crate::LpDuals::Skip => verify::NeedDuals::ScaledOnly,
                 };
-                self.finish_optimal(call_budget, &standing, need_duals, cancel, clk)?
+                self.finish_optimal(call.budget, &optimum.standing, need_duals, call.cancel, clk)?
             }
         };
-        self.record_elapsed(clk, call_start_sub);
+        Ok(self.finished(sol, call.start_sub, clk))
+    }
+
+    /// Settles the recession LP on what the call has left.
+    fn settle_recession(
+        &mut self,
+        call: &mut Call<'_>,
+        clk: &mut clock::DetClock,
+    ) -> Result<recession::RecessionVerdict, crate::LpError> {
+        let Some(budget) = call.budget.remaining_budget() else {
+            return Ok(recession::RecessionVerdict::Undecided {
+                reason: crate::StopReason::Aborted,
+            });
+        };
+        let ray_start = clk.spent_sub_ticks();
+        let (verdict, pivots) = recession::settle_with_pivots(
+            &self.model.as_view(),
+            (self.policy, &call.execution),
+            budget,
+            call.cancel,
+            clk,
+        )?;
+        self.pivots_offset = self.pivots_offset.saturating_add(pivots);
+        call.budget.record_pivots(pivots);
+        call.budget
+            .record_work(clk.spent_sub_ticks().saturating_sub(ray_start));
+        Ok(verdict)
+    }
+
+    /// Reports a stopped engine, first trying to prove unboundedness when it gave up unprompted.
+    fn settle_unsolved(
+        &mut self,
+        unsolved: simplex_solve::Unsolved,
+        mut call: Call<'_>,
+        clk: &mut clock::DetClock,
+    ) -> Result<crate::LpSolution, crate::LpError> {
+        call.budget.record_pivots(self.pivots_since(&call));
+        let reason = crate::stop_reason(unsolved.cause);
+        if reason == crate::StopReason::Aborted
+            && recession::has_open_side(self.model.prime_bounds())
+            && let recession::RecessionVerdict::Ray(ray) = self.settle_recession(&mut call, clk)?
+        {
+            let sol = self.settle_surrogate_ray(ray, call.budget, call.cancel, clk)?;
+            return Ok(self.finished(sol, call.start_sub, clk));
+        }
+        self.record_elapsed(clk, call.start_sub);
+        let bound = unsolved
+            .bound
+            .map(|safe| unscale_safe(safe, &self.model.objective().rescale))
+            .transpose()?;
+        Ok(self.unsolved(reason, bound))
+    }
+
+    /// Whether the engine's current basis verifies exactly.
+    fn basis_reconstructs(&self, cancel: Option<&clock::CancelToken>) -> bool {
+        let costs_min = self.model.costs_min_vec();
+        let target = reconstruct::VerifyTarget {
+            prime_bounds: self.model.prime_bounds(),
+            rows: self.model.rows(),
+            col_ids: self.model.col_ids(),
+            row_ids: self.model.row_ids(),
+            costs_min: &costs_min,
+            need_duals: verify::NeedDuals::ScaledOnly,
+        };
+        let snap = self.session.basis(simplex_session::snapshot::Weights::Drop);
+        reconstruct::reconstruct_basis_deferred(&target, &self.session, &snap, cancel).is_some()
+    }
+
+    fn cutoff_solution(
+        &self,
+        safe: simplex_bound::Safe,
+    ) -> Result<crate::LpSolution, crate::LpError> {
+        let bound = unscale_safe(safe, &self.model.objective().rescale)?;
+        Ok(crate::LpSolution::new(
+            crate::Status::Cutoff,
+            Some(crate::StopReason::Completed),
+            outcome::LpSolutionParts {
+                safe_dual_bound: Some(bound),
+                pivots: self.pivots(),
+                work_units: self.work_units(),
+                ..Default::default()
+            },
+        ))
+    }
+
+    pub(super) fn unsolved(
+        &self,
+        reason: crate::StopReason,
+        bound: Option<number::Rational>,
+    ) -> crate::LpSolution {
+        crate::LpSolution::unsolved_with_stop(reason, bound, self.pivots(), self.work_units())
+    }
+
+    /// Closes the call's work account and stamps it on `sol`.
+    fn finished(
+        &mut self,
+        mut sol: crate::LpSolution,
+        start_sub: u64,
+        clk: &clock::DetClock,
+    ) -> crate::LpSolution {
+        self.record_elapsed(clk, start_sub);
         sol.set_work_units(self.work_units());
-        Ok(sol)
+        sol
+    }
+
+    fn pivots_since(&self, call: &Call<'_>) -> u64 {
+        self.session
+            .counters()
+            .pivots
+            .saturating_sub(call.pivots_before)
     }
 
     fn record_elapsed(&mut self, clk: &clock::DetClock, call_start_sub: u64) {
@@ -396,12 +385,7 @@ impl super::ExactLpSession {
         let (reconstructed, basis_snap) = match verified {
             polish::VerifiedBasis::Unbounded { ray } => return Ok(self.unbounded_solution(ray)),
             polish::VerifiedBasis::Unsolved { reason } => {
-                return Ok(crate::LpSolution::unsolved_with_stop(
-                    reason,
-                    fallback_safe_bound,
-                    self.pivots(),
-                    self.work_units(),
-                ));
+                return Ok(self.unsolved(reason, fallback_safe_bound));
             }
             polish::VerifiedBasis::Optimal {
                 reconstructed,
@@ -460,10 +444,50 @@ impl super::ExactLpSession {
     }
 }
 
-enum PostOptimal {
-    Unbounded(crate::LpRay),
-    Surrogate(crate::LpRay),
-    Finish(Box<simplex_bound::deferred::Deferred>),
+/// What an engine optimum shows before its view is released.
+struct Optimum {
+    /// A verified basis proves the exact optimum, so its safe bound is only worth evaluating once
+    /// verification has failed.
+    standing: Box<simplex_bound::deferred::Deferred>,
+    confirmed: bool,
+    ray: Option<crate::LpRay>,
+    /// Whether the optimum may still hide a ray that no single edge carries.
+    rests_outward: bool,
+}
+
+impl Optimum {
+    fn read(
+        view: &simplex_solve::solution::View<'_>,
+        model: &model::SessionModel,
+        anchor: simplex_session::trail::Mark,
+    ) -> Result<Self, crate::LpError> {
+        let standing = view
+            .defer(anchor)
+            .map_err(crate::map_simplex_invariant_err)?;
+        let steered = recession::has_open_side(model.prime_bounds())
+            || view.row_ray_candidates().next().is_some();
+        let ray = if steered {
+            recession::extract_unbounded_ray_mirror(&model.as_view(), view)?
+        } else {
+            None
+        };
+        Ok(Self {
+            standing: Box::new(standing),
+            confirmed: view.vertex_confirmation()
+                == simplex_solve::solution::VertexConfirmation::Confirmed,
+            rests_outward: steered && ray.is_none() && recession::rests_outward(view),
+            ray,
+        })
+    }
+}
+
+fn unscale_safe(
+    safe: simplex_bound::Safe,
+    rescale: &core_scale::ObjectiveRescale,
+) -> Result<number::Rational, crate::LpError> {
+    rescale
+        .unscale(&number::Rational::from_value(safe.value()))
+        .map_err(|_| crate::LpError::Overflow)
 }
 
 // The exact safe bound of the optimum `standing` was captured at, in original objective units.
@@ -475,9 +499,8 @@ fn standing_bound(
     session
         .evaluate_deferred(standing)
         .map_err(crate::map_simplex_solve_err)?
-        .map(|safe| rescale.unscale(&number::Rational::from_value(safe.value())))
+        .map(|safe| unscale_safe(safe, rescale))
         .transpose()
-        .map_err(|_| crate::LpError::Overflow)
 }
 
 #[derive(Clone, Copy)]

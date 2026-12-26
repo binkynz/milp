@@ -53,21 +53,11 @@ fn permute_with(
             *dst = old_idx;
         }
     }
-    let mut old_to_new_row: Vec<usize> = (0..nrows).collect();
-    for (new_idx, &old_idx) in new_to_old_row.iter().enumerate() {
-        if let Some(slot) = old_to_new_row.get_mut(old_idx) {
-            *slot = new_idx;
-        }
-    }
+    let old_to_new_row = invert(&new_to_old_row);
 
     let mut new_to_old_col: Vec<usize> = (0..ncols).collect();
     shuffle(&mut new_to_old_col);
-    let mut old_to_new_col: Vec<usize> = (0..ncols).collect();
-    for (new_idx, &old_idx) in new_to_old_col.iter().enumerate() {
-        if let Some(slot) = old_to_new_col.get_mut(old_idx) {
-            *slot = new_idx;
-        }
-    }
+    let old_to_new_col = invert(&new_to_old_col);
 
     let rows: Vec<mps::Row> = new_to_old_row
         .iter()
@@ -77,19 +67,10 @@ fn permute_with(
         .iter()
         .filter_map(|&old_idx| {
             let col = model.columns().get(old_idx)?;
-            let entries = col
-                .entries
-                .iter()
-                .map(|entry| mps::Entry {
-                    row: old_to_new_row.get(entry.row).copied().unwrap_or(entry.row),
-                    value: entry.value.clone(),
-                })
-                .collect();
-
             Some(mps::Column {
                 name: col.name.clone(),
                 kind: col.kind,
-                entries,
+                entries: permute_entries(&col.entries, &old_to_new_row),
             })
         })
         .collect();
@@ -99,10 +80,7 @@ fn permute_with(
         .bounds()
         .iter()
         .map(|bound| mps::Bound {
-            column: old_to_new_col
-                .get(bound.column)
-                .copied()
-                .unwrap_or(bound.column),
+            column: mapped(&old_to_new_col, bound.column),
             kind: bound.kind,
             value: bound.value.clone(),
         })
@@ -116,14 +94,8 @@ fn permute_with(
         .into_iter()
         .filter_map(|idx| model.indicators().get(idx))
         .map(|indicator| mps::Indicator {
-            row: old_to_new_row
-                .get(indicator.row)
-                .copied()
-                .unwrap_or(indicator.row),
-            column: old_to_new_col
-                .get(indicator.column)
-                .copied()
-                .unwrap_or(indicator.column),
+            row: mapped(&old_to_new_row, indicator.row),
+            column: mapped(&old_to_new_col, indicator.column),
             active_on: indicator.active_on,
         })
         .collect();
@@ -143,10 +115,7 @@ fn permute_with(
                 .entries
                 .iter()
                 .map(|entry| mps::SosEntry {
-                    column: old_to_new_col
-                        .get(entry.column)
-                        .copied()
-                        .unwrap_or(entry.column),
+                    column: mapped(&old_to_new_col, entry.column),
                     weight: entry.weight.clone(),
                 })
                 .collect(),
@@ -164,11 +133,28 @@ fn permute_with(
     .with_infinity(decimal::Decimal::clone(model.infinity()))
 }
 
+/// Inverts a permutation of `0..len`.
+fn invert(perm: &[usize]) -> Vec<usize> {
+    let mut inverse: Vec<usize> = (0..perm.len()).collect();
+    for (new_idx, &old_idx) in perm.iter().enumerate() {
+        if let Some(slot) = inverse.get_mut(old_idx) {
+            *slot = new_idx;
+        }
+    }
+
+    inverse
+}
+
+/// Maps `index` through `map`, leaving a dangling index unchanged.
+fn mapped(map: &[usize], index: usize) -> usize {
+    map.get(index).copied().unwrap_or(index)
+}
+
 fn permute_entries(entries: &[mps::Entry], old_to_new_row: &[usize]) -> Vec<mps::Entry> {
     entries
         .iter()
         .map(|entry| mps::Entry {
-            row: old_to_new_row.get(entry.row).copied().unwrap_or(entry.row),
+            row: mapped(old_to_new_row, entry.row),
             value: entry.value.clone(),
         })
         .collect()

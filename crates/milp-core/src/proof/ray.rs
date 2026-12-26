@@ -251,14 +251,8 @@ impl Ray {
         Ok(())
     }
 
-    fn check_common(
-        &self,
-        problem: &problem::Problem,
-        level: objective::LevelId,
-        effects: &[hold::Effect],
-        families: &[&dyn lazy::LazyFamily],
-        held_levels: HeldLevels<'_>,
-    ) -> Result<(), Refusal> {
+    /// Checks that the entries are sorted and move each column only toward a free side.
+    fn check_entries(&self, problem: &problem::Problem) -> Result<(), Refusal> {
         if self.entries.is_empty() {
             return Err(Refusal::Empty);
         }
@@ -288,16 +282,15 @@ impl Ray {
             }
         }
 
-        for &(col_id, delta) in &self.entries {
-            for family in families {
-                if (family.support().contains(&col_id) || family.owned().contains(&col_id))
-                    && family_refuses_step(*family, col_id, delta)
-                {
-                    return Err(Refusal::Lazy(family.id()));
-                }
-            }
-        }
+        Ok(())
+    }
 
+    /// Checks that the ray stays inside every box and range fixed by earlier levels.
+    fn check_effects(
+        &self,
+        problem: &problem::Problem,
+        effects: &[hold::Effect],
+    ) -> Result<(), Refusal> {
         for effect in effects {
             for &(held_col, _) in effect.boxes() {
                 if step_for(&self.entries, held_col) > 0 {
@@ -316,6 +309,30 @@ impl Ray {
                 }
             }
         }
+
+        Ok(())
+    }
+
+    fn check_common(
+        &self,
+        problem: &problem::Problem,
+        level: objective::LevelId,
+        effects: &[hold::Effect],
+        families: &[&dyn lazy::LazyFamily],
+        held_levels: HeldLevels<'_>,
+    ) -> Result<(), Refusal> {
+        self.check_entries(problem)?;
+        for &(col_id, delta) in &self.entries {
+            for family in families {
+                if (family.support().contains(&col_id) || family.owned().contains(&col_id))
+                    && family_refuses_step(*family, col_id, delta)
+                {
+                    return Err(Refusal::Lazy(family.id()));
+                }
+            }
+        }
+
+        self.check_effects(problem, effects)?;
 
         for (cid, item) in problem.constraints().iter() {
             match item.kind() {

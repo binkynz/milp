@@ -210,19 +210,14 @@ impl ConflictStore {
         self.local_units > 0 || self.arena.local_count() > 0
     }
 
+    /// Returns stored literals for `id`, searching both `units` and multi-literal clauses,
+    /// or `None` when `id` is not present.
     fn clause_slice(&self, id: trail::ClauseId) -> Option<&[trail::Literal]> {
         if let Some(u) = self.unit_by_id(id) {
             return Some(std::slice::from_ref(&u.literal));
         }
 
         self.arena.clause_slice(id)
-    }
-
-    /// Returns stored literals for `id`, searching both `units` and multi-literal clauses,
-    /// or `None` when `id` is not present.
-    #[must_use]
-    pub fn clause_literals(&self, id: trail::ClauseId) -> Option<&[trail::Literal]> {
-        self.clause_slice(id)
     }
 
     /// Returns stored validity scope for `id`, if present.
@@ -393,17 +388,6 @@ impl ConflictStore {
         }
         self.arena.prune_closed_node(node_id);
         self.sync.invalidate();
-    }
-
-    /// Drops subtree-local `Below(_)` clauses invalid on `lineage` (or at `level`) without
-    /// scanning storage when no subtree-local clauses exist and without dropping valid `Global`
-    /// clauses.
-    pub fn retain_for_open_lineage(
-        &mut self,
-        level: objective::LevelId,
-        lineage: Option<&space_node::Lineage>,
-    ) {
-        self.retain_for_open_lineages(level, lineage.as_slice());
     }
 
     /// Drops subtree-local `Below(_)` clauses invalid on every lineage in `lineages` (or at
@@ -768,12 +752,12 @@ mod tests {
                 match linear {
                     Some(unit) => {
                         assert_eq!(
-                            store.clause_literals(id),
+                            store.clause_slice(id),
                             Some(std::slice::from_ref(&unit.literal))
                         );
                         assert_eq!(store.clause_validity(id), Some(unit.validity));
                     }
-                    None => assert!(store.clause_literals(id).is_none_or(|lits| lits.len() != 1)),
+                    None => assert!(store.clause_slice(id).is_none_or(|lits| lits.len() != 1)),
                 }
             }
         }
@@ -1146,11 +1130,11 @@ mod tests {
             .unwrap();
         let missing_id = trail::ClauseId::new(999);
         assert_eq!(
-            store.clause_literals(unit_id),
+            store.clause_slice(unit_id),
             Some([trail::Literal::upper(x0, 0)].as_slice())
         );
         assert_eq!(
-            store.clause_literals(multi_id),
+            store.clause_slice(multi_id),
             Some(
                 [
                     trail::Literal::upper(x1, 0),
@@ -1160,7 +1144,7 @@ mod tests {
                 .as_slice()
             )
         );
-        assert_eq!(store.clause_literals(missing_id), None);
+        assert_eq!(store.clause_slice(missing_id), None);
 
         let mut tr = trail::Trail::from_model(&km);
         let _ = tr.push_decision(trail::Literal::lower(x1, 1)).unwrap(); // depth 1
@@ -1265,7 +1249,7 @@ mod tests {
 
         // Fast-path pruning with zero local clauses leaves Global clauses intact.
         store.prune_closed_node(node_a);
-        store.retain_for_open_lineage(level0, None);
+        store.retain_for_open_lineages(level0, &[]);
         assert_eq!(store.unit_count(), 1);
         assert_eq!(store.live_multi_count(), 1);
 
@@ -1320,7 +1304,7 @@ mod tests {
 
         // Pruning under disjoint/empty lineage must not disturb Global propagation.
         store.prune_closed_node(node_b);
-        store.retain_for_open_lineage(level0, None);
+        store.retain_for_open_lineages(level0, &[]);
         let mut tr = trail::Trail::from_model(&km);
         let _ = tr.push_decision(trail::Literal::lower(x1, 1)).unwrap();
         let out = store.propagate(&mut tr, level0, None, &mut clk);
@@ -1441,7 +1425,7 @@ mod tests {
         );
 
         // Retain for `lin_left` (without `right`): drops `ri_multi`, keeps `r_unit` (ancestor) and Global.
-        store.retain_for_open_lineage(level0, Some(&lin_left));
+        store.retain_for_open_lineages(level0, &[&lin_left]);
         assert_eq!(store.local_unit_count(), 1);
         assert_eq!(store.local_multi_count(), 0);
         assert!(store.clause_validity(ri_multi).is_none());

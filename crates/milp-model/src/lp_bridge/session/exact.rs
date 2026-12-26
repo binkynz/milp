@@ -11,6 +11,7 @@ use milp_simplex::model::row;
 use milp_simplex::{bound, cert};
 
 use super::state;
+use crate::kernel::model;
 use crate::lp_bridge::{session, verify};
 
 mod dual;
@@ -219,6 +220,39 @@ impl session::LpSession {
         }
 
         sources
+    }
+
+    /// Visits the non-zero `(column slot, coefficient)` terms behind `source` and returns its
+    /// stored length, or `None` when the row is gone or `visit` rejects a term.
+    fn visit_source_terms(
+        &self,
+        km: &model::Model,
+        source: RowSource,
+        mut visit: impl FnMut(usize, i64) -> Option<()>,
+    ) -> Option<usize> {
+        match source {
+            RowSource::Linear(slot) => {
+                let terms = km.linear_terms(slot as usize);
+                for t in terms.iter().filter(|t| t.coeff != 0) {
+                    visit(t.column.slot(), t.coeff)?;
+                }
+                Some(terms.len())
+            }
+            RowSource::Card(slot) => {
+                let cols = km.cardinality_columns(slot as usize);
+                for col in cols {
+                    visit(col.slot(), 1)?;
+                }
+                Some(cols.len())
+            }
+            RowSource::Dynamic(d_idx) => {
+                let cut = self.cuts.cuts.get(d_idx as usize)?;
+                for &(col, coeff) in cut.terms.iter().filter(|&&(_, coeff)| coeff != 0) {
+                    visit(col.slot(), coeff)?;
+                }
+                Some(cut.terms.len())
+            }
+        }
     }
 
     pub(super) fn build_farkas_ray(&mut self, farkas: &cert::Farkas) -> Option<FarkasRay> {

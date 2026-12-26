@@ -179,6 +179,37 @@ pub enum PrimalCheck {
     },
 }
 
+impl PrimalCheck {
+    /// Materializes the scaled primals and minimization objective.
+    pub(crate) fn into_big_rationals(
+        self,
+    ) -> (Vec<num_rational::BigRational>, num_rational::BigRational) {
+        match self {
+            Self::Exact {
+                scaled_primals,
+                objective_min,
+            } => (
+                scaled_primals
+                    .into_iter()
+                    .map(number::Rational::into_big_rational)
+                    .collect(),
+                objective_min.into_big_rational(),
+            ),
+            Self::Scaled {
+                primal_nums,
+                objective_min_num,
+                common_den,
+            } => (
+                primal_nums
+                    .into_iter()
+                    .map(|num| num_rational::BigRational::new(num, common_den.clone()))
+                    .collect(),
+                num_rational::BigRational::new(objective_min_num, common_den),
+            ),
+        }
+    }
+}
+
 /// Result of exact dual feasibility verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DualCheck {

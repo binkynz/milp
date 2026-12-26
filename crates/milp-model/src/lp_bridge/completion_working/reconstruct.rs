@@ -3,7 +3,7 @@
 use num_traits::Zero as _;
 
 use milp_core::{clock, domain, util};
-use milp_exact::{linear, number, value};
+use milp_exact::{linear, number};
 use milp_lp::reconstruct;
 use milp_simplex::session as simplex_session;
 
@@ -18,164 +18,148 @@ pub(crate) fn reconstruct_basis_rationals(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<Vec<number::Rational>> {
-    let (km, cont_cols, reduced_rows, s_cols) =
-        (ctx.km, ctx.cont_cols, ctx.reduced_rows, ctx.s_cols);
-    let mut fixed: Vec<Option<i64>> = Vec::with_capacity(cont_cols.len());
-    let mut basic_slot: Vec<Option<usize>> = vec![None; cont_cols.len()];
-    let mut basic_cols: Vec<usize> = Vec::new();
-
-    for (c_idx, (&orig_slot, &sid)) in cont_cols.iter().zip(s_cols.iter()).enumerate() {
-        let spec = km.columns().get(orig_slot)?;
-        let st = basis_snap.status(sid)?;
-        let val = match st {
-            simplex_session::snapshot::Status::Basic => {
-                let b_idx = basic_cols.len();
-                if let Some(slot) = basic_slot.get_mut(c_idx) {
-                    *slot = Some(b_idx);
-                }
-                basic_cols.push(c_idx);
-                None
-            }
-            simplex_session::snapshot::Status::Lower => match spec.lower {
-                domain::Endpoint::Finite(v) => Some(v),
-                domain::Endpoint::Free => {
-                    if spec.upper.is_free() {
-                        Some(0)
-                    } else {
-                        None
-                    }
-                }
-            },
-            simplex_session::snapshot::Status::Upper => match spec.upper {
-                domain::Endpoint::Finite(v) => Some(v),
-                domain::Endpoint::Free => {
-                    if spec.lower.is_free() {
-                        Some(0)
-                    } else {
-                        None
-                    }
-                }
-            },
-        };
-        if st != simplex_session::snapshot::Status::Basic && val.is_none() {
-            return None;
-        }
-        fixed.push(val);
+    let vertex = Vertex::read(ctx, basis_snap)?;
+    let system = vertex.tight_rows(ctx, basis_snap)?;
+    let basic = vertex.basic_count;
+    if basic == 0 && system.row_count() == 0 {
+        return vertex.values(|_| None);
     }
-
-    let mut system = reconstruct::DirectLinearSystem::with_capacity(basic_cols.len());
-    let mut row_terms: Vec<(usize, i64)> = Vec::new();
-    for (r_idx, r) in reduced_rows.iter().enumerate() {
-        let Ok(raw_r_u32) = u32::try_from(r_idx) else {
-            return None;
-        };
-        let Some(row_st) = basis_snap.row_status_at(raw_r_u32) else {
-            continue;
-        };
-        if row_st == simplex_session::snapshot::Status::Basic {
-            continue;
-        }
-        let (lo, hi) = clipped_row_bounds(&r.terms, km, cont_cols, r.range);
-        let rhs_i128 = match row_st {
-            simplex_session::snapshot::Status::Lower => lo?,
-            simplex_session::snapshot::Status::Upper => hi?,
-            simplex_session::snapshot::Status::Basic => return None,
-        };
-        let mut rhs = reconstruct::RhsAcc::new(rhs_i128);
-        row_terms.clear();
-        for &(c_idx, coeff) in &r.terms {
-            match fixed.get(c_idx).copied().flatten() {
-                Some(fv) => rhs.sub_prod(coeff, fv),
-                None => {
-                    let b_idx = basic_slot.get(c_idx).copied().flatten()?;
-                    row_terms.push((b_idx, coeff));
-                }
-            }
-        }
-        system.push_row(&row_terms, rhs.into_bigint());
-    }
-
-    if basic_cols.is_empty() && system.row_count() == 0 {
-        let vals = fixed
-            .into_iter()
-            .map(|v| {
-                number::Rational::from_value(value::Value::from_i128(i128::from(v.unwrap_or(0))))
-            })
-            .collect();
-        return Some(vals);
-    }
-
-    if system.row_count() < basic_cols.len() {
+    if system.row_count() < basic {
         return None;
     }
 
-    let eq_nnz = system.nnz();
-    let base_ops = util::sat_u64(basic_cols.len().saturating_add(eq_nnz)).max(1);
-
-    let mut out = Vec::with_capacity(cont_cols.len());
-    if system.row_count() == basic_cols.len() {
+    let base_ops = util::sat_u64(basic.saturating_add(system.nnz())).max(1);
+    if system.row_count() == basic {
         let (numerators, common_den) = session::exact::solve_square_linear_metered(
             &system,
-            basic_cols.len(),
+            basic,
             base_ops,
             dixon_limit,
             cancel,
             clock,
         )?;
-        let mut numer_iter = numerators.into_iter().enumerate();
-        for (c_idx, &mv) in fixed.iter().enumerate() {
-            match mv {
-                Some(v) => out.push(number::Rational::from_value(value::Value::from_i128(
-                    i128::from(v),
-                ))),
-                None => {
-                    let b_idx = basic_slot.get(c_idx).copied().flatten()?;
-                    let (expected_idx, numer) = numer_iter.next()?;
-                    debug_assert_eq!(expected_idx, b_idx);
-                    out.push(reconstruct::rational_from_scaled_numerator(
-                        numer,
-                        &common_den,
-                    )?);
-                }
-            }
-        }
-    } else {
-        let eqs = system.into_rational_equations();
-        let Some(solved) = linear::solve_rational_scaled_with(
-            eqs,
-            linear::DixonPolicy::AlwaysFirst,
-            dixon_limit,
-            cancel.map(clock::CancelToken::as_atomic),
-        ) else {
-            session::exact::record_factorisation_failure(clock, dixon_limit, base_ops);
-            return None;
-        };
-        let (numer_map, common_den) = solved.solution;
-        clock.record(
-            clock::CounterFamily::Factorisation,
-            session::exact::scaled_solve_ops(solved.markowitz_ops, &common_den, base_ops),
-        );
-        if common_den.is_zero() {
-            return None;
-        }
-        for (c_idx, &mv) in fixed.iter().enumerate() {
-            match mv {
-                Some(v) => out.push(number::Rational::from_value(value::Value::from_i128(
-                    i128::from(v),
-                ))),
-                None => {
-                    let b_idx = basic_slot.get(c_idx).copied().flatten()?;
-                    let numer = numer_map.get(&b_idx)?.clone();
-                    out.push(reconstruct::rational_from_scaled_numerator(
-                        numer,
-                        &common_den,
-                    )?);
-                }
-            }
-        }
+        // Basic columns are numbered in column order, so the numerators come out in turn.
+        let mut numerators = numerators.into_iter().enumerate();
+        return vertex.values(|b_idx| {
+            let (expected_idx, numer) = numerators.next()?;
+            debug_assert_eq!(expected_idx, b_idx);
+            reconstruct::rational_from_scaled_numerator(numer, &common_den)
+        });
     }
 
-    Some(out)
+    let Some(solved) = linear::solve_rational_scaled_with(
+        system.into_rational_equations(),
+        linear::DixonPolicy::AlwaysFirst,
+        dixon_limit,
+        cancel.map(clock::CancelToken::as_atomic),
+    ) else {
+        session::exact::record_factorisation_failure(clock, dixon_limit, base_ops);
+        return None;
+    };
+    let (numerators, common_den) = solved.solution;
+    clock.record(
+        clock::CounterFamily::Factorisation,
+        session::exact::scaled_solve_ops(solved.markowitz_ops, &common_den, base_ops),
+    );
+    if common_den.is_zero() {
+        return None;
+    }
+    vertex.values(|b_idx| {
+        reconstruct::rational_from_scaled_numerator(numerators.get(&b_idx)?.clone(), &common_den)
+    })
+}
+
+/// Continuous columns of a basis: nonbasic ones at their resting value, basic ones numbered in
+/// column order.
+struct Vertex {
+    cols: Vec<Position>,
+    basic_count: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Position {
+    Basic(usize),
+    Fixed(i64),
+}
+
+impl Vertex {
+    /// Returns `None` when a nonbasic column rests on an open side it has no value for.
+    fn read(
+        ctx: &completion::CompletionAttemptCtx<'_>,
+        basis_snap: &simplex_session::snapshot::Snapshot,
+    ) -> Option<Self> {
+        let cont_cols = &ctx.fixing.cont_cols;
+        let mut cols = Vec::with_capacity(cont_cols.len());
+        let mut basic_count = 0_usize;
+        for (&orig_slot, &sid) in cont_cols.iter().zip(ctx.s_cols) {
+            let spec = ctx.km.columns().get(orig_slot)?;
+            let (rests_on, other) = match basis_snap.status(sid)? {
+                simplex_session::snapshot::Status::Basic => {
+                    cols.push(Position::Basic(basic_count));
+                    basic_count = basic_count.saturating_add(1);
+                    continue;
+                }
+                simplex_session::snapshot::Status::Lower => (spec.lower, spec.upper),
+                simplex_session::snapshot::Status::Upper => (spec.upper, spec.lower),
+            };
+            let value = match rests_on {
+                domain::Endpoint::Finite(v) => v,
+                domain::Endpoint::Free if other.is_free() => 0,
+                domain::Endpoint::Free => return None,
+            };
+            cols.push(Position::Fixed(value));
+        }
+        Some(Self { cols, basic_count })
+    }
+
+    /// Nonbasic rows restricted to the basic columns, holding with equality at their tight side.
+    fn tight_rows(
+        &self,
+        ctx: &completion::CompletionAttemptCtx<'_>,
+        basis_snap: &simplex_session::snapshot::Snapshot,
+    ) -> Option<reconstruct::DirectLinearSystem> {
+        let mut system = reconstruct::DirectLinearSystem::with_capacity(self.basic_count);
+        let mut row_terms: Vec<(usize, i64)> = Vec::new();
+        for (r_idx, r) in ctx.reduced_rows.iter().enumerate() {
+            let r_u32 = u32::try_from(r_idx).ok()?;
+            let Some(status) = basis_snap.row_status_at(r_u32) else {
+                continue;
+            };
+            if status == simplex_session::snapshot::Status::Basic {
+                continue;
+            }
+            let (lo, hi) = clipped_row_bounds(&r.terms, ctx.km, &ctx.fixing.cont_cols, r.range);
+            let side = if status == simplex_session::snapshot::Status::Lower {
+                lo?
+            } else {
+                hi?
+            };
+            let mut rhs = reconstruct::RhsAcc::new(side);
+            row_terms.clear();
+            for &(c_idx, coeff) in &r.terms {
+                match *self.cols.get(c_idx)? {
+                    Position::Fixed(value) => rhs.sub_prod(coeff, value),
+                    Position::Basic(b_idx) => row_terms.push((b_idx, coeff)),
+                }
+            }
+            system.push_row(&row_terms, rhs.into_bigint());
+        }
+        Some(system)
+    }
+
+    /// Values in column order, taking basic ones from `basic_value`.
+    fn values(
+        &self,
+        mut basic_value: impl FnMut(usize) -> Option<number::Rational>,
+    ) -> Option<Vec<number::Rational>> {
+        self.cols
+            .iter()
+            .map(|&position| match position {
+                Position::Fixed(value) => Some(completion::integer_rational(value)),
+                Position::Basic(b_idx) => basic_value(b_idx),
+            })
+            .collect()
+    }
 }
 
 fn clipped_row_bounds(

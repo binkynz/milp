@@ -222,11 +222,7 @@ fn run_polish_ladder(
     start_sub: u64,
     work_clock: &mut clock::DetClock,
 ) -> Result<VerifiedBasis, crate::LpError> {
-    let has_free_side = ctx
-        .target
-        .prime_bounds
-        .iter()
-        .any(|&(lo, hi)| lo.is_none() || hi.is_none());
+    let has_free_side = recession::has_open_side(ctx.target.prime_bounds);
 
     let mut extra_pivots = 0_u64;
     for (rung_idx, pass) in simplex_policy::Polish::LADDER.into_iter().enumerate() {
@@ -335,121 +331,117 @@ pub(crate) fn polish_feasibility_session(
     }
 
     let mut backup = sess.begin_polish();
-    let mut winning_snap: Option<simplex_session::snapshot::Snapshot> = None;
-    let mut spent_pivots = 0_u64;
-    let mut final_outcome: Option<FeasPolishOutcome> = None;
-    let mut sound = sess
+    let climbed = sess
         .refine_primals_with_clock(work_clock)
-        .map(|_| ())
-        .map_err(crate::map_simplex_invariant_err);
+        .map_err(crate::map_simplex_invariant_err)
+        .and_then(|_| {
+            climb_feasibility_ladder(
+                target,
+                sess,
+                &mut backup,
+                cancel,
+                (budget, start_sub),
+                work_clock,
+            )
+        });
+    let winning_snap = climbed.as_ref().ok().and_then(|(_, snap)| snap.as_ref());
+    let restored = sess
+        .finish_polish(backup, winning_snap, work_clock)
+        .map_err(crate::map_simplex_snapshot_err);
+    let (outcome, _) = climbed?;
+    restored?;
+    Ok(outcome)
+}
 
-    if sound.is_ok() {
-        for (rung_idx, pass) in simplex_policy::Polish::LADDER.into_iter().enumerate() {
-            if clock::CancelToken::any_cancelled(cancel) {
-                final_outcome = Some(FeasPolishOutcome::Stopped {
-                    reason: crate::StopReason::Cancelled,
-                    pivots: spent_pivots,
-                });
-                break;
-            }
-            let Some(pass_budget) = next_polish_budget(budget, spent_pivots, start_sub, work_clock)
-            else {
-                final_outcome = Some(FeasPolishOutcome::Stopped {
-                    reason: crate::StopReason::WorkLimit,
-                    pivots: spent_pivots,
-                });
-                break;
-            };
-            let source = if rung_idx == 0 {
-                simplex_session::PolishBasisSource::Live
-            } else {
-                simplex_session::PolishBasisSource::RestoreInitial
-            };
-            let applied = sess
-                .apply_polish_step(pass, &mut backup, source)
-                .map_err(crate::map_simplex_snapshot_err);
-            match crate::recoverable(applied) {
-                Ok(Some(())) => {}
-                Ok(None) => continue,
-                Err(fault) => {
-                    sound = Err(fault);
-                    break;
-                }
-            }
-            let before_pivots = sess.counters().pivots;
-            let pass_req = simplex_solve::Request::new(pass_budget)
-                .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
-            let p_out = sess.solve_with_clock(pass_req, cancel, work_clock);
-            let mut stop_loop = false;
-            let mut solved_optimal = false;
-            match p_out {
-                Ok(simplex_solve::Outcome::Infeasible(farkas)) => {
-                    final_outcome = Some(FeasPolishOutcome::Infeasible { farkas, pivots: 0 });
-                    stop_loop = true;
-                }
-                Ok(simplex_solve::Outcome::Optimal(pv)) => {
-                    solved_optimal = pv.vertex_confirmation()
-                        == simplex_solve::solution::VertexConfirmation::Confirmed;
-                }
-                Ok(simplex_solve::Outcome::Unsolved(unsolved)) => match unsolved.cause {
-                    simplex_solve::Cause::Cancelled => {
-                        final_outcome = Some(FeasPolishOutcome::Stopped {
-                            reason: crate::StopReason::Cancelled,
-                            pivots: 0,
-                        });
-                        stop_loop = true;
-                    }
-                    simplex_solve::Cause::Budget => {
-                        final_outcome = Some(FeasPolishOutcome::Stopped {
-                            reason: crate::StopReason::WorkLimit,
-                            pivots: 0,
-                        });
-                        stop_loop = true;
-                    }
-                    _ => {}
-                },
-                Err(fault) => {
-                    sound = Err(crate::map_simplex_solve_err(fault));
-                    break;
-                }
-                _ => {}
-            }
-            let delta = sess.counters().pivots.saturating_sub(before_pivots);
-            spent_pivots = spent_pivots.saturating_add(delta);
+/// How one rung of the feasibility ladder ended.
+enum Rung {
+    Confirmed,
+    Infeasible(simplex_cert::Farkas),
+    Stopped(crate::StopReason),
+    Open,
+}
 
-            if let Some(
-                FeasPolishOutcome::Infeasible { pivots, .. }
-                | FeasPolishOutcome::Stopped { pivots, .. },
-            ) = &mut final_outcome
-            {
-                *pivots = spent_pivots;
+/// Climbs the ladder until a rung settles feasibility, returning the verified basis when one does.
+fn climb_feasibility_ladder(
+    target: &reconstruct::VerifyTarget<'_>,
+    sess: &mut simplex_session::Session,
+    backup: &mut simplex_session::PolishBackup,
+    cancel: Option<&clock::CancelToken>,
+    (budget, start_sub): (Option<simplex_solve::Budget>, u64),
+    work_clock: &mut clock::DetClock,
+) -> Result<
+    (
+        FeasPolishOutcome,
+        Option<simplex_session::snapshot::Snapshot>,
+    ),
+    crate::LpError,
+> {
+    let stopped = |reason, pivots| Ok((FeasPolishOutcome::Stopped { reason, pivots }, None));
+    let mut pivots = 0_u64;
+    for (rung_idx, pass) in simplex_policy::Polish::LADDER.into_iter().enumerate() {
+        if clock::CancelToken::any_cancelled(cancel) {
+            return stopped(crate::StopReason::Cancelled, pivots);
+        }
+        let Some(pass_budget) = next_polish_budget(budget, pivots, start_sub, work_clock) else {
+            return stopped(crate::StopReason::WorkLimit, pivots);
+        };
+        let source = if rung_idx == 0 {
+            simplex_session::PolishBasisSource::Live
+        } else {
+            simplex_session::PolishBasisSource::RestoreInitial
+        };
+        let applied = sess
+            .apply_polish_step(pass, backup, source)
+            .map_err(crate::map_simplex_snapshot_err);
+        if crate::recoverable(applied)?.is_none() {
+            continue;
+        }
+        let before_pivots = sess.counters().pivots;
+        let rung = run_feasibility_rung(sess, pass_budget, cancel, work_clock)?;
+        pivots = pivots.saturating_add(sess.counters().pivots.saturating_sub(before_pivots));
+        match rung {
+            Rung::Infeasible(farkas) => {
+                return Ok((FeasPolishOutcome::Infeasible { farkas, pivots }, None));
             }
-            if stop_loop {
-                break;
-            }
-            if solved_optimal {
-                let p_snap = sess.basis(simplex_session::snapshot::Weights::Keep);
-                if reconstruct::reconstruct_basis_deferred(target, sess, &p_snap, cancel).is_some()
-                {
-                    winning_snap = Some(p_snap);
-                    final_outcome = Some(FeasPolishOutcome::Optimal {
-                        pivots: spent_pivots,
-                    });
-                    break;
+            Rung::Stopped(reason) => return stopped(reason, pivots),
+            Rung::Confirmed => {
+                let snap = sess.basis(simplex_session::snapshot::Weights::Keep);
+                if reconstruct::reconstruct_basis_deferred(target, sess, &snap, cancel).is_some() {
+                    return Ok((FeasPolishOutcome::Optimal { pivots }, Some(snap)));
                 }
             }
+            Rung::Open => {}
         }
     }
+    stopped(crate::StopReason::Aborted, pivots)
+}
 
-    let restored = sess
-        .finish_polish(backup, winning_snap.as_ref(), work_clock)
-        .map_err(crate::map_simplex_snapshot_err);
-    sound?;
-    restored?;
-    Ok(final_outcome.unwrap_or(FeasPolishOutcome::Stopped {
-        reason: crate::StopReason::Aborted,
-        pivots: spent_pivots,
-    }))
+fn run_feasibility_rung(
+    sess: &mut simplex_session::Session,
+    budget: simplex_solve::Budget,
+    cancel: Option<&clock::CancelToken>,
+    work_clock: &mut clock::DetClock,
+) -> Result<Rung, crate::LpError> {
+    let req = simplex_solve::Request::new(budget)
+        .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
+    let outcome = sess
+        .solve_with_clock(req, cancel, work_clock)
+        .map_err(crate::map_simplex_solve_err)?;
+    Ok(match outcome {
+        simplex_solve::Outcome::Infeasible(farkas) => Rung::Infeasible(farkas),
+        simplex_solve::Outcome::Optimal(view)
+            if view.vertex_confirmation()
+                == simplex_solve::solution::VertexConfirmation::Confirmed =>
+        {
+            Rung::Confirmed
+        }
+        simplex_solve::Outcome::Unsolved(unsolved) => match unsolved.cause {
+            simplex_solve::Cause::Cancelled => Rung::Stopped(crate::StopReason::Cancelled),
+            simplex_solve::Cause::Budget => Rung::Stopped(crate::StopReason::WorkLimit),
+            _ => Rung::Open,
+        },
+        _ => Rung::Open,
+    })
 }
 
 fn next_polish_budget(

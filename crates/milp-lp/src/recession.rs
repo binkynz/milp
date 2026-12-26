@@ -45,6 +45,12 @@ pub(crate) fn rests_outward(view: &simplex_solve::solution::View<'_>) -> bool {
 /// Scaled-space `(lower, upper)` bound pair (`None` denotes an open side).
 pub type ScaledBounds = (Option<i64>, Option<i64>);
 
+/// Returns `true` when some column has an open side.
+#[must_use]
+pub(crate) fn has_open_side(bounds: &[ScaledBounds]) -> bool {
+    bounds.iter().any(|&(lo, hi)| lo.is_none() || hi.is_none())
+}
+
 /// Finite normalized recession-cone `(bounds, rows)` tuple returned by `build_recession_model`.
 pub type RecessionModel = (Vec<ScaledBounds>, Vec<crate::MirrorRow>);
 
@@ -68,24 +74,6 @@ pub(crate) fn build_recession_model(
         .collect();
 
     (bounds, rec_rows)
-}
-
-/// Solves the normalized recession LP of `mirror` and returns its optimum as an exact improving
-/// ray in original variable coordinates (or `None` when bounded or undecided) alongside the
-/// simplex pivots executed on the temporary session.
-pub(crate) fn ray(
-    mirror: &crate::MirrorView<'_>,
-    engine: (simplex_policy::SimplexPolicy, &exec::Execution),
-    budget: simplex_solve::Budget,
-    cancel: Option<&clock::CancelToken>,
-    work_clock: &mut clock::DetClock,
-) -> Result<(Option<crate::LpRay>, u64), crate::LpError> {
-    let (verdict, pivots) = settle_with_pivots(mirror, engine, budget, cancel, work_clock)?;
-    let ray = match verdict {
-        RecessionVerdict::Ray(ray) => Some(ray),
-        RecessionVerdict::Bounded | RecessionVerdict::Undecided { .. } => None,
-    };
-    Ok((ray, pivots))
 }
 
 /// Solves the normalized pure-linear recession LP of `mirror` and returns whether an exact
@@ -112,25 +100,16 @@ pub(crate) fn settle_with_pivots(
     cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
 ) -> Result<(RecessionVerdict, u64), crate::LpError> {
+    let undecided = |reason, pivots| Ok((RecessionVerdict::Undecided { reason }, pivots));
     if clock::CancelToken::any_cancelled(cancel) {
-        return Ok((
-            RecessionVerdict::Undecided {
-                reason: crate::StopReason::Cancelled,
-            },
-            0,
-        ));
+        return undecided(crate::StopReason::Cancelled, 0);
     }
 
     let (policy, execution) = engine;
     let (bounds, rows) = build_recession_model(mirror.prime_bounds, mirror.rows);
     let rebuilt = session::model::rebuild_simplex_session(&bounds, &rows, mirror.objective, policy);
     let Some((mut sess, col_ids, row_ids)) = crate::recoverable(rebuilt)? else {
-        return Ok((
-            RecessionVerdict::Undecided {
-                reason: crate::StopReason::Aborted,
-            },
-            0,
-        ));
+        return undecided(crate::StopReason::Aborted, 0);
     };
     sess.set_execution(execution.clone());
 
@@ -146,24 +125,9 @@ pub(crate) fn settle_with_pivots(
             .map_err(crate::map_simplex_invariant_err)?
             .map(|s| number::Rational::from_value(s.value())),
         simplex_solve::Outcome::Unsolved(unsolved) => {
-            let reason = match unsolved.cause {
-                simplex_solve::Cause::Cancelled => crate::StopReason::Cancelled,
-                simplex_solve::Cause::Budget => crate::StopReason::WorkLimit,
-                _ => crate::StopReason::Aborted,
-            };
-            return Ok((
-                RecessionVerdict::Undecided { reason },
-                sess.counters().pivots,
-            ));
+            return undecided(crate::stop_reason(unsolved.cause), sess.counters().pivots);
         }
-        _ => {
-            return Ok((
-                RecessionVerdict::Undecided {
-                    reason: crate::StopReason::Aborted,
-                },
-                sess.counters().pivots,
-            ));
-        }
+        _ => return undecided(crate::StopReason::Aborted, sess.counters().pivots),
     };
 
     if safe_bound.as_ref().is_some_and(|b| !b.is_negative()) {
@@ -191,57 +155,22 @@ pub(crate) fn settle_with_pivots(
     let polished = polish::verify_or_polish_optimal(&ctx, &mut sess, cancel, work_clock);
     let Some(polish::VerifiedBasis::Optimal { reconstructed, .. }) = crate::recoverable(polished)?
     else {
-        return Ok((
-            RecessionVerdict::Undecided {
-                reason: crate::StopReason::Aborted,
-            },
-            sess.counters().pivots,
-        ));
+        return undecided(crate::StopReason::Aborted, sess.counters().pivots);
     };
 
     let pivots = sess.counters().pivots;
-    let (values, objective) = match reconstructed.primal.into_scaled()? {
-        verify::PrimalCheck::Exact {
-            scaled_primals,
-            objective_min,
-        } => (
-            scaled_primals
-                .iter()
-                .map(number::Rational::to_big_rational)
-                .collect::<Vec<_>>(),
-            objective_min.to_big_rational(),
-        ),
-        verify::PrimalCheck::Scaled {
-            primal_nums,
-            objective_min_num,
-            common_den,
-        } => (
-            primal_nums
-                .into_iter()
-                .map(|num| num_rational::BigRational::new(num, common_den.clone()))
-                .collect(),
-            num_rational::BigRational::new(objective_min_num, common_den),
-        ),
-    };
+    let (values, objective) = reconstructed.primal.into_scaled()?.into_big_rationals();
     if !objective.is_negative() {
         return Ok((RecessionVerdict::Bounded, pivots));
     }
 
     let Some(scaled_steps) = rational::Rational::scale_to_primitive_i128(&values) else {
-        return Ok((
-            RecessionVerdict::Undecided {
-                reason: crate::StopReason::Aborted,
-            },
-            pivots,
-        ));
+        return undecided(crate::StopReason::Aborted, pivots);
     };
-    let verdict = match validate_steps_mirror(mirror, scaled_steps)? {
-        Some(ray) => RecessionVerdict::Ray(ray),
-        None => RecessionVerdict::Undecided {
-            reason: crate::StopReason::Aborted,
-        },
-    };
-    Ok((verdict, pivots))
+    match validate_steps_mirror(mirror, scaled_steps)? {
+        Some(ray) => Ok((RecessionVerdict::Ray(ray), pivots)),
+        None => undecided(crate::StopReason::Aborted, pivots),
+    }
 }
 
 /// Scans candidate column and row rays from `view` and returns the first verified unscaled

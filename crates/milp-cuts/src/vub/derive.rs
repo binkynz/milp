@@ -165,12 +165,12 @@ impl DerivedVubIndex {
                 };
 
                 if a_var > 0 {
-                    let Some(u0) = super::ceil_div_i128(upper, abs_var) else {
+                    let Some(u0) = util::ceil_div_i128(upper, abs_var) else {
                         continue;
                     };
                     let Some(u1) = upper
                         .checked_sub(a_bin)
-                        .and_then(|n| super::ceil_div_i128(n, abs_var))
+                        .and_then(|n| util::ceil_div_i128(n, abs_var))
                     else {
                         continue;
                     };

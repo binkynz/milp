@@ -35,20 +35,7 @@ pub(super) fn lift_i64_rows<P: modular::PrimeSpec>(
     rows: &[Vec<(u32, i64)>],
     solve: impl Fn(&[u64], &mut [u64], &mut [u64]) -> Option<()>,
 ) -> Option<super::ScaledSolution> {
-    let mut residual = match spec
-        .rhs
-        .iter()
-        .map(num_bigint::BigInt::to_i128)
-        .collect::<Option<Vec<_>>>()
-    {
-        Some(small) => limbs::Residual::Small(small),
-        None => limbs::Residual::Big(
-            spec.rhs
-                .iter()
-                .map(limbs::SignedLimbs::from_bigint)
-                .collect(),
-        ),
-    };
+    let mut residual = limbs::Residual::from_rhs(spec.rhs);
     let mut digits: Vec<Vec<u64>> = Vec::new();
     let mut p_powers = vec![spec.p_big.clone()];
     let mut r_p = vec![0_u64; spec.unknowns];
@@ -61,18 +48,7 @@ pub(super) fn lift_i64_rows<P: modular::PrimeSpec>(
         if is_aborted(spec.abort) {
             return None;
         }
-        match &residual {
-            limbs::Residual::Small(small) => {
-                for (slot, &rem) in r_p.iter_mut().zip(small) {
-                    *slot = mod_p_i128::<P>(rem);
-                }
-            }
-            limbs::Residual::Big(big) => {
-                for (slot, rem) in r_p.iter_mut().zip(big) {
-                    *slot = rem.mod_p::<P>();
-                }
-            }
-        }
+        residual.reduce_mod_p::<P>(&mut r_p);
 
         let mut d = vec![0_u64; spec.unknowns];
         solve(&r_p, &mut work, &mut d)?;

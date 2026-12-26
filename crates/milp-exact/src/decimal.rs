@@ -341,6 +341,55 @@ fn parse_short_decimal(text: &str) -> Option<Decimal> {
     })
 }
 
+/// Strips leading and trailing zeros from the digits `whole.fraction`, returning both remaining
+/// parts and the number of trailing zeros dropped, or `None` when every digit is zero.
+fn significant_digits<'a>(
+    whole: &'a [u8],
+    fraction: &'a [u8],
+) -> Option<(&'a [u8], &'a [u8], usize)> {
+    let is_significant = |&byte: &u8| byte != b'0';
+    let whole_lead = whole.iter().position(is_significant);
+    if let Some(frac_last) = fraction.iter().rposition(is_significant) {
+        let trimmed = fraction.get(..=frac_last)?;
+        let dropped = fraction.len() - trimmed.len();
+        return match whole_lead {
+            Some(lead) => Some((whole.get(lead..)?, trimmed, dropped)),
+            None => {
+                let lead = trimmed.iter().position(is_significant)?;
+                Some((&[], trimmed.get(lead..)?, dropped))
+            }
+        };
+    }
+    let whole_last = whole.iter().rposition(is_significant)?;
+    let trimmed = whole.get(whole_lead?..=whole_last)?;
+    let dropped = fraction.len() + (whole.len() - 1 - whole_last);
+
+    Some((trimmed, &[], dropped))
+}
+
+/// Parses the ASCII digits `whole` followed by `fraction` as one signed integer.
+fn parse_mantissa(whole: &[u8], fraction: &[u8], negative: bool) -> Option<Mantissa> {
+    let total_digits = whole.len().saturating_add(fraction.len());
+    if total_digits > 38 {
+        let digits = [whole, fraction].concat();
+        let mag = num_bigint::BigInt::parse_bytes(&digits, 10)?;
+        return Some(Mantissa::from_bigint(if negative { -mag } else { mag }));
+    }
+    let mut value = 0_u128;
+    for &byte in whole.iter().chain(fraction) {
+        value = value * 10 + u128::from(byte - b'0');
+    }
+
+    Some(if let Ok(signed) = i128::try_from(value) {
+        Mantissa::Small(if negative { -signed } else { signed })
+    } else if negative && value == i128::MIN.unsigned_abs() {
+        Mantissa::Small(i128::MIN)
+    } else {
+        let mag = num_bigint::BigInt::from(value);
+        Mantissa::from_bigint(if negative { -mag } else { mag })
+    })
+}
+
 impl FromStr for Decimal {
     type Err = Error;
 
@@ -385,48 +434,9 @@ impl FromStr for Decimal {
         let places = i64::try_from(fraction.len()).map_err(|_| invalid())?;
         let base_exponent = exponent.checked_sub(places).ok_or_else(invalid)?;
 
-        let whole_bytes = whole.as_bytes();
-        let frac_bytes = fraction.as_bytes();
-        let whole_lead = whole_bytes
-            .iter()
-            .position(|&byte| byte != b'0')
-            .unwrap_or(whole_bytes.len());
-        let frac_end = frac_bytes
-            .iter()
-            .rposition(|&byte| byte != b'0')
-            .map_or(0, |pos| pos + 1);
-        let (sig_whole, sig_frac, trailing_zeros) = if frac_end > 0 {
-            let trimmed_frac = frac_bytes.get(..frac_end).unwrap_or(&[]);
-            let frac_tail = frac_bytes.len() - frac_end;
-            if whole_lead < whole_bytes.len() {
-                (
-                    whole_bytes.get(whole_lead..).unwrap_or(&[]),
-                    trimmed_frac,
-                    frac_tail,
-                )
-            } else {
-                let frac_lead = trimmed_frac
-                    .iter()
-                    .position(|&byte| byte != b'0')
-                    .unwrap_or(trimmed_frac.len());
-                (
-                    &[][..],
-                    trimmed_frac.get(frac_lead..).unwrap_or(&[]),
-                    frac_tail,
-                )
-            }
-        } else if whole_lead < whole_bytes.len() {
-            let trimmed_whole = whole_bytes.get(whole_lead..).unwrap_or(&[]);
-            let whole_end = trimmed_whole
-                .iter()
-                .rposition(|&byte| byte != b'0')
-                .map_or(0, |pos| pos + 1);
-            (
-                trimmed_whole.get(..whole_end).unwrap_or(&[]),
-                &[][..],
-                frac_bytes.len() + (trimmed_whole.len() - whole_end),
-            )
-        } else {
+        let Some((sig_whole, sig_frac, trailing_zeros)) =
+            significant_digits(whole.as_bytes(), fraction.as_bytes())
+        else {
             return Ok(Decimal {
                 mantissa: Mantissa::Small(0),
                 exponent: 0,
@@ -439,27 +449,7 @@ impl FromStr for Decimal {
             .ok_or(Error::Exponent { exponent: i64::MAX })?;
         let norm_exponent = Decimal::checked_exponent(norm_exponent)?;
 
-        let total_digits = sig_whole.len().saturating_add(sig_frac.len());
-        let mantissa = if total_digits <= 38 {
-            let mut value = 0_u128;
-            for &byte in sig_whole.iter().chain(sig_frac) {
-                value = value * 10 + u128::from(byte - b'0');
-            }
-            if let Ok(signed) = i128::try_from(value) {
-                Mantissa::Small(if negative { -signed } else { signed })
-            } else if negative && value == i128::MIN.unsigned_abs() {
-                Mantissa::Small(i128::MIN)
-            } else {
-                let mag = num_bigint::BigInt::from(value);
-                Mantissa::from_bigint(if negative { -mag } else { mag })
-            }
-        } else {
-            let mut buf = Vec::with_capacity(total_digits);
-            buf.extend_from_slice(sig_whole);
-            buf.extend_from_slice(sig_frac);
-            let mag = num_bigint::BigInt::parse_bytes(&buf, 10).ok_or_else(invalid)?;
-            Mantissa::from_bigint(if negative { -mag } else { mag })
-        };
+        let mantissa = parse_mantissa(sig_whole, sig_frac, negative).ok_or_else(invalid)?;
 
         Ok(Decimal {
             mantissa,

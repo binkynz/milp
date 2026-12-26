@@ -33,6 +33,32 @@ impl RowCoeff {
     }
 }
 
+impl Residual {
+    pub(super) fn from_rhs(rhs: &[num_bigint::BigInt]) -> Residual {
+        let small: Option<Vec<i128>> = rhs.iter().map(num_bigint::BigInt::to_i128).collect();
+        match small {
+            Some(small) => Residual::Small(small),
+            None => Residual::Big(rhs.iter().map(SignedLimbs::from_bigint).collect()),
+        }
+    }
+
+    /// Writes every entry modulo `P` into `out`.
+    pub(super) fn reduce_mod_p<P: modular::PrimeSpec>(&self, out: &mut [u64]) {
+        match self {
+            Residual::Small(small) => {
+                for (slot, &rem) in out.iter_mut().zip(small) {
+                    *slot = super::mod_p_i128::<P>(rem);
+                }
+            }
+            Residual::Big(big) => {
+                for (slot, rem) in out.iter_mut().zip(big) {
+                    *slot = rem.mod_p::<P>();
+                }
+            }
+        }
+    }
+}
+
 impl SignedLimbs {
     fn from_i128(val: i128) -> Self {
         let mut s = Self {

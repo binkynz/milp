@@ -389,6 +389,63 @@ pub(crate) fn solve_session_with_request(
     Ok(detailed.outcome)
 }
 
+/// Everything read off an optimum before its view is released for verification.
+struct RawOptimum {
+    objective_approx: f64,
+    verified: verify::VerifiedBounds,
+    primal: Vec<f64>,
+    reduced_costs: Option<verify::RawReducedCostBundle>,
+    vertex_confirmation: solve::solution::VertexConfirmation,
+}
+
+impl RawOptimum {
+    fn read(
+        view: &solve::solution::View<'_>,
+        lowered: &LoweredModel,
+        options: &SessionSolveOptions<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<Self, DirectError> {
+        let objective_approx = view.objective()?;
+        let verified = verify::extract_safe_bounds(view, options.bound_mode, clock)?;
+        let cutoff = match options.reduced_cost_capture {
+            verify::ReducedCostCapture::Off => None,
+            verify::ReducedCostCapture::All => Some(None),
+            verify::ReducedCostCapture::FixingCutoff(cutoff) => Some(Some(cutoff)),
+        };
+        let reduced_costs = match cutoff {
+            Some(cutoff) => verify::extract_safe_reduced_costs_filtered(
+                view,
+                &lowered.col_map,
+                &lowered.col_integrality,
+                options.bound_mode,
+                cutoff,
+                clock,
+            )?,
+            None => None,
+        };
+        let primal: Vec<f64> = if options.capture_primal.is_on() {
+            lowered
+                .col_map
+                .iter()
+                .map(|&sid| view.value(sid).unwrap_or(0.0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // One unscaled read per mapped column.
+        if !primal.is_empty() {
+            clock.record_scan(primal.len());
+        }
+        Ok(Self {
+            objective_approx,
+            verified,
+            primal,
+            reduced_costs,
+            vertex_confirmation: view.vertex_confirmation(),
+        })
+    }
+}
+
 pub(crate) fn solve_session_detailed(
     sess: &mut session::Session,
     req: solve::Request,
@@ -398,86 +455,31 @@ pub(crate) fn solve_session_detailed(
     clock: &mut clock::DetClock,
 ) -> Result<DetailedSessionOutcome, DirectError> {
     enum RawSolved {
-        Optimal {
-            objective_approx: f64,
-            verified: Box<verify::VerifiedBounds>,
-            primal: Vec<f64>,
-            reduced_costs: Option<verify::RawReducedCostBundle>,
-            vertex_confirmation: solve::solution::VertexConfirmation,
-        },
+        Optimal(Box<RawOptimum>),
         Infeasible(cert::Farkas),
         Cutoff(bound::Safe),
         Unsolved(solve::Unsolved),
     }
 
-    let raw = {
-        let outcome = sess.solve_with_clock(req, cancel, clock)?;
-        match outcome {
-            solve::Outcome::Optimal(view) => {
-                let vertex_confirmation = view.vertex_confirmation();
-                let objective_approx = view.objective()?;
-                let verified = Box::new(verify::extract_safe_bounds(
-                    &view,
-                    options.bound_mode,
-                    clock,
-                )?);
-                let reduced_costs = match options.reduced_cost_capture {
-                    verify::ReducedCostCapture::Off => None,
-                    verify::ReducedCostCapture::All => verify::extract_safe_reduced_costs_filtered(
-                        &view,
-                        &lowered.col_map,
-                        &lowered.col_integrality,
-                        options.bound_mode,
-                        None,
-                        clock,
-                    )?,
-                    verify::ReducedCostCapture::FixingCutoff(cutoff) => {
-                        verify::extract_safe_reduced_costs_filtered(
-                            &view,
-                            &lowered.col_map,
-                            &lowered.col_integrality,
-                            options.bound_mode,
-                            Some(cutoff),
-                            clock,
-                        )?
-                    }
-                };
-                let primal = if options.capture_primal.is_on() {
-                    let mut primal = Vec::with_capacity(lowered.col_map.len());
-                    for &sid in &lowered.col_map {
-                        primal.push(view.value(sid).unwrap_or(0.0));
-                    }
-                    // One unscaled read per mapped column.
-                    if !primal.is_empty() {
-                        clock.record_scan(primal.len());
-                    }
-                    primal
-                } else {
-                    Vec::new()
-                };
-                RawSolved::Optimal {
-                    objective_approx,
-                    verified,
-                    primal,
-                    reduced_costs,
-                    vertex_confirmation,
-                }
-            }
-            solve::Outcome::Infeasible(farkas) => RawSolved::Infeasible(farkas),
-            solve::Outcome::Cutoff(safe_bound) => RawSolved::Cutoff(safe_bound),
-            solve::Outcome::Unsolved(unsolved) => RawSolved::Unsolved(unsolved),
-            _ => return Err(DirectError::UnexpectedOutcome),
+    let raw = match sess.solve_with_clock(req, cancel, clock)? {
+        solve::Outcome::Optimal(view) => {
+            RawSolved::Optimal(Box::new(RawOptimum::read(&view, lowered, &options, clock)?))
         }
+        solve::Outcome::Infeasible(farkas) => RawSolved::Infeasible(farkas),
+        solve::Outcome::Cutoff(safe_bound) => RawSolved::Cutoff(safe_bound),
+        solve::Outcome::Unsolved(unsolved) => RawSolved::Unsolved(unsolved),
+        _ => return Err(DirectError::UnexpectedOutcome),
     };
 
     match raw {
-        RawSolved::Optimal {
-            objective_approx,
-            verified,
-            primal,
-            reduced_costs,
-            vertex_confirmation,
-        } => {
+        RawSolved::Optimal(optimum) => {
+            let RawOptimum {
+                objective_approx,
+                verified,
+                primal,
+                reduced_costs,
+                vertex_confirmation,
+            } = *optimum;
             let safe_bound = verified.safe_bound;
             let primal_dual_verified = match verified.primal_dual {
                 Some(ref cert) => {

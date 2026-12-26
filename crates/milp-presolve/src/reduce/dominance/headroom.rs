@@ -1,6 +1,6 @@
 //! Metered locking-row lookup and activity headroom proofs for column dominance.
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 
 use super::super as reduce;
 use super::super::super::{math, working};
@@ -263,10 +263,10 @@ fn headroom_row_proves(
     let check_bound = |rhs: i128, m_i: i128, side: domain::Side| -> bool {
         match (pair_integrality, side) {
             (DominancePairIntegrality::BothInteger, domain::Side::Upper) => {
-                math::RowMath::floor_div(rhs, m_i).is_some_and(|bound| bound <= target_sum)
+                util::floor_div_i128(rhs, m_i).is_some_and(|bound| bound <= target_sum)
             }
             (DominancePairIntegrality::BothInteger, domain::Side::Lower) => {
-                math::RowMath::ceil_div(rhs, m_i).is_some_and(|bound| bound >= target_sum)
+                util::ceil_div_i128(rhs, m_i).is_some_and(|bound| bound >= target_sum)
             }
             (DominancePairIntegrality::Mixed, domain::Side::Upper) => {
                 target_sum.checked_mul(m_i).is_some_and(|lim| rhs <= lim)

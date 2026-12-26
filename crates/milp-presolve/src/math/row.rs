@@ -83,18 +83,6 @@ pub struct ColumnDomains<'a> {
 }
 
 impl RowMath {
-    /// Exact integer floor `floor(numerator / denominator)` for `denominator != 0`.
-    #[must_use]
-    pub fn floor_div(numerator: i128, denominator: i128) -> Option<i128> {
-        util::floor_div_i128(numerator, denominator)
-    }
-
-    /// Exact integer ceiling `ceil(numerator / denominator)` for `denominator != 0`.
-    #[must_use]
-    pub fn ceil_div(numerator: i128, denominator: i128) -> Option<i128> {
-        util::ceil_div_i128(numerator, denominator)
-    }
-
     /// Returns true if column `idx` is an integer with `[l, l + 1]` unit domain.
     #[must_use]
     pub fn is_unit_span_integer(
@@ -185,14 +173,14 @@ impl RowMath {
         }
 
         let new_lower = match folded.lower {
-            Some(v) => match Self::ceil_div(v, d_i128) {
+            Some(v) => match util::ceil_div_i128(v, d_i128) {
                 Some(d) => Some(d),
                 None => return ScaleResult::Invalid,
             },
             None => None,
         };
         let new_upper = match folded.upper {
-            Some(v) => match Self::floor_div(v, d_i128) {
+            Some(v) => match util::floor_div_i128(v, d_i128) {
                 Some(d) => Some(d),
                 None => return ScaleResult::Invalid,
             },
@@ -252,11 +240,11 @@ impl RowMath {
         match (kind, side) {
             (problem::column::Integrality::Integer, domain::Side::Upper)
             | (problem::column::Integrality::Continuous, domain::Side::Lower) => {
-                Self::floor_div(numerator, denominator)
+                util::floor_div_i128(numerator, denominator)
             }
             (problem::column::Integrality::Integer, domain::Side::Lower)
             | (problem::column::Integrality::Continuous, domain::Side::Upper) => {
-                Self::ceil_div(numerator, denominator)
+                util::ceil_div_i128(numerator, denominator)
             }
         }
     }
@@ -800,28 +788,6 @@ mod tests {
             ),
             super::ScaleResult::Unchanged
         );
-    }
-
-    #[test]
-    fn floor_and_ceil_div_handle_i128_min_extremes() {
-        assert_eq!(
-            super::RowMath::floor_div(i128::MIN, -2),
-            Some(1_i128 << 126)
-        );
-        assert_eq!(
-            super::RowMath::ceil_div(i128::MIN, 2),
-            Some(-(1_i128 << 126))
-        );
-        assert_eq!(super::RowMath::floor_div(i128::MIN, i128::MIN), Some(1));
-        assert_eq!(super::RowMath::ceil_div(i128::MIN, i128::MIN), Some(1));
-        assert_eq!(super::RowMath::floor_div(1, i128::MIN), Some(-1));
-        assert_eq!(super::RowMath::ceil_div(1, i128::MIN), Some(0));
-        assert_eq!(super::RowMath::floor_div(-1, i128::MIN), Some(0));
-        assert_eq!(super::RowMath::ceil_div(-1, i128::MIN), Some(1));
-        assert_eq!(super::RowMath::floor_div(i128::MAX, i128::MIN), Some(-1));
-        assert_eq!(super::RowMath::ceil_div(i128::MAX, i128::MIN), Some(0));
-        assert_eq!(super::RowMath::floor_div(i128::MIN, -1), None);
-        assert_eq!(super::RowMath::ceil_div(i128::MIN, -1), None);
     }
 
     #[test]

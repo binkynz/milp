@@ -1,10 +1,10 @@
 //! Clique-group fixings, non-clique implied bounds, and literal helpers.
 
-use milp_core::{domain, problem};
+use milp_core::{domain, problem, util};
 use milp_model::kernel;
 
 use super::tighten;
-use crate::{math, record, working};
+use crate::{record, working};
 
 /// Borrowed view of the row fields read during clique-group fixing and bound tightening.
 #[derive(Clone, Copy)]
@@ -182,7 +182,7 @@ pub(super) fn apply_non_clique_implied_bounds(
                 };
                 if let Some(rest) = min_rest
                     && let Some(rem) = u.checked_sub(rest)
-                    && let Some(raw_ub) = math::RowMath::floor_div(rem, coeff)
+                    && let Some(raw_ub) = util::floor_div_i128(rem, coeff)
                     && let Ok(val) = i64::try_from(raw_ub)
                     && domain::Bounds::admits(i128::from(val))
                     && (o.upper_open || val < b.upper())
@@ -200,7 +200,7 @@ pub(super) fn apply_non_clique_implied_bounds(
                 };
                 if let Some(rest) = min_rest
                     && let Some(rem) = u.checked_sub(rest)
-                    && let Some(raw_lb) = math::RowMath::ceil_div(rem, coeff)
+                    && let Some(raw_lb) = util::ceil_div_i128(rem, coeff)
                     && let Ok(val) = i64::try_from(raw_lb)
                     && domain::Bounds::admits(i128::from(val))
                     && (o.lower_open || val > b.lower())
@@ -229,7 +229,7 @@ pub(super) fn apply_non_clique_implied_bounds(
                 };
                 if let Some(rest) = max_rest
                     && let Some(rem) = l.checked_sub(rest)
-                    && let Some(raw_lb) = math::RowMath::ceil_div(rem, coeff)
+                    && let Some(raw_lb) = util::ceil_div_i128(rem, coeff)
                     && let Ok(val) = i64::try_from(raw_lb)
                     && domain::Bounds::admits(i128::from(val))
                     && (o2.lower_open || val > b2.lower())
@@ -247,7 +247,7 @@ pub(super) fn apply_non_clique_implied_bounds(
                 };
                 if let Some(rest) = max_rest
                     && let Some(rem) = l.checked_sub(rest)
-                    && let Some(raw_ub) = math::RowMath::floor_div(rem, coeff)
+                    && let Some(raw_ub) = util::floor_div_i128(rem, coeff)
                     && let Ok(val) = i64::try_from(raw_ub)
                     && domain::Bounds::admits(i128::from(val))
                     && (o2.upper_open || val < b2.upper())

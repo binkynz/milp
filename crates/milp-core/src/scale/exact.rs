@@ -105,7 +105,7 @@ fn try_scale_continuous_small(
     let hi_pair = opt_small_ratio(hi_dec)?;
     let lo_d = lo_pair.map_or(1_u128, |(_, d)| d);
     let hi_d = hi_pair.map_or(1_u128, |(_, d)| d);
-    let lcm = ratio::lcm_u128(lo_d, hi_d)?;
+    let lcm = integer::lcm_u128(lo_d, hi_d)?;
     if lcm == 1 {
         return Some((
             num_bigint::BigInt::one(),
@@ -311,7 +311,7 @@ fn fill_small_terms(
             let g = if n_abs == 1 {
                 1
             } else {
-                ratio::gcd_fast(n_abs, s)
+                integer::gcd_u128(n_abs, s)
             };
             let (rn_abs, rs) = if g == 1 {
                 (n_abs, s)
@@ -323,7 +323,7 @@ fn fill_small_terms(
             (rn, rd)
         };
         if rd != 1 {
-            lcm = ratio::lcm_u128(lcm, rd)?;
+            lcm = integer::lcm_u128(lcm, rd)?;
         }
         scratch.push(SmallTerm {
             col: *c,
@@ -358,7 +358,7 @@ fn try_build_small_row(
     let hi_pair = opt_small_ratio(row.upper.as_ref())?;
     for &(_, d) in [&lo_pair, &hi_pair].into_iter().flatten() {
         if d != 1 {
-            lcm = ratio::lcm_u128(lcm, d)?;
+            lcm = integer::lcm_u128(lcm, d)?;
         }
     }
     let lo_int = opt_scale_i128(lo_pair, lcm)?;

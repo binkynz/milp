@@ -72,6 +72,49 @@ impl ObjectiveCutoffCache {
         }
     }
 
+    /// Whether nothing moved since the last full check against `(cutoff, prune_ties)`.
+    pub(super) fn is_clean(&self, cutoff: &number::Rational, prune_ties: bool) -> bool {
+        !self.obj_dirty
+            && self
+                .last_checked
+                .as_ref()
+                .is_some_and(|(prev_cut, prev_ties)| prev_cut == cutoff && *prev_ties == prune_ties)
+    }
+
+    /// Terms whose spread exceeds the slack left below `rhs`, widest first, or `None` when the
+    /// activity rules every tightening out.
+    pub(super) fn tightenable_terms(&self, rhs: i128) -> Option<Vec<usize>> {
+        let act = self.act;
+        let slack = rhs.checked_sub(act.min_finite);
+        let exceeds_slack = |spread: Option<Reverse<i128>>| {
+            spread.is_none_or(|Reverse(sp)| slack.is_some_and(|gap| sp > gap))
+        };
+        if act.free_min > 1 || (act.free_max == 0 && act.max_finite <= rhs) {
+            return None;
+        }
+        if act.free_min == 0
+            && !self
+                .active_spreads
+                .first()
+                .is_some_and(|&(spread, _)| exceeds_slack(spread))
+        {
+            return None;
+        }
+        let terms = self
+            .active_spreads
+            .iter()
+            .take_while(|&&(spread, _)| {
+                if act.free_min == 1 {
+                    spread.is_none()
+                } else {
+                    exceeds_slack(spread)
+                }
+            })
+            .map(|&(_, term_idx)| usize::try_from(term_idx).unwrap_or(usize::MAX))
+            .collect();
+        Some(terms)
+    }
+
     pub(super) fn update_term_spread(
         &mut self,
         term_idx: u32,

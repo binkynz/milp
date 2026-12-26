@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use milp_core::clock;
-use milp_core::domain;
-use milp_core::problem::{column, constraint};
+use milp_core::problem::constraint;
+use milp_core::space::validity;
 use milp_core::util;
 
 use super::extract;
@@ -17,24 +17,6 @@ impl super::Structure {
     /// pricing extraction operations on `clock`.
     #[must_use]
     pub fn extract_from_model(km: &model::Model, clock: &mut clock::DetClock) -> Self {
-        let mut out = Self {
-            cliques: super::CliqueTable::new(),
-            gubs: super::GubTable::new(),
-            implications: super::ImplicationTable::new(),
-            vubs: super::VubTable::new(),
-            locks: super::LockTable::with_cols(km.num_cols()),
-        };
-        let root_validity = super::global_validity();
-        let cols = km.columns();
-        let mut seen_imps: BTreeSet<(
-            column::Id,
-            domain::Side,
-            i64,
-            column::Id,
-            domain::Side,
-            i64,
-        )> = BTreeSet::new();
-
         let base_ops = util::sat_u64(km.total_nnz())
             .saturating_mul(64)
             .saturating_add(65_536);
@@ -45,6 +27,44 @@ impl super::Structure {
         let mut frame = clock.push_frame_sub_ticks(cap_sub_ticks);
         let clk = frame.clock_mut();
 
+        let mut build = Build {
+            out: Self {
+                cliques: super::CliqueTable::new(),
+                gubs: super::GubTable::new(),
+                implications: super::ImplicationTable::new(),
+                vubs: super::VubTable::new(),
+                locks: super::LockTable::with_cols(km.num_cols()),
+            },
+            seen_imps: BTreeSet::new(),
+            validity: super::global_validity(),
+        };
+        build.add_linear_rows(km, clk);
+        build.add_indicators(km, clk);
+        build.add_cardinalities(km, clk);
+        let Build {
+            mut out, validity, ..
+        } = build;
+
+        // Do not expand all cliques pairwise into `implications` here: `Propagation`
+        // handles cliques natively via `cliques_of(col)`, and O(|C|^2) expansion inflates
+        // propagation clock work across set-partitioning and assignment models.
+        gub::extract_structure_gubs(km, &mut out, validity, clk);
+        let _ = frame.finish();
+
+        out
+    }
+}
+
+/// Structure under construction. Locks are always complete; the rest stops with the frame.
+struct Build {
+    out: super::Structure,
+    seen_imps: BTreeSet<extract::ImplicationKey>,
+    validity: validity::Validity,
+}
+
+impl Build {
+    fn add_linear_rows(&mut self, km: &model::Model, clk: &mut clock::DetClock) {
+        let cols = km.columns();
         for (slot, row) in km.linear_rows().iter().enumerate() {
             let terms = km.linear_terms(slot);
             // One op per term: the lock update and the unit-clique scan both touch it.
@@ -53,30 +73,16 @@ impl super::Structure {
                 util::sat_u64(terms.len().max(1)),
             );
             for term in terms {
-                out.locks.lock_term(term.column, term.coeff, row.range);
+                self.out.locks.lock_term(term.column, term.coeff, row.range);
             }
             if clk.is_frame_expired() {
                 continue;
             }
-            let is_unit_clique = if let Some((sense, members)) =
-                extract::try_extract_unit_clique(terms, row.range, cols)
-            {
-                // Inserting sorts, dedups, and links every member into the column index.
-                let inserted = members.len();
-                let _ = out.cliques.insert(super::CliqueRecord {
-                    members,
-                    sense,
-                    support: Some(row.id),
-                    validity: root_validity,
-                });
-                clk.record(
-                    clock::CounterFamily::Detection,
-                    util::sat_u64(inserted.max(1)),
-                );
-                true
-            } else {
-                false
-            };
+            let clique = extract::try_extract_unit_clique(terms, row.range, cols);
+            let is_unit_clique = clique.is_some();
+            if let Some((sense, members)) = clique {
+                self.insert_clique(members, sense, row.id, clk);
+            }
             if terms.len() == 2 {
                 extract::extract_two_var_vubs_and_implications(
                     extract::TwoVarRowContext {
@@ -85,112 +91,105 @@ impl super::Structure {
                         row_id: row.id,
                         cols,
                         is_unit_clique,
-                        validity: root_validity,
+                        validity: self.validity,
                     },
-                    &mut out,
-                    &mut seen_imps,
+                    &mut self.out,
+                    &mut self.seen_imps,
                 );
             }
         }
+    }
 
-        // Indicator constraints lock both control literal and every payload term
-        // so down/up-lock reductions cannot fix payload columns unsoundly.
+    /// Indicator constraints lock both control literal and every payload term
+    /// so down/up-lock reductions cannot fix payload columns unsoundly.
+    fn add_indicators(&mut self, km: &model::Model, clk: &mut clock::DetClock) {
         for (slot, ind) in km.indicators().iter().enumerate() {
             let terms = km.indicator_terms(slot);
             clk.record(
                 clock::CounterFamily::Detection,
                 util::sat_u64(terms.len().saturating_add(1)),
             );
-            out.locks.lock_both(ind.literal);
+            self.out.locks.lock_both(ind.literal);
             for term in terms {
                 match ind.mode {
                     constraint::IndicatorMode::If => {
-                        out.locks.lock_term(term.column, term.coeff, ind.range);
+                        self.out.locks.lock_term(term.column, term.coeff, ind.range);
                     }
                     constraint::IndicatorMode::OnlyIf | constraint::IndicatorMode::Iff | _ => {
-                        out.locks.lock_both(term.column);
+                        self.out.locks.lock_both(term.column);
                     }
                 }
             }
-            if !clk.is_frame_expired()
-                && terms.len() == 1
-                && let Some(only) = terms.first()
+            if clk.is_frame_expired() {
+                continue;
+            }
+            if let [only] = terms
+                && only.coeff == 1
+                && ind.mode.includes_if()
             {
                 let (lo, hi) = ind.range.bounds();
-                let trig = trail::Literal::from_indicator(ind.literal, ind.active_on);
-                if only.coeff == 1 && ind.mode.includes_if() {
-                    if let Some(v) = lo {
-                        extract::insert_unique_implication(
-                            &mut out.implications,
-                            &mut seen_imps,
-                            super::ImplicationEdge {
-                                trigger: trig,
-                                implied: trail::Literal::lower(only.column, v),
-                                support: Some(ind.id),
-                                validity: root_validity,
-                            },
-                        );
-                    }
-                    if let Some(v) = hi {
-                        extract::insert_unique_implication(
-                            &mut out.implications,
-                            &mut seen_imps,
-                            super::ImplicationEdge {
-                                trigger: trig,
-                                implied: trail::Literal::upper(only.column, v),
-                                support: Some(ind.id),
-                                validity: root_validity,
-                            },
-                        );
-                    }
+                let implied = [
+                    lo.map(|v| trail::Literal::lower(only.column, v)),
+                    hi.map(|v| trail::Literal::upper(only.column, v)),
+                ];
+                for implied in implied.into_iter().flatten() {
+                    extract::insert_unique_implication(
+                        &mut self.out.implications,
+                        &mut self.seen_imps,
+                        super::ImplicationEdge {
+                            trigger: trail::Literal::from_indicator(ind.literal, ind.active_on),
+                            implied,
+                            support: Some(ind.id),
+                            validity: self.validity,
+                        },
+                    );
                 }
             }
         }
+    }
 
+    fn add_cardinalities(&mut self, km: &model::Model, clk: &mut clock::DetClock) {
         for (slot, card) in km.cardinalities().iter().enumerate() {
-            let cols_slice = km.cardinality_columns(slot);
+            let cols = km.cardinality_columns(slot);
             clk.record(
                 clock::CounterFamily::Detection,
-                util::sat_u64(cols_slice.len().max(1)),
+                util::sat_u64(cols.len().max(1)),
             );
             let card_range = card.sense.to_domain_range(card.rhs);
-            for &col in cols_slice {
-                out.locks.lock_term(col, 1, card_range);
+            for &col in cols {
+                self.out.locks.lock_term(col, 1, card_range);
             }
-            if !clk.is_frame_expired()
-                && card.rhs == 1
-                && matches!(
-                    card.sense,
-                    constraint::CardinalitySense::AtMost | constraint::CardinalitySense::Equal
-                )
-            {
-                let members = cols_slice
-                    .iter()
-                    .map(|&c| super::BinaryLiteral::new(c, super::BinaryPolarity::One))
-                    .collect::<Vec<_>>();
-                let sense = match card.sense {
-                    constraint::CardinalitySense::Equal => super::CliqueSense::ExactlyOne,
-                    _ => super::CliqueSense::AtMostOne,
-                };
-                if members.len() >= 2 {
-                    let inserted = members.len();
-                    let _ = out.cliques.insert(super::CliqueRecord {
-                        members,
-                        sense,
-                        support: Some(card.id),
-                        validity: root_validity,
-                    });
-                    clk.record(clock::CounterFamily::Detection, util::sat_u64(inserted));
-                }
+            let sense = match card.sense {
+                constraint::CardinalitySense::Equal => super::CliqueSense::ExactlyOne,
+                constraint::CardinalitySense::AtMost => super::CliqueSense::AtMostOne,
+                _ => continue,
+            };
+            if clk.is_frame_expired() || card.rhs != 1 || cols.len() < 2 {
+                continue;
             }
+            let members = cols
+                .iter()
+                .map(|&c| super::BinaryLiteral::new(c, super::BinaryPolarity::One))
+                .collect();
+            self.insert_clique(members, sense, card.id, clk);
         }
+    }
 
-        // Do not expand all cliques pairwise into `implications` here: `Propagation`
-        // handles cliques natively via `cliques_of(col)`, and O(|C|^2) expansion inflates
-        // propagation clock work across set-partitioning and assignment models.
-        gub::extract_structure_gubs(km, &mut out, root_validity, clk);
-        let _ = frame.finish();
-
-        out
+    /// Inserting sorts, dedups, and links every member into the column index.
+    fn insert_clique(
+        &mut self,
+        members: Vec<super::BinaryLiteral>,
+        sense: super::CliqueSense,
+        support: constraint::Id,
+        clk: &mut clock::DetClock,
+    ) {
+        let ops = util::sat_u64(members.len().max(1));
+        let _ = self.out.cliques.insert(super::CliqueRecord {
+            members,
+            sense,
+            support: Some(support),
+            validity: self.validity,
+        });
+        clk.record(clock::CounterFamily::Detection, ops);
     }
 }

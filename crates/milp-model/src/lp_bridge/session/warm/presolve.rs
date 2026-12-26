@@ -46,15 +46,7 @@ impl session::LpSession {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<session::PresolveWarmOutcome, session::SessionError> {
-        if !matches!(
-            self.basis.presolve_warm_state,
-            session::PresolveWarmState::Untried
-        ) || self.basis.loaded_basis.is_some()
-            || !self.cuts.cuts.is_empty()
-            || self.row_origins.is_restricted()
-            || self.simplex.is_optimal()
-            || self.simplex.counters().pivots > 0
-        {
+        if !self.starts_cold() {
             return Ok(session::PresolveWarmOutcome::default());
         }
         self.basis.presolve_warm_state = session::PresolveWarmState::Attempted;
@@ -119,24 +111,7 @@ impl session::LpSession {
             self.policy.to_simplex_policy(),
             self.nested_execution(),
         );
-        if active_obj_slot > 0 {
-            let oid = self
-                .lowered
-                .objective_ids
-                .get(active_obj_slot)
-                .copied()
-                .ok_or(session::SessionError::InvalidObjective {
-                    slot: Some(active_obj_slot),
-                })?;
-            reduced.session.activate(oid).map_err(|error| {
-                fault::activation(
-                    error,
-                    session::SessionError::InvalidObjective {
-                        slot: Some(active_obj_slot),
-                    },
-                )
-            })?;
-        }
+        self.activate_reduced(&mut reduced, active_obj_slot)?;
         let stop = solve_steering(
             &mut reduced.session,
             request.pivots,
@@ -167,6 +142,34 @@ impl session::LpSession {
         };
 
         Ok(report(status, applied_warm, red_pivots))
+    }
+
+    /// Whether nothing has solved, loaded, or extended this session yet.
+    fn starts_cold(&self) -> bool {
+        matches!(
+            self.basis.presolve_warm_state,
+            session::PresolveWarmState::Untried
+        ) && self.basis.loaded_basis.is_none()
+            && self.cuts.cuts.is_empty()
+            && !self.row_origins.is_restricted()
+            && !self.simplex.is_optimal()
+            && self.simplex.counters().pivots == 0
+    }
+
+    fn activate_reduced(
+        &self,
+        reduced: &mut milp_lp::presolve::ReducedLp,
+        slot: usize,
+    ) -> Result<(), session::SessionError> {
+        if slot == 0 {
+            return Ok(());
+        }
+        let invalid = || session::SessionError::InvalidObjective { slot: Some(slot) };
+        let &oid = self.lowered.objective_ids.get(slot).ok_or_else(invalid)?;
+        reduced
+            .session
+            .activate(oid)
+            .map_err(|error| fault::activation(error, invalid()))
     }
 
     /// Resumes an in-progress reduced presolve LP session paused at `Cause::Budget`, continuing

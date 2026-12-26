@@ -76,30 +76,19 @@ fn feasible_linear_interval_for_spec(
         let residual = act.saturating_sub(a.saturating_mul(cur_128));
         let (r_lo, r_hi) = ranges.get(r).copied().unwrap_or((None, None));
 
-        let (var_lo, var_hi) = match (r_lo, r_hi) {
-            (Some(rl), Some(rh)) => {
-                let lhs_min = rl.saturating_sub(residual);
-                let lhs_max = rh.saturating_sub(residual);
-                divide_interval(a, lhs_min, lhs_max)
-            }
-            (Some(rl), None) => {
-                let lhs_min = rl.saturating_sub(residual);
-                if a > 0 {
-                    (ceil_div_i128(lhs_min, a), hi_128)
-                } else {
-                    (lo_128, floor_div_i128(lhs_min, a))
-                }
-            }
-            (None, Some(rh)) => {
-                let lhs_max = rh.saturating_sub(residual);
-                if a > 0 {
-                    (lo_128, floor_div_i128(lhs_max, a))
-                } else {
-                    (ceil_div_i128(lhs_max, a), hi_128)
-                }
-            }
-            (None, None) => (lo_128, hi_128),
+        let min_rhs = r_lo.map(|lo| lo.saturating_sub(residual));
+        let max_rhs = r_hi.map(|hi| hi.saturating_sub(residual));
+        let (lo_rhs, hi_rhs) = if a > 0 {
+            (min_rhs, max_rhs)
+        } else {
+            (max_rhs, min_rhs)
         };
+        // Division only overflows to `2^127`: no value reaches that lower bound, and as an upper
+        // bound it excludes nothing.
+        let var_lo = lo_rhs.map_or(Some(lo_128), |rhs| util::ceil_div_i128(rhs, a))?;
+        let var_hi = hi_rhs
+            .and_then(|rhs| util::floor_div_i128(rhs, a))
+            .unwrap_or(hi_128);
 
         if var_lo > hi_128 || var_hi < lo_128 {
             return None;
@@ -116,26 +105,6 @@ fn feasible_linear_interval_for_spec(
     }
 
     Some((i64::try_from(lo_128).ok()?, i64::try_from(hi_128).ok()?))
-}
-
-fn divide_interval(a: i128, min_rhs: i128, max_rhs: i128) -> (i128, i128) {
-    if a > 0 {
-        (ceil_div_i128(min_rhs, a), floor_div_i128(max_rhs, a))
-    } else {
-        (ceil_div_i128(max_rhs, a), floor_div_i128(min_rhs, a))
-    }
-}
-
-#[inline]
-fn floor_div_i128(num: i128, den: i128) -> i128 {
-    // Callers enforce `den != 0`; the sole `None` is `i128::MIN / -1 = +2^127 > i64::MAX`.
-    util::floor_div_i128(num, den).unwrap_or(i128::MAX)
-}
-
-#[inline]
-fn ceil_div_i128(num: i128, den: i128) -> i128 {
-    // Callers enforce `den != 0`; the sole `None` is `i128::MIN / -1 = +2^127 > i64::MAX`.
-    util::ceil_div_i128(num, den).unwrap_or(i128::MAX)
 }
 
 /// Repairs and polishes `vals` in place within `boxes` across up to
@@ -569,57 +538,6 @@ mod tests {
         .expect("ok");
         let _ = frame.finish();
         assert!(res.is_some());
-    }
-
-    #[test]
-    fn floor_and_ceil_div_i128_satisfy_rational_inequalities_for_both_signs() {
-        let nums = [
-            0_i128,
-            1,
-            -1,
-            5,
-            -5,
-            6,
-            -6,
-            7,
-            -7,
-            i128::from(i64::MIN),
-            i128::from(i64::MIN) + 1,
-            i128::from(i64::MAX),
-            i128::from(i64::MIN) - 3,
-            i128::from(i64::MAX) + 3,
-        ];
-        let dens = [
-            1_i128,
-            -1,
-            2,
-            -2,
-            3,
-            -3,
-            5,
-            -5,
-            i128::from(i64::MAX),
-            i128::from(i64::MIN),
-            i128::from(i64::MAX) + 7,
-            i128::from(i64::MIN) - 7,
-        ];
-        for &n in &nums {
-            for &d in &dens {
-                let fl = super::floor_div_i128(n, d);
-                let cl = super::ceil_div_i128(n, d);
-                let fl_d = fl.checked_mul(d).expect("fl*d fits");
-                let cl_d = cl.checked_mul(d).expect("cl*d fits");
-                if d > 0 {
-                    assert!(fl_d <= n && n < fl_d + d, "floor {n}/{d} -> {fl}");
-                    assert!(cl_d - d < n && n <= cl_d, "ceil {n}/{d} -> {cl}");
-                } else {
-                    assert!(fl_d >= n && n > fl_d + d, "floor {n}/{d} -> {fl}");
-                    assert!(cl_d - d > n && n >= cl_d, "ceil {n}/{d} -> {cl}");
-                }
-            }
-        }
-        assert_eq!(super::floor_div_i128(i128::MIN, -1), i128::MAX);
-        assert_eq!(super::ceil_div_i128(i128::MIN, -1), i128::MAX);
     }
 
     #[test]

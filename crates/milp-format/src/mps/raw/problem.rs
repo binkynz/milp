@@ -2,7 +2,7 @@
 
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
-use milp_core::problem::{self, column, constraint, metadata};
+use milp_core::problem::{self, column, constraint, metadata, objective};
 use milp_core::{domain, raw as core_raw, scale};
 use milp_exact::{decimal, number};
 
@@ -33,26 +33,7 @@ pub(crate) fn from_problem_with_labels(
             .unwrap_or_else(number::Rational::one)
     };
 
-    let obj_spec = if let Some((_, lvl)) = levels.first() {
-        let obj = problem.objectives().objective(lvl.objective()).ok_or(
-            mps::MpsProblemError::Dangling {
-                what: "objective",
-                index: lvl.objective().slot(),
-            },
-        )?;
-        Some((
-            obj,
-            lvl.offset(),
-            rescale.and_then(|r| r.objectives().get(lvl.objective().slot())),
-        ))
-    } else {
-        problem
-            .objectives()
-            .objectives()
-            .first()
-            .map(|obj| (obj, 0_i128, rescale.and_then(|r| r.objectives().first())))
-    };
-
+    let obj_spec = active_objective(problem, levels.first().map(|(_, lvl)| *lvl))?;
     let sense = match obj_spec.and_then(|(_, _, r)| r.map(scale::ObjectiveRescale::sense)) {
         Some(core_raw::RawSense::Maximize) => mps::Sense::Maximise,
         Some(core_raw::RawSense::Minimize) | None => mps::Sense::Minimise,
@@ -60,30 +41,8 @@ pub(crate) fn from_problem_with_labels(
 
     let mut out = raw::MpsAssembler::new(problem.columns().len());
 
-    if let Some((obj, offset, obj_rescale)) = obj_spec {
-        let sigma = obj_rescale
-            .map(|r| r.sigma().clone())
-            .unwrap_or_else(number::Rational::one);
-        let constant = obj_rescale
-            .map(|r| r.constant().clone())
-            .unwrap_or_else(|| number::Rational::from(offset));
-        let const_dec = rational_to_decimal(&constant)?;
-        let mut obj_terms = Vec::with_capacity(obj.terms().len());
-        for &(col_id, coeff) in obj.terms() {
-            if coeff == 0 {
-                continue;
-            }
-            let mut raw_coeff = (number::Rational::from(coeff) * col_scale(col_id.slot()))
-                .checked_div(&sigma)
-                .ok_or(mps::MpsProblemError::Scale(
-                    scale::ScaleError::ZeroObjectiveScale,
-                ))?;
-            if sense == mps::Sense::Maximise {
-                raw_coeff = raw_coeff.negated();
-            }
-            obj_terms.push((col_id.slot(), rational_to_decimal(&raw_coeff)?));
-        }
-        out.push_objective(String::from("obj"), const_dec, obj_terms);
+    if let Some(spec) = obj_spec {
+        push_objective(&mut out, spec, sense, &col_scale)?;
     }
 
     for (cid, item) in problem.constraints().iter() {
@@ -92,64 +51,7 @@ pub(crate) fn from_problem_with_labels(
             .cloned()
             .unwrap_or_else(|| format!("c{}", cid.slot()));
 
-        match item.kind() {
-            constraint::ConstraintKind::Linear(lin) => {
-                let (lo, hi) = range_to_decimal_bounds(lin.range())?;
-                let terms = unscale_terms(lin.terms(), &col_scale)?;
-                out.push_row(name, lo, hi, terms)?;
-            }
-            constraint::ConstraintKind::Indicator(ind) => {
-                if ind.mode() != constraint::IndicatorMode::If {
-                    return Err(mps::MpsProblemError::UnsupportedIndicatorMode {
-                        mode: ind.mode(),
-                    });
-                }
-                let (lo, hi) = range_to_decimal_bounds(ind.range())?;
-                let terms = unscale_terms(ind.terms(), &col_scale)?;
-                let row_idx = out.push_row(name, lo, hi, terms)?;
-                out.indicators.push(mps::Indicator {
-                    row: row_idx,
-                    column: ind.literal().slot(),
-                    active_on: ind.active_on(),
-                });
-            }
-            constraint::ConstraintKind::Cardinality(card) => {
-                let unit_scales = card
-                    .columns()
-                    .iter()
-                    .all(|c| col_scale(c.slot()) == number::Rational::one());
-                if card.sense() == constraint::CardinalitySense::AtMost
-                    && card.rhs() == 1
-                    && unit_scales
-                {
-                    let entries = card
-                        .columns()
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, &c)| {
-                            let weight = i64::try_from(idx.saturating_add(1)).unwrap_or(i64::MAX);
-                            mps::SosEntry {
-                                column: c.slot(),
-                                weight: Some(decimal::Decimal::integer(weight)),
-                            }
-                        })
-                        .collect();
-                    out.sos.push(mps::Sos {
-                        name,
-                        kind: mps::SosKind::S1,
-                        priority: None,
-                        entries,
-                    });
-                } else {
-                    let terms: Vec<(column::Id, i64)> =
-                        card.columns().iter().map(|&c| (c, 1_i64)).collect();
-                    let (lo, hi) = range_to_decimal_bounds(card.range())?;
-                    let dec_terms = unscale_terms(&terms, &col_scale)?;
-                    out.push_row(name, lo, hi, dec_terms)?;
-                }
-            }
-            _ => return Err(mps::MpsProblemError::UnsupportedConstraintKind),
-        }
+        push_constraint(&mut out, name, item, &col_scale)?;
     }
 
     for (col_id, col) in problem.columns().iter() {
@@ -169,6 +71,136 @@ pub(crate) fn from_problem_with_labels(
     }
 
     Ok(out.finish(String::from("problem"), sense)?)
+}
+
+/// Objective row to export: its terms, offset, and rescale.
+type ObjectiveSpec<'a> = (
+    &'a objective::Objective,
+    i128,
+    Option<&'a scale::ObjectiveRescale>,
+);
+
+/// Returns the objective of `level`, or the first objective when no level is registered.
+fn active_objective<'a>(
+    problem: &'a problem::Problem,
+    level: Option<&objective::Level>,
+) -> Result<Option<ObjectiveSpec<'a>>, mps::MpsProblemError> {
+    let objectives = problem.objectives();
+    let (obj, slot, offset) = match level {
+        Some(lvl) => {
+            let slot = lvl.objective().slot();
+            let obj =
+                objectives
+                    .objective(lvl.objective())
+                    .ok_or(mps::MpsProblemError::Dangling {
+                        what: "objective",
+                        index: slot,
+                    })?;
+            (obj, slot, lvl.offset())
+        }
+        None => match objectives.objectives().first() {
+            Some(obj) => (obj, 0, 0),
+            None => return Ok(None),
+        },
+    };
+    let rescale = problem.rescale().and_then(|r| r.objectives().get(slot));
+
+    Ok(Some((obj, offset, rescale)))
+}
+
+fn push_objective(
+    out: &mut raw::MpsAssembler,
+    (obj, offset, rescale): ObjectiveSpec<'_>,
+    sense: mps::Sense,
+    col_scale: &dyn Fn(usize) -> number::Rational,
+) -> Result<(), mps::MpsProblemError> {
+    let sigma = rescale.map_or_else(number::Rational::one, |r| r.sigma().clone());
+    let constant = rescale.map_or_else(|| number::Rational::from(offset), |r| r.constant().clone());
+    let const_dec = rational_to_decimal(&constant)?;
+    let mut obj_terms = Vec::with_capacity(obj.terms().len());
+    for &(col_id, coeff) in obj.terms() {
+        if coeff == 0 {
+            continue;
+        }
+        let mut raw_coeff = (number::Rational::from(coeff) * col_scale(col_id.slot()))
+            .checked_div(&sigma)
+            .ok_or(mps::MpsProblemError::Scale(
+                scale::ScaleError::ZeroObjectiveScale,
+            ))?;
+        if sense == mps::Sense::Maximise {
+            raw_coeff = raw_coeff.negated();
+        }
+        obj_terms.push((col_id.slot(), rational_to_decimal(&raw_coeff)?));
+    }
+    out.push_objective(String::from("obj"), const_dec, obj_terms);
+
+    Ok(())
+}
+
+fn push_constraint(
+    out: &mut raw::MpsAssembler,
+    name: String,
+    item: &constraint::Constraint,
+    col_scale: &dyn Fn(usize) -> number::Rational,
+) -> Result<(), mps::MpsProblemError> {
+    match item.kind() {
+        constraint::ConstraintKind::Linear(lin) => {
+            let (lo, hi) = range_to_decimal_bounds(lin.range())?;
+            let terms = unscale_terms(lin.terms(), col_scale)?;
+            out.push_row(name, lo, hi, terms)?;
+        }
+        constraint::ConstraintKind::Indicator(ind) => {
+            if ind.mode() != constraint::IndicatorMode::If {
+                return Err(mps::MpsProblemError::UnsupportedIndicatorMode { mode: ind.mode() });
+            }
+            let (lo, hi) = range_to_decimal_bounds(ind.range())?;
+            let terms = unscale_terms(ind.terms(), col_scale)?;
+            let row_idx = out.push_row(name, lo, hi, terms)?;
+            out.indicators.push(mps::Indicator {
+                row: row_idx,
+                column: ind.literal().slot(),
+                active_on: ind.active_on(),
+            });
+        }
+        constraint::ConstraintKind::Cardinality(card) => {
+            let unit_scales = card
+                .columns()
+                .iter()
+                .all(|c| col_scale(c.slot()) == number::Rational::one());
+            if card.sense() == constraint::CardinalitySense::AtMost
+                && card.rhs() == 1
+                && unit_scales
+            {
+                let entries = card
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &c)| {
+                        let weight = i64::try_from(idx.saturating_add(1)).unwrap_or(i64::MAX);
+                        mps::SosEntry {
+                            column: c.slot(),
+                            weight: Some(decimal::Decimal::integer(weight)),
+                        }
+                    })
+                    .collect();
+                out.sos.push(mps::Sos {
+                    name,
+                    kind: mps::SosKind::S1,
+                    priority: None,
+                    entries,
+                });
+            } else {
+                let terms: Vec<(column::Id, i64)> =
+                    card.columns().iter().map(|&c| (c, 1_i64)).collect();
+                let (lo, hi) = range_to_decimal_bounds(card.range())?;
+                let dec_terms = unscale_terms(&terms, col_scale)?;
+                out.push_row(name, lo, hi, dec_terms)?;
+            }
+        }
+        _ => return Err(mps::MpsProblemError::UnsupportedConstraintKind),
+    }
+
+    Ok(())
 }
 
 pub(crate) fn from_labelled_problem(

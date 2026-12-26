@@ -1,13 +1,12 @@
 //! Linear, Chvátal-Gomory rounded, and disjunctive split VIPR derivation rules for cutting
 //! planes.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use num_traits::{One as _, Signed as _, Zero as _};
 
-use milp_core::domain;
 use milp_core::problem::{column, constraint};
+use milp_core::{domain, util};
 use milp_model::kernel::cut_proof;
 
 use crate::{self as cert, basis, derive};
@@ -111,50 +110,7 @@ pub(crate) fn derive_linear_or_rounded_cut<S: basis::ProofSink, B: basis::BoundT
     let mut rhs_acc = base_rhs / &div_rat;
 
     // Missing column deltas are derived from active bounds rather than stored column premises.
-    let mut base_it = base_terms.iter().peekable();
-    let mut targ_it = target_by_col.iter().peekable();
-    loop {
-        let (col, base_c, targ_c) = match (base_it.peek(), targ_it.peek()) {
-            (Some(&(bk, _)), Some(&(tk, _))) => match bk.cmp(tk) {
-                Ordering::Less => {
-                    let Some((&col, bv)) = base_it.next() else {
-                        break;
-                    };
-                    (col, Some(bv), None)
-                }
-                Ordering::Greater => {
-                    let Some((&col, tv)) = targ_it.next() else {
-                        break;
-                    };
-                    (col, None, Some(tv))
-                }
-                Ordering::Equal => {
-                    let (Some((&col, bv)), Some((_, tv))) = (base_it.next(), targ_it.next()) else {
-                        break;
-                    };
-                    (col, Some(bv), Some(tv))
-                }
-            },
-            (Some(_), None) => {
-                let Some((&col, bv)) = base_it.next() else {
-                    break;
-                };
-                (col, Some(bv), None)
-            }
-            (None, Some(_)) => {
-                let Some((&col, tv)) = targ_it.next() else {
-                    break;
-                };
-                (col, None, Some(tv))
-            }
-            (None, None) => break,
-        };
-        let scaled_delta = match (targ_c, base_c) {
-            (Some(tv), Some(bv)) => (tv * &div_rat) - bv,
-            (Some(tv), None) => tv * &div_rat,
-            (None, Some(bv)) => -bv.clone(),
-            (None, None) => continue,
-        };
+    for (col, scaled_delta) in util::merge_scaled_deltas(&base_terms, &target_by_col, &div_rat) {
         if scaled_delta.is_zero() {
             continue;
         }

@@ -176,51 +176,10 @@ pub(super) fn adjust_col_activities_parts(
     let delta = activity::ColumnDelta::new(old_box, new_box);
     let mut touched = 1_usize;
 
-    let linear_entries = model.col_linear_entries(col);
-    touched = touched.saturating_add(linear_entries.len());
-    if delta.widened {
-        let new_width = delta.new_width();
-        for entry in linear_entries {
-            if let Some(act) = activities.linear_act.get_mut(entry.row_slot) {
-                if !act.try_adjust_term_delta(entry.coeff, &delta) {
-                    let terms = model.linear_terms(entry.row_slot);
-                    touched = touched.saturating_add(terms.len());
-                    *act = activity::RowActivity::compute(terms, &sync.boxes_cache);
-                }
-                if enqueue {
-                    queues.linear_queue.insert(entry.row_slot);
-                }
-            }
-            if let Some(ub) = activities.linear_max_spreads.get_mut(entry.row_slot)
-                && let Some(cur_ub) = *ub
-            {
-                *ub = activity::term_spread_with_width(entry.coeff, new_width)
-                    .map(|sp| cur_ub.max(sp));
-            }
-        }
-    } else if enqueue {
-        for entry in linear_entries {
-            if let Some(act) = activities.linear_act.get_mut(entry.row_slot) {
-                if !act.try_adjust_term_delta(entry.coeff, &delta) {
-                    let terms = model.linear_terms(entry.row_slot);
-                    touched = touched.saturating_add(terms.len());
-                    *act = activity::RowActivity::compute(terms, &sync.boxes_cache);
-                }
-                queues.linear_queue.insert(entry.row_slot);
-            }
-        }
-    } else {
-        for entry in linear_entries {
-            if let Some(act) = activities.linear_act.get_mut(entry.row_slot)
-                && !act.try_adjust_term_delta(entry.coeff, &delta)
-            {
-                let terms = model.linear_terms(entry.row_slot);
-                touched = touched.saturating_add(terms.len());
-                *act = activity::RowActivity::compute(terms, &sync.boxes_cache);
-            }
-        }
-    }
-
+    let boxes = &sync.boxes_cache;
+    touched = touched.saturating_add(adjust_linear(
+        model, boxes, activities, queues, col, &delta, enqueue,
+    ));
     if enqueue {
         let ind_slots = model.literal_indicator_slots(col);
         touched = touched.saturating_add(ind_slots.len());
@@ -228,50 +187,12 @@ pub(super) fn adjust_col_activities_parts(
             queues.ind_queue.insert(ind_slot);
         }
     }
-
-    let ind_payload_entries = model.col_indicator_payload_entries(col);
-    touched = touched.saturating_add(ind_payload_entries.len());
-    for entry in ind_payload_entries {
-        if let Some(act) = activities.ind_act.get_mut(entry.row_slot) {
-            if !act.try_adjust_term_delta(entry.coeff, &delta) {
-                let terms = model.indicator_terms(entry.row_slot);
-                touched = touched.saturating_add(terms.len());
-                *act = activity::RowActivity::compute(terms, &sync.boxes_cache);
-            }
-            if enqueue {
-                queues.ind_queue.insert(entry.row_slot);
-            }
-        }
-    }
-
-    let card_slots = model.col_cardinality_slots(col);
-    touched = touched.saturating_add(card_slots.len());
-    let is_one_changed = delta.old_is_one != delta.new_is_one;
-    let can_be_one_changed = delta.old_can_be_one != delta.new_can_be_one;
-    if is_one_changed || can_be_one_changed || enqueue {
-        for &card_slot in card_slots {
-            if let Some(ca) = activities.card_act.get_mut(card_slot) {
-                if is_one_changed {
-                    if delta.new_is_one {
-                        ca.fixed_ones = ca.fixed_ones.saturating_add(1);
-                    } else {
-                        ca.fixed_ones = ca.fixed_ones.saturating_sub(1);
-                    }
-                }
-                if can_be_one_changed {
-                    if delta.new_can_be_one {
-                        ca.max_possible_ones = ca.max_possible_ones.saturating_add(1);
-                    } else {
-                        ca.max_possible_ones = ca.max_possible_ones.saturating_sub(1);
-                    }
-                }
-                if enqueue {
-                    queues.card_queue.insert(card_slot);
-                }
-            }
-        }
-    }
-
+    touched = touched.saturating_add(adjust_indicators(
+        model, boxes, activities, queues, col, &delta, enqueue,
+    ));
+    touched = touched.saturating_add(adjust_cardinalities(
+        model, activities, queues, col, &delta, enqueue,
+    ));
     if enqueue {
         touched = touched.saturating_add(1);
         queues.col_struct_queue.insert(slot);
@@ -299,6 +220,124 @@ pub(super) fn adjust_col_activities_parts(
     }
 
     bounds::usize_ops(touched)
+}
+
+/// Moves one term of `act` by `delta`, recomputing the row on `i128` overflow; returns the terms
+/// a recompute scanned.
+#[inline]
+fn adjust_activity<'m>(
+    act: &mut activity::RowActivity,
+    coeff: i64,
+    delta: &activity::ColumnDelta,
+    boxes: &[trail::ColBox],
+    row_terms: impl FnOnce() -> &'m [model::CsrTerm],
+) -> usize {
+    if act.try_adjust_term_delta(coeff, delta) {
+        return 0;
+    }
+    let terms = row_terms();
+    *act = activity::RowActivity::compute(terms, boxes);
+    terms.len()
+}
+
+#[inline]
+fn adjust_linear(
+    model: &model::Model,
+    boxes: &[trail::ColBox],
+    activities: &mut state::ActivityStore,
+    queues: &mut state::DirtyQueues,
+    col: column::Id,
+    delta: &activity::ColumnDelta,
+    enqueue: bool,
+) -> usize {
+    let entries = model.col_linear_entries(col);
+    let mut touched = entries.len();
+    // A widened column can only raise the stored spread bound of its rows.
+    let widened_width = delta.widened.then(|| delta.new_width());
+    for entry in entries {
+        if let Some(act) = activities.linear_act.get_mut(entry.row_slot) {
+            touched =
+                touched.saturating_add(adjust_activity(act, entry.coeff, delta, boxes, || {
+                    model.linear_terms(entry.row_slot)
+                }));
+            if enqueue {
+                queues.linear_queue.insert(entry.row_slot);
+            }
+        }
+        if let Some(new_width) = widened_width
+            && let Some(ub) = activities.linear_max_spreads.get_mut(entry.row_slot)
+            && let Some(cur_ub) = *ub
+        {
+            *ub = activity::term_spread_with_width(entry.coeff, new_width).map(|sp| cur_ub.max(sp));
+        }
+    }
+    touched
+}
+
+#[inline]
+fn adjust_indicators(
+    model: &model::Model,
+    boxes: &[trail::ColBox],
+    activities: &mut state::ActivityStore,
+    queues: &mut state::DirtyQueues,
+    col: column::Id,
+    delta: &activity::ColumnDelta,
+    enqueue: bool,
+) -> usize {
+    let entries = model.col_indicator_payload_entries(col);
+    let mut touched = entries.len();
+    for entry in entries {
+        if let Some(act) = activities.ind_act.get_mut(entry.row_slot) {
+            touched =
+                touched.saturating_add(adjust_activity(act, entry.coeff, delta, boxes, || {
+                    model.indicator_terms(entry.row_slot)
+                }));
+            if enqueue {
+                queues.ind_queue.insert(entry.row_slot);
+            }
+        }
+    }
+    touched
+}
+
+#[inline]
+fn adjust_cardinalities(
+    model: &model::Model,
+    activities: &mut state::ActivityStore,
+    queues: &mut state::DirtyQueues,
+    col: column::Id,
+    delta: &activity::ColumnDelta,
+    enqueue: bool,
+) -> usize {
+    let card_slots = model.col_cardinality_slots(col);
+    let is_one_changed = delta.old_is_one != delta.new_is_one;
+    let can_be_one_changed = delta.old_can_be_one != delta.new_can_be_one;
+    if !(is_one_changed || can_be_one_changed || enqueue) {
+        return card_slots.len();
+    }
+    for &card_slot in card_slots {
+        let Some(ca) = activities.card_act.get_mut(card_slot) else {
+            continue;
+        };
+        if is_one_changed {
+            ca.fixed_ones = if delta.new_is_one {
+                ca.fixed_ones.saturating_add(1)
+            } else {
+                ca.fixed_ones.saturating_sub(1)
+            };
+        }
+        if can_be_one_changed {
+            ca.max_possible_ones = if delta.new_can_be_one {
+                ca.max_possible_ones.saturating_add(1)
+            } else {
+                ca.max_possible_ones.saturating_sub(1)
+            };
+        }
+        if enqueue {
+            queues.card_queue.insert(card_slot);
+        }
+    }
+    card_slots.len()
 }
 
 pub(super) fn apply_literal_parts(

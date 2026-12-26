@@ -6,8 +6,8 @@ use milp_core::clock;
 use milp_core::util;
 use milp_exact::{linear, number};
 use milp_lp::reconstruct as lp_reconstruct;
-use milp_simplex::bound;
 use milp_simplex::session::snapshot as simplex_snapshot;
+use milp_simplex::{bound, solve};
 
 use crate::kernel::model;
 use crate::lp_bridge::session;
@@ -47,7 +47,6 @@ impl session::LpSession {
         let iterate = self.simplex.iterate()?;
         let eng_model = self.simplex.model();
         let num_eng_cols = usize::try_from(eng_model.columns()).ok()?;
-        let num_rows = usize::try_from(eng_model.rows()).ok()?;
         let num_cols = km.num_cols();
         if self.lowered.col_map.len() != num_cols || num_eng_cols != num_cols {
             return None;
@@ -56,90 +55,23 @@ impl session::LpSession {
         let mut col_states: Vec<ColState> = Vec::with_capacity(num_cols);
         let mut basic_count = 0_usize;
         for &sid in &self.lowered.col_map {
-            match iterate.status(sid)? {
+            let state = match iterate.status(sid)? {
                 simplex_snapshot::Status::Basic => {
                     let b_u32 = u32::try_from(basic_count).ok()?;
                     basic_count = basic_count.saturating_add(1);
-                    col_states.push(ColState::Basic(b_u32));
+                    ColState::Basic(b_u32)
                 }
                 simplex_snapshot::Status::Lower => {
-                    let bounds = self.simplex.bounds(bound::Target::Column(sid))?;
-                    col_states.push(ColState::Fixed(bounds.lower()));
+                    ColState::Fixed(self.simplex.bounds(bound::Target::Column(sid))?.lower())
                 }
                 simplex_snapshot::Status::Upper => {
-                    let bounds = self.simplex.bounds(bound::Target::Column(sid))?;
-                    col_states.push(ColState::Fixed(bounds.upper()));
+                    ColState::Fixed(self.simplex.bounds(bound::Target::Column(sid))?.upper())
                 }
-            }
+            };
+            col_states.push(state);
         }
 
-        let row_sources = self.row_sources(num_rows);
-        let mut system = lp_reconstruct::DirectLinearSystem::with_capacity(basic_count);
-        let mut tight_nnz = 0_usize;
-        let mut pending_scan = util::sat_u64(num_cols.saturating_add(num_rows));
-        let mut scratch_terms: Vec<(usize, i64)> = Vec::new();
-        for (r_idx, source) in row_sources.iter().enumerate() {
-            let r_u32 = u32::try_from(r_idx).ok()?;
-            let eng_row = eng_model.row_id(r_u32)?;
-            let status = iterate.row_status(eng_row)?;
-            if status == simplex_snapshot::Status::Basic {
-                continue;
-            }
-            if self.simplex.row_deactivated(eng_row) || system.row_count() >= basic_count {
-                clock.record(clock::CounterFamily::Scan, pending_scan.max(1));
-                return None;
-            }
-            let bounds = self.simplex.bounds(bound::Target::Row(eng_row))?;
-            let side_value = if status == simplex_snapshot::Status::Lower {
-                bounds.lower()
-            } else {
-                bounds.upper()
-            };
-            let mut rhs = lp_reconstruct::RhsAcc::new(i128::from(side_value));
-            scratch_terms.clear();
-            let row_nnz = match (*source)? {
-                super::RowSource::Linear(slot) => {
-                    let terms = km.linear_terms(slot as usize);
-                    for t in terms {
-                        if t.coeff == 0 {
-                            continue;
-                        }
-                        match *col_states.get(t.column.slot())? {
-                            ColState::Basic(b_idx) => scratch_terms.push((b_idx as usize, t.coeff)),
-                            ColState::Fixed(value) => rhs.sub_prod(t.coeff, value),
-                        }
-                    }
-                    terms.len()
-                }
-                super::RowSource::Card(slot) => {
-                    let cols = km.cardinality_columns(slot as usize);
-                    for col in cols {
-                        match *col_states.get(col.slot())? {
-                            ColState::Basic(b_idx) => scratch_terms.push((b_idx as usize, 1)),
-                            ColState::Fixed(value) => rhs.sub_prod(1, value),
-                        }
-                    }
-                    cols.len()
-                }
-                super::RowSource::Dynamic(d_idx) => {
-                    let cut = self.cuts.cuts.get(d_idx as usize)?;
-                    for &(col, coeff) in &cut.terms {
-                        if coeff == 0 {
-                            continue;
-                        }
-                        match *col_states.get(col.slot())? {
-                            ColState::Basic(b_idx) => scratch_terms.push((b_idx as usize, coeff)),
-                            ColState::Fixed(value) => rhs.sub_prod(coeff, value),
-                        }
-                    }
-                    cut.terms.len()
-                }
-            };
-            tight_nnz = tight_nnz.saturating_add(row_nnz);
-            pending_scan = pending_scan.saturating_add(util::sat_u64(row_nnz));
-            system.push_row(&scratch_terms, rhs.into_bigint());
-        }
-        clock.record(clock::CounterFamily::Scan, pending_scan.max(1));
+        let (system, tight_nnz) = self.tight_rows(km, &iterate, &col_states, basic_count, clock)?;
         if system.row_count() != basic_count || clock::CancelToken::any_cancelled(cancel) {
             return None;
         }
@@ -175,5 +107,52 @@ impl session::LpSession {
         }
 
         Some(values)
+    }
+
+    /// Nonbasic rows restricted to the basic columns with the terms they store, charging the scan.
+    fn tight_rows(
+        &self,
+        km: &model::Model,
+        iterate: &solve::solution::Iterate<'_>,
+        col_states: &[ColState],
+        basic_count: usize,
+        clock: &mut clock::DetClock,
+    ) -> Option<(lp_reconstruct::DirectLinearSystem, usize)> {
+        let eng_model = self.simplex.model();
+        let row_sources = self.row_sources(usize::try_from(eng_model.rows()).ok()?);
+        let mut system = lp_reconstruct::DirectLinearSystem::with_capacity(basic_count);
+        let mut tight_nnz = 0_usize;
+        let base_scan = col_states.len().saturating_add(row_sources.len());
+        let mut terms: Vec<(usize, i64)> = Vec::new();
+        for (r_idx, source) in row_sources.iter().enumerate() {
+            let eng_row = eng_model.row_id(u32::try_from(r_idx).ok()?)?;
+            let status = iterate.row_status(eng_row)?;
+            if status == simplex_snapshot::Status::Basic {
+                continue;
+            }
+            if self.simplex.row_deactivated(eng_row) || system.row_count() >= basic_count {
+                clock.record_scan(base_scan.saturating_add(tight_nnz).max(1));
+                return None;
+            }
+            let bounds = self.simplex.bounds(bound::Target::Row(eng_row))?;
+            let side_value = if status == simplex_snapshot::Status::Lower {
+                bounds.lower()
+            } else {
+                bounds.upper()
+            };
+            let mut rhs = lp_reconstruct::RhsAcc::new(i128::from(side_value));
+            terms.clear();
+            let row_nnz = self.visit_source_terms(km, (*source)?, |slot, coeff| {
+                match *col_states.get(slot)? {
+                    ColState::Basic(b_idx) => terms.push((b_idx as usize, coeff)),
+                    ColState::Fixed(value) => rhs.sub_prod(coeff, value),
+                }
+                Some(())
+            })?;
+            tight_nnz = tight_nnz.saturating_add(row_nnz);
+            system.push_row(&terms, rhs.into_bigint());
+        }
+        clock.record_scan(base_scan.saturating_add(tight_nnz).max(1));
+        Some((system, tight_nnz))
     }
 }

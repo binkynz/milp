@@ -1229,14 +1229,26 @@ mod tests {
             let inv = ((t0 % &modulus) + &modulus) % &modulus;
             let residue = (((&num * &inv) % &modulus) + &modulus) % &modulus;
             assert_eq!(
-                super::reconstruct::reconstruct_bounded(&residue, &modulus, &bound, &bound),
+                super::reconstruct::reconstruct_bounded(
+                    &residue,
+                    &modulus,
+                    &bound,
+                    &bound,
+                    &mut Default::default()
+                ),
                 euclid(&residue)
             );
         }
 
         let huge_res = (&modulus / 3_u32) + 1_u32;
         assert_eq!(
-            super::reconstruct::reconstruct_bounded(&huge_res, &modulus, &bound, &bound),
+            super::reconstruct::reconstruct_bounded(
+                &huge_res,
+                &modulus,
+                &bound,
+                &bound,
+                &mut Default::default()
+            ),
             euclid(&huge_res)
         );
     }
@@ -1370,9 +1382,14 @@ mod tests {
         let num_bound = (&modulus >> 1_u32) / &sub_bound;
         let second_num = true_nums.get(1).unwrap();
         let sample_res = (((second_num * &hint_den * &inv) % &modulus) + &modulus) % &modulus;
-        let (r_num, r_den) =
-            super::reconstruct::reconstruct_bounded(&sample_res, &modulus, &num_bound, &sub_bound)
-                .expect("asymmetric Wang should recover small extra denominator");
+        let (r_num, r_den) = super::reconstruct::reconstruct_bounded(
+            &sample_res,
+            &modulus,
+            &num_bound,
+            &sub_bound,
+            &mut Default::default(),
+        )
+        .expect("asymmetric Wang should recover small extra denominator");
         assert_eq!(
             num_rational::BigRational::new(r_num, r_den),
             num_rational::BigRational::new(second_num.clone(), extra)

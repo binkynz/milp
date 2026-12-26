@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use milp_core::problem::column;
 use milp_core::space::validity;
+use milp_core::util;
 
 use super::seed;
 use crate::env as separate;
@@ -201,12 +202,7 @@ pub(super) fn collect_triplet_bases(
         }
     }
 
-    scored_results.sort_by(|l, r| {
-        r.0.total_cmp(&l.0)
-            .then_with(|| l.1.cmp(&r.1))
-            .then_with(|| l.2.cmp(&r.2))
-            .then_with(|| l.3.cmp(&r.3))
-    });
+    util::sort_by_score_desc(&mut scored_results, |r| r.0, |r| (r.1, r.2, r.3));
     scored_results
         .into_iter()
         .map(|(_, _, _, _, b)| b)

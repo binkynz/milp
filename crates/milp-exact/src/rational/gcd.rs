@@ -397,6 +397,48 @@ fn fast_div_u128(num: u128, den: u128) -> u128 {
     num / den
 }
 
+/// Returns the top-window value a remainder must stay above so the full one keeps `stop_bits` bits.
+#[inline]
+fn stop_threshold(stop_bits: u64, shift: u64) -> u128 {
+    match stop_bits.checked_sub(shift) {
+        None => 1,
+        Some(gap) if gap >= 127 => u128::MAX,
+        Some(gap) => (1_u128 << gap).saturating_add(1),
+    }
+}
+
+/// Returns the quotient shared by every `u / v` with `u` and `v` in the inclusive ranges
+/// `(low, high)`, or `None` when they disagree or it is zero.
+#[inline]
+fn certified_quotient((u_lo, u_hi): (u128, u128), (v_lo, v_hi): (u128, u128)) -> Option<u128> {
+    if u_lo < v_hi {
+        return None;
+    }
+    let u_hi_1 = u_hi - v_lo;
+    if u_hi_1 < v_lo {
+        return Some(1);
+    }
+    let u_lo_1 = u_lo - v_hi;
+    if u_lo_1 < v_hi {
+        return None;
+    }
+    let u_hi_2 = u_hi_1 - v_lo;
+    if u_hi_2 < v_lo {
+        return Some(2);
+    }
+    let u_lo_2 = u_lo_1 - v_hi;
+    if u_lo_2 < v_hi {
+        return None;
+    }
+    if u_hi_2 - v_lo < v_lo {
+        return Some(3);
+    }
+    let q_lo = fast_div_u128(u_lo, v_hi);
+    let pv_hi = q_lo.checked_mul(v_lo)?;
+
+    (q_lo != 0 && pv_hi <= u_hi && u_hi - pv_hi < v_lo).then_some(q_lo)
+}
+
 fn lehmer_cofactors_limbs_inner(
     a: &[u64],
     b: &[u64],
@@ -412,18 +454,7 @@ fn lehmer_cofactors_limbs_inner(
     if v == 0 {
         return None;
     }
-    let b_ceil = stop_bits.map(|sb| {
-        if sb < shift {
-            1_u128
-        } else {
-            let gap = sb - shift;
-            if gap >= 127 {
-                u128::MAX
-            } else {
-                (1_u128 << gap).saturating_add(1)
-            }
-        }
-    });
+    let b_ceil = stop_bits.map(|bits| stop_threshold(bits, shift));
     if let Some(bc) = b_ceil
         && v <= bc
     {
@@ -456,43 +487,10 @@ fn lehmer_cofactors_limbs_inner(
                 v - u128::from(b1),
             )
         };
-        if u_lo < v_hi {
+        let Some(q_lo) = certified_quotient((u_lo, u_hi), (v_lo, v_hi)) else {
             break;
-        }
-        let u_hi_1 = u_hi - v_lo;
-        let (q_lo, nu) = if u_hi_1 < v_lo {
-            (1_u128, u - v)
-        } else {
-            let u_lo_1 = u_lo - v_hi;
-            if u_lo_1 < v_hi {
-                break;
-            }
-            let u_hi_2 = u_hi_1 - v_lo;
-            if u_hi_2 < v_lo {
-                (2_u128, u - (v << 1))
-            } else {
-                let u_lo_2 = u_lo_1 - v_hi;
-                if u_lo_2 < v_hi {
-                    break;
-                }
-                let u_hi_3 = u_hi_2 - v_lo;
-                if u_hi_3 < v_lo {
-                    (3_u128, u - v - (v << 1))
-                } else {
-                    let q_lo = fast_div_u128(u_lo, v_hi);
-                    if q_lo == 0 {
-                        break;
-                    }
-                    let Some(pv_hi) = q_lo.checked_mul(v_lo) else {
-                        break;
-                    };
-                    if pv_hi > u_hi || u_hi - pv_hi >= v_lo {
-                        break;
-                    }
-                    (q_lo, u - q_lo * v)
-                }
-            }
         };
+        let nu = u - q_lo * v;
         let (na_wide, nb_wide) = if q_lo == 1 {
             (
                 u128::from(a0).saturating_add(u128::from(a1)),

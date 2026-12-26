@@ -104,9 +104,7 @@ pub(super) fn verify_linear_row_i128(
             continue;
         }
         let (_, den) = val.as_ratio_i128()?;
-        let den_u = den.unsigned_abs();
-        let g = integer::gcd_u128(row_lcm, den_u);
-        row_lcm = (row_lcm / g).checked_mul(den_u)?;
+        row_lcm = integer::lcm_u128(row_lcm, den.unsigned_abs())?;
     }
     let den_i128 = i128::try_from(row_lcm).ok()?;
     let mut acc = 0_i128;

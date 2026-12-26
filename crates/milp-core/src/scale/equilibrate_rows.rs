@@ -10,6 +10,38 @@ use crate::{domain, raw, scale};
 
 const CONST_SPLIT_MAG: i64 = 1_i64 << 28;
 
+/// Narrows `value` to `i64` within `limit`, or refuses it by naming the original `reported` value.
+fn fit_i64(
+    value: &num_bigint::BigInt,
+    limit: i64,
+    what: &'static str,
+    name: &str,
+    reported: &num_bigint::BigInt,
+) -> Result<i64, scale::ScaleError> {
+    exact::big_within_i64(value, limit).ok_or_else(|| scale::ScaleError::Unrepresentable {
+        what,
+        name: name.to_owned(),
+        value: reported.to_string(),
+    })
+}
+
+fn fit_terms(
+    terms: &[(usize, num_bigint::BigInt)],
+    what: &'static str,
+    name: &str,
+) -> Result<Vec<(usize, domain::Coefficient)>, scale::ScaleError> {
+    let mut converted = Vec::with_capacity(terms.len());
+    for (c, v) in terms {
+        if v.is_zero() {
+            continue;
+        }
+        let val = fit_i64(v, domain::COEFFICIENT_LIMIT, what, name, v)?;
+        converted.push((*c, domain::Coefficient::new(val)?));
+    }
+
+    Ok(converted)
+}
+
 pub(super) fn finalize_spec(
     model: &raw::RawModel,
     cols: exact::ColumnScalingState,
@@ -17,41 +49,17 @@ pub(super) fn finalize_spec(
 ) -> Result<scale::ScaledSpec, scale::ScaleError> {
     let mut columns = Vec::with_capacity(cols.entries.len());
     for (idx, col) in cols.entries.iter().enumerate() {
-        let name = col.name.as_str();
-        let kind = col.kind;
-        let lo_big = col.lower.as_ref();
-        let hi_big = col.upper.as_ref();
-        let lower_side = match lo_big {
-            None => domain::Endpoint::Free,
-            Some(v) => {
-                let bound = exact::big_within_i64(v, domain::BOUND_LIMIT).ok_or_else(|| {
-                    scale::ScaleError::Unrepresentable {
-                        what: "column bound",
-                        name: name.to_owned(),
-                        value: v.to_string(),
-                    }
-                })?;
-                domain::Endpoint::Finite(bound)
-            }
+        let side = |bound: &Option<num_bigint::BigInt>| match bound {
+            None => Ok(domain::Endpoint::Free),
+            Some(v) => fit_i64(v, domain::BOUND_LIMIT, "column bound", &col.name, v)
+                .map(domain::Endpoint::Finite),
         };
-        let upper_side = match hi_big {
-            None => domain::Endpoint::Free,
-            Some(v) => {
-                let bound = exact::big_within_i64(v, domain::BOUND_LIMIT).ok_or_else(|| {
-                    scale::ScaleError::Unrepresentable {
-                        what: "column bound",
-                        name: name.to_owned(),
-                        value: v.to_string(),
-                    }
-                })?;
-                domain::Endpoint::Finite(bound)
-            }
-        };
-        let bounds = domain::Bounds::steered(lower_side, upper_side)?;
+        let lower_side = side(&col.lower)?;
+        let upper_side = side(&col.upper)?;
         columns.push(scale::ScaledColumn {
-            name: name.to_owned(),
-            kind,
-            bounds,
+            name: col.name.clone(),
+            kind: col.kind,
+            bounds: domain::Bounds::steered(lower_side, upper_side)?,
             lower_side,
             upper_side,
             role: scale::ColumnRole::Original(idx),
@@ -62,46 +70,17 @@ pub(super) fn finalize_spec(
         Vec::with_capacity(matrix.rows.len());
     for (r_idx, row) in matrix.rows.iter().enumerate() {
         let row_name = model.rows.get(r_idx).map_or("", |r| r.name.as_str());
-        let mut converted = Vec::with_capacity(row.terms.len());
-        for (c, v) in &row.terms {
-            if v.is_zero() {
-                continue;
-            }
-            let val = exact::big_within_i64(v, domain::COEFFICIENT_LIMIT).ok_or_else(|| {
-                scale::ScaleError::Unrepresentable {
-                    what: "coefficient",
-                    name: row_name.to_owned(),
-                    value: v.to_string(),
-                }
-            })?;
-            converted.push((*c, domain::Coefficient::new(val)?));
-        }
-        scaled_row_terms.push(converted);
+        scaled_row_terms.push(fit_terms(&row.terms, "coefficient", row_name)?);
     }
 
     let mut objectives = Vec::with_capacity(matrix.objs.len());
     for (o_idx, obj) in matrix.objs.iter().enumerate() {
         let raw_obj = model.objectives.get(o_idx);
         let obj_name = raw_obj.map_or("", |o| o.name.as_str());
-        let sense = raw_obj.map_or(raw::RawSense::Minimize, |o| o.sense);
-        let mut converted = Vec::with_capacity(obj.terms.len());
-        for (c, v) in &obj.terms {
-            if v.is_zero() {
-                continue;
-            }
-            let val = exact::big_within_i64(v, domain::COEFFICIENT_LIMIT).ok_or_else(|| {
-                scale::ScaleError::Unrepresentable {
-                    what: "cost",
-                    name: obj_name.to_owned(),
-                    value: v.to_string(),
-                }
-            })?;
-            converted.push((*c, domain::Coefficient::new(val)?));
-        }
         objectives.push(scale::ScaledObjective {
             name: obj_name.to_owned(),
-            original_sense: sense,
-            terms: converted,
+            original_sense: raw_obj.map_or(raw::RawSense::Minimize, |o| o.sense),
+            terms: fit_terms(&obj.terms, "cost", obj_name)?,
         });
     }
 
@@ -349,21 +328,9 @@ fn alloc_slack_col(
 fn split_side(row_name: &str, side: &num_bigint::BigInt) -> Result<(i64, i64), scale::ScaleError> {
     let split_big = num_bigint::BigInt::from(CONST_SPLIT_MAG);
     let q = round_div_big(side, CONST_SPLIT_MAG);
-    let q_i64 = exact::big_within_i64(&q, domain::COEFFICIENT_LIMIT).ok_or_else(|| {
-        scale::ScaleError::Unrepresentable {
-            what: "row side",
-            name: row_name.to_owned(),
-            value: side.to_string(),
-        }
-    })?;
+    let q_i64 = fit_i64(&q, domain::COEFFICIENT_LIMIT, "row side", row_name, side)?;
     let rem = side - &q * &split_big;
-    let rem_i64 = exact::big_within_i64(&rem, domain::BOUND_LIMIT).ok_or_else(|| {
-        scale::ScaleError::Unrepresentable {
-            what: "row side",
-            name: row_name.to_owned(),
-            value: side.to_string(),
-        }
-    })?;
+    let rem_i64 = fit_i64(&rem, domain::BOUND_LIMIT, "row side", row_name, side)?;
 
     Ok((q_i64, rem_i64))
 }
@@ -391,17 +358,13 @@ fn normalize_row(
     columns: &mut Vec<scale::ScaledColumn>,
     const_col: &mut Option<usize>,
 ) -> Result<domain::Range, scale::ScaleError> {
-    let bound_big = num_bigint::BigInt::from(domain::BOUND_LIMIT);
-    let two_bound_big = &bound_big * 2;
+    let two_bound_big = num_bigint::BigInt::from(domain::BOUND_LIMIT) * 2;
     let split_big = num_bigint::BigInt::from(CONST_SPLIT_MAG);
 
     match shape {
         exact::RowShape::Equal(side) => {
             let (q, rem) = split_side(row_name, &side)?;
-            if q != 0 {
-                let u_col = ensure_const_col(columns, const_col)?;
-                terms.push((u_col, domain::Coefficient::new(-q)?));
-            }
+            push_const_term(-q, terms, columns, const_col)?;
             Ok(domain::Range::Equal(rem))
         }
         exact::RowShape::Between { lower, upper } => {
@@ -415,96 +378,74 @@ fn normalize_row(
             }
             let mid = (&lower + &upper) >> 1;
             let q = round_div_big(&mid, CONST_SPLIT_MAG);
-            let q_i64 = exact::big_within_i64(&q, domain::COEFFICIENT_LIMIT).ok_or_else(|| {
-                scale::ScaleError::Unrepresentable {
-                    what: "row side",
-                    name: row_name.to_owned(),
-                    value: mid.to_string(),
-                }
-            })?;
+            let q_i64 = fit_i64(&q, domain::COEFFICIENT_LIMIT, "row side", row_name, &mid)?;
             let shift = &q * &split_big;
-            let new_lo = &lower - &shift;
-            let new_hi = &upper - &shift;
-            let lo_i64 = exact::big_within_i64(&new_lo, domain::BOUND_LIMIT).ok_or_else(|| {
-                scale::ScaleError::Unrepresentable {
-                    what: "row side",
-                    name: row_name.to_owned(),
-                    value: lower.to_string(),
-                }
-            })?;
-            let hi_i64 = exact::big_within_i64(&new_hi, domain::BOUND_LIMIT).ok_or_else(|| {
-                scale::ScaleError::Unrepresentable {
-                    what: "row side",
-                    name: row_name.to_owned(),
-                    value: upper.to_string(),
-                }
-            })?;
-            if q_i64 != 0 {
-                let u_col = ensure_const_col(columns, const_col)?;
-                terms.push((u_col, domain::Coefficient::new(-q_i64)?));
-            }
+            let fit_side = |side: &num_bigint::BigInt| {
+                fit_i64(
+                    &(side - &shift),
+                    domain::BOUND_LIMIT,
+                    "row side",
+                    row_name,
+                    side,
+                )
+            };
+            let lo_i64 = fit_side(&lower)?;
+            let hi_i64 = fit_side(&upper)?;
+            push_const_term(-q_i64, terms, columns, const_col)?;
 
             Ok(domain::Range::between(lo_i64, hi_i64)?)
         }
         exact::RowShape::AtMost(hi) => {
-            let split = hi.abs() > bound_big;
-            let rem = if split {
-                let (q, rem) = split_side(row_name, &hi)?;
-                if q != 0 {
-                    let u_col = ensure_const_col(columns, const_col)?;
-                    terms.push((u_col, domain::Coefficient::new(-q)?));
-                }
-                rem
-            } else {
-                exact::big_within_i64(&hi, domain::BOUND_LIMIT).ok_or_else(|| {
-                    scale::ScaleError::Unrepresentable {
-                        what: "row side",
-                        name: row_name.to_owned(),
-                        value: hi.to_string(),
-                    }
-                })?
-            };
-            let slack_coeff = if split { 1 } else { row_slack_scale(terms) };
-            let s_col = alloc_slack_col(
-                columns,
-                "__slack",
-                r_idx,
-                scale::ColumnRole::Slack { row: r_idx },
-            )?;
-            terms.push((s_col, domain::Coefficient::new(slack_coeff)?));
+            let (rem, magnitude) = fit_one_sided(row_name, &hi, terms, columns, const_col)?;
+            let role = scale::ColumnRole::Slack { row: r_idx };
+            let s_col = alloc_slack_col(columns, "__slack", r_idx, role)?;
+            terms.push((s_col, domain::Coefficient::new(magnitude)?));
 
             Ok(domain::Range::Equal(rem))
         }
         exact::RowShape::AtLeast(lo) => {
-            let split = lo.abs() > bound_big;
-            let rem = if split {
-                let (q, rem) = split_side(row_name, &lo)?;
-                if q != 0 {
-                    let u_col = ensure_const_col(columns, const_col)?;
-                    terms.push((u_col, domain::Coefficient::new(-q)?));
-                }
-                rem
-            } else {
-                exact::big_within_i64(&lo, domain::BOUND_LIMIT).ok_or_else(|| {
-                    scale::ScaleError::Unrepresentable {
-                        what: "row side",
-                        name: row_name.to_owned(),
-                        value: lo.to_string(),
-                    }
-                })?
-            };
-            let slack_coeff = if split { 1 } else { row_slack_scale(terms) };
-            let s_col = alloc_slack_col(
-                columns,
-                "__surplus",
-                r_idx,
-                scale::ColumnRole::Surplus { row: r_idx },
-            )?;
-            terms.push((s_col, domain::Coefficient::new(-slack_coeff)?));
+            let (rem, magnitude) = fit_one_sided(row_name, &lo, terms, columns, const_col)?;
+            let role = scale::ColumnRole::Surplus { row: r_idx };
+            let s_col = alloc_slack_col(columns, "__surplus", r_idx, role)?;
+            terms.push((s_col, domain::Coefficient::new(-magnitude)?));
 
             Ok(domain::Range::Equal(rem))
         }
     }
+}
+
+/// Appends `coeff` times the shared constant column to `terms`, unless `coeff` is zero.
+fn push_const_term(
+    coeff: i64,
+    terms: &mut Vec<(usize, domain::Coefficient)>,
+    columns: &mut Vec<scale::ScaledColumn>,
+    const_col: &mut Option<usize>,
+) -> Result<(), scale::ScaleError> {
+    if coeff != 0 {
+        let u_col = ensure_const_col(columns, const_col)?;
+        terms.push((u_col, domain::Coefficient::new(coeff)?));
+    }
+
+    Ok(())
+}
+
+/// Fits the single `side` of a row, splitting it over the constant column when it is past the bound
+/// limit, and returns it with the coefficient magnitude for the row's slack.
+fn fit_one_sided(
+    row_name: &str,
+    side: &num_bigint::BigInt,
+    terms: &mut Vec<(usize, domain::Coefficient)>,
+    columns: &mut Vec<scale::ScaledColumn>,
+    const_col: &mut Option<usize>,
+) -> Result<(i64, i64), scale::ScaleError> {
+    if side.abs() > num_bigint::BigInt::from(domain::BOUND_LIMIT) {
+        let (q, rem) = split_side(row_name, side)?;
+        push_const_term(-q, terms, columns, const_col)?;
+        return Ok((rem, 1));
+    }
+    let fitted = fit_i64(side, domain::BOUND_LIMIT, "row side", row_name, side)?;
+
+    Ok((fitted, row_slack_scale(terms)))
 }
 
 fn shape_to_range(

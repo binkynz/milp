@@ -6,6 +6,41 @@ use num_traits::Zero as _;
 
 use super::line;
 
+/// Dense integrality flags, or `None` when the certificate declares too many variables to allocate
+/// for up front.
+fn integer_flags(integer: &BTreeSet<usize>, variables: usize) -> Option<Vec<bool>> {
+    if variables > super::MAX_PREALLOC {
+        return None;
+    }
+    let mut flags = vec![false; variables];
+    for &col in integer {
+        if let Some(slot) = flags.get_mut(col) {
+            *slot = true;
+        }
+    }
+
+    Some(flags)
+}
+
+/// Checks a stated solution against integrality and every constraint.
+fn check_solution(
+    point: &BTreeMap<usize, num_rational::BigRational>,
+    lines: &[(super::ParsedLine, BTreeSet<usize>)],
+    is_integer: Option<&[bool]>,
+    integer: &BTreeSet<usize>,
+) -> Result<(), String> {
+    if point.iter().any(|(column, value)| {
+        column_is_integer(*column, is_integer, integer) && !value.is_integer()
+    }) {
+        return Err("a solution is not integral".to_owned());
+    }
+    if let Some(at) = lines.iter().position(|(line, _)| !line.holds(point)) {
+        return Err(format!("a solution violates constraint {at}"));
+    }
+
+    Ok(())
+}
+
 impl<'t> super::Checker<'t> {
     /// Parses and verifies the entire certificate in exact rational arithmetic.
     #[must_use]
@@ -44,15 +79,7 @@ impl<'t> super::Checker<'t> {
             return Err("the claimed range is empty".to_owned());
         }
 
-        let is_integer = (variables <= super::MAX_PREALLOC).then(|| {
-            let mut flags = vec![false; variables];
-            for &col in &integer {
-                if let Some(slot) = flags.get_mut(col) {
-                    *slot = true;
-                }
-            }
-            flags
-        });
+        let is_integer = integer_flags(&integer, variables);
 
         words.expect("SOL")?;
         let solutions = words.index()?;
@@ -60,18 +87,7 @@ impl<'t> super::Checker<'t> {
         for _ in 0..solutions {
             words.word()?;
             let point = super::Checker::terms(&mut words, variables)?;
-            if point.iter().any(|(column, value)| {
-                column_is_integer(*column, is_integer.as_deref(), &integer) && !value.is_integer()
-            }) {
-                return Err("a solution is not integral".to_owned());
-            }
-            if let Some((at, _)) = lines
-                .iter()
-                .enumerate()
-                .find(|(_, (line, _))| !line.holds(&point))
-            {
-                return Err(format!("a solution violates constraint {at}"));
-            }
+            check_solution(&point, &lines, is_integer.as_deref(), &integer)?;
             let value = objective
                 .iter()
                 .filter_map(|(column, cost)| point.get(column).map(|at| cost * at))

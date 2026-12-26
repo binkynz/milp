@@ -5,33 +5,6 @@ use num_traits::One as _;
 use milp_exact::{decimal, integer};
 
 #[inline]
-pub(super) fn gcd_fast(a: u128, b: u128) -> u128 {
-    if let (Ok(a64), Ok(b64)) = (u64::try_from(a), u64::try_from(b)) {
-        u128::from(integer::gcd_u64(a64, b64))
-    } else {
-        integer::gcd_u128(a, b)
-    }
-}
-
-#[inline]
-pub(super) fn lcm_u128(a: u128, b: u128) -> Option<u128> {
-    if b == 1 || a == b {
-        return Some(a);
-    }
-    if a == 1 {
-        return Some(b);
-    }
-    let g = gcd_fast(a, b);
-    if g == b {
-        return Some(a);
-    }
-    if g == a {
-        return Some(b);
-    }
-    (a / g).checked_mul(b)
-}
-
-#[inline]
 pub(super) fn signed_u128_to_i128(mag: u128, negative: bool) -> Option<i128> {
     if negative {
         (mag <= i128::MIN.unsigned_abs()).then(|| 0_i128.wrapping_sub_unsigned(mag))
@@ -97,7 +70,7 @@ pub(super) fn decimal_to_small_ratio(dec: &decimal::Decimal) -> Option<(i128, u1
             u128::from(d64),
         ));
     }
-    let g = gcd_fast(mag, pow);
+    let g = integer::gcd_u128(mag, pow);
     let (rn_abs, rd) = if g == 1 {
         (mag, pow)
     } else {

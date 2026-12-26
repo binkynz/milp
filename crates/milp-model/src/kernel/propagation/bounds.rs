@@ -101,9 +101,9 @@ pub(super) fn derive_bound_literal_checked(
         let num = i128::from(min_req).checked_sub(rest_max)?;
         if a > 0 {
             let raw = if is_int {
-                div_ceil_i128(num, a)?
+                util::ceil_div_i128(num, a)?
             } else {
-                div_floor_i128(num, a)?
+                util::floor_div_i128(num, a)?
             };
             if let Ok(val) = i64::try_from(raw) {
                 let lit = trail::Literal::lower(term.column, val);
@@ -115,9 +115,9 @@ pub(super) fn derive_bound_literal_checked(
             let neg_a = a.checked_neg()?;
             let neg_num = num.checked_neg()?;
             let raw = if is_int {
-                div_floor_i128(neg_num, neg_a)?
+                util::floor_div_i128(neg_num, neg_a)?
             } else {
-                div_ceil_i128(neg_num, neg_a)?
+                util::ceil_div_i128(neg_num, neg_a)?
             };
             if let Ok(val) = i64::try_from(raw) {
                 let lit = trail::Literal::upper(term.column, val);
@@ -135,9 +135,9 @@ pub(super) fn derive_bound_literal_checked(
         let num = i128::from(max_req).checked_sub(rest_min)?;
         if a > 0 {
             let raw = if is_int {
-                div_floor_i128(num, a)?
+                util::floor_div_i128(num, a)?
             } else {
-                div_ceil_i128(num, a)?
+                util::ceil_div_i128(num, a)?
             };
             if let Ok(val) = i64::try_from(raw) {
                 let lit = trail::Literal::upper(term.column, val);
@@ -149,9 +149,9 @@ pub(super) fn derive_bound_literal_checked(
             let neg_a = a.checked_neg()?;
             let neg_num = num.checked_neg()?;
             let raw = if is_int {
-                div_ceil_i128(neg_num, neg_a)?
+                util::ceil_div_i128(neg_num, neg_a)?
             } else {
-                div_floor_i128(neg_num, neg_a)?
+                util::floor_div_i128(neg_num, neg_a)?
             };
             if let Ok(val) = i64::try_from(raw) {
                 let lit = trail::Literal::lower(term.column, val);
@@ -212,24 +212,6 @@ fn accept_candidate_bound(lit: trail::Literal, cbox: trail::ColBox) -> bool {
     }
 }
 
-#[inline]
-pub(super) fn div_floor_i128(num: i128, den: i128) -> Option<i128> {
-    if den <= 0 {
-        return None;
-    }
-
-    util::floor_div_i128(num, den)
-}
-
-#[inline]
-pub(super) fn div_ceil_i128(num: i128, den: i128) -> Option<i128> {
-    if den <= 0 {
-        return None;
-    }
-
-    util::ceil_div_i128(num, den)
-}
-
 pub(super) fn cutoff_activity_limits(
     cutoff: &number::Rational,
     offset: i128,
@@ -271,9 +253,9 @@ pub(super) fn derive_upper_cutoff_literal(
 
     let lit = if a > 0 {
         let raw = if is_int {
-            div_floor_i128(num, a)?
+            util::floor_div_i128(num, a)?
         } else {
-            div_ceil_i128(num, a)?
+            util::ceil_div_i128(num, a)?
         };
         let val = i64::try_from(raw).ok()?;
         trail::Literal::upper(term.column, val)
@@ -281,9 +263,9 @@ pub(super) fn derive_upper_cutoff_literal(
         let neg_a = a.checked_neg()?;
         let neg_num = num.checked_neg()?;
         let raw = if is_int {
-            div_ceil_i128(neg_num, neg_a)?
+            util::ceil_div_i128(neg_num, neg_a)?
         } else {
-            div_floor_i128(neg_num, neg_a)?
+            util::floor_div_i128(neg_num, neg_a)?
         };
         let val = i64::try_from(raw).ok()?;
         trail::Literal::lower(term.column, val)

@@ -355,7 +355,7 @@ fn separate_pure_row(
         }
     }
 
-    (best_eff.cmp_opt(min_eff) == Ordering::Greater).then_some(best_cut)
+    (best_eff.is_finite() && best_eff.total_cmp(&min_eff).is_gt()).then_some(best_cut)
 }
 
 fn prioritize_divisors(row: &pure_row::PureRow) -> Vec<i128> {
@@ -408,20 +408,6 @@ fn prioritize_divisors(row: &pure_row::PureRow) -> Vec<i128> {
         }
     }
     expanded
-}
-
-trait CmpFloatExt {
-    fn cmp_opt(self, threshold: f64) -> Ordering;
-}
-
-impl CmpFloatExt for f64 {
-    fn cmp_opt(self, threshold: f64) -> Ordering {
-        if !self.is_finite() {
-            Ordering::Less
-        } else {
-            self.total_cmp(&threshold)
-        }
-    }
 }
 
 #[cfg(test)]

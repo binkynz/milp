@@ -2,12 +2,11 @@
 
 pub(crate) mod unit_row;
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use milp_core::domain;
 use milp_core::problem::{self, column, constraint};
 use milp_core::space::validity;
+use milp_core::{domain, util};
 use milp_exact::number;
 use milp_model::kernel::cut_proof as pf;
 use milp_model::policy;
@@ -266,50 +265,8 @@ fn rational_verdict(
         return false;
     };
     // `comb.columns` is intentionally ignored because missing column deltas are derived from active bounds.
-    let mut base_it = base_terms.iter().peekable();
-    let mut targ_it = target_by_col.iter().peekable();
-    loop {
-        let (col_slot, base_c, targ_c) = match (base_it.peek(), targ_it.peek()) {
-            (Some(&(bk, _)), Some(&(tk, _))) => match bk.cmp(tk) {
-                Ordering::Less => {
-                    let Some((&col, bv)) = base_it.next() else {
-                        break;
-                    };
-                    (col, Some(bv), None)
-                }
-                Ordering::Greater => {
-                    let Some((&col, tv)) = targ_it.next() else {
-                        break;
-                    };
-                    (col, None, Some(tv))
-                }
-                Ordering::Equal => {
-                    let (Some((&col, bv)), Some((_, tv))) = (base_it.next(), targ_it.next()) else {
-                        break;
-                    };
-                    (col, Some(bv), Some(tv))
-                }
-            },
-            (Some(_), None) => {
-                let Some((&col, bv)) = base_it.next() else {
-                    break;
-                };
-                (col, Some(bv), None)
-            }
-            (None, Some(_)) => {
-                let Some((&col, tv)) = targ_it.next() else {
-                    break;
-                };
-                (col, None, Some(tv))
-            }
-            (None, None) => break,
-        };
-        let scaled_delta = match (targ_c, base_c) {
-            (Some(tv), Some(bv)) => &(tv * &div_rat) - bv,
-            (Some(tv), None) => tv * &div_rat,
-            (None, Some(bv)) => bv.negated(),
-            (None, None) => continue,
-        };
+    for (col_slot, scaled_delta) in util::merge_scaled_deltas(&base_terms, &target_by_col, &div_rat)
+    {
         if scaled_delta.is_zero() {
             continue;
         }

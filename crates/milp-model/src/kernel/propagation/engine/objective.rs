@@ -1,7 +1,5 @@
 //! Incremental objective-cutoff propagation over the cached objective activity state.
 
-use std::cmp::Reverse;
-
 use milp_core::clock;
 use milp_core::problem::column;
 use milp_core::util;
@@ -25,14 +23,7 @@ impl super::super::Propagation {
             .objective_cache
             .as_ref()
             .is_some_and(|cache| {
-                cache.level_slot == level_slot
-                    && !cache.obj_dirty
-                    && cache
-                        .last_checked
-                        .as_ref()
-                        .is_some_and(|(prev_cut, prev_ties)| {
-                            prev_cut == cutoff && *prev_ties == prune_ties
-                        })
+                cache.level_slot == level_slot && cache.is_clean(cutoff, prune_ties)
             })
     }
 
@@ -82,12 +73,7 @@ impl super::super::Propagation {
         if cache_ref.coalesce_overflow || cache_ref.terms.is_empty() {
             return super::super::PropagateOutcome::Consistent { applied: 0 };
         }
-        if !cache_ref.obj_dirty
-            && cache_ref
-                .last_checked
-                .as_ref()
-                .is_some_and(|(prev_cut, prev_ties)| prev_cut == cutoff && *prev_ties == prune_ties)
-        {
+        if cache_ref.is_clean(cutoff, prune_ties) {
             return super::super::PropagateOutcome::Consistent { applied: 0 };
         }
 
@@ -102,66 +88,58 @@ impl super::super::Propagation {
                 witness: None,
             };
         }
-        let gap_opt = int_rhs.checked_sub(act.min_finite);
-        let top_entry = cache_ref.active_spreads.first().copied();
-        let no_tightenable = act.free_min > 1
-            || (act.free_max == 0 && act.max_finite <= int_rhs)
-            || (act.free_min == 0
-                && match top_entry {
-                    None => true,
-                    Some((Some(Reverse(top_sp)), _)) => gap_opt.is_none_or(|gap| gap >= top_sp),
-                    Some((None, _)) => false,
-                });
-        if no_tightenable {
+        let Some(candidates) = cache_ref.tightenable_terms(int_rhs) else {
             clock.record(clock::CounterFamily::Propagation, 1);
-            if let Some(cache_mut) = self.activities.objective_cache.as_mut() {
-                cache_mut.last_checked = Some((cutoff.clone(), prune_ties));
-                cache_mut.obj_dirty = false;
-            }
+            self.mark_objective_checked(cutoff, prune_ties);
             return super::super::PropagateOutcome::Consistent { applied: 0 };
-        }
-
-        let mut candidates = Vec::new();
-        for &(sp_opt, term_idx) in &cache_ref.active_spreads {
-            let matches = if act.free_min == 1 {
-                sp_opt.is_none()
-            } else {
-                match sp_opt {
-                    None => true,
-                    Some(Reverse(sp)) => gap_opt.is_some_and(|gap| sp > gap),
-                }
-            };
-            if !matches {
-                break;
-            }
-            candidates.push(usize::try_from(term_idx).unwrap_or(usize::MAX));
-        }
+        };
         clock.record(
             clock::CounterFamily::Propagation,
             util::sat_u64(candidates.len().max(1)),
         );
 
-        let mut applied = 0_usize;
-        for idx in candidates {
-            if clock.is_frame_expired() {
-                if let Some(cache_mut) = self.activities.objective_cache.as_mut() {
-                    cache_mut.last_checked = None;
-                    cache_mut.obj_dirty = true;
-                }
-                return super::super::PropagateOutcome::BudgetExpired { applied };
+        let reason = trail::TrailReason::ObjectiveCutoff {
+            level: level_spec.id,
+        };
+        match self.tighten_objective_terms(&candidates, (int_rhs, cont_rhs), reason, trail, clock) {
+            Ok(applied) => {
+                self.mark_objective_checked(cutoff, prune_ties);
+                super::super::PropagateOutcome::Consistent { applied }
             }
-            let Some(&term) = self
-                .activities
-                .objective_cache
-                .as_ref()
-                .and_then(|c| c.terms.get(idx))
-            else {
+            Err(stop) => stop,
+        }
+    }
+
+    /// Tightens the objective terms at `candidates` against the integer and continuous right-hand
+    /// sides, returning the literals applied or the outcome that stopped the walk.
+    fn tighten_objective_terms(
+        &mut self,
+        candidates: &[usize],
+        (int_rhs, cont_rhs): (i128, i128),
+        reason: trail::TrailReason,
+        trail: &mut trail::Trail,
+        clock: &mut clock::DetClock,
+    ) -> Result<usize, super::super::PropagateOutcome> {
+        let conflict = super::super::PropagateOutcome::Conflict {
+            constraint: None,
+            witness: None,
+        };
+        let mut applied = 0_usize;
+        for &idx in candidates {
+            if clock.is_frame_expired() {
+                if let Some(cache) = self.activities.objective_cache.as_mut() {
+                    cache.last_checked = None;
+                    cache.obj_dirty = true;
+                }
+                return Err(super::super::PropagateOutcome::BudgetExpired { applied });
+            }
+            let Some(cache) = self.activities.objective_cache.as_ref() else {
+                continue;
+            };
+            let Some(&term) = cache.terms.get(idx) else {
                 continue;
             };
             let Some(&cbox) = self.sync.boxes_cache.get(term.column.slot()) else {
-                continue;
-            };
-            let Some(cur_act) = self.activities.objective_cache.as_ref().map(|c| c.act) else {
                 continue;
             };
             let rhs = if cbox.integrality == column::Integrality::Integer {
@@ -169,51 +147,31 @@ impl super::super::Propagation {
             } else {
                 cont_rhs
             };
-            let Some(lit) = bounds::derive_upper_cutoff_literal(term, cbox, cur_act, rhs) else {
+            let Some(lit) = bounds::derive_upper_cutoff_literal(term, cbox, cache.act, rhs) else {
                 continue;
             };
-
-            match self.apply_literal(
-                trail,
-                lit,
-                trail::TrailReason::ObjectiveCutoff {
-                    level: level_spec.id,
-                },
-                clock,
-            ) {
-                Ok(bounds::ApplyOutcome::Applied(n)) => {
-                    if n > 0 {
-                        applied = applied.saturating_add(n);
-                        if let Some(next_act) =
-                            self.activities.objective_cache.as_ref().map(|c| c.act)
-                            && next_act.overflow_terms == 0
-                            && next_act.free_min == 0
-                            && next_act.min_finite > int_rhs
-                        {
-                            return super::super::PropagateOutcome::Conflict {
-                                constraint: None,
-                                witness: None,
-                            };
-                        }
-                    }
-                }
-                Ok(bounds::ApplyOutcome::Conflict) => {
-                    return super::super::PropagateOutcome::Conflict {
-                        constraint: None,
-                        witness: None,
-                    };
-                }
-                Err(err) => {
-                    return super::super::PropagateOutcome::Invariant(err);
-                }
+            let n = match self.apply_literal(trail, lit, reason, clock) {
+                Ok(bounds::ApplyOutcome::Applied(n)) => n,
+                Ok(bounds::ApplyOutcome::Conflict) => return Err(conflict),
+                Err(err) => return Err(super::super::PropagateOutcome::Invariant(err)),
+            };
+            applied = applied.saturating_add(n);
+            if n > 0
+                && let Some(act) = self.activities.objective_cache.as_ref().map(|c| c.act)
+                && act.overflow_terms == 0
+                && act.free_min == 0
+                && act.min_finite > int_rhs
+            {
+                return Err(conflict);
             }
         }
+        Ok(applied)
+    }
 
-        if let Some(cache_mut) = self.activities.objective_cache.as_mut() {
-            cache_mut.last_checked = Some((cutoff.clone(), prune_ties));
-            cache_mut.obj_dirty = false;
+    fn mark_objective_checked(&mut self, cutoff: &number::Rational, prune_ties: bool) {
+        if let Some(cache) = self.activities.objective_cache.as_mut() {
+            cache.last_checked = Some((cutoff.clone(), prune_ties));
+            cache.obj_dirty = false;
         }
-
-        super::super::PropagateOutcome::Consistent { applied }
     }
 }

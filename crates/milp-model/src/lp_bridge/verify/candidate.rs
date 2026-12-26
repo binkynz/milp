@@ -26,117 +26,95 @@ pub fn verify_exact_rational_candidate(
     }
 
     let mut integer_vals: Vec<i128> = Vec::with_capacity(values.len());
-    for (col_spec, q) in km.columns().iter().zip(values.iter()) {
+    for (col_spec, q) in km.columns().iter().zip(values) {
         clock.record(clock::CounterFamily::Propagation, 1);
         if col_spec.integrality == column::Integrality::Integer {
-            if !q.is_integer() {
-                return Err(super::VerifyError::RationalCandidateInvalid);
-            }
-            let Some(v) = q.as_i128() else {
+            let Some(v) = q.as_i128().filter(|_| q.is_integer()) else {
                 return Err(super::VerifyError::RationalCandidateInvalid);
             };
             integer_vals.push(v);
         }
-        if let Some(x_i128) = q.as_i128() {
-            if let domain::Endpoint::Finite(lo) = col_spec.lower
-                && x_i128 < i128::from(lo)
-            {
-                return Err(super::VerifyError::RationalCandidateInvalid);
-            }
-            if let domain::Endpoint::Finite(hi) = col_spec.upper
-                && x_i128 > i128::from(hi)
-            {
-                return Err(super::VerifyError::RationalCandidateInvalid);
-            }
-        } else {
-            let q_big = q.to_big_rational();
-            if let domain::Endpoint::Finite(lo) = col_spec.lower
-                && q_big < num_rational::BigRational::from_integer(num_bigint::BigInt::from(lo))
-            {
-                return Err(super::VerifyError::RationalCandidateInvalid);
-            }
-            if let domain::Endpoint::Finite(hi) = col_spec.upper
-                && q_big > num_rational::BigRational::from_integer(num_bigint::BigInt::from(hi))
-            {
-                return Err(super::VerifyError::RationalCandidateInvalid);
-            }
-        }
-    }
-
-    let all_int_i128 = integer_vals.len() == values.len();
-    if all_int_i128 {
-        for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
-            let terms = km.linear_terms(row_slot);
-            clock.record(
-                clock::CounterFamily::Propagation,
-                util::sat_u64(terms.len().max(1)),
-            );
-            let mut acc = Some(0_i128);
-            for term in terms {
-                let Some(&v) = integer_vals.get(term.column.slot()) else {
-                    return Err(super::VerifyError::RationalCandidateInvalid);
-                };
-                if v != 0 && term.coeff != 0 {
-                    acc = acc.and_then(|a| {
-                        i128::from(term.coeff)
-                            .checked_mul(v)
-                            .and_then(|p| a.checked_add(p))
-                    });
-                    if acc.is_none() {
-                        break;
-                    }
-                }
-            }
-            let ok = match acc {
-                Some(a) => {
-                    let (lo, hi) = row_spec.range.bounds();
-                    lo.is_none_or(|l| a >= i128::from(l)) && hi.is_none_or(|h| a <= i128::from(h))
-                }
-                None => {
-                    let mut big_acc = num_bigint::BigInt::zero();
-                    for term in terms {
-                        let Some(&v) = integer_vals.get(term.column.slot()) else {
-                            return Err(super::VerifyError::RationalCandidateInvalid);
-                        };
-                        if v != 0 && term.coeff != 0 {
-                            big_acc +=
-                                num_bigint::BigInt::from(term.coeff) * num_bigint::BigInt::from(v);
-                        }
-                    }
-                    let (lo, hi) = row_spec.range.bounds();
-                    lo.is_none_or(|l| big_acc >= num_bigint::BigInt::from(l))
-                        && hi.is_none_or(|h| big_acc <= num_bigint::BigInt::from(h))
-                }
-            };
-            if !ok {
-                return Err(super::VerifyError::RationalCandidateInvalid);
-            }
-        }
-    } else {
-        let mut row_terms: Vec<(usize, i64)> = Vec::new();
-        for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
-            let terms = km.linear_terms(row_slot);
-            clock.record(
-                clock::CounterFamily::Propagation,
-                util::sat_u64(terms.len().max(1)),
-            );
-            row_terms.clear();
-            row_terms.extend(terms.iter().map(|t| (t.column.slot(), t.coeff)));
-            if !lp_verify::verify_linear_row_rational(&row_terms, row_spec.range, values) {
-                return Err(super::VerifyError::RationalCandidateInvalid);
-            }
-        }
-    }
-
-    if all_int_i128 {
-        if km.check_candidate(&integer_vals) != model::CandidateVerdict::Satisfied {
+        if !within_bounds(q, col_spec) {
             return Err(super::VerifyError::RationalCandidateInvalid);
         }
-    } else if !completion::verify_indicators_and_cardinalities_exact(km, values, clock) {
-        return Err(super::VerifyError::RationalCandidateInvalid);
     }
 
-    Ok(())
+    let all_int = integer_vals.len() == values.len();
+    let mut row_terms: Vec<(usize, i64)> = Vec::new();
+    for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
+        let terms = km.linear_terms(row_slot);
+        clock.record(
+            clock::CounterFamily::Propagation,
+            util::sat_u64(terms.len().max(1)),
+        );
+        let holds = if all_int {
+            integer_row_holds(terms, row_spec.range, &integer_vals)
+        } else {
+            row_terms.clear();
+            row_terms.extend(terms.iter().map(|t| (t.column.slot(), t.coeff)));
+            lp_verify::verify_linear_row_rational(&row_terms, row_spec.range, values)
+        };
+        if !holds {
+            return Err(super::VerifyError::RationalCandidateInvalid);
+        }
+    }
+
+    let rest_holds = if all_int {
+        km.check_candidate(&integer_vals) == model::CandidateVerdict::Satisfied
+    } else {
+        completion::verify_indicators_and_cardinalities_exact(km, values, clock)
+    };
+    if rest_holds {
+        Ok(())
+    } else {
+        Err(super::VerifyError::RationalCandidateInvalid)
+    }
+}
+
+fn within_bounds(q: &number::Rational, spec: &model::ColumnSpec) -> bool {
+    let (lo, hi) = (spec.lower.finite(), spec.upper.finite());
+    if let Some(x) = q.as_i128() {
+        return lo.is_none_or(|lo| x >= i128::from(lo)) && hi.is_none_or(|hi| x <= i128::from(hi));
+    }
+    let q = q.to_big_rational();
+    let integer = |v: i64| num_rational::BigRational::from_integer(num_bigint::BigInt::from(v));
+    lo.is_none_or(|lo| q >= integer(lo)) && hi.is_none_or(|hi| q <= integer(hi))
+}
+
+/// Exact row check at an integer point, widening to big integers when `i128` overflows.
+fn integer_row_holds(terms: &[model::CsrTerm], range: domain::Range, values: &[i128]) -> bool {
+    let (lo, hi) = range.bounds();
+    let mut narrow = Some(0_i128);
+    for term in terms {
+        let Some(&v) = values.get(term.column.slot()) else {
+            return false;
+        };
+        if v == 0 || term.coeff == 0 {
+            continue;
+        }
+        narrow = narrow.and_then(|acc| {
+            let prod = i128::from(term.coeff).checked_mul(v)?;
+            acc.checked_add(prod)
+        });
+        if narrow.is_none() {
+            break;
+        }
+    }
+    if let Some(acc) = narrow {
+        return lo.is_none_or(|l| acc >= i128::from(l)) && hi.is_none_or(|h| acc <= i128::from(h));
+    }
+
+    let mut wide = num_bigint::BigInt::zero();
+    for term in terms {
+        let Some(&v) = values.get(term.column.slot()) else {
+            return false;
+        };
+        if v != 0 && term.coeff != 0 {
+            wide += num_bigint::BigInt::from(term.coeff) * num_bigint::BigInt::from(v);
+        }
+    }
+    lo.is_none_or(|l| wide >= num_bigint::BigInt::from(l))
+        && hi.is_none_or(|h| wide <= num_bigint::BigInt::from(h))
 }
 
 /// Result and scanned operation count from exact indicator and cardinality verification.

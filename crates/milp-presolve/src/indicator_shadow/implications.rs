@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::{domain, problem};
+use milp_core::{domain, problem, util};
 
-use super::super::{math, working};
+use super::super::working;
 
 fn record_implied_singleton_bounds(
     ws: &working::Working,
@@ -31,9 +31,9 @@ fn record_implied_singleton_bounds(
     };
     let imp_lo = raw_lo.and_then(|num| {
         let raw = if is_int {
-            math::RowMath::ceil_div(num, coeff_w)?
+            util::ceil_div_i128(num, coeff_w)?
         } else {
-            math::RowMath::floor_div(num, coeff_w)?
+            util::floor_div_i128(num, coeff_w)?
         };
         domain::Bounds::admits(raw)
             .then(|| i64::try_from(raw).ok())
@@ -41,9 +41,9 @@ fn record_implied_singleton_bounds(
     });
     let imp_hi = raw_hi.and_then(|num| {
         let raw = if is_int {
-            math::RowMath::floor_div(num, coeff_w)?
+            util::floor_div_i128(num, coeff_w)?
         } else {
-            math::RowMath::ceil_div(num, coeff_w)?
+            util::ceil_div_i128(num, coeff_w)?
         };
         domain::Bounds::admits(raw)
             .then(|| i64::try_from(raw).ok())

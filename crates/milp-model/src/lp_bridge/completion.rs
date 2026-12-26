@@ -204,255 +204,43 @@ fn solve_completion_inner(
     if request.objective_slot > 0 && request.objective_slot >= km.levels().len() {
         return Ok(CompletionStatus::Undecided);
     }
-    let num_cols = km.num_cols();
     clock.record_scan(
-        num_cols
+        km.num_cols()
             .saturating_add(request.fixed.len())
             .div_ceil(16)
             .max(1),
     );
-    let mut fixed_vals: Vec<Option<i64>> = vec![None; num_cols];
-
-    for &(col, val) in request.fixed {
-        let Some(slot) = fixed_vals.get_mut(col.slot()) else {
-            return Ok(CompletionStatus::Undecided);
-        };
-        if let Some(prev) = *slot
-            && prev != val
-        {
-            return Ok(CompletionStatus::Infeasible);
-        }
-        *slot = Some(val);
+    let fixing = match Fixing::new(km, request.fixed) {
+        Ok(fixing) => fixing,
+        Err(status) => return Ok(status),
+    };
+    if fixing.cont_cols.is_empty() {
+        return Ok(verify_fixed_point(km, &fixing, clock));
     }
 
-    let mut cont_cols: Vec<usize> = Vec::new();
-    let mut col_to_cont: Vec<Option<usize>> = vec![None; num_cols];
-    for (slot, (spec, &maybe_fixed)) in km.columns().iter().zip(fixed_vals.iter()).enumerate() {
-        if let (domain::Endpoint::Finite(lo), domain::Endpoint::Finite(hi)) =
-            (spec.lower, spec.upper)
-            && lo > hi
-        {
-            return Ok(CompletionStatus::Infeasible);
-        }
-        match maybe_fixed {
-            Some(v) => {
-                if let domain::Endpoint::Finite(lo) = spec.lower
-                    && v < lo
-                {
-                    return Ok(CompletionStatus::Infeasible);
-                }
-                if let domain::Endpoint::Finite(hi) = spec.upper
-                    && v > hi
-                {
-                    return Ok(CompletionStatus::Infeasible);
-                }
-            }
-            None => {
-                let c_slot = cont_cols.len();
-                if let Some(cell) = col_to_cont.get_mut(slot) {
-                    *cell = Some(c_slot);
-                }
-                cont_cols.push(slot);
-            }
-        }
-    }
-
-    // Fast path when every column is already fixed.
-    if cont_cols.is_empty() {
-        let rats = fixed_vals
-            .iter()
-            .map(|v| {
-                number::Rational::from_value(value::Value::from_i128(i128::from(v.unwrap_or(0))))
-            })
-            .collect::<Vec<_>>();
-        clock.record_scan(km.total_nnz().div_ceil(8).max(1));
-        return Ok(
-            match verify::verify_exact_rational_candidate(km, &rats, clock) {
-                Ok(()) => CompletionStatus::OptimalExact { values: rats },
-                Err(verify::VerifyError::RationalCandidateInvalid) => CompletionStatus::Infeasible,
-                Err(_) => CompletionStatus::Undecided,
-            },
-        );
-    }
-
-    // Build reduced continuous simplex LP over unfixed columns, including active indicator payloads.
-    let mut reduced_rows: Vec<ReducedRow> = Vec::new();
-    let mut row_scan_ops = 0_usize;
-    for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
-        let terms = km.linear_terms(row_slot);
-        row_scan_ops = row_scan_ops.saturating_add(terms.len().max(1));
-        match attempt::reduce_constraint_row(terms, row_spec.range, &fixed_vals, &col_to_cont) {
-            attempt::ReduceRowOutcome::Active(row) => reduced_rows.push(row),
-            attempt::ReduceRowOutcome::Trivial => {}
-            attempt::ReduceRowOutcome::Infeasible => return Ok(CompletionStatus::Infeasible),
-            attempt::ReduceRowOutcome::Undecided => return Ok(CompletionStatus::Undecided),
-        }
-    }
-    for (ind_slot, ind) in km.indicators().iter().enumerate() {
-        let lit_fixed = fixed_vals
-            .get(ind.literal.slot())
-            .copied()
-            .flatten()
-            .or_else(|| {
-                km.columns().get(ind.literal.slot()).and_then(|spec| {
-                    match (spec.lower.finite(), spec.upper.finite()) {
-                        (Some(lo), Some(hi)) if lo == hi => Some(lo),
-                        _ => None,
-                    }
-                })
-            });
-        let Some(lit_v) = lit_fixed else {
-            continue;
-        };
-        let active = ind.active_on.matches_i64(lit_v);
-        match (ind.mode, active) {
-            (problem::constraint::IndicatorMode::If, true)
-            | (problem::constraint::IndicatorMode::Iff, true) => {
-                let terms = km.indicator_terms(ind_slot);
-                row_scan_ops = row_scan_ops.saturating_add(terms.len().max(1));
-                match attempt::reduce_constraint_row(terms, ind.range, &fixed_vals, &col_to_cont) {
-                    attempt::ReduceRowOutcome::Active(row) => reduced_rows.push(row),
-                    attempt::ReduceRowOutcome::Trivial => {}
-                    attempt::ReduceRowOutcome::Infeasible => {
-                        return Ok(CompletionStatus::Infeasible);
-                    }
-                    attempt::ReduceRowOutcome::Undecided => return Ok(CompletionStatus::Undecided),
-                }
-            }
-            (problem::constraint::IndicatorMode::Iff, false)
-            | (problem::constraint::IndicatorMode::OnlyIf, false) => {
-                let terms = km.indicator_terms(ind_slot);
-                row_scan_ops = row_scan_ops.saturating_add(terms.len().max(1));
-                // When every payload column is fixed, `!payload_holds` is decidable before
-                // spawning simplex; continuous-payload negations remain guarded by exact
-                // post-solve verification (`verify_indicators_and_cardinalities_exact`).
-                match attempt::reduce_constraint_row(terms, ind.range, &fixed_vals, &col_to_cont) {
-                    attempt::ReduceRowOutcome::Trivial => return Ok(CompletionStatus::Infeasible),
-                    attempt::ReduceRowOutcome::Infeasible
-                    | attempt::ReduceRowOutcome::Active(_) => {}
-                    attempt::ReduceRowOutcome::Undecided => return Ok(CompletionStatus::Undecided),
-                }
-            }
-            _ => {}
-        }
-    }
+    let (reduced_rows, row_scan_ops) = match attempt::reduce_rows(km, &fixing) {
+        Ok(reduced) => reduced,
+        Err(status) => return Ok(status),
+    };
     clock.record_scan(row_scan_ops.div_ceil(8).max(1));
 
-    // Fast FeasibilityOnly check before spawning a simplex session when continuous costs are zero.
-    let mut cont_costs = vec![0_i128; cont_cols.len()];
-    let mut cost_overflow = false;
-    for term in km.level_terms(request.objective_slot) {
-        if let Some(c_idx) = col_to_cont.get(term.column.slot()).copied().flatten()
-            && let Some(acc) = cont_costs.get_mut(c_idx)
-        {
-            match acc.checked_add(i128::from(term.coeff)) {
-                Some(next) => *acc = next,
-                None => {
-                    cost_overflow = true;
-                    break;
-                }
-            }
-        }
+    if fixing.costs_nothing(km.level_terms(request.objective_slot))
+        && let Some(values) = try_zero_point(km, &fixing, &reduced_rows, clock)?
+    {
+        return Ok(CompletionStatus::OptimalExact { values });
     }
-    if !cost_overflow && cont_costs.iter().all(|&c| c == 0) {
-        let zero_cand = attempt::zero_continuous_candidate(km, &cont_cols);
-        if attempt::reduced_rows_satisfied_by_i64(&reduced_rows, &zero_cand)? {
-            let mut full_values = Vec::with_capacity(num_cols);
-            for (slot, &mv) in fixed_vals.iter().enumerate() {
-                let val = match mv {
-                    Some(v) => v,
-                    None => col_to_cont
-                        .get(slot)
-                        .copied()
-                        .flatten()
-                        .and_then(|c_idx| zero_cand.get(c_idx).copied())
-                        .unwrap_or(0),
-                };
-                full_values.push(number::Rational::from_value(value::Value::from_i128(
-                    i128::from(val),
-                )));
-            }
-            clock.record_scan(km.total_nnz().div_ceil(8).max(1));
-            if verify::verify_exact_rational_candidate(km, &full_values, clock).is_ok()
-                && verify_indicators_and_cardinalities_exact(km, &full_values, clock)
-            {
-                return Ok(CompletionStatus::OptimalExact {
-                    values: full_values,
-                });
-            }
-        }
-    }
-
     if clock.is_frame_expired() {
         return Ok(CompletionStatus::Undecided);
     }
 
-    let mut sb = simplex_model::builder::Builder::new();
-    let mut s_cols = Vec::with_capacity(cont_cols.len());
-    for &orig_slot in &cont_cols {
-        let Some(&spec) = km.columns().get(orig_slot) else {
-            return Ok(CompletionStatus::Undecided);
-        };
-        let Ok(bounds) = domain::Bounds::steered(spec.lower, spec.upper) else {
-            return Ok(CompletionStatus::Undecided);
-        };
-        let lo_role = if spec.lower.is_free() {
-            simplex_model::column::SideRole::Steering
-        } else {
-            simplex_model::column::SideRole::Owned
-        };
-        let hi_role = if spec.upper.is_free() {
-            simplex_model::column::SideRole::Steering
-        } else {
-            simplex_model::column::SideRole::Owned
-        };
-        let Ok(sid) = sb.steered(
-            bounds,
-            simplex_model::column::Steering::of(lo_role, hi_role),
-        ) else {
-            return Ok(CompletionStatus::Undecided);
-        };
-        s_cols.push(sid);
-    }
-
-    let obj_pairs = km
-        .level_terms(request.objective_slot)
-        .iter()
-        .filter_map(|t| {
-            col_to_cont
-                .get(t.column.slot())
-                .copied()
-                .flatten()
-                .and_then(|c_idx| s_cols.get(c_idx).copied().map(|sid| (sid, t.coeff)))
-        });
-    let Ok(obj_terms) = simplex_model::term::Terms::from_values(obj_pairs) else {
+    let Some(reduced) = ReducedModel::build(request, &fixing, &reduced_rows) else {
         return Ok(CompletionStatus::Undecided);
     };
-    let Ok((mut ob, _)) = sb.objective(obj_terms) else {
-        return Ok(CompletionStatus::Undecided);
-    };
-
-    let mut simplex_nnz = 0_usize;
-    for row in &reduced_rows {
-        let pairs = row
-            .terms
-            .iter()
-            .filter_map(|&(c_idx, c)| s_cols.get(c_idx).copied().map(|sid| (sid, c)));
-        let Ok(terms) = simplex_model::term::Terms::from_values(pairs) else {
-            return Ok(CompletionStatus::Undecided);
-        };
-        if terms.is_empty() {
-            continue;
-        }
-        simplex_nnz = simplex_nnz.saturating_add(row.terms.len());
-        if ob.row(terms, row.range).is_err() {
-            return Ok(CompletionStatus::Undecided);
-        }
-    }
     clock.record_scan(
-        cont_cols
+        fixing
+            .cont_cols
             .len()
-            .saturating_add(simplex_nnz)
+            .saturating_add(reduced.nnz)
             .div_ceil(8)
             .max(1),
     );
@@ -464,29 +252,23 @@ fn solve_completion_inner(
     // its basis is bound to.
     let sm = match warm {
         Some(basis) => Arc::clone(&basis.model),
-        None => Arc::new(ob.build()),
+        None => Arc::new(reduced.builder.build()),
     };
     let mut primary_pol = request.policy.to_simplex_policy();
     primary_pol.dispatch.crash = simplex_policy::Crash::Auto;
     primary_pol.bound = simplex_policy::BoundEvaluationPolicy::SteeringOnly;
 
-    let solve_pivots = budget
-        .pivot_cap
-        .min(request.policy.max_node_pivots.get())
-        .max(1);
-    let solve_work = budget.work_cap;
-    let start_sub = clock.spent_sub_ticks();
     let attempt_ctx = CompletionAttemptCtx {
         km,
         sm: &sm,
-        cont_cols: &cont_cols,
-        col_to_cont: &col_to_cont,
-        fixed_vals: &fixed_vals,
+        fixing: &fixing,
         reduced_rows: &reduced_rows,
-        s_cols: &s_cols,
-        solve_pivots,
-        solve_work,
-        start_sub,
+        s_cols: &reduced.cols,
+        solve_pivots: budget
+            .pivot_cap
+            .min(request.policy.max_node_pivots.get())
+            .max(1),
+        start_sub: clock.spent_sub_ticks(),
         budget,
     };
 
@@ -510,16 +292,208 @@ fn solve_completion_inner(
     Ok(first_status)
 }
 
+/// Columns split into fixed values and the continuous columns left to the reduced LP.
+pub(super) struct Fixing {
+    /// Fixed value of every model column.
+    fixed_vals: Vec<Option<i64>>,
+    /// Model slot of every continuous column.
+    pub(super) cont_cols: Vec<usize>,
+    /// Continuous index of every unfixed model column.
+    col_to_cont: Vec<Option<usize>>,
+}
+
+impl Fixing {
+    /// Fails with the completion status when the fixing itself settles the request.
+    fn new(
+        km: &model::Model,
+        fixed: &[(problem::column::Id, i64)],
+    ) -> Result<Self, CompletionStatus> {
+        let mut fixed_vals: Vec<Option<i64>> = vec![None; km.num_cols()];
+        for &(col, val) in fixed {
+            let Some(slot) = fixed_vals.get_mut(col.slot()) else {
+                return Err(CompletionStatus::Undecided);
+            };
+            if slot.is_some_and(|prev| prev != val) {
+                return Err(CompletionStatus::Infeasible);
+            }
+            *slot = Some(val);
+        }
+
+        let mut cont_cols: Vec<usize> = Vec::new();
+        let mut col_to_cont: Vec<Option<usize>> = vec![None; km.num_cols()];
+        for (slot, (spec, &fixed)) in km.columns().iter().zip(&fixed_vals).enumerate() {
+            let (lo, hi) = (spec.lower.finite(), spec.upper.finite());
+            let empty = lo.zip(hi).is_some_and(|(lo, hi)| lo > hi);
+            let outside =
+                fixed.is_some_and(|v| lo.is_some_and(|lo| v < lo) || hi.is_some_and(|hi| v > hi));
+            if empty || outside {
+                return Err(CompletionStatus::Infeasible);
+            }
+            if fixed.is_none() {
+                if let Some(cell) = col_to_cont.get_mut(slot) {
+                    *cell = Some(cont_cols.len());
+                }
+                cont_cols.push(slot);
+            }
+        }
+        Ok(Self {
+            fixed_vals,
+            cont_cols,
+            col_to_cont,
+        })
+    }
+
+    fn fixed(&self, col: problem::column::Id) -> Option<i64> {
+        self.fixed_vals.get(col.slot()).copied().flatten()
+    }
+
+    fn cont_index(&self, col: problem::column::Id) -> Option<usize> {
+        self.col_to_cont.get(col.slot()).copied().flatten()
+    }
+
+    /// Whether every continuous column has zero combined cost over `terms`.
+    fn costs_nothing(&self, terms: &[model::CsrTerm]) -> bool {
+        let mut costs = vec![0_i128; self.cont_cols.len()];
+        for term in terms {
+            let Some(cost) = self
+                .cont_index(term.column)
+                .and_then(|c_idx| costs.get_mut(c_idx))
+            else {
+                continue;
+            };
+            match cost.checked_add(i128::from(term.coeff)) {
+                Some(next) => *cost = next,
+                None => return false,
+            }
+        }
+        costs.iter().all(|&c| c == 0)
+    }
+
+    /// Full assignment taking continuous values from `cont_value`, or `None` when one is missing.
+    fn assemble(
+        &self,
+        mut cont_value: impl FnMut(usize) -> Option<number::Rational>,
+    ) -> Option<Vec<number::Rational>> {
+        self.fixed_vals
+            .iter()
+            .zip(&self.col_to_cont)
+            .map(|(&fixed, &c_idx)| match fixed {
+                Some(v) => Some(integer_rational(v)),
+                None => cont_value(c_idx?),
+            })
+            .collect()
+    }
+}
+
+pub(super) fn integer_rational(v: i64) -> number::Rational {
+    number::Rational::from_value(value::Value::from_i128(i128::from(v)))
+}
+
+/// Settles a request that fixes every column.
+fn verify_fixed_point(
+    km: &model::Model,
+    fixing: &Fixing,
+    clock: &mut clock::DetClock,
+) -> CompletionStatus {
+    let values = fixing
+        .fixed_vals
+        .iter()
+        .map(|v| integer_rational(v.unwrap_or(0)))
+        .collect::<Vec<_>>();
+    clock.record_scan(km.total_nnz().div_ceil(8).max(1));
+    match verify::verify_exact_rational_candidate(km, &values, clock) {
+        Ok(()) => CompletionStatus::OptimalExact { values },
+        Err(verify::VerifyError::RationalCandidateInvalid) => CompletionStatus::Infeasible,
+        Err(_) => CompletionStatus::Undecided,
+    }
+}
+
+/// Tries the continuous point nearest zero, which is optimal when no continuous column costs
+/// anything.
+fn try_zero_point(
+    km: &model::Model,
+    fixing: &Fixing,
+    reduced_rows: &[ReducedRow],
+    clock: &mut clock::DetClock,
+) -> Result<Option<Vec<number::Rational>>, invariant::Error> {
+    let point = attempt::zero_continuous_candidate(km, &fixing.cont_cols);
+    if !attempt::reduced_rows_satisfied_by_i64(reduced_rows, &point)? {
+        return Ok(None);
+    }
+    let Some(values) = fixing.assemble(|c_idx| point.get(c_idx).copied().map(integer_rational))
+    else {
+        return Ok(None);
+    };
+    clock.record_scan(km.total_nnz().div_ceil(8).max(1));
+    let verified = verify::verify_exact_rational_candidate(km, &values, clock).is_ok()
+        && verify_indicators_and_cardinalities_exact(km, &values, clock);
+    Ok(verified.then_some(values))
+}
+
+/// Simplex model over the continuous columns, ready to build.
+struct ReducedModel {
+    builder: simplex_model::builder::Builder<simplex_model::builder::Objectives>,
+    cols: Vec<simplex_model::column::Id>,
+    nnz: usize,
+}
+
+impl ReducedModel {
+    fn build(
+        request: &CompletionRequest<'_>,
+        fixing: &Fixing,
+        reduced_rows: &[ReducedRow],
+    ) -> Option<Self> {
+        let km = request.model;
+        let role = |side: domain::Endpoint| {
+            if side.is_free() {
+                simplex_model::column::SideRole::Steering
+            } else {
+                simplex_model::column::SideRole::Owned
+            }
+        };
+        let mut columns = simplex_model::builder::Builder::new();
+        let mut cols = Vec::with_capacity(fixing.cont_cols.len());
+        for &orig_slot in &fixing.cont_cols {
+            let spec = km.columns().get(orig_slot)?;
+            let bounds = domain::Bounds::steered(spec.lower, spec.upper).ok()?;
+            let steering = simplex_model::column::Steering::of(role(spec.lower), role(spec.upper));
+            cols.push(columns.steered(bounds, steering).ok()?);
+        }
+
+        let costs = km
+            .level_terms(request.objective_slot)
+            .iter()
+            .filter_map(|t| {
+                let &sid = cols.get(fixing.cont_index(t.column)?)?;
+                Some((sid, t.coeff))
+            });
+        let costs = simplex_model::term::Terms::from_values(costs).ok()?;
+        let (mut builder, _) = columns.objective(costs).ok()?;
+
+        let mut nnz = 0_usize;
+        for row in reduced_rows {
+            let pairs = row
+                .terms
+                .iter()
+                .filter_map(|&(c_idx, c)| cols.get(c_idx).map(|&sid| (sid, c)));
+            let terms = simplex_model::term::Terms::from_values(pairs).ok()?;
+            if terms.is_empty() {
+                continue;
+            }
+            nnz = nnz.saturating_add(row.terms.len());
+            builder.row(terms, row.range).ok()?;
+        }
+        Some(Self { builder, cols, nnz })
+    }
+}
+
 pub(super) struct CompletionAttemptCtx<'a> {
     pub(super) km: &'a model::Model,
     sm: &'a Arc<simplex_model::Model>,
-    pub(super) cont_cols: &'a [usize],
-    col_to_cont: &'a [Option<usize>],
-    fixed_vals: &'a [Option<i64>],
+    pub(super) fixing: &'a Fixing,
     pub(super) reduced_rows: &'a [ReducedRow],
     pub(super) s_cols: &'a [simplex_model::column::Id],
     solve_pivots: u32,
-    solve_work: clock::QuantizedCap,
     start_sub: u64,
     budget: CompletionBudget,
 }

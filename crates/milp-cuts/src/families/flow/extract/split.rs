@@ -245,8 +245,7 @@ impl ArmProver<'_> {
         // Row divisors leave fractional multipliers, so the whole arm is scaled by their lcm.
         let mut lcm = 1_i128;
         for &(premise, _) in rows {
-            let divisor = row_divisor(premise)?;
-            lcm = lcm.checked_div(gcd(lcm, divisor)?)?.checked_mul(divisor)?;
+            lcm = integer::lcm_i128(lcm, row_divisor(premise)?)?;
         }
         let divisor = lcm.checked_mul(self.scale)?;
         // Coefficients of the scaled cut that no premise has supplied yet.
@@ -371,12 +370,6 @@ fn row_divisor(premise: cut_proof::RowPremise) -> Option<i128> {
         cut_proof::RowPremise::Problem { divisor, .. } if divisor > 0 => Some(i128::from(divisor)),
         cut_proof::RowPremise::Problem { .. } | cut_proof::RowPremise::Cut { .. } => None,
     }
-}
-
-fn gcd(left: i128, right: i128) -> Option<i128> {
-    i128::try_from(integer::gcd_u128(left.unsigned_abs(), right.unsigned_abs()))
-        .ok()
-        .filter(|&found| found > 0)
 }
 
 #[cfg(test)]

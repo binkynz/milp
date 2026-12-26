@@ -8,6 +8,109 @@ use milp_core::util;
 
 use crate::kernel::trail;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LitState {
+    True,
+    False,
+    Open,
+}
+
+impl LitState {
+    #[inline]
+    fn of(lit: trail::Literal, boxes: &[trail::ColBox]) -> Self {
+        match boxes.get(lit.column.slot()) {
+            Some(&cbox) if lit.holds_in(cbox) => Self::True,
+            Some(&cbox) if lit.falsified_by(cbox) => Self::False,
+            _ => Self::Open,
+        }
+    }
+}
+
+/// Where the two watches of one clause must go once at least one of them is falsified.
+struct WatchScan {
+    /// Watched literals after the moves.
+    watched: [trail::Literal; 2],
+    /// Replaced literal and new position of each watch that moved.
+    moves: [Option<(trail::Literal, usize)>; 2],
+    /// The other watched literal and its state when a falsified watch found no replacement.
+    stuck_on: Option<(trail::Literal, LitState)>,
+}
+
+impl WatchScan {
+    /// Returns `None` when a watch is satisfied or neither is falsified.
+    #[inline]
+    fn run(
+        clause: &[trail::Literal],
+        [mut w0, w1]: [usize; 2],
+        boxes: &[trail::ColBox],
+    ) -> Option<Self> {
+        let (&lit0, &lit1) = (clause.get(w0)?, clause.get(w1)?);
+        let s0 = LitState::of(lit0, boxes);
+        if s0 == LitState::True {
+            return None;
+        }
+        let s1 = LitState::of(lit1, boxes);
+        if s1 == LitState::True || (s0 == LitState::Open && s1 == LitState::Open) {
+            return None;
+        }
+        let replacement = |w0: usize, w1: usize| {
+            clause
+                .iter()
+                .copied()
+                .enumerate()
+                .find(|&(k, lit)| k != w0 && k != w1 && !is_falsified(lit, boxes))
+        };
+        let mut scan = Self {
+            watched: [lit0, lit1],
+            moves: [None, None],
+            stuck_on: None,
+        };
+        if s0 == LitState::False {
+            match replacement(w0, w1) {
+                Some((pos, lit)) => {
+                    scan.moves[0] = Some((lit0, pos));
+                    scan.watched[0] = lit;
+                    w0 = pos;
+                }
+                None => scan.stuck_on = Some((lit1, s1)),
+            }
+        }
+        if scan.stuck_on.is_none() && s1 == LitState::False {
+            match replacement(w0, w1) {
+                Some((pos, lit)) => {
+                    scan.moves[1] = Some((lit1, pos));
+                    scan.watched[1] = lit;
+                }
+                None => {
+                    let other = scan.watched[0];
+                    scan.stuck_on = Some((other, LitState::of(other, boxes)));
+                }
+            }
+        }
+        Some(scan)
+    }
+}
+
+#[inline]
+fn is_falsified(lit: trail::Literal, boxes: &[trail::ColBox]) -> bool {
+    boxes
+        .get(lit.column.slot())
+        .is_some_and(|&cbox| lit.falsified_by(cbox))
+}
+
+fn narrow_watch(
+    moved: Option<(trail::Literal, usize)>,
+    site: &'static &'static str,
+) -> Result<Option<(trail::Literal, u16)>, invariant::Error> {
+    let Some((old, pos)) = moved else {
+        return Ok(None);
+    };
+    match u16::try_from(pos) {
+        Ok(pos) => Ok(Some((old, pos))),
+        Err(_) => Err(invariant::Error::new(site)),
+    }
+}
+
 impl super::WatchArena {
     pub(super) fn apply_clause_step(
         &self,
@@ -73,123 +176,66 @@ impl super::WatchArena {
         let Some(slice) = self.lits.get(start..end) else {
             return Ok(super::ClauseStep::Resolved);
         };
-        let mut w0 = usize::from(hdr.watch0);
-        let w1 = usize::from(hdr.watch1);
-        let (Some(&(mut lit0)), Some(&(mut lit1))) = (slice.get(w0), slice.get(w1)) else {
+        let watched = [usize::from(hdr.watch0), usize::from(hdr.watch1)];
+        let Some(scan) = WatchScan::run(slice, watched, boxes) else {
             return Ok(super::ClauseStep::Resolved);
         };
-        let is_sat = |lit: trail::Literal| {
-            boxes
-                .get(lit.column.slot())
-                .is_some_and(|&b| lit.holds_in(b))
-        };
-        let is_fal = |lit: trail::Literal| {
-            boxes
-                .get(lit.column.slot())
-                .is_some_and(|&b| lit.falsified_by(b))
-        };
-        if is_sat(lit0) || is_sat(lit1) {
-            return Ok(super::ClauseStep::Resolved);
-        }
-        let f0 = is_fal(lit0);
-        let f1 = is_fal(lit1);
-        if !f0 && !f1 {
-            return Ok(super::ClauseStep::Resolved);
-        }
         clock.record(
             clock::CounterFamily::Propagation,
             util::sat_u64(slice.len()),
         );
 
-        let resolve_other = |other: trail::Literal| {
-            if is_sat(other) {
-                super::ClauseStep::Resolved
-            } else if is_fal(other) {
-                super::ClauseStep::Conflict {
-                    clause_id: hdr.id,
-                    slice_start: start,
-                    slice_end: end,
-                }
-            } else {
-                super::ClauseStep::Unit {
-                    clause_id: hdr.id,
-                    forced: other,
-                    slice_start: start,
-                    slice_end: end,
-                }
-            }
-        };
-
-        let mut swap0: Option<(trail::Literal, trail::Literal, usize)> = None;
-        let mut swap1: Option<(trail::Literal, trail::Literal, usize)> = None;
-        let mut outcome: Option<super::ClauseStep> = None;
-
-        if f0 {
-            if let Some(k0) = (0..slice.len())
-                .find(|&k| k != w0 && k != w1 && slice.get(k).is_some_and(|&c| !is_fal(c)))
-                && let Some(&cand0) = slice.get(k0)
-            {
-                swap0 = Some((lit0, cand0, k0));
-                w0 = k0;
-                lit0 = cand0;
-            } else {
-                outcome = Some(resolve_other(lit1));
-            }
-        }
-        if outcome.is_none() && f1 {
-            if let Some(k1) = (0..slice.len())
-                .find(|&k| k != w0 && k != w1 && slice.get(k).is_some_and(|&c| !is_fal(c)))
-                && let Some(&cand1) = slice.get(k1)
-            {
-                swap1 = Some((lit1, cand1, k1));
-                lit1 = cand1;
-            } else {
-                outcome = Some(resolve_other(lit0));
-            }
-        }
-
         let slot_u32 = u32::try_from(slot)
             .map_err(|_| invariant::Error::new(&"conflict_watch::step_clause_watches::slot"))?;
-        let new_w0_u16 = match swap0 {
-            Some((_, _, new_w0)) => Some(u16::try_from(new_w0).map_err(|_| {
-                invariant::Error::new(&"conflict_watch::step_clause_watches::watch0")
-            })?),
-            None => None,
-        };
-        let new_w1_u16 = match swap1 {
-            Some((_, _, new_w1)) => Some(u16::try_from(new_w1).map_err(|_| {
-                invariant::Error::new(&"conflict_watch::step_clause_watches::watch1")
-            })?),
-            None => None,
-        };
-        if let (Some((old0, new0, _)), Some(w0_u16)) = (swap0, new_w0_u16) {
-            if let Some(h_mut) = self.headers.get_mut(slot) {
-                h_mut.watch0 = w0_u16;
+        let [lit0, lit1] = scan.watched;
+        let new_w0 = narrow_watch(
+            scan.moves[0],
+            &"conflict_watch::step_clause_watches::watch0",
+        )?;
+        let new_w1 = narrow_watch(
+            scan.moves[1],
+            &"conflict_watch::step_clause_watches::watch1",
+        )?;
+        if let Some((old, w0)) = new_w0 {
+            if let Some(hdr) = self.headers.get_mut(slot) {
+                hdr.watch0 = w0;
             }
-            self.remove_watch_in_place(old0, slot_u32, active);
-            self.add_watch(
-                new0,
-                super::WatchEntry {
-                    slot: slot_u32,
-                    blocker: lit1,
-                },
-            );
+            self.move_watch(slot_u32, old, lit0, lit1, active);
         }
-        if let (Some((old1, new1, _)), Some(w1_u16)) = (swap1, new_w1_u16) {
-            if let Some(h_mut) = self.headers.get_mut(slot) {
-                h_mut.watch1 = w1_u16;
+        if let Some((old, w1)) = new_w1 {
+            if let Some(hdr) = self.headers.get_mut(slot) {
+                hdr.watch1 = w1;
             }
-            self.remove_watch_in_place(old1, slot_u32, active);
-            self.add_watch(
-                new1,
-                super::WatchEntry {
-                    slot: slot_u32,
-                    blocker: lit0,
-                },
-            );
+            self.move_watch(slot_u32, old, lit1, lit0, active);
         }
 
-        Ok(outcome.unwrap_or(super::ClauseStep::Resolved))
+        Ok(match scan.stuck_on {
+            None => super::ClauseStep::Resolved,
+            Some((_, LitState::True)) => super::ClauseStep::Resolved,
+            Some((_, LitState::False)) => super::ClauseStep::Conflict {
+                clause_id: hdr.id,
+                slice_start: start,
+                slice_end: end,
+            },
+            Some((forced, LitState::Open)) => super::ClauseStep::Unit {
+                clause_id: hdr.id,
+                forced,
+                slice_start: start,
+                slice_end: end,
+            },
+        })
+    }
+
+    fn move_watch(
+        &mut self,
+        slot: u32,
+        from: trail::Literal,
+        to: trail::Literal,
+        blocker: trail::Literal,
+        active: Option<(super::WatchTrigger, usize)>,
+    ) {
+        self.remove_watch_in_place(from, slot, active);
+        self.add_watch(to, super::WatchEntry { slot, blocker });
     }
 
     pub(super) fn slot_of_id(&self, id: trail::ClauseId) -> Option<usize> {

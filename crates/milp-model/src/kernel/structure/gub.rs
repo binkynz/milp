@@ -1,10 +1,12 @@
 //! Generalized upper bound (GUB) link extraction over binary cliques.
 
+use std::cmp;
 use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::clock;
 use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
+use milp_core::util;
 
 use crate::kernel::model;
 
@@ -140,6 +142,17 @@ struct CoverRank {
     row_supported: bool,
 }
 
+impl CoverRank {
+    fn of(rec: &super::CliqueRecord, rest_len: usize) -> Self {
+        Self {
+            exactly_one: rec.sense == super::CliqueSense::ExactlyOne,
+            tight: rec.members.len() == rest_len,
+            shortness: usize::MAX.saturating_sub(rec.members.len()),
+            row_supported: rec.support.is_some(),
+        }
+    }
+}
+
 /// Covering clique chosen for one target: the best rank, then the lowest clique index.
 #[derive(Clone, Copy)]
 struct CoverChoice {
@@ -180,24 +193,9 @@ pub(super) fn find_weighted_gub(
     scratch
         .degrees
         .extend(bin_terms.iter().map(|t| cliques.cliques_of(t.column).len()));
-    let mut zero_count = 0_usize;
-    let mut rarest: Option<(usize, usize)> = None;
-    for (i, &cnt) in scratch.degrees.iter().enumerate() {
-        if cnt == 0 {
-            zero_count = zero_count.saturating_add(1);
-        }
-        if rarest.is_none_or(|(_, best_cnt)| cnt < best_cnt) {
-            rarest = Some((i, cnt));
-        }
-    }
-    let (rarest_idx, _) = rarest?;
-    let mut runner_up: Option<(usize, usize)> = None;
-    for (i, &cnt) in scratch.degrees.iter().enumerate() {
-        if i != rarest_idx && runner_up.is_none_or(|(_, best_cnt)| cnt < best_cnt) {
-            runner_up = Some((i, cnt));
-        }
-    }
+    let (rarest_idx, runner_up) = two_rarest(&scratch.degrees)?;
     // A zero-degree term must be the target; two of them leave no coverable target.
+    let zero_count = scratch.degrees.iter().filter(|&&cnt| cnt == 0).count();
     if zero_count > 1 {
         return None;
     }
@@ -219,10 +217,7 @@ pub(super) fn find_weighted_gub(
     // cover the rarest term itself.
     let passes = [
         (bin_terms.get(rarest_idx), None),
-        (
-            runner_up.and_then(|(i, _)| bin_terms.get(i)),
-            Some(rarest_idx),
-        ),
+        (runner_up.and_then(|i| bin_terms.get(i)), Some(rarest_idx)),
     ];
     for (pivot, required) in passes {
         let Some(pivot) = pivot else {
@@ -243,24 +238,21 @@ pub(super) fn find_weighted_gub(
                 clock.record(clock::CounterFamily::Detection, 1);
                 continue;
             }
-            let verdict = if let Some(&v) = scratch.sole_uncovered.get(&c_id) {
-                clock.record(clock::CounterFamily::Detection, 1);
-                v
-            } else {
-                clock.record(
-                    clock::CounterFamily::Detection,
-                    u64::try_from(
-                        rec.members
-                            .len()
-                            .saturating_add(rest_len)
-                            .div_ceil(8)
-                            .max(1),
-                    )
-                    .unwrap_or(1),
-                );
-                let v = sole_uncovered_term(rec, &scratch.sorted_terms);
-                scratch.sole_uncovered.insert(c_id, v);
-                v
+            let verdict = match scratch.sole_uncovered.get(&c_id) {
+                Some(&known) => {
+                    clock.record(clock::CounterFamily::Detection, 1);
+                    known
+                }
+                None => {
+                    let merged = rec.members.len().saturating_add(rest_len);
+                    clock.record(
+                        clock::CounterFamily::Detection,
+                        util::sat_u64(merged.div_ceil(8).max(1)),
+                    );
+                    let found = sole_uncovered_term(rec, &scratch.sorted_terms);
+                    scratch.sole_uncovered.insert(c_id, found);
+                    found
+                }
             };
             let Some(target_idx) = verdict else {
                 continue;
@@ -273,12 +265,7 @@ pub(super) fn find_weighted_gub(
                 continue;
             }
             let choice = CoverChoice {
-                rank: CoverRank {
-                    exactly_one: rec.sense == super::CliqueSense::ExactlyOne,
-                    tight: rec.members.len() == rest_len,
-                    shortness: usize::MAX.saturating_sub(rec.members.len()),
-                    row_supported: rec.support.is_some(),
-                },
+                rank: CoverRank::of(rec, rest_len),
                 clique: c_id,
             };
             let slot = scratch.per_target.entry(target_idx).or_insert(choice);
@@ -288,30 +275,46 @@ pub(super) fn find_weighted_gub(
         }
     }
 
-    let mut best: Option<(bool, bool, usize, u64, column::Id, super::CliqueId)> = None;
-    for (&target_idx, &CoverChoice { clique: c_id, .. }) in &scratch.per_target {
-        let (Some(t), Some(rec)) = (bin_terms.get(target_idx), cliques.record(c_id)) else {
-            continue;
-        };
-        let key = (
-            rec.sense == super::CliqueSense::ExactlyOne,
-            rec.members.len() == rest_len,
-            usize::MAX.saturating_sub(rec.members.len()),
-            t.coeff.unsigned_abs(),
-            t.column,
-            c_id,
-        );
-        let better = best.is_none_or(|b| {
-            (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)
-                || ((key.0, key.1, key.2, key.3) == (b.0, b.1, b.2, b.3)
-                    && (key.5, key.4) < (b.5, b.4))
-        });
-        if better {
-            best = Some(key);
-        }
-    }
+    best_link(bin_terms, cliques, &scratch.per_target)
+}
 
-    best.map(|(_, _, _, _, target, c_idx)| (target, c_idx))
+/// Indices of the terms with the lowest and second lowest clique degree, first index on ties.
+fn two_rarest(degrees: &[usize]) -> Option<(usize, Option<usize>)> {
+    let lowest = |skip: Option<usize>| {
+        degrees
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| Some(i) != skip)
+            .min_by_key(|&(_, &cnt)| cnt)
+            .map(|(i, _)| i)
+    };
+    let rarest = lowest(None)?;
+    Some((rarest, lowest(Some(rarest))))
+}
+
+/// Picks the link with the best clique, then the largest target coefficient, then the lowest
+/// clique and column.
+fn best_link(
+    bin_terms: &[model::CsrTerm],
+    cliques: &super::CliqueTable,
+    per_target: &BTreeMap<usize, CoverChoice>,
+) -> Option<(column::Id, super::CliqueId)> {
+    let rest_len = bin_terms.len().saturating_sub(1);
+    per_target
+        .iter()
+        .filter_map(|(&target_idx, choice)| {
+            let term = bin_terms.get(target_idx)?;
+            let rank = CoverRank::of(cliques.record(choice.clique)?, rest_len);
+            let quality = (
+                rank.exactly_one,
+                rank.tight,
+                rank.shortness,
+                term.coeff.unsigned_abs(),
+            );
+            Some((quality, choice.clique, term.column))
+        })
+        .min_by_key(|&(quality, clique, column)| (cmp::Reverse(quality), clique, column))
+        .map(|(_, clique, column)| (column, clique))
 }
 
 /// Returns the index of the only term in `sorted_terms` whose column `rec` misses, or

@@ -27,7 +27,7 @@ pub(super) fn scale_col_bounds(
     if let (Some(Some((ln, ld))), Some(Some((hn, hd)))) = (
         lower.map(number::Rational::as_ratio_i128),
         upper.map(number::Rational::as_ratio_i128),
-    ) && let Some(lcm) = fast::checked_lcm_i128(ld, hd)
+    ) && let Some(lcm) = integer::lcm_i128(ld, hd)
         && let (Some(lo_s), Some(hi_s)) = (ln.checked_mul(lcm / ld), hn.checked_mul(lcm / hd))
         && domain::Bounds::admits(lo_s)
         && domain::Bounds::admits(hi_s)

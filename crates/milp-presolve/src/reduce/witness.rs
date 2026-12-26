@@ -6,7 +6,7 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, util};
 
 use super as reduce;
 use super::super::{math, working};
@@ -56,8 +56,7 @@ pub(crate) fn pivot_implied_free_sides_from_rest_span(
     } else if open_min {
         false
     } else if matches!(row_integrality, PivotRowIntegrality::AllInteger) {
-        math::RowMath::ceil_div(num_min, a)
-            .is_some_and(|imp_lo| imp_lo >= i128::from(bounds.lower()))
+        util::ceil_div_i128(num_min, a).is_some_and(|imp_lo| imp_lo >= i128::from(bounds.lower()))
     } else {
         // For continuous pivots (or mixed integer/continuous rows), `num / a >= b.lower()` must
         // hold without integer rounding (`ceil_div` would falsely accept e.g. `-0.5 >= 0`).
@@ -76,8 +75,7 @@ pub(crate) fn pivot_implied_free_sides_from_rest_span(
     } else if open_max {
         false
     } else if matches!(row_integrality, PivotRowIntegrality::AllInteger) {
-        math::RowMath::floor_div(num_max, a)
-            .is_some_and(|imp_hi| imp_hi <= i128::from(bounds.upper()))
+        util::floor_div_i128(num_max, a).is_some_and(|imp_hi| imp_hi <= i128::from(bounds.upper()))
     } else {
         a.checked_mul(i128::from(bounds.upper()))
             .is_some_and(|prod_hi| {

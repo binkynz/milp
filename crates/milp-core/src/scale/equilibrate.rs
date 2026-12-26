@@ -10,14 +10,18 @@ use milp_exact::integer;
 use crate::scale::exact;
 use crate::{domain, raw, scale};
 
+/// Iterates over the term list of every row, then of every objective.
+fn all_terms(
+    matrix: &exact::MatrixScalingState,
+) -> impl Iterator<Item = &Vec<(usize, num_bigint::BigInt)>> {
+    let rows = matrix.rows.iter().map(|row| &row.terms);
+    rows.chain(matrix.objs.iter().map(|obj| &obj.terms))
+}
+
 pub(super) fn matrix_exceeds_coeff_limit(matrix: &exact::MatrixScalingState) -> bool {
     let coeff_big = num_bigint::BigInt::from(domain::COEFFICIENT_LIMIT);
-    matrix
-        .rows
-        .iter()
-        .map(|row| &row.terms)
-        .chain(matrix.objs.iter().map(|obj| &obj.terms))
-        .flat_map(|terms| terms.iter())
+    all_terms(matrix)
+        .flatten()
         .any(|(_, v)| v.abs() > coeff_big)
 }
 
@@ -75,25 +79,48 @@ pub(super) fn refute_integer_floor(
     Ok(())
 }
 
-pub(super) fn run_coupled_column_scaling(
+/// Picks a divisor of `gcd` that brings `max_abs` within the coefficient limit without pushing the
+/// column bound `max_b` past its own limit, preferring small prime factors.
+fn column_divisor(
+    max_abs: &num_bigint::BigInt,
+    gcd: &num_bigint::BigInt,
+    max_b: &num_bigint::BigInt,
+) -> num_bigint::BigInt {
+    let coeff_big = num_bigint::BigInt::from(domain::COEFFICIENT_LIMIT);
+    let need = (max_abs + &coeff_big - num_bigint::BigInt::one()) / &coeff_big;
+    let max_s = if max_b.is_zero() {
+        gcd.clone()
+    } else {
+        num_bigint::BigInt::from(domain::BOUND_LIMIT) / max_b
+    };
+    let mut cur = num_bigint::BigInt::one();
+    let mut rem = gcd.clone();
+    for factor in [10_u32, 2, 5, 3, 7] {
+        let bf = num_bigint::BigInt::from(factor);
+        while cur < need && (&rem % &bf).is_zero() && (&cur * &bf) <= max_s {
+            cur *= &bf;
+            rem /= &bf;
+        }
+    }
+    if cur < need && *gcd <= max_s {
+        return gcd.clone();
+    }
+
+    cur
+}
+
+/// Divides each continuous column with an entry past the coefficient limit by a factor of its GCD.
+fn divide_wide_columns(
     cols: &mut exact::ColumnScalingState,
     matrix: &mut exact::MatrixScalingState,
     abort: Option<&AtomicBool>,
 ) -> Result<(), scale::ScaleError> {
     let num_cols = cols.entries.len();
     let coeff_big = num_bigint::BigInt::from(domain::COEFFICIENT_LIMIT);
-    let bound_big = num_bigint::BigInt::from(domain::BOUND_LIMIT);
 
-    // Pass 1: column GCD reduction on continuous columns exceeding COEFFICIENT_LIMIT.
     let mut col_gcds = vec![num_bigint::BigInt::zero(); num_cols];
     let mut col_max = vec![num_bigint::BigInt::zero(); num_cols];
-    for (idx, terms) in matrix
-        .rows
-        .iter()
-        .map(|row| &row.terms)
-        .chain(matrix.objs.iter().map(|obj| &obj.terms))
-        .enumerate()
-    {
+    for (idx, terms) in all_terms(matrix).enumerate() {
         if idx & 0x7F == 0 {
             exact::check_abort(abort)?;
         }
@@ -122,29 +149,7 @@ pub(super) fn run_coupled_column_scaling(
         if !is_cont || *max_abs <= coeff_big || *g <= num_bigint::BigInt::one() {
             continue;
         }
-        let need = (max_abs + &coeff_big - num_bigint::BigInt::one()) / &coeff_big;
-        let max_b = col_max_bound(cols, c);
-        let max_s = if max_b.is_zero() {
-            g.clone()
-        } else {
-            &bound_big / &max_b
-        };
-        let mut cur = num_bigint::BigInt::one();
-        let mut rem = g.clone();
-        for factor in [10_u32, 2, 5, 3, 7] {
-            let bf = num_bigint::BigInt::from(factor);
-            while cur < need && (&rem % &bf).is_zero() && (&cur * &bf) <= max_s {
-                cur *= &bf;
-                rem /= &bf;
-            }
-        }
-        let div = if cur >= need {
-            cur
-        } else if *g <= max_s {
-            g.clone()
-        } else {
-            cur
-        };
+        let div = column_divisor(max_abs, g, &col_max_bound(cols, c));
         if div > num_bigint::BigInt::one() {
             if let Some(slot) = col_divs.get_mut(c) {
                 *slot = div.clone();
@@ -171,30 +176,46 @@ pub(super) fn run_coupled_column_scaling(
         }
     }
 
+    Ok(())
+}
+
+/// Returns the continuous columns holding an entry past `limit`.
+fn wide_continuous_columns(
+    cols: &exact::ColumnScalingState,
+    matrix: &exact::MatrixScalingState,
+    limit: &num_bigint::BigInt,
+) -> BTreeSet<usize> {
+    all_terms(matrix)
+        .flatten()
+        .filter(|(c, val)| {
+            val.abs() > *limit
+                && cols
+                    .entries
+                    .get(*c)
+                    .is_some_and(|entry| entry.kind.is_continuous())
+        })
+        .map(|(c, _)| *c)
+        .collect()
+}
+
+pub(super) fn run_coupled_column_scaling(
+    cols: &mut exact::ColumnScalingState,
+    matrix: &mut exact::MatrixScalingState,
+    abort: Option<&AtomicBool>,
+) -> Result<(), scale::ScaleError> {
+    let coeff_big = num_bigint::BigInt::from(domain::COEFFICIENT_LIMIT);
+    let bound_big = num_bigint::BigInt::from(domain::BOUND_LIMIT);
+
+    // Pass 1: column GCD reduction on continuous columns exceeding COEFFICIENT_LIMIT.
+    divide_wide_columns(cols, matrix, abort)?;
+
     // Pass 2: exact row and objective GCD reduction.
     exact::reduce_rows_and_objectives(matrix, exact::GcdPolicy::Always, abort)?;
 
     // Pass 3: coupled (row-multiply, col-divide) relaxation over [10, 2, 5].
     for _ in 0..32 {
         exact::check_abort(abort)?;
-        let mut offending_cols = BTreeSet::new();
-        for terms in matrix
-            .rows
-            .iter()
-            .map(|row| &row.terms)
-            .chain(matrix.objs.iter().map(|obj| &obj.terms))
-        {
-            for (c, val) in terms {
-                if val.abs() > coeff_big
-                    && cols
-                        .entries
-                        .get(*c)
-                        .is_some_and(|entry| entry.kind.is_continuous())
-                {
-                    offending_cols.insert(*c);
-                }
-            }
-        }
+        let offending_cols = wide_continuous_columns(cols, matrix, &coeff_big);
         if offending_cols.is_empty() {
             break;
         }

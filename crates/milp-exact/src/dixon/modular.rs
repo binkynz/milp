@@ -72,23 +72,82 @@ pub(super) struct Factor {
     upper: UpperTriangular,
 }
 
-impl Factor {
-    pub(super) fn build<P: PrimeSpec>(
-        unknowns: usize,
-        mut rows: Vec<Vec<(u32, u64)>>,
-        abort: Option<&AtomicBool>,
-    ) -> Option<Factor> {
-        if abort.is_some_and(|flag| flag.load(Ordering::Relaxed))
-            || unknowns == 0
-            || rows.len() != unknowns
-        {
-            return None;
+/// One row unpacked into a dense accumulator, with stamped entries marking the live columns.
+struct ScatterRow {
+    vals: Vec<u64>,
+    marks: Vec<u32>,
+    stamp: u32,
+    cols: Vec<u32>,
+}
+
+impl ScatterRow {
+    fn new(unknowns: usize) -> ScatterRow {
+        ScatterRow {
+            vals: vec![0; unknowns],
+            marks: vec![0; unknowns],
+            stamp: 0,
+            cols: Vec::new(),
+        }
+    }
+
+    /// Scatters `row` without its `skip_col` entry, whose value is returned (`0` if absent).
+    #[inline]
+    fn load(&mut self, row: &[(u32, u64)], skip_col: u32) -> Option<u64> {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.marks.fill(0);
+            self.stamp = 1;
+        }
+        self.cols.clear();
+        let mut skipped = 0_u64;
+        for &(c, v) in row {
+            if c == skip_col {
+                skipped = v;
+            } else {
+                let c_idx = c as usize;
+                *self.marks.get_mut(c_idx)? = self.stamp;
+                *self.vals.get_mut(c_idx)? = v;
+                self.cols.push(c);
+            }
         }
 
+        Some(skipped)
+    }
+
+    /// Gathers the nonzero entries back into `row`.
+    #[inline]
+    fn store(&self, row: &mut Vec<(u32, u64)>) -> Option<()> {
+        row.clear();
+        for &c in &self.cols {
+            let v = *self.vals.get(c as usize)?;
+            if v != 0 {
+                row.push((c, v));
+            }
+        }
+
+        Some(())
+    }
+}
+
+/// Active submatrix, degree buckets, and factors accumulated while [`Factor::build`] eliminates.
+struct Elimination {
+    rows: Vec<Vec<(u32, u64)>>,
+    row_active: Vec<bool>,
+    cols: Vec<Vec<u32>>,
+    col_deg: Vec<u32>,
+    row_buckets: pivot::Buckets,
+    col_buckets: pivot::Buckets,
+    scatter: ScatterRow,
+    seen_row: Vec<u32>,
+    row_stamp: u32,
+    lower: LowerTriangular,
+    upper: UpperTriangular,
+}
+
+impl Elimination {
+    fn new(unknowns: usize, rows: Vec<Vec<(u32, u64)>>) -> Option<Elimination> {
         let mut cols: Vec<Vec<u32>> = vec![Vec::new(); unknowns];
         let mut col_deg = vec![0_u32; unknowns];
-        let mut row_active = vec![true; unknowns];
-
         for (r, row) in rows.iter().enumerate() {
             if row.is_empty() {
                 return None;
@@ -107,196 +166,209 @@ impl Factor {
         let mut row_buckets = pivot::Buckets::new(unknowns);
         let mut col_buckets = pivot::Buckets::new(unknowns);
         for r in (0..unknowns).rev() {
-            let r_u32 = u32::try_from(r).ok()?;
             let deg = rows.get(r)?.len();
-            row_buckets.insert(r_u32, deg)?;
+            row_buckets.insert(u32::try_from(r).ok()?, deg)?;
         }
         for c in (0..unknowns).rev() {
-            let c_u32 = u32::try_from(c).ok()?;
             let deg = *col_deg.get(c)? as usize;
-            col_buckets.insert(c_u32, deg)?;
+            col_buckets.insert(u32::try_from(c).ok()?, deg)?;
         }
 
-        let mut l_piv = Vec::with_capacity(unknowns);
-        let mut l_off = Vec::with_capacity(unknowns + 1);
-        l_off.push(0);
-        let mut l_rows = Vec::new();
-        let mut l_factors = Vec::new();
-        let mut u_pivots = Vec::with_capacity(unknowns);
-        let mut u_off = Vec::with_capacity(unknowns + 1);
-        u_off.push(0);
-        let mut u_cols = Vec::new();
-        let mut u_vals = Vec::new();
+        let mut offsets = Vec::with_capacity(unknowns + 1);
+        offsets.push(0);
+        Some(Elimination {
+            rows,
+            row_active: vec![true; unknowns],
+            cols,
+            col_deg,
+            row_buckets,
+            col_buckets,
+            scatter: ScatterRow::new(unknowns),
+            seen_row: vec![0; unknowns],
+            row_stamp: 0,
+            lower: LowerTriangular {
+                pivots: Vec::with_capacity(unknowns),
+                offsets: offsets.clone(),
+                rows: Vec::new(),
+                factors: Vec::new(),
+            },
+            upper: UpperTriangular {
+                pivots: Vec::with_capacity(unknowns),
+                offsets,
+                cols: Vec::new(),
+                vals: Vec::new(),
+            },
+        })
+    }
 
-        let mut work_val = vec![0_u64; unknowns];
-        let mut work_mark = vec![0_u32; unknowns];
-        let mut stamp = 0_u32;
-        let mut work_cols: Vec<u32> = Vec::new();
+    fn select_pivot(&mut self, candidates: &mut Vec<(usize, u32)>) -> Option<(u32, u32)> {
+        let view = pivot::MarkowitzView {
+            rows: &self.rows,
+            row_active: &self.row_active,
+            cols: &self.cols,
+            col_deg: &self.col_deg,
+        };
+        pivot::select_pivot(
+            &view,
+            &mut self.row_buckets,
+            &mut self.col_buckets,
+            candidates,
+        )
+    }
 
-        let mut seen_row = vec![0_u32; unknowns];
-        let mut row_stamp = 0_u32;
+    /// Moves the pivot row into the upper factor and returns the inverse of its pivot value.
+    fn retire_pivot<P: PrimeSpec>(&mut self, pivot_row: u32, pivot_col: u32) -> Option<u64> {
+        self.row_buckets.remove(pivot_row)?;
+        *self.row_active.get_mut(pivot_row as usize)? = false;
+        self.col_buckets.remove(pivot_col)?;
+
+        let mut pivot_val = 0_u64;
+        for (c, v) in std::mem::take(self.rows.get_mut(pivot_row as usize)?) {
+            if c == pivot_col {
+                pivot_val = v;
+            } else {
+                self.upper.cols.push(c);
+                self.upper.vals.push(v);
+                let deg = self.col_deg.get_mut(c as usize)?;
+                *deg = deg.checked_sub(1)?;
+                self.col_buckets.update(c, *deg as usize)?;
+            }
+        }
+        let inv_pivot = inv_mod::<P>(pivot_val)?;
+        self.upper.pivots.push(UpperPivot {
+            row: pivot_row,
+            col: pivot_col,
+            inv_pivot,
+        });
+        self.upper.offsets.push(self.upper.cols.len());
+
+        Some(inv_pivot)
+    }
+
+    /// Drains the pivot column's list into `affected`, keeping each active row once.
+    fn collect_affected(&mut self, pivot_col: u32, affected: &mut Vec<u32>) -> Option<()> {
+        affected.clear();
+        self.row_stamp = self.row_stamp.wrapping_add(1);
+        if self.row_stamp == 0 {
+            self.seen_row.fill(0);
+            self.row_stamp = 1;
+        }
+        for r in std::mem::take(self.cols.get_mut(pivot_col as usize)?) {
+            let r_idx = r as usize;
+            if *self.row_active.get(r_idx)? {
+                let slot = self.seen_row.get_mut(r_idx)?;
+                if *slot != self.row_stamp {
+                    *slot = self.row_stamp;
+                    affected.push(r);
+                }
+            }
+        }
+
+        Some(())
+    }
+
+    /// Eliminates `pivot_col` from row `target` with the pivot row stored from `u_start` on.
+    fn eliminate_row<P: PrimeSpec>(
+        &mut self,
+        target: u32,
+        pivot_col: u32,
+        inv_pivot: u64,
+        u_start: usize,
+    ) -> Option<()> {
+        let row = self.rows.get_mut(target as usize)?;
+        let old_deg = row.len();
+        let scatter = &mut self.scatter;
+        let target_val = scatter.load(row, pivot_col)?;
+        if target_val == 0 {
+            return Some(());
+        }
+        let factor = mul_mod::<P>(target_val, inv_pivot);
+        self.lower.rows.push(target);
+        self.lower.factors.push(factor);
+
+        let u_cols = self.upper.cols.get(u_start..)?;
+        let u_vals = self.upper.vals.get(u_start..)?;
+        for (&c, &u_val) in u_cols.iter().zip(u_vals) {
+            let delta = mul_mod::<P>(factor, u_val);
+            let c_idx = c as usize;
+            let mark = scatter.marks.get_mut(c_idx)?;
+            if *mark == scatter.stamp {
+                let val_slot = scatter.vals.get_mut(c_idx)?;
+                let updated = sub_mod::<P>(*val_slot, delta);
+                *val_slot = updated;
+                if updated == 0 {
+                    let deg = self.col_deg.get_mut(c_idx)?;
+                    *deg = deg.checked_sub(1)?;
+                    self.col_buckets.update(c, *deg as usize)?;
+                }
+            } else if delta != 0 {
+                *mark = scatter.stamp;
+                *scatter.vals.get_mut(c_idx)? = sub_mod::<P>(0, delta);
+                scatter.cols.push(c);
+                let deg = self.col_deg.get_mut(c_idx)?;
+                *deg += 1;
+                let cur_deg = *deg as usize;
+                self.col_buckets.update(c, cur_deg)?;
+                let col_list = self.cols.get_mut(c_idx)?;
+                col_list.push(target);
+                if col_list.len() > cur_deg.saturating_mul(3).saturating_add(16) {
+                    let row_active = &self.row_active;
+                    col_list.retain(|&r| row_active.get(r as usize).copied().unwrap_or(false));
+                }
+            }
+        }
+
+        scatter.store(row)?;
+        let new_deg = row.len();
+        if new_deg == 0 {
+            return None;
+        }
+        if new_deg != old_deg {
+            self.row_buckets.update(target, new_deg)?;
+        }
+
+        Some(())
+    }
+}
+
+impl Factor {
+    pub(super) fn build<P: PrimeSpec>(
+        unknowns: usize,
+        rows: Vec<Vec<(u32, u64)>>,
+        abort: Option<&AtomicBool>,
+    ) -> Option<Factor> {
+        let is_aborted = || abort.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if is_aborted() || unknowns == 0 || rows.len() != unknowns {
+            return None;
+        }
+
+        let mut state = Elimination::new(unknowns, rows)?;
         let mut affected: Vec<u32> = Vec::new();
         let mut candidates: Vec<(usize, u32)> = Vec::with_capacity(pivot::MARKOWITZ_SEARCH);
-
         for _ in 0..unknowns {
-            if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            if is_aborted() {
                 return None;
             }
-            let view = pivot::MarkowitzView {
-                rows: &rows,
-                row_active: &row_active,
-                cols: &cols,
-                col_deg: &col_deg,
-            };
-            let (pivot_row, pivot_col) =
-                pivot::select_pivot(&view, &mut row_buckets, &mut col_buckets, &mut candidates)?;
-
-            row_buckets.remove(pivot_row)?;
-            *row_active.get_mut(pivot_row as usize)? = false;
-            col_buckets.remove(pivot_col)?;
-
-            let piv_entries = std::mem::take(rows.get_mut(pivot_row as usize)?);
-            let mut pivot_val = 0_u64;
-            let u_start = u_cols.len();
-            for &(c, v) in &piv_entries {
-                if c == pivot_col {
-                    pivot_val = v;
-                } else {
-                    u_cols.push(c);
-                    u_vals.push(v);
-                    let deg = col_deg.get_mut(c as usize)?;
-                    *deg = deg.checked_sub(1)?;
-                    col_buckets.update(c, *deg as usize)?;
-                }
-            }
-            let u_end = u_cols.len();
-            let inv_pivot = inv_mod::<P>(pivot_val)?;
-            u_pivots.push(UpperPivot {
-                row: pivot_row,
-                col: pivot_col,
-                inv_pivot,
-            });
-            u_off.push(u_end);
-
-            let raw_col = std::mem::take(cols.get_mut(pivot_col as usize)?);
-            affected.clear();
-            row_stamp = row_stamp.wrapping_add(1);
-            if row_stamp == 0 {
-                seen_row.fill(0);
-                row_stamp = 1;
-            }
-            for r in raw_col {
-                let r_idx = r as usize;
-                if *row_active.get(r_idx)? {
-                    let slot = seen_row.get_mut(r_idx)?;
-                    if *slot != row_stamp {
-                        *slot = row_stamp;
-                        affected.push(r);
-                    }
-                }
-            }
-
-            let l_start = l_rows.len();
-            let u_col_slice = u_cols.get(u_start..u_end)?;
-            let u_val_slice = u_vals.get(u_start..u_end)?;
-
-            for &other_r in &affected {
-                if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            let (pivot_row, pivot_col) = state.select_pivot(&mut candidates)?;
+            let u_start = state.upper.cols.len();
+            let l_start = state.lower.rows.len();
+            let inv_pivot = state.retire_pivot::<P>(pivot_row, pivot_col)?;
+            state.collect_affected(pivot_col, &mut affected)?;
+            for &target in &affected {
+                if is_aborted() {
                     return None;
                 }
-                let other_idx = other_r as usize;
-                let other_row = rows.get_mut(other_idx)?;
-                let old_deg = other_row.len();
-
-                stamp = stamp.wrapping_add(1);
-                if stamp == 0 {
-                    work_mark.fill(0);
-                    stamp = 1;
-                }
-                work_cols.clear();
-                let mut other_val = 0_u64;
-                for &(c, v) in other_row.iter() {
-                    if c == pivot_col {
-                        other_val = v;
-                    } else {
-                        let c_idx = c as usize;
-                        *work_mark.get_mut(c_idx)? = stamp;
-                        *work_val.get_mut(c_idx)? = v;
-                        work_cols.push(c);
-                    }
-                }
-                if other_val == 0 {
-                    continue;
-                }
-
-                let factor = mul_mod::<P>(other_val, inv_pivot);
-                l_rows.push(other_r);
-                l_factors.push(factor);
-
-                for (&c, &u_val) in u_col_slice.iter().zip(u_val_slice) {
-                    let delta = mul_mod::<P>(factor, u_val);
-                    let c_idx = c as usize;
-                    let mark = work_mark.get_mut(c_idx)?;
-                    if *mark == stamp {
-                        let val_slot = work_val.get_mut(c_idx)?;
-                        let updated = sub_mod::<P>(*val_slot, delta);
-                        *val_slot = updated;
-                        if updated == 0 {
-                            let deg = col_deg.get_mut(c_idx)?;
-                            *deg = deg.checked_sub(1)?;
-                            col_buckets.update(c, *deg as usize)?;
-                        }
-                    } else if delta != 0 {
-                        *mark = stamp;
-                        *work_val.get_mut(c_idx)? = sub_mod::<P>(0, delta);
-                        work_cols.push(c);
-                        let deg = col_deg.get_mut(c_idx)?;
-                        *deg += 1;
-                        let cur_deg = *deg as usize;
-                        col_buckets.update(c, cur_deg)?;
-                        let col_list = cols.get_mut(c_idx)?;
-                        col_list.push(other_r);
-                        if col_list.len() > cur_deg.saturating_mul(3).saturating_add(16) {
-                            col_list
-                                .retain(|&r| row_active.get(r as usize).copied().unwrap_or(false));
-                        }
-                    }
-                }
-
-                other_row.clear();
-                for &c in &work_cols {
-                    let v = *work_val.get(c as usize)?;
-                    if v != 0 {
-                        other_row.push((c, v));
-                    }
-                }
-                let new_deg = other_row.len();
-                if new_deg == 0 {
-                    return None;
-                }
-                if new_deg != old_deg {
-                    row_buckets.update(other_r, new_deg)?;
-                }
+                state.eliminate_row::<P>(target, pivot_col, inv_pivot, u_start)?;
             }
-            if l_rows.len() > l_start {
-                l_piv.push(pivot_row);
-                l_off.push(l_rows.len());
+            if state.lower.rows.len() > l_start {
+                state.lower.pivots.push(pivot_row);
+                state.lower.offsets.push(state.lower.rows.len());
             }
         }
 
         Some(Factor {
-            lower: LowerTriangular {
-                pivots: l_piv,
-                offsets: l_off,
-                rows: l_rows,
-                factors: l_factors,
-            },
-            upper: UpperTriangular {
-                pivots: u_pivots,
-                offsets: u_off,
-                cols: u_cols,
-                vals: u_vals,
-            },
+            lower: state.lower,
+            upper: state.upper,
         })
     }
 

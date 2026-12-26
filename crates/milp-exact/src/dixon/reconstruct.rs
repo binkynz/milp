@@ -29,7 +29,7 @@ struct Bounds {
 }
 
 #[derive(Default)]
-struct ReconstructScratch {
+pub(super) struct ReconstructScratch {
     r0: Vec<u64>,
     r1: Vec<u64>,
     bound_limbs: Vec<u64>,
@@ -158,6 +158,160 @@ pub(super) fn reconstruct_with_hint<P: modular::PrimeSpec>(
     )
 }
 
+/// Running common denominator and reusable buffers of one [`reconstruct_loop`].
+struct Reconstruction<'a> {
+    p_digits: &'a [Vec<u64>],
+    p_powers: &'a [num_bigint::BigInt],
+    p_big: &'a num_bigint::BigInt,
+    bounds: &'a Bounds,
+    common_den: num_bigint::BigInt,
+    /// Factor of `common_den` recovered here, kept within `bounds.sub_bound`.
+    extra_den: num_bigint::BigInt,
+    /// Base-`P` digits of `common_den`.
+    den_digits: Vec<u64>,
+    /// Digits of the current column multiplied by `common_den`.
+    u_digits: Vec<u64>,
+    mul_scratch: Vec<u64>,
+    next_den_digits: Vec<u64>,
+    centered_scratch: Vec<u64>,
+    eval_cache: digits::horner::EvalCache,
+    rec_scratch: ReconstructScratch,
+}
+
+impl Reconstruction<'_> {
+    /// Grows the denominator until column `col` reconstructs, trying `lazy_hint` once before a
+    /// full reconstruction. `col_digits` is a scratch buffer with one slot per lifting step.
+    fn probe_column<P: modular::PrimeSpec>(
+        &mut self,
+        col: usize,
+        col_digits: &mut [u64],
+        lazy_hint: &mut Option<&num_bigint::BigInt>,
+    ) -> Option<()> {
+        let prefix_len = self.bounds.prefix_len;
+        let prefix_rows = self.p_digits.get(..prefix_len)?;
+        let col_prefix = col_digits.get_mut(..prefix_len)?;
+        if self.den_digits.len() <= 32 {
+            if !digits::gather_col_digits_rev(prefix_rows, col, col_prefix) {
+                return Some(());
+            }
+            let dst = self.u_digits.get_mut(..prefix_len)?;
+            digits::mul_mod_pk::<P>(col_prefix, &self.den_digits, dst);
+        } else {
+            if !digits::gather_col_digits_le(prefix_rows, col, col_prefix) {
+                return Some(());
+            }
+            self.scale_by_den::<P>(col_prefix)?;
+        }
+        if self.small_centered::<P>(prefix_len).is_some() {
+            return Some(());
+        }
+
+        let sub_bound = &self.bounds.sub_bound;
+        let hint = if self.common_den.is_one() {
+            lazy_hint.take_if(|hint| **hint <= *sub_bound)
+        } else {
+            None
+        };
+        if let Some(hint) = hint {
+            digits::gather_col_digits_le(prefix_rows, col, col_prefix);
+            let hint_digits = digits::to_base_p::<P>(hint, self.p_big);
+            let den_digits = mem::replace(&mut self.den_digits, hint_digits);
+            self.scale_by_den::<P>(col_prefix)?;
+            if self.small_centered::<P>(prefix_len).is_some() {
+                self.common_den = hint.clone();
+                self.extra_den = hint.clone();
+                return Some(());
+            }
+            self.den_digits = den_digits;
+        }
+        if prefix_len < self.p_digits.len() || hint.is_some() {
+            digits::gather_col_digits_le(self.p_digits, col, col_digits);
+            self.scale_by_den::<P>(col_digits)?;
+        }
+
+        self.recover_fraction::<P>().map(|_| ())
+    }
+
+    /// Returns one column's numerator over the current common denominator, with the factor that
+    /// denominator had to grow by, if any.
+    fn solve_column<P: modular::PrimeSpec>(
+        &mut self,
+        col_digits: &[u64],
+    ) -> Option<(num_bigint::BigInt, Option<num_bigint::BigInt>)> {
+        let prefix_len = self.bounds.prefix_len;
+        let col_prefix = col_digits.get(..prefix_len)?;
+        if col_prefix.iter().all(|&d| d == 0) {
+            return Some((num_bigint::BigInt::zero(), None));
+        }
+        self.scale_by_den::<P>(col_prefix)?;
+        if let Some(centered) = self.small_centered::<P>(prefix_len) {
+            return Some((centered, None));
+        }
+        if prefix_len < col_digits.len() {
+            self.scale_by_den::<P>(col_digits)?;
+            if let Some(centered) = self.small_centered::<P>(col_digits.len()) {
+                return Some((centered, None));
+            }
+        }
+        let (num, den) = self.recover_fraction::<P>()?;
+
+        Some((num, Some(den)))
+    }
+
+    /// Sets the leading `u_digits` to `col_digits * common_den`, truncated to their length.
+    #[inline]
+    fn scale_by_den<P: modular::PrimeSpec>(&mut self, col_digits: &[u64]) -> Option<()> {
+        digits::karatsuba::mul_mod_pk_le_into::<P>(
+            col_digits,
+            &self.den_digits,
+            self.u_digits.get_mut(..col_digits.len())?,
+            &mut self.mul_scratch,
+        );
+        Some(())
+    }
+
+    #[inline]
+    fn small_centered<P: modular::PrimeSpec>(&mut self, len: usize) -> Option<num_bigint::BigInt> {
+        try_small_centered_cached::<P>(
+            self.u_digits.get(..len)?,
+            &self.bounds.num_bound,
+            self.bounds.bound_digits_len,
+            self.p_powers,
+            &mut self.centered_scratch,
+            &mut self.eval_cache,
+        )
+    }
+
+    /// Reconstructs `u_digits` as a bounded fraction and multiplies its denominator into
+    /// `common_den`.
+    fn recover_fraction<P: modular::PrimeSpec>(
+        &mut self,
+    ) -> Option<(num_bigint::BigInt, num_bigint::BigInt)> {
+        let u = digits::eval_slice_cached::<P>(&self.u_digits, self.p_powers, &mut self.eval_cache);
+        let (num, den) = reconstruct_bounded(
+            &u,
+            &self.bounds.modulus,
+            &self.bounds.num_bound,
+            &self.bounds.sub_bound,
+            &mut self.rec_scratch,
+        )?;
+        self.extra_den *= &den;
+        if self.extra_den > self.bounds.sub_bound {
+            return None;
+        }
+        self.common_den *= &den;
+        mul_den_digits_incremental_with_buf::<P>(
+            &mut self.den_digits,
+            &den,
+            &mut self.next_den_digits,
+            &mut self.mul_scratch,
+            &mut self.rec_scratch.sub_digits,
+        );
+
+        Some((num, den))
+    }
+}
+
 fn reconstruct_loop<P: modular::PrimeSpec>(
     unknowns: usize,
     p_digits: &[Vec<u64>],
@@ -165,125 +319,30 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
     p_big: &num_bigint::BigInt,
     bounds: &Bounds,
     initial_den: num_bigint::BigInt,
-    lazy_hint: Option<&num_bigint::BigInt>,
+    mut lazy_hint: Option<&num_bigint::BigInt>,
 ) -> Option<(Vec<num_bigint::BigInt>, num_bigint::BigInt)> {
     let k = p_digits.len();
-    let prefix_len = bounds.prefix_len;
-    let mut common_den = initial_den;
-    let mut extra_den = num_bigint::BigInt::one();
-    let mut den_digits = digits::to_base_p::<P>(&common_den, p_big);
+    let mut state = Reconstruction {
+        p_digits,
+        p_powers,
+        p_big,
+        bounds,
+        den_digits: digits::to_base_p::<P>(&initial_den, p_big),
+        common_den: initial_den,
+        extra_den: num_bigint::BigInt::one(),
+        u_digits: vec![0; k],
+        mul_scratch: Vec::new(),
+        next_den_digits: Vec::new(),
+        centered_scratch: Vec::with_capacity(bounds.bound_digits_len),
+        eval_cache: digits::horner::EvalCache::default(),
+        rec_scratch: ReconstructScratch::default(),
+    };
     let mut col_le = vec![0_u64; k];
-    let mut col_prefix_le = vec![0_u64; prefix_len];
-    let mut u_digits = vec![0_u64; k];
-    let mut mul_scratch = Vec::new();
-    let mut next_den_digits = Vec::new();
-    let mut scratch = Vec::with_capacity(bounds.bound_digits_len);
-    let mut eval_cache = digits::horner::EvalCache::default();
-    let mut rec_scratch = ReconstructScratch::default();
-    let mut hint_tried = false;
 
     // Fast probe on up to `PROBE_COORDS` spread-out coordinates before assembling all columns.
     let stride = (unknowns / PROBE_COORDS).max(1);
     for col in (0..unknowns).step_by(stride).take(PROBE_COORDS) {
-        let u_prefix = if den_digits.len() <= 32 {
-            if !digits::gather_col_digits_rev(p_digits.get(..prefix_len)?, col, &mut col_prefix_le)
-            {
-                continue;
-            }
-            let dst = u_digits.get_mut(..prefix_len)?;
-            digits::mul_mod_pk::<P>(&col_prefix_le, &den_digits, dst);
-            dst
-        } else {
-            if !digits::gather_col_digits_le(p_digits.get(..prefix_len)?, col, &mut col_prefix_le) {
-                continue;
-            }
-            let dst = u_digits.get_mut(..prefix_len)?;
-            digits::karatsuba::mul_mod_pk_le_into::<P>(
-                &col_prefix_le,
-                &den_digits,
-                dst,
-                &mut mul_scratch,
-            );
-            dst
-        };
-        if try_small_centered_cached::<P>(
-            u_prefix,
-            &bounds.num_bound,
-            bounds.bound_digits_len,
-            p_powers,
-            &mut scratch,
-            &mut eval_cache,
-        )
-        .is_some()
-        {
-            continue;
-        }
-        let mut hint_overwrote = false;
-        if !hint_tried
-            && common_den.is_one()
-            && let Some(hint) = lazy_hint
-            && *hint <= bounds.sub_bound
-        {
-            hint_tried = true;
-            hint_overwrote = true;
-            let hint_digits = digits::to_base_p::<P>(hint, p_big);
-            digits::gather_col_digits_le(p_digits.get(..prefix_len)?, col, &mut col_prefix_le);
-            let u_prefix = u_digits.get_mut(..prefix_len)?;
-            digits::karatsuba::mul_mod_pk_le_into::<P>(
-                &col_prefix_le,
-                &hint_digits,
-                u_prefix,
-                &mut mul_scratch,
-            );
-            if try_small_centered_cached::<P>(
-                u_prefix,
-                &bounds.num_bound,
-                bounds.bound_digits_len,
-                p_powers,
-                &mut scratch,
-                &mut eval_cache,
-            )
-            .is_some()
-            {
-                common_den = hint.clone();
-                extra_den = hint.clone();
-                den_digits = hint_digits;
-                continue;
-            }
-        }
-        if prefix_len < k || hint_overwrote {
-            digits::gather_col_digits_le(p_digits, col, &mut col_le);
-            digits::karatsuba::mul_mod_pk_le_into::<P>(
-                &col_le,
-                &den_digits,
-                &mut u_digits,
-                &mut mul_scratch,
-            );
-        }
-        let u = digits::eval_slice_cached::<P>(&u_digits, p_powers, &mut eval_cache);
-        let (_, sub_den) = if extra_den.is_one() {
-            reconstruct_bounded(&u, &bounds.modulus, &bounds.num_bound, &bounds.sub_bound)?
-        } else {
-            reconstruct_bounded_with_scratch(
-                &u,
-                &bounds.modulus,
-                &bounds.num_bound,
-                &bounds.sub_bound,
-                &mut rec_scratch,
-            )?
-        };
-        extra_den *= &sub_den;
-        if extra_den > bounds.sub_bound {
-            return None;
-        }
-        common_den *= &sub_den;
-        mul_den_digits_incremental_with_buf::<P>(
-            &mut den_digits,
-            &sub_den,
-            &mut next_den_digits,
-            &mut mul_scratch,
-            &mut rec_scratch.sub_digits,
-        );
+        state.probe_column::<P>(col, &mut col_le, &mut lazy_hint)?;
     }
 
     let transposed = (unknowns.saturating_mul(k) >= TRANSPOSE_CELL_THRESHOLD
@@ -299,75 +358,9 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
                 &col_le
             }
         };
-        let col_prefix = col_digits.get(..prefix_len)?;
-        if col_prefix.iter().all(|&d| d == 0) {
-            nums.push(num_bigint::BigInt::zero());
-            step_dens.push(None);
-            continue;
-        }
-        let u_prefix = u_digits.get_mut(..prefix_len)?;
-        digits::karatsuba::mul_mod_pk_le_into::<P>(
-            col_prefix,
-            &den_digits,
-            u_prefix,
-            &mut mul_scratch,
-        );
-        if let Some(centered) = try_small_centered_cached::<P>(
-            u_prefix,
-            &bounds.num_bound,
-            bounds.bound_digits_len,
-            p_powers,
-            &mut scratch,
-            &mut eval_cache,
-        ) {
-            nums.push(centered);
-            step_dens.push(None);
-            continue;
-        }
-
-        if prefix_len < k {
-            digits::karatsuba::mul_mod_pk_le_into::<P>(
-                col_digits,
-                &den_digits,
-                &mut u_digits,
-                &mut mul_scratch,
-            );
-            if let Some(centered) = try_small_centered_cached::<P>(
-                &u_digits,
-                &bounds.num_bound,
-                bounds.bound_digits_len,
-                p_powers,
-                &mut scratch,
-                &mut eval_cache,
-            ) {
-                nums.push(centered);
-                step_dens.push(None);
-                continue;
-            }
-        }
-        let u = digits::eval_slice_cached::<P>(&u_digits, p_powers, &mut eval_cache);
-        let (sub_num, sub_den) = reconstruct_bounded_with_scratch(
-            &u,
-            &bounds.modulus,
-            &bounds.num_bound,
-            &bounds.sub_bound,
-            &mut rec_scratch,
-        )?;
-        let next_extra = &extra_den * &sub_den;
-        if next_extra > bounds.sub_bound {
-            return None;
-        }
-        extra_den = next_extra;
-        common_den *= &sub_den;
-        mul_den_digits_incremental_with_buf::<P>(
-            &mut den_digits,
-            &sub_den,
-            &mut next_den_digits,
-            &mut mul_scratch,
-            &mut rec_scratch.sub_digits,
-        );
-        nums.push(sub_num);
-        step_dens.push(Some(sub_den));
+        let (num, step_den) = state.solve_column::<P>(col_digits)?;
+        nums.push(num);
+        step_dens.push(step_den);
     }
 
     let mut mult = num_bigint::BigInt::one();
@@ -380,7 +373,7 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
         }
     }
 
-    Some((nums, common_den))
+    Some((nums, state.common_den))
 }
 
 fn mul_den_digits_incremental_with_buf<P: modular::PrimeSpec>(
@@ -428,16 +421,6 @@ fn mul_den_digits_incremental_with_buf<P: modular::PrimeSpec>(
 // `rational::gcd`, tracking non-negative `(r0, r1)` and alternating-sign `(|t0|, |t1|)` so every
 // cofactor update operates in place without per-step `BigInt` allocations.
 pub(super) fn reconstruct_bounded(
-    residue: &num_bigint::BigInt,
-    modulus: &num_bigint::BigInt,
-    num_bound: &num_bigint::BigInt,
-    den_bound: &num_bigint::BigInt,
-) -> Option<(num_bigint::BigInt, num_bigint::BigInt)> {
-    let mut scratch = ReconstructScratch::default();
-    reconstruct_bounded_with_scratch(residue, modulus, num_bound, den_bound, &mut scratch)
-}
-
-fn reconstruct_bounded_with_scratch(
     residue: &num_bigint::BigInt,
     modulus: &num_bigint::BigInt,
     num_bound: &num_bigint::BigInt,
@@ -659,7 +642,13 @@ mod tests {
                 };
                 let residue = (((&num * &inv) % &modulus) + &modulus) % &modulus;
                 let expected = euclid_reconstruct(&residue, &modulus, &sym_bound, &sym_bound);
-                let got = super::reconstruct_bounded(&residue, &modulus, &sym_bound, &sym_bound);
+                let got = super::reconstruct_bounded(
+                    &residue,
+                    &modulus,
+                    &sym_bound,
+                    &sym_bound,
+                    &mut Default::default(),
+                );
                 assert_eq!(got, expected, "bits={bits}, num={num}, den={den}");
                 if let Some((gn, gd)) = got {
                     assert_eq!(
@@ -674,7 +663,13 @@ mod tests {
             // Out-of-bound residue must return None identically.
             let near_third = (&modulus / 3_u32) + 1_u32;
             assert_eq!(
-                super::reconstruct_bounded(&near_third, &modulus, &sym_bound, &sym_bound),
+                super::reconstruct_bounded(
+                    &near_third,
+                    &modulus,
+                    &sym_bound,
+                    &sym_bound,
+                    &mut Default::default()
+                ),
                 euclid_reconstruct(&near_third, &modulus, &sym_bound, &sym_bound),
                 "near_third bits={bits}"
             );
@@ -694,6 +689,7 @@ mod tests {
                         &modulus,
                         &big_num_bound,
                         &small_den_bound,
+                        &mut Default::default()
                     ),
                     euclid_reconstruct(&residue, &modulus, &big_num_bound, &small_den_bound),
                     "asymmetric bits={bits}"
@@ -704,20 +700,38 @@ mod tests {
         let modulus = (&one << 200_u32) + 17_u64;
         let bound = (&modulus >> 1_u32).sqrt();
         assert_eq!(
-            super::reconstruct_bounded(&num_bigint::BigInt::from(42_i64), &modulus, &bound, &bound),
+            super::reconstruct_bounded(
+                &num_bigint::BigInt::from(42_i64),
+                &modulus,
+                &bound,
+                &bound,
+                &mut Default::default()
+            ),
             Some((num_bigint::BigInt::from(42_i64), one.clone()))
         );
         assert_eq!(
-            super::reconstruct_bounded(&num_bigint::BigInt::zero(), &modulus, &bound, &bound),
+            super::reconstruct_bounded(
+                &num_bigint::BigInt::zero(),
+                &modulus,
+                &bound,
+                &bound,
+                &mut Default::default()
+            ),
             None
         );
         assert_eq!(
-            super::reconstruct_bounded(&num_bigint::BigInt::from(-1_i64), &modulus, &bound, &bound),
+            super::reconstruct_bounded(
+                &num_bigint::BigInt::from(-1_i64),
+                &modulus,
+                &bound,
+                &bound,
+                &mut Default::default()
+            ),
             None
         );
         // residue == modulus reduces to 0 -> None.
         assert_eq!(
-            super::reconstruct_bounded(&modulus, &modulus, &bound, &bound),
+            super::reconstruct_bounded(&modulus, &modulus, &bound, &bound, &mut Default::default()),
             None
         );
         // residue > modulus with the same bit length (both small reduced residue and > bound).
@@ -726,13 +740,25 @@ mod tests {
         let small_shifted = &hi_modulus + 42_u64;
         assert_eq!(small_shifted.bits(), hi_modulus.bits());
         assert_eq!(
-            super::reconstruct_bounded(&small_shifted, &hi_modulus, &hi_bound, &hi_bound),
+            super::reconstruct_bounded(
+                &small_shifted,
+                &hi_modulus,
+                &hi_bound,
+                &hi_bound,
+                &mut Default::default()
+            ),
             Some((num_bigint::BigInt::from(42_i64), one.clone()))
         );
         let one_shifted = &hi_modulus + 1_u64;
         assert_eq!(one_shifted.bits(), hi_modulus.bits());
         assert_eq!(
-            super::reconstruct_bounded(&one_shifted, &hi_modulus, &hi_bound, &hi_bound),
+            super::reconstruct_bounded(
+                &one_shifted,
+                &hi_modulus,
+                &hi_bound,
+                &hi_bound,
+                &mut Default::default()
+            ),
             Some((one.clone(), one.clone()))
         );
         let neg_num = num_bigint::BigInt::from(1_i64);
@@ -750,17 +776,35 @@ mod tests {
         let same_bits_shifted = &raw_res + &hi_modulus;
         assert_eq!(same_bits_shifted.bits(), hi_modulus.bits());
         assert_eq!(
-            super::reconstruct_bounded(&same_bits_shifted, &hi_modulus, &hi_bound, &hi_bound),
+            super::reconstruct_bounded(
+                &same_bits_shifted,
+                &hi_modulus,
+                &hi_bound,
+                &hi_bound,
+                &mut Default::default()
+            ),
             euclid_reconstruct(&same_bits_shifted, &hi_modulus, &hi_bound, &hi_bound)
         );
         assert_eq!(
-            super::reconstruct_bounded(&same_bits_shifted, &hi_modulus, &hi_bound, &hi_bound),
+            super::reconstruct_bounded(
+                &same_bits_shifted,
+                &hi_modulus,
+                &hi_bound,
+                &hi_bound,
+                &mut Default::default()
+            ),
             Some((adjusted_num, big_den))
         );
         // residue > 2 * modulus.
         let wide_shifted = (&hi_modulus * 2_u32) + 42_u64;
         assert_eq!(
-            super::reconstruct_bounded(&wide_shifted, &hi_modulus, &hi_bound, &hi_bound),
+            super::reconstruct_bounded(
+                &wide_shifted,
+                &hi_modulus,
+                &hi_bound,
+                &hi_bound,
+                &mut Default::default()
+            ),
             Some((num_bigint::BigInt::from(42_i64), one))
         );
     }

@@ -333,6 +333,152 @@ fn check_row_rational(
     Ok(())
 }
 
+fn check_columns(
+    problem: &problem::Problem,
+    point: &[number::Rational],
+    mode: CheckMode,
+) -> Result<(), Violation> {
+    for ((id, col), value) in problem.columns().iter().zip(point) {
+        let idx = id.slot();
+        let mismatch = |bound| {
+            Box::new(ColumnMismatch {
+                column: idx,
+                name: format!("col_{idx}"),
+                value: value.clone(),
+                bound,
+            })
+        };
+        if let column::Side::Finite(lo) = col.lower() {
+            let bound = number::Rational::from(lo);
+            if *value < bound {
+                return Err(Violation::ColumnLower(mismatch(bound)));
+            }
+        }
+        if let column::Side::Finite(hi) = col.upper() {
+            let bound = number::Rational::from(hi);
+            if *value > bound {
+                return Err(Violation::ColumnUpper(mismatch(bound)));
+            }
+        }
+        if mode == CheckMode::Integral
+            && col.integrality() == column::Integrality::Integer
+            && !value.is_integer()
+        {
+            return Err(Violation::Integrality(Box::new(IntegralityMismatch {
+                column: idx,
+                name: format!("col_{idx}"),
+                value: value.clone(),
+            })));
+        }
+    }
+
+    Ok(())
+}
+
+fn value_of(point: &[number::Rational], col: column::Id) -> Result<&number::Rational, Violation> {
+    point.get(col.slot()).ok_or(Violation::UnknownColumn {
+        column: col.slot(),
+        num_columns: point.len(),
+    })
+}
+
+fn eval_terms(
+    terms: &[(column::Id, i64)],
+    point: &[number::Rational],
+) -> Result<number::Rational, Violation> {
+    let mut value = number::Rational::zero();
+    for &(col, coeff) in terms {
+        let x = value_of(point, col)?;
+        if coeff != 0 && !x.is_zero() {
+            value += number::Rational::from(coeff) * x;
+        }
+    }
+
+    Ok(value)
+}
+
+fn check_linear(
+    row: usize,
+    lin: &constraint::LinearConstraint,
+    point: &[number::Rational],
+) -> Result<(), Violation> {
+    let activity = eval_terms(lin.terms(), point)?;
+    let (lower, upper) = lin.bounds();
+    let lower = lower.map(number::Rational::from);
+    let upper = upper.map(number::Rational::from);
+    let mismatch = |activity, bound| {
+        Box::new(RowMismatch {
+            row,
+            name: format!("row_{row}"),
+            activity,
+            bound,
+        })
+    };
+    if let Some(bound) = lower
+        && activity < bound
+    {
+        return Err(Violation::RowLower(mismatch(activity, bound)));
+    }
+    if let Some(bound) = upper
+        && activity > bound
+    {
+        return Err(Violation::RowUpper(mismatch(activity, bound)));
+    }
+
+    Ok(())
+}
+
+fn check_indicator(
+    row: usize,
+    ind: &constraint::IndicatorConstraint,
+    point: &[number::Rational],
+) -> Result<(), Violation> {
+    let active =
+        *value_of(point, ind.literal())? == number::Rational::from(ind.active_on().value());
+    let activity = eval_terms(ind.terms(), point)?;
+    let payload_ok = range_contains(ind.range(), &activity);
+    let ok = match ind.mode() {
+        constraint::IndicatorMode::If => !active || payload_ok,
+        constraint::IndicatorMode::OnlyIf => !payload_ok || active,
+        constraint::IndicatorMode::Iff => active == payload_ok,
+    };
+    if ok {
+        return Ok(());
+    }
+    let (lower, upper) = ind.bounds();
+
+    Err(Violation::Indicator(Box::new(IndicatorMismatch {
+        constraint: row,
+        literal: ind.literal().slot(),
+        active,
+        mode: ind.mode(),
+        activity,
+        lower: lower.map(number::Rational::from),
+        upper: upper.map(number::Rational::from),
+    })))
+}
+
+fn check_cardinality(
+    row: usize,
+    card: &constraint::CardinalityConstraint,
+    point: &[number::Rational],
+) -> Result<(), Violation> {
+    let mut sum = number::Rational::zero();
+    for &col in card.columns() {
+        sum += value_of(point, col)?;
+    }
+    if range_contains(card.range(), &sum) {
+        return Ok(());
+    }
+
+    Err(Violation::Cardinality(Box::new(CardinalityMismatch {
+        constraint: row,
+        sense: card.sense(),
+        active_count: sum,
+        rhs: card.rhs(),
+    })))
+}
+
 /// Verifies `point` in exact [`number::Rational`] arithmetic against a canonical
 /// [`problem::Problem`] (columns, integrality, linear constraints, native indicator constraints,
 /// and native cardinality constraints).
@@ -352,136 +498,13 @@ pub fn check_problem(
         });
     }
 
-    for ((id, col), value) in problem.columns().iter().zip(point) {
-        let idx = id.slot();
-        let name = format!("col_{idx}");
-        if let column::Side::Finite(lo) = col.lower() {
-            let bound = number::Rational::from(lo);
-            if *value < bound {
-                return Err(Violation::ColumnLower(Box::new(ColumnMismatch {
-                    column: idx,
-                    name,
-                    value: value.clone(),
-                    bound,
-                })));
-            }
-        }
-        if let column::Side::Finite(hi) = col.upper() {
-            let bound = number::Rational::from(hi);
-            if *value > bound {
-                return Err(Violation::ColumnUpper(Box::new(ColumnMismatch {
-                    column: idx,
-                    name,
-                    value: value.clone(),
-                    bound,
-                })));
-            }
-        }
-        if mode == CheckMode::Integral
-            && col.integrality() == column::Integrality::Integer
-            && !value.is_integer()
-        {
-            return Err(Violation::Integrality(Box::new(IntegralityMismatch {
-                column: idx,
-                name,
-                value: value.clone(),
-            })));
-        }
-    }
-
-    let eval_terms = |terms: &[(column::Id, i64)]| -> Result<number::Rational, Violation> {
-        let mut value = number::Rational::zero();
-        for &(col, coeff) in terms {
-            let Some(x) = point.get(col.slot()) else {
-                return Err(Violation::UnknownColumn {
-                    column: col.slot(),
-                    num_columns: point.len(),
-                });
-            };
-            if coeff != 0 && !x.is_zero() {
-                value += number::Rational::from(coeff) * x;
-            }
-        }
-        Ok(value)
-    };
-
+    check_columns(problem, point, mode)?;
     for (id, item) in problem.constraints().iter() {
-        let c_idx = id.slot();
         match item.kind() {
-            constraint::ConstraintKind::Linear(lin) => {
-                let name = format!("row_{c_idx}");
-                let activity = eval_terms(lin.terms())?;
-                let (lo_opt, hi_opt) = lin.bounds();
-                if let Some(lo) = lo_opt {
-                    let bound = number::Rational::from(lo);
-                    if activity < bound {
-                        return Err(Violation::RowLower(Box::new(RowMismatch {
-                            row: c_idx,
-                            name,
-                            activity,
-                            bound,
-                        })));
-                    }
-                }
-                if let Some(hi) = hi_opt {
-                    let bound = number::Rational::from(hi);
-                    if activity > bound {
-                        return Err(Violation::RowUpper(Box::new(RowMismatch {
-                            row: c_idx,
-                            name,
-                            activity,
-                            bound,
-                        })));
-                    }
-                }
-            }
-            constraint::ConstraintKind::Indicator(ind) => {
-                let Some(lit_val) = point.get(ind.literal().slot()) else {
-                    return Err(Violation::UnknownColumn {
-                        column: ind.literal().slot(),
-                        num_columns: point.len(),
-                    });
-                };
-                let active = *lit_val == number::Rational::from(ind.active_on().value());
-                let activity = eval_terms(ind.terms())?;
-                let payload_ok = range_contains(ind.range(), &activity);
-                let ok = match ind.mode() {
-                    constraint::IndicatorMode::If => !active || payload_ok,
-                    constraint::IndicatorMode::OnlyIf => !payload_ok || active,
-                    constraint::IndicatorMode::Iff => active == payload_ok,
-                };
-                if !ok {
-                    let (lo_opt, hi_opt) = ind.bounds();
-                    return Err(Violation::Indicator(Box::new(IndicatorMismatch {
-                        constraint: c_idx,
-                        literal: ind.literal().slot(),
-                        active,
-                        mode: ind.mode(),
-                        activity,
-                        lower: lo_opt.map(number::Rational::from),
-                        upper: hi_opt.map(number::Rational::from),
-                    })));
-                }
-            }
+            constraint::ConstraintKind::Linear(lin) => check_linear(id.slot(), lin, point)?,
+            constraint::ConstraintKind::Indicator(ind) => check_indicator(id.slot(), ind, point)?,
             constraint::ConstraintKind::Cardinality(card) => {
-                let mut sum = number::Rational::zero();
-                for &col in card.columns() {
-                    let Some(x) = point.get(col.slot()) else {
-                        return Err(Violation::UnknownColumn {
-                            column: col.slot(),
-                            num_columns: point.len(),
-                        });
-                    };
-                    sum += x;
-                }
-                if !range_contains(card.range(), &sum) {
-                    return Err(Violation::Cardinality(Box::new(CardinalityMismatch {
-                        constraint: c_idx,
-                        sense: card.sense(),
-                        active_count: sum,
-                        rhs: card.rhs(),
-                    })));
-                }
+                check_cardinality(id.slot(), card, point)?;
             }
         }
     }
@@ -490,7 +513,7 @@ pub fn check_problem(
     if levels.is_empty() {
         let mut values = Vec::with_capacity(problem.objectives().objectives().len());
         for obj in problem.objectives().objectives() {
-            values.push(eval_terms(obj.terms())?);
+            values.push(eval_terms(obj.terms(), point)?);
         }
         return Ok(values);
     }
@@ -503,7 +526,7 @@ pub fn check_problem(
                 objective: lvl.objective().slot(),
             });
         };
-        let linear = eval_terms(obj.terms())?;
+        let linear = eval_terms(obj.terms(), point)?;
         values.push(linear + number::Rational::from(lvl.offset()));
     }
 

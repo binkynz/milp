@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
+use milp_core::problem::constraint;
 use milp_core::{clock, domain, invariant};
-use milp_exact::{linear, number, value};
+use milp_exact::linear;
 use milp_simplex::{policy as simplex_policy, session as simplex_session, solve};
 
 use crate::kernel::model;
@@ -16,23 +17,22 @@ pub(super) enum RetryPolicy {
     RetryStrict,
 }
 
-pub(super) enum ReduceRowOutcome {
+enum ReduceRowOutcome {
     Active(super::ReducedRow),
     Trivial,
     Infeasible,
     Undecided,
 }
 
-pub(super) fn reduce_constraint_row(
+fn reduce_constraint_row(
     terms: &[model::CsrTerm],
     range: domain::Range,
-    fixed_vals: &[Option<i64>],
-    col_to_cont: &[Option<usize>],
+    fixing: &super::Fixing,
 ) -> ReduceRowOutcome {
     let mut rhs_shift = 0_i128;
     let mut r_terms = Vec::new();
     for term in terms {
-        match fixed_vals.get(term.column.slot()).copied().flatten() {
+        match fixing.fixed(term.column) {
             Some(fv) => {
                 let Some(delta) = i128::from(term.coeff).checked_mul(i128::from(fv)) else {
                     return ReduceRowOutcome::Undecided;
@@ -43,7 +43,7 @@ pub(super) fn reduce_constraint_row(
                 rhs_shift = next;
             }
             None => {
-                if let Some(c_idx) = col_to_cont.get(term.column.slot()).copied().flatten() {
+                if let Some(c_idx) = fixing.cont_index(term.column) {
                     r_terms.push((c_idx, term.coeff));
                 }
             }
@@ -88,6 +88,62 @@ pub(super) fn reduce_constraint_row(
     })
 }
 
+/// Reduces every linear row and decided indicator payload to the continuous columns, returning the
+/// active rows and the terms scanned. Fails with the completion status when a row settles it.
+pub(super) fn reduce_rows(
+    km: &model::Model,
+    fixing: &super::Fixing,
+) -> Result<(Vec<super::ReducedRow>, usize), super::CompletionStatus> {
+    let mut rows: Vec<super::ReducedRow> = Vec::new();
+    let mut scan_ops = 0_usize;
+    for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
+        let terms = km.linear_terms(row_slot);
+        scan_ops = scan_ops.saturating_add(terms.len().max(1));
+        match reduce_constraint_row(terms, row_spec.range, fixing) {
+            ReduceRowOutcome::Active(row) => rows.push(row),
+            ReduceRowOutcome::Trivial => {}
+            ReduceRowOutcome::Infeasible => return Err(super::CompletionStatus::Infeasible),
+            ReduceRowOutcome::Undecided => return Err(super::CompletionStatus::Undecided),
+        }
+    }
+    for (ind_slot, ind) in km.indicators().iter().enumerate() {
+        let literal = fixing.fixed(ind.literal).or_else(|| {
+            let spec = km.columns().get(ind.literal.slot())?;
+            spec.lower
+                .finite()
+                .filter(|&lo| spec.upper.finite() == Some(lo))
+        });
+        let Some(literal) = literal else {
+            continue;
+        };
+        let must_hold = ind.active_on.matches_i64(literal);
+        let decides = match ind.mode {
+            constraint::IndicatorMode::If => must_hold,
+            constraint::IndicatorMode::OnlyIf => !must_hold,
+            constraint::IndicatorMode::Iff => true,
+            _ => false,
+        };
+        if !decides {
+            continue;
+        }
+        let terms = km.indicator_terms(ind_slot);
+        scan_ops = scan_ops.saturating_add(terms.len().max(1));
+        // When every payload column is fixed, `!payload_holds` is decidable before spawning
+        // simplex; continuous-payload negations remain guarded by exact post-solve verification
+        // (`verify_indicators_and_cardinalities_exact`).
+        match (reduce_constraint_row(terms, ind.range, fixing), must_hold) {
+            (ReduceRowOutcome::Undecided, _) => return Err(super::CompletionStatus::Undecided),
+            (ReduceRowOutcome::Active(row), true) => rows.push(row),
+            (ReduceRowOutcome::Infeasible, true) | (ReduceRowOutcome::Trivial, false) => {
+                return Err(super::CompletionStatus::Infeasible);
+            }
+            (ReduceRowOutcome::Trivial, true)
+            | (ReduceRowOutcome::Infeasible | ReduceRowOutcome::Active(_), false) => {}
+        }
+    }
+    Ok((rows, scan_ops))
+}
+
 pub(super) fn run_completion_attempt(
     ctx: &super::CompletionAttemptCtx<'_>,
     simplex_pol: simplex_policy::SimplexPolicy,
@@ -102,7 +158,7 @@ pub(super) fn run_completion_attempt(
         let _ = fault::took(sess.load(&basis.snapshot))?;
     }
     let sreq = solve::Request::new(
-        solve::Budget::new(solve::Pivots::new(ctx.solve_pivots)).with_work(ctx.solve_work),
+        solve::Budget::new(solve::Pivots::new(ctx.solve_pivots)).with_work(ctx.budget.work_cap),
     )
     .with_bound(simplex_policy::BoundEvaluationPolicy::SteeringOnly);
 
@@ -155,23 +211,12 @@ pub(super) fn run_completion_attempt(
         return Ok((super::CompletionStatus::Undecided, retry));
     };
 
-    let mut full_values: Vec<number::Rational> = Vec::with_capacity(ctx.km.num_cols());
-    for (slot, &mv) in ctx.fixed_vals.iter().enumerate() {
-        match mv {
-            Some(v) => full_values.push(number::Rational::from_value(value::Value::from_i128(
-                i128::from(v),
-            ))),
-            None => {
-                let Some(c_idx) = ctx.col_to_cont.get(slot).copied().flatten() else {
-                    return Ok((super::CompletionStatus::Undecided, RetryPolicy::RetryStrict));
-                };
-                let Some(val) = cont_rationals.get(c_idx).cloned() else {
-                    return Ok((super::CompletionStatus::Undecided, RetryPolicy::RetryStrict));
-                };
-                full_values.push(val);
-            }
-        }
-    }
+    let Some(full_values) = ctx
+        .fixing
+        .assemble(|c_idx| cont_rationals.get(c_idx).cloned())
+    else {
+        return Ok((super::CompletionStatus::Undecided, RetryPolicy::RetryStrict));
+    };
 
     clock.record_scan(ctx.km.total_nnz().div_ceil(8).max(1));
     Ok(

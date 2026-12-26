@@ -456,10 +456,7 @@ fn separate_knapsack(
     let max_f1 = cfg.max_f1.as_usize();
 
     let mut capacity = knapsack.capacity;
-    let mut gcd = 0_u128;
-    for &(_, w) in &knapsack.weights {
-        gcd = integer::gcd_u128(gcd, w.unsigned_abs());
-    }
+    let gcd = integer::gcd_all_i128(knapsack.weights.iter().map(|&(_, w)| w));
     let scale = i128::try_from(gcd).ok().filter(|&g| g > 1).unwrap_or(1);
     if scale > 1 {
         capacity = capacity.div_euclid(scale);

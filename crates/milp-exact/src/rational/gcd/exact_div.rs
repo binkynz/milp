@@ -84,131 +84,24 @@ pub(crate) fn exact_div_biguint(
     scratch.quot.resize(q_limbs, 0);
 
     let mut i = 0_usize;
-    while i + 2 <= q_limbs {
-        let Some(&r_i) = scratch.rem.get(i) else {
-            break;
-        };
-        let q0 = r_i.wrapping_mul(inv);
-        if q0 == 0 {
-            if let Some(q_slot) = scratch.quot.get_mut(i) {
-                *q_slot = 0;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(q_slot) = scratch.quot.get_mut(i) {
-            *q_slot = q0;
-        }
-        let q0_u = u128::from(q0);
-        let hi0 = ((q0_u * u128::from(g0)) >> 64) as u64;
-        let (r1, br0_init) = if g_cap >= 2 {
-            let g1 = scratch.div.get(1).copied().unwrap_or(0);
-            let p1 = q0_u * u128::from(g1) + u128::from(hi0);
-            let prev_r1 = scratch.rem.get(i + 1).copied().unwrap_or(0);
-            let (diff, b1) = prev_r1.overflowing_sub(p1 as u64);
-            (diff, (p1 >> 64) as u64 + u64::from(b1))
+    while let Some(rem) = scratch.rem.get_mut(i..q_limbs)
+        && let Some(&low) = rem.first()
+    {
+        let q0 = low.wrapping_mul(inv);
+        let q1 = if q0 == 0 {
+            None
+        } else if rem.len() >= 2 {
+            Some(cancel_two_limbs(rem, &scratch.div, inv, q0))
         } else {
-            let prev_r1 = scratch.rem.get(i + 1).copied().unwrap_or(0);
-            let (diff, b1) = prev_r1.overflowing_sub(hi0);
-            (diff, u64::from(b1))
+            cancel_limb(rem, &scratch.div, q0);
+            None
         };
-        if let Some(slot) = scratch.rem.get_mut(i + 1) {
-            *slot = r1;
-        }
-        let q1 = r1.wrapping_mul(inv);
-        if let Some(q_slot) = scratch.quot.get_mut(i + 1) {
-            *q_slot = q1;
-        }
-        let q1_u = u128::from(q1);
-        let mut br0 = br0_init;
-        let mut br1 = ((q1_u * u128::from(g0)) >> 64) as u64;
-        let common = (q_limbs - i).min(g_cap);
-        if common > 2
-            && let (Some(rem_sl), Some(div0_sl), Some(div1_sl)) = (
-                scratch.rem.get_mut(i + 2..i + common),
-                scratch.div.get(2..common),
-                scratch.div.get(1..common - 1),
-            )
-        {
-            for ((r_slot, &d0), &d1) in rem_sl.iter_mut().zip(div0_sl).zip(div1_sl) {
-                let s0 = q0_u * u128::from(d0) + u128::from(br0);
-                let s1 = q1_u * u128::from(d1) + u128::from(br1);
-                let (t1, b1) = r_slot.overflowing_sub(s0 as u64);
-                let (t2, b2) = t1.overflowing_sub(s1 as u64);
-                *r_slot = t2;
-                br0 = (s0 >> 64) as u64 + u64::from(b1);
-                br1 = (s1 >> 64) as u64 + u64::from(b2);
+        for q in [Some(q0), q1].into_iter().flatten() {
+            if let Some(q_slot) = scratch.quot.get_mut(i) {
+                *q_slot = q;
             }
-        }
-        let mut next = i + common.max(2);
-        let mut borrow = u128::from(br0) + u128::from(br1);
-        if common >= 2
-            && next < q_limbs
-            && let Some(&d_last) = scratch.div.get(common - 1)
-        {
-            let s1 = q1_u * u128::from(d_last) + borrow;
-            if let Some(r_slot) = scratch.rem.get_mut(next) {
-                let (diff, b) = r_slot.overflowing_sub(s1 as u64);
-                *r_slot = diff;
-                borrow = (s1 >> 64) + u128::from(b);
-            }
-            next += 1;
-        }
-        if borrow != 0
-            && let Some(tail) = scratch.rem.get_mut(next..q_limbs)
-        {
-            for r_slot in tail {
-                let (diff, b) = r_slot.overflowing_sub(borrow as u64);
-                *r_slot = diff;
-                borrow = (borrow >> 64) + u128::from(b);
-                if borrow == 0 {
-                    break;
-                }
-            }
-        }
-        i += 2;
-    }
-    while i < q_limbs {
-        let Some(&r_i) = scratch.rem.get(i) else {
-            break;
-        };
-        let q_i = r_i.wrapping_mul(inv);
-        if let Some(q_slot) = scratch.quot.get_mut(i) {
-            *q_slot = q_i;
-        }
-        if q_i == 0 {
             i += 1;
-            continue;
         }
-        let q_u = u128::from(q_i);
-        let rem_len = (q_limbs - i).min(g_cap);
-        let mut borrow = ((q_u * u128::from(g0)) >> 64) as u64;
-        if rem_len > 1
-            && let (Some(rem_sl), Some(div_sl)) = (
-                scratch.rem.get_mut(i + 1..i + rem_len),
-                scratch.div.get(1..rem_len),
-            )
-        {
-            for (r_slot, &d_limb) in rem_sl.iter_mut().zip(div_sl) {
-                let prod = q_u * u128::from(d_limb) + u128::from(borrow);
-                let (diff, b) = r_slot.overflowing_sub(prod as u64);
-                *r_slot = diff;
-                borrow = (prod >> 64) as u64 + u64::from(b);
-            }
-        }
-        if borrow != 0
-            && let Some(tail) = scratch.rem.get_mut(i + rem_len..q_limbs)
-        {
-            for r_slot in tail {
-                let (diff, b) = r_slot.overflowing_sub(borrow);
-                *r_slot = diff;
-                borrow = u64::from(b);
-                if borrow == 0 {
-                    break;
-                }
-            }
-        }
-        i += 1;
     }
 
     let q_used = scratch
@@ -219,6 +112,94 @@ pub(crate) fn exact_div_biguint(
     let out = super::limbs_to_biguint(scratch.quot.get(..q_used).unwrap_or(&[]));
     debug_assert_eq!(&out * divisor, *dividend);
     out
+}
+
+/// Subtracts `(q0 + q1 * 2^64) * div` from `rem`, dropping limbs past its end, and returns the
+/// quotient limb `q1` that clears `rem[1]` once `q0` has cleared `rem[0]`.
+///
+/// Requires `rem.len() >= 2`.
+#[inline]
+fn cancel_two_limbs(rem: &mut [u64], div: &[u64], inv: u64, q0: u64) -> u64 {
+    let g0 = u128::from(div.first().copied().unwrap_or(0));
+    let q0_u = u128::from(q0);
+    let hi0 = ((q0_u * g0) >> 64) as u64;
+    let prev_r1 = rem.get(1).copied().unwrap_or(0);
+    let (r1, mut br0) = if let Some(&g1) = div.get(1) {
+        let p1 = q0_u * u128::from(g1) + u128::from(hi0);
+        let (diff, b1) = prev_r1.overflowing_sub(p1 as u64);
+        (diff, (p1 >> 64) as u64 + u64::from(b1))
+    } else {
+        let (diff, b1) = prev_r1.overflowing_sub(hi0);
+        (diff, u64::from(b1))
+    };
+    if let Some(slot) = rem.get_mut(1) {
+        *slot = r1;
+    }
+    let q1 = r1.wrapping_mul(inv);
+    let q1_u = u128::from(q1);
+    let mut br1 = ((q1_u * g0) >> 64) as u64;
+    let common = rem.len().min(div.len());
+    if common > 2
+        && let (Some(rem_sl), Some(div0_sl), Some(div1_sl)) = (
+            rem.get_mut(2..common),
+            div.get(2..common),
+            div.get(1..common - 1),
+        )
+    {
+        for ((r_slot, &d0), &d1) in rem_sl.iter_mut().zip(div0_sl).zip(div1_sl) {
+            let s0 = q0_u * u128::from(d0) + u128::from(br0);
+            let s1 = q1_u * u128::from(d1) + u128::from(br1);
+            let (t1, b1) = r_slot.overflowing_sub(s0 as u64);
+            let (t2, b2) = t1.overflowing_sub(s1 as u64);
+            *r_slot = t2;
+            br0 = (s0 >> 64) as u64 + u64::from(b1);
+            br1 = (s1 >> 64) as u64 + u64::from(b2);
+        }
+    }
+    let mut next = common.max(2);
+    let mut borrow = u128::from(br0) + u128::from(br1);
+    if common >= 2
+        && let (Some(r_slot), Some(&d_last)) = (rem.get_mut(next), div.get(common - 1))
+    {
+        let s1 = q1_u * u128::from(d_last) + borrow;
+        let (diff, b) = r_slot.overflowing_sub(s1 as u64);
+        *r_slot = diff;
+        borrow = (s1 >> 64) + u128::from(b);
+        next += 1;
+    }
+    propagate_borrow(rem.get_mut(next..), borrow);
+
+    q1
+}
+
+/// Subtracts `q * div` from `rem`, dropping limbs past its end, where `q` clears `rem[0]`.
+#[inline]
+fn cancel_limb(rem: &mut [u64], div: &[u64], q: u64) {
+    let q_u = u128::from(q);
+    let common = rem.len().min(div.len());
+    let mut borrow = ((q_u * u128::from(div.first().copied().unwrap_or(0))) >> 64) as u64;
+    if let (Some(rem_sl), Some(div_sl)) = (rem.get_mut(1..common), div.get(1..common)) {
+        for (r_slot, &d_limb) in rem_sl.iter_mut().zip(div_sl) {
+            let prod = q_u * u128::from(d_limb) + u128::from(borrow);
+            let (diff, b) = r_slot.overflowing_sub(prod as u64);
+            *r_slot = diff;
+            borrow = (prod >> 64) as u64 + u64::from(b);
+        }
+    }
+    propagate_borrow(rem.get_mut(common..), u128::from(borrow));
+}
+
+/// Subtracts `borrow` from the little-endian limbs of `tail`, if any.
+#[inline]
+fn propagate_borrow(tail: Option<&mut [u64]>, mut borrow: u128) {
+    for r_slot in tail.into_iter().flatten() {
+        if borrow == 0 {
+            break;
+        }
+        let (diff, b) = r_slot.overflowing_sub(borrow as u64);
+        *r_slot = diff;
+        borrow = (borrow >> 64) + u128::from(b);
+    }
 }
 
 fn load_low_shifted_limbs(

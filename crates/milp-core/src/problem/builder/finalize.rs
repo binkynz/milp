@@ -1,166 +1,38 @@
 //! Validation, scaling helpers, hold-row emission, and finalization for [`super::Builder`].
 
+use std::mem;
+
 use num_traits::ToPrimitive as _;
 
 use milp_exact::number;
 
 use crate::problem::{self, column, constraint, metadata, objective, scalar};
-use crate::{domain, invariant, raw, scale};
+use crate::{domain, invariant, raw, scale, util};
 
 impl super::Builder {
     /// Validates all cross-structure invariants and finalizes the builder into an immutable
     /// [`problem::Problem`].
     pub fn build(mut self) -> Result<problem::Problem, super::Error> {
-        if let Some(ref prio) = self.metadata.priorities
-            && prio.classes().len() != self.matrix.columns.len()
-        {
-            return Err(super::Error::InvalidPriorities);
-        }
-        for ann in &self.metadata.annotations {
-            let valid_len = match ann.target() {
-                metadata::AnnotationTarget::Columns => {
-                    ann.values().len() == self.matrix.columns.len()
-                }
-                metadata::AnnotationTarget::Constraints => {
-                    ann.values().len() <= self.matrix.constraints.len()
-                }
-            };
-            if !valid_len {
-                return Err(super::Error::InvalidAnnotation);
-            }
-        }
+        self.validate_metadata()?;
+        let mut obj_rescales = self
+            .needs_rescale()
+            .then(|| vec![None; self.objectives.objectives.len()]);
 
-        let one = number::Rational::one();
-        let mut needs_rescale = self.matrix.col_scales.iter().any(|s| *s != one);
-        for pending in &self.objectives.levels {
-            if let super::PendingLevel::Scalar {
-                sense,
-                constant,
-                sigma,
-                ..
-            } = pending
-                && (*sense == objective::Sense::Maximize
-                    || *sigma != one
-                    || constant.as_i128().is_none())
-            {
-                needs_rescale = true;
-            }
-        }
-
-        let num_levels = self.objectives.levels.len();
+        let levels = mem::take(&mut self.objectives.levels);
+        let num_levels = levels.len();
         let mut resolved_levels = Vec::with_capacity(num_levels);
-        let mut obj_rescales: Vec<Option<scale::ObjectiveRescale>> = if needs_rescale {
-            vec![None; self.objectives.objectives.len()]
-        } else {
-            Vec::new()
-        };
-
-        for (idx, pending) in self.objectives.levels.into_iter().enumerate() {
-            let is_last = idx + 1 == num_levels;
-            match pending {
-                super::PendingLevel::Raw(lvl) => {
-                    let expected_pos = if is_last {
-                        objective::Position::Last
-                    } else {
-                        objective::Position::Earlier
-                    };
-                    if lvl.position() != expected_pos {
-                        return Err(super::Error::InvalidLevel {
-                            reason: "raw level positions must mark Earlier before final Last",
-                        });
-                    }
-                    let pushed = if needs_rescale {
-                        let orig_offset = lvl.offset();
-                        record_obj_rescale(
-                            &mut obj_rescales,
-                            lvl.objective(),
-                            scale::ObjectiveRescale::new(
-                                raw::RawSense::Minimize,
-                                one.clone(),
-                                number::Rational::from(orig_offset),
-                            ),
-                        )?;
-                        let grid = match (lvl.grid(), orig_offset != 0) {
-                            (Some(_), true) => {
-                                let terms = self
-                                    .objectives
-                                    .objectives
-                                    .get(lvl.objective().slot())
-                                    .ok_or(super::Error::UnknownObjective(lvl.objective()))?
-                                    .terms();
-                                problem::derive_grid(&self.matrix.columns, terms, 0)
-                            }
-                            (existing, false) => existing,
-                            (None, true) => None,
-                        };
-                        objective::Level::new(
-                            lvl.objective(),
-                            0,
-                            grid,
-                            lvl.rule(),
-                            lvl.row(),
-                            lvl.position(),
-                        )
-                    } else {
-                        lvl
-                    };
-                    resolved_levels.push(pushed);
-                }
-                super::PendingLevel::Scalar {
-                    objective,
-                    sense,
-                    constant,
-                    sigma,
-                    rule,
-                } => {
-                    let position = if is_last {
-                        objective::Position::Last
-                    } else {
-                        objective::Position::Earlier
-                    };
-                    let offset = if needs_rescale {
-                        0
-                    } else {
-                        constant.as_i128().ok_or(super::Error::Overflow)?
-                    };
-                    let terms = self
-                        .objectives
-                        .objectives
-                        .get(objective.slot())
-                        .ok_or(super::Error::UnknownObjective(objective))?
-                        .terms()
-                        .to_vec();
-                    let grid = problem::derive_grid(&self.matrix.columns, &terms, offset);
-                    let level_slot = u32::try_from(idx)
-                        .map_err(|_| invariant::Error::new(&"builder::build_level"))?;
-                    let level_id = objective::LevelId::new(level_slot);
-                    let hold_row = match (!is_last, terms.is_empty()) {
-                        (true, false) => maybe_add_hold_row(
-                            &mut self.matrix.constraints,
-                            &self.matrix.columns,
-                            level_id,
-                            &terms,
-                        )?,
-                        _ => None,
-                    };
-
-                    if needs_rescale {
-                        let raw_sense = match sense {
-                            objective::Sense::Minimize => raw::RawSense::Minimize,
-                            objective::Sense::Maximize => raw::RawSense::Maximize,
-                        };
-                        record_obj_rescale(
-                            &mut obj_rescales,
-                            objective,
-                            scale::ObjectiveRescale::new(raw_sense, sigma, constant),
-                        )?;
-                    }
-
-                    resolved_levels.push(objective::Level::new(
-                        objective, offset, grid, rule, hold_row, position,
-                    ));
-                }
-            }
+        for (idx, pending) in levels.into_iter().enumerate() {
+            let position = if idx + 1 == num_levels {
+                objective::Position::Last
+            } else {
+                objective::Position::Earlier
+            };
+            resolved_levels.push(self.resolve_level(
+                idx,
+                position,
+                pending,
+                obj_rescales.as_deref_mut(),
+            )?);
         }
 
         let annotations = metadata::Annotations::new(self.metadata.annotations);
@@ -182,23 +54,174 @@ impl super::Builder {
             annotations,
         );
 
-        if needs_rescale {
+        if let Some(obj_rescales) = obj_rescales {
+            let identity = || {
+                scale::ObjectiveRescale::new(
+                    raw::RawSense::Minimize,
+                    number::Rational::one(),
+                    number::Rational::zero(),
+                )
+            };
             let rescales = obj_rescales
                 .into_iter()
-                .map(|slot| {
-                    slot.unwrap_or_else(|| {
-                        scale::ObjectiveRescale::new(
-                            raw::RawSense::Minimize,
-                            one.clone(),
-                            number::Rational::zero(),
-                        )
-                    })
-                })
+                .map(|slot| slot.unwrap_or_else(identity))
                 .collect();
             built = built.with_rescale(scale::Rescale::new(self.matrix.col_scales, rescales));
         }
 
         Ok(built)
+    }
+
+    /// Checks that priorities and annotations match the number of columns and constraints.
+    fn validate_metadata(&self) -> Result<(), super::Error> {
+        let num_columns = self.matrix.columns.len();
+        if let Some(ref prio) = self.metadata.priorities
+            && prio.classes().len() != num_columns
+        {
+            return Err(super::Error::InvalidPriorities);
+        }
+        for ann in &self.metadata.annotations {
+            let valid_len = match ann.target() {
+                metadata::AnnotationTarget::Columns => ann.values().len() == num_columns,
+                metadata::AnnotationTarget::Constraints => {
+                    ann.values().len() <= self.matrix.constraints.len()
+                }
+            };
+            if !valid_len {
+                return Err(super::Error::InvalidAnnotation);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns whether original values differ from the integer model's, so that the problem must
+    /// carry a [`scale::Rescale`].
+    fn needs_rescale(&self) -> bool {
+        let one = number::Rational::one();
+        self.matrix.col_scales.iter().any(|s| *s != one)
+            || self.objectives.levels.iter().any(|pending| match pending {
+                super::PendingLevel::Raw(_) => false,
+                super::PendingLevel::Scalar {
+                    sense,
+                    constant,
+                    sigma,
+                    ..
+                } => {
+                    *sense == objective::Sense::Maximize
+                        || *sigma != one
+                        || constant.as_i128().is_none()
+                }
+            })
+    }
+
+    fn objective_terms(
+        &self,
+        objective: objective::ObjectiveId,
+    ) -> Result<&[(column::Id, i64)], super::Error> {
+        self.objectives
+            .objectives
+            .get(objective.slot())
+            .map(objective::Objective::terms)
+            .ok_or(super::Error::UnknownObjective(objective))
+    }
+
+    /// Turns a pending level into its final form, adding the hold row of a level before the last.
+    ///
+    /// With `rescales`, the level's offset moves into its objective's rescale.
+    fn resolve_level(
+        &mut self,
+        idx: usize,
+        position: objective::Position,
+        pending: super::PendingLevel,
+        rescales: Option<&mut [Option<scale::ObjectiveRescale>]>,
+    ) -> Result<objective::Level, super::Error> {
+        let (objective, sense, constant, sigma, rule) = match pending {
+            super::PendingLevel::Raw(lvl) if lvl.position() != position => {
+                return Err(super::Error::InvalidLevel {
+                    reason: "raw level positions must mark Earlier before final Last",
+                });
+            }
+            super::PendingLevel::Raw(lvl) => {
+                return match rescales {
+                    Some(rescales) => self.rescale_raw_level(&lvl, rescales),
+                    None => Ok(lvl),
+                };
+            }
+            super::PendingLevel::Scalar {
+                objective,
+                sense,
+                constant,
+                sigma,
+                rule,
+            } => (objective, sense, constant, sigma, rule),
+        };
+
+        let offset = match rescales {
+            Some(_) => 0,
+            None => constant.as_i128().ok_or(super::Error::Overflow)?,
+        };
+        let terms = self.objective_terms(objective)?.to_vec();
+        let grid = problem::derive_grid(&self.matrix.columns, &terms, offset);
+        let level_slot =
+            u32::try_from(idx).map_err(|_| invariant::Error::new(&"builder::build_level"))?;
+        let hold_row = if position == objective::Position::Earlier && !terms.is_empty() {
+            maybe_add_hold_row(
+                &mut self.matrix.constraints,
+                &self.matrix.columns,
+                objective::LevelId::new(level_slot),
+                &terms,
+            )?
+        } else {
+            None
+        };
+        if let Some(rescales) = rescales {
+            let raw_sense = match sense {
+                objective::Sense::Minimize => raw::RawSense::Minimize,
+                objective::Sense::Maximize => raw::RawSense::Maximize,
+            };
+            record_obj_rescale(
+                rescales,
+                objective,
+                scale::ObjectiveRescale::new(raw_sense, sigma, constant),
+            )?;
+        }
+
+        Ok(objective::Level::new(
+            objective, offset, grid, rule, hold_row, position,
+        ))
+    }
+
+    /// Moves a raw level's offset into its objective's rescale.
+    fn rescale_raw_level(
+        &self,
+        lvl: &objective::Level,
+        rescales: &mut [Option<scale::ObjectiveRescale>],
+    ) -> Result<objective::Level, super::Error> {
+        record_obj_rescale(
+            rescales,
+            lvl.objective(),
+            scale::ObjectiveRescale::new(
+                raw::RawSense::Minimize,
+                number::Rational::one(),
+                number::Rational::from(lvl.offset()),
+            ),
+        )?;
+        let grid = if lvl.offset() != 0 && lvl.grid().is_some() {
+            let terms = self.objective_terms(lvl.objective())?;
+            problem::derive_grid(&self.matrix.columns, terms, 0)
+        } else {
+            lvl.grid()
+        };
+
+        Ok(objective::Level::new(
+            lvl.objective(),
+            0,
+            grid,
+            lvl.rule(),
+            lvl.row(),
+            lvl.position(),
+        ))
     }
 
     pub(super) fn terms_have_unit_scale(
@@ -339,32 +362,9 @@ fn maybe_add_hold_row(
     level_id: objective::LevelId,
     terms: &[(column::Id, i64)],
 ) -> Result<Option<constraint::Id>, super::Error> {
-    let mut max_act: i128 = 0;
-    for &(col, coeff) in terms {
-        let Some(info) = columns.get(col.slot()) else {
-            return Ok(None);
-        };
-        let side = match coeff > 0 {
-            true => info.upper().finite(),
-            false => info.lower().finite(),
-        };
-        let Some(bound) = side else {
-            return Ok(None);
-        };
-        let Some(prod) = i128::from(coeff).checked_mul(i128::from(bound)) else {
-            return Ok(None);
-        };
-        let Some(next) = max_act.checked_add(prod) else {
-            return Ok(None);
-        };
-        max_act = next;
-    }
-    let Ok(upper) = i64::try_from(max_act) else {
+    let Some(upper) = util::checked_max_activity(columns, terms) else {
         return Ok(None);
     };
-    if !domain::Bounds::admits(i128::from(upper)) {
-        return Ok(None);
-    }
     let slot = u32::try_from(constraints.len())
         .map_err(|_| invariant::Error::new(&"builder::hold_row"))?;
     constraints.push(constraint::Constraint::linear(

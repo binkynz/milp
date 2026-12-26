@@ -99,58 +99,13 @@ pub(crate) fn scale_rational_row_with_scale<K: Copy + Ord>(
         return Err(ScalingError::CrossedRange);
     }
 
-    let lo_small = lower.as_ref().and_then(number::Rational::as_ratio_i128);
-    let hi_small = upper.as_ref().and_then(number::Rational::as_ratio_i128);
-    let mut small_den =
-        if (lower.is_none() || lo_small.is_some()) && (upper.is_none() || hi_small.is_some()) {
-            let mut d = 1_i128;
-            if let Some((_, ld)) = lo_small {
-                d = fast::checked_lcm_i128(d, ld).unwrap_or(0);
-            }
-            if d != 0
-                && let Some((_, hd)) = hi_small
-            {
-                d = fast::checked_lcm_i128(d, hd).unwrap_or(0);
-            }
-            d
-        } else {
-            0
-        };
-
-    let mut fast: Vec<(K, i128, i128)> = Vec::new();
-    let mut prev_key: Option<K> = None;
-    let mut combined: Option<BTreeMap<K, num_rational::BigRational>> = None;
-    for (key, coeff) in terms {
-        if coeff.is_zero() {
-            continue;
+    let small = SmallEnds::new(lower.as_ref(), upper.as_ref());
+    let combined = match collect_terms(terms, small.den) {
+        CollectedTerms::Small { terms, .. } if terms.is_empty() => {
+            return Err(ScalingError::EmptyTerms);
         }
-        if let Some(map) = &mut combined {
-            fast::add_big_term(map, key, coeff.into_big_rational());
-            continue;
-        }
-        let ascending = prev_key.is_none_or(|pk| key > pk);
-        if small_den != 0
-            && ascending
-            && let Some((cn, cd)) = coeff.as_ratio_i128()
-            && let Some(next_den) = fast::checked_lcm_i128(small_den, cd)
-        {
-            small_den = next_den;
-            prev_key = Some(key);
-            fast.push((key, cn, cd));
-            continue;
-        }
-        let mut map = BTreeMap::new();
-        fast::promote_fast_to_map(fast.drain(..), &mut map);
-        fast::add_big_term(&mut map, key, coeff.into_big_rational());
-        combined = Some(map);
-    }
-
-    let combined = match combined {
-        None => {
-            if fast.is_empty() {
-                return Err(ScalingError::EmptyTerms);
-            }
-            if let Some(res) = fast::try_finish_i128_row(&fast, small_den, lo_small, hi_small) {
+        CollectedTerms::Small { terms, den } => {
+            if let Some(res) = fast::try_finish_i128_row(&terms, den, small.lower, small.upper) {
                 return if res.0.terms.is_empty() {
                     Err(ScalingError::EmptyTerms)
                 } else {
@@ -158,15 +113,11 @@ pub(crate) fn scale_rational_row_with_scale<K: Copy + Ord>(
                 };
             }
             let mut map = BTreeMap::new();
-            fast::promote_fast_to_map(fast, &mut map);
+            fast::promote_fast_to_map(terms, &mut map);
             map
         }
-        Some(map) => {
-            if map.is_empty() {
-                return Err(ScalingError::EmptyTerms);
-            }
-            map
-        }
+        CollectedTerms::Big(map) if map.is_empty() => return Err(ScalingError::EmptyTerms),
+        CollectedTerms::Big(map) => map,
     };
 
     let lower_big = lower.map(number::Rational::into_big_rational);
@@ -189,28 +140,7 @@ pub(crate) fn scale_rational_row_with_scale<K: Copy + Ord>(
         .as_ref()
         .map(|v| exact_rational::Rational::scale_to(v, &common_den));
 
-    let mut gcd = num_bigint::BigInt::zero();
-    for (_, val) in &scaled_terms {
-        gcd = integer::gcd_bigint(&gcd, val);
-        if gcd.is_one() {
-            break;
-        }
-    }
-    if !gcd.is_one()
-        && let Some(lo) = &scaled_lo
-    {
-        gcd = integer::gcd_bigint(&gcd, lo);
-    }
-    if !gcd.is_one()
-        && let Some(hi) = &scaled_hi
-    {
-        gcd = integer::gcd_bigint(&gcd, hi);
-    }
-    let divisor = if gcd.is_zero() {
-        num_bigint::BigInt::one()
-    } else {
-        gcd
-    };
+    let divisor = content(&scaled_terms, scaled_lo.as_ref(), scaled_hi.as_ref());
     let div_is_one = divisor.is_one();
     let factor =
         number::Rational::from_big(num_rational::BigRational::new(common_den, divisor.clone()));
@@ -245,6 +175,103 @@ pub(crate) fn scale_rational_row_with_scale<K: Copy + Ord>(
         },
         factor,
     ))
+}
+
+/// Row endpoints that fit `i128` ratios, with their common denominator.
+struct SmallEnds {
+    lower: Option<(i128, i128)>,
+    upper: Option<(i128, i128)>,
+    /// Zero when an endpoint or the denominator leaves `i128`, which rules the fast path out.
+    den: i128,
+}
+
+impl SmallEnds {
+    fn new(lower: Option<&number::Rational>, upper: Option<&number::Rational>) -> Self {
+        let lo = lower.and_then(number::Rational::as_ratio_i128);
+        let hi = upper.and_then(number::Rational::as_ratio_i128);
+        let fits = lower.is_some() == lo.is_some() && upper.is_some() == hi.is_some();
+        let den = if fits {
+            [lo, hi]
+                .into_iter()
+                .flatten()
+                .try_fold(1_i128, |den, (_, d)| integer::lcm_i128(den, d))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        Self {
+            lower: lo,
+            upper: hi,
+            den,
+        }
+    }
+}
+
+/// Non-zero row terms, combined by key once they leave the fast path.
+enum CollectedTerms<K> {
+    /// Strictly ascending `(key, numerator, denominator)` terms whose denominators divide `den`.
+    Small {
+        terms: Vec<(K, i128, i128)>,
+        den: i128,
+    },
+    Big(BTreeMap<K, num_rational::BigRational>),
+}
+
+fn collect_terms<K: Copy + Ord>(
+    terms: impl IntoIterator<Item = (K, number::Rational)>,
+    mut den: i128,
+) -> CollectedTerms<K> {
+    let mut small: Vec<(K, i128, i128)> = Vec::new();
+    let mut prev_key: Option<K> = None;
+    let mut combined: Option<BTreeMap<K, num_rational::BigRational>> = None;
+    for (key, coeff) in terms {
+        if coeff.is_zero() {
+            continue;
+        }
+        if let Some(map) = &mut combined {
+            fast::add_big_term(map, key, coeff.into_big_rational());
+            continue;
+        }
+        let ascending = prev_key.is_none_or(|pk| key > pk);
+        if den != 0
+            && ascending
+            && let Some((cn, cd)) = coeff.as_ratio_i128()
+            && let Some(next_den) = integer::lcm_i128(den, cd)
+        {
+            den = next_den;
+            prev_key = Some(key);
+            small.push((key, cn, cd));
+            continue;
+        }
+        let mut map = BTreeMap::new();
+        fast::promote_fast_to_map(small.drain(..), &mut map);
+        fast::add_big_term(&mut map, key, coeff.into_big_rational());
+        combined = Some(map);
+    }
+    match combined {
+        Some(map) => CollectedTerms::Big(map),
+        None => CollectedTerms::Small { terms: small, den },
+    }
+}
+
+/// Greatest common divisor of a scaled row and its endpoints, or one for an all-zero row.
+fn content<K>(
+    terms: &[(K, num_bigint::BigInt)],
+    lower: Option<&num_bigint::BigInt>,
+    upper: Option<&num_bigint::BigInt>,
+) -> num_bigint::BigInt {
+    let mut gcd = num_bigint::BigInt::zero();
+    for val in terms.iter().map(|(_, val)| val).chain(lower).chain(upper) {
+        gcd = integer::gcd_bigint(&gcd, val);
+        if gcd.is_one() {
+            break;
+        }
+    }
+    if gcd.is_zero() {
+        num_bigint::BigInt::one()
+    } else {
+        gcd
+    }
 }
 
 /// Scales rational linear terms and optional `(lower, upper)` bounds into exact integer `i64`

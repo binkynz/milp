@@ -1,6 +1,7 @@
 //! Generalized upper bound (GUB) link epigraph and literal-elimination cuts.
 
 use std::collections::BTreeMap;
+use std::iter;
 
 use milp_core::domain;
 use milp_core::problem::{column, constraint};
@@ -185,10 +186,7 @@ pub(super) fn emit_gub_link_cuts(
             None => None,
         };
 
-        let mut gcd = a_x.unsigned_abs();
-        for &w in &weights {
-            gcd = integer::gcd_u128(gcd, w.unsigned_abs());
-        }
+        let gcd = integer::gcd_all_i128(iter::once(a_x).chain(weights.iter().copied()));
         if gcd > 1
             && let Ok(g_i128) = i128::try_from(gcd)
             && eff_lo.is_none_or(|l| l % g_i128 == 0)

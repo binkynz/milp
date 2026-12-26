@@ -17,7 +17,7 @@ use thiserror::Error;
 use milp_exact::integer;
 
 use crate::space::{lazy, validity};
-use crate::{domain, raw, scale};
+use crate::{domain, raw, scale, util};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Formulation {
@@ -463,32 +463,9 @@ fn maybe_add_level_row(
     level_id: objective::LevelId,
     terms: &[(column::Id, i64)],
 ) -> Result<Option<constraint::Id>, Error> {
-    let mut max_act: i128 = 0;
-    for &(col, coeff) in terms {
-        let Some(info) = columns.get(col.slot()) else {
-            return Ok(None);
-        };
-        let side = match coeff > 0 {
-            true => info.upper().finite(),
-            false => info.lower().finite(),
-        };
-        let Some(bound) = side else {
-            return Ok(None);
-        };
-        let Some(prod) = i128::from(coeff).checked_mul(i128::from(bound)) else {
-            return Ok(None);
-        };
-        let Some(next) = max_act.checked_add(prod) else {
-            return Ok(None);
-        };
-        max_act = next;
-    }
-    let Ok(upper) = i64::try_from(max_act) else {
+    let Some(upper) = util::checked_max_activity(columns, terms) else {
         return Ok(None);
     };
-    if !domain::Bounds::admits(i128::from(upper)) {
-        return Ok(None);
-    }
     let row_id = built
         .add_linear_domain(
             terms.to_vec(),

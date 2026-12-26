@@ -32,105 +32,17 @@ impl super::Model {
         let integer_density_per_mille =
             policy::PerMille::const_clamped(util::ratio_per_mille(int_cols, num_cols));
 
-        let mut linear_rows = Vec::with_capacity(problem.constraints().linear_count());
-        let mut linear_terms = Vec::new();
-        let mut indicators = Vec::with_capacity(problem.constraints().indicator_count());
-        let mut indicator_terms = Vec::new();
-        let mut cardinalities = Vec::with_capacity(problem.constraints().cardinality_count());
-        let mut card_columns = Vec::new();
-        let mut constraint_slots: Vec<Option<super::ConstraintSlot>> =
-            Vec::with_capacity(problem.constraints().len());
-
-        let mut col_linear_buckets: Vec<Vec<super::ColRowEntry>> = vec![Vec::new(); num_cols];
-        let mut lit_ind_buckets: Vec<Vec<usize>> = vec![Vec::new(); num_cols];
-        let mut col_ind_payload_buckets: Vec<Vec<super::ColRowEntry>> = vec![Vec::new(); num_cols];
-        let mut col_card_buckets: Vec<Vec<usize>> = vec![Vec::new(); num_cols];
-
+        let mut lowering = Lowering::with_capacity(problem.constraints(), num_cols);
         for (cid, con) in problem.constraints().iter() {
-            let origin = con.origin();
             match con.kind() {
                 constraint::ConstraintKind::Linear(lin) => {
-                    let row_slot = linear_rows.len();
-                    let start = linear_terms.len();
-                    for &(col, coeff) in lin.terms() {
-                        let slot = validate_col(cid, col, num_cols)?;
-                        if let Some(bucket) = col_linear_buckets.get_mut(slot) {
-                            bucket.push(super::ColRowEntry { row_slot, coeff });
-                        }
-                        linear_terms.push(super::CsrTerm { column: col, coeff });
-                    }
-                    let len = linear_terms.len().saturating_sub(start);
-                    store::record_constraint_slot(
-                        &mut constraint_slots,
-                        cid,
-                        super::ConstraintSlot::Linear(row_slot),
-                    );
-                    linear_rows.push(super::LinearRowSpec {
-                        id: cid,
-                        origin,
-                        range: lin.range(),
-                        start,
-                        len,
-                    });
+                    lowering.add_linear(cid, con.origin(), lin)?;
                 }
                 constraint::ConstraintKind::Indicator(ind) => {
-                    let ind_slot = indicators.len();
-                    let lit_slot = validate_col(cid, ind.literal(), num_cols)?;
-                    if let Some(bucket) = lit_ind_buckets.get_mut(lit_slot) {
-                        bucket.push(ind_slot);
-                    }
-                    let start = indicator_terms.len();
-                    for &(col, coeff) in ind.terms() {
-                        let slot = validate_col(cid, col, num_cols)?;
-                        if let Some(bucket) = col_ind_payload_buckets.get_mut(slot) {
-                            bucket.push(super::ColRowEntry {
-                                row_slot: ind_slot,
-                                coeff,
-                            });
-                        }
-                        indicator_terms.push(super::CsrTerm { column: col, coeff });
-                    }
-                    let len = indicator_terms.len().saturating_sub(start);
-                    store::record_constraint_slot(
-                        &mut constraint_slots,
-                        cid,
-                        super::ConstraintSlot::Indicator(ind_slot),
-                    );
-                    indicators.push(super::IndicatorSpec {
-                        id: cid,
-                        origin,
-                        literal: ind.literal(),
-                        active_on: ind.active_on(),
-                        mode: ind.mode(),
-                        range: ind.range(),
-                        start,
-                        len,
-                    });
+                    lowering.add_indicator(cid, con.origin(), ind)?;
                 }
                 constraint::ConstraintKind::Cardinality(card) => {
-                    let card_slot = cardinalities.len();
-                    let start = card_columns.len();
-                    for &col in card.columns() {
-                        let slot = validate_col(cid, col, num_cols)?;
-                        if let Some(bucket) = col_card_buckets.get_mut(slot) {
-                            bucket.push(card_slot);
-                        }
-                        card_columns.push(col);
-                    }
-                    let len = card_columns.len().saturating_sub(start);
-                    store::record_constraint_slot(
-                        &mut constraint_slots,
-                        cid,
-                        super::ConstraintSlot::Cardinality(card_slot),
-                    );
-                    cardinalities.push(super::CardinalitySpec {
-                        id: cid,
-                        origin,
-                        sense: card.sense(),
-                        rhs: card.rhs(),
-                        start,
-                        len,
-                    });
+                    lowering.add_cardinality(cid, con.origin(), card)?;
                 }
                 _ => {
                     return Err(super::ModelError::UnsupportedConstraintKind {
@@ -164,35 +76,13 @@ impl super::Model {
             });
         }
 
-        let (col_linear_offsets, col_linear_entries) = store::flatten_buckets(col_linear_buckets)?;
-        let (lit_ind_offsets, lit_ind_slots) = store::flatten_buckets(lit_ind_buckets)?;
-        let (col_ind_payload_offsets, col_ind_payload_entries) =
-            store::flatten_buckets(col_ind_payload_buckets)?;
-        let (col_card_offsets, col_card_slots) = store::flatten_buckets(col_card_buckets)?;
-
+        let (constraints, incidence) = lowering.finish()?;
         Ok(Self {
             columns,
             levels,
             objective_terms,
-            constraints: store::ConstraintStore {
-                linear_rows,
-                linear_terms,
-                indicators,
-                indicator_terms,
-                cardinalities,
-                card_columns,
-                constraint_slots,
-            },
-            incidence: store::ColumnIncidence {
-                col_linear_offsets,
-                col_linear_entries,
-                lit_ind_offsets,
-                lit_ind_slots,
-                col_ind_payload_offsets,
-                col_ind_payload_entries,
-                col_card_offsets,
-                col_card_slots,
-            },
+            constraints,
+            incidence,
             stats: store::ModelStats {
                 integer_density_per_mille,
                 integer_cols: int_cols,
@@ -200,6 +90,176 @@ impl super::Model {
             },
         })
     }
+}
+
+/// Constraint tables under construction with per-column incidence buckets.
+struct Lowering {
+    constraints: store::ConstraintStore,
+    linear: Vec<Vec<super::ColRowEntry>>,
+    literals: Vec<Vec<usize>>,
+    payload: Vec<Vec<super::ColRowEntry>>,
+    cardinality: Vec<Vec<usize>>,
+}
+
+impl Lowering {
+    fn with_capacity(constraints: &constraint::Constraints, num_cols: usize) -> Self {
+        Self {
+            constraints: store::ConstraintStore {
+                linear_rows: Vec::with_capacity(constraints.linear_count()),
+                linear_terms: Vec::new(),
+                indicators: Vec::with_capacity(constraints.indicator_count()),
+                indicator_terms: Vec::new(),
+                cardinalities: Vec::with_capacity(constraints.cardinality_count()),
+                card_columns: Vec::new(),
+                constraint_slots: Vec::with_capacity(constraints.len()),
+            },
+            linear: vec![Vec::new(); num_cols],
+            literals: vec![Vec::new(); num_cols],
+            payload: vec![Vec::new(); num_cols],
+            cardinality: vec![Vec::new(); num_cols],
+        }
+    }
+
+    fn add_linear(
+        &mut self,
+        cid: constraint::Id,
+        origin: constraint::Origin,
+        lin: &constraint::LinearConstraint,
+    ) -> Result<(), super::ModelError> {
+        let store = &mut self.constraints;
+        let row_slot = store.linear_rows.len();
+        let (start, len) = push_terms(
+            cid,
+            lin.terms(),
+            row_slot,
+            &mut store.linear_terms,
+            &mut self.linear,
+        )?;
+        store::record_constraint_slot(
+            &mut store.constraint_slots,
+            cid,
+            super::ConstraintSlot::Linear(row_slot),
+        );
+        store.linear_rows.push(super::LinearRowSpec {
+            id: cid,
+            origin,
+            range: lin.range(),
+            start,
+            len,
+        });
+        Ok(())
+    }
+
+    fn add_indicator(
+        &mut self,
+        cid: constraint::Id,
+        origin: constraint::Origin,
+        ind: &constraint::IndicatorConstraint,
+    ) -> Result<(), super::ModelError> {
+        let store = &mut self.constraints;
+        let ind_slot = store.indicators.len();
+        bucket_of(&mut self.literals, cid, ind.literal())?.push(ind_slot);
+        let (start, len) = push_terms(
+            cid,
+            ind.terms(),
+            ind_slot,
+            &mut store.indicator_terms,
+            &mut self.payload,
+        )?;
+        store::record_constraint_slot(
+            &mut store.constraint_slots,
+            cid,
+            super::ConstraintSlot::Indicator(ind_slot),
+        );
+        store.indicators.push(super::IndicatorSpec {
+            id: cid,
+            origin,
+            literal: ind.literal(),
+            active_on: ind.active_on(),
+            mode: ind.mode(),
+            range: ind.range(),
+            start,
+            len,
+        });
+        Ok(())
+    }
+
+    fn add_cardinality(
+        &mut self,
+        cid: constraint::Id,
+        origin: constraint::Origin,
+        card: &constraint::CardinalityConstraint,
+    ) -> Result<(), super::ModelError> {
+        let store = &mut self.constraints;
+        let card_slot = store.cardinalities.len();
+        let start = store.card_columns.len();
+        for &col in card.columns() {
+            bucket_of(&mut self.cardinality, cid, col)?.push(card_slot);
+            store.card_columns.push(col);
+        }
+        store::record_constraint_slot(
+            &mut store.constraint_slots,
+            cid,
+            super::ConstraintSlot::Cardinality(card_slot),
+        );
+        store.cardinalities.push(super::CardinalitySpec {
+            id: cid,
+            origin,
+            sense: card.sense(),
+            rhs: card.rhs(),
+            start,
+            len: store.card_columns.len().saturating_sub(start),
+        });
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(store::ConstraintStore, store::ColumnIncidence), super::ModelError> {
+        let (col_linear_offsets, col_linear_entries) = store::flatten_buckets(self.linear)?;
+        let (lit_ind_offsets, lit_ind_slots) = store::flatten_buckets(self.literals)?;
+        let (col_ind_payload_offsets, col_ind_payload_entries) =
+            store::flatten_buckets(self.payload)?;
+        let (col_card_offsets, col_card_slots) = store::flatten_buckets(self.cardinality)?;
+        let incidence = store::ColumnIncidence {
+            col_linear_offsets,
+            col_linear_entries,
+            lit_ind_offsets,
+            lit_ind_slots,
+            col_ind_payload_offsets,
+            col_ind_payload_entries,
+            col_card_offsets,
+            col_card_slots,
+        };
+        Ok((self.constraints, incidence))
+    }
+}
+
+/// Appends the terms of row `row_slot` to `out`, returning their `(start, len)` range.
+fn push_terms(
+    cid: constraint::Id,
+    terms: &[(column::Id, i64)],
+    row_slot: usize,
+    out: &mut Vec<super::CsrTerm>,
+    buckets: &mut [Vec<super::ColRowEntry>],
+) -> Result<(usize, usize), super::ModelError> {
+    let start = out.len();
+    for &(column, coeff) in terms {
+        bucket_of(buckets, cid, column)?.push(super::ColRowEntry { row_slot, coeff });
+        out.push(super::CsrTerm { column, coeff });
+    }
+    Ok((start, out.len().saturating_sub(start)))
+}
+
+fn bucket_of<T>(
+    buckets: &mut [Vec<T>],
+    cid: constraint::Id,
+    col: column::Id,
+) -> Result<&mut Vec<T>, super::ModelError> {
+    buckets
+        .get_mut(col.slot())
+        .ok_or(super::ModelError::InvalidColumnRef {
+            constraint_id: cid.get(),
+            column_id: col.get(),
+        })
 }
 
 fn validate_col(

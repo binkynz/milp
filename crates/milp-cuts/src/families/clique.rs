@@ -14,6 +14,7 @@ mod graph;
 use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::space::validity;
+use milp_core::util;
 use milp_model::kernel::{cut, cut_proof as cp, structure};
 
 use crate::env as separate;
@@ -113,7 +114,7 @@ pub fn separate(
             (v > min_viol).then_some((lit, v, c_ids.as_slice()))
         })
         .collect();
-    cand_entries.sort_by(|l, r| r.1.total_cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
+    util::sort_by_score_desc(&mut cand_entries, |entry| entry.1, |entry| entry.0);
 
     let cand_vals: BTreeMap<structure::BinaryLiteral, (f64, &[u32])> = cand_entries
         .iter()

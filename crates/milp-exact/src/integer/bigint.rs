@@ -1,7 +1,8 @@
-//! Greatest common divisors and least common multiples of arbitrary-precision integers.
+//! Greatest common divisors, least common multiples, and floor division of arbitrary-precision
+//! integers.
 
 use num_bigint::{BigInt, Sign};
-use num_traits::{One as _, Zero as _};
+use num_traits::{One as _, Signed as _, Zero as _};
 
 use crate::rational::gcd;
 
@@ -34,5 +35,16 @@ pub fn lcm_bigint(a: &BigInt, b: &BigInt) -> BigInt {
         BigInt::from_biguint(Sign::Plus, (a_mag / &g) * b_mag)
     } else {
         BigInt::from_biguint(Sign::Plus, (b_mag / &g) * a_mag)
+    }
+}
+
+/// Computes exact mathematical `floor(num / den)` for nonzero `den` of either sign.
+#[must_use]
+pub fn bigint_floor_div(num: &BigInt, den: &BigInt) -> BigInt {
+    let (quot, rem) = (num / den, num % den);
+    if !rem.is_zero() && (num.is_negative() != den.is_negative()) {
+        quot - 1_i64
+    } else {
+        quot
     }
 }

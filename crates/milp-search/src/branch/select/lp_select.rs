@@ -107,9 +107,7 @@ impl super::ReliabilitySelector {
             && unreliable_count > 0
             && (eligible_len > 1 || (input.depth == 0 && eligible_len == 1));
         if need_rank_sort {
-            self.scratch
-                .ranked
-                .sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.col.cmp(&b.col)));
+            util::sort_by_score_desc(&mut self.scratch.ranked, |c| c.score, |c| c.col);
         }
         let top_unreliable_frac_ppm = if need_rank_sort {
             let lookahead_window = usize::try_from(input.policy.probe.lookahead_cap.get())
