@@ -136,7 +136,7 @@ fn slot_of(row_ref: row_origin::RowRef) -> Result<u32, String> {
 
 /// Decoded operand stream plus the fixed tree every probe and cut refers to.
 struct Script<'a> {
-    bytes: super::ByteUnstructured<'a>,
+    bytes: crate::harness::ByteUnstructured<'a>,
     /// Path of two nodes, so a third one is off the path.
     lineage: node::Lineage,
 }
@@ -183,8 +183,8 @@ impl Script<'_> {
 }
 
 /// Decodes a pool capacity and an operation sequence, and runs it against the reference model.
-pub fn check_cut_pool_ops(data: &[u8]) -> Result<(), super::FuzzFailure> {
-    run(data).map(|_| ()).map_err(super::FuzzFailure::Pool)
+pub fn check_cut_pool_ops(data: &[u8]) -> Result<(), crate::harness::FuzzFailure> {
+    run(data).map(|_| ()).map_err(crate::harness::FuzzFailure::Pool)
 }
 
 /// Operations executed by one input.
@@ -199,7 +199,7 @@ struct Coverage {
 
 fn run(data: &[u8]) -> Result<Coverage, String> {
     let mut script = Script {
-        bytes: super::ByteUnstructured::new(data),
+        bytes: crate::harness::ByteUnstructured::new(data),
         lineage: node::Lineage::root(node::NodeId::new(0, 1)).child(node::NodeId::new(0, 2)),
     };
     let capacity = usize::from(script.below(16)) + 1;

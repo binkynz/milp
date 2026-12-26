@@ -12,9 +12,15 @@ cargo-fuzz = true
 
 [workspace]
 
+[features]
+default = ["mps", "vipr", "num-rational-interop"]
+mps = ["milp/mps"]
+vipr = ["milp/vipr"]
+num-rational-interop = ["milp/num-rational-interop"]
+
 [dependencies]
 libfuzzer-sys = "0.4"
-milp = { path = "../crates/milp", features = ["mps", "vipr", "num-rational-interop"] }
+milp = { path = "../crates/milp" }
 milp-core = { path = "../crates/milp-core", features = ["bigint"] }
 milp-exact = { path = "../crates/milp-exact", features = ["bigint"] }
 milp-format = { path = "../crates/milp-format" }

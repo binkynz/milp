@@ -1,6 +1,6 @@
 //! Internal dev-only testkit providing a shared exact brute-force oracle, deterministic
 //! [`SplitMix64`] PRNG, environment-driven `proptest` runner configuration, and declarative
-//! model/contract macros.
+//! model macro.
 
 #![warn(missing_docs)]
 
@@ -36,6 +36,10 @@ pub fn proptest_config(default_cases: u32) -> proptest::test_runner::Config {
 
 /// Concise declarative builder for small `milp_core::problem::Problem` test fixtures.
 ///
+/// Rows and objective accept either algebraic linear expressions (`2 * x - y + z <= 3`,
+/// `min 3 * x - y + 2 * z`) or tuple lists (`[(x, 2), (y, -1), (z, 1)] <= 3`,
+/// `min [(x, 3), (y, -1), (z, 2)]`).
+///
 /// # Example
 ///
 /// ```
@@ -46,11 +50,11 @@ pub fn proptest_config(default_cases: u32) -> proptest::test_runner::Config {
 ///         z: cont(0, 2),
 ///     },
 ///     rows: [
-///         [(x, 1), (y, 1)] <= 3,
-///         [(y, 1), (z, -1)] >= 0,
-///         [(x, 2), (z, 1)] == 2,
+///         x + y <= 3,
+///         y - z >= 0,
+///         2 * x + z == 2,
 ///     ],
-///     obj: min [(x, 3), (y, -1), (z, 2)],
+///     obj: min 3 * x - y + 2 * z,
 /// };
 /// assert_eq!(prob.columns().len(), 3);
 /// ```
@@ -58,30 +62,18 @@ pub fn proptest_config(default_cases: u32) -> proptest::test_runner::Config {
 macro_rules! test_model {
     (
         vars: { $( $var:ident : $kind:ident $( ( $lo:expr , $hi:expr ) )? ),* $(,)? },
-        rows: [ $( [ $( ($rc:ident, $rv:expr) ),* $(,)? ] $op:tt $rhs:expr ),* $(,)? ],
-        obj: $sense:ident [ $( ($oc:ident, $ov:expr) ),* $(,)? ] $(,)?
+        rows: [ $($rows:tt)* ],
+        obj: $sense:ident $($obj:tt)+
     ) => {{
         let mut _builder = ::milp_core::problem::builder::Builder::new();
         $(
             let $var = $crate::test_model!(@var _builder, $kind $( ( $lo , $hi ) )? );
         )*
         let mut _row_idx: u32 = 0;
-        $(
-            let _origin = ::milp_core::problem::constraint::Origin::Model(
-                ::milp_core::problem::constraint::Tag::new(_row_idx),
-            );
-            let _range = $crate::test_model!(@range $op $rhs);
-            let _terms = vec![ $( ($rc, i64::from($rv)) ),* ];
-            match _builder.add_linear_domain(_terms, _range, _origin) {
-                Ok(_) => {}
-                Err(_err) => {
-                    unreachable!("test_model! row {} rejected: {_err}", _row_idx);
-                }
-            }
-            _row_idx = _row_idx.saturating_add(1);
-        )*
+        $crate::test_model!(@rows _builder, _row_idx ; $($rows)*);
         let _sense = $crate::test_model!(@sense $sense);
-        let _obj_terms = vec![ $( ($oc, i64::from($ov)) ),* ];
+        let _obj_terms: ::std::vec::Vec<(::milp_core::problem::column::Id, i64)> =
+            $crate::test_model!(@obj_start [] ; $($obj)+);
         match _builder.add_level(
             _sense,
             _obj_terms,
@@ -98,6 +90,139 @@ macro_rules! test_model {
             Err(_err) => unreachable!("test_model! build failed: {_err}"),
         }
     }};
+
+    (@rows $builder:ident, $row_idx:ident ; ) => {};
+    (@rows $builder:ident, $row_idx:ident ; , $($rest:tt)*) => {
+        $crate::test_model!(@rows $builder, $row_idx ; $($rest)*);
+    };
+    (@rows $builder:ident, $row_idx:ident ; [ $( ($rc:ident, $rv:expr) ),* $(,)? ] $op:tt $rhs:expr $(, $($rest:tt)*)?) => {
+        let _terms = vec![ $( ($rc, i64::from($rv)) ),* ];
+        let _range = $crate::test_model!(@range $op $rhs);
+        $crate::test_model!(@push_row $builder, $row_idx, _terms, _range);
+        $( $crate::test_model!(@rows $builder, $row_idx ; $($rest)*); )?
+    };
+    (@rows $builder:ident, $row_idx:ident ; $($rest:tt)+) => {
+        $crate::test_model!(@row_start $builder, $row_idx, [] ; $($rest)+);
+    };
+
+    (@row_start $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; - $coeff:literal * $var:ident $($rest:tt)+) => {
+        $crate::test_model!(@row_rest $builder, $row_idx, [ $($acc)* ($var, -i64::from($coeff)), ] ; $($rest)+);
+    };
+    (@row_start $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; - $var:ident $($rest:tt)+) => {
+        $crate::test_model!(@row_rest $builder, $row_idx, [ $($acc)* ($var, -1_i64), ] ; $($rest)+);
+    };
+    (@row_start $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; + $coeff:literal * $var:ident $($rest:tt)+) => {
+        $crate::test_model!(@row_rest $builder, $row_idx, [ $($acc)* ($var, i64::from($coeff)), ] ; $($rest)+);
+    };
+    (@row_start $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; + $var:ident $($rest:tt)+) => {
+        $crate::test_model!(@row_rest $builder, $row_idx, [ $($acc)* ($var, 1_i64), ] ; $($rest)+);
+    };
+    (@row_start $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; $coeff:literal * $var:ident $($rest:tt)+) => {
+        $crate::test_model!(@row_rest $builder, $row_idx, [ $($acc)* ($var, i64::from($coeff)), ] ; $($rest)+);
+    };
+    (@row_start $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; $var:ident $($rest:tt)+) => {
+        $crate::test_model!(@row_rest $builder, $row_idx, [ $($acc)* ($var, 1_i64), ] ; $($rest)+);
+    };
+
+    (@row_rest $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; + $coeff:literal * $var:ident $($rest:tt)+) => {
+        $crate::test_model!(@row_rest $builder, $row_idx, [ $($acc)* ($var, i64::from($coeff)), ] ; $($rest)+);
+    };
+    (@row_rest $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; - $coeff:literal * $var:ident $($rest:tt)+) => {
+        $crate::test_model!(@row_rest $builder, $row_idx, [ $($acc)* ($var, -i64::from($coeff)), ] ; $($rest)+);
+    };
+    (@row_rest $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; + $var:ident $($rest:tt)+) => {
+        $crate::test_model!(@row_rest $builder, $row_idx, [ $($acc)* ($var, 1_i64), ] ; $($rest)+);
+    };
+    (@row_rest $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; - $var:ident $($rest:tt)+) => {
+        $crate::test_model!(@row_rest $builder, $row_idx, [ $($acc)* ($var, -1_i64), ] ; $($rest)+);
+    };
+    (@row_rest $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; <= $rhs:expr , $($rest:tt)*) => {
+        let _terms = vec![ $($acc)* ];
+        let _range = ::milp_core::domain::Range::AtMost($rhs);
+        $crate::test_model!(@push_row $builder, $row_idx, _terms, _range);
+        $crate::test_model!(@rows $builder, $row_idx ; $($rest)*);
+    };
+    (@row_rest $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; <= $rhs:expr) => {
+        let _terms = vec![ $($acc)* ];
+        let _range = ::milp_core::domain::Range::AtMost($rhs);
+        $crate::test_model!(@push_row $builder, $row_idx, _terms, _range);
+    };
+    (@row_rest $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; >= $rhs:expr , $($rest:tt)*) => {
+        let _terms = vec![ $($acc)* ];
+        let _range = ::milp_core::domain::Range::AtLeast($rhs);
+        $crate::test_model!(@push_row $builder, $row_idx, _terms, _range);
+        $crate::test_model!(@rows $builder, $row_idx ; $($rest)*);
+    };
+    (@row_rest $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; >= $rhs:expr) => {
+        let _terms = vec![ $($acc)* ];
+        let _range = ::milp_core::domain::Range::AtLeast($rhs);
+        $crate::test_model!(@push_row $builder, $row_idx, _terms, _range);
+    };
+    (@row_rest $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; == $rhs:expr , $($rest:tt)*) => {
+        let _terms = vec![ $($acc)* ];
+        let _range = ::milp_core::domain::Range::Equal($rhs);
+        $crate::test_model!(@push_row $builder, $row_idx, _terms, _range);
+        $crate::test_model!(@rows $builder, $row_idx ; $($rest)*);
+    };
+    (@row_rest $builder:ident, $row_idx:ident, [ $($acc:tt)* ] ; == $rhs:expr) => {
+        let _terms = vec![ $($acc)* ];
+        let _range = ::milp_core::domain::Range::Equal($rhs);
+        $crate::test_model!(@push_row $builder, $row_idx, _terms, _range);
+    };
+
+    (@push_row $builder:ident, $row_idx:ident, $terms:ident, $range:ident) => {
+        let _origin = ::milp_core::problem::constraint::Origin::Model(
+            ::milp_core::problem::constraint::Tag::new($row_idx),
+        );
+        match $builder.add_linear_domain($terms, $range, _origin) {
+            Ok(_) => {}
+            Err(_err) => {
+                unreachable!("test_model! row {} rejected: {_err}", $row_idx);
+            }
+        }
+        $row_idx = $row_idx.saturating_add(1);
+    };
+
+    (@obj_start [ $($acc:tt)* ] ; [ $( ($oc:ident, $ov:expr) ),* $(,)? ] $(,)?) => {
+        vec![ $($acc)* $( ($oc, i64::from($ov)) ),* ]
+    };
+    (@obj_start [ $($acc:tt)* ] ; 0 $(,)?) => {
+        vec![ $($acc)* ]
+    };
+    (@obj_start [ $($acc:tt)* ] ; - $coeff:literal * $var:ident $($rest:tt)*) => {
+        $crate::test_model!(@obj_rest [ $($acc)* ($var, -i64::from($coeff)), ] ; $($rest)*)
+    };
+    (@obj_start [ $($acc:tt)* ] ; - $var:ident $($rest:tt)*) => {
+        $crate::test_model!(@obj_rest [ $($acc)* ($var, -1_i64), ] ; $($rest)*)
+    };
+    (@obj_start [ $($acc:tt)* ] ; + $coeff:literal * $var:ident $($rest:tt)*) => {
+        $crate::test_model!(@obj_rest [ $($acc)* ($var, i64::from($coeff)), ] ; $($rest)*)
+    };
+    (@obj_start [ $($acc:tt)* ] ; + $var:ident $($rest:tt)*) => {
+        $crate::test_model!(@obj_rest [ $($acc)* ($var, 1_i64), ] ; $($rest)*)
+    };
+    (@obj_start [ $($acc:tt)* ] ; $coeff:literal * $var:ident $($rest:tt)*) => {
+        $crate::test_model!(@obj_rest [ $($acc)* ($var, i64::from($coeff)), ] ; $($rest)*)
+    };
+    (@obj_start [ $($acc:tt)* ] ; $var:ident $($rest:tt)*) => {
+        $crate::test_model!(@obj_rest [ $($acc)* ($var, 1_i64), ] ; $($rest)*)
+    };
+
+    (@obj_rest [ $($acc:tt)* ] ; $(,)?) => {
+        vec![ $($acc)* ]
+    };
+    (@obj_rest [ $($acc:tt)* ] ; + $coeff:literal * $var:ident $($rest:tt)*) => {
+        $crate::test_model!(@obj_rest [ $($acc)* ($var, i64::from($coeff)), ] ; $($rest)*)
+    };
+    (@obj_rest [ $($acc:tt)* ] ; - $coeff:literal * $var:ident $($rest:tt)*) => {
+        $crate::test_model!(@obj_rest [ $($acc)* ($var, -i64::from($coeff)), ] ; $($rest)*)
+    };
+    (@obj_rest [ $($acc:tt)* ] ; + $var:ident $($rest:tt)*) => {
+        $crate::test_model!(@obj_rest [ $($acc)* ($var, 1_i64), ] ; $($rest)*)
+    };
+    (@obj_rest [ $($acc:tt)* ] ; - $var:ident $($rest:tt)*) => {
+        $crate::test_model!(@obj_rest [ $($acc)* ($var, -1_i64), ] ; $($rest)*)
+    };
 
     (@var $builder:ident, bin) => {{
         match $builder.add_binary() {
@@ -124,29 +249,6 @@ macro_rules! test_model {
 
     (@sense min) => { ::milp_core::problem::objective::Sense::Minimize };
     (@sense max) => { ::milp_core::problem::objective::Sense::Maximize };
-}
-
-/// Generates a minimal deterministic contract-test harness module for a solver component.
-///
-/// Expands to a `#[cfg(test)]` module registering caller-supplied invariance checks under a
-/// uniform naming scheme.
-#[macro_export]
-macro_rules! contract_suite {
-    (
-        $suite_name:ident {
-            $( $check_name:ident : $check_body:block ),* $(,)?
-        }
-    ) => {
-        #[cfg(test)]
-        mod $suite_name {
-            #[allow(unused_imports)]
-            use super::*;
-            $(
-                #[test]
-                fn $check_name() $check_body
-            )*
-        }
-    };
 }
 
 /// Default work-cap grid for [`sweep_budget_contract`]: a spent budget, expiry inside the first
@@ -379,9 +481,99 @@ mod tests {
         assert_eq!(prob.objectives().levels().count(), 1);
     }
 
-    crate::contract_suite!(sample_contract {
-        smoke_check: {
-            assert_eq!(1 + 1, 2);
-        }
-    });
+    #[test]
+    fn test_model_macro_accepts_algebraic_syntax() {
+        let prob = crate::test_model! {
+            vars: {
+                x: bin,
+                y: int(0, 4),
+                z: cont(0, 2),
+            },
+            rows: [
+                x + y <= 4,
+                -y + 2 * z >= -1,
+                2 * x - z == 2,
+                0 * x + z <= 1,
+                -3 * x - 2 * y <= 0,
+            ],
+            obj: max x - 2 * y - z,
+        };
+        let legacy = crate::test_model! {
+            vars: {
+                x: bin,
+                y: int(0, 4),
+                z: cont(0, 2),
+            },
+            rows: [
+                [(x, 1), (y, 1)] <= 4,
+                [(y, -1), (z, 2)] >= -1,
+                [(x, 2), (z, -1)] == 2,
+                [(x, 0), (z, 1)] <= 1,
+                [(x, -3), (y, -2)] <= 0,
+            ],
+            obj: max [(x, 1), (y, -2), (z, -1)],
+        };
+        assert_eq!(prob.columns().len(), 3);
+        assert_eq!(prob.constraints().len(), 5);
+        assert_eq!(prob.objectives().levels().count(), 1);
+        assert_eq!(
+            prob.constraints().linear().collect::<Vec<_>>(),
+            legacy.constraints().linear().collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            prob.objectives().objectives(),
+            legacy.objectives().objectives(),
+        );
+        assert_eq!(
+            prob.objectives().levels().collect::<Vec<_>>(),
+            legacy.objectives().levels().collect::<Vec<_>>(),
+        );
+
+        let leading_neg = crate::test_model! {
+            vars: { x: bin, y: int(0, 4), z: cont(0, 2) },
+            rows: [x <= 1],
+            obj: max -3 * x + y + 2 * z,
+        };
+        let leading_neg_legacy = crate::test_model! {
+            vars: { x: bin, y: int(0, 4), z: cont(0, 2) },
+            rows: [x <= 1],
+            obj: max [(x, -3), (y, 1), (z, 2)],
+        };
+        assert_eq!(
+            leading_neg.objectives().objectives(),
+            leading_neg_legacy.objectives().objectives(),
+        );
+
+        let empty_rows = crate::test_model! {
+            vars: { x: bin },
+            rows: [],
+            obj: min -x,
+        };
+        let empty_rows_legacy = crate::test_model! {
+            vars: { x: bin },
+            rows: [],
+            obj: min [(x, -1)],
+        };
+        assert_eq!(empty_rows.constraints().len(), 0);
+        assert_eq!(
+            empty_rows.objectives().objectives(),
+            empty_rows_legacy.objectives().objectives(),
+        );
+
+        let zero_obj = crate::test_model! {
+            vars: { x: bin },
+            rows: [x <= 1],
+            obj: min 0,
+        };
+        let zero_obj_legacy = crate::test_model! {
+            vars: { x: bin },
+            rows: [x <= 1],
+            obj: min [],
+        };
+        assert_eq!(zero_obj.constraints().len(), 1);
+        assert_eq!(
+            zero_obj.objectives().objectives(),
+            zero_obj_legacy.objectives().objectives(),
+        );
+    }
 }

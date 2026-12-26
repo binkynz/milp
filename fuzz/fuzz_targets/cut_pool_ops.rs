@@ -2,10 +2,10 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use milp_fuzz::harness;
+use milp_fuzz::pool_ops;
 
 fuzz_target!(|data: &[u8]| {
-    if let Err(err) = harness::pool_ops::check_cut_pool_ops(data) {
+    if let Err(err) = pool_ops::check_cut_pool_ops(data) {
         panic!("{err}");
     }
 });

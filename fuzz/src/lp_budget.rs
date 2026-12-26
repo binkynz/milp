@@ -26,7 +26,7 @@ const BOX: i64 = 1 << 20;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuzzLpBudget {
     /// LP under test.
-    pub lp: super::FuzzLp,
+    pub lp: crate::harness::FuzzLp,
     /// Work caps in clock sub-ticks, one solve each.
     pub caps: [u64; CAPS],
     /// Method, presolve, scaling, dual reporting, shrinking, and boxing selectors.
@@ -41,7 +41,7 @@ impl FuzzLpBudget {
     /// Decodes an input; the LP takes every byte after the fixed-size header.
     #[must_use]
     pub fn decode(data: &[u8]) -> Option<Self> {
-        let mut u = super::ByteUnstructured::new(data);
+        let mut u = crate::harness::ByteUnstructured::new(data);
         let flags = u.next_u8();
         let bridge_flags = u.next_u8();
         let cutoff = u.next_i8();
@@ -55,7 +55,7 @@ impl FuzzLpBudget {
                 _ => raw * 16,
             }
         });
-        let mut lp = super::FuzzLp::decode(u.data)?;
+        let mut lp = crate::harness::FuzzLp::decode(u.data)?;
         if flags & 0x40 != 0 {
             shrink(&mut lp);
         }
@@ -103,21 +103,25 @@ impl FuzzLpBudget {
 
 /// Brings every number near zero, where dual ratios tie and bounds stay within exact widths; most
 /// decoded integers saturate instead.
-fn shrink(lp: &mut super::FuzzLp) {
+fn shrink(lp: &mut crate::harness::FuzzLp) {
     let side = |v: i64| v % 64;
     for bound in &mut lp.bounds {
         *bound = match *bound {
-            super::FuzzLpBound::Bounded { lower, upper } => {
+            crate::harness::FuzzLpBound::Bounded { lower, upper } => {
                 let lower = side(lower);
                 let width = upper.saturating_sub(lower).rem_euclid(16);
-                super::FuzzLpBound::Bounded {
+                crate::harness::FuzzLpBound::Bounded {
                     lower,
                     upper: lower + width,
                 }
             }
-            super::FuzzLpBound::AtLeast(lower) => super::FuzzLpBound::AtLeast(side(lower)),
-            super::FuzzLpBound::AtMost(upper) => super::FuzzLpBound::AtMost(side(upper)),
-            super::FuzzLpBound::Free => super::FuzzLpBound::Free,
+            crate::harness::FuzzLpBound::AtLeast(lower) => {
+                crate::harness::FuzzLpBound::AtLeast(side(lower))
+            }
+            crate::harness::FuzzLpBound::AtMost(upper) => {
+                crate::harness::FuzzLpBound::AtMost(side(upper))
+            }
+            crate::harness::FuzzLpBound::Free => crate::harness::FuzzLpBound::Free,
         };
     }
     for row in &mut lp.rows {
@@ -140,14 +144,14 @@ fn shrink(lp: &mut super::FuzzLp) {
     }
 }
 
-const fn boxed(bound: super::FuzzLpBound) -> super::FuzzLpBound {
+const fn boxed(bound: crate::harness::FuzzLpBound) -> crate::harness::FuzzLpBound {
     let (lower, upper) = match bound {
-        super::FuzzLpBound::Bounded { lower, upper } => (lower, upper),
-        super::FuzzLpBound::AtLeast(lower) => (lower, lower.saturating_add(BOX)),
-        super::FuzzLpBound::AtMost(upper) => (upper.saturating_sub(BOX), upper),
-        super::FuzzLpBound::Free => (-BOX, BOX),
+        crate::harness::FuzzLpBound::Bounded { lower, upper } => (lower, upper),
+        crate::harness::FuzzLpBound::AtLeast(lower) => (lower, lower.saturating_add(BOX)),
+        crate::harness::FuzzLpBound::AtMost(upper) => (upper.saturating_sub(BOX), upper),
+        crate::harness::FuzzLpBound::Free => (-BOX, BOX),
     };
-    super::FuzzLpBound::Bounded { lower, upper }
+    crate::harness::FuzzLpBound::Bounded { lower, upper }
 }
 
 #[derive(Clone, Copy)]
@@ -200,25 +204,25 @@ struct Coverage {
 }
 
 /// Fuzz target 9 (`lp_partial_budget`): exact soundness and prefix determinism of capped LP solves.
-pub fn check_lp_partial_budget(data: &[u8]) -> Result<(), super::FuzzFailure> {
+pub fn check_lp_partial_budget(data: &[u8]) -> Result<(), crate::harness::FuzzFailure> {
     FuzzLpBudget::decode(data).map_or(Ok(()), |spec| verify_lp_budget_spec(&spec))
 }
 
 /// Runs the capped-solve checks directly on [`FuzzLpBudget`].
-pub fn verify_lp_budget_spec(spec: &FuzzLpBudget) -> Result<(), super::FuzzFailure> {
+pub fn verify_lp_budget_spec(spec: &FuzzLpBudget) -> Result<(), crate::harness::FuzzFailure> {
     run(spec, &mut Coverage::default())
 }
 
-fn run(spec: &FuzzLpBudget, seen: &mut Coverage) -> Result<(), super::FuzzFailure> {
-    let Some(mut reference) = super::LpFixture::build(&spec.lp)? else {
+fn run(spec: &FuzzLpBudget, seen: &mut Coverage) -> Result<(), crate::harness::FuzzFailure> {
+    let Some(mut reference) = crate::harness::LpFixture::build(&spec.lp)? else {
         return Ok(());
     };
-    let truth = solve_reference(&mut reference).map_err(super::FuzzFailure::LpBudget)?;
+    let truth = solve_reference(&mut reference).map_err(crate::harness::FuzzFailure::LpBudget)?;
     check_facade(spec, &truth, seen)?;
-    check_bridge(spec, &truth, seen).map_err(super::FuzzFailure::LpBudget)
+    check_bridge(spec, &truth, seen).map_err(crate::harness::FuzzFailure::LpBudget)
 }
 
-fn solve_reference(fixture: &mut super::LpFixture) -> Result<Truth, String> {
+fn solve_reference(fixture: &mut crate::harness::LpFixture) -> Result<Truth, String> {
     let sol = fixture
         .solver
         .solve_with(&lp::LpOptions::new().with_pivot_limit(10_000))
@@ -238,7 +242,7 @@ fn solve_reference(fixture: &mut super::LpFixture) -> Result<Truth, String> {
 }
 
 /// Checks that `bound`, in original units, does not cut off the true optimum.
-fn check_bound(sense: super::FuzzSense, truth: &Truth, bound: &BigRational) -> Check {
+fn check_bound(sense: crate::harness::FuzzSense, truth: &Truth, bound: &BigRational) -> Check {
     let sound = match truth {
         Truth::Optimal(opt) => sense.admits(bound, opt),
         Truth::Unbounded => false,
@@ -252,8 +256,8 @@ fn check_bound(sense: super::FuzzSense, truth: &Truth, bound: &BigRational) -> C
 }
 
 fn check_facade_solution(
-    fixture: &super::LpFixture,
-    sense: super::FuzzSense,
+    fixture: &crate::harness::LpFixture,
+    sense: crate::harness::FuzzSense,
     modes: FacadeModes,
     truth: &Truth,
     sol: &lp::LpSolution,
@@ -290,12 +294,12 @@ fn check_facade(
     spec: &FuzzLpBudget,
     truth: &Truth,
     seen: &mut Coverage,
-) -> Result<(), super::FuzzFailure> {
-    let fail = |context: String| super::FuzzFailure::LpBudget(format!("facade {context}"));
+) -> Result<(), crate::harness::FuzzFailure> {
+    let fail = |context: String| crate::harness::FuzzFailure::LpBudget(format!("facade {context}"));
     let modes = spec.facade_options();
     let sense = spec.lp.sense;
-    let fresh = |work_units: u64| -> Result<Option<lp::LpSolution>, super::FuzzFailure> {
-        let Some(mut fixture) = super::LpFixture::build(&spec.lp)? else {
+    let fresh = |work_units: u64| -> Result<Option<lp::LpSolution>, crate::harness::FuzzFailure> {
+        let Some(mut fixture) = crate::harness::LpFixture::build(&spec.lp)? else {
             return Ok(None);
         };
         let opts = modes.capped(work_units).map_err(&fail)?;
@@ -307,7 +311,7 @@ fn check_facade(
             .map_err(|e| fail(format!("cap {work_units}: {e}")))?;
         Ok(Some(sol))
     };
-    let Some(mut resumed) = super::LpFixture::build(&spec.lp)? else {
+    let Some(mut resumed) = crate::harness::LpFixture::build(&spec.lp)? else {
         return Ok(());
     };
 
@@ -563,17 +567,17 @@ fn new_clock() -> clock::DetClock {
 }
 
 /// Lowers the LP with its open sides kept open, which the bridge steers over but never owns.
-fn bridge_problem(lp: &super::FuzzLp) -> Option<problem::Problem> {
+fn bridge_problem(lp: &crate::harness::FuzzLp) -> Option<problem::Problem> {
     let mut builder = builder::Builder::new();
     let mut cols = Vec::with_capacity(lp.bounds.len());
     for &bound in &lp.bounds {
         let bounds = match bound {
-            super::FuzzLpBound::Bounded { lower, upper } => {
+            crate::harness::FuzzLpBound::Bounded { lower, upper } => {
                 scalar::Bounds::between(lower, upper).ok()?
             }
-            super::FuzzLpBound::AtLeast(lower) => scalar::Bounds::at_least(lower),
-            super::FuzzLpBound::AtMost(upper) => scalar::Bounds::at_most(upper),
-            super::FuzzLpBound::Free => scalar::Bounds::free(),
+            crate::harness::FuzzLpBound::AtLeast(lower) => scalar::Bounds::at_least(lower),
+            crate::harness::FuzzLpBound::AtMost(upper) => scalar::Bounds::at_most(upper),
+            crate::harness::FuzzLpBound::Free => scalar::Bounds::free(),
         };
         cols.push(
             builder
@@ -592,8 +596,8 @@ fn bridge_problem(lp: &super::FuzzLp) -> Option<problem::Problem> {
         builder.add_linear_domain(terms, row.range, origin).ok()?;
     }
     let sense = match lp.sense {
-        super::FuzzSense::Minimize => objective::Sense::Minimize,
-        super::FuzzSense::Maximize => objective::Sense::Maximize,
+        crate::harness::FuzzSense::Minimize => objective::Sense::Minimize,
+        crate::harness::FuzzSense::Maximize => objective::Sense::Maximize,
     };
     let costs = cols.iter().copied().zip(lp.costs.iter().copied());
     builder
@@ -710,7 +714,7 @@ mod tests {
 
     #[test]
     fn bounds_are_compared_in_the_direction_of_the_objective() {
-        use super::super::FuzzSense::{Maximize, Minimize};
+        use crate::harness::FuzzSense::{Maximize, Minimize};
         let big = |v: i64| super::BigRational::from_integer(v.into());
         let truth = super::Truth::Optimal(big(5));
         assert!(super::check_bound(Minimize, &truth, &big(5)).is_ok());
@@ -723,10 +727,10 @@ mod tests {
     #[test]
     fn rescaled_maximize_bounds_are_checked_in_original_units() {
         // Common factors in the row and the costs make the problem rescale both.
-        let lp = super::super::FuzzLp {
-            sense: super::super::FuzzSense::Maximize,
-            bounds: vec![super::super::FuzzLpBound::Bounded { lower: 0, upper: 9 }; 2],
-            rows: vec![super::super::canonical_row(
+        let lp = crate::harness::FuzzLp {
+            sense: crate::harness::FuzzSense::Maximize,
+            bounds: vec![crate::harness::FuzzLpBound::Bounded { lower: 0, upper: 9 }; 2],
+            rows: vec![crate::harness::canonical_row(
                 [(0, 14), (1, 21)],
                 domain::Range::AtMost(70),
             )],
@@ -749,18 +753,18 @@ mod tests {
     #[test]
     fn stopped_free_column_bounds_survive_an_interrupted_certification() {
         // The optimum is -48/7; a shift over reduced costs left unfinished once certified 2/3.
-        let lp = super::super::FuzzLp {
-            sense: super::super::FuzzSense::Minimize,
+        let lp = crate::harness::FuzzLp {
+            sense: crate::harness::FuzzSense::Minimize,
             bounds: vec![
-                super::super::FuzzLpBound::Free,
-                super::super::FuzzLpBound::AtLeast(0),
+                crate::harness::FuzzLpBound::Free,
+                crate::harness::FuzzLpBound::AtLeast(0),
             ],
             rows: vec![
-                super::super::canonical_row(
+                crate::harness::canonical_row(
                     [(0, 6), (1, 2)],
                     domain::Range::between(1, 53).unwrap(),
                 ),
-                super::super::canonical_row(
+                crate::harness::canonical_row(
                     [(0, 2), (1, 3)],
                     domain::Range::between(2, 53).unwrap(),
                 ),

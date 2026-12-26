@@ -78,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `milp-search` | Branching rules, node selection, parallel search, and lexicographic orchestration |
 | `milp` | Public solver facade (`model`, `lp`, `options`, `outcome`, `check`, optional `mps`/`vipr`) |
 | `milp-cli` | Standalone `milp` binary (`solve`, `check`, `verify`) *(unpublished)* |
-| `milp-testkit` | Dev-only exact oracle, PRNG, `test_model!`, and `contract_suite!` *(unpublished)* |
+| `milp-testkit` | Dev-only exact oracle, PRNG, and `test_model!` *(unpublished)* |
 | `milp-bench` | Benchmark runner, manifests, panels, and diff gates (`bench/`) *(unpublished)* |
 
 See [ARCHITECTURE.md](https://github.com/binkynz/milp/blob/main/ARCHITECTURE.md) for crate boundaries, data layers, and invariants.

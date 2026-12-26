@@ -46,7 +46,7 @@ thiserror.workspace = true
 [dev-dependencies]
 milp-cuts.workspace = true
 milp-presolve.workspace = true
-milp-testkit = { path = "../milp-testkit" }
+milp-testkit.workspace = true
 
 [[example]]
 name = "quickstart"

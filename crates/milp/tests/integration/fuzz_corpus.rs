@@ -1,6 +1,6 @@
 //! Deterministic fuzz corpus replay and `SplitMix64` byte-stream coverage across the 8
 //! generator-backed `libFuzzer` harnesses (out of 10 total in `fuzz/`; `lp_partial_budget` and
-//! `cut_pool_ops` carry dedicated unit tests in `fuzz/src/harness/`).
+//! `cut_pool_ops` carry dedicated unit tests in `fuzz/src/`).
 
 use std::fs;
 use std::path::PathBuf;
