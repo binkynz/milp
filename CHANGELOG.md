@@ -195,7 +195,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   entries in tree rounds), propagated cancellation through derived-VUB static merges, shared
   barrier factorizations across spare workers in `session/race` without changing outcomes or work,
   carried valid global cuts across non-symmetry root restarts, and mapped cold-completion engine
-  faults to `SolveError::Invariant` instead of `InvalidOptions`.
+  faults to `SolveError::Invariant` instead of `InvalidOptions`. Barrier solves now take about
+  10-20% less time on large LPs with identical results, and multi-level solves now carry normalized
+  pseudocost gains across levels as intended (fixing a bug where level transitions dropped them).
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.

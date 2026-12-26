@@ -16,6 +16,7 @@ use crate::{coordinator, holds, holds_apply, level_events, vipr_bridge};
 
 mod decompose;
 mod finalize;
+mod gain_carry;
 mod loop_step;
 mod project;
 mod reassemble;

@@ -8,6 +8,7 @@ use milp_model::kernel::{cert_policy, conflict, metrics};
 use milp_model::policy;
 
 use super::decompose;
+use super::gain_carry;
 use super::loop_step;
 use super::project;
 use super::reassemble;
@@ -157,9 +158,23 @@ pub(super) fn advance_blocks_to_next_level(
             Vec::new()
         };
 
+        // Epoch commits drain the update buffer, so the finished tree's table is the only record.
+        block.working.carried_pseudocosts = finished
+            .as_ref()
+            .filter(|_| !has_orig_fixings && next_lex_pol.carry_pseudocosts.is_on())
+            .and_then(|cached| {
+                let objectives = tctx.problem.objectives();
+                let next = objectives.objective(objectives.level(next_lvl_id)?.objective())?;
+                gain_carry::export_gains(
+                    cached.pseudocost_table.as_ref()?,
+                    cached.ctx.problems.problem.columns().len(),
+                    next.terms(),
+                    &mut trans_clk,
+                )
+            });
+
         if has_orig_fixings {
             block.working.carried_basis = None;
-            block.working.carried_pseudocosts = None;
             block.working.carried_fixings.clear();
             block.working.carried_clauses =
                 conflict::ConflictStore::from_policy(&next_level_policy.kernel);
@@ -798,11 +813,11 @@ mod tests {
     }
 
     /// Finishes level 0 of [`two_level_problem`] with one cut and one clause in hand, and returns
-    /// how many of each reach level 1.
+    /// how many of each, and of the learned gains, reach level 1.
     fn carried_past_level_zero(
         cached_reduced: Option<crate::coordinator::CachedReducedState>,
         cert: policy::CertifiedMode,
-    ) -> (usize, usize) {
+    ) -> (usize, usize, usize) {
         use milp_model::kernel::{cut, cut_proof, trail};
 
         let prob = two_level_problem();
@@ -906,14 +921,18 @@ mod tests {
         (
             working.carried_cuts.len(),
             working.carried_clauses.live_multi_count(),
+            working
+                .carried_pseudocosts
+                .as_ref()
+                .map_or(0, |pending| pending.observations.len()),
         )
     }
 
     #[test]
-    fn cuts_cross_a_transition_only_from_a_known_symmetry_free_space() {
+    fn learned_state_crosses_a_transition_only_from_a_known_space() {
         use std::sync::Arc;
 
-        use crate::branch::{reduced_costs, state};
+        use crate::branch::{self, reduced_costs, state};
         use crate::coordinator;
 
         let prob = Arc::new(two_level_problem());
@@ -932,22 +951,31 @@ mod tests {
             0,
             plain.objective.cutoff_validity(),
         );
+        let mut learned = branch::PseudocostTable::new();
+        learned.record_observation(
+            problem::column::Id::new(1),
+            branch::BranchDirection::Up,
+            7,
+            0,
+        );
+        let learned = Arc::new(learned);
         let cached = |ctx: &Arc<state::LevelContext>, orig_fixings| {
             Some(coordinator::CachedReducedState {
                 ctx: Arc::clone(ctx),
-                pseudocost_table: None,
+                pseudocost_table: Some(Arc::clone(&learned)),
                 orig_fixings,
             })
         };
 
         let plain_mode = mip.cert.mode;
         let run = |cached, mode| carried_past_level_zero(cached, mode);
-        assert_eq!(run(cached(&plain, Vec::new()), plain_mode), (1, 1));
+        assert_eq!(run(cached(&plain, Vec::new()), plain_mode), (1, 1, 1));
         // The space of these cuts is unknown.
-        assert_eq!(run(None, plain_mode).0, 0);
-        // Symmetry-breaking pairs and whatever was derived from them stay behind.
-        assert_eq!(run(cached(&broken, Vec::new()), plain_mode), (0, 0));
-        assert_eq!(run(cached(&plain, vec![baked]), plain_mode), (0, 0));
+        let unknown = run(None, plain_mode);
+        assert_eq!((unknown.0, unknown.2), (0, 0));
+        // Symmetry-breaking pairs and whatever was derived from them stay behind; gains only steer.
+        assert_eq!(run(cached(&broken, Vec::new()), plain_mode), (0, 0, 1));
+        assert_eq!(run(cached(&plain, vec![baked]), plain_mode), (0, 0, 0));
         assert_eq!(
             run(cached(&plain, Vec::new()), policy::CertifiedMode::Vipr).0,
             0
