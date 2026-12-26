@@ -28,8 +28,17 @@ pub(super) struct Frame<'s> {
     /// Entries read or written outside the solves since the last charge.
     pub(super) scanned: u64,
     pub(super) factorizations: u32,
+    values: Values,
     right: scattered::Scattered<slot::Row>,
     solved: scattered::Scattered<slot::Position>,
+}
+
+// Whether a factorization recomputes the values of the basics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Values {
+    // Nothing reads them yet: they are what the exchanges made of the point's.
+    Deferred,
+    Current,
 }
 
 /// Whether the basis could be factored.
@@ -73,13 +82,14 @@ impl<'s> Frame<'s> {
             pair,
             scanned: 0,
             factorizations: 0,
+            values: Values::Deferred,
             right: scattered::Scattered::new(scaling.rows()),
             solved: scattered::Scattered::new(scaling.rows()),
         })
     }
 
-    /// Factors the basis and recomputes its values. Columns the factor finds dependent leave for
-    /// logicals and keep the value they had.
+    /// Factors the basis and, once they are [`settle`](Frame::settle)d, recomputes its values.
+    /// Columns the factor finds dependent leave for logicals and keep the value they had.
     pub(super) fn factor(
         &mut self,
         cancel: Option<&clock::CancelToken>,
@@ -108,8 +118,17 @@ impl<'s> Frame<'s> {
         self.factorizations += 1;
         // The factor counts its eliminations, not the singletons it only passes over.
         self.scanned += SINGLETON * u64::from(self.scaling.rows());
-        self.recompute()?;
+        if self.values == Values::Current {
+            self.recompute()?;
+        }
         Ok(Factored::Yes)
+    }
+
+    /// Computes the values of the basics, which follow every factorization from here on. Until
+    /// then only the nonbasics have theirs, and no pass before the primal pushes reads others.
+    pub(super) fn settle(&mut self) -> Result<(), session::InvariantError> {
+        self.values = Values::Current;
+        self.recompute()
     }
 
     // x_B = −B⁻¹ N x_N.

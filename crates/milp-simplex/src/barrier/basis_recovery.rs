@@ -168,6 +168,7 @@ pub(super) fn land(
         flow = push::dual(&mut frame, &mut limits)?;
     }
     if flow == push::Flow::Done {
+        frame.settle()?;
         flow = push::primal(&mut frame, &mut limits)?;
     }
     let method = match flow {
