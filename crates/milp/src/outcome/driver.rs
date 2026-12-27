@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use milp_core::{clock, util};
+use milp_core::{check as core_check, clock, scale, util};
 use milp_exact::number;
 use milp_search as mip_search;
 use milp_search::SolveDriver as _;
@@ -255,12 +255,15 @@ fn scale_warm_starts(
     num_vars: usize,
     warm_starts: &[outcome::WarmStart],
 ) -> Result<Vec<Vec<number::Rational>>, outcome::SolveError> {
+    let expected = prob
+        .rescale()
+        .map_or(num_vars, scale::Rescale::num_original_columns);
     let mut scaled_starts = Vec::with_capacity(warm_starts.len());
     for ws in warm_starts {
         let vals = ws.values();
-        if vals.len() != num_vars {
+        if vals.len() != expected {
             return Err(outcome::SolveError::InvalidWarmStart {
-                expected: num_vars,
+                expected,
                 actual: vals.len(),
             });
         }
@@ -271,16 +274,26 @@ fn scale_warm_starts(
             .collect();
         let start = match prob.rescale() {
             Some(rs) => {
-                let mut full = rs.scale_primal(&raw_rats).map_err(|_| {
+                let full = rs.scale_primal(&raw_rats).map_err(|_| {
                     outcome::SolveError::InvalidWarmStart {
-                        expected: num_vars,
+                        expected,
                         actual: vals.len(),
                     }
                 })?;
-                if prob.columns().len() > full.len() {
-                    full.resize(prob.columns().len(), number::Rational::from(0_i128));
+                match core_check::extend_scaled_point(prob, full) {
+                    Ok(extended) => extended,
+                    Err(
+                        core_check::Violation::RowLower { .. }
+                        | core_check::Violation::RowUpper { .. },
+                    ) => continue,
+                    Err(_) => {
+                        return Err(outcome::SolveError::Invariant(
+                            outcome::InvariantError::from_core(milp_core::invariant::Error::new(
+                                &"milp::outcome::driver::scale_warm_starts",
+                            )),
+                        ));
+                    }
                 }
-                full
             }
             None => raw_rats,
         };
@@ -415,5 +428,97 @@ mod tests {
             latched,
             Some(outcome::SolveError::InvalidOptions { detail }) if detail == first_msg
         ));
+    }
+
+    #[cfg(feature = "mps")]
+    #[test]
+    fn scale_warm_starts_extends_synthetic_columns_and_checks_original_length() {
+        let mps_text = "\
+NAME          SYNTH_WS
+ROWS
+ N  OBJ
+ G  R1
+COLUMNS
+    X         OBJ       1
+    X         R1        100000000.1
+    Y         R1        10000000
+    Z         OBJ       1
+RHS
+    RHS1      R1        20000000010000000000.3
+BOUNDS
+ FR BND1      X
+ UP BND1      Y         300000000
+ BV BND1      Z
+ENDATA
+";
+        let loaded = crate::mps::load_str(mps_text).expect("load mps");
+        let built = loaded.model().expect("built");
+        let prob = built.core_problem();
+        let orig = loaded.num_vars();
+        assert_eq!(orig, 3);
+        assert!(
+            prob.columns().len() >= 5,
+            "expected const-split + surplus columns, got {}",
+            prob.columns().len()
+        );
+
+        let opts = crate::options::Options::default();
+        let ws = outcome::WarmStart::from_assignments(
+            built,
+            [(
+                model::Var::from_slot(0),
+                crate::exact::Rational::from(200_000_000_000_i64),
+            )],
+        )
+        .expect("from_assignments");
+        assert_eq!(ws.values().len(), orig);
+        // Naming a synthetic column slot must fail with UnknownVar.
+        assert!(matches!(
+            outcome::WarmStart::from_assignments(
+                built,
+                [(model::Var::from_slot(orig as u32), 1_i64)]
+            ),
+            Err(model::BuildError::UnknownVar(_))
+        ));
+        let starts = super::scale_warm_starts(prob, built.num_vars(), std::slice::from_ref(&ws))
+            .expect("scaled");
+        let [extended] = starts.as_slice() else {
+            panic!("expected one extended start, got {}", starts.len());
+        };
+        assert_eq!(extended.len(), prob.columns().len());
+
+        // Passing the feasible start into `solve` must accept it as an incumbent before LP.
+        let warm_solved = super::solve(built, &opts, &[ws], None, None).expect("warm solve");
+        let first = warm_solved
+            .stats()
+            .incumbents
+            .first
+            .expect("expected first incumbent");
+        assert_eq!(first.source, "start");
+        assert_eq!(first.stage, "pre_lp");
+
+        // Passing full internal column count (n + k) must fail expecting original count `n`.
+        let wrong = outcome::WarmStart::from_vec(vec![
+            crate::exact::Rational::zero();
+            prob.columns().len()
+        ]);
+        let err = super::scale_warm_starts(prob, built.num_vars(), &[wrong]).unwrap_err();
+        assert!(matches!(
+            err,
+            outcome::SolveError::InvalidWarmStart {
+                expected: 3,
+                actual,
+            } if actual == prob.columns().len()
+        ));
+
+        // Passing an infeasible warm start for the surplus row skips it without failing the solve.
+        let bad_row = outcome::WarmStart::from_vec(vec![
+            crate::exact::Rational::zero(),
+            crate::exact::Rational::zero(),
+            crate::exact::Rational::zero(),
+        ]);
+        let skipped =
+            super::scale_warm_starts(prob, built.num_vars(), &[bad_row]).expect("skip bad row");
+        assert!(skipped.is_empty());
     }
 }

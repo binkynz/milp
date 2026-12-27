@@ -123,7 +123,11 @@ impl WarmStart {
         model: &model::BuiltModel,
         assignments: impl IntoIterator<Item = (model::Var, impl model::IntoCoeff)>,
     ) -> Result<Self, model::BuildError> {
-        let mut values = vec![exact::Rational::ZERO; model.num_vars()];
+        let num_orig = model.core_problem().rescale().map_or_else(
+            || model.num_vars(),
+            milp_core::scale::Rescale::num_original_columns,
+        );
+        let mut values = vec![exact::Rational::ZERO; num_orig];
         for (var, coeff) in assignments {
             let Some(slot) = values.get_mut(var.index()) else {
                 return Err(model::BuildError::UnknownVar(var));

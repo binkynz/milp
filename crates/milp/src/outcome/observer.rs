@@ -148,7 +148,7 @@ pub enum SolveError {
     /// An override entry named a [`model::LevelId`] that does not exist on the [`model::BuiltModel`].
     #[error("level override targets unknown objective level {}", .0.index())]
     UnknownLevel(model::LevelId),
-    /// A warm-start vector length did not match [`model::BuiltModel::num_vars`].
+    /// A warm-start vector length did not match the model's original variable count.
     #[error("warm start length {actual} does not match model variable count {expected}")]
     InvalidWarmStart {
         /// Expected variable count.
