@@ -198,7 +198,7 @@ impl Form {
             },
         };
         form.scale = scaling::Scale::equilibrate(&form.by_column, equations)?;
-        form.scale.normalise(&form.cost, &form.rhs);
+        form.scale.normalise(&form.cost, &form.rhs, &form.domains);
         form.by_column = form.scale.matrix(&form.by_column)?;
         form.by_row = form.by_column.transposed(equations);
         form.scale

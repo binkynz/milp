@@ -22,6 +22,8 @@ use crate::session;
 // Fraction of the way to the boundary a step may go. The steps end this far short of removing the
 // residuals too, so a smaller one costs more of them.
 const BOUNDARY: f64 = 0.9999;
+// Back off from the boundary while shifted so extreme weights do not cancel pivots.
+const LIFTED_BOUNDARY: f64 = 0.995;
 // Largest share of the current complementarity a corrector re-centres on.
 const MAX_CENTRING: f64 = 0.3;
 // Steps this short mean the factor no longer describes the system.
@@ -40,7 +42,7 @@ const HARMLESS: f64 = 1e-3;
 const CLOSING: f64 = 1e3;
 const MIN_CORRECTIONS: u64 = 1;
 const MAX_CORRECTIONS: u64 = 4;
-const MAX_LIFTS: u32 = 3;
+const MAX_LIFTS: u32 = 5;
 const LIFT: f64 = 100.0;
 const SHIFTS: kkt::Shifts = kkt::Shifts {
     primal: 1e-12,
@@ -274,15 +276,20 @@ impl Trajectory {
             return Ok(finish(self, End::Cancelled));
         }
 
-        let harmless = if self.met.best.score > CLOSING * limits.tolerance {
+        let closing_harmless = if self.met.best.score > CLOSING * limits.tolerance {
             HARMLESS
         } else {
             0.0
         };
         // A factor that fails or barely moves the point is retried with heavier shifts.
         loop {
+            let (boundary, harmless) = if self.lifts > 0 {
+                (LIFTED_BOUNDARY, 0.0)
+            } else {
+                (BOUNDARY, closing_harmless)
+            };
             let before = (&residual, self.start);
-            let effort = (self.shifts, harmless);
+            let effort = (self.shifts, harmless, boundary);
             match advance(form, solver, &self.point, before, effort, clock)? {
                 Step::Expired => {
                     self.judged = Some(residual);
@@ -396,7 +403,7 @@ fn advance(
     solver: &mut kkt::Solver,
     point: &point::Point,
     (residual, start): (&point::Residual, f64),
-    (shifts, harmless): (kkt::Shifts, f64),
+    (shifts, harmless, boundary): (kkt::Shifts, f64, f64),
     clock: &mut clock::DetClock,
 ) -> Result<Step, session::InvariantError> {
     if !residual.product.is_finite() || residual.product < 0.0 {
@@ -427,7 +434,7 @@ fn advance(
         direction::Aim::new(residual, 1.0 - centring, &corrector),
         clock,
     )?;
-    let mut length = (BOUNDARY * point.reach(&combined)).min(1.0);
+    let mut length = (boundary * point.reach(&combined)).min(1.0);
 
     // Extra solves with the same factor pay for themselves while they lengthen the step.
     let rounds = solver.operations() / solver.solve_operations(form).max(1);
@@ -439,7 +446,7 @@ fn advance(
         let outlying = products::Products::centred(point, &combined, hoped, aim);
         let correction = newton.solve(direction::Aim::new(residual, 0.0, &outlying), clock)?;
         let corrected = combined.moved(&correction, 1.0);
-        let longer = (BOUNDARY * point.reach(&corrected)).min(1.0);
+        let longer = (boundary * point.reach(&corrected)).min(1.0);
         if longer.is_nan() || longer < length + LEAST_GAIN * STEP_GAIN {
             break;
         }
@@ -448,7 +455,7 @@ fn advance(
     if length < CRAMPED_STEP {
         let halfway = products::Products::towards(point, 0.5 * residual.product, None);
         let safer = newton.solve(direction::Aim::new(residual, 0.5, &halfway), clock)?;
-        let longer = (BOUNDARY * point.reach(&safer)).min(1.0);
+        let longer = (boundary * point.reach(&safer)).min(1.0);
         if 0.5 * longer > length {
             (combined, length) = (safer, longer);
         }

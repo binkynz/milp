@@ -89,15 +89,10 @@ impl Scale {
         Ok(())
     }
 
-    /// Picks units that bring the largest scaled cost and right-hand side to about one.
-    pub(super) fn normalise(&mut self, cost: &[f64], rhs: &[f64]) {
-        let unit = |values: &[f64], factors: &[f64]| {
-            let largest = values
-                .iter()
-                .zip(factors)
-                .fold(0.0, |most: f64, (value, factor)| {
-                    most.max((value * factor).abs())
-                });
+    /// Picks units that bring the largest scaled cost, right-hand side, and finite upper bound
+    /// to about one.
+    pub(super) fn normalise(&mut self, cost: &[f64], rhs: &[f64], domains: &[form::Domain]) {
+        let unit = |largest: f64| {
             if largest > 0.0 {
                 reciprocal(largest)
             } else {
@@ -105,8 +100,29 @@ impl Scale {
             }
         };
 
-        self.cost_unit = unit(cost, &self.columns);
-        self.rhs_unit = unit(rhs, &self.rows);
+        let cost_max = cost
+            .iter()
+            .zip(&self.columns)
+            .fold(0.0, |most: f64, (value, factor)| {
+                most.max((value * factor).abs())
+            });
+        let rhs_max = rhs
+            .iter()
+            .zip(&self.rows)
+            .fold(0.0, |most: f64, (value, factor)| {
+                most.max((value * factor).abs())
+            });
+        let primal_max =
+            domains
+                .iter()
+                .zip(&self.columns)
+                .fold(rhs_max, |most: f64, (domain, factor)| match domain {
+                    form::Domain::Boxed(upper) => most.max(upper / factor),
+                    _ => most,
+                });
+
+        self.cost_unit = unit(cost_max);
+        self.rhs_unit = unit(primal_max);
     }
 
     pub(super) fn matrix(
@@ -198,7 +214,7 @@ mod tests {
         let mut cost = vec![5e5, -20.0, 0.0];
         let mut rhs = vec![0.0, 3e7, 1.0];
         let mut domains = vec![form::Domain::Boxed(640.0), form::Domain::Nonnegative];
-        scale.normalise(&cost, &rhs);
+        scale.normalise(&cost, &rhs, &domains);
         scale.vectors(&mut cost, &mut rhs, &mut domains);
 
         assert!((0.5..2.0).contains(&kernel::largest(&cost)), "{cost:?}");
@@ -213,9 +229,26 @@ mod tests {
     fn empty_lines_keep_unit_factors() {
         let matrix: sparse::Lines<EqIdx, f64> = sparse::Lines::from_lines([Vec::new()]);
         let mut scale = scaling::Scale::equilibrate(&matrix, 2).unwrap();
-        scale.normalise(&[0.0], &[0.0, 0.0]);
+        scale.normalise(&[0.0], &[0.0, 0.0], &[]);
 
         assert_eq!(scale.primal().collect::<Vec<f64>>(), [1.0]);
         assert_eq!(scale.dual().collect::<Vec<f64>>(), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn normalise_includes_boxed_upper_bounds() {
+        let matrix: sparse::Lines<EqIdx, f64> =
+            sparse::Lines::from_lines([vec![(EqIdx::from_slot(0), 1.0)]]);
+        let mut scale = scaling::Scale::equilibrate(&matrix, 1).unwrap();
+        let mut cost = vec![1.0];
+        let mut rhs = vec![0.0];
+        let mut domains = vec![form::Domain::Boxed(1e8)];
+        scale.normalise(&cost, &rhs, &domains);
+        scale.vectors(&mut cost, &mut rhs, &mut domains);
+        let Some(&form::Domain::Boxed(upper)) = domains.first() else {
+            panic!("{domains:?}");
+        };
+        assert!((0.5..2.0).contains(&upper), "{upper:?}");
+        assert_eq!(upper * scale.primal().next().unwrap(), 1e8);
     }
 }
