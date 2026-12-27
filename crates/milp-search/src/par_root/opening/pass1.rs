@@ -55,10 +55,7 @@ pub(super) fn run_opening_pass1(
         }
     }
 
-    if targets.primary_lp.has_pending_presolve_warm()
-        && !runs_rounds
-        && acc.best_incumbent.is_none()
-    {
+    if targets.primary_lp.has_pending_presolve_warm() && acc.best_incumbent.is_none() {
         let cert_rem = global_rem.map(|g| g.saturating_sub(warm_spent).max(1));
         return pause_for_steering(req_in, targets, acc, cert_rem);
     }

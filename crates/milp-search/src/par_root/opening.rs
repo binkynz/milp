@@ -1,4 +1,4 @@
-//! Sequential opening root LP gate (presolve warm-start, burst pause, single-thread steering
+//! Sequential opening root LP gate (presolve warm-start, burst pause, sequential steering
 //! heuristics, and pass-2 LP resume) executed before parallel root rounds.
 
 use milp_core::clock;
@@ -46,7 +46,9 @@ pub(super) fn run_opening_pass1_only(
         let needs_pass2 = matches!(
             state.last_lp_outcome,
             Some(session::LpOutcome::Unsolved { .. })
-        ) && (par_pol.enabled.is_off() || effective_workers == 1)
+        ) && (par_pol.enabled.is_off()
+            || effective_workers == 1
+            || targets.primary_lp.has_pending_presolve_warm())
             && state.best_incumbent.is_none();
         return Ok(OpeningOutcome::Continue(Box::new(state), needs_pass2));
     }

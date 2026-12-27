@@ -1,4 +1,4 @@
-//! Single-thread steering heuristics and pass-2 LP resume following an unsolved opening burst.
+//! Sequential steering heuristics and pass-2 LP resume following an unsolved opening burst.
 
 use std::sync::Arc;
 
@@ -20,9 +20,9 @@ pub(super) fn run_opening_pass2(
     let mip_policy = req_in.mip_policy;
     let cancel = req_in.cancel;
 
-    acc = match finish_before_resume(req_in, targets, acc) {
-        Ok(acc) => acc,
-        Err(done) => return Ok(super::OpeningOutcome::Done(*done)),
+    acc = match finish_before_resume(req_in, targets, acc)? {
+        BeforeResume::Proceed(acc) => *acc,
+        BeforeResume::Done(done) => return Ok(super::OpeningOutcome::Done(*done)),
     };
     if acc.best_incumbent.is_none() {
         let found = steering::run_episode(
@@ -45,9 +45,9 @@ pub(super) fn run_opening_pass2(
             ),
         )?;
         acc.best_incumbent = found.map(Arc::new);
-        acc = match finish_before_resume(req_in, targets, acc) {
-            Ok(acc) => acc,
-            Err(done) => return Ok(super::OpeningOutcome::Done(*done)),
+        acc = match finish_before_resume(req_in, targets, acc)? {
+            BeforeResume::Proceed(acc) => *acc,
+            BeforeResume::Done(done) => return Ok(super::OpeningOutcome::Done(*done)),
         };
     }
 
@@ -150,26 +150,34 @@ fn adopt_resumed_lp(
     Ok(super::OpeningOutcome::Continue(Box::new(acc), false))
 }
 
-/// Hands `acc` back when the paused LP should resume, and drops that LP otherwise.
+enum BeforeResume {
+    Proceed(Box<super::super::ParRootState>),
+    Done(Box<super::super::ParRootOutcome>),
+}
+
+/// Hands `acc` back when the paused LP should resume; settles its partial basis on a stop so a
+/// checkpoint retains those pivots, and drops it once the bound already meets the incumbent.
 fn finish_before_resume(
     req_in: &super::super::ParRootRequest<'_>,
     targets: &mut super::super::ParRootTargets<'_>,
     acc: super::super::ParRootState,
-) -> Result<super::super::ParRootState, Box<super::super::ParRootOutcome>> {
-    let done = if let Some(reason) = super::stop_reason(req_in, targets) {
-        acc.stopped(reason)
-    } else if root_lp::bound_meets_incumbent(
+) -> Result<BeforeResume, search::SearchError> {
+    if let Some(reason) = super::stop_reason(req_in, targets) {
+        let _ = targets.primary_lp.settle_pending_presolve_warm()?;
+        return Ok(BeforeResume::Done(Box::new(acc.stopped(reason))));
+    }
+    if root_lp::bound_meets_incumbent(
         &req_in.ctx.problems.original_problem,
         acc.best_safe_bound.as_ref(),
         acc.incumbent_objective(),
     ) {
-        super::super::ParRootOutcome::ContinueToCuts(acc.into_continuation())
-    } else {
-        return Ok(acc);
-    };
-    targets.primary_lp.discard_pending_presolve_warm();
+        targets.primary_lp.discard_pending_presolve_warm();
+        return Ok(BeforeResume::Done(Box::new(
+            super::super::ParRootOutcome::ContinueToCuts(acc.into_continuation()),
+        )));
+    }
 
-    Err(Box::new(done))
+    Ok(BeforeResume::Proceed(Box::new(acc)))
 }
 
 #[cfg(test)]

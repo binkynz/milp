@@ -1,4 +1,4 @@
-//! Single-thread steering heuristics that run while the opening root LP is paused.
+//! Sequential steering heuristics that run while the opening root LP is paused.
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
