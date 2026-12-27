@@ -355,7 +355,7 @@ fn merge_workers_advances_zero_rounds_at_most_once_per_epoch() {
 }
 
 #[test]
-fn with_max_rounds_and_lp_work_damping_taper_smoothly() {
+fn with_max_rounds_is_independent_of_root_lp_work() {
     let pol = policy::CutsPolicy::default();
     let low_lp = scheduler::CutLoopController::new(
         pol,
@@ -375,10 +375,28 @@ fn with_max_rounds_and_lp_work_damping_taper_smoothly() {
         None,
     )
     .with_max_rounds(20);
+    let tree_high_lp = scheduler::CutLoopController::new(
+        pol,
+        scheduler::ContextMode::TreeNode { depth: 2 },
+        5_000,
+        5_000,
+        600_000_000,
+        None,
+    )
+    .with_max_rounds(7);
+    let default_root = scheduler::CutLoopController::new(
+        pol,
+        scheduler::ContextMode::Root,
+        5_000,
+        5_000,
+        600_000_000,
+        None,
+    );
 
     assert_eq!(low_lp.effective_max_rounds(), 20);
-    assert!(high_lp.effective_max_rounds() < 20);
-    assert!(high_lp.effective_max_rounds() >= 1);
+    assert_eq!(high_lp.effective_max_rounds(), 20);
+    assert_eq!(tree_high_lp.effective_max_rounds(), 7);
+    assert_eq!(default_root.effective_max_rounds(), pol.root_rounds.get());
 }
 
 #[test]

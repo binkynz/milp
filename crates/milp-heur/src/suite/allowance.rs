@@ -1,6 +1,6 @@
 //! Reference costs of a stage and the work each of its rules is allowed.
 
-use milp_core::{clock, util};
+use milp_core::{clock, pacing, util};
 use milp_model::kernel::metrics;
 use milp_model::policy;
 
@@ -104,7 +104,7 @@ impl super::HeurSuite {
     }
 
     /// Allowance without a stage budget: tree rules use the unified [`milp_core::pacing::RuleAllowance`];
-    /// other stages use their reference cost scaled smoothly by miss count.
+    /// other stages use their reference cost scaled smoothly by Laplace ROI.
     fn unbudgeted_allowance(
         &self,
         req: &super::SuiteStageRequest<'_>,
@@ -117,7 +117,7 @@ impl super::HeurSuite {
         let nnz = util::sat_u64(req.model.total_nnz().max(1));
         let base = match req.stage {
             heur::ExecutionStage::Tree => {
-                let prior = lns_need.unwrap_or_else(|| wu(16_384).max(nnz));
+                let prior = lns_need.unwrap_or_else(|| wu(16_384.max(nnz)));
                 let allowance = self.scheduler.tree_rule_allowance(
                     rule,
                     costs.node_lp_sub,
@@ -141,23 +141,18 @@ impl super::HeurSuite {
             }
         };
         let account = self.scheduler.account(rule);
-        let adaptation = &self.scheduler.config().adaptation;
-        let max_shift = if lns_need.is_some() {
-            adaptation.max_lns_backoff_shift
-        } else {
-            adaptation.max_miss_backoff_shift
-        };
-        let shift = account.consecutive_misses.min(max_shift);
-        let shifted = (base >> shift).max(u64::from(account.calls == 0));
+        let roi_scale = pacing::roi_factor(account.successes, account.calls) / 5.0;
+        let scaled =
+            scheduler::account::scale_sub_ticks(base, roi_scale).max(u64::from(account.calls == 0));
         if lns_need.is_none() {
-            return shifted;
+            return scaled;
         }
 
         let submip_cap = self.heur_policy.submip.submip_work_cap.sub_ticks();
         if submip_cap > 0 {
-            shifted.min(submip_cap)
+            scaled.min(submip_cap)
         } else {
-            shifted
+            scaled
         }
     }
 }

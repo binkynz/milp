@@ -297,8 +297,8 @@ impl HeurSuite {
         self.lp_ctx.completion.adopt(account);
     }
 
-    /// Notifies the scheduler of a global dual-bound improvement, halving standard miss backoff
-    /// while uniformly skipping all LNS rules when configured.
+    /// Notifies the scheduler of a global dual-bound improvement, halving consecutive miss counts
+    /// for standard rules while uniformly skipping all LNS rules when configured.
     pub fn notify_dual_bound_improved(&mut self) {
         self.scheduler
             .notify_dual_bound_improved(&self.heur_policy.submip);

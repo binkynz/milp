@@ -613,10 +613,10 @@ impl CutLoopController {
         true
     }
 
-    /// Returns the maximum smoothed round count allowed for this context.
+    /// Returns the maximum round count allowed for this context.
     #[must_use]
     pub fn effective_max_rounds(&self) -> u32 {
-        let base = match self.shape.mode {
+        match self.shape.mode {
             ContextMode::Root => self
                 .shape
                 .max_rounds_override
@@ -625,32 +625,7 @@ impl CutLoopController {
                 .shape
                 .max_rounds_override
                 .unwrap_or_else(|| self.cfg.policy.node_rounds.get()),
-        };
-        if base == 0 {
-            return 0;
         }
-        let lp_floor = 64_000_000_u64;
-        let lp_span = 448_000_000_u64;
-        let damp_weight_ppm = if self.ledger.root_lp_work <= lp_floor {
-            0_u64
-        } else {
-            self.ledger
-                .root_lp_work
-                .saturating_sub(lp_floor)
-                .saturating_mul(1_000_000)
-                .checked_div(lp_span)
-                .unwrap_or(1_000_000)
-                .min(1_000_000)
-        };
-        let roi_blend_ppm = 2_000_000_u64.saturating_add(self.shape.roi_factor_ppm) / 3;
-        let blend_ppm = (1_000_000_u64
-            .saturating_sub(damp_weight_ppm)
-            .saturating_mul(1_000_000)
-            .saturating_add(damp_weight_ppm.saturating_mul(roi_blend_ppm)))
-            / 1_000_000;
-        let scaled = u64::from(base).saturating_mul(blend_ppm) / 1_000_000;
-
-        u32::try_from(scaled).unwrap_or(base).max(1)
     }
 
     /// Returns read-only snapshot of current controller state.

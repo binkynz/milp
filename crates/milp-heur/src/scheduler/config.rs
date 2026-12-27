@@ -1,8 +1,7 @@
 //! Deterministic `DetClock`-normalized configuration governing [`super::HeurScheduler`].
 //!
 //! Splits scheduler tuning parameters into cohesive sub-configurations for
-//! initial setup credits, live-node warm-basis diving budgets, and ROI/backoff
-//! adaptation.
+//! initial setup credits, live-node warm-basis diving budgets, and ROI adaptation.
 
 use milp_core::clock;
 use milp_model::policy;
@@ -14,8 +13,6 @@ const DEFAULT_LIVE_DIVE_MIN_WU: u64 = 2_048;
 const DEFAULT_LIVE_DIVE_MAX_WU: u64 = 32_768;
 const DEFAULT_ROI_EMA_ALPHA: f64 = 0.30;
 const DEFAULT_GAP_DECAY_RATE: f64 = 1.50;
-const DEFAULT_MAX_MISS_BACKOFF_SHIFT: u32 = 5;
-const DEFAULT_MAX_LNS_BACKOFF_SHIFT: u32 = 3;
 
 /// Initial setup credits for Standard and LNS heuristic pacing.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,17 +55,13 @@ impl Default for LiveDiveBudgetConfig {
     }
 }
 
-/// ROI smoothing, gap-based discovery decay, and miss backoff exponents.
+/// ROI smoothing and gap-based discovery decay parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AdaptationConfig {
     /// Smoothing factor `alpha` in `(0, 1]` for empirical ROI EMA updates.
     pub roi_ema_alpha: f64,
     /// Exponential decay rate throttling discovery rules as relative gap closes.
     pub gap_decay_rate: f64,
-    /// Maximum shift exponent for consecutive miss backoff on Standard rules.
-    pub max_miss_backoff_shift: u32,
-    /// Maximum shift exponent for consecutive miss backoff on LNS rules.
-    pub max_lns_backoff_shift: u32,
 }
 
 impl Default for AdaptationConfig {
@@ -76,8 +69,6 @@ impl Default for AdaptationConfig {
         Self {
             roi_ema_alpha: DEFAULT_ROI_EMA_ALPHA,
             gap_decay_rate: DEFAULT_GAP_DECAY_RATE,
-            max_miss_backoff_shift: DEFAULT_MAX_MISS_BACKOFF_SHIFT,
-            max_lns_backoff_shift: DEFAULT_MAX_LNS_BACKOFF_SHIFT,
         }
     }
 }
@@ -89,7 +80,7 @@ pub struct SchedulerConfig {
     pub budget: BudgetShareConfig,
     /// Credit share and per-dive bounds for live-node warm-basis diving.
     pub live_dive: LiveDiveBudgetConfig,
-    /// ROI smoothing, gap decay, and consecutive miss backoff parameters.
+    /// ROI smoothing and gap decay parameters.
     pub adaptation: AdaptationConfig,
 }
 

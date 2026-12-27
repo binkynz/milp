@@ -1833,8 +1833,6 @@ fn heur_scheduler_credit_continuity_and_non_default_configs() {
         adaptation: scheduler::AdaptationConfig {
             roi_ema_alpha: 0.90,
             gap_decay_rate: 4.00,
-            max_miss_backoff_shift: 1,
-            max_lns_backoff_shift: 1,
         },
     };
     let (r_def_o, s_def_o) = mk_sched(None, cfg);
@@ -1861,8 +1859,6 @@ fn heur_scheduler_credit_continuity_and_non_default_configs() {
         adaptation: scheduler::AdaptationConfig {
             roi_ema_alpha: 0.05,
             gap_decay_rate: 0.25,
-            max_miss_backoff_shift: 6,
-            max_lns_backoff_shift: 5,
         },
         ..cfg
     });

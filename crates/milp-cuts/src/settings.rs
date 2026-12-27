@@ -359,8 +359,7 @@ impl CutSettings {
     #[must_use]
     pub fn from_policy(policy: policy::CutsPolicy) -> Self {
         let mut tree = TreeCutSettings {
-            work_share_floor_sub_ticks: (policy.budget.work_cap_floor.sub_ticks() / 4)
-                .max(clock::DetClock::work_units_to_sub_ticks(16_384)),
+            work_share_floor_sub_ticks: policy.budget.work_cap_floor.sub_ticks() / 4,
             ..TreeCutSettings::default()
         };
         let mut settings = Self {
