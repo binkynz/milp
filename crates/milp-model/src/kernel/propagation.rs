@@ -309,7 +309,7 @@ impl Propagation {
             touched = touched
                 .saturating_add(obj.terms.len())
                 .saturating_add(obj.col_to_term.len())
-                .saturating_add(obj.active_spreads.len());
+                .saturating_add(obj.open_terms());
         }
 
         bounds::usize_ops(touched).max(1)

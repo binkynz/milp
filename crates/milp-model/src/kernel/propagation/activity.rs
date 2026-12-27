@@ -5,6 +5,12 @@ use milp_core::problem::column;
 
 use crate::kernel::{model, trail};
 
+/// `a * b`, which always fits an `i128`.
+#[inline]
+fn product(a: i64, b: i64) -> i128 {
+    i128::from(a).wrapping_mul(i128::from(b))
+}
+
 /// Exact `i128` minimum/maximum row activity accumulator paired with free-term counts.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,13 +27,12 @@ pub struct RowActivity {
     pub overflow_terms: u32,
 }
 
-/// Precomputed endpoints and overflow-safety flag for one column side transition.
+/// Precomputed endpoints for one column side transition.
 #[derive(Clone, Copy, Debug)]
 struct EndpointDelta {
     old: domain::Endpoint,
     new: domain::Endpoint,
     changed: bool,
-    old_safe_i32: bool,
 }
 
 impl EndpointDelta {
@@ -37,7 +42,6 @@ impl EndpointDelta {
             old,
             new,
             changed: old != new,
-            old_safe_i32: old.finite().is_some_and(|v| i32::try_from(v).is_ok()),
         }
     }
 }
@@ -120,15 +124,18 @@ impl BoxReach {
         }
     }
 
-    /// Reach of a term with coefficient `coeff`, saturating when unbounded or overflowing.
+    /// Reach of a term with coefficient `coeff`, `i128::MAX` when unbounded.
     #[inline]
-    fn of_term(self, coeff: i64) -> i128 {
+    pub(super) fn of_term(self, coeff: i64) -> i128 {
         if coeff == 0 {
             return 0;
         }
-        self.steps
-            .and_then(|steps| i128::from(coeff.unsigned_abs()).checked_mul(steps))
-            .map_or(i128::MAX, |scaled| scaled.saturating_add(self.extra))
+        // `|coeff| <= 2^63` and `steps < 2^64`, so neither step wraps.
+        self.steps.map_or(i128::MAX, |steps| {
+            i128::from(coeff.unsigned_abs())
+                .wrapping_mul(steps)
+                .wrapping_add(self.extra)
+        })
     }
 }
 
@@ -163,6 +170,36 @@ impl RowReach {
     }
 }
 
+/// Smallest slack over a row's active sides: a term can tighten only if its reach exceeds it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ScanGate(i128);
+
+impl ScanGate {
+    #[inline]
+    pub(super) fn new(act: RowActivity, lo: Option<i64>, hi: Option<i64>) -> Self {
+        // A side with one free term can tighten only that term, whose reach is `i128::MAX`; a
+        // side with more can tighten none.
+        const ONLY_UNBOUNDED: i128 = i128::MAX - 1;
+        let slack = |free: u32, slack: i128| match free {
+            0 => slack.min(ONLY_UNBOUNDED),
+            1 => ONLY_UNBOUNDED,
+            _ => i128::MAX,
+        };
+        let above = lo.map_or(i128::MAX, |l| {
+            slack(act.free_max, act.max_finite.saturating_sub(i128::from(l)))
+        });
+        let below = hi.map_or(i128::MAX, |u| {
+            slack(act.free_min, i128::from(u).saturating_sub(act.min_finite))
+        });
+        Self(above.min(below))
+    }
+
+    #[inline]
+    pub(super) const fn admits(self, reach: i128) -> bool {
+        reach > self.0
+    }
+}
+
 /// [`RowReach`] of a row being scanned.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ReachScan {
@@ -172,8 +209,7 @@ pub(super) struct ReachScan {
 
 impl ReachScan {
     #[inline]
-    pub(super) fn add_term(&mut self, term: model::CsrTerm, reach: BoxReach) {
-        let reach = reach.of_term(term.coeff);
+    pub(super) fn add_term(&mut self, term: model::CsrTerm, reach: i128) {
         if reach > self.widest_reach {
             self.row.others = self.widest_reach;
             self.row.widest = Some(term);
@@ -219,7 +255,7 @@ impl RowActivity {
                 continue;
             };
             act.add_term(term.coeff, cbox);
-            reach.add_term(*term, BoxReach::new(cbox));
+            reach.add_term(*term, BoxReach::new(cbox).of_term(term.coeff));
         }
 
         (act, reach.finish())
@@ -230,8 +266,7 @@ impl RowActivity {
         if coeff == 0 {
             return (Some(0), Some(0));
         }
-        let a = i128::from(coeff);
-        let mul = |ep: domain::Endpoint| ep.finite().and_then(|v| a.checked_mul(i128::from(v)));
+        let mul = |ep: domain::Endpoint| ep.finite().map(|v| product(coeff, v));
         if coeff > 0 {
             (mul(cbox.lower), mul(cbox.upper))
         } else {
@@ -272,64 +307,31 @@ impl RowActivity {
         if coeff == 0 {
             return true;
         }
-        let a = i128::from(coeff);
-        let coeff_safe_i32 = i32::try_from(coeff).is_ok();
         let (min_ep, max_ep) = if coeff > 0 {
             (delta.lower, delta.upper)
         } else {
             (delta.upper, delta.lower)
         };
+        Self::move_end(&mut self.min_finite, &mut self.free_min, coeff, min_ep)
+            && Self::move_end(&mut self.max_finite, &mut self.free_max, coeff, max_ep)
+    }
 
-        // Preserve exact `checked_sub(ov)` overflow recomputation when `min_finite`/`max_finite`
-        // may sit near `i128` limits; only skip unchanged endpoints proven overflow-free.
-        let skip_min = !min_ep.changed
-            && (min_ep.old == domain::Endpoint::Free
-                || min_ep.old == domain::Endpoint::Finite(0)
-                || (coeff_safe_i32
-                    && min_ep.old_safe_i32
-                    && i64::try_from(self.min_finite).is_ok()));
-        if !skip_min {
-            let old_lo = min_ep
-                .old
-                .finite()
-                .and_then(|v| a.checked_mul(i128::from(v)));
-            let new_lo = if min_ep.changed {
-                min_ep
-                    .new
-                    .finite()
-                    .and_then(|v| a.checked_mul(i128::from(v)))
-            } else {
-                old_lo
-            };
-            if !Self::adjust_end(&mut self.min_finite, &mut self.free_min, old_lo, new_lo) {
-                return false;
-            }
+    /// Moves one activity end by one endpoint transition, returning `false` on overflow.
+    #[inline]
+    fn move_end(
+        finite_sum: &mut i128,
+        free_count: &mut u32,
+        coeff: i64,
+        end: EndpointDelta,
+    ) -> bool {
+        // An unchanged endpoint only matters to the overflow check, which a sum that fits an
+        // `i64` always passes.
+        if !end.changed && (end.old == domain::Endpoint::Free || i64::try_from(*finite_sum).is_ok())
+        {
+            return true;
         }
-        let skip_max = !max_ep.changed
-            && (max_ep.old == domain::Endpoint::Free
-                || max_ep.old == domain::Endpoint::Finite(0)
-                || (coeff_safe_i32
-                    && max_ep.old_safe_i32
-                    && i64::try_from(self.max_finite).is_ok()));
-        if !skip_max {
-            let old_hi = max_ep
-                .old
-                .finite()
-                .and_then(|v| a.checked_mul(i128::from(v)));
-            let new_hi = if max_ep.changed {
-                max_ep
-                    .new
-                    .finite()
-                    .and_then(|v| a.checked_mul(i128::from(v)))
-            } else {
-                old_hi
-            };
-            if !Self::adjust_end(&mut self.max_finite, &mut self.free_max, old_hi, new_hi) {
-                return false;
-            }
-        }
-
-        true
+        let term = |ep: domain::Endpoint| ep.finite().map(|v| product(coeff, v));
+        Self::adjust_end(finite_sum, free_count, term(end.old), term(end.new))
     }
 
     #[inline]
@@ -479,12 +481,13 @@ impl CardActivity {
     }
 }
 
-/// `|coeff| * (upper - lower)` of one row term, `None` when unbounded or overflowing.
+/// `|coeff| * (upper - lower)` of one row term, `None` when unbounded.
 #[inline]
 pub(super) fn term_spread(coeff: i64, cbox: trail::ColBox) -> Option<i128> {
     if coeff == 0 {
         return Some(0);
     }
     let width = i128::from(cbox.upper.finite()?).checked_sub(i128::from(cbox.lower.finite()?))?;
-    i128::from(coeff).checked_abs()?.checked_mul(width)
+    // `|coeff| <= 2^63` and `|width| < 2^64`, so the product fits.
+    Some(i128::from(coeff.unsigned_abs()).wrapping_mul(width))
 }

@@ -88,7 +88,7 @@ impl super::super::Propagation {
                 witness: None,
             };
         }
-        let Some(candidates) = cache_ref.tightenable_terms(int_rhs) else {
+        let Some(candidates) = cache_ref.tightenable_terms(int_rhs, &self.sync.boxes_cache) else {
             clock.record(clock::CounterFamily::Propagation, 1);
             self.mark_objective_checked(cutoff, prune_ties);
             return super::super::PropagateOutcome::Consistent { applied: 0 };

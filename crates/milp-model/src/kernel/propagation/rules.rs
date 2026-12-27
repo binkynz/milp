@@ -49,8 +49,8 @@ impl super::Propagation {
         // other than the widest widens.
         let mut scan = activity::ReachScan::default();
         let mut cur_act = act;
-        let mut active_lo = check_lo;
-        let mut active_hi = check_hi;
+        let (mut active_lo, mut active_hi) = (check_lo, check_hi);
+        let mut gate = activity::ScanGate::new(act, active_lo, active_hi);
         let mut cur_infeasible = false;
         let super::Propagation {
             model,
@@ -65,12 +65,13 @@ impl super::Propagation {
                 continue;
             };
             // Fixed columns have zero spread and cannot tighten while the row remains feasible.
-            if !cur_infeasible && cbox.lower == cbox.upper && cbox.lower.finite().is_some() {
+            if !cur_infeasible && cbox.fixed_value().is_some() {
                 continue;
             }
-            let mut after = cbox;
-            if let Some(lit) =
-                bounds::derive_bound_literal_checked(term, cbox, cur_act, active_lo, active_hi)
+            let mut reach = activity::BoxReach::new(cbox).of_term(term.coeff);
+            if gate.admits(reach)
+                && let Some(lit) =
+                    bounds::derive_bound_literal_checked(term, cbox, cur_act, active_lo, active_hi)
             {
                 match engine::apply_literal_parts(
                     model,
@@ -90,14 +91,15 @@ impl super::Propagation {
                             if let Some(&updated_act) = activities.linear_act.get(row_slot) {
                                 cur_act = updated_act;
                             }
-                            if let Some(&updated_box) = sync.boxes_cache.get(term.column.slot()) {
-                                after = updated_box;
+                            if let Some(&updated) = sync.boxes_cache.get(term.column.slot()) {
+                                reach = activity::BoxReach::new(updated).of_term(term.coeff);
                             }
                             // Mid-scan tightening can enable the opposite row bound or push the
                             // row infeasible (which a subsequent fixed column must detect).
                             active_lo = row_lo;
                             active_hi = row_hi;
                             cur_infeasible = cur_act.is_infeasible(spec.range);
+                            gate = activity::ScanGate::new(cur_act, active_lo, active_hi);
                         }
                     }
                     Ok(bounds::ApplyOutcome::Conflict) => {
@@ -106,7 +108,7 @@ impl super::Propagation {
                     Err(err) => return bounds::StepOutcome::Invariant(err),
                 }
             }
-            scan.add_term(term, activity::BoxReach::new(after));
+            scan.add_term(term, reach);
         }
         finish_linear_row_scan(
             row_slot,

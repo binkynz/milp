@@ -2193,6 +2193,11 @@ fn row_reach_is_the_exact_slack_threshold_of_bound_derivation() {
                             slack < reach,
                             "{integrality:?} coeff={coeff} width={width} slack={slack}"
                         );
+                        assert_eq!(
+                            super::activity::ScanGate::new(act, lo, hi).admits(i128::from(reach)),
+                            slack < reach,
+                            "gate: {integrality:?} coeff={coeff} width={width} slack={slack}"
+                        );
                         accepted = accepted.saturating_add(usize::from(lit.is_some()));
                     }
                 }
@@ -2200,6 +2205,61 @@ fn row_reach_is_the_exact_slack_threshold_of_bound_derivation() {
         }
     }
     assert!(accepted > 0);
+}
+
+#[test]
+fn scan_gate_admits_every_term_a_free_activity_end_can_tighten() {
+    // With free terms on a side, only the lone unbounded term can gain a bound from it.
+    let cbox = |lower, upper| trail::ColBox {
+        lower,
+        upper,
+        integrality: column::Integrality::Integer,
+    };
+    let finite = domain::Endpoint::Finite;
+    let free = domain::Endpoint::Free;
+    let bounded = cbox(finite(0), finite(9));
+    let above = cbox(finite(0), free);
+    let below = cbox(free, finite(4));
+    let open = cbox(free, free);
+    let sides = [(None, Some(3)), (Some(-3), None), (Some(-2), Some(5))];
+    let mut derived = 0_usize;
+    for row_boxes in [
+        [bounded, bounded],
+        [bounded, above],
+        [bounded, below],
+        [above, below],
+        [above, above],
+        [bounded, open],
+        [above, open],
+    ] {
+        for signs in [[1_i64, 1], [1, -2], [-3, 1], [-1, -1]] {
+            let terms = signs
+                .iter()
+                .zip(0_u32..)
+                .map(|(&coeff, slot)| model::CsrTerm {
+                    column: column::Id::new(slot),
+                    coeff,
+                })
+                .collect::<Vec<_>>();
+            let act = super::activity::RowActivity::compute(&terms, &row_boxes);
+            for (lo, hi) in sides {
+                let gate = super::activity::ScanGate::new(act, lo, hi);
+                for (&term, &cbox) in terms.iter().zip(&row_boxes) {
+                    let reach = super::activity::BoxReach::new(cbox).of_term(term.coeff);
+                    if super::bounds::derive_bound_literal_checked(term, cbox, act, lo, hi)
+                        .is_some()
+                    {
+                        derived += 1;
+                        assert!(
+                            gate.admits(reach),
+                            "{row_boxes:?} {signs:?} ({lo:?}, {hi:?})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(derived > 0);
 }
 
 /// Binary knapsack `sum weights * x <= cap`, propagated to its root fixpoint.

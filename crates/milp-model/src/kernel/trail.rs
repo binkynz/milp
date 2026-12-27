@@ -90,6 +90,13 @@ impl ColMeta {
     }
 }
 
+/// What rolling back one [`TrailEntry`] restores on its side, and the entry's identity.
+#[derive(Clone, Copy, Debug)]
+struct EntryUndo {
+    serial: Serial,
+    previous: SideMeta,
+}
+
 /// Earliest tightening on a `(column, side)` chain satisfying a monotone predicate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChainHit {
@@ -111,9 +118,8 @@ enum ChainHit {
 pub struct Trail {
     boxes: Vec<ColBox>,
     entries: Vec<TrailEntry>,
-    serials: Vec<Serial>,
-    links: Vec<Option<usize>>,
-    meta_history: Vec<(usize, domain::Side, u32, TrailReason)>,
+    /// One per entry, in step with `entries`.
+    undo: Vec<EntryUndo>,
     meta: Vec<ColMeta>,
     decision_marks: Vec<TrailMark>,
     depth: u32,
@@ -128,9 +134,7 @@ impl Clone for Trail {
         Self {
             boxes: self.boxes.clone(),
             entries: self.entries.clone(),
-            serials: self.serials.clone(),
-            links: self.links.clone(),
-            meta_history: self.meta_history.clone(),
+            undo: self.undo.clone(),
             meta: self.meta.clone(),
             decision_marks: self.decision_marks.clone(),
             depth: self.depth,
@@ -144,8 +148,11 @@ impl PartialEq for Trail {
     fn eq(&self, other: &Self) -> bool {
         self.boxes == other.boxes
             && self.entries == other.entries
-            && self.links == other.links
-            && self.meta_history == other.meta_history
+            && self
+                .undo
+                .iter()
+                .map(|undo| undo.previous)
+                .eq(other.undo.iter().map(|undo| undo.previous))
             && self.meta == other.meta
             && self.decision_marks == other.decision_marks
             && self.depth == other.depth
@@ -155,16 +162,16 @@ impl PartialEq for Trail {
 impl Eq for Trail {}
 
 impl Trail {
+    /// Elements one entry adds to a clone: the entry, its serial, its link, and its old metadata.
+    const OPS_PER_ENTRY: usize = 4;
+
     /// Returns the number of elements touched when cloning this trail snapshot.
     #[must_use]
     pub fn clone_ops(&self) -> u64 {
         let touched = self
             .boxes
             .len()
-            .saturating_add(self.entries.len())
-            .saturating_add(self.serials.len())
-            .saturating_add(self.links.len())
-            .saturating_add(self.meta_history.len())
+            .saturating_add(self.entries.len().saturating_mul(Self::OPS_PER_ENTRY))
             .saturating_add(self.meta.len())
             .saturating_add(self.decision_marks.len());
 
@@ -185,9 +192,7 @@ impl Trail {
         Self {
             boxes,
             entries: Vec::new(),
-            serials: Vec::new(),
-            links: Vec::new(),
-            meta_history: Vec::new(),
+            undo: Vec::new(),
             meta: vec![ColMeta::default(); n],
             decision_marks: Vec::new(),
             depth: 0,
@@ -241,7 +246,7 @@ impl Trail {
     /// Serial of the entry at `idx`.
     #[must_use]
     pub fn serial_at(&self, idx: usize) -> Option<Serial> {
-        self.serials.get(idx).copied()
+        self.undo.get(idx).map(|undo| undo.serial)
     }
 
     /// Length of the prefix this trail still shares with any history whose last entry was
@@ -251,7 +256,8 @@ impl Trail {
     /// later push a larger one, so the shared prefix is a binary search (`O(log len)`).
     #[must_use]
     pub fn shared_prefix_len(&self, last: Serial) -> Option<usize> {
-        (last.lineage == self.lineage).then(|| self.serials.partition_point(|s| s.seq <= last.seq))
+        (last.lineage == self.lineage)
+            .then(|| self.undo.partition_point(|u| u.serial.seq <= last.seq))
     }
 
     /// Creates a rollback checkpoint at the current depth and trail offset.
@@ -301,25 +307,23 @@ impl Trail {
                     *cell = next;
                 }
                 let entry_idx = self.entries.len();
-                let (prev_depth, prev_reason, prev_head) = if let Some(cm) = self.meta.get_mut(slot)
-                {
-                    let sm = cm.side_mut(literal.side);
-                    let old_d = sm.depth;
-                    let old_r = sm.reason;
-                    let old_head = sm.head;
-                    sm.depth = self.depth;
-                    sm.reason = reason;
-                    sm.head = Some(entry_idx);
-                    (old_d, old_r, old_head)
-                } else {
-                    (0, TrailReason::Root, None)
+                let now = SideMeta {
+                    depth: self.depth,
+                    reason,
+                    head: Some(entry_idx),
                 };
-                self.meta_history
-                    .push((slot, literal.side, prev_depth, prev_reason));
-                self.links.push(prev_head);
-                self.serials.push(Serial {
-                    lineage: self.lineage,
-                    seq: self.next_seq,
+                let previous_meta = self
+                    .meta
+                    .get_mut(slot)
+                    .map_or_else(SideMeta::default, |cm| {
+                        std::mem::replace(cm.side_mut(literal.side), now)
+                    });
+                self.undo.push(EntryUndo {
+                    serial: Serial {
+                        lineage: self.lineage,
+                        seq: self.next_seq,
+                    },
+                    previous: previous_meta,
                 });
                 self.next_seq = self.next_seq.saturating_add(1);
                 self.entries.push(TrailEntry {
@@ -349,16 +353,8 @@ impl Trail {
                     domain::Side::Upper => cbox.upper = entry.previous,
                 }
             }
-            let restored = self.meta_history.pop();
-            let link = self.links.pop().flatten();
-            let _ = self.serials.pop();
-            if let Some(cm) = self.meta.get_mut(slot) {
-                let sm = cm.side_mut(entry.side);
-                if let Some((_, _, old_depth, old_reason)) = restored {
-                    sm.depth = old_depth;
-                    sm.reason = old_reason;
-                }
-                sm.head = link;
+            if let (Some(undo), Some(cm)) = (self.undo.pop(), self.meta.get_mut(slot)) {
+                *cm.side_mut(entry.side) = undo.previous;
             }
         }
         while self
@@ -444,7 +440,7 @@ impl Trail {
             return ChainHit::Never;
         }
         loop {
-            let Some(prev_idx) = self.links.get(idx).copied().flatten() else {
+            let Some(prev_idx) = self.undo.get(idx).and_then(|undo| undo.previous.head) else {
                 if entry.previous.finite().is_some_and(&holds) {
                     return ChainHit::BeforeFirst;
                 }

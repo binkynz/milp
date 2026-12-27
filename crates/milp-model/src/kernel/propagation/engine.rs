@@ -180,19 +180,16 @@ pub(super) fn adjust_col_activities_parts(
     touched = touched.saturating_add(adjust_linear(
         model, boxes, activities, queues, col, &delta, enqueue,
     ));
-    if enqueue {
-        let ind_slots = model.literal_indicator_slots(col);
-        touched = touched.saturating_add(ind_slots.len());
-        for &ind_slot in ind_slots {
-            queues.ind_queue.insert(ind_slot);
-        }
+    if model.num_indicators() > 0 {
+        touched = touched.saturating_add(adjust_indicators(
+            model, boxes, activities, queues, col, &delta, enqueue,
+        ));
     }
-    touched = touched.saturating_add(adjust_indicators(
-        model, boxes, activities, queues, col, &delta, enqueue,
-    ));
-    touched = touched.saturating_add(adjust_cardinalities(
-        model, activities, queues, col, &delta, enqueue,
-    ));
+    if model.num_cardinalities() > 0 {
+        touched = touched.saturating_add(adjust_cardinalities(
+            model, activities, queues, col, &delta, enqueue,
+        ));
+    }
     if enqueue {
         touched = touched.saturating_add(1);
         queues.col_struct_queue.insert(slot);
@@ -201,22 +198,7 @@ pub(super) fn adjust_col_activities_parts(
     if let Some(cache) = activities.objective_cache.as_mut()
         && !cache.coalesce_overflow
     {
-        touched = touched.saturating_add(1);
-        if let Some(&term_idx) = cache.col_to_term.get(slot)
-            && term_idx != u32::MAX
-            && let Some(&term) = cache
-                .terms
-                .get(usize::try_from(term_idx).unwrap_or(usize::MAX))
-        {
-            if !cache.act.try_adjust_term_delta(term.coeff, &delta) {
-                touched = touched.saturating_add(cache.terms.len());
-                cache.act = activity::RowActivity::compute(&cache.terms, &sync.boxes_cache);
-            }
-            cache.update_term_spread(term_idx, term.coeff, old_box, new_box);
-            if enqueue {
-                cache.obj_dirty = true;
-            }
-        }
+        touched = touched.saturating_add(cache.move_column(slot, &delta, boxes, enqueue));
     }
 
     bounds::usize_ops(touched)
@@ -288,6 +270,13 @@ fn adjust_indicators(
 ) -> usize {
     let entries = model.col_indicator_payload_entries(col);
     let mut touched = entries.len();
+    if enqueue {
+        let ind_slots = model.literal_indicator_slots(col);
+        touched = touched.saturating_add(ind_slots.len());
+        for &ind_slot in ind_slots {
+            queues.ind_queue.insert(ind_slot);
+        }
+    }
     for entry in entries {
         if let Some(act) = activities.ind_act.get_mut(entry.row_slot) {
             touched =

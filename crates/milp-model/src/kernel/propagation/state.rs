@@ -2,12 +2,13 @@
 //! owned by [`super::Propagation`].
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
 
 use milp_core::problem::column;
 use milp_exact::number;
 
 use crate::kernel::{model, trail};
+
+mod spreads;
 
 #[derive(Clone, Debug)]
 pub(super) struct ObjectiveCutoffCache {
@@ -15,8 +16,7 @@ pub(super) struct ObjectiveCutoffCache {
     pub(super) terms: Vec<model::CsrTerm>,
     pub(super) col_to_term: Vec<u32>,
     pub(super) act: super::RowActivity,
-    /// Active non-fixed terms sorted by descending spread (`None` = infinite first, then `Reverse(sp > 0)`).
-    pub(super) active_spreads: BTreeSet<(Option<Reverse<i128>>, u32)>,
+    active_spreads: spreads::SpreadRanks,
     pub(super) coalesce_overflow: bool,
     pub(super) last_checked: Option<(number::Rational, bool)>,
     pub(super) obj_dirty: bool,
@@ -34,7 +34,7 @@ impl ObjectiveCutoffCache {
                 terms: Vec::new(),
                 col_to_term: Vec::new(),
                 act: super::RowActivity::default(),
-                active_spreads: BTreeSet::new(),
+                active_spreads: spreads::SpreadRanks::empty(),
                 coalesce_overflow: true,
                 last_checked: None,
                 obj_dirty: false,
@@ -42,23 +42,12 @@ impl ObjectiveCutoffCache {
         };
         let act = super::RowActivity::compute(&terms, boxes_cache);
         let mut col_to_term = vec![u32::MAX; model.num_cols()];
-        let mut spread_entries = Vec::with_capacity(terms.len());
-        for (idx, term) in terms.iter().enumerate() {
-            if let (Ok(idx_u32), Some(slot_cell)) =
-                (u32::try_from(idx), col_to_term.get_mut(term.column.slot()))
-                && idx_u32 != u32::MAX
-            {
-                *slot_cell = idx_u32;
-                if let Some(&cbox) = boxes_cache.get(term.column.slot()) {
-                    let sp = super::activity::term_spread(term.coeff, cbox);
-                    if sp != Some(0) {
-                        spread_entries.push((sp.map(Reverse), idx_u32));
-                    }
-                }
+        for (term, idx) in terms.iter().zip(0_u32..) {
+            if let Some(slot_cell) = col_to_term.get_mut(term.column.slot()) {
+                *slot_cell = idx;
             }
         }
-        let active_spreads: BTreeSet<(Option<Reverse<i128>>, u32)> =
-            spread_entries.into_iter().collect();
+        let active_spreads = spreads::SpreadRanks::build(model, &terms, boxes_cache);
 
         Self {
             level_slot,
@@ -83,7 +72,11 @@ impl ObjectiveCutoffCache {
 
     /// Terms whose spread exceeds the slack left below `rhs`, widest first, or `None` when the
     /// activity rules every tightening out.
-    pub(super) fn tightenable_terms(&self, rhs: i128) -> Option<Vec<usize>> {
+    pub(super) fn tightenable_terms(
+        &self,
+        rhs: i128,
+        boxes: &[trail::ColBox],
+    ) -> Option<Vec<usize>> {
         let act = self.act;
         let slack = rhs.checked_sub(act.min_finite);
         let exceeds_slack = |spread: Option<Reverse<i128>>| {
@@ -92,47 +85,54 @@ impl ObjectiveCutoffCache {
         if act.free_min > 1 || (act.free_max == 0 && act.max_finite <= rhs) {
             return None;
         }
-        if act.free_min == 0
-            && !self
-                .active_spreads
-                .first()
-                .is_some_and(|&(spread, _)| exceeds_slack(spread))
-        {
-            return None;
-        }
-        let terms = self
-            .active_spreads
-            .iter()
-            .take_while(|&&(spread, _)| {
-                if act.free_min == 1 {
-                    spread.is_none()
-                } else {
-                    exceeds_slack(spread)
-                }
-            })
-            .map(|&(_, term_idx)| usize::try_from(term_idx).unwrap_or(usize::MAX))
-            .collect();
-        Some(terms)
+        let found = self.active_spreads.select(&self.terms, boxes, |spread| {
+            if act.free_min == 1 {
+                spread.is_none()
+            } else {
+                exceeds_slack(spread)
+            }
+        });
+        (act.free_min == 1 || !found.is_empty()).then_some(found)
     }
 
-    pub(super) fn update_term_spread(
+    /// Number of terms whose column is not fixed.
+    pub(super) const fn open_terms(&self) -> usize {
+        self.active_spreads.len()
+    }
+
+    /// Moves the term on column `slot` by `delta` after `boxes` took the new box; returns the
+    /// elements touched.
+    #[inline]
+    pub(super) fn move_column(
         &mut self,
-        term_idx: u32,
-        coeff: i64,
-        old_box: trail::ColBox,
-        new_box: trail::ColBox,
-    ) {
-        let old_sp = super::activity::term_spread(coeff, old_box);
-        let new_sp = super::activity::term_spread(coeff, new_box);
-        if old_sp == new_sp {
-            return;
+        slot: usize,
+        delta: &super::activity::ColumnDelta,
+        boxes: &[trail::ColBox],
+        enqueue: bool,
+    ) -> usize {
+        let Some(idx) = self
+            .col_to_term
+            .get(slot)
+            .filter(|&&idx| idx != u32::MAX)
+            .and_then(|&idx| usize::try_from(idx).ok())
+        else {
+            return 1;
+        };
+        let (Some(&term), Some(&new_box)) = (self.terms.get(idx), boxes.get(slot)) else {
+            return 1;
+        };
+        let mut touched = 1_usize;
+        if !self.act.try_adjust_term_delta(term.coeff, delta) {
+            touched = touched.saturating_add(self.terms.len());
+            self.act = super::RowActivity::compute(&self.terms, boxes);
         }
-        if old_sp != Some(0) {
-            self.active_spreads.remove(&(old_sp.map(Reverse), term_idx));
+        if delta.widened {
+            self.active_spreads.widen(idx, &self.terms, boxes);
+        } else {
+            self.active_spreads.tighten(idx, new_box);
         }
-        if new_sp != Some(0) {
-            self.active_spreads.insert((new_sp.map(Reverse), term_idx));
-        }
+        self.obj_dirty |= enqueue;
+        touched
     }
 }
 
