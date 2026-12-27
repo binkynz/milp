@@ -26,7 +26,7 @@ use milp_core::row_origin;
 use milp_core::space::validity;
 use milp_core::util;
 use milp_exact::integer;
-use milp_model::kernel::cut;
+use milp_model::kernel::{cut, cut_proof};
 use milp_model::lp_bridge::{basis, session};
 
 use crate::env as separate;
@@ -229,8 +229,9 @@ pub(crate) fn separate_session_clocked(
         BTreeMap::new();
     let mut dynamic_to_cut: BTreeMap<basis::DynamicRowId, row_origin::RowRef> = BTreeMap::new();
     for (dyn_id, snap) in &mapping.active_cut_rows {
-        // A multiplier on a cut outside the pass's scope would void its whole tableau row.
-        if admits_cut_row(env, snap.validity) {
+        // A multiplier on a cut outside the pass's scope would void its whole tableau row;
+        // inside the tree, also gate chaining to rank-1 proofs and exact user lazy rows.
+        if admits_cut_row(env, snap.validity, snap.proof) {
             dynamic_to_cut.insert(*dyn_id, snap.row_ref);
             active_cuts.insert(snap.row_ref, snap.clone());
         }
@@ -271,11 +272,23 @@ pub(crate) fn separate_session_clocked(
     derive_cuts(&ctx, inv_rows, bound_sides, meter)
 }
 
-/// Whether an active cut of the given `validity` may take part in this pass's aggregations.
-fn admits_cut_row(env: &separate::SeparationEnv<'_>, validity: validity::Validity) -> bool {
-    env.is_active(validity)
+/// Whether an active cut of the given `validity` and `proof` may take part in this pass's
+/// aggregations. Inside the search tree (`lineage.is_some()`), only cuts carrying rank-1 proof
+/// evidence or exact user lazy-row evidence are chained; higher-rank and uncertified cuts
+/// (including carried cuts and uncertified mixed-integer cuts) are excluded there.
+fn admits_cut_row(
+    env: &separate::SeparationEnv<'_>,
+    validity: validity::Validity,
+    proof: Option<&cut_proof::CutProof>,
+) -> bool {
+    let scope_ok = env.is_active(validity)
         && (env.control.settings.gomory.scope == settings::GomoryScope::Node
-            || validity.region() == validity::Region::Global)
+            || validity.region() == validity::Region::Global);
+    let rank_ok = env.scope.lineage.is_none()
+        || proof.is_some_and(|p| {
+            p.is_rank_one() || matches!(p.evidence, cut_proof::ProofEvidence::Lazy)
+        });
+    scope_ok && rank_ok
 }
 
 fn limits_of(env: &separate::SeparationEnv<'_>) -> gomory_tableau::GomoryLimits {
@@ -470,7 +483,7 @@ pub fn separate_explicit_row(
 ) -> Option<cut::Cut> {
     let active_map: BTreeMap<row_origin::RowRef, separate::ActiveCutSnapshot<'_>> = active_cuts
         .iter()
-        .filter(|ac| admits_cut_row(env, ac.validity))
+        .filter(|ac| admits_cut_row(env, ac.validity, ac.proof))
         .map(|ac| (ac.row_ref, ac.clone()))
         .collect();
     let ctx = gomory_tableau::GomoryContext {

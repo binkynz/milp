@@ -52,6 +52,13 @@ enum TrialEnd {
     Stopped,
 }
 
+/// Efficacy bar a `k = ±1` cut must clear before larger scaling factors `|k| > 1` are skipped.
+const STRONG_K1_EFFICACY: f64 = 1e-2;
+
+fn should_skip_higher_k(k: i128, best_eff: Option<f64>) -> bool {
+    k.abs() > 1 && best_eff.is_some_and(|eff| eff >= STRONG_K1_EFFICACY)
+}
+
 pub(super) fn search_best_k_cut(
     ctx: &gomory_tableau::GomoryContext<'_>,
     inp: TrialInputs<'_>,
@@ -59,10 +66,12 @@ pub(super) fn search_best_k_cut(
 ) -> gomory::DeriveOutcome {
     let mut best_cut: Option<(f64, cut::Cut)> = None;
     for k in [1_i128, -1_i128, 2_i128, -2_i128, 3_i128, -3_i128] {
+        // Return `Stopped` on expiry even if a weak `k = ±1` cut was found so capped runs remain a
+        // strict prefix of uncapped runs.
         if ctx.env.is_cancelled() || meter.is_expired() {
             return gomory::DeriveOutcome::Stopped;
         }
-        if k.abs() > 1 && best_cut.is_some() {
+        if should_skip_higher_k(k, best_cut.as_ref().map(|&(eff, _)| eff)) {
             break;
         }
         match try_factor(ctx, &inp, k, meter) {
@@ -576,5 +585,16 @@ mod tests {
         // Repair drops the coefficient 3, so this row may still end within the limit.
         assert!(!is_dense([1_000, 900, 3], 2));
         assert!(is_dense([1_000, 900, 3], 1));
+    }
+
+    #[test]
+    fn higher_k_factors_are_skipped_only_after_strong_unit_cut() {
+        assert!(!super::should_skip_higher_k(1, Some(1.0)));
+        assert!(!super::should_skip_higher_k(-1, Some(1.0)));
+        assert!(!super::should_skip_higher_k(2, None));
+        assert!(!super::should_skip_higher_k(2, Some(1e-4)));
+        assert!(!super::should_skip_higher_k(-3, Some(9.9e-3)));
+        assert!(super::should_skip_higher_k(2, Some(1e-2)));
+        assert!(super::should_skip_higher_k(-3, Some(0.25)));
     }
 }

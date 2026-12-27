@@ -1251,3 +1251,156 @@ fn level_pass_leaves_out_a_local_cut_without_losing_the_row_it_binds() {
     };
     assert_eq!((found.terms(), found.upper()), ([(v, 1)].as_slice(), 2));
 }
+
+#[test]
+fn admits_cut_row_gates_tree_lineage_to_rank_one_and_lazy_only() {
+    let prob = milp_testkit::test_model! {
+        vars: { v: int(0, 10), w: int(0, 10) },
+        rows: [[(v, 2), (w, 1)] <= 5],
+        obj: max [(v, 1), (w, 10)],
+    };
+    let st = structure::Structure::new();
+    let col_sides = exact::read_col_bound_sides(&prob);
+    let row_sides = exact::read_row_bound_sides(&prob);
+    let relaxation = separate::RelaxationState::new(&col_sides, &row_sides, &[0.0, 0.0]);
+    let global = validity::ValidityGuard::global();
+    let rank1 = cut_proof::CutProof::combined(
+        global,
+        cut_proof::CombinedProof {
+            rows: vec![(
+                cut_proof::RowPremise::problem(constraint::Id::new(0), domain::Side::Upper, 1, 5),
+                1,
+            )],
+            columns: Vec::new(),
+            divisor: 1,
+            round: cut_proof::RoundMode::Exact,
+        },
+    );
+    let rank2 = cut_proof::CutProof::combined(
+        global,
+        cut_proof::CombinedProof {
+            rows: vec![(
+                cut_proof::RowPremise::cut(
+                    row_origin::RowRef::Pool(row_origin::PoolRef::new(0)),
+                    0,
+                ),
+                1,
+            )],
+            columns: Vec::new(),
+            divisor: 1,
+            round: cut_proof::RoundMode::Exact,
+        },
+    );
+    let lazy = cut_proof::CutProof::lazy(global);
+    let uncert = cut_proof::CutProof::uncertified(global);
+
+    let root_env = odd_cycle_env(&prob, &st, relaxation, settings::GomoryScope::Node);
+    for p in [Some(&rank1), Some(&rank2), Some(&lazy), Some(&uncert), None] {
+        assert!(gomory::admits_cut_row(&root_env, prob.validity(), p));
+    }
+
+    let root_id = node::NodeId::new(0, 1);
+    let lineage = node::Lineage::root(root_id);
+    let tree_env = separate::SeparationEnv::new(
+        separate::ModelContext::new(&prob, &st),
+        relaxation,
+        separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0))
+            .with_lineage(Some(&lineage)),
+    )
+    .with_control(separate::PassControl::new(
+        settings::CutSettings::default(),
+        10_000,
+        None,
+    ));
+    assert!(gomory::admits_cut_row(
+        &tree_env,
+        prob.validity(),
+        Some(&rank1)
+    ));
+    assert!(gomory::admits_cut_row(
+        &tree_env,
+        prob.validity(),
+        Some(&lazy)
+    ));
+    assert!(!gomory::admits_cut_row(
+        &tree_env,
+        prob.validity(),
+        Some(&rank2)
+    ));
+    assert!(!gomory::admits_cut_row(
+        &tree_env,
+        prob.validity(),
+        Some(&uncert)
+    ));
+    assert!(!gomory::admits_cut_row(&tree_env, prob.validity(), None));
+}
+
+#[test]
+fn tree_pass_omits_binding_rank_two_cut_without_citing_it() {
+    let prob = milp_testkit::test_model! {
+        vars: { v: int(0, 10), w: int(0, 10) },
+        rows: [[(v, 2), (w, 1)] <= 5],
+        obj: max [(v, 1), (w, 10)],
+    };
+    let cols: Vec<_> = prob.columns().iter().map(|(id, _)| id).collect();
+    let [v, w]: [_; 2] = cols.try_into().expect("two columns");
+    let lp_pol = policy::LpBridgePolicy::default();
+    let req = session::LpRequest::from_policy(&lp_pol);
+    let mut lp = session::LpSession::from_problem(&prob, lp_pol).expect("lp");
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    lp.solve(req, None, &mut clk).expect("solve");
+
+    let ids = lp
+        .append_integer_rows(&[(&[(w, 1)], domain::Range::AtMost(0))])
+        .expect("append");
+    let row_id = ids.into_iter().flatten().next().expect("accepted row");
+    let session::LpOutcome::Optimal { primal, .. } = lp.solve(req, None, &mut clk).expect("solve")
+    else {
+        panic!("expected optimal relaxation");
+    };
+    assert_eq!(primal, [2.5, 0.0]);
+    let global = validity::ValidityGuard::global();
+    let rank2_ref = row_origin::RowRef::Pool(row_origin::PoolRef::new(9));
+    let rank2_proof = cut_proof::CutProof::combined(
+        global,
+        cut_proof::CombinedProof {
+            rows: vec![(cut_proof::RowPremise::cut(rank2_ref, 0), 1)],
+            columns: Vec::new(),
+            divisor: 1,
+            round: cut_proof::RoundMode::Exact,
+        },
+    );
+    let cut_obj =
+        cut::Cut::new(cut::SeparatorSlot::Mir, vec![(w, 1)], 0, rank2_proof).expect("cut");
+    let row_ref = row_origin::RowRef::Pool(row_origin::PoolRef::new(0));
+    let snapshot = separate::ActiveCutSnapshot::new(
+        row_ref,
+        Some(&cut_obj),
+        Some(cut_obj.proof()),
+        prob.validity(),
+    );
+    let mapping = gomory::TableauRowMapping::new(vec![(row_id, snapshot)]);
+
+    let st = structure::Structure::new();
+    let col_sides = exact::read_session_col_bound_sides(&prob, &lp);
+    let row_sides = exact::read_session_row_bound_sides(&prob, &lp);
+    let relaxation = separate::RelaxationState::new(&col_sides, &row_sides, &primal);
+    let lineage = node::Lineage::root(node::NodeId::new(0, 1));
+    let env = separate::SeparationEnv::new(
+        separate::ModelContext::new(&prob, &st),
+        relaxation,
+        separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0))
+            .with_lineage(Some(&lineage)),
+    )
+    .with_control(separate::PassControl::new(
+        settings::CutSettings::default(),
+        10_000,
+        None,
+    ));
+    let res = gomory::separate_session_clocked(&mut lp, &mapping, &env, None);
+    let [found] = res.cuts.as_slice() else {
+        panic!("expected one cut, got {:?}", res.cuts);
+    };
+    assert_eq!((found.terms(), found.upper()), ([(v, 1)].as_slice(), 2));
+    assert!(found.proof().is_rank_one());
+}
