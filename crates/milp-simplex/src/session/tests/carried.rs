@@ -505,8 +505,8 @@ fn a_retried_optimum_reads_as_the_same_basis_without_a_retry() {
 
 // A caller's dual tolerance of 1e-6 is the model-unit check's too: with the objective's exponent
 // at 21, x_i's reduced cost reads −2^-21, inside 1e-6 and beyond 1e-7. At 1e-6 the scaled test
-// accepts the slack basis and the check rejects it once; at the default 1e-7 acceptance itself
-// flips x_i, and nothing is retried.
+// accepts the slack basis and the check rejects it, again once its duals are refined; at the
+// default 1e-7 acceptance itself flips x_i, and nothing is retried.
 #[test]
 fn the_check_reads_the_callers_dual_tolerance() {
     let loose = policy::SimplexPolicy {
@@ -531,8 +531,9 @@ fn the_check_reads_the_callers_dual_tolerance() {
             (solves, solves)
         );
         let hidden = engine.diagnostics().hidden;
-        assert_eq!(hidden.exponents.objective.counts.get(21).copied(), Some(1));
-        assert_eq!(hidden.counts.checked, 1 + solves);
+        let at_first = hidden.exponents.objective.counts.get(21).copied();
+        assert_eq!(at_first, Some(1 + solves));
+        assert_eq!(hidden.counts.checked, 1 + 2 * solves);
     }
 }
 

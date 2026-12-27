@@ -6,7 +6,7 @@
 use milp_core::clock;
 use milp_core::index::Key as _;
 
-use crate::basis::{self, inverse, maintenance, sharpness};
+use crate::basis::{self, inverse, maintenance, sharpness, unscaled};
 use crate::dual::basis as dual_basis;
 use crate::dual::iteration;
 use crate::factor::policy as factor_policy;
@@ -36,9 +36,28 @@ pub(crate) struct Progress {
     degenerate_streak: u32,
     // Pivots in a row that gained the objective nothing.
     idle: u32,
+    target: Target,
+}
+
+/// The reduced costs a cleanup pivots on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// Those of the wrong sign beyond the scaled dual tolerance.
+    #[default]
+    Scaled,
+    /// Also those beyond it only in model units, read from refined duals.
+    ModelUnits,
 }
 
 impl Progress {
+    /// A cleanup not yet started that is to pivot on `target`.
+    pub(crate) fn toward(target: Target) -> Progress {
+        Progress {
+            target,
+            ..Progress::default()
+        }
+    }
+
     pub(crate) fn is_active(self) -> bool {
         self.active
     }
@@ -88,16 +107,17 @@ pub(crate) fn solve(
     clock: &mut clock::DetClock,
 ) -> Result<Outcome, session::InvariantError> {
     if !progress.active {
-        if basis.recompute_duals(state, scaling)? != maintenance::Residual::Within {
+        if price(basis, state, scaling, progress.target)? != maintenance::Residual::Within {
+            *progress = Progress::default();
             return Ok(Outcome::Trouble);
         }
         *progress = Progress {
             active: true,
             remaining: scaling.rows().clamp(MIN_PIVOTS, MAX_PIVOTS),
-            degenerate_streak: 0,
-            idle: 0,
+            ..Progress::toward(progress.target)
         };
     }
+    let target = progress.target;
     let idle_gain = basis.shared.idle_gain(state)?;
     let tolerances = basis.tolerances();
     let mut dual_tol = tolerances.numerical.feasibility.dual;
@@ -119,9 +139,10 @@ pub(crate) fn solve(
         }
         progress.remaining = progress.remaining.saturating_sub(1);
         let bland = progress.degenerate_streak >= BLAND_STREAK;
-        let Some(entering) = find_entering(state, dual_tol, bland)? else {
+        let Some(entering) = find_entering(state, scaling, (dual_tol, target), bland)? else {
             *progress = Progress::default();
-            return finish_verified(basis, (state, scaling, counters), (step, allowance, cancel));
+            let run = (step, allowance, cancel);
+            return finish_verified(basis, (state, scaling, counters), run, target);
         };
 
         basis.pivoting().ftran_column(scaling, entering.var)?;
@@ -173,9 +194,10 @@ pub(crate) fn solve(
         dual_tol = relaxed.dual;
         allowance = allowance.at(relaxed.primal);
     }
-    if find_entering(state, dual_tol, true)?.is_none() {
+    if find_entering(state, scaling, (dual_tol, target), true)?.is_none() {
         *progress = Progress::default();
-        return finish_verified(basis, (state, scaling, counters), (step, allowance, cancel));
+        let run = (step, allowance, cancel);
+        return finish_verified(basis, (state, scaling, counters), run, target);
     }
     if step.budget.poll_clock(clock) {
         return Ok(Outcome::Budget);
@@ -227,7 +249,7 @@ fn handle_pivot_outcome(
             Ok(None)
         }
         PivotOutcome::Refactored => {
-            if basis.recompute_duals(state, scaling)? != maintenance::Residual::Within
+            if price(basis, state, scaling, progress.target)? != maintenance::Residual::Within
                 || !basis.feasible(state, allowance)?
             {
                 *progress = Progress::default();
@@ -255,6 +277,7 @@ fn finish_verified(
         domain::Allowance,
         Option<&clock::CancelToken>,
     ),
+    target: Target,
 ) -> Result<Outcome, session::InvariantError> {
     if !basis.feasible(state, allowance)? {
         return Ok(Outcome::Trouble);
@@ -266,14 +289,14 @@ fn finish_verified(
         step.budget.charge(work);
     }
     basis.primal(state, scaling)?;
-    if basis.recompute_duals(state, scaling)? != maintenance::Residual::Within {
+    if price(basis, state, scaling, target)? != maintenance::Residual::Within {
         return Ok(Outcome::Trouble);
     }
     if !basis.feasible(state, allowance)? {
         return Ok(Outcome::Trouble);
     }
     let dual_tol = basis.tolerances().numerical.feasibility.dual;
-    if find_entering(state, dual_tol, true)?.is_some() {
+    if find_entering(state, scaling, (dual_tol, target), true)?.is_some() {
         return Ok(Outcome::Trouble);
     }
     basis.distrust();
@@ -357,11 +380,30 @@ fn apply_pivot(
     Ok(PivotOutcome::Applied)
 }
 
+// `y` and `d` afresh on the current factor, refined where the model units are to be read from them.
+fn price(
+    basis: &mut dual_basis::DualBasis<'_>,
+    state: &mut state::State,
+    scaling: &scale::Scaling,
+    target: Target,
+) -> Result<maintenance::Residual, session::InvariantError> {
+    let residual = basis.recompute_duals(state, scaling)?;
+    match target {
+        Target::Scaled => Ok(residual),
+        Target::ModelUnits => basis.shared.refine_duals(scaling, state),
+    }
+}
+
 fn find_entering(
     state: &state::State,
-    dual_tol: f64,
+    scaling: &scale::Scaling,
+    (dual_tol, target): (f64, Target),
     bland: bool,
 ) -> Result<Option<Entering>, session::InvariantError> {
+    let guard = match target {
+        Target::Scaled => None,
+        Target::ModelUnits => Some(unscaled::RetryDualGuard::new(state, scaling)),
+    };
     let missing = session::InvariantError {
         at: &"cleanup::find_entering",
     };
@@ -388,10 +430,17 @@ fn find_entering(
         }
         let direction = f64::from(side);
         let violation = -direction * d;
-        if violation <= dual_tol {
+        if violation <= 0.0 || (guard.is_none() && violation <= dual_tol) {
             continue;
         }
         let var = slot::Var::from_slot(slot);
+        if violation <= dual_tol
+            && let Some(guard) = guard
+            && (violation <= guard.effective_tolerance(var, dual_tol)
+                || !guard.is_acting(state, var, violation)?)
+        {
+            continue;
+        }
         let status = partition.status(var)?;
         let Some(rest) = state.domain().rest(var, status)? else {
             return Err(missing);
@@ -615,12 +664,16 @@ mod tests {
 
         // Violation magnitudes: x0 = 1.0, x1 = 4.0, x2 = 4.0 -> x1 wins largest violation,
         // and ties between x1 and x2 break in favor of lower canonical var index x1.
-        let picked = cleanup::find_entering(&st, 1e-7, false).unwrap().unwrap();
+        let picked = cleanup::find_entering(&st, &scaling, (1e-7, cleanup::Target::Scaled), false)
+            .unwrap()
+            .unwrap();
         assert_eq!(picked.var, slot::Var::from(x1));
         assert!((picked.reduced - (-4.0)).abs() <= 1e-12);
 
         st.perturb(x1.into(), 4.0).unwrap();
-        let next = cleanup::find_entering(&st, 1e-7, false).unwrap().unwrap();
+        let next = cleanup::find_entering(&st, &scaling, (1e-7, cleanup::Target::Scaled), false)
+            .unwrap()
+            .unwrap();
         assert_eq!(next.var, slot::Var::from(x2));
     }
 
@@ -666,7 +719,10 @@ mod tests {
             .unwrap();
         shared.recompute_duals(&mut st, &scaling).unwrap();
 
-        let entering = cleanup::find_entering(&st, 1e-7, false).unwrap().unwrap();
+        let entering =
+            cleanup::find_entering(&st, &scaling, (1e-7, cleanup::Target::Scaled), false)
+                .unwrap()
+                .unwrap();
         assert_eq!(entering.var, slot::Var::from(x0));
         dual_basis::DualBasis::new(&mut shared, &mut pricing)
             .pivoting()
@@ -1012,6 +1068,65 @@ mod tests {
         }
     }
 
+    // Minimise 2^40 z − x with x ≤ 5 from the slack basis, where x has d = −1. The exponent that a
+    // cost of 2^40 calls for hides it under the scaled tolerance, so only a cleanup in model units
+    // takes x up.
+    #[test]
+    fn only_a_cleanup_in_model_units_pivots_on_what_the_exponent_hides() {
+        let mut build = builder::Builder::new();
+        let x = build.column(fixture::bounds(0, 10)).unwrap();
+        let z = build.column(fixture::bounds(0, 10)).unwrap();
+        build
+            .row(fixture::terms([(x, 1)]), row::Range::AtMost(5))
+            .unwrap();
+        let (build, _) = build
+            .objective(fixture::terms([(x, -1), (z, 1 << 40)]))
+            .unwrap();
+        let model = Arc::new(build.build());
+        let scaling = scale::Scaling::new(&model);
+        let settings = policy::SimplexPolicy::default();
+        for (target, value) in [
+            (cleanup::Target::Scaled, 0.0),
+            (cleanup::Target::ModelUnits, 5.0),
+        ] {
+            let mut st = state::State::slack(&model, &scaling);
+            let mut shared = basis::Basis::new(&scaling, settings);
+            let mut pricing = pricing::Pricing::new(
+                (scaling.rows(), scaling.structurals()),
+                (settings.pricing.devex, settings.pricing.chuzr),
+            );
+            let mut counters = counter::Counters::default();
+            let mut dual = dual_basis::DualBasis::new(&mut shared, &mut pricing);
+            let factored = dual.refactor(&mut st, &scaling, &mut counters, None, None);
+            assert!(factored.unwrap().is_some());
+            dual.primal(&mut st, &scaling).unwrap();
+            let mut step = iteration::StepState {
+                ratio: ratio::Ratio::default(),
+                perturbation: perturbation::Perturbation::new(
+                    settings.perturbation.mode,
+                    settings.perturbation.raise,
+                ),
+                budget: basis::work::Budget::new(
+                    solve::Pivots::new(1_000),
+                    basis::work::Work::NONE,
+                ),
+                progress: iteration::Progress::new(),
+            };
+            let outcome = cleanup::solve(
+                &mut dual,
+                &mut step,
+                (&mut st, &scaling, &mut counters),
+                &mut cleanup::Progress::toward(target),
+                state::domain::Allowance::Loose(policy::Feasibility::default().primal),
+                None,
+                &mut clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default()),
+            );
+            assert_eq!(outcome.unwrap(), cleanup::Outcome::Optimal, "{target:?}");
+            let taken = st.primal().value(x.into()).unwrap() / scaling.box_factor(x.into());
+            assert!((taken - value).abs() <= 1e-9, "{target:?}: {taken}");
+        }
+    }
+
     #[test]
     fn cleanup_resets_progress_on_cancelled_and_trouble() {
         let mut build = builder::Builder::new();
@@ -1044,7 +1159,7 @@ mod tests {
             active: true,
             remaining: 10,
             degenerate_streak: 3,
-            idle: 0,
+            ..cleanup::Progress::default()
         };
 
         // Clean Refactored keeps progress active and clears the degenerate streak.

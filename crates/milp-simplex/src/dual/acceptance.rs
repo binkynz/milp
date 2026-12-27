@@ -26,6 +26,8 @@ pub(crate) struct Acceptance {
     limit: u32,
     cleanup: cleanup::Progress,
     pending: bool,
+    // Whether this solve cleaned up in model units.
+    model_units: bool,
     // How the last optimum was accepted; a measurement only.
     branch: Branch,
 }
@@ -37,6 +39,7 @@ impl Acceptance {
             limit,
             cleanup: cleanup::Progress::default(),
             pending: false,
+            model_units: false,
             branch: Branch::Full,
         }
     }
@@ -45,12 +48,25 @@ impl Acceptance {
         self.rounds = 0;
         self.cleanup = cleanup::Progress::default();
         self.pending = false;
+        self.model_units = false;
         self.branch = Branch::Full;
     }
 
     // Has the next acceptance clean up by primal pivots, whether or not a perturbation stands.
     pub(crate) fn clean_next(&mut self) {
         self.pending = true;
+    }
+
+    // Has the next acceptance clean up by primal pivots on what fails in model units alone; false
+    // when this solve already did.
+    pub(crate) fn clean_model_units(&mut self) -> bool {
+        if self.model_units {
+            return false;
+        }
+        self.model_units = true;
+        self.pending = true;
+        self.cleanup = cleanup::Progress::toward(cleanup::Target::ModelUnits);
+        true
     }
 
     pub(crate) fn branch(&self) -> Branch {

@@ -28,30 +28,57 @@ enum Refactored {
 }
 
 impl dual::Dual {
+    // Checks an optimum's reduced costs in model units. Beside costs of 1e9 the rounding of the
+    // solve for `y` alone can fail one, and a retry scales the two alike, so a rejected optimum has
+    // its `y` and `d` refined and is checked again. What fails then is real but may stay under the
+    // scaled tolerance at every exponent left, so once one was tried it is pivoted on as it is.
     pub(crate) fn check(
         &mut self,
         basis: &mut shared_basis::Basis,
-        state: &state::State,
+        state: &mut state::State,
         scaling: &scale::Scaling,
     ) -> Result<unscaled::Ruling, crate::session::InvariantError> {
-        let tolerance = basis.tolerances().numerical.feasibility.dual;
-        let origin = if self.acceptance.branch() == acceptance::Branch::Carried {
-            verification::CarryOrigin::Carried
-        } else {
-            verification::CarryOrigin::Full
-        };
-
-        let ruling = self.lifecycle.check(
-            &mut self.telemetry.unscaled,
-            (state, scaling),
-            tolerance,
-            origin,
-        )?;
+        let mut ruling = self.rule(basis, state, scaling)?;
+        if dual::Dual::rejects(ruling) && basis.inverse().status() == inverse::Status::Factored {
+            basis.refine_duals(scaling, state)?;
+            ruling = self.rule(basis, state, scaling)?;
+            let spent = ruling == unscaled::Ruling::Exhausted || self.lifecycle.retrying();
+            if dual::Dual::rejects(ruling) && spent && self.acceptance.clean_model_units() {
+                self.step.perturbation.stop();
+                ruling = unscaled::Ruling::Recheck;
+            }
+        }
         if ruling == unscaled::Ruling::Recheck {
             self.telemetry.retried.rechecked();
             basis.distrust_from_trouble();
         }
         Ok(ruling)
+    }
+
+    fn rule(
+        &mut self,
+        basis: &shared_basis::Basis,
+        state: &state::State,
+        scaling: &scale::Scaling,
+    ) -> Result<unscaled::Ruling, crate::session::InvariantError> {
+        let origin = if self.acceptance.branch() == acceptance::Branch::Carried {
+            verification::CarryOrigin::Carried
+        } else {
+            verification::CarryOrigin::Full
+        };
+        self.lifecycle.check(
+            &mut self.telemetry.unscaled,
+            (state, scaling),
+            basis.tolerances().numerical.feasibility.dual,
+            origin,
+        )
+    }
+
+    const fn rejects(ruling: unscaled::Ruling) -> bool {
+        matches!(
+            ruling,
+            unscaled::Ruling::Retry(_) | unscaled::Ruling::Exhausted
+        )
     }
 
     pub(crate) fn retry(
