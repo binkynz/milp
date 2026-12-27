@@ -12,6 +12,14 @@ fn gomory_cuts(count: u64) -> Vec<cut::Cut> {
 }
 
 fn gomory_cut(first_col: u64, len: u64) -> cut::Cut {
+    cut_of(cut::SeparatorSlot::Gomory, first_col, len)
+}
+
+fn slot_cut(slot: cut::SeparatorSlot) -> cut::Cut {
+    cut_of(slot, 0, 1)
+}
+
+fn cut_of(slot: cut::SeparatorSlot, first_col: u64, len: u64) -> cut::Cut {
     let proof = cut_proof::CutProof::combined(
         validity::ValidityGuard::from_authorized(
             validity::Validity::below(node::NodeId::new(0, 0)),
@@ -30,7 +38,7 @@ fn gomory_cut(first_col: u64, len: u64) -> cut::Cut {
     let terms = (first_col..first_col.saturating_add(len))
         .map(|c| (column::Id::new(u32::try_from(c).expect("col")), 1))
         .collect();
-    cut::Cut::new(cut::SeparatorSlot::Gomory, terms, 0, proof).expect("cut")
+    cut::Cut::new(slot, terms, 0, proof).expect("cut")
 }
 
 // One round applying cuts of the given lengths and moving the bound from 1_000 to `bound`.
@@ -201,6 +209,83 @@ fn productive_family_is_funded_at_its_measured_cut_cost_until_it_tails_off_or_dr
     );
     let _ = yield_round(&mut node_ctrl, 1, seed, 1_100);
     assert_eq!(node_ctrl.funding_floor(cut::SeparatorSlot::Gomory), 0);
+}
+
+/// Runs a round applying a cut of `first`, then one applying a cut of `second` while `slot` runs
+/// out of work, leaving the bound flat. Returns the second decision with the budgets of the
+/// opening round and of the round after it.
+fn starve_after_yield(
+    mode: scheduler::ContextMode,
+    slot: cut::SeparatorSlot,
+    [first, second]: [cut::SeparatorSlot; 2],
+    hold: policy::Switch,
+) -> (scheduler::CutLoopDecision, u64, u64) {
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let mut ctrl = scheduler::CutLoopController::new(
+        policy::CutsPolicy::default(),
+        mode,
+        200,
+        200,
+        wu(100_000),
+        Some(number::Rational::from(100_i64)),
+    )
+    .with_max_rounds(10)
+    .with_budget_hold(hold);
+    // Enough separation work for the taper and for the flat-round stop. Every re-solve costs one
+    // root LP, so the full budget stays the same.
+    let sep = wu(50_000);
+    let resolve = wu(100_000);
+    let opening = ctrl.next_round_budget().work_remaining;
+    let mut round = |starved, applied: &[cut::Cut], bound: i64| {
+        ctrl.set_starved_families(starved);
+        let generated = slot_map(&[(slot, 0_usize), (cut::SeparatorSlot::Flow, 0)]);
+        ctrl.observe_round_families(&generated, applied, &slot_map(&[(slot, sep)]));
+        let decision = ctrl.record_round_with_roi_work(
+            1,
+            1,
+            (sep, sep.saturating_add(resolve)),
+            Some(&number::Rational::from(bound)),
+            None,
+            false,
+        );
+        (decision, ctrl.next_round_budget().work_remaining)
+    };
+    let none = settings::FamilyMask::new(0);
+    let _ = round(none, &[slot_cut(first)], 110);
+    let (decision, after) = round(none.with(slot), &[slot_cut(second)], 110);
+
+    (decision, opening, after)
+}
+
+#[test]
+fn starving_the_yielding_row_families_restores_the_root_budget_and_keeps_the_loop() {
+    use cut::SeparatorSlot::{Flow, Gomory, Knapsack, Mir};
+    let root = scheduler::ContextMode::Root;
+    let (on, off) = (policy::Switch::On, policy::Switch::Off);
+    let stops = |mode, slot, applied, hold| {
+        let (decision, ..) = starve_after_yield(mode, slot, applied, hold);
+        matches!(decision, scheduler::CutLoopDecision::Stop(_))
+    };
+    for (slot, other) in [(Mir, Knapsack), (Knapsack, Mir)] {
+        let (decision, opening, after) = starve_after_yield(root, slot, [slot, Flow], on);
+        assert!(
+            matches!(decision, scheduler::CutLoopDecision::Continue { .. }),
+            "{slot:?}"
+        );
+        assert_eq!(after, opening, "{slot:?}");
+
+        assert!(stops(root, slot, [slot, Flow], off), "{slot:?}");
+        // A family without a cut so far has shown nothing worth paying for.
+        assert!(stops(root, slot, [Flow, Flow], on), "{slot:?}");
+        // The share still buys cuts of the other row family.
+        assert!(stops(root, slot, [slot, other], on), "{slot:?}");
+    }
+    // Tableau rows and tree nodes keep the taper.
+    assert!(stops(root, Gomory, [Gomory, Flow], on));
+    let node = scheduler::ContextMode::TreeNode { depth: 1 };
+    let held = starve_after_yield(node, Mir, [Mir, Flow], on);
+    let tapered = starve_after_yield(node, Mir, [Mir, Flow], off);
+    assert_eq!(held, tapered);
 }
 
 #[test]

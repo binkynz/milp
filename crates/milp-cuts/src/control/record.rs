@@ -94,6 +94,28 @@ impl super::CutLoopController {
             return super::CutLoopDecision::Stop(self.finish(super::StopReason::BudgetExhausted));
         }
 
+        // A flat bound after a starved round shows missing work, not missing cuts.
+        if self.scheduling.budget_hold != super::BudgetHold::Starved
+            && let Some(reason) = self.stall_reason(&tail_eval, lp_resolve_work)
+        {
+            return super::CutLoopDecision::Stop(self.finish(reason));
+        }
+
+        if self.state.counters.rounds_completed >= self.effective_max_rounds() {
+            return super::CutLoopDecision::Stop(self.finish(super::StopReason::MaxRounds));
+        }
+
+        super::CutLoopDecision::Continue {
+            next_budget: self.next_round_budget(),
+        }
+    }
+
+    /// Why a round evaluated as `tail_eval` ends the loop, or `None` while it may go on.
+    fn stall_reason(
+        &mut self,
+        tail_eval: &TailOffEval,
+        lp_resolve_work: u64,
+    ) -> Option<super::StopReason> {
         let dom_lp_share = dominated_cut_work(self.ledger.cumulative_lp_work);
         let cut_dominated = self.shape.mode == super::ContextMode::Root
             && self.state.counters.rounds_completed >= 2
@@ -101,7 +123,7 @@ impl super::CutLoopController {
             && !tail_eval.strict_positive_gain
             && self.state.totals.work_spent > dom_lp_share;
         if cut_dominated {
-            return super::CutLoopDecision::Stop(self.finish(super::StopReason::BudgetExhausted));
+            return Some(super::StopReason::BudgetExhausted);
         }
 
         // Every later re-solve pays for the nonzeros of long cuts, so a dense round that tails off
@@ -110,7 +132,7 @@ impl super::CutLoopController {
             && tail_eval.tail_off
             && self.scheduling.last_round_dense
         {
-            return super::CutLoopDecision::Stop(self.finish(super::StopReason::TailOff));
+            return Some(super::StopReason::TailOff);
         }
 
         // Re-solves that together cost another root LP without clearing tail-off end the loop.
@@ -125,7 +147,7 @@ impl super::CutLoopController {
                 .stagnant_lp_resolve_work
                 .saturating_add(lp_resolve_work);
             if self.ledger.stagnant_lp_resolve_work >= resolve_stall_cap {
-                return super::CutLoopDecision::Stop(self.finish(super::StopReason::TailOff));
+                return Some(super::StopReason::TailOff);
             }
         } else {
             self.ledger.stagnant_lp_resolve_work = self
@@ -139,17 +161,11 @@ impl super::CutLoopController {
                 || (self.shape.mode == super::ContextMode::Root
                     && self.ledger.stagnant_lp_resolve_work >= resolve_stall_cap)
             {
-                return super::CutLoopDecision::Stop(self.finish(super::StopReason::TailOff));
+                return Some(super::StopReason::TailOff);
             }
         }
 
-        if self.state.counters.rounds_completed >= self.effective_max_rounds() {
-            return super::CutLoopDecision::Stop(self.finish(super::StopReason::MaxRounds));
-        }
-
-        super::CutLoopDecision::Continue {
-            next_budget: self.next_round_budget(),
-        }
+        None
     }
 
     /// Merges synchronized worker round summaries into `dst` at a deterministic epoch barrier.

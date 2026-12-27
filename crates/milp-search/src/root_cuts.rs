@@ -191,7 +191,9 @@ fn fresh_loop_state(
         root_lp_seed,
         initial_node.bound.lower.clone(),
     )
-    .with_max_rounds(max_rounds);
+    .with_max_rounds(max_rounds)
+    // Sub-MIPs, which run with their own sub-MIPs off, have too little work to spare.
+    .with_budget_hold(mip_policy.heur.submip.enabled);
     controller.anchor_total_work(measured_lp);
 
     Box::new(ResumableRootCutLoopState {

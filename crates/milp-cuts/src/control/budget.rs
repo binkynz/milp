@@ -6,6 +6,10 @@ use milp_model::kernel::cut;
 use super::record;
 use crate::settings;
 
+/// Row-based families whose starvation restores the full root round budget.
+const HOLD_FAMILIES: [cut::SeparatorSlot; 2] =
+    [cut::SeparatorSlot::Knapsack, cut::SeparatorSlot::Mir];
+
 impl super::CutLoopController {
     /// Root work a family is funded with: its measured cost per accepted cut while its latest
     /// yielding round moved the bound past tail-off, else zero.
@@ -158,17 +162,18 @@ impl super::CutLoopController {
             .cumulative_lp_work
             .max(self.ledger.lp_work_initial);
         let lp_ref_cut = record::lp_cut_equivalent(lp_ref, 1).max(floor);
-        let per_round_work = if self.state.totals.work_spent <= lp_ref_cut {
-            raw_round_budget
-        } else {
-            let min_floor = (floor / 4).min(raw_round_budget).max(1);
-            let scaled = u128::from(raw_round_budget).saturating_mul(u128::from(lp_ref_cut))
-                / u128::from(self.state.totals.work_spent.max(1));
-            u64::try_from(scaled)
-                .unwrap_or(raw_round_budget)
-                .clamp(min_floor, raw_round_budget)
-        }
-        .min(self.ledger.remaining_total_work);
+        let per_round_work =
+            if self.holds_round_budget() || self.state.totals.work_spent <= lp_ref_cut {
+                raw_round_budget
+            } else {
+                let min_floor = (floor / 4).min(raw_round_budget).max(1);
+                let scaled = u128::from(raw_round_budget).saturating_mul(u128::from(lp_ref_cut))
+                    / u128::from(self.state.totals.work_spent.max(1));
+                u64::try_from(scaled)
+                    .unwrap_or(raw_round_budget)
+                    .clamp(min_floor, raw_round_budget)
+            }
+            .min(self.ledger.remaining_total_work);
         let funded = cut::SeparatorSlot::ALL
             .into_iter()
             .map(|slot| self.funding_floor(slot))
@@ -214,6 +219,7 @@ impl super::CutLoopController {
                 }
                 self.scheduling.escalated_families =
                     self.scheduling.escalated_families.without(slot);
+                self.scheduling.yielding_families = self.scheduling.yielding_families.with(slot);
                 if let Some(track) = self.state.family_track_mut(slot) {
                     track.zero_streak = 0;
                     track.cooldown_left = 0;
@@ -249,7 +255,52 @@ impl super::CutLoopController {
                 }
             }
         }
+        self.update_budget_hold(accepted);
         self.scheduling.starved_families = settings::FamilyMask::new(0);
+    }
+
+    /// Restores the full root round budget once the taper leaves every family of
+    /// [`HOLD_FAMILIES`] without a cut, and forgives the starved ones their empty round.
+    ///
+    /// These families scan rows at a fixed cost before their first cut, so a tapered share stops
+    /// them outright. A share on which one of them still finds cuts is not what stops the other.
+    /// Tableau rows are left out: their cuts are long and need no scan.
+    fn update_budget_hold(&mut self, accepted: &[cut::Cut]) {
+        if self.shape.mode != super::ContextMode::Root || self.shape.budget_hold.is_off() {
+            return;
+        }
+        let found_cut = accepted
+            .iter()
+            .any(|cut| HOLD_FAMILIES.contains(&cut.slot()));
+        let mut is_starved = false;
+        for slot in HOLD_FAMILIES {
+            if found_cut
+                || !self.scheduling.starved_families.contains(slot)
+                || !self.scheduling.yielding_families.contains(slot)
+            {
+                continue;
+            }
+            is_starved = true;
+            self.scheduling.yielding_families = self.scheduling.yielding_families.without(slot);
+            if let Some(track) = self.state.family_track_mut(slot) {
+                track.zero_streak = 0;
+                track.cooldown_left = 0;
+            }
+        }
+        self.scheduling.budget_hold = match self.scheduling.budget_hold {
+            _ if is_starved => super::BudgetHold::Starved,
+            super::BudgetHold::Off => super::BudgetHold::Off,
+            super::BudgetHold::Starved | super::BudgetHold::Restored => super::BudgetHold::Restored,
+        };
+    }
+
+    /// Whether the next round keeps the full budget.
+    fn holds_round_budget(&self) -> bool {
+        match self.scheduling.budget_hold {
+            super::BudgetHold::Off => false,
+            super::BudgetHold::Starved => true,
+            super::BudgetHold::Restored => !self.root_tailed_off(),
+        }
     }
 
     /// Allocates deterministic per-family work budgets across active separators in `families`,

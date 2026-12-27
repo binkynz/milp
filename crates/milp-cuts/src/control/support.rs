@@ -33,7 +33,7 @@ impl super::CutLoopController {
         ))
     }
 
-    const fn root_tailed_off(&self) -> bool {
+    pub(super) const fn root_tailed_off(&self) -> bool {
         self.state.counters.stagnant_rounds > 0 || self.ledger.stagnant_lp_resolve_work > 0
     }
 }

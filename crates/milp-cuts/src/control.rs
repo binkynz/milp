@@ -312,6 +312,7 @@ struct ProblemShape {
     col_count: usize,
     roi_factor_ppm: u64,
     max_rounds_override: Option<u32>,
+    budget_hold: policy::Switch,
     lp_size: Option<tree_policy::LpSizeSnapshot>,
 }
 
@@ -325,11 +326,25 @@ struct LpWorkLedger {
     remaining_total_work: u64,
 }
 
+/// Whether root rounds keep their full budget instead of tapering with the cut work spent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BudgetHold {
+    /// The budget tapers.
+    Off,
+    /// The taper just cut a yielding family short, so that round says nothing about tail-off.
+    Starved,
+    /// The full budget is back until the bound tails off.
+    Restored,
+}
+
 #[derive(Clone, Debug)]
 struct FamilyScheduling {
     starved_families: settings::FamilyMask,
     escalated_families: settings::FamilyMask,
     funded_families: settings::FamilyMask,
+    /// Families with an accepted cut since they last ran out of work.
+    yielding_families: settings::FamilyMask,
+    budget_hold: BudgetHold,
     family_starved_grace: [u32; cut::SeparatorSlot::ALL.len()],
     last_round_ran: [bool; cut::SeparatorSlot::ALL.len()],
     last_round_dense: bool,
@@ -377,6 +392,7 @@ impl CutLoopController {
                 col_count,
                 roi_factor_ppm,
                 max_rounds_override: None,
+                budget_hold: policy::Switch::Off,
                 lp_size: None,
             },
             ledger: LpWorkLedger {
@@ -391,6 +407,8 @@ impl CutLoopController {
                 starved_families: settings::FamilyMask::new(0),
                 escalated_families: settings::FamilyMask::new(0),
                 funded_families: settings::FamilyMask::new(0),
+                yielding_families: settings::FamilyMask::new(0),
+                budget_hold: BudgetHold::Off,
                 family_starved_grace: [0; cut::SeparatorSlot::ALL.len()],
                 last_round_ran: [false; cut::SeparatorSlot::ALL.len()],
                 last_round_dense: false,
@@ -526,6 +544,14 @@ impl CutLoopController {
     #[must_use]
     pub fn with_max_rounds(mut self, max_rounds: u32) -> Self {
         self.shape.max_rounds_override = Some(max_rounds.max(1));
+        self
+    }
+
+    /// Sets whether root rounds get their full budget back once the taper leaves the knapsack and
+    /// MIR passes, one of which yielded before, without a cut (off by default).
+    #[must_use]
+    pub const fn with_budget_hold(mut self, budget_hold: policy::Switch) -> Self {
+        self.shape.budget_hold = budget_hold;
         self
     }
 
