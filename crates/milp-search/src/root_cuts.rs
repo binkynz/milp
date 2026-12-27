@@ -26,6 +26,11 @@ const MAX_ROOT_LP_SEED_WU: u64 = 524_288;
 const RESUME_ROOT_LP_FALLBACK_WU: u64 = 4_096;
 const FRESH_ROOT_LP_FALLBACK_WU: u64 = 1_024;
 
+/// Work multiple of the one retry a small opening round without cuts gets before the loop ends.
+const EMPTY_OPENING_WORK_MULT: u64 = 16;
+/// Largest opening round that is retried; longer ones already show that no family yields.
+const MAX_RETRIED_OPENING_WU: u64 = 32_768;
+
 pub(super) struct CutLoopCtx<'a> {
     pub(super) ctx: &'a state::LevelContext,
     pub(super) mip_policy: &'a policy::MipPolicy,
@@ -198,6 +203,7 @@ fn fresh_loop_state(
             rounds_done: 0,
             applied_refs_total: 0,
             lazy_rounds_done: 0,
+            empty_opening_work: 0,
         },
         sync_phase,
         best_reduced_costs: None,
@@ -339,7 +345,13 @@ fn run_round(
         lctx.initial_incumbent.map(|i| &i.point.objective),
         muts.global_clock.cumulative_sub_ticks(),
     );
-    let budget = state.controller.next_round_budget();
+    let mut budget = state.controller.next_round_budget();
+    let opening_work = state.counters.empty_opening_work;
+    if opening_work > 0 {
+        budget.work_remaining = budget
+            .work_remaining
+            .saturating_mul(EMPTY_OPENING_WORK_MULT);
+    }
     if budget.cuts_remaining == 0 || budget.work_remaining == 0 {
         return Ok(prepare::StepFlow::Break);
     }
@@ -382,6 +394,17 @@ fn run_round(
                 return Ok(prepare::StepFlow::Return(outcome));
             }
         };
+    let is_opening = round_idx == 0 && opening_work == 0 && state.counters.applied_refs_total == 0;
+    if added_this_round == 0
+        && is_opening
+        && sep_work_spent > 0
+        && is_retry_due(lctx.mip_policy, budget.work_remaining)
+    {
+        state.counters.empty_opening_work = sep_work_spent;
+        return Ok(prepare::StepFlow::Continue);
+    }
+    let sep_work_spent = sep_work_spent.saturating_add(opening_work);
+    state.counters.empty_opening_work = 0;
     if added_this_round == 0 {
         record_empty_round(lctx, state, sep_work_spent);
         return Ok(prepare::StepFlow::Break);
@@ -409,6 +432,15 @@ fn run_round(
     }
 
     Ok(prepare::StepFlow::Continue)
+}
+
+/// Whether an opening round of `work` sub-ticks without cuts gets its retry.
+///
+/// A small root LP funds a round too short for any family to reach its first cut. Sub-MIPs, which
+/// run with their own sub-MIPs off, have small root LPs by design and too little work to spare.
+fn is_retry_due(mip_policy: &policy::MipPolicy, work: u64) -> bool {
+    mip_policy.heur.submip.enabled.is_on()
+        && work <= clock::DetClock::work_units_to_sub_ticks(MAX_RETRIED_OPENING_WU)
 }
 
 /// Accounts a round that separated no cut, which ends the loop.
@@ -445,6 +477,7 @@ mod tests {
     use super::aging;
     use super::ledger;
     use super::phase;
+    use super::prepare;
     use super::purge;
 
     fn sample_cut(
@@ -659,6 +692,7 @@ mod tests {
                 rounds_done: 1,
                 applied_refs_total: 2,
                 lazy_rounds_done: 0,
+                empty_opening_work: 0,
             },
             sync_phase: super::phase::RootCutSyncPhase::Steady,
             best_reduced_costs: None,
@@ -1132,6 +1166,7 @@ mod tests {
                 rounds_done: 0,
                 applied_refs_total: 0,
                 lazy_rounds_done: 0,
+                empty_opening_work: 0,
             },
             sync_phase: phase::RootCutSyncPhase::Steady,
             best_reduced_costs: None,
@@ -1190,5 +1225,94 @@ mod tests {
                 .copied(),
             Some(det_clock.spent_sub_ticks())
         );
+    }
+
+    /// An opening round without cuts is retried once with more work, and both attempts are charged
+    /// to the single round they count as.
+    #[test]
+    fn empty_opening_round_is_retried_once_and_charged_in_full() {
+        use milp_cuts::control::round;
+        use milp_cuts::settings;
+        use milp_model::kernel::metrics;
+
+        use crate as search;
+        use crate::branch::{reduced_costs, state, store, trail};
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().expect("x0");
+        let x1 = mb.add_binary().expect("x1");
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("row");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = std::sync::Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
+        let mip = policy::MipPolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
+        let mut root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
+        let mut cut_pool = pool::CutPool::with_capacity(16);
+        let mut fixings = reduced_costs::GlobalFixingTable::new();
+        let mut global_clock = clock::GlobalClock::new(mip.execution.family_weights());
+        let mut det_clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+        let mut delta = metrics::MetricsDelta::new();
+        let mut node_allocator = store::NodeAllocator::new(0, 1);
+        let root_node = store::StoredNode::root(node_allocator.next_id(), 0);
+        let point = Some(vec![0.5, 0.5]);
+        let mut state = super::fresh_loop_state(&ctx, &mip, root_node, point, 1_000, 1_000);
+        let lctx = super::CutLoopCtx {
+            ctx: &ctx,
+            mip_policy: &mip,
+            initial_incumbent: None,
+            exact_held: &[],
+            has_frac_lazy: false,
+            initial_nnz: 2,
+            max_lp_seed: 1_000,
+            cancel: None,
+        };
+        let mut muts = super::CutLoopMut {
+            lp: &mut lp,
+            root_trail: &mut root_trail,
+            cut_pool: &mut cut_pool,
+            fixings: &mut fixings,
+            global_clock: &mut global_clock,
+            det_clock: &mut det_clock,
+            delta: &mut delta,
+            node_allocator: &mut node_allocator,
+        };
+        let round_env = super::RoundEnv {
+            driver: round::CutRound::new(mip.cuts),
+            settings: settings::CutSettings::from_policy(mip.cuts),
+            ablation: &milp_model::ablation::AblationOverrides::default(),
+        };
+        let mut run = |state: &mut Box<super::ResumableRootCutLoopState>| {
+            super::run_round(
+                &lctx,
+                &mut muts,
+                state,
+                &round_env,
+                &mut search::NullObserver,
+            )
+            .expect("round")
+        };
+
+        assert!(matches!(run(&mut state), prepare::StepFlow::Continue));
+        let opening_work = state.counters.empty_opening_work;
+        assert!(opening_work > 0);
+        assert_eq!(state.counters.rounds_done, 0);
+        assert!(matches!(run(&mut state), prepare::StepFlow::Break));
+        assert_eq!(state.counters.empty_opening_work, 0);
+        assert_eq!(state.counters.rounds_done, 1);
+        assert!(state.controller.state().total_work_spent() > opening_work);
     }
 }

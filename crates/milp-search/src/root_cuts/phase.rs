@@ -33,6 +33,8 @@ pub(crate) struct RootCutCounters {
     pub(crate) rounds_done: u32,
     pub(crate) applied_refs_total: usize,
     pub(crate) lazy_rounds_done: u32,
+    /// Separation work of an empty opening round whose wider retry is still due.
+    pub(crate) empty_opening_work: u64,
 }
 
 /// Tightens separation efficacy and orthogonality thresholds once the cut pool grows oversized.
