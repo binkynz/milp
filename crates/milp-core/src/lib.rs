@@ -6,6 +6,7 @@
 //!
 //! - [`index`]: dense typed-key tables (`index::Key`, `index::Vec`) and slot-id newtypes.
 //! - [`invariant`]: internal invariant violation errors and subsystem attribution.
+//! - [`pacing`]: pure deterministic outcome-driven heuristic allowance pacing.
 //! - [`domain`]: pure exact integer bounds, ranges, and coefficients decoupled from LP backends.
 //! - [`row_origin`]: lightweight row origin identifiers and cutting-plane family enums.
 //! - [`clock`]: worker-local monotonic deterministic work clocks (`DetClock`, `QuantizedCap`,
@@ -70,6 +71,7 @@ pub mod domain;
 pub mod exec;
 pub mod index;
 pub mod invariant;
+pub mod pacing;
 pub mod row_origin;
 pub mod util;
 

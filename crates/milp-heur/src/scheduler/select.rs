@@ -1,6 +1,6 @@
 //! Deterministic scoring, cooldown scheduling, dive-arm selection, and tree dispatch.
 
-use milp_core::{clock, util};
+use milp_core::{clock, pacing, util};
 use milp_model::kernel::dive;
 use milp_model::kernel::regime;
 use milp_model::policy;
@@ -23,8 +23,8 @@ impl super::HeurScheduler {
     }
 
     /// Selects the highest-scoring enabled [`dive::DiveArm`] using [`super::HeurScheduler`]'s unified
-    /// ROI EMA, Laplace prior, `0.20 / sqrt(calls + 1)` exploration bonus, and exponential miss
-    /// backoff with canonical `arm.index()` tie-breaking.
+    /// ROI EMA, Laplace prior, `0.20 / sqrt(calls + 1)` exploration bonus, and Laplace-smoothed ROI
+    /// scaling with canonical `arm.index()` tie-breaking.
     #[must_use]
     pub fn select_dive_arm(&self, live: bool, enabled_mask: u8) -> Option<dive::DiveArm> {
         let mut best: Option<(f64, dive::DiveArm)> = None;
@@ -77,38 +77,16 @@ impl super::HeurScheduler {
         let laplace_rate =
             ((acc.successes.saturating_add(1)) as f64) / ((acc.calls.saturating_add(2)) as f64);
         let explore_bonus = super::DEFAULT_EXPLORATION_COEFF / ((acc.calls as f64) + 1.0).sqrt();
-        let shift = i32::try_from(
-            acc.consecutive_misses
-                .min(self.config.adaptation.max_miss_backoff_shift),
-        )
-        .unwrap_or(5);
-        let backoff = 0.5_f64.powi(shift);
-        ((0.65 * acc.ema_roi + 0.35 * laplace_rate + explore_bonus) * cost_norm * backoff).max(0.0)
+        let roi_scale = pacing::roi_factor(acc.successes, acc.calls) / 5.0;
+        ((0.65 * acc.ema_roi + 0.35 * laplace_rate + explore_bonus) * cost_norm * roi_scale)
+            .max(0.0)
     }
 
-    fn tree_cooldown_account(&self, rule: heur::RuleFamily) -> account::RuleAccount {
-        match rule {
-            heur::RuleFamily::Dive(_) => self.dive_family_account,
-            _ => self.account(rule),
-        }
-    }
-
-    fn base_cooldown_sub_ticks(
-        rule: heur::RuleFamily,
-        expected_cost_sub_ticks: u64,
-        submip: &policy::SubMipPolicy,
-    ) -> u64 {
-        match rule.lns_class() {
-            heur::LnsClass::Lns => {
-                account::capped_lns_useful(expected_cost_sub_ticks, submip).max(1)
-            }
-            heur::LnsClass::Standard => expected_cost_sub_ticks
-                .max(1)
-                .saturating_mul(super::DEFAULT_STD_COOLDOWN_MULT),
-        }
-    }
-
-    /// Returns the continuous cost-proportional tree LP-axis cooldown interval for `rule`.
+    /// Returns the anti-fragmentation cost threshold (`2 * w_spent / n` when `n > 0`, else
+    /// `expected_cost_sub_ticks`) used by the unified [`pacing::RuleAllowance`] gate.
+    ///
+    /// Test-only helper: passes `min_useful_floor_sub_ticks: 0`; the real LNS tree gate in
+    /// [`super::HeurScheduler::tree_rule_allowance`] floors `min_useful` at `prior_cost_sub_ticks`.
     #[must_use]
     pub fn tree_rule_cooldown_sub_ticks(
         &self,
@@ -116,22 +94,33 @@ impl super::HeurScheduler {
         expected_cost_sub_ticks: u64,
         submip: &policy::SubMipPolicy,
     ) -> u64 {
-        let acc = self.tree_cooldown_account(rule);
-        let base = Self::base_cooldown_sub_ticks(rule, expected_cost_sub_ticks, submip);
-        let max_shift = match rule.lns_class() {
-            heur::LnsClass::Standard => self.config.adaptation.max_miss_backoff_shift,
-            heur::LnsClass::Lns => self.config.adaptation.max_lns_backoff_shift,
+        let prior = match rule.lns_class() {
+            heur::LnsClass::Lns => {
+                account::capped_lns_useful(expected_cost_sub_ticks, submip).max(1)
+            }
+            heur::LnsClass::Standard => expected_cost_sub_ticks.max(1),
         };
-        let shift = acc
-            .consecutive_misses
-            .min(max_shift)
-            .min(super::MAX_COOLDOWN_SHIFT);
-        base.checked_shl(shift).unwrap_or(u64::MAX)
+        let acc = self.tree_account(rule);
+        pacing::RuleAllowance::compute(pacing::RuleAllowanceInput {
+            root_credit_sub_ticks: 0,
+            cum_lp_work_sub_ticks: 0,
+            nodes_processed: self.credits.nodes_processed,
+            successes: acc.tree_successes,
+            calls: acc.tree_calls,
+            spent_sub_ticks: acc.tree_work_spent_sub_ticks,
+            prior_cost_sub_ticks: prior,
+            relative_gap: None,
+            gap_closed: false,
+            min_useful_floor_sub_ticks: 0,
+            per_call_cap_sub_ticks: (rule.lns_class() == heur::LnsClass::Lns)
+                .then(|| submip.submip_work_cap.sub_ticks()),
+            floor_min_useful: true,
+        })
+        .min_useful_sub_ticks
     }
 
-    /// Returns `true` when tree LP-axis work `lp_axis_sub_ticks` has advanced past `rule`'s
-    /// cost-proportional exponential cooldown since its last attempt (or `base_interval / 4` on
-    /// its first attempt).
+    /// Returns `true` when `rule` passes the unified [`pacing::RuleAllowance`] gate at
+    /// `lp_axis_sub_ticks` (open-gap exploration multiplier `2.0`).
     #[must_use]
     pub fn is_tree_rule_due(
         &self,
@@ -140,13 +129,22 @@ impl super::HeurScheduler {
         expected_cost_sub_ticks: u64,
         submip: &policy::SubMipPolicy,
     ) -> bool {
-        let acc = self.tree_cooldown_account(rule);
-        let base = Self::base_cooldown_sub_ticks(rule, expected_cost_sub_ticks, submip);
-        if acc.tree_calls == 0 && acc.calls == 0 && acc.last_lp_axis_sub_ticks == 0 {
-            return lp_axis_sub_ticks >= base / 4;
-        }
-        let cooldown_sub = self.tree_rule_cooldown_sub_ticks(rule, expected_cost_sub_ticks, submip);
-        lp_axis_sub_ticks.saturating_sub(acc.last_lp_axis_sub_ticks) >= cooldown_sub
+        let prior = match rule.lns_class() {
+            heur::LnsClass::Lns => {
+                account::capped_lns_useful(expected_cost_sub_ticks, submip).max(1)
+            }
+            heur::LnsClass::Standard => expected_cost_sub_ticks.max(1),
+        };
+        let allowance = self.tree_rule_allowance(
+            rule,
+            lp_axis_sub_ticks,
+            0,
+            self.credits.nodes_processed,
+            &regime::SearchRegime::default(),
+            prior,
+            submip,
+        );
+        allowance.can_launch
     }
 
     /// Computes the deterministic, cost-normalized, regime-weighted ROI score for `rule`.
@@ -223,12 +221,7 @@ impl super::HeurScheduler {
         let cost_norm = 1.0 / (1.0 + 0.05 * cost_wu.log2().max(1.0));
         let base_roi = (0.65 * acc.ema_roi + 0.35 * laplace_rate + explore_bonus) * cost_norm;
 
-        let max_shift = match rule.lns_class() {
-            heur::LnsClass::Standard => self.config.adaptation.max_miss_backoff_shift,
-            heur::LnsClass::Lns => self.config.adaptation.max_lns_backoff_shift,
-        };
-        let shift = i32::try_from(acc.consecutive_misses.min(max_shift)).unwrap_or(5);
-        let backoff = 0.5_f64.powi(shift);
+        let roi_scale = pacing::roi_factor(acc.successes, acc.calls) / 5.0;
 
         let idle_lp = ctx
             .lp_axis_sub_ticks
@@ -239,11 +232,11 @@ impl super::HeurScheduler {
             1.0
         };
 
-        (base_roi * role_weight * backoff * freshness).max(0.0)
+        (base_roi * role_weight * roi_scale * freshness).max(0.0)
     }
 
-    /// Selects the highest-ranked due and affordable tree heuristic rule without head-of-line
-    /// blocking of cheap `Standard` rules, unifying all 8 periodic `Dive` arms.
+    /// Selects the highest-ranked due tree heuristic rule across eligible candidates, unifying
+    /// all 8 periodic `Dive` arms.
     #[must_use]
     pub fn select_best_tree_rule(
         &self,
@@ -278,7 +271,6 @@ impl super::HeurScheduler {
                 let rule = heur::RuleFamily::Dive(self.select_dive_arm(false, u8::MAX)?);
                 let mut acc = self.account(rule);
                 if self.dive_family_account.tree_calls > 0 {
-                    acc.consecutive_misses = self.dive_family_account.consecutive_misses;
                     acc.last_lp_axis_sub_ticks = self.dive_family_account.last_lp_axis_sub_ticks;
                 }
                 Some((rule, acc))
@@ -311,7 +303,7 @@ impl super::HeurScheduler {
             && account::RuleEligibility::of(rule).is_eligible(req.regime.incumbent_state())
     }
 
-    /// Scores `rule` if it is due and its class has the credit for one useful call.
+    /// Scores `rule` if it passes the unified [`pacing::RuleAllowance`] gate.
     fn plan_tree_rule(
         &self,
         rule: heur::RuleFamily,
@@ -319,40 +311,41 @@ impl super::HeurScheduler {
         req: &account::TreeSelectionRequest<'_>,
     ) -> Option<account::PlannedTreeRule> {
         let is_lns = rule.lns_class() == heur::LnsClass::Lns;
-        let (need, cap_sub_ticks) = if is_lns {
-            let need = req.cost_model.lns_need_sub_ticks(rule);
-            (need, self.credits.lns_sub_ticks)
+        let prior_cost_sub_ticks = if is_lns {
+            req.cost_model.lns_need_sub_ticks(rule)
         } else {
-            let need = req.cost_model.min_useful_sub_ticks(rule);
-            (need, self.credits.std_sub_ticks)
+            req.cost_model.min_useful_sub_ticks(rule)
         };
-        let expected_cost_sub_ticks = need.max(1);
-        let submip = &req.heur_policy.submip;
-        let lp_axis_sub_ticks =
-            account::tree_lp_axis_sub_ticks(is_lns, req.node_lp_sub_ticks, req.root_lp_sub_ticks);
-        if !self.is_tree_rule_due(rule, lp_axis_sub_ticks, expected_cost_sub_ticks, submip)
-            || cap_sub_ticks < expected_cost_sub_ticks
-        {
+        let allowance = self.tree_rule_allowance(
+            rule,
+            req.node_lp_sub_ticks,
+            req.root_lp_sub_ticks,
+            self.credits.nodes_processed,
+            req.regime,
+            prior_cost_sub_ticks.max(1),
+            &req.heur_policy.submip,
+        );
+        if !allowance.can_launch || allowance.call_slice_sub_ticks == 0 {
             return None;
         }
+        let lp_axis_sub_ticks =
+            account::tree_lp_axis_sub_ticks(is_lns, req.node_lp_sub_ticks, req.root_lp_sub_ticks);
+        let expected_cost_sub_ticks = allowance.min_useful_sub_ticks.max(1);
         let score = self.score_account_for_rule(
             acc,
             rule,
             req.regime,
             account::RuleScoreContext {
                 lp_axis_sub_ticks,
-                cooldown_sub_ticks: Self::base_cooldown_sub_ticks(
-                    rule,
-                    expected_cost_sub_ticks,
-                    submip,
-                ),
+                cooldown_sub_ticks: expected_cost_sub_ticks,
                 expected_cost_sub_ticks,
             },
         );
 
         Some(account::PlannedTreeRule {
             rule,
-            cap_sub_ticks,
+            cap_sub_ticks: allowance.call_slice_sub_ticks,
+            min_useful_sub_ticks: allowance.min_useful_sub_ticks,
             score,
         })
     }
@@ -374,36 +367,55 @@ impl super::HeurScheduler {
         {
             return None;
         }
-        let w = regime.steering();
+        let (live_succ, live_calls) = self
+            .live_dive_accounts
+            .iter()
+            .fold((0_u64, 0_u64), |(s, c), acc| {
+                (s.saturating_add(acc.successes), c.saturating_add(acc.calls))
+            });
         let lp_delta = node_lp_sub_ticks.saturating_sub(self.credits.last_live_dive_lp_sub_ticks);
         if lp_delta > 0 {
-            let live_share = self.config.live_dive.lp_share
-                * (0.40 + 0.50 * w.primal_urgency + 0.35 * w.primal_weight);
+            let live_roi = pacing::roi_factor(live_succ, live_calls);
+            let reg_mult = pacing::regime_multiplier(regime.relative_gap(), false);
+            let delta_credit = account::scale_sub_ticks(
+                lp_delta,
+                self.config.live_dive.lp_share * reg_mult * (live_roi / 5.0),
+            );
             self.credits.live_dive_sub_ticks = self
                 .credits
                 .live_dive_sub_ticks
-                .saturating_add(account::scale_sub_ticks(lp_delta, live_share))
+                .saturating_add(delta_credit)
                 .min(self.config.live_dive.max_sub_ticks.saturating_mul(2));
             self.credits.last_live_dive_lp_sub_ticks = node_lp_sub_ticks;
         }
 
         let arm = self.select_dive_arm(true, u8::MAX)?;
-        let miss_shift = self.live_dive_account(arm).consecutive_misses.min(4);
-        let min_cost = self
-            .config
-            .live_dive
-            .min_sub_ticks
-            .checked_shl(miss_shift)
-            .unwrap_or(self.config.live_dive.max_sub_ticks)
-            .min(self.config.live_dive.max_sub_ticks);
+        let arm_acc = self.live_dive_account(arm);
+        let allowance = pacing::RuleAllowance::compute(pacing::RuleAllowanceInput {
+            root_credit_sub_ticks: self.config.live_dive.min_sub_ticks,
+            cum_lp_work_sub_ticks: node_lp_sub_ticks,
+            nodes_processed: self.credits.nodes_processed,
+            successes: arm_acc.successes,
+            calls: arm_acc.calls,
+            spent_sub_ticks: arm_acc.work_spent_sub_ticks,
+            prior_cost_sub_ticks: self.config.live_dive.min_sub_ticks,
+            relative_gap: regime.relative_gap(),
+            gap_closed: false,
+            min_useful_floor_sub_ticks: 0,
+            per_call_cap_sub_ticks: Some(self.config.live_dive.max_sub_ticks),
+            floor_min_useful: true,
+        });
+        let min_cost = allowance.min_useful_sub_ticks.clamp(
+            self.config.live_dive.min_sub_ticks,
+            self.config.live_dive.max_sub_ticks,
+        );
         if self.credits.live_dive_sub_ticks < min_cost {
             return None;
         }
-        let desired = account::scale_sub_ticks(
-            self.credits.live_dive_sub_ticks,
-            (0.40 + 0.40 * w.primal_urgency).clamp(0.25, 0.85),
-        )
-        .clamp(min_cost, self.config.live_dive.max_sub_ticks);
+        let desired = allowance
+            .call_slice_sub_ticks
+            .max(min_cost)
+            .min(self.config.live_dive.max_sub_ticks);
         let budget = self
             .scale_rule_budget(
                 heur::RuleFamily::Dive(arm),

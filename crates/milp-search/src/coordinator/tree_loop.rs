@@ -255,14 +255,6 @@ impl TreeLoop<'_> {
             combined_metrics,
             &barrier_regime,
             &self.env.mip_policy.heur,
-            // Lifetime sub-MIP work the tree pool is not charged for: the root's, plus the tree's up
-            // to the matched ceiling. It only offsets spend; unspent exemption adds no credit.
-            tree.root
-                .sub_mip_sub_ticks
-                .saturating_add(epoch::matched_lns_sub_ticks(
-                    combined_metrics,
-                    &barrier_regime,
-                )),
             tree.coord.primal_dual.incumbent_kernel_pool.len(),
             tree.barrier_runner.num_workers(),
         );
@@ -296,6 +288,8 @@ impl TreeLoop<'_> {
                     heur_scheduler: &self.heur_scheduler,
                     has_fresh_tree_frac_snapshot: tree.coord.snapshots.last_frac_snapshot_rev
                         > tree.coord.snapshots.last_rens_frac_snapshot_rev,
+                    // Root sub-MIP spend is exempt from the tree global-cap numerator.
+                    exempt_sub_mip_sub_ticks: tree.root.sub_mip_sub_ticks,
                 },
                 mip_policy,
                 rule_costs: epoch::TreeRuleCosts::for_model(

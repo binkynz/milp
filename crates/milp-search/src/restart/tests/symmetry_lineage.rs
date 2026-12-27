@@ -389,6 +389,7 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
                     search_metrics: &global_metrics,
                     heur_scheduler: &sched,
                     has_fresh_tree_frac_snapshot: false,
+                    exempt_sub_mip_sub_ticks: 0,
                 },
                 mip_policy: &mip,
                 rule_costs: epoch::TreeRuleCosts::default(),

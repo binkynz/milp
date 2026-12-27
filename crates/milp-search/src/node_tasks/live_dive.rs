@@ -53,7 +53,6 @@ pub(super) fn build_worker_live_scheduler(
         &view.clock_ctx.metrics,
         &search_regime,
         &view.mip_policy.heur,
-        0,
         view.primals.incumbent_kernel_pool.len(),
         view.runtime.num_workers.max(1),
     );

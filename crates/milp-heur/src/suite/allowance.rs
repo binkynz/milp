@@ -103,7 +103,8 @@ impl super::HeurSuite {
         Allowance::Run(policy::DetBudget::from_sub_ticks(scaled))
     }
 
-    /// Allowance without a stage budget: the stage's reference cost, halved per recent miss.
+    /// Allowance without a stage budget: tree rules use the unified [`milp_core::pacing::RuleAllowance`];
+    /// other stages use their reference cost scaled smoothly by miss count.
     fn unbudgeted_allowance(
         &self,
         req: &super::SuiteStageRequest<'_>,
@@ -112,26 +113,25 @@ impl super::HeurSuite {
         lns_need: Option<u64>,
         lns_cap: Option<u64>,
     ) -> u64 {
-        let is_tree = req.stage == heur::ExecutionStage::Tree;
-        let account = if is_tree && matches!(rule, heur::RuleFamily::Dive(_)) {
-            self.scheduler.dive_family_account()
-        } else {
-            self.scheduler.account(rule)
-        };
-        let adaptation = &self.scheduler.config().adaptation;
-        let max_shift = if lns_need.is_some() {
-            adaptation.max_lns_backoff_shift
-        } else {
-            adaptation.max_miss_backoff_shift
-        };
-        let shift = account.consecutive_misses.min(max_shift);
-
         let wu = clock::DetClock::work_units_to_sub_ticks;
         let nnz = util::sat_u64(req.model.total_nnz().max(1));
-        let lp_sub = costs.eff_root_lp_sub;
         let base = match req.stage {
+            heur::ExecutionStage::Tree => {
+                let prior = lns_need.unwrap_or_else(|| wu(16_384).max(nnz));
+                let allowance = self.scheduler.tree_rule_allowance(
+                    rule,
+                    costs.node_lp_sub,
+                    costs.root_lp_sub,
+                    req.metrics.nodes_processed(),
+                    &req.regime,
+                    prior,
+                    &self.heur_policy.submip,
+                );
+                return allowance.call_slice_sub_ticks;
+            }
             heur::ExecutionStage::PreLp => wu(8_192).max(nnz.saturating_mul(wu(128))),
             heur::ExecutionStage::Root | heur::ExecutionStage::Polish => {
+                let lp_sub = costs.eff_root_lp_sub;
                 let raw = lp_sub.max(wu(65_536)).max(lns_need.unwrap_or(0));
                 let size_cap = (req.stage == heur::ExecutionStage::Root).then(|| {
                     let nnz_sub = nnz.saturating_mul(8_192).max(524_288);
@@ -139,29 +139,25 @@ impl super::HeurSuite {
                 });
                 lns_cap.or(size_cap).map_or(raw, |cap| raw.min(cap))
             }
-            heur::ExecutionStage::Tree => {
-                let node_share = costs.node_lp_sub / 8;
-                lns_need.map_or_else(
-                    || lp_sub.max(node_share).max(wu(16_384)),
-                    |need| need.max(node_share),
-                )
-            }
         };
+        let account = self.scheduler.account(rule);
+        let adaptation = &self.scheduler.config().adaptation;
+        let max_shift = if lns_need.is_some() {
+            adaptation.max_lns_backoff_shift
+        } else {
+            adaptation.max_miss_backoff_shift
+        };
+        let shift = account.consecutive_misses.min(max_shift);
         let shifted = (base >> shift).max(u64::from(account.calls == 0));
-        let Some(need) = lns_need else {
+        if lns_need.is_none() {
             return shifted;
-        };
+        }
 
         let submip_cap = self.heur_policy.submip.submip_work_cap.sub_ticks();
-        let capped = if submip_cap > 0 {
+        if submip_cap > 0 {
             shifted.min(submip_cap)
         } else {
             shifted
-        };
-        if is_tree && capped > 0 {
-            capped.max(need)
-        } else {
-            capped
         }
     }
 }

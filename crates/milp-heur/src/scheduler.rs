@@ -3,10 +3,10 @@
 //!
 //! Tracks per-rule and isolated live-node diving accounts in a single source of
 //! truth (`HeurScheduler`) paired with sequential-equivalent worker updates via
-//! [`SchedulerDelta`]. Pool credits replenish smoothly with deterministic
-//! `DetClock` LP work relative to [`regime::SearchRegime`], tree cooldowns scale
-//! continuously with expected rule cost, and LNS rules receive uniform
-//! dual-improvement exemptions without arbitrary size walls or reset cliffs.
+//! [`SchedulerDelta`]. Tree rules are paced by the unified deterministic
+//! [`pacing::RuleAllowance`] formula, live-node dive credit replenishes smoothly
+//! with `DetClock` LP work relative to [`regime::SearchRegime`], and LNS rules
+//! receive uniform dual-improvement exemptions without arbitrary size walls.
 //!
 //! # References
 //!
@@ -24,6 +24,7 @@ pub(crate) mod account;
 mod config;
 mod select;
 
+use milp_core::pacing;
 use milp_model::ablation;
 use milp_model::kernel::dive;
 use milp_model::kernel::metrics;
@@ -43,8 +44,6 @@ use crate::{self as heur, submip};
 
 const DEFAULT_LIVE_DIVE_WARMUP_NODE_LP_WU: u64 = 32_768;
 const DEFAULT_EXPLORATION_COEFF: f64 = 0.20;
-const DEFAULT_STD_COOLDOWN_MULT: u64 = 8;
-const MAX_COOLDOWN_SHIFT: u32 = 16;
 
 /// Unified primal heuristic scheduler, ROI state, cooldown tracker, and credit pool.
 #[derive(Clone, Debug, PartialEq)]
@@ -83,10 +82,9 @@ impl HeurScheduler {
             live_dive_work_sub_ticks: 0,
             global_consecutive_misses: 0,
             credits: account::PoolCredits {
-                std_sub_ticks: config.budget.std_initial_credit_sub_ticks,
-                lns_sub_ticks: config.budget.lns_initial_credit_sub_ticks,
                 live_dive_sub_ticks: config.live_dive.min_sub_ticks,
                 last_live_dive_lp_sub_ticks: 0,
+                nodes_processed: 0,
             },
             incumbent_pool_len: 0,
         }
@@ -128,77 +126,101 @@ impl HeurScheduler {
             .apply_to_budget(rule.component_id(), base_sub_ticks)
     }
 
-    /// Updates `std_pool_credit_sub_ticks`, `lns_pool_credit_sub_ticks`, and
-    /// `live_dive_credit_sub_ticks` smoothly from committed `Metrics` and `SearchRegime` at epoch
-    /// boundaries without altering historical rule accounts.
-    ///
-    /// `exempt_sub_mip_sub_ticks` is the sub-MIP work the LNS pool is not charged for; it only
-    /// offsets spend and never adds credit.
+    /// Updates `live_dive_credit_sub_ticks`, `nodes_processed`, and `incumbent_pool_len` from
+    /// committed `Metrics` and `SearchRegime` at epoch boundaries without altering historical rule
+    /// accounts.
     pub fn refresh_credits(
         &mut self,
         search_metrics: &metrics::Metrics,
         regime: &regime::SearchRegime,
         heur_policy: &policy::HeurPolicy,
-        exempt_sub_mip_sub_ticks: u64,
         incumbent_pool_len: usize,
         num_workers: usize,
     ) {
         self.incumbent_pool_len = incumbent_pool_len;
+        self.credits.nodes_processed = search_metrics.nodes_processed();
         if heur_policy.enabled.is_off() || regime.is_gap_closed() {
-            self.credits.std_sub_ticks = 0;
-            self.credits.lns_sub_ticks = 0;
             self.credits.live_dive_sub_ticks = 0;
             return;
         }
 
         let node_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
-        let root_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
-        let tree_heur_sub = search_metrics.phase_sub_ticks(metrics::Phase::TreeHeuristics);
-        let periodic_tree_heur_sub = tree_heur_sub.saturating_sub(self.live_dive_work_sub_ticks);
-        let tree_sub_mip_sub = search_metrics
-            .phase_sub_ticks(metrics::Phase::SubMip)
-            .saturating_sub(exempt_sub_mip_sub_ticks);
-
-        let w = regime.steering();
-        let root_weight = 0.25 + 0.25 * w.normalized_gap;
-        let lp_ref = node_lp_sub.saturating_add(account::scale_sub_ticks(root_lp_sub, root_weight));
-
-        let urgency_blend =
-            (0.40 * w.normalized_gap + 0.30 * w.primal_urgency + 0.30 * w.primal_weight)
-                .clamp(0.0, 1.0);
-        let std_share = self.config.budget.std_lp_share_min
-            + (self.config.budget.std_lp_share_max - self.config.budget.std_lp_share_min)
-                * urgency_blend;
-        let lns_share = self.config.budget.lns_lp_share_min
-            + (self.config.budget.lns_lp_share_max - self.config.budget.lns_lp_share_min)
-                * urgency_blend;
-
-        let std_init = account::scale_sub_ticks(
-            self.config.budget.std_initial_credit_sub_ticks,
-            0.35 + 0.65 * w.normalized_gap,
-        );
-        let lns_init = account::scale_sub_ticks(
-            self.config.budget.lns_initial_credit_sub_ticks,
-            0.50 + 0.50 * w.normalized_gap,
-        );
-
-        let std_pool_cap = std_init.saturating_add(account::scale_sub_ticks(lp_ref, std_share));
-        let lns_pool_cap = lns_init.saturating_add(account::scale_sub_ticks(lp_ref, lns_share));
-        self.credits.std_sub_ticks = std_pool_cap.saturating_sub(periodic_tree_heur_sub);
-        self.credits.lns_sub_ticks = lns_pool_cap.saturating_sub(tree_sub_mip_sub);
-
-        let live_share = self.config.live_dive.lp_share
-            * (0.40 + 0.50 * w.primal_urgency + 0.35 * w.primal_weight);
-        let live_cap = self
-            .config
-            .live_dive
-            .min_sub_ticks
-            .saturating_add(account::scale_sub_ticks(node_lp_sub, live_share));
+        let (live_succ, live_calls) = self
+            .live_dive_accounts
+            .iter()
+            .fold((0_u64, 0_u64), |(s, c), acc| {
+                (s.saturating_add(acc.successes), c.saturating_add(acc.calls))
+            });
+        let live_roi = pacing::roi_factor(live_succ, live_calls);
+        let reg_mult = pacing::regime_multiplier(regime.relative_gap(), false);
+        let live_root = account::scale_sub_ticks(self.config.live_dive.min_sub_ticks, reg_mult);
+        let live_share = self.config.live_dive.lp_share * reg_mult * (live_roi / 5.0);
+        let live_cap = live_root.saturating_add(account::scale_sub_ticks(node_lp_sub, live_share));
         let workers = u64::try_from(num_workers.max(1)).unwrap_or(1);
         self.credits.live_dive_sub_ticks = (live_cap.saturating_sub(self.live_dive_work_sub_ticks)
             / workers)
             .min(self.config.live_dive.max_sub_ticks.saturating_mul(2));
         self.credits.last_live_dive_lp_sub_ticks = node_lp_sub;
+    }
+
+    /// Evaluates the unified [`pacing::RuleAllowance`] for `rule` in tree search using committed
+    /// `DetClock` work counters, node count, and primal-dual regime.
+    ///
+    /// For [`heur::LnsClass::Lns`] rules, `min_useful_sub_ticks` is floored at
+    /// `prior_cost_sub_ticks` (one useful call) and clamped by `per_call_cap_sub_ticks` so cheap
+    /// early rejections cannot shrink `2 * w_spent / n` below the work needed to reach a root LP.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors pure RuleAllowance inputs directly without adding a wrapper struct"
+    )]
+    pub fn tree_rule_allowance(
+        &self,
+        rule: heur::RuleFamily,
+        node_lp_sub_ticks: u64,
+        root_lp_sub_ticks: u64,
+        nodes_processed: u64,
+        regime: &regime::SearchRegime,
+        prior_cost_sub_ticks: u64,
+        submip: &policy::SubMipPolicy,
+    ) -> pacing::RuleAllowance {
+        let acc = self.tree_account(rule);
+        let is_lns = rule.lns_class() == heur::LnsClass::Lns;
+        let root_credit_sub_ticks = if is_lns {
+            self.config.budget.lns_initial_credit_sub_ticks
+        } else {
+            self.config.budget.std_initial_credit_sub_ticks
+        };
+        let cum_lp_work_sub_ticks =
+            node_lp_sub_ticks.saturating_add(root_lp_sub_ticks.min(node_lp_sub_ticks));
+        let per_call_cap_sub_ticks = is_lns.then(|| {
+            if submip.enabled.is_on() {
+                submip.submip_work_cap.sub_ticks()
+            } else {
+                0
+            }
+        });
+        pacing::RuleAllowance::compute(pacing::RuleAllowanceInput {
+            root_credit_sub_ticks,
+            cum_lp_work_sub_ticks,
+            nodes_processed,
+            successes: acc.tree_successes,
+            calls: acc.tree_calls,
+            spent_sub_ticks: acc.tree_work_spent_sub_ticks,
+            prior_cost_sub_ticks,
+            relative_gap: regime.relative_gap(),
+            gap_closed: regime.is_gap_closed(),
+            min_useful_floor_sub_ticks: if is_lns { prior_cost_sub_ticks } else { 0 },
+            per_call_cap_sub_ticks,
+            floor_min_useful: true,
+        })
+    }
+
+    fn tree_account(&self, rule: heur::RuleFamily) -> RuleAccount {
+        match rule {
+            heur::RuleFamily::Dive(_) => self.dive_family_account,
+            _ => self.account(rule),
+        }
     }
 
     /// Replays a worker or stage [`SchedulerDelta`] deterministically into `self`.
@@ -276,10 +298,13 @@ impl HeurScheduler {
     }
 
     fn apply_outcome_event(&mut self, event: RuleOutcomeEvent) {
-        match event.outcome {
-            IncumbentOutcome::FoundIncumbent => self.global_consecutive_misses = 0,
-            IncumbentOutcome::NoImprovement => {
-                self.global_consecutive_misses = self.global_consecutive_misses.saturating_add(1);
+        if event.work_spent_sub_ticks > 0 || event.outcome == IncumbentOutcome::FoundIncumbent {
+            match event.outcome {
+                IncumbentOutcome::FoundIncumbent => self.global_consecutive_misses = 0,
+                IncumbentOutcome::NoImprovement => {
+                    self.global_consecutive_misses =
+                        self.global_consecutive_misses.saturating_add(1);
+                }
             }
         }
         match event.lane {
@@ -288,29 +313,13 @@ impl HeurScheduler {
                     return;
                 };
                 let is_tree = stage == heur::ExecutionStage::Tree;
-                if is_tree {
-                    match r.lns_class() {
-                        heur::LnsClass::Standard => {
-                            self.credits.std_sub_ticks = self
-                                .credits
-                                .std_sub_ticks
-                                .saturating_sub(event.work_spent_sub_ticks);
-                        }
-                        heur::LnsClass::Lns => {
-                            self.credits.lns_sub_ticks = self
-                                .credits
-                                .lns_sub_ticks
-                                .saturating_sub(event.work_spent_sub_ticks);
-                        }
-                    }
-                    if matches!(r, heur::RuleFamily::Dive(_)) {
-                        account::apply_event_to_account(
-                            &mut self.dive_family_account,
-                            true,
-                            event,
-                            self.config.adaptation.roi_ema_alpha,
-                        );
-                    }
+                if is_tree && matches!(r, heur::RuleFamily::Dive(_)) {
+                    account::apply_event_to_account(
+                        &mut self.dive_family_account,
+                        true,
+                        event,
+                        self.config.adaptation.roi_ema_alpha,
+                    );
                 }
                 if let Some(acc) = self.accounts.get_mut(r.index()) {
                     account::apply_event_to_account(
@@ -440,18 +449,6 @@ impl HeurScheduler {
     #[must_use]
     pub const fn incumbent_pool_len(&self) -> usize {
         self.incumbent_pool_len
-    }
-
-    /// Remaining Standard-class credit pool in sub-ticks.
-    #[must_use]
-    pub const fn std_pool_credit_sub_ticks(&self) -> u64 {
-        self.credits.std_sub_ticks
-    }
-
-    /// Remaining LNS-class credit pool in sub-ticks.
-    #[must_use]
-    pub const fn lns_pool_credit_sub_ticks(&self) -> u64 {
-        self.credits.lns_sub_ticks
     }
 
     /// Remaining live-node warm-basis dive credit in sub-ticks.
@@ -654,11 +651,7 @@ mod tests {
             regime::RegimeConfig::default(),
         );
         let mut sched = scheduler::HeurScheduler::new(cfg);
-        sched.refresh_credits(&m, &r_open, &hp, 0, 0, 1);
-        let (std0, lns0) = (
-            sched.std_pool_credit_sub_ticks(),
-            sched.lns_pool_credit_sub_ticks(),
-        );
+        sched.refresh_credits(&m, &r_open, &hp, 0, 1);
         let g1 = sched
             .grant_live_dive_credit(wu(100_000), &r_open, &hp)
             .expect("grant live dive");
@@ -674,13 +667,6 @@ mod tests {
         );
         let exp = after + g1.budget_sub_ticks - spent;
         assert_eq!(sched.live_dive_credit_sub_ticks(), exp);
-        assert_eq!(
-            (
-                sched.std_pool_credit_sub_ticks(),
-                sched.lns_pool_credit_sub_ticks(),
-            ),
-            (std0, lns0)
-        );
         assert_eq!(
             sched.account(heur::RuleFamily::Dive(g1.arm)).calls,
             0,
@@ -730,49 +716,70 @@ mod tests {
     }
 
     #[test]
-    fn tree_cost_proportional_cooldown_backs_off_smoothly_and_resets_on_hit() {
+    fn tree_allowance_self_throttles_expensive_miss_and_ignores_zero_work_noops() {
         let wu = clock::DetClock::work_units_to_sub_ticks;
         let mut sched = scheduler::HeurScheduler::default();
         let submip_pol = policy::SubMipPolicy::default();
         let rule = heur::RuleFamily::Rounding;
         let expected_cost = wu(1_024);
-        let base = expected_cost * 8; // 8_192 WU
 
-        assert!(!sched.is_tree_rule_due(rule, wu(2_047), expected_cost, &submip_pol));
-        assert!(sched.is_tree_rule_due(rule, wu(2_048), expected_cost, &submip_pol));
+        // 0-work no-ops must not inflate `calls` (`n`) or `global_consecutive_misses`.
+        for _ in 0..5 {
+            sched.record_rule_outcome(
+                heur::ExecutionStage::Tree,
+                Some(rule),
+                scheduler::IncumbentOutcome::NoImprovement,
+                0.0,
+                0,
+                wu(4_096),
+            );
+        }
+        assert_eq!(sched.account(rule).calls, 0);
+        assert_eq!(sched.account(rule).tree_calls, 0);
+        assert_eq!(sched.global_consecutive_misses(), 0);
 
+        // Record one expensive failed tree call (100_000 WU).
+        let fail_cost = wu(100_000);
         sched.record_rule_outcome(
             heur::ExecutionStage::Tree,
             Some(rule),
             scheduler::IncumbentOutcome::NoImprovement,
             0.0,
-            wu(256),
-            wu(2_048),
+            fail_cost,
+            wu(100_000),
         );
+        // min_useful = 2 * w_spent / n = 200_000 WU.
         assert_eq!(
             sched.tree_rule_cooldown_sub_ticks(rule, expected_cost, &submip_pol),
-            base * 2
+            fail_cost * 2
         );
-        assert!(!sched.is_tree_rule_due(
-            rule,
-            wu(2_048) + base * 2 - 1,
-            expected_cost,
-            &submip_pol
-        ));
-        assert!(sched.is_tree_rule_due(rule, wu(2_048) + base * 2, expected_cost, &submip_pol));
+        // Open-gap regime = 2.0, root_credit = 16_384, roi = 3.0 -> 0.30 * cum_lp + 32_768.
+        // At cum_lp = 500_000: allowance = 182_768, remaining = 82_768 < 200_000 -> paused.
+        assert!(!sched.is_tree_rule_due(rule, wu(500_000), expected_cost, &submip_pol));
+        // At cum_lp = 1_000_000: allowance = 332_768, remaining = 232_768 >= 200_000 -> resumes.
+        assert!(sched.is_tree_rule_due(rule, wu(1_000_000), expected_cost, &submip_pol));
 
-        sched.record_rule_outcome(
-            heur::ExecutionStage::Tree,
-            Some(rule),
-            scheduler::IncumbentOutcome::FoundIncumbent,
-            0.5,
-            wu(256),
-            wu(20_000),
+        // Prefix invariance: identical committed counters yield bit-identical allowances.
+        let r_open = regime::SearchRegime::default();
+        let a1 = sched.tree_rule_allowance(
+            rule,
+            wu(1_000_000),
+            wu(200_000),
+            42,
+            &r_open,
+            expected_cost,
+            &submip_pol,
         );
-        assert_eq!(
-            sched.tree_rule_cooldown_sub_ticks(rule, expected_cost, &submip_pol),
-            base
+        let a2 = sched.tree_rule_allowance(
+            rule,
+            wu(1_000_000),
+            wu(200_000),
+            42,
+            &r_open,
+            expected_cost,
+            &submip_pol,
         );
+        assert_eq!(a1, a2);
     }
 
     #[test]
@@ -846,7 +853,7 @@ mod tests {
         let mut m = metrics::Metrics::new();
         m.record_phase(metrics::Phase::NodeLp, 1_000_000);
         let r_open = regime::SearchRegime::default();
-        sched.refresh_credits(&m, &r_open, &hp, 0, 0, 1);
+        sched.refresh_credits(&m, &r_open, &hp, 0, 1);
         let dive_expensive = TestCosts {
             dive_cost: u64::MAX / 4,
             std_cost: 1_024,
@@ -937,7 +944,7 @@ mod tests {
             0,
             regime::RegimeConfig::default(),
         );
-        sched.refresh_credits(&m, &r_inc, &hp, 0, 1, 1);
+        sched.refresh_credits(&m, &r_inc, &hp, 1, 1);
         for rule in [
             heur::RuleFamily::Rins,
             heur::RuleFamily::Crossover,
@@ -950,7 +957,7 @@ mod tests {
                 Some(rule),
                 scheduler::IncumbentOutcome::NoImprovement,
                 0.0,
-                wu(1),
+                wu(300_000),
                 wu(65_536),
             );
         }
@@ -981,5 +988,52 @@ mod tests {
             incumbent_pool_len: 1,
         });
         assert_eq!(fresh_pick.map(|p| p.rule), Some(heur::RuleFamily::Rens));
+    }
+
+    #[test]
+    fn lns_tree_allowance_floors_min_useful_at_lns_need_even_after_cheap_misses() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let submip = policy::SubMipPolicy::default();
+        let mut sched = scheduler::HeurScheduler::default();
+        let rins = heur::RuleFamily::Rins;
+        let lns_need = wu(400_000);
+        // Simulate a cheap early rejection so 2 * w / n = 200 WU << lns_need.
+        sched.record_rule_outcome(
+            heur::ExecutionStage::Tree,
+            Some(rins),
+            scheduler::IncumbentOutcome::NoImprovement,
+            0.0,
+            wu(100),
+            wu(100_000),
+        );
+        let r_open = regime::SearchRegime::default();
+        // Low LP: remaining < lns_need, so LNS must not launch despite 2 * w / n == 200 WU.
+        let low = sched.tree_rule_allowance(rins, wu(10_000), 0, 10, &r_open, lns_need, &submip);
+        // root_credit = 262_144, regime = 2.0 -> allowance ~ 527k >= 400k; use a larger lns_need.
+        assert_eq!(low.min_useful_sub_ticks, lns_need);
+        assert!(low.call_slice_sub_ticks >= lns_need);
+
+        let big_need = wu(600_000);
+        let blocked =
+            sched.tree_rule_allowance(rins, wu(10_000), 0, 10, &r_open, big_need, &submip);
+        assert_eq!(blocked.min_useful_sub_ticks, big_need);
+        assert!(blocked.remaining_sub_ticks < big_need);
+        assert!(!blocked.can_launch);
+        assert_eq!(blocked.call_slice_sub_ticks, 0);
+
+        // lns_need above per_call_cap clamps cleanly to per_call_cap.
+        let cap = submip.submip_work_cap.sub_ticks();
+        let huge = sched.tree_rule_allowance(
+            rins,
+            wu(10_000_000),
+            wu(10_000_000),
+            0,
+            &r_open,
+            cap.saturating_mul(2),
+            &submip,
+        );
+        assert_eq!(huge.min_useful_sub_ticks, cap);
+        assert!(huge.can_launch);
+        assert_eq!(huge.call_slice_sub_ticks, cap);
     }
 }

@@ -112,13 +112,12 @@ impl RuleEligibility {
     }
 }
 
-/// Cohesive credit-pool balances tracked by [`super::HeurScheduler`].
+/// Live-node dive credit balance and committed node count tracked by [`super::HeurScheduler`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PoolCredits {
-    pub(crate) std_sub_ticks: u64,
-    pub(crate) lns_sub_ticks: u64,
     pub(crate) live_dive_sub_ticks: u64,
     pub(crate) last_live_dive_lp_sub_ticks: u64,
+    pub(crate) nodes_processed: u64,
 }
 
 /// Per-rule deterministic ROI, invocation history, tree history, and sub-MIP cost tracking.
@@ -131,12 +130,15 @@ pub struct RuleAccount {
     pub calls: u64,
     /// Total invocations producing a verified improving incumbent.
     pub successes: u64,
-    /// Consecutive invocations without improvement (throttles smoothly via `2^-misses`).
+    /// Consecutive invocations without improvement (halved on dual improvements; used by non-tree
+    /// stage backoff).
     pub consecutive_misses: u32,
     /// Cumulative `DetClock` sub-ticks spent by this rule across all stages.
     pub work_spent_sub_ticks: u64,
     /// Tree-stage invocations recorded on this rule.
     pub tree_calls: u64,
+    /// Tree-stage invocations producing a verified improving incumbent.
+    pub(crate) tree_successes: u64,
     /// Cumulative `DetClock` sub-ticks spent by this rule in tree epochs.
     pub tree_work_spent_sub_ticks: u64,
     /// LP work axis checkpoint at the most recent tree invocation.
@@ -160,6 +162,7 @@ impl Default for RuleAccount {
             consecutive_misses: 0,
             work_spent_sub_ticks: 0,
             tree_calls: 0,
+            tree_successes: 0,
             tree_work_spent_sub_ticks: 0,
             last_lp_axis_sub_ticks: 0,
             entry_sum_sub_ticks: 0,
@@ -323,6 +326,8 @@ pub struct PlannedTreeRule {
     pub rule: heur::RuleFamily,
     /// Credit-bounded execution work cap in sub-ticks.
     pub cap_sub_ticks: u64,
+    /// Anti-fragmentation minimum useful cost (sub-ticks) used for headroom reservation.
+    pub min_useful_sub_ticks: u64,
     /// Deterministic priority score used to select this rule.
     pub score: f64,
 }
@@ -364,12 +369,19 @@ pub(crate) fn apply_event_to_account(
     event: RuleOutcomeEvent,
     roi_ema_alpha: f64,
 ) {
+    // 0-work no-ops must not inflate `calls` (`n`) or degrade ROI/cooldowns.
+    if event.work_spent_sub_ticks == 0 && event.outcome == IncumbentOutcome::NoImprovement {
+        return;
+    }
     acc.calls = acc.calls.saturating_add(1);
     acc.work_spent_sub_ticks = acc
         .work_spent_sub_ticks
         .saturating_add(event.work_spent_sub_ticks);
     if is_tree {
         acc.tree_calls = acc.tree_calls.saturating_add(1);
+        if event.outcome == IncumbentOutcome::FoundIncumbent {
+            acc.tree_successes = acc.tree_successes.saturating_add(1);
+        }
         acc.tree_work_spent_sub_ticks = acc
             .tree_work_spent_sub_ticks
             .saturating_add(event.work_spent_sub_ticks);

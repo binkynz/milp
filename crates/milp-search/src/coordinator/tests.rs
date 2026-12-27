@@ -685,3 +685,192 @@ fn identity_setup_drops_cuts_that_are_not_in_working_space() {
         assert!(!ready.input.clone_state.cuts_in_working_space);
     }
 }
+
+#[test]
+fn run_root_restart_exempts_restarted_root_sub_mip_from_tree_global_headroom() {
+    // Build a binary packing/covering problem with fractional root LP (odd cycles + knapsack)
+    // and cuts disabled so the restarted root reaches Stage 4 heuristics and records Phase::SubMip.
+    let mut mb = problem::builder::Builder::new();
+    let n = 40_usize;
+    let vars: Vec<_> = (0..n).map(|_| mb.add_binary().unwrap()).collect();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let k = (i + 7) % n;
+        let (vi, vj, vk) = (
+            *vars.get(i).expect("var i"),
+            *vars.get(j).expect("var j"),
+            *vars.get(k).expect("var k"),
+        );
+        mb.add_linear_domain(
+            vec![(vi, 1), (vj, 1), (vk, 1)],
+            domain::Range::AtMost(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                u32::try_from(i).unwrap(),
+            )),
+        )
+        .unwrap();
+    }
+    mb.add_linear_domain(
+        vars.iter()
+            .enumerate()
+            .map(|(i, &c)| (c, (i as i64 % 7) + 3))
+            .collect(),
+        domain::Range::AtLeast(35),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(
+            u32::try_from(n).unwrap(),
+        )),
+    )
+    .unwrap();
+    mb.add_level(
+        problem::objective::Sense::Minimize,
+        vars.iter()
+            .enumerate()
+            .map(|(i, &c)| (c, -((i as i64 % 11) + 5)))
+            .collect::<Vec<_>>(),
+        0_i64,
+        problem::objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    let bundle = branch::state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+    let ctx_arc = Arc::new(branch::state::LevelContext::new(bundle, 0, None).unwrap());
+    let lowered =
+        Arc::new(super::direct::lower_kernel_model(&ctx_arc.problems.kernel_model).unwrap());
+    let mut mip_policy = policy::MipPolicy::default();
+    mip_policy.presolve.enabled = policy::Switch::Off;
+    mip_policy.cuts.enabled = policy::Switch::Off;
+    mip_policy.search.par_root.enabled = policy::Switch::Off;
+    mip_policy.heur.submip.enabled = policy::Switch::On;
+    mip_policy.heur.submip.rens_enabled = policy::Switch::On;
+
+    let mut coord = super::commit::CoordinatorState::new(super::commit::CoordinatorInit {
+        mip_policy,
+        frontier: branch::store::FrontierQueue::new(mip_policy.branch.node_selection),
+        cut_pool: milp_cuts::pool::CutPool::with_capacity(64),
+        fixings: branch::reduced_costs::GlobalFixingTable::default(),
+        incumbent: None,
+        incumbent_kernel_pool: Vec::new(),
+        best_dual_bound: None,
+        held_limits: Vec::new(),
+        root_primals: None,
+    });
+    // Install one valid global fixing so apply_root_restart runs instead of skipping.
+    if let Some(&first_var) = vars.first() {
+        coord.fixings.table.mutate(None, |tbl| {
+            let _ = tbl.merge_fixings(&[branch::reduced_costs::GlobalFixing::new(
+                first_var,
+                domain::Side::Upper,
+                0,
+                ctx_arc.objective.base_validity,
+            )]);
+        });
+    }
+    let barrier_runner = super::barrier::BarrierRunner::new_with_lowered(
+        exec::Execution::Inline,
+        exec::SolveId::new(1),
+        &ctx_arc,
+        Arc::clone(&lowered),
+        None,
+        &mip_policy,
+        0,
+    )
+    .unwrap();
+    let initial_exempt = 12_345_u64;
+    let mut tree = super::ResumableTreeState {
+        ctx_arc: Arc::clone(&ctx_arc),
+        coord,
+        barrier_runner,
+        steering: branch::pseudocost::SteeringTable::new(),
+        root: super::records::RootCarryover {
+            basis: None,
+            deferred_polish: None,
+            initial_postsolve: Arc::clone(&ctx_arc.problems.postsolve),
+            initial_root_dual: None,
+            sub_mip_sub_ticks: initial_exempt,
+        },
+        rc_handoff: super::records::ReducedCostHandoff::default(),
+        symmetry: super::records::SymmetryRuntime::default(),
+        restart: super::records::RestartRuntime {
+            restarts_done: 0,
+            monitor: super::restart::RestartMonitor::new(0, None, None),
+            pending_root: None,
+        },
+        prior: super::records::PriorTreeState {
+            metrics: super::metrics::Metrics::new(),
+            heur: super::heur::scheduler::HeurScheduler::default(),
+            #[cfg(feature = "vipr")]
+            vipr_recorder: None,
+        },
+    };
+    let mut gclk = clock::GlobalClock::new(mip_policy.execution.family_weights());
+    let mut gmetrics = super::metrics::Metrics::new();
+    gmetrics.record_phase(super::metrics::Phase::SubMip, initial_exempt);
+    let mut heur_scheduler = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+    let mut heur_delta = heur::scheduler::SchedulerDelta::new();
+    let env = super::tree_loop::TreeResumeEnv {
+        #[cfg(feature = "vipr")]
+        prob: &prob,
+        active_level: problem::objective::LevelId::new(0),
+        mode: super::SolvePhaseMode::Full,
+        table_retention: super::restart::finalize::TableRetention::PreserveWorkingSpace,
+        mip_policy: &mip_policy,
+        cancel: None,
+        #[cfg(not(feature = "vipr"))]
+        cert_pol: milp_model::kernel::cert_policy::CertificationPolicy::from_policy(
+            mip_policy.cert,
+        ),
+    };
+    let sub_mip_before = gmetrics.phase_sub_ticks(super::metrics::Phase::SubMip);
+    let _step = super::root_helpers::run_root_restart(
+        &mut tree,
+        None,
+        &env,
+        super::SearchAccounting {
+            global_clock: &mut gclk,
+            global_metrics: &mut gmetrics,
+            heur_scheduler: &mut heur_scheduler,
+            heur_delta: &mut heur_delta,
+            observer: &mut crate::NullObserver,
+        },
+    )
+    .unwrap();
+    let sub_mip_after = gmetrics.phase_sub_ticks(super::metrics::Phase::SubMip);
+    let sub_mip_delta = sub_mip_after.saturating_sub(sub_mip_before);
+    assert!(
+        sub_mip_delta > 0,
+        "expected restarted root to record positive Phase::SubMip work"
+    );
+    assert_eq!(
+        tree.root.sub_mip_sub_ticks,
+        initial_exempt.saturating_add(sub_mip_delta)
+    );
+    // Construct clean metrics having only the LP + TreeHeuristics phases to verify exact exemption.
+    let mut lp_only = super::metrics::Metrics::new();
+    lp_only.record_phase(
+        super::metrics::Phase::RootLp,
+        gmetrics.phase_sub_ticks(super::metrics::Phase::RootLp),
+    );
+    lp_only.record_phase(
+        super::metrics::Phase::NodeLp,
+        gmetrics.phase_sub_ticks(super::metrics::Phase::NodeLp),
+    );
+    lp_only.record_phase(
+        super::metrics::Phase::TreeHeuristics,
+        gmetrics.phase_sub_ticks(super::metrics::Phase::TreeHeuristics),
+    );
+    assert!(
+        crate::epoch::global_tree_heur_headroom_sub_ticks(&lp_only, 0) > 0,
+        "expected positive LP-only headroom so the exemption assertion is non-vacuous"
+    );
+    assert_eq!(
+        crate::epoch::global_tree_heur_headroom_sub_ticks(&gmetrics, tree.root.sub_mip_sub_ticks),
+        crate::epoch::global_tree_heur_headroom_sub_ticks(&lp_only, 0)
+    );
+    assert!(
+        crate::epoch::global_tree_heur_headroom_sub_ticks(&gmetrics, initial_exempt)
+            < crate::epoch::global_tree_heur_headroom_sub_ticks(
+                &gmetrics,
+                tree.root.sub_mip_sub_ticks
+            )
+    );
+}

@@ -281,23 +281,14 @@ fn tree_heur_budget_proportions_lns_to_node_lp_on_low_lp_blocks() {
         },
     };
 
-    // Without samples, a cold solve or a node mean, one useful call is setup plus two root LPs.
+    // Without samples or sufficient NodeLp, one useful call (~800k WU) exceeds the initial open
+    // allowance (2 * 262,144 = 524,288 WU), so the unified gate pauses RINS until LP work grows.
     let rins = super::heur::RuleFamily::Rins;
     let need = super::tree_heur::tree_lns_need(&view, rins);
     assert!(need >= wu(800_000) && need < wu(801_000), "{need}");
-    let rins_budget = super::tree_heur::compute_tree_heur_budget(&view, rins, need, None)
-        .expect("funded tree budget");
     assert_eq!(
-        rins_budget, need,
-        "a low node-LP share is raised to one useful call"
-    );
-    let clamped_budget =
-        super::tree_heur::compute_tree_heur_budget(&view, rins, need, Some(wu(2_048)))
-            .expect("funded tree budget");
-    assert_eq!(
-        clamped_budget,
-        wu(2_048),
-        "phase remaining cap must hard-clamp tree LNS budget"
+        super::tree_heur::compute_tree_heur_budget(&view, rins, need, None),
+        None
     );
     let round_budget = super::tree_heur::compute_tree_heur_budget(
         &view,
@@ -325,6 +316,32 @@ fn tree_heur_budget_proportions_lns_to_node_lp_on_low_lp_blocks() {
         },
         ..view
     };
+    let rins_high = super::tree_heur::compute_tree_heur_budget(&high_view, rins, need, None)
+        .expect("funded tree LNS budget at high NodeLp");
+    let rins_allowance = high_view.runtime.heur_scheduler.tree_rule_allowance(
+        rins,
+        wu(6_000_000),
+        wu(2_000_000),
+        600,
+        &high_view.runtime.search_regime,
+        need,
+        &high_view.mip_policy.heur.submip,
+    );
+    let expected_rins_slice = (rins_allowance.remaining_sub_ticks / 10)
+        .min(wu(8_000_000) / 10)
+        .max(need.min(rins_allowance.remaining_sub_ticks));
+    assert_eq!(
+        rins_high, expected_rins_slice,
+        "LNS call slice damps by min(remaining / 10, cum_lp / 10) and floors at min_useful.min(remaining)"
+    );
+    let clamped_budget =
+        super::tree_heur::compute_tree_heur_budget(&high_view, rins, need, Some(wu(2_048)))
+            .expect("funded tree budget");
+    assert_eq!(
+        clamped_budget,
+        wu(2_048),
+        "phase remaining cap must hard-clamp tree LNS budget"
+    );
     let dive_budget = super::tree_heur::compute_tree_heur_budget(
         &high_view,
         super::heur::RuleFamily::Dive(milp_model::kernel::dive::DiveArm::Fractional),
@@ -332,10 +349,19 @@ fn tree_heur_budget_proportions_lns_to_node_lp_on_low_lp_blocks() {
         None,
     )
     .expect("funded tree budget");
+    let std_allowance = high_view.runtime.heur_scheduler.tree_rule_allowance(
+        super::heur::RuleFamily::Dive(milp_model::kernel::dive::DiveArm::Fractional),
+        wu(6_000_000),
+        wu(2_000_000),
+        600,
+        &high_view.runtime.search_regime,
+        1,
+        &high_view.mip_policy.heur.submip,
+    );
+    let expected_std_slice = (std_allowance.remaining_sub_ticks / 10).min(wu(8_000_000) / 10);
     assert_eq!(
-        dive_budget,
-        wu(500_000),
-        "below its 64-step horizon a dive is bounded by lp_ref / 16"
+        dive_budget, expected_std_slice,
+        "Standard call slice is damped by min(remaining / 10, cum_lp / 10)"
     );
     let pump_budget = super::tree_heur::compute_tree_heur_budget(
         &high_view,
@@ -352,9 +378,9 @@ fn tree_heur_budget_proportions_lns_to_node_lp_on_low_lp_blocks() {
         None,
     )
     .expect("funded tree budget");
-    assert!(
-        lp_free_budget < wu(8_192),
-        "an LP-free call is bounded by its sweep horizon, not the LP share ({lp_free_budget})"
+    assert_eq!(
+        lp_free_budget, expected_std_slice,
+        "LP-free Standard call shares damped allowance slice"
     );
 
     // A phase cap below the smallest useful call skips the rule.
@@ -826,19 +852,32 @@ fn tree_lns_cap_reaches_submip_work_cap_and_deferred_root_fires_once() {
         },
     };
 
-    // 12M lp_ref / 4 * 3/2 = 4.5M WU, clamped at 2,048 ticks (2,097,152 WU) or phase rem cap.
+    // 12M lp_ref damped to remaining / 10 under the unified allowance formula, clamped by phase rem cap.
+    let rins_allowance = view.runtime.heur_scheduler.tree_rule_allowance(
+        super::heur::RuleFamily::Rins,
+        view.clock_ctx
+            .metrics
+            .phase_sub_ticks(metrics::Phase::NodeLp),
+        view.clock_ctx
+            .metrics
+            .phase_sub_ticks(metrics::Phase::RootLp),
+        view.clock_ctx.metrics.nodes_processed(),
+        &view.runtime.search_regime,
+        0,
+        &view.mip_policy.heur.submip,
+    );
     let unclipped =
         super::tree_heur::compute_tree_heur_budget(&view, super::heur::RuleFamily::Rins, 0, None)
             .expect("funded tree budget");
-    assert_eq!(unclipped, policy::DetBudget::from_ticks(2_048).sub_ticks());
+    assert_eq!(unclipped, rins_allowance.remaining_sub_ticks / 10);
     let bounded = super::tree_heur::compute_tree_heur_budget(
         &view,
         super::heur::RuleFamily::Rins,
         0,
-        Some(wu(1_500_000)),
+        Some(wu(300_000)),
     )
     .expect("funded tree budget");
-    assert_eq!(bounded, wu(1_500_000));
+    assert_eq!(bounded, wu(300_000));
 
     let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
     let assign = epoch::WorkerEpochAssignment {
@@ -861,6 +900,53 @@ fn tree_lns_cap_reaches_submip_work_cap_and_deferred_root_fires_once() {
     let res2 =
         super::execute::execute_worker_assignment(&mut slot, &assign, &view, None).expect("run2");
     assert!(res2.primal.heur_delta.events.is_empty());
+
+    // Even after a cheap early rejection lowers 2 * w / n below lns_need, dispatch refuses to
+    // launch LNS when the assigned cap is below lns_need.
+    let mut cheap_miss_sched = scheduler::HeurScheduler::default();
+    cheap_miss_sched.record_rule_outcome(
+        heur::ExecutionStage::Tree,
+        Some(heur::RuleFamily::Rins),
+        scheduler::IncumbentOutcome::NoImprovement,
+        0.0,
+        wu(100),
+        wu(100_000),
+    );
+    let rins_view = super::EpochSharedView {
+        runtime: super::snapshot::EpochRuntimeMeta {
+            heur_scheduler: Arc::new(cheap_miss_sched),
+            ..view.runtime
+        },
+        ..view
+    };
+    let lns_need = super::tree_heur::tree_lns_need(&rins_view, heur::RuleFamily::Rins);
+    assert!(lns_need > wu(200));
+    let undersized = epoch::WorkerEpochAssignment {
+        worker_id: clock::WorkerId::MAIN,
+        kind: super::search::EpochTaskKind::HeuristicRule(heur::RuleFamily::Rins),
+        node: None,
+        tree_heur: Some(heur::RuleFamily::Rins),
+        tree_heur_cap_sub_ticks: Some(lns_need - 1),
+        heur_mode: epoch::TreeHeurMode::SingleSlot,
+        apply_tree_cuts: false,
+        work_cap_sub_ticks: mip.search.epoch.epoch_work_budget.sub_ticks(),
+    };
+    let skipped = super::tree_heur::dispatch_worker_tree_heur(
+        &mut slot,
+        &rins_view,
+        &undersized,
+        super::tree_heur_ctx::TreeNodeHeurContext {
+            local_boxes: None,
+            node_primals: None,
+            node_lower_bound: None,
+            live_lp: super::tree_heur_ctx::LiveLpAccess::Detached,
+            stop_sub_ticks: None,
+        },
+        None,
+    )
+    .expect("undersized LNS skips cleanly");
+    assert!(skipped.heur_delta.events.is_empty());
+    assert!(skipped.candidates.is_empty());
 }
 
 #[test]

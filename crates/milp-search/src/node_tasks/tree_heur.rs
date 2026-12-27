@@ -454,32 +454,51 @@ pub(super) fn compute_tree_heur_budget(
         .clock_ctx
         .metrics
         .phase_sub_ticks(metrics::Phase::RootLp);
-    let lp_ref = node_lp_sub.saturating_add(root_lp_sub.min(node_lp_sub));
-    if heur_rule.lns_class() == heur::LnsClass::Lns {
-        // Smoothly scale LNS share from SearchRegime normalized gap, bounding pre-incumbent
-        // RENS spend strictly below incumbent-based LNS so Standard discovery isn't crowded out.
-        let lns_cap = view.mip_policy.heur.submip.submip_work_cap.sub_ticks();
-        let share_frac =
-            if heur_rule == heur::RuleFamily::Rens && view.bounds.incumbent_bound.is_none() {
-                0.125 + 0.075 * view.runtime.search_regime.normalized_gap()
-            } else {
-                0.25 + 0.125 * view.runtime.search_regime.normalized_gap()
-            };
-        let share = ((lp_ref as f64) * share_frac).round() as u64;
-        let raw = share.max(lns_need_sub_ticks).min(lns_cap);
-        return Some(phase_rem_cap_sub_ticks.map_or(raw, |cap| raw.min(cap).max(1)));
+    let nodes_processed = view.clock_ctx.metrics.nodes_processed();
+    let is_lns = heur_rule.lns_class() == heur::LnsClass::Lns;
+    let prior_cost = if is_lns {
+        lns_need_sub_ticks
+    } else {
+        epoch::min_useful_tree_cost_sub_ticks(
+            heur_rule,
+            epoch::TreeRuleCosts::for_model(
+                &view.ctx.problems.kernel_model,
+                view.mip_policy.execution.family_weights(),
+            ),
+            &view.clock_ctx.metrics,
+            &view.mip_policy.heur,
+        )
+    };
+    let allowance = view.runtime.heur_scheduler.tree_rule_allowance(
+        heur_rule,
+        node_lp_sub,
+        root_lp_sub,
+        nodes_processed,
+        &view.runtime.search_regime,
+        prior_cost,
+        &view.mip_policy.heur.submip,
+    );
+    if !allowance.can_launch || allowance.call_slice_sub_ticks == 0 {
+        return None;
     }
-
-    // A Standard rule gets at least its smallest useful call, or is skipped.
-    let (useful_floor, ceiling) = standard_rule_bounds(view, heur_rule);
-    let raw = ceiling.max(useful_floor);
+    let raw = allowance.call_slice_sub_ticks;
+    if is_lns {
+        let lns_cap = view.mip_policy.heur.submip.submip_work_cap.sub_ticks();
+        let clamped = raw.min(lns_cap);
+        if clamped == 0 {
+            return None;
+        }
+        return Some(phase_rem_cap_sub_ticks.map_or(clamped, |cap| clamped.min(cap).max(1)));
+    }
+    let useful_floor = allowance.min_useful_sub_ticks;
     match phase_rem_cap_sub_ticks {
         None => Some(raw),
         Some(cap) => (cap >= useful_floor).then(|| raw.min(cap).max(1)),
     }
 }
 
-/// Smallest useful and largest tree budget of `rule`.
+/// Smallest useful cost and unified per-call slice of `rule`.
+#[cfg(test)]
 pub(super) fn standard_rule_bounds(
     view: &super::EpochSharedView,
     rule: heur::RuleFamily,
@@ -488,15 +507,27 @@ pub(super) fn standard_rule_bounds(
         &view.ctx.problems.kernel_model,
         view.mip_policy.execution.family_weights(),
     );
-    let heur_pol = &view.mip_policy.heur;
+    let prior = epoch::min_useful_tree_cost_sub_ticks(
+        rule,
+        costs,
+        &view.clock_ctx.metrics,
+        &view.mip_policy.heur,
+    );
+    let allowance = view.runtime.heur_scheduler.tree_rule_allowance(
+        rule,
+        view.clock_ctx
+            .metrics
+            .phase_sub_ticks(metrics::Phase::NodeLp),
+        view.clock_ctx
+            .metrics
+            .phase_sub_ticks(metrics::Phase::RootLp),
+        view.clock_ctx.metrics.nodes_processed(),
+        &view.runtime.search_regime,
+        prior,
+        &view.mip_policy.heur.submip,
+    );
     (
-        epoch::min_useful_tree_cost_sub_ticks(
-            rule,
-            costs,
-            &view.clock_ctx.metrics,
-            &view.runtime.heur_scheduler,
-            heur_pol,
-        ),
-        epoch::standard_tree_budget_ceiling(rule, costs, &view.clock_ctx.metrics, heur_pol),
+        allowance.min_useful_sub_ticks,
+        allowance.call_slice_sub_ticks,
     )
 }

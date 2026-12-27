@@ -1,16 +1,12 @@
 //! Deterministic `DetClock`-normalized configuration governing [`super::HeurScheduler`].
 //!
 //! Splits scheduler tuning parameters into cohesive sub-configurations for
-//! credit-pool LP shares, live-node warm-basis diving budgets, and ROI/backoff
+//! initial setup credits, live-node warm-basis diving budgets, and ROI/backoff
 //! adaptation.
 
 use milp_core::clock;
 use milp_model::policy;
 
-const DEFAULT_STD_LP_SHARE_MIN: f64 = 0.06;
-const DEFAULT_STD_LP_SHARE_MAX: f64 = 0.16;
-const DEFAULT_LNS_LP_SHARE_MIN: f64 = 0.08;
-const DEFAULT_LNS_LP_SHARE_MAX: f64 = 0.18;
 const DEFAULT_STD_INIT_WU: u64 = 16_384;
 const DEFAULT_LNS_INIT_WU: u64 = 262_144;
 const DEFAULT_LIVE_DIVE_LP_SHARE: f64 = 0.025;
@@ -21,17 +17,9 @@ const DEFAULT_GAP_DECAY_RATE: f64 = 1.50;
 const DEFAULT_MAX_MISS_BACKOFF_SHIFT: u32 = 5;
 const DEFAULT_MAX_LNS_BACKOFF_SHIFT: u32 = 3;
 
-/// LP work shares and initial setup credits for Standard and LNS credit pools.
+/// Initial setup credits for Standard and LNS heuristic pacing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BudgetShareConfig {
-    /// Minimum LP work share accrued to Standard heuristics at near-closed gaps.
-    pub std_lp_share_min: f64,
-    /// Maximum LP work share accrued to Standard heuristics at open gaps.
-    pub std_lp_share_max: f64,
-    /// Minimum LP work share accrued to LNS sub-MIP heuristics at tight gaps.
-    pub lns_lp_share_min: f64,
-    /// Maximum LP work share accrued to LNS sub-MIP heuristics at open gaps.
-    pub lns_lp_share_max: f64,
     /// Initial setup credit allowance for Standard rules in sub-ticks.
     pub std_initial_credit_sub_ticks: u64,
     /// Initial setup credit allowance for LNS rules in sub-ticks.
@@ -42,10 +30,6 @@ impl Default for BudgetShareConfig {
     fn default() -> Self {
         let wu = clock::DetClock::work_units_to_sub_ticks;
         Self {
-            std_lp_share_min: DEFAULT_STD_LP_SHARE_MIN,
-            std_lp_share_max: DEFAULT_STD_LP_SHARE_MAX,
-            lns_lp_share_min: DEFAULT_LNS_LP_SHARE_MIN,
-            lns_lp_share_max: DEFAULT_LNS_LP_SHARE_MAX,
             std_initial_credit_sub_ticks: wu(DEFAULT_STD_INIT_WU),
             lns_initial_credit_sub_ticks: wu(DEFAULT_LNS_INIT_WU),
         }
@@ -101,7 +85,7 @@ impl Default for AdaptationConfig {
 /// Deterministic `DetClock`-normalized parameters governing [`super::HeurScheduler`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SchedulerConfig {
-    /// LP work shares and initial credits for Standard and LNS credit pools.
+    /// Initial setup credits for Standard and LNS heuristic pacing.
     pub budget: BudgetShareConfig,
     /// Credit share and per-dive bounds for live-node warm-basis diving.
     pub live_dive: LiveDiveBudgetConfig,
@@ -117,10 +101,6 @@ impl SchedulerConfig {
         if heur_policy.enabled.is_off() {
             cfg.budget.std_initial_credit_sub_ticks = 0;
             cfg.budget.lns_initial_credit_sub_ticks = 0;
-            cfg.budget.std_lp_share_min = 0.0;
-            cfg.budget.std_lp_share_max = 0.0;
-            cfg.budget.lns_lp_share_min = 0.0;
-            cfg.budget.lns_lp_share_max = 0.0;
             cfg.live_dive.lp_share = 0.0;
         }
         cfg

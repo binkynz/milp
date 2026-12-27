@@ -428,7 +428,7 @@ fn tree_lns_respects_scheduler_roi_decay_and_mixed_split_reserves_completion() {
         "split budgets must fit within frame: search_cap={search_cap} reserve={reserve} frame={frame}"
     );
 
-    // After consecutive LNS misses, Tree cooldown backs off smoothly up to max_lns_backoff_shift.
+    // After consecutive LNS misses, anti-fragmentation cost tracks `2 * w_spent / n`.
     let mut suite = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
     for _ in 0..4 {
         suite.scheduler.record_rule_outcome(
@@ -440,14 +440,13 @@ fn tree_lns_respects_scheduler_roi_decay_and_mixed_split_reserves_completion() {
             wu(100_000),
         );
     }
-    let max_lns_shift = suite.scheduler.config().adaptation.max_lns_backoff_shift;
     assert_eq!(
         suite.scheduler.tree_rule_cooldown_sub_ticks(
             heur::RuleFamily::Rins,
             wu(32_768),
             &suite.heur_policy.submip,
         ),
-        wu(32_768) << 4_u32.min(max_lns_shift)
+        wu(131_072)
     );
 }
 
@@ -1215,7 +1214,7 @@ fn tree_lns_schedules_and_executes_under_nominal_gap_after_first_miss_without_lo
         wu(16_384),
     );
 
-    // Advance NodeLp by 2x base cooldown (65,536 WU) -> total 81,920 WU.
+    // Advance NodeLp so the unified allowance resumes past `2 * min_lns` (`65,536 WU`).
     let mut m = metrics::Metrics::default();
     m.record_phase(metrics::Phase::NodeLp, wu(81_920));
     let r_nominal = regime::SearchRegime::from_f64_bounds_and_metrics(

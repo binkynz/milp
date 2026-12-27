@@ -35,6 +35,7 @@ pub(super) fn run_root_restart(
         heur_delta,
         observer,
     } = accounting;
+    let sub_mip_before = global_metrics.phase_sub_ticks(metrics::Phase::SubMip);
     let outcome = launch_root_restart(
         tree,
         resume,
@@ -46,7 +47,15 @@ pub(super) fn run_root_restart(
             heur_delta,
             observer: &mut *observer,
         },
-    )?;
+    );
+    // Every restarted-root outcome (including Stopped, resumed restarts, and Skipped/Closed/
+    // Infeasible/Unbounded/Err) may merge root-stage Phase::SubMip work into global_metrics;
+    // record that delta on RootCarryover so it stays exempt from the tree global-cap numerator.
+    let sub_mip_delta = global_metrics
+        .phase_sub_ticks(metrics::Phase::SubMip)
+        .saturating_sub(sub_mip_before);
+    tree.root.sub_mip_sub_ticks = tree.root.sub_mip_sub_ticks.saturating_add(sub_mip_delta);
+    let outcome = outcome?;
     let (restarted, sym_status, stopped_reason) = match outcome {
         restart::root_restart::RootRestartOutcome::Skipped
         | restart::root_restart::RootRestartOutcome::Closed => {

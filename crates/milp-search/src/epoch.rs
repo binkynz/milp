@@ -1,7 +1,6 @@
 //! Pure deterministic barrier epoch planning matching `specs/EpochCoordinator.tla`.
 
 use milp_core::clock;
-use milp_core::util;
 use milp_exact::number;
 use milp_heur::{self as heur, dive, scheduler, verify};
 use milp_model::kernel::{cert_policy, metrics, model, propagation, regime};
@@ -139,16 +138,15 @@ const fn is_lp_backed(rule: heur::RuleFamily) -> bool {
     )
 }
 
-/// Smallest useful tree budget (sub-ticks) of `rule`: setup plus
-/// [`dive::min_useful_lp_steps`] LP steps (LP-backed) or one sweep (LP-free), raised to twice
-/// the family's mean tree call up to [`standard_tree_budget_ceiling`], so a rule that keeps
-/// exhausting its budget gets doubling calls at halving frequency.
+/// Prior cost (sub-ticks) of one useful tree call of `rule` before empirical samples exist:
+/// setup plus [`dive::min_useful_lp_steps`] LP steps (LP-backed) or one sweep (LP-free).
+/// After the first non-zero-work call, the scheduler's unified allowance formula replaces this
+/// prior with `2 * w_spent / n`.
 #[must_use]
 pub(crate) fn min_useful_tree_cost_sub_ticks(
     rule: heur::RuleFamily,
     costs: TreeRuleCosts,
     search_metrics: &metrics::Metrics,
-    sched: &scheduler::HeurScheduler,
     heur_pol: &policy::HeurPolicy,
 ) -> u64 {
     let steps = if is_lp_backed(rule) {
@@ -156,75 +154,8 @@ pub(crate) fn min_useful_tree_cost_sub_ticks(
     } else {
         1
     };
-    let estimate = costs.call_sub_ticks(rule, steps, search_metrics);
-    let doubled_history = sched
-        .tree_family_average_work_sub_ticks(rule)
-        .saturating_mul(2)
-        .min(standard_tree_budget_ceiling(
-            rule,
-            costs,
-            search_metrics,
-            heur_pol,
-        ));
 
-    estimate.max(doubled_history).max(1)
-}
-
-/// Largest Standard tree budget (sub-ticks) of `rule`: `1/16` of the LP reference work,
-/// bounded by a call over the full dive planning horizon ([`dive::planning_depth`] steps).
-#[must_use]
-pub(crate) fn standard_tree_budget_ceiling(
-    rule: heur::RuleFamily,
-    costs: TreeRuleCosts,
-    search_metrics: &metrics::Metrics,
-    heur_pol: &policy::HeurPolicy,
-) -> u64 {
-    let node_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
-    let root_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
-    let lp_ref = node_lp_sub.saturating_add(root_lp_sub.min(node_lp_sub));
-    let horizon = util::sat_u64(dive::planning_depth(heur_pol));
-
-    (lp_ref / 16).min(costs.call_sub_ticks(rule, horizon, search_metrics))
-}
-
-/// Independent baseline floor (sub-ticks) for the strong-branching work share subtracted when
-/// computing [`matched_lns_sub_ticks`]. Kept separate from strong-branching warmup policy so
-/// changes to branching budgets cannot silently alter LNS sub-MIP grants.
-const LNS_SB_BASELINE_FLOOR_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(16_384);
-
-/// Independent baseline strong-branching work (sub-ticks) before excess is matched by LNS:
-/// one quarter of the sum of tree LP work (root LP counted at most once over) and
-/// [`LNS_SB_BASELINE_FLOOR_SUB_TICKS`].
-#[must_use]
-pub(super) fn lns_sb_baseline_sub_ticks(search_metrics: &metrics::Metrics) -> u64 {
-    let root_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
-    let node_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
-    let effective_lp_sub = node_lp_sub
-        .saturating_add(root_lp_sub.min(node_lp_sub))
-        .saturating_add(LNS_SB_BASELINE_FLOOR_SUB_TICKS);
-
-    (effective_lp_sub / 4).max(1)
-}
-
-/// Work (sub-ticks) granted to tree sub-MIPs on top of their LP-work share: the strong-branching
-/// work beyond [`lns_sb_baseline_sub_ticks`], weighted by `1 - normalized_gap`. The weight is `0`
-/// without an incumbent or dual bound and nears `1` as the gap closes. The LP share shrinks with
-/// the gap, so a search that branches expensively under a nearly tight bound would otherwise barely
-/// look for the better incumbent that closes it.
-///
-/// This is a ceiling on work over the level's lifetime, not a per-epoch grant: each barrier
-/// recomputes it from the level's cumulative counters, so a tick of excess is matched at most once.
-#[must_use]
-pub(crate) fn matched_lns_sub_ticks(
-    search_metrics: &metrics::Metrics,
-    search_regime: &regime::SearchRegime,
-) -> u64 {
-    let excess = search_metrics
-        .phase_sub_ticks(metrics::Phase::StrongBranching)
-        .saturating_sub(lns_sb_baseline_sub_ticks(search_metrics));
-    let weight = (1.0 - search_regime.normalized_gap()).clamp(0.0, 1.0);
-
-    util::f64_to_u64_clamped((excess as f64 * weight).round()).min(excess)
+    costs.call_sub_ticks(rule, steps, search_metrics).max(1)
 }
 
 pub(crate) fn epoch_regime(
@@ -326,6 +257,8 @@ pub(crate) struct EpochPlanTelemetry<'a> {
     pub(crate) search_metrics: &'a metrics::Metrics,
     pub(crate) heur_scheduler: &'a scheduler::HeurScheduler,
     pub(crate) has_fresh_tree_frac_snapshot: bool,
+    /// Root-stage `Phase::SubMip` work exempt from the tree global-cap numerator.
+    pub(crate) exempt_sub_mip_sub_ticks: u64,
 }
 
 /// Bundled deterministic coordinator state consumed by [`plan_epoch_with_tracker`].
@@ -402,6 +335,39 @@ struct DueTreeRules {
     standard_assigned: bool,
 }
 
+/// Numerator of the global tree-heuristic-to-LP work ratio cap (`K_NUM / K_DEN`).
+pub(super) const GLOBAL_TREE_HEUR_CAP_NUM: u128 = 1;
+/// Denominator of the global tree-heuristic-to-LP work ratio cap (`K_NUM / K_DEN`).
+pub(super) const GLOBAL_TREE_HEUR_CAP_DEN: u128 = 2;
+
+/// Remaining global tree-heuristic admission headroom (sub-ticks) against
+/// `(tree_heur + (sub_mip - exempt_sub_mip)) <= (K_NUM / K_DEN) * (root_lp + node_lp)`.
+///
+/// This is an admission gate evaluated at epoch planning, not a hard cumulative bound:
+/// in-flight work, live dives, completion headroom, and post-search polish can exceed it.
+/// `exempt_sub_mip_sub_ticks` excludes root-stage `Phase::SubMip` spend captured on tree entry
+/// (`RootCarryover::sub_mip_sub_ticks`) and accumulated across root restarts. Post-search polish
+/// (`commit::polish`) also records `Phase::SubMip` after the tree loop exits, so it is not
+/// charged during tree epochs.
+pub(crate) fn global_tree_heur_headroom_sub_ticks(
+    search_metrics: &metrics::Metrics,
+    exempt_sub_mip_sub_ticks: u64,
+) -> u64 {
+    let total_lp = search_metrics
+        .phase_sub_ticks(metrics::Phase::RootLp)
+        .saturating_add(search_metrics.phase_sub_ticks(metrics::Phase::NodeLp));
+    let tree_sub_mip = search_metrics
+        .phase_sub_ticks(metrics::Phase::SubMip)
+        .saturating_sub(exempt_sub_mip_sub_ticks);
+    let total_tree_heur = search_metrics
+        .phase_sub_ticks(metrics::Phase::TreeHeuristics)
+        .saturating_add(tree_sub_mip);
+    let cap =
+        u64::try_from((u128::from(total_lp) * GLOBAL_TREE_HEUR_CAP_NUM) / GLOBAL_TREE_HEUR_CAP_DEN)
+            .unwrap_or(u64::MAX);
+    cap.saturating_sub(total_tree_heur)
+}
+
 impl DueTreeRules {
     fn select(input: &EpochPlanInput<'_>, workers: usize) -> Self {
         let single_slot = |(rule, cap)| (rule, cap, TreeHeurMode::SingleSlot);
@@ -417,10 +383,35 @@ impl DueTreeRules {
         } else if workers == 1 {
             (select_due_tree_rule(input, None).map(single_slot), None)
         } else {
-            (
-                select_due_tree_rule(input, Some(heur::LnsClass::Lns)).map(single_slot),
-                select_due_tree_rule(input, Some(heur::LnsClass::Standard)).map(single_slot),
-            )
+            // In multi-worker epochs, LNS is selected first for the trailing worker using
+            // `headroom`. If the winning LNS rule exceeds `headroom` (`BlockedByHeadroom`),
+            // `std_headroom` becomes `0` so Standard rules cannot drain the reserved headroom on
+            // `--threads >= 2` either. When no LNS rule is due (`NoneDue`), Standard keeps the
+            // full headroom.
+            let headroom = global_tree_heur_headroom_sub_ticks(
+                input.telemetry.search_metrics,
+                input.telemetry.exempt_sub_mip_sub_ticks,
+            );
+            let (lns, std_headroom) = match select_due_tree_rule_with_headroom(
+                input,
+                Some(heur::LnsClass::Lns),
+                headroom,
+            ) {
+                HeadroomPick::Selected(rule, cap) => {
+                    (Some(single_slot((rule, cap))), headroom.saturating_sub(cap))
+                }
+                HeadroomPick::BlockedByHeadroom => (None, 0),
+                HeadroomPick::NoneDue => (None, headroom),
+            };
+            let standard = match select_due_tree_rule_with_headroom(
+                input,
+                Some(heur::LnsClass::Standard),
+                std_headroom,
+            ) {
+                HeadroomPick::Selected(rule, cap) => Some(single_slot((rule, cap))),
+                HeadroomPick::BlockedByHeadroom | HeadroomPick::NoneDue => None,
+            };
+            (lns, standard)
         };
 
         Self {
@@ -616,13 +607,7 @@ struct EpochTreeCostModel<'a> {
 
 impl scheduler::TreeCostModel for EpochTreeCostModel<'_> {
     fn min_useful_sub_ticks(&self, rule: heur::RuleFamily) -> u64 {
-        min_useful_tree_cost_sub_ticks(
-            rule,
-            self.costs,
-            self.metrics,
-            self.heur_scheduler,
-            self.heur_policy,
-        )
+        min_useful_tree_cost_sub_ticks(rule, self.costs, self.metrics, self.heur_policy)
     }
 
     fn lns_need_sub_ticks(&self, rule: heur::RuleFamily) -> u64 {
@@ -636,13 +621,37 @@ impl scheduler::TreeCostModel for EpochTreeCostModel<'_> {
     }
 }
 
+/// Distinguishes a due winner blocked by tight global headroom from no due rule at all so
+/// multi-worker selection can reserve headroom for a blocked LNS winner instead of letting
+/// Standard rules drain it.
+enum HeadroomPick {
+    Selected(heur::RuleFamily, u64),
+    BlockedByHeadroom,
+    NoneDue,
+}
+
 fn select_due_tree_rule(
     input: &EpochPlanInput<'_>,
     class_filter: Option<heur::LnsClass>,
 ) -> Option<(heur::RuleFamily, u64)> {
+    let headroom = global_tree_heur_headroom_sub_ticks(
+        input.telemetry.search_metrics,
+        input.telemetry.exempt_sub_mip_sub_ticks,
+    );
+    match select_due_tree_rule_with_headroom(input, class_filter, headroom) {
+        HeadroomPick::Selected(rule, cap) => Some((rule, cap)),
+        HeadroomPick::BlockedByHeadroom | HeadroomPick::NoneDue => None,
+    }
+}
+
+fn select_due_tree_rule_with_headroom(
+    input: &EpochPlanInput<'_>,
+    class_filter: Option<heur::LnsClass>,
+    global_headroom: u64,
+) -> HeadroomPick {
     let search_regime = input.telemetry.search_regime;
-    if search_regime.is_gap_closed() {
-        return None;
+    if search_regime.is_gap_closed() || global_headroom == 0 {
+        return HeadroomPick::NoneDue;
     }
 
     let heur_pol = &input.mip_policy.heur;
@@ -675,11 +684,17 @@ fn select_due_tree_rule(
         incumbent_pool_len: input.bounds.incumbent_pool_len,
     };
 
-    input
-        .telemetry
-        .heur_scheduler
-        .select_best_tree_rule(&req)
-        .map(|picked| (picked.rule, picked.cap_sub_ticks))
+    let Some(picked) = input.telemetry.heur_scheduler.select_best_tree_rule(&req) else {
+        return HeadroomPick::NoneDue;
+    };
+    // Intentionally reserve headroom when the top-ranked winner exceeds it: skipping an expensive
+    // LNS winner lets cheap LP-free Standard rules continuously drain the shared global cap and
+    // starve LNS.
+    if global_headroom < picked.min_useful_sub_ticks {
+        return HeadroomPick::BlockedByHeadroom;
+    }
+
+    HeadroomPick::Selected(picked.rule, picked.cap_sub_ticks.min(global_headroom))
 }
 
 #[cfg(test)]

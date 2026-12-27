@@ -511,3 +511,47 @@ fn with_ablation_forwards_parent_overrides_into_submip() {
         "disabling all cut families via with_ablation must change sub-MIP execution"
     );
 }
+
+#[test]
+fn nested_submip_disables_recursive_heuristics() {
+    use milp_heur::submip::{self, SubSolveRunner as _};
+
+    let spec = submip::SubMipSpec::from_fixed(
+        Vec::new(),
+        heur::CandidateSource::Rens,
+        Some(heur::RuleFamily::Rens),
+    );
+    let heur_pol = policy::HeurPolicy::default();
+    let lp_pol = policy::LpBridgePolicy::default();
+    let sub_pol = super::SearchSubSolveRunner::build_sub_policy(
+        &spec,
+        &submip::SubMipExtraInput::default(),
+        &heur_pol,
+        &lp_pol,
+        super::SubMipCaps {
+            budget_sub_ticks: 100_000,
+            stop_sub_ticks: 100_000,
+        },
+        super::StopPolicy::Full,
+    );
+    // Nested sub-MIPs disable recursive sub-MIP heuristics and enforce `submip_depth == 0`.
+    assert!(sub_pol.heur.submip.enabled.is_off());
+
+    let km = build_sub_solve_knapsack(8);
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let out = super::SearchSubSolveRunner::at_depth(1)
+        .solve_submip(
+            submip::SubSolveRequest {
+                km: &km,
+                spec: &spec,
+                extras: submip::SubMipExtraInput::default(),
+                heur_policy: &heur_pol,
+                lp_policy: &lp_pol,
+            },
+            None,
+            &mut clk,
+        )
+        .expect("depth-guarded sub-solve returns cleanly");
+    assert_eq!(out.reach, submip::SubMipReach::NotRun);
+    assert_eq!(clk.spent_sub_ticks(), 0);
+}
