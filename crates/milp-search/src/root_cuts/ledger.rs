@@ -106,7 +106,7 @@ impl RootCutLedger {
         self.refresh_where(cut_pool, |row, _| row.slack_streak == 0);
     }
 
-    /// Resets the pool age of live rows about to reach `pool_age`, so the pool never evicts an
+    /// Resets the pool age of live rows about to reach `pool_age`, so ageing never evicts an
     /// entry the LP still holds.
     pub(super) fn protect_from_eviction(&self, cut_pool: &mut pool::CutPool, pool_age: u32) {
         self.refresh_where(cut_pool, |_, entry| {

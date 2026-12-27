@@ -319,7 +319,7 @@ pub(super) struct PoolCutSink<'a> {
     budget: &'a mut CutPassBudget,
     accepted: Vec<cut::Cut>,
     pool_refs: Vec<row_origin::StampedPoolRef>,
-    accepted_rrefs: BTreeSet<row_origin::RowRef>,
+    protected: BTreeSet<row_origin::RowRef>,
     scope: validity::Validity,
 }
 
@@ -329,13 +329,14 @@ impl<'a> PoolCutSink<'a> {
         budget: &'a mut CutPassBudget,
         capacity: usize,
         scope: validity::Validity,
+        protected: BTreeSet<row_origin::RowRef>,
     ) -> Self {
         Self {
             cut_pool,
             budget,
             accepted: Vec::with_capacity(capacity),
             pool_refs: Vec::with_capacity(capacity),
-            accepted_rrefs: BTreeSet::new(),
+            protected,
             scope,
         }
     }
@@ -347,7 +348,7 @@ impl<'a> PoolCutSink<'a> {
         Vec<row_origin::StampedPoolRef>,
         BTreeSet<row_origin::RowRef>,
     ) {
-        (self.accepted, self.pool_refs, self.accepted_rrefs)
+        (self.accepted, self.pool_refs, self.protected)
     }
 }
 
@@ -357,11 +358,14 @@ impl CutSink for PoolCutSink<'_> {
         if !self.budget.can_accept_cut(nnz) {
             return Ok(false);
         }
-        let Some(sref) = self.cut_pool.insert(candidate.clone()) else {
+        let Some(sref) = self
+            .cut_pool
+            .insert_protecting(candidate.clone(), &self.protected)
+        else {
             return Ok(false);
         };
         self.budget.consume_cut(nnz);
-        self.accepted_rrefs.insert(sref.row_ref);
+        self.protected.insert(sref.row_ref);
         self.pool_refs.push(sref);
         self.accepted.push(candidate);
         Ok(true)
@@ -447,6 +451,8 @@ pub trait CutSeparator {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use milp_core::problem::{column, objective};
     use milp_core::space::{node, validity};
     use milp_model::kernel::{cut, cut_proof as cp};
@@ -500,7 +506,13 @@ mod tests {
         let mut budget = super::CutPassBudget::new(1, 2, 100);
 
         {
-            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4, sample_scope());
+            let mut sink = super::PoolCutSink::new(
+                &mut cut_pool,
+                &mut budget,
+                4,
+                sample_scope(),
+                BTreeSet::new(),
+            );
             // Oversized cut must be rejected without entering the pool.
             assert_eq!(sink.push_cut(sample_cut(&[0, 1, 2], 1)), Ok(false));
             assert_eq!(sink.accepted_count(), 0);
@@ -510,7 +522,13 @@ mod tests {
         assert_eq!(cut_pool.len(), 0);
 
         {
-            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4, sample_scope());
+            let mut sink = super::PoolCutSink::new(
+                &mut cut_pool,
+                &mut budget,
+                4,
+                sample_scope(),
+                BTreeSet::new(),
+            );
             // Cut fitting within budget is accepted and charged.
             assert_eq!(sink.push_cut(sample_cut(&[0, 1], 1)), Ok(true));
             assert_eq!(sink.accepted_count(), 1);
@@ -521,7 +539,13 @@ mod tests {
         assert_eq!(cut_pool.len(), 1);
 
         {
-            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4, sample_scope());
+            let mut sink = super::PoolCutSink::new(
+                &mut cut_pool,
+                &mut budget,
+                4,
+                sample_scope(),
+                BTreeSet::new(),
+            );
             // Subsequent cut exceeds remaining cut count and must not enter the pool.
             assert_eq!(sink.push_cut(sample_cut(&[2], 1)), Ok(false));
             assert_eq!(sink.accepted_count(), 0);
@@ -544,7 +568,8 @@ mod tests {
 
             let mut cut_pool = pool::CutPool::with_capacity(8);
             let mut budget = super::CutPassBudget::new(4, 8, 100);
-            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4, scope);
+            let mut sink =
+                super::PoolCutSink::new(&mut cut_pool, &mut budget, 4, scope, BTreeSet::new());
             assert_eq!(sink.push_cut(sample_cut(&[0, 1], 1)), widened);
             assert_eq!(cut_pool.len(), 0);
         }

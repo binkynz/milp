@@ -800,4 +800,119 @@ mod tests {
         assert!(p2.entry(m1.row_ref).is_some());
         assert!(p2.entry(m4.row_ref).is_some());
     }
+
+    #[test]
+    fn insert_protecting_respects_protected_sticky_and_displaces_unprotected_active() {
+        use std::collections::BTreeSet;
+
+        let x0 = column::Id::new(0);
+        let x1 = column::Id::new(1);
+        let x2 = column::Id::new(2);
+
+        // (a) Every slot protected: returns None cleanly without mutating pool state.
+        let mut full_prot = pool::CutPool::with_capacity(3);
+        let a0 = full_prot
+            .insert(dummy_cut(cut::SeparatorSlot::Mir, x0, 1))
+            .expect("a0");
+        let a1 = full_prot
+            .insert(dummy_cut(cut::SeparatorSlot::Flow, x1, 2))
+            .expect("a1");
+        let a2 = full_prot
+            .insert(dummy_cut(cut::SeparatorSlot::Knapsack, x2, 3))
+            .expect("a2");
+        let all_prot: BTreeSet<_> = [a0.row_ref, a1.row_ref, a2.row_ref].into_iter().collect();
+        let gen_before = full_prot.current_generation();
+        let accepted_before = full_prot.total_accepted();
+        assert_eq!(
+            full_prot.insert_protecting(dummy_cut(cut::SeparatorSlot::Clique, x0, 4), &all_prot),
+            None
+        );
+        assert_eq!(full_prot.len(), 3);
+        assert_eq!(full_prot.current_generation(), gen_before);
+        assert_eq!(full_prot.total_accepted(), accepted_before);
+        for sref in [a0, a1, a2] {
+            let entry = full_prot.entry(sref.row_ref).expect("protected slot live");
+            assert_eq!(entry.generation(), sref.generation);
+            assert_eq!(entry.age(), 0);
+            assert_eq!(entry.state(), pool::PoolEntryState::Dormant);
+        }
+
+        // (b) Mix of sticky, protected dormant, unprotected dormant, and unprotected active slots.
+        let mut p = pool::CutPool::with_capacity(4);
+        let s0 = p
+            .insert(dummy_cut(cut::SeparatorSlot::Mir, x0, 1))
+            .expect("s0");
+        p.mark_sticky(s0.row_ref);
+        let s1 = p
+            .insert(dummy_cut(cut::SeparatorSlot::Flow, x1, 2))
+            .expect("s1");
+        let s3 = p
+            .insert(dummy_cut(cut::SeparatorSlot::Clique, x0, 4))
+            .expect("s3");
+        p.mark_active(s3.row_ref);
+        assert_eq!(p.age_and_purge(100, |_| true), 0);
+        let s2 = p
+            .insert(dummy_cut(cut::SeparatorSlot::Knapsack, x2, 3))
+            .expect("s2");
+
+        let mut protected = BTreeSet::from([s1.row_ref]);
+        let new_a = p
+            .insert_protecting(dummy_cut(cut::SeparatorSlot::ZeroHalf, x1, 5), &protected)
+            .expect("evicts unprotected dormant s2");
+        assert_eq!(new_a.row_ref, s2.row_ref);
+        assert!(new_a.generation > s2.generation);
+        assert_eq!(
+            p.entry(s0.row_ref).map(|e| e.generation()),
+            Some(s0.generation)
+        );
+        assert_eq!(
+            p.entry(s1.row_ref).map(|e| e.generation()),
+            Some(s1.generation)
+        );
+        assert_eq!(
+            p.entry(s3.row_ref).map(|e| e.generation()),
+            Some(s3.generation)
+        );
+        assert_eq!(
+            p.entry(s3.row_ref).map(|e| e.state()),
+            Some(pool::PoolEntryState::ActiveInLp)
+        );
+
+        // (c) With all dormant non-sticky entries protected, capacity pressure displaces the
+        // unprotected ActiveInLp slot even though it is active.
+        protected.insert(new_a.row_ref);
+        let new_b = p
+            .insert_protecting(dummy_cut(cut::SeparatorSlot::Mir, x2, 6), &protected)
+            .expect("displaces unprotected active s3");
+        assert_eq!(new_b.row_ref, s3.row_ref);
+        assert!(new_b.generation > s3.generation);
+        assert_eq!(
+            p.entry(s0.row_ref).map(|e| e.generation()),
+            Some(s0.generation)
+        );
+        assert_eq!(
+            p.entry(s1.row_ref).map(|e| e.generation()),
+            Some(s1.generation)
+        );
+        assert_eq!(
+            p.entry(new_a.row_ref).map(|e| e.generation()),
+            Some(new_a.generation)
+        );
+
+        // Once only sticky s0 remains unprotected, insert_protecting returns None without mutation.
+        protected.insert(new_b.row_ref);
+        let gen_after = p.current_generation();
+        let accepted_after = p.total_accepted();
+        assert_eq!(
+            p.insert_protecting(dummy_cut(cut::SeparatorSlot::Flow, x0, 7), &protected),
+            None
+        );
+        assert_eq!(p.len(), 4);
+        assert_eq!(p.current_generation(), gen_after);
+        assert_eq!(p.total_accepted(), accepted_after);
+        assert_eq!(
+            p.entry(s0.row_ref).map(|e| e.generation()),
+            Some(s0.generation)
+        );
+    }
 }

@@ -154,11 +154,13 @@ pub(in crate::control::round) fn select_and_insert_cuts(
         input.budget.nnz_remaining,
         input.budget.work_remaining,
     );
+    let protected = selected.reactivated.iter().map(|hit| hit.row_ref).collect();
     let mut pool_sink = separator::PoolCutSink::new(
         cut_pool,
         &mut pool_budget,
         selected.accepted.len(),
         input.scope.validity,
+        protected,
     );
     if round_error.is_none() {
         for c in selected.accepted {
@@ -170,8 +172,7 @@ pub(in crate::control::round) fn select_and_insert_cuts(
             }
         }
     }
-    let (accepted, pool_refs, mut kept_rrefs) = pool_sink.finish();
-    kept_rrefs.extend(selected.reactivated.iter().map(|hit| hit.row_ref));
+    let (accepted, pool_refs, kept_rrefs) = pool_sink.finish();
     if round_error.is_none() {
         for c in selected.unselected_valid {
             if cut_pool.len() >= cut_pool.capacity() {
@@ -197,5 +198,215 @@ pub(in crate::control::round) fn select_and_insert_cuts(
         pool_refs,
         pool_hits: selected.reactivated,
         error: round_error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use milp_core::problem::{self, builder, column, constraint, objective};
+    use milp_core::space::{node, validity};
+    use milp_core::{clock, domain};
+    use milp_model::kernel::{cut, cut_proof, structure};
+    use milp_model::policy;
+
+    use crate::control as scheduler;
+    use crate::control::round;
+    use crate::env as separate;
+    use crate::pool::select as pool_select;
+    use crate::{exact, pool, settings};
+
+    struct RoundFixture {
+        prob: problem::Problem,
+        st: structure::Structure,
+        col_sides: Vec<exact::BoundSides>,
+        row_sides: Vec<exact::BoundSides>,
+        point: [f64; 1],
+        cfg: settings::CutSettings,
+        x0: column::Id,
+    }
+
+    impl RoundFixture {
+        fn new() -> Self {
+            let mut b = builder::Builder::new();
+            let x0 = b.add_binary().expect("x0");
+            b.add_level(
+                objective::Sense::Minimize,
+                [(x0, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let col_sides = exact::read_col_bound_sides(&prob);
+            let row_sides = exact::read_row_bound_sides(&prob);
+            Self {
+                prob,
+                st: structure::Structure::new(),
+                col_sides,
+                row_sides,
+                point: [0.5_f64],
+                cfg: settings::CutSettings::from_policy(policy::CutsPolicy::default()),
+                x0,
+            }
+        }
+
+        fn input(&self) -> round::CutRoundInput<'_> {
+            round::CutRoundInput::new(
+                separate::ModelContext::new(&self.prob, &self.st),
+                separate::RelaxationState::new(&self.col_sides, &self.row_sides, &self.point),
+                separate::SeparationScope::root(self.prob.validity(), objective::LevelId::new(0)),
+                scheduler::RoundBudget::new(8, 64, clock::DetClock::work_units_to_sub_ticks(1_024)),
+                self.cfg,
+            )
+        }
+    }
+
+    fn make_cut(col: column::Id, upper: i64) -> cut::Cut {
+        let proof = cut_proof::CutProof::combined(
+            validity::ValidityGuard::from_authorized(
+                validity::Validity::below(node::NodeId::new(0, 0)),
+                false,
+            ),
+            cut_proof::CombinedProof::new(
+                vec![(
+                    cut_proof::RowPremise::problem(
+                        constraint::Id::new(0),
+                        domain::Side::Upper,
+                        1,
+                        1,
+                    ),
+                    1,
+                )],
+                Vec::new(),
+                1,
+                cut_proof::RoundMode::Exact,
+            ),
+        );
+        cut::Cut::new(cut::SeparatorSlot::Mir, vec![(col, 1)], upper, proof).expect("cut")
+    }
+
+    #[test]
+    fn full_dormant_pool_delivers_multiple_distinct_accepted_cuts() {
+        let fx = RoundFixture::new();
+        let input = fx.input();
+
+        // Fill a 4-slot pool completely with fresh, age-0, never-activated dormant cuts.
+        let mut cut_pool = pool::CutPool::with_capacity(4);
+        for upper in 10..14 {
+            assert!(cut_pool.insert_dormant(make_cut(fx.x0, upper)).is_some());
+        }
+        assert_eq!(cut_pool.len(), 4);
+
+        let accepted_cuts: Vec<cut::Cut> = (1..=4).map(|upper| make_cut(fx.x0, upper)).collect();
+        let picked = pool_select::SelectedCuts {
+            accepted: accepted_cuts,
+            reactivated: Vec::new(),
+            replaced_pool_refs: Vec::new(),
+            unselected_valid: Vec::new(),
+            total_nnz: 4,
+            rejected_count: 0,
+            work_ops: 0,
+        };
+        let mut det = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut work_spent = 0_u64;
+        let out =
+            super::select_and_insert_cuts(&input, picked, &mut det, &mut cut_pool, &mut work_spent);
+        assert!(out.error.is_none());
+        assert_eq!(out.accepted.len(), 4);
+        assert_eq!(out.pool_refs.len(), 4);
+
+        // Every accepted cut must occupy a distinct live pool slot with a matching generation
+        // so batch deduplication forwards all 4 cuts to the LP.
+        let mut seen = BTreeSet::new();
+        for sref in &out.pool_refs {
+            assert!(seen.insert(sref.row_ref), "reused slot {sref:?}");
+            let entry = cut_pool.entry(sref.row_ref).expect("live slot");
+            assert_eq!(entry.generation(), sref.generation);
+        }
+        assert_eq!(seen.len(), 4);
+
+        // When more cuts are offered than pool capacity, admitted cuts stop cleanly at capacity
+        // without evicting earlier cuts accepted in the same round.
+        let mut tiny_pool = pool::CutPool::with_capacity(2);
+        for upper in 20..22 {
+            assert!(tiny_pool.insert_dormant(make_cut(fx.x0, upper)).is_some());
+        }
+        let picked_over = pool_select::SelectedCuts {
+            accepted: (1..=4).map(|upper| make_cut(fx.x0, upper)).collect(),
+            reactivated: Vec::new(),
+            replaced_pool_refs: Vec::new(),
+            unselected_valid: Vec::new(),
+            total_nnz: 4,
+            rejected_count: 0,
+            work_ops: 0,
+        };
+        let out_over = super::select_and_insert_cuts(
+            &input,
+            picked_over,
+            &mut det,
+            &mut tiny_pool,
+            &mut work_spent,
+        );
+        assert!(out_over.error.is_none());
+        assert_eq!(out_over.accepted.len(), 2);
+        assert_eq!(out_over.pool_refs.len(), 2);
+        let mut seen_over = BTreeSet::new();
+        for sref in &out_over.pool_refs {
+            assert!(seen_over.insert(sref.row_ref), "reused slot {sref:?}");
+            let entry = tiny_pool.entry(sref.row_ref).expect("live slot");
+            assert_eq!(entry.generation(), sref.generation);
+        }
+    }
+
+    #[test]
+    fn full_dormant_pool_preserves_reactivated_hit_during_new_insertions() {
+        let fx = RoundFixture::new();
+        let input = fx.input();
+
+        let mut cut_pool = pool::CutPool::with_capacity(4);
+        let initial: Vec<_> = (10..14)
+            .map(|upper| {
+                cut_pool
+                    .insert_dormant(make_cut(fx.x0, upper))
+                    .expect("seed")
+            })
+            .collect();
+        assert_eq!(cut_pool.len(), 4);
+        let reactivated_hit = initial.get(2).copied().expect("slot 2");
+
+        let picked = pool_select::SelectedCuts {
+            accepted: (1..=3).map(|upper| make_cut(fx.x0, upper)).collect(),
+            reactivated: vec![reactivated_hit],
+            replaced_pool_refs: Vec::new(),
+            unselected_valid: Vec::new(),
+            total_nnz: 3,
+            rejected_count: 0,
+            work_ops: 0,
+        };
+        let mut det = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut work_spent = 0_u64;
+        let out =
+            super::select_and_insert_cuts(&input, picked, &mut det, &mut cut_pool, &mut work_spent);
+        assert!(out.error.is_none());
+        assert_eq!(out.pool_hits, vec![reactivated_hit]);
+        assert_eq!(out.accepted.len(), 3);
+        assert_eq!(out.pool_refs.len(), 3);
+
+        let mut seen = BTreeSet::new();
+        for hit in &out.pool_hits {
+            assert!(seen.insert(hit.row_ref), "duplicate hit slot {hit:?}");
+            let entry = cut_pool
+                .entry(hit.row_ref)
+                .expect("reactivated hit evicted");
+            assert_eq!(entry.generation(), hit.generation);
+        }
+        for sref in &out.pool_refs {
+            assert!(seen.insert(sref.row_ref), "reused slot {sref:?}");
+            let entry = cut_pool.entry(sref.row_ref).expect("live accepted slot");
+            assert_eq!(entry.generation(), sref.generation);
+        }
+        assert_eq!(seen.len(), 4);
     }
 }

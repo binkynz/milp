@@ -37,23 +37,45 @@ impl super::CutPool {
         self.insert_tracked(new_cut).map(super::Inserted::stamped)
     }
 
+    /// Inserts `new_cut` as [`Self::insert`] does, but never evicts a slot in `protected`.
+    ///
+    /// Once no other dormant entry is left, this displaces the oldest unprotected
+    /// [`super::PoolEntryState::ActiveInLp`] entry. Its LP row stays valid but its stamp goes stale.
+    pub(crate) fn insert_protecting(
+        &mut self,
+        new_cut: cut::Cut,
+        protected: &BTreeSet<row_origin::RowRef>,
+    ) -> Option<row_origin::StampedPoolRef> {
+        self.insert_with_mode(
+            new_cut,
+            super::InsertAcceptanceMode::Accepted,
+            Some(protected),
+        )
+        .map(super::Inserted::stamped)
+    }
+
     /// Inserts `new_cut` as [`Self::insert`] does, reporting whether it created an entry or
     /// refreshed the identical one already pooled.
     pub fn insert_tracked(&mut self, new_cut: cut::Cut) -> Option<super::Inserted> {
-        self.insert_with_mode(new_cut, super::InsertAcceptanceMode::Accepted)
+        self.insert_with_mode(new_cut, super::InsertAcceptanceMode::Accepted, None)
     }
 
     /// Inserts an unselected valid inequality as [`super::PoolEntryState::Dormant`] without
     /// incrementing accepted-family history counters.
     pub fn insert_dormant(&mut self, new_cut: cut::Cut) -> Option<row_origin::StampedPoolRef> {
-        self.insert_with_mode(new_cut, super::InsertAcceptanceMode::UnselectedDormant)
-            .map(super::Inserted::stamped)
+        self.insert_with_mode(
+            new_cut,
+            super::InsertAcceptanceMode::UnselectedDormant,
+            None,
+        )
+        .map(super::Inserted::stamped)
     }
 
     fn insert_with_mode(
         &mut self,
         new_cut: cut::Cut,
         mode: super::InsertAcceptanceMode,
+        protected: Option<&BTreeSet<row_origin::RowRef>>,
     ) -> Option<super::Inserted> {
         let digest = new_cut.hash().digest;
         if let Some(bucket) = self.digests.by_digest.get(&digest) {
@@ -86,7 +108,7 @@ impl super::CutPool {
         }
 
         if self.meta.active_count >= self.meta.capacity {
-            let _ = self.purge_oldest(1);
+            let _ = self.purge_oldest_excluding(1, protected);
             if self.meta.active_count >= self.meta.capacity {
                 return None;
             }
@@ -313,13 +335,24 @@ impl super::CutPool {
     /// Drops up to `target` oldest non-sticky cuts deterministically when capacity is full,
     /// preferring [`super::PoolEntryState::Dormant`] entries before [`super::PoolEntryState::ActiveInLp`].
     pub fn purge_oldest(&mut self, target: usize) -> usize {
+        self.purge_oldest_excluding(target, None)
+    }
+
+    fn purge_oldest_excluding(
+        &mut self,
+        target: usize,
+        protected: Option<&BTreeSet<row_origin::RowRef>>,
+    ) -> usize {
         if target == 0 {
             return 0;
         }
+        let is_evictable = |e: &super::PoolEntry| {
+            !e.sticky && protected.is_none_or(|set| !set.contains(&e.row_ref))
+        };
         if target == 1 {
             let victim = self
                 .iter()
-                .filter(|e| !e.sticky)
+                .filter(|e| is_evictable(e))
                 .map(|e| {
                     (
                         e.state == super::PoolEntryState::ActiveInLp,
@@ -333,7 +366,7 @@ impl super::CutPool {
         }
         let mut victims: Vec<(bool, u32, row_origin::RowRef)> = self
             .iter()
-            .filter(|e| !e.sticky)
+            .filter(|e| is_evictable(e))
             .map(|e| {
                 (
                     e.state == super::PoolEntryState::ActiveInLp,
