@@ -60,7 +60,7 @@ A solve moves through four representations:
 | `ExactLpRelaxation` | `milp-lp` | Solve, tighten, add cut rows, mark, and restore an exact LP |
 | `PresolveRule` | `milp-presolve` | One reduction, paced by its measured yield |
 | `CutSeparator`, `CutSink` | `milp-cuts` | One cut family; the sink validates each cut and records its derivation |
-| `PrimalHeuristic` | `milp-heur` | One heuristic, budgeted by `HeurManager` |
+| `PrimalHeuristic` | `milp-heur` | One heuristic, budgeted by `HeurScheduler` |
 | `SolveDriver`, `LevelCoordinator`, `SearchObserver` | `milp-search` | Solve entry point, level transitions, and progress events |
 
 [CONTRIBUTING.md](CONTRIBUTING.md) explains how to add a component.

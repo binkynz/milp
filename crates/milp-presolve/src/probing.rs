@@ -49,7 +49,7 @@ pub(crate) fn run_with_policy(
     let slice_cap_sub = clock::DetClock::work_units_to_sub_ticks(slice_wu)
         .max(clock::DetClock::work_units_to_sub_ticks(2_048));
     let cover_cap_sub =
-        clock::DetClock::work_units_to_sub_ticks((total_budget_wu / 2).max(slice_wu).max(1_024));
+        clock::DetClock::work_units_to_sub_ticks((total_budget_wu / 2).max(slice_wu));
     let tail_wu = (total_budget_wu / 4).max(eff_nnz.saturating_mul(eff) / 16);
     let total_probe_sub = slice_cap_sub
         .saturating_mul(2)
@@ -65,7 +65,12 @@ pub(crate) fn run_with_policy(
     let (ind_triggers, rest_candidates) =
         probing_rank::rank_binary_probe_candidates_metered(ws, cancel, Some(clock));
     let root_val = kernel::structure::global_validity();
-    let cond_cover_base = eff_nnz.saturating_mul(2_048).max(4_194_304);
+    let cond_cover_base =
+        eff_nnz
+            .saturating_mul(2_048)
+            .max(clock::DetClock::work_units_to_sub_ticks(
+                math::PROBING_ADDITIVE_FLOOR_WU,
+            ));
     let mut loop_state = ProbeLoopState::new(cond_cover_base);
     let slice_opts = ProbeLoopOpts {
         acceptance,

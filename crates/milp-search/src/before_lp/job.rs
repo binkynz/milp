@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use milp_core::clock;
-use milp_heur::{self as heur, manager, scheduler};
+use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{metrics, model, structure};
 use milp_model::{ablation, policy};
 
@@ -45,9 +45,6 @@ pub(super) struct JobOutput {
 /// Scheduler state, metrics, and work spent, carried through the stages of one pre-LP pipeline.
 pub(super) struct PipelineAccounts {
     pub(super) heur_scheduler: scheduler::HeurScheduler,
-    pub(super) heur_manager: manager::HeurManager,
-    /// Pipeline work so far, read by the manager's call intervals.
-    pub(super) gate_clk: clock::DetClock,
     pub(super) heur_delta: scheduler::SchedulerDelta,
     pub(super) delta: metrics::MetricsDelta,
     pub(super) spent_sub_ticks: u64,
@@ -62,11 +59,6 @@ impl PipelineAccounts {
         heur_scheduler.set_ablation_overrides(ablation.clone());
         Self {
             heur_scheduler,
-            heur_manager: manager::HeurManager::from_heur_policy(&mip_policy.heur),
-            gate_clk: clock::DetClock::new(
-                clock::WorkerId::MAIN,
-                mip_policy.execution.family_weights(),
-            ),
             heur_delta: scheduler::SchedulerDelta::new(),
             delta: metrics::MetricsDelta::new(),
             spent_sub_ticks: 0,
@@ -85,7 +77,6 @@ pub(super) fn absorb_job(
 ) -> Vec<heur::PrimalCandidate> {
     let delta = &mut accounts.delta;
     global_clock.merge_deltas([job_out.clock_delta]);
-    accounts.gate_clk.charge_sub_ticks(job_out.spent_sub_ticks);
     accounts.spent_sub_ticks = accounts
         .spent_sub_ticks
         .saturating_add(job_out.spent_sub_ticks);

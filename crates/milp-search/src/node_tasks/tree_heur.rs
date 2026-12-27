@@ -1,6 +1,6 @@
 //! Deferred root and in-tree heuristic pass execution over live or detached worker LPs.
 
-use milp_core::{clock, space};
+use milp_core::{clock, invariant, space};
 use milp_exact::number;
 use milp_heur::{self as heur, dive, scheduler, suite};
 use milp_model::kernel::{cert_policy, metrics, regime};
@@ -286,10 +286,12 @@ pub(super) fn dispatch_worker_tree_heur(
         {
             return Ok(empty_out);
         }
+        let Some(deferred_budget) = assignment.tree_heur_cap_sub_ticks else {
+            return Err(search::SearchError::Invariant {
+                detail: invariant::Error::new(&"node_tasks::tree_heur::deferred_root_missing_cap"),
+            });
+        };
         slot.heur_runtime.deferred_root_fired = true;
-        let deferred_budget = assignment
-            .tree_heur_cap_sub_ticks
-            .unwrap_or_else(|| clock::DetClock::work_units_to_sub_ticks(524_288));
         return run_deferred_root_pass(slot, view, node_ctx, deferred_budget, cancel);
     }
 

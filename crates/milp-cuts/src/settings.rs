@@ -4,7 +4,6 @@
 //! orthogonality filters, two-pass numerical tightening triggers, and continuous work-normalized
 //! dual-bound stopping rules.
 
-use milp_core::clock;
 use milp_core::problem::value;
 use milp_model::kernel::cut;
 use milp_model::policy;
@@ -313,7 +312,11 @@ impl Default for TreeCutSettings {
             ema_alpha_ppm: 250_000,
             min_ema_efficacy_ppm: 100,
             work_share_ppm: 62_500,
-            work_share_floor_sub_ticks: clock::DetClock::work_units_to_sub_ticks(16_384),
+            work_share_floor_sub_ticks: policy::CutsPolicy::default()
+                .budget
+                .work_cap_floor
+                .sub_ticks()
+                / 4,
             max_row_growth_milli: policy::PositiveCount::const_new(1_400),
             max_nnz_growth_milli: policy::PositiveCount::const_new(1_600),
             dense_row_nnz_pivot: policy::PositiveCount::const_new(64),

@@ -343,7 +343,6 @@ fn stage_budget(
 ) -> stage::PumpStageBudget {
     let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
     let frame_total_budget = frame_total_budget(req.lp_policy, req.cfg);
-    let max_prop_sub = clock::DetClock::work_units_to_sub_ticks(262_144);
     let nnz_prop_sub = clock::DetClock::work_units_to_sub_ticks((nnz / 4).clamp(512, 262_144));
 
     stage::PumpStageBudget {
@@ -352,10 +351,7 @@ fn stage_budget(
         mixed_split: frame.split,
         pivots_cap: projection_pivots_cap(km, req.lp_policy),
         rounds_limit: req.heur_policy.dive_and_pump.feasibility_pump_rounds.get(),
-        prop_round_cap: (frame_total_budget / 4)
-            .min(max_prop_sub)
-            .min(nnz_prop_sub)
-            .max(1),
+        prop_round_cap: (frame_total_budget / 4).min(nnz_prop_sub).max(1),
         mid_repair_budget_sub: clock::DetClock::work_units_to_sub_ticks(
             nnz.saturating_mul(16).max(8_192),
         )

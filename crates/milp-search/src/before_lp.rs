@@ -490,7 +490,6 @@ impl BeforeLpGate {
         }
 
         accounts.spent_sub_ticks = root.spent_sub_ticks;
-        accounts.gate_clk.charge_sub_ticks(root.spent_sub_ticks);
         let stages = Self::run_stages(
             &req,
             mode,

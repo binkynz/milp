@@ -165,16 +165,13 @@ pub(super) fn run_stage(
     }
 }
 
-/// Whether the plan, the scheduler, and the manager all let `rule` run now.
+/// Whether the plan and the scheduler both let `rule` run now.
 fn is_eligible(
     req: &StageRunRequest<'_>,
     accounts: &job::PipelineAccounts,
     rule: heur::RuleFamily,
-    view: &clock::ClockView<'_>,
 ) -> bool {
-    req.early_scope.admits(rule)
-        && accounts.heur_scheduler.is_rule_enabled(rule)
-        && accounts.heur_manager.can_run(rule, view)
+    req.early_scope.admits(rule) && accounts.heur_scheduler.is_rule_enabled(rule)
 }
 
 fn run_jobs_in_order(
@@ -188,11 +185,9 @@ fn run_jobs_in_order(
         if clock::CancelToken::any_cancelled(req.cancel) {
             break;
         }
-        let view = accounts.gate_clk.view();
-        if !is_eligible(req, accounts, rule, &view) {
+        if !is_eligible(req, accounts, rule) {
             continue;
         }
-        accounts.heur_manager.begin_call(rule, &view);
         let job_spec = planner.job_spec(rule);
         let job_out = run_pre_lp_job(job::JobRequest {
             job_index,
@@ -208,7 +203,6 @@ fn run_jobs_in_order(
             seed: req.seed.as_deref(),
             cancel: req.cancel,
         })?;
-        let job_spent = job_out.spent_sub_ticks;
         let candidates = job::absorb_job(
             job_out,
             req.seed.as_deref(),
@@ -221,9 +215,6 @@ fn run_jobs_in_order(
             out.incumbent = verify_first(req, candidates, &mut accounts.delta, global_clock);
         }
         let found = out.incumbent.is_some();
-        accounts
-            .heur_manager
-            .finish_call(rule, job_spent, found, &accounts.gate_clk.view());
         if past_limit || found {
             break;
         }
@@ -241,11 +232,10 @@ fn race_jobs(
     accounts: &job::PipelineAccounts,
 ) -> Result<Option<Vec<job::JobOutput>>, search::SearchError> {
     let jobs = req.stage_plan.stage.jobs();
-    let stage_view = accounts.gate_clk.view();
     let eligible: Vec<usize> = jobs
         .iter()
         .enumerate()
-        .filter_map(|(idx, &rule)| is_eligible(req, accounts, rule, &stage_view).then_some(idx))
+        .filter_map(|(idx, &rule)| is_eligible(req, accounts, rule).then_some(idx))
         .collect();
     if eligible.is_empty() {
         return Ok(None);
@@ -323,17 +313,9 @@ fn merge_race(
     global_clock: &mut clock::GlobalClock,
     accounts: &mut job::PipelineAccounts,
 ) -> StageRunOutput {
-    let jobs = req.stage_plan.stage.jobs();
     let mut out = StageRunOutput::default();
     let mut past_limit = false;
     for job_out in job_outs {
-        let rule = jobs.get(job_out.job_index).copied();
-        let job_spent = job_out.spent_sub_ticks;
-        if let Some(r) = rule {
-            accounts
-                .heur_manager
-                .begin_call(r, &accounts.gate_clk.view());
-        }
         let candidates = job::absorb_job(
             job_out,
             req.seed.as_deref(),
@@ -341,18 +323,11 @@ fn merge_race(
             &mut out.seed,
             global_clock,
         );
-        let mut found = false;
         if out.incumbent.is_none() && !past_limit {
             past_limit = limit_reached(req, global_clock);
             if !past_limit {
                 out.incumbent = verify_first(req, candidates, &mut accounts.delta, global_clock);
-                found = out.incumbent.is_some();
             }
-        }
-        if let Some(r) = rule {
-            accounts
-                .heur_manager
-                .finish_call(r, job_spent, found, &accounts.gate_clk.view());
         }
     }
 
