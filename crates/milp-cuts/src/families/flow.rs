@@ -8,6 +8,7 @@
 //!   inequalities for mixed 0-1 integer programs. Mathematical Programming 85(3):439-467.
 
 pub(super) mod extract;
+pub(crate) mod twin;
 pub(super) mod vub;
 
 use std::cmp::Ordering;
@@ -141,15 +142,17 @@ pub fn separate(
         return separate::SeparationResult::cancelled(Vec::new(), 0);
     }
     let mut work = 0_u64;
+    let mut cuts = env
+        .twins()
+        .map_or_else(Vec::new, |twins| twins.separate(env, &mut work));
     let Some(bounds_index) = flow_vub::VarBoundsIndex::build(env, bases, &mut work) else {
-        return separate::SeparationResult::cancelled(Vec::new(), work);
+        return separate::SeparationResult::cancelled(cuts, work);
     };
     if bounds_index.is_empty() {
-        return separate::SeparationResult::completed(Vec::new(), work);
+        return separate::SeparationResult::completed(cuts, work);
     }
 
     let max_base_len = env.control.settings.flow.max_base_len.as_usize();
-    let mut cuts = Vec::new();
     let mut short_skipped = 0_usize;
     let mut shared = flow_extract::SharedLiterals::default();
     for base in bases {
@@ -325,7 +328,8 @@ fn separate_cover(
             && env.relaxation.is_separated_by(found, min_eff)
     };
     if let Some(rec) = recorder
-        && let Some(found) = prove_cover(env, row.validity, &deriv, rec, work)
+        && let Some(split) = rec.into_split()
+        && let Some(found) = prove_cover(env, row.validity, &deriv, split, work)
     {
         return Some(found).filter(is_kept);
     }
@@ -561,13 +565,13 @@ fn prove_cover(
     env: &separate::SeparationEnv<'_>,
     scope: validity::Validity,
     deriv: &exact::Derivation,
-    recorder: split::Recorder,
+    split: split::Split,
     work: &mut u64,
 ) -> Option<cut::Cut> {
     let reduced = exact::Derivation::new(deriv.terms().collect(), deriv.upper())?;
     let (whole, part) = deriv.terms().zip(reduced.terms()).next()?;
     let scale = whole.1.checked_div(part.1)?;
-    let proof = recorder.prove(env, scope, &reduced, scale, work)?;
+    let proof = split.prove(env, scope, &reduced, scale, work)?;
 
     separate::finalize_cut_with_fallback(
         &reduced,

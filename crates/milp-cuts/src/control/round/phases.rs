@@ -12,6 +12,7 @@ use super::{facility, prep};
 use crate::control as scheduler;
 use crate::env as separate;
 use crate::exact;
+use crate::families::flow::twin;
 
 /// Bases and variable-bound index of a round, empty when they live in the controller's cache.
 #[derive(Default)]
@@ -88,6 +89,7 @@ pub(super) fn prepare_round_bases(
         stage.combine(cache);
         stage.prioritize(&mut cache.combined_bases, active_cuts.len());
         stage.refresh_derived_vubs(cache);
+        stage.refresh_twins(cache);
         return PreparedBases::default();
     }
 
@@ -136,6 +138,7 @@ impl BasePrep<'_> {
         cache.problem_validity = validity;
         cache.set_projection(None);
         cache.cons_presence = None;
+        cache.twins = None;
     }
 
     /// Reruns the facility projection when it is wanted and a column side or the scope changed,
@@ -220,6 +223,25 @@ impl BasePrep<'_> {
                 index,
             });
         }
+    }
+
+    /// Indexes the twin capacity rows once per formulation. A scan the round cannot fund is
+    /// repeated in the next one.
+    fn refresh_twins(&mut self, cache: &mut scheduler::RoundStaticCache) {
+        let input = self.input;
+        if cache.twins.is_some() || !input.settings.families.contains(cut::SeparatorSlot::Flow) {
+            return;
+        }
+        let limit = input.budget.work_remaining / self.cfg.scan_rate;
+        let scan = twin::TwinScan::new(
+            input.model.problem,
+            input.relaxation.col_sides,
+            limit,
+            input.cancel,
+        );
+        let (twins, ops) = scan.run(&cache.static_bases, input.scope.level);
+        self.charge(ops);
+        cache.twins = twins;
     }
 
     fn collect(&mut self) -> Vec<separate::BaseInequality> {

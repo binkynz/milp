@@ -189,9 +189,32 @@ impl Recorder {
         Some(())
     }
 
+    /// The recorded disjunction, with the weight each arm puts on its side.
+    pub(in crate::families::flow) fn into_split(self) -> Option<Split> {
+        let Rounding { unit, lambda } = self.rounding;
+
+        Some(Split {
+            terms: self.split,
+            floor: self.floor,
+            arms: self.arms,
+            weights: [lambda, unit.checked_sub(lambda)?],
+        })
+    }
+}
+
+/// Disjunction `d <= floor` or `d >= floor + 1`, with the rows and the multiplier of `d` that
+/// prove a cut on either side.
+pub(in crate::families::flow) struct Split {
+    pub(in crate::families::flow) terms: Vec<(column::Id, i128)>,
+    pub(in crate::families::flow) floor: i128,
+    pub(in crate::families::flow) arms: [Vec<(cut_proof::RowPremise, i128)>; 2],
+    pub(in crate::families::flow) weights: [i128; 2],
+}
+
+impl Split {
     /// Proves `cut` over both arms, or returns `None` when either arm falls short.
     ///
-    /// `scale` is the factor from `cut` to the flow row the rows were recorded for.
+    /// `scale` is the factor from `cut` to the inequality the arms add up to.
     pub(in crate::families::flow) fn prove(
         self,
         env: &separate::SeparationEnv<'_>,
@@ -200,10 +223,10 @@ impl Recorder {
         scale: i128,
         work: &mut u64,
     ) -> Option<cut_proof::SplitProof> {
-        let split = exact::Derivation::raw_exact(self.split, self.floor)?;
-        let Rounding { unit, lambda } = self.rounding;
+        let split = exact::Derivation::raw_exact(self.terms, self.floor)?;
         let ceil = self.floor.checked_add(1)?;
-        let [closed, opened] = self.arms;
+        let [below, above] = self.arms;
+        let [below_weight, above_weight] = self.weights;
         let prover = ArmProver {
             env,
             is_global: scope.region() == validity::Region::Global,
@@ -212,8 +235,8 @@ impl Recorder {
             scale,
         };
         let arms = [
-            prover.arm(&closed, (lambda, 1), self.floor, work)?,
-            prover.arm(&opened, (unit.checked_sub(lambda)?, -1), ceil, work)?,
+            prover.arm(&below, (below_weight, 1), self.floor, work)?,
+            prover.arm(&above, (above_weight, -1), ceil, work)?,
         ];
 
         Some(cut_proof::SplitProof::new(
@@ -373,7 +396,7 @@ fn row_divisor(premise: cut_proof::RowPremise) -> Option<i128> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::families::flow) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use proptest::prelude::*;
@@ -661,7 +684,10 @@ mod tests {
     }
 
     /// Adds up both arms of the split from the problem's own rows and bounds.
-    fn assert_split_proves(prob: &problem::Problem, found: &cut::Cut) {
+    pub(in crate::families::flow) fn assert_split_proves(
+        prob: &problem::Problem,
+        found: &cut::Cut,
+    ) {
         let split = found.proof().as_split().expect("split proof");
         for &(col, _) in &split.disjunction {
             let info = prob.columns().get(col).expect("column");

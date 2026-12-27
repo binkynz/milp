@@ -20,6 +20,7 @@ pub use self::bases::{
     ActiveCutSnapshot, BaseInequality, BaseSlices, SupportBaseLookup, collect_base_inequalities,
     collect_cut_bases,
 };
+use crate::families::flow::twin;
 use crate::{exact, settings, vub};
 
 /// Checks whether a column has binary `{0, 1}` exact bounds at the current relaxation.
@@ -189,6 +190,8 @@ pub struct SeparationEnv<'a> {
     pub certified: policy::CertifiedMode,
     /// Optional derived VUB table + exact premise index populated from base inequalities.
     derived_vubs: Option<&'a vub::DerivedVubIndex>,
+    /// Twin capacity rows of the formulation, once a root round has indexed them.
+    twins: Option<&'a twin::TwinIndex>,
 }
 
 impl<'a> SeparationEnv<'a> {
@@ -206,6 +209,7 @@ impl<'a> SeparationEnv<'a> {
             control: PassControl::new(settings::CutSettings::default(), u64::MAX, None),
             certified: policy::CertifiedMode::Off,
             derived_vubs: None,
+            twins: None,
         }
     }
 
@@ -234,6 +238,17 @@ impl<'a> SeparationEnv<'a> {
     pub const fn with_derived_vubs(mut self, derived_vubs: &'a vub::DerivedVubIndex) -> Self {
         self.derived_vubs = Some(derived_vubs);
         self
+    }
+
+    /// Attaches the twin capacity rows of the formulation.
+    #[must_use]
+    pub(crate) const fn with_twins(mut self, twins: Option<&'a twin::TwinIndex>) -> Self {
+        self.twins = twins;
+        self
+    }
+
+    pub(crate) const fn twins(&self) -> Option<&'a twin::TwinIndex> {
+        self.twins
     }
 
     /// Returns the active [`structure::VubTable`] (merged derived + structure table when present, else `model.structure.vubs`).

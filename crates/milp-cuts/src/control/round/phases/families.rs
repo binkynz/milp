@@ -7,6 +7,7 @@ use milp_model::kernel::cut;
 
 use crate::control as scheduler;
 use crate::env as separate;
+use crate::families::flow::twin;
 use crate::families::mir::aggr::chain;
 use crate::pool;
 use crate::pool::select as pool_select;
@@ -41,6 +42,7 @@ pub(in crate::control::round) struct FamilyBases<'a> {
     /// Conservation rows, chained to `shared` for the row-based families.
     pub(in crate::control::round) conservation: &'a ConservationBases,
     pub(in crate::control::round) derived_vubs: Option<&'a crate::vub::DerivedVubIndex>,
+    pub(in crate::control::round) twins: Option<&'a twin::TwinIndex>,
 }
 
 impl<'a> FamilyBases<'a> {
@@ -357,7 +359,8 @@ impl FamilyPass<'_, '_, '_> {
                 raw_budget,
                 input.cancel,
             ))
-            .with_certified(input.certified);
+            .with_certified(input.certified)
+            .with_twins(self.bases.twins);
         if let Some(derived) = self.bases.derived_vubs {
             env = env.with_derived_vubs(derived);
         }
@@ -531,6 +534,7 @@ mod tests {
                 cuts: &[],
                 conservation: &conservation,
                 derived_vubs: None,
+                twins: None,
             };
             let read = bases.for_slot(cut::SeparatorSlot::Mir);
             assert!(read.iter().map(|base| base.derivation.upper()).eq(order));

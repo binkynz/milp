@@ -2028,3 +2028,93 @@ fn regression_gomory_vipr_rem_comp_scaling_and_round_mode() {
         verify_cut_exact_and_vipr_checker(&prob, lvl, &gmi, &witnesses, "regression_gomory_exp");
     }
 }
+
+#[test]
+fn a_cut_round_certifies_the_cover_of_twin_capacity_rows() {
+    // Three capacity rows `2 x0j + 3 x1j + 3 x2j + 3 x3j <= 5 yj` over customers served at most
+    // once. No single row holds the cover: the loads need three open twins, the point opens 2.2.
+    const TWINS: usize = 3;
+    let weights = [2_i64, 3, 3, 3];
+    let mut b = builder::Builder::new();
+    let mut tag = 0_u32;
+    let mut origin = || {
+        tag += 1;
+        constraint::Origin::Model(constraint::Tag::new(tag))
+    };
+    let xs: Vec<Vec<column::Id>> = weights
+        .iter()
+        .map(|_| {
+            (0..TWINS)
+                .map(|_| b.add_continuous(0, 1).expect("x"))
+                .collect()
+        })
+        .collect();
+    let ys: Vec<column::Id> = (0..TWINS).map(|_| b.add_binary().expect("y")).collect();
+    for served in &xs {
+        let terms: Vec<_> = served.iter().map(|&x| (x, 1)).collect();
+        b.add_linear_domain(terms, domain::Range::AtMost(1), origin())
+            .expect("packing");
+    }
+    for (twin, &y) in ys.iter().enumerate() {
+        let mut terms: Vec<_> = xs
+            .iter()
+            .zip(weights)
+            .map(|(served, weight)| (*served.get(twin).expect("load"), weight))
+            .collect();
+        terms.push((y, -5));
+        b.add_linear_domain(terms, domain::Range::AtMost(0), origin())
+            .expect("capacity");
+    }
+    let lvl = b
+        .add_level(
+            objective::Sense::Minimize,
+            xs.iter().flatten().map(|&x| (x, -7)),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+    let prob = b.build().expect("prob");
+    let km = kernel_model::Model::from_problem(&prob).expect("km");
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let st = structure::Structure::extract_from_model(&km, &mut clk);
+    let col_sides = exact::read_col_bound_sides(&prob);
+    let row_sides = exact::read_row_bound_sides(&prob);
+    let mut point = vec![1.0 / 3.0; weights.len() * TWINS];
+    point.extend([11.0 / 15.0; TWINS]);
+
+    let mut cuts_policy = policy::CutsPolicy::default();
+    cuts_policy.family_bits = 1 << cut::SeparatorSlot::Flow.bit();
+    let mut input = round::CutRoundInput::new(
+        separate::ModelContext::new(&prob, &st),
+        separate::RelaxationState::new(&col_sides, &row_sides, &point),
+        separate::SeparationScope::root(prob.validity(), lvl),
+        scheduler::RoundBudget::new(16, 256, clock::DetClock::work_units_to_sub_ticks(64_000)),
+        settings::CutSettings::from_policy(cuts_policy),
+    );
+    input.certified = policy::CertifiedMode::Vipr;
+    let mut cut_pool = pool::CutPool::with_capacity(64);
+    let out = round::CutRound::new(cuts_policy).run(input, &[], None, &mut cut_pool, &mut clk);
+
+    let covers: Vec<_> = out
+        .accepted
+        .iter()
+        .filter(|found| {
+            ys.iter()
+                .all(|&y| found.terms().iter().any(|&(c, _)| c == y))
+        })
+        .collect();
+    assert!(!covers.is_empty(), "no cover over all twins");
+    // Two twins serve the first three customers, and three twins serve everyone.
+    let witness = |slots: &[usize]| -> Vec<i128> {
+        (0..point.len())
+            .map(|slot| i128::from(slots.contains(&slot)))
+            .collect()
+    };
+    let two = [0, TWINS, 2 * TWINS + 1, 12, 13];
+    let three = [0, TWINS, 2 * TWINS + 1, 3 * TWINS + 2, 12, 13, 14];
+    let witnesses = [witness(&[]), witness(&two), witness(&three)];
+    for found in covers {
+        assert!(found.proof().as_split().is_some());
+        verify_cut_exact_and_vipr_checker(&prob, lvl, found, &witnesses, "twin_cover");
+    }
+}
