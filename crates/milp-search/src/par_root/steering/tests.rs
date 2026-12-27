@@ -15,7 +15,8 @@ use crate::branch::{reduced_costs, state};
 use crate::par_root::tests::fixtures;
 use crate::{self as search, clock_merge, root_cuts};
 
-/// Root LP work after which an episode outlasts every pass of the test models.
+/// Root LP work well past where steering hits its flat cap (`>= 550` LP ticks, rounded to the
+/// `1_100`-tick bucket).
 const LONG_LP_TICKS: u64 = 16_384;
 const MARGIN_TICKS: u64 = 16;
 const LIMITS: schedule::SteeringSchedule = schedule::STEERING;
@@ -310,13 +311,16 @@ fn cliques_stop_at_their_share_and_leave_the_jump_its_own() {
 #[test]
 fn steering_without_a_find_stops_at_the_lp_scaled_allowance() {
     let ctx = fixtures::context(fractional_only_problem(4, 400));
-    let (whole_episode, _) = steer(&ctx, budgets::ticks(LONG_LP_TICKS));
+    let cap = LIMITS.allowance(budgets::ticks(LONG_LP_TICKS));
+    let (capped_episode, capped_found) = steer(&ctx, budgets::ticks(LONG_LP_TICKS));
+    assert!(!capped_found);
+    assert!(capped_episode <= cap + budgets::ticks(MARGIN_TICKS));
     let mut last = 0;
     for lp_ticks in [0, 300] {
         let lp_spent = budgets::ticks(lp_ticks);
         let (spent, found) = steer(&ctx, lp_spent);
         let allowance = LIMITS.allowance(lp_spent);
-        assert!(allowance + budgets::ticks(MARGIN_TICKS) < whole_episode);
+        assert!(allowance < cap);
         assert!(!found);
         assert!(
             spent <= allowance + budgets::ticks(MARGIN_TICKS),
@@ -325,6 +329,7 @@ fn steering_without_a_find_stops_at_the_lp_scaled_allowance() {
         assert!(spent > last, "lp={lp_ticks} spent={spent} last={last}");
         last = spent;
     }
+    assert!(capped_episode > last);
 }
 
 #[test]
@@ -423,5 +428,34 @@ fn steering_and_resume_keep_the_same_prefix_under_every_work_limit() {
         } else {
             assert!(short_steering < steering);
         }
+    }
+}
+
+#[test]
+fn steering_caps_at_max_allowance_and_stays_prefix_deterministic() {
+    let ctx = fixtures::context(fractional_only_problem(4, 400));
+    let cap = budgets::ticks(1_024);
+    let burst = budgets::ticks(budgets::SINGLE_THREAD_BURST_TICKS);
+    let huge = budgets::ticks(65_536);
+    assert_eq!(LIMITS.allowance(burst), cap);
+    assert_eq!(LIMITS.allowance(huge), cap);
+
+    let (spent_burst, found_burst, rules_burst) = steer_with_rules(&ctx, burst, None);
+    let (spent_huge, found_huge, rules_huge) = steer_with_rules(&ctx, huge, None);
+    assert!(!found_burst);
+    assert_eq!(found_huge, found_burst);
+    assert!(
+        spent_burst <= cap + budgets::ticks(MARGIN_TICKS),
+        "spent={spent_burst} cap={cap}"
+    );
+    assert_eq!(spent_huge, spent_burst);
+    for rule in [
+        heur::RuleFamily::RapidClique,
+        heur::RuleFamily::FeasibilityJump,
+    ] {
+        assert_eq!(
+            rules_huge.account(rule).work_spent_sub_ticks,
+            rules_burst.account(rule).work_spent_sub_ticks
+        );
     }
 }

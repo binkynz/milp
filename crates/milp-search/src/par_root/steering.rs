@@ -88,7 +88,8 @@ impl candidates::VerifyHost for SteeringVerifyHost<'_> {
     }
 }
 
-/// Runs one steering episode, sized by the root LP work so far, until a pass finds a point.
+/// Runs one steering episode until a pass finds a point, sized by the root LP work so far up
+/// to the schedule's flat cap (`>= 550` LP ticks, rounded to the `1_100`-tick bucket).
 ///
 /// Call it only while no incumbent is known.
 pub(super) fn run_episode(

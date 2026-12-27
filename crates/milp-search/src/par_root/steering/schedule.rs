@@ -72,6 +72,9 @@ pub(super) struct SteeringSchedule {
     pub(super) passes: [(SteeringPass, u64); 7],
     /// Episode work (in ticks) allowed even when the opening LP stopped almost at once.
     pub(super) warmup_ticks: u64,
+    /// Maximum episode work (in ticks), rounded up to its work-limit bucket (for [`STEERING`],
+    /// `1_024` rounds to `1_100`, giving a flat cap at `>= 550` LP ticks).
+    pub(super) max_ticks: u64,
     /// Episode work allowed per unit of opening LP work.
     pub(super) per_lp_work: u64,
     /// Thousandths of the allowance that all passes together may add to complete integer points
@@ -92,6 +95,7 @@ pub(super) const STEERING: SteeringSchedule = SteeringSchedule {
         (SteeringPass::Dive, 25),
     ],
     warmup_ticks: budgets::ROUND_LP_BASE_TICKS,
+    max_ticks: 1_024,
     per_lp_work: 2,
     completion_per_mille: 500,
 };
@@ -100,12 +104,14 @@ impl SteeringSchedule {
     /// Work (in sub-ticks) one episode may use after `lp_spent` sub-ticks of root LP work.
     ///
     /// Tying the episode to the LP leaves the paused LP room to resume when steering finds
-    /// nothing. It reads only work already done, so every work limit that reaches it gets the same
+    /// nothing, and capping it keeps huge opening LPs from spending too much work before the LP
+    /// resumes. It reads only work already done, so every work limit that reaches it gets the same
     /// allowance.
     pub(super) fn allowance(&self, lp_spent: u64) -> u64 {
         lp_spent
             .saturating_mul(self.per_lp_work)
             .max(budgets::ticks(self.warmup_ticks))
+            .min(budgets::ticks(self.max_ticks))
     }
 }
 
@@ -126,15 +132,27 @@ mod tests {
     const LIMITS: super::SteeringSchedule = super::STEERING;
 
     #[test]
-    fn the_allowance_grows_with_lp_work_from_the_warmup() {
+    fn the_allowance_grows_with_lp_work_between_the_warmup_and_cap() {
         let warmup = budgets::ticks(LIMITS.warmup_ticks);
+        let cap = budgets::ticks(LIMITS.max_ticks);
+        const { assert!(LIMITS.warmup_ticks <= LIMITS.max_ticks) };
         assert_eq!(LIMITS.allowance(0), warmup);
         assert_eq!(LIMITS.allowance(warmup / LIMITS.per_lp_work), warmup);
-        for lp_ticks in [1_024, budgets::SINGLE_THREAD_BURST_TICKS, 65_536] {
+        let mid = budgets::ticks(300);
+        assert_eq!(LIMITS.allowance(mid), mid * LIMITS.per_lp_work);
+        assert!(warmup < LIMITS.allowance(mid) && LIMITS.allowance(mid) < cap);
+        // `bucket_ceil(512) = 520` and `bucket_ceil(1_024) = 1_100`, so `2 * 520 < 1_100`.
+        let just_below = budgets::ticks(512);
+        assert_eq!(
+            LIMITS.allowance(just_below),
+            just_below * LIMITS.per_lp_work
+        );
+        assert!(LIMITS.allowance(just_below) < cap);
+        for lp_ticks in [600, 1_024, budgets::SINGLE_THREAD_BURST_TICKS, 65_536] {
             let lp_spent = budgets::ticks(lp_ticks);
-            assert_eq!(LIMITS.allowance(lp_spent), lp_spent * LIMITS.per_lp_work);
+            assert_eq!(LIMITS.allowance(lp_spent), cap);
         }
-        assert_eq!(LIMITS.allowance(u64::MAX), u64::MAX);
+        assert_eq!(LIMITS.allowance(u64::MAX), cap);
     }
 
     #[test]
