@@ -4,7 +4,7 @@
 use milp_exact::{decimal, number};
 
 use crate::problem::{builder, column, constraint, objective, scalar};
-use crate::{check, raw};
+use crate::{check, domain, raw};
 
 fn dec(s: &str) -> decimal::Decimal {
     s.parse().unwrap()
@@ -626,4 +626,185 @@ fn builder_raw_level_with_offset_matches_equivalent_scalar_level_on_same_objecti
         vals,
         vec![number::Rational::from(13), number::Rational::from(14)]
     );
+}
+
+// `x + y <= hi` and `x - y >= lo` over free columns, with sides past the bound limit so that
+// scaling adds a constant column and one slack per row.
+fn split_row_problem() -> crate::problem::Problem {
+    let free =
+        |name: &str| raw::RawColumn::new(name, raw::RawVarKind::Continuous, raw::RawBounds::free());
+    let model = raw::RawModel::new(
+        "split",
+        vec![free("x"), free("y")],
+        vec![
+            raw::RawRow::at_most("hi", vec![(0, dec("1")), (1, dec("1"))], dec("1e17")),
+            raw::RawRow::at_least("lo", vec![(0, dec("1")), (1, dec("-1"))], dec("-3e16")),
+        ],
+        vec![raw::RawObjective::minimize("obj", vec![(0, dec("1"))])],
+    )
+    .unwrap();
+    let spec = crate::scale::ExactScaler::exact()
+        .scale(&model, None)
+        .unwrap();
+    assert_eq!(spec.columns.len(), 5);
+
+    crate::problem::Problem::from_scaled_spec(&spec).unwrap()
+}
+
+#[test]
+fn check_problem_original_solves_for_synthetic_slacks_exactly() {
+    let prob = split_row_problem();
+    let check_at = |x: number::Rational, y: number::Rational| {
+        check::check_problem_original(&prob, &[x, y], check::CheckMode::Relaxed)
+    };
+    let int = number::Rational::from;
+    let eps = number::Rational::new(1, 1_000_000_000_000).unwrap();
+
+    // Both rows tight, then both slack by a fraction.
+    let (x, y) = (
+        int(35_000_000_000_000_000_i128),
+        int(65_000_000_000_000_000_i128),
+    );
+    assert_eq!(check_at(x.clone(), y.clone()), Ok(vec![x.clone()]));
+    let inside = &y - &eps;
+    assert_eq!(check_at(x.clone(), inside), Ok(vec![x.clone()]));
+
+    // A breach of 1e-12 in either row is reported on that row.
+    let above = check_at(&x + &eps, y.clone());
+    assert!(matches!(above, Err(check::Violation::RowUpper(row)) if row.row == 0));
+    let below = check_at(&x - &eps, y);
+    assert!(matches!(below, Err(check::Violation::RowLower(row)) if row.row == 1));
+}
+
+#[test]
+fn extend_scaled_ray_moves_slacks_and_holds_the_constant() {
+    let prob = split_row_problem();
+    let int = |v: i128| number::Rational::from(v);
+    let ray = check::extend_scaled_ray(&prob, vec![int(-1), int(-2)]).unwrap();
+    let moved: Vec<_> = ray.iter().filter(|step| !step.is_zero()).cloned().collect();
+    assert_eq!(ray.len(), 5);
+    // x + y falls by 3 and x - y rises by 1, each taken up by its own slack.
+    assert_eq!(moved, [int(-1), int(-2), int(3), int(1)]);
+}
+
+#[test]
+fn extend_scaled_point_rejects_columns_that_scaling_did_not_add() {
+    let mut b = builder::Builder::new();
+    b.add_continuous(0_i64, 4_i64).unwrap();
+    b.add_continuous(0_i64, 4_i64).unwrap();
+    let prob = b.build().unwrap();
+    let one = number::Rational::one;
+    for len in [1, 3] {
+        assert!(matches!(
+            check::extend_scaled_point(&prob, vec![one(); len]),
+            Err(check::Violation::LengthMismatch { expected: 2, actual }) if actual == len
+        ));
+    }
+}
+
+// `x` in `[0, 100]` followed by one `[0, inf)` column, with a row `x + slack` per entry of `rows`.
+fn trailing_slack_builder(
+    integrality: column::Integrality,
+    cost: i64,
+    rows: &[domain::Range],
+) -> builder::Builder {
+    let mut b = builder::Builder::new();
+    let x = b.add_continuous(0_i64, 100_i64).unwrap();
+    let col = column::Column::sided(column::Side::Finite(0), column::Side::Free, integrality);
+    let slack = b.sided(col.unwrap()).unwrap();
+    for &range in rows {
+        let origin = constraint::Origin::Model(constraint::Tag::new(0));
+        b.add_linear_domain(vec![(x, 1), (slack, 1)], range, origin)
+            .unwrap();
+    }
+    b.objective(vec![(x, 1)]).unwrap();
+    b.objective(vec![(slack, cost)]).unwrap();
+
+    b
+}
+
+fn assert_not_extended(b: builder::Builder, label: &str) {
+    let prob = b.build().unwrap();
+    let values = || vec![number::Rational::from(3)];
+    for result in [
+        check::extend_scaled_point(&prob, values()),
+        check::extend_scaled_ray(&prob, values()),
+    ] {
+        assert_eq!(
+            result,
+            Err(check::Violation::LengthMismatch {
+                expected: 2,
+                actual: 1
+            }),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn extend_scaled_point_accepts_one_free_continuous_slack_in_one_equality() {
+    let b = trailing_slack_builder(
+        column::Integrality::Continuous,
+        0,
+        &[domain::Range::Equal(7)],
+    );
+    let point = check::extend_scaled_point(&b.build().unwrap(), vec![number::Rational::from(3)]);
+    assert_eq!(point, Ok(vec![3.into(), 4.into()]));
+}
+
+#[test]
+fn extend_scaled_point_rejects_a_slack_with_a_cost() {
+    // The cost is on the second objective only.
+    let equal = [domain::Range::Equal(7)];
+    let b = trailing_slack_builder(column::Integrality::Continuous, 1, &equal);
+    assert_not_extended(b, "cost");
+}
+
+#[test]
+fn extend_scaled_point_rejects_an_integer_slack() {
+    let equal = [domain::Range::Equal(7)];
+    let b = trailing_slack_builder(column::Integrality::Integer, 0, &equal);
+    assert_not_extended(b, "integer");
+}
+
+#[test]
+fn extend_scaled_point_rejects_a_slack_outside_exactly_one_equality() {
+    let equal = domain::Range::Equal(7);
+    let ranged = domain::Range::between(0, 9).unwrap();
+    for (label, rows) in [
+        ("no row", &[][..]),
+        ("two equalities", &[equal, equal]),
+        ("equality then inequality", &[equal, ranged]),
+        ("inequality then equality", &[ranged, equal]),
+        ("inequality alone", &[ranged]),
+    ] {
+        let b = trailing_slack_builder(column::Integrality::Continuous, 0, rows);
+        assert_not_extended(b, label);
+    }
+}
+
+#[test]
+fn extend_scaled_point_rejects_a_slack_in_an_indicator() {
+    let equal = domain::Range::Equal(7);
+    let mut b = builder::Builder::new();
+    let literal = b.add_binary().unwrap();
+    let col = column::Column::sided(
+        column::Side::Finite(0),
+        column::Side::Free,
+        column::Integrality::Continuous,
+    );
+    let slack = b.sided(col.unwrap()).unwrap();
+    let origin = constraint::Origin::Model(constraint::Tag::new(0));
+    b.add_linear_domain(vec![(literal, 1), (slack, 1)], equal, origin)
+        .unwrap();
+    b.add_indicator_domain(
+        literal,
+        constraint::ActiveOn::One,
+        constraint::IndicatorMode::If,
+        vec![(slack, 1)],
+        equal,
+        origin,
+    )
+    .unwrap();
+    assert_not_extended(b, "indicator");
 }

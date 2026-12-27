@@ -221,3 +221,48 @@ fn mps_unbounded_lp_and_milp_carry_exact_rays() {
         assert!(2 * ray.step(x) + 3 * ray.step(y) > 0, "{label}: {ray:?}");
     }
 }
+
+#[test]
+fn row_sides_past_the_bound_limit_solve_and_check_exactly() {
+    // Cleared of its denominators, the side of LO is past the bound limit, so scaling appends
+    // columns of its own. None of them may show in the result.
+    let text = |sense: &str, bound: &str| {
+        format!(
+            "NAME          BIGSIDE\nOBJSENSE\n {sense}\nROWS\n N  OBJ\n G  LO\n L  HI\nCOLUMNS\n    \
+             X         OBJ       1              LO        0.000000000003\n    \
+             X         HI        1\n    \
+             Y         OBJ       2              LO        1\n    \
+             Y         HI        -0.7\nRHS\n    \
+             RHS       LO        123456789      HI        3.1\nBOUNDS\n \
+             LO BND       X         0.5\n{bound}ENDATA\n"
+        )
+    };
+
+    // LO is tight at the least X, which is 0.5, or 1 when X is integral.
+    for (bound, objective) in [
+        ("", 246_913_578_499_999_999_997),
+        (" LI BND       X         1\n", 246_913_578_999_999_999_994),
+    ] {
+        let loaded = mps::load_str(&text("MIN", bound)).unwrap();
+        assert!(loaded.model().unwrap().num_vars() > 2);
+        assert_eq!(loaded.num_vars(), 2);
+        assert_eq!(loaded.vars().count(), 2);
+
+        let out = loaded.solve(&options::Options::default()).unwrap();
+        check::check_mps(&loaded, &out).unwrap();
+        assert!(out.is_optimal(), "{out:?}");
+        assert_eq!(
+            out.objective(),
+            Some(&exact::Rational::new(objective, 1_000_000_000_000).unwrap())
+        );
+        assert_eq!(out.solution().unwrap().values().len(), 2);
+    }
+
+    // Upwards the model is unbounded, along a ray that moves the surplus of LO.
+    let loaded = mps::load_str(&text("MAX", "")).unwrap();
+    let out = loaded.solve(&options::Options::default()).unwrap();
+    assert!(out.is_unbounded(), "{out:?}");
+    let ray = out.ray().unwrap();
+    assert!(ray.entries().iter().all(|(var, _)| var.index() < 2));
+    check::check_mps(&loaded, &out).unwrap();
+}

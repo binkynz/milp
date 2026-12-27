@@ -677,3 +677,143 @@ fn a_solve_configures_the_policy_and_the_session_alike_and_keeps_the_seed_on_zer
         }
     }
 }
+
+#[test]
+fn from_parts_rejects_mismatched_col_scales() {
+    let err = crate::ExactLpSession::from_parts(
+        vec![(Some(0), Some(1)), (Some(0), Some(1))],
+        Vec::new(),
+        crate::MirrorObjective {
+            sense: crate::LpSense::Minimize,
+            terms: Vec::new(),
+            rescale: milp_core::scale::ObjectiveRescale::new(
+                milp_core::raw::RawSense::Minimize,
+                number::Rational::one(),
+                number::Rational::zero(),
+            ),
+        },
+        vec![number::Rational::one()],
+        simplex_policy::SimplexPolicy::default(),
+    )
+    .expect_err("mismatched col_scales must fail loudly");
+    assert!(matches!(err, crate::LpError::Simplex { .. }));
+}
+
+// A continuous `x` followed by one `[0, inf)` slack, with one scale per entry of `scales` and, in
+// scaled units, one row `x + slack` per entry of `rows`.
+fn problem_with_trailing_slack(
+    scales: Vec<number::Rational>,
+    slack_cost: i64,
+    rows: &[milp_core::domain::Range],
+) -> milp_core::problem::Problem {
+    use milp_core::problem::{builder, column, constraint, objective};
+
+    let side = column::Side::Finite;
+    let mut b = builder::Builder::new();
+    let x = b
+        .sided(
+            column::Column::sided(side(0), side(100), column::Integrality::Continuous)
+                .expect("x box"),
+        )
+        .expect("x");
+    let slack = b
+        .sided(
+            column::Column::sided(side(0), column::Side::Free, column::Integrality::Continuous)
+                .expect("slack box"),
+        )
+        .expect("slack");
+    for &range in rows {
+        b.add_linear_domain(
+            vec![(x, 1), (slack, 1)],
+            range,
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("row");
+    }
+    let mut costs = vec![(x, -1)];
+    costs.extend((slack_cost != 0).then_some((slack, slack_cost)));
+    let obj = b.objective(costs).expect("objective");
+    b.level(objective::Level::new(
+        obj,
+        0,
+        None,
+        objective::HoldRule::Exact,
+        None,
+        objective::Position::Last,
+    ))
+    .expect("level");
+    let objectives = vec![milp_core::scale::ObjectiveRescale::new(
+        milp_core::raw::RawSense::Minimize,
+        number::Rational::one(),
+        number::Rational::zero(),
+    )];
+
+    b.build()
+        .expect("build")
+        .with_rescale(milp_core::scale::Rescale::new(scales, objectives))
+}
+
+#[test]
+fn from_problem_gives_trailing_synthetic_columns_unit_scale() {
+    let prob =
+        problem_with_trailing_slack(vec![rat(2, 1)], 0, &[milp_core::domain::Range::Equal(7)]);
+    let mut sess =
+        super::ExactLpSession::from_problem(&prob, simplex_policy::SimplexPolicy::default())
+            .expect("synthetic column accepted");
+    let sol = sess
+        .solve(
+            &crate::LpOptions::new(),
+            &mut clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default()),
+        )
+        .expect("solve");
+    assert_eq!(sol.status(), crate::Status::Optimal);
+    // x_scaled = 2 * x = 7, and the slack is reported as it stands.
+    assert_eq!(sol.primals(), [rat(7, 2), rat(0, 1)]);
+}
+
+#[test]
+fn from_problem_rejects_rescale_maps_that_do_not_fit() {
+    let one = number::Rational::one;
+    let equal = [milp_core::domain::Range::Equal(7)];
+    let too_many = problem_with_trailing_slack(vec![one(), one(), one()], 0, &equal);
+    let costly_leftover = problem_with_trailing_slack(vec![one()], 1, &equal);
+    let boxed_leftover = problem_with_trailing_slack(Vec::new(), 0, &equal);
+    for prob in [too_many, costly_leftover, boxed_leftover] {
+        let err =
+            super::ExactLpSession::from_problem(&prob, simplex_policy::SimplexPolicy::default())
+                .expect_err("misfit rescale map must fail loudly");
+        assert!(matches!(err, crate::LpError::NotPureLp { .. }), "{err:?}");
+    }
+}
+
+#[test]
+fn trailing_slack_outside_exactly_one_equality_is_rejected_by_solve_and_check_alike() {
+    let one = number::Rational::one;
+    let equal = milp_core::domain::Range::Equal(7);
+    let ranged = milp_core::domain::Range::between(0, 9).expect("range");
+    for (label, rows) in [
+        ("no row", &[][..]),
+        ("two equalities", &[equal, equal]),
+        ("equality then inequality", &[equal, ranged]),
+        ("inequality then equality", &[ranged, equal]),
+        ("inequality alone", &[ranged]),
+    ] {
+        let prob = problem_with_trailing_slack(vec![one()], 0, rows);
+        let err = super::problem_col_scales(&prob).expect_err(label);
+        assert!(
+            matches!(err, crate::LpError::NotPureLp { .. }),
+            "{label}: {err:?}"
+        );
+        let extended = milp_core::check::extend_scaled_point(&prob, vec![one()]);
+        assert!(
+            matches!(
+                extended,
+                Err(milp_core::check::Violation::LengthMismatch {
+                    expected: 2,
+                    actual: 1
+                })
+            ),
+            "{label}: {extended:?}"
+        );
+    }
+}

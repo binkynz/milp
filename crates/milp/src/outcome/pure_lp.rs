@@ -7,6 +7,8 @@
 //! an unsettled solve is `Unknown` with the work-limit, cancellation, time-limit, or `Aborted`
 //! (engine fault) reason.
 
+use milp_core::scale;
+
 use crate::{exact, exec, lp, model, options, outcome};
 
 /// Caller options that apply to a pure-LP solve.
@@ -72,7 +74,11 @@ pub(crate) fn solve(
     lp_opts.work_limit = route.work_limit;
     lp_opts.seed = route.seed;
     let sol = solver.solve_with(&lp_opts).map_err(lp_err)?;
-    let out = map_solution(built.num_vars(), &sol, timed_out)?;
+    let num_orig = built
+        .core_problem()
+        .rescale()
+        .map_or(built.num_vars(), scale::Rescale::num_original_columns);
+    let out = map_solution(num_orig, &sol, timed_out)?;
 
     if let Some(obs) = observer {
         let level = model::LevelId::from_slot(0);
@@ -181,7 +187,11 @@ fn map_solution(
             let ray = match sol.ray() {
                 Some(r) => convert_ray_entries(
                     level,
-                    r.entries().iter().map(|&(var, step)| (var.index(), step)),
+                    r.entries()
+                        .iter()
+                        .copied()
+                        .filter(|&(var, _)| var.index() < num_vars)
+                        .map(|(var, step)| (var.index(), step)),
                 )?,
                 None => None,
             };

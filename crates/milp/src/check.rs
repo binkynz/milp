@@ -228,7 +228,7 @@ fn check_ray_with_held_levels(
 ) -> Result<(), Violation> {
     let prob = built.core_problem();
     let lvl = ray.level().to_core();
-    let core_ray = proof::Ray::new(scale_ray_entries(prob, built.num_vars(), ray)?);
+    let core_ray = proof::Ray::new(scale_ray_entries(prob, ray)?);
 
     if let Some(sol) = base {
         let _ = check_point(built, sol.values(), CheckMode::Integral)?;
@@ -261,7 +261,6 @@ fn check_ray_with_held_levels(
 
 fn scale_ray_entries(
     prob: &problem::Problem,
-    num_vars: usize,
     ray: &outcome::Ray,
 ) -> Result<Vec<(problem::column::Id, i128)>, Violation> {
     let Some(rs) = prob.rescale() else {
@@ -273,6 +272,7 @@ fn scale_ray_entries(
             .collect());
     };
 
+    let num_vars = rs.num_original_columns();
     for &(var, step) in ray.entries() {
         if var.index() >= num_vars && step != 0 {
             return Err(Violation::InvalidRay {
@@ -284,7 +284,7 @@ fn scale_ray_entries(
         }
     }
 
-    let mut scaled_rats = Vec::with_capacity(num_vars);
+    let mut scaled = Vec::with_capacity(num_vars);
     for slot in 0..num_vars {
         let var = u32::try_from(slot)
             .map(model::Var::from_slot)
@@ -298,8 +298,13 @@ fn scale_ray_entries(
             .ok_or_else(|| Violation::InvalidInput {
                 detail: String::from("missing column scale during ray check"),
             })?;
-        scaled_rats.push((number::Rational::from(step) * col_scale).into_big_rational());
+        scaled.push(number::Rational::from(step) * col_scale);
     }
+    let scaled_rats: Vec<_> = core_check::extend_scaled_ray(prob, scaled)
+        .map_err(map_core_violation)?
+        .into_iter()
+        .map(number::Rational::into_big_rational)
+        .collect();
 
     let lcm = milp_exact::rational::Rational::common_denom(scaled_rats.iter());
     let mut entries = Vec::new();
@@ -335,16 +340,13 @@ fn scale_base_point(
         return Ok(raw_rats);
     };
 
-    let mut scaled = rs
+    let scaled = rs
         .scale_primal(&raw_rats)
         .map_err(|_| Violation::InvalidInput {
             detail: String::from("base point failed problem rescaling during ray check"),
         })?;
-    if prob.columns().len() > scaled.len() {
-        scaled.resize(prob.columns().len(), number::Rational::zero());
-    }
 
-    Ok(scaled)
+    core_check::extend_scaled_point(prob, scaled).map_err(map_core_violation)
 }
 
 /// Independently verifies every primal claim, objective vector, and recession ray in `out`

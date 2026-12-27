@@ -199,6 +199,9 @@ pub fn load_parsed(parsed: format_mps::Mps) -> Result<LoadedMps, MpsError> {
         Ok(labelled) => {
             let (prob, col_labels, _row_labels) = labelled.into_parts();
             let num_rows = prob.constraints().len();
+            let num_orig = prob
+                .rescale()
+                .map_or(col_labels.len(), scale::Rescale::num_original_columns);
             let mut var_by_name = BTreeMap::new();
             let mut names = Vec::with_capacity(col_labels.len());
             for (idx, col_name) in col_labels.into_iter().enumerate() {
@@ -206,7 +209,9 @@ pub fn load_parsed(parsed: format_mps::Mps) -> Result<LoadedMps, MpsError> {
                     message: String::from("MPS column count exceeds u32"),
                 })?;
                 let v = model::Var::from_slot(slot);
-                var_by_name.insert(col_name.clone(), v);
+                if idx < num_orig {
+                    var_by_name.insert(col_name.clone(), v);
+                }
                 names.push(Some(col_name));
             }
             let built = model::BuiltModel::from_core(Arc::new(prob), num_rows, vec![sense], names);

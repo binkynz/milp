@@ -11,6 +11,7 @@
 //! - Sander Borst, Leon Eifler, Ambros Gleixner (2024). Certified constraint propagation and dual
 //!   proof analysis in a numerically exact MIP solver. arXiv:2403.13567.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use thiserror::Error;
@@ -533,9 +534,197 @@ pub fn check_problem(
     Ok(values)
 }
 
+/// Extends scaled values of the original columns to every column of `problem`.
+///
+/// Scaling may append synthetic columns after the original ones (see
+/// [`crate::scale::ColumnRole`]): a fixed constant that splits a large row side, and a slack or
+/// surplus `>= 0` that turns one row into an equality. The constant takes its fixed value and each
+/// slack the only value that meets its row, so the extension exists exactly when `scaled` meets
+/// the original rows. Callers still verify the extended point with [`check_problem`].
+///
+/// Fails with the row's own violation when a slack would be negative, and with
+/// [`Violation::LengthMismatch`] when [`check_synthetic_columns`] refuses a trailing column.
+pub fn extend_scaled_point(
+    problem: &problem::Problem,
+    scaled: Vec<number::Rational>,
+) -> Result<Vec<number::Rational>, Violation> {
+    extend_scaled(problem, scaled, Extension::Point)
+}
+
+/// Extends a scaled direction over the original columns to every column of `problem`.
+///
+/// Fixed synthetic columns do not move, and each slack moves to keep its row in balance, as in
+/// [`extend_scaled_point`]. The signs of the slack steps are left to [`crate::proof::Ray::check`].
+pub fn extend_scaled_ray(
+    problem: &problem::Problem,
+    scaled: Vec<number::Rational>,
+) -> Result<Vec<number::Rational>, Violation> {
+    extend_scaled(problem, scaled, Extension::Ray)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extension {
+    Point,
+    Ray,
+}
+
+/// Checks that every column after the first `num_original` is one that scaling could have added.
+///
+/// Such a column is fixed, or a continuous slack `>= 0` that no objective prices and that appears
+/// in exactly one constraint, a linear equality with no other slack. Fails with
+/// [`Violation::LengthMismatch`] otherwise.
+pub fn check_synthetic_columns(
+    problem: &problem::Problem,
+    num_original: usize,
+) -> Result<(), Violation> {
+    slack_rows(problem, num_original).map(|_| ())
+}
+
+/// The equality row that determines one synthetic slack.
+struct SlackRow<'a> {
+    row: constraint::Id,
+    terms: &'a [(column::Id, i64)],
+    side: i64,
+    slack: column::Id,
+    coeff: i64,
+}
+
+fn slack_rows(
+    problem: &problem::Problem,
+    num_original: usize,
+) -> Result<Vec<SlackRow<'_>>, Violation> {
+    let mismatch = || Violation::LengthMismatch {
+        expected: problem.columns().len(),
+        actual: num_original,
+    };
+    if num_original > problem.columns().len() {
+        return Err(mismatch());
+    }
+
+    let mut slacks = BTreeSet::new();
+    for (id, col) in problem.columns().iter().skip(num_original) {
+        match (col.lower(), col.upper()) {
+            (column::Side::Finite(lo), column::Side::Finite(hi)) if lo == hi => {}
+            (column::Side::Finite(0), column::Side::Free)
+                if col.integrality() == column::Integrality::Continuous =>
+            {
+                slacks.insert(id);
+            }
+            _ => return Err(mismatch()),
+        }
+    }
+    if slacks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let is_slack = |col: column::Id| col.slot() >= num_original && slacks.contains(&col);
+    let mut costs = problem
+        .objectives()
+        .objectives()
+        .iter()
+        .flat_map(problem::objective::Objective::terms);
+    if costs.any(|&(col, cost)| cost != 0 && is_slack(col)) {
+        return Err(mismatch());
+    }
+
+    let mut open = slacks.clone();
+    let mut rows = Vec::with_capacity(slacks.len());
+    for (row, item) in problem.constraints().iter() {
+        let lin = match item.kind() {
+            constraint::ConstraintKind::Linear(lin) => lin,
+            constraint::ConstraintKind::Indicator(ind) => {
+                if is_slack(ind.literal()) || ind.terms().iter().any(|&(col, _)| is_slack(col)) {
+                    return Err(mismatch());
+                }
+                continue;
+            }
+            constraint::ConstraintKind::Cardinality(card) => {
+                if card.columns().iter().any(|&col| is_slack(col)) {
+                    return Err(mismatch());
+                }
+                continue;
+            }
+        };
+        let mut found = lin.terms().iter().filter(|&&(col, _)| is_slack(col));
+        let Some(&(slack, coeff)) = found.next() else {
+            continue;
+        };
+        let (None, domain::Range::Equal(side), true) =
+            (found.next(), lin.range(), open.remove(&slack))
+        else {
+            return Err(mismatch());
+        };
+        rows.push(SlackRow {
+            row,
+            terms: lin.terms(),
+            side,
+            slack,
+            coeff,
+        });
+    }
+
+    if open.is_empty() {
+        Ok(rows)
+    } else {
+        Err(mismatch())
+    }
+}
+
+fn extend_scaled(
+    problem: &problem::Problem,
+    mut values: Vec<number::Rational>,
+    extension: Extension,
+) -> Result<Vec<number::Rational>, Violation> {
+    let covered = values.len();
+    let rows = slack_rows(problem, covered)?;
+
+    // Slacks read as zero in the row activities below until they are solved for.
+    for (_, col) in problem.columns().iter().skip(covered) {
+        values.push(match (extension, col.lower(), col.upper()) {
+            (Extension::Point, column::Side::Finite(fixed), column::Side::Finite(_)) => {
+                number::Rational::from(fixed)
+            }
+            _ => number::Rational::zero(),
+        });
+    }
+
+    for item in rows {
+        let bound = match extension {
+            Extension::Point => number::Rational::from(item.side),
+            Extension::Ray => number::Rational::zero(),
+        };
+        let activity = eval_terms(item.terms, &values)?;
+        let value = (&bound - &activity)
+            .checked_div(&number::Rational::from(item.coeff))
+            .ok_or(Violation::InvalidDenominator)?;
+        if extension == Extension::Point && value.is_negative() {
+            let row = Box::new(RowMismatch {
+                row: item.row.slot(),
+                name: format!("row_{}", item.row.slot()),
+                activity,
+                bound,
+            });
+            return Err(if item.coeff > 0 {
+                Violation::RowUpper(row)
+            } else {
+                Violation::RowLower(row)
+            });
+        }
+        let Some(slot) = values.get_mut(item.slack.slot()) else {
+            return Err(Violation::LengthMismatch {
+                expected: problem.columns().len(),
+                actual: covered,
+            });
+        };
+        *slot = value;
+    }
+
+    Ok(values)
+}
+
 /// Verifies an unscaled original-space `original_point` against `problem`, mapping coordinates
 /// through [`problem::Problem::rescale`] when scaling is present and returning objective values in
-/// original units and senses.
+/// original units and senses. Synthetic scaling columns are filled in by [`extend_scaled_point`].
 pub fn check_problem_original(
     problem: &problem::Problem,
     original_point: &[number::Rational],
@@ -545,37 +734,14 @@ pub fn check_problem_original(
         return check_problem(problem, original_point, mode);
     };
 
-    let expected_orig = rescale.column_scales().len();
-    if original_point.len() != expected_orig {
-        return Err(Violation::LengthMismatch {
+    let expected_orig = rescale.num_original_columns();
+    let scaled = rescale
+        .scale_primal(original_point)
+        .map_err(|_| Violation::LengthMismatch {
             expected: expected_orig,
             actual: original_point.len(),
-        });
-    }
-
-    let mut scaled_point =
-        rescale
-            .scale_primal(original_point)
-            .map_err(|_| Violation::LengthMismatch {
-                expected: expected_orig,
-                actual: original_point.len(),
-            })?;
-
-    if problem.columns().len() > scaled_point.len() {
-        for (_, col) in problem.columns().iter().skip(scaled_point.len()) {
-            match (col.lower(), col.upper()) {
-                (column::Side::Finite(lo), column::Side::Finite(hi)) if lo == hi => {
-                    scaled_point.push(number::Rational::from(lo));
-                }
-                _ => {
-                    return Err(Violation::LengthMismatch {
-                        expected: problem.columns().len(),
-                        actual: scaled_point.len(),
-                    });
-                }
-            }
-        }
-    }
+        })?;
+    let scaled_point = extend_scaled_point(problem, scaled)?;
 
     let levels: Vec<_> = problem.objectives().levels().collect();
     let scaled_values = check_problem(problem, &scaled_point, mode)?;

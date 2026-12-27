@@ -17,7 +17,7 @@ mod trail;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use milp_core::{clock, domain, exec, problem, raw, scale as core_scale};
+use milp_core::{check, clock, domain, exec, problem, raw, scale as core_scale};
 use milp_exact::{integer, number};
 use milp_simplex::{policy as simplex_policy, session as simplex_session};
 
@@ -61,6 +61,40 @@ impl fmt::Debug for ExactLpSession {
     }
 }
 
+/// Returns the scale of every column of `prob`: its rescale map's for the original columns, and
+/// one for the synthetic columns that scaling appends after them.
+///
+/// Synthetic columns are cost-free and meet [`check::check_synthetic_columns`]. Any other uncovered
+/// column would be reported in the wrong units, so it is refused.
+fn problem_col_scales(prob: &problem::Problem) -> Result<Vec<number::Rational>, crate::LpError> {
+    let num_vars = prob.columns().len();
+    let Some(rescale) = prob.rescale() else {
+        return Ok(vec![number::Rational::one(); num_vars]);
+    };
+    let num_original = rescale.num_original_columns();
+    if num_original > num_vars {
+        return Err(crate::LpError::NotPureLp {
+            reason: "rescale map covers more columns than the problem has",
+        });
+    }
+    let is_cost_free = prob
+        .objectives()
+        .objectives()
+        .iter()
+        .flat_map(problem::objective::Objective::terms)
+        .all(|&(col, _)| col.slot() < num_original);
+    if !is_cost_free || check::check_synthetic_columns(prob, num_original).is_err() {
+        return Err(crate::LpError::NotPureLp {
+            reason: "rescale map leaves out a column that scaling did not add",
+        });
+    }
+
+    let mut scales = rescale.column_scales().to_vec();
+    scales.resize(num_vars, number::Rational::one());
+
+    Ok(scales)
+}
+
 /// Unscaled exact rational linear row tuple `(terms, lower, upper)` accepted by
 /// [`ExactLpSession::from_rational`].
 pub type RationalRowSpec = (
@@ -81,6 +115,15 @@ impl ExactLpSession {
         col_scales: Vec<number::Rational>,
         mut policy: simplex_policy::SimplexPolicy,
     ) -> Result<Self, crate::LpError> {
+        if col_scales.len() != prime_bounds.len() {
+            return Err(crate::LpError::Simplex {
+                detail: format!(
+                    "column scale count ({}) does not match variable count ({})",
+                    col_scales.len(),
+                    prime_bounds.len()
+                ),
+            });
+        }
         policy.sharpness = simplex_policy::Sharpness::On;
         let (sess, col_ids, row_ids) =
             model::rebuild_simplex_session(&prime_bounds, &rows, &objective, policy)?;
@@ -301,10 +344,7 @@ impl ExactLpSession {
             prime_bounds.push((lo, hi));
         }
 
-        let col_scales = match prob.rescale() {
-            Some(rs) => rs.column_scales().to_vec(),
-            None => vec![number::Rational::one(); num_vars],
-        };
+        let col_scales = problem_col_scales(prob)?;
 
         let mut mirror_rows = Vec::with_capacity(prob.constraints().len());
         for (_, item) in prob.constraints().iter() {
