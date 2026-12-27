@@ -30,6 +30,12 @@ pub(super) enum Stage4Step {
     EarlyReturn(Box<super::RootStageOutcome>),
 }
 
+const LOCK_FIXING_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::LockFixing];
+
+/// Marks the closing lock-fixing pass in the role mask, above every
+/// [`schedule::Stage4PassKind::mask_bit`].
+pub(super) const DEEP_LOCK_FIXING_BIT: u8 = 1 << 7;
+
 pub(super) fn run_stage_heuristics(
     rctx: &super::RootStageCtx<'_>,
     rmut: &mut super::RootStageMut<'_>,
@@ -244,7 +250,7 @@ impl Stage4Run<'_, '_, '_> {
             }
         }
 
-        Ok(Stage4Step::Continue)
+        self.run_deep_lock_fixing()
     }
 
     fn run_role(
@@ -511,6 +517,34 @@ impl Stage4Run<'_, '_, '_> {
         }
 
         Ok(Stage4Step::Continue)
+    }
+
+    /// Repeats lock fixing once with a model-sized budget when every role left the root without an
+    /// incumbent (see [`budgets::deep_lock_fixing_share`]).
+    fn run_deep_lock_fixing(&mut self) -> Result<Stage4Step, search::SearchError> {
+        if (self.entry.resume.completed_mask & DEEP_LOCK_FIXING_BIT) != 0
+            || self.rmut.best_incumbent.is_some()
+            || self.plan.relaxation.is_none()
+        {
+            return Ok(Stage4Step::Continue);
+        }
+        if let Some(reason) = self.stop_reason() {
+            return Ok(Stage4Step::Stop(reason));
+        }
+        self.entry.resume.completed_mask |= DEEP_LOCK_FIXING_BIT;
+        let sizing = self.size_role(None);
+        let share = budgets::deep_lock_fixing_share(
+            &self.rctx.mip_policy.search.before_lp_gate,
+            &self.rctx.ctx.problems.kernel_model,
+            sizing.budgets.w_ref,
+        );
+        if share > 0 {
+            self.run_pass(share, sizing.pass_comp_cap, LOCK_FIXING_RULES)?;
+        }
+
+        Ok(self
+            .stop_reason()
+            .map_or(Stage4Step::Continue, Stage4Step::Stop))
     }
 
     /// Runs one jump, dive, pump, or sub-MIP role within what the phase still affords.

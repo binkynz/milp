@@ -372,6 +372,39 @@ fn root_lp_reference_keeps_the_carried_cold_solve_across_restarts() {
 
 /// Pass-0 rounding is priced as setup plus one sweep per polarity mode on the model: it
 /// grows with the model across a ladder, never faster than the model.
+/// The closing lock-fixing pass is sized by the model and runs only where it costs a small part of
+/// the root LP.
+#[test]
+fn deep_lock_fixing_runs_only_beside_a_costly_root_lp() {
+    let gate = policy::BeforeLpGatePolicy::default();
+    let mut prev = 0;
+    for n in [64, 512, 4_096] {
+        let km = chain_model(n);
+        let share = |w_ref| budgets::deep_lock_fixing_share(&gate, &km, w_ref);
+        let full = share(u64::MAX);
+        assert!(full > prev);
+        prev = full;
+        assert_eq!(share(4 * full), full);
+        assert_eq!(share(4 * full - 1), 0);
+        assert_eq!(share(0), 0);
+    }
+}
+
+#[test]
+fn closing_lock_fixing_pass_has_its_own_mask_bit() {
+    for incumbent in [
+        schedule::IncumbentPresence::Absent,
+        schedule::IncumbentPresence::Present,
+    ] {
+        for role in schedule::stage4_role_order(incumbent) {
+            assert_eq!(
+                role.kind.mask_bit() & super::stage_heuristics::DEEP_LOCK_FIXING_BIT,
+                0
+            );
+        }
+    }
+}
+
 #[test]
 fn rounding_price_scales_with_model_size_without_plateau() {
     let weights = clock::FamilyWeights::default();

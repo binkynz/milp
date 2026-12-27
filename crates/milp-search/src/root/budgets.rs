@@ -97,6 +97,24 @@ pub(super) fn pre_cut_heur_cap_sub(
     par_budgets::capped(price, root_stage_cap_sub).max(1)
 }
 
+/// Budget of the closing lock-fixing pass of a root without an incumbent: all that its pre-LP stage
+/// asks for on this model, or nothing when that is more than a quarter of the measured root LP
+/// work `w_ref`.
+///
+/// Before the root LP the pass gets half of that stage, and the constructive group grants it one
+/// priced sweep, so a large model can run out just short of a point.
+pub(super) fn deep_lock_fixing_share(
+    gate: &policy::BeforeLpGatePolicy,
+    km: &milp_model::kernel::model::Model,
+    w_ref: u64,
+) -> u64 {
+    let nnz = util::sat_u64(km.total_nnz());
+    let integers = util::sat_u64(km.num_integer_cols());
+    let share = gate.fix_propagate.sub_ticks(nnz, integers);
+
+    if share > w_ref / 4 { 0 } else { share }
+}
+
 pub(super) struct Stage4Budgets {
     pub(super) base_phase_cap: u64,
     pub(super) min_stage_floor: u64,
