@@ -42,7 +42,6 @@ fn tidy_member_word<I: index::Key>(
     base: u32,
     (index, kept): (&mut Vec<I>, &mut usize),
 ) {
-    const MAGNITUDE: u64 = !(1 << 63);
     let least = policy::ZERO.to_bits();
     let mut rest = *word;
     let mut dropped = 0_u64;
@@ -81,7 +80,6 @@ fn tidy_member_word_into<I: index::Key>(
     base: u32,
     (out, kept): (&mut [I], &mut usize),
 ) -> bool {
-    const MAGNITUDE: u64 = !(1 << 63);
     let least = policy::ZERO.to_bits();
     let mut rest = *word;
     let mut local = *kept;
@@ -109,6 +107,69 @@ fn tidy_member_word_into<I: index::Key>(
         *word &= !dropped;
     }
     overflow
+}
+
+const MAGNITUDE: u64 = !(1 << 63);
+
+// One when the value's size is at least the tolerance `zero_bits` (a NaN is), else zero, without a
+// comparison: the bias carries exactly those magnitudes into the top bit.
+#[inline]
+const fn is_kept(bits: u64, zero_bits: u64) -> u64 {
+    (bits & MAGNITUDE).wrapping_add((1_u64 << 63).wrapping_sub(zero_bits)) >> 63
+}
+
+#[inline]
+fn is_blank(lanes: &[f64; 8]) -> bool {
+    lanes.iter().fold(0_u64, |acc, v| acc | v.to_bits()) == 0
+}
+
+// Lists the lanes that are not `+0.0` at the front of `out` and returns how many there are. Which
+// lanes they are follows no pattern a processor can predict, so every lane is written and only a
+// listed one moves the end past it.
+#[inline]
+fn list_nonzero<I: index::Key>(lanes: &[f64; 8], base: u32, out: &mut [I; 8]) -> usize {
+    let mut kept = 0_usize;
+    for (offset, value) in (0_u32..).zip(lanes) {
+        if let Some(lane) = out.get_mut(kept & 7) {
+            *lane = I::from_slot(base.saturating_add(offset));
+        }
+        kept += usize::from(value.to_bits() != 0);
+    }
+    kept
+}
+
+// Zeroes the lanes below the tolerance and lists the others as `list_nonzero` does.
+#[inline]
+fn list_tidy<I: index::Key>(
+    lanes: &mut [f64; 8],
+    base: u32,
+    zero_bits: u64,
+    out: &mut [I; 8],
+) -> usize {
+    let mut kept = 0_usize;
+    for (offset, value) in (0_u32..).zip(lanes) {
+        let bits = value.to_bits();
+        let keep = is_kept(bits, zero_bits);
+        *value = f64::from_bits(bits & keep.wrapping_neg());
+        if let Some(lane) = out.get_mut(kept & 7) {
+            *lane = I::from_slot(base.saturating_add(offset));
+        }
+        kept += usize::from(keep != 0);
+    }
+    kept
+}
+
+// Zeroes the lanes below the tolerance and counts the others.
+#[inline]
+fn count_tidy(lanes: &mut [f64; 8], zero_bits: u64) -> usize {
+    let mut kept = 0_u64;
+    for value in lanes {
+        let bits = value.to_bits();
+        let keep = is_kept(bits, zero_bits);
+        *value = f64::from_bits(bits & keep.wrapping_neg());
+        kept += keep;
+    }
+    kept as usize
 }
 
 impl<I: index::Key + Ord> super::Scattered<I> {
@@ -290,7 +351,7 @@ impl<I: index::Key + Ord> super::Scattered<I> {
     // other slots zero), switching to a 2-level summary bitset scatter-drain when sparse over
     // large vectors and to a linear chunk scan when dense enough to beat `O(k log k)`.
     pub(crate) fn sort_listed(&mut self) {
-        if self.index.len().saturating_mul(4) >= self.value.len() {
+        if self.index.len().saturating_mul(8) >= self.value.len() {
             self.rebuild_listed_from_tidy_dense();
             return;
         }
@@ -366,42 +427,83 @@ impl<I: index::Key + Ord> super::Scattered<I> {
     // zeroed below tolerance (so every nonzero bit pattern is kept), without populating `member`.
     pub(crate) fn rebuild_listed_from_tidy_dense(&mut self) {
         self.clear_member_bitmap();
-        self.index.clear();
+        self.make_room_for_keys();
+        let mut kept = 0_usize;
         let mut base = 0_u32;
         let (chunks, rem) = self.value.as_chunks::<8>();
-        for sub in chunks {
-            let mut mask = 0_u8;
-            for (offset, &value) in (0_u32..).zip(sub) {
-                mask |= u8::from(value.to_bits() != 0) << offset;
-            }
-            if mask == 0xFF {
-                self.index.extend_from_slice(&[
-                    I::from_slot(base),
-                    I::from_slot(base.saturating_add(1)),
-                    I::from_slot(base.saturating_add(2)),
-                    I::from_slot(base.saturating_add(3)),
-                    I::from_slot(base.saturating_add(4)),
-                    I::from_slot(base.saturating_add(5)),
-                    I::from_slot(base.saturating_add(6)),
-                    I::from_slot(base.saturating_add(7)),
-                ]);
-            } else {
-                while mask != 0 {
-                    self.index
-                        .push(I::from_slot(base.saturating_add(mask.trailing_zeros())));
-                    mask &= mask - 1;
-                }
+        for lanes in chunks {
+            if !is_blank(lanes)
+                && let Some(out) = Self::next_keys(&mut self.index, kept)
+            {
+                kept += list_nonzero(lanes, base, out);
             }
             base = base.saturating_add(8);
         }
         for (offset, &value) in (0_u32..).zip(rem) {
-            if value.to_bits() != 0 {
-                self.index.push(I::from_slot(base.saturating_add(offset)));
+            if value.to_bits() != 0
+                && let Some(lane) = self.index.get_mut(kept)
+            {
+                *lane = I::from_slot(base.saturating_add(offset));
+                kept += 1;
             }
         }
+        self.index.truncate(kept);
+        self.set_listed();
+    }
+
+    // Lengthens the index to one key a slot, for a pass that writes over it and cuts it back.
+    fn make_room_for_keys(&mut self) {
+        if self.index.len() < self.value.len() {
+            self.index.resize(self.value.len(), I::from_slot(0));
+        }
+    }
+
+    // The keys after the first `kept`. A pass keeps at most one key for each slot behind it, so an
+    // index with room for every slot has eight left at each whole chunk.
+    #[inline]
+    fn next_keys(index: &mut [I], kept: usize) -> Option<&mut [I; 8]> {
+        index.get_mut(kept..)?.first_chunk_mut::<8>()
+    }
+
+    fn set_listed(&mut self) {
         self.dense_count = 0;
         self.tracking = super::Index::Listed;
         self.pattern = super::Pattern::Tidy;
+    }
+
+    // Zeroes entries below the tolerance and lists the kept keys in the index, chunk by chunk,
+    // until `limit` keys are found. Returns how many were kept and how many slots were read.
+    fn list_until(&mut self, limit: usize) -> (usize, usize) {
+        let zero_bits = policy::ZERO.to_bits();
+        self.make_room_for_keys();
+        let mut kept = 0_usize;
+        let mut base = 0_u32;
+        let mut read = 0_usize;
+        let (chunks, rem) = self.value.as_chunks_mut::<8>();
+        for lanes in chunks {
+            read += 8;
+            if !is_blank(lanes)
+                && let Some(out) = Self::next_keys(&mut self.index, kept)
+            {
+                kept += list_tidy(lanes, base, zero_bits, out);
+                if kept >= limit {
+                    self.index.truncate(kept);
+                    return (kept, read);
+                }
+            }
+            base = base.saturating_add(8);
+        }
+        let mut mask = Self::tidy_subchunk_mask(rem, zero_bits);
+        while mask != 0 {
+            if let Some(lane) = self.index.get_mut(kept) {
+                *lane = I::from_slot(base.saturating_add(mask.trailing_zeros()));
+            }
+            kept += 1;
+            mask &= mask - 1;
+        }
+        read += rem.len();
+        self.index.truncate(kept);
+        (kept, read)
     }
 
     // Tidies a dense-written vector in place and records every kept key in ascending slot order
@@ -412,46 +514,8 @@ impl<I: index::Key + Ord> super::Scattered<I> {
             return;
         }
         self.clear_member_bitmap();
-        let zero_bits = policy::ZERO.to_bits();
-        self.index.clear();
-        if self.value.len() <= 32_768 {
-            self.index.reserve(self.value.len() / 2);
-        }
-        let mut base = 0_u32;
-        let (chunks, rem) = self.value.as_chunks_mut::<8>();
-        for sub in chunks {
-            let mut kept = Self::tidy_chunk8(sub, zero_bits);
-            if kept == 0xFF {
-                self.index.extend_from_slice(&[
-                    I::from_slot(base),
-                    I::from_slot(base.saturating_add(1)),
-                    I::from_slot(base.saturating_add(2)),
-                    I::from_slot(base.saturating_add(3)),
-                    I::from_slot(base.saturating_add(4)),
-                    I::from_slot(base.saturating_add(5)),
-                    I::from_slot(base.saturating_add(6)),
-                    I::from_slot(base.saturating_add(7)),
-                ]);
-            } else {
-                while kept != 0 {
-                    self.index
-                        .push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
-                    kept &= kept - 1;
-                }
-            }
-            base = base.saturating_add(8);
-        }
-        if !rem.is_empty() {
-            let mut kept = Self::tidy_subchunk_mask(rem, zero_bits);
-            while kept != 0 {
-                self.index
-                    .push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
-                kept &= kept - 1;
-            }
-        }
-        self.dense_count = 0;
-        self.tracking = super::Index::Listed;
-        self.pattern = super::Pattern::Tidy;
+        self.list_until(usize::MAX);
+        self.set_listed();
     }
 
     // Drops sub-tolerance entries from a dense-written vector without populating `member`. While
@@ -465,56 +529,34 @@ impl<I: index::Key + Ord> super::Scattered<I> {
         }
         self.clear_member_bitmap();
         let zero_bits = policy::ZERO.to_bits();
-        let index_limit = self.value.len().saturating_mul(3) / 4;
-        self.index.clear();
-        let mut count = 0_usize;
-        let mut indexing = !Self::sample_dense(&self.value, zero_bits);
-        let mut base = 0_u32;
-        let (chunks, rem) = self.value.as_chunks_mut::<8>();
-        if indexing {
-            let mut iter = chunks.iter_mut();
-            for sub in iter.by_ref() {
-                let kept = Self::tidy_chunk8(sub, zero_bits);
-                if kept != 0 {
-                    count += kept.count_ones() as usize;
-                    if !Self::push_mask(&mut self.index, base, kept, count, index_limit) {
-                        indexing = false;
-                        break;
-                    }
-                }
-                base = base.saturating_add(8);
-            }
-            if !indexing {
-                for sub in iter {
-                    count += Self::tidy_chunk8(sub, zero_bits).count_ones() as usize;
-                }
-            }
+        let limit = self.value.len().saturating_mul(3) / 4;
+        let (mut count, read) = if Self::sample_dense(&self.value, zero_bits) {
+            (0, 0)
         } else {
-            for sub in chunks {
-                count += Self::tidy_chunk8(sub, zero_bits).count_ones() as usize;
-            }
+            self.list_until(limit)
+        };
+        if read == self.value.len() && (count < limit || count == 0) {
+            self.set_listed();
+            return;
         }
-        if !rem.is_empty() {
-            let kept = Self::tidy_subchunk_mask(rem, zero_bits);
-            if kept != 0 {
-                count += kept.count_ones() as usize;
-                if indexing {
-                    indexing = Self::push_mask(&mut self.index, base, kept, count, index_limit);
-                }
-            }
+        self.index.clear();
+        let (chunks, rem) = self
+            .value
+            .get_mut(read..)
+            .unwrap_or_default()
+            .as_chunks_mut::<8>();
+        for lanes in chunks {
+            count += count_tidy(lanes, zero_bits);
         }
-        if indexing {
-            self.dense_count = 0;
-            self.tracking = super::Index::Listed;
-        } else if count.saturating_mul(4) < self.value.len() {
+        count += Self::tidy_subchunk_mask(rem, zero_bits).count_ones() as usize;
+        if count.saturating_mul(4) < self.value.len() {
             // Post-cancellation sparsity is below 1/4 even when sampling saw dense entries;
             // recover `Index::Listed` so downstream CHUZC and dual updates remain O(nnz).
             self.rebuild_listed_from_tidy_dense();
             return;
-        } else {
-            self.dense_count = count;
-            self.tracking = super::Index::Lost;
         }
+        self.dense_count = count;
+        self.tracking = super::Index::Lost;
         self.pattern = super::Pattern::Tidy;
     }
 
@@ -568,32 +610,6 @@ impl<I: index::Key + Ord> super::Scattered<I> {
         }
     }
 
-    #[inline]
-    fn push_mask(index: &mut Vec<I>, base: u32, mut kept: u8, count: usize, limit: usize) -> bool {
-        if count >= limit {
-            index.clear();
-            return false;
-        }
-        if kept == 0xFF {
-            index.extend_from_slice(&[
-                I::from_slot(base),
-                I::from_slot(base.saturating_add(1)),
-                I::from_slot(base.saturating_add(2)),
-                I::from_slot(base.saturating_add(3)),
-                I::from_slot(base.saturating_add(4)),
-                I::from_slot(base.saturating_add(5)),
-                I::from_slot(base.saturating_add(6)),
-                I::from_slot(base.saturating_add(7)),
-            ]);
-            return true;
-        }
-        while kept != 0 {
-            index.push(I::from_slot(base.saturating_add(kept.trailing_zeros())));
-            kept &= kept - 1;
-        }
-        true
-    }
-
     // Estimates whether at least 3/4 of a large vector is above tolerance so `tidy_dense` can skip
     // building and discarding a large sparse index.
     #[inline]
@@ -626,15 +642,14 @@ impl<I: index::Key + Ord> super::Scattered<I> {
         if any == 0 {
             return 0;
         }
-        let mut kept = 0_u8;
-        let mut clear = 0_u8;
-        for (offset, &value) in sub.iter().enumerate() {
+        let mut kept = 0_u64;
+        let mut held = 0_u64;
+        for (offset, value) in sub.iter().enumerate() {
             let bits = value.to_bits();
-            let keep = u8::from((bits & 0x7fff_ffff_ffff_ffff) >= zero_bits);
-            let nonzero = u8::from(bits != 0);
-            kept |= keep << offset;
-            clear |= (nonzero ^ keep) << offset;
+            kept |= is_kept(bits, zero_bits) << offset;
+            held |= u64::from(bits != 0) << offset;
         }
+        let mut clear = held ^ kept;
         while clear != 0 {
             let offset = clear.trailing_zeros() as usize;
             clear &= clear - 1;
@@ -642,6 +657,6 @@ impl<I: index::Key + Ord> super::Scattered<I> {
                 *entry = 0.0;
             }
         }
-        kept
+        kept as u8
     }
 }

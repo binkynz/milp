@@ -210,9 +210,13 @@ impl Side {
     }
 }
 
-/// `act` after a column with `coeff` moves by `delta`, or `None` on overflow.
+/// `act` after a column with `coeff` moves by `delta`, or `None` on overflow. `delta` is a value or
+/// a difference of two, so its size is below `2^64` and the product always fits.
+#[inline]
 pub(super) fn moved_activity(act: i128, coeff: i64, delta: i128) -> Option<i128> {
-    act.checked_add(i128::from(coeff).checked_mul(delta)?)
+    debug_assert!(delta.unsigned_abs() < 1_u128 << 64);
+
+    act.checked_add(i128::from(coeff).wrapping_mul(delta))
 }
 
 fn eval_widened_terms(

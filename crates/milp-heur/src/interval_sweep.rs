@@ -76,7 +76,8 @@ fn feasible_linear_interval_for_spec(
         if a == 0 {
             continue;
         }
-        let residual = act.saturating_sub(a.saturating_mul(cur_128));
+        // Products of two `i64` values always fit.
+        let residual = act.saturating_sub(a * cur_128);
         let (r_lo, r_hi) = ranges.get(r).copied().unwrap_or((None, None));
 
         let min_rhs = r_lo.map(|lo| lo.saturating_sub(residual));
@@ -86,12 +87,22 @@ fn feasible_linear_interval_for_spec(
         } else {
             (max_rhs, min_rhs)
         };
-        // Division only overflows to `2^127`: no value reaches that lower bound, and as an upper
-        // bound it excludes nothing.
-        let var_lo = lo_rhs.map_or(Some(lo_128), |rhs| util::ceil_div_i128(rhs, a))?;
-        let var_hi = hi_rhs
-            .and_then(|rhs| util::floor_div_i128(rhs, a))
-            .unwrap_or(hi_128);
+        // Most rows do not cut the interval, which a product shows without a division. Division
+        // only overflows to `2^127`: no value reaches that lower bound, and as an upper bound it
+        // excludes nothing.
+        let (at_lo, at_hi) = (a * lo_128, a * hi_128);
+        let var_lo = match lo_rhs {
+            Some(rhs) if (a > 0 && rhs > at_lo) || (a < 0 && rhs < at_lo) => {
+                util::ceil_div_i128(rhs, a)?
+            }
+            _ => lo_128,
+        };
+        let var_hi = match hi_rhs {
+            Some(rhs) if (a > 0 && rhs < at_hi) || (a < 0 && rhs > at_hi) => {
+                util::floor_div_i128(rhs, a).unwrap_or(hi_128)
+            }
+            _ => hi_128,
+        };
 
         if var_lo > hi_128 || var_hi < lo_128 {
             return None;
@@ -165,7 +176,7 @@ pub fn sweep_in_place(
                 frame.record(clock::CounterFamily::Polish, util::sat_u64(logic_touches));
             }
             let next = interval_move(km, spec, cbox, cur_v, inc, obj_coeffs, frame)
-                .or_else(|| best_step(km, col, cbox, cur_v, inc, obj_coeffs));
+                .or_else(|| best_step(km, spec, cbox, cur_v, inc, obj_coeffs));
             if let Some(next_v) = next {
                 if let Some(slot) = vals.get_mut(col) {
                     *slot = next_v;
@@ -217,12 +228,22 @@ fn interval_move(
 /// every row holds.
 fn best_step(
     km: &model::Model,
-    col: usize,
+    spec: &model::ColumnSpec,
     cbox: &trail::ColBox,
     cur_v: i64,
     inc: &row_eval::IncrementalRows,
     obj_coeffs: &[i64],
 ) -> Option<i64> {
+    let col = spec.id.slot();
+    let holds = inc.is_all_satisfied();
+    let may_improve = if holds {
+        obj_coeffs.get(col).is_some_and(|&cost| cost != 0)
+    } else {
+        inc.touches_violated(km, spec.id)
+    };
+    if !may_improve {
+        return None;
+    }
     let (box_lo, box_hi) = verify::box_bounds_i64(cbox);
     let steps = [
         box_lo,
@@ -236,9 +257,12 @@ fn best_step(
         if step == cur_v || steps.get(..idx).is_some_and(|s| s.contains(&step)) {
             continue;
         }
-        let violation = inc.delta_weighted_violation(km, col, cur_v, step, &[]);
         let cost = row_eval::IncrementalRows::delta_objective(obj_coeffs, col, cur_v, step);
-        let improves = violation < 0 || (violation == 0 && inc.is_all_satisfied() && cost < 0);
+        if holds && cost >= 0 {
+            continue;
+        }
+        let violation = inc.delta_weighted_violation(km, col, cur_v, step, &[]);
+        let improves = violation < 0 || (violation == 0 && holds);
         let score = (-violation, -cost);
         if improves && best.is_none_or(|(top, _)| score > top) {
             best = Some((score, step));
@@ -471,11 +495,155 @@ mod tests {
             clock,
         )
     }
-    use milp_core::{clock, problem};
-    use milp_model::kernel::model;
+    use milp_core::{clock, problem, util};
+    use milp_model::kernel::{model, trail};
     use milp_model::policy;
 
-    use crate::verify;
+    use crate::{row_eval, verify};
+
+    /// The interval found by dividing for every row.
+    fn divided_interval(
+        km: &model::Model,
+        spec: &model::ColumnSpec,
+        cur: i64,
+        (mut lo, mut hi): (i128, i128),
+        inc: &row_eval::IncrementalRows,
+    ) -> Option<(i64, i64)> {
+        for entry in km.col_linear_entries(spec.id) {
+            let Some(act) = inc.linear_activity(entry.row_slot) else {
+                continue;
+            };
+            let a = i128::from(entry.coeff);
+            let rest = act - a * i128::from(cur);
+            let (row_lo, row_hi) = inc.linear_range(entry.row_slot);
+            let (from, to) = (row_lo.map(|l| l - rest), row_hi.map(|h| h - rest));
+            let (from, to) = if a > 0 { (from, to) } else { (to, from) };
+            lo = lo.max(from.map_or(lo, |rhs| util::ceil_div_i128(rhs, a).expect("fits")));
+            hi = hi.min(to.map_or(hi, |rhs| util::floor_div_i128(rhs, a).expect("fits")));
+            if lo > hi {
+                return None;
+            }
+        }
+
+        Some((
+            i64::try_from(lo).expect("lo"),
+            i64::try_from(hi).expect("hi"),
+        ))
+    }
+
+    /// The step found by evaluating every candidate.
+    fn exhaustive_step(
+        km: &model::Model,
+        col: usize,
+        (lo, hi): (i64, i64),
+        cur: i64,
+        inc: &row_eval::IncrementalRows,
+        costs: &[i64],
+    ) -> Option<i64> {
+        let mut best: Option<((i128, i128), i64)> = None;
+        for step in [lo, hi, (cur - 1).clamp(lo, hi), (cur + 1).clamp(lo, hi)] {
+            if step == cur {
+                continue;
+            }
+            let violation = inc.delta_weighted_violation(km, col, cur, step, &[]);
+            let cost = row_eval::IncrementalRows::delta_objective(costs, col, cur, step);
+            let improves = violation < 0 || (violation == 0 && inc.is_all_satisfied() && cost < 0);
+            let score = (-violation, -cost);
+            if improves && best.is_none_or(|(top, _)| score > top) {
+                best = Some((score, step));
+            }
+        }
+
+        best.map(|(_, step)| step)
+    }
+
+    #[test]
+    fn sweep_shortcuts_match_dividing_every_row_and_trying_every_step() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut draw = |lo: i64, hi: i64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            lo + i64::try_from(state % u64::try_from(hi - lo + 1).expect("span")).expect("draw")
+        };
+        let origin = |tag| problem::constraint::Origin::Model(problem::constraint::Tag::new(tag));
+        let (mut cut, mut empty, mut stepped, mut held, mut refused) = (0, 0, 0, 0, 0);
+        for _ in 0..400 {
+            let mut b = problem::builder::Builder::new();
+            let binaries = [(); 3].map(|()| b.add_binary().expect("binary"));
+            let integers = [(); 3].map(|()| b.add_integer(-6, 6).expect("integer"));
+            let [literal, ..] = binaries;
+            let [first, second, _] = integers;
+            for tag in 0..4 {
+                let terms: Vec<_> = binaries
+                    .iter()
+                    .chain(&integers)
+                    .map(|&c| (c, draw(-4, 4)))
+                    .collect();
+                let rhs = draw(-9, 9);
+                let range = match draw(0, 2) {
+                    0 => problem::scalar::LinearRange::ge(rhs),
+                    1 => problem::scalar::LinearRange::le(rhs),
+                    _ => problem::scalar::LinearRange::eq(rhs),
+                };
+                // A row that no point of the boxes meets is refused; the model goes without it.
+                let added = b.add_linear(terms, range, origin(tag));
+                refused += u32::from(added.is_err());
+            }
+            b.add_indicator(
+                literal,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::Iff,
+                [(first, 2_i64), (second, -1_i64)],
+                problem::scalar::LinearRange::ge(draw(-5, 5)),
+                origin(4),
+            )
+            .expect("indicator");
+            b.add_cardinality(
+                binaries,
+                problem::constraint::CardinalitySense::AtMost,
+                1,
+                origin(5),
+            )
+            .expect("cardinality");
+            let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+            let vals: Vec<i64> = km
+                .columns()
+                .iter()
+                .map(|spec| {
+                    let (lo, hi) = (spec.lower.finite(), spec.upper.finite());
+                    draw(lo.expect("lo"), hi.expect("hi"))
+                })
+                .collect();
+            let costs: Vec<i64> = vals.iter().map(|_| draw(-2, 2)).collect();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000_000));
+            let inc = row_eval::IncrementalRows::from_model(&km, &vals, &mut frame).expect("rows");
+            held += u32::from(inc.is_all_satisfied());
+            for (spec, &cur) in km.columns().iter().zip(&vals) {
+                let cbox = trail::ColBox {
+                    lower: spec.lower,
+                    upper: spec.upper,
+                    integrality: spec.integrality,
+                };
+                let (lo, hi) = verify::box_bounds_i64(&cbox);
+                let wide = (i128::from(lo), i128::from(hi));
+                let found = super::feasible_linear_interval_for_spec(
+                    &km, spec, cur, lo, hi, &inc, &mut frame,
+                );
+                assert_eq!(found, divided_interval(&km, spec, cur, wide, &inc));
+                cut += u32::from(found.is_some_and(|got| got != (lo, hi)));
+                empty += u32::from(found.is_none());
+
+                let step = super::best_step(&km, spec, &cbox, cur, &inc, &costs);
+                let col = spec.id.slot();
+                assert_eq!(step, exhaustive_step(&km, col, (lo, hi), cur, &inc, &costs));
+                stepped += u32::from(step.is_some());
+            }
+        }
+        assert!(cut > 50 && empty > 50 && stepped > 50 && held > 0 && refused < 800);
+    }
 
     #[test]
     fn interval_sweep_certifies_a_pure_integer_repair_that_spent_the_frame() {

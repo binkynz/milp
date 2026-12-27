@@ -1157,3 +1157,80 @@ fn flat_tidy_matches_sort_reference_across_word_boundaries_and_overflow() {
         );
     }
 }
+
+#[test]
+fn dense_listing_matches_a_plain_scan_at_every_density() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut draw = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let lengths = [
+        0_u32, 1, 2, 7, 8, 9, 63, 64, 65, 200, 4095, 4096, 4099, 5003,
+    ];
+    for (size, percent) in lengths
+        .into_iter()
+        .flat_map(|size| [0_u64, 3, 20, 50, 74, 76, 100].map(|percent| (size, percent)))
+    {
+        let raw: Vec<f64> = (0..size)
+            .map(|_| match draw(100) < percent {
+                false => 0.0,
+                true => match draw(24) {
+                    0 => policy::ZERO / 2.0,
+                    1 => -0.0,
+                    2 => f64::NAN,
+                    3 => policy::ZERO,
+                    4 => -policy::ZERO,
+                    5 => f64::NEG_INFINITY,
+                    n => n as f64 - 12.5,
+                },
+            })
+            .collect();
+        let is_kept = |v: f64| v.abs() >= policy::ZERO || v.is_nan();
+        let tidied: Vec<u64> = raw
+            .iter()
+            .map(|&v| if is_kept(v) { v.to_bits() } else { 0 })
+            .collect();
+        let keys: Vec<slot::Var> = (0_u32..)
+            .zip(&raw)
+            .filter(|&(_, &v)| is_kept(v))
+            .map(|(at, _)| slot::Var::from_slot(at))
+            .collect();
+        let written = || {
+            let mut vector = scattered::Scattered::<slot::Var>::new(size);
+            vector.values_mut().copy_from_slice(&raw);
+            vector.set_lost();
+            vector
+        };
+        let bits = |vector: &scattered::Scattered<slot::Var>| -> Vec<u64> {
+            vector.values().iter().map(|v| v.to_bits()).collect()
+        };
+
+        let mut listed = written();
+        listed.tidy_listed_from_dense();
+        assert_eq!(bits(&listed), tidied, "{size} at {percent}%");
+        assert_eq!(listed.keys_slice(), keys);
+        assert_eq!(listed.tracking(), scattered::Index::Listed);
+
+        listed.rebuild_listed_from_tidy_dense();
+        assert_eq!(listed.keys_slice(), keys);
+
+        let mut tidy = written();
+        tidy.tidy_dense();
+        assert_eq!(bits(&tidy), tidied, "{size} at {percent}%");
+        assert_eq!(tidy.count(), keys.len());
+        assert_eq!(tidy.pattern(), scattered::Pattern::Tidy);
+        if tidy.tracking() == scattered::Index::Listed {
+            assert_eq!(tidy.keys_slice(), keys);
+        } else {
+            assert!(tidy.keys_slice().is_empty());
+            assert!(keys.len() * 4 >= raw.len());
+        }
+        if raw.len() < 4096 {
+            let sparse = keys.is_empty() || keys.len() < raw.len() * 3 / 4;
+            assert_eq!(tidy.tracking() == scattered::Index::Listed, sparse);
+        }
+    }
+}

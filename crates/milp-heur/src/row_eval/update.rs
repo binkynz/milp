@@ -136,10 +136,11 @@ impl super::IncrementalRows {
         let Some((spec, delta)) = self.tracked_move(km, col, old_val, new_val) else {
             return 0;
         };
-        let linear = km.col_linear_entries(spec.id).iter().map(|entry| {
+        let mut linear = 0_i128;
+        for entry in km.col_linear_entries(spec.id) {
             let weight = lin_weights.get(entry.row_slot).copied().unwrap_or(1);
-            self.linear_change(entry, delta, weight)
-        });
+            linear = linear.saturating_add(self.linear_change(entry, delta, weight));
+        }
         let literal = km.literal_indicator_slots(spec.id).iter().map(|&slot| {
             let Some((ind, row)) = km.indicators().get(slot).zip(self.indicators.get(slot)) else {
                 return 0;
@@ -170,11 +171,36 @@ impl super::IncrementalRows {
             })
         });
 
-        linear
-            .chain(literal)
+        literal
             .chain(payload)
             .chain(cards)
-            .fold(0, i128::saturating_add)
+            .fold(linear, i128::saturating_add)
+    }
+
+    /// Whether column `col` is in a violated constraint. Without one, no move of the column makes
+    /// [`Self::delta_weighted_violation`] negative.
+    pub(crate) fn touches_violated(&self, km: &model::Model, col: problem::column::Id) -> bool {
+        let (linear, logic) = (&self.linear.violated, &self.indicators.violated);
+
+        (linear.len() > 0
+            && km
+                .col_linear_entries(col)
+                .iter()
+                .any(|entry| linear.contains(entry.row_slot)))
+            || (logic.len() > 0
+                && (km
+                    .literal_indicator_slots(col)
+                    .iter()
+                    .any(|&slot| logic.contains(slot))
+                    || km
+                        .col_indicator_payload_entries(col)
+                        .iter()
+                        .any(|entry| logic.contains(entry.row_slot))))
+            || (self.cards.violated.len() > 0
+                && km
+                    .col_cardinality_slots(col)
+                    .iter()
+                    .any(|&slot| self.cards.violated.contains(slot)))
     }
 
     /// Weighted change in the violation of one linear row; a row that has overflowed counts none.
@@ -187,6 +213,9 @@ impl super::IncrementalRows {
         let after = widened::moved_activity(act, entry.coeff, delta).map_or(u128::MAX, |moved| {
             super::range_exact_violation_i128(range, moved)
         });
+        if after == before {
+            return 0;
+        }
         let size = i128::try_from(after.abs_diff(before)).unwrap_or(i128::MAX / 4);
         let change = if after >= before { size } else { -size };
         if weight == 1 {

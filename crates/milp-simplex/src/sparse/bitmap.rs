@@ -65,6 +65,11 @@ impl Bitmap {
         self.words.fill(0);
     }
 
+    // Holds the slots of `other`, which has the same room, and no others.
+    pub(crate) fn copy_from(&mut self, other: &Bitmap) {
+        self.words.clone_from(&other.words);
+    }
+
     // The words in slot order, 64 slots each, the lowest slot in the lowest bit.
     #[inline]
     pub(crate) fn words_slice(&self) -> &[u64] {

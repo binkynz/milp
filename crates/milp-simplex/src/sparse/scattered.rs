@@ -122,11 +122,11 @@ impl<I: milp_core::index::Key + Ord> Scattered<I> {
         self.tracking == Index::Lost && self.pattern == Pattern::Dirty
     }
 
-    // A tracked pattern's members are its keys, so a pattern with more keys than its members
-    // have words empties the words whole.
+    // Filling a run of slots or words costs a fraction of finding each by its key, so a pattern
+    // with an eighth of the slots, or keys for a quarter of its members' words, empties them whole.
     pub(crate) fn clear(&mut self) {
         if self.tracking != Index::Lost {
-            if self.index.len().saturating_mul(4) >= self.value.len() {
+            if self.index.len().saturating_mul(8) >= self.value.len() {
                 self.value.fill(0.0);
             } else {
                 for key in &self.index {
@@ -139,7 +139,9 @@ impl<I: milp_core::index::Key + Ord> Scattered<I> {
             self.value.fill(0.0);
         }
         if self.member_state == MemberBitmap::Populated {
-            if self.tracking == Index::Exact && self.index.len() < self.member.words() {
+            if self.tracking == Index::Exact
+                && self.index.len().saturating_mul(4) < self.member.words()
+            {
                 for key in &self.index {
                     self.member.remove(Scattered::<I>::bit(*key));
                 }
@@ -298,10 +300,25 @@ impl<I: milp_core::index::Key + Ord> Scattered<I> {
                     self.index.extend_from_slice(&other.index);
                     self.member_state = MemberBitmap::Populated;
                     self.pattern = Pattern::Dirty;
+                    if other.tracking == Index::Exact
+                        && other.member.words() == self.member.words()
+                        && other.member.words() <= other.index.len()
+                    {
+                        debug_assert!(
+                            other
+                                .index
+                                .iter()
+                                .all(|&k| other.member.contains(Self::bit(k)))
+                        );
+                        self.member.copy_from(&other.member);
+                    } else {
+                        for &key in &other.index {
+                            self.member.insert(Self::bit(key));
+                        }
+                    }
                     for &key in &other.index {
                         let slot = key.slot();
                         let value = *other.value.get(slot).ok_or(missing)?;
-                        self.member.insert(Scattered::<I>::bit(key));
                         *self.value.get_mut(slot).ok_or(missing)? = value;
                     }
                 }

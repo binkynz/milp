@@ -62,6 +62,12 @@ impl IndexedSet {
         }
     }
 
+    /// Whether `slot` is present.
+    #[must_use]
+    pub(crate) fn contains(&self, slot: usize) -> bool {
+        self.pos.get(slot).is_some_and(Option::is_some)
+    }
+
     /// Returns the number of active elements.
     #[must_use]
     pub(crate) fn len(&self) -> usize {
