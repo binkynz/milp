@@ -6,6 +6,7 @@ use milp_exact::number;
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
+use milp_simplex::solve;
 
 use super::aging;
 use crate::branch::{eval, state, store, trail};
@@ -170,14 +171,14 @@ pub(super) fn closing_incumbent(
 pub(super) fn handle_unsolved_outcome(
     ctx: &state::LevelContext,
     node: &mut store::StoredNode,
-    cause: milp_simplex::solve::Cause,
+    cause: solve::Cause,
     bound: Option<milp_simplex::bound::Safe>,
     global_check: clock::CheckOutcome,
 ) -> Option<super::RootCutLoopOutcome> {
     if let Some(sb) = bound {
         raise_node_lower(ctx, node, sb);
     }
-    if cause == milp_simplex::solve::Cause::Cancelled {
+    if cause == solve::Cause::Cancelled {
         return Some(super::RootCutLoopOutcome::Stopped {
             reason: clock::StopReason::Cancelled,
             best_dual_bound: node.bound.lower.clone(),
@@ -318,16 +319,63 @@ pub(super) fn solve_root_lp(
     let req = root_lp_request(mip_policy, ctx.problems.problem.constraints().len(), None);
     let outcome = det_clock
         .run_with_stop(rem, clock::ZeroStop::FloorToOne, |active_clk| {
-            lp.solve(req, cancel, active_clk)
+            solve_or_repair(lp, req, delta, cancel, active_clk)
         })
         .value?;
-    delta.lp_solves = delta.lp_solves.saturating_add(1);
-    delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
     let lp_work = det_clock.spent_sub_ticks().saturating_sub(t_before);
     delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_work);
     delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_work);
 
     Ok((outcome, lp_work))
+}
+
+/// Solves the LP, and once more from a strict pass when the vertex it reached failed only the final
+/// reduced-cost check, counting every solve in `delta`.
+///
+/// Such a vertex is usually a pivot from optimal but leaves no iterate to separate, so without the
+/// repair one rounding error would end the cut loop. A failed repair keeps the first outcome, whose
+/// safe bound still holds.
+fn solve_or_repair(
+    lp: &mut session::LpSession,
+    req: session::LpRequest,
+    delta: &mut metrics::MetricsDelta,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<session::LpOutcome, session::SessionError> {
+    let mut count = |lp: &session::LpSession| {
+        delta.lp_solves = delta.lp_solves.saturating_add(1);
+        delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
+    };
+    let first = lp.solve(req, cancel, clock)?;
+    count(lp);
+    if !failed_dual_check(&first) {
+        return Ok(first);
+    }
+
+    // The base policy confirms the strict basis, which comes back unsettled.
+    let _strict = lp.solve_warm_strict(req, cancel, clock)?;
+    count(lp);
+    let repaired = lp.solve(req, cancel, clock)?;
+    count(lp);
+
+    Ok(match repaired {
+        session::LpOutcome::Unsolved { .. }
+        | session::LpOutcome::Infeasible {
+            verified: false, ..
+        } => first,
+        settled => settled,
+    })
+}
+
+/// Whether the solve stopped because its final vertex failed the reduced-cost check.
+const fn failed_dual_check(outcome: &session::LpOutcome) -> bool {
+    matches!(
+        outcome,
+        session::LpOutcome::Unsolved {
+            cause: solve::Cause::Numerical(solve::Trouble::Dual),
+            ..
+        }
+    )
 }
 
 /// Polishes the root dual bound within the remaining global work when it can still close the gap.
@@ -760,5 +808,91 @@ mod tests {
             assert_eq!(lp_row.terms, entry.cut().terms());
             assert_eq!(lp_row.range, domain::Range::AtMost(entry.cut().upper()));
         }
+    }
+
+    /// LP over four continuous columns that minimizes `costs`. Costs up to `2^37` next to costs of 1
+    /// leave its final vertex outside the reduced-cost check, even after a strict pass.
+    fn session_with_costs(costs: [i64; 4]) -> session::LpSession {
+        let mut mb = builder::Builder::new();
+        let [a, b, c, d] = [15_258_i64, 15_258, 1_953_125, 15_258].map(|upper| {
+            mb.add_column(
+                column::Column::bounded(0, upper, column::Integrality::Continuous).expect("column"),
+            )
+            .expect("column")
+        });
+        let origin = constraint::Origin::Model(constraint::Tag::new(0));
+        mb.add_linear_domain(
+            vec![
+                (a, -1_992),
+                (b, -374_162),
+                (c, -1_673_464_629),
+                (d, 4_782_807),
+            ],
+            domain::Range::AtMost(-222_674_401),
+            origin,
+        )
+        .expect("mixed row");
+        mb.add_linear_domain(vec![(c, 3)], domain::Range::AtMost(143_853_455), origin)
+            .expect("capacity row");
+        mb.add_level(
+            objective::Sense::Minimize,
+            [a, b, c, d].into_iter().zip(costs),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("objective");
+
+        session::LpSession::from_problem(
+            &mb.build().expect("problem"),
+            policy::MipPolicy::default().lp_bridge,
+        )
+        .expect("session")
+    }
+
+    fn solve_counted(
+        lp: &mut session::LpSession,
+        req: session::LpRequest,
+    ) -> (session::LpOutcome, u64) {
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut delta = metrics::MetricsDelta::new();
+        let outcome =
+            super::solve_or_repair(lp, req, &mut delta, None, &mut clk).expect("no fault");
+        (outcome, delta.lp_solves)
+    }
+
+    #[test]
+    fn a_repair_that_fails_keeps_the_first_safe_bound() {
+        let req = super::root_lp_request(&policy::MipPolicy::default(), 2, None);
+        let costs = [4_294_967_296, -81_637, -1, 137_438_953_472];
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let first = session_with_costs(costs)
+            .solve(req, None, &mut clk)
+            .expect("no fault");
+        assert!(super::failed_dual_check(&first), "{first:?}");
+        let session::LpOutcome::Unsolved {
+            bound: Some(first_bound),
+            ..
+        } = first
+        else {
+            panic!("expected a safe bound");
+        };
+
+        let (outcome, solves) = solve_counted(&mut session_with_costs(costs), req);
+        let session::LpOutcome::Unsolved {
+            bound: Some(kept), ..
+        } = outcome
+        else {
+            panic!("expected the unsolved outcome, got {outcome:?}");
+        };
+        assert_eq!(kept.value(), first_bound.value());
+        assert_eq!(solves, 3);
+    }
+
+    #[test]
+    fn an_lp_that_solves_is_solved_once() {
+        let req = super::root_lp_request(&policy::MipPolicy::default(), 2, None);
+        let (outcome, solves) = solve_counted(&mut session_with_costs([4, -3, -1, 7]), req);
+        assert!(matches!(outcome, session::LpOutcome::Optimal { .. }));
+        assert_eq!(solves, 1);
     }
 }
