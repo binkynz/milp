@@ -19,8 +19,9 @@ use milp_core::clock;
 use super::{form, kernel, kkt, numeric, problem};
 use crate::session;
 
-// Fraction of the way to the boundary a step may go.
-const BOUNDARY: f64 = 0.995;
+// Fraction of the way to the boundary a step may go. The steps end this far short of removing the
+// residuals too, so a smaller one costs more of them.
+const BOUNDARY: f64 = 0.9999;
 // Largest share of the current complementarity a corrector re-centres on.
 const MAX_CENTRING: f64 = 0.3;
 // Steps this short mean the factor no longer describes the system.
@@ -32,6 +33,11 @@ const AHEAD: f64 = 1e-6;
 // Centrality corrections aim to lengthen a step by this much and must win a share of it.
 const STEP_GAIN: f64 = 0.3;
 const LEAST_GAIN: f64 = 0.1;
+// Share of its linear residuals a step may leave behind for want of accuracy, until the worst
+// relative residual is within this many tolerances. The last steps are taken as accurately as they
+// come: a basis is read off where they end.
+const HARMLESS: f64 = 1e-3;
+const CLOSING: f64 = 1e3;
 const MIN_CORRECTIONS: u64 = 1;
 const MAX_CORRECTIONS: u64 = 4;
 const MAX_LIFTS: u32 = 3;
@@ -268,10 +274,16 @@ impl Trajectory {
             return Ok(finish(self, End::Cancelled));
         }
 
+        let harmless = if self.met.best.score > CLOSING * limits.tolerance {
+            HARMLESS
+        } else {
+            0.0
+        };
         // A factor that fails or barely moves the point is retried with heavier shifts.
         loop {
             let before = (&residual, self.start);
-            match advance(form, solver, &self.point, before, self.shifts, clock)? {
+            let effort = (self.shifts, harmless);
+            match advance(form, solver, &self.point, before, effort, clock)? {
                 Step::Expired => {
                     self.judged = Some(residual);
                     return Ok(Progress::Expired);
@@ -377,13 +389,14 @@ enum Step {
     Expired,
 }
 
-// One predictor and one corrector on a single factorization.
+// One predictor and one corrector on a single factorization, solved for until they leave no more
+// than the share `harmless` of the residuals.
 fn advance(
     form: &form::Form,
     solver: &mut kkt::Solver,
     point: &point::Point,
     (residual, start): (&point::Residual, f64),
-    shifts: kkt::Shifts,
+    (shifts, harmless): (kkt::Shifts, f64),
     clock: &mut clock::DetClock,
 ) -> Result<Step, session::InvariantError> {
     if !residual.product.is_finite() || residual.product < 0.0 {
@@ -400,6 +413,7 @@ fn advance(
         solver,
         point,
         direction::Aim::new(residual, 1.0, &predictor),
+        harmless,
         clock,
     )?;
     let reach = point.reach(&affine).min(1.0);

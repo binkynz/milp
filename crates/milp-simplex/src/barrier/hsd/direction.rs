@@ -19,6 +19,8 @@ pub(super) struct Newton<'a> {
     border: kkt::Solution,
     // Schur complement of the border; positive in exact arithmetic.
     curvature: f64,
+    // What the reduced solves may leave.
+    spare: kkt::Spare,
 }
 
 /// What a direction is asked to do.
@@ -38,12 +40,13 @@ struct Reduced {
 
 impl<'a> Newton<'a> {
     /// The system at `point` and its first direction. Solving for both at once reads the factor
-    /// once.
+    /// once. Every solve may leave the share `harmless` of the residuals the first one aims at.
     pub(super) fn new(
         form: &'a form::Form,
         solver: &'a kkt::Solver,
         point: &'a point::Point,
         first: Aim<'_>,
+        harmless: f64,
         clock: &mut clock::DetClock,
     ) -> Result<(Newton<'a>, point::Point), session::InvariantError> {
         let lifted: Vec<f64> = columns(form, point)
@@ -51,7 +54,17 @@ impl<'a> Newton<'a> {
             .collect();
         let reduced = first.reduce(form, point);
         let systems = [(&*lifted, &*form.rhs), (&*reduced.f, &*reduced.g)];
-        let [border, part] = solver.solve_each(form, systems, clock)?;
+        let spare = kkt::Spare {
+            columns: harmless * kernel::largest(&first.residual.dual),
+            rows: harmless * kernel::largest(&first.residual.primal),
+        };
+        // A direction takes up the border as often as it moves `tau`.
+        let times = point.tau.max(1.0);
+        let bordered = kkt::Spare {
+            columns: spare.columns / times,
+            rows: spare.rows / times,
+        };
+        let [border, part] = solver.solve_each(form, systems, [bordered, spare], clock)?;
         let curvature = columns(form, point)
             .zip(&border.x)
             .map(|((_, side, cell), x)| {
@@ -66,6 +79,7 @@ impl<'a> Newton<'a> {
             point,
             border,
             curvature,
+            spare,
         };
         let direction = newton.expand(first, reduced.gap, &part);
         Ok((newton, direction))
@@ -78,7 +92,7 @@ impl<'a> Newton<'a> {
         clock: &mut clock::DetClock,
     ) -> Result<point::Point, session::InvariantError> {
         let Reduced { f, g, gap } = aim.reduce(self.form, self.point);
-        let part = self.solver.solve(self.form, &f, &g, clock)?;
+        let part = self.solver.solve(self.form, (&f, &g), self.spare, clock)?;
 
         Ok(self.expand(aim, gap, &part))
     }
@@ -229,7 +243,7 @@ mod tests {
                 let aim = direction::Aim::new(&residual, 1.0, &wanted);
                 let began = clock.spent_sub_ticks();
                 let (newton, step) =
-                    direction::Newton::new(&form, &solver, &point, aim, &mut clock).unwrap();
+                    direction::Newton::new(&form, &solver, &point, aim, 0.0, &mut clock).unwrap();
                 let both = clock.spent_sub_ticks() - began;
                 // On its own the direction is the same to the bit, and its solve costs a share.
                 assert_eq!(newton.solve(aim, &mut clock).unwrap(), step);

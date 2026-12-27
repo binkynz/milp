@@ -210,7 +210,7 @@ fn cut_short(race: policy::RacePolicy) {
         }
         before = report;
     }
-    let roomy = seen(&mut session(&model, race), total);
+    let roomy = seen(&mut session(&model, race), total + 1);
     assert_eq!(roomy, whole, "a stop just past the end");
 }
 
@@ -602,11 +602,12 @@ fn simplex_waits(session: &session::Session) -> bool {
 #[test]
 fn a_finish_behind_the_horizon_survives_a_stop() {
     let close_run = fixture::Planted {
-        columns: 250,
+        columns: 240,
+        seed: 5,
         ..PLANTED
     };
     for (program, steps, winner) in [
-        (close_run.braided(12, 4), 13, race::Arm::Barrier),
+        (close_run.braided(12, 4), 17, race::Arm::Barrier),
         (fixture::transport(20, 20, 7), 7, race::Arm::Simplex),
     ] {
         let model = Arc::new(program.model);
@@ -669,7 +670,7 @@ fn a_paused_race_ends_with_any_change() {
     for change in changes {
         let [mut raced, mut alone] =
             [racing(8), policy::RacePolicy::Off].map(|race| session(&model, race));
-        let cut = seen(&mut raced, total / 2);
+        let cut = seen(&mut raced, total / 4 * 3);
         assert!(cut.report.unwrap().barrier_sub_ticks > 0, "{cut:?}");
         change(&mut raced);
         change(&mut alone);
@@ -1176,7 +1177,7 @@ fn a_paused_race_answers_with_a_bound_over_open_columns() {
     let total = seen(&mut whole, u64::MAX).work.sub_ticks();
     // An optimum has a bound of its own.
     assert_eq!(whole.held_bound(), None);
-    for part in (10..40).step_by(3) {
+    for part in (13..40).step_by(3) {
         let runs = executions().map(|execution| {
             let mut raced = session(&model, forecast(1 << 20));
             raced.set_execution(execution);

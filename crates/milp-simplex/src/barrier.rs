@@ -96,9 +96,9 @@ pub struct Point {
     /// Reduced costs `c - Aᵀy`, with the same sign convention over the column bounds.
     pub reduced_costs: Vec<f64>,
     /// For every column, then every row: how much more its reduced cost shrank than its distance
-    /// to the nearest bound late in the solve, as a logarithm. In any units, large positive
-    /// values mark variables between their bounds in the limit and large negative ones variables
-    /// at a bound. Zero, as for open variables, says nothing.
+    /// to the nearest bound late in the solve, as a logarithm. Growth counts as none. In any
+    /// units, large positive values mark variables between their bounds in the limit and large
+    /// negative ones variables at a bound. Zero, as for open variables, says nothing.
     pub trend: Vec<f64>,
     /// Quality of the pair.
     pub residuals: Residuals,

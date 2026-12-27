@@ -184,6 +184,9 @@ impl Problem {
     ) -> Result<Vec<f64>, session::InvariantError> {
         let later = self.sizes(later)?;
         let earlier = self.sizes(earlier)?;
+        // A step may leave a size far below its share of the complementarity, and the next ones
+        // bring it back. That it grew says nothing of the limit.
+        let shrank = |before: f64, later: f64| (before.ln() - later.ln()).max(0.0);
 
         Ok(later
             .into_iter()
@@ -193,7 +196,7 @@ impl Problem {
                     if distance.is_infinite() {
                         return 0.0;
                     }
-                    distance.ln() - distance_before.ln() - multiplier.ln() + multiplier_before.ln()
+                    shrank(multiplier_before, multiplier) - shrank(distance_before, distance)
                 },
             )
             .collect())
@@ -566,6 +569,20 @@ mod tests {
             assert!((second - 100.0_f64.ln()).abs() < 1e-6, "{trend:?}");
             assert!(*row < -4.0, "{trend:?}");
         }
+    }
+
+    // x0 stays while its reduced cost comes back from a hundredth of its size.
+    #[test]
+    fn a_reduced_cost_that_grows_has_no_trend() {
+        let (small, large) = ([1.0 - 1e-6], [1.0 - 1e-4]);
+        let trend = |later, earlier| {
+            covering(1)
+                .trend((&[4.0, 1.0], later), (&[4.0, 1.0], earlier))
+                .unwrap()
+        };
+
+        assert_eq!(trend(&large, &small).first(), Some(&0.0));
+        assert!(trend(&small, &large).first() > Some(&4.0));
     }
 
     #[test]

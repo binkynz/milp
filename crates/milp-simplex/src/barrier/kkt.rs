@@ -2,8 +2,9 @@
 //!
 //! One call solves `-D x + Aᵀy = f`, `A x = g` for a positive diagonal `D`.
 //! The factor sees `D` lifted by a small primal shift and `A D⁻¹ Aᵀ` by a small dual one;
-//! refinement against the unshifted system takes both back out. Columns that would fill the normal
-//! equations are eliminated along with the rows instead, see [`weighted`].
+//! refinement against the unshifted system takes both back out, by conjugate gradients on what the
+//! first solve leaves. Most solves leave little enough to need none. Columns that would fill the
+//! normal equations are eliminated along with the rows instead, see [`weighted`].
 //!
 //! # References
 //!
@@ -60,6 +61,14 @@ pub(super) struct Solution {
 
 /// Right-hand sides of the columns and of the rows.
 pub(super) type System<'a> = (&'a [f64], &'a [f64]);
+
+/// The largest residuals of the columns and of the rows that do no harm, whatever the right-hand
+/// sides are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Spare {
+    pub(super) columns: f64,
+    pub(super) rows: f64,
+}
 
 /// A solution with what it leaves of its [`System`].
 struct Swept {
@@ -287,15 +296,16 @@ impl Solver {
         }
     }
 
-    /// Solves the unshifted system for `(f, g)`, refining while the residual keeps halving.
+    /// Solves the unshifted `system`, refining while the residual keeps halving and is more than
+    /// there is to `spare`.
     pub(super) fn solve(
         &self,
         form: &form::Form,
-        f: &[f64],
-        g: &[f64],
+        system: System<'_>,
+        spare: Spare,
         clock: &mut clock::DetClock,
     ) -> Result<Solution, session::InvariantError> {
-        let [solution] = self.solve_each(form, [(f, g)], clock)?;
+        let [solution] = self.solve_each(form, [system], [spare], clock)?;
 
         Ok(solution)
     }
@@ -307,22 +317,24 @@ impl Solver {
         &self,
         form: &form::Form,
         systems: [System<'_>; N],
+        spare: [Spare; N],
         clock: &mut clock::DetClock,
     ) -> Result<[Solution; N], session::InvariantError> {
-        let mut found = self.sweep(form, systems, None, clock)?;
+        let mut found = self.sweep(form, (systems, spare), None, clock)?;
         let mut open = found.each_ref().map(Swept::is_open);
         for _ in 0..MAX_REFINEMENTS {
             if open.iter().all(|&open| open) {
-                let next = self.sweep(form, systems, Some(&found), clock)?;
+                let next = self.sweep(form, (systems, spare), Some(&found), clock)?;
                 for ((own, open), next) in found.iter_mut().zip(&mut open).zip(next) {
                     *open = own.improve(next);
                 }
                 continue;
             }
-            for ((own, open), &system) in found.iter_mut().zip(&mut open).zip(&systems) {
+            let each = systems.into_iter().zip(spare);
+            for ((own, open), (system, spare)) in found.iter_mut().zip(&mut open).zip(each) {
                 if *open {
                     let before = Some(std::array::from_ref(&*own));
-                    let [next] = self.sweep(form, [system], before, clock)?;
+                    let [next] = self.sweep(form, ([system], [spare]), before, clock)?;
                     *open = own.improve(next);
                 }
             }
@@ -338,22 +350,32 @@ impl Solver {
     fn sweep<const N: usize>(
         &self,
         form: &form::Form,
-        systems: [System<'_>; N],
+        (systems, spare): ([System<'_>; N], [Spare; N]),
         before: Option<&[Swept; N]>,
         clock: &mut clock::DetClock,
     ) -> Result<[Swept; N], session::InvariantError> {
+        let (columns, equations) = (form.cost.len(), form.equations());
+        let fits = |(f, g): &System<'_>| f.len() == columns && g.len() == equations;
         let own = match before {
             Some(before) => before
                 .each_ref()
                 .map(|swept| (swept.over_x.as_slice(), swept.over_y.as_slice())),
             None => systems,
         };
-        let (columns, equations) = (form.cost.len(), form.equations());
-        let fits = |(f, g): &System<'_>| f.len() == columns && g.len() == equations;
         if !systems.iter().chain(&own).all(fits) {
             return Err(session::InvariantError { at: SITE });
         }
-        let inner = self.inner(form, own, clock)?;
+        let (inner, gathered) = match before {
+            Some(_) => {
+                let passes = if self.is_separated(form) { 5 } else { 4 };
+                (self.refine(form, own, spare, clock)?, passes)
+            }
+            None => {
+                let rows = self.gather(form, own)?;
+                let rhs = self.arrange(own, &rows)?;
+                (self.precondition(&rhs, clock)?, 3)
+            }
+        };
         let y = self
             .symbolic
             .position()
@@ -372,66 +394,103 @@ impl Solver {
                 Ok(lanes::scaled(over, weight))
             }
         };
-        let swept = self.settle(form, systems, before, y, value_of)?;
-        let passes = if self.is_separated(form) { 5 } else { 4 };
+        let swept = self.settle(form, (systems, spare), before, y, value_of)?;
         for _ in 0..N {
-            kernel::Step::Pass.charge(clock, kernel::ops(passes * form.by_column.nonzeros()));
+            kernel::Step::Pass.charge(clock, kernel::ops(gathered * form.by_column.nonzeros()));
         }
         Ok(swept)
     }
 
-    // Solves for the multipliers of the rows and the columns left out, in elimination order.
-    fn inner<const N: usize>(
+    // `A W f + g` over the columns in the normal equations.
+    fn gather<const N: usize>(
         &self,
         form: &form::Form,
         systems: [System<'_>; N],
+    ) -> Result<Vec<lanes::Lanes<N>>, session::InvariantError> {
+        let f = systems.map(|(f, _)| f);
+        let mut rows = pass::product(&form.by_column, form.equations(), |column| {
+            if self.matrix.position(column).is_some() {
+                return Ok([0.0; N]);
+            }
+            self.weighted(&f, column)
+        })?;
+        add(&mut rows, &systems.map(|(_, g)| g))?;
+        Ok(rows)
+    }
+
+    // The entries of `W f` for `column`.
+    fn weighted<const N: usize>(
+        &self,
+        f: &[&[f64]; N],
+        column: ColIdx,
+    ) -> Result<lanes::Lanes<N>, session::InvariantError> {
+        let weight = kernel::at(&self.weights, column.slot(), SITE)?;
+
+        Ok(lanes::scaled(lanes::across(f, column.slot())?, weight))
+    }
+
+    // The right-hand side of the factored system in elimination order: `rows` for the equations,
+    // and for the columns left out their own.
+    fn arrange<const N: usize>(
+        &self,
+        systems: [System<'_>; N],
+        rows: &[lanes::Lanes<N>],
+    ) -> Result<Vec<lanes::Lanes<N>>, session::InvariantError> {
+        let f = systems.map(|(f, _)| f);
+        PermIdx::all()
+            .zip(self.symbolic.order())
+            .map(|(at, vertex)| match self.matrix.left_out(at) {
+                Some(column) => lanes::across(&f, column.slot()),
+                None => kernel::at(rows, vertex.slot(), SITE),
+            })
+            .collect()
+    }
+
+    // Solves for the multipliers of the rows and the columns left out, in elimination order, by
+    // conjugate gradients.
+    fn refine<const N: usize>(
+        &self,
+        form: &form::Form,
+        systems: [System<'_>; N],
+        spare: [Spare; N],
         clock: &mut clock::DetClock,
     ) -> Result<Vec<lanes::Lanes<N>>, session::InvariantError> {
-        let (f, g) = (systems.map(|(f, _)| f), systems.map(|(_, g)| g));
-        let equations = form.equations();
-        let weighted = |column: ColIdx| -> Result<lanes::Lanes<N>, session::InvariantError> {
-            let weight = kernel::at(&self.weights, column.slot(), SITE)?;
-            Ok(lanes::scaled(lanes::across(&f, column.slot())?, weight))
-        };
-        let (mut rows, own) = if self.is_separated(form) {
+        let (rows, whole) = if self.is_separated(form) {
+            let (f, g) = (systems.map(|(f, _)| f), systems.map(|(_, g)| g));
             let is_kept = |column: ColIdx| self.matrix.position(column).is_none();
-            let [rows, own] = pass::split(&form.by_column, equations, weighted, is_kept)?;
-            (rows, Some(own))
-        } else {
-            (pass::product(&form.by_column, equations, weighted)?, None)
-        };
-        add(&mut rows, &g)?;
-        let goal: lanes::Lanes<N> = std::array::from_fn(|at| {
-            let largest =
-                lanes::lane(&rows, at).fold(0.0, |norm, value| kernel::max_norm(value.abs(), norm));
-            CONJUGATE_GOAL
-                * if largest.is_finite() {
-                    largest.max(1e-12)
-                } else {
-                    largest
-                }
-        });
-        if let Some(own) = own {
-            rows = own;
+            let [mut whole, mut rows] = pass::split(
+                &form.by_column,
+                form.equations(),
+                |column| self.weighted(&f, column),
+                is_kept,
+            )?;
+            add(&mut whole, &g)?;
             add(&mut rows, &g)?;
-        }
-        let dimension = self.symbolic.dimension();
-        let mut rhs = Vec::with_capacity(dimension);
-        let mut goals = Vec::with_capacity(dimension);
-        for (at, vertex) in PermIdx::all().zip(self.symbolic.order()) {
-            let (entry, goal) = match self.matrix.left_out(at) {
-                Some(column) => {
-                    let entry = lanes::across(&f, column.slot())?;
-                    (
-                        entry,
-                        entry.map(|entry| CONJUGATE_GOAL * (1.0 + entry.abs())),
-                    )
+            (rows, Some(whole))
+        } else {
+            (self.gather(form, systems)?, None)
+        };
+        let rhs = self.arrange(systems, &rows)?;
+        let whole = whole.unwrap_or(rows);
+        let mut lanes = spare.into_iter().enumerate();
+        let goal: lanes::Lanes<N> = std::array::from_fn(|_| {
+            lanes.next().map_or(0.0, |(at, spare)| {
+                let largest = lanes::lane(&whole, at)
+                    .fold(0.0, |norm, value| kernel::max_norm(value.abs(), norm));
+                if largest.is_finite() {
+                    (CONJUGATE_GOAL * largest.max(1e-12)).max(spare.rows)
+                } else {
+                    CONJUGATE_GOAL * largest
                 }
-                None => (kernel::at(&rows, vertex.slot(), SITE)?, goal),
-            };
-            rhs.push(entry);
-            goals.push(goal);
-        }
+            })
+        });
+        let goals: Vec<lanes::Lanes<N>> = PermIdx::all()
+            .zip(&rhs)
+            .map(|(at, entry)| match self.matrix.left_out(at) {
+                Some(_) => entry.map(|entry| CONJUGATE_GOAL * (1.0 + entry.abs())),
+                None => goal,
+            })
+            .collect();
         self.conjugate(form, rhs, &goals, clock)
     }
 
@@ -440,7 +499,7 @@ impl Solver {
     fn settle<const N: usize>(
         &self,
         form: &form::Form,
-        systems: [System<'_>; N],
+        (systems, spare): ([System<'_>; N], [Spare; N]),
         before: Option<&[Swept; N]>,
         y: Vec<lanes::Lanes<N>>,
         value_of: impl Fn(ColIdx, lanes::Lanes<N>) -> Result<lanes::Lanes<N>, session::InvariantError>,
@@ -478,9 +537,9 @@ impl Solver {
             y
         };
 
-        let mut lanes = systems.iter().zip(x).zip(over_x).enumerate();
+        let mut lanes = systems.iter().zip(spare).zip(x).zip(over_x).enumerate();
         let mut swept = [const { None }; N];
-        for (into, (at, ((&(f, g), x), over_x))) in swept.iter_mut().zip(&mut lanes) {
+        for (into, (at, (((&(f, g), spare), x), over_x))) in swept.iter_mut().zip(&mut lanes) {
             let over_y: Vec<f64> = lanes::lane(&rows, at)
                 .zip(g)
                 .map(|(row, g)| g - row)
@@ -489,7 +548,7 @@ impl Solver {
                 solution: Solution {
                     x,
                     y: lanes::lane(&y, at).collect(),
-                    error: relative((&over_x, f), (&over_y, g)),
+                    error: relative((&over_x, f), (&over_y, g), spare),
                 },
                 over_x,
                 over_y,
@@ -540,16 +599,18 @@ fn add<const N: usize>(
 }
 
 // Columns near a bound have huge right-hand sides, so their entries are measured one by one and
-// apart from the equations, whose accuracy decides whether the iterate stays primal feasible.
-fn relative((over_x, f): (&[f64], &[f64]), (over_y, g): (&[f64], &[f64])) -> f64 {
+// apart from the equations, whose accuracy decides whether the iterate stays primal feasible. What
+// there is to spare counts as nothing.
+fn relative((over_x, f): (&[f64], &[f64]), (over_y, g): (&[f64], &[f64]), spare: Spare) -> f64 {
     let columns = over_x.iter().zip(f).fold(0.0, |worst: f64, (over, f)| {
-        kernel::max_norm(worst, over.abs() / (1.0 + f.abs()))
+        let over = over.abs();
+        let harm = if over <= spare.columns { 0.0 } else { over };
+        kernel::max_norm(worst, harm / (1.0 + f.abs()))
     });
+    let rows = kernel::largest(over_y);
+    let harm = if rows <= spare.rows { 0.0 } else { rows };
 
-    kernel::max_norm(
-        columns,
-        kernel::largest(over_y) / (1e-6 + kernel::largest(g)),
-    )
+    kernel::max_norm(columns, harm / (1e-6 + kernel::largest(g)))
 }
 
 #[cfg(test)]
@@ -557,6 +618,11 @@ mod tests {
     use milp_core::exec;
 
     use crate::barrier::{board, fixture, form, kernel, kkt, numeric, problem};
+
+    const NONE: kkt::Spare = kkt::Spare {
+        columns: 0.0,
+        rows: 0.0,
+    };
 
     fn planted(rows: usize, dense: usize) -> form::Form {
         posed(fixture::Planted {
@@ -627,7 +693,7 @@ mod tests {
                             Ok(numeric::Ended::Factored)
                         );
                         let solution = solver
-                            .solve(&form, &form.cost, &form.rhs, &mut clock)
+                            .solve(&form, (&form.cost, &form.rhs), NONE, &mut clock)
                             .unwrap();
                         let error = error(&form, &diagonal, &solution, &form.rhs);
 
@@ -638,6 +704,47 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_residual_within_the_spare_is_not_refined() {
+        for dense in [0, 3] {
+            let form = planted(300, dense);
+            let mut clock = fixture::clock();
+            let diagonal = diagonal(&form, 1);
+            let shifts = kkt::Shifts {
+                primal: 1e-4,
+                dual: 1e-4,
+            };
+            let kept = vec![true; form.cost.len()];
+            let mut solver = fixture::solver(&form, &kept, &mut clock);
+            solver.refactor(&diagonal, shifts, &mut clock).unwrap();
+            let mut run = |spare| {
+                let began = clock.spent_sub_ticks();
+                let system = (&*form.cost, &*form.rhs);
+                let solution = solver.solve(&form, system, spare, &mut clock).unwrap();
+                let error = error(&form, &diagonal, &solution, &form.rhs);
+                (error, clock.spent_sub_ticks() - began)
+            };
+            let (strict, dear) = run(NONE);
+            let (left, _) = run(kkt::Spare {
+                columns: f64::MAX,
+                rows: f64::MAX,
+            });
+            let (same, cheap) = run(kkt::Spare {
+                columns: left,
+                rows: left,
+            });
+            let (less, _) = run(kkt::Spare {
+                columns: left / 10.0,
+                rows: left / 10.0,
+            });
+
+            assert!(strict < left / 10.0, "{dense} dense: {strict} of {left}");
+            assert!(cheap < dear, "{dense} dense: {cheap} of {dear}");
+            assert_eq!(same, left, "{dense} dense");
+            assert!(less <= left / 10.0, "{dense} dense: {less} of {left}");
         }
     }
 
@@ -673,12 +780,14 @@ mod tests {
                     .collect()
             };
             let mut together = fixture::clock();
-            let found = solver.solve_each(&form, systems, &mut together).unwrap();
+            let found = solver
+                .solve_each(&form, systems, [NONE; 3], &mut together)
+                .unwrap();
             let mut alone = fixture::clock();
             let mut costs = Vec::new();
             for (found, (f, g)) in found.iter().zip(systems) {
                 let began = alone.spent_sub_ticks();
-                let known = solver.solve(&form, f, g, &mut alone).unwrap();
+                let known = solver.solve(&form, (f, g), NONE, &mut alone).unwrap();
                 costs.push(alone.spent_sub_ticks() - began);
                 assert_eq!(bits(found), bits(&known), "{dense} dense");
             }
@@ -700,12 +809,12 @@ mod tests {
 
         assert!(
             solver
-                .solve(&form, short, &form.rhs, &mut fixture::clock())
+                .solve(&form, (short, &form.rhs), NONE, &mut fixture::clock())
                 .is_err()
         );
         assert!(
             solver
-                .solve(&form, &form.cost, &[], &mut fixture::clock())
+                .solve(&form, (&form.cost, &[]), NONE, &mut fixture::clock())
                 .is_err()
         );
     }
@@ -794,7 +903,9 @@ mod tests {
         );
         let zero_f = vec![0.0; form.cost.len()];
         let zero_g = vec![0.0; form.rhs.len()];
-        let solution = solver.solve(&form, &zero_f, &zero_g, &mut clock).unwrap();
+        let solution = solver
+            .solve(&form, (&zero_f, &zero_g), NONE, &mut clock)
+            .unwrap();
         assert_eq!(solution.error, 0.0);
     }
     // Large enough to outweigh an epoch.
@@ -824,7 +935,7 @@ mod tests {
                 let ended = solver.refactor(&diagonal(&form, spread), shifts, &mut clock);
                 assert_eq!(ended, Ok(numeric::Ended::Factored));
             }
-            let solution = solver.solve(&form, &form.cost, &form.rhs, &mut clock);
+            let solution = solver.solve(&form, (&form.cost, &form.rhs), NONE, &mut clock);
             let solution = solution.unwrap();
             (
                 solver.shares(),

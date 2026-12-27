@@ -87,10 +87,9 @@ impl Descent {
 impl kkt::Solver {
     // Conjugate gradients on the factored matrix without its lifts, preconditioned by the factor,
     // until every entry of the residual is within its goal or a few steps have not brought the
-    // worst one closer. An accurate factor ends this at once; a shifted, dependent or lifted one
-    // is corrected here. The matrix is indefinite, but after the first solve the equations of the
-    // columns left out hold up to rounding, and on those vectors it acts like the positive
-    // definite `A W Aᵀ + δI`.
+    // worst one closer. A shifted, dependent or lifted factor is corrected here. The matrix is
+    // indefinite, but after the first solve the equations of the columns left out hold up to
+    // rounding, and on those vectors it acts like the positive definite `A W Aᵀ + δI`.
     pub(super) fn conjugate<const N: usize>(
         &self,
         form: &form::Form,
@@ -227,7 +226,7 @@ impl kkt::Solver {
     }
 
     // Applies the inverse of the factor, in elimination order.
-    fn precondition<const N: usize>(
+    pub(super) fn precondition<const N: usize>(
         &self,
         rhs: &[lanes::Lanes<N>],
         clock: &mut clock::DetClock,
