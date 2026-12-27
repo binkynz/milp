@@ -221,11 +221,12 @@ impl Rows {
             let mut held = begin;
             for at in begin..begin + block.len as usize {
                 let var = *self.var.get(at).ok_or(Rows::MISSING)?;
-                if *sides.get(var.slot()).ok_or(Rows::MISSING)? != 0 {
-                    self.var.swap(at, held);
-                    self.value.swap(at, held);
-                    held += 1;
-                }
+                // Sides follow no pattern a processor can predict: a basic swaps with itself.
+                let nonbasic = *sides.get(var.slot()).ok_or(Rows::MISSING)? != 0;
+                let to = std::hint::select_unpredictable(nonbasic, held, at);
+                self.var.swap(at, to);
+                self.value.swap(at, to);
+                held += usize::from(nonbasic);
             }
             block.held = u32::try_from(held - begin).map_err(|_| Rows::MISSING)?;
         }

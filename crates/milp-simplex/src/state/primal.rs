@@ -8,8 +8,6 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use milp_core::index::{self, Key as _};
 
 use crate::sparse::scattered;
@@ -36,10 +34,11 @@ pub(crate) enum Finiteness {
 // combine into one net delta, and each basic whose box changed, which only needs CHUZR to
 // re-check its bounds without moving x_B. A new basis or a new row cannot be described this way,
 // and past `limit` net-moved nonbasics recomputing x_B is cheaper, so the record is then lost.
+// Both lists are kept in variable order; changes mostly arrive in it.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Moved {
-    nonbasics: BTreeMap<slot::Var, (f64, f64)>,
-    basics: BTreeSet<slot::Var>,
+    nonbasics: Vec<(slot::Var, (f64, f64))>,
+    basics: Vec<slot::Var>,
     tracking: Tracking,
     limit: usize,
 }
@@ -110,11 +109,11 @@ impl Primal {
         }
         let mut finite = true;
         for ((value, &side), bounds) in values.iter_mut().zip(sides).zip(boxes) {
+            // Sides follow no pattern a processor can predict, so a basic's value is written back.
             let rest = if side > 0 { bounds.lower } else { bounds.upper };
-            if side != 0 {
-                *value = rest;
-                finite &= rest.is_finite();
-            }
+            let basic = u64::from(side == 0).wrapping_neg();
+            *value = f64::from_bits((value.to_bits() & basic) | (rest.to_bits() & !basic));
+            finite &= (side == 0) | rest.is_finite();
         }
         if !finite {
             self.finiteness = Finiteness::NonFinite;
@@ -245,8 +244,8 @@ impl Moved {
     // Lost from the start: x_B has never been computed.
     pub(crate) fn new(rows: u32) -> Moved {
         Moved {
-            nonbasics: BTreeMap::new(),
-            basics: BTreeSet::new(),
+            nonbasics: Vec::new(),
+            basics: Vec::new(),
             tracking: Tracking::Lost,
             limit: Moved::limit(rows),
         }
@@ -259,9 +258,12 @@ impl Moved {
         if self.tracking == Tracking::Lost || before == after {
             return;
         }
-        if let Some((origin, current)) = self.nonbasics.get_mut(&var) {
+        let at = self.nonbasics.partition_point(|&(held, _)| held < var);
+        if let Some((_, (origin, current))) =
+            self.nonbasics.get_mut(at).filter(|(held, _)| *held == var)
+        {
             if after == *origin {
-                self.nonbasics.remove(&var);
+                self.nonbasics.remove(at);
             } else {
                 *current = after;
             }
@@ -272,7 +274,7 @@ impl Moved {
             return;
         }
 
-        self.nonbasics.insert(var, (before, after));
+        self.nonbasics.insert(at, (var, (before, after)));
     }
 
     // Records a basic whose box changed: x_B does not move, so this never counts against the
@@ -282,7 +284,11 @@ impl Moved {
             return;
         }
 
-        self.basics.insert(var);
+        if self.basics.last().is_none_or(|&last| last < var) {
+            self.basics.push(var);
+        } else if let Err(at) = self.basics.binary_search(&var) {
+            self.basics.insert(at, var);
+        }
     }
 
     pub(crate) fn lose(&mut self) {
@@ -319,7 +325,7 @@ impl Moved {
     // True if any tracked nonbasic move jumps sharply in magnitude, risking catastrophic
     // cancellation under incremental `ftran_moved` updates or subsequent pivots.
     pub(crate) fn has_large_jump(&self, factor: f64) -> bool {
-        self.nonbasics.values().any(|&(origin, current)| {
+        self.nonbasics.iter().any(|&(_, (origin, current))| {
             let delta = (current - origin).abs();
             let limit = factor * (1.0 + origin.abs().min(current.abs()));
             !delta.is_finite() || !limit.is_finite() || delta > limit
@@ -330,7 +336,7 @@ impl Moved {
     pub(crate) fn nonbasics(&self) -> impl Iterator<Item = (slot::Var, f64)> + '_ {
         self.nonbasics
             .iter()
-            .map(|(&var, &(origin, current))| (var, current - origin))
+            .map(|&(var, (origin, current))| (var, current - origin))
     }
 
     // Basics whose own boxes changed since the last settle, in variable order.
@@ -398,20 +404,40 @@ mod tests {
         // Moderate move within tolerance does not trigger recompute.
         moved
             .nonbasics
-            .insert(slot::Var::from_slot(0), (1.0, 100.0));
+            .push((slot::Var::from_slot(0), (1.0, 100.0)));
         assert!(!moved.has_large_jump(1.0e4));
 
         // Large jump relative to `1.0 + min(|origin|, |current|)` triggers recompute.
         moved
             .nonbasics
-            .insert(slot::Var::from_slot(1), (0.0, 1.0e5));
+            .push((slot::Var::from_slot(1), (0.0, 1.0e5)));
         assert!(moved.has_large_jump(1.0e4));
 
         // Non-finite delta always triggers recompute.
         moved.nonbasics.clear();
         moved
             .nonbasics
-            .insert(slot::Var::from_slot(2), (0.0, f64::INFINITY));
+            .push((slot::Var::from_slot(2), (0.0, f64::INFINITY)));
         assert!(moved.has_large_jump(1.0e4));
+    }
+
+    #[test]
+    fn moves_recorded_in_any_order_are_kept_in_variable_order() {
+        let mut moved = super::Moved::new(80);
+        moved.settle();
+        for slot in [7_u32, 2, 9, 2, 0, 7] {
+            moved.record_basic(slot::Var::from_slot(slot));
+            moved.record_nonbasic(slot::Var::from_slot(slot), 1.0, 3.0);
+        }
+        // Moving back to where it was takes a variable off the record.
+        moved.record_nonbasic(slot::Var::from_slot(2), 3.0, 1.0);
+
+        let basics: Vec<_> = moved.basics().map(|var| var.slot()).collect();
+        let nonbasics: Vec<_> = moved
+            .nonbasics()
+            .map(|(var, delta)| (var.slot(), delta))
+            .collect();
+        assert_eq!(basics, [0, 2, 7, 9]);
+        assert_eq!(nonbasics, [(0, 2.0), (7, 2.0), (9, 2.0)]);
     }
 }

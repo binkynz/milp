@@ -132,7 +132,7 @@ impl Elimination {
             return Ok(Completion::Complete);
         }
 
-        self.peel.hand_over(columns, upper, &mut self.active)?;
+        self.peel.hand_over(upper, &mut self.active)?;
         if self.row_singletons(threshold, (upper, lower), &mut cancel)? == Completion::Cancelled {
             return Ok(Completion::Cancelled);
         }

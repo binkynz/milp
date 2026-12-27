@@ -309,17 +309,17 @@ impl Peel {
         Ok(super::Completion::Complete)
     }
 
-    // Moves every row not peeled from U to an emptied active submatrix.
+    // Moves every row not peeled from U to an emptied active submatrix, from the entries `load`
+    // left in loading order.
     pub(super) fn hand_over(
         &mut self,
-        columns: Columns<'_>,
         upper: &mut upper::Upper,
         active: &mut active::Active,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: &"peel::hand_over",
         };
-        let size = columns.basic.count();
+        let size = self.placement.count();
         for ((row, &placed), length) in self.placement.iter().zip(self.shape.rows.values_mut()) {
             if placed == Placement::Active {
                 upper.unstage(row)?;
@@ -346,19 +346,21 @@ impl Peel {
             .placement
             .iter()
             .filter(|&(_, &placed)| placed == Placement::Active);
-        for ((position, &pending), &var) in self.pending.iter().zip(columns.basic.values()) {
+        let mut entries = self.shape.entries.as_slice();
+        for ((position, &pending), &count) in self.pending.iter().zip(self.shape.columns.values()) {
+            let (column, rest) = entries.split_at_checked(count as usize).ok_or(missing)?;
+            entries = rest;
             if pending.is_pivoted() {
                 continue;
             }
-            let entries = columns.structural(var)?.ok_or(missing)?;
             if self.shape.active.get(position) == Some(&pending.count) {
-                for (row, value) in entries {
+                for &Entry { value, row, .. } in column {
                     if self.placement.get(row) == Some(&Placement::Active) {
                         active.insert(row, position, value)?;
                     }
                 }
             } else {
-                let last = self.replay.run(entries, &self.placement, upper)?;
+                let last = self.replay.run(column, &self.placement, upper)?;
                 self.replay.touched.push((last, position));
                 for &(row, value) in &self.replay.line {
                     active.insert(row, position, value)?;
@@ -387,14 +389,14 @@ impl Replay {
     // leaves them; returns the last peeled row's rank.
     fn run(
         &mut self,
-        entries: impl Iterator<Item = (slot::Row, f64)>,
+        entries: &[Entry],
         placement: &index::Vec<slot::Row, Placement>,
         upper: &upper::Upper,
     ) -> Result<u32, session::InvariantError> {
         let missing = session::InvariantError { at: &"replay::run" };
         self.line.clear();
         self.peeled.clear();
-        for (row, value) in entries {
+        for &Entry { value, row, .. } in entries {
             match placement.get(row).ok_or(missing)? {
                 Placement::Logical => continue,
                 Placement::Active => {}
@@ -534,7 +536,7 @@ mod tests {
             peel.run(basic, upper, &mut cancel).unwrap(),
             elimination::Completion::Complete
         );
-        peel.hand_over(columns, upper, active).unwrap();
+        peel.hand_over(upper, active).unwrap();
         peel.remaining()
     }
 

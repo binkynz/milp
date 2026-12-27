@@ -289,11 +289,12 @@ impl Domain {
 
     pub(crate) fn violation_with(bounds: Scaled, value: f64, tolerance: f64) -> f64 {
         if !value.is_finite() {
-            f64::NAN
-        } else if value > bounds.upper + tolerance {
-            value - bounds.upper
-        } else if value < bounds.lower - tolerance {
-            value - bounds.lower
+            return f64::NAN;
+        }
+        let above = value > bounds.upper + tolerance;
+        let crossed = if above { bounds.upper } else { bounds.lower };
+        if above | (value < bounds.lower - tolerance) {
+            value - crossed
         } else {
             0.0
         }

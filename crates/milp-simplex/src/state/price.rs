@@ -202,7 +202,22 @@ impl Price {
         domain: &domain::Domain,
         tolerance: f64,
     ) -> Result<counter::Pass, session::InvariantError> {
-        for slot in 0..partition.vars() {
+        const CHUNK: usize = 16;
+        let vars = partition.vars();
+        // Few are ever wrong-signed, so a chunk is first tested whole: a side is +1 at the lower
+        // bound, -1 at the upper and 0 for a basic.
+        let suspects = (0..vars).step_by(CHUNK).filter(|&start| {
+            let from = start as usize;
+            let chunk = from..from.saturating_add(CHUNK).min(vars as usize);
+            let sides = partition.side_slice().get(chunk.clone());
+            let reduced = self.d.values().get(chunk);
+            sides.zip(reduced).is_none_or(|(sides, reduced)| {
+                sides.iter().zip(reduced).fold(false, |wrong, (&side, &d)| {
+                    wrong | (f64::from(side) * d < -tolerance)
+                })
+            })
+        });
+        for slot in suspects.flat_map(|start| (start..vars).take(CHUNK)) {
             let var = slot::Var::from_slot(slot);
             if self.beyond(var, partition, domain, tolerance)? && !self.crossed.contains(&var) {
                 return Err(session::InvariantError {

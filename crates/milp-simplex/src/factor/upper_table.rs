@@ -446,13 +446,6 @@ impl Order {
         u32::try_from(self.sequence.len()).unwrap_or(u32::MAX)
     }
 
-    #[inline]
-    pub(super) fn at(&self, rank: u32) -> Option<RankPivot> {
-        let pivot = *self.sequence.get(rank as usize)?;
-
-        (!pivot.is_hole()).then_some(pivot)
-    }
-
     pub(super) fn hold_column(
         &mut self,
         rank: u32,

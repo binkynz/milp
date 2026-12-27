@@ -11,6 +11,8 @@
 pub(crate) mod placement;
 pub(crate) mod scope;
 
+use std::hint::select_unpredictable;
+
 use milp_core::index::{self, Key as _};
 
 use crate::session::{self, snapshot};
@@ -107,21 +109,21 @@ impl Partition {
         const {
             assert!(Partition::ABSENT == u32::MAX);
         }
-        let mut nonbasic_structurals = Vec::with_capacity(structurals as usize);
-        let mut nonbasic_pos = index::Vec::new();
-        nonbasic_pos.fill(structurals, Partition::ABSENT);
+        // Which variables are basic follows no pattern a processor can predict, so every one is
+        // written and only a nonbasic moves the end past it.
+        let mut nonbasic_structurals = vec![slot::Var::from_slot(0); structurals as usize];
+        let mut nonbasic_pos = index::Vec::with_capacity(structurals as usize);
         let mut next_idx = 0_u32;
         for slot in 0..structurals {
             let var = slot::Var::from_slot(slot);
-            if !matches!(status.get(var), Some(Status::Basic(_))) {
-                nonbasic_structurals.push(var);
-                if let Some(pos) = nonbasic_pos.get_mut(var) {
-                    *pos = next_idx;
-                }
-                next_idx = next_idx.saturating_add(1);
+            let nonbasic = !matches!(status.get(var), Some(Status::Basic(_)));
+            if let Some(lane) = nonbasic_structurals.get_mut(next_idx as usize) {
+                *lane = var;
             }
+            nonbasic_pos.push(select_unpredictable(nonbasic, next_idx, Partition::ABSENT));
+            next_idx = next_idx.saturating_add(u32::from(nonbasic));
         }
-        debug_assert_eq!(nonbasic_structurals.len(), next_idx as usize);
+        nonbasic_structurals.truncate(next_idx as usize);
         (nonbasic_structurals, nonbasic_pos)
     }
 
@@ -184,9 +186,9 @@ impl Partition {
         let missing = session::InvariantError {
             at: &"partition::restored",
         };
-        let mut status = index::Vec::new();
-        let mut side = index::Vec::new();
-        let mut basic = index::Vec::new();
+        let mut status = index::Vec::with_capacity(vars as usize);
+        let mut side = index::Vec::with_capacity(vars as usize);
+        let mut basic = index::Vec::with_capacity(rows as usize);
         let appended = (statuses.count()..vars).map(|_| Some(snapshot::Status::Basic));
 
         let structurals = vars.saturating_sub(rows);

@@ -1,5 +1,8 @@
 //! Dual loading and reduced-cost recomputation with plain or compensated dot products.
 
+use std::cmp::Ordering;
+use std::hint::select_unpredictable;
+
 use milp_core::index::Key as _;
 use milp_core::util;
 
@@ -120,7 +123,7 @@ impl super::Price {
                     if let (Some(sum), Some(comp)) =
                         (sums.get_mut(row.slot()), comps.get_mut(row.slot()))
                     {
-                        util::neumaier_add(sum, comp, entry * value);
+                        add_compensated(sum, comp, entry * value);
                     }
                 }
             },
@@ -436,16 +439,29 @@ impl super::Price {
     }
 }
 
+// `util::neumaier_add` without its branch: which of the two is larger follows no pattern a processor
+// can predict.
+#[inline]
+fn add_compensated(sum: &mut f64, comp: &mut f64, term: f64) {
+    let next = *sum + term;
+    let held = sum.abs() >= term.abs();
+    let large = select_unpredictable(held, *sum, term);
+    let small = select_unpredictable(held, term, *sum);
+    *comp += (large - next) + small;
+    *sum = next;
+}
+
 // The reduced cost a load keeps: a nonbasic's own, and a basic's zero with `d` in the residual.
 #[inline]
 fn settle_reduced(d: f64, side: i8, residual: &mut f64) -> f64 {
-    if side != 0 {
-        return d;
+    // Sides follow no pattern a processor can predict: masks pick, and one comparison, true for a
+    // NaN too, finds the few that may raise the residual. A NaN residual stays.
+    let nonbasic = u64::from(side != 0).wrapping_neg();
+    let own = f64::from_bits(d.abs().to_bits() & !nonbasic);
+    if own.partial_cmp(residual).is_none_or(Ordering::is_gt) && !residual.is_nan() {
+        *residual = own;
     }
-    if d.is_nan() || d.abs() > *residual {
-        *residual = d.abs();
-    }
-    0.0
+    f64::from_bits(d.to_bits() & nonbasic)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,6 +495,53 @@ impl CostSource<'_> {
                         w_basic.get(pos.slot()).copied().ok_or(missing)
                     }
                     partition::Status::Lower | partition::Status::Upper => Ok(0.0),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::util;
+
+    const VALUES: [f64; 10] = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0 / 3.0,
+        1.0e-17,
+        3.0e16,
+        -7.5,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+
+    #[test]
+    fn the_branchless_kernels_give_the_plain_ones_bits() {
+        for first in VALUES {
+            for second in VALUES {
+                let (mut ours, mut plain) = ([first, 0.25], [first, 0.25]);
+                let [sum, comp] = &mut ours;
+                super::add_compensated(sum, comp, second);
+                let [sum, comp] = &mut plain;
+                util::neumaier_add(sum, comp, second);
+                for (ours, plain) in ours.into_iter().zip(plain) {
+                    assert!(ours.to_bits() == plain.to_bits() || (ours.is_nan() && plain.is_nan()));
+                }
+
+                for side in [-1, 0, 1] {
+                    let (d, seed) = (first, second.abs());
+                    let mut residual = seed;
+                    let kept = super::settle_reduced(d, side, &mut residual);
+                    let raised = side == 0 && (d.is_nan() || d.abs() > seed);
+                    let (d, expected) = (
+                        if side == 0 { 0.0 } else { d },
+                        if raised { first.abs() } else { seed },
+                    );
+                    assert_eq!(kept.to_bits(), d.to_bits());
+                    assert!(residual == expected || (residual.is_nan() && expected.is_nan()));
                 }
             }
         }

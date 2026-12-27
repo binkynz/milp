@@ -10,14 +10,12 @@
 mod btran;
 mod ftran;
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
 use milp_core::index::{self, Key as _};
 
+use crate::factor::route::queue;
 use crate::factor::{eta, upper_table as table};
 use crate::slot;
-use crate::sparse::{bitmap, scattered};
+use crate::sparse::scattered;
 use crate::{policy, session};
 
 // How far the lines were laid out for solves since the last factorisation. `Held` columns are
@@ -35,8 +33,6 @@ pub(crate) struct Upper {
     entries: table::Entries,
     pivots: table::Pivots,
     order: table::Order,
-    pending: Vec<Reverse<u32>>,
-    small_pending: Vec<u32>,
     columns_packed: PackState,
     rows_packed: PackState,
 }
@@ -51,87 +47,6 @@ pub(crate) struct Replaced {
     pub(crate) entries: u64,
 }
 
-// The ranks an elimination has still to visit, smallest first: a sorted list while they are few,
-// then a heap.
-struct Ranks {
-    // Descending, so that `pop` takes the smallest.
-    few: Vec<u32>,
-    heap: Option<BinaryHeap<Reverse<u32>>>,
-    // The buffer a heap is built in.
-    spare: Vec<Reverse<u32>>,
-}
-
-impl Ranks {
-    const FEW: usize = 32;
-
-    #[inline]
-    fn push(&mut self, rank: u32) {
-        if let Some(heap) = self.heap.as_mut() {
-            heap.push(Reverse(rank));
-            return;
-        }
-        if self.few.len() < Ranks::FEW {
-            let at = self.few.partition_point(|&held| held > rank);
-            self.few.insert(at, rank);
-        } else {
-            let mut heap = BinaryHeap::from(std::mem::take(&mut self.spare));
-            heap.clear();
-            heap.extend(self.few.drain(..).map(Reverse));
-            heap.push(Reverse(rank));
-            self.heap = Some(heap);
-        }
-    }
-
-    #[inline]
-    fn pop(&mut self) -> Option<u32> {
-        match self.heap.as_mut() {
-            Some(heap) => heap.pop().map(|Reverse(rank)| rank),
-            None => self.few.pop(),
-        }
-    }
-}
-
-// The leaving row as it is eliminated: its entries by position, and the ranks holding them.
-struct LeavingRow<'a> {
-    values: &'a mut [f64],
-    member: &'a mut bitmap::Bitmap,
-    index: &'a mut Vec<slot::Position>,
-    by_position: &'a [(slot::Row, u32)],
-    ranks: Ranks,
-}
-
-impl LeavingRow<'_> {
-    // Adds to the entry at `position`. `None` when it is out of range, or new and no later in the
-    // order than the rank `done`.
-    #[inline]
-    fn add(&mut self, position: slot::Position, change: f64, done: Option<u32>) -> Option<()> {
-        let slot = position.slot();
-        let entry = self.values.get_mut(slot)?;
-        // A nonzero slot is already a member, so only a zero one needs the bitmap.
-        if *entry == 0.0 && self.member.insert(u32::try_from(slot).unwrap_or(u32::MAX)) {
-            self.index.push(position);
-            let &(_, rank) = self.by_position.get(slot)?;
-            if done.is_some_and(|done| rank <= done) {
-                return None;
-            }
-            self.ranks.push(rank);
-        }
-        *entry += change;
-        Some(())
-    }
-
-    // Takes the entry at `position`, leaving zero.
-    #[inline]
-    fn take(&mut self, position: slot::Position) -> Option<f64> {
-        let entry = self.values.get_mut(position.slot())?;
-        let value = *entry;
-        if value.to_bits() != 0 {
-            *entry = 0.0;
-        }
-        Some(value)
-    }
-}
-
 impl Upper {
     // A smaller U fits the first-level cache in any order.
     const LEAST_PACKED: usize = 256;
@@ -141,8 +56,6 @@ impl Upper {
             entries: table::Entries::new(),
             pivots: table::Pivots::new(),
             order: table::Order::new(),
-            pending: Vec::new(),
-            small_pending: Vec::new(),
             columns_packed: PackState::Unpacked,
             rows_packed: PackState::Unpacked,
         }
@@ -307,6 +220,7 @@ impl Upper {
         spike: &[(slot::Row, f64)],
         work: &mut scattered::Scattered<slot::Position>,
         etas: &mut eta::Etas,
+        queue: &mut queue::Queue,
     ) -> Result<Replaced, session::InvariantError> {
         let missing = session::InvariantError {
             at: &"upper::replace",
@@ -316,7 +230,7 @@ impl Upper {
 
         let mut entries = self.entries.remove_column(position)?;
 
-        let (mut diagonal, spike_norm) = self.enter_spike(leaving, position, spike)?;
+        let (diagonal, spike_norm) = self.enter_spike(leaving, position, spike)?;
         entries = entries.saturating_add(spike.len() as u64);
 
         if self.entries.row(leaving).ok_or(missing)?.is_empty() {
@@ -329,50 +243,25 @@ impl Upper {
         }
 
         work.clear();
-        let (values, member, index) = work.sparse_parts_mut();
-        let mut row = LeavingRow {
-            values,
-            member,
-            index,
-            by_position: self.pivots.by_position_slice(),
-            ranks: Ranks {
-                few: std::mem::take(&mut self.small_pending),
-                heap: None,
-                spare: std::mem::take(&mut self.pending),
-            },
+        let ranks = self.order.ranks();
+        let (values, line) = (work.values_mut(), (leaving, position, diagonal));
+        let eliminated = if queue::Queue::is_deep(ranks) {
+            queue.pass(ranks, |pass| {
+                self.eliminate::<true>(line, values, etas, pass)
+            })
+        } else {
+            queue.pass(ranks, |pass| {
+                self.eliminate::<false>(line, values, etas, pass)
+            })
         };
-        row.ranks.few.clear();
-        for entry in self.entries.row(leaving).ok_or(missing)? {
-            entries = entries.saturating_add(1);
-            row.add(entry.position, entry.value, None).ok_or(missing)?;
+        // An elimination takes every value it writes back to zero unless it fails.
+        if eliminated.is_none() {
+            work.set_lost();
         }
-
-        while let Some(next) = row.ranks.pop() {
-            let pivot = self.order.at(next).ok_or(missing)?;
-            let value = row.take(pivot.position).ok_or(missing)?;
-            if value.abs() < policy::ZERO {
-                continue;
-            }
-
-            let multiplier = value / pivot.diagonal;
-            etas.push(pivot.row, multiplier);
-            let line = self.entries.row(pivot.row).ok_or(missing)?;
-            entries = entries.saturating_add(line.len() as u64);
-            let neg_mult = -multiplier;
-            for held in line {
-                let change = neg_mult * held.value;
-                if held.position == position {
-                    diagonal += change;
-                } else {
-                    row.add(held.position, change, Some(next)).ok_or(missing)?;
-                }
-            }
-        }
-        etas.finish(leaving)?;
-        let ranks = row.ranks;
-        self.small_pending = ranks.few;
-        self.pending = ranks.heap.map_or(ranks.spare, BinaryHeap::into_vec);
         work.clear();
+        let (diagonal, read) = eliminated.ok_or(missing)?;
+        entries = entries.saturating_add(read);
+        etas.finish(leaving)?;
 
         let (pivots, order) = (&self.pivots, &mut self.order);
         let removed = self.entries.remove_row(leaving, |after, column| {
@@ -390,6 +279,57 @@ impl Upper {
             spike: spike_norm,
             entries,
         })
+    }
+
+    // Eliminates the leaving row against the rows after it, in their order, with a row eta entry for
+    // each. `values` holds the row by position, zero before and after. Marking a rank again changes
+    // nothing, and a rank whose value cancelled is passed over, so every entry marks its own.
+    // Returns the new diagonal and the entries read.
+    #[inline]
+    fn eliminate<const DEEP: bool>(
+        &self,
+        (leaving, position, mut diagonal): (slot::Row, slot::Position, f64),
+        values: &mut [f64],
+        etas: &mut eta::Etas,
+        mut pass: queue::Pass<'_, true, DEEP>,
+    ) -> Option<(f64, u64)> {
+        let places = self.pivots.by_position_slice();
+        let sequence = self.order.sequence_slice();
+        let lines = self.entries.rows_view();
+        let line = lines.line(leaving.slot())?;
+        let mut read = line.len() as u64;
+        for held in line {
+            let slot = held.position.slot();
+            *values.get_mut(slot)? += held.value;
+            pass.seed(places.get(slot)?.1)?;
+        }
+
+        while let Some(rank) = pass.take() {
+            let pivot = sequence
+                .get(rank as usize)
+                .filter(|pivot| !pivot.is_hole())?;
+            let value = std::mem::take(values.get_mut(pivot.position.slot())?);
+            if value.abs() < policy::ZERO {
+                continue;
+            }
+
+            let multiplier = value / pivot.diagonal;
+            etas.push(pivot.row, multiplier);
+            let line = lines.line(pivot.row.slot())?;
+            read += line.len() as u64;
+            let neg_mult = -multiplier;
+            for held in line {
+                let change = neg_mult * held.value;
+                if held.position == position {
+                    diagonal += change;
+                } else {
+                    let slot = held.position.slot();
+                    *values.get_mut(slot)? += change;
+                    pass.mark(places.get(slot)?.1)?;
+                }
+            }
+        }
+        pass.is_ordered().then_some((diagonal, read))
     }
 
     // Enters the spike into the column at `position`, all but its entry in the leaving row: that
@@ -447,8 +387,6 @@ impl Clone for Upper {
             entries: self.entries.clone(),
             pivots: self.pivots.clone(),
             order: self.order.clone(),
-            pending: self.pending.clone(),
-            small_pending: self.small_pending.clone(),
             columns_packed: self.columns_packed,
             rows_packed: self.rows_packed,
         }
@@ -458,8 +396,6 @@ impl Clone for Upper {
         self.entries.clone_from(&source.entries);
         self.pivots.clone_from(&source.pivots);
         self.order.clone_from(&source.order);
-        self.pending.clone_from(&source.pending);
-        self.small_pending.clone_from(&source.small_pending);
         self.columns_packed = source.columns_packed;
         self.rows_packed = source.rows_packed;
     }
@@ -546,7 +482,9 @@ mod tests {
                 .map(slot::Row::from_slot)
                 .map(|row| (row, if row == leaving { 4.0 } else { 0.125 }))
                 .collect();
-            upper.replace(column, &spike, &mut work, &mut etas).unwrap();
+            upper
+                .replace(column, &spike, &mut work, &mut etas, &mut queue)
+                .unwrap();
             if upper.nonzeros() >= super::Upper::LEAST_PACKED {
                 break;
             }
@@ -577,7 +515,7 @@ mod tests {
         // p1 owns leaving row r1, so r0 is an off-diagonal spike entry and r1 is the diagonal.
         let spike = [(r0, f64::NAN), (r1, 1.0)];
         let replaced = u
-            .replace(p1, &spike, &mut work, &mut etas)
+            .replace(p1, &spike, &mut work, &mut etas, &mut queue::Queue::new())
             .expect("replace");
         assert!(replaced.spike.is_nan(), "spike norm must preserve NaN");
         let row = u.entries.row(r0).expect("row 0");
@@ -587,6 +525,26 @@ mod tests {
                 .is_some_and(|entry| entry.position == p1 && entry.value.is_nan()),
             "off-diagonal NaN must be preserved in U"
         );
+    }
+
+    // The leaving row fills an entry of a pivot before the one that fills it.
+    #[test]
+    fn a_replacement_that_meets_an_entry_below_the_diagonal_fails_and_leaves_its_scratch_clear() {
+        let mut broken = factor(100, &[(2, 70, 1.0), (70, 5, 1.0)]);
+        let mut queue = queue::Queue::new();
+        let mut work = scattered::Scattered::new(100);
+        let mut etas = eta::Etas::new();
+        let leaving = broken.pivots.row(position(2)).unwrap();
+        let spike = [(leaving, 1.0)];
+
+        assert!(
+            broken
+                .replace(position(2), &spike, &mut work, &mut etas, &mut queue)
+                .is_err()
+        );
+        assert!(work.values().iter().all(|value| value.to_bits() == 0));
+        assert_eq!(work.count(), 0);
+        assert_eq!(queue, queue::Queue::new());
     }
 
     // `size` unit pivots with position and row slots reversed, and the entries given by ranks.
@@ -720,7 +678,7 @@ mod tests {
         let mut work = scattered::Scattered::new(size);
         let mut etas = eta::Etas::new();
         upper
-            .replace(position(size - 1), &spike, &mut work, &mut etas)
+            .replace(position(size - 1), &spike, &mut work, &mut etas, &mut queue)
             .expect("replace");
         assert_ne!(upper.entries.column_compactions(), before);
         assert!(upper.holds_columns());
@@ -764,7 +722,7 @@ mod tests {
                     .collect();
                 spike.insert(leaving, 4.0);
                 let spike: Vec<_> = spike.into_iter().collect();
-                upper.replace(column, &spike, &mut work, &mut etas)?;
+                upper.replace(column, &spike, &mut work, &mut etas, &mut queue)?;
                 prop_assert!(upper.holds_columns());
             }
             let rhs = [(0, 1.0), (size - 1, -3.0)];

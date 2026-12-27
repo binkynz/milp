@@ -4,6 +4,8 @@
 //! solve visits them in no memory order: a short line then costs one cache line to reach. The
 //! twins, which only updates read, are kept apart.
 
+use std::ops::Range;
+
 use milp_core::index;
 
 use crate::session;
@@ -365,16 +367,8 @@ impl<I: index::Key, E: Copy> Paired<I, E> {
             let from = span.start as usize..span.start as usize + length as usize;
             let start = new_reserved;
             let to = start..start + length as usize;
-            let read = self.entries.get(from.clone()).ok_or(missing)?;
-            let read = read.iter().zip(self.twins.get(from).ok_or(missing)?);
-            let write = self.scratch.get_mut(to.clone()).ok_or(missing)?;
-            let write = write
-                .iter_mut()
-                .zip(self.scratch_twins.get_mut(to).ok_or(missing)?);
-            for ((entry, twin), (&live, &linked)) in write.zip(read) {
-                *entry = live;
-                *twin = linked;
-            }
+            copy_line(&self.entries, from.clone(), &mut self.scratch, to.clone()).ok_or(missing)?;
+            copy_line(&self.twins, from, &mut self.scratch_twins, to).ok_or(missing)?;
             span.start = u32::try_from(start).map_err(|_| missing)?;
             let cap = length.saturating_add(spare);
             *cap_slot = cap;
@@ -387,6 +381,32 @@ impl<I: index::Key, E: Copy> Paired<I, E> {
         self.reserved = new_reserved;
         Ok(())
     }
+}
+
+// Copies a line. A short one is copied as a whole block where both sides have room, since a loop
+// over a few entries costs more to leave than to run; the slots written past it are written again
+// by the next line or never read.
+#[inline]
+fn copy_line<T: Copy>(
+    read: &[T],
+    from: Range<usize>,
+    write: &mut [T],
+    to: Range<usize>,
+) -> Option<()> {
+    const BLOCK: usize = 4;
+    if from.len() <= BLOCK
+        && let Some(block) = read.get(from.start..).and_then(<[T]>::first_chunk::<BLOCK>)
+        && let Some(room) = write
+            .get_mut(to.start..)
+            .and_then(<[T]>::first_chunk_mut::<BLOCK>)
+    {
+        *room = *block;
+        return Some(());
+    }
+    for (slot, &entry) in write.get_mut(to)?.iter_mut().zip(read.get(from)?) {
+        *slot = entry;
+    }
+    Some(())
 }
 
 // Field by field, so that copying into an existing value reuses its buffers.

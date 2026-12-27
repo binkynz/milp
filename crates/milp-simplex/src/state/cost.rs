@@ -344,10 +344,18 @@ impl Costs {
     }
 
     pub(crate) fn largest(&self) -> f64 {
-        self.vectors
-            .base
-            .values()
+        // A maximum passes over NaN and is the same in any order, so lanes give the same bits.
+        let (chunks, rest) = self.vectors.base.values().as_chunks::<8>();
+        let mut lanes = [0.0_f64; 8];
+        for chunk in chunks {
+            for (lane, cost) in lanes.iter_mut().zip(chunk) {
+                let size = cost.abs();
+                *lane = if size > *lane { size } else { *lane };
+            }
+        }
+        lanes
             .iter()
+            .chain(rest)
             .fold(0.0, |largest: f64, cost| largest.max(cost.abs()))
     }
 

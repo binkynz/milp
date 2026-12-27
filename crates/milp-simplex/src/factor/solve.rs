@@ -274,6 +274,7 @@ impl super::Factor {
             spike.entries,
             spike.positions,
             &mut self.factors.update,
+            &mut self.workspace.queue,
         )?;
         self.stats.tally.replaced(replaced.entries);
 
