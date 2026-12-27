@@ -267,7 +267,7 @@ pub(super) fn dispatch_worker_tree_heur(
     slot: &mut super::WorkerSlot,
     view: &super::EpochSharedView,
     assignment: &epoch::WorkerEpochAssignment,
-    mut node_ctx: tree_heur_ctx::TreeNodeHeurContext<'_>,
+    node_ctx: tree_heur_ctx::TreeNodeHeurContext<'_>,
     cancel: Option<&clock::CancelToken>,
 ) -> Result<live_dive::TreeHeurOutput, search::SearchError> {
     let empty_out = live_dive::TreeHeurOutput {
@@ -312,12 +312,6 @@ pub(super) fn dispatch_worker_tree_heur(
     ) else {
         return Ok(empty_out);
     };
-    if matches!(
-        heur_rule,
-        heur::RuleFamily::Rens | heur::RuleFamily::Crossover
-    ) {
-        node_ctx.local_boxes = None;
-    }
 
     run_tree_heur_pass(slot, view, heur_rule, node_ctx, tree_budget, cancel)
 }

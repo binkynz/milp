@@ -23,6 +23,18 @@ pub(super) fn global_dual_bound_for_live_dive(
         .and_then(|s| s.lower_bound.as_ref())
 }
 
+/// Whether `rule` stays inside the node's boxes. The sub-MIPs that fix columns do not: branching
+/// often excludes the incumbent, and with it most of their neighborhood.
+const fn uses_node_boxes(rule: heur::RuleFamily) -> bool {
+    !matches!(
+        rule,
+        heur::RuleFamily::Rens
+            | heur::RuleFamily::Crossover
+            | heur::RuleFamily::Rins
+            | heur::RuleFamily::Dins
+    )
+}
+
 pub(super) fn assignment_needs_local_boxes(
     view: &super::EpochSharedView,
     assignment: &epoch::WorkerEpochAssignment,
@@ -31,7 +43,5 @@ pub(super) fn assignment_needs_local_boxes(
         && !cert_policy::CertificationPolicy::from_policy(view.mip_policy.cert)
             .emit_vipr_certificate
         && (assignment.heur_mode == epoch::TreeHeurMode::DeferredRoot
-            || assignment.tree_heur.is_some_and(|r| {
-                !matches!(r, heur::RuleFamily::Rens | heur::RuleFamily::Crossover)
-            }))
+            || assignment.tree_heur.is_some_and(uses_node_boxes))
 }

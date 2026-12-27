@@ -1526,6 +1526,8 @@ fn tree_lns_assignments_do_not_inherit_local_boxes_while_standard_and_deferred_d
     for global_lns in [
         super::heur::RuleFamily::Rens,
         super::heur::RuleFamily::Crossover,
+        super::heur::RuleFamily::Rins,
+        super::heur::RuleFamily::Dins,
     ] {
         let assign = mk_assign(epoch::TreeHeurMode::SingleSlot, Some(global_lns));
         assert!(
@@ -1535,8 +1537,6 @@ fn tree_lns_assignments_do_not_inherit_local_boxes_while_standard_and_deferred_d
     }
 
     for local_rule in [
-        super::heur::RuleFamily::Rins,
-        super::heur::RuleFamily::Dins,
         super::heur::RuleFamily::LocalBranching,
         super::heur::RuleFamily::Proximity,
         super::heur::RuleFamily::Rounding,
