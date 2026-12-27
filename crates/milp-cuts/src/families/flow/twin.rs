@@ -390,6 +390,11 @@ impl Twins {
 }
 
 impl TwinIndex {
+    #[cfg(test)]
+    pub(crate) fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
     /// Separates the most violated cover of every twin group.
     pub(super) fn separate(
         &self,

@@ -19,6 +19,7 @@ mod support;
 pub mod tree_policy;
 mod types;
 
+use milp_core::problem::objective;
 use milp_core::space::validity;
 use milp_core::{clock, util};
 use milp_exact::number;
@@ -79,6 +80,15 @@ pub(crate) struct CachedDerivedVubs {
     pub(crate) index: vub::DerivedVubIndex,
 }
 
+/// Twin capacity rows with the column sides, scope, and level their scan read.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedTwins {
+    pub(crate) col_sides: Vec<exact::BoundSides>,
+    pub(crate) scope_validity: validity::Validity,
+    pub(crate) level: objective::LevelId,
+    pub(crate) index: twin::TwinIndex,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RoundStaticCache {
     pub(crate) row_sides: Vec<exact::BoundSides>,
@@ -92,7 +102,7 @@ pub(crate) struct RoundStaticCache {
     pub(crate) proj_ran: bool,
     pub(crate) derived_vubs: Option<CachedDerivedVubs>,
     pub(crate) cons_presence: Option<ConservationPresence>,
-    pub(crate) twins: Option<twin::TwinIndex>,
+    pub(crate) twins: Option<CachedTwins>,
 }
 
 impl RoundStaticCache {

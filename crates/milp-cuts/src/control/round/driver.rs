@@ -115,7 +115,11 @@ fn separate_round(
             cuts: &cut_bases,
             conservation: &conservation_bases,
             derived_vubs,
-            twins: controller.round_cache.twins.as_ref(),
+            twins: controller
+                .round_cache
+                .twins
+                .as_ref()
+                .map(|held| &held.index),
         },
         tableau,
         cut_rate: u64::from(clock.weights().rate(clock::CounterFamily::Cut)).max(1),

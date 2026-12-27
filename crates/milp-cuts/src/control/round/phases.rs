@@ -225,11 +225,22 @@ impl BasePrep<'_> {
         }
     }
 
-    /// Indexes the twin capacity rows once per formulation. A scan the round cannot fund is
-    /// repeated in the next one.
+    /// Indexes the twin capacity rows again when a row side, a column side, the scope, or the level
+    /// changed. A scan the round cannot fund is repeated in the next one.
+    ///
+    /// The variable-bound index has already paid for comparing the column sides, and a scan that
+    /// finds switched rows for reading every column.
     fn refresh_twins(&mut self, cache: &mut scheduler::RoundStaticCache) {
         let input = self.input;
-        if cache.twins.is_some() || !input.settings.families.contains(cut::SeparatorSlot::Flow) {
+        if !input.settings.families.contains(cut::SeparatorSlot::Flow) {
+            return;
+        }
+        let is_hit = cache.twins.as_ref().is_some_and(|held| {
+            held.level == input.scope.level
+                && held.scope_validity == input.scope.validity
+                && held.col_sides == input.relaxation.col_sides
+        });
+        if is_hit {
             return;
         }
         let limit = input.budget.work_remaining / self.cfg.scan_rate;
@@ -241,7 +252,12 @@ impl BasePrep<'_> {
         );
         let (twins, ops) = scan.run(&cache.static_bases, input.scope.level);
         self.charge(ops);
-        cache.twins = twins;
+        cache.twins = twins.map(|index| scheduler::CachedTwins {
+            col_sides: input.relaxation.col_sides.to_vec(),
+            scope_validity: input.scope.validity,
+            level: input.scope.level,
+            index,
+        });
     }
 
     fn collect(&mut self) -> Vec<separate::BaseInequality> {
@@ -328,6 +344,7 @@ mod tests {
     use crate::control::round;
     use crate::env as separate;
     use crate::exact;
+    use crate::families::flow::twin;
     use crate::settings;
 
     #[test]
@@ -607,5 +624,86 @@ mod tests {
             controller.round_cache.derived_vubs.is_none(),
             "stale Off derived_vubs must be cleared when Vipr rebuild returns None on cancellation"
         );
+    }
+
+    #[test]
+    fn twin_index_follows_the_column_sides_scope_and_level_it_read() {
+        let mut b = builder::Builder::new();
+        let binaries: Vec<_> = (0..6).map(|_| b.add_binary().expect("column")).collect();
+        let [a0, a1, b0, b1, y0, y1] = binaries.try_into().expect("columns");
+        let rows = [
+            (vec![(a0, 1), (a1, 1)], 1),
+            (vec![(b0, 1), (b1, 1)], 1),
+            (vec![(a0, 2), (b0, 3), (y0, -4)], 0),
+            (vec![(a1, 2), (b1, 3), (y1, -4)], 0),
+        ];
+        for (tag, (terms, upper)) in (0..).zip(rows) {
+            let tag = constraint::Origin::Model(constraint::Tag::new(tag));
+            b.add_linear_domain(terms, domain::Range::AtMost(upper), tag)
+                .expect("row");
+        }
+        // Switches that cost something leave the second level without twins.
+        for costs in [vec![(a0, -1), (a1, -1)], vec![(y0, 1), (y1, 1)]] {
+            let hold = objective::HoldRule::exact();
+            b.add_level(objective::Sense::Minimize, costs, 0_i64, hold)
+                .expect("level");
+        }
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let free = exact::read_col_bound_sides(&prob);
+        // With `a0` fixed away, one open switch serves all the first row can carry.
+        let mut fixed = free.clone();
+        *fixed.get_mut(a0.slot()).expect("a0") = exact::BoundSides::new(
+            domain::Bounds::new(0, 0).expect("bounds"),
+            exact::SideAuthority::Exact,
+            exact::SideAuthority::Exact,
+        );
+        let mut controller = scheduler::CutLoopController::new(
+            policy::CutsPolicy::default(),
+            scheduler::ContextMode::Root,
+            4,
+            6,
+            1_000_000,
+            None,
+        );
+        let mut run = |col_sides: &[exact::BoundSides], scope, work, forged| {
+            if forged {
+                let held = controller.round_cache.twins.as_mut().expect("held");
+                held.index = twin::TwinIndex::default();
+            }
+            let input = round::CutRoundInput::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(col_sides, &row_sides, &[0.5; 6]),
+                scope,
+                scheduler::RoundBudget::new(16, 1024, work),
+                settings::CutSettings::default(),
+            );
+            let cfg = super::BasePrepConfig {
+                can_cache: true,
+                scan_rate: 1,
+                proj_op_limit: 64,
+                proj_needed: false,
+            };
+            let _ = super::prepare_round_bases(&input, &[], cfg, &mut controller, &mut clk, &mut 0);
+            let held = controller.round_cache.twins.as_ref();
+            held.map(|held| held.index.group_count())
+        };
+        let scope = |validity, level| {
+            separate::SeparationScope::root(validity, objective::LevelId::new(level))
+        };
+        let root = scope(prob.validity(), 0);
+        let below = validity::Validity::below(milp_core::space::node::NodeId::new(0, 1));
+
+        assert_eq!(run(&free, root, 1_000_000, false), Some(1));
+        // An empty index planted in the cache survives only a hit.
+        assert_eq!(run(&free, root, 1_000_000, true), Some(0), "unchanged");
+        assert_eq!(run(&free, scope(below, 0), 1_000_000, true), Some(1));
+        assert_eq!(run(&fixed, scope(below, 0), 1_000_000, false), Some(0));
+        assert_eq!(run(&free, scope(below, 0), 1_000_000, false), Some(1));
+        assert_eq!(run(&free, scope(below, 1), 1_000_000, false), Some(0));
+        assert_eq!(run(&free, root, 1, false), None, "stale after a short scan");
     }
 }
