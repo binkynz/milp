@@ -114,10 +114,13 @@ impl<'a> RoundCycles<'a> {
         self.is_leading
     }
 
-    /// Whether `count` cycle cuts leave the round no room for others.
+    /// Whether `count` rounding cuts of a formulation with cycles leave the round no room for other
+    /// families.
     ///
     /// A cycle cut is deep in the slacks of its rows, not in Euclidean distance, so shallow cuts
     /// over few columns would displace it. The bound moves only once many cycles are cut together.
+    /// Single-row cuts count as well: big-M rows between potentials gain from the same head start,
+    /// even where few cycles close.
     pub(crate) const fn fill_round(&self, count: usize) -> bool {
         self.is_leading && count >= MIN_LEADING_CUTS
     }
@@ -699,7 +702,7 @@ impl Forest {
 mod tests {
     use milp_core::problem::{Problem, builder, constraint, objective};
     use milp_core::{clock, domain};
-    use milp_model::kernel::{cut, model, structure};
+    use milp_model::kernel::{cut, cut_proof, model, structure};
     use milp_model::policy;
     use milp_testkit::prng;
 
@@ -855,6 +858,7 @@ mod tests {
         let certified = separate_in(&prob, point, start, policy::CertifiedMode::Vipr);
         for found in &certified {
             split::tests::assert_split_proves(&prob, found);
+            assert_reads_rows_only(found);
         }
         // Only certified cuts are divided by a factor that they share with their bound alone.
         let shape = |cuts: &[cut::Cut]| -> Vec<_> {
@@ -900,6 +904,64 @@ mod tests {
         }
 
         cuts.len()
+    }
+
+    /// A certificate without column bounds holds wherever its rows do.
+    fn assert_reads_rows_only(found: &cut::Cut) {
+        let proof = found.proof().as_split().expect("split proof");
+        let mut premises = proof.arms.iter().flat_map(|arm| &arm.premises);
+        assert!(
+            premises.all(|(premise, _)| !matches!(premise, cut_proof::SplitPremise::Column(_)))
+        );
+    }
+
+    /// Rows over four potentials and five shared integer columns, two or three to a row, with an
+    /// integer point that satisfies them and a relaxed one that mostly fits them tightly.
+    fn shared_network(rng: &mut prng::SplitMix64) -> (Problem, Vec<i128>, Vec<f64>) {
+        const NODES: usize = 4;
+        const SHARED: usize = 5;
+        let mut b = builder::Builder::new();
+        let mut cols: Vec<_> = (0..NODES)
+            .map(|_| b.add_continuous(-1_000_i64, 1_000_i64).expect("potential"))
+            .collect();
+        cols.extend((0..SHARED).map(|_| b.add_integer(0, 3).expect("integer")));
+        let period = rng.range_i64(3, 12);
+        let mut whole: Vec<i64> = (0..NODES).map(|_| rng.range_i64(-6, 6)).collect();
+        whole.extend((0..SHARED).map(|_| rng.range_i64(0, 3)));
+        let mut relaxed: Vec<f64> = (0..NODES).map(|_| rng.range_i64(-6, 6) as f64).collect();
+        relaxed.extend((0..SHARED).map(|_| rng.range_i64(0, 6) as f64 / 2.0));
+        for tag in (0_u32..).take(rng.range_usize(4, 7)) {
+            let head = rng.range_usize(0, NODES - 1);
+            let tail = (head + rng.range_usize(1, NODES - 1)) % NODES;
+            let first = rng.range_usize(0, SHARED - 1);
+            let mut terms = vec![(head, 1), (tail, -1)];
+            for step in 0..rng.range_usize(2, 3) {
+                let sign = if rng.coin(1, 2) { 1 } else { -1 };
+                let col = NODES + (first + step) % SHARED;
+                terms.push((col, sign * period * rng.range_i64(1, 2)));
+            }
+            let kept: i64 = terms.iter().map(|&(c, a)| a * at(&whole, c)).sum();
+            let aimed: f64 = terms.iter().map(|&(c, a)| a as f64 * at(&relaxed, c)).sum();
+            let low = kept.min(aimed.floor() as i64);
+            let high = kept.max(aimed.ceil() as i64);
+            let terms = terms.iter().map(|&(c, a)| (at(&cols, c), a)).collect();
+            let tag = constraint::Origin::Model(constraint::Tag::new(tag));
+            let range = domain::Range::between(low, high).expect("range");
+            b.add_linear_domain(terms, range, tag).expect("row");
+        }
+        b.add_level(
+            objective::Sense::Minimize,
+            [(at(&cols, 0), 1_i64)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+
+        (
+            b.build().expect("prob"),
+            whole.into_iter().map(i128::from).collect(),
+            relaxed,
+        )
     }
 
     /// Rows that hold at a random point, mostly tight on one side. A few carry a second modulus,
@@ -1004,6 +1066,49 @@ mod tests {
         assert!(fills(super::MAX_FLAT_LEADS, super::MIN_LEADING_CUTS));
         assert!(!fills(super::MAX_FLAT_LEADS + 1, super::MIN_LEADING_CUTS));
         assert!(!fills(0, super::MIN_LEADING_CUTS - 1));
+    }
+
+    #[test]
+    fn cycles_with_shared_integer_columns_are_certified_from_rows_alone() {
+        let mut rng = prng::SplitMix64::new(105);
+        let mut count = 0_usize;
+        let mut widest = 0_usize;
+        for round in 0..6_000 {
+            let (prob, whole, relaxed) = shared_network(&mut rng);
+            for found in separate_in(&prob, &relaxed, round, policy::CertifiedMode::Vipr) {
+                split::tests::assert_split_proves(&prob, &found);
+                assert_reads_rows_only(&found);
+                assert!(found.satisfies_exact(&whole), "{found:?} {whole:?}");
+                let proof = found.proof().as_split().expect("split proof");
+                widest = widest.max(proof.disjunction.len());
+                count += 1;
+            }
+        }
+
+        assert!(count >= 1_000, "{count}");
+        assert!(widest >= 3, "{widest}");
+    }
+
+    #[test]
+    #[should_panic(expected = "upper <= ")]
+    fn a_tightened_cycle_cut_loses_its_certificate() {
+        let rows = [(0, 1), (1, 2), (2, 0)].map(|(i, j)| row(i, j, 10, 4, 5));
+        let prob = network(3, &rows);
+        let point = [0.0, 0.0, 0.0, 0.4, 0.4, 0.4];
+        let cuts = separate_in(&prob, &point, 0, policy::CertifiedMode::Vipr);
+        let [found] = cuts.as_slice() else {
+            unreachable!("one cycle");
+        };
+        split::tests::assert_split_proves(&prob, found);
+        let forged = cut::Cut::new(
+            found.slot(),
+            found.terms().to_vec(),
+            found.upper() - 1,
+            found.proof().clone(),
+        )
+        .expect("cut");
+
+        split::tests::assert_split_proves(&prob, &forged);
     }
 
     #[test]
