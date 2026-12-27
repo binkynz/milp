@@ -18,6 +18,10 @@ const SITE: &&str = &"basis_recovery::frame";
 // Entries scanned in the time a factorization takes over one singleton.
 const SINGLETON: u64 = 64;
 
+// Rows for each reduced cost that may be wrong-signed where the dual simplex method finishes. It
+// sets such costs aside and mends them last, a few pivots each.
+const FEW: u32 = 1_024;
+
 /// The basis being recovered, with the primal values in `state` and the duals in `pair`.
 pub(super) struct Frame<'s> {
     pub(super) scaling: &'s scale::Scaling,
@@ -194,33 +198,29 @@ impl<'s> Frame<'s> {
             .collect()
     }
 
-    /// The simplex method to finish with under the model's own costs. The dual one perturbs costs
-    /// at once, so it is for bases that are dual feasible and lack only primal feasibility.
+    /// The simplex method to finish with under the model's own costs: the dual one, unless more
+    /// than one reduced cost in [`FEW`] rows is wrong-signed.
+    ///
+    /// Whether the basics are within their bounds does not count. The checks to come hold them to
+    /// tighter ones, and the primal method meets a basic a hair outside with a phase one that
+    /// forgets the costs, and so gives up a basis a few dual pivots from the optimum.
     pub(super) fn finisher(
         &mut self,
         tolerance: numerical::Feasibility,
     ) -> Result<policy::Method, session::InvariantError> {
-        let mut feasible = true;
         self.solved.clear();
         for (position, var) in self.state.partition().positions() {
-            let value = self.state.primal().value(var)?;
-            // A finite stand-in for an open side is no bound.
-            let sides = kernel::at(&self.pair.sides, var.slot(), SITE)?;
-            feasible &= sides.excess(value) <= tolerance.primal;
             let cost = self.state.costs().base(var)?;
             if cost != 0.0 {
                 self.solved.add(position, cost, scattered::Mode::Sparse)?;
             }
         }
         self.scanned += kernel::ops(self.pair.rest.len());
-        if feasible {
-            return Ok(policy::Method::Primal);
-        }
-
         self.solved.tidy();
         self.workspace
             .btran_rhs(&mut self.inverse, &self.solved, route::Purpose::Dual)?;
         self.workspace.price_indexed(self.scaling, &self.state)?;
+        let mut left = self.scaling.rows() / FEW;
         for (var, status) in self.state.partition().statuses() {
             let priced = self.workspace.row().value(var).unwrap_or(0.0);
             let reduced = self.state.costs().base(var)? - priced;
@@ -230,7 +230,10 @@ impl<'s> Frame<'s> {
                 partition::Status::Basic(_) => false,
             };
             if wrong && !self.state.domain().fixed(var)? {
-                return Ok(policy::Method::Primal);
+                let Some(fewer) = left.checked_sub(1) else {
+                    return Ok(policy::Method::Primal);
+                };
+                left = fewer;
             }
         }
         Ok(policy::Method::Dual)

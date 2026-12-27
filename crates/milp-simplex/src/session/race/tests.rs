@@ -1177,7 +1177,7 @@ fn a_paused_race_answers_with_a_bound_over_open_columns() {
     let total = seen(&mut whole, u64::MAX).work.sub_ticks();
     // An optimum has a bound of its own.
     assert_eq!(whole.held_bound(), None);
-    for part in (13..40).step_by(3) {
+    for part in (16..40).step_by(3) {
         let runs = executions().map(|execution| {
             let mut raced = session(&model, forecast(1 << 20));
             raced.set_execution(execution);

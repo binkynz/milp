@@ -9,7 +9,7 @@ use milp_core::{clock, exec};
 
 use super::{basis_recovery, board, hsd, stepper};
 use crate::model;
-use crate::session;
+use crate::session::{self, snapshot};
 use crate::solve;
 use crate::{barrier, policy};
 
@@ -24,9 +24,17 @@ const OVERRUN: u64 = 4;
 enum Stage {
     Interior(Box<stepper::Stepper>),
     Landing(Box<barrier::Point>),
-    Polish(Box<session::Session>),
+    Polish(Box<Polish>),
     Settled(Box<session::Session>),
     Retired,
+}
+
+/// A simplex solve from the recovered basis.
+#[derive(Debug)]
+struct Polish {
+    session: session::Session,
+    // Where the primal method starts over if the dual one runs into numerical trouble.
+    landing: Option<snapshot::Snapshot>,
 }
 
 /// An interior-point solve, its basis recovery and its polish as one resumable computation.
@@ -224,37 +232,54 @@ impl Arm {
                 };
                 own.load(&landing.basis)?;
                 own.set_method(landing.method)?;
-                Ok((Stage::Polish(Box::new(own)), true))
-            }
-            Stage::Polish(mut own) => {
-                let before = own.counters().pivots;
-                let request = solve::Request {
-                    budget: solve::Budget::new(solve::Pivots::new(u32::MAX)),
-                    cutoff: None,
-                    bound: solve::Bound::SteeringOnly,
+                let polish = Polish {
+                    session: own,
+                    landing: (landing.method == policy::Method::Dual).then_some(landing.basis),
                 };
-                let settled = match own.solve_with_clock(request, cancel, clock)? {
-                    // An optimum on a stand-in for an open side is not a vertex yet.
-                    solve::Outcome::Optimal(view) => Some(
-                        view.vertex_confirmation()
-                            == solve::solution::VertexConfirmation::Confirmed,
-                    ),
-                    solve::Outcome::Unsolved(solve::Unsolved {
-                        cause: solve::Cause::Budget | solve::Cause::Cancelled,
-                        ..
-                    }) => None,
-                    _ => Some(false),
-                };
-                Ok(match settled {
-                    Some(true) => (Stage::Settled(own), true),
-                    Some(false) => (Stage::Retired, true),
-                    None => {
-                        let progressed = own.counters().pivots > before;
-                        (Stage::Polish(own), progressed)
-                    }
-                })
+                Ok((Stage::Polish(Box::new(polish)), true))
             }
+            Stage::Polish(polish) => polish.advance(cancel, clock),
             Stage::Settled(_) | Stage::Retired => Ok((stage, true)),
+        }
+    }
+}
+
+impl Polish {
+    // Solves until the frame runs out or the solve ends; `false` if it ran out before a pivot.
+    fn advance(
+        mut self: Box<Self>,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<(Stage, bool), barrier::Error> {
+        let before = self.session.counters().pivots;
+        let request = solve::Request {
+            budget: solve::Budget::new(solve::Pivots::new(u32::MAX)),
+            cutoff: None,
+            bound: solve::Bound::SteeringOnly,
+        };
+        let cause = match self.session.solve_with_clock(request, cancel, clock)? {
+            // An optimum on a stand-in for an open side is not a vertex yet.
+            solve::Outcome::Optimal(view)
+                if view.vertex_confirmation() == solve::solution::VertexConfirmation::Confirmed =>
+            {
+                return Ok((Stage::Settled(Box::new(self.session)), true));
+            }
+            solve::Outcome::Unsolved(solve::Unsolved { cause, .. }) => cause,
+            _ => return Ok((Stage::Retired, true)),
+        };
+        match cause {
+            solve::Cause::Budget | solve::Cause::Cancelled => {
+                let progressed = self.session.counters().pivots > before;
+                Ok((Stage::Polish(self), progressed))
+            }
+            solve::Cause::Numerical(_) => {
+                let Some(landing) = self.landing.take() else {
+                    return Ok((Stage::Retired, true));
+                };
+                self.session.load(&landing)?;
+                self.session.set_method(policy::Method::Primal)?;
+                Ok((Stage::Polish(self), true))
+            }
         }
     }
 }

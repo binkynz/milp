@@ -230,6 +230,36 @@ fn committed_instances_recover_the_simplex_optimum() {
     }
 }
 
+fn finisher(program: &fixture::Program, point: &barrier::Point) -> policy::Method {
+    let mut stats = barrier::RecoveryStats::default();
+    super::land(
+        &engine(program),
+        point,
+        None,
+        &mut fixture::clock(),
+        &mut stats,
+    )
+    .unwrap()
+    .unwrap()
+    .method
+}
+
+#[test]
+fn the_dual_method_finishes_unless_the_reduced_costs_are_wrong() {
+    let program = medium();
+    let good = interior(&program);
+    let zeros = barrier::Point {
+        primal: vec![0.0; good.primal.len()],
+        dual: vec![0.0; good.dual.len()],
+        reduced_costs: vec![0.0; good.reduced_costs.len()],
+        trend: vec![0.0; good.trend.len()],
+        residuals: good.residuals,
+    };
+
+    assert_eq!(finisher(&program, &good), policy::Method::Dual);
+    assert_eq!(finisher(&program, &zeros), policy::Method::Primal);
+}
+
 // The pair only steers: any numbers of the right shape lead to the same optimum.
 #[test]
 fn a_misleading_point_still_ends_at_the_optimum() {
