@@ -45,6 +45,9 @@ thiserror = "2.0.0"
 tracing = "0.1.41"
 trybuild = "1.0.125"
 
+[profile.release]
+codegen-units = 1
+
 [profile.ci]
 inherits = "release"
 debug-assertions = true
