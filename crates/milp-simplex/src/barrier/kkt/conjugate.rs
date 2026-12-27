@@ -96,7 +96,7 @@ impl kkt::Solver {
         mut rest: Vec<lanes::Lanes<N>>,
         goals: &[lanes::Lanes<N>],
         clock: &mut clock::DetClock,
-    ) -> Result<Vec<lanes::Lanes<N>>, session::InvariantError> {
+    ) -> Result<kkt::Solved<Vec<lanes::Lanes<N>>>, session::InvariantError> {
         let mut solution = self.precondition(&rest, clock)?;
         let image = self.product(form, &solution, clock)?;
         // The best length along the first solve makes up for the lifts of a definite matrix. With
@@ -133,8 +133,10 @@ impl kkt::Solver {
                 along: 0.0,
             })
         });
-        self.descend(form, descents, &mut solution, clock)?;
-        Ok(solution)
+        match self.descend(form, descents, &mut solution, clock)? {
+            kkt::Solved::Done(()) => Ok(kkt::Solved::Done(solution)),
+            kkt::Solved::Expired => Ok(kkt::Solved::Expired),
+        }
     }
 
     // Goes on from the first solutions until no lane gains any more, and puts the best ones met in
@@ -145,14 +147,20 @@ impl kkt::Solver {
         mut descents: [Option<Descent>; N],
         solution: &mut [lanes::Lanes<N>],
         clock: &mut clock::DetClock,
-    ) -> Result<(), session::InvariantError> {
+    ) -> Result<kkt::Solved<()>, session::InvariantError> {
         let mut open = descents.each_ref().map(Option::is_some);
         for taken in 1..=MAX_CONJUGATE_STEPS {
             if !open.contains(&true) {
                 break;
             }
+            if clock.is_frame_expired() {
+                return Ok(kkt::Solved::Expired);
+            }
             let rest = vectors(&descents, open, |descent| &descent.rest);
             let next = self.apply(form, Operator::Preconditioner, rest, clock)?;
+            if clock.is_frame_expired() {
+                return Ok(kkt::Solved::Expired);
+            }
             for ((descent, open), next) in descents.iter_mut().zip(&mut open).zip(next) {
                 if let (Some(descent), Some(next)) = (descent, next) {
                     *open = descent.turn(next);
@@ -172,7 +180,7 @@ impl kkt::Solver {
                 *kernel::at_mut(entry, lane, SITE)? = better;
             }
         }
-        Ok(())
+        Ok(kkt::Solved::Done(()))
     }
 
     // What `operator` makes of every vector there is, in one pass if all are there.

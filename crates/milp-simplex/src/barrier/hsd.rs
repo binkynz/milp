@@ -156,7 +156,8 @@ impl Trail {
 /// How one [`Trajectory::step`] went.
 pub(super) enum Progress {
     Moved,
-    /// The clock frame ran out; the point stands and the step can be taken again.
+    /// The clock frame ran out; any partly solved step is discarded with its work charged, the
+    /// point stands, and the step can be taken again.
     Expired,
     Ended(Finish),
 }
@@ -315,6 +316,10 @@ impl Trajectory {
                     self.lifts += 1;
                     self.shifts.primal *= LIFT;
                     self.shifts.dual *= LIFT;
+                    if clock.is_frame_expired() {
+                        self.judged = Some(residual);
+                        return Ok(Progress::Expired);
+                    }
                 }
             }
         }
@@ -415,14 +420,17 @@ fn advance(
         numeric::Ended::Expired => return Ok(Step::Expired),
     }
     let predictor = products::Products::towards(point, 0.0, None);
-    let (newton, affine) = direction::Newton::new(
+    let (newton, affine) = match direction::Newton::new(
         form,
         solver,
         point,
         direction::Aim::new(residual, 1.0, &predictor),
         harmless,
         clock,
-    )?;
+    )? {
+        kkt::Solved::Done(found) => found,
+        kkt::Solved::Expired => return Ok(Step::Expired),
+    };
     let reach = point.reach(&affine).min(1.0);
     let short = 1.0 - reach;
     let centring = short * short * short.min(MAX_CENTRING);
@@ -430,10 +438,13 @@ fn advance(
     let ahead = residual.product < AHEAD * residual.largest() / start;
     let aim = if ahead { 1.0 } else { centring } * residual.product;
     let corrector = products::Products::towards(point, aim, Some(&affine));
-    let mut combined = newton.solve(
+    let mut combined = match newton.solve(
         direction::Aim::new(residual, 1.0 - centring, &corrector),
         clock,
-    )?;
+    )? {
+        kkt::Solved::Done(combined) => combined,
+        kkt::Solved::Expired => return Ok(Step::Expired),
+    };
     let mut length = (boundary * point.reach(&combined)).min(1.0);
 
     // Extra solves with the same factor pay for themselves while they lengthen the step.
@@ -444,7 +455,10 @@ fn advance(
         }
         let hoped = (length + STEP_GAIN).min(1.0);
         let outlying = products::Products::centred(point, &combined, hoped, aim);
-        let correction = newton.solve(direction::Aim::new(residual, 0.0, &outlying), clock)?;
+        let correction = match newton.solve(direction::Aim::new(residual, 0.0, &outlying), clock)? {
+            kkt::Solved::Done(correction) => correction,
+            kkt::Solved::Expired => return Ok(Step::Expired),
+        };
         let corrected = combined.moved(&correction, 1.0);
         let longer = (boundary * point.reach(&corrected)).min(1.0);
         if longer.is_nan() || longer < length + LEAST_GAIN * STEP_GAIN {
@@ -454,7 +468,10 @@ fn advance(
     }
     if length < CRAMPED_STEP {
         let halfway = products::Products::towards(point, 0.5 * residual.product, None);
-        let safer = newton.solve(direction::Aim::new(residual, 0.5, &halfway), clock)?;
+        let safer = match newton.solve(direction::Aim::new(residual, 0.5, &halfway), clock)? {
+            kkt::Solved::Done(safer) => safer,
+            kkt::Solved::Expired => return Ok(Step::Expired),
+        };
         let longer = (boundary * point.reach(&safer)).min(1.0);
         if 0.5 * longer > length {
             (combined, length) = (safer, longer);

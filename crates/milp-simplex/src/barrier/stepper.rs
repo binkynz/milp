@@ -151,7 +151,8 @@ pub(crate) enum Allocation {
 /// How one [`Stepper::step`] went.
 pub(crate) enum Progress {
     Moved,
-    /// The clock frame ran out; the same step can be taken again.
+    /// The clock frame ran out; any partly solved step is discarded with its work charged, and the
+    /// same step can be taken again.
     Expired,
     /// The end of the solve, but for a cancelled one, whose step can be taken again.
     Ended(barrier::BarrierOutcome),

@@ -48,7 +48,7 @@ impl<'a> Newton<'a> {
         first: Aim<'_>,
         harmless: f64,
         clock: &mut clock::DetClock,
-    ) -> Result<(Newton<'a>, point::Point), session::InvariantError> {
+    ) -> Result<kkt::Solved<(Newton<'a>, point::Point)>, session::InvariantError> {
         let lifted: Vec<f64> = columns(form, point)
             .map(|(cost, side, cell)| cost - cell.v / cell.w * side)
             .collect();
@@ -64,7 +64,10 @@ impl<'a> Newton<'a> {
             columns: spare.columns / times,
             rows: spare.rows / times,
         };
-        let [border, part] = solver.solve_each(form, systems, [bordered, spare], clock)?;
+        let [border, part] = match solver.solve_each(form, systems, [bordered, spare], clock)? {
+            kkt::Solved::Done(solutions) => solutions,
+            kkt::Solved::Expired => return Ok(kkt::Solved::Expired),
+        };
         let curvature = columns(form, point)
             .zip(&border.x)
             .map(|((_, side, cell), x)| {
@@ -82,7 +85,7 @@ impl<'a> Newton<'a> {
             spare,
         };
         let direction = newton.expand(first, reduced.gap, &part);
-        Ok((newton, direction))
+        Ok(kkt::Solved::Done((newton, direction)))
     }
 
     /// The direction that does what `aim` asks.
@@ -90,11 +93,14 @@ impl<'a> Newton<'a> {
         &self,
         aim: Aim<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<point::Point, session::InvariantError> {
+    ) -> Result<kkt::Solved<point::Point>, session::InvariantError> {
         let Reduced { f, g, gap } = aim.reduce(self.form, self.point);
-        let part = self.solver.solve(self.form, (&f, &g), self.spare, clock)?;
+        let part = match self.solver.solve(self.form, (&f, &g), self.spare, clock)? {
+            kkt::Solved::Done(part) => part,
+            kkt::Solved::Expired => return Ok(kkt::Solved::Expired),
+        };
 
-        Ok(self.expand(aim, gap, &part))
+        Ok(kkt::Solved::Done(self.expand(aim, gap, &part)))
     }
 
     // The whole direction from the solution `part` of its reduced system.
@@ -215,7 +221,7 @@ mod tests {
     // A full Newton step removes every linear residual, and to first order takes each
     // complementarity product where it was asked to go.
     #[test]
-    fn a_direction_solves_every_linearized_equation_in_both_poses() {
+    fn a_direction_solves_every_linearized_equation_in_both_poses() -> Result<(), &'static str> {
         for rows in [10, 100] {
             let program = fixture::Planted {
                 rows,
@@ -242,11 +248,17 @@ mod tests {
                 let wanted = products::Products::towards(&point, 0.25, None);
                 let aim = direction::Aim::new(&residual, 1.0, &wanted);
                 let began = clock.spent_sub_ticks();
-                let (newton, step) =
-                    direction::Newton::new(&form, &solver, &point, aim, 0.0, &mut clock).unwrap();
+                let kkt::Solved::Done((newton, step)) =
+                    direction::Newton::new(&form, &solver, &point, aim, 0.0, &mut clock).unwrap()
+                else {
+                    return Err("unexpected frame expiration");
+                };
                 let both = clock.spent_sub_ticks() - began;
                 // On its own the direction is the same to the bit, and its solve costs a share.
-                assert_eq!(newton.solve(aim, &mut clock).unwrap(), step);
+                let kkt::Solved::Done(repeated) = newton.solve(aim, &mut clock).unwrap() else {
+                    return Err("unexpected frame expiration");
+                };
+                assert_eq!(repeated, step);
                 let one = clock.spent_sub_ticks() - began - both;
                 assert!(one > 0 && one < both, "{one} of {both}");
                 let after = point.moved(&step, 1.0).residual(&form).unwrap();
@@ -269,5 +281,6 @@ mod tests {
                 assert!((scalar - wanted.scalar).abs() < 1e-7 * size);
             }
         }
+        Ok(())
     }
 }

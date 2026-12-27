@@ -1197,6 +1197,31 @@ fn a_paused_race_answers_with_a_bound_over_open_columns() {
     }
 }
 
+// Callers asking only for steering may still read the exact barrier bound held by the session.
+#[test]
+fn a_paused_race_under_steering_only_keeps_its_held_bound() {
+    let program = PLANTED.mostly_boxed(12);
+    let model = Arc::new(program.model);
+    let total = seen(&mut session(&model, forecast(1 << 20)), u64::MAX)
+        .work
+        .sub_ticks();
+    let steering = request().with_bound(solve::Bound::SteeringOnly);
+    for part in (16..40).step_by(3) {
+        let mut raced = session(&model, forecast(1 << 20));
+        let mut clock = fixture::clock();
+        let mut frame = clock.push_stop_frame_sub_ticks(total / 40 * part);
+        let outcome = raced
+            .solve_with_clock(steering, None, frame.clock_mut())
+            .unwrap();
+        let solve::Outcome::Unsolved(unsolved) = outcome else {
+            panic!("{part}: expected paused race, got {outcome:?}");
+        };
+        assert_eq!(unsolved.bound, None);
+        let held = raced.held_bound().unwrap();
+        assert!(!held.exceeds(program.optimum), "{part}: {held:?}");
+    }
+}
+
 // The bound belongs to the boxes it was evaluated over.
 #[test]
 fn a_bound_of_the_barrier_goes_with_the_boxes_it_was_proved_over() {

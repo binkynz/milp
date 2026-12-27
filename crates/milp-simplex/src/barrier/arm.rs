@@ -43,7 +43,7 @@ pub(crate) struct Arm {
     stage: Stage,
     model: Arc<model::Model>,
     settings: policy::SimplexPolicy,
-    // What the interior-point solve left once it ended.
+    // What the interior-point solve left once it ended or gave up.
     dual: Option<hsd::Dual>,
     spent: u64,
     // Work a stage may take past the horizon.
@@ -178,6 +178,9 @@ impl Arm {
             } else if !cut {
                 self.strikes += 1;
                 if self.strikes >= STRIKES {
+                    if let Stage::Interior(stepper) = &self.stage {
+                        self.dual = stepper.best_dual().cloned();
+                    }
                     self.stage = Stage::Retired;
                 }
             }

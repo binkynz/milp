@@ -51,6 +51,14 @@ pub(super) struct Shifts {
     pub(super) dual: f64,
 }
 
+/// Outcome of solving a Newton system under a clock frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Solved<T> {
+    Done(T),
+    /// The clock frame expired.
+    Expired,
+}
+
 /// Solution of one Newton system with its [`relative`] residual.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Solution {
@@ -297,34 +305,52 @@ impl Solver {
     }
 
     /// Solves the unshifted `system`, refining while the residual keeps halving and is more than
-    /// there is to `spare`.
+    /// there is to `spare`, or returns [`Solved::Expired`] if the clock frame expires.
     pub(super) fn solve(
         &self,
         form: &form::Form,
         system: System<'_>,
         spare: Spare,
         clock: &mut clock::DetClock,
-    ) -> Result<Solution, session::InvariantError> {
-        let [solution] = self.solve_each(form, [system], [spare], clock)?;
+    ) -> Result<Solved<Solution>, session::InvariantError> {
+        let [solution] = match self.solve_each(form, [system], [spare], clock)? {
+            Solved::Done(solutions) => solutions,
+            Solved::Expired => return Ok(Solved::Expired),
+        };
 
-        Ok(solution)
+        Ok(Solved::Done(solution))
     }
 
     /// Does what [`Solver::solve`] does for several systems, in one pass over the factor and the
     /// matrix as far as all of them need it. Solutions and counts are those of solving them in
-    /// turn.
+    /// turn; returns [`Solved::Expired`] if the clock frame expires.
     pub(super) fn solve_each<const N: usize>(
         &self,
         form: &form::Form,
         systems: [System<'_>; N],
         spare: [Spare; N],
         clock: &mut clock::DetClock,
-    ) -> Result<[Solution; N], session::InvariantError> {
-        let mut found = self.sweep(form, (systems, spare), None, clock)?;
+    ) -> Result<Solved<[Solution; N]>, session::InvariantError> {
+        if clock.is_frame_expired() {
+            return Ok(Solved::Expired);
+        }
+        let mut found = match self.sweep(form, (systems, spare), None, clock)? {
+            Solved::Done(found) => found,
+            Solved::Expired => return Ok(Solved::Expired),
+        };
         let mut open = found.each_ref().map(Swept::is_open);
         for _ in 0..MAX_REFINEMENTS {
+            if !open.contains(&true) {
+                break;
+            }
+            if clock.is_frame_expired() {
+                return Ok(Solved::Expired);
+            }
             if open.iter().all(|&open| open) {
-                let next = self.sweep(form, (systems, spare), Some(&found), clock)?;
+                let next = match self.sweep(form, (systems, spare), Some(&found), clock)? {
+                    Solved::Done(next) => next,
+                    Solved::Expired => return Ok(Solved::Expired),
+                };
                 for ((own, open), next) in found.iter_mut().zip(&mut open).zip(next) {
                     *open = own.improve(next);
                 }
@@ -333,13 +359,19 @@ impl Solver {
             let each = systems.into_iter().zip(spare);
             for ((own, open), (system, spare)) in found.iter_mut().zip(&mut open).zip(each) {
                 if *open {
+                    if clock.is_frame_expired() {
+                        return Ok(Solved::Expired);
+                    }
                     let before = Some(std::array::from_ref(&*own));
-                    let [next] = self.sweep(form, ([system], [spare]), before, clock)?;
+                    let [next] = match self.sweep(form, ([system], [spare]), before, clock)? {
+                        Solved::Done(next) => next,
+                        Solved::Expired => return Ok(Solved::Expired),
+                    };
                     *open = own.improve(next);
                 }
             }
         }
-        Ok(found.map(|swept| swept.solution))
+        Ok(Solved::Done(found.map(|swept| swept.solution)))
     }
 
     // Solves `-W⁻¹ x + Aᵀy = f`, `A x + δy = g` for the lifted weights `W`, or adds to the solution
@@ -353,7 +385,7 @@ impl Solver {
         (systems, spare): ([System<'_>; N], [Spare; N]),
         before: Option<&[Swept; N]>,
         clock: &mut clock::DetClock,
-    ) -> Result<[Swept; N], session::InvariantError> {
+    ) -> Result<Solved<[Swept; N]>, session::InvariantError> {
         let (columns, equations) = (form.cost.len(), form.equations());
         let fits = |(f, g): &System<'_>| f.len() == columns && g.len() == equations;
         let own = match before {
@@ -365,15 +397,21 @@ impl Solver {
         if !systems.iter().chain(&own).all(fits) {
             return Err(session::InvariantError { at: SITE });
         }
-        let (inner, gathered) = match before {
+        let (inner, settle_passes) = match before {
             Some(_) => {
-                let passes = if self.is_separated(form) { 5 } else { 4 };
-                (self.refine(form, own, spare, clock)?, passes)
+                let inner = match self.refine(form, own, spare, clock)? {
+                    Solved::Done(inner) => inner,
+                    Solved::Expired => return Ok(Solved::Expired),
+                };
+                (inner, 3)
             }
             None => {
                 let rows = self.gather(form, own)?;
+                for _ in 0..N {
+                    kernel::Step::Pass.charge(clock, kernel::ops(form.by_column.nonzeros()));
+                }
                 let rhs = self.arrange(own, &rows)?;
-                (self.precondition(&rhs, clock)?, 3)
+                (self.precondition(&rhs, clock)?, 2)
             }
         };
         let y = self
@@ -396,9 +434,12 @@ impl Solver {
         };
         let swept = self.settle(form, (systems, spare), before, y, value_of)?;
         for _ in 0..N {
-            kernel::Step::Pass.charge(clock, kernel::ops(gathered * form.by_column.nonzeros()));
+            kernel::Step::Pass.charge(
+                clock,
+                kernel::ops(settle_passes * form.by_column.nonzeros()),
+            );
         }
-        Ok(swept)
+        Ok(Solved::Done(swept))
     }
 
     // `A W f + g` over the columns in the normal equations.
@@ -454,8 +495,8 @@ impl Solver {
         systems: [System<'_>; N],
         spare: [Spare; N],
         clock: &mut clock::DetClock,
-    ) -> Result<Vec<lanes::Lanes<N>>, session::InvariantError> {
-        let (rows, whole) = if self.is_separated(form) {
+    ) -> Result<Solved<Vec<lanes::Lanes<N>>>, session::InvariantError> {
+        let (rows, whole, gathered) = if self.is_separated(form) {
             let (f, g) = (systems.map(|(f, _)| f), systems.map(|(_, g)| g));
             let is_kept = |column: ColIdx| self.matrix.position(column).is_none();
             let [mut whole, mut rows] = pass::split(
@@ -466,10 +507,13 @@ impl Solver {
             )?;
             add(&mut whole, &g)?;
             add(&mut rows, &g)?;
-            (rows, Some(whole))
+            (rows, Some(whole), 2)
         } else {
-            (self.gather(form, systems)?, None)
+            (self.gather(form, systems)?, None, 1)
         };
+        for _ in 0..N {
+            kernel::Step::Pass.charge(clock, kernel::ops(gathered * form.by_column.nonzeros()));
+        }
         let rhs = self.arrange(systems, &rows)?;
         let whole = whole.unwrap_or(rows);
         let mut lanes = spare.into_iter().enumerate();
@@ -670,7 +714,7 @@ mod tests {
     // From the dense columns alone up to every column there is, and with them the slack or free
     // column that gave a row a pivot of its own.
     #[test]
-    fn refinement_removes_the_shifts_whichever_columns_are_left_out() {
+    fn refinement_removes_the_shifts_whichever_columns_are_left_out() -> Result<(), &'static str> {
         for (rows, dense) in [(30, 0), (300, 0), (30, 3), (300, 3)] {
             let form = planted(rows, dense);
             for longest in [rows / 2, 2, 1, 0] {
@@ -692,9 +736,12 @@ mod tests {
                             solver.refactor(&diagonal, shifts, &mut clock),
                             Ok(numeric::Ended::Factored)
                         );
-                        let solution = solver
+                        let kkt::Solved::Done(solution) = solver
                             .solve(&form, (&form.cost, &form.rhs), NONE, &mut clock)
-                            .unwrap();
+                            .unwrap()
+                        else {
+                            return Err("unexpected frame expiration");
+                        };
                         let error = error(&form, &diagonal, &solution, &form.rhs);
 
                         assert!(
@@ -705,10 +752,11 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn a_residual_within_the_spare_is_not_refined() {
+    fn a_residual_within_the_spare_is_not_refined() -> Result<(), &'static str> {
         for dense in [0, 3] {
             let form = planted(300, dense);
             let mut clock = fixture::clock();
@@ -720,37 +768,42 @@ mod tests {
             let kept = vec![true; form.cost.len()];
             let mut solver = fixture::solver(&form, &kept, &mut clock);
             solver.refactor(&diagonal, shifts, &mut clock).unwrap();
-            let mut run = |spare| {
+            let mut run = |spare| -> Result<(f64, u64), &'static str> {
                 let began = clock.spent_sub_ticks();
                 let system = (&*form.cost, &*form.rhs);
-                let solution = solver.solve(&form, system, spare, &mut clock).unwrap();
+                let kkt::Solved::Done(solution) =
+                    solver.solve(&form, system, spare, &mut clock).unwrap()
+                else {
+                    return Err("unexpected frame expiration");
+                };
                 let error = error(&form, &diagonal, &solution, &form.rhs);
-                (error, clock.spent_sub_ticks() - began)
+                Ok((error, clock.spent_sub_ticks() - began))
             };
-            let (strict, dear) = run(NONE);
+            let (strict, dear) = run(NONE)?;
             let (left, _) = run(kkt::Spare {
                 columns: f64::MAX,
                 rows: f64::MAX,
-            });
+            })?;
             let (same, cheap) = run(kkt::Spare {
                 columns: left,
                 rows: left,
-            });
+            })?;
             let (less, _) = run(kkt::Spare {
                 columns: left / 10.0,
                 rows: left / 10.0,
-            });
+            })?;
 
             assert!(strict < left / 10.0, "{dense} dense: {strict} of {left}");
             assert!(cheap < dear, "{dense} dense: {cheap} of {dear}");
             assert_eq!(same, left, "{dense} dense");
             assert!(less <= left / 10.0, "{dense} dense: {less} of {left}");
         }
+        Ok(())
     }
 
     // The second system is refined more often than the first, and the third not at all.
     #[test]
-    fn systems_solved_together_give_and_cost_what_each_does_alone() {
+    fn systems_solved_together_give_and_cost_what_each_does_alone() -> Result<(), &'static str> {
         for dense in [0, 3] {
             let form = planted(300, dense);
             let count = form.by_column.count();
@@ -780,14 +833,21 @@ mod tests {
                     .collect()
             };
             let mut together = fixture::clock();
-            let found = solver
+            let kkt::Solved::Done(found) = solver
                 .solve_each(&form, systems, [NONE; 3], &mut together)
-                .unwrap();
+                .unwrap()
+            else {
+                return Err("unexpected frame expiration");
+            };
             let mut alone = fixture::clock();
             let mut costs = Vec::new();
             for (found, (f, g)) in found.iter().zip(systems) {
                 let began = alone.spent_sub_ticks();
-                let known = solver.solve(&form, (f, g), NONE, &mut alone).unwrap();
+                let kkt::Solved::Done(known) =
+                    solver.solve(&form, (f, g), NONE, &mut alone).unwrap()
+                else {
+                    return Err("unexpected frame expiration");
+                };
                 costs.push(alone.spent_sub_ticks() - began);
                 assert_eq!(bits(found), bits(&known), "{dense} dense");
             }
@@ -798,6 +858,7 @@ mod tests {
                 "{costs:?}"
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -821,7 +882,7 @@ mod tests {
 
     // Without their slacks, most rows depend on the others, and nothing moves their residuals.
     #[test]
-    fn conjugate_gradients_end_once_they_stop_gaining() {
+    fn conjugate_gradients_end_once_they_stop_gaining() -> Result<(), &'static str> {
         let form = posed(fixture::Planted {
             rows: 60,
             columns: 20,
@@ -845,20 +906,23 @@ mod tests {
             .refactor(&diagonal, shifts, &mut fixture::clock())
             .unwrap();
         let rhs: Vec<f64> = (0..60_i32).map(|row| f64::from(row % 7 - 3)).collect();
-        let run = |goal: f64| {
+        let run = |goal: f64| -> Result<(u64, f64), &'static str> {
             let mut clock = fixture::clock();
             let (single, _) = rhs.as_chunks::<1>();
-            let solution = solver
+            let kkt::Solved::Done(solution) = solver
                 .conjugate(&form, single.to_vec(), &[[goal]; 60], &mut clock)
-                .unwrap();
+                .unwrap()
+            else {
+                return Err("unexpected frame expiration");
+            };
             let spent = clock.spent_sub_ticks();
             let image = solver.product(&form, &solution, &mut clock).unwrap();
             let rest: Vec<f64> = rhs.iter().zip(&image).map(|(b, [a])| b - a).collect();
 
-            (spent, kernel::largest(&rest))
+            Ok((spent, kernel::largest(&rest)))
         };
-        let (once, first) = run(f64::INFINITY);
-        let (stalled, last) = run(1e-9);
+        let (once, first) = run(f64::INFINITY)?;
+        let (stalled, last) = run(1e-9)?;
 
         assert!(solver.dependent() > 0);
         assert!(stalled > once);
@@ -867,10 +931,11 @@ mod tests {
             "{stalled} vs {once}"
         );
         assert!(last <= first, "{last} vs {first}");
+        Ok(())
     }
 
     #[test]
-    fn excess_guards_zero_goal_and_zero_rhs_solve_terminates_cleanly() {
+    fn excess_guards_zero_goal_and_zero_rhs_solve_terminates_cleanly() -> Result<(), &'static str> {
         assert_eq!(
             kkt::conjugate::excess([0.0].into_iter(), [0.0].into_iter()),
             0.0
@@ -903,14 +968,99 @@ mod tests {
         );
         let zero_f = vec![0.0; form.cost.len()];
         let zero_g = vec![0.0; form.rhs.len()];
-        let solution = solver
+        let kkt::Solved::Done(solution) = solver
             .solve(&form, (&zero_f, &zero_g), NONE, &mut clock)
-            .unwrap();
+            .unwrap()
+        else {
+            return Err("unexpected frame expiration");
+        };
         assert_eq!(solution.error, 0.0);
+        Ok(())
     }
+
+    #[test]
+    fn solve_each_returns_expired_at_entry_for_zero_frame() -> Result<(), &'static str> {
+        let form = planted(12, 0);
+        let kept = vec![true; form.cost.len()];
+        let diagonal = vec![1.0; form.cost.len()];
+        let shifts = kkt::Shifts {
+            primal: 1e-6,
+            dual: 1e-6,
+        };
+        let mut setup = fixture::clock();
+        let mut solver = fixture::solver(&form, &kept, &mut setup);
+        assert_eq!(
+            solver.refactor(&diagonal, shifts, &mut setup),
+            Ok(numeric::Ended::Factored)
+        );
+        let system = (&*form.cost, &*form.rhs);
+
+        let mut clock = fixture::clock();
+        let mut frame = clock.push_stop_frame_sub_ticks(0);
+        let ended = solver
+            .solve_each(&form, [system], [NONE], frame.clock_mut())
+            .unwrap();
+        let spent = frame.finish();
+        assert!(matches!(ended, kkt::Solved::Expired));
+        assert_eq!(spent, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn solve_stops_and_charges_work_when_frame_expires() -> Result<(), &'static str> {
+        let form = planted(300, 3);
+        let kept = vec![true; form.cost.len()];
+        let diagonal = diagonal(&form, 3);
+        let shifts = kkt::Shifts {
+            primal: 1e-4,
+            dual: 1e-4,
+        };
+        let mut setup = fixture::clock();
+        let mut solver = fixture::solver(&form, &kept, &mut setup);
+        assert_eq!(
+            solver.refactor(&diagonal, shifts, &mut setup),
+            Ok(numeric::Ended::Factored)
+        );
+        let system = (&*form.cost, &*form.rhs);
+
+        let mut unlimited = fixture::clock();
+        let kkt::Solved::Done(_) = solver.solve(&form, system, NONE, &mut unlimited).unwrap()
+        else {
+            return Err("unexpected frame expiration without frame cap");
+        };
+        let full = unlimited.spent_sub_ticks();
+
+        // A tiny stop frame expires right after the initial sweep, still charging its work.
+        let mut tight = fixture::clock();
+        let mut frame = tight.push_stop_frame_sub_ticks(1);
+        let ended = solver
+            .solve(&form, system, NONE, frame.clock_mut())
+            .unwrap();
+        let spent_tight = frame.finish();
+        assert!(matches!(ended, kkt::Solved::Expired));
+        assert!(
+            spent_tight > 0 && spent_tight < full,
+            "{spent_tight} of {full}"
+        );
+
+        // A mid-sized stop frame expires inside refinement/CG, charging work before stopping.
+        let mut mid = fixture::clock();
+        let mut frame = mid.push_stop_frame_sub_ticks(spent_tight.saturating_add(1));
+        let ended = solver
+            .solve(&form, system, NONE, frame.clock_mut())
+            .unwrap();
+        let spent_mid = frame.finish();
+        assert!(matches!(ended, kkt::Solved::Expired));
+        assert!(
+            spent_mid > spent_tight && spent_mid < full,
+            "{spent_mid} vs {spent_tight}..{full}"
+        );
+        Ok(())
+    }
+
     // Large enough to outweigh an epoch.
     #[test]
-    fn workers_that_pay_share_the_factorization_and_change_nothing() {
+    fn workers_that_pay_share_the_factorization_and_change_nothing() -> Result<(), &'static str> {
         let planted = fixture::Planted {
             rows: 30_000,
             columns: 60_000,
@@ -926,7 +1076,8 @@ mod tests {
             dual: 1e-10,
         };
         let solver = fixture::solver(&form, &kept, &mut fixture::clock());
-        let run = |workers: u16| {
+        type Outcome = (Vec<f64>, Vec<f64>, u64);
+        let run = |workers: u16| -> Result<(bool, Outcome), &'static str> {
             let mut solver = solver.clone();
             let mut clock = fixture::clock();
             let execution = exec::Execution::Dedicated(exec::WorkerCount::new(workers).unwrap());
@@ -935,19 +1086,24 @@ mod tests {
                 let ended = solver.refactor(&diagonal(&form, spread), shifts, &mut clock);
                 assert_eq!(ended, Ok(numeric::Ended::Factored));
             }
-            let solution = solver.solve(&form, (&form.cost, &form.rhs), NONE, &mut clock);
-            let solution = solution.unwrap();
-            (
+            let kkt::Solved::Done(solution) = solver
+                .solve(&form, (&form.cost, &form.rhs), NONE, &mut clock)
+                .unwrap()
+            else {
+                return Err("unexpected frame expiration");
+            };
+            Ok((
                 solver.shares(),
                 (solution.x, solution.y, clock.spent_sub_ticks()),
-            )
+            ))
         };
-        let (shared, alone) = run(1);
+        let (shared, alone) = run(1)?;
         assert!(!shared);
         for workers in [2, 4, 8] {
-            let (shared, together) = run(workers);
+            let (shared, together) = run(workers)?;
             assert!(shared, "{workers} workers");
             assert!(together == alone, "{workers} workers");
         }
+        Ok(())
     }
 }
