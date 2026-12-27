@@ -17,6 +17,7 @@ use milp_core::util;
 use milp_model::kernel::cut;
 
 pub(crate) mod aggr;
+pub(crate) mod cycle;
 mod steering;
 mod transform;
 mod var_bound;
@@ -81,7 +82,15 @@ pub fn separate(
         return separate::SeparationResult::cancelled(Vec::new(), work);
     };
     let env = &eff_env;
-    let mut cuts = Vec::new();
+    let mut cuts = env
+        .cycles()
+        .map_or_else(Vec::new, |cycles| cycles.separate(env, &mut work));
+    if env
+        .cycles()
+        .is_some_and(|cycles| cycles.fill_round(cuts.len()))
+    {
+        return separate::SeparationResult::completed(cuts, work);
+    }
 
     let aggr_on = env.control.settings.mir.aggregation.is_on() && env.control.budget > 0;
     // Reserve budget for continuous-variable aggregation when enabled so dense pure-continuous

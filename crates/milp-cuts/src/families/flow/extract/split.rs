@@ -1,4 +1,4 @@
-//! Split certificates for flow cover inequalities.
+//! Split certificates, and the splits that prove flow cover inequalities.
 //!
 //! A violated flow cover is no linear combination of rows, because every such combination already
 //! holds at the relaxation point. It is a rounding of the flow row: write `lambda` for the cover
@@ -23,7 +23,7 @@ use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
 use milp_core::{domain, util};
 use milp_exact::integer;
-use milp_model::kernel::{cut_proof, structure};
+use milp_model::kernel::{cut, cut_proof, structure};
 
 use crate::env as separate;
 use crate::exact;
@@ -204,18 +204,44 @@ impl Recorder {
 
 /// Disjunction `d <= floor` or `d >= floor + 1`, with the rows and the multiplier of `d` that
 /// prove a cut on either side.
-pub(in crate::families::flow) struct Split {
-    pub(in crate::families::flow) terms: Vec<(column::Id, i128)>,
-    pub(in crate::families::flow) floor: i128,
-    pub(in crate::families::flow) arms: [Vec<(cut_proof::RowPremise, i128)>; 2],
-    pub(in crate::families::flow) weights: [i128; 2],
+pub(in crate::families) struct Split {
+    pub(in crate::families) terms: Vec<(column::Id, i128)>,
+    pub(in crate::families) floor: i128,
+    pub(in crate::families) arms: [Vec<(cut_proof::RowPremise, i128)>; 2],
+    pub(in crate::families) weights: [i128; 2],
 }
 
 impl Split {
+    /// Certified form of `deriv`.
+    ///
+    /// A linear combination of rows never cuts off the relaxation point, so a violated mixed cut
+    /// needs a split.
+    pub(in crate::families) fn into_cut(
+        self,
+        env: &separate::SeparationEnv<'_>,
+        slot: cut::SeparatorSlot,
+        scope: validity::Validity,
+        deriv: &exact::Derivation,
+        work: &mut u64,
+    ) -> Option<cut::Cut> {
+        let reduced = exact::Derivation::new(deriv.terms().collect(), deriv.upper())?;
+        let (whole, part) = deriv.terms().zip(reduced.terms()).next()?;
+        let scale = whole.1.checked_div(part.1)?;
+        let proof = self.prove(env, scope, &reduced, scale, work)?;
+
+        separate::finalize_cut_with_fallback(
+            &reduced,
+            slot,
+            env,
+            separate::BaseSlices::default(),
+            cut_proof::CutProof::split(env.scope.guard(scope), proof),
+        )
+    }
+
     /// Proves `cut` over both arms, or returns `None` when either arm falls short.
     ///
     /// `scale` is the factor from `cut` to the inequality the arms add up to.
-    pub(in crate::families::flow) fn prove(
+    fn prove(
         self,
         env: &separate::SeparationEnv<'_>,
         scope: validity::Validity,
@@ -396,7 +422,7 @@ fn row_divisor(premise: cut_proof::RowPremise) -> Option<i128> {
 }
 
 #[cfg(test)]
-pub(in crate::families::flow) mod tests {
+pub(in crate::families) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use proptest::prelude::*;
@@ -684,10 +710,7 @@ pub(in crate::families::flow) mod tests {
     }
 
     /// Adds up both arms of the split from the problem's own rows and bounds.
-    pub(in crate::families::flow) fn assert_split_proves(
-        prob: &problem::Problem,
-        found: &cut::Cut,
-    ) {
+    pub(in crate::families) fn assert_split_proves(prob: &problem::Problem, found: &cut::Cut) {
         let split = found.proof().as_split().expect("split proof");
         for &(col, _) in &split.disjunction {
             let info = prob.columns().get(col).expect("column");

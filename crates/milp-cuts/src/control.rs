@@ -28,6 +28,7 @@ use milp_model::kernel::{cut, enum_table};
 use milp_model::policy;
 
 use crate::families::flow::twin;
+use crate::families::mir::cycle;
 use crate::{env, exact, separator, settings, vub};
 
 pub use self::record::smooth_row_roi_ppm;
@@ -103,6 +104,7 @@ pub(crate) struct RoundStaticCache {
     pub(crate) derived_vubs: Option<CachedDerivedVubs>,
     pub(crate) cons_presence: Option<ConservationPresence>,
     pub(crate) twins: Option<CachedTwins>,
+    pub(crate) cycles: Option<cycle::CycleIndex>,
 }
 
 impl RoundStaticCache {

@@ -7,7 +7,7 @@
 //! - Zonghao Gu, George L. Nemhauser, Martin W. P. Savelsbergh (1999). Lifted flow cover
 //!   inequalities for mixed 0-1 integer programs. Mathematical Programming 85(3):439-467.
 
-pub(super) mod split;
+pub(in crate::families) mod split;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;

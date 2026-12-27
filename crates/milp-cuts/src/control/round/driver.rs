@@ -7,6 +7,7 @@ use milp_model::policy;
 use super::{phases, prep};
 use crate::control as scheduler;
 use crate::env as separate;
+use crate::families::mir::cycle;
 use crate::pool;
 
 impl super::CutRound {
@@ -120,6 +121,13 @@ fn separate_round(
                 .twins
                 .as_ref()
                 .map(|held| &held.index),
+            cycles: controller.round_cache.cycles.as_ref().map(|index| {
+                cycle::RoundCycles::new(
+                    index,
+                    controller.state().rounds_completed(),
+                    controller.state().stagnant_rounds(),
+                )
+            }),
         },
         tableau,
         cut_rate: u64::from(clock.weights().rate(clock::CounterFamily::Cut)).max(1),

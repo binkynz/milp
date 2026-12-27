@@ -7,7 +7,7 @@
 //! - Zonghao Gu, George L. Nemhauser, Martin W. P. Savelsbergh (1999). Lifted flow cover
 //!   inequalities for mixed 0-1 integer programs. Mathematical Programming 85(3):439-467.
 
-pub(super) mod extract;
+pub(in crate::families) mod extract;
 pub(crate) mod twin;
 pub(super) mod vub;
 
@@ -16,7 +16,6 @@ use std::collections::BTreeSet;
 
 use milp_core::domain;
 use milp_core::problem::column;
-use milp_core::space::validity;
 use milp_model::kernel::structure;
 use milp_model::kernel::{cut, cut_proof};
 
@@ -329,7 +328,8 @@ fn separate_cover(
     };
     if let Some(rec) = recorder
         && let Some(split) = rec.into_split()
-        && let Some(found) = prove_cover(env, row.validity, &deriv, split, work)
+        && let Some(found) =
+            split.into_cut(env, cut::SeparatorSlot::Flow, row.validity, &deriv, work)
     {
         return Some(found).filter(is_kept);
     }
@@ -557,29 +557,6 @@ impl CoverRow {
         }
         Some(())
     }
-}
-
-// Certified form of a flow cover. A linear combination of rows never cuts off the relaxation point,
-// so the certificate has to be a split.
-fn prove_cover(
-    env: &separate::SeparationEnv<'_>,
-    scope: validity::Validity,
-    deriv: &exact::Derivation,
-    split: split::Split,
-    work: &mut u64,
-) -> Option<cut::Cut> {
-    let reduced = exact::Derivation::new(deriv.terms().collect(), deriv.upper())?;
-    let (whole, part) = deriv.terms().zip(reduced.terms()).next()?;
-    let scale = whole.1.checked_div(part.1)?;
-    let proof = split.prove(env, scope, &reduced, scale, work)?;
-
-    separate::finalize_cut_with_fallback(
-        &reduced,
-        cut::SeparatorSlot::Flow,
-        env,
-        separate::BaseSlices::default(),
-        cut_proof::CutProof::split(env.scope.guard(scope), proof),
-    )
 }
 
 fn build_cover(

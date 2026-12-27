@@ -9,6 +9,7 @@ use crate::control as scheduler;
 use crate::env as separate;
 use crate::families::flow::twin;
 use crate::families::mir::aggr::chain;
+use crate::families::mir::cycle;
 use crate::pool;
 use crate::pool::select as pool_select;
 use crate::separator;
@@ -43,6 +44,7 @@ pub(in crate::control::round) struct FamilyBases<'a> {
     pub(in crate::control::round) conservation: &'a ConservationBases,
     pub(in crate::control::round) derived_vubs: Option<&'a crate::vub::DerivedVubIndex>,
     pub(in crate::control::round) twins: Option<&'a twin::TwinIndex>,
+    pub(in crate::control::round) cycles: Option<cycle::RoundCycles<'a>>,
 }
 
 impl<'a> FamilyBases<'a> {
@@ -192,11 +194,14 @@ impl FamilyPass<'_, '_, '_> {
             schedule.int_ratio_ppm,
         );
         let mut remaining = schedule.families;
-        for slot in self.controller.separation_order() {
+        // Cycle cuts come first while they move the bound, and enough of them end the round.
+        let leading = self.bases.cycles.filter(cycle::RoundCycles::is_leading);
+        let first = leading.map(|_| cut::SeparatorSlot::Mir);
+        for slot in first.into_iter().chain(self.controller.separation_order()) {
             if self.stopped(&mut out, clock) {
                 break;
             }
-            if !schedule.families.contains(slot) {
+            if !remaining.contains(slot) {
                 continue;
             }
             if budget.exhausted() || budget.remaining_nnz() == 0 {
@@ -219,6 +224,12 @@ impl FamilyPass<'_, '_, '_> {
             budget.consume_work(ran.outcome.work_sub_ticks.min(share));
             budget.consume_cuts(ran.outcome.emitted_cuts, ran.outcome.emitted_nnz);
             out.record(slot, share, &ran);
+            let is_full = |cycles: cycle::RoundCycles<'_>| {
+                slot == cut::SeparatorSlot::Mir && cycles.fill_round(ran.outcome.emitted_cuts)
+            };
+            if leading.is_some_and(is_full) {
+                return out;
+            }
         }
         if self.input.scope.lineage.is_none() && sink.cuts().is_empty() {
             self.escalate_starved(budget, ledger_work, sink, clock, &mut out);
@@ -360,7 +371,8 @@ impl FamilyPass<'_, '_, '_> {
                 input.cancel,
             ))
             .with_certified(input.certified)
-            .with_twins(self.bases.twins);
+            .with_twins(self.bases.twins)
+            .with_cycles(self.bases.cycles);
         if let Some(derived) = self.bases.derived_vubs {
             env = env.with_derived_vubs(derived);
         }
@@ -535,6 +547,7 @@ mod tests {
                 conservation: &conservation,
                 derived_vubs: None,
                 twins: None,
+                cycles: None,
             };
             let read = bases.for_slot(cut::SeparatorSlot::Mir);
             assert!(read.iter().map(|base| base.derivation.upper()).eq(order));

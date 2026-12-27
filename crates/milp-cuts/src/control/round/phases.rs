@@ -13,6 +13,7 @@ use crate::control as scheduler;
 use crate::env as separate;
 use crate::exact;
 use crate::families::flow::twin;
+use crate::families::mir::cycle;
 
 /// Bases and variable-bound index of a round, empty when they live in the controller's cache.
 #[derive(Default)]
@@ -90,6 +91,7 @@ pub(super) fn prepare_round_bases(
         stage.prioritize(&mut cache.combined_bases, active_cuts.len());
         stage.refresh_derived_vubs(cache);
         stage.refresh_twins(cache);
+        stage.refresh_cycles(cache);
         return PreparedBases::default();
     }
 
@@ -139,6 +141,7 @@ impl BasePrep<'_> {
         cache.set_projection(None);
         cache.cons_presence = None;
         cache.twins = None;
+        cache.cycles = None;
     }
 
     /// Reruns the facility projection when it is wanted and a column side or the scope changed,
@@ -258,6 +261,18 @@ impl BasePrep<'_> {
             level: input.scope.level,
             index,
         });
+    }
+
+    /// Indexes the potential rows again once the static bases were reread.
+    fn refresh_cycles(&mut self, cache: &mut scheduler::RoundStaticCache) {
+        let families = self.input.settings.families;
+        if cache.cycles.is_some() || !families.contains(cut::SeparatorSlot::Mir) {
+            return;
+        }
+        let problem = self.input.model.problem;
+        let (index, ops) = cycle::CycleIndex::build(problem, &cache.static_bases);
+        self.charge(ops);
+        cache.cycles = Some(index);
     }
 
     fn collect(&mut self) -> Vec<separate::BaseInequality> {

@@ -427,7 +427,8 @@ impl TwinIndex {
         if env.is_certified_vipr() {
             let split = self.split(twins, served, cover)?;
 
-            return super::prove_cover(env, scope, &deriv, split, work)
+            return split
+                .into_cut(env, cut::SeparatorSlot::Flow, scope, &deriv, work)
                 .filter(|found| env.relaxation.is_separated_by(found, min_efficacy));
         }
 

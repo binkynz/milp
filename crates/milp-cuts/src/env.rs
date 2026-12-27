@@ -21,6 +21,7 @@ pub use self::bases::{
     collect_cut_bases,
 };
 use crate::families::flow::twin;
+use crate::families::mir::cycle;
 use crate::{exact, settings, vub};
 
 /// Checks whether a column has binary `{0, 1}` exact bounds at the current relaxation.
@@ -192,6 +193,8 @@ pub struct SeparationEnv<'a> {
     derived_vubs: Option<&'a vub::DerivedVubIndex>,
     /// Twin capacity rows of the formulation, once a root round has indexed them.
     twins: Option<&'a twin::TwinIndex>,
+    /// Potential rows of the formulation, once a root round has indexed them.
+    cycles: Option<cycle::RoundCycles<'a>>,
 }
 
 impl<'a> SeparationEnv<'a> {
@@ -210,6 +213,7 @@ impl<'a> SeparationEnv<'a> {
             certified: policy::CertifiedMode::Off,
             derived_vubs: None,
             twins: None,
+            cycles: None,
         }
     }
 
@@ -245,6 +249,17 @@ impl<'a> SeparationEnv<'a> {
     pub(crate) const fn with_twins(mut self, twins: Option<&'a twin::TwinIndex>) -> Self {
         self.twins = twins;
         self
+    }
+
+    /// Attaches the potential rows of the formulation.
+    #[must_use]
+    pub(crate) const fn with_cycles(mut self, cycles: Option<cycle::RoundCycles<'a>>) -> Self {
+        self.cycles = cycles;
+        self
+    }
+
+    pub(crate) const fn cycles(&self) -> Option<cycle::RoundCycles<'a>> {
+        self.cycles
     }
 
     pub(crate) const fn twins(&self) -> Option<&'a twin::TwinIndex> {
