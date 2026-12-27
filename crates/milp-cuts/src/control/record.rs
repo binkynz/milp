@@ -361,6 +361,8 @@ struct TailOffEval {
     strict_positive_gain: bool,
 }
 
+/// Computes total cut work; `roi_factor_ppm` tapers `TreeNode` budgets only (both root LP and
+/// sub-MIP root contexts use `ContextMode::Root`).
 pub(super) fn compute_total_cut_work(
     policy: policy::CutsPolicy,
     mode: super::ContextMode,
@@ -374,20 +376,15 @@ pub(super) fn compute_total_cut_work(
             let lp_scaled = root_lp_work
                 .saturating_mul(mult)
                 .max(super::TINY_WORK_FLOOR);
-            let raw = if floor_work == 0 {
+            if floor_work == 0 {
                 lp_scaled
             } else {
-                let root_floor = root_lp_work
-                    .saturating_mul(4)
-                    .clamp(super::TINY_WORK_FLOOR, floor_work);
+                let root_floor = root_lp_work.saturating_mul(4).clamp(
+                    super::TINY_WORK_FLOOR,
+                    floor_work.max(super::TINY_WORK_FLOOR),
+                );
                 lp_scaled.max(root_floor)
-            };
-            let scaled = u64::try_from(
-                u128::from(raw).saturating_mul(u128::from(roi_factor_ppm)) / 1_000_000,
-            )
-            .unwrap_or(raw);
-
-            scaled.max(super::TINY_WORK_FLOOR)
+            }
         }
         super::ContextMode::TreeNode { .. } => {
             let mult_work =

@@ -1519,7 +1519,7 @@ fn root_gomory_stays_enabled_beyond_three_passes_and_cut_domination_scales_at_fi
         })
     ));
 
-    // Total work cap honors `work_cap_multiple = 10` directly (~909_090 WU after 200-row ROI).
+    // Total work cap honors `work_cap_multiple = 10` directly (1_000_000 WU, un-shrunk by row ROI).
     let mut cap_ctrl = scheduler::CutLoopController::new(
         pol,
         scheduler::ContextMode::Root,
@@ -1541,12 +1541,25 @@ fn root_gomory_stays_enabled_beyond_three_passes_and_cut_domination_scales_at_fi
         matches!(dec_mid, scheduler::CutLoopDecision::Continue { .. }),
         "work_cap_multiple = 10 must not be clamped at 4x LP work"
     );
-    let extra_sep = clock::DetClock::work_units_to_sub_ticks(600_000);
+    let extra_sep_950k = clock::DetClock::work_units_to_sub_ticks(550_000);
+    let dec_950k = cap_ctrl.record_round_with_roi_work(
+        16,
+        64,
+        (extra_sep_950k, extra_sep_950k),
+        Some(&number::Rational::from(140_i64)),
+        None,
+        false,
+    );
+    assert!(
+        matches!(dec_950k, scheduler::CutLoopDecision::Continue { .. }),
+        "root round reaching 950_000 WU must continue on the un-shrunk 1_000_000 WU ledger"
+    );
+    let extra_sep = clock::DetClock::work_units_to_sub_ticks(150_000);
     let dec_cap = cap_ctrl.record_round_with_roi_work(
         16,
         64,
         (extra_sep, extra_sep),
-        Some(&number::Rational::from(140_i64)),
+        Some(&number::Rational::from(160_i64)),
         None,
         false,
     );
@@ -1619,7 +1632,7 @@ fn zero_gain_root_round_stops_once_cut_work_passes_twice_its_lp_rate() {
 }
 
 #[test]
-fn root_total_cut_work_scales_smoothly_with_row_roi_across_row_counts() {
+fn root_total_cut_work_ignores_row_roi_while_tree_nodes_scale_smoothly() {
     let pol = policy::CutsPolicy::default();
     let root_lp = clock::DetClock::work_units_to_sub_ticks(100_000);
     let work_at = |rows: usize| {
@@ -1641,19 +1654,54 @@ fn root_total_cut_work_scales_smoothly_with_row_roi_across_row_counts() {
     let w_5000 = work_at(5_000);
     let w_10000 = work_at(10_000);
 
-    assert!(w_200 > w_1000);
-    assert!(w_1000 > w_2000);
-    assert!(w_2000 > w_5000);
-    assert!(w_5000 > w_10000);
-    assert!(w_10000 >= super::TINY_WORK_FLOOR);
-    assert!(w_200 <= root_lp.saturating_mul(u64::from(pol.budget.work_cap_multiple.get())));
+    // Root total cut work is un-shrunk by row ROI and follows `root_lp * work_cap_multiple`.
+    let expected_root = root_lp.saturating_mul(u64::from(pol.budget.work_cap_multiple.get()));
+    for w in [w_200, w_1000, w_2000, w_5000, w_10000] {
+        assert_eq!(w, expected_root);
+        assert!(w >= super::TINY_WORK_FLOOR);
+    }
 
-    let w_1999 = work_at(1_999);
-    let w_2001 = work_at(2_001);
+    // Tree-node total cut work continues to taper smoothly with row ROI.
+    let node_work_at = |rows: usize| {
+        scheduler::CutLoopController::new(
+            pol,
+            scheduler::ContextMode::TreeNode { depth: 1 },
+            rows,
+            rows,
+            root_lp,
+            None,
+        )
+        .ledger
+        .remaining_total_work
+    };
+    assert!(node_work_at(200) > node_work_at(1_000));
+    assert!(node_work_at(1_000) > node_work_at(5_000));
+    let n_1999 = node_work_at(1_999);
+    let n_2001 = node_work_at(2_001);
     assert!(
-        w_1999.saturating_sub(w_2001) <= w_1999 / 500,
-        "unexpected cliff around 2_000 rows: {w_1999} vs {w_2001}"
+        n_1999.saturating_sub(n_2001) <= n_1999 / 500,
+        "unexpected cliff around 2_000 rows: {n_1999} vs {n_2001}"
     );
+}
+
+#[test]
+fn compute_total_cut_work_handles_floor_below_tiny_floor_without_panicking() {
+    let mut pol = policy::CutsPolicy::default();
+    pol.budget.work_cap_floor = policy::DetBudget::from_sub_ticks(super::TINY_WORK_FLOOR / 2);
+    let floor_work = pol.budget.work_cap_floor.sub_ticks();
+    assert!(floor_work > 0 && floor_work < super::TINY_WORK_FLOOR);
+
+    let root_work =
+        super::record::compute_total_cut_work(pol, scheduler::ContextMode::Root, 0, 1_000_000);
+    assert_eq!(root_work, super::TINY_WORK_FLOOR);
+
+    let node_work = super::record::compute_total_cut_work(
+        pol,
+        scheduler::ContextMode::TreeNode { depth: 1 },
+        0,
+        1_000_000,
+    );
+    assert!(node_work >= super::TINY_WORK_FLOOR);
 }
 
 #[test]
