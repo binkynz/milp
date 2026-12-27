@@ -1658,6 +1658,7 @@ fn confirm_leaf_closure_stop_frame_degrades_polish_to_unproved() {
 /// of `z = 1` (`y = 1`) after `z` moved to `0`. That basis misses the true optimum `1 + 1 / B`
 /// by less than the simplex tolerance, so the engine keeps it as optimal.
 struct ToleranceLeaf {
+    offset: i64,
     ctx: state::LevelContext,
     lp: milp_model::lp_bridge::session::LpSession,
     trail: trail::BranchTrail,
@@ -1665,7 +1666,21 @@ struct ToleranceLeaf {
 
 const TOLERANCE_LEAF_SCALE: i64 = 1_000_000_000;
 
+/// Whether the leaf still has a binary column to split.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenBinary {
+    Yes,
+    No,
+}
+
 fn tolerance_leaf() -> (ToleranceLeaf, milp_core::clock::DetClock) {
+    tolerance_leaf_at(0, OpenBinary::No)
+}
+
+fn tolerance_leaf_at(
+    offset: i64,
+    open_binary: OpenBinary,
+) -> (ToleranceLeaf, milp_core::clock::DetClock) {
     use milp_core::clock;
     use milp_model::lp_bridge::session;
     use milp_model::policy;
@@ -1673,6 +1688,9 @@ fn tolerance_leaf() -> (ToleranceLeaf, milp_core::clock::DetClock) {
     let mut mb = builder::Builder::new();
     let y = mb.add_continuous(0_i64, 4_i64).unwrap();
     let z = mb.add_binary().unwrap();
+    if open_binary == OpenBinary::Yes {
+        let _ = mb.add_binary().unwrap();
+    }
     let rows = [
         (vec![(y, 1)], 1),
         (
@@ -1691,7 +1709,7 @@ fn tolerance_leaf() -> (ToleranceLeaf, milp_core::clock::DetClock) {
     mb.add_level(
         objective::Sense::Minimize,
         vec![(y, 1)],
-        0_i64,
+        offset,
         objective::HoldRule::exact(),
     )
     .unwrap();
@@ -1725,6 +1743,7 @@ fn tolerance_leaf() -> (ToleranceLeaf, milp_core::clock::DetClock) {
         .unwrap();
 
     let leaf = ToleranceLeaf {
+        offset,
         ctx,
         lp,
         trail: br_trail,
@@ -1732,11 +1751,14 @@ fn tolerance_leaf() -> (ToleranceLeaf, milp_core::clock::DetClock) {
     (leaf, clk)
 }
 
-/// `1 + parts / B`; the leaf optimum is `parts = 1`.
-fn tolerance_leaf_value(parts: i128) -> number::Rational {
-    let scale = i128::from(TOLERANCE_LEAF_SCALE);
+impl ToleranceLeaf {
+    /// `offset + 1 + parts / B`; the leaf optimum is `parts = 1`.
+    fn value(&self, parts: i128) -> number::Rational {
+        let scale = i128::from(TOLERANCE_LEAF_SCALE);
+        let whole = i128::from(self.offset) + 1;
 
-    number::Rational::new(scale + parts, scale).unwrap()
+        number::Rational::new(whole * scale + parts, scale).unwrap()
+    }
 }
 
 fn confirm_tolerance_leaf(
@@ -1764,7 +1786,7 @@ fn confirm_tolerance_leaf(
 #[test]
 fn leaf_closure_proves_optimum_the_tolerance_basis_misses() {
     let (mut leaf, mut clk) = tolerance_leaf();
-    let optimum = tolerance_leaf_value(1);
+    let optimum = leaf.value(1);
     let loose = leaf
         .lp
         .exact_dual_polish(
@@ -1786,10 +1808,30 @@ fn leaf_closure_proves_optimum_the_tolerance_basis_misses() {
 fn leaf_closure_stays_unproved_above_the_exact_optimum() {
     for parts in [2, 50] {
         let (mut leaf, mut clk) = tolerance_leaf();
+        let target = leaf.value(parts);
         assert_eq!(
-            confirm_tolerance_leaf(&mut leaf, &tolerance_leaf_value(parts), &mut clk),
+            confirm_tolerance_leaf(&mut leaf, &target, &mut clk),
             eval::LeafClosureProof::Unproved,
             "target 1 + {parts} / B exceeds the leaf optimum"
+        );
+    }
+}
+
+/// A leaf that can still split re-solves strictly when its miss is rounding beside the objective
+/// value; a larger miss is left to the split.
+#[test]
+fn splittable_leaf_closes_on_a_rounding_miss_only() {
+    for (offset, parts, expected) in [
+        (10_000, 1, eval::LeafClosureProof::Proven),
+        (10_000, 2, eval::LeafClosureProof::Unproved),
+        (0, 1, eval::LeafClosureProof::Unproved),
+    ] {
+        let (mut leaf, mut clk) = tolerance_leaf_at(offset, OpenBinary::Yes);
+        let target = leaf.value(parts);
+        assert_eq!(
+            confirm_tolerance_leaf(&mut leaf, &target, &mut clk),
+            expected,
+            "offset {offset}, target {parts} / B above the loose basis"
         );
     }
 }
@@ -1798,9 +1840,10 @@ fn leaf_closure_stays_unproved_above_the_exact_optimum() {
 fn strict_leaf_closure_is_prefix_deterministic_across_stop_frames() {
     let run = |stop_sub_ticks: u64| {
         let (mut leaf, mut clk) = tolerance_leaf();
+        let target = leaf.value(1);
         let before = clk.spent_sub_ticks();
         let mut stop = clk.push_typed_stop_frame_sub_ticks(stop_sub_ticks);
-        let proof = confirm_tolerance_leaf(&mut leaf, &tolerance_leaf_value(1), stop.clock_mut());
+        let proof = confirm_tolerance_leaf(&mut leaf, &target, stop.clock_mut());
         let _ = stop.finish();
 
         (proof, clk.spent_sub_ticks() - before)

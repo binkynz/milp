@@ -14,8 +14,9 @@ use crate::branch::{self, trail};
 /// (typically the leaf incumbent objective or cutoff bound) or a fixed-singleton column box.
 ///
 /// The node basis may stand within simplex tolerance of the optimum without reaching it. Its
-/// exact dual value then falls short of a target the leaf attains, so a leaf with no integer
-/// column left to split is re-solved under strict tolerances and polished again.
+/// exact dual value then falls short of a target the leaf attains, so the leaf is re-solved under
+/// strict tolerances and polished again when it has no integer column left to split, or when it
+/// misses by rounding alone: a split hands the same rounding to both children.
 ///
 /// Must not execute under an expiring `StopFrame`: `exact_dual_polish` returns `None` immediately
 /// when `clock.is_frame_expired()`, which degrades a provable leaf into sticky
@@ -71,7 +72,10 @@ pub(super) fn confirm_leaf_closure(
         (Some(target), Some(bound)) => bound < target,
         _ => true,
     };
-    if !integers_fixed
+    let misses_by_rounding = target_bound
+        .zip(node_bound.as_ref())
+        .is_some_and(|(target, bound)| is_rounding_shortfall(bound, target));
+    if !(integers_fixed || misses_by_rounding)
         || !falls_short
         || clock::CancelToken::any_cancelled(req.cancel)
         || clock.is_frame_expired()
@@ -100,6 +104,17 @@ pub(super) fn confirm_leaf_closure(
     } else {
         super::LeafClosureProof::Unproved
     })
+}
+
+/// Largest relative shortfall taken for simplex rounding rather than a slightly fractional point.
+const ROUNDING_SHORTFALL: f64 = 1e-12;
+
+/// Whether `bound` falls short of `target` by rounding alone. Only steers the strict re-solve:
+/// the leaf still closes on an exact bound.
+fn is_rounding_shortfall(bound: &number::Rational, target: &number::Rational) -> bool {
+    let (bound, target) = (bound.to_f64_lossy(), target.to_f64_lossy());
+
+    target - bound <= ROUNDING_SHORTFALL * target.abs().max(1.0)
 }
 
 /// Exact dual bound of the leaf LP's settled basis on the objective lattice.
