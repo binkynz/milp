@@ -571,4 +571,18 @@ mod tests {
         );
         assert_eq!(RationalApprox::reconstruct(1e154, 1_000, 1e-9), None);
     }
+
+    #[test]
+    fn reconstruct_handles_full_ieee_edge_alphabet_without_panic() {
+        for &value in milp_testkit::numeric::IEEE_EDGE_F64 {
+            let result = RationalApprox::reconstruct(value, 1_000_000, 1e-9);
+            if !value.is_finite() || value.abs() > 1e18 {
+                assert_eq!(result, None, "value={value:?}");
+            } else if value.abs() <= 1e-13 {
+                assert_eq!(result, Some(Value::ZERO), "value={value:?}");
+            } else if let Some(exact) = result {
+                assert!(exact.denominator() >= Wide::ONE);
+            }
+        }
+    }
 }

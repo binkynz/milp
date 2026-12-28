@@ -115,3 +115,36 @@ impl<K: Key> Dense for IndexVec<K, f64> {
         peak.get()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use milp_core::index::IndexVec;
+    use milp_testkit::numeric::IEEE_EDGE_F64;
+
+    use super::{Dense, Peak};
+    use crate::slot::Var;
+
+    #[test]
+    fn peak_and_norm_inf_preserve_nan_and_handle_ieee_edges() {
+        for &a in IEEE_EDGE_F64 {
+            for &b in IEEE_EDGE_F64 {
+                let mut peak = Peak::ZERO;
+                peak.raise(a.abs());
+                peak.raise(b.abs());
+                let got = peak.get();
+                if a.is_nan() || b.is_nan() {
+                    assert!(got.is_nan(), "expected NaN for ({a:?}, {b:?}), got {got:?}");
+                } else {
+                    let want = a.abs().max(b.abs()).max(0.0);
+                    assert_eq!(got.total_cmp(&want), std::cmp::Ordering::Equal);
+                }
+            }
+        }
+
+        let mut vec: IndexVec<Var, f64> = IndexVec::with_capacity(IEEE_EDGE_F64.len());
+        for &value in IEEE_EDGE_F64 {
+            let _ = vec.push(value).unwrap();
+        }
+        assert!(vec.norm_inf().is_nan());
+    }
+}
