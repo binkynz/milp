@@ -229,7 +229,7 @@ impl FamilyWeights {
         for (ops, rate) in stats.counts.iter().zip(self.rates.iter()) {
             total = total.saturating_add(u128::from(ops.get()) * u128::from(*rate));
         }
-        Work::new(u64::try_from(total).unwrap_or(u64::MAX))
+        Work::new(crate::util::saturating_u64(total))
     }
 }
 

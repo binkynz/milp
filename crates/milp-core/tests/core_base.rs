@@ -15,7 +15,10 @@ use milp_core::pacing::{
 };
 use milp_core::rng::DeterministicRng;
 use milp_core::units::{FiniteF64, NotFiniteError, PerMille, Ppm};
-use milp_core::util::{fnv1a_64, fnv1a_64_update, sort_by_score_desc};
+use milp_core::util::{
+    fnv1a_64, fnv1a_64_update, saturating_u64, set_bits, sort_by_score_desc, split_u64,
+    u32_to_usize, u64_to_f64, usize_to_u64,
+};
 use proptest::prelude::*;
 
 define_index_id! {
@@ -288,6 +291,77 @@ fn util_hash_and_sort_are_deterministic() {
     let mut items = [(1_u32, 0.5_f64), (3, 1.0), (2, 1.0), (0, -0.0), (4, 0.0)];
     sort_by_score_desc(&mut items, |x| x.1, |x| x.0);
     assert_eq!(items.map(|x| x.0), [2, 3, 1, 4, 0]);
+}
+
+#[test]
+fn util_conversions_are_exact() {
+    assert_eq!(u32_to_usize(0), 0);
+    assert_eq!(u32_to_usize(1), 1);
+    assert_eq!(u32_to_usize(u32::MAX), usize::try_from(u32::MAX).unwrap());
+
+    assert_eq!(usize_to_u64(0), 0);
+    assert_eq!(usize_to_u64(1), 1);
+    assert_eq!(usize_to_u64(usize::MAX), u64::try_from(usize::MAX).unwrap());
+
+    assert_eq!(split_u64(0), (0, 0));
+    assert_eq!(split_u64(0x1234_5678_9abc_def0), (0x1234_5678, 0x9abc_def0));
+    assert_eq!(split_u64(u64::MAX), (u32::MAX, u32::MAX));
+
+    assert_eq!(saturating_u64(0), 0);
+    assert_eq!(saturating_u64(u128::from(u64::MAX)), u64::MAX);
+    assert_eq!(saturating_u64(u128::from(u64::MAX) + 1), u64::MAX);
+    assert_eq!(saturating_u64(u128::MAX), u64::MAX);
+
+    assert_eq!(u64_to_f64(0).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(u64_to_f64(1).to_bits(), 1.0_f64.to_bits());
+    let two_pow_53 = 1_u64 << 53;
+    assert_eq!(
+        u64_to_f64(two_pow_53).to_bits(),
+        (9_007_199_254_740_992.0_f64).to_bits()
+    );
+    assert!(u64_to_f64(u64::MAX).is_finite());
+    assert!(u64_to_f64(u64::MAX) >= 1.844_674_407_370_955e19);
+}
+
+#[test]
+fn util_set_bits_yields_ascending_fused_indices() {
+    assert_eq!(set_bits(0).collect::<Vec<_>>(), Vec::<usize>::new());
+    assert_eq!(set_bits(1).collect::<Vec<_>>(), vec![0]);
+    assert_eq!(set_bits(1_u64 << 63).collect::<Vec<_>>(), vec![63]);
+    assert_eq!(
+        set_bits(u64::MAX).collect::<Vec<_>>(),
+        (0..64).collect::<Vec<_>>()
+    );
+
+    let mut iter = set_bits(0b1011_0001);
+    assert_eq!(iter.len(), 4);
+    assert_eq!(iter.next(), Some(0));
+    assert_eq!(iter.len(), 3);
+    assert_eq!(iter.next(), Some(4));
+    assert_eq!(iter.next(), Some(5));
+    assert_eq!(iter.next(), Some(7));
+    assert_eq!(iter.len(), 0);
+    assert_eq!(iter.next(), None);
+    assert_eq!(iter.next(), None);
+}
+
+#[test]
+fn rng_next_index_and_shuffle_are_deterministic() {
+    let mut rng_a = DeterministicRng::new(42);
+    let mut rng_b = DeterministicRng::new(42);
+    for _ in 0..32 {
+        let idx_a = rng_a.next_index(17);
+        let idx_b = rng_b.next_index(17);
+        assert_eq!(idx_a, idx_b);
+        assert!(idx_a < 17);
+    }
+    assert_eq!(rng_a.next_index(0), 0);
+    assert_eq!(rng_a.next_index(1), 0);
+    let mut xs_a: Vec<u32> = (0..20).collect();
+    let mut xs_b = xs_a.clone();
+    rng_a.shuffle(&mut xs_a);
+    rng_b.shuffle(&mut xs_b);
+    assert_eq!(xs_a, xs_b);
 }
 
 proptest! {

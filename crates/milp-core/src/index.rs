@@ -67,8 +67,8 @@ macro_rules! define_index_id {
 
             /// Returns the zero-based slot index as `usize` for checked slice lookup.
             #[must_use]
-            pub fn index(self) -> usize {
-                usize::try_from(self.0).unwrap_or(usize::MAX)
+            pub const fn index(self) -> usize {
+                $crate::util::u32_to_usize(self.0)
             }
         }
 

@@ -6,6 +6,7 @@
 
 use crate::clock::Work;
 use crate::units::{FiniteF64, PerMille};
+use crate::util::u64_to_f64;
 
 /// Relative primal-dual gap threshold separating wide-gap exploration (`2.0`)
 /// from moderate/closing refinement (`1.0`).
@@ -119,7 +120,7 @@ impl RuleAllowance {
         let raw_min = if input.calls > 0 {
             let doubled = u128::from(input.spent.get()) * 2;
             let avg = doubled / u128::from(input.calls);
-            Work::new(u64::try_from(avg).unwrap_or(u64::MAX))
+            Work::new(crate::util::saturating_u64(avg))
         } else {
             input.prior_cost
         };
@@ -156,13 +157,6 @@ impl RuleAllowance {
             call_slice,
         }
     }
-}
-
-/// Lossless-below-`2^53` `u64` to `f64` conversion without truncating/precision-loss casts.
-fn u64_to_f64(value: u64) -> f64 {
-    let hi = u32::try_from(value >> 32).unwrap_or(0);
-    let lo = u32::try_from(value & u64::from(u32::MAX)).unwrap_or(0);
-    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
 }
 
 /// Bit-exact saturating truncation of `f64` to `u64` (`<= 0`, `-0.0`, or `NaN` -> `0`; `>= 2^64` or `+inf` -> `u64::MAX`).

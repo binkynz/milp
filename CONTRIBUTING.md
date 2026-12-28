@@ -76,6 +76,15 @@ fn tighten(col_idx: usize, lb: Rational) { /* ... */ }
 fn tighten(col: PresolvedCol, side: BoundSide, bound: Endpoint) { /* ... */ }
 ```
 
+### Canonical Conversions & Bit Iteration
+
+Use the shared primitives in `milp_core::util` instead of ad-hoc `try_from(...).unwrap_or(...)` workarounds or hand-rolled `trailing_zeros` loops:
+
+- **Lossless widenings and splits:** `u32_to_usize`, `usize_to_u64`, `split_u64`, `saturating_u64`, and `u64_to_f64`.
+- **Set-bit iteration:** `set_bits(mask)` (`BitIter`, implementing `ExactSizeIterator` and `FusedIterator`).
+- **Fallible narrowing:** validate genuinely narrowing casts (for example, `usize -> u32` matrix or table offsets) at construction boundaries and return `Result` instead of clamping silently with `.unwrap_or(0)` or `.unwrap_or(u32::MAX)`.
+- **Centralized utilities:** place shared low-level helpers in `milp-core::util` (or `milp-exact::integer` for zero-dependency arithmetic) rather than duplicating them across modules.
+
 ## Naming & Canonical Vocabulary
 
 ### Canonical Terms

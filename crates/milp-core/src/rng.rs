@@ -58,8 +58,22 @@ impl DeterministicRng {
     }
 
     /// Advances the stream and returns the upper 32 bits.
-    pub fn next_u32(&mut self) -> u32 {
-        u32::try_from(self.next_u64() >> 32).unwrap_or(0)
+    pub const fn next_u32(&mut self) -> u32 {
+        crate::util::split_u64(self.next_u64()).0
+    }
+
+    /// Returns a uniformly distributed index in `0..upper` (`0` when `upper <= 1`).
+    pub fn next_index(&mut self, upper: usize) -> usize {
+        let value = self.next_bounded(crate::util::usize_to_u64(upper));
+        #[cfg(target_pointer_width = "64")]
+        {
+            usize::from_le_bytes(value.to_le_bytes())
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            let [b0, b1, b2, b3, ..] = value.to_le_bytes();
+            usize::from_le_bytes([b0, b1, b2, b3])
+        }
     }
 
     /// Returns a uniformly distributed integer in `0..upper` (`0` when `upper <= 1`).
@@ -95,8 +109,7 @@ impl DeterministicRng {
         let mut i = slice.len();
         while i > 1 {
             i -= 1;
-            let bound = u64::try_from(i + 1).unwrap_or(u64::MAX);
-            let j = usize::try_from(self.next_bounded(bound)).unwrap_or(i);
+            let j = self.next_index(i + 1);
             slice.swap(i, j);
         }
     }

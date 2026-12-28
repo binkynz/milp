@@ -48,7 +48,7 @@ impl PerMille {
     pub fn scale_u64(self, value: u64) -> u64 {
         let numerator = u128::from(value) * u128::from(self.0);
         let quotient = numerator / u128::from(PerMille::DENOM);
-        u64::try_from(quotient).unwrap_or(u64::MAX)
+        crate::util::saturating_u64(quotient)
     }
 
     /// Computes `ceil(value * self / 1_000)` using exact `u128` intermediate math,
@@ -58,7 +58,7 @@ impl PerMille {
         let denom = u128::from(PerMille::DENOM);
         let numerator = u128::from(value) * u128::from(self.0);
         let quotient = numerator.saturating_add(denom - 1) / denom;
-        u64::try_from(quotient).unwrap_or(u64::MAX)
+        crate::util::saturating_u64(quotient)
     }
 
     /// Converts this ratio to [`Ppm`], saturating at `u32::MAX`.
@@ -113,7 +113,7 @@ impl Ppm {
     pub fn scale_u64(self, value: u64) -> u64 {
         let numerator = u128::from(value) * u128::from(self.0);
         let quotient = numerator / u128::from(Ppm::DENOM);
-        u64::try_from(quotient).unwrap_or(u64::MAX)
+        crate::util::saturating_u64(quotient)
     }
 
     /// Computes `ceil(value * self / 1_000_000)` using exact `u128` intermediate math,
@@ -123,7 +123,7 @@ impl Ppm {
         let denom = u128::from(Ppm::DENOM);
         let numerator = u128::from(value) * u128::from(self.0);
         let quotient = numerator.saturating_add(denom - 1) / denom;
-        u64::try_from(quotient).unwrap_or(u64::MAX)
+        crate::util::saturating_u64(quotient)
     }
 
     /// Converts this ratio to a floating-point value.
