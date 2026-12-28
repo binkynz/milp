@@ -1,0 +1,187 @@
+//! Common rational view of raw and scaled models.
+
+use std::borrow::Cow;
+
+use milp_exact::Rational;
+
+use crate::coord::{OrigCol, OrigRow};
+use crate::domain::{BoundSide, Endpoint, Interval, ObjSense, VarKind};
+use crate::problem::Problem;
+use crate::raw::RawProblem;
+
+/// Model that a point or certificate is checked against.
+#[derive(Clone, Copy, Debug)]
+pub enum Model<'a> {
+    /// Rational input model.
+    Raw(&'a RawProblem),
+    /// Integer problem.
+    Grid(&'a Problem),
+}
+
+impl<'a> From<&'a RawProblem> for Model<'a> {
+    fn from(raw: &'a RawProblem) -> Model<'a> {
+        Model::Raw(raw)
+    }
+}
+
+impl<'a> From<&'a Problem> for Model<'a> {
+    fn from(problem: &'a Problem) -> Model<'a> {
+        Model::Grid(problem)
+    }
+}
+
+/// Coefficients of a linear form over the keys of one space; repeated keys add up.
+pub(super) type Terms<'a, K> = Vec<(K, Cow<'a, Rational>)>;
+
+/// Domain of a column, with the bounds of a binary column inside `[0, 1]`.
+pub(super) struct Domain<'a> {
+    lower: Endpoint<Cow<'a, Rational>>,
+    upper: Endpoint<Cow<'a, Rational>>,
+    is_integral: bool,
+}
+
+impl Domain<'_> {
+    pub(super) const fn is_integral(&self) -> bool {
+        self.is_integral
+    }
+
+    pub(super) const fn bound(&self, side: BoundSide) -> &Endpoint<Cow<'_, Rational>> {
+        match side {
+            BoundSide::Lower => &self.lower,
+            BoundSide::Upper => &self.upper,
+        }
+    }
+}
+
+/// Row with its finite sides.
+pub(super) struct Line<'a> {
+    pub(super) row: OrigRow,
+    pub(super) terms: Terms<'a, OrigCol>,
+    pub(super) lower: Endpoint<Cow<'a, Rational>>,
+    pub(super) upper: Endpoint<Cow<'a, Rational>>,
+}
+
+/// Objective.
+pub(super) struct Costs<'a> {
+    pub(super) sense: ObjSense,
+    pub(super) offset: &'a Rational,
+    pub(super) terms: Terms<'a, OrigCol>,
+}
+
+impl<'a> Model<'a> {
+    pub(super) fn col_count(self) -> usize {
+        match self {
+            Model::Raw(raw) => raw.cols.len(),
+            Model::Grid(problem) => problem.cols().len(),
+        }
+    }
+
+    pub(super) fn row_count(self) -> usize {
+        match self {
+            Model::Raw(raw) => raw.rows.len(),
+            Model::Grid(problem) => problem.rows().len(),
+        }
+    }
+
+    pub(super) fn objective_count(self) -> usize {
+        match self {
+            Model::Raw(raw) => raw.objectives.len(),
+            Model::Grid(problem) => problem.objectives().len(),
+        }
+    }
+
+    /// Iterates over the domains in column order.
+    pub(super) fn domains(self) -> Box<dyn Iterator<Item = Domain<'a>> + 'a> {
+        match self {
+            Model::Raw(raw) => Box::new(raw.cols.iter().map(|(_, column)| {
+                let bounds = &column.bounds;
+                domain(column.kind, |side| {
+                    bounds.side(side).as_ref().map(Cow::Borrowed)
+                })
+            })),
+            Model::Grid(problem) => Box::new(problem.cols().iter().map(|(_, column)| {
+                let bounds: &Interval<i64> = &column.bounds;
+                domain(column.kind, |side| bounds.side(side).map(whole))
+            })),
+        }
+    }
+
+    /// Iterates over the rows in order.
+    pub(super) fn rows(self) -> Box<dyn Iterator<Item = Line<'a>> + 'a> {
+        match self {
+            Model::Raw(raw) => Box::new(raw.rows.iter().map(|(id, row)| {
+                let (lower, upper) = row.constraint.sides();
+                Line {
+                    row: id,
+                    terms: borrowed(&row.terms),
+                    lower: lower.map(Cow::Borrowed),
+                    upper: upper.map(Cow::Borrowed),
+                }
+            })),
+            Model::Grid(problem) => Box::new(problem.rows().iter().map(|(id, row)| {
+                let (lower, upper) = row.kind.sides();
+                Line {
+                    row: id,
+                    terms: widened(&row.terms),
+                    lower: lower.map(whole),
+                    upper: upper.map(whole),
+                }
+            })),
+        }
+    }
+
+    pub(super) fn objective(self, index: usize) -> Option<Costs<'a>> {
+        match self {
+            Model::Raw(raw) => raw.objectives.get(index).map(|objective| Costs {
+                sense: objective.sense,
+                offset: &objective.offset,
+                terms: borrowed(&objective.terms),
+            }),
+            Model::Grid(problem) => problem.objectives().get(index).map(|objective| Costs {
+                sense: objective.sense,
+                offset: &objective.offset,
+                terms: widened(&objective.terms),
+            }),
+        }
+    }
+}
+
+fn domain<'a>(
+    kind: VarKind,
+    bound: impl Fn(BoundSide) -> Endpoint<Cow<'a, Rational>>,
+) -> Domain<'a> {
+    let (mut lower, mut upper) = (bound(BoundSide::Lower), bound(BoundSide::Upper));
+    if kind == VarKind::Binary {
+        // Raw models are plain data, so their bounds need not respect the kind.
+        let (zero, one) = (whole(0), whole(1));
+        if lower.as_finite().is_none_or(|lower| *lower < zero) {
+            lower = Endpoint::Finite(zero);
+        }
+        if upper.as_finite().is_none_or(|upper| *upper > one) {
+            upper = Endpoint::Finite(one);
+        }
+    }
+    Domain {
+        lower,
+        upper,
+        is_integral: kind.is_integral(),
+    }
+}
+
+fn whole<'a>(value: i64) -> Cow<'a, Rational> {
+    Cow::Owned(Rational::from(value))
+}
+
+fn borrowed(terms: &[(OrigCol, Rational)]) -> Terms<'_, OrigCol> {
+    terms
+        .iter()
+        .map(|(col, value)| (*col, Cow::Borrowed(value)))
+        .collect()
+}
+
+fn widened<'a>(terms: &[(OrigCol, i64)]) -> Terms<'a, OrigCol> {
+    terms
+        .iter()
+        .map(|&(col, value)| (col, whole(value)))
+        .collect()
+}

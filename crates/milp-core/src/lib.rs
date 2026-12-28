@@ -19,10 +19,21 @@
 //!   ensuring bit-identical replay across runs and worker schedules.
 //! - **Structured errors**: [`InvariantError`] for explicit internal-invariant
 //!   reporting without panics on untrusted or boundary inputs.
+//! - **Row provenance**: [`row_origin`] names where every constraint row came from.
+//! - **Exact problem IR** (`bigint` feature): `raw` holds the rational input model,
+//!   `scale` maps it losslessly onto an integer grid, and `problem` is the validated
+//!   integer form that the solver consumes.
+//! - **Scopes** (`bigint` feature): `space` tracks which level holds and search nodes a derived
+//!   claim rests on, ranks solutions, and defines lazy constraint families.
+//! - **Proofs and checks** (`bigint` feature): `proof` holds Farkas, dual bound, ray, and VIPR
+//!   certificates, and `check` verifies points and certificates again by separate arithmetic.
 
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub mod check;
 pub mod clock;
 pub mod coord;
 pub mod domain;
@@ -30,7 +41,23 @@ pub mod exec;
 pub mod index;
 pub mod invariant;
 pub mod pacing;
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub mod problem;
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub mod proof;
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub mod raw;
 pub mod rng;
+pub mod row_origin;
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub mod scale;
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub mod space;
 pub mod sparse;
 pub mod units;
 pub mod util;

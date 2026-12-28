@@ -1,0 +1,248 @@
+//! Steps from a raw problem to a scaled one.
+
+use milp_exact::Rational;
+
+use super::divisor::{Magnitude, common_divisor, to_grid};
+use super::line::{Entry, Line, Owner};
+use super::shifts::System;
+use super::unscale::divide;
+use super::{BOUND_LIMIT, COEFFICIENT_LIMIT, Error, ScaleFactors, ScaledProblem};
+use crate::coord::OrigCol;
+use crate::domain::{Endpoint, Interval};
+use crate::index::IndexVec;
+use crate::invariant::{self, Origin};
+use crate::problem::{Builder, Column, Constraint, ConstraintKind, Level, Objective};
+use crate::raw::{RawColumn, RawConstraint, RawProblem};
+use crate::row_origin::RowRef;
+
+type Domains = IndexVec<OrigCol, Interval<Rational>>;
+type Scales = IndexVec<OrigCol, Rational>;
+
+/// Scales `raw` onto the integer grid.
+///
+/// Free rows constrain nothing and are left out; the origin of every other row names its raw row.
+///
+/// # Errors
+///
+/// Returns an error when `raw` is invalid, an integral column admits no integer, or no power-of-two
+/// scaling of the continuous columns brings every entry within its limit.
+pub fn scale_problem(raw: &RawProblem) -> Result<ScaledProblem, Error> {
+    raw.validate()?;
+    let mut domains = Domains::with_capacity(raw.cols.len());
+    let mut col_scales = Scales::with_capacity(raw.cols.len());
+    for (col, column) in raw.cols.iter() {
+        let domain = integral_hull(col, column)?;
+        col_scales.push(if column.kind.is_integral() {
+            Rational::ONE
+        } else {
+            base_scale(&domain)?
+        })?;
+        domains.push(domain)?;
+    }
+    let lines = Line::collect(raw);
+    equilibrate(raw, &domains, &lines, &mut col_scales)?;
+    assemble(raw, &domains, &lines, col_scales)
+}
+
+/// Rounds the bounds of an integral column inward; other domains are returned as they are.
+fn integral_hull(col: OrigCol, column: &RawColumn) -> Result<Interval<Rational>, Error> {
+    if !column.kind.is_integral() {
+        return Ok(column.bounds.clone());
+    }
+    let (lower, upper) = (
+        column.bounds.lower().as_ref(),
+        column.bounds.upper().as_ref(),
+    );
+    Interval::new(
+        lower.map(|lower| Rational::from(lower.ceil())),
+        upper.map(|upper| Rational::from(upper.floor())),
+    )
+    .map_err(|_| Error::EmptyInterval {
+        col,
+        name: column.name.clone(),
+    })
+}
+
+/// Finite endpoints of a domain.
+fn finite_bounds(domain: &Interval<Rational>) -> impl Iterator<Item = &Rational> + Clone {
+    [domain.lower(), domain.upper()]
+        .into_iter()
+        .filter_map(Endpoint::as_finite)
+}
+
+/// Starting scale of a continuous column.
+///
+/// Clears the denominators of the bounds. If their odd parts would still be too large for any
+/// power of two to help, common factors of the numerators are divided out as well.
+fn base_scale(domain: &Interval<Rational>) -> Result<Rational, invariant::Error> {
+    let one = Rational::ONE;
+    let bounds = finite_bounds(domain);
+    let scale = common_divisor(bounds.clone().chain([&one]))?;
+    for bound in bounds.clone() {
+        let magnitude = Magnitude::of(&divide(bound, &scale)?);
+        if magnitude.is_some_and(|size| size.odd_bits > i64::from(BOUND_LIMIT.ilog2())) {
+            return common_divisor(bounds);
+        }
+    }
+    Ok(scale)
+}
+
+/// Rescales continuous columns by powers of two until every entry fits its limit.
+fn equilibrate(
+    raw: &RawProblem,
+    domains: &Domains,
+    lines: &[Line<'_>],
+    col_scales: &mut Scales,
+) -> Result<(), Error> {
+    let bound_bits = BOUND_LIMIT.ilog2();
+    let mut system = System::new();
+    let mut nodes = IndexVec::<OrigCol, _>::with_capacity(raw.cols.len());
+    for (col, column) in raw.cols.iter() {
+        if column.kind.is_integral() {
+            nodes.push(System::ORIGIN)?;
+            continue;
+        }
+        let node = system.add_node();
+        nodes.push(node)?;
+        let scale = col_scales.get_checked(col)?;
+        for bound in finite_bounds(domains.get_checked(col)?) {
+            // A larger column scale makes the scaled bound smaller, so the column is the unit.
+            if let Some(size) = Magnitude::of(&divide(bound, scale)?) {
+                system.constrain(System::ORIGIN, node, size, bound_bits, Entry::Bound(col));
+            }
+        }
+    }
+    for line in lines {
+        let unit = system.add_node();
+        let primitive = line.primitive(col_scales)?;
+        for (col, value) in &primitive.terms {
+            if let Some(size) = Magnitude::of(value) {
+                let entry = Entry::Coefficient(line.owner, *col);
+                let bits = COEFFICIENT_LIMIT.ilog2();
+                system.constrain(*nodes.get_checked(*col)?, unit, size, bits, entry);
+            }
+        }
+        if let Owner::Row(row) = line.owner {
+            for size in primitive.sides.iter().filter_map(Magnitude::of) {
+                system.constrain(System::ORIGIN, unit, size, bound_bits, Entry::Side(row));
+            }
+        }
+    }
+    if system.is_satisfied() {
+        return Ok(());
+    }
+
+    for line in lines {
+        line.refute_integral_part(raw)?;
+    }
+    if let Some(entry) = system.solve()? {
+        return Err(entry.unrepresentable(raw));
+    }
+    for (col, scale) in col_scales.iter_mut() {
+        let exponent = system.exponent(*nodes.get_checked(col)?)?;
+        let exponent = i32::try_from(exponent).map_err(|_| Error::CapacityExceeded)?;
+        *scale = scale.mul_pow2(exponent);
+    }
+    Ok(())
+}
+
+/// Builds the integer problem for final column scales.
+fn assemble(
+    raw: &RawProblem,
+    domains: &Domains,
+    lines: &[Line<'_>],
+    col_scales: Scales,
+) -> Result<ScaledProblem, Error> {
+    let mut builder = Builder::new(raw.name.clone());
+    for (col, column) in raw.cols.iter() {
+        let scale = col_scales.get_checked(col)?;
+        let side = |bound: &Endpoint<Rational>| -> Result<Endpoint<i64>, Error> {
+            let Endpoint::Finite(bound) = bound else {
+                return Ok(Endpoint::Unbounded);
+            };
+            to_grid(&divide(bound, scale)?, BOUND_LIMIT)
+                .map(Endpoint::Finite)
+                .ok_or_else(|| Entry::Bound(col).unrepresentable(raw))
+        };
+        let domain = domains.get_checked(col)?;
+        builder.add_col(Column {
+            name: column.name.clone(),
+            kind: column.kind,
+            bounds: Interval::new(side(domain.lower())?, side(domain.upper())?)
+                .map_err(|_| invariant::Error::new(Origin::Core, "scaling inverted a domain"))?,
+        })?;
+    }
+
+    let mut row_scales = IndexVec::new();
+    row_scales.fill(raw.rows.len(), Rational::ONE);
+    let mut obj_scales = Vec::with_capacity(raw.objectives.len());
+    for line in lines {
+        let primitive = line.primitive(&col_scales)?;
+        let multiplier = primitive.multiplier;
+        let terms = primitive
+            .terms
+            .iter()
+            .map(|(col, value)| {
+                to_grid(value, COEFFICIENT_LIMIT)
+                    .map(|word| (*col, word))
+                    .ok_or_else(|| Entry::Coefficient(line.owner, *col).unrepresentable(raw))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        match line.owner {
+            Owner::Row(row) => {
+                let source = raw.rows.get_checked(row)?;
+                let side = |value: &Rational| {
+                    to_grid(&(value * &multiplier), BOUND_LIMIT)
+                        .ok_or_else(|| Entry::Side(row).unrepresentable(raw))
+                };
+                let kind = match &source.constraint {
+                    RawConstraint::Le(rhs) => ConstraintKind::Le(side(rhs)?),
+                    RawConstraint::Eq(rhs) => ConstraintKind::Eq(side(rhs)?),
+                    RawConstraint::Ge(rhs) => ConstraintKind::Ge(side(rhs)?),
+                    RawConstraint::Range { lower, upper } => ConstraintKind::Range {
+                        lower: side(lower)?,
+                        upper: side(upper)?,
+                    },
+                    RawConstraint::Free => continue,
+                };
+                builder.add_row(Constraint {
+                    name: source.name.clone(),
+                    origin: RowRef::Original(row),
+                    kind,
+                    terms,
+                })?;
+                *row_scales.get_checked_mut(row)? = multiplier;
+            }
+            Owner::Objective(index) => {
+                let source = raw
+                    .objectives
+                    .get(index)
+                    .ok_or(Error::InvalidObjectiveIndex { index })?;
+                builder.add_objective(Objective {
+                    name: source.name.clone(),
+                    sense: source.sense,
+                    offset: &source.offset * &multiplier,
+                    terms,
+                })?;
+                obj_scales.push(multiplier);
+            }
+        }
+    }
+
+    for level in &raw.levels {
+        let index = level.objective_index;
+        let scale = obj_scales
+            .get(index)
+            .ok_or(Error::InvalidObjectiveIndex { index })?;
+        builder.add_level(Level {
+            priority: level.priority,
+            // Dividing by the objective scale keeps weighted sums of objectives unchanged.
+            weight: divide(&level.weight, scale)?,
+            objective_index: index,
+        });
+    }
+    Ok(ScaledProblem {
+        problem: builder.build()?,
+        factors: ScaleFactors::new(col_scales, row_scales, obj_scales),
+    })
+}
