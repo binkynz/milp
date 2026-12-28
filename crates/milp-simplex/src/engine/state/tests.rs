@@ -4,10 +4,10 @@ use milp_core::domain::{Endpoint, Interval, ObjSense};
 
 use super::{
     Basis, ColumnKind, EvalEnv, Iterate, Partition, PivotOutcome, ScaledCosts, SimplexWorkspace,
-    Status, classify_col, logical_col, structural_col,
+    Status, classify_col, crash, logical_col, structural_col,
 };
 use crate::counter::RunControl;
-use crate::engine::bound::WorkingView;
+use crate::engine::bound::{ScaledLp, WorkingView};
 use crate::engine::scale::Scaling;
 use crate::error::{Error, Stage};
 use crate::model::Model;
@@ -163,6 +163,7 @@ fn basis_and_iterate_lifecycle_wires_real_drift_into_trigger() {
     let policy = SimplexPolicy::default();
     let numerics = policy.numerics();
     let scaling = Scaling::compute(&view, policy.scaling());
+    let lp = crate::engine::bound::ScaledLp::from_view(view, &scaling, numerics).expect("lp");
     let costs = ScaledCosts::from_model(&model, &scaling).expect("costs");
     let mut basis = Basis::new_logical(view, numerics).expect("basis");
     let mut iterate = Iterate::initialize(view, &scaling, basis.partition(), &costs).expect("it");
@@ -174,7 +175,7 @@ fn basis_and_iterate_lifecycle_wires_real_drift_into_trigger() {
     basis
         .ensure_factor(&model, &scaling, numerics, &mut control)
         .expect("factor");
-    let env = EvalEnv::new(WorkingView::from_model(&model), &scaling, numerics);
+    let env = EvalEnv::new(WorkingView::from_model(&model), &scaling, &lp, numerics);
     iterate
         .recompute_duals(env, &costs, &basis, &mut ws, &mut control)
         .expect("duals");
@@ -261,6 +262,7 @@ fn basis_iterate_and_certificates_integrate_cleanly() {
     let policy = SimplexPolicy::default();
     let numerics = policy.numerics();
     let scaling = Scaling::compute(&view, policy.scaling());
+    let lp = crate::engine::bound::ScaledLp::from_view(view, &scaling, numerics).expect("lp");
     let costs = ScaledCosts::from_model(&model, &scaling).expect("costs");
     let mut basis = Basis::new_logical(view, numerics).expect("basis");
     let mut iterate = Iterate::initialize(view, &scaling, basis.partition(), &costs).expect("it");
@@ -271,7 +273,7 @@ fn basis_iterate_and_certificates_integrate_cleanly() {
     basis
         .ensure_factor(&model, &scaling, numerics, &mut control)
         .expect("factor");
-    let env = EvalEnv::new(WorkingView::from_model(&model), &scaling, numerics);
+    let env = EvalEnv::new(WorkingView::from_model(&model), &scaling, &lp, numerics);
     let outcome = basis
         .pivot(
             env,
@@ -417,4 +419,242 @@ proptest::proptest! {
             proptest::prop_assert_eq!(col_vals.get(cpos).copied(), Some(v));
         }
     }
+}
+
+fn build_scaled_lp(model: &Model) -> ScaledLp {
+    let policy = SimplexPolicy::default();
+    let view = WorkingView::from_model(model);
+    let scaling = Scaling::compute(&view, policy.scaling());
+    ScaledLp::from_view(view, &scaling, policy.numerics()).expect("scaled_lp")
+}
+
+#[test]
+fn crash_builds_full_triangular_basis_on_upper_and_lower_systems() {
+    // 3x3 lower-triangular equalities with free/one-sided variables.
+    let mut lb = Model::builder().with_sense(ObjSense::Minimize);
+    let x0 = lb.add_var(Interval::unbounded(), 1).expect("x0");
+    let x1 = lb
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv"),
+            2,
+        )
+        .expect("x1");
+    let x2 = lb
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
+            -3,
+        )
+        .expect("x2");
+    let _r0 = lb
+        .add_row_with_entries(Interval::point(1), &[(x0, 1)])
+        .expect("r0");
+    let _r1 = lb
+        .add_row_with_entries(Interval::point(3), &[(x0, 2), (x1, 1)])
+        .expect("r1");
+    let _r2 = lb
+        .add_row_with_entries(Interval::point(4), &[(x0, 1), (x1, 2), (x2, 1)])
+        .expect("r2");
+    let lower_model = lb.build().expect("lower_model");
+    let lower_lp = build_scaled_lp(&lower_model);
+
+    let mut clock1 = DetClock::new(WorkerId::new(0), FamilyWeights::default());
+    let mut ctrl1 = RunControl::new(&mut clock1);
+    let p_dual = crash::build_basis(&lower_lp, crash::CrashMode::Dual, &mut ctrl1).expect("dual");
+    p_dual.verify().expect("valid dual bijection");
+    assert_eq!(p_dual.basic_cols().len(), lower_model.row_count());
+    assert!(!p_dual.is_all_logical());
+    assert!(ctrl1.now().get() > 0);
+    assert!(p_dual.is_basic(structural_col(x0)));
+    assert!(p_dual.is_basic(structural_col(x1)));
+    assert!(p_dual.is_basic(structural_col(x2)));
+
+    // Determinism check: repeated run produces identical partition.
+    let mut clock2 = DetClock::new(WorkerId::new(0), FamilyWeights::default());
+    let mut ctrl2 = RunControl::new(&mut clock2);
+    let p_dual_repeat =
+        crash::build_basis(&lower_lp, crash::CrashMode::Dual, &mut ctrl2).expect("dual repeat");
+    assert_eq!(p_dual, p_dual_repeat);
+
+    // 3x3 upper-triangular equalities.
+    let mut ub = Model::builder().with_sense(ObjSense::Minimize);
+    let y0 = ub
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv"),
+            1,
+        )
+        .expect("y0");
+    let y1 = ub
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv"),
+            1,
+        )
+        .expect("y1");
+    let y2 = ub
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv"),
+            1,
+        )
+        .expect("y2");
+    let _u0 = ub
+        .add_row_with_entries(Interval::point(4), &[(y0, 1), (y1, 2), (y2, 1)])
+        .expect("u0");
+    let _u1 = ub
+        .add_row_with_entries(Interval::point(3), &[(y1, 1), (y2, 2)])
+        .expect("u1");
+    let _u2 = ub
+        .add_row_with_entries(Interval::point(1), &[(y2, 1)])
+        .expect("u2");
+    let upper_model = ub.build().expect("upper_model");
+    let upper_lp = build_scaled_lp(&upper_model);
+
+    let mut clock3 = DetClock::new(WorkerId::new(0), FamilyWeights::default());
+    let mut ctrl3 = RunControl::new(&mut clock3);
+    let p_primal =
+        crash::build_basis(&upper_lp, crash::CrashMode::Primal, &mut ctrl3).expect("primal");
+    p_primal.verify().expect("valid primal bijection");
+    assert_eq!(p_primal.basic_cols().len(), upper_model.row_count());
+    assert!(p_primal.is_basic(structural_col(y0)));
+    assert!(p_primal.is_basic(structural_col(y1)));
+    assert!(p_primal.is_basic(structural_col(y2)));
+
+    // Verify basis matrix is genuinely factorizable (nonsingular).
+    let policy = SimplexPolicy::default();
+    let view = WorkingView::from_model(&upper_model);
+    let scaling = Scaling::compute(&view, policy.scaling());
+    let mut basis = Basis::from_partition(p_primal, policy.numerics());
+    basis
+        .ensure_factor(&upper_model, &scaling, policy.numerics(), &mut ctrl3)
+        .expect("crash basis is nonsingular");
+}
+
+#[test]
+fn crash_orients_nonbasic_statuses_and_falls_back_on_degenerate_models() {
+    // Nonbasic two-sided variables on an empty-row model orient differently in Dual vs Primal.
+    let mut nb = Model::builder().with_sense(ObjSense::Minimize);
+    let x_neg = nb
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
+            -3,
+        )
+        .expect("x_neg");
+    let x_pos = nb
+        .add_var(
+            Interval::new(Endpoint::Finite(-5), Endpoint::Finite(1)).expect("iv"),
+            4,
+        )
+        .expect("x_pos");
+    let x_fixed = nb.add_var(Interval::point(2), -9).expect("x_fixed");
+    let x_free = nb.add_var(Interval::unbounded(), 1).expect("x_free");
+    let empty_rows_model = nb.build().expect("empty_rows_model");
+    let empty_rows_lp = build_scaled_lp(&empty_rows_model);
+
+    let mut clock = DetClock::new(WorkerId::new(0), FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock);
+    let dual = crash::build_basis(&empty_rows_lp, crash::CrashMode::Dual, &mut ctrl).expect("d");
+    dual.verify().expect("valid");
+    assert!(dual.is_all_logical());
+    assert_eq!(dual.status(structural_col(x_neg)), Some(Status::AtUpper));
+    assert_eq!(dual.status(structural_col(x_pos)), Some(Status::AtLower));
+    assert_eq!(dual.status(structural_col(x_fixed)), Some(Status::Fixed));
+    assert_eq!(
+        dual.status(structural_col(x_free)),
+        Some(Status::SuperBasic)
+    );
+
+    let primal =
+        crash::build_basis(&empty_rows_lp, crash::CrashMode::Primal, &mut ctrl).expect("p");
+    primal.verify().expect("valid");
+    assert!(primal.is_all_logical());
+    assert_eq!(primal.status(structural_col(x_neg)), Some(Status::AtLower));
+    assert_eq!(primal.status(structural_col(x_pos)), Some(Status::AtUpper));
+
+    // All-free rows and all-fixed columns fall back cleanly to all-logical.
+    let mut deg = Model::builder().with_sense(ObjSense::Minimize);
+    let fx = deg.add_var(Interval::point(3), 1).expect("fx");
+    let fr = deg.add_var(Interval::unbounded(), 1).expect("fr");
+    let _free_row = deg
+        .add_row_with_entries(Interval::unbounded(), &[(fr, 5)])
+        .expect("free_row");
+    let _eq_fixed = deg
+        .add_row_with_entries(Interval::point(6), &[(fx, 2)])
+        .expect("eq_fixed");
+    let deg_model = deg.build().expect("deg_model");
+    let deg_lp = build_scaled_lp(&deg_model);
+    let deg_part = crash::build_basis(&deg_lp, crash::CrashMode::Dual, &mut ctrl).expect("deg");
+    deg_part.verify().expect("valid");
+    assert!(deg_part.is_all_logical());
+
+    // Early cancel returns valid all-logical partition.
+    let cancel = milp_core::clock::CancelToken::new();
+    cancel.cancel();
+    let mut cancel_clock = DetClock::new(WorkerId::new(0), FamilyWeights::default());
+    let mut cancel_ctrl = RunControl::new(&mut cancel_clock).with_cancel(&cancel);
+    let cancelled =
+        crash::build_basis(&deg_lp, crash::CrashMode::Dual, &mut cancel_ctrl).expect("cancelled");
+    cancelled.verify().expect("valid");
+    assert!(cancelled.is_all_logical());
+}
+
+#[test]
+fn crash_rejects_weak_diagonal_ratio_and_factors_dense_core() {
+    // Column x0 has giant entry 10_000 in free row r0 and tiny entry 1 in equality row r1,
+    // so ratio is 1e-4 < 1e-3 and r1 must NOT pivot on x0.
+    let mut wb = Model::builder().with_sense(ObjSense::Minimize);
+    let x0 = wb
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv"),
+            1,
+        )
+        .expect("x0");
+    let _free = wb
+        .add_row_with_entries(Interval::unbounded(), &[(x0, 10_000)])
+        .expect("free");
+    let _eq = wb
+        .add_row_with_entries(Interval::point(1), &[(x0, 1)])
+        .expect("eq");
+    let weak_model = wb.build().expect("weak_model");
+    let policy = SimplexPolicy::default().with_scaling(crate::policy::ScalingMode::Off);
+    let view = WorkingView::from_model(&weak_model);
+    let scaling = Scaling::compute(&view, policy.scaling());
+    let weak_lp = ScaledLp::from_view(view, &scaling, policy.numerics()).expect("weak_lp");
+
+    let mut clock = DetClock::new(WorkerId::new(0), FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock);
+    let weak_part = crash::build_basis(&weak_lp, crash::CrashMode::Dual, &mut ctrl).expect("weak");
+    weak_part.verify().expect("valid");
+    assert!(weak_part.is_all_logical());
+
+    // 2x2 dense equality system still picks a valid nonsingular triangular structural pivot.
+    let mut db = Model::builder().with_sense(ObjSense::Minimize);
+    let d0 = db
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
+            -3,
+        )
+        .expect("d0");
+    let d1 = db
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
+            -2,
+        )
+        .expect("d1");
+    let _dr0 = db
+        .add_row_with_entries(Interval::point(4), &[(d0, 2), (d1, 1)])
+        .expect("dr0");
+    let _dr1 = db
+        .add_row_with_entries(Interval::point(5), &[(d0, 1), (d1, 3)])
+        .expect("dr1");
+    let dense_model = db.build().expect("dense_model");
+    let dense_lp = build_scaled_lp(&dense_model);
+    let dense_part =
+        crash::build_basis(&dense_lp, crash::CrashMode::Dual, &mut ctrl).expect("dense");
+    dense_part.verify().expect("valid");
+    assert!(!dense_part.is_all_logical());
+    let d_policy = SimplexPolicy::default();
+    let d_view = WorkingView::from_model(&dense_model);
+    let d_scaling = Scaling::compute(&d_view, d_policy.scaling());
+    let mut basis = Basis::from_partition(dense_part, d_policy.numerics());
+    basis
+        .ensure_factor(&dense_model, &d_scaling, d_policy.numerics(), &mut ctrl)
+        .expect("dense core basis is nonsingular");
 }

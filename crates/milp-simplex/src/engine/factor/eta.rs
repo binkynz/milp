@@ -1,5 +1,5 @@
-//! Forrest-Tomlin row-eta updates preserving the upper-triangular factor `U`
-//! in place via cyclic order shifting.
+//! O(1) Forrest-Tomlin row-eta updates preserving the upper-triangular factor `U`
+//! via monotonic-rank append with tombstones and peer-indexed swap-remove.
 
 use std::cmp::Reverse;
 
@@ -7,63 +7,11 @@ use milp_core::index::IndexVec;
 use milp_core::sparse::Scattered;
 use milp_core::util::u32_to_usize;
 
+use super::arena::EtaArena;
 use super::solve::EtaElimScratch;
-use super::{EtaLog, Factorization, UpdateScratch, solve};
+use super::{Factorization, ORDER_TOMBSTONE, UpdateScratch, solve};
 use crate::error::{Error, Stage};
 use crate::slot::{LpRow, Position};
-
-/// Single elementary row matrix `E = I - e_target * m^T` from a Forrest-Tomlin update.
-#[derive(Clone, Debug)]
-pub(crate) struct RowEta {
-    target: Position,
-    entries: Vec<(Position, f64)>,
-}
-
-impl RowEta {
-    /// Returns the pivot slot row modified by this elementary matrix.
-    #[must_use]
-    pub(crate) const fn target(&self) -> Position {
-        self.target
-    }
-
-    /// Returns the `(source_slot, multiplier)` entries subtracted from `target`.
-    #[must_use]
-    pub(crate) fn entries(&self) -> &[(Position, f64)] {
-        &self.entries
-    }
-
-    /// Applies `E * w` in place (`w[target] -= sum mult * w[j]`).
-    pub(crate) fn apply_forward(&self, work: &mut IndexVec<Position, f64>) {
-        let mut delta = 0.0_f64;
-        for &(source, mult) in &self.entries {
-            if let Some(&val) = work.get(source)
-                && val != 0.0
-            {
-                delta += mult * val;
-            }
-        }
-        if delta != 0.0
-            && let Some(target_slot) = work.get_mut(self.target)
-        {
-            *target_slot -= delta;
-        }
-    }
-
-    /// Applies `E^T * w` in place (`w[j] -= mult * w[target]`).
-    pub(crate) fn apply_transpose(&self, work: &mut IndexVec<Position, f64>) {
-        let Some(&target_val) = work.get(self.target) else {
-            return;
-        };
-        if target_val == 0.0 {
-            return;
-        }
-        for &(source, mult) in &self.entries {
-            if let Some(slot_val) = work.get_mut(source) {
-                *slot_val -= mult * target_val;
-            }
-        }
-    }
-}
 
 /// Sparse-or-swept view over `f = E_t ... E_1 L^-1 P * spike`.
 struct SpikeView<'a> {
@@ -209,10 +157,10 @@ fn apply_transformed_update(
         .copied()
         .ok_or(Error::DimensionMismatch)?;
 
-    let eta_entries = eliminate_leaving_row(factor, slot, zero_tol, eta_elim)?;
+    eliminate_leaving_row(factor, slot, zero_tol, eta_elim)?;
 
     let mut new_diag = f_vec.get(slot)?;
-    for &(source, mult) in &eta_entries {
+    for &(source, mult) in &eta_elim.entries {
         new_diag -= mult * f_vec.get(source)?;
     }
     if !new_diag.is_finite() {
@@ -233,12 +181,9 @@ fn apply_transformed_update(
         });
     }
 
-    let _ = EtaLog::check_capacity(factor.etas.len().saturating_add(1))?;
+    let _ = EtaArena::check_capacity(factor.etas.len().saturating_add(1))?;
     f_vec.validate_off_diag(slot)?;
-    if factor.upper.cols.get(slot).is_none()
-        || factor.upper.diag.get(slot).is_none()
-        || factor.upper.diag_inv.get(slot).is_none()
-    {
+    if factor.upper.diag.get(slot).is_none() || factor.upper.diag_inv.get(slot).is_none() {
         return Err(Error::DimensionMismatch);
     }
 
@@ -259,10 +204,7 @@ fn apply_transformed_update(
         factor.growth.max_pivot_entry = mag;
     }
 
-    factor.etas.push(RowEta {
-        target: slot,
-        entries: eta_entries,
-    })
+    factor.etas.push_slice(slot, &eta_elim.entries)
 }
 
 fn eliminate_leaving_row(
@@ -270,21 +212,22 @@ fn eliminate_leaving_row(
     slot: Position,
     zero_tol: f64,
     eta_elim: &mut EtaElimScratch,
-) -> Result<Vec<(Position, f64)>, Error> {
-    let row_entries = factor
+) -> Result<(), Error> {
+    eta_elim.entries.clear();
+    let (row_cols, row_vals) = factor
         .upper
         .rows
-        .get(slot)
+        .slot(slot)
         .ok_or(Error::DimensionMismatch)?;
-    if row_entries.is_empty() {
-        return Ok(Vec::new());
+    if row_cols.is_empty() {
+        return Ok(());
     }
 
-    let stamp = eta_elim.begin(factor.dim());
-    eta_elim.heap.reserve(row_entries.len());
+    let stamp = eta_elim.begin(factor.upper.order.len());
+    eta_elim.heap.reserve(row_cols.len());
 
-    let result = (|| -> Result<Vec<(Position, f64)>, Error> {
-        for &(col, val) in row_entries {
+    let result = (|| -> Result<(), Error> {
+        for (&col, &val) in row_cols.iter().zip(row_vals) {
             let r = factor
                 .upper
                 .rank
@@ -302,7 +245,6 @@ fn eliminate_leaving_row(
             }
         }
 
-        let mut eta_entries: Vec<(Position, f64)> = Vec::new();
         while let Some(Reverse(rank_j)) = eta_elim.heap.pop() {
             let val = eta_elim
                 .work
@@ -321,6 +263,9 @@ fn eliminate_leaving_row(
                 .get(rank_j)
                 .copied()
                 .ok_or(Error::DimensionMismatch)?;
+            if j == ORDER_TOMBSTONE {
+                continue;
+            }
             let mult = val
                 * factor
                     .upper
@@ -336,10 +281,10 @@ fn eliminate_leaving_row(
             if mult.abs().total_cmp(&zero_tol).is_le() {
                 continue;
             }
-            eta_entries.push((j, mult));
+            eta_elim.entries.push((j, mult));
 
-            if let Some(j_row) = factor.upper.rows.get(j) {
-                for &(k, u_jk) in j_row {
+            if let Some((j_cols, j_vals)) = factor.upper.rows.slot(j) {
+                for (&k, &u_jk) in j_cols.iter().zip(j_vals) {
                     let rank_k = factor
                         .upper
                         .rank
@@ -358,10 +303,11 @@ fn eliminate_leaving_row(
                 }
             }
         }
-        Ok(eta_entries)
+        Ok(())
     })();
     if result.is_err() {
         eta_elim.clear_heap();
+        eta_elim.entries.clear();
     }
     result
 }
@@ -374,64 +320,44 @@ fn replace_upper_slot(
     zero_tol: f64,
 ) -> Result<(), Error> {
     let dim = factor.dim();
-    let old_row = factor
-        .upper
-        .rows
-        .get_mut(slot)
-        .map(std::mem::take)
-        .ok_or(Error::DimensionMismatch)?;
-    factor.upper.nnz = factor.upper.nnz.saturating_sub(old_row.len());
-    for (col, _) in old_row {
-        if let Some(u_col) = factor.upper.cols.get_mut(col)
-            && let Some(idx) = u_col.iter().position(|&(k, _)| k == slot)
-        {
-            let _ = u_col.swap_remove(idx);
+    while let Some((col, _, c_off)) = factor.upper.rows.pop_last(slot)? {
+        let (_, _, _, moved) = factor.upper.cols.swap_remove_at(col, c_off)?;
+        if let Some((moved_row, moved_peer)) = moved {
+            factor.upper.rows.set_peer(moved_row, moved_peer, c_off)?;
+        }
+    }
+    while let Some((row, _, r_off)) = factor.upper.cols.pop_last(slot)? {
+        let (_, _, _, moved) = factor.upper.rows.swap_remove_at(row, r_off)?;
+        if let Some((moved_col, moved_peer)) = moved {
+            factor.upper.cols.set_peer(moved_col, moved_peer, r_off)?;
         }
     }
 
-    let mut new_col = factor
-        .upper
-        .cols
-        .get_mut(slot)
-        .map(std::mem::take)
-        .ok_or(Error::DimensionMismatch)?;
-    factor.upper.nnz = factor.upper.nnz.saturating_sub(new_col.len());
-    for &(row, _) in &new_col {
-        if let Some(u_row) = factor.upper.rows.get_mut(row)
-            && let Some(idx) = u_row.iter().position(|&(k, _)| k == slot)
-        {
-            let _ = u_row.swap_remove(idx);
+    let order_len = factor.upper.order.len();
+    if old_rank < order_len.saturating_sub(1) {
+        *factor
+            .upper
+            .order
+            .get_mut(old_rank)
+            .ok_or(Error::DimensionMismatch)? = ORDER_TOMBSTONE;
+        factor.upper.order.push(slot);
+        *factor
+            .upper
+            .rank
+            .get_mut(slot)
+            .ok_or(Error::DimensionMismatch)? = order_len;
+        let compact_limit = dim.saturating_mul(2).max(64);
+        if factor.upper.order.len() > compact_limit {
+            factor.upper.compact_order()?;
         }
     }
 
-    let last_rank = dim.saturating_sub(1);
-    if old_rank < last_rank {
-        if let Some(tail) = factor.upper.order.get_mut(old_rank..dim) {
-            tail.rotate_left(1);
-        }
-        if let Some(moved) = factor.upper.order.get(old_rank..last_rank) {
-            for (offset, &pos) in moved.iter().enumerate() {
-                if let Some(r_slot) = factor.upper.rank.get_mut(pos) {
-                    *r_slot = old_rank.saturating_add(offset);
-                }
-            }
-        }
-        if let Some(r_slot) = factor.upper.rank.get_mut(slot) {
-            *r_slot = last_rank;
-        }
-    }
-
-    new_col.clear();
     f_vec.for_each_nonzero(slot, zero_tol, |row, val| {
-        new_col.push((row, val));
-        if let Some(u_row) = factor.upper.rows.get_mut(row) {
-            u_row.push((slot, val));
-        }
+        let c_off = factor.upper.cols.push(slot, row, val, 0)?;
+        let r_off = factor.upper.rows.push(row, slot, val, c_off)?;
+        factor.upper.cols.set_peer(slot, c_off, r_off)?;
         Ok(())
     })?;
-    factor.upper.nnz = factor.upper.nnz.saturating_add(new_col.len());
-    if let Some(col_slot) = factor.upper.cols.get_mut(slot) {
-        *col_slot = new_col;
-    }
-    Ok(())
+    factor.upper.rows.compact_if_fragmented()?;
+    factor.upper.cols.compact_if_fragmented()
 }

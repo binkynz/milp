@@ -25,20 +25,21 @@ use self::certify::{PhaseResolution, certify_phase_outcome};
 use self::dispatch::{DispatchPlan, Dispatcher};
 use self::recovery::{RecoveryStart, recover_post_presolve, recover_warm};
 
-/// Borrowed immutable view, scaling, and policy for a warm recovery attempt.
+/// Borrowed immutable view, scaling, pre-scaled LP, and policy for a warm recovery attempt.
 #[derive(Clone, Copy)]
 pub(crate) struct WarmContext<'a> {
     pub(crate) view: WorkingView<'a>,
     pub(crate) scaling: &'a Scaling,
+    pub(crate) lp: &'a ScaledLp,
     pub(crate) policy: &'a SimplexPolicy,
 }
 use crate::counter::RunControl;
 use crate::engine::barrier::{self, BarrierOutcome};
-use crate::engine::bound::WorkingView;
+use crate::engine::bound::{ScaledLp, WorkingView};
 use crate::engine::kernel::SolveEnv;
 use crate::engine::phase::PhaseOutcome;
 use crate::engine::scale::Scaling;
-use crate::engine::state::{Basis, EngineState, Iterate, ScaledCosts, SimplexWorkspace};
+use crate::engine::state::{Basis, EngineState, Iterate, ScaledCosts, SimplexWorkspace, crash};
 use crate::engine::{crossover, dual, presolve, primal, sifting};
 use crate::error::Error;
 use crate::model::Model;
@@ -87,11 +88,11 @@ pub(crate) fn solve_session_view(
     }
     let warm_feasible =
         if cp.state.basis.has_factor() || !cp.state.basis.partition().is_all_logical() {
-            Some(cp.state.iterate.is_primal_feasible(
-                ctx.view,
-                ctx.scaling,
-                ctx.policy.numerics(),
-            )?)
+            Some(
+                cp.state
+                    .iterate
+                    .is_primal_feasible(ctx.lp, ctx.policy.numerics())?,
+            )
         } else {
             None
         };
@@ -105,10 +106,16 @@ pub(crate) fn solve_session_view(
                 .filter(|bounds| !bounds.is_empty())
                 .cloned()
                 .map(Arc::new);
+            let model = Arc::new(ctx.view.model().clone());
+            let scaling = Arc::new(ctx.scaling.clone());
+            let lp = Arc::new(ctx.lp.clone());
             return concurrent::solve_concurrent(
-                &Arc::new(ctx.view.model().clone()),
-                overlay.as_ref(),
-                &Arc::new(ctx.scaling.clone()),
+                concurrent::RaceInput {
+                    model: &model,
+                    overlay: overlay.as_ref(),
+                    scaling: &scaling,
+                    lp: &lp,
+                },
                 *ctx.policy,
                 exec,
                 control,
@@ -164,12 +171,19 @@ fn solve_reduced(
 ) -> Result<(Result<LpOutcome, Error>, Option<EngineCheckpoint>), Error> {
     let view = WorkingView::from_model(reduced_model);
     let scaling = Scaling::compute(&view, policy.scaling());
+    let lp = ScaledLp::from_view(view, &scaling, policy.numerics())?;
     let plan = Dispatcher::select(reduced_model, &policy, exec, None);
     if matches!(plan, DispatchPlan::Concurrent) {
+        let model_arc = Arc::new(reduced_model.clone());
+        let scaling_arc = Arc::new(scaling);
+        let lp_arc = Arc::new(lp);
         let (solved, cp) = concurrent::solve_concurrent_with_checkpoint(
-            &Arc::new(reduced_model.clone()),
-            None,
-            &Arc::new(scaling),
+            concurrent::RaceInput {
+                model: &model_arc,
+                overlay: None,
+                scaling: &scaling_arc,
+                lp: &lp_arc,
+            },
             policy,
             exec,
             control,
@@ -183,7 +197,8 @@ fn solve_reduced(
     let DispatchPlan::Single(engine) = plan else {
         return Ok((Ok(LpOutcome::DualInfeasible), None));
     };
-    let (solved, cp) = run_single_cold_with_checkpoint(view, &scaling, policy, engine, control)?;
+    let (solved, cp) =
+        run_single_cold_with_checkpoint(view, &scaling, &lp, policy, engine, control)?;
     let lifted = match solved {
         Ok(outcome) => lift_outcome(original, postsolve, outcome),
         Err(err) => Err(err),
@@ -218,29 +233,69 @@ fn solve_unpresolved(
 ) -> Result<LpOutcome, Error> {
     let view = WorkingView::from_model(model);
     let scaling = Scaling::compute(&view, policy.scaling());
+    let lp = ScaledLp::from_view(view, &scaling, policy.numerics())?;
     let plan = Dispatcher::select(model, &policy, exec, None);
     match plan {
-        DispatchPlan::Concurrent => concurrent::solve_concurrent(
-            &Arc::new(model.clone()),
-            None,
-            &Arc::new(scaling),
-            policy,
-            exec,
-            control,
-        ),
-        DispatchPlan::Single(engine) => run_single_cold(view, &scaling, policy, engine, control),
+        DispatchPlan::Concurrent => {
+            let model_arc = Arc::new(model.clone());
+            let scaling_arc = Arc::new(scaling);
+            let lp_arc = Arc::new(lp);
+            concurrent::solve_concurrent(
+                concurrent::RaceInput {
+                    model: &model_arc,
+                    overlay: None,
+                    scaling: &scaling_arc,
+                    lp: &lp_arc,
+                },
+                policy,
+                exec,
+                control,
+            )
+        }
+        DispatchPlan::Single(engine) => {
+            run_single_cold(view, &scaling, &lp, policy, engine, control)
+        }
+    }
+}
+
+/// Builds a cold-start basis using triangular crash for simplex engines, falling back
+/// cleanly to the all-logical basis if the crash basis factorizes singular.
+pub(super) fn initial_cold_basis(
+    view: WorkingView<'_>,
+    lp: &ScaledLp,
+    policy: &SimplexPolicy,
+    engine: EngineKind,
+    control: &mut RunControl<'_>,
+) -> Result<Basis, Error> {
+    let mode = match engine {
+        EngineKind::Dual | EngineKind::Sifting => crash::CrashMode::Dual,
+        EngineKind::Primal => crash::CrashMode::Primal,
+        EngineKind::Barrier => return Basis::new_logical(view, policy.numerics()),
+    };
+    let partition = crash::build_basis(lp, mode, control)?;
+    if partition.is_all_logical() {
+        return Ok(Basis::from_partition(partition, policy.numerics()));
+    }
+    let mut basis = Basis::from_partition(partition, policy.numerics());
+    match basis.refactorize_scaled(lp, policy.numerics(), control) {
+        Ok(()) => Ok(basis),
+        Err(Error::SingularBasis { .. } | Error::NumericalFailure { .. }) => {
+            Basis::new_logical(view, policy.numerics())
+        }
+        Err(err) => Err(err),
     }
 }
 
 pub(super) fn run_single_cold_with_checkpoint(
     view: WorkingView<'_>,
     scaling: &Scaling,
+    lp: &ScaledLp,
     policy: SimplexPolicy,
     engine: EngineKind,
     control: &mut RunControl<'_>,
 ) -> Result<(Result<LpOutcome, Error>, EngineCheckpoint), Error> {
     let costs = ScaledCosts::from_model(view.model(), scaling)?;
-    let basis = Basis::new_logical(view, policy.numerics())?;
+    let basis = initial_cold_basis(view, lp, &policy, engine, control)?;
     let iterate = Iterate::initialize(view, scaling, basis.partition(), &costs)?;
     let mut workspace = SimplexWorkspace::for_model(view.model())?;
     let mut cp = EngineCheckpoint {
@@ -252,6 +307,7 @@ pub(super) fn run_single_cold_with_checkpoint(
         WarmContext {
             view,
             scaling,
+            lp,
             policy: &policy,
         },
         &mut cp,
@@ -264,11 +320,12 @@ pub(super) fn run_single_cold_with_checkpoint(
 pub(super) fn run_single_cold(
     view: WorkingView<'_>,
     scaling: &Scaling,
+    lp: &ScaledLp,
     policy: SimplexPolicy,
     engine: EngineKind,
     control: &mut RunControl<'_>,
 ) -> Result<LpOutcome, Error> {
-    run_single_cold_with_checkpoint(view, scaling, policy, engine, control)?.0
+    run_single_cold_with_checkpoint(view, scaling, lp, policy, engine, control)?.0
 }
 
 fn run_engine_with_recovery(
@@ -315,6 +372,7 @@ pub(super) fn run_engine(
     let env = SolveEnv::new(
         ctx.view,
         ctx.scaling,
+        ctx.lp,
         ctx.policy.numerics(),
         ctx.policy.pricing(),
         &cp.costs,

@@ -2,27 +2,65 @@
 //!
 //! Every triangular stage follows Gilbert and Peierls: an iterative depth-first search
 //! finds the steps the solve can reach from its nonzeros, and arithmetic then runs over
-//! those steps in topological order. When the reach exceeds `dim / DENSE_REACH_DIVISOR`,
-//! dense sweeps resume from the start of that stage, keeping completed stages intact.
+//! those steps in topological order. A 64-bit modulo support mask skips untouched row
+//! etas in O(1), and an adaptive exponential moving average (`reach_ema`) switches
+//! cleanly to direct dense sweeps when sustained reach exceeds the sparsity threshold.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use milp_core::index::{IndexVec, Key};
 use milp_core::sparse::Scattered;
-use milp_core::util::u32_to_usize;
+use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
-use super::{Factorization, RowEta};
+use super::arena::{EtaArena, PeerSlots, RowEta, SparseSlots};
+use super::{Factorization, ORDER_TOMBSTONE};
 use crate::error::{Error, Stage, TableKind};
 use crate::slot::{LpRow, Position};
 
 /// Sparse solves fall back to dense sweeps once `reach * DENSE_REACH_DIVISOR > dim`.
 const DENSE_REACH_DIVISOR: usize = 10;
 
-/// Off-diagonal entries of one triangular factor, doubling as its dependency graph.
-type Edges = IndexVec<Position, Vec<(Position, f64)>>;
+/// Adaptive `reach_ema` threshold above which DFS is skipped in favor of direct dense sweeps.
+const DENSE_EMA_THRESHOLD: f64 = 0.15;
 
-/// Reusable DFS reachability buffers avoiding per-solve heap allocations.
+/// Synthetic reach fraction fed into `reach_ema` when a stage exceeds the sparse reach cap.
+const DENSE_OVERFLOW_RATIO: f64 = 0.30;
+
+/// Number of consecutive direct dense solves before probing with DFS again.
+const EMA_PROBE_INTERVAL: u32 = 16;
+
+/// Uniform read-only adjacency view shared by packed `L` and peer-linked `U` arenas.
+trait Adjacency {
+    fn slot(&self, step: Position) -> Option<(&[Position], &[f64])>;
+    fn slot_indices(&self, step: Position) -> Option<&[Position]>;
+}
+
+impl Adjacency for SparseSlots {
+    #[inline]
+    fn slot(&self, step: Position) -> Option<(&[Position], &[f64])> {
+        SparseSlots::slot(self, step)
+    }
+
+    #[inline]
+    fn slot_indices(&self, step: Position) -> Option<&[Position]> {
+        SparseSlots::slot_indices(self, step)
+    }
+}
+
+impl Adjacency for PeerSlots<Position, Position> {
+    #[inline]
+    fn slot(&self, step: Position) -> Option<(&[Position], &[f64])> {
+        PeerSlots::slot(self, step)
+    }
+
+    #[inline]
+    fn slot_indices(&self, step: Position) -> Option<&[Position]> {
+        PeerSlots::slot(self, step).map(|(indices, _)| indices)
+    }
+}
+
+/// Reusable DFS reachability buffers and adaptive sparsity EMA avoiding per-solve allocations.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DfsScratch {
     /// Nonzero right-hand side entries of the current stage.
@@ -31,6 +69,10 @@ pub(crate) struct DfsScratch {
     order: Vec<Position>,
     /// Open steps with the index of their next unvisited child.
     stack: Vec<(Position, usize)>,
+    /// Exponential moving average of `reach / dim` (`0.125 * reach + 0.875 * prev`).
+    reach_ema: f64,
+    /// Consecutive direct dense solves executed while `reach_ema` exceeds the threshold.
+    dense_streak: u32,
 }
 
 impl DfsScratch {
@@ -55,6 +97,32 @@ impl DfsScratch {
         }
         Ok(())
     }
+
+    /// Returns `true` when sustained dense reach should skip DFS and run dense sweeps directly.
+    fn should_skip_dfs(&mut self) -> bool {
+        if self.reach_ema.total_cmp(&DENSE_EMA_THRESHOLD).is_gt() {
+            if self.dense_streak < EMA_PROBE_INTERVAL {
+                self.dense_streak = self.dense_streak.saturating_add(1);
+                return true;
+            }
+            self.dense_streak = 0;
+        }
+        false
+    }
+
+    /// Updates `reach_ema` via `0.125 * reach_ratio + 0.875 * prev`.
+    fn observe_reach(&mut self, reach_ratio: f64) {
+        self.reach_ema = 0.125 * reach_ratio + 0.875 * self.reach_ema;
+        if self.reach_ema.total_cmp(&DENSE_EMA_THRESHOLD).is_le() {
+            self.dense_streak = 0;
+        }
+    }
+
+    /// Returns the current normalized reach EMA (`0.0..=1.0`).
+    #[cfg(test)]
+    pub(super) const fn reach_ema(&self) -> f64 {
+        self.reach_ema
+    }
 }
 
 /// Reusable Forrest-Tomlin leaving-row elimination buffers avoiding per-pivot allocations.
@@ -68,18 +136,18 @@ pub(crate) struct EtaElimScratch {
     pub(super) generation: u32,
     /// Min-heap of active ranks for ascending Forrest-Tomlin row elimination.
     pub(super) heap: BinaryHeap<Reverse<usize>>,
+    /// Reusable multiplier output buffer committed into [`EtaArena`] on success.
+    pub(super) entries: Vec<(Position, f64)>,
 }
 
 impl EtaElimScratch {
-    /// Prepares reusable eta-elimination buffers sized for `dim` and returns the active stamp.
-    pub(super) fn begin(&mut self, dim: usize) -> u32 {
-        if self.work.len() != dim {
-            self.work.resize(dim, 0.0);
+    /// Prepares reusable eta-elimination buffers sized for `rank_cap` and returns the active stamp.
+    pub(super) fn begin(&mut self, rank_cap: usize) -> u32 {
+        if self.work.len() < rank_cap {
+            self.work.resize(rank_cap, 0.0);
         }
-        if self.stamp.len() != dim {
-            self.stamp.clear();
-            self.stamp.resize(dim, 0);
-            self.generation = 0;
+        if self.stamp.len() < rank_cap {
+            self.stamp.resize(rank_cap, 0);
         }
         self.heap.clear();
         if self.generation == u32::MAX {
@@ -106,26 +174,35 @@ struct Reach<'a, K> {
     marks: &'a mut Scattered<K>,
     work: &'a mut IndexVec<Position, f64>,
     limit: usize,
+    touched_mask: u64,
 }
 
 impl<'a, K: Key> Reach<'a, K> {
     fn new(marks: &'a mut Scattered<K>, work: &'a mut IndexVec<Position, f64>) -> Reach<'a, K> {
         let limit = work.len() / DENSE_REACH_DIVISOR;
-        Reach { marks, work, limit }
+        Reach {
+            marks,
+            work,
+            limit,
+            touched_mask: 0,
+        }
     }
 
     /// Marks `step` with value zero, returning `false` if it was already marked.
+    #[inline]
     fn enter(&mut self, step: Position) -> Result<bool, Error> {
         let key = K::from_index(step.get());
         if self.marks.is_marked(key) {
             return Ok(false);
         }
         self.marks.set(key, 0.0)?;
+        self.touched_mask |= EtaArena::slot_bit(step);
         *self.work.get_mut(step).ok_or(Error::DimensionMismatch)? = 0.0;
         Ok(true)
     }
 
     /// Returns the value at `step`, which is zero unless marked.
+    #[inline]
     fn value(&self, step: Position) -> Result<f64, Error> {
         if self.marks.is_marked(K::from_index(step.get())) {
             self.work.get(step).copied().ok_or(Error::DimensionMismatch)
@@ -135,11 +212,18 @@ impl<'a, K: Key> Reach<'a, K> {
     }
 
     /// Marks every step reachable from the seeds along `edges` and loads the seed values.
-    fn search(&mut self, edges: &Edges, dfs: &mut DfsScratch) -> Result<bool, Error> {
+    fn search(&mut self, edges: &impl Adjacency, dfs: &mut DfsScratch) -> Result<bool, Error> {
+        let dim = self.work.len();
         dfs.order.clear();
         dfs.stack.clear();
         self.marks.clear();
+        self.touched_mask = 0;
         if dfs.seeds.len() > self.limit {
+            if dim > 0 {
+                let ratio =
+                    u64_to_f64(usize_to_u64(dfs.seeds.len())) / u64_to_f64(usize_to_u64(dim));
+                dfs.observe_reach(f64_max(ratio, DENSE_OVERFLOW_RATIO));
+            }
             return Ok(false);
         }
         for &(seed, _) in &dfs.seeds {
@@ -148,8 +232,8 @@ impl<'a, K: Key> Reach<'a, K> {
             }
             dfs.stack.push((seed, 0));
             while let Some((step, next_idx)) = dfs.stack.last_mut() {
-                let children = edges.get(*step).ok_or(Error::DimensionMismatch)?;
-                let Some(&(child, _)) = children.get(*next_idx) else {
+                let children = edges.slot_indices(*step).ok_or(Error::DimensionMismatch)?;
+                let Some(&child) = children.get(*next_idx) else {
                     dfs.order.push(*step);
                     let _ = dfs.stack.pop();
                     continue;
@@ -157,6 +241,7 @@ impl<'a, K: Key> Reach<'a, K> {
                 *next_idx = next_idx.saturating_add(1);
                 if self.enter(child)? {
                     if self.marks.touched_count() > self.limit {
+                        dfs.observe_reach(DENSE_OVERFLOW_RATIO);
                         return Ok(false);
                     }
                     dfs.stack.push((child, 0));
@@ -167,6 +252,10 @@ impl<'a, K: Key> Reach<'a, K> {
         for &(seed, val) in &dfs.seeds {
             *self.work.get_mut(seed).ok_or(Error::DimensionMismatch)? = val;
         }
+        if dim > 0 {
+            let ratio = u64_to_f64(usize_to_u64(dfs.order.len())) / u64_to_f64(usize_to_u64(dim));
+            dfs.observe_reach(ratio);
+        }
         Ok(true)
     }
 
@@ -174,7 +263,7 @@ impl<'a, K: Key> Reach<'a, K> {
     fn eliminate(
         &mut self,
         order: &[Position],
-        edges: &Edges,
+        edges: &impl Adjacency,
         diag_inv: Option<&IndexVec<Position, f64>>,
     ) -> Result<(), Error> {
         for &step in order {
@@ -186,17 +275,22 @@ impl<'a, K: Key> Reach<'a, K> {
                 *slot_val *= table.get(step).copied().ok_or(Error::DimensionMismatch)?;
             }
             let val = *slot_val;
-            for &(child, mult) in edges.get(step).ok_or(Error::DimensionMismatch)? {
+            let (children, mults) = edges.slot(step).ok_or(Error::DimensionMismatch)?;
+            for (&child, &mult) in children.iter().zip(mults) {
                 *self.work.get_mut(child).ok_or(Error::DimensionMismatch)? -= mult * val;
             }
         }
         Ok(())
     }
 
-    /// Applies `E * w`, extending the reach to the eta target when it fills in.
-    fn eta_forward(&mut self, eta: &RowEta) -> Result<(), Error> {
+    /// Applies `E * w`, skipping untouched etas in O(1) via their support bitmask.
+    #[inline]
+    fn eta_forward(&mut self, eta: RowEta<'_>) -> Result<(), Error> {
+        if (self.touched_mask & eta.src_mask()) == 0 {
+            return Ok(());
+        }
         let mut delta = 0.0_f64;
-        for &(source, mult) in eta.entries() {
+        for (&source, &mult) in eta.indices().iter().zip(eta.values()) {
             let val = self.value(source)?;
             if val != 0.0 {
                 delta += mult * val;
@@ -205,18 +299,23 @@ impl<'a, K: Key> Reach<'a, K> {
         self.subtract(eta.target(), delta)
     }
 
-    /// Applies `E^T * w`, extending the reach to the eta sources when they fill in.
-    fn eta_transpose(&mut self, eta: &RowEta) -> Result<(), Error> {
+    /// Applies `E^T * w`, skipping untouched etas in O(1) when `target` is unmarked.
+    #[inline]
+    fn eta_transpose(&mut self, eta: RowEta<'_>) -> Result<(), Error> {
+        if !self.marks.is_marked(K::from_index(eta.target().get())) {
+            return Ok(());
+        }
         let val = self.value(eta.target())?;
         if val == 0.0 {
             return Ok(());
         }
-        for &(source, mult) in eta.entries() {
+        for (&source, &mult) in eta.indices().iter().zip(eta.values()) {
             self.subtract(source, mult * val)?;
         }
         Ok(())
     }
 
+    #[inline]
     fn subtract(&mut self, step: Position, delta: f64) -> Result<(), Error> {
         if delta != 0.0 {
             let _ = self.enter(step)?;
@@ -245,6 +344,7 @@ impl<'a, K: Key> Reach<'a, K> {
     /// Resets `work` to exactly `seeds` so dense sweeps can take over.
     fn densify(&mut self, seeds: &[(Position, f64)]) -> Result<(), Error> {
         self.marks.clear();
+        self.touched_mask = 0;
         self.work.fill(self.work.len(), 0.0);
         for &(step, val) in seeds {
             *self.work.get_mut(step).ok_or(Error::DimensionMismatch)? = val;
@@ -288,10 +388,10 @@ impl Reach<'_, Position> {
     ) -> Result<(), Error> {
         let stage = Stage::FtranOutput;
         dfs.load(rhs, &factor.row_perm.inv, Stage::FtranInput)?;
-        if !self.search(&factor.lower.cols, dfs)? {
+        if dfs.should_skip_dfs() || !self.search(&factor.lower.cols, dfs)? {
             self.densify(&dfs.seeds)?;
             factor.sweep_lower(self.work)?;
-            for eta in &factor.etas.entries {
+            for eta in factor.etas.iter() {
                 eta.apply_forward(self.work);
             }
             factor.sweep_upper(self.work)?;
@@ -303,7 +403,7 @@ impl Reach<'_, Position> {
             );
         }
         self.eliminate(&dfs.order, &factor.lower.cols, None)?;
-        for eta in &factor.etas.entries {
+        for eta in factor.etas.iter() {
             self.eta_forward(eta)?;
         }
 
@@ -336,16 +436,16 @@ impl Reach<'_, Position> {
         dfs: &mut DfsScratch,
     ) -> Result<bool, Error> {
         dfs.load(rhs, &factor.row_perm.inv, Stage::ForrestTomlinSpike)?;
-        if !self.search(&factor.lower.cols, dfs)? {
+        if dfs.should_skip_dfs() || !self.search(&factor.lower.cols, dfs)? {
             self.densify(&dfs.seeds)?;
             factor.sweep_lower(self.work)?;
-            for eta in &factor.etas.entries {
+            for eta in factor.etas.iter() {
                 eta.apply_forward(self.work);
             }
             return Ok(false);
         }
         self.eliminate(&dfs.order, &factor.lower.cols, None)?;
-        for eta in &factor.etas.entries {
+        for eta in factor.etas.iter() {
             self.eta_forward(eta)?;
         }
         Ok(true)
@@ -363,10 +463,10 @@ impl Reach<'_, LpRow> {
     ) -> Result<(), Error> {
         let stage = Stage::BtranOutput;
         dfs.load(rhs, &factor.col_perm.inv, Stage::BtranInput)?;
-        if !self.search(&factor.upper.rows, dfs)? {
+        if dfs.should_skip_dfs() || !self.search(&factor.upper.rows, dfs)? {
             self.densify(&dfs.seeds)?;
             factor.sweep_upper_transpose(self.work)?;
-            for eta in factor.etas.entries.iter().rev() {
+            for eta in factor.etas.iter().rev() {
                 eta.apply_transpose(self.work);
             }
             factor.sweep_lower_transpose(self.work)?;
@@ -379,7 +479,7 @@ impl Reach<'_, LpRow> {
         }
         let diag_inv = Some(&factor.upper.diag_inv);
         self.eliminate(&dfs.order, &factor.upper.rows, diag_inv)?;
-        for eta in factor.etas.entries.iter().rev() {
+        for eta in factor.etas.iter().rev() {
             self.eta_transpose(eta)?;
         }
 
@@ -407,12 +507,15 @@ impl Reach<'_, LpRow> {
 /// Dense triangular sweeps used when the reach exceeds the hyper-sparse threshold.
 impl Factorization {
     fn sweep_lower(&self, work: &mut IndexVec<Position, f64>) -> Result<(), Error> {
-        for (step, entries) in self.lower.cols.iter() {
+        let dim = self.dim();
+        for idx in 0..dim {
+            let step = TableKind::FactorSteps.key_from_usize::<Position>(idx)?;
             let val = work.get(step).copied().ok_or(Error::DimensionMismatch)?;
             if val == 0.0 {
                 continue;
             }
-            for &(row, mult) in entries {
+            let (rows, mults) = self.lower.cols.slot(step).ok_or(Error::DimensionMismatch)?;
+            for (&row, &mult) in rows.iter().zip(mults) {
                 *work.get_mut(row).ok_or(Error::DimensionMismatch)? -= mult * val;
             }
         }
@@ -421,6 +524,9 @@ impl Factorization {
 
     fn sweep_upper(&self, work: &mut IndexVec<Position, f64>) -> Result<(), Error> {
         for &step in self.upper.order.iter().rev() {
+            if step == ORDER_TOMBSTONE {
+                continue;
+            }
             self.sweep_pivot(step, &self.upper.cols, work)?;
         }
         Ok(())
@@ -428,6 +534,9 @@ impl Factorization {
 
     fn sweep_upper_transpose(&self, work: &mut IndexVec<Position, f64>) -> Result<(), Error> {
         for &step in &self.upper.order {
+            if step == ORDER_TOMBSTONE {
+                continue;
+            }
             self.sweep_pivot(step, &self.upper.rows, work)?;
         }
         Ok(())
@@ -436,7 +545,7 @@ impl Factorization {
     fn sweep_pivot(
         &self,
         step: Position,
-        edges: &Edges,
+        edges: &impl Adjacency,
         work: &mut IndexVec<Position, f64>,
     ) -> Result<(), Error> {
         let slot_val = work.get_mut(step).ok_or(Error::DimensionMismatch)?;
@@ -450,23 +559,26 @@ impl Factorization {
             .copied()
             .ok_or(Error::DimensionMismatch)?;
         let val = *slot_val;
-        for &(other, mult) in edges.get(step).ok_or(Error::DimensionMismatch)? {
+        let (others, mults) = edges.slot(step).ok_or(Error::DimensionMismatch)?;
+        for (&other, &mult) in others.iter().zip(mults) {
             *work.get_mut(other).ok_or(Error::DimensionMismatch)? -= mult * val;
         }
         Ok(())
     }
 
     fn sweep_lower_transpose(&self, work: &mut IndexVec<Position, f64>) -> Result<(), Error> {
-        for (idx, entries) in self.lower.cols.as_slice().iter().enumerate().rev() {
+        let dim = self.dim();
+        for idx in (0..dim).rev() {
+            let step = TableKind::FactorSteps.key_from_usize::<Position>(idx)?;
+            let (rows, mults) = self.lower.cols.slot(step).ok_or(Error::DimensionMismatch)?;
             let mut delta = 0.0_f64;
-            for &(row, mult) in entries {
+            for (&row, &mult) in rows.iter().zip(mults) {
                 let val = work.get(row).copied().ok_or(Error::DimensionMismatch)?;
                 if val != 0.0 {
                     delta += mult * val;
                 }
             }
             if delta != 0.0 {
-                let step = TableKind::FactorSteps.key_from_usize::<Position>(idx)?;
                 *work.get_mut(step).ok_or(Error::DimensionMismatch)? -= delta;
             }
         }

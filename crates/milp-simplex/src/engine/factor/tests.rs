@@ -396,7 +396,7 @@ fn failed_eta_update_leaves_factor_unchanged() {
     );
 
     let cap_err =
-        super::EtaLog::check_capacity(usize::try_from(u32::MAX).expect("fits").saturating_add(1))
+        super::EtaArena::check_capacity(usize::try_from(u32::MAX).expect("fits").saturating_add(1))
             .expect_err("eta capacity exceeded must fail");
     assert!(matches!(
         cap_err,
@@ -463,20 +463,16 @@ fn lower_rows_matches_lower_cols_transpose_and_is_sorted() {
     let fact =
         Factorization::from_triplets(3, &entries, SimplexPolicy::default().numerics()).expect("lu");
     let mut from_cols: Vec<(Position, Position, f64)> = Vec::new();
-    for (col, col_entries) in fact.lower.cols.iter() {
-        for &(row, val) in col_entries {
+    for (col, rows, vals) in fact.lower.cols.iter() {
+        for (&row, &val) in rows.iter().zip(vals) {
             from_cols.push((row, col, val));
         }
     }
     from_cols.sort_by_key(|&(row, col, _)| (row, col));
     let mut from_rows: Vec<(Position, Position, f64)> = Vec::new();
-    for (row, row_entries) in fact.lower.rows.iter() {
-        assert!(
-            row_entries
-                .windows(2)
-                .all(|w| matches!(w, [(a, _), (b, _)] if a < b))
-        );
-        for &(col, val) in row_entries {
+    for (row, cols, vals) in fact.lower.rows.iter() {
+        assert!(cols.windows(2).all(|w| matches!(w, [a, b] if a < b)));
+        for (&col, &val) in cols.iter().zip(vals) {
             from_rows.push((row, col, val));
         }
     }
@@ -538,13 +534,7 @@ fn sparse_solves_follow_row_etas_and_handle_dense_fallback() {
         }
     }
     assert_eq!(factor.eta_count(), 5);
-    assert!(
-        factor
-            .etas
-            .entries
-            .iter()
-            .any(|eta| !eta.entries().is_empty())
-    );
+    assert!(factor.etas.iter().any(|eta| !eta.is_empty()));
 
     let dim_hub = 200;
     let off_hub: Vec<(usize, usize, i8)> = (0..30).map(|idx| (100, 3 * idx, 1)).collect();
@@ -573,6 +563,268 @@ fn sparse_solves_follow_row_etas_and_handle_dense_fallback() {
             let _ = assert_sparse_matches_dense(&factor, &[(idx, 1.0)]);
         }
     }
+}
+
+#[test]
+fn dense_trailing_lu_handles_full_and_partial_dense_blocks() {
+    let dim = 32;
+    let mut entries = Vec::new();
+    for r in 0..dim {
+        let mut row_sum = 0.0_f64;
+        for c in 0..dim {
+            if r == c {
+                continue;
+            }
+            let val = f64::from(i8::try_from((r * 7 + c * 11) % 7).expect("i8") - 3);
+            if val != 0.0 {
+                row_sum += val.abs();
+                entries.push((key(r), key(c), val));
+            }
+        }
+        entries.push((key(r), key(r), row_sum + 3.0));
+    }
+    let policy = SimplexPolicy::default();
+    let factor = Factorization::from_triplets(dim, &entries, policy.numerics()).expect("dense lu");
+    let mut rhs: IndexVec<LpRow, f64> = IndexVec::new();
+    let mut dual_rhs: IndexVec<Position, f64> = IndexVec::new();
+    for i in 0..dim {
+        rhs.push(f64::from(u32::try_from(i % 5 + 1).expect("u32")))
+            .expect("rhs");
+        dual_rhs
+            .push(f64::from(i32::try_from(i % 7).expect("i32") - 3))
+            .expect("dual");
+    }
+    let x = solve_ftran(&factor, &rhs).expect("ftran");
+    assert!(max_diff(&mat_vec(dim, &entries, &x), rhs.as_slice()) < 1e-10);
+    let y = solve_btran(&factor, &dual_rhs).expect("btran");
+    assert!(max_diff(&mat_t_vec(dim, &entries, &y), dual_rhs.as_slice()) < 1e-10);
+
+    // Singular 20x20 dense block (last row duplicates row 0).
+    let sdim = 20;
+    let mut singular = Vec::new();
+    for r in 0..(sdim - 1) {
+        let mut row_sum = 0.0_f64;
+        for c in 0..sdim {
+            if r == c {
+                continue;
+            }
+            let v = if (r + c) % 2 == 0 { 1.0_f64 } else { -1.0_f64 };
+            row_sum += v.abs();
+            singular.push((key(r), key(c), v));
+        }
+        singular.push((key(r), key(r), row_sum + 2.0));
+    }
+    for c in 0..sdim {
+        let v = if c == 0 {
+            f64::from(u32::try_from(sdim - 1 + 2).expect("u32"))
+        } else if c % 2 == 0 {
+            1.0
+        } else {
+            -1.0
+        };
+        singular.push((key(sdim - 1), key(c), v));
+    }
+    let err = Factorization::from_triplets(sdim, &singular, policy.numerics())
+        .expect_err("singular dense trailing block");
+    assert_eq!(
+        err,
+        Error::SingularBasis {
+            rank: sdim - 1,
+            dim: sdim
+        }
+    );
+}
+
+#[test]
+fn forrest_tomlin_monotonic_order_compacts_after_many_updates() {
+    let dim = 24;
+    let off: Vec<(usize, usize, i8)> = (0..(dim - 1))
+        .flat_map(|i| [(i, i + 1, 1), (i + 1, i, -1)])
+        .collect();
+    let mut factor = dominant_factor(dim, &off, 3);
+    let mut entries: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    for &(r, c, v) in &off {
+        let _ = entries.insert((r, (c + 3) % dim), f64::from(v));
+    }
+    for r in 0..dim {
+        let mut sum = 2.0_f64;
+        for c in 0..dim {
+            if let Some(&v) = entries.get(&(r, c)) {
+                sum += v.abs();
+            }
+        }
+        let _ = entries.insert((r, (r + 3) % dim), sum);
+    }
+
+    let policy = SimplexPolicy::default();
+    let total_updates = 75_usize;
+    for step in 0..total_updates {
+        let leaving = step % dim;
+        let leaving_pos = key::<Position>((leaving + 3) % dim);
+        let mut spike: IndexVec<LpRow, f64> = IndexVec::constant(dim, 0.0);
+        *spike.get_mut(key(leaving)).expect("diag") = 30.0;
+        let r1 = (leaving + 1) % dim;
+        let r2 = (leaving + 5) % dim;
+        *spike.get_mut(key(r1)).expect("r1") = 1.5;
+        *spike.get_mut(key(r2)).expect("r2") = -1.0;
+
+        entries.retain(|&(_, c), _| c != leaving_pos.index());
+        for (r, &v) in spike.iter() {
+            if v != 0.0 {
+                let _ = entries.insert((r.index(), leaving_pos.index()), v);
+            }
+        }
+        apply_update(&mut factor, leaving_pos, &spike, policy.numerics()).expect("update");
+    }
+    assert_eq!(factor.eta_count(), total_updates);
+    assert!(factor.upper.order.len() <= dim.saturating_mul(2).max(64));
+
+    let triplets: Vec<(LpRow, Position, f64)> = entries
+        .into_iter()
+        .map(|((r, c), v)| (key(r), key(c), v))
+        .collect();
+    let mut rhs: IndexVec<LpRow, f64> = IndexVec::new();
+    let mut dual_rhs: IndexVec<Position, f64> = IndexVec::new();
+    for i in 0..dim {
+        rhs.push(f64::from(i32::try_from(i % 5).expect("i32") - 2))
+            .expect("rhs");
+        dual_rhs
+            .push(f64::from(i32::try_from((i + 2) % 5).expect("i32") - 2))
+            .expect("dual");
+    }
+    let x = solve_ftran(&factor, &rhs).expect("ftran");
+    assert!(max_diff(&mat_vec(dim, &triplets, &x), rhs.as_slice()) < 1e-8);
+    let y = solve_btran(&factor, &dual_rhs).expect("btran");
+    assert!(max_diff(&mat_t_vec(dim, &triplets, &y), dual_rhs.as_slice()) < 1e-8);
+}
+
+#[test]
+fn dfs_reach_ema_switches_and_probes_and_lu_work_reuses_cleanly() {
+    let dim = 60;
+    let factor = dominant_factor(dim, &[(1, 0, 1), (2, 1, 1)], 0);
+    let dim_u32 = u32::try_from(dim).expect("dim");
+    let mut work: IndexVec<Position, f64> = IndexVec::constant(dim, 0.0);
+    let mut out: Scattered<Position> = Scattered::new(dim_u32);
+    let mut dfs = DfsScratch::default();
+
+    let mut dense_rhs: Scattered<LpRow> = Scattered::new(dim_u32);
+    for idx in 0..dim {
+        dense_rhs.set(key(idx), 1.0).expect("set");
+    }
+    for _ in 0..4 {
+        factor
+            .ftran_sparse_with(&dense_rhs, &mut out, &mut work, ZERO_TOL, &mut dfs)
+            .expect("dense ftran");
+    }
+    assert!(dfs.reach_ema() > 0.15);
+
+    let mut sparse_rhs: Scattered<LpRow> = Scattered::new(dim_u32);
+    sparse_rhs.set(key(0), 2.0).expect("set");
+    let mut expected_rhs: IndexVec<LpRow, f64> = IndexVec::constant(dim, 0.0);
+    *expected_rhs.get_mut(key(0)).expect("row") = 2.0;
+    let expected = solve_ftran(&factor, &expected_rhs).expect("expected");
+    for _ in 0..20 {
+        factor
+            .ftran_sparse_with(&sparse_rhs, &mut out, &mut work, ZERO_TOL, &mut dfs)
+            .expect("sparse ftran");
+        for (pos, &exp) in expected.iter() {
+            let got = out.get(pos).expect("val");
+            assert!((got - exp).abs() < 1e-12);
+        }
+    }
+
+    let mut columns = Lines::with_capacity(dim_u32, dim, dim);
+    for col in 0..dim {
+        columns.push_line([(key(col), 2.0)]).expect("push_line");
+    }
+    let policy = SimplexPolicy::default();
+    let numerics = policy.numerics();
+    let mut lu_work = super::LuWork::default();
+    let f1 = Factorization::factorize_with_tol_with(dim, &columns, numerics, 0.1, &mut lu_work)
+        .expect("f1");
+    let f2 = Factorization::factorize_with_tol_with(dim, &columns, numerics, 0.1, &mut lu_work)
+        .expect("f2");
+    assert_eq!(f1.current_nnz(), f2.current_nnz());
+    assert_eq!(f1.dim(), f2.dim());
+    let x1 = solve_ftran(&f1, &expected_rhs).expect("x1");
+    let x2 = solve_ftran(&f2, &expected_rhs).expect("x2");
+    assert!(
+        max_diff(x1.as_slice(), x2.as_slice())
+            .total_cmp(&0.0)
+            .is_eq()
+    );
+}
+
+#[test]
+fn markowitz_escalation_tiers_never_lower_one_and_accept_spread() {
+    let entries = vec![
+        (LpRow::new(0), Position::new(0), 1e-4),
+        (LpRow::new(0), Position::new(1), 1.0),
+        (LpRow::new(1), Position::new(0), 1.0),
+        (LpRow::new(1), Position::new(1), 1e5),
+    ];
+    let dim_u32 = 2_u32;
+    let mut buckets: Vec<Vec<(LpRow, f64)>> = vec![Vec::new(), Vec::new()];
+    for &(r, c, v) in &entries {
+        buckets.get_mut(c.index()).expect("bucket").push((r, v));
+    }
+    let mut cols = Lines::with_capacity(dim_u32, 2, entries.len());
+    for mut b in buckets {
+        b.sort_by_key(|&(r, _)| r);
+        cols.push_line(b).expect("line");
+    }
+    let policy = SimplexPolicy::default();
+    let numerics = policy.numerics();
+    let f_one = Factorization::factorize_with_tol(2, &cols, numerics, 1.0).expect("tol=1.0");
+    let f_low = Factorization::factorize_with_tol(2, &cols, numerics, 0.01).expect("tol=0.01");
+    let mut rhs: IndexVec<LpRow, f64> = IndexVec::new();
+    rhs.push(1.0).expect("r0");
+    rhs.push(2.0).expect("r1");
+    let x_one = solve_ftran(&f_one, &rhs).expect("x_one");
+    let x_low = solve_ftran(&f_low, &rhs).expect("x_low");
+    assert!(max_diff(&mat_vec(2, &entries, &x_one), rhs.as_slice()) < 1e-9);
+    assert!(max_diff(&mat_vec(2, &entries, &x_low), rhs.as_slice()) < 1e-9);
+
+    let (tiers_one, count_one) = super::LuWork::markowitz_tiers(1.0);
+    assert_eq!(count_one, 1);
+    assert!(tiers_one[0].total_cmp(&1.0).is_eq());
+    let (tiers_low, count_low) = super::LuWork::markowitz_tiers(0.01);
+    assert_eq!(
+        tiers_low.get(..count_low).expect("tiers"),
+        &[0.01, 0.1, 0.25, 0.5, 0.99]
+    );
+}
+
+#[test]
+fn singleton_evicts_singular_entries_and_returns_first_valid() {
+    let dim = 8;
+    let mut columns = Lines::with_capacity(8, dim, 10);
+    columns.push_line([(LpRow::new(0), 1e-10)]).expect("c0");
+    columns.push_line([(LpRow::new(1), 2.0)]).expect("c1");
+    columns.push_line([(LpRow::new(2), 3.0)]).expect("c2");
+    for idx in 3..dim {
+        let row = LpRow::new(u32::try_from(idx).expect("idx"));
+        columns.push_line([(row, 4.0)]).expect("diag");
+    }
+    let policy = SimplexPolicy::default();
+    let numerics = policy.numerics();
+    let mut work = super::LuWork::default();
+    let attempt = Factorization::factorize_attempt_with(dim, &columns, numerics, 0.1, &mut work)
+        .expect("attempt");
+    assert!(matches!(
+        attempt,
+        super::FactorAttempt::Singular { rank: 7, .. }
+    ));
+
+    // Directly confirm first valid singleton returns immediately and leaves remaining
+    // valid singletons in bucket 1 while evicting the singular singleton.
+    let (first, still_queued, second) = work
+        .probe_singletons(dim, &columns, numerics)
+        .expect("probe_singletons");
+    assert!(first.is_some());
+    assert!(still_queued);
+    assert!(second.is_some());
+    assert_ne!(second, first);
 }
 
 #[test]

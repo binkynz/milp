@@ -9,13 +9,13 @@ mod push;
 mod ratio;
 
 use milp_core::clock::{CounterFamily, Ops};
-use milp_core::domain::{BoundSide, Interval};
+use milp_core::domain::BoundSide;
 use milp_core::util::usize_to_u64;
 
 use crate::counter::{RunControl, StopKind};
 use crate::engine::barrier::BarrierPoint;
-use crate::engine::bound::WorkingView;
-use crate::engine::kernel::{SolveEnv, extract_col_sparse};
+use crate::engine::bound::{ScaledLp, WorkingView};
+use crate::engine::kernel::{SolveEnv, extract_col_scaled};
 use crate::engine::phase::PhaseOutcome;
 use crate::engine::scale::Scaling;
 use crate::engine::state::{
@@ -24,7 +24,6 @@ use crate::engine::state::{
 };
 use crate::engine::{dual, primal};
 use crate::error::{Error, Stage};
-use crate::model::Model;
 use crate::policy::Numerics;
 use crate::slot::{Col, Position, logical_col, structural_col};
 
@@ -47,15 +46,16 @@ pub(crate) fn crossover(
         return Ok(PhaseOutcome::Stopped(stop));
     }
     let pushed = {
-        let mut engine = CrossoverEngine {
+        let mut pusher = Pusher {
             view: env.view,
             scaling: env.scaling,
+            lp: env.lp,
             numerics: env.numerics,
             basis: &mut state.basis,
             iterate: &mut state.iterate,
             ws: workspace,
         };
-        engine.run_push(point, control)
+        pusher.run_push(point, control)
     };
     match pushed {
         Ok(Some(stop)) => return Ok(PhaseOutcome::Stopped(stop)),
@@ -94,20 +94,17 @@ pub(crate) fn crossover(
 }
 
 /// Crossover push engine borrowing single-owner components directly (no mirrored `reduced`).
-struct CrossoverEngine<'a> {
+struct Pusher<'a> {
     view: WorkingView<'a>,
     scaling: &'a Scaling,
+    lp: &'a ScaledLp,
     numerics: &'a Numerics,
     basis: &'a mut Basis,
     iterate: &'a mut Iterate,
     ws: &'a mut SimplexWorkspace,
 }
 
-impl<'a> CrossoverEngine<'a> {
-    fn model(&self) -> &'a Model {
-        self.view.model()
-    }
-
+impl Pusher<'_> {
     fn run_push(
         &mut self,
         point: &BarrierPoint,
@@ -182,7 +179,7 @@ impl<'a> CrossoverEngine<'a> {
                 .ok_or(Error::DimensionMismatch)? = scaled_dual;
         }
         self.iterate.recompute_primal_basic(
-            EvalEnv::new(self.view, self.scaling, self.numerics),
+            EvalEnv::new(self.view, self.scaling, self.lp, self.numerics),
             self.basis,
             self.ws,
             control,
@@ -212,16 +209,18 @@ impl<'a> CrossoverEngine<'a> {
                 && distance.total_cmp(&(SNAP_WITH_COST_TOL * scale)).is_le())
     }
 
-    fn interval(&self, col: Col) -> Result<Interval<i64>, Error> {
-        self.view.ext_col_bounds(col)
-    }
-
     fn bounds(&self, col: Col) -> Result<(Option<f64>, Option<f64>), Error> {
-        self.view.scaled_col_bounds(col, self.scaling)
+        let range = self.lp.range(col).ok_or(Error::DimensionMismatch)?;
+        Ok((range.lower_opt(), range.upper_opt()))
     }
 
     fn bound_status(&self, col: Col, side: BoundSide) -> Result<Status, Error> {
-        if self.interval(col)?.is_fixed() {
+        if self
+            .lp
+            .range(col)
+            .ok_or(Error::DimensionMismatch)?
+            .is_fixed()
+        {
             return Ok(Status::Fixed);
         }
         Ok(match side {
@@ -275,7 +274,7 @@ impl<'a> CrossoverEngine<'a> {
     }
 
     fn load_image(&mut self, col: Col, control: &mut RunControl<'_>) -> Result<(), Error> {
-        extract_col_sparse(self.model(), self.scaling, col, &mut self.ws.tableau.spike)?;
+        extract_col_scaled(self.lp, col, &mut self.ws.tableau.spike)?;
         self.basis.ftran_sparse_with(
             &self.ws.tableau.spike,
             &mut self.ws.tableau.alpha,
@@ -326,7 +325,7 @@ impl<'a> CrossoverEngine<'a> {
     }
 
     fn rebuild(&mut self, control: &mut RunControl<'_>) -> Result<(), Error> {
-        let env = EvalEnv::new(self.view, self.scaling, self.numerics);
+        let env = EvalEnv::new(self.view, self.scaling, self.lp, self.numerics);
         let _ = self.basis.refactorize_or_repair(
             env,
             self.iterate,
@@ -348,7 +347,7 @@ impl<'a> CrossoverEngine<'a> {
         let before = self.value(entering)?;
         let leaving = self.basic_col(position)?;
         self.advance(entering, delta)?;
-        let env = EvalEnv::new(self.view, self.scaling, self.numerics);
+        let env = EvalEnv::new(self.view, self.scaling, self.lp, self.numerics);
         let mut outcome = self.basis.pivot(
             env,
             PivotSpec {
@@ -385,12 +384,8 @@ impl<'a> CrossoverEngine<'a> {
             self.rebuild(control)?;
             return Ok(false);
         }
-        self.iterate.sync_nonbasic_primal(
-            self.view,
-            self.scaling,
-            self.basis.partition(),
-            leaving,
-        )?;
+        self.iterate
+            .sync_nonbasic_primal_scaled(self.lp, self.basis.partition(), leaving)?;
         if matches!(outcome, PivotOutcome::NeedsRefactor(_)) {
             self.rebuild(control)?;
         } else if is_retry {

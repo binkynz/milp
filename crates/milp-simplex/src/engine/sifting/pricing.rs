@@ -1,13 +1,13 @@
 //! Pricing of inactive columns directly from `iterate.reduced_costs` or Farkas rays.
 
 use milp_core::index::{BitSet, IndexVec};
-use milp_core::util::{f64_max, i64_to_f64, sort_by_score_desc};
+use milp_core::util::{f64_max, sort_by_score_desc};
 
 use super::ScanMeter;
 use crate::counter::{RunControl, StopKind};
 use crate::engine::kernel::SolveEnv;
 use crate::engine::state::EngineState;
-use crate::error::{Error, Stage};
+use crate::error::{Error, Stage, TableKind};
 use crate::slot::{LpCol, LpRow, structural_col};
 
 #[derive(Clone, Copy, Debug)]
@@ -30,9 +30,10 @@ pub(super) fn price_inactive(
     batch: &mut PriceBatch<'_>,
     control: &mut RunControl<'_>,
 ) -> Result<Option<StopKind>, Error> {
-    let model = env.view.model();
+    let var_count = env.lp.var_count();
     batch.out.clear();
-    for lp_col in model.bounds().keys() {
+    for col_idx in 0..var_count {
+        let lp_col = TableKind::SiftingVars.key_from_usize::<LpCol>(col_idx)?;
         if active.contains(lp_col) {
             continue;
         }
@@ -53,7 +54,8 @@ pub(super) fn price_inactive(
                 stage: Stage::SiftingReducedCost,
             });
         }
-        let tol = env.numerics.dual_tol_for(env.costs.var_cost(lp_col)?);
+        let cost = env.lp.var_cost(lp_col).ok_or(Error::DimensionMismatch)?;
+        let tol = env.numerics.dual_tol_for(cost);
         let score = status.dual_violation(rc, tol);
         if score.total_cmp(&0.0).is_gt() {
             batch.out.push(Candidate { col: lp_col, score });
@@ -76,7 +78,7 @@ pub(super) fn price_farkas_inactive(
     batch: &mut PriceBatch<'_>,
     control: &mut RunControl<'_>,
 ) -> Result<Option<StopKind>, Error> {
-    let model = env.view.model();
+    let var_count = env.lp.var_count();
     batch.out.clear();
     let mut largest = 0.0_f64;
     let mut scaled_y: IndexVec<LpRow, f64> = IndexVec::with_capacity(farkas.len());
@@ -98,7 +100,8 @@ pub(super) fn price_farkas_inactive(
     }
 
     let tol = env.numerics.dual_tol().get();
-    for lp_col in model.bounds().keys() {
+    for col_idx in 0..var_count {
+        let lp_col = TableKind::SiftingVars.key_from_usize::<LpCol>(col_idx)?;
         if active.contains(lp_col) {
             continue;
         }
@@ -108,10 +111,9 @@ pub(super) fn price_farkas_inactive(
             .partition()
             .status(ext)
             .ok_or(Error::DimensionMismatch)?;
-        let (rows, coeffs) = model.col(lp_col).ok_or(Error::DimensionMismatch)?;
+        let (rows, vals) = env.lp.col_entries(lp_col).ok_or(Error::DimensionMismatch)?;
         let mut rc = 0.0_f64;
-        for (&row, &coeff) in rows.iter().zip(coeffs) {
-            let entry = env.scaling.scale_coeff(row, lp_col, i64_to_f64(coeff))?;
+        for (&row, &entry) in rows.iter().zip(vals) {
             let y = scaled_y.get(row).copied().ok_or(Error::DimensionMismatch)?;
             rc -= entry * y;
         }

@@ -7,7 +7,7 @@ mod ratio;
 mod restore;
 pub(crate) mod weights;
 
-use milp_core::index::{BitSet, IndexVec};
+use milp_core::index::{BitSet, IndexVec, Worklist};
 use milp_core::sparse::Scattered;
 
 use self::bounds::{BoxBounds, ColumnRange};
@@ -15,30 +15,37 @@ use self::iterate::{Iteration, LeavingRow};
 use self::ratio::RatioTest;
 use self::weights::DualWeights;
 use crate::counter::RunControl;
-use crate::engine::kernel::{PerturbState, SimplexLoop, SolveEnv, extract_col_sparse};
+use crate::engine::kernel::{PerturbState, SimplexLoop, SolveEnv, extract_col_scaled};
 use crate::engine::phase::PhaseOutcome;
 use crate::engine::state::{EngineState, SimplexWorkspace};
 use crate::error::{Error, Stage, TableKind};
-use crate::model::Model;
 use crate::slot::{Col, LpCol, LpRow, Position, structural_col};
 
 /// Roundoff allowance on row activities relative to the largest primal value.
 const ACTIVITY_ROUNDOFF: f64 = 1e-11;
 /// Deterministic dual cost perturbation seed.
 const PERTURB_SEED: u64 = 0x6475_616C;
-/// Perturbation multiplier over local dual tolerance.
-const PERTURB_FACTOR: f64 = 50.0;
+/// Base perturbation multiplier relative to each column's `dual_tol`.
+const PERTURB_BASE_MULT: f64 = 10.0;
+/// Maximum perturbation multiplier relative to each column's `dual_tol`.
+const PERTURB_MAX_MULT: f64 = 1e4;
+/// Geometric escalation factor applied between perturbation rounds.
+const PERTURB_GEOM_STEP: f64 = 10.0;
+/// Maximum allowed cumulative dual shift relative to `max(1.0, ||c||_inf)`.
+const SHIFT_CAP_FRACTION: f64 = 1e-2;
 
 /// Bound-flip ratio-test state and applied dual cost shifts.
 struct FlipState {
     shifts: IndexVec<Col, f64>,
     ratio: RatioTest,
+    cost_norm_inf: f64,
 }
 
-/// Reusable sparse buffers for bound-flip solves, kept separate from [`DualEngine`].
+/// Reusable sparse buffers and infeasible-row worklist, kept separate from [`Engine`].
 struct FlipScratch {
     rhs: Scattered<LpRow>,
     sol: Scattered<Position>,
+    infeasible_rows: Worklist<Position>,
 }
 
 /// Mutable scratch bundle threaded through dual simplex iterations.
@@ -79,12 +86,13 @@ pub(crate) fn solve_dual_masked(
     let mut flip = FlipScratch {
         rhs: Scattered::new(rows),
         sol: Scattered::new(rows),
+        infeasible_rows: Worklist::new(rows),
     };
     let mut work = DualWork {
         ws: workspace,
         flip: &mut flip,
     };
-    DualEngine::new(env, state, allowed_cols, control)?.run(&mut work)
+    Engine::new(env, state, allowed_cols, control)?.run(&mut work)
 }
 
 enum Step {
@@ -94,7 +102,7 @@ enum Step {
 }
 
 /// Single-owner dual simplex engine (`8` fields).
-struct DualEngine<'a, 'clock> {
+struct Engine<'a, 'clock> {
     env: SolveEnv<'a>,
     state: &'a mut EngineState,
     control: &'a mut RunControl<'clock>,
@@ -105,14 +113,14 @@ struct DualEngine<'a, 'clock> {
     scope: DualScope<'a>,
 }
 
-impl<'a, 'clock> DualEngine<'a, 'clock> {
+impl<'a, 'clock> Engine<'a, 'clock> {
     fn new(
         env: SolveEnv<'a>,
         state: &'a mut EngineState,
         allowed_cols: Option<&'a BitSet<LpCol>>,
         control: &'a mut RunControl<'clock>,
-    ) -> Result<DualEngine<'a, 'clock>, Error> {
-        let rows = TableKind::DualRows.checked_len(env.view.row_count())?;
+    ) -> Result<Engine<'a, 'clock>, Error> {
+        let rows = TableKind::DualRows.checked_len(env.lp.row_count())?;
         let col_count = state.basis.partition().col_count();
         let cols = TableKind::DualCols.checked_len(col_count)?;
         let weights = DualWeights::new(
@@ -121,16 +129,19 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
             cols,
             env.numerics.min_edge_weight().get(),
         );
-        Ok(DualEngine {
+        let cost_norm_inf = env.lp.min_costs().norm_inf();
+        let perturb = PerturbState::adaptive(PERTURB_SEED, PERTURB_BASE_MULT, PERTURB_MAX_MULT);
+        Ok(Engine {
             env,
             state,
             control,
             progress: SimplexLoop::dual(),
-            perturb: PerturbState::new(PERTURB_SEED, PERTURB_FACTOR),
+            perturb,
             weights,
             flip: FlipState {
                 shifts: IndexVec::constant(col_count, 0.0),
                 ratio: RatioTest::default(),
+                cost_norm_inf,
             },
             scope: DualScope {
                 aux_bounds: None,
@@ -139,15 +150,11 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
         })
     }
 
-    fn model(&self) -> &'a Model {
-        self.env.view.model()
-    }
-
     fn col_allowed(&self, col: Col) -> bool {
         let Some(mask) = self.scope.allowed_cols else {
             return true;
         };
-        if col.index() < self.env.view.var_count() {
+        if col.index() < self.env.lp.var_count() {
             mask.contains(LpCol::new(col.get()))
         } else {
             true
@@ -277,10 +284,16 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
 
     fn recession_ray(&self) -> Result<Option<IndexVec<LpCol, f64>>, Error> {
         let snap = self.env.numerics.primal_tol().get();
-        let mut ray: IndexVec<LpCol, f64> = IndexVec::with_capacity(self.env.view.var_count());
+        let var_count = self.env.lp.var_count();
+        let mut ray: IndexVec<LpCol, f64> = IndexVec::with_capacity(var_count);
         let mut rate = 0.0;
-        for lp_col in self.model().bounds().keys() {
-            let cost = self.env.costs.var_cost(lp_col)?;
+        for col_idx in 0..var_count {
+            let lp_col = TableKind::DualCols.key_from_usize::<LpCol>(col_idx)?;
+            let cost = self
+                .env
+                .lp
+                .var_cost(lp_col)
+                .ok_or(Error::DimensionMismatch)?;
             let col = structural_col(lp_col);
             let raw = self
                 .state
@@ -307,10 +320,7 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
     fn is_primal_consistent(&self) -> bool {
         let largest = self.state.iterate.primal.norm_inf();
         let limit = self.env.numerics.drift_limit().get() + ACTIVITY_ROUNDOFF * largest;
-        let residual = self
-            .state
-            .iterate
-            .max_primal_residual(self.model(), self.env.scaling);
+        let residual = self.state.iterate.max_primal_residual_scaled(self.env.lp);
         residual.is_finite() && residual.total_cmp(&limit).is_le()
     }
 
@@ -328,12 +338,7 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
                 .partition()
                 .basic_col(position)
                 .ok_or(Error::DimensionMismatch)?;
-            extract_col_sparse(
-                self.model(),
-                self.env.scaling,
-                col,
-                &mut work.ws.tableau.spike,
-            )?;
+            extract_col_scaled(self.env.lp, col, &mut work.ws.tableau.spike)?;
             let mut error = if position == leaving.position {
                 -1.0
             } else {
@@ -371,7 +376,7 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
             }
             let rc = self.reduced_cost(col)?;
             let tol = self.dual_tol(col)?;
-            let range = ColumnRange::working(self.env.view, self.env.scaling, col)?;
+            let range = ColumnRange::working(self.env.lp, col)?;
             let resting = if self.scope.aux_bounds.is_some() {
                 range.place(status, rc, tol)
             } else {
@@ -386,16 +391,13 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
 
     fn range(&self, col: Col) -> Result<ColumnRange, Error> {
         match self.scope.aux_bounds {
-            Some(boxes) => Ok(boxes.relax(self.env.view.ext_col_bounds(col)?)),
-            None => ColumnRange::working(self.env.view, self.env.scaling, col),
+            Some(boxes) => Ok(boxes.relax(self.env.lp.range(col).ok_or(Error::DimensionMismatch)?)),
+            None => ColumnRange::working(self.env.lp, col),
         }
     }
 
     fn dual_tol(&self, col: Col) -> Result<f64, Error> {
-        let cost =
-            self.env
-                .costs
-                .col_cost(self.env.view.var_count(), self.env.view.row_count(), col)?;
+        let cost = self.env.lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
         Ok(self.env.numerics.dual_tol_for(cost))
     }
 

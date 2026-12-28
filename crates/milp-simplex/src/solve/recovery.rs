@@ -18,7 +18,7 @@ use milp_core::util::f64_max;
 use super::certify::{self, PhaseResolution};
 use super::{EngineCheckpoint, WarmContext, run_engine};
 use crate::counter::RunControl;
-use crate::engine::bound::WorkingView;
+use crate::engine::bound::{ScaledLp, WorkingView};
 use crate::engine::presolve::Postsolve;
 use crate::engine::scale::Scaling;
 use crate::engine::state::{
@@ -144,6 +144,7 @@ pub(super) fn recover_warm(
     }
     let view = ctx.view;
     let scaling = ctx.scaling;
+    let lp = ctx.lp;
     let policy = ctx.policy;
     let mut tracker = RecoveryTracker::new(start.reason);
     let primary_simplex = start.simplex_engine();
@@ -198,10 +199,11 @@ pub(super) fn recover_warm(
     let tight_ctx = WarmContext {
         view,
         scaling,
+        lp,
         policy: &tight_policy,
     };
     match cp.state.basis.refactorize_or_repair(
-        EvalEnv::new(view, scaling, tight_policy.numerics()),
+        EvalEnv::new(view, scaling, lp, tight_policy.numerics()),
         &mut cp.state.iterate,
         RepairMode::RestingBound,
         control,
@@ -255,11 +257,13 @@ fn try_unscaled_polish(
 ) -> Result<Option<LpOutcome>, Error> {
     let unscaled = Scaling::compute(&ctx.view, ScalingMode::Off);
     let unscaled_policy = ctx.policy.with_scaling(ScalingMode::Off);
+    let plain_lp = ScaledLp::from_view(ctx.view, &unscaled, unscaled_policy.numerics())?;
     let mut unscaled_cp =
         rescale_checkpoint(ctx.view, ctx.scaling, &unscaled, cp, &unscaled_policy)?;
     let warm_ctx = WarmContext {
         view: ctx.view,
         scaling: &unscaled,
+        lp: &plain_lp,
         policy: &unscaled_policy,
     };
     if let Some(outcome) = tracker.note(try_engine(
@@ -292,10 +296,11 @@ pub(super) fn recover_post_presolve(
     }
     let view = WorkingView::from_model(original);
     let scaling = Scaling::compute(&view, policy.scaling());
+    let lp = ScaledLp::from_view(view, &scaling, policy.numerics())?;
     let partition = match postsolve.recover_basis(original, reduced_cp.state.basis.partition()) {
         Ok(partition) => partition,
         Err(Error::NumericalFailure { .. } | Error::SingularBasis { .. }) => {
-            return super::run_single_cold(view, &scaling, policy, EngineKind::Dual, control);
+            return super::run_single_cold(view, &scaling, &lp, policy, EngineKind::Dual, control);
         }
         Err(err) => return Err(err),
     };
@@ -307,7 +312,7 @@ pub(super) fn recover_post_presolve(
         state: EngineState { basis, iterate },
         costs,
     };
-    let warm_env = EvalEnv::new(view, &scaling, policy.numerics());
+    let warm_env = EvalEnv::new(view, &scaling, &lp, policy.numerics());
     let warm_res = warm_cp
         .state
         .basis
@@ -337,7 +342,7 @@ pub(super) fn recover_post_presolve(
     match warm_res {
         Ok(()) => {}
         Err(Error::NumericalFailure { .. } | Error::SingularBasis { .. }) => {
-            return super::run_single_cold(view, &scaling, policy, EngineKind::Dual, control);
+            return super::run_single_cold(view, &scaling, &lp, policy, EngineKind::Dual, control);
         }
         Err(err) => return Err(err),
     }
@@ -345,6 +350,7 @@ pub(super) fn recover_post_presolve(
         WarmContext {
             view,
             scaling: &scaling,
+            lp: &lp,
             policy: &policy,
         },
         RecoveryStart::breakdown(EngineKind::Dual),
@@ -357,7 +363,7 @@ pub(super) fn recover_post_presolve(
             if let Some(stop) = control.stop_reason() {
                 Ok(LpOutcome::Stopped(stop))
             } else {
-                super::run_single_cold(view, &scaling, policy, EngineKind::Dual, control)
+                super::run_single_cold(view, &scaling, &lp, policy, EngineKind::Dual, control)
             }
         }
         Err(err) => Err(err),

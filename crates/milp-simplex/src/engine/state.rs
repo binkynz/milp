@@ -11,6 +11,7 @@
 //! backdoors that could desynchronize the partition from its LU factorization.
 
 mod basis;
+pub(crate) mod crash;
 mod partition;
 
 use milp_core::clock::Ops;
@@ -20,12 +21,14 @@ use milp_core::sparse::Scattered;
 use milp_core::units::Peak;
 use milp_core::util::{i64_to_f64, usize_to_u64};
 
-pub(crate) use self::basis::{Basis, PivotOutcome, PivotSpec, RepairMode, extract_col_sparse};
-pub(crate) use self::partition::{
-    ColumnKind, Partition, Status, classify_col, logical_col, structural_col,
-};
+#[cfg(test)]
+pub(crate) use self::basis::extract_col_sparse;
+pub(crate) use self::basis::{Basis, PivotOutcome, PivotSpec, RepairMode, extract_col_scaled};
+#[cfg(test)]
+pub(crate) use self::partition::{ColumnKind, classify_col};
+pub(crate) use self::partition::{Partition, Status, logical_col, structural_col};
 use crate::counter::RunControl;
-use crate::engine::bound::WorkingView;
+use crate::engine::bound::{ScaledLp, WorkingView};
 use crate::engine::factor::FactorScratch;
 use crate::engine::scale::Scaling;
 use crate::error::{Error, TableKind};
@@ -40,11 +43,12 @@ pub(crate) struct EngineState {
     pub(crate) iterate: Iterate,
 }
 
-/// Borrowed working view, scaling, and numerics shared by state recomputation and repair.
+/// Borrowed working view, pre-scaled LP view, and numerics shared by state
+/// recomputation and repair.
 #[derive(Clone, Copy)]
 pub(crate) struct EvalEnv<'a> {
     pub(crate) view: WorkingView<'a>,
-    pub(crate) scaling: &'a Scaling,
+    pub(crate) lp: &'a ScaledLp,
     pub(crate) numerics: &'a Numerics,
 }
 
@@ -52,13 +56,11 @@ impl<'a> EvalEnv<'a> {
     pub(crate) const fn new(
         view: WorkingView<'a>,
         scaling: &'a Scaling,
+        lp: &'a ScaledLp,
         numerics: &'a Numerics,
     ) -> EvalEnv<'a> {
-        EvalEnv {
-            view,
-            scaling,
-            numerics,
-        }
+        let _ = scaling;
+        EvalEnv { view, lp, numerics }
     }
 }
 
@@ -89,19 +91,6 @@ impl ScaledCosts {
     /// Returns the scaled minimization cost of structural column `col`.
     pub(crate) fn var_cost(&self, col: LpCol) -> Result<f64, Error> {
         self.costs.get(col).copied().ok_or(Error::DimensionMismatch)
-    }
-
-    /// Returns the scaled minimization cost of extended column `col` (`0.0` for logicals).
-    pub(crate) fn col_cost(
-        &self,
-        var_count: usize,
-        row_count: usize,
-        col: Col,
-    ) -> Result<f64, Error> {
-        match classify_col(var_count, row_count, col)? {
-            ColumnKind::Structural(lp_col) => self.var_cost(lp_col),
-            ColumnKind::Logical(_) => Ok(0.0),
-        }
     }
 }
 
@@ -216,20 +205,18 @@ impl Iterate {
         })
     }
 
-    /// Synchronizes a single nonbasic column primal to its resting bound.
-    pub(crate) fn sync_nonbasic_primal(
+    /// Synchronizes a single nonbasic column primal to its resting bound using `lp`.
+    pub(crate) fn sync_nonbasic_primal_scaled(
         &mut self,
-        view: WorkingView<'_>,
-        scaling: &Scaling,
+        lp: &ScaledLp,
         partition: &Partition,
         col: Col,
     ) -> Result<(), Error> {
         let status = partition.status(col).ok_or(Error::DimensionMismatch)?;
+        let range = lp.range(col).ok_or(Error::DimensionMismatch)?;
         let target = match status {
-            Status::AtLower | Status::Fixed => {
-                view.scaled_col_bound(col, BoundSide::Lower, scaling)?
-            }
-            Status::AtUpper => view.scaled_col_bound(col, BoundSide::Upper, scaling)?,
+            Status::AtLower | Status::Fixed => range.lower_opt(),
+            Status::AtUpper => range.upper_opt(),
             Status::Basic { .. } | Status::SuperBasic => return Ok(()),
         };
         if let Some(value) = target
@@ -277,14 +264,13 @@ impl Iterate {
         workspace: &mut SimplexWorkspace,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
-        let model = env.view.model();
-        let scaling = env.scaling;
+        let lp = env.lp;
         let numerics = env.numerics;
-        let dim = model.row_count();
-        let var_count = model.var_count();
+        let dim = lp.row_count();
+        let var_count = lp.var_count();
         workspace.tableau.unit.clear();
         for (pos, &col) in basis.partition().basic_cols().iter() {
-            let cost = costs.col_cost(var_count, dim, col)?;
+            let cost = lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
             if cost != 0.0 {
                 workspace.tableau.unit.set(pos, cost)?;
             }
@@ -296,7 +282,7 @@ impl Iterate {
             numerics.zero_tol().get(),
             &mut workspace.factor.dfs,
         )?;
-        let ops = Ops::new(usize_to_u64(model.nnz().max(dim)));
+        let ops = Ops::new(usize_to_u64(lp.nnz().max(dim)));
         let _ = control.record_residual_check(ops);
 
         self.dual.fill(dim, 0.0);
@@ -308,18 +294,18 @@ impl Iterate {
                 .ok_or(Error::DimensionMismatch)?;
             *self.dual.get_mut(row).ok_or(Error::DimensionMismatch)? = y;
         }
-        for lp_col in model.bounds().keys() {
-            let mut rc = costs.var_cost(lp_col)?;
-            if let Some((rows, coeffs)) = model.col(lp_col) {
-                for (&row, &coeff) in rows.iter().zip(coeffs) {
+        for col_idx in 0..var_count {
+            let lp_col = TableKind::StateCols.key_from_usize::<LpCol>(col_idx)?;
+            let mut rc = lp.var_cost(lp_col).ok_or(Error::DimensionMismatch)?;
+            if let Some((rows, vals)) = lp.col_entries(lp_col) {
+                for (&row, &val) in rows.iter().zip(vals) {
                     let y = self
                         .dual
                         .get(row)
                         .copied()
                         .ok_or(Error::DimensionMismatch)?;
                     if y != 0.0 {
-                        let a = scaling.scale_coeff(row, lp_col, i64_to_f64(coeff))?;
-                        rc -= a * y;
+                        rc -= val * y;
                     }
                 }
             }
@@ -342,6 +328,7 @@ impl Iterate {
                 .get_mut(col)
                 .ok_or(Error::DimensionMismatch)? = y;
         }
+        let _ = costs;
         Ok(())
     }
 
@@ -353,16 +340,15 @@ impl Iterate {
         workspace: &mut SimplexWorkspace,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
-        let model = env.view.model();
-        let scaling = env.scaling;
+        let lp = env.lp;
         let numerics = env.numerics;
-        let dim = model.row_count();
-        let var_count = model.var_count();
+        let dim = lp.row_count();
+        let var_count = lp.var_count();
         workspace.tableau.spike.clear();
 
-        let by_col = model.by_col();
+        let by_col = lp.matrix().by_col();
         for col_u32 in 0..by_col.line_count() {
-            let Some((rows, coeffs)) = by_col.line(col_u32) else {
+            let Some((rows, vals)) = by_col.line(col_u32) else {
                 continue;
             };
             let lp_col = LpCol::new(col_u32);
@@ -378,12 +364,11 @@ impl Iterate {
             if x == 0.0 {
                 continue;
             }
-            for (&row, &coeff) in rows.iter().zip(coeffs) {
-                let a = scaling.scale_coeff(row, lp_col, i64_to_f64(coeff))?;
+            for (&row, &val) in rows.iter().zip(vals) {
                 workspace
                     .tableau
                     .spike
-                    .accumulate(row, -a * x, |acc, delta| acc + delta)?;
+                    .accumulate(row, -val * x, |acc, delta| acc + delta)?;
             }
         }
         for row_idx in 0..dim {
@@ -412,7 +397,7 @@ impl Iterate {
             numerics.zero_tol().get(),
             &mut workspace.factor.dfs,
         )?;
-        let ops = Ops::new(usize_to_u64(model.nnz().max(dim)));
+        let ops = Ops::new(usize_to_u64(lp.nnz().max(dim)));
         let _ = control.record_residual_check(ops);
 
         for (pos, &col) in basis.partition().basic_cols().iter() {
@@ -430,7 +415,40 @@ impl Iterate {
         Ok(())
     }
 
+    /// Computes the maximum scaled primal equality residual `max_i |A_i x - s_i|` from `lp`.
+    #[must_use]
+    pub(crate) fn max_primal_residual_scaled(&self, lp: &ScaledLp) -> f64 {
+        let mut peak = Peak::ZERO;
+        for row_idx in 0..lp.row_count() {
+            let Ok(row) = TableKind::StateRows.key_from_usize::<LpRow>(row_idx) else {
+                peak.raise(f64::NAN);
+                break;
+            };
+            let Ok(log_col) = logical_col(lp.var_count(), row) else {
+                peak.raise(f64::NAN);
+                break;
+            };
+            let Some(&logical_val) = self.primal.get(log_col) else {
+                peak.raise(f64::NAN);
+                break;
+            };
+            let mut sum = -logical_val;
+            if let Some((cols, vals)) = lp.row_entries(row) {
+                for (&lp_col, &val) in cols.iter().zip(vals) {
+                    let Some(&x) = self.primal.get(structural_col(lp_col)) else {
+                        peak.raise(f64::NAN);
+                        return peak.get();
+                    };
+                    sum += val * x;
+                }
+            }
+            peak.raise_abs(sum);
+        }
+        peak.get()
+    }
+
     /// Computes the maximum scaled primal equality residual `max_i |A_i x - s_i|`.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn max_primal_residual(&self, model: &Model, scaling: &Scaling) -> f64 {
         let mut peak = Peak::ZERO;
@@ -470,11 +488,10 @@ impl Iterate {
     /// current scaled primal iterate.
     pub(crate) fn is_primal_feasible(
         &self,
-        view: WorkingView<'_>,
-        scaling: &Scaling,
+        lp: &ScaledLp,
         numerics: &Numerics,
     ) -> Result<bool, Error> {
-        let residual = self.max_primal_residual(view.model(), scaling);
+        let residual = self.max_primal_residual_scaled(lp);
         if !residual.is_finite() || residual.total_cmp(&numerics.drift_limit().get()).is_gt() {
             return Ok(false);
         }
@@ -485,14 +502,8 @@ impl Iterate {
                 .get(col)
                 .copied()
                 .ok_or(Error::DimensionMismatch)?;
-            if !x.is_finite() {
-                return Ok(false);
-            }
-            let (lower, upper) = view.scaled_col_bounds(col, scaling)?;
-            if lower.is_some_and(|lo| (lo - x).total_cmp(&numerics.primal_tol_for(lo)).is_gt()) {
-                return Ok(false);
-            }
-            if upper.is_some_and(|hi| (x - hi).total_cmp(&numerics.primal_tol_for(hi)).is_gt()) {
+            let range = lp.range(col).ok_or(Error::DimensionMismatch)?;
+            if !range.is_within(x) {
                 return Ok(false);
             }
         }

@@ -4,7 +4,7 @@ use milp_core::domain::BoundSide;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min};
 
-use super::CrossoverEngine;
+use super::Pusher;
 use crate::engine::state::Status;
 use crate::error::{Error, Stage};
 use crate::slot::{Col, Position};
@@ -26,7 +26,7 @@ struct Candidate {
     speed: f64,
 }
 
-impl CrossoverEngine<'_> {
+impl Pusher<'_> {
     pub(super) fn pinned_bound(&self, col: Col) -> Result<Option<(f64, BoundSide)>, Error> {
         let cost = self.reduced_cost(col)?;
         if cost

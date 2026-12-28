@@ -128,7 +128,6 @@ pub(super) fn solve_pair_bigint(
             ));
         }
         Err(linear::Error::Singular) => return Ok(BasisSolve::Singular),
-        Err(linear::Error::LimitReached) => return Ok(BasisSolve::Overflow),
         Err(err) => return Err(map_linear_error(err)),
     };
 

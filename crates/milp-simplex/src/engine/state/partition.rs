@@ -148,6 +148,41 @@ impl Partition {
         })
     }
 
+    /// Creates an initial all-logical basis with caller-selected nonbasic structural statuses.
+    pub(crate) fn from_nonbasic(
+        statuses: impl Iterator<Item = Status>,
+        var_count: usize,
+        row_count: usize,
+    ) -> Result<Partition, Error> {
+        let col_count = Col::checked_total(var_count, row_count)?.index();
+        let mut basic_cols: IndexVec<Position, Col> = IndexVec::with_capacity(row_count);
+        let mut col_status: IndexVec<Col, Status> = IndexVec::with_capacity(col_count);
+
+        for status in statuses {
+            if status.is_basic() {
+                return Err(Error::NumericalFailure {
+                    stage: Stage::PartitionStatus,
+                });
+            }
+            let _ = col_status.push(status)?;
+        }
+        if col_status.len() != var_count {
+            return Err(Error::DimensionMismatch);
+        }
+
+        for row_idx in 0..row_count {
+            let row = TableKind::StateRows.key_from_usize::<LpRow>(row_idx)?;
+            let col = logical_col(var_count, row)?;
+            let position = basic_cols.push(col)?;
+            let _ = col_status.push(Status::Basic { position })?;
+        }
+
+        Ok(Partition {
+            basic_cols,
+            col_status,
+        })
+    }
+
     /// Returns the number of structural variables (`col_count - row_count`).
     #[must_use]
     pub(crate) fn var_count(&self) -> usize {

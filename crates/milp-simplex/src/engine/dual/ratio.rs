@@ -1,13 +1,15 @@
 //! Harris two-pass dual ratio test with bound flipping, and Bland's fallback rule.
 
 use milp_core::units::Peak;
-use milp_core::util::f64_min;
+use milp_core::util::{f64_max, f64_min};
 
 use crate::error::{Error, Stage};
 use crate::slot::Col;
 
 /// Pivots below this fraction of the largest candidate are avoided when possible.
 const STABLE_PIVOT_FRACTION: f64 = 1e-6;
+/// Relative tie window for smallest-index Bland selection.
+const BLAND_TIE_TOL: f64 = 1e-12;
 
 /// Nonbasic column whose reduced cost moves toward zero along the dual step.
 #[derive(Clone, Copy, Debug)]
@@ -96,25 +98,54 @@ impl RatioTest {
                 stage: Stage::DualRatioTest,
             });
         }
+        if is_bland {
+            return Ok(self.select_bland());
+        }
         self.candidates.sort_unstable_by(|a, b| {
             a.ratio()
                 .total_cmp(&b.ratio())
                 .then_with(|| a.col.cmp(&b.col))
         });
-        let chosen = if is_bland {
-            self.candidates.first().map(|&cand| (0, cand))
-        } else {
+        let Some((win_start, win_end, slope_before, entering)) =
             self.select_long_step(excess, primal_tol)
-        };
-        let Some((passed, entering)) = chosen else {
+        else {
             return Ok(None);
         };
-        self.candidates.truncate(passed);
-        self.filter_valid_flips(entering.ratio());
+        self.candidates.truncate(win_end);
+        self.filter_valid_flips(
+            win_start,
+            entering.col,
+            entering.ratio(),
+            slope_before,
+            primal_tol,
+        );
         Ok(Some(entering))
     }
 
-    fn select_long_step(&mut self, excess: f64, primal_tol: f64) -> Option<(usize, Candidate)> {
+    /// Selects the smallest-index candidate among ratios tied with the minimum ratio
+    /// without sorting by `(ratio, col)`.
+    fn select_bland(&mut self) -> Option<Candidate> {
+        let min_ratio = self
+            .candidates
+            .iter()
+            .map(Candidate::ratio)
+            .min_by(f64::total_cmp)?;
+        let tie_limit = min_ratio + BLAND_TIE_TOL * f64_max(min_ratio, 1.0);
+        let chosen = self
+            .candidates
+            .iter()
+            .filter(|cand| cand.ratio().total_cmp(&tie_limit).is_le())
+            .min_by_key(|cand| cand.col)
+            .copied();
+        self.candidates.clear();
+        chosen
+    }
+
+    fn select_long_step(
+        &mut self,
+        excess: f64,
+        primal_tol: f64,
+    ) -> Option<(usize, usize, f64, Candidate)> {
         let mut floor = f64::INFINITY;
         let mut largest = Peak::ZERO;
         for cand in self.candidates.iter_mut().rev() {
@@ -126,14 +157,18 @@ impl RatioTest {
 
         let mut slope = excess;
         let mut passed = 0;
-        let mut chosen: Option<(usize, Candidate)> = None;
+        let mut chosen: Option<(usize, usize, f64, Candidate)> = None;
         while let Some(rest) = self.candidates.get(passed..)
             && let Some(head) = rest.first()
         {
+            let slope_before = slope;
             let bound = head.relaxed_floor;
             let mut best = *head;
             let mut size = 0;
-            for cand in rest.iter().take_while(|cand| cand.ratio() <= bound) {
+            for cand in rest
+                .iter()
+                .take_while(|cand| cand.ratio().total_cmp(&bound).is_le())
+            {
                 size += 1;
                 if cand.oriented.abs().total_cmp(&best.oriented.abs()).is_gt() {
                     best = *cand;
@@ -142,28 +177,56 @@ impl RatioTest {
                     slope - width * cand.oriented.abs()
                 });
             }
-            let improves = chosen.is_none_or(|(_, prev)| {
+            let bucket_end = passed + size.max(1);
+            let improves = chosen.is_none_or(|(_, _, _, prev)| {
                 best.oriented.abs().total_cmp(&stable).is_ge()
                     || best.oriented.abs().total_cmp(&prev.oriented.abs()).is_gt()
             });
             if improves {
-                chosen = Some((passed, best));
+                chosen = Some((passed, bucket_end, slope_before, best));
             }
             if slope.total_cmp(&primal_tol).is_le() {
                 return chosen;
             }
-            passed += size.max(1);
+            passed = bucket_end;
         }
         None
     }
 
-    fn filter_valid_flips(&mut self, dual_step: f64) {
+    fn filter_valid_flips(
+        &mut self,
+        win_start: usize,
+        entering: Col,
+        dual_step: f64,
+        mut rem_slope: f64,
+        primal_tol: f64,
+    ) {
+        let mut idx = 0_usize;
         self.candidates.retain(|cand| {
-            cand.width.is_some()
-                && cand
+            let in_earlier = idx < win_start;
+            idx += 1;
+            if cand.col == entering {
+                return false;
+            }
+            let Some(width) = cand.width else {
+                return false;
+            };
+            if in_earlier {
+                return cand
                     .rc_mag
                     .total_cmp(&(dual_step * cand.oriented.abs() + cand.dual_tol))
-                    .is_le()
+                    .is_le();
+            }
+            if cand.ratio().total_cmp(&dual_step).is_gt() {
+                return false;
+            }
+            let next_slope = rem_slope - width * cand.oriented.abs();
+            if next_slope.total_cmp(&primal_tol).is_gt() {
+                rem_slope = next_slope;
+                true
+            } else {
+                false
+            }
         });
     }
 }

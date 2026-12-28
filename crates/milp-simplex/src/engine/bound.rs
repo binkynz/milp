@@ -6,12 +6,15 @@
 //! [`BoundOverlay::restore`] checks both session ownership and that the current endpoint
 //! still equals the recorded `next` value so out-of-order or foreign restores fail cleanly.
 
+mod scaled;
+
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::BTreeMap;
 
 use milp_core::domain::{BoundSide, Endpoint, Interval};
 use milp_core::util::i64_to_f64;
 
+pub(crate) use self::scaled::{ScaledLp, ScaledRange};
 use crate::engine::scale::{BoundsView, Scaling};
 use crate::error::Error;
 use crate::model::Model;

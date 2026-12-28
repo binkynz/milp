@@ -5,20 +5,22 @@ use milp_core::util::f64_max;
 
 use super::ratio::Blocking;
 use super::weights::{ColWeights, Exchange};
-use super::{EnteringCol, Phase, PrimalEngine};
-use crate::engine::kernel::{apply_dual_step, extract_col_sparse, price_row_transpose};
+use super::{Engine, EnteringCol, Phase};
+use crate::engine::kernel::{
+    WeightUpdate, apply_dual_step, extract_col_scaled, price_row_transpose,
+};
 use crate::engine::state::{PivotOutcome, PivotSpec, SimplexWorkspace, Status};
 use crate::error::{Error, Stage};
 use crate::policy::Numerics;
 use crate::slot::Col;
 
-impl PrimalEngine<'_, '_> {
+impl Engine<'_, '_> {
     pub(super) fn transform_entering(
         &mut self,
         col: Col,
         ws: &mut SimplexWorkspace,
     ) -> Result<(), Error> {
-        extract_col_sparse(self.model(), self.env.scaling, col, &mut ws.tableau.spike)?;
+        extract_col_scaled(self.env.lp, col, &mut ws.tableau.spike)?;
         self.state.basis.ftran_sparse_with(
             &ws.tableau.spike,
             &mut ws.tableau.alpha,
@@ -35,11 +37,7 @@ impl PrimalEngine<'_, '_> {
     ) -> Result<Option<EnteringCol>, Error> {
         let mut rc = match self.objective.phase {
             Phase::Phase1 { .. } => 0.0,
-            Phase::Phase2 => self.env.costs.col_cost(
-                self.env.view.var_count(),
-                self.env.view.row_count(),
-                col,
-            )?,
+            Phase::Phase2 => self.env.lp.min_cost(col).ok_or(Error::DimensionMismatch)?,
         };
         for &pos in ws.tableau.alpha.touched() {
             let alpha = ws.tableau.alpha.get(pos).ok_or(Error::DimensionMismatch)?;
@@ -50,11 +48,11 @@ impl PrimalEngine<'_, '_> {
                     .get(pos)
                     .copied()
                     .ok_or(Error::DimensionMismatch)?,
-                Phase::Phase2 => self.env.costs.col_cost(
-                    self.env.view.var_count(),
-                    self.env.view.row_count(),
-                    self.basic_col(pos)?,
-                )?,
+                Phase::Phase2 => self
+                    .env
+                    .lp
+                    .min_cost(self.basic_col(pos)?)
+                    .ok_or(Error::DimensionMismatch)?,
             };
             rc -= cost * alpha;
         }
@@ -84,10 +82,10 @@ impl PrimalEngine<'_, '_> {
     ) -> Result<(), Error> {
         let side = entering.target_side();
         self.move_basics(entering.sign * travel, ws)?;
-        let rest =
-            self.scratch
-                .overlay
-                .endpoint(self.env.view, self.env.scaling, entering.col, side)?;
+        let rest = self
+            .scratch
+            .overlay
+            .endpoint(self.env.lp, entering.col, side)?;
         self.set_primal(entering.col, rest)?;
         let status = match side {
             BoundSide::Lower => Status::AtLower,
@@ -133,7 +131,12 @@ impl PrimalEngine<'_, '_> {
         )?;
         self.compute_edge_dots(ws)?;
 
-        let is_fixed = self.env.view.ext_col_bounds(blocking.col)?.is_fixed();
+        let is_fixed = self
+            .env
+            .lp
+            .range(blocking.col)
+            .ok_or(Error::DimensionMismatch)?
+            .is_fixed();
         let leaving_status = match blocking.side {
             _ if is_fixed => Status::Fixed,
             BoundSide::Lower => Status::AtLower,
@@ -216,20 +219,14 @@ impl PrimalEngine<'_, '_> {
         self.move_basics(delta, ws)?;
         self.set_primal(entering.col, entering_x + delta)?;
         if blocking.is_past {
-            self.scratch.overlay.shift(
-                self.env.view,
-                self.env.scaling,
-                blocking.col,
-                blocking.side,
-                leaving_x,
-            )?;
+            self.scratch
+                .overlay
+                .shift(self.env.lp, blocking.col, blocking.side, leaving_x)?;
         }
-        let rest = self.scratch.overlay.endpoint(
-            self.env.view,
-            self.env.scaling,
-            blocking.col,
-            blocking.side,
-        )?;
+        let rest = self
+            .scratch
+            .overlay
+            .endpoint(self.env.lp, blocking.col, blocking.side)?;
         self.set_primal(blocking.col, rest)
     }
 
@@ -260,8 +257,7 @@ impl PrimalEngine<'_, '_> {
         )?;
         let partition = self.state.basis.partition();
         price_row_transpose(
-            self.model(),
-            self.env.scaling,
+            self.env.lp,
             &ws.tableau.rho,
             &mut ws.tableau.row_vals,
             |col| !partition.is_basic(col),
@@ -287,8 +283,7 @@ impl PrimalEngine<'_, '_> {
         )?;
         let row_vals = &ws.tableau.row_vals;
         price_row_transpose(
-            self.env.view.model(),
-            self.env.scaling,
+            self.env.lp,
             edge_rho,
             edge_dots,
             |col| row_vals.is_marked(col),
@@ -300,14 +295,25 @@ impl PrimalEngine<'_, '_> {
         &mut self,
         exchange: Exchange,
         entering_weight: f64,
-        ws: &SimplexWorkspace,
+        ws: &mut SimplexWorkspace,
     ) -> Result<(), Error> {
-        self.weights
-            .update_steepest_edge(exchange, entering_weight, &ws.tableau.row_vals)?;
-        if self
-            .weights
-            .update_devex(exchange, entering_weight, &ws.tableau.row_vals)?
-        {
+        if matches!(
+            self.weights
+                .update_steepest_edge(exchange, entering_weight, &ws.tableau.row_vals)?,
+            WeightUpdate::ResetRequired
+        ) {
+            self.weights.reset(
+                self.env.lp,
+                &self.state.basis,
+                ws,
+                self.env.numerics.zero_tol().get(),
+            )?;
+        }
+        if matches!(
+            self.weights
+                .update_devex(exchange, entering_weight, &ws.tableau.row_vals)?,
+            WeightUpdate::ResetRequired
+        ) {
             self.weights.reset_framework(self.state.basis.partition())?;
         }
         Ok(())
@@ -319,7 +325,7 @@ impl PrimalEngine<'_, '_> {
         }
         let tol = self.env.numerics.primal_tol().get();
         ws.tableau.unit.clear();
-        for (pos, slot) in self.objective.phase_costs.iter_mut() {
+        for &pos in ws.tableau.alpha.touched() {
             let col = self
                 .state
                 .basis
@@ -333,13 +339,15 @@ impl PrimalEngine<'_, '_> {
                 .get(col)
                 .copied()
                 .ok_or(Error::DimensionMismatch)?;
-            let next = self.scratch.overlay.violation_sign(
-                self.env.view,
-                self.env.scaling,
-                col,
-                x,
-                tol,
-            )?;
+            let next = self
+                .scratch
+                .overlay
+                .violation_sign(self.env.lp, col, x, tol)?;
+            let slot = self
+                .objective
+                .phase_costs
+                .get_mut(pos)
+                .ok_or(Error::DimensionMismatch)?;
             let change = next - *slot;
             if change == 0.0 {
                 continue;

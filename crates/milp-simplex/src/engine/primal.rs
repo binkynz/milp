@@ -15,15 +15,18 @@ use milp_core::util::usize_to_u64;
 use self::ratio::{Breakpoint, StepChoice};
 use self::weights::ColWeights;
 use crate::counter::RunControl;
-use crate::engine::kernel::{PerturbState, SimplexLoop, SolveEnv, WorkingOverlay, apply_dual_step};
+use crate::engine::kernel::{
+    HarrisCandidate, PerturbState, SimplexLoop, SolveEnv, WorkingOverlay, apply_dual_step,
+};
 use crate::engine::phase::PhaseOutcome;
 use crate::engine::state::{EngineState, RepairMode, SimplexWorkspace, Status};
 use crate::error::{Error, Stage, TableKind};
-use crate::model::Model;
 use crate::slot::{Col, ColumnKind, LpCol, LpRow, Position, classify_col};
 
 const PERTURB_SEED: u64 = 0;
 const PERTURB_FACTOR: f64 = 10.0;
+/// Block width for deterministic wrap-around partial pricing.
+const PARTIAL_PRICE_BLOCK: usize = 256;
 
 /// Runs primal simplex iterations against `env` using single-owner `state` and `workspace`.
 pub(crate) fn solve_primal(
@@ -35,7 +38,7 @@ pub(crate) fn solve_primal(
     if let Some(stop) = control.stop_reason() {
         return Ok(PhaseOutcome::Stopped(stop));
     }
-    PrimalEngine::new(env, state, control)?.run(workspace)
+    Engine::new(env, state, control)?.run(workspace)
 }
 
 /// Active primal simplex phase; `infeasible_count` exists only in Phase I so Phase II
@@ -78,15 +81,17 @@ impl PhaseObjective {
     }
 }
 
-/// Working bound overlay, rejected columns, and ratio-test breakpoint scratch.
+/// Working bound overlay, rejected columns, reusable ratio-test buffers, and pricing cursor.
 struct PrimalScratch {
     overlay: WorkingOverlay,
     rejected: BitSet<Col>,
     breakpoints: Vec<Breakpoint>,
+    harris: Vec<HarrisCandidate<Breakpoint>>,
+    pricing_cursor: usize,
 }
 
 /// Single-owner primal simplex engine (`8` fields).
-struct PrimalEngine<'a, 'c> {
+struct Engine<'a, 'c> {
     env: SolveEnv<'a>,
     state: &'a mut EngineState,
     control: &'a mut RunControl<'c>,
@@ -97,21 +102,21 @@ struct PrimalEngine<'a, 'c> {
     scratch: PrimalScratch,
 }
 
-impl<'a, 'c> PrimalEngine<'a, 'c> {
+impl<'a, 'c> Engine<'a, 'c> {
     fn new(
         env: SolveEnv<'a>,
         state: &'a mut EngineState,
         control: &'a mut RunControl<'c>,
-    ) -> Result<PrimalEngine<'a, 'c>, Error> {
-        let row_count = TableKind::PrimalRows.checked_len(env.view.row_count())?;
+    ) -> Result<Engine<'a, 'c>, Error> {
+        let row_count = TableKind::PrimalRows.checked_len(env.lp.row_count())?;
         let col_count = TableKind::PrimalCols.checked_len(state.basis.partition().col_count())?;
-        Ok(PrimalEngine {
+        Ok(Engine {
             env,
             state,
             control,
             objective: PhaseObjective {
                 phase: Phase::Phase2,
-                phase_costs: IndexVec::constant(env.view.row_count(), 0.0),
+                phase_costs: IndexVec::constant(env.lp.row_count(), 0.0),
             },
             progress: SimplexLoop::primal(),
             perturb: PerturbState::new(PERTURB_SEED, PERTURB_FACTOR),
@@ -125,12 +130,10 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
                 overlay: WorkingOverlay::new(),
                 rejected: BitSet::new(col_count),
                 breakpoints: Vec::new(),
+                harris: Vec::new(),
+                pricing_cursor: 0,
             },
         })
-    }
-
-    fn model(&self) -> &'a Model {
-        self.env.view.model()
     }
 
     fn run(mut self, ws: &mut SimplexWorkspace) -> Result<PhaseOutcome, Error> {
@@ -155,14 +158,16 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
 
     fn start(&mut self, ws: &mut SimplexWorkspace) -> Result<(), Error> {
         self.scratch.overlay.clear();
+        self.scratch.pricing_cursor = 0;
         self.normalize_nonbasics()?;
-        self.weights
-            .reset(self.model(), self.env.scaling, self.state.basis.partition())?;
-        self.state.basis.ensure_factor(
-            self.model(),
-            self.env.scaling,
-            self.env.numerics,
-            self.control,
+        self.state
+            .basis
+            .ensure_factor_scaled(self.env.lp, self.env.numerics, self.control)?;
+        self.weights.reset(
+            self.env.lp,
+            &self.state.basis,
+            ws,
+            self.env.numerics.zero_tol().get(),
         )?;
         self.evaluate(ws)
     }
@@ -171,6 +176,7 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
         self.progress.reset_recompute();
         self.progress.reset_stall();
         self.scratch.overlay.clear();
+        self.scratch.pricing_cursor = 0;
         self.state.basis.reset_to_logical(
             self.env.view,
             self.env.scaling,
@@ -178,8 +184,12 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
             self.env.numerics,
             self.control,
         )?;
-        self.weights
-            .reset(self.model(), self.env.scaling, self.state.basis.partition())?;
+        self.weights.reset(
+            self.env.lp,
+            &self.state.basis,
+            ws,
+            self.env.numerics.zero_tol().get(),
+        )?;
         self.scratch.rejected.clear();
         self.evaluate(ws)
     }
@@ -224,41 +234,71 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
 
     fn select_entering(&mut self) -> Result<Option<EnteringCol>, Error> {
         let tol = self.env.numerics.dual_tol().get();
-        let ops = Ops::new(usize_to_u64(self.state.basis.partition().col_count()));
-        let _ = self.control.record(CounterFamily::Scan, ops);
+        let col_count = self.state.basis.partition().col_count();
+        if col_count == 0 {
+            return Ok(None);
+        }
+        let is_bland = self.progress.is_bland();
+        let start = if is_bland {
+            0
+        } else {
+            self.scratch.pricing_cursor % col_count
+        };
+        let block = if is_bland {
+            col_count
+        } else {
+            PARTIAL_PRICE_BLOCK.min(col_count)
+        };
         let mut best: Option<(EnteringCol, f64)> = None;
-        for (col, &status) in self.state.basis.partition().col_status().iter() {
-            if status.is_basic() {
-                continue;
-            }
-            let rc = self
+        let mut scanned = 0_usize;
+        while scanned < col_count {
+            let idx = (start + scanned) % col_count;
+            scanned = scanned.saturating_add(1);
+            let col = TableKind::PrimalCols.key_from_usize::<Col>(idx)?;
+            let status = self
                 .state
-                .iterate
-                .reduced_costs
-                .get(col)
-                .copied()
+                .basis
+                .partition()
+                .status(col)
                 .ok_or(Error::DimensionMismatch)?;
-            if !rc.is_finite() {
-                return Err(Error::NumericalFailure {
-                    stage: Stage::PrimalReducedCost,
-                });
+            if !status.is_basic() {
+                let rc = self
+                    .state
+                    .iterate
+                    .reduced_costs
+                    .get(col)
+                    .copied()
+                    .ok_or(Error::DimensionMismatch)?;
+                if !rc.is_finite() {
+                    return Err(Error::NumericalFailure {
+                        stage: Stage::PrimalReducedCost,
+                    });
+                }
+                if let Some(sign) = status.entering_sign(rc, tol)
+                    && !self.scratch.rejected.contains(col)
+                {
+                    let candidate = EnteringCol { col, sign, rc };
+                    if is_bland {
+                        let ops = Ops::new(usize_to_u64(scanned));
+                        let _ = self.control.record(CounterFamily::Scan, ops);
+                        return Ok(Some(candidate));
+                    }
+                    let score = rc * rc / self.weights.weight(col);
+                    let score = if score.is_finite() { score } else { f64::MAX };
+                    if best.is_none_or(|(_, top)| score.total_cmp(&top).is_gt()) {
+                        best = Some((candidate, score));
+                    }
+                }
             }
-            let Some(sign) = status.entering_sign(rc, tol) else {
-                continue;
-            };
-            if self.scratch.rejected.contains(col) {
-                continue;
-            }
-            let candidate = EnteringCol { col, sign, rc };
-            if self.progress.is_bland() {
-                return Ok(Some(candidate));
-            }
-            let score = rc * rc / self.weights.weight(col);
-            let score = if score.is_finite() { score } else { f64::MAX };
-            if best.is_none_or(|(_, top)| score.total_cmp(&top).is_gt()) {
-                best = Some((candidate, score));
+            if !is_bland && scanned.is_multiple_of(block) && best.is_some() {
+                break;
             }
         }
+        if !is_bland {
+            self.scratch.pricing_cursor = (start + scanned) % col_count;
+        }
+        let ops = Ops::new(usize_to_u64(scanned));
+        let _ = self.control.record(CounterFamily::Scan, ops);
         Ok(best.map(|(candidate, _)| candidate))
     }
 
@@ -293,13 +333,11 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
                 .ok_or(Error::DimensionMismatch)?;
             if !x.is_finite()
                 || !rc.is_finite()
-                || self.scratch.overlay.violation_sign(
-                    self.env.view,
-                    self.env.scaling,
-                    col,
-                    x,
-                    primal_tol,
-                )? != 0.0
+                || self
+                    .scratch
+                    .overlay
+                    .violation_sign(self.env.lp, col, x, primal_tol)?
+                    != 0.0
                 || status.dual_violation(rc, dual_tol) != 0.0
             {
                 return Ok(false);
@@ -385,11 +423,7 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
                 && match status {
                     Status::AtLower => interval.lower().is_finite(),
                     Status::AtUpper => interval.upper().is_finite(),
-                    Status::SuperBasic => {
-                        self.scratch
-                            .overlay
-                            .is_interior(self.env.view, self.env.scaling, col, x)?
-                    }
+                    Status::SuperBasic => self.scratch.overlay.is_interior(self.env.lp, col, x)?,
                     Status::Fixed | Status::Basic { .. } => false,
                 };
             if !keep {
@@ -402,9 +436,8 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
                     .get_mut(col)
                     .ok_or(Error::DimensionMismatch)? = 0.0;
             }
-            self.state.iterate.sync_nonbasic_primal(
-                self.env.view,
-                self.env.scaling,
+            self.state.iterate.sync_nonbasic_primal_scaled(
+                self.env.lp,
                 self.state.basis.partition(),
                 col,
             )?;
@@ -452,13 +485,10 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
                 .get(col)
                 .copied()
                 .ok_or(Error::DimensionMismatch)?;
-            *cost = self.scratch.overlay.violation_sign(
-                self.env.view,
-                self.env.scaling,
-                col,
-                x,
-                tol,
-            )?;
+            *cost = self
+                .scratch
+                .overlay
+                .violation_sign(self.env.lp, col, x, tol)?;
             if *cost != 0.0 {
                 infeasible_count = infeasible_count.saturating_add(1);
                 ws.tableau.unit.set(pos, *cost)?;
@@ -475,14 +505,12 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
             );
         }
         self.objective.phase = Phase::Phase1 { infeasible_count };
-        self.state.iterate.dual.fill(self.env.view.row_count(), 0.0);
+        self.state.iterate.dual.fill(self.env.lp.row_count(), 0.0);
         self.state
             .iterate
             .reduced_costs
             .fill(self.state.basis.partition().col_count(), 0.0);
-        let ops = Ops::new(usize_to_u64(
-            self.model().nnz().max(self.env.view.row_count()),
-        ));
+        let ops = Ops::new(usize_to_u64(self.env.lp.nnz().max(self.env.lp.row_count())));
         let _ = self.control.record_residual_check(ops);
         self.solve_rho(ws)?;
         apply_dual_step(
@@ -527,9 +555,7 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
                 .ok_or(Error::DimensionMismatch)?;
             let below = self.perturb.next_magnitude(base_tol);
             let above = self.perturb.next_magnitude(base_tol);
-            self.scratch
-                .overlay
-                .widen(self.env.view, self.env.scaling, col, below, above)?;
+            self.scratch.overlay.widen(self.env.lp, col, below, above)?;
         }
         self.rebuild(ws)
     }
@@ -541,9 +567,8 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
         self.scratch.overlay.clear();
         for col_idx in 0..self.state.basis.partition().col_count() {
             let col = TableKind::PrimalCols.key_from_usize::<Col>(col_idx)?;
-            self.state.iterate.sync_nonbasic_primal(
-                self.env.view,
-                self.env.scaling,
+            self.state.iterate.sync_nonbasic_primal_scaled(
+                self.env.lp,
                 self.state.basis.partition(),
                 col,
             )?;

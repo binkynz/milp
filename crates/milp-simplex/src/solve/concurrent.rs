@@ -27,9 +27,9 @@ use milp_core::exec::{Execution, WorkerCount};
 use super::recovery::{RecoveryStart, recover_warm};
 use super::{EngineCheckpoint, WarmContext, certify, run_engine};
 use crate::counter::{RunControl, StopKind, Tallies};
-use crate::engine::bound::{BoundOverlay, WorkingView};
+use crate::engine::bound::{BoundOverlay, ScaledLp, WorkingView};
 use crate::engine::scale::Scaling;
-use crate::engine::state::{Basis, EngineState, Iterate, ScaledCosts, SimplexWorkspace};
+use crate::engine::state::{EngineState, Iterate, ScaledCosts, SimplexWorkspace};
 use crate::error::{Error, Stage};
 use crate::model::Model;
 use crate::outcome::LpOutcome;
@@ -50,15 +50,15 @@ struct RaceLimits {
     iter_limit: Option<u64>,
 }
 
-/// Shared immutable configuration passed into every concurrent worker.
+/// Shared immutable configuration passed into every concurrent worker (`8` fields).
 struct RaceConfig<'a> {
     model: &'a Model,
     overlay: Option<&'a BoundOverlay>,
     scaling: &'a Scaling,
+    lp: &'a ScaledLp,
     policy: SimplexPolicy,
     weights: FamilyWeights,
     ceiling: &'a AtomicU64,
-    cancels: &'a [CancelToken],
     limits: RaceLimits,
 }
 
@@ -94,13 +94,20 @@ pub(super) fn worker_roster(workers: WorkerCount, model: &Model) -> Vec<EngineKi
     roster
 }
 
+/// Immutable problem data shared by reference across concurrent workers.
+#[derive(Clone, Copy)]
+pub(super) struct RaceInput<'a> {
+    pub(super) model: &'a Arc<Model>,
+    pub(super) overlay: Option<&'a Arc<BoundOverlay>>,
+    pub(super) scaling: &'a Arc<Scaling>,
+    pub(super) lp: &'a Arc<ScaledLp>,
+}
+
 /// Runs a deterministic concurrent LP race sharing immutable `Arc<Model>`, optional
-/// `Arc<BoundOverlay>`, and `Arc<Scaling>`, returning the chosen outcome and best
-/// [`EngineCheckpoint`] for downstream post-presolve recovery.
+/// `Arc<BoundOverlay>`, `Arc<Scaling>`, and `Arc<ScaledLp>`, returning the chosen outcome
+/// and best [`EngineCheckpoint`] for downstream post-presolve recovery.
 pub(super) fn solve_concurrent_with_checkpoint(
-    model: &Arc<Model>,
-    overlay: Option<&Arc<BoundOverlay>>,
-    scaling: &Arc<Scaling>,
+    input: RaceInput<'_>,
     policy: SimplexPolicy,
     exec: &Execution,
     control: &mut RunControl<'_>,
@@ -108,6 +115,10 @@ pub(super) fn solve_concurrent_with_checkpoint(
     if let Some(stop) = control.stop_reason() {
         return Ok((Ok(LpOutcome::Stopped(stop)), None));
     }
+    let model = input.model;
+    let overlay = input.overlay;
+    let scaling = input.scaling;
+    let lp = input.lp;
     let roster = worker_roster(exec.workers(), model);
     if roster.len() <= 1 {
         let view = match overlay {
@@ -117,6 +128,7 @@ pub(super) fn solve_concurrent_with_checkpoint(
         let (res, cp) = super::run_single_cold_with_checkpoint(
             view,
             scaling,
+            lp,
             policy,
             EngineKind::Dual,
             control,
@@ -155,6 +167,7 @@ pub(super) fn solve_concurrent_with_checkpoint(
             let model = Arc::clone(model);
             let overlay = overlay.map(Arc::clone);
             let scaling = Arc::clone(scaling);
+            let lp = Arc::clone(lp);
             let ceiling = Arc::clone(&ceiling);
             let cancels = Arc::clone(&cancels);
             let roster = Arc::clone(&roster);
@@ -167,17 +180,17 @@ pub(super) fn solve_concurrent_with_checkpoint(
                     model: &model,
                     overlay: overlay.as_deref(),
                     scaling: &scaling,
+                    lp: &lp,
                     policy,
                     weights,
                     ceiling: &ceiling,
-                    cancels: &cancels,
                     limits: RaceLimits {
                         stop_cap,
                         budget_cap,
                         iter_limit,
                     },
                 };
-                run_worker(worker, engine, &cfg)
+                run_worker(worker, engine, &cfg, &cancels)
             }
         })
         .map_err(|_| Error::NumericalFailure {
@@ -189,20 +202,23 @@ pub(super) fn solve_concurrent_with_checkpoint(
 
 /// Runs a deterministic concurrent LP race discarding the worker checkpoint.
 pub(super) fn solve_concurrent(
-    model: &Arc<Model>,
-    overlay: Option<&Arc<BoundOverlay>>,
-    scaling: &Arc<Scaling>,
+    input: RaceInput<'_>,
     policy: SimplexPolicy,
     exec: &Execution,
     control: &mut RunControl<'_>,
 ) -> Result<LpOutcome, Error> {
-    solve_concurrent_with_checkpoint(model, overlay, scaling, policy, exec, control)?.0
+    solve_concurrent_with_checkpoint(input, policy, exec, control)?.0
 }
 
-fn run_worker(worker: WorkerId, engine: EngineKind, cfg: &RaceConfig<'_>) -> WorkerReport {
+fn run_worker(
+    worker: WorkerId,
+    engine: EngineKind,
+    cfg: &RaceConfig<'_>,
+    cancels: &[CancelToken],
+) -> WorkerReport {
     let mut clock = DetClock::new(worker, cfg.weights);
     let mut control = RunControl::new(&mut clock).with_work_ceiling(cfg.ceiling);
-    for tok in cfg.cancels {
+    for tok in cancels {
         control = control.with_cancel(tok);
     }
     if let Some(cap) = cfg.limits.stop_cap {
@@ -215,14 +231,7 @@ fn run_worker(worker: WorkerId, engine: EngineKind, cfg: &RaceConfig<'_>) -> Wor
         control = control.with_iteration_limit(Some(limit));
     }
 
-    let (result, checkpoint) = run_worker_solve(
-        cfg.model,
-        cfg.overlay,
-        cfg.scaling,
-        cfg.policy,
-        engine,
-        &mut control,
-    );
+    let (result, checkpoint) = run_worker_solve(cfg, engine, &mut control);
     let finish_work = control.elapsed().get();
     if matches!(&result, Ok(outcome) if outcome.is_certified_terminal()) {
         let _ = cfg.ceiling.fetch_min(finish_work, Ordering::Relaxed);
@@ -240,26 +249,22 @@ fn run_worker(worker: WorkerId, engine: EngineKind, cfg: &RaceConfig<'_>) -> Wor
 }
 
 fn run_worker_solve(
-    model: &Model,
-    overlay: Option<&BoundOverlay>,
-    scaling: &Scaling,
-    policy: SimplexPolicy,
+    cfg: &RaceConfig<'_>,
     engine: EngineKind,
     control: &mut RunControl<'_>,
 ) -> (Result<LpOutcome, Error>, Option<EngineCheckpoint>) {
-    let view = match overlay {
-        Some(bounds) => WorkingView::from_bounds(model, bounds),
-        None => WorkingView::from_model(model),
+    let view = match cfg.overlay {
+        Some(bounds) => WorkingView::from_bounds(cfg.model, bounds),
+        None => WorkingView::from_model(cfg.model),
     };
-    let numerics = policy.numerics();
-    let mut workspace = match SimplexWorkspace::for_model(model) {
+    let mut workspace = match SimplexWorkspace::for_model(cfg.model) {
         Ok(ws) => ws,
         Err(err) => return (Err(err), None),
     };
     let mut cp = match (|| -> Result<EngineCheckpoint, Error> {
-        let costs = ScaledCosts::from_model(model, scaling)?;
-        let basis = Basis::new_logical(view, numerics)?;
-        let iterate = Iterate::initialize(view, scaling, basis.partition(), &costs)?;
+        let costs = ScaledCosts::from_model(cfg.model, cfg.scaling)?;
+        let basis = super::initial_cold_basis(view, cfg.lp, &cfg.policy, engine, control)?;
+        let iterate = Iterate::initialize(view, cfg.scaling, basis.partition(), &costs)?;
         Ok(EngineCheckpoint {
             state: EngineState { basis, iterate },
             costs,
@@ -272,13 +277,14 @@ fn run_worker_solve(
     let result = (|| -> Result<LpOutcome, Error> {
         let ctx = WarmContext {
             view,
-            scaling,
-            policy: &policy,
+            scaling: cfg.scaling,
+            lp: cfg.lp,
+            policy: &cfg.policy,
         };
         let phase = run_engine(engine, ctx, &mut cp, &mut workspace, control)?;
         match certify::certify_phase_outcome(
             view,
-            scaling,
+            cfg.scaling,
             &cp.state.basis,
             &cp.state.iterate,
             phase,
@@ -345,6 +351,21 @@ fn reduce_reports(
     });
     global.merge_deltas(deltas);
     control.charge(global.level_work());
+
+    // Internal invariant violations must never be masked by a certified sibling worker.
+    if let Some(inv_idx) = reports
+        .iter()
+        .position(|r| matches!(r.result, Err(Error::Invariant(_))))
+    {
+        for report in &reports {
+            control.merge_tallies(&report.tallies);
+        }
+        let mut iter = reports.into_iter();
+        let failed = iter.nth(inv_idx).ok_or(Error::NumericalFailure {
+            stage: Stage::ConcurrentExec,
+        })?;
+        return Ok((failed.result, failed.checkpoint));
+    }
 
     if let Some(idx) = winner_idx {
         let mut iter = reports.into_iter();
@@ -527,5 +548,55 @@ mod tests {
         ];
         let (res, _) = reduce_reports(reports, weights, &mut control).expect("reduce");
         assert!(matches!(res, Ok(LpOutcome::Stopped(StopKind::Cancelled))));
+    }
+
+    #[test]
+    fn reduce_reports_never_suppresses_worker_invariant_error() {
+        use milp_core::domain::{Endpoint, Interval};
+        use milp_core::index::IndexVec;
+        use milp_exact::value::Value;
+
+        let mut builder = Model::builder();
+        let x = builder
+            .add_var(
+                Interval::new(Endpoint::Finite(0), Endpoint::Finite(1)).expect("iv"),
+                1,
+            )
+            .expect("x");
+        let _ = x;
+        let model = builder.build().expect("model");
+        let cert = crate::cert::OptimalityCertificate::verify(
+            &model,
+            IndexVec::try_from_iter([Value::ZERO]).expect("p"),
+            IndexVec::new(),
+        )
+        .expect("opt");
+        let inv = milp_core::InvariantError::new(
+            milp_core::invariant::Origin::Simplex,
+            "simulated invariant failure",
+        );
+        let weights = FamilyWeights::default();
+        let mut clock = DetClock::new(WorkerId::new(0), weights);
+        let mut control = RunControl::new(&mut clock);
+        let reports = vec![
+            WorkerReport {
+                worker: WorkerId::new(0),
+                finish_work: 1,
+                delta: ClockDelta::new(WorkerId::new(0), UnweightedStats::ZERO, Work::new(1)),
+                tallies: Tallies::default(),
+                result: Ok(LpOutcome::Optimal(cert)),
+                checkpoint: None,
+            },
+            WorkerReport {
+                worker: WorkerId::new(1),
+                finish_work: 2,
+                delta: ClockDelta::new(WorkerId::new(1), UnweightedStats::ZERO, Work::new(2)),
+                tallies: Tallies::default(),
+                result: Err(Error::Invariant(inv)),
+                checkpoint: None,
+            },
+        ];
+        let (res, _) = reduce_reports(reports, weights, &mut control).expect("reduce");
+        assert!(matches!(res, Err(Error::Invariant(_))));
     }
 }

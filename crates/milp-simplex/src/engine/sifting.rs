@@ -97,16 +97,17 @@ impl ColumnView {
         seed_target: usize,
         pending_ops: &mut ScanMeter,
     ) -> Result<(), Error> {
-        let model = env.view.model();
-        let mut ranked = Vec::with_capacity(model.var_count());
-        for lp_col in model.bounds().keys() {
+        let var_count = env.lp.var_count();
+        let mut ranked = Vec::with_capacity(var_count);
+        for col_idx in 0..var_count {
+            let lp_col = TableKind::SiftingVars.key_from_usize::<LpCol>(col_idx)?;
             let col = structural_col(lp_col);
             let status = state
                 .basis
                 .partition()
                 .status(col)
                 .ok_or(Error::DimensionMismatch)?;
-            let cost = env.costs.var_cost(lp_col)?;
+            let cost = env.lp.var_cost(lp_col).ok_or(Error::DimensionMismatch)?;
             let score = match status {
                 Status::Basic { .. } => f64::INFINITY,
                 Status::SuperBasic => f64::MAX,
@@ -154,7 +155,7 @@ impl ColumnView {
                 .get(ext)
                 .copied()
                 .ok_or(Error::DimensionMismatch)?;
-            let cost = env.costs.var_cost(lp_col)?;
+            let cost = env.lp.var_cost(lp_col).ok_or(Error::DimensionMismatch)?;
             let score = rc.abs();
             if score
                 .total_cmp(&(KEEP_REDUCED_COST * (1.0 + cost.abs())))
@@ -210,8 +211,8 @@ pub(crate) fn solve_sifting(
     if let Some(stop) = control.stop_reason() {
         return Ok(PhaseOutcome::Stopped(stop));
     }
-    let var_count = env.view.var_count();
-    let row_count = env.view.row_count();
+    let var_count = env.lp.var_count();
+    let row_count = env.lp.row_count();
     let wide = var_count > row_count.saturating_mul(WIDE_RATIO);
     let seed_target = row_count.saturating_mul(SEED_PER_ROW).max(MIN_BATCH);
     if !wide || seed_target >= var_count {

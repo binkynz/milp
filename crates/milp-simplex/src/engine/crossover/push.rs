@@ -4,7 +4,7 @@ use milp_core::domain::BoundSide;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min, sort_by_score_desc};
 
-use super::CrossoverEngine;
+use super::Pusher;
 use crate::counter::{RunControl, StopKind};
 use crate::engine::kernel::price_row_transpose;
 use crate::engine::state::Status;
@@ -26,7 +26,7 @@ pub(super) struct DualBlocker {
     pub(super) speed: f64,
 }
 
-impl CrossoverEngine<'_> {
+impl Pusher<'_> {
     /// Moves every superbasic variable to a bound or into the basis.
     pub(super) fn push_primal(
         &mut self,
@@ -130,7 +130,7 @@ impl CrossoverEngine<'_> {
             }
         }
         self.iterate.recompute_primal_basic(
-            crate::engine::state::EvalEnv::new(self.view, self.scaling, self.numerics),
+            crate::engine::state::EvalEnv::new(self.view, self.scaling, self.lp, self.numerics),
             self.basis,
             self.ws,
             control,
@@ -223,8 +223,7 @@ impl CrossoverEngine<'_> {
         self.charge_solve(control);
         let partition = self.basis.partition();
         price_row_transpose(
-            self.model(),
-            self.scaling,
+            self.lp,
             &self.ws.tableau.rho,
             &mut self.ws.tableau.row_vals,
             |col| !partition.is_basic(col),

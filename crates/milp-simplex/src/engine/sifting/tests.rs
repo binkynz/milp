@@ -10,7 +10,7 @@ use proptest::prelude::*;
 use super::{ScanMeter, pricing, solve_sifting};
 use crate::cert::{FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate};
 use crate::counter::{RunControl, StopKind};
-use crate::engine::bound::WorkingView;
+use crate::engine::bound::{ScaledLp, WorkingView};
 use crate::engine::dual::solve_dual;
 use crate::engine::kernel::SolveEnv;
 use crate::engine::phase::PhaseOutcome;
@@ -77,6 +77,7 @@ fn exact_ray<K: Key>(ray: &IndexVec<K, f64>) -> Vec<(K, Value)> {
 
 struct Bundle {
     scaling: Scaling,
+    lp: ScaledLp,
     costs: ScaledCosts,
     basis: Basis,
     iterate: Iterate,
@@ -87,12 +88,14 @@ impl Bundle {
     fn new(model: &Model, policy: &SimplexPolicy) -> Bundle {
         let view = WorkingView::from_model(model);
         let scaling = Scaling::compute(&view, policy.scaling());
+        let lp = ScaledLp::from_view(view, &scaling, policy.numerics()).expect("lp");
         let costs = ScaledCosts::from_model(model, &scaling).expect("costs");
         let basis = Basis::new_logical(view, policy.numerics()).expect("basis");
         let iterate = Iterate::initialize(view, &scaling, basis.partition(), &costs).expect("it");
         let ws = SimplexWorkspace::for_model(model).expect("ws");
         Bundle {
             scaling,
+            lp,
             costs,
             basis,
             iterate,
@@ -123,6 +126,7 @@ impl Bundle {
         let env = SolveEnv::new(
             WorkingView::from_model(model),
             &self.scaling,
+            &self.lp,
             policy.numerics(),
             policy.pricing(),
             &self.costs,
@@ -156,6 +160,7 @@ impl Bundle {
         let env = SolveEnv::new(
             WorkingView::from_model(model),
             &self.scaling,
+            &self.lp,
             policy.numerics(),
             policy.pricing(),
             &self.costs,
@@ -402,6 +407,7 @@ fn canceling_large_terms_do_not_mask_a_violation() {
     let env = SolveEnv::new(
         WorkingView::from_model(&lp),
         &b.scaling,
+        &b.lp,
         p.numerics(),
         p.pricing(),
         &b.costs,
@@ -446,6 +452,7 @@ fn a_ray_with_a_tiny_unbounded_entry_is_not_a_proof() {
     let env = SolveEnv::new(
         WorkingView::from_model(&lp),
         &b.scaling,
+        &b.lp,
         p.numerics(),
         p.pricing(),
         &b.costs,
@@ -515,6 +522,7 @@ fn non_finite_duals_are_a_recoverable_failure() {
     let env = SolveEnv::new(
         WorkingView::from_model(&lp),
         &b.scaling,
+        &b.lp,
         p.numerics(),
         p.pricing(),
         &b.costs,

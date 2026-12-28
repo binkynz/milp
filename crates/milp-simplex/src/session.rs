@@ -10,7 +10,7 @@ use milp_core::exec::Execution;
 
 use crate::cert::{FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate};
 use crate::counter::RunControl;
-use crate::engine::bound::{BoundChange, BoundOverlay, WorkingView};
+use crate::engine::bound::{BoundChange, BoundOverlay, ScaledLp, Target, WorkingView};
 use crate::engine::scale::Scaling;
 use crate::engine::state::{Basis, EngineState, Iterate, ScaledCosts, SimplexWorkspace};
 use crate::error::Error;
@@ -20,12 +20,13 @@ use crate::policy::SimplexPolicy;
 use crate::slot::{LpCol, LpRow};
 use crate::solve::{self, EngineCheckpoint};
 
-/// Incremental single-owner LP solving session supporting warm-started bound updates.
+/// Incremental single-owner LP solving session supporting warm-started bound updates (`8` fields).
 #[derive(Clone, Debug)]
 pub struct Session {
     model: Model,
     overlay: BoundOverlay,
     scaling: Scaling,
+    lp: ScaledLp,
     policy: SimplexPolicy,
     basis: Basis,
     iterate: Iterate,
@@ -42,6 +43,7 @@ impl Session {
         let overlay = BoundOverlay::new();
         let view = WorkingView::from_bounds(&model, &overlay);
         let scaling = Scaling::compute(&view, policy.scaling());
+        let lp = ScaledLp::from_view(view, &scaling, policy.numerics())?;
         let costs = ScaledCosts::from_model(&model, &scaling)?;
         let basis = Basis::new_logical(view, policy.numerics())?;
         let iterate = Iterate::initialize(view, &scaling, basis.partition(), &costs)?;
@@ -49,6 +51,7 @@ impl Session {
             model,
             overlay,
             scaling,
+            lp,
             policy,
             basis,
             iterate,
@@ -92,6 +95,7 @@ impl Session {
             solve::WarmContext {
                 view,
                 scaling: &self.scaling,
+                lp: &self.lp,
                 policy: &self.policy,
             },
             exec,
@@ -116,7 +120,16 @@ impl Session {
         side: BoundSide,
         bound: Endpoint<i64>,
     ) -> Result<Option<BoundChange>, Error> {
-        self.overlay.tighten_col(&self.model, col, side, bound)
+        let change = self.overlay.tighten_col(&self.model, col, side, bound)?;
+        if change.is_some() {
+            let interval = self
+                .overlay
+                .col_bounds(&self.model, col)
+                .ok_or(Error::DimensionMismatch)?;
+            self.lp
+                .update_col_bound(col, interval, &self.scaling, self.policy.numerics())?;
+        }
+        Ok(change)
     }
 
     /// Tightens one endpoint of constraint row `row`, returning an opaque [`BoundChange`].
@@ -130,7 +143,16 @@ impl Session {
         side: BoundSide,
         bound: Endpoint<i64>,
     ) -> Result<Option<BoundChange>, Error> {
-        self.overlay.tighten_row(&self.model, row, side, bound)
+        let change = self.overlay.tighten_row(&self.model, row, side, bound)?;
+        if change.is_some() {
+            let interval = self
+                .overlay
+                .row_bounds(&self.model, row)
+                .ok_or(Error::DimensionMismatch)?;
+            self.lp
+                .update_row_bound(row, interval, &self.scaling, self.policy.numerics())?;
+        }
+        Ok(change)
     }
 
     /// Restores a previously applied [`BoundChange`] after validating session ownership
@@ -141,7 +163,25 @@ impl Session {
     /// Returns [`Error::InvalidBound`] or [`Error::DimensionMismatch`] on foreign or
     /// out-of-order restores.
     pub fn restore(&mut self, change: &BoundChange) -> Result<(), Error> {
-        self.overlay.restore(&self.model, change)
+        self.overlay.restore(&self.model, change)?;
+        match change.target() {
+            Target::Col(col) => {
+                let interval = self
+                    .overlay
+                    .col_bounds(&self.model, col)
+                    .ok_or(Error::DimensionMismatch)?;
+                self.lp
+                    .update_col_bound(col, interval, &self.scaling, self.policy.numerics())
+            }
+            Target::Row(row) => {
+                let interval = self
+                    .overlay
+                    .row_bounds(&self.model, row)
+                    .ok_or(Error::DimensionMismatch)?;
+                self.lp
+                    .update_row_bound(row, interval, &self.scaling, self.policy.numerics())
+            }
+        }
     }
 
     /// Re-verifies an [`OptimalityCertificate`] against the session's active bounds.

@@ -10,12 +10,12 @@ use proptest::prelude::*;
 
 use super::ratio::{Candidate, RatioTest};
 use super::weights::DualWeights;
-use super::{DualEngine, Step, solve_dual};
+use super::{Engine, Step, solve_dual};
 use crate::cert::{
     FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate, exact_objective,
 };
 use crate::counter::{RunControl, StopKind};
-use crate::engine::bound::{BoundOverlay, WorkingView};
+use crate::engine::bound::{BoundOverlay, ScaledLp, WorkingView};
 use crate::engine::kernel::SolveEnv;
 use crate::engine::phase::PhaseOutcome;
 use crate::engine::scale::Scaling;
@@ -76,6 +76,7 @@ fn rational(value: f64) -> Value {
 
 struct Bundle {
     scaling: Scaling,
+    lp: ScaledLp,
     costs: ScaledCosts,
     state: EngineState,
     ws: SimplexWorkspace,
@@ -85,12 +86,14 @@ impl Bundle {
     fn new(model: &Model, policy: &SimplexPolicy) -> Bundle {
         let view = WorkingView::from_model(model);
         let scaling = Scaling::compute(&view, policy.scaling());
+        let lp = ScaledLp::from_view(view, &scaling, policy.numerics()).expect("lp");
         let costs = ScaledCosts::from_model(model, &scaling).expect("costs");
         let basis = Basis::new_logical(view, policy.numerics()).expect("basis");
         let iterate = Iterate::initialize(view, &scaling, basis.partition(), &costs).expect("it");
         let ws = SimplexWorkspace::for_model(model).expect("ws");
         Bundle {
             scaling,
+            lp,
             costs,
             state: EngineState { basis, iterate },
             ws,
@@ -107,6 +110,7 @@ impl Bundle {
             SolveEnv::new(
                 WorkingView::from_model(model),
                 &self.scaling,
+                &self.lp,
                 policy.numerics(),
                 policy.pricing(),
                 &self.costs,
@@ -539,6 +543,88 @@ fn ratio_test_harris_bland_and_non_finite_guards() {
             })
         );
     }
+
+    // Boxed column inside the winning Harris bucket (with ratio <= entering.ratio()) must flip.
+    let mut ratio = RatioTest::default();
+    ratio.push(Candidate::new(Col::new(0), 1.0, 1.0, 1e-7, Some(1.0)));
+    ratio.push(Candidate::new(
+        Col::new(1),
+        10.0 + 1e-7,
+        10.0,
+        1e-7,
+        Some(1.0),
+    ));
+    let entering = ratio
+        .select(false, 5.0, 1e-7)
+        .expect("ok")
+        .expect("entering");
+    assert_eq!(entering.col, Col::new(1));
+    assert_eq!(
+        ratio.flips().iter().map(|c| c.col).collect::<Vec<_>>(),
+        vec![Col::new(0)]
+    );
+
+    // Bland tie-breaking chooses the smallest column index within the ratio tie window
+    // rather than sorting strictly by (ratio, col).
+    let mut ratio = RatioTest::default();
+    ratio.push(Candidate::new(Col::new(5), 1.0 + 1e-15, 1.0, 1e-7, None));
+    ratio.push(Candidate::new(Col::new(2), 1.0 + 2e-15, 1.0, 1e-7, None));
+    ratio.push(Candidate::new(Col::new(9), 1.0, 1.0, 1e-7, None));
+    let entering = ratio
+        .select(true, 1.0, 1e-7)
+        .expect("ok")
+        .expect("entering");
+    assert_eq!(entering.col, Col::new(2));
+    assert!(ratio.flips().is_empty());
+}
+
+#[test]
+fn dual_weights_request_reset_on_drift_and_overflow() {
+    let lp = covering_model(6);
+    let policy = SimplexPolicy::default().with_pricing(PricingMode::SteepestEdge);
+    let bundle = Bundle::new(&lp, &policy);
+    let mut weights = DualWeights::new(PricingMode::SteepestEdge, 6, 12, 1e-4);
+    let mut alpha = milp_core::sparse::Scattered::new(6);
+    alpha.set(Position::new(0), 1.0).expect("alpha");
+    let mut rho = milp_core::sparse::Scattered::new(6);
+    // Non-finite or sub-floor ||rho||^2 must request reset.
+    rho.set(LpRow::new(0), 0.0).expect("rho");
+    let row_vals = milp_core::sparse::Scattered::new(12);
+    let status = weights
+        .update(
+            &bundle.lp,
+            bundle.state.basis.partition(),
+            super::weights::DualPivot {
+                leaving: Position::new(0),
+                leaving_col: Col::new(6),
+                alpha: &alpha,
+                rho: &rho,
+                row_vals: &row_vals,
+            },
+        )
+        .expect("update");
+    assert_eq!(status, crate::engine::kernel::WeightUpdate::ResetRequired);
+    assert!((weights.weight(Position::new(0)) - 1.0).abs() < 1e-12);
+
+    // Overflowing leaving pivot update must request reset instead of clamping to floor.
+    rho.set(LpRow::new(0), 1.0).expect("rho");
+    alpha.set(Position::new(0), 1e-200).expect("alpha");
+    let status = weights
+        .update(
+            &bundle.lp,
+            bundle.state.basis.partition(),
+            super::weights::DualPivot {
+                leaving: Position::new(0),
+                leaving_col: Col::new(6),
+                alpha: &alpha,
+                rho: &rho,
+                row_vals: &row_vals,
+            },
+        )
+        .expect("update");
+    assert_eq!(status, crate::engine::kernel::WeightUpdate::ResetRequired);
+    assert!(weights.weight(Position::new(0)).is_finite());
+    assert!((weights.weight(Position::new(0)) - 1.0).abs() < 1e-12);
 }
 
 #[test]
@@ -576,10 +662,11 @@ fn infinite_pivot_row_entries_are_rejected() {
     let mut b = Bundle::new(&lp, &policy);
     let mut c = clock();
     let mut control = RunControl::new(&mut c);
-    let mut engine = DualEngine::new(
+    let mut engine = Engine::new(
         SolveEnv::new(
             WorkingView::from_model(&lp),
             &b.scaling,
+            &b.lp,
             policy.numerics(),
             policy.pricing(),
             &b.costs,
@@ -592,13 +679,19 @@ fn infinite_pivot_row_entries_are_rejected() {
     let mut flip = super::FlipScratch {
         rhs: milp_core::sparse::Scattered::new(u32::try_from(lp.row_count()).expect("rows")),
         sol: milp_core::sparse::Scattered::new(u32::try_from(lp.row_count()).expect("rows")),
+        infeasible_rows: milp_core::index::Worklist::new(
+            u32::try_from(lp.row_count()).expect("rows"),
+        ),
     };
     let mut work = super::DualWork {
         ws: &mut b.ws,
         flip: &mut flip,
     };
     let _ = engine.start(&mut work).expect("start");
-    let leaving = engine.select_leaving().expect("finite").expect("violated");
+    let leaving = engine
+        .select_leaving(&mut work)
+        .expect("finite")
+        .expect("violated");
     for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
         work.ws.tableau.row_vals.clear();
         work.ws
@@ -622,10 +715,11 @@ fn disagreeing_pivots_are_rejected_on_a_fresh_factorization() {
     let mut b = Bundle::new(&lp, &policy);
     let mut c = clock();
     let mut control = RunControl::new(&mut c);
-    let mut engine = DualEngine::new(
+    let mut engine = Engine::new(
         SolveEnv::new(
             WorkingView::from_model(&lp),
             &b.scaling,
+            &b.lp,
             policy.numerics(),
             policy.pricing(),
             &b.costs,
@@ -638,6 +732,9 @@ fn disagreeing_pivots_are_rejected_on_a_fresh_factorization() {
     let mut flip = super::FlipScratch {
         rhs: milp_core::sparse::Scattered::new(u32::try_from(lp.row_count()).expect("rows")),
         sol: milp_core::sparse::Scattered::new(u32::try_from(lp.row_count()).expect("rows")),
+        infeasible_rows: milp_core::index::Worklist::new(
+            u32::try_from(lp.row_count()).expect("rows"),
+        ),
     };
     let mut work = super::DualWork {
         ws: &mut b.ws,
@@ -646,7 +743,10 @@ fn disagreeing_pivots_are_rejected_on_a_fresh_factorization() {
     let _ = engine.start(&mut work).expect("start");
     assert_eq!(engine.state.basis.eta_count(), Some(0));
 
-    let leaving = engine.select_leaving().expect("finite").expect("violated");
+    let leaving = engine
+        .select_leaving(&mut work)
+        .expect("finite")
+        .expect("violated");
     work.ws.tableau.unit.clear();
     work.ws
         .tableau
@@ -718,10 +818,11 @@ fn refresh_drops_shifts_when_the_basis_turns_singular() {
     let mut c = clock();
     let mut control = RunControl::new(&mut c);
     let outcome = {
-        let mut engine = DualEngine::new(
+        let mut engine = Engine::new(
             SolveEnv::new(
                 WorkingView::from_model(&lp),
                 &b.scaling,
+                &b.lp,
                 policy.numerics(),
                 policy.pricing(),
                 &b.costs,
@@ -734,13 +835,19 @@ fn refresh_drops_shifts_when_the_basis_turns_singular() {
         let mut flip = super::FlipScratch {
             rhs: milp_core::sparse::Scattered::new(u32::try_from(lp.row_count()).expect("rows")),
             sol: milp_core::sparse::Scattered::new(u32::try_from(lp.row_count()).expect("rows")),
+            infeasible_rows: milp_core::index::Worklist::new(
+                u32::try_from(lp.row_count()).expect("rows"),
+            ),
         };
         let mut work = super::DualWork {
             ws: &mut b.ws,
             flip: &mut flip,
         };
         let _ = engine.start(&mut work).expect("start");
-        let leaving = engine.select_leaving().expect("finite").expect("violated");
+        let leaving = engine
+            .select_leaving(&mut work)
+            .expect("finite")
+            .expect("violated");
         engine.perturb().expect("perturb");
         let mut part = engine.state.basis.partition().clone();
         part.pivot(leaving.position, Col::new(1), Status::AtLower)
@@ -831,10 +938,11 @@ fn devex_weights_track_the_reference_framework() {
     let mut b = Bundle::new(&assignment, &policy);
     let mut c = clock();
     let mut control = RunControl::new(&mut c);
-    let mut engine = DualEngine::new(
+    let mut engine = Engine::new(
         SolveEnv::new(
             WorkingView::from_model(&assignment),
             &b.scaling,
+            &b.lp,
             policy.numerics(),
             policy.pricing(),
             &b.costs,
@@ -849,6 +957,9 @@ fn devex_weights_track_the_reference_framework() {
             u32::try_from(assignment.row_count()).expect("rows"),
         ),
         sol: milp_core::sparse::Scattered::new(
+            u32::try_from(assignment.row_count()).expect("rows"),
+        ),
+        infeasible_rows: milp_core::index::Worklist::new(
             u32::try_from(assignment.row_count()).expect("rows"),
         ),
     };
@@ -884,17 +995,164 @@ fn dual_weights_initialize_and_repair_slots() {
     let bundle = Bundle::new(&lp, &policy);
     let mut weights = DualWeights::new(PricingMode::SteepestEdge, 6, 12, 1e-4);
     weights
-        .reset(&lp, bundle.state.basis.partition())
+        .reset(&bundle.lp, bundle.state.basis.partition())
         .expect("reset");
     assert!((weights.weight(Position::new(0)) - 1.0).abs() < 1e-12);
     weights
         .repair_slots(
-            &lp,
+            &bundle.lp,
             bundle.state.basis.partition(),
             &[(Position::new(0), Col::new(0), Status::AtLower)],
         )
         .expect("repair");
     assert!((weights.weight(Position::new(0)) - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn start_resets_steepest_edge_weights_on_unfactored_non_logical_basis() {
+    let lp = model(
+        ObjSense::Minimize,
+        &[(at_least(0), 1)],
+        &[(at_least(4), &[2])],
+    );
+    let policy = SimplexPolicy::default()
+        .with_pricing(PricingMode::SteepestEdge)
+        .with_scaling(ScalingMode::Off);
+    let mut b = Bundle::new(&lp, &policy);
+    let mut part = b.state.basis.partition().clone();
+    part.pivot(Position::new(0), Col::new(0), Status::AtLower)
+        .expect("pivot");
+    b.state.basis = Basis::from_partition(part, policy.numerics());
+    assert!(!b.state.basis.has_factor());
+    assert!(!b.state.basis.partition().is_all_logical());
+
+    let mut c = clock();
+    let mut control = RunControl::new(&mut c);
+    let mut engine = Engine::new(
+        SolveEnv::new(
+            WorkingView::from_model(&lp),
+            &b.scaling,
+            &b.lp,
+            policy.numerics(),
+            policy.pricing(),
+            &b.costs,
+        ),
+        &mut b.state,
+        None,
+        &mut control,
+    )
+    .expect("engine");
+    let mut flip = super::FlipScratch {
+        rhs: milp_core::sparse::Scattered::new(1),
+        sol: milp_core::sparse::Scattered::new(1),
+        infeasible_rows: milp_core::index::Worklist::new(1),
+    };
+    let mut work = super::DualWork {
+        ws: &mut b.ws,
+        flip: &mut flip,
+    };
+    let _ = engine.start(&mut work).expect("start");
+    // B = [2] has Cauchy-Schwarz lower bound 1/||a||^2 = 0.25, floored at 1.0 in O(nnz) init.
+    let w = engine.weights.weight(Position::new(0));
+    assert!((w - 1.0).abs() < 1e-12, "expected 1.0, got {w}");
+}
+
+#[test]
+fn collect_candidates_uses_column_local_cancellation_check() {
+    let lp = model(
+        ObjSense::Minimize,
+        &[(between(0, 10), 1), (between(0, 10), 1)],
+        &[(at_least(1), &[0, 1]), (at_least(1), &[1, 1])],
+    );
+    let policy = SimplexPolicy::default().with_scaling(ScalingMode::Off);
+    let mut b = Bundle::new(&lp, &policy);
+    let mut c = clock();
+    let mut control = RunControl::new(&mut c);
+    let mut engine = Engine::new(
+        SolveEnv::new(
+            WorkingView::from_model(&lp),
+            &b.scaling,
+            &b.lp,
+            policy.numerics(),
+            policy.pricing(),
+            &b.costs,
+        ),
+        &mut b.state,
+        None,
+        &mut control,
+    )
+    .expect("engine");
+    let mut flip = super::FlipScratch {
+        rhs: milp_core::sparse::Scattered::new(2),
+        sol: milp_core::sparse::Scattered::new(2),
+        infeasible_rows: milp_core::index::Worklist::new(2),
+    };
+    let mut work = super::DualWork {
+        ws: &mut b.ws,
+        flip: &mut flip,
+    };
+    let _ = engine.start(&mut work).expect("start");
+
+    let leaving = super::iterate::LeavingRow {
+        position: Position::new(0),
+        col: Col::new(2),
+        bound: 1.0,
+        excess: 1.0,
+        tol: 1e-7,
+    };
+
+    // Case 1: uncancelled pivot candidate below global speck_zero = 1e-12 * 1e13 = 10.0 is kept,
+    // while cancelled column 1 (sum_abs = 1e13 + 1.0, zero_tol * sum_abs ~= 10.0) is dropped.
+    work.ws.tableau.rho.clear();
+    work.ws.tableau.rho.set(LpRow::new(0), 1e13).expect("rho0");
+    work.ws.tableau.rho.set(LpRow::new(1), 1.0).expect("rho1");
+    work.ws.tableau.row_vals.clear();
+    work.ws.tableau.row_vals.set(Col::new(0), 1.0).expect("rv0");
+    work.ws.tableau.row_vals.set(Col::new(1), 1.0).expect("rv1");
+    engine
+        .collect_candidates(leaving, &work)
+        .expect("candidates");
+    let chosen = engine
+        .flip
+        .ratio
+        .select(false, 1.0, 1e-7)
+        .expect("select")
+        .expect("candidate");
+    assert_eq!(chosen.col, Col::new(0));
+    assert!(engine.flip.ratio.flips().is_empty());
+
+    // Case 2: uncancelled tiny boxed slack (1e-9 <= pivot_tol) below global speck_zero is absorbed
+    // (1e-9 * 10 = 1e-8), while cancelled column 1 is ignored.
+    work.ws.tableau.rho.clear();
+    work.ws.tableau.rho.set(LpRow::new(0), 1e13).expect("rho0");
+    work.ws.tableau.rho.set(LpRow::new(1), 1e-9).expect("rho1");
+    work.ws.tableau.row_vals.clear();
+    work.ws
+        .tableau
+        .row_vals
+        .set(Col::new(0), 1e-9)
+        .expect("rv0");
+    work.ws
+        .tableau
+        .row_vals
+        .set(Col::new(1), 1e-9)
+        .expect("rv1");
+    engine
+        .collect_candidates(leaving, &work)
+        .expect("candidates");
+    assert!(
+        engine
+            .flip
+            .ratio
+            .select(false, 1e-7, 1e-7)
+            .expect("select")
+            .is_none()
+    );
+    let margin = engine.flip.ratio.margin(1e-7);
+    assert!(
+        (margin - 9e-8).abs() < 1e-15,
+        "expected margin 9e-8, got {margin}"
+    );
 }
 
 fn wide_model(seed: u64, largest: f64) -> Model {
@@ -1021,13 +1279,16 @@ proptest! {
         let mut b = Bundle::new(&lp, &policy);
         let mut c = clock();
         let mut control = RunControl::new(&mut c);
-        let mut engine = DualEngine::new(SolveEnv::new(WorkingView::from_model(&lp), &b.scaling, policy.numerics(), policy.pricing(), &b.costs), &mut b.state, None, &mut control)
+        let mut engine = Engine::new(SolveEnv::new(WorkingView::from_model(&lp), &b.scaling, &b.lp, policy.numerics(), policy.pricing(), &b.costs), &mut b.state, None, &mut control)
         .expect("engine");
         let mut flip = super::FlipScratch {
             rhs: milp_core::sparse::Scattered::new(
                 u32::try_from(lp.row_count()).expect("rows"),
             ),
             sol: milp_core::sparse::Scattered::new(
+                u32::try_from(lp.row_count()).expect("rows"),
+            ),
+            infeasible_rows: milp_core::index::Worklist::new(
                 u32::try_from(lp.row_count()).expect("rows"),
             ),
         };
@@ -1048,11 +1309,11 @@ proptest! {
             let mut fresh_basis = engine.state.basis.clone();
             let mut fresh_iterate = engine.state.iterate.clone();
             let mut fresh_workspace = work.ws.clone();
-            let env = EvalEnv::new(engine.env.view, engine.env.scaling, engine.env.numerics);
+            let env = EvalEnv::new(engine.env.view, engine.env.scaling, engine.env.lp, engine.env.numerics);
             let mut check_clock = clock();
             let mut check_ctrl = RunControl::new(&mut check_clock);
             fresh_basis
-                .refactorize(engine.model(), engine.env.scaling, engine.env.numerics, &mut check_ctrl)
+                .refactorize_scaled(engine.env.lp, engine.env.numerics, &mut check_ctrl)
                 .expect("factor");
             fresh_iterate
                 .recompute_duals(env, engine.env.costs, &fresh_basis, &mut fresh_workspace, &mut check_ctrl)
@@ -1072,13 +1333,16 @@ proptest! {
         let mut c = clock();
         let mut control = RunControl::new(&mut c);
         let outcome = {
-            let mut engine = DualEngine::new(SolveEnv::new(WorkingView::from_model(&lp), &b.scaling, policy.numerics(), policy.pricing(), &b.costs), &mut b.state, None, &mut control)
+            let mut engine = Engine::new(SolveEnv::new(WorkingView::from_model(&lp), &b.scaling, &b.lp, policy.numerics(), policy.pricing(), &b.costs), &mut b.state, None, &mut control)
             .expect("engine");
             let mut flip = super::FlipScratch {
                 rhs: milp_core::sparse::Scattered::new(
                     u32::try_from(lp.row_count()).expect("rows"),
                 ),
                 sol: milp_core::sparse::Scattered::new(
+                    u32::try_from(lp.row_count()).expect("rows"),
+                ),
+                infeasible_rows: milp_core::index::Worklist::new(
                     u32::try_from(lp.row_count()).expect("rows"),
                 ),
             };
@@ -1104,7 +1368,7 @@ proptest! {
         prop_assert!(!matches!(outcome, PhaseOutcome::NumericalLimit));
         let mut fresh_iterate = b.state.iterate.clone();
         let mut fresh_workspace = b.ws.clone();
-        let env = EvalEnv::new(WorkingView::from_model(&lp), &b.scaling, policy.numerics());
+        let env = EvalEnv::new(WorkingView::from_model(&lp), &b.scaling, &b.lp, policy.numerics());
         fresh_iterate
             .recompute_duals(env, &b.costs, &b.state.basis, &mut fresh_workspace, &mut control)
             .expect("duals");
@@ -1127,7 +1391,7 @@ proptest! {
             let mut c = clock();
             let mut control = RunControl::new(&mut c);
             let outcome = {
-                let mut engine = DualEngine::new(SolveEnv::new(WorkingView::from_model(&lp), &b.scaling, policy.numerics(), policy.pricing(), &b.costs), &mut b.state, None, &mut control)
+                let mut engine = Engine::new(SolveEnv::new(WorkingView::from_model(&lp), &b.scaling, &b.lp, policy.numerics(), policy.pricing(), &b.costs), &mut b.state, None, &mut control)
                 .expect("engine");
                 if force_bland {
                     engine.progress.force_bland();
@@ -1137,6 +1401,9 @@ proptest! {
                         u32::try_from(lp.row_count()).expect("rows"),
                     ),
                     sol: milp_core::sparse::Scattered::new(
+                        u32::try_from(lp.row_count()).expect("rows"),
+                    ),
+                    infeasible_rows: milp_core::index::Worklist::new(
                         u32::try_from(lp.row_count()).expect("rows"),
                     ),
                 };
@@ -1242,8 +1509,9 @@ proptest! {
         }
         let changed = build(&changed_spec);
         let view = WorkingView::from_bounds(&base, &overlay);
+        let warm_lp = ScaledLp::from_view(view, &b.scaling, policy.numerics()).expect("warm lp");
         let second = solve_dual(
-            SolveEnv::new(view, &b.scaling, policy.numerics(), policy.pricing(), &b.costs),
+            SolveEnv::new(view, &b.scaling, &warm_lp, policy.numerics(), policy.pricing(), &b.costs),
             &mut b.state,
             &mut b.ws,
             &mut control,

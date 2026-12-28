@@ -3,7 +3,7 @@
 use milp_core::domain::BoundSide;
 use milp_core::util::f64_max;
 
-use super::{EnteringCol, Phase, PrimalEngine};
+use super::{Engine, EnteringCol, Phase};
 use crate::engine::kernel::{HarrisCandidate, select_harris};
 use crate::engine::state::SimplexWorkspace;
 use crate::error::{Error, Stage};
@@ -40,7 +40,7 @@ pub(super) enum StepChoice {
     Unbounded,
 }
 
-impl PrimalEngine<'_, '_> {
+impl Engine<'_, '_> {
     pub(super) fn ratio_test(
         &mut self,
         entering: EnteringCol,
@@ -81,13 +81,12 @@ impl PrimalEngine<'_, '_> {
             .copied()
             .ok_or(Error::DimensionMismatch)?;
         let side = entering.target_side();
-        let gap =
-            (self
-                .scratch
-                .overlay
-                .endpoint(self.env.view, self.env.scaling, entering.col, side)?
-                - x)
-                * entering.sign;
+        let gap = (self
+            .scratch
+            .overlay
+            .endpoint(self.env.lp, entering.col, side)?
+            - x)
+            * entering.sign;
         if gap.is_nan() {
             return Err(Error::NumericalFailure {
                 stage: Stage::PrimalTravel,
@@ -139,10 +138,7 @@ impl PrimalEngine<'_, '_> {
                 [None, None]
             };
             for side in sides.into_iter().flatten() {
-                let bound =
-                    self.scratch
-                        .overlay
-                        .endpoint(self.env.view, self.env.scaling, col, side)?;
+                let bound = self.scratch.overlay.endpoint(self.env.lp, col, side)?;
                 let gap = (bound - x) * heading;
                 if gap.is_nan() {
                     return Err(Error::NumericalFailure {
@@ -177,22 +173,25 @@ impl PrimalEngine<'_, '_> {
             Phase::Phase1 { .. } => self.slope_change_breakpoint(slope)?,
         };
         let limit = anchor.relaxed;
-        let mapped: Vec<HarrisCandidate<Breakpoint>> = self
-            .scratch
-            .breakpoints
-            .iter()
-            .copied()
-            .map(|bp| HarrisCandidate {
-                payload: bp,
-                exact_ratio: bp.exact,
-                relaxed_ratio: bp.relaxed,
-                pivot_mag: bp.rate,
-                tie_key: bp.col,
-            })
-            .collect();
-        let best = select_harris(&mapped, anchor.exact, limit)?;
+        self.scratch.harris.clear();
+        self.scratch
+            .harris
+            .extend(
+                self.scratch
+                    .breakpoints
+                    .iter()
+                    .copied()
+                    .map(|bp| HarrisCandidate {
+                        payload: bp,
+                        exact_ratio: bp.exact,
+                        relaxed_ratio: bp.relaxed,
+                        pivot_mag: bp.rate,
+                        tie_key: bp.col,
+                    }),
+            );
+        let best = select_harris(&self.scratch.harris, anchor.exact, limit)?;
         if self.objective.is_phase1() && best.rate.total_cmp(&STABLE_PIVOT).is_lt() {
-            return select_harris(&mapped, 0.0, limit).map(|early| (early, limit));
+            return select_harris(&self.scratch.harris, 0.0, limit).map(|early| (early, limit));
         }
         Some((best, limit))
     }

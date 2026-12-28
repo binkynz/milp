@@ -2,14 +2,16 @@
 
 use milp_core::index::BitSet;
 use milp_core::sparse::Scattered;
-use milp_core::util::u32_to_usize;
+use milp_core::util::{f64_max, u32_to_usize};
 
-use crate::engine::kernel::{DEFAULT_DEVEX_RESET_PERIOD, EdgeWeights};
-use crate::engine::state::Partition;
+use crate::engine::bound::ScaledLp;
+use crate::engine::kernel::{
+    DEFAULT_DEVEX_RESET_PERIOD, EdgeWeights, PivotWeightStep, WeightUpdate,
+};
+use crate::engine::state::{Partition, Status};
 use crate::error::Error;
-use crate::model::Model;
 use crate::policy::PricingMode;
-use crate::slot::{Col, LpRow, Position};
+use crate::slot::{Col, LpCol, LpRow, Position};
 
 /// Devex growth limit triggering a framework restart.
 const DEVEX_GROWTH_LIMIT: f64 = 1e6;
@@ -81,21 +83,23 @@ impl DualWeights {
         }
     }
 
-    /// Resets weights using O(1) exact `1.0` initialization for logical basis slots and
-    /// sets the Devex framework to the active basic columns.
-    pub(crate) fn reset(&mut self, model: &Model, partition: &Partition) -> Result<(), Error> {
+    /// Resets weights in O(nnz) using exact `1.0` initialization for all-logical bases,
+    /// `max(1.0, 1 / ||a_{B_pos}||^2)` for non-logical bases, and active basic columns
+    /// for the Devex framework.
+    pub(crate) fn reset(&mut self, lp: &ScaledLp, partition: &Partition) -> Result<(), Error> {
         let row_count = partition.row_count();
         match self {
             DualWeights::Dantzig => {}
             DualWeights::SteepestEdge { weights, tau } => {
                 weights.reset(row_count);
                 tau.clear();
+                if partition.is_all_logical() {
+                    return Ok(());
+                }
+                let floor = weights.floor();
                 for pos in partition.basic_cols().keys() {
-                    if let Some(norm) =
-                        partition.singleton_row_norm_sq(model.var_count(), model.row_count(), pos)
-                    {
-                        weights.set_if_present(pos, norm);
-                    }
+                    let init = f64_max(1.0, basic_inv_norm_sq(lp, partition, pos, floor));
+                    weights.set_if_present(pos, init);
                 }
             }
             DualWeights::Devex {
@@ -112,12 +116,13 @@ impl DualWeights {
     }
 
     /// Preserves untouched steepest-edge slots after singular-slot repair, initializing
-    /// repaired logical slots in O(1). For Devex, refreshes only the framework membership.
+    /// repaired logical slots using their exact Cauchy-Schwarz lower bound. For Devex,
+    /// refreshes only the framework membership.
     pub(crate) fn repair_slots(
         &mut self,
-        model: &Model,
+        lp: &ScaledLp,
         partition: &Partition,
-        repaired: &[(Position, Col, crate::engine::state::Status)],
+        repaired: &[(Position, Col, Status)],
     ) -> Result<(), Error> {
         if repaired.is_empty() {
             return Ok(());
@@ -125,10 +130,11 @@ impl DualWeights {
         match self {
             DualWeights::Dantzig => {}
             DualWeights::SteepestEdge { weights, .. } => {
+                let floor = weights.floor();
                 for &(pos, _, _) in repaired {
                     let norm = partition
-                        .singleton_row_norm_sq(model.var_count(), model.row_count(), pos)
-                        .unwrap_or(1.0);
+                        .singleton_row_norm_sq(lp.var_count(), lp.row_count(), pos)
+                        .unwrap_or_else(|| basic_inv_norm_sq(lp, partition, pos, floor));
                     weights.set_if_present(pos, norm);
                 }
             }
@@ -147,27 +153,37 @@ impl DualWeights {
         Ok(())
     }
 
-    /// Updates steepest-edge or Devex weights after a dual pivot. Returns `true` when
-    /// the caller should restart weights.
-    pub(crate) fn update(&mut self, pivot: DualPivot<'_>) -> Result<bool, Error> {
+    /// Updates steepest-edge or Devex weights after a dual pivot. Returns
+    /// [`WeightUpdate::ResetRequired`] when drift, overflow, cancellation, or framework
+    /// aging requires rebuilding weights.
+    pub(crate) fn update(
+        &mut self,
+        lp: &ScaledLp,
+        partition: &Partition,
+        pivot: DualPivot<'_>,
+    ) -> Result<WeightUpdate, Error> {
         let Some(alpha_p) = pivot.alpha.get(pivot.leaving) else {
-            return Ok(true);
+            return Ok(WeightUpdate::ResetRequired);
         };
         match self {
-            DualWeights::Dantzig => Ok(false),
+            DualWeights::Dantzig => Ok(WeightUpdate::Ok),
             DualWeights::SteepestEdge { weights, tau } => {
                 let mut norm_sq = 0.0;
                 for &row in pivot.rho.touched() {
                     let entry = pivot.rho.get(row).ok_or(Error::DimensionMismatch)?;
                     norm_sq += entry * entry;
                 }
+                let floor = weights.floor();
+                if !norm_sq.is_finite() || norm_sq.total_cmp(&floor).is_lt() {
+                    return Ok(WeightUpdate::ResetRequired);
+                }
                 weights.update_steepest_on(
-                    crate::engine::kernel::PivotWeightStep {
+                    PivotWeightStep {
                         leaving: pivot.leaving,
                         alpha_p,
                         ref_norm_sq: norm_sq,
                     },
-                    |_| 0.0,
+                    |pos, _ratio| basic_inv_norm_sq(lp, partition, pos, floor),
                     pivot.alpha,
                     |pos| pos,
                     |pos| {
@@ -177,8 +193,7 @@ impl DualWeights {
                             0.0
                         })
                     },
-                )?;
-                Ok(false)
+                )
             }
             DualWeights::Devex {
                 weights,
@@ -190,8 +205,8 @@ impl DualWeights {
                     Some(pivot.leaving_col),
                     pivot.row_vals,
                 )?;
-                let reset = weights.update_devex_on(
-                    crate::engine::kernel::PivotWeightStep {
+                let outcome = weights.update_devex_on(
+                    PivotWeightStep {
                         leaving: pivot.leaving,
                         alpha_p,
                         ref_norm_sq: norm_sq,
@@ -201,7 +216,15 @@ impl DualWeights {
                     |pos| pos,
                 )?;
                 *updates = updates.saturating_add(1);
-                Ok(reset || *updates >= DEFAULT_DEVEX_RESET_PERIOD)
+                Ok(
+                    if matches!(outcome, WeightUpdate::ResetRequired)
+                        || *updates >= DEFAULT_DEVEX_RESET_PERIOD
+                    {
+                        WeightUpdate::ResetRequired
+                    } else {
+                        WeightUpdate::Ok
+                    },
+                )
             }
         }
     }
@@ -211,5 +234,32 @@ impl DualWeights {
         if let DualWeights::Devex { framework, .. } = self {
             let _ = framework.insert(entering);
         }
+    }
+}
+
+/// Exact Cauchy-Schwarz lower bound `||B^-T e_pos||^2 >= 1 / ||a_{B_pos}||^2`.
+fn basic_inv_norm_sq(lp: &ScaledLp, partition: &Partition, pos: Position, floor: f64) -> f64 {
+    let Some(col) = partition.basic_col(pos) else {
+        return floor;
+    };
+    if col.index() >= lp.var_count() {
+        return 1.0;
+    }
+    let Some((_, vals)) = lp.col_entries(LpCol::new(col.get())) else {
+        return floor;
+    };
+    let mut norm_sq = 0.0;
+    for &val in vals {
+        norm_sq += val * val;
+    }
+    if norm_sq.is_finite() && norm_sq.total_cmp(&0.0).is_gt() {
+        let inv = 1.0 / norm_sq;
+        if inv.is_finite() {
+            f64_max(inv, floor)
+        } else {
+            floor
+        }
+    } else {
+        floor
     }
 }

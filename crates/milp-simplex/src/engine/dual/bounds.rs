@@ -1,9 +1,6 @@
 //! Column ranges enforced by the dual engine: working bounds or Phase I boxes.
 
-use milp_core::domain::Interval;
-
-use crate::engine::bound::WorkingView;
-use crate::engine::scale::Scaling;
+use crate::engine::bound::{ScaledLp, ScaledRange};
 use crate::engine::state::Status;
 use crate::error::{Error, Stage};
 use crate::slot::Col;
@@ -17,17 +14,13 @@ pub(super) struct ColumnRange {
 }
 
 impl ColumnRange {
-    /// Reads the working bounds of `col` from `view` under `scaling`.
-    pub(super) fn working(
-        view: WorkingView<'_>,
-        scaling: &Scaling,
-        col: Col,
-    ) -> Result<ColumnRange, Error> {
-        let (lower, upper) = view.scaled_col_bounds(col, scaling)?;
+    /// Reads the pre-scaled working bounds of `col` from `lp`.
+    pub(super) fn working(lp: &ScaledLp, col: Col) -> Result<ColumnRange, Error> {
+        let range = lp.range(col).ok_or(Error::DimensionMismatch)?;
         Ok(ColumnRange {
-            lower,
-            upper,
-            is_fixed: view.ext_col_bounds(col)?.is_fixed(),
+            lower: range.lower_opt(),
+            upper: range.upper_opt(),
+            is_fixed: range.is_fixed(),
         })
     }
 
@@ -84,9 +77,9 @@ impl BoxBounds {
         one_sided: 1.0,
     };
 
-    /// Returns the box replacing `interval`.
-    pub(super) const fn relax(&self, interval: Interval<i64>) -> ColumnRange {
-        let (lower, upper) = match (interval.lower().is_finite(), interval.upper().is_finite()) {
+    /// Returns the recession box replacing `range`.
+    pub(super) const fn relax(&self, range: &ScaledRange) -> ColumnRange {
+        let (lower, upper) = match (range.has_lower(), range.has_upper()) {
             (true, true) => (0.0, 0.0),
             (true, false) => (0.0, self.one_sided),
             (false, true) => (-self.one_sided, 0.0),
@@ -95,7 +88,7 @@ impl BoxBounds {
         ColumnRange {
             lower: Some(lower),
             upper: Some(upper),
-            is_fixed: interval.is_bounded(),
+            is_fixed: range.has_lower() && range.has_upper(),
         }
     }
 }

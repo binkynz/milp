@@ -12,37 +12,41 @@ use milp_core::index::{IndexVec, Key};
 use milp_core::rng::DeterministicRng;
 use milp_core::sparse::Scattered;
 use milp_core::units::Peak;
-use milp_core::util::{f64_max, i64_to_f64, usize_to_u64};
+use milp_core::util::{f64_max, usize_to_u64};
 
 use crate::counter::RunControl;
-use crate::engine::bound::WorkingView;
+use crate::engine::bound::{ScaledLp, WorkingView};
 use crate::engine::scale::Scaling;
+pub(crate) use crate::engine::state::extract_col_scaled;
+#[cfg(test)]
 pub(crate) use crate::engine::state::extract_col_sparse;
 use crate::engine::state::{EvalEnv, Iterate, ScaledCosts};
 use crate::error::{Error, Stage};
-use crate::model::Model;
 use crate::policy::{Numerics, PricingMode};
-use crate::slot::{Col, LpCol, LpRow, logical_col, structural_col};
+use crate::slot::{Col, LpRow, logical_col, structural_col};
 
 /// Default maximum Devex updates executed before resetting the reference framework.
-pub(crate) const DEFAULT_DEVEX_RESET_PERIOD: u32 = 25;
+pub(crate) const DEFAULT_DEVEX_RESET_PERIOD: u32 = 500;
 
 /// Shared immutable context passed into dual, primal, crossover, and sifting engines.
 #[derive(Clone, Copy)]
 pub(crate) struct SolveEnv<'a> {
     pub(crate) view: WorkingView<'a>,
     pub(crate) scaling: &'a Scaling,
+    pub(crate) lp: &'a ScaledLp,
     pub(crate) numerics: &'a Numerics,
     pub(crate) pricing: PricingMode,
     pub(crate) costs: &'a ScaledCosts,
 }
 
 impl<'a> SolveEnv<'a> {
-    /// Creates a new solve environment from borrowed problem view, scaling, policy knobs, and costs.
+    /// Creates a new solve environment from borrowed problem view, scaling, pre-scaled LP,
+    /// policy knobs, and costs.
     #[must_use]
     pub(crate) const fn new(
         view: WorkingView<'a>,
         scaling: &'a Scaling,
+        lp: &'a ScaledLp,
         numerics: &'a Numerics,
         pricing: PricingMode,
         costs: &'a ScaledCosts,
@@ -50,6 +54,7 @@ impl<'a> SolveEnv<'a> {
         Self {
             view,
             scaling,
+            lp,
             numerics,
             pricing,
             costs,
@@ -59,7 +64,7 @@ impl<'a> SolveEnv<'a> {
     /// Projects this environment to the state-layer [`EvalEnv`].
     #[must_use]
     pub(crate) const fn eval(self) -> EvalEnv<'a> {
-        EvalEnv::new(self.view, self.scaling, self.numerics)
+        EvalEnv::new(self.view, self.scaling, self.lp, self.numerics)
     }
 }
 
@@ -68,26 +73,24 @@ impl<'a> SolveEnv<'a> {
 /// Replaces all duplicate row-transpose pricing loops across dual, primal, crossover,
 /// and edge-weight updates.
 pub(crate) fn price_row_transpose(
-    model: &Model,
-    scaling: &Scaling,
+    lp: &ScaledLp,
     rho: &Scattered<LpRow>,
     out: &mut Scattered<Col>,
     include: impl Fn(Col) -> bool,
     control: &mut RunControl<'_>,
 ) -> Result<(), Error> {
     out.clear();
-    let var_count = model.var_count();
+    let var_count = lp.var_count();
     let mut visited = rho.touched_count();
     for &row in rho.touched() {
         let multiplier = rho.get(row).ok_or(Error::DimensionMismatch)?;
-        let (cols, coeffs) = model.row(row).ok_or(Error::DimensionMismatch)?;
+        let (cols, vals) = lp.row_entries(row).ok_or(Error::DimensionMismatch)?;
         visited = visited.saturating_add(cols.len());
-        for (&lp_col, &coeff) in cols.iter().zip(coeffs) {
+        for (&lp_col, &entry) in cols.iter().zip(vals) {
             let col = structural_col(lp_col);
             if !include(col) {
                 continue;
             }
-            let entry = scaling.scale_coeff(row, lp_col, i64_to_f64(coeff))?;
             out.accumulate(col, multiplier * entry, |acc, delta| acc + delta)?;
         }
         let logical = logical_col(var_count, row)?;
@@ -176,9 +179,9 @@ impl SimplexLoop {
     pub(crate) const fn dual() -> SimplexLoop {
         SimplexLoop {
             limits: LoopLimits {
-                stall_perturb: 10,
-                stall_bland: 200,
-                max_perturbations: 3,
+                stall_perturb: 30,
+                stall_bland: 500,
+                max_perturbations: 6,
                 max_clean_ups: 50,
                 max_singular_retries: 5,
                 max_logical_resets: 2,
@@ -312,6 +315,8 @@ impl SimplexLoop {
 pub(crate) struct PerturbState {
     rng: DeterministicRng,
     factor: f64,
+    base_factor: f64,
+    max_factor: f64,
 }
 
 impl PerturbState {
@@ -321,12 +326,45 @@ impl PerturbState {
         PerturbState {
             rng: DeterministicRng::new(seed),
             factor,
+            base_factor: factor,
+            max_factor: factor,
+        }
+    }
+
+    /// Creates a scale-adaptive geometric perturbation generator ranging over `[base, max]`.
+    #[must_use]
+    pub(crate) const fn adaptive(seed: u64, base_factor: f64, max_factor: f64) -> PerturbState {
+        PerturbState {
+            rng: DeterministicRng::new(seed),
+            factor: base_factor,
+            base_factor,
+            max_factor,
         }
     }
 
     /// Samples a deterministic perturbation magnitude `factor * (1 + u) * base_tol`.
     pub(crate) fn next_magnitude(&mut self, base_tol: f64) -> f64 {
         self.factor * (1.0 + self.rng.next_f64()) * base_tol
+    }
+
+    /// Escalates `factor` geometrically by `ratio`, capped at `max_factor`.
+    pub(crate) fn escalate(&mut self, ratio: f64) {
+        let next = self.factor * ratio;
+        self.factor = if next.is_finite() && next.total_cmp(&self.max_factor).is_lt() {
+            next
+        } else {
+            self.max_factor
+        };
+    }
+
+    /// Backs off `factor` geometrically by `divisor`, floored at `base_factor`.
+    pub(crate) fn backoff(&mut self, divisor: f64) {
+        let next = self.factor / divisor;
+        self.factor = if next.is_finite() && next.total_cmp(&self.base_factor).is_gt() {
+            next
+        } else {
+            self.base_factor
+        };
     }
 }
 
@@ -341,8 +379,7 @@ enum WorkingOverlayMode {
 
 /// Lazy overlay for scaled floating-point bound perturbations and shifts.
 ///
-/// Unmodified columns incur zero memory allocation and read directly from
-/// [`WorkingView`] + [`Scaling`].
+/// Unmodified columns incur zero memory allocation and read directly from [`ScaledLp`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WorkingOverlay {
     overrides: BTreeMap<Col, (f64, f64)>,
@@ -375,28 +412,17 @@ impl WorkingOverlay {
     }
 
     /// Returns the active scaled `(lower, upper)` bounds of `col` (`±inf` for unbounded).
-    pub(crate) fn bounds(
-        &self,
-        view: WorkingView<'_>,
-        scaling: &Scaling,
-        col: Col,
-    ) -> Result<(f64, f64), Error> {
+    pub(crate) fn bounds(&self, lp: &ScaledLp, col: Col) -> Result<(f64, f64), Error> {
         if let Some(&pair) = self.overrides.get(&col) {
             return Ok(pair);
         }
-        let (lo, hi) = view.scaled_col_bounds(col, scaling)?;
-        Ok((lo.unwrap_or(f64::NEG_INFINITY), hi.unwrap_or(f64::INFINITY)))
+        let range = lp.range(col).ok_or(Error::DimensionMismatch)?;
+        Ok((range.lower, range.upper))
     }
 
     /// Returns the active scaled bound on `side` of `col`.
-    pub(crate) fn endpoint(
-        &self,
-        view: WorkingView<'_>,
-        scaling: &Scaling,
-        col: Col,
-        side: BoundSide,
-    ) -> Result<f64, Error> {
-        let (lo, hi) = self.bounds(view, scaling, col)?;
+    pub(crate) fn endpoint(&self, lp: &ScaledLp, col: Col, side: BoundSide) -> Result<f64, Error> {
+        let (lo, hi) = self.bounds(lp, col)?;
         Ok(match side {
             BoundSide::Lower => lo,
             BoundSide::Upper => hi,
@@ -407,13 +433,12 @@ impl WorkingOverlay {
     /// above the upper bound, and `0.0` otherwise.
     pub(crate) fn violation_sign(
         &self,
-        view: WorkingView<'_>,
-        scaling: &Scaling,
+        lp: &ScaledLp,
         col: Col,
         x: f64,
         tol: f64,
     ) -> Result<f64, Error> {
-        let (lo, hi) = self.bounds(view, scaling, col)?;
+        let (lo, hi) = self.bounds(lp, col)?;
         Ok(if (lo - x).total_cmp(&tol).is_gt() {
             -1.0
         } else if (x - hi).total_cmp(&tol).is_gt() {
@@ -424,27 +449,20 @@ impl WorkingOverlay {
     }
 
     /// Returns `true` when `x` is finite and strictly inside the bounds of `col`.
-    pub(crate) fn is_interior(
-        &self,
-        view: WorkingView<'_>,
-        scaling: &Scaling,
-        col: Col,
-        x: f64,
-    ) -> Result<bool, Error> {
-        let (lo, hi) = self.bounds(view, scaling, col)?;
+    pub(crate) fn is_interior(&self, lp: &ScaledLp, col: Col, x: f64) -> Result<bool, Error> {
+        let (lo, hi) = self.bounds(lp, col)?;
         Ok(x.is_finite() && lo.total_cmp(&x).is_lt() && x.total_cmp(&hi).is_lt())
     }
 
     /// Relaxes finite bounds of `col`, each relative to `max(|bound|, 1.0)`.
     pub(crate) fn widen(
         &mut self,
-        view: WorkingView<'_>,
-        scaling: &Scaling,
+        lp: &ScaledLp,
         col: Col,
         below: f64,
         above: f64,
     ) -> Result<(), Error> {
-        let (mut lo, mut hi) = self.bounds(view, scaling, col)?;
+        let (mut lo, mut hi) = self.bounds(lp, col)?;
         if lo.is_finite() {
             lo -= below * f64_max(lo.abs(), 1.0);
         }
@@ -459,13 +477,12 @@ impl WorkingOverlay {
     /// Moves the bound of `col` on `side` to `value`.
     pub(crate) fn shift(
         &mut self,
-        view: WorkingView<'_>,
-        scaling: &Scaling,
+        lp: &ScaledLp,
         col: Col,
         side: BoundSide,
         value: f64,
     ) -> Result<(), Error> {
-        let (mut lo, mut hi) = self.bounds(view, scaling, col)?;
+        let (mut lo, mut hi) = self.bounds(lp, col)?;
         match side {
             BoundSide::Lower => lo = value,
             BoundSide::Upper => hi = value,
@@ -508,6 +525,15 @@ pub(crate) fn select_harris<T: Copy>(
                 .then_with(|| a.exact_ratio.total_cmp(&b.exact_ratio))
         })
         .map(|cand| cand.payload)
+}
+
+/// Outcome returned by self-healing edge-weight updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WeightUpdate {
+    /// Edge weights updated cleanly and remain reliable.
+    Ok,
+    /// Overflow, cancellation, or drift occurred; caller must rebuild weights.
+    ResetRequired,
 }
 
 /// Pivot parameters shared by steepest-edge and Devex weight updates.
@@ -600,16 +626,17 @@ impl<K: Key> EdgeWeights<K> {
         self.floor
     }
 
-    /// Applies the exact steepest-edge update over `support`, returning the updated
-    /// leaving weight `pivot_norm / alpha_p^2`.
+    /// Applies the exact steepest-edge update over `support`, returning
+    /// [`WeightUpdate::ResetRequired`] on overflow, non-finite intermediates, or negative
+    /// cancellation instead of silently clamping bad values to `self.floor`.
     pub(crate) fn update_steepest_on<S: Key>(
         &mut self,
         step: PivotWeightStep<K>,
-        min_off_diag: impl Fn(f64) -> f64,
+        min_off_diag: impl Fn(S, f64) -> f64,
         support: &Scattered<S>,
         map_key: impl Fn(S) -> K,
         mut dot_for: impl FnMut(S) -> Result<f64, Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<WeightUpdate, Error> {
         let PivotWeightStep {
             leaving,
             alpha_p,
@@ -620,12 +647,18 @@ impl<K: Key> EdgeWeights<K> {
                 stage: Stage::SteepestEdgePivot,
             });
         }
-        let gamma_p = if pivot_norm_sq.is_finite() && pivot_norm_sq.total_cmp(&self.floor).is_gt() {
-            pivot_norm_sq
-        } else {
-            f64_max(self.get_checked(leaving)?, self.floor)
-        };
+        if !pivot_norm_sq.is_finite() || pivot_norm_sq.total_cmp(&0.0).is_le() {
+            return Ok(WeightUpdate::ResetRequired);
+        }
         let inv_alpha = 1.0 / alpha_p;
+        if !inv_alpha.is_finite() {
+            return Ok(WeightUpdate::ResetRequired);
+        }
+        let next_leaving = pivot_norm_sq * inv_alpha * inv_alpha;
+        if !next_leaving.is_finite() || next_leaving.total_cmp(&0.0).is_le() {
+            return Ok(WeightUpdate::ResetRequired);
+        }
+        let mut status = WeightUpdate::Ok;
         for &s_key in support.touched() {
             let k = map_key(s_key);
             if k == leaving {
@@ -637,28 +670,32 @@ impl<K: Key> EdgeWeights<K> {
             }
             let ratio = alpha_i * inv_alpha;
             let dot = dot_for(s_key)?;
+            if !ratio.is_finite() || !dot.is_finite() {
+                status = WeightUpdate::ResetRequired;
+                continue;
+            }
             let prev = self.get_checked(k)?;
-            let next = prev - 2.0 * ratio * dot + ratio * ratio * gamma_p;
-            let lb = f64_max(self.floor, min_off_diag(ratio));
-            let clamped = if next.is_finite() {
-                f64_max(next, lb)
-            } else {
-                prev
-            };
-            let _ = self.set_finite(k, clamped)?;
+            let next = prev - 2.0 * ratio * dot + ratio * ratio * pivot_norm_sq;
+            if !next.is_finite() {
+                status = WeightUpdate::ResetRequired;
+                continue;
+            }
+            let lb = f64_max(self.floor, min_off_diag(s_key, ratio));
+            let _ = self.set_finite(k, f64_max(next, lb))?;
         }
-        let next_leaving = gamma_p * inv_alpha * inv_alpha;
-        self.set(leaving, next_leaving)
+        self.set(leaving, next_leaving)?;
+        Ok(status)
     }
 
-    /// Applies a Devex recurrence over `support`, returning `true` on overflow or peak growth.
+    /// Applies a Devex recurrence over `support`, returning [`WeightUpdate::ResetRequired`]
+    /// on overflow, non-finite inputs, or peak growth past `growth_limit`.
     pub(crate) fn update_devex_on<S: Key>(
         &mut self,
         step: PivotWeightStep<K>,
         growth_limit: f64,
         support: &Scattered<S>,
         map_key: impl Fn(S) -> K,
-    ) -> Result<bool, Error> {
+    ) -> Result<WeightUpdate, Error> {
         let PivotWeightStep {
             leaving,
             alpha_p,
@@ -669,12 +706,17 @@ impl<K: Key> EdgeWeights<K> {
                 stage: Stage::DevexPivot,
             });
         }
-        let ref_sq = if ref_norm_sq.is_finite() && ref_norm_sq.total_cmp(&self.floor).is_gt() {
-            ref_norm_sq
-        } else {
-            f64_max(self.get_checked(leaving)?, self.floor)
-        };
+        if !ref_norm_sq.is_finite() || ref_norm_sq.total_cmp(&0.0).is_le() {
+            return Ok(WeightUpdate::ResetRequired);
+        }
         let inv_alpha = 1.0 / alpha_p;
+        if !inv_alpha.is_finite() {
+            return Ok(WeightUpdate::ResetRequired);
+        }
+        let next_leaving = ref_norm_sq * inv_alpha * inv_alpha;
+        if !next_leaving.is_finite() || next_leaving.total_cmp(&0.0).is_le() {
+            return Ok(WeightUpdate::ResetRequired);
+        }
         let mut largest = Peak::ZERO;
         let mut overflowed = false;
         for &s_key in support.touched() {
@@ -687,7 +729,7 @@ impl<K: Key> EdgeWeights<K> {
                 continue;
             }
             let ratio = alpha_i * inv_alpha;
-            let estimate = ratio * ratio * ref_sq;
+            let estimate = ratio * ratio * ref_norm_sq;
             if !estimate.is_finite() {
                 overflowed = true;
                 continue;
@@ -700,28 +742,14 @@ impl<K: Key> EdgeWeights<K> {
                 largest.raise(cur);
             }
         }
-        let next_leaving = ref_sq * inv_alpha * inv_alpha;
-        if next_leaving.is_finite() {
-            self.set(leaving, next_leaving)?;
-            largest.raise(f64_max(next_leaving, self.floor));
-        } else {
-            overflowed = true;
-        }
-        Ok(overflowed || largest.get().total_cmp(&growth_limit).is_gt())
+        self.set(leaving, next_leaving)?;
+        largest.raise(f64_max(next_leaving, self.floor));
+        Ok(
+            if overflowed || largest.get().total_cmp(&growth_limit).is_gt() {
+                WeightUpdate::ResetRequired
+            } else {
+                WeightUpdate::Ok
+            },
+        )
     }
-}
-
-/// Computes exact `||a_col||^2` in scaled space for O(1) singleton or logical-basis init.
-pub(crate) fn scaled_col_norm_sq(
-    model: &Model,
-    scaling: &Scaling,
-    lp_col: LpCol,
-) -> Result<f64, Error> {
-    let (rows, coeffs) = model.col(lp_col).ok_or(Error::DimensionMismatch)?;
-    let mut sum = 0.0;
-    for (&row, &coeff) in rows.iter().zip(coeffs) {
-        let a = scaling.scale_coeff(row, lp_col, i64_to_f64(coeff))?;
-        sum += a * a;
-    }
-    Ok(sum)
 }

@@ -1,11 +1,12 @@
-//! Sparse Markowitz LU basis factorization, Forrest-Tomlin updates, and
-//! hyper-sparse FTRAN/BTRAN solves.
+//! Sparse Markowitz LU basis factorization, O(1) Forrest-Tomlin updates, and
+//! hyper-sparse FTRAN/BTRAN solves backed by contiguous flat arenas.
 //!
 //! Stores a permuted factorization `P B Q = L U` where every dense table is an
 //! [`IndexVec`] keyed by [`LpRow`] or [`Position`]. After `t` Forrest-Tomlin updates,
 //! elementary row matrices `E_1, ..., E_t` satisfy `E_t ... E_1 L^-1 P B_t Q = U_t` in
-//! the triangular order recorded by `upper.order` and `upper.rank`.
+//! the monotonic triangular order recorded by `upper.order` and `upper.rank`.
 
+mod arena;
 mod eta;
 mod lu;
 mod solve;
@@ -14,12 +15,17 @@ use milp_core::index::{IndexVec, Key};
 use milp_core::sparse::{Lines, Scattered};
 use milp_core::util::{u64_to_f64, usize_to_u64};
 
-pub(crate) use self::eta::RowEta;
-pub(crate) use self::lu::FactorAttempt;
+use self::arena::{EtaArena, PeerSlots, SparseSlots};
+pub(crate) use self::lu::{FactorAttempt, LuWork};
 pub(crate) use self::solve::{DfsScratch, EtaElimScratch};
-use crate::error::{Error, TableKind};
+use crate::error::Error;
+#[cfg(test)]
+use crate::error::TableKind;
 use crate::policy::Numerics;
 use crate::slot::{LpRow, Position};
+
+/// Tombstone written into `UpperCore::order` when a slot moves to the monotonic tail.
+pub(super) const ORDER_TOMBSTONE: Position = Position::new(u32::MAX);
 
 /// Paired forward and inverse permutations between solver steps and factor keys.
 #[derive(Clone, Debug)]
@@ -28,52 +34,49 @@ struct PermPair<K: Key> {
     inv: IndexVec<K, Position>,
 }
 
-/// Unit lower-triangular factor `L` stored in both column and row views.
+/// Unit lower-triangular factor `L` stored in packed contiguous column and row arenas.
 #[derive(Clone, Debug)]
 struct LowerFactor {
-    cols: IndexVec<Position, Vec<(Position, f64)>>,
-    rows: IndexVec<Position, Vec<(Position, f64)>>,
-    nnz: usize,
+    cols: SparseSlots,
+    rows: SparseSlots,
 }
 
-/// Upper-triangular factor `U`, its diagonal reciprocals, and Forrest-Tomlin ordering.
+/// Upper-triangular factor `U`, its diagonal reciprocals, and monotonic Forrest-Tomlin order.
 #[derive(Clone, Debug)]
 struct UpperCore {
-    rows: IndexVec<Position, Vec<(Position, f64)>>,
-    cols: IndexVec<Position, Vec<(Position, f64)>>,
+    rows: PeerSlots<Position, Position>,
+    cols: PeerSlots<Position, Position>,
     diag: IndexVec<Position, f64>,
     diag_inv: IndexVec<Position, f64>,
     order: Vec<Position>,
     rank: IndexVec<Position, usize>,
-    nnz: usize,
 }
 
-/// Log of Forrest-Tomlin elementary row-eta updates applied since refactorization.
-#[derive(Clone, Debug, Default)]
-struct EtaLog {
-    entries: Vec<RowEta>,
-    nnz: usize,
-}
-
-impl EtaLog {
-    pub(super) fn check_capacity(next_count: usize) -> Result<u32, Error> {
-        u32::try_from(next_count).map_err(|_| Error::CapacityExceeded {
-            kind: TableKind::FactorEtas,
-            count: next_count,
-            max: u32::MAX,
-        })
+impl UpperCore {
+    /// Returns total nonzero count including the diagonal and off-diagonal entries.
+    #[inline]
+    fn nnz(&self) -> usize {
+        self.diag.len().saturating_add(self.rows.nnz())
     }
 
-    fn push(&mut self, eta: RowEta) -> Result<(), Error> {
-        let next = self.entries.len().saturating_add(1);
-        let _ = Self::check_capacity(next)?;
-        self.nnz = self.nnz.saturating_add(eta.entries().len());
-        self.entries.push(eta);
+    /// Removes tombstones from `order` and rewrites `rank` in ascending live order.
+    fn compact_order(&mut self) -> Result<(), Error> {
+        let mut write = 0_usize;
+        for read in 0..self.order.len() {
+            let pos = self
+                .order
+                .get(read)
+                .copied()
+                .ok_or(Error::DimensionMismatch)?;
+            if pos == ORDER_TOMBSTONE {
+                continue;
+            }
+            *self.order.get_mut(write).ok_or(Error::DimensionMismatch)? = pos;
+            *self.rank.get_mut(pos).ok_or(Error::DimensionMismatch)? = write;
+            write = write.saturating_add(1);
+        }
+        self.order.truncate(write);
         Ok(())
-    }
-
-    const fn len(&self) -> usize {
-        self.entries.len()
     }
 }
 
@@ -117,7 +120,7 @@ pub(crate) struct Factorization {
     col_perm: PermPair<Position>,
     lower: LowerFactor,
     upper: UpperCore,
-    etas: EtaLog,
+    etas: EtaArena,
     growth: FactorGrowth,
 }
 
@@ -129,7 +132,19 @@ impl Factorization {
         numerics: &Numerics,
         markowitz_tol: f64,
     ) -> Result<Factorization, Error> {
-        match lu::factorize_with_tol(dim, columns, numerics, markowitz_tol)? {
+        let mut work = LuWork::default();
+        Self::factorize_with_tol_with(dim, columns, numerics, markowitz_tol, &mut work)
+    }
+
+    /// Factorizes with an explicit Markowitz threshold reusing `work` across refactors.
+    pub(crate) fn factorize_with_tol_with(
+        dim: usize,
+        columns: &Lines<LpRow, f64>,
+        numerics: &Numerics,
+        markowitz_tol: f64,
+        work: &mut LuWork,
+    ) -> Result<Factorization, Error> {
+        match Self::factorize_attempt_with(dim, columns, numerics, markowitz_tol, work)? {
             FactorAttempt::Factored(factor) => Ok(*factor),
             FactorAttempt::Singular { rank, .. } => Err(Error::SingularBasis { rank, dim }),
         }
@@ -143,7 +158,19 @@ impl Factorization {
         numerics: &Numerics,
         markowitz_tol: f64,
     ) -> Result<FactorAttempt, Error> {
-        lu::factorize_with_tol(dim, columns, numerics, markowitz_tol)
+        let mut work = LuWork::default();
+        Self::factorize_attempt_with(dim, columns, numerics, markowitz_tol, &mut work)
+    }
+
+    /// Factorizes with an explicit Markowitz threshold reusing `work` across refactors.
+    pub(crate) fn factorize_attempt_with(
+        dim: usize,
+        columns: &Lines<LpRow, f64>,
+        numerics: &Numerics,
+        markowitz_tol: f64,
+        work: &mut LuWork,
+    ) -> Result<FactorAttempt, Error> {
+        lu::factorize_with_tol(dim, columns, numerics, markowitz_tol, work)
     }
 
     /// Returns the basis dimension `dim`.
@@ -160,11 +187,12 @@ impl Factorization {
 
     /// Returns the total nonzero count across `L`, `U`, and applied etas right now.
     #[must_use]
-    pub(crate) const fn current_nnz(&self) -> usize {
+    pub(crate) fn current_nnz(&self) -> usize {
         self.lower
-            .nnz
-            .saturating_add(self.upper.nnz)
-            .saturating_add(self.etas.nnz)
+            .cols
+            .nnz()
+            .saturating_add(self.upper.nnz())
+            .saturating_add(self.etas.nnz())
     }
 
     /// Returns `current_nnz / max(initial_nnz, 1)` as a fill-growth ratio.
@@ -176,8 +204,8 @@ impl Factorization {
         cur / init
     }
 
-    /// Returns the strictly lower factor rows `L[i, k]` sorted ascending by `k`.
-    pub(super) const fn lower_rows(&self) -> &IndexVec<Position, Vec<(Position, f64)>> {
+    /// Returns the strictly lower factor row arena `L[i, k]` sorted ascending by `k`.
+    const fn lower_rows(&self) -> &SparseSlots {
         &self.lower.rows
     }
 

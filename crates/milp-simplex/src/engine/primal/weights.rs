@@ -5,16 +5,19 @@ use milp_core::index::BitSet;
 use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, u32_to_usize};
 
-use crate::engine::kernel::{DEFAULT_DEVEX_RESET_PERIOD, EdgeWeights, scaled_col_norm_sq};
-use crate::engine::scale::Scaling;
-use crate::engine::state::Partition;
-use crate::error::Error;
-use crate::model::Model;
+use crate::engine::bound::ScaledLp;
+use crate::engine::kernel::{
+    DEFAULT_DEVEX_RESET_PERIOD, EdgeWeights, PivotWeightStep, WeightUpdate, extract_col_scaled,
+};
+use crate::engine::state::{Basis, Partition, SimplexWorkspace, Status};
+use crate::error::{Error, TableKind};
 use crate::policy::PricingMode;
-use crate::slot::{Col, LpRow, Position, structural_col};
+use crate::slot::{Col, LpCol, LpRow, Position, structural_col};
 
 /// Devex weight above which the reference framework no longer approximates edge norms.
 const DEVEX_GROWTH_LIMIT: f64 = 1e6;
+/// Maximum nonbasic count for exact `1 + ||B^-1 a_j||^2` init on non-logical crash bases.
+const EXACT_INIT_MAX_NONBASIC: usize = 256;
 
 /// Basis exchange with its pivot element `alpha_pq`.
 #[derive(Clone, Copy, Debug)]
@@ -61,13 +64,16 @@ impl ColWeights {
         }
     }
 
-    /// Re-initializes the weights for the current basis. Exact for an all-logical basis.
+    /// Re-initializes the weights for the current basis. Exact for all-logical bases and
+    /// small non-logical crash bases (using `1 + ||a_j||^2` above the FTRAN cap).
     pub(super) fn reset(
         &mut self,
-        model: &Model,
-        scaling: &Scaling,
-        partition: &Partition,
+        lp: &ScaledLp,
+        basis: &Basis,
+        ws: &mut SimplexWorkspace,
+        zero_tol: f64,
     ) -> Result<(), Error> {
+        let partition = basis.partition();
         match self {
             ColWeights::Dantzig => Ok(()),
             ColWeights::Devex { .. } => self.reset_framework(partition),
@@ -79,12 +85,42 @@ impl ColWeights {
                 weights.reset(partition.col_count());
                 edge_rho.clear();
                 edge_dots.clear();
-                if !partition.is_all_logical() {
+                if partition.is_all_logical() {
+                    for col_idx in 0..lp.var_count() {
+                        let lp_col = TableKind::PrimalCols.key_from_usize::<LpCol>(col_idx)?;
+                        let norm = 1.0 + lp.col_norm_sq(lp_col)?;
+                        weights.set(structural_col(lp_col), norm)?;
+                    }
                     return Ok(());
                 }
-                for lp_col in model.bounds().keys() {
-                    let norm = 1.0 + scaled_col_norm_sq(model, scaling, lp_col)?;
-                    weights.set(structural_col(lp_col), norm)?;
+                let nonbasic_count = partition.col_count().saturating_sub(partition.row_count());
+                let use_exact = basis.has_factor() && nonbasic_count <= EXACT_INIT_MAX_NONBASIC;
+                for col_idx in 0..partition.col_count() {
+                    let col = TableKind::PrimalCols.key_from_usize::<Col>(col_idx)?;
+                    if partition.is_basic(col) {
+                        continue;
+                    }
+                    let norm = if use_exact {
+                        extract_col_scaled(lp, col, &mut ws.tableau.spike)?;
+                        basis.ftran_sparse_with(
+                            &ws.tableau.spike,
+                            &mut ws.tableau.alpha,
+                            &mut ws.tableau.work,
+                            zero_tol,
+                            &mut ws.factor.dfs,
+                        )?;
+                        let mut sum = 1.0;
+                        for &pos in ws.tableau.alpha.touched() {
+                            let val = ws.tableau.alpha.get(pos).ok_or(Error::DimensionMismatch)?;
+                            sum += val * val;
+                        }
+                        if sum.is_finite() { sum } else { 1.0 }
+                    } else if col.index() < lp.var_count() {
+                        1.0 + lp.col_norm_sq(LpCol::new(col.get()))?
+                    } else {
+                        1.0
+                    };
+                    weights.set(col, norm)?;
                 }
                 Ok(())
             }
@@ -95,7 +131,7 @@ impl ColWeights {
     pub(super) fn repair_slots(
         &mut self,
         partition: &Partition,
-        repaired: &[(Position, Col, crate::engine::state::Status)],
+        repaired: &[(Position, Col, Status)],
     ) -> Result<(), Error> {
         if repaired.is_empty() {
             return Ok(());
@@ -172,22 +208,23 @@ impl ColWeights {
         Ok(norm)
     }
 
-    /// Updates Devex weights over the pivot row, returning `true` when a framework reset is due.
+    /// Updates Devex weights over the pivot row, returning [`WeightUpdate::ResetRequired`]
+    /// when a framework reset is due.
     pub(super) fn update_devex(
         &mut self,
         exchange: Exchange,
         entering_weight: f64,
         alpha_row: &Scattered<Col>,
-    ) -> Result<bool, Error> {
+    ) -> Result<WeightUpdate, Error> {
         let ColWeights::Devex {
             weights, updates, ..
         } = self
         else {
-            return Ok(false);
+            return Ok(WeightUpdate::Ok);
         };
         let reference = f64_max(entering_weight, weights.floor());
-        let reset = weights.update_devex_on(
-            crate::engine::kernel::PivotWeightStep {
+        let outcome = weights.update_devex_on(
+            PivotWeightStep {
                 leaving: exchange.leaving,
                 alpha_p: exchange.alpha,
                 ref_norm_sq: reference,
@@ -196,11 +233,21 @@ impl ColWeights {
             alpha_row,
             |col| col,
         )?;
-        if weights.get(exchange.leaving).total_cmp(&1.0).is_lt() {
+        if matches!(outcome, WeightUpdate::Ok)
+            && weights.get(exchange.leaving).total_cmp(&1.0).is_lt()
+        {
             weights.set(exchange.leaving, 1.0)?;
         }
         *updates = updates.saturating_add(1);
-        Ok(reset || *updates >= DEFAULT_DEVEX_RESET_PERIOD)
+        Ok(
+            if matches!(outcome, WeightUpdate::ResetRequired)
+                || *updates >= DEFAULT_DEVEX_RESET_PERIOD
+            {
+                WeightUpdate::ResetRequired
+            } else {
+                WeightUpdate::Ok
+            },
+        )
     }
 
     /// Applies the Forrest-Goldfarb recurrence over the pivot row using embedded `edge_dots`.
@@ -209,20 +256,20 @@ impl ColWeights {
         exchange: Exchange,
         entering_weight: f64,
         alpha_row: &Scattered<Col>,
-    ) -> Result<(), Error> {
+    ) -> Result<WeightUpdate, Error> {
         let ColWeights::SteepestEdge {
             weights, edge_dots, ..
         } = self
         else {
-            return Ok(());
+            return Ok(WeightUpdate::Ok);
         };
         weights.update_steepest_on(
-            crate::engine::kernel::PivotWeightStep {
+            PivotWeightStep {
                 leaving: exchange.leaving,
                 alpha_p: exchange.alpha,
                 ref_norm_sq: entering_weight,
             },
-            |ratio| 1.0 + ratio * ratio,
+            |_col, ratio| 1.0 + ratio * ratio,
             alpha_row,
             |col| col,
             |col| edge_dots.get(col).ok_or(Error::DimensionMismatch),

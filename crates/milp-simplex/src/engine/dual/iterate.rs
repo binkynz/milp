@@ -1,11 +1,15 @@
 //! One dual simplex iteration: pricing, ratio test, solves, and incremental updates.
 
+use milp_core::index::Worklist;
+use milp_core::units::Peak;
 use milp_core::util::f64_max;
 
 use super::ratio::Candidate;
 use super::weights::DualWeights;
-use super::{DualEngine, DualWork};
-use crate::engine::kernel::{apply_dual_step, extract_col_sparse, price_row_transpose};
+use super::{DualWork, Engine};
+use crate::engine::kernel::{
+    WeightUpdate, apply_dual_step, extract_col_scaled, price_row_transpose,
+};
 use crate::engine::state::{PivotOutcome, PivotSpec, Status};
 use crate::error::{Error, Stage};
 use crate::policy::Numerics;
@@ -41,9 +45,9 @@ impl LeavingRow {
     }
 }
 
-impl DualEngine<'_, '_> {
+impl Engine<'_, '_> {
     pub(super) fn iterate_once(&mut self, work: &mut DualWork<'_>) -> Result<Iteration, Error> {
-        let Some(leaving) = self.select_leaving()? else {
+        let Some(leaving) = self.select_leaving(work)? else {
             return Ok(Iteration::PrimalFeasible);
         };
         self.control.record_iteration();
@@ -84,49 +88,79 @@ impl DualEngine<'_, '_> {
         self.commit(leaving, entering, drift, work)
     }
 
-    pub(super) fn select_leaving(&self) -> Result<Option<LeavingRow>, Error> {
-        let mut best: Option<(LeavingRow, f64)> = None;
-        for (position, &col) in self.state.basis.partition().basic_cols().iter() {
-            let x = self
-                .state
-                .iterate
-                .primal
-                .get(col)
-                .copied()
-                .ok_or(Error::DimensionMismatch)?;
-            if !x.is_finite() {
-                return Err(Error::NumericalFailure {
-                    stage: Stage::DualPrimalValue,
-                });
+    pub(super) fn rebuild_infeasible_rows(&mut self, work: &mut DualWork<'_>) -> Result<(), Error> {
+        work.flip.infeasible_rows.clear();
+        let row_count = self.state.basis.partition().row_count();
+        for pos_idx in 0..row_count {
+            let pos = crate::error::TableKind::DualRows.key_from_usize::<Position>(pos_idx)?;
+            if self.inspect_leaving_row(pos)?.is_some() {
+                let _ = work.flip.infeasible_rows.push(pos);
             }
-            let range = self.range(col)?;
-            let violated = [range.lower, range.upper]
-                .into_iter()
-                .zip([-1.0, 1.0])
-                .find_map(|(bound, side)| {
-                    let bound = bound?;
-                    let tol = self.env.numerics.primal_tol_for(bound);
-                    (((x - bound) * side).total_cmp(&tol).is_gt()).then_some((bound, tol))
-                });
-            let Some((bound, tol)) = violated else {
+        }
+        Ok(())
+    }
+
+    fn inspect_leaving_row(&self, position: Position) -> Result<Option<LeavingRow>, Error> {
+        let col = self
+            .state
+            .basis
+            .partition()
+            .basic_col(position)
+            .ok_or(Error::DimensionMismatch)?;
+        let x = self
+            .state
+            .iterate
+            .primal
+            .get(col)
+            .copied()
+            .ok_or(Error::DimensionMismatch)?;
+        if !x.is_finite() {
+            return Err(Error::NumericalFailure {
+                stage: Stage::DualPrimalValue,
+            });
+        }
+        let range = self.range(col)?;
+        let violated = [range.lower, range.upper]
+            .into_iter()
+            .zip([-1.0, 1.0])
+            .find_map(|(bound, side)| {
+                let bound = bound?;
+                let tol = self.env.numerics.primal_tol_for(bound);
+                (((x - bound) * side).total_cmp(&tol).is_gt()).then_some((bound, tol))
+            });
+        Ok(violated.map(|(bound, tol)| LeavingRow {
+            position,
+            col,
+            bound,
+            excess: x - bound,
+            tol,
+        }))
+    }
+
+    pub(super) fn select_leaving(
+        &mut self,
+        work: &mut DualWork<'_>,
+    ) -> Result<Option<LeavingRow>, Error> {
+        let pending = work.flip.infeasible_rows.len();
+        let mut best: Option<(LeavingRow, f64)> = None;
+        for _ in 0..pending {
+            let Some(position) = work.flip.infeasible_rows.pop() else {
+                break;
+            };
+            let Some(row) = self.inspect_leaving_row(position)? else {
                 continue;
             };
-            let row = LeavingRow {
-                position,
-                col,
-                bound,
-                excess: x - bound,
-                tol,
-            };
+            let _ = work.flip.infeasible_rows.push(position);
             let score = if self.progress.is_bland() {
                 0.0
             } else {
-                row.excess.abs() / self.weights.weight(position).sqrt()
+                let raw = (row.excess * row.excess) / self.weights.weight(position);
+                if raw.is_finite() { raw } else { f64::MAX }
             };
             let wins = best.is_none_or(|(held, held_score)| {
                 score
                     .total_cmp(&held_score)
-                    .then_with(|| held.col.cmp(&col))
+                    .then_with(|| held.col.cmp(&row.col))
                     .is_gt()
             });
             if wins {
@@ -139,10 +173,9 @@ impl DualEngine<'_, '_> {
     pub(super) fn price_row(&mut self, work: &mut DualWork<'_>) -> Result<(), Error> {
         let partition = self.state.basis.partition();
         let mask = self.scope.allowed_cols;
-        let var_count = self.env.view.var_count();
+        let var_count = self.env.lp.var_count();
         price_row_transpose(
-            self.model(),
-            self.env.scaling,
+            self.env.lp,
             &work.ws.tableau.rho,
             &mut work.ws.tableau.row_vals,
             |col| {
@@ -162,6 +195,14 @@ impl DualEngine<'_, '_> {
     ) -> Result<(), Error> {
         let pivot_tol = self.env.numerics.pivot_tol().get();
         let zero_tol = self.env.numerics.zero_tol().get();
+        let mut rho_peak = Peak::ZERO;
+        for &row in work.ws.tableau.rho.touched() {
+            if let Some(entry) = work.ws.tableau.rho.get(row) {
+                rho_peak.raise_abs(entry);
+            }
+        }
+        let rho_norm = rho_peak.get();
+        let speck_zero = zero_tol * rho_norm;
         self.flip.ratio.clear();
         for &col in work.ws.tableau.row_vals.touched() {
             let value = work
@@ -191,13 +232,26 @@ impl DualEngine<'_, '_> {
             if !blocks {
                 continue;
             }
+            let abs_oriented = oriented.abs();
             let width = self.range(col)?.width();
-            if oriented.abs().total_cmp(&pivot_tol).is_le() {
+            if abs_oriented.total_cmp(&pivot_tol).is_le() {
                 if let Some(width) = width {
-                    self.flip.ratio.absorb(oriented.abs() * width);
-                } else if oriented.abs().total_cmp(&zero_tol).is_gt() {
+                    if abs_oriented.total_cmp(&speck_zero).is_gt()
+                        || self.is_genuine_entry(work, col, abs_oriented, zero_tol)
+                    {
+                        let absorbed = abs_oriented * width;
+                        if absorbed.is_finite() {
+                            self.flip.ratio.absorb(absorbed);
+                        }
+                    }
+                } else if self.is_genuine_entry(work, col, abs_oriented, zero_tol) {
                     self.flip.ratio.absorb(f64::INFINITY);
                 }
+                continue;
+            }
+            if abs_oriented.total_cmp(&speck_zero).is_le()
+                && !self.is_genuine_entry(work, col, abs_oriented, zero_tol)
+            {
                 continue;
             }
             let rc_mag = f64_max(self.reduced_cost(col)? * oriented.signum(), 0.0);
@@ -209,6 +263,34 @@ impl DualEngine<'_, '_> {
         Ok(())
     }
 
+    /// Distinguishes genuine pivot-row entries from cancellation roundoff specks
+    /// (`|rho^T A_j| <= zero_tol * sum(|rho_r * A_{r,j}|)`).
+    fn is_genuine_entry(
+        &self,
+        work: &DualWork<'_>,
+        col: Col,
+        abs_oriented: f64,
+        zero_tol: f64,
+    ) -> bool {
+        let rho = &work.ws.tableau.rho;
+        let var_count = self.env.lp.var_count();
+        if col.index() >= var_count {
+            return true;
+        }
+        let Some((rows, vals)) = self.env.lp.col_entries(LpCol::new(col.get())) else {
+            return false;
+        };
+        let mut sum_abs = 0.0;
+        for (&row, &val) in rows.iter().zip(vals) {
+            if let Some(mult) = rho.get(row) {
+                sum_abs += (mult * val).abs();
+            }
+        }
+        sum_abs.is_finite()
+            && sum_abs.total_cmp(&0.0).is_gt()
+            && abs_oriented.total_cmp(&(zero_tol * sum_abs)).is_gt()
+    }
+
     /// Solves for the entering column and returns its relative pivot agreement drift, or
     /// `None` if the pivot is unreliable.
     pub(super) fn solve_entering(
@@ -217,12 +299,7 @@ impl DualEngine<'_, '_> {
         entering: Candidate,
         work: &mut DualWork<'_>,
     ) -> Result<Option<f64>, Error> {
-        extract_col_sparse(
-            self.model(),
-            self.env.scaling,
-            entering.col,
-            &mut work.ws.tableau.spike,
-        )?;
+        extract_col_scaled(self.env.lp, entering.col, &mut work.ws.tableau.spike)?;
         self.state.basis.ftran_sparse_with(
             &work.ws.tableau.spike,
             &mut work.ws.tableau.alpha,
@@ -263,12 +340,7 @@ impl DualEngine<'_, '_> {
         for flip in self.flip.ratio.flips() {
             let width = flip.width.ok_or(Error::DimensionMismatch)?;
             let delta = width * flip.oriented.signum();
-            extract_col_sparse(
-                self.model(),
-                self.env.scaling,
-                flip.col,
-                &mut work.ws.tableau.spike,
-            )?;
+            extract_col_scaled(self.env.lp, flip.col, &mut work.ws.tableau.spike)?;
             for &row in work.ws.tableau.spike.touched() {
                 let entry = work
                     .ws
@@ -367,11 +439,11 @@ impl DualEngine<'_, '_> {
             .primal
             .get_mut(leaving.col)
             .ok_or(Error::DimensionMismatch)? = leaving.bound;
+        self.enqueue_if_infeasible(leaving.position, work)?;
 
         let dual_step = self.update_duals(leaving, entering, work)?;
         self.update_weights(p, leaving.col, entering.col, work)?;
-        self.progress
-            .record_pivot(dual_step.abs() * leaving.excess.abs(), STALL_GAIN);
+        self.progress.record_pivot(dual_step.abs(), STALL_GAIN);
         Ok(match outcome {
             PivotOutcome::Accepted => Iteration::Pivoted,
             PivotOutcome::NeedsRefactor(_) => Iteration::NeedsRefactor,
@@ -383,30 +455,49 @@ impl DualEngine<'_, '_> {
         &mut self,
         leaving: LeavingRow,
         primal_step: f64,
-        work: &DualWork<'_>,
+        work: &mut DualWork<'_>,
     ) -> Result<(), Error> {
-        for (source, factor) in [(&work.flip.sol, 1.0), (&work.ws.tableau.alpha, primal_step)] {
-            if factor == 0.0 {
-                continue;
-            }
-            for &position in source.touched() {
-                if position == leaving.position {
+        let mut queue = std::mem::replace(&mut work.flip.infeasible_rows, Worklist::new(0));
+        let res = (|| -> Result<(), Error> {
+            for (source, factor) in [(&work.flip.sol, 1.0), (&work.ws.tableau.alpha, primal_step)] {
+                if factor == 0.0 {
                     continue;
                 }
-                let delta = source.get(position).ok_or(Error::DimensionMismatch)?;
-                let col = self
-                    .state
-                    .basis
-                    .partition()
-                    .basic_col(position)
-                    .ok_or(Error::DimensionMismatch)?;
-                *self
-                    .state
-                    .iterate
-                    .primal
-                    .get_mut(col)
-                    .ok_or(Error::DimensionMismatch)? -= factor * delta;
+                for &position in source.touched() {
+                    if position == leaving.position {
+                        continue;
+                    }
+                    let delta = source.get(position).ok_or(Error::DimensionMismatch)?;
+                    let col = self
+                        .state
+                        .basis
+                        .partition()
+                        .basic_col(position)
+                        .ok_or(Error::DimensionMismatch)?;
+                    *self
+                        .state
+                        .iterate
+                        .primal
+                        .get_mut(col)
+                        .ok_or(Error::DimensionMismatch)? -= factor * delta;
+                    if self.inspect_leaving_row(position)?.is_some() {
+                        let _ = queue.push(position);
+                    }
+                }
             }
+            Ok(())
+        })();
+        work.flip.infeasible_rows = queue;
+        res
+    }
+
+    fn enqueue_if_infeasible(
+        &mut self,
+        position: Position,
+        work: &mut DualWork<'_>,
+    ) -> Result<(), Error> {
+        if self.inspect_leaving_row(position)?.is_some() {
+            let _ = work.flip.infeasible_rows.push(position);
         }
         Ok(())
     }
@@ -419,7 +510,10 @@ impl DualEngine<'_, '_> {
     ) -> Result<f64, Error> {
         if entering.rc_mag == 0.0 {
             let rc = self.reduced_cost(entering.col)?;
-            if rc != 0.0 {
+            let dual_tol = self.dual_tol(entering.col)?;
+            let must_record =
+                self.progress.is_shifted() && rc != 0.0 || rc.abs().total_cmp(&dual_tol).is_gt();
+            if must_record {
                 *self
                     .flip
                     .shifts
@@ -455,24 +549,29 @@ impl DualEngine<'_, '_> {
         leaving: Position,
         leaving_col: Col,
         entering_col: Col,
-        work: &DualWork<'_>,
+        work: &mut DualWork<'_>,
     ) -> Result<(), Error> {
-        let res = self.weights.update(super::weights::DualPivot {
-            leaving,
-            leaving_col,
-            alpha: &work.ws.tableau.alpha,
-            rho: &work.ws.tableau.rho,
-            row_vals: &work.ws.tableau.row_vals,
-        });
+        let res = self.weights.update(
+            self.env.lp,
+            self.state.basis.partition(),
+            super::weights::DualPivot {
+                leaving,
+                leaving_col,
+                alpha: &work.ws.tableau.alpha,
+                rho: &work.ws.tableau.rho,
+                row_vals: &work.ws.tableau.row_vals,
+            },
+        );
         self.weights.note_devex_entering(entering_col);
         let restart = match res {
-            Ok(due) => due,
+            Ok(WeightUpdate::Ok) => false,
+            Ok(WeightUpdate::ResetRequired) => true,
             Err(err) if Self::is_recoverable(err) => true,
             Err(err) => return Err(err),
         };
         if restart {
             self.weights
-                .reset(self.model(), self.state.basis.partition())?;
+                .reset(self.env.lp, self.state.basis.partition())?;
         }
         Ok(())
     }

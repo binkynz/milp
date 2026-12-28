@@ -4,14 +4,14 @@ use milp_core::index::IndexVec;
 use milp_core::util::i64_to_f64;
 use proptest::prelude::*;
 
-use super::{CrossoverEngine, crossover};
+use super::{Pusher, crossover};
 use crate::counter::{RunControl, StopKind};
 use crate::engine::barrier::fixtures::{
     FREE, NONNEG, any_model, dual_bound, feasible_model, model, objective, objective_scale,
     sparse_model, transport, unlimited_clock,
 };
 use crate::engine::barrier::{BarrierOutcome, BarrierPoint, solve_barrier};
-use crate::engine::bound::WorkingView;
+use crate::engine::bound::{ScaledLp, WorkingView};
 use crate::engine::kernel::SolveEnv;
 use crate::engine::phase::PhaseOutcome;
 use crate::engine::scale::Scaling;
@@ -27,6 +27,7 @@ const TOL: f64 = 1e-6;
 
 struct Bundle {
     scaling: Scaling,
+    lp: ScaledLp,
     costs: ScaledCosts,
     basis: Basis,
     iterate: Iterate,
@@ -37,12 +38,14 @@ impl Bundle {
     fn new(model: &Model, policy: &SimplexPolicy) -> Bundle {
         let view = WorkingView::from_model(model);
         let scaling = Scaling::compute(&view, policy.scaling());
+        let lp = ScaledLp::from_view(view, &scaling, policy.numerics()).expect("lp");
         let costs = ScaledCosts::from_model(model, &scaling).expect("costs");
         let basis = Basis::new_logical(view, policy.numerics()).expect("basis");
         let iterate = Iterate::initialize(view, &scaling, basis.partition(), &costs).expect("it");
         let ws = SimplexWorkspace::for_model(model).expect("ws");
         Bundle {
             scaling,
+            lp,
             costs,
             basis,
             iterate,
@@ -104,6 +107,7 @@ fn run(model: &Model, point: &BarrierPoint) -> (PhaseOutcome, Bundle) {
     let env = SolveEnv::new(
         WorkingView::from_model(model),
         &b.scaling,
+        &b.lp,
         policy.numerics(),
         policy.pricing(),
         &b.costs,
@@ -341,6 +345,7 @@ fn cooperative_stops_and_malformed_points() {
         let env = SolveEnv::new(
             WorkingView::from_model(&lp),
             &b.scaling,
+            &b.lp,
             policy.numerics(),
             policy.pricing(),
             &b.costs,
@@ -364,6 +369,7 @@ fn cooperative_stops_and_malformed_points() {
     let env = SolveEnv::new(
         WorkingView::from_model(&lp),
         &b.scaling,
+        &b.lp,
         policy.numerics(),
         policy.pricing(),
         &b.costs,
@@ -386,6 +392,7 @@ fn cooperative_stops_and_malformed_points() {
     let env = SolveEnv::new(
         WorkingView::from_model(&lp),
         &b.scaling,
+        &b.lp,
         policy.numerics(),
         policy.pricing(),
         &b.costs,
@@ -420,9 +427,10 @@ fn pinned_basic_and_wrong_signed_dual_blocker_checks() {
     let mut clock = unlimited_clock();
     let mut control = RunControl::new(&mut clock);
     {
-        let mut engine = CrossoverEngine {
+        let mut engine = Pusher {
             view: WorkingView::from_model(&lp),
             scaling: &b.scaling,
+            lp: &b.lp,
             numerics: unscaled.numerics(),
             basis: &mut b.basis,
             iterate: &mut b.iterate,
@@ -449,9 +457,10 @@ fn pinned_basic_and_wrong_signed_dual_blocker_checks() {
         &[((Some(0), None), &[1])],
     );
     let mut b = Bundle::new(&dual_lp, &unscaled);
-    let mut engine = CrossoverEngine {
+    let mut engine = Pusher {
         view: WorkingView::from_model(&dual_lp),
         scaling: &b.scaling,
+        lp: &b.lp,
         numerics: unscaled.numerics(),
         basis: &mut b.basis,
         iterate: &mut b.iterate,
@@ -524,6 +533,7 @@ proptest! {
                 let penv = SolveEnv::new(
                     view,
                     &pb.scaling,
+                    &pb.lp,
                     policy.numerics(),
                     policy.pricing(),
                     &pb.costs,
