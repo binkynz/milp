@@ -1,4 +1,6 @@
-use super::Dyadic;
+use std::cmp::Ordering;
+
+use super::{Dyadic, mul_pow2};
 use crate::wide::Wide;
 
 #[test]
@@ -64,4 +66,33 @@ fn dyadic_scaling_i128_and_wide() {
     assert!(huge.scaled_wide(0).is_some());
     assert_eq!(Dyadic::new(1, 500).unwrap().scaled_wide(0), None);
     assert_eq!(Dyadic::ZERO.scaled_wide(0), Some(Wide::ZERO));
+}
+
+#[test]
+fn mul_pow2_scales_and_saturates_in_constant_time() {
+    assert_eq!(mul_pow2(3.0, 4).total_cmp(&48.0), Ordering::Equal);
+    assert_eq!(mul_pow2(48.0, -4).total_cmp(&3.0), Ordering::Equal);
+    assert_eq!(mul_pow2(0.0, 50).total_cmp(&0.0), Ordering::Equal);
+    assert_eq!(mul_pow2(-0.0, 50).total_cmp(&-0.0), Ordering::Equal);
+    assert_eq!(mul_pow2(7.5, 0).total_cmp(&7.5), Ordering::Equal);
+    assert!(mul_pow2(f64::NAN, 10).is_nan());
+    assert_eq!(
+        mul_pow2(f64::INFINITY, -10).total_cmp(&f64::INFINITY),
+        Ordering::Equal
+    );
+    assert_eq!(
+        mul_pow2(f64::NEG_INFINITY, -10).total_cmp(&f64::NEG_INFINITY),
+        Ordering::Equal
+    );
+    // Extreme exponents saturate without looping through i32::MAX / 1023 steps.
+    assert_eq!(
+        mul_pow2(1.0, i32::MAX).total_cmp(&f64::INFINITY),
+        Ordering::Equal
+    );
+    assert_eq!(
+        mul_pow2(-1.0, i32::MAX).total_cmp(&f64::NEG_INFINITY),
+        Ordering::Equal
+    );
+    assert_eq!(mul_pow2(1.0, i32::MIN).total_cmp(&0.0), Ordering::Equal);
+    assert_eq!(mul_pow2(-1.0, i32::MIN).total_cmp(&-0.0), Ordering::Equal);
 }

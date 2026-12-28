@@ -26,7 +26,7 @@ pub struct Divisor<I> {
     twos: u32,
     odd: I,
     odd_bits: u32,
-    negative: bool,
+    is_negative: bool,
     inverse: I,
     precision: u32,
 }
@@ -54,7 +54,7 @@ impl<I: Integer> Divisor<I> {
     pub fn new(divisor: &I, quotient_bits: u32) -> Option<Self> {
         let twos = divisor.trailing_zeros()?;
         let shifted = divisor.shr(twos);
-        let negative = shifted.is_negative();
+        let is_negative = shifted.is_negative();
         let odd = shifted.checked_abs()?;
         let odd_bits = odd.bit_length();
         let seed = word::inverse(odd.low_u64()) & ((1 << SEED_BITS) - 1);
@@ -66,7 +66,7 @@ impl<I: Integer> Divisor<I> {
             twos,
             odd,
             odd_bits,
-            negative,
+            is_negative,
             inverse,
             precision,
         })
@@ -84,7 +84,7 @@ impl<I: Integer> Divisor<I> {
         }
         let shifted = numerator.shr(self.twos);
         if self.odd_bits == 1 {
-            return if self.negative {
+            return if self.is_negative {
                 shifted.checked_neg()
             } else {
                 Some(shifted)
@@ -106,7 +106,7 @@ impl<I: Integer> Divisor<I> {
         if quotient.checked_mul(&self.odd)? != magnitude {
             return None;
         }
-        if shifted.is_negative() == self.negative {
+        if shifted.is_negative() == self.is_negative {
             Some(quotient)
         } else {
             quotient.checked_neg()

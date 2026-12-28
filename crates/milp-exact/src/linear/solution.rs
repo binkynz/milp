@@ -3,7 +3,7 @@
 use num_bigint::BigInt;
 
 use crate::rational::Rational;
-use crate::rational::gcd::gcd;
+use crate::rational::gcd::{gcd, lcm};
 
 /// A solution with the elimination work it took.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +53,7 @@ impl ScaledSolution {
     /// Brings `values` over their least common denominator.
     pub(super) fn from_rationals(values: &[Rational]) -> Self {
         let denominator = values.iter().fold(BigInt::from(1), |common, value| {
-            lcm(common, &value.denominator())
+            lcm(&common, &value.denominator())
         });
         let numerators = values
             .iter()
@@ -98,13 +98,4 @@ pub struct ScaledPair {
     pub primal: ScaledSolution,
     /// Solution of `A^T y = c`.
     pub dual: ScaledSolution,
-}
-
-/// Least common multiple of two positive integers.
-pub(super) fn lcm(first: BigInt, second: &BigInt) -> BigInt {
-    if first == *second {
-        return first;
-    }
-    let common = gcd(&first, second);
-    first * (second / common)
 }

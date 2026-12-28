@@ -443,7 +443,6 @@ dependencies = [
  "num-bigint",
  "num-integer",
  "num-rational",
- "num-traits",
  "proptest",
 ]
 

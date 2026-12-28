@@ -334,4 +334,60 @@ fn positive_rational_enforces_sign_and_divides_infallibly() {
     let big = PositiveRational::new(Rational::from_bigints(big_num, big_den).unwrap()).unwrap();
     assert_eq!(&big * big.recip(), PositiveRational::ONE);
     assert_eq!(big.clone().into_rational() / &big, Rational::ONE);
+    assert_eq!(ratio(2, 3) * &three_halves, Rational::ONE);
+    assert_eq!(&three_halves * ratio(2, 3), Rational::ONE);
+    assert_eq!(three_halves.gcd_rational(&Rational::ZERO), three_halves);
+    assert_eq!(
+        three_halves.gcd_rational(&ratio(-9, 4)),
+        PositiveRational::new(ratio(3, 4)).unwrap()
+    );
+    assert_eq!(PositiveRational::common_divisor(&[Rational::ZERO]), None);
+    assert_eq!(
+        PositiveRational::common_divisor(&[ratio(3, 2), ratio(-9, 4)]),
+        Some(PositiveRational::new(ratio(3, 4)).unwrap())
+    );
+}
+
+#[test]
+fn rational_gcd_and_common_divisor_cover_small_and_big() {
+    assert_eq!(Rational::ZERO.gcd(&Rational::ZERO), Rational::ZERO);
+    assert_eq!(Rational::ZERO.gcd(&ratio(-3, 4)), ratio(3, 4));
+    assert_eq!(ratio(-3, 4).gcd(&Rational::ZERO), ratio(3, 4));
+    assert_eq!(ratio(6, 5).gcd(&ratio(-9, 10)), ratio(3, 10));
+    assert_eq!(
+        Rational::common_divisor(&[ratio(6, 5), Rational::ZERO, ratio(-9, 10)]),
+        ratio(3, 10)
+    );
+    assert_eq!(Rational::common_divisor(std::iter::empty()), Rational::ZERO);
+
+    let big_a = Rational::from((BigInt::from(1) << 140) * 6);
+    let big_b = Rational::from((BigInt::from(1) << 140) * -9);
+    assert_eq!(
+        big_a.gcd(&big_b),
+        Rational::from((BigInt::from(1) << 140) * 3)
+    );
+    let big_den_a = Rational::from_bigints(BigInt::from(1), (BigInt::from(1) << 100) * 2).unwrap();
+    let big_den_b = Rational::from_bigints(BigInt::from(3), (BigInt::from(1) << 100) * 3).unwrap();
+    let expected = Rational::from_bigints(BigInt::from(1), (BigInt::from(1) << 100) * 2).unwrap();
+    assert_eq!(big_den_a.gcd(&big_den_b), expected);
+}
+
+proptest! {
+    #[test]
+    fn rational_gcd_divides_both_operands_integrally(a in any_rational(), b in any_rational()) {
+        let g = a.gcd(&b);
+        prop_assert!(!g.is_negative());
+        if a.is_zero() && b.is_zero() {
+            prop_assert!(g.is_zero());
+        } else {
+            prop_assert!(g.is_positive());
+            let qa = a.checked_div(&g).unwrap();
+            let qb = b.checked_div(&g).unwrap();
+            prop_assert!(qa.is_integer() && qb.is_integer());
+            prop_assert_eq!(
+                num_integer::Integer::gcd(&*qa.numerator(), &*qb.numerator()),
+                BigInt::from(1)
+            );
+        }
+    }
 }

@@ -3,8 +3,8 @@
 use num_bigint::BigInt;
 
 use super::matrix::Row;
-use super::solution::lcm;
 use crate::rational::Rational;
+use crate::rational::gcd::lcm;
 
 mod sealed {
     /// Prevents implementations of [`super::Coefficient`] outside this crate.
@@ -50,7 +50,7 @@ impl Coefficient for Rational {
         let scale = terms
             .iter()
             .fold(constant.denominator().into_owned(), |scale, (_, value)| {
-                lcm(scale, &value.denominator())
+                lcm(&scale, &value.denominator())
             });
         let scaled = |value: &Self| &*value.numerator() * (&scale / &*value.denominator());
         let row = Row::from_integers(terms.iter().map(|(column, value)| (*column, scaled(value))));

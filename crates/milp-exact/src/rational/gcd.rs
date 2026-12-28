@@ -43,15 +43,33 @@ pub(crate) fn gcd(first: &BigInt, second: &BigInt) -> BigInt {
     )
 }
 
+/// Non-negative least common multiple, with `lcm(0, _) == 0`.
+pub(crate) fn lcm(first: &BigInt, second: &BigInt) -> BigInt {
+    if *first == BigInt::ZERO || *second == BigInt::ZERO {
+        return BigInt::ZERO;
+    }
+    if first.magnitude() == second.magnitude() {
+        return BigInt::from(first.magnitude().clone());
+    }
+    let common = gcd(first, second);
+    (BigInt::from(first.magnitude().clone()) / &common) * BigInt::from(second.magnitude().clone())
+}
+
 /// Greatest common divisor with a nonzero double word, after at most one long division.
 fn gcd_double_word(large: &BigUint, small: u128) -> u128 {
     if small == 1 {
         return 1;
     }
-    // A remainder is below `small`, so the fallback is never taken.
-    let residue = u128::try_from(large)
-        .or_else(|_| u128::try_from(large % small))
-        .unwrap_or(0);
+    let residue = if let Ok(value) = u128::try_from(large) {
+        value
+    } else {
+        // `large % small < small <= u128::MAX`, so at most two 64-bit limbs exist.
+        let rem = large % small;
+        let mut digits = rem.iter_u64_digits();
+        let low = digits.next().unwrap_or(0);
+        let high = digits.next().unwrap_or(0);
+        crate::integer::word::join(low, high)
+    };
     gcd_u128(residue, small)
 }
 

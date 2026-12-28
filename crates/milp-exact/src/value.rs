@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use crate::dyadic::Dyadic;
 use crate::integer::Fraction;
 use crate::wide::Wide;
 
@@ -50,6 +51,25 @@ impl Value {
     #[must_use]
     pub const fn from_i128(value: i128) -> Self {
         Self::from_integer(Wide::from_i128(value))
+    }
+
+    /// Converts an exact [`Dyadic`] value into a [`Value`], returning `None` when the
+    /// scaled integer or denominator leaves the 384-bit [`Wide`] range.
+    #[must_use]
+    pub fn from_dyadic(dyadic: Dyadic) -> Option<Self> {
+        if dyadic.exponent() >= 0 {
+            dyadic.scaled_wide(0).map(Self::from_integer)
+        } else {
+            let shift = dyadic.exponent().unsigned_abs();
+            Self::new(Wide::from_i64(dyadic.mantissa()), Wide::ONE.shl(shift)?)
+        }
+    }
+
+    /// Converts a finite IEEE-754 `f64` into its exact [`Value`], returning `None` for
+    /// non-finite inputs or exponents outside the 384-bit [`Wide`] range.
+    #[must_use]
+    pub fn from_f64(value: f64) -> Option<Self> {
+        Dyadic::from_f64(value).and_then(Self::from_dyadic)
     }
 
     /// The reduced numerator, which carries the sign.

@@ -80,6 +80,27 @@ impl PositiveRational {
     pub fn mul_pow2(&self, exponent: i32) -> Self {
         Self(self.0.mul_pow2(exponent))
     }
+
+    /// Greatest strictly positive rational dividing both `self` and `other`.
+    #[must_use]
+    pub fn gcd(&self, other: &Self) -> Self {
+        Self(self.0.gcd(&other.0))
+    }
+
+    /// Greatest strictly positive rational dividing both `self` and `other`.
+    ///
+    /// Infallible because `self` is strictly positive; when `other` is zero, returns `self`.
+    #[must_use]
+    pub fn gcd_rational(&self, other: &Rational) -> Self {
+        Self(self.0.gcd(other))
+    }
+
+    /// Greatest strictly positive rational dividing every value, or `None` when all values
+    /// are zero (or the iterator is empty).
+    #[must_use]
+    pub fn common_divisor<'a>(values: impl IntoIterator<Item = &'a Rational>) -> Option<Self> {
+        Self::new(Rational::common_divisor(values)).ok()
+    }
 }
 
 impl fmt::Display for PositiveRational {
@@ -152,6 +173,22 @@ positive_binop!(
     PositiveRational,
     Rational,
     |lhs, rhs| { lhs * rhs.recip().as_rational() }
+);
+positive_binop!(
+    Mul,
+    mul,
+    Rational,
+    PositiveRational,
+    Rational,
+    |lhs, rhs| { lhs * rhs.as_rational() }
+);
+positive_binop!(
+    Mul,
+    mul,
+    PositiveRational,
+    Rational,
+    Rational,
+    |lhs, rhs| { lhs.as_rational() * rhs }
 );
 positive_binop!(
     Mul,

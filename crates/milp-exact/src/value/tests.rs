@@ -92,6 +92,19 @@ fn display_omits_a_unit_denominator() {
     assert_eq!(Value::ZERO.to_string(), "0");
 }
 
+#[test]
+fn from_f64_converts_exact_dyadics_and_rejects_out_of_range() {
+    assert_eq!(Value::from_f64(0.0), Some(Value::ZERO));
+    assert_eq!(Value::from_f64(-0.0), Some(Value::ZERO));
+    assert_eq!(Value::from_f64(f64::NAN), None);
+    assert_eq!(Value::from_f64(f64::INFINITY), None);
+    assert_eq!(Value::from_f64(f64::NEG_INFINITY), None);
+    assert_eq!(Value::from_f64(-0.75), Some(value(-3, 4)));
+    assert_eq!(Value::from_f64(1024.0), Some(Value::from_i64(1024)));
+    assert_eq!(Value::from_f64(1e200), None);
+    assert_eq!(Value::from_f64(1e-200), None);
+}
+
 proptest! {
     #[test]
     fn field_laws_hold(a in any_value(), b in any_value(), c in any_value()) {

@@ -154,5 +154,43 @@ impl Dyadic {
     }
 }
 
+/// Constructs an exact normal power of two `2^exp` for `-1022 <= exp <= 1023`.
+fn normal_pow2(exp: i32) -> f64 {
+    let biased = if exp >= 0 {
+        1_023_u64.saturating_add(u64::from(exp.unsigned_abs()))
+    } else {
+        1_023_u64.saturating_sub(u64::from(exp.unsigned_abs()))
+    };
+    f64::from_bits(biased << FRACTION_BITS)
+}
+
+/// Multiplies `value` by exact power of two `2^exp` via IEEE-754 exponent construction.
+///
+/// Returns `value` unchanged when `exp == 0`, `value` is non-finite, or `value` is zero.
+/// Exits early once the product overflows to infinity or underflows to zero so extreme
+/// exponents complete in constant time.
+#[must_use]
+pub fn mul_pow2(value: f64, mut exp: i32) -> f64 {
+    if exp == 0 || !value.is_finite() || value.abs().total_cmp(&0.0).is_eq() {
+        return value;
+    }
+    let mut out = value;
+    while exp > 1_023 {
+        out *= normal_pow2(1_023);
+        if !out.is_finite() {
+            return out;
+        }
+        exp -= 1_023;
+    }
+    while exp < -1_022 {
+        out *= normal_pow2(-1_022);
+        if out.abs().total_cmp(&0.0).is_eq() {
+            return out;
+        }
+        exp += 1_022;
+    }
+    out * normal_pow2(exp)
+}
+
 #[cfg(test)]
 mod tests;

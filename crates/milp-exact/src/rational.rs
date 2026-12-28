@@ -19,9 +19,9 @@ use std::str::FromStr;
 
 use num_bigint::BigInt;
 
-use self::gcd::gcd;
+use self::gcd::{gcd, lcm};
 pub use crate::dyadic::Dyadic;
-use crate::integer::Fraction;
+use crate::integer::{Fraction, gcd_u128, lcm_u128};
 
 /// An exact rational number of any size.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -220,6 +220,45 @@ impl Rational {
         } else {
             self.clone()
         }
+    }
+
+    /// Greatest non-negative rational of which both `self` and `other` are integer multiples.
+    ///
+    /// For reduced fractions `n1/d1` and `n2/d2`, this is `gcd(|n1|, |n2|) / lcm(d1, d2)`,
+    /// which is already in lowest terms. Returns `0` when both arguments are zero.
+    #[must_use]
+    pub fn gcd(&self, other: &Self) -> Self {
+        if self.is_zero() {
+            return other.abs();
+        }
+        if other.is_zero() {
+            return self.abs();
+        }
+        if let (Repr::Small(left), Repr::Small(right)) = (&self.repr, &other.repr) {
+            let num = gcd_u128(
+                left.numerator().unsigned_abs(),
+                right.numerator().unsigned_abs(),
+            );
+            if let Some(den) = lcm_u128(
+                left.denominator().unsigned_abs(),
+                right.denominator().unsigned_abs(),
+            ) && let (Ok(num), Ok(den)) = (i128::try_from(num), i128::try_from(den))
+            {
+                return Self::small(Fraction::from_reduced(num, den));
+            }
+        }
+        let numerator = gcd(&self.numerator(), &other.numerator());
+        let denominator = lcm(&self.denominator(), &other.denominator());
+        Self::from_reduced(numerator, denominator)
+    }
+
+    /// Greatest non-negative rational of which every value is an integer multiple, or `0` if
+    /// all values are zero (or the iterator is empty).
+    #[must_use]
+    pub fn common_divisor<'a>(values: impl IntoIterator<Item = &'a Self>) -> Self {
+        values
+            .into_iter()
+            .fold(Self::ZERO, |acc, value| acc.gcd(value))
     }
 
     /// Greatest integer at most `self`.
