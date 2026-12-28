@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
-use crate::barrier::{self, fixture};
+use crate::barrier::{self, fixture, problem};
 use crate::model::{fixture as instances, generator, objective};
 use crate::session::snapshot;
-use crate::{policy, session, solve};
+use crate::{policy, session, slot, solve};
 
 const UNLIMITED: solve::Request =
     solve::Request::new(solve::Budget::new(solve::Pivots::new(u32::MAX)));
@@ -411,4 +412,94 @@ fn a_cancelled_recovery_leaves_a_usable_session() {
         session.solve(UNLIMITED).unwrap(),
         solve::Outcome::Optimal(_)
     ));
+}
+
+fn identity_program() -> fixture::Program {
+    fixture::program(
+        &[(Some(0), Some(10)); 2],
+        &[
+            (vec![(0, 1)], (Some(0), Some(10))),
+            (vec![(1, 1)], (Some(0), Some(10))),
+        ],
+        &[1, 1],
+        0,
+    )
+}
+
+fn identity_frame(session: &session::Session) -> super::frame::Frame<'_> {
+    let pair = super::classify::Pair {
+        value: vec![0.0; 4],
+        point: vec![0.0; 4],
+        reduced: vec![0.0; 4],
+        ratio: vec![0.0; 4],
+        rest: vec![super::classify::Rest::Lower; 4],
+        sides: vec![problem::Interval::of(Some(0), Some(10)); 4],
+    };
+    let mut frame = super::frame::Frame::new(session, pair, &[None, None]).unwrap();
+    frame.factor(None).unwrap();
+    frame
+}
+
+#[test]
+fn a_length_that_is_not_finite_on_an_updated_factor_is_measured_again() {
+    let program = identity_program();
+    let session = engine(&program);
+    let mut frame = identity_frame(&session);
+    assert_eq!(frame.factorizations, 1);
+
+    let entering = slot::Var::from_slot(0);
+    frame
+        .workspace
+        .ftran_entering(&mut frame.inverse, frame.scaling, entering)
+        .unwrap();
+    let position = *frame.workspace.column().keys_slice().first().unwrap();
+    assert_eq!(
+        frame.evict(position, entering, None),
+        Ok(super::frame::Factored::Yes)
+    );
+    assert_eq!(frame.factorizations, 1);
+    assert_eq!(frame.inverse.updates(), 1);
+
+    frame.inverse.corrupt(0.0).unwrap();
+    let mut clock = fixture::clock();
+    let mut stats = barrier::RecoveryStats::default();
+    let mut limits = super::push::Limits {
+        cancel: None,
+        clock: &mut clock,
+        tolerance: session.policy().numerical.feasibility,
+        stats: &mut stats,
+    };
+    assert_eq!(
+        super::condition::condition(&mut frame, &mut limits),
+        Ok(super::push::Flow::Done)
+    );
+    assert_eq!(frame.factorizations, 2);
+    assert_eq!(frame.inverse.updates(), 0);
+    assert_eq!(stats.conditioning_exchanges, 0);
+}
+
+#[test]
+fn a_length_that_is_not_finite_on_a_fresh_factor_ends_the_pass() {
+    let program = identity_program();
+    let session = engine(&program);
+    let mut frame = identity_frame(&session);
+    assert_eq!(frame.factorizations, 1);
+    assert_eq!(frame.inverse.updates(), 0);
+
+    frame.inverse.corrupt(0.0).unwrap();
+    let mut clock = fixture::clock();
+    let mut stats = barrier::RecoveryStats::default();
+    let mut limits = super::push::Limits {
+        cancel: None,
+        clock: &mut clock,
+        tolerance: session.policy().numerical.feasibility,
+        stats: &mut stats,
+    };
+    assert_eq!(
+        super::condition::condition(&mut frame, &mut limits),
+        Ok(super::push::Flow::Done)
+    );
+    assert_eq!(frame.factorizations, 1);
+    assert_eq!(frame.inverse.updates(), 0);
+    assert_eq!(stats.conditioning_exchanges, 0);
 }

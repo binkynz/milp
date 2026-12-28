@@ -1,6 +1,7 @@
 //! Dispatch of pure linear programs solved through [`model::BuiltModel::solve`] onto the exact
-//! [`lp::LpSolver`] path (presolve, simplex, and exact reconstruction from the final basis), so a
-//! continuous single-level model is solved by one LP engine whichever entry point is used.
+//! [`lp::LpSolver`] path with [`lp::LpMethod::Auto`] method selection (presolve, simplex/barrier,
+//! and exact reconstruction from the final basis), so a continuous single-level model uses the
+//! shared LP engine (note that `LpSolver::solve()` itself defaults to `Dual`).
 //!
 //! The LP result maps onto the MIP [`outcome::Outcome`] vocabulary: an exactly verified optimum is
 //! `Optimal`, a proven infeasible or unbounded LP keeps its status (with the recession ray), and
@@ -68,6 +69,7 @@ pub(crate) fn solve(
     let mut solver = lp::LpSolver::from_built(built).map_err(lp_err)?;
     solver.set_execution(execution);
     let mut lp_opts = lp::LpOptions::new()
+        .with_method(lp::LpMethod::Auto)
         .with_presolve(route.presolve)
         .with_duals(lp::LpDuals::Skip)
         .with_cancel(cancel.clone());

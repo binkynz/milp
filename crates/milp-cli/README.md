@@ -15,7 +15,7 @@ Standalone command-line binary (`milp`, `publish = false`) built over the `milp`
   formulation (`--json`).
 
 All outputs and status verdicts are checked in exact rational arithmetic before writing `.sol`/`.json`
-solutions (`--mode auto` dispatches continuous models straight to dual simplex).
+solutions (`--mode auto` dispatches continuous models straight to the LP engine with automatic method selection).
 
 ## Examples
 

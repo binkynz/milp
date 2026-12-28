@@ -63,6 +63,15 @@ pub(super) fn condition(
 
         let position = slot::Position::from_slot(kernel::narrow(at, SITE)?);
         let length = kernel::at(&lengths, at, SITE)?;
+        if !length.is_finite() && !fresh {
+            // Only an updated factor's non-finite length earns a refactor and re-measure.
+            if frame.factor(limits.cancel)? == frame::Factored::Cancelled {
+                return Ok(push::Flow::Stopped);
+            }
+            passed.clear();
+            lengths.clear();
+            continue;
+        }
         let Some((entering, step)) = exchange(frame, position, length)? else {
             passed.push(at);
             if passed.len() >= PASSES {

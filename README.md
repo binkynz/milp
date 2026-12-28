@@ -7,8 +7,8 @@
 bound, cutting plane, pruning decision, recession ray, and optional VIPR 1.0 proof certificate is
 verified in exact integer or rational arithmetic, ensuring bit-for-bit reproducible trajectories.
 
-Pure linear programs dispatch directly to the bounded-variable dual simplex engine with zero
-branch-and-bound overhead. Both `milp::model::Model` and `milp::lp::LpModel` accept any
+Pure linear programs dispatch directly to the LP engine with automatic method selection across
+simplex and barrier, with zero branch-and-bound overhead. Both `milp::model::Model` and `milp::lp::LpModel` accept any
 `exact::Scalar` (`i64`, `exact::Rational`, or `exact::Decimal`) across intervals, native
 indicators, cardinality rows, lexicographic `HoldRule` levels, and `LazyCallback` separators —
 with user-intent `options::Options`, typed `outcome::Outcome`, independent `check` verification,

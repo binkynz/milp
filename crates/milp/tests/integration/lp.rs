@@ -469,12 +469,19 @@ fn pure_lps_through_the_mip_entry_point_match_the_lp_path() {
         assert!(built.is_pure_lp());
         let lp_sol = built.to_lp().unwrap().solve().unwrap();
         assert_eq!(lp_sol.status(), lp::Status::Optimal);
+        let lp_auto = built
+            .to_lp()
+            .unwrap()
+            .solve_with(&lp::LpOptions::new().with_method(lp::LpMethod::Auto))
+            .unwrap();
+        assert_eq!(lp_auto.status(), lp::Status::Optimal);
         let out = built.solve(&options::Options::default()).unwrap();
         let label = format!("generated_lp_{cols}x{rows}");
         let outcome::Outcome::Optimal(sol) = &out else {
             panic!("{label}: expected Optimal, got {out:?}");
         };
         assert_eq!(Some(sol.objective()), lp_sol.objective(), "{label}");
+        assert_eq!(Some(sol.objective()), lp_auto.objective(), "{label}");
         support::assert_outcome_valid(&label, &built, &out);
     }
 
