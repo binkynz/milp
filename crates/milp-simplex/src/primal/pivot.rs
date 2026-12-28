@@ -141,12 +141,12 @@ impl PrimalEngine<'_, '_> {
         self.set_reduced_cost(entering.col, 0.0)?;
         self.set_reduced_cost(blocking.col, -dual_step - leaving_cost)?;
         self.update_weights(exchange, weight)?;
-        self.update_phase_costs()?;
         self.record_step(entering, blocking.step);
         if refactor.is_some() {
-            self.rebuild()?;
+            // Rebuilding recomputes the Phase I costs and duals from scratch.
+            return self.rebuild();
         }
-        Ok(())
+        self.update_phase_costs()
     }
 
     /// Recovers from an unusable pivot in column `col`.

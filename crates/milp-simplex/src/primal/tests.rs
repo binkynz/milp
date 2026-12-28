@@ -471,7 +471,7 @@ fn perturbation_is_removed_before_the_outcome() {
             break outcome;
         }
     };
-    assert!(!engine.bounds.is_perturbed());
+    assert!(!engine.bounds.is_modified());
     let value = certify(&lp, &outcome, &core).expect("optimal");
     assert!((value - objective(&lp, &point(&lp, &reference))).abs() < 1e-6);
 }
@@ -850,6 +850,15 @@ fn limits_stop_the_solve() {
     ));
     assert_eq!(tallies.iterations, 2);
 
+    // A zero cap stops before any factorization.
+    let capped = SimplexPolicy::default().with_max_iterations(Some(0));
+    let (outcome, _, tallies) = run(&lp, capped);
+    assert!(matches!(
+        outcome,
+        PhaseOutcome::Stopped(StopKind::IterationLimit)
+    ));
+    assert_eq!((tallies.iterations, tallies.refactorizations), (0, 0));
+
     for cap in [0, 1] {
         let mut core = SimplexCore::new(&lp, SimplexPolicy::default()).expect("core");
         let mut clock_b = clock();
@@ -966,6 +975,130 @@ fn stalling_triggers_perturbation_then_bland() {
         assert_eq!(engine.bounds.is_perturbed(), perturbed);
         assert_eq!(engine.loop_state.bland, bland);
     }
+}
+
+/// Degenerate at the origin, with a free column and rows unbounded below.
+///
+/// Maximizes `2f + y` over `f <= y`, `2y <= 3f`, and `f + y <= 10`: 15 at `f = y = 5`.
+fn free_degenerate() -> Model {
+    model(
+        ObjSense::Maximize,
+        &[((None, None), 2), ((Some(0), None), 1)],
+        &[
+            ((None, Some(0)), &[1, -1]),
+            ((None, Some(0)), &[-3, 2]),
+            ((None, Some(10)), &[1, 1]),
+        ],
+    )
+}
+
+#[test]
+fn stall_perturbation_keeps_unbounded_sides() {
+    let lp = free_degenerate();
+    let unscaled = policy(PricingMode::Dantzig).with_scaling(ScalingMode::Off);
+    let mut core = SimplexCore::new(&lp, unscaled).expect("core");
+    let mut clock = clock();
+    let mut control = RunControl::new(&mut clock);
+    let mut engine = PrimalEngine::new(&lp, &mut core, &mut control).expect("engine");
+    engine.start().expect("start");
+    engine.loop_state.stall_count = STALL_PERTURB - 1;
+    // The free column enters on a zero step and is basic when the bounds are widened.
+    assert!(engine.advance().expect("advance").is_none());
+    assert!(engine.bounds.is_perturbed());
+    let state = engine.core.state();
+    assert!(state.partition().is_basic(structural_col(Var::new(0))));
+    assert_eq!((engine.phase, engine.infeasible_count), (Phase::Phase2, 0));
+    for (col, x) in state.primal().iter() {
+        assert!(x.is_finite());
+        assert!(state.reduced_costs().get(col).expect("rc").is_finite());
+        let exact = state.col_bounds(col).expect("bounds");
+        let lower = engine.bounds.endpoint(col, BoundSide::Lower).expect("lo");
+        let upper = engine.bounds.endpoint(col, BoundSide::Upper).expect("up");
+        assert!(!lower.is_nan() && !upper.is_nan());
+        assert_eq!(lower.is_finite(), exact.lower().is_finite());
+        assert_eq!(upper.is_finite(), exact.upper().is_finite());
+    }
+    let outcome = engine.run().expect("run");
+    let value = certify(&lp, &outcome, &core).expect("optimal");
+    assert!((value - 15.0).abs() < 1e-6);
+}
+
+#[test]
+fn shifted_bound_allows_perturbation_and_is_cleared_before_the_outcome() {
+    let lp = free_degenerate();
+    let slack = logical_col(lp.var_count(), Row::new(2)).expect("slack");
+    for stall in [0, STALL_PERTURB - 1] {
+        let unscaled = SimplexPolicy::default().with_scaling(ScalingMode::Off);
+        let mut core = SimplexCore::new(&lp, unscaled).expect("core");
+        let mut clock = clock();
+        let mut control = RunControl::new(&mut clock);
+        let mut engine = PrimalEngine::new(&lp, &mut core, &mut control).expect("engine");
+        engine.start().expect("start");
+        assert!(engine.is_fresh());
+        // Large enough to change the optimum if it survived.
+        engine
+            .bounds
+            .shift(slack, BoundSide::Upper, 10.5)
+            .expect("shift");
+        assert!(engine.bounds.is_modified() && !engine.bounds.is_perturbed());
+        assert!(!engine.is_fresh());
+        engine.loop_state.stall_count = stall;
+        assert!(engine.advance().expect("advance").is_none());
+        assert_eq!(engine.bounds.is_perturbed(), stall > 0);
+        let outcome = loop {
+            if let Some(outcome) = engine.advance().expect("advance") {
+                break outcome;
+            }
+        };
+        assert!(!engine.bounds.is_modified());
+        let value = certify(&lp, &outcome, &core).expect("optimal");
+        assert!((value - 15.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn underflowing_pivot_square_keeps_weights_finite() {
+    let mut row: Scattered<Col> = Scattered::new(3);
+    row.set(Col::new(0), 1e-200).expect("a0");
+    row.set(Col::new(1), 1.0).expect("a1");
+    let mut dots: Scattered<Col> = Scattered::new(3);
+    dots.set(Col::new(1), 1.0).expect("dot");
+    let exchange = Exchange {
+        entering: Col::new(0),
+        leaving: Col::new(2),
+        alpha: 1e-200,
+    };
+    let mut edge = ColWeights::new(PricingMode::SteepestEdge, 3);
+    edge.update_steepest_edge(exchange, 1.0, &row, &dots, 1e-4)
+        .expect("update");
+    for idx in 0..3 {
+        assert!(edge.weight(Col::new(idx)).expect("weight").is_finite());
+    }
+    let mut devex = ColWeights::new(PricingMode::Devex, 3);
+    let due = devex
+        .update_devex(exchange, 1.0, &row, 1e-4)
+        .expect("update");
+    assert!(due);
+    assert!(devex.weight(Col::new(2)).expect("weight").is_finite());
+}
+
+#[test]
+fn overflowing_score_stays_eligible() {
+    let lp = beale();
+    let mut core = SimplexCore::new(&lp, SimplexPolicy::default()).expect("core");
+    let mut clock = clock();
+    let mut control = RunControl::new(&mut clock);
+    let mut engine = PrimalEngine::new(&lp, &mut core, &mut control).expect("engine");
+    engine.start().expect("start");
+    let col = Col::new(1);
+    *engine
+        .core
+        .state_mut()
+        .reduced_costs_mut()
+        .get_mut(col)
+        .expect("rc") = -1e200;
+    let entering = engine.select_entering().expect("price").expect("entering");
+    assert_eq!(entering.col, col);
 }
 
 #[test]

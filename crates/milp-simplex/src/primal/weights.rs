@@ -149,7 +149,7 @@ impl ColWeights {
     }
 
     /// Updates Devex weights over the pivot row, returning `true` when a framework reset
-    /// is due. No-op for other rules.
+    /// is due, as it always is after an overflow. No-op for other rules.
     pub(super) fn update_devex(
         &mut self,
         exchange: Exchange,
@@ -178,17 +178,18 @@ impl ColWeights {
         let leaving = weights
             .get_mut(exchange.leaving)
             .ok_or(Error::DimensionMismatch)?;
-        *leaving = (reference / (exchange.alpha * exchange.alpha)).max(1.0);
+        let next = reference / (exchange.alpha * exchange.alpha);
+        let overflowed = !ColWeights::store_finite(leaving, next.max(1.0));
         largest = largest.max(*leaving);
         *updates = updates.saturating_add(1);
-        Ok(
-            *updates >= DEFAULT_DEVEX_RESET_PERIOD
-                || largest.total_cmp(&DEVEX_GROWTH_LIMIT).is_gt(),
-        )
+        Ok(overflowed
+            || *updates >= DEFAULT_DEVEX_RESET_PERIOD
+            || largest.total_cmp(&DEVEX_GROWTH_LIMIT).is_gt())
     }
 
     /// Applies the Forrest-Goldfarb recurrence over the pivot row, with
-    /// `edge_dots[j] = a_j^T B^-T B^-1 a_q`. No-op for other rules.
+    /// `edge_dots[j] = a_j^T B^-T B^-1 a_q`. A weight whose update overflows keeps its
+    /// previous value. No-op for other rules.
     ///
     /// ```text
     /// r_j       = alpha_pj / alpha_pq
@@ -215,12 +216,23 @@ impl ColWeights {
             let ratio = alpha / exchange.alpha;
             let square = ratio * ratio;
             let weight = weights.get_mut(col).ok_or(Error::DimensionMismatch)?;
-            *weight = (*weight - 2.0 * ratio * dot + square * entering_weight).max(1.0 + square);
+            let next = *weight - 2.0 * ratio * dot + square * entering_weight;
+            let _ = ColWeights::store_finite(weight, next.max(1.0 + square));
         }
         let leaving = weights
             .get_mut(exchange.leaving)
             .ok_or(Error::DimensionMismatch)?;
-        *leaving = (entering_weight / (exchange.alpha * exchange.alpha)).max(floor);
+        let next = entering_weight / (exchange.alpha * exchange.alpha);
+        let _ = ColWeights::store_finite(leaving, next.max(floor));
         Ok(())
+    }
+
+    /// Stores `next` in `weight` when finite, returning whether it was stored.
+    fn store_finite(weight: &mut f64, next: f64) -> bool {
+        let is_finite = next.is_finite();
+        if is_finite {
+            *weight = next;
+        }
+        is_finite
     }
 }

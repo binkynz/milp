@@ -12,15 +12,20 @@ use crate::slot::{self, Col};
 pub(super) struct WorkBounds {
     lower: IndexVec<Col, f64>,
     upper: IndexVec<Col, f64>,
+    /// Some bounds were widened by a perturbation round.
     perturbed: bool,
+    /// Some bound was moved to meet a leaving column.
+    has_shift: bool,
 }
 
 impl WorkBounds {
-    /// Loads the exact working bounds of `core.state()`, dropping any perturbation.
+    /// Loads the exact working bounds of `core.state()`, dropping any
+    /// perturbation or shift.
     pub(super) fn load(&mut self, core: &SimplexCore) -> Result<(), Error> {
         self.lower.clear();
         self.upper.clear();
         self.perturbed = false;
+        self.has_shift = false;
         for col_idx in 0..core.state().col_count() {
             let col = slot::key_from_usize::<Col>("primal.cols", col_idx)?;
             let (lower, upper) = core.state().scaled_col_bounds(col, core.scaling())?;
@@ -30,9 +35,14 @@ impl WorkBounds {
         Ok(())
     }
 
-    /// Returns `true` when some bound differs from its exact working value.
+    /// Returns `true` while a perturbation round is active.
     pub(super) const fn is_perturbed(&self) -> bool {
         self.perturbed
+    }
+
+    /// Returns `true` when some bound differs from its exact working value.
+    pub(super) const fn is_modified(&self) -> bool {
+        self.perturbed || self.has_shift
     }
 
     /// Returns the bound of `col` on `side`.
@@ -65,12 +75,16 @@ impl WorkBounds {
         Ok(x.is_finite() && lower.total_cmp(&x).is_lt() && x.total_cmp(&upper).is_lt())
     }
 
-    /// Relaxes both bounds of `col`, each relative to its own magnitude.
+    /// Relaxes the finite bounds of `col`, each relative to its own magnitude.
     pub(super) fn widen(&mut self, col: Col, below: f64, above: f64) -> Result<(), Error> {
         let lower = self.lower.get_mut(col).ok_or(Error::DimensionMismatch)?;
-        *lower -= below * lower.abs().max(1.0);
+        if lower.is_finite() {
+            *lower -= below * lower.abs().max(1.0);
+        }
         let upper = self.upper.get_mut(col).ok_or(Error::DimensionMismatch)?;
-        *upper += above * upper.abs().max(1.0);
+        if upper.is_finite() {
+            *upper += above * upper.abs().max(1.0);
+        }
         self.perturbed = true;
         Ok(())
     }
@@ -82,7 +96,7 @@ impl WorkBounds {
             BoundSide::Upper => &mut self.upper,
         };
         *table.get_mut(col).ok_or(Error::DimensionMismatch)? = value;
-        self.perturbed = true;
+        self.has_shift = true;
         Ok(())
     }
 }

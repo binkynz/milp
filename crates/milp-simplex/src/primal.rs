@@ -73,6 +73,9 @@ pub(crate) fn solve_primal(
     if let Some(stop) = control.stop_reason() {
         return Ok(PhaseOutcome::Stopped(stop));
     }
+    if core.policy().max_iterations() == Some(0) {
+        return Ok(PhaseOutcome::Stopped(StopKind::IterationLimit));
+    }
     PrimalEngine::new(model, core, control)?.run()
 }
 
@@ -306,6 +309,8 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
                 return Ok(Some(candidate));
             }
             let score = rc * rc / self.col_weights.weight(col)?;
+            // An overflowing score still marks an improving column.
+            let score = if score.is_finite() { score } else { f64::MAX };
             if best.is_none_or(|(_, top)| score.total_cmp(&top).is_gt()) {
                 best = Some((candidate, score));
             }
@@ -478,10 +483,10 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
     }
 
     /// Returns `true` when primals and duals come straight from a fresh factorization of
-    /// the unperturbed problem.
+    /// the unmodified problem.
     fn is_fresh(&self) -> bool {
         self.loop_state.pivots_since_recompute == 0
-            && !self.bounds.is_perturbed()
+            && !self.bounds.is_modified()
             && self.core.factor().map(Factorization::eta_count) == Some(0)
     }
 
@@ -496,7 +501,7 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
         Ok(())
     }
 
-    /// Removes any perturbation and refactorizes so a terminal outcome can be trusted.
+    /// Restores exact bounds and refactorizes so a terminal outcome can be trusted.
     fn settle(&mut self) -> Result<(), Error> {
         self.begin_round()?;
         self.restore_bounds()?;
@@ -520,7 +525,7 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
 
     /// Reloads exact working bounds and moves nonbasic columns back onto them.
     fn restore_bounds(&mut self) -> Result<(), Error> {
-        if !self.bounds.is_perturbed() {
+        if !self.bounds.is_modified() {
             return Ok(());
         }
         self.bounds.load(self.core)?;
@@ -541,7 +546,7 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
 
     /// Leaves primal values consistent with the unperturbed bounds after an early stop.
     fn finish_stopped(&mut self) -> Result<(), Error> {
-        if self.bounds.is_perturbed() {
+        if self.bounds.is_modified() {
             self.restore_bounds()?;
             self.core.recompute_primal_basic(self.model, self.control)?;
         }

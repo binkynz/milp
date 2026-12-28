@@ -75,7 +75,7 @@ impl PrimalEngine<'_, '_> {
                 StepChoice::Unbounded
             });
         };
-        if travel.total_cmp(&max_ratio).is_le() {
+        if travel.is_finite() && travel.total_cmp(&max_ratio).is_le() {
             return Ok(StepChoice::Flip { travel });
         }
         Ok(StepChoice::Pivot(Blocking {
