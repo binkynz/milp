@@ -72,7 +72,13 @@ pub(super) fn run_node_batch(
         live_sched: None,
         prev_node_id: None,
     };
-    while let Some(node) = progress.local_queue.pop() {
+    let mut prev_len = progress.local_queue.len();
+    loop {
+        let plunging = progress.local_queue.len() > prev_len;
+        let Some(node) = take_next_local_node(&mut progress.local_queue, plunging) else {
+            break;
+        };
+        prev_len = progress.local_queue.len();
         if batch.run_node(slot, node, &mut progress, out)?.is_break() {
             break;
         }
@@ -535,6 +541,30 @@ fn close_integral_leaf(
     epoch::mark_proven_leaf_sibling_explored(node, closure_proof, &mut progress.local_queue);
 }
 
+/// Pops the most recently queued node while plunging; otherwise removes the queued node with the
+/// smallest exact lower bound, breaking ties by greater depth and then canonical node id.
+fn take_next_local_node(
+    queue: &mut Vec<store::StoredNode>,
+    plunging: bool,
+) -> Option<store::StoredNode> {
+    if plunging || queue.len() <= 1 {
+        return queue.pop();
+    }
+    let best = queue
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            a.bound
+                .lower
+                .cmp(&b.bound.lower)
+                .then_with(|| b.tree.depth.cmp(&a.tree.depth))
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|(i, _)| i)?;
+
+    Some(queue.remove(best))
+}
+
 /// Queues `children` so the first is popped next.
 fn push_children(
     node: &store::StoredNode,
@@ -559,5 +589,125 @@ fn raise_last_dual_bound(slot: &mut super::WorkerSlot, node: &store::StoredNode)
                     .map_or(lb_f, |prev| prev.max(lb_f)),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::space;
+    use milp_exact::number;
+
+    use super::{store, take_next_local_node};
+
+    fn node_id(seq: u64) -> space::node::NodeId {
+        space::node::NodeId::new(0, seq)
+    }
+
+    fn queued_node(
+        seq: u64,
+        depth: u32,
+        lower: Option<(i128, i128)>,
+    ) -> Result<store::StoredNode, number::NumericError> {
+        let mut node = store::StoredNode::root(node_id(seq), 0);
+        node.tree.depth = depth;
+        node.bound.lower = lower
+            .map(|(num, den)| number::Rational::new(num, den))
+            .transpose()?;
+
+        Ok(node)
+    }
+
+    fn queue_ids(queue: &[store::StoredNode]) -> Vec<space::node::NodeId> {
+        queue.iter().map(|node| node.id).collect()
+    }
+
+    #[test]
+    fn take_next_local_node_empty_and_singleton() -> Result<(), number::NumericError> {
+        let mut empty = Vec::new();
+        assert_eq!(take_next_local_node(&mut empty, true), None);
+        assert_eq!(take_next_local_node(&mut empty, false), None);
+
+        for plunging in [true, false] {
+            let mut single = vec![queued_node(7, 2, Some((3, 2)))?];
+            let taken = take_next_local_node(&mut single, plunging);
+            assert_eq!(taken.map(|node| node.id), Some(node_id(7)));
+            assert!(single.is_empty());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn take_next_local_node_plunging_pops_lifo() -> Result<(), number::NumericError> {
+        let mut queue = vec![
+            queued_node(1, 3, Some((-5, 1)))?,
+            queued_node(2, 1, None)?,
+            queued_node(3, 0, Some((10, 1)))?,
+        ];
+
+        let taken = take_next_local_node(&mut queue, true);
+        assert_eq!(taken.map(|node| node.id), Some(node_id(3)));
+        assert_eq!(queue_ids(&queue), vec![node_id(1), node_id(2)]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn take_next_local_node_orders_bound_depth_id_and_preserves_rest()
+    -> Result<(), number::NumericError> {
+        let tight = (1_i128, 1_000_000_000_000_000_001_i128);
+        let slightly_higher = (1_i128, 1_000_000_000_000_000_000_i128);
+        let mut queue = vec![
+            queued_node(10, 4, Some(slightly_higher))?,
+            queued_node(1, 1, Some(tight))?,
+            queued_node(5, 3, Some(tight))?,
+            queued_node(9, 2, None)?,
+            queued_node(3, 3, Some(tight))?,
+            queued_node(8, 2, Some(slightly_higher))?,
+        ];
+
+        assert_eq!(
+            take_next_local_node(&mut queue, false).map(|n| n.id),
+            Some(node_id(9))
+        );
+        assert_eq!(
+            queue_ids(&queue),
+            vec![node_id(10), node_id(1), node_id(5), node_id(3), node_id(8)]
+        );
+
+        assert_eq!(
+            take_next_local_node(&mut queue, false).map(|n| n.id),
+            Some(node_id(3))
+        );
+        assert_eq!(
+            queue_ids(&queue),
+            vec![node_id(10), node_id(1), node_id(5), node_id(8)]
+        );
+
+        assert_eq!(
+            take_next_local_node(&mut queue, false).map(|n| n.id),
+            Some(node_id(5))
+        );
+        assert_eq!(queue_ids(&queue), vec![node_id(10), node_id(1), node_id(8)]);
+
+        assert_eq!(
+            take_next_local_node(&mut queue, false).map(|n| n.id),
+            Some(node_id(1))
+        );
+        assert_eq!(queue_ids(&queue), vec![node_id(10), node_id(8)]);
+
+        assert_eq!(
+            take_next_local_node(&mut queue, false).map(|n| n.id),
+            Some(node_id(10))
+        );
+        assert_eq!(queue_ids(&queue), vec![node_id(8)]);
+
+        assert_eq!(
+            take_next_local_node(&mut queue, false).map(|n| n.id),
+            Some(node_id(8))
+        );
+        assert!(queue.is_empty());
+
+        Ok(())
     }
 }
