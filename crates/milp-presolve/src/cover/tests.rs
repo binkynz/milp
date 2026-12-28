@@ -1735,3 +1735,438 @@ fn verify_disjunctive_cover_prioritizes_target_and_skips_unrelated_without_live_
         &mut clk2,
     ));
 }
+
+#[test]
+fn on_infeasible_applies_off_changes_for_at_most_and_exactly_one() {
+    let tag = constraint::Tag::new(0);
+    for (card_sense, rhs, expected_sense) in [
+        (
+            constraint::CardinalitySense::AtMost,
+            2,
+            cover::GroupSense::AtMost,
+        ),
+        (
+            constraint::CardinalitySense::Equal,
+            1,
+            cover::GroupSense::ExactlyOne,
+        ),
+    ] {
+        let mut mb = builder::Builder::new();
+        let ys: Vec<_> = (0..3).map(|_| mb.add_binary().unwrap()).collect();
+        let aux = mb.add_integer(0, 10).unwrap();
+        let payload = mb.add_integer(0, 10).unwrap();
+        let y0 = ys.first().copied().unwrap();
+        mb.add_cardinality(ys, card_sense, rhs, constraint::Origin::Model(tag))
+            .unwrap();
+        // Force y0 = 1 (on) infeasible: y0 = 1 => aux >= 6 and aux <= 3.
+        mb.add_linear_domain(
+            vec![(aux, 1), (y0, -6)],
+            domain::Range::AtLeast(0),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(aux, 1), (y0, 7)],
+            domain::Range::AtMost(10),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        // Bounds on payload hold only when y0 = 0 (off): payload in [4, 7].
+        mb.add_linear_domain(
+            vec![(payload, 1), (y0, 4)],
+            domain::Range::AtLeast(4),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(payload, 1), (y0, -3)],
+            domain::Range::AtMost(7),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.objective(vec![(payload, 1)]).unwrap();
+        let prob = mb.build().unwrap();
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let imp = kernel::structure::ImplicationTable::new();
+        let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups.first().map(|g| g.sense), Some(expected_sense));
+
+        let mut cost = cover::ProbeCost::default();
+        let progressed = cover::refute::run_cardinality_covering_refutations(
+            &mut ws,
+            &imp,
+            &groups,
+            &mut cost,
+            policy::Switch::On,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        assert!(progressed);
+        assert_eq!(ws.fixed_value(u32::try_from(y0.slot()).unwrap()), Some(0));
+        let pz = ws.cols.boxes.get(payload.slot()).copied().unwrap();
+        assert_eq!((pz.lower(), pz.upper()), (4, 7));
+
+        let mut rclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let rep = replay::verify_replay(&prob, &ws.log.records, None, &mut rclk)
+            .expect("on-infeasible off_changes replay");
+        assert_eq!(rep.records_checked, ws.log.records.len());
+    }
+}
+
+#[test]
+fn off_infeasible_applies_on_changes_for_at_most_and_at_most_one() {
+    let tag = constraint::Tag::new(0);
+    for rhs in [1, 2] {
+        let mut mb = builder::Builder::new();
+        let ys: Vec<_> = (0..3).map(|_| mb.add_binary().unwrap()).collect();
+        let aux = mb.add_integer(0, 10).unwrap();
+        let payload = mb.add_integer(0, 10).unwrap();
+        let y0 = ys.first().copied().unwrap();
+        mb.add_cardinality(
+            ys,
+            constraint::CardinalitySense::AtMost,
+            rhs,
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        // Force y0 = 0 (off) infeasible: y0 = 0 => aux >= 6 and aux <= 3.
+        mb.add_linear_domain(
+            vec![(aux, 1), (y0, 6)],
+            domain::Range::AtLeast(6),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(aux, 1), (y0, -7)],
+            domain::Range::AtMost(3),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        // Bounds on payload hold only when y0 = 1 (on): payload in [4, 7].
+        mb.add_linear_domain(
+            vec![(payload, 1), (y0, -4)],
+            domain::Range::AtLeast(0),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(payload, 1), (y0, 3)],
+            domain::Range::AtMost(10),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.objective(vec![(payload, 1)]).unwrap();
+        let prob = mb.build().unwrap();
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let imp = kernel::structure::ImplicationTable::new();
+        let groups = cover::extract::extract_covering_groups(&ws, &mut clk);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups.first().map(|g| g.sense),
+            Some(cover::GroupSense::AtMost)
+        );
+
+        let mut cost = cover::ProbeCost::default();
+        let progressed = cover::refute::run_cardinality_covering_refutations(
+            &mut ws,
+            &imp,
+            &groups,
+            &mut cost,
+            policy::Switch::On,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        assert!(progressed);
+        assert_eq!(ws.fixed_value(u32::try_from(y0.slot()).unwrap()), Some(1));
+        let pz = ws.cols.boxes.get(payload.slot()).copied().unwrap();
+        assert_eq!((pz.lower(), pz.upper()), (4, 7));
+
+        let mut rclk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let rep = replay::verify_replay(&prob, &ws.log.records, None, &mut rclk)
+            .expect("off-infeasible on_changes replay");
+        assert_eq!(rep.records_checked, ws.log.records.len());
+    }
+}
+
+fn build_active_literal_problem(
+    test_on_infeasible: bool,
+) -> (
+    milp_core::problem::Problem,
+    Vec<milp_core::problem::column::Id>,
+    constraint::Id,
+) {
+    let tag = constraint::Tag::new(0);
+    let mut mb = builder::Builder::new();
+    // Use 6 free switches with AtMost(4) and RHS 31 so single-switch probes stay feasible:
+    // fixing 2 literals active yields true budget_k = 2 (top_2 = 20 < 31) vs stale 3 (30 < 31).
+    let n = if test_on_infeasible { 9 } else { 8 };
+    let ys: Vec<_> = (0..n).map(|_| mb.add_binary().unwrap()).collect();
+    let y0 = ys.first().copied().unwrap();
+    let y1 = ys.get(1).copied().unwrap();
+    let free_start = if test_on_infeasible { 3 } else { 2 };
+    let free_ys: Vec<_> = ys.iter().skip(free_start).copied().collect();
+    let zs: Vec<_> = (0..free_ys.len())
+        .map(|_| mb.add_integer(0, 10).unwrap())
+        .collect();
+    let aux0 = mb.add_integer(0, 10).unwrap();
+    mb.add_cardinality(
+        ys.clone(),
+        constraint::CardinalitySense::AtMost,
+        4,
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    if test_on_infeasible {
+        let y2 = ys.get(2).copied().unwrap();
+        let aux2 = mb.add_integer(0, 10).unwrap();
+        // Force y0 = 1 infeasible and imply y1 = 1 when y0 = 0.
+        for (terms, range) in [
+            (vec![(aux0, 1), (y0, -6)], domain::Range::AtLeast(0)),
+            (vec![(aux0, 1), (y0, 7)], domain::Range::AtMost(10)),
+            (vec![(y1, 1), (y0, 1)], domain::Range::AtLeast(1)),
+            // Force y2 = 0 infeasible so y2 = 1 leaves free_ys summing to at most 2.
+            (vec![(aux2, 1), (y2, 6)], domain::Range::AtLeast(6)),
+            (vec![(aux2, 1), (y2, -7)], domain::Range::AtMost(3)),
+        ] {
+            mb.add_linear_domain(terms, range, constraint::Origin::Model(tag))
+                .unwrap();
+        }
+    } else {
+        // Force y0 = 0 infeasible and imply y1 = 1 when y0 = 1.
+        for (terms, range) in [
+            (vec![(aux0, 1), (y0, 6)], domain::Range::AtLeast(6)),
+            (vec![(aux0, 1), (y0, -7)], domain::Range::AtMost(3)),
+            (vec![(y1, 1), (y0, -1)], domain::Range::AtLeast(0)),
+        ] {
+            mb.add_linear_domain(terms, range, constraint::Origin::Model(tag))
+                .unwrap();
+        }
+    }
+    for (&yi, &zi) in free_ys.iter().zip(zs.iter()) {
+        mb.add_linear_domain(
+            vec![(zi, 1), (yi, -10)],
+            domain::Range::Equal(0),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    }
+    let target = mb
+        .add_linear_domain(
+            zs.into_iter().map(|z| (z, 1_i64)).collect(),
+            domain::Range::AtLeast(31),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    mb.objective(vec![(y0, 1)]).unwrap();
+    (mb.build().unwrap(), ys, target)
+}
+
+fn assert_two_round_cover_refutation(
+    prob: &milp_core::problem::Problem,
+    expected_fixed: &[(milp_core::problem::column::Id, i64)],
+    round1_groups: usize,
+    round2_expected: (usize, u32, constraint::Id, i128),
+) {
+    let (r2_lits, r2_budget, target, r2_bound) = round2_expected;
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let mut ws = working::Working::from_problem(prob, None, &mut clk).unwrap();
+    let imp = kernel::structure::ImplicationTable::new();
+    let groups1 = cover::extract::extract_covering_groups(&ws, &mut clk);
+    assert_eq!(groups1.len(), round1_groups);
+
+    let mut cost = cover::ProbeCost::default();
+    let progressed = cover::refute::run_cardinality_covering_refutations(
+        &mut ws,
+        &imp,
+        &groups1,
+        &mut cost,
+        policy::Switch::On,
+        None,
+        &mut clk,
+    )
+    .expect("round 1 must skip stale-budget refutation");
+    assert!(progressed);
+    for &(col, val) in expected_fixed {
+        assert_eq!(
+            ws.fixed_value(u32::try_from(col.slot()).unwrap()),
+            Some(val)
+        );
+    }
+    let mut rclk1 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let rep1 =
+        replay::verify_replay(prob, &ws.log.records, None, &mut rclk1).expect("round 1 replay");
+    assert_eq!(rep1.records_checked, ws.log.records.len());
+
+    let groups2 = cover::extract::extract_covering_groups(&ws, &mut clk);
+    let last_group = groups2.last().unwrap();
+    assert_eq!(last_group.literals.len(), r2_lits);
+    assert_eq!(last_group.budget_k, r2_budget);
+    let err = cover::refute::run_cardinality_covering_refutations(
+        &mut ws,
+        &imp,
+        &groups2,
+        &mut cost,
+        policy::Switch::On,
+        None,
+        &mut clk,
+    )
+    .expect_err("round 2 must refute with re-extracted group");
+    assert!(matches!(
+        err,
+        record::Contradiction::DisjunctiveCover {
+            row,
+            budget_k,
+            reachable_bound,
+        } if row == target && budget_k == r2_budget && reachable_bound == r2_bound
+    ));
+    let mut rclk2 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let rep2 = replay::verify_replay(prob, &ws.log.records, Some(&err), &mut rclk2)
+        .expect("round 2 DisjunctiveCover replay");
+    assert!(rep2.contradiction_confirmed);
+}
+
+#[test]
+fn active_group_literal_from_implied_bound_marks_probe_incomplete_for_replay() {
+    // Test both OffInfeasible (y0 = 1 => y1 = 1) and OnInfeasible (y0 = 0 => y1 = 1, y2 = 1).
+    // Without marking probe.complete = false, AtMost skips y1 without spending budget and emits
+    // DisjunctiveCover with stale budget_k = 3 while replay re-extracts budget_k = 2.
+    for test_on_infeasible in [false, true] {
+        let (prob, ys, target) = build_active_literal_problem(test_on_infeasible);
+        let y0 = ys.first().copied().unwrap();
+        let y1 = ys.get(1).copied().unwrap();
+        let mut expected = vec![(y0, i64::from(!test_on_infeasible)), (y1, 1)];
+        if test_on_infeasible {
+            expected.push((ys.get(2).copied().unwrap(), 1));
+        }
+        assert_two_round_cover_refutation(&prob, &expected, 1, (6, 2, target, 20));
+    }
+}
+
+#[test]
+fn earlier_group_fixing_literal_in_later_group_skips_stale_refutation() {
+    let tag = constraint::Tag::new(0);
+    let mut mb = builder::Builder::new();
+    let xs: Vec<_> = (0..3).map(|_| mb.add_binary().unwrap()).collect();
+    let x0 = xs.first().copied().unwrap();
+    let ys: Vec<_> = (0..8).map(|_| mb.add_binary().unwrap()).collect();
+    let y0 = ys.first().copied().unwrap();
+    let y1 = ys.get(1).copied().unwrap();
+    let free_ys: Vec<_> = ys.iter().skip(2).copied().collect();
+    let zs: Vec<_> = (0..free_ys.len())
+        .map(|_| mb.add_integer(0, 10).unwrap())
+        .collect();
+    let aux_x = mb.add_integer(0, 10).unwrap();
+    let aux_y = mb.add_integer(0, 10).unwrap();
+    // Group 1 (extracted first: budget_k = 2, len = 3): x0 = 1 implies y0 = 1 in group 2.
+    mb.add_cardinality(
+        xs,
+        constraint::CardinalitySense::AtMost,
+        2,
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    // Group 2 (budget_k = 4, len = 8): y0 fixed by group 1 + y1 fixed here leaves budget_k = 2.
+    mb.add_cardinality(
+        ys,
+        constraint::CardinalitySense::AtMost,
+        4,
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    for (terms, range) in [
+        (vec![(aux_x, 1), (x0, 6)], domain::Range::AtLeast(6)),
+        (vec![(aux_x, 1), (x0, -7)], domain::Range::AtMost(3)),
+        (vec![(y0, 1), (x0, -1)], domain::Range::AtLeast(0)),
+        (vec![(aux_y, 1), (y1, 6)], domain::Range::AtLeast(6)),
+        (vec![(aux_y, 1), (y1, -7)], domain::Range::AtMost(3)),
+    ] {
+        mb.add_linear_domain(terms, range, constraint::Origin::Model(tag))
+            .unwrap();
+    }
+    for (&yi, &zi) in free_ys.iter().zip(zs.iter()) {
+        mb.add_linear_domain(
+            vec![(zi, 1), (yi, -10)],
+            domain::Range::Equal(0),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    }
+    let target = mb
+        .add_linear_domain(
+            zs.into_iter().map(|z| (z, 1_i64)).collect(),
+            domain::Range::AtLeast(31),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    mb.objective(vec![(x0, 1)]).unwrap();
+    let prob = mb.build().unwrap();
+    assert_two_round_cover_refutation(&prob, &[(x0, 1), (y0, 1), (y1, 1)], 2, (6, 2, target, 20));
+}
+
+#[test]
+fn earlier_probed_literal_fixed_inactive_marks_probe_incomplete() {
+    let tag = constraint::Tag::new(0);
+    let mut mb = builder::Builder::new();
+    // y0 is probed BothFeasible first (y1, y2 both still free). Then y1 (OffInfeasible) fixes
+    // y1 = 1, and y2 (OnInfeasible) fixes y2 = 0 which together with y1 = 1 forces y0 = 0
+    // (inactive) via 2*y0 + 2*y1 - 2*y2 <= 2 (coeff 2 keeps it out of covering extraction).
+    let ys: Vec<_> = (0..8).map(|_| mb.add_binary().unwrap()).collect();
+    let y0 = ys.first().copied().unwrap();
+    let y1 = ys.get(1).copied().unwrap();
+    let y2 = ys.get(2).copied().unwrap();
+    let free_ys: Vec<_> = ys.iter().skip(3).copied().collect();
+    let aux1 = mb.add_integer(0, 10).unwrap();
+    let aux2 = mb.add_integer(0, 10).unwrap();
+    let z0 = mb.add_integer(0, 10).unwrap();
+    let zs: Vec<_> = (0..free_ys.len())
+        .map(|_| mb.add_integer(0, 10).unwrap())
+        .collect();
+    mb.add_cardinality(
+        ys,
+        constraint::CardinalitySense::AtMost,
+        3,
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    for (terms, range) in [
+        // Force y1 = 0 infeasible (so y1 = 1).
+        (vec![(aux1, 1), (y1, 6)], domain::Range::AtLeast(6)),
+        (vec![(aux1, 1), (y1, -7)], domain::Range::AtMost(3)),
+        // Force y2 = 1 infeasible (so y2 = 0).
+        (vec![(aux2, 1), (y2, -6)], domain::Range::AtLeast(0)),
+        (vec![(aux2, 1), (y2, 7)], domain::Range::AtMost(10)),
+        // Once y1 = 1 is fixed, probing y2 = 0 forces y0 = 0 (inactive).
+        (vec![(y0, 2), (y1, 2), (y2, -2)], domain::Range::AtMost(2)),
+        (vec![(z0, 1), (y0, -10)], domain::Range::Equal(0)),
+    ] {
+        mb.add_linear_domain(terms, range, constraint::Origin::Model(tag))
+            .unwrap();
+    }
+    for (&yi, &zi) in free_ys.iter().zip(zs.iter()) {
+        mb.add_linear_domain(
+            vec![(zi, 1), (yi, -10)],
+            domain::Range::Equal(0),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    }
+    let mut target_terms = vec![(z0, 1_i64)];
+    target_terms.extend(zs.into_iter().map(|z| (z, 1_i64)));
+    let target = mb
+        .add_linear_domain(
+            target_terms,
+            domain::Range::AtLeast(21),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+    mb.objective(vec![(y0, 1)]).unwrap();
+    let prob = mb.build().unwrap();
+    assert_two_round_cover_refutation(&prob, &[(y0, 0), (y1, 1), (y2, 0)], 1, (5, 2, target, 20));
+}

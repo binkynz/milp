@@ -1,10 +1,11 @@
 //! Prefix-deterministic multi-round presolve pacer driven solely by [`clock::ClockView`].
 //!
 //! Tracks round yield across structural removals, bound/coefficient tightenings, record growth,
-//! and implication credits so rounds making productive implication progress are not halted
-//! prematurely while genuinely stalling tails terminate cleanly. All decisions depend only on
-//! cumulative spent work exposed via [`clock::ClockView`], never on remaining global budget or
-//! wall-clock time.
+//! and implication credits. Model credits seed and update the EMA yield baseline, while
+//! implication credits count toward `NoProgress`, `max_implication_only_rounds`, and staying
+//! ungated during implication-productive rounds so genuinely stalling tails terminate cleanly.
+//! All decisions depend only on cumulative spent work exposed via [`clock::ClockView`], never
+//! on remaining global budget or wall-clock time.
 
 use milp_core::clock;
 use milp_model::policy;
@@ -259,26 +260,31 @@ impl PresolvePacer {
             || removed_cols_per_mille >= self.config.least_removed_per_mille;
         let has_model_progress =
             removed_nnz > 0 || removed_cols > 0 || records_added > 0 || tightening_credits > 0;
-        let total_credits = removed_nnz
+        // Model credits alone seed and update `ema_yield_q` so one-time clique and
+        // implication graph construction cannot inflate the baseline, while
+        // `implication_credits` still count toward the current round's gate check,
+        // `NoProgress`, and `max_implication_only_rounds`.
+        let model_credits = removed_nnz
             .saturating_add(removed_cols.saturating_mul(4))
             .saturating_add(tightening_credits)
-            .saturating_add(implication_credits)
             .max(records_added);
+        let total_credits = model_credits.saturating_add(implication_credits);
 
         let mut allow_expensive_next = !self.expensive_gated;
         if elapsed_sub_ticks >= self.config.min_work_for_yield_sub_ticks {
-            let rate_q = yield_rate_q(total_credits, elapsed_sub_ticks);
+            let model_rate_q = yield_rate_q(model_credits, elapsed_sub_ticks);
+            let gate_rate_q = yield_rate_q(total_credits, elapsed_sub_ticks);
             if self.ema_yield_q == 0 {
-                if rate_q > 0 {
-                    self.ema_yield_q = rate_q;
+                if model_rate_q > 0 {
+                    self.ema_yield_q = model_rate_q;
                 }
             } else {
                 let gate_thresh = self
                     .ema_yield_q
                     .saturating_mul(u128::from(self.config.expensive_gate_per_mille))
                     / 1_000;
-                allow_expensive_next = structural_hit || rate_q >= gate_thresh;
-                self.ema_yield_q = self.ema_yield_q.saturating_add(rate_q) / 2;
+                allow_expensive_next = structural_hit || gate_rate_q >= gate_thresh;
+                self.ema_yield_q = self.ema_yield_q.saturating_add(model_rate_q) / 2;
             }
         }
 
@@ -560,5 +566,158 @@ mod tests {
         let snap2 = super::RoundSnapshot::capture(&ws, Some(&ca), clk.view());
         assert_eq!(snap1.implications, live_imps.saturating_add(live_cliques));
         assert_eq!(snap2.implications, snap1.implications);
+    }
+
+    #[test]
+    fn round_one_clique_build_does_not_inflate_ema_or_gate_round_three() {
+        let mut pacer = super::PresolvePacer::new(super::PacerConfig {
+            min_rounds_before_least: 4,
+            least_removed_per_mille: 50,
+            max_implication_only_rounds: 2,
+            min_work_for_yield_sub_ticks: super::DEFAULT_MIN_WORK_FOR_YIELD_SUB_TICKS,
+            expensive_gate_per_mille: super::DEFAULT_EXPENSIVE_GATE_PER_MILLE,
+        });
+        let r0 = super::RoundSnapshot {
+            live_nnz: 100_000,
+            live_cols: 10_000,
+            spent_sub_ticks: 0,
+            ..super::RoundSnapshot::default()
+        };
+        // Round 1: modest model yield (900 credits) plus large one-time clique/implication build.
+        let r1 = super::RoundSnapshot {
+            live_nnz: 99_500,
+            live_cols: 9_950,
+            bounds_tightened: 200,
+            implications: 50_000,
+            spent_sub_ticks: 50_000 * 1_024,
+            ..r0
+        };
+        let p1 = pacer.finish_round(1, r0, r1);
+        assert_eq!(p1.implication_credits, 50_000);
+        assert_eq!(p1.decision, super::PaceDecision::Continue);
+        assert!(p1.allow_expensive_next);
+        assert!(pacer.expensive_passes_enabled());
+        // Round 2: steady-state yield (710 credits, 0 new implications) is judged against Round 1's
+        // model-only baseline and keeps Round 3 ungated.
+        let r2 = super::RoundSnapshot {
+            live_nnz: 99_100,
+            live_cols: 9_910,
+            bounds_tightened: 350,
+            spent_sub_ticks: 100_000 * 1_024,
+            ..r1
+        };
+        let p2 = pacer.finish_round(2, r1, r2);
+        assert_eq!(p2.implication_credits, 0);
+        assert_eq!(p2.decision, super::PaceDecision::Continue);
+        assert!(p2.allow_expensive_next);
+        assert!(pacer.expensive_passes_enabled());
+        // Round 3: genuinely low yield (10 credits vs ~120 floor) still gates expensive passes.
+        let r3 = super::RoundSnapshot {
+            bounds_tightened: 360,
+            spent_sub_ticks: 150_000 * 1_024,
+            ..r2
+        };
+        let p3 = pacer.finish_round(3, r2, r3);
+        assert_eq!(p3.decision, super::PaceDecision::Continue);
+        assert!(!p3.allow_expensive_next);
+        assert!(!pacer.expensive_passes_enabled());
+    }
+
+    #[test]
+    fn default_policy_round_two_keeps_structure_open_with_model_and_implication_credits() {
+        let mut pacer = super::PresolvePacer::new(super::PacerConfig {
+            min_rounds_before_least: 2,
+            least_removed_per_mille: 100,
+            max_implication_only_rounds: 2,
+            min_work_for_yield_sub_ticks: super::DEFAULT_MIN_WORK_FOR_YIELD_SUB_TICKS,
+            expensive_gate_per_mille: super::DEFAULT_EXPENSIVE_GATE_PER_MILLE,
+        });
+        let r0 = super::RoundSnapshot {
+            live_nnz: 100_000,
+            live_cols: 10_000,
+            spent_sub_ticks: 0,
+            ..super::RoundSnapshot::default()
+        };
+        // Round 1: 900 model credits + 50,000 one-time implications; EMA baseline seeds at 900.
+        let r1 = super::RoundSnapshot {
+            live_nnz: 99_500,
+            live_cols: 9_950,
+            bounds_tightened: 200,
+            implications: 50_000,
+            spent_sub_ticks: 50_000 * 1_024,
+            ..r0
+        };
+        let p1 = pacer.finish_round(1, r0, r1);
+        assert_eq!(p1.decision, super::PaceDecision::Continue);
+        assert!(p1.allow_expensive_next);
+        // Round 2: 100 model credits + 100 implication credits (200 total >= 135 gate floor).
+        let r2 = super::RoundSnapshot {
+            live_nnz: 99_400,
+            implications: 50_100,
+            spent_sub_ticks: 100_000 * 1_024,
+            ..r1
+        };
+        let p2 = pacer.finish_round(2, r1, r2);
+        assert_eq!(p2.implication_credits, 100);
+        assert_eq!(p2.decision, super::PaceDecision::Continue);
+        assert!(p2.allow_expensive_next);
+        assert!(pacer.expensive_passes_enabled());
+    }
+
+    #[test]
+    fn implication_only_full_work_round_leaves_unseeded_ema_zero_then_gates_against_model_ema() {
+        let mut pacer = super::PresolvePacer::new(super::PacerConfig {
+            min_rounds_before_least: 4,
+            least_removed_per_mille: 50,
+            max_implication_only_rounds: 2,
+            min_work_for_yield_sub_ticks: super::DEFAULT_MIN_WORK_FOR_YIELD_SUB_TICKS,
+            expensive_gate_per_mille: super::DEFAULT_EXPENSIVE_GATE_PER_MILLE,
+        });
+        let r0 = super::RoundSnapshot {
+            live_nnz: 100_000,
+            live_cols: 10_000,
+            spent_sub_ticks: 0,
+            ..super::RoundSnapshot::default()
+        };
+        // Round 1: full work with implication credits only must keep EMA unseeded and ungated.
+        let r1 = super::RoundSnapshot {
+            implications: 500,
+            spent_sub_ticks: 50_000 * 1_024,
+            ..r0
+        };
+        let p1 = pacer.finish_round(1, r0, r1);
+        assert_eq!(p1.decision, super::PaceDecision::Continue);
+        assert!(p1.allow_expensive_next);
+        assert_eq!(pacer.ema_yield_q, 0);
+        // Round 2: model progress (700 credits) seeds EMA.
+        let r2 = super::RoundSnapshot {
+            live_nnz: 99_500,
+            live_cols: 9_950,
+            spent_sub_ticks: 100_000 * 1_024,
+            ..r1
+        };
+        let p2 = pacer.finish_round(2, r1, r2);
+        assert_eq!(p2.decision, super::PaceDecision::Continue);
+        assert!(p2.allow_expensive_next);
+        assert!(pacer.ema_yield_q > 0);
+        // Round 3: implication-only round (200 >= 105 floor) stays ungated and halves EMA.
+        let r3 = super::RoundSnapshot {
+            implications: 700,
+            spent_sub_ticks: 150_000 * 1_024,
+            ..r2
+        };
+        let p3 = pacer.finish_round(3, r2, r3);
+        assert_eq!(p3.decision, super::PaceDecision::Continue);
+        assert!(p3.allow_expensive_next);
+        // Round 4: implication-only round (10 < 52 floor) gates expensive passes while continuing.
+        let r4 = super::RoundSnapshot {
+            implications: 710,
+            spent_sub_ticks: 200_000 * 1_024,
+            ..r3
+        };
+        let p4 = pacer.finish_round(4, r3, r4);
+        assert_eq!(p4.decision, super::PaceDecision::Continue);
+        assert!(!p4.allow_expensive_next);
+        assert!(!pacer.expensive_passes_enabled());
     }
 }

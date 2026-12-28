@@ -2,6 +2,8 @@
 
 mod verify;
 
+use std::collections::BTreeSet;
+
 use milp_core::{clock, problem};
 use milp_model::{kernel, policy};
 
@@ -9,7 +11,7 @@ use super::margins;
 use super::margins_cached;
 use super::probe;
 use super::prober;
-use crate::{pacer, record, working};
+use crate::{disjunctive, pacer, record, working};
 
 /// Independently re-verifies a [`record::Contradiction::DisjunctiveCover`] witness
 /// against the live working state and implication table.
@@ -55,6 +57,7 @@ pub(crate) fn run_cardinality_covering_refutations(
     let mut pass = CoverPass {
         prober: prober::SwitchProber::new(ws),
         scratch: margins::MarginScratch::default(),
+        fixed_in_pass: BTreeSet::new(),
         ws,
         implications,
         cancel,
@@ -123,6 +126,8 @@ struct CoverPass<'a> {
     implications: &'a kernel::structure::ImplicationTable,
     prober: prober::SwitchProber,
     scratch: margins::MarginScratch,
+    /// Columns fixed during this pass; invalidates pre-extracted groups referencing them.
+    fixed_in_pass: BTreeSet<u32>,
     cancel: Option<&'a clock::CancelToken>,
     progress: bool,
     switches_probed: u64,
@@ -144,6 +149,9 @@ impl CoverPass<'_> {
         witness: Option<problem::constraint::Id>,
     ) -> Result<(), record::Contradiction> {
         let changed = self.ws.try_fix_probed(col, value, witness)?;
+        if changed {
+            self.fixed_in_pass.insert(col);
+        }
         self.note_change(changed);
         Ok(())
     }
@@ -163,7 +171,10 @@ impl CoverPass<'_> {
         let mut probe = GroupProbe {
             switches: margins::ProbedSwitches::new(group),
             non_group_on: vec![0; k],
-            complete: true,
+            complete: !group
+                .literals
+                .iter()
+                .any(|&(col, _)| self.fixed_in_pass.contains(&col)),
         };
         for (s_idx, &(col, trig)) in group.literals.iter().enumerate() {
             if pacer::interrupted(self.cancel, clock) {
@@ -232,25 +243,21 @@ impl CoverPass<'_> {
                 witness,
                 on_changes,
             } => {
-                self.spend(&mut probe.switches, col, witness.or(group.source))?;
+                let source = witness.or(group.source);
+                self.spend(&mut probe.switches, col, source)?;
                 self.fix(col, trig, witness)?;
-                if group.sense == super::GroupSense::ExactlyOne && !on_changes.is_empty() {
-                    let units = pacer::scan_units(on_changes.len());
-                    clock.record(clock::CounterFamily::Propagation, units);
-                    let mut applied = false;
-                    for ch in on_changes.iter().filter(|ch| ch.col != col) {
-                        let interval = (ch.lower, ch.upper);
-                        let source = witness.or(group.source);
-                        applied |= self.ws.try_tighten_probed(ch.col, interval, source)? > 0;
-                    }
-                    self.note_change(applied);
-                }
+                self.apply_branch_changes(group, probe, col, &on_changes, source, clock)?;
             }
             probe::SwitchOutcome::OnInfeasible {
                 col,
                 off_val,
                 witness,
-            } => self.fix(col, off_val, witness)?,
+                off_changes,
+            } => {
+                let source = witness.or(group.source);
+                self.fix(col, off_val, witness)?;
+                self.apply_branch_changes(group, probe, col, &off_changes, source, clock)?;
+            }
             probe::SwitchOutcome::BothFeasible {
                 map_off,
                 map_on,
@@ -262,6 +269,44 @@ impl CoverPass<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Applies global bounds proved when the opposite branch is infeasible.
+    ///
+    /// Records every newly fixed column so later pre-extracted groups referencing it skip
+    /// refutation until re-extracted, and marks `probe.complete = false` if any literal of the
+    /// current `group` becomes fixed (active or inactive).
+    fn apply_branch_changes(
+        &mut self,
+        group: &super::CoveringGroup,
+        probe: &mut GroupProbe,
+        col: u32,
+        changes: &[disjunctive::BranchChange],
+        source: Option<problem::constraint::Id>,
+        clock: &mut clock::DetClock,
+    ) -> Result<(), record::Contradiction> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let units = pacer::scan_units(changes.len());
+        clock.record(clock::CounterFamily::Propagation, units);
+        let mut applied = false;
+        for ch in changes.iter().filter(|ch| ch.col != col) {
+            let interval = (ch.lower, ch.upper);
+            if self.ws.try_tighten_probed(ch.col, interval, source)? > 0 {
+                applied = true;
+                if self.ws.fixed_value(ch.col).is_some() {
+                    self.fixed_in_pass.insert(ch.col);
+                    if probe.complete
+                        && group.literals.iter().any(|&(lit_col, _)| lit_col == ch.col)
+                    {
+                        probe.complete = false;
+                    }
+                }
+            }
+        }
+        self.note_change(applied);
         Ok(())
     }
 
@@ -302,8 +347,14 @@ impl CoverPass<'_> {
         if let [(_, col, trig)] = *active {
             self.fix(col, trig, group.source)?;
         }
-        let harvested =
-            harvest_exactly_one_bounds(self.ws, &self.prober, probe, group.source, clock)?;
+        let harvested = harvest_exactly_one_bounds(
+            self.ws,
+            &self.prober,
+            probe,
+            group.source,
+            &mut self.fixed_in_pass,
+            clock,
+        )?;
         self.note_change(harvested);
         Ok(())
     }
@@ -352,6 +403,13 @@ impl CoverPass<'_> {
                 )?;
             }
         }
+        if progress {
+            for &(_, col, _) in &switches.active {
+                if self.ws.fixed_value(col).is_some() {
+                    self.fixed_in_pass.insert(col);
+                }
+            }
+        }
         self.note_change(progress);
         Ok(finished)
     }
@@ -363,6 +421,7 @@ fn harvest_exactly_one_bounds(
     prober: &prober::SwitchProber,
     probe: &GroupProbe,
     witness: Option<problem::constraint::Id>,
+    fixed_in_pass: &mut BTreeSet<u32>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let active_switches = probe.switches.active.as_slice();
@@ -423,7 +482,12 @@ fn harvest_exactly_one_bounds(
         if !present_in_all {
             continue;
         }
-        progress |= ws.try_tighten_probed(col, (common_lo, common_hi), witness)? > 0;
+        if ws.try_tighten_probed(col, (common_lo, common_hi), witness)? > 0 {
+            progress = true;
+            if ws.fixed_value(col).is_some() {
+                fixed_in_pass.insert(col);
+            }
+        }
     }
     if ops > 0 {
         clock.record(clock::CounterFamily::Propagation, pacer::scan_units(ops));

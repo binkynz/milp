@@ -34,6 +34,7 @@ pub(super) enum SwitchOutcome {
         col: u32,
         off_val: i64,
         witness: Option<problem::constraint::Id>,
+        off_changes: Vec<disjunctive::BranchChange>,
     },
     BothFeasible {
         map_off: cover::SortedBounds,
@@ -91,12 +92,13 @@ pub(super) fn probe_switch_entry(
             on_changes: c_on,
         },
         (
-            disjunctive::BranchOutcome::Feasible { .. },
+            disjunctive::BranchOutcome::Feasible { changes: c_off },
             disjunctive::BranchOutcome::Infeasible { witness },
         ) => SwitchOutcome::OnInfeasible {
             col,
             off_val,
             witness,
+            off_changes: c_off,
         },
         (
             disjunctive::BranchOutcome::Feasible { changes: c_off },
