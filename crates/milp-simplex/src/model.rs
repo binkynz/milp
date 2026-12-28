@@ -160,6 +160,36 @@ impl Model {
             ObjSense::Maximize => raw.checked_neg(),
         }
     }
+
+    /// Updates a variable's bound interval in place so [`crate::Session`] keeps its
+    /// model synchronized with working state bounds for exact certification and barrier.
+    pub(crate) fn set_var_bound(
+        &mut self,
+        var: Var,
+        interval: Interval<i64>,
+    ) -> Result<(), crate::error::Error> {
+        let slot = self
+            .bounds
+            .get_mut(var)
+            .ok_or(crate::error::Error::DimensionMismatch)?;
+        *slot = interval;
+        Ok(())
+    }
+
+    /// Updates a row's activity interval in place so [`crate::Session`] keeps its
+    /// model synchronized with working state bounds for exact certification and barrier.
+    pub(crate) fn set_row_bound(
+        &mut self,
+        row: Row,
+        interval: Interval<i64>,
+    ) -> Result<(), crate::error::Error> {
+        let slot = self
+            .row_bounds
+            .get_mut(row)
+            .ok_or(crate::error::Error::DimensionMismatch)?;
+        *slot = interval;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

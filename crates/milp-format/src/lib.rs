@@ -21,3 +21,16 @@
 
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+
+pub mod error;
+#[cfg(feature = "mps")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mps")))]
+pub mod mps;
+#[cfg(any(feature = "mps", feature = "vipr"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "mps", feature = "vipr"))))]
+pub mod sol;
+#[cfg(feature = "vipr")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
+pub mod vipr;
+
+pub use self::error::Error;

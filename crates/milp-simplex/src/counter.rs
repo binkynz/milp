@@ -281,6 +281,11 @@ impl<'a> RunControl<'a> {
         self.tallies = Tallies::ZERO;
     }
 
+    /// Folds tallies accumulated by a child controller back into this controller.
+    pub fn merge_tallies(&mut self, other: &Tallies) {
+        self.tallies.merge(other);
+    }
+
     /// Consumes this controller and returns its accumulated [`Tallies`].
     #[must_use]
     pub fn finish(self) -> Tallies {

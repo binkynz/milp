@@ -13,8 +13,8 @@ categories = ["encoding", "mathematics", "science"]
 [features]
 default = []
 fs = []
-mps = ["dep:flate2", "milp-exact/bigint"]
-vipr = ["dep:sha2", "milp-exact/bigint"]
+mps = ["dep:flate2", "milp-exact/bigint", "milp-core/bigint"]
+vipr = ["dep:sha2", "milp-exact/bigint", "milp-core/bigint"]
 
 [dependencies]
 milp-exact = { workspace = true }

@@ -47,9 +47,22 @@ pub mod counter;
 pub mod error;
 pub mod factor;
 pub mod model;
+pub mod outcome;
 pub mod policy;
+pub mod presolve;
 pub mod scale;
+pub mod session;
 pub mod slot;
+pub mod solve;
 pub mod state;
 
+mod barrier;
+mod crossover;
+mod dual;
+mod primal;
+mod sifting;
+
 pub use self::error::Error;
+pub use self::outcome::LpOutcome;
+pub use self::session::Session;
+pub use self::solve::solve;

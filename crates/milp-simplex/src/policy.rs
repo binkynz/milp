@@ -78,6 +78,32 @@ impl Default for RefactorLimits {
     }
 }
 
+/// Algorithm selection strategy for solving a linear program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Method {
+    /// Automatically choose among dual simplex, primal simplex, sifting, and barrier.
+    #[default]
+    Auto,
+    /// Dual simplex with bound flipping and ratio tests.
+    Dual,
+    /// Primal simplex (Phase I / Phase II).
+    Primal,
+    /// Column-generation sifting for wide models.
+    Sifting,
+    /// Homogeneous self-dual interior-point barrier followed by crossover.
+    Barrier,
+}
+
+/// Presolve level applied by top-level [`crate::solve()`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PresolveMode {
+    /// Skip presolve and solve the input model directly.
+    Off,
+    /// Run exact presolve reductions before solving.
+    #[default]
+    Auto,
+}
+
 /// Validated configuration governing a simplex solve.
 #[expect(
     clippy::module_name_repetitions,
@@ -92,6 +118,8 @@ pub struct SimplexPolicy {
     markowitz_tol: FiniteF64,
     growth_limit: FiniteF64,
     min_edge_weight: FiniteF64,
+    method: Method,
+    presolve: PresolveMode,
     scaling: ScalingMode,
     pricing: PricingMode,
     refactor: RefactorLimits,
@@ -139,6 +167,18 @@ impl SimplexPolicy {
     #[must_use]
     pub const fn min_edge_weight(&self) -> FiniteF64 {
         self.min_edge_weight
+    }
+
+    /// Returns the algorithm selection strategy.
+    #[must_use]
+    pub const fn method(&self) -> Method {
+        self.method
+    }
+
+    /// Returns the presolve mode applied by [`crate::solve()`].
+    #[must_use]
+    pub const fn presolve(&self) -> PresolveMode {
+        self.presolve
     }
 
     /// Returns the matrix scaling mode.
@@ -254,6 +294,20 @@ impl SimplexPolicy {
         Ok(self)
     }
 
+    /// Sets the algorithm selection strategy.
+    #[must_use]
+    pub const fn with_method(mut self, method: Method) -> SimplexPolicy {
+        self.method = method;
+        self
+    }
+
+    /// Sets the presolve mode applied by [`crate::solve()`].
+    #[must_use]
+    pub const fn with_presolve(mut self, mode: PresolveMode) -> SimplexPolicy {
+        self.presolve = mode;
+        self
+    }
+
     /// Sets the matrix scaling mode.
     #[must_use]
     pub const fn with_scaling(mut self, mode: ScalingMode) -> SimplexPolicy {
@@ -336,6 +390,8 @@ impl Default for SimplexPolicy {
             markowitz_tol: DEFAULT_MARKOWITZ_TOL,
             growth_limit: DEFAULT_GROWTH_LIMIT,
             min_edge_weight: DEFAULT_MIN_EDGE_WEIGHT,
+            method: Method::default(),
+            presolve: PresolveMode::default(),
             scaling: ScalingMode::default(),
             pricing: PricingMode::default(),
             refactor: RefactorLimits::default(),
