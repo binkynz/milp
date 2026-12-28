@@ -1,0 +1,331 @@
+//! The canonical exact rational number.
+//!
+//! [`Rational`] is always in lowest terms with a positive denominator, and zero is `0 / 1`. Values
+//! whose parts both fit in `i128` are stored inline and anything larger is boxed, so each value has
+//! exactly one representation and equality and hashing are structural. Results move between the two
+//! forms as needed: arithmetic never overflows, rounds, or wraps.
+//!
+//! Operators are total except for division, which returns a [`Result`] because the divisor may be
+//! zero. [`Dyadic`] and the methods next to it handle powers of two and binary floats.
+
+mod dyadic;
+pub(crate) mod gcd;
+mod ops;
+
+use std::borrow::Cow;
+use std::fmt;
+use std::str::FromStr;
+
+use num_bigint::BigInt;
+
+pub use self::dyadic::Dyadic;
+use self::gcd::gcd;
+use crate::integer::Fraction;
+
+/// An exact rational number of any size.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Rational {
+    repr: Repr,
+}
+
+/// Storage for a reduced fraction; `Big` is used only when a part does not fit in `i128`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Repr {
+    Small(Fraction<i128>),
+    Big(Box<Fraction<BigInt>>),
+}
+
+/// Reasons a [`Rational`] cannot be produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// A fraction was given a zero denominator.
+    ZeroDenominator,
+    /// The divisor of a quotient was zero.
+    DivisionByZero,
+    /// A float was infinite or not a number.
+    NotFinite,
+    /// Text was not an integer or a fraction of two integers.
+    InvalidLiteral,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::ZeroDenominator => "the denominator is zero",
+            Self::DivisionByZero => "division by zero",
+            Self::NotFinite => "the float is not finite",
+            Self::InvalidLiteral => "invalid rational literal",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl Rational {
+    /// Additive identity.
+    pub const ZERO: Self = Self::small(Fraction::from_reduced(0, 1));
+    /// Multiplicative identity.
+    pub const ONE: Self = Self::small(Fraction::from_reduced(1, 1));
+
+    /// Reduces `numerator / denominator`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ZeroDenominator`] when `denominator` is zero.
+    pub fn new(numerator: i128, denominator: i128) -> Result<Self, Error> {
+        if denominator == 1 {
+            return Ok(Self::from(numerator));
+        }
+        Fraction::new(numerator, denominator).map_or_else(
+            || Self::from_bigints(BigInt::from(numerator), BigInt::from(denominator)),
+            |ratio| Ok(Self::small(ratio)),
+        )
+    }
+
+    /// Reduces `numerator / denominator`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ZeroDenominator`] when `denominator` is zero.
+    pub fn from_bigints(numerator: BigInt, denominator: BigInt) -> Result<Self, Error> {
+        if denominator == BigInt::ZERO {
+            return Err(Error::ZeroDenominator);
+        }
+        Ok(Self::reduce(numerator, denominator))
+    }
+
+    /// Reduces a fraction whose denominator is known to be nonzero.
+    pub(crate) fn reduce(numerator: BigInt, denominator: BigInt) -> Self {
+        if let (Ok(numerator), Ok(denominator)) =
+            (i128::try_from(&numerator), i128::try_from(&denominator))
+        {
+            if let Some(ratio) = Fraction::new(numerator, denominator) {
+                return Self::small(ratio);
+            }
+        }
+        let common = gcd(&numerator, &denominator);
+        let numerator = divide(numerator, &common);
+        let denominator = divide(denominator, &common);
+        if denominator < BigInt::ZERO {
+            Self::from_reduced(-numerator, -denominator)
+        } else {
+            Self::from_reduced(numerator, denominator)
+        }
+    }
+
+    /// Stores parts already in lowest terms with a positive denominator.
+    fn from_reduced(numerator: BigInt, denominator: BigInt) -> Self {
+        match (i128::try_from(&numerator), i128::try_from(&denominator)) {
+            (Ok(numerator), Ok(denominator)) => {
+                Self::small(Fraction::from_reduced(numerator, denominator))
+            }
+            _ => Self {
+                repr: Repr::Big(Box::new(Fraction::from_reduced(numerator, denominator))),
+            },
+        }
+    }
+
+    /// Stores a fraction inline.
+    const fn small(ratio: Fraction<i128>) -> Self {
+        Self {
+            repr: Repr::Small(ratio),
+        }
+    }
+
+    /// The reduced fraction in arbitrary precision, borrowed when it is already stored that way.
+    fn to_big(&self) -> Cow<'_, Fraction<BigInt>> {
+        match &self.repr {
+            Repr::Small(ratio) => Cow::Owned(Fraction::from_reduced(
+                BigInt::from(*ratio.numerator()),
+                BigInt::from(*ratio.denominator()),
+            )),
+            Repr::Big(ratio) => Cow::Borrowed(ratio),
+        }
+    }
+
+    /// The reduced numerator, which carries the sign.
+    #[must_use]
+    pub fn numerator(&self) -> Cow<'_, BigInt> {
+        match &self.repr {
+            Repr::Small(ratio) => Cow::Owned(BigInt::from(*ratio.numerator())),
+            Repr::Big(ratio) => Cow::Borrowed(ratio.numerator()),
+        }
+    }
+
+    /// The reduced, positive denominator.
+    #[must_use]
+    pub fn denominator(&self) -> Cow<'_, BigInt> {
+        match &self.repr {
+            Repr::Small(ratio) => Cow::Owned(BigInt::from(*ratio.denominator())),
+            Repr::Big(ratio) => Cow::Borrowed(ratio.denominator()),
+        }
+    }
+
+    /// The reduced numerator and denominator, or `None` when either is outside `i128`.
+    #[must_use]
+    pub fn to_i128_parts(&self) -> Option<(i128, i128)> {
+        match &self.repr {
+            Repr::Small(ratio) => Some((*ratio.numerator(), *ratio.denominator())),
+            Repr::Big(_) => None,
+        }
+    }
+
+    /// The value as an `i128`, or `None` when it is not an integer in that range.
+    #[must_use]
+    pub fn to_i128(&self) -> Option<i128> {
+        self.to_i128_parts()
+            .and_then(|(numerator, denominator)| (denominator == 1).then_some(numerator))
+    }
+
+    /// Whether the value is zero.
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.to_i128() == Some(0)
+    }
+
+    /// Whether the value is above zero.
+    #[must_use]
+    pub fn is_positive(&self) -> bool {
+        !self.is_negative() && !self.is_zero()
+    }
+
+    /// Whether the value is below zero.
+    #[must_use]
+    pub fn is_negative(&self) -> bool {
+        match &self.repr {
+            Repr::Small(ratio) => ratio.is_negative(),
+            Repr::Big(ratio) => ratio.is_negative(),
+        }
+    }
+
+    /// Whether the value is an integer.
+    #[must_use]
+    pub fn is_integer(&self) -> bool {
+        match &self.repr {
+            Repr::Small(ratio) => *ratio.denominator() == 1,
+            Repr::Big(ratio) => *ratio.denominator() == BigInt::from(1),
+        }
+    }
+
+    /// Returns `|self|`.
+    #[must_use]
+    pub fn abs(&self) -> Self {
+        if self.is_negative() {
+            -self
+        } else {
+            self.clone()
+        }
+    }
+
+    /// Greatest integer at most `self`.
+    #[must_use]
+    pub fn floor(&self) -> BigInt {
+        match &self.repr {
+            // Euclidean division rounds down for a positive divisor.
+            Repr::Small(ratio) => BigInt::from(ratio.numerator().div_euclid(*ratio.denominator())),
+            Repr::Big(ratio) => {
+                num_integer::Integer::div_floor(ratio.numerator(), ratio.denominator())
+            }
+        }
+    }
+
+    /// Least integer at least `self`.
+    #[must_use]
+    pub fn ceil(&self) -> BigInt {
+        if self.is_integer() {
+            self.floor()
+        } else {
+            self.floor() + 1
+        }
+    }
+
+    /// Nearest integer, with ties away from zero as in [`f64::round`].
+    #[must_use]
+    pub fn round(&self) -> BigInt {
+        let half = Self::small(Fraction::from_reduced(1, 2));
+        if self.is_negative() {
+            (self - half).ceil()
+        } else {
+            (self + half).floor()
+        }
+    }
+}
+
+impl Default for Rational {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl From<i32> for Rational {
+    fn from(value: i32) -> Self {
+        Self::from(i128::from(value))
+    }
+}
+
+impl From<i64> for Rational {
+    fn from(value: i64) -> Self {
+        Self::from(i128::from(value))
+    }
+}
+
+impl From<i128> for Rational {
+    fn from(value: i128) -> Self {
+        Self::small(Fraction::from_reduced(value, 1))
+    }
+}
+
+impl From<BigInt> for Rational {
+    fn from(value: BigInt) -> Self {
+        Self::from_reduced(value, BigInt::from(1))
+    }
+}
+
+impl fmt::Display for Rational {
+    /// Writes `numerator/denominator`, or the numerator alone for an integer.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.repr {
+            Repr::Small(ratio) => fmt::Display::fmt(ratio, formatter),
+            Repr::Big(ratio) => fmt::Display::fmt(ratio, formatter),
+        }
+    }
+}
+
+impl FromStr for Rational {
+    type Err = Error;
+
+    /// Parses an integer or `numerator/denominator`, each with an optional sign.
+    ///
+    /// Decimal notation is handled by [`Decimal`](crate::decimal::Decimal).
+    fn from_str(text: &str) -> Result<Self, Error> {
+        match text.split_once('/') {
+            Some((numerator, denominator)) => {
+                Self::from_bigints(parse_integer(numerator)?, parse_integer(denominator)?)
+            }
+            None => parse_integer(text).map(Self::from),
+        }
+    }
+}
+
+/// Parses ASCII digits with an optional sign.
+fn parse_integer(text: &str) -> Result<BigInt, Error> {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    // The library parser also accepts digit separators.
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Error::InvalidLiteral);
+    }
+    text.parse().map_err(|_| Error::InvalidLiteral)
+}
+
+/// Divides by a positive divisor of `value`.
+fn divide(value: BigInt, divisor: &BigInt) -> BigInt {
+    if *divisor == BigInt::from(1) {
+        value
+    } else {
+        value / divisor
+    }
+}
+
+#[cfg(test)]
+mod tests;
