@@ -11,6 +11,7 @@
 mod dyadic;
 pub(crate) mod gcd;
 mod ops;
+pub(crate) mod strict;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -47,6 +48,8 @@ pub enum Error {
     NotFinite,
     /// Text was not an integer or a fraction of two integers.
     InvalidLiteral,
+    /// A value expected to be strictly positive was zero or negative.
+    NonPositive,
 }
 
 impl fmt::Display for Error {
@@ -56,6 +59,7 @@ impl fmt::Display for Error {
             Self::DivisionByZero => "division by zero",
             Self::NotFinite => "the float is not finite",
             Self::InvalidLiteral => "invalid rational literal",
+            Self::NonPositive => "the value must be strictly positive",
         })
     }
 }
@@ -115,7 +119,7 @@ impl Rational {
     }
 
     /// Stores parts already in lowest terms with a positive denominator.
-    fn from_reduced(numerator: BigInt, denominator: BigInt) -> Self {
+    pub(super) fn from_reduced(numerator: BigInt, denominator: BigInt) -> Self {
         match (i128::try_from(&numerator), i128::try_from(&denominator)) {
             (Ok(numerator), Ok(denominator)) => {
                 Self::small(Fraction::from_reduced(numerator, denominator))
@@ -127,7 +131,7 @@ impl Rational {
     }
 
     /// Stores a fraction inline.
-    const fn small(ratio: Fraction<i128>) -> Self {
+    pub(super) const fn small(ratio: Fraction<i128>) -> Self {
         Self {
             repr: Repr::Small(ratio),
         }

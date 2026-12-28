@@ -12,6 +12,7 @@
 //! - **Optional `bigint` tier**: feature-gated arbitrary-precision fallback when
 //!   intermediate values exceed fixed-width bounds.
 //! - **Single `Rational` representation**: canonical reduced exact rational type
+//!   (and strictly positive [`PositiveRational`] for infallible scaling/division)
 //!   shared across simplex certification, presolve, cut generation, and proof
 //!   emission so conversions cannot silently drift or round.
 //! - **Exact linear solves**: sparse Markowitz elimination-form factorization paired
@@ -48,5 +49,8 @@ pub mod wide;
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 pub use rational::Rational;
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+pub use rational::strict::PositiveRational;
 
 pub use self::dyadic::Dyadic;

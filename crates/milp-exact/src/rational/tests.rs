@@ -282,3 +282,56 @@ proptest! {
         prop_assert_eq!(Some(a.mul_pow2(exponent)), expected);
     }
 }
+
+#[test]
+fn positive_rational_enforces_sign_and_divides_infallibly() {
+    use std::num::NonZeroU64;
+
+    use crate::PositiveRational;
+    use crate::rational::Error;
+
+    assert_eq!(
+        PositiveRational::new(Rational::ZERO),
+        Err(Error::NonPositive)
+    );
+    assert_eq!(
+        PositiveRational::new(Rational::from(-5)),
+        Err(Error::NonPositive)
+    );
+    assert_eq!(PositiveRational::from_u64(0), Err(Error::NonPositive));
+
+    let three_halves = PositiveRational::new(ratio(3, 2)).unwrap();
+    let two = PositiveRational::from_nonzero_u64(NonZeroU64::new(2).unwrap());
+    assert_eq!(PositiveRational::from_u64(2), Ok(two.clone()));
+    assert_eq!(three_halves.to_string(), "3/2");
+    assert_eq!(three_halves.as_rational(), &ratio(3, 2));
+    assert_eq!(
+        PositiveRational::try_from(ratio(3, 2)),
+        Ok(three_halves.clone())
+    );
+    assert!(three_halves < two);
+
+    assert_eq!(&three_halves * three_halves.recip(), PositiveRational::ONE);
+    assert_eq!(ratio(-9, 4) / &three_halves, ratio(-3, 2));
+    assert_eq!(&ratio(-9, 4) / three_halves.clone(), ratio(-3, 2));
+    assert_eq!(&ratio(-9, 4) / &three_halves, ratio(-3, 2));
+    assert_eq!(ratio(-9, 4) / three_halves.clone(), ratio(-3, 2));
+    assert_eq!(
+        &three_halves + &two,
+        PositiveRational::new(ratio(7, 2)).unwrap()
+    );
+    assert_eq!(
+        &three_halves / &two,
+        PositiveRational::new(ratio(3, 4)).unwrap()
+    );
+    assert_eq!(
+        three_halves.mul_pow2(-2),
+        PositiveRational::new(ratio(3, 8)).unwrap()
+    );
+
+    let big_num = BigInt::from(1) << 180;
+    let big_den = (BigInt::from(1) << 150) + 1;
+    let big = PositiveRational::new(Rational::from_bigints(big_num, big_den).unwrap()).unwrap();
+    assert_eq!(&big * big.recip(), PositiveRational::ONE);
+    assert_eq!(big.clone().into_rational() / &big, Rational::ONE);
+}
