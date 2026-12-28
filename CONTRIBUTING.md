@@ -85,6 +85,49 @@ Use the shared primitives in `milp_core::util` instead of ad-hoc `try_from(...).
 - **Fallible narrowing:** validate genuinely narrowing casts (for example, `usize -> u32` matrix or table offsets) at construction boundaries and return `Result` instead of clamping silently with `.unwrap_or(0)` or `.unwrap_or(u32::MAX)`.
 - **Centralized utilities:** place shared low-level helpers in `milp-core::util` (or `milp-exact::integer` for zero-dependency arithmetic) rather than duplicating them across modules.
 
+### Algebraic Enums Over Tagged Structs
+
+```rust
+// Before (dead sibling fields in non-Devex modes, untyped Vec, raw config float)
+pub struct EdgeTable {
+    mode: WeightMode,
+    weights: Vec<f64>,
+    reference: Bitmap,
+    min_weight: f64,
+}
+
+// After (illegal states are unrepresentable)
+pub enum PricingWeights {
+    Dantzig,
+    SteepestEdge { weights: IndexVec<Position, f64>, min_weight: FiniteF64 },
+    Devex { weights: IndexVec<Position, f64>, framework: Bitmap, min_weight: FiniteF64 },
+}
+```
+
+### Crate-Level Errors vs. `InvariantError`
+
+```rust
+// Before (per-file micro-enums, String payloads, or InvariantError for capacity limits)
+Err(InvariantError::new(Origin::Simplex, "row table exceeded u32::MAX"))
+
+// After (one crate-level thiserror enum; InvariantError is strictly for internal bugs)
+Err(Error::CapacityExceeded { kind: "rows", count, max: u32::MAX })
+```
+
+### `IndexVec` Tables & `FiniteF64` Boundaries
+
+```rust
+// Before (manual enumerate + fallible cast on a dense Row-keyed table)
+for (idx, &val) in spike.iter().enumerate() {
+    let row = u32::try_from(idx).unwrap_or(u32::MAX);
+}
+
+// After (typed keys directly from IndexVec; FiniteF64 at configs/ordered keys)
+for (row, &val) in spike.iter() { /* row: Row */ }
+```
+
+Raw `f64` stays inside numerical kernels only, uses `f64::total_cmp` for ordering, and never derives `PartialEq` (`DERIVED_FLOAT_PARTIAL_EQ`).
+
 ## Naming & Canonical Vocabulary
 
 ### Canonical Terms
@@ -145,7 +188,7 @@ Use the shared primitives in `milp_core::util` instead of ad-hoc `try_from(...).
 
 ## Custom Dylint Lints (`tools/dylint`)
 
-All six structural lints run under `just dylint` (UI tests run under `just dylint-test`; on NixOS, `rustup` must precede the Nix Rust toolchain on `PATH` so `tools/dylint/rust-toolchain.toml` is honored). All of them skip macro expansions; the first four also skip test code.
+All seven structural lints run under `just dylint` (UI tests run under `just dylint-test`; on NixOS, `rustup` must precede the Nix Rust toolchain on `PATH` so `tools/dylint/rust-toolchain.toml` is honored). All of them skip macro expansions (except `DERIVED_FLOAT_PARTIAL_EQ`, which inspects `#[derive(PartialEq)]` expansions); the first four and `DERIVED_FLOAT_PARTIAL_EQ` also skip test code.
 
 | Lint | Rejects |
 | --- | --- |
@@ -155,6 +198,7 @@ All six structural lints run under `just dylint` (UI tests run under `just dylin
 | `SWALLOWED_INVARIANT_ERROR` | Discarding or defaulting (`.ok()`, `.unwrap_or*()`, `let _ = ...`) a `Result` whose error type transitively contains `InvariantError` or `invariant::Error` |
 | `CFG_TEST_IN_PROD` | `#[cfg(test)]` on production struct fields, enum variants, or statements/expressions in non-test functions |
 | `ENGINE_MODULE_LAYERS` | Imports and inline paths that break the downward layer order of `milp::engine` and `api` |
+| `DERIVED_FLOAT_PARTIAL_EQ` | `#[derive(PartialEq)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialEq` via `total_cmp`, or omit the derive) |
 
 Dimensional work units (`Work`, `WorkMark`, `Ops`, `BudgetCap`, `StopCap`) are enforced directly by the type system rather than by a name-based raw-integer lint. Structural naming is handled natively by Clippy's `module_name_repetitions`, `enum_variant_names`, and `wrong_self_convention`.
 

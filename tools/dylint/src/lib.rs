@@ -18,6 +18,7 @@ mod borrow_bag;
 mod cfg_test_in_prod;
 mod engine_layers;
 mod field_visibility;
+mod float_partial_eq;
 mod swallowed_invariant;
 mod tuple_params;
 mod util;
@@ -33,6 +34,7 @@ pub extern "Rust" fn register_lints(sess: &rustc_session::Session, lint_store: &
         swallowed_invariant::SWALLOWED_INVARIANT_ERROR,
         cfg_test_in_prod::CFG_TEST_IN_PROD,
         engine_layers::ENGINE_MODULE_LAYERS,
+        float_partial_eq::DERIVED_FLOAT_PARTIAL_EQ,
     ]);
 
     lint_store.register_pre_expansion_lint_pass(Box::new(|| {
@@ -53,6 +55,9 @@ pub extern "Rust" fn register_lints(sess: &rustc_session::Session, lint_store: &
     }));
     lint_store.register_late_lint_pass(Box::new(|_| {
         Box::new(engine_layers::EngineModuleLayers::default())
+    }));
+    lint_store.register_late_lint_pass(Box::new(|_| {
+        Box::new(float_partial_eq::DerivedFloatPartialEq)
     }));
 }
 
