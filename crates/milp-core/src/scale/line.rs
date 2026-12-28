@@ -7,7 +7,7 @@ use super::{COEFFICIENT_LIMIT, Error};
 use crate::coord::{OrigCol, OrigRow};
 use crate::index::IndexVec;
 use crate::invariant::{self, Origin};
-use crate::raw::{RawConstraint, RawProblem, merge_terms};
+use crate::raw::{RawConstraint, RawProblem};
 
 /// Raw row or objective behind a [`Line`].
 #[derive(Clone, Copy, Debug)]
@@ -92,7 +92,7 @@ impl<'a> Line<'a> {
                 let (lower, upper) = row.constraint.sides();
                 Line {
                     owner: Owner::Row(id),
-                    terms: merge_terms(&row.terms),
+                    terms: RawProblem::merge_terms(&row.terms),
                     sides: lower.finite().into_iter().chain(upper.finite()).collect(),
                 }
             });
@@ -102,7 +102,7 @@ impl<'a> Line<'a> {
             .enumerate()
             .map(|(index, objective)| Line {
                 owner: Owner::Objective(index),
-                terms: merge_terms(&objective.terms),
+                terms: RawProblem::merge_terms(&objective.terms),
                 sides: Vec::new(),
             });
         rows.chain(objectives).collect()

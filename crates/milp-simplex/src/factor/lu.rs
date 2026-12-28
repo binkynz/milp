@@ -118,7 +118,7 @@ impl Active {
                 if mag.total_cmp(&pivot_tol).is_lt() {
                     continue;
                 }
-                if is_better_fallback(fallback, mag, row, col) {
+                if Self::is_better_fallback(fallback, mag, row, col) {
                     fallback = Some((mag, row, col, val));
                 }
                 if mag.total_cmp(&threshold).is_lt() {
@@ -128,7 +128,7 @@ impl Active {
                 let cost = r_len
                     .saturating_sub(1)
                     .saturating_mul(c_len.saturating_sub(1));
-                if is_better_markowitz(best, cost, mag, row, col) {
+                if Self::is_better_markowitz(best, cost, mag, row, col) {
                     best = Some((cost, mag, row, col, val));
                 }
             }
@@ -140,39 +140,39 @@ impl Active {
             fallback.map(|(_, row, col, val)| (row, col, val))
         }
     }
-}
 
-fn is_better_fallback(
-    current: Option<(f64, Row, Position, f64)>,
-    mag: f64,
-    row: Row,
-    col: Position,
-) -> bool {
-    match current {
-        None => true,
-        Some((cur_mag, cur_row, cur_col, _)) => mag
-            .total_cmp(&cur_mag)
-            .then_with(|| cur_row.cmp(&row))
-            .then_with(|| cur_col.cmp(&col))
-            .is_gt(),
+    fn is_better_fallback(
+        current: Option<(f64, Row, Position, f64)>,
+        mag: f64,
+        row: Row,
+        col: Position,
+    ) -> bool {
+        match current {
+            None => true,
+            Some((cur_mag, cur_row, cur_col, _)) => mag
+                .total_cmp(&cur_mag)
+                .then_with(|| cur_row.cmp(&row))
+                .then_with(|| cur_col.cmp(&col))
+                .is_gt(),
+        }
     }
-}
 
-fn is_better_markowitz(
-    current: Option<(usize, f64, Row, Position, f64)>,
-    cost: usize,
-    mag: f64,
-    row: Row,
-    col: Position,
-) -> bool {
-    match current {
-        None => true,
-        Some((cur_cost, cur_mag, cur_row, cur_col, _)) => cur_cost
-            .cmp(&cost)
-            .then_with(|| mag.total_cmp(&cur_mag))
-            .then_with(|| cur_row.cmp(&row))
-            .then_with(|| cur_col.cmp(&col))
-            .is_gt(),
+    fn is_better_markowitz(
+        current: Option<(usize, f64, Row, Position, f64)>,
+        cost: usize,
+        mag: f64,
+        row: Row,
+        col: Position,
+    ) -> bool {
+        match current {
+            None => true,
+            Some((cur_cost, cur_mag, cur_row, cur_col, _)) => cur_cost
+                .cmp(&cost)
+                .then_with(|| mag.total_cmp(&cur_mag))
+                .then_with(|| cur_row.cmp(&row))
+                .then_with(|| cur_col.cmp(&col))
+                .is_gt(),
+        }
     }
 }
 

@@ -8,9 +8,7 @@ use crate::coord::{OrigCol, OrigRow};
 use crate::domain::{Endpoint, Interval, ObjSense, VarKind};
 use crate::index::IndexVec;
 use crate::problem::ConstraintKind;
-use crate::raw::{
-    RawColumn, RawConstraint, RawLevel, RawObjective, RawProblem, RawRow, merge_terms,
-};
+use crate::raw::{RawColumn, RawConstraint, RawLevel, RawObjective, RawProblem, RawRow};
 use crate::row_origin::RowRef;
 
 fn ratio(numerator: i128, denominator: i128) -> Rational {
@@ -98,7 +96,7 @@ fn assert_round_trip(raw: &RawProblem, scaled: &ScaledProblem) {
         let factor = factors.row_scales().get(id).unwrap();
         assert_eq!(
             unscaled_terms(scaled, factor, &constraint.terms),
-            merge_terms(&row.terms)
+            RawProblem::merge_terms(&row.terms)
         );
         let side = |value: i64| Rational::from(value) / factor;
         let original = match constraint.kind {
@@ -127,7 +125,7 @@ fn assert_round_trip(raw: &RawProblem, scaled: &ScaledProblem) {
         let factor = factors.obj_scales().get(index).unwrap();
         assert_eq!(
             unscaled_terms(scaled, factor, &objective.terms),
-            merge_terms(&source.terms)
+            RawProblem::merge_terms(&source.terms)
         );
         assert_eq!(
             factors.unscale_objective(index, &objective.offset).unwrap(),

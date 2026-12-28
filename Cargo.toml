@@ -54,6 +54,7 @@ unused_variables = "deny"
 unused_imports = "deny"
 deprecated = "warn"
 single_use_lifetimes = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values("milp_dylint"))'] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

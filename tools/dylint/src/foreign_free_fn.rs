@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rustc_hir::def_id::{DefId, DefPathHash, LOCAL_CRATE};
 use rustc_hir::{Item, ItemKind};
@@ -17,63 +17,95 @@ declare_lint! {
     "free function signature references no type or trait defined in the current crate"
 }
 
-declare_lint_pass!(ForeignFreeFn => [FOREIGN_FREE_FN]);
+declare_lint! {
+    /// Rejects free functions whose non-error local types and traits all come from a single
+    /// unrelated module (outside `milp-exact` and `milp-core::util`).
+    pub ORPHAN_FREE_FN,
+    Deny,
+    "free function signature references only types from another module"
+}
 
-fn ty_mentions_local<'tcx>(
+declare_lint_pass!(ForeignFreeFn => [FOREIGN_FREE_FN, ORPHAN_FREE_FN]);
+
+fn collect_local_from_ty<'tcx>(
     cx: &LateContext<'tcx>,
     ty: Ty<'tcx>,
     visited: &mut BTreeSet<DefPathHash>,
-) -> bool {
-    ty.walk().any(|arg| {
+    locals: &mut BTreeMap<DefPathHash, DefId>,
+) {
+    for arg in ty.walk() {
         let GenericArgKind::Type(inner) = arg.kind() else {
-            return false;
+            continue;
         };
         match *inner.kind() {
-            ty::Adt(adt_def, _) => adt_def.did().is_local(),
-            ty::Foreign(def_id) => def_id.is_local(),
-            ty::Dynamic(preds, ..) => preds.iter().any(|pred| match pred.skip_binder() {
-                ty::ExistentialPredicate::Trait(t) => t.def_id.is_local(),
-                ty::ExistentialPredicate::Projection(p) => p.def_id.is_local(),
-                ty::ExistentialPredicate::AutoTrait(id) => id.is_local(),
-            }),
-            ty::Alias(_, alias_ty) => alias_ty.kind.try_to_opaque().is_some_and(|def_id| {
-                visited.insert(cx.tcx.def_path_hash(def_id))
-                    && cx
-                        .tcx
-                        .explicit_item_bounds(def_id)
-                        .skip_binder()
-                        .iter()
-                        .any(|(clause, _)| clause_mentions_local(cx, *clause, visited))
-            }),
-            _ => false,
+            ty::Adt(adt_def, _) if adt_def.did().is_local() => {
+                locals.insert(cx.tcx.def_path_hash(adt_def.did()), adt_def.did());
+            }
+            ty::Foreign(def_id) if def_id.is_local() => {
+                locals.insert(cx.tcx.def_path_hash(def_id), def_id);
+            }
+            ty::Dynamic(preds, ..) => {
+                for pred in preds {
+                    let def_id = match pred.skip_binder() {
+                        ty::ExistentialPredicate::Trait(t) => t.def_id,
+                        ty::ExistentialPredicate::Projection(p) => p.def_id,
+                        ty::ExistentialPredicate::AutoTrait(id) => id,
+                    };
+                    if def_id.is_local() {
+                        locals.insert(cx.tcx.def_path_hash(def_id), def_id);
+                    }
+                }
+            }
+            ty::Alias(_, alias_ty) => {
+                if let Some(def_id) = alias_ty.kind.try_to_opaque()
+                    && visited.insert(cx.tcx.def_path_hash(def_id))
+                {
+                    for (clause, _) in cx.tcx.explicit_item_bounds(def_id).skip_binder() {
+                        collect_local_from_clause(cx, *clause, visited, locals);
+                    }
+                }
+            }
+            _ => {}
         }
-    })
+    }
 }
 
-fn clause_mentions_local<'tcx>(
+fn collect_local_from_clause<'tcx>(
     cx: &LateContext<'tcx>,
     clause: ty::Clause<'tcx>,
     visited: &mut BTreeSet<DefPathHash>,
-) -> bool {
+    locals: &mut BTreeMap<DefPathHash, DefId>,
+) {
     match clause.kind().skip_binder() {
         ClauseKind::Trait(pred) => {
-            pred.def_id().is_local()
-                || pred
-                    .trait_ref
-                    .args
-                    .types()
-                    .any(|ty| ty_mentions_local(cx, ty, visited))
+            if pred.def_id().is_local() {
+                locals.insert(cx.tcx.def_path_hash(pred.def_id()), pred.def_id());
+            }
+            for ty in pred.trait_ref.args.types() {
+                collect_local_from_ty(cx, ty, visited, locals);
+            }
         }
         ClauseKind::Projection(pred) => {
-            pred.projection_term.trait_def_id(cx.tcx).is_local()
-                || pred
-                    .projection_term
-                    .args
-                    .types()
-                    .any(|ty| ty_mentions_local(cx, ty, visited))
+            let trait_id = pred.projection_term.trait_def_id(cx.tcx);
+            if trait_id.is_local() {
+                locals.insert(cx.tcx.def_path_hash(trait_id), trait_id);
+            }
+            for ty in pred.projection_term.args.types() {
+                collect_local_from_ty(cx, ty, visited, locals);
+            }
         }
-        _ => false,
+        _ => {}
     }
+}
+
+fn is_error_type(cx: &LateContext<'_>, def_id: DefId) -> bool {
+    let name = cx.tcx.item_name(def_id);
+    let text = name.as_str();
+    text == "Error" || text.ends_with("Error")
+}
+
+fn is_cohesive_module(fn_mod: &[String], ty_mod: &[String]) -> bool {
+    fn_mod == ty_mod || fn_mod.starts_with(ty_mod) || ty_mod.starts_with(fn_mod)
 }
 
 fn is_exempt_location(cx: &LateContext<'_>, def_id: DefId) -> bool {
@@ -104,18 +136,15 @@ impl<'tcx> LateLintPass<'tcx> for ForeignFreeFn {
             return;
         }
         let mut visited = BTreeSet::new();
+        let mut locals = BTreeMap::new();
         let fn_sig = cx.tcx.fn_sig(def_id).instantiate_identity().skip_binder();
-        let has_local_sig = fn_sig
-            .inputs_and_output
-            .iter()
-            .any(|ty| ty_mentions_local(cx, ty, &mut visited));
-        let has_local_bound = cx
-            .tcx
-            .clauses_of(def_id)
-            .clauses
-            .iter()
-            .any(|(clause, _)| clause_mentions_local(cx, *clause, &mut visited));
-        if !has_local_sig && !has_local_bound {
+        for ty in fn_sig.inputs_and_output {
+            collect_local_from_ty(cx, ty, &mut visited, &mut locals);
+        }
+        for (clause, _) in cx.tcx.clauses_of(def_id).clauses {
+            collect_local_from_clause(cx, *clause, &mut visited, &mut locals);
+        }
+        if locals.is_empty() {
             emit_hir_lint(
                 cx,
                 FOREIGN_FREE_FN,
@@ -126,6 +155,50 @@ impl<'tcx> LateLintPass<'tcx> for ForeignFreeFn {
                 Some(
                     "prefer stdlib methods, move onto the owning type's `impl`, or place shared primitives in `milp-exact` or `milp-core::util`".into(),
                 ),
+            );
+            return;
+        }
+        let fn_mod = def_path_segments(
+            cx,
+            cx.tcx.parent_module_from_def_id(item.owner_id.def_id).to_def_id(),
+        );
+        let mut foreign_mods: BTreeSet<Vec<String>> = BTreeSet::new();
+        let mut has_non_error = false;
+        for local_id in locals.into_values() {
+            if is_error_type(cx, local_id) {
+                continue;
+            }
+            has_non_error = true;
+            let ty_mod = def_path_segments(
+                cx,
+                cx.tcx
+                    .parent_module_from_def_id(local_id.expect_local())
+                    .to_def_id(),
+            );
+            if is_cohesive_module(&fn_mod, &ty_mod) {
+                return;
+            }
+            foreign_mods.insert(ty_mod);
+        }
+        if has_non_error
+            && foreign_mods.len() == 1
+            && let Some(target_mod) = foreign_mods.into_iter().next()
+        {
+            let target_label = if target_mod.is_empty() {
+                "crate".to_owned()
+            } else {
+                target_mod.join("::")
+            };
+            emit_hir_lint(
+                cx,
+                ORPHAN_FREE_FN,
+                item.span,
+                format!(
+                    "free function `{ident}` references only local types from `{target_label}`"
+                ),
+                Some(format!(
+                    "move this function onto the owning type's `impl` or into module `{target_label}`"
+                )),
             );
         }
     }

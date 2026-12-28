@@ -134,6 +134,13 @@ impl Status {
 }
 
 /// Converts a structural [`Var`] into its extended [`Col`] index.
+#[cfg_attr(
+    dylint_lib = "milp_dylint",
+    expect(
+        orphan_free_fn,
+        reason = "public index mapping helper bridging Var and Col"
+    )
+)]
 #[inline]
 #[must_use]
 pub const fn structural_col(var: Var) -> Col {
@@ -145,6 +152,13 @@ pub const fn structural_col(var: Var) -> Col {
 /// # Errors
 ///
 /// Returns [`Error::CapacityExceeded`] when `var_count + row.index()` exceeds `u32::MAX`.
+#[cfg_attr(
+    dylint_lib = "milp_dylint",
+    expect(
+        orphan_free_fn,
+        reason = "public index mapping helper bridging Row and Col"
+    )
+)]
 #[inline]
 pub fn logical_col(var_count: usize, row: Row) -> Result<Col, Error> {
     let raw = var_count

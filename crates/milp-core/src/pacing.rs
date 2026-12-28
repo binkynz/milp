@@ -76,6 +76,13 @@ pub struct RuleAllowance {
 }
 
 /// Returns the Laplace-smoothed ROI factor `1.0 + 4.0 * (s + 1) / (n + 1)` in `[1.0, 5.0]`.
+#[cfg_attr(
+    dylint_lib = "milp_dylint",
+    expect(
+        orphan_free_fn,
+        reason = "public pacing formula returning units::FiniteF64"
+    )
+)]
 #[must_use]
 pub fn roi_factor(successes: u64, calls: u64) -> FiniteF64 {
     let s = successes.min(calls);
@@ -87,6 +94,13 @@ pub fn roi_factor(successes: u64, calls: u64) -> FiniteF64 {
 
 /// Returns the gap regime multiplier: `0.0` when closed, `2.0` when open or wide (`> 0.20`),
 /// and `1.0` for moderate/closing gaps (`<= 0.20`).
+#[cfg_attr(
+    dylint_lib = "milp_dylint",
+    expect(
+        orphan_free_fn,
+        reason = "public pacing formula taking/returning units::FiniteF64"
+    )
+)]
 #[must_use]
 pub fn regime_multiplier(relative_gap: Option<FiniteF64>, is_gap_closed: bool) -> FiniteF64 {
     if is_gap_closed || relative_gap.is_some_and(|g| g <= FiniteF64::ZERO) {

@@ -14,7 +14,6 @@ mod model;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use self::model::merge_terms;
 #[expect(
     clippy::module_name_repetitions,
     reason = "canonical raw model type names required at crate::raw"

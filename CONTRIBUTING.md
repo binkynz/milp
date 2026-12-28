@@ -193,7 +193,7 @@ Raw `f64` stays inside numerical kernels only, uses `f64::total_cmp` for orderin
 
 ## Custom Dylint Lints (`tools/dylint`)
 
-All ten structural lints run under `just dylint` (with `--all-features`; UI tests run under `just dylint-test`; on NixOS, `rustup` must precede the Nix Rust toolchain on `PATH` so `tools/dylint/rust-toolchain.toml` is honored). All of them skip macro expansions (except `DERIVED_FLOAT_PARTIAL_EQ` and `DERIVED_FLOAT_PARTIAL_ORD`, which inspect derive expansions); all except `CFG_TEST_IN_PROD` and `ENGINE_MODULE_LAYERS` also skip test code.
+All eleven structural lints run under `just dylint` (with `--all-features`; UI tests run under `just dylint-test`; on NixOS, `rustup` must precede the Nix Rust toolchain on `PATH` so `tools/dylint/rust-toolchain.toml` is honored). All of them skip macro expansions (except `DERIVED_FLOAT_PARTIAL_EQ` and `DERIVED_FLOAT_PARTIAL_ORD`, which inspect derive expansions); all except `CFG_TEST_IN_PROD` and `ENGINE_MODULE_LAYERS` also skip test code.
 
 | Lint | Rejects |
 | --- | --- |
@@ -203,6 +203,7 @@ All ten structural lints run under `just dylint` (with `--all-features`; UI test
 | `SWALLOWED_INVARIANT_ERROR` | Discarding or defaulting (`.ok()`, `.unwrap_or*()`, `.map_or()`, `let _ = ...`) a `Result` whose error type transitively contains `milp_core::invariant::Error` |
 | `SWALLOWED_CONVERSION_ERROR` | Silently defaulting (`.unwrap_or*()` on `TryFrom`/`TryInto` results or any `Result<_, TryFromIntError>`) instead of propagating with `?`, `.ok()`, or using `milp_core::util` |
 | `FOREIGN_FREE_FN` | Free functions with parameters (outside `milp-exact` and `milp-core::util`) whose signature and bounds reference zero types or traits defined in the current crate |
+| `ORPHAN_FREE_FN` | Free functions with parameters (outside `milp-exact` and `milp-core::util`) whose non-error local types and traits all come from a single unrelated module |
 | `CFG_TEST_IN_PROD` | `#[cfg(test)]` on production struct fields, enum variants, or statements/expressions in non-test functions |
 | `ENGINE_MODULE_LAYERS` | Imports and inline paths that break the downward layer order of `milp::engine` and `api` |
 | `DERIVED_FLOAT_PARTIAL_EQ` | `#[derive(PartialEq)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialEq` via `total_cmp`, or omit the derive) |

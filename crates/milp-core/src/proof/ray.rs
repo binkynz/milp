@@ -2,7 +2,7 @@
 
 use milp_exact::Rational;
 
-use super::{Error, supporting_side};
+use super::Error;
 use crate::coord::OrigCol;
 use crate::domain::{BoundSide, ObjSense};
 use crate::problem::Problem;
@@ -68,7 +68,7 @@ impl Ray {
         for (col, step) in &self.entries {
             let col = *col;
             let column = problem.cols().get(col).ok_or(Error::UnknownCol { col })?;
-            let side = heading(step);
+            let side = Self::heading(step);
             if column.bounds.side(side).is_finite() {
                 return Err(Error::RayCrossesBound { col, side });
             }
@@ -76,7 +76,7 @@ impl Ray {
         for (row, constraint) in problem.rows().iter() {
             let (lower, upper) = constraint.kind.sides();
             let rate = self.dot(&constraint.terms);
-            let side = heading(&rate);
+            let side = Self::heading(&rate);
             let limit = match side {
                 BoundSide::Lower => lower,
                 BoundSide::Upper => upper,
@@ -89,7 +89,7 @@ impl Ray {
             .objectives()
             .get(index)
             .ok_or(Error::UnknownObjective { index })?;
-        accept_slope(self.dot(&objective.terms), objective.sense)
+        Self::accept_slope(self.dot(&objective.terms), objective.sense)
     }
 
     fn dot(&self, terms: &[(OrigCol, i64)]) -> Rational {
@@ -103,21 +103,21 @@ impl Ray {
         }
         sum
     }
-}
 
-/// Returns the side that a quantity with this nonzero rate of change approaches.
-pub(crate) fn heading(rate: &Rational) -> BoundSide {
-    supporting_side(BoundSide::Upper, rate)
-}
-
-/// Accepts a slope that improves an objective of the given sense.
-pub(crate) fn accept_slope(slope: Rational, sense: ObjSense) -> Result<Rational, Error> {
-    let is_improving = match sense {
-        ObjSense::Minimize => slope.is_negative(),
-        ObjSense::Maximize => slope.is_positive(),
-    };
-    if !is_improving {
-        return Err(Error::RayNotImproving { slope });
+    /// Returns the side that a quantity with this nonzero rate of change approaches.
+    pub(crate) fn heading(rate: &Rational) -> BoundSide {
+        BoundSide::Upper.supporting(rate.is_negative())
     }
-    Ok(slope)
+
+    /// Accepts a slope that improves an objective of the given sense.
+    pub(crate) fn accept_slope(slope: Rational, sense: ObjSense) -> Result<Rational, Error> {
+        let is_improving = match sense {
+            ObjSense::Minimize => slope.is_negative(),
+            ObjSense::Maximize => slope.is_positive(),
+        };
+        if !is_improving {
+            return Err(Error::RayNotImproving { slope });
+        }
+        Ok(slope)
+    }
 }

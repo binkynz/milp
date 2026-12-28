@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use milp_exact::Rational;
 
-use super::{Error, supporting_side};
+use super::Error;
 use crate::coord::{OrigCol, OrigRow};
-use crate::domain::{BoundSide, Endpoint, ObjSense};
+use crate::domain::{BoundSide, Endpoint};
 use crate::problem::Problem;
 
 /// Row multipliers that prove a problem infeasible.
@@ -29,7 +29,7 @@ impl Farkas {
     ///
     /// Returns [`Error::UnorderedRow`] or [`Error::ZeroMultiplier`] when they are not canonical.
     pub fn new(multipliers: Vec<(OrigRow, Rational)>) -> Result<Farkas, Error> {
-        check_multipliers(&multipliers)?;
+        DualBound::check_multipliers(&multipliers)?;
         Ok(Farkas { multipliers })
     }
 
@@ -77,7 +77,7 @@ impl DualBound {
         bound: Rational,
         multipliers: Vec<(OrigRow, Rational)>,
     ) -> Result<DualBound, Error> {
-        check_multipliers(&multipliers)?;
+        DualBound::check_multipliers(&multipliers)?;
         Ok(DualBound {
             objective_index,
             bound,
@@ -115,7 +115,7 @@ impl DualBound {
             .objectives()
             .get(index)
             .ok_or(Error::UnknownObjective { index })?;
-        let side = dual_side(objective.sense);
+        let side = objective.sense.dual_side();
         let linear = implied_bound(problem, &self.multipliers, &objective.terms, side)?;
         self.accept(linear + &objective.offset, side)
     }
@@ -134,28 +134,20 @@ impl DualBound {
         }
         Ok(implied)
     }
-}
 
-/// Returns the side on which a dual proof bounds an objective.
-pub(crate) const fn dual_side(sense: ObjSense) -> BoundSide {
-    match sense {
-        ObjSense::Minimize => BoundSide::Lower,
-        ObjSense::Maximize => BoundSide::Upper,
-    }
-}
-
-fn check_multipliers(multipliers: &[(OrigRow, Rational)]) -> Result<(), Error> {
-    let mut last = None;
-    for (row, value) in multipliers {
-        if last >= Some(*row) {
-            return Err(Error::UnorderedRow { row: *row });
+    fn check_multipliers(multipliers: &[(OrigRow, Rational)]) -> Result<(), Error> {
+        let mut last = None;
+        for (row, value) in multipliers {
+            if last >= Some(*row) {
+                return Err(Error::UnorderedRow { row: *row });
+            }
+            if value.is_zero() {
+                return Err(Error::ZeroMultiplier { row: *row });
+            }
+            last = Some(*row);
         }
-        if value.is_zero() {
-            return Err(Error::ZeroMultiplier { row: *row });
-        }
-        last = Some(*row);
+        Ok(())
     }
-    Ok(())
 }
 
 /// Bounds the linear form `costs` on `side` over the linear relaxation of `problem`.
@@ -173,7 +165,7 @@ fn implied_bound(
     for (row, weight) in multipliers {
         let row = *row;
         let constraint = problem.rows().get(row).ok_or(Error::UnknownRow { row })?;
-        let side = supporting_side(side, weight);
+        let side = side.supporting(weight.is_negative());
         let (lower, upper) = constraint.kind.sides();
         let limit = match side {
             BoundSide::Lower => lower,
@@ -192,7 +184,7 @@ fn implied_bound(
             continue;
         }
         let column = problem.cols().get(col).ok_or(Error::UnknownCol { col })?;
-        let side = supporting_side(side, &weight);
+        let side = side.supporting(weight.is_negative());
         let Endpoint::Finite(bound) = column.bounds.side(side) else {
             return Err(Error::MissingBound { col, side });
         };

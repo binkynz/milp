@@ -115,7 +115,7 @@ impl<'a> Model<'a> {
                 let (lower, upper) = row.constraint.sides();
                 Line {
                     row: id,
-                    terms: borrowed(&row.terms),
+                    terms: Model::borrowed(&row.terms),
                     lower: lower.map(Cow::Borrowed),
                     upper: upper.map(Cow::Borrowed),
                 }
@@ -124,7 +124,7 @@ impl<'a> Model<'a> {
                 let (lower, upper) = row.kind.sides();
                 Line {
                     row: id,
-                    terms: widened(&row.terms),
+                    terms: Model::widened(&row.terms),
                     lower: lower.map(|v| Cow::Owned(Rational::from(v))),
                     upper: upper.map(|v| Cow::Owned(Rational::from(v))),
                 }
@@ -137,12 +137,12 @@ impl<'a> Model<'a> {
             Model::Raw(raw) => raw.objectives.get(index).map(|objective| Costs {
                 sense: objective.sense,
                 offset: &objective.offset,
-                terms: borrowed(&objective.terms),
+                terms: Model::borrowed(&objective.terms),
             }),
             Model::Grid(problem) => problem.objectives().get(index).map(|objective| Costs {
                 sense: objective.sense,
                 offset: &objective.offset,
-                terms: widened(&objective.terms),
+                terms: Model::widened(&objective.terms),
             }),
         }
     }
@@ -173,16 +173,18 @@ fn domain<'a>(
     }
 }
 
-fn borrowed(terms: &[(OrigCol, Rational)]) -> Terms<'_, OrigCol> {
-    terms
-        .iter()
-        .map(|(col, value)| (*col, Cow::Borrowed(value)))
-        .collect()
-}
+impl<'a> Model<'a> {
+    fn borrowed(terms: &[(OrigCol, Rational)]) -> Terms<'_, OrigCol> {
+        terms
+            .iter()
+            .map(|(col, value)| (*col, Cow::Borrowed(value)))
+            .collect()
+    }
 
-fn widened<'a>(terms: &[(OrigCol, i64)]) -> Terms<'a, OrigCol> {
-    terms
-        .iter()
-        .map(|&(col, value)| (col, Cow::Owned(Rational::from(value))))
-        .collect()
+    fn widened(terms: &[(OrigCol, i64)]) -> Terms<'a, OrigCol> {
+        terms
+            .iter()
+            .map(|&(col, value)| (col, Cow::Owned(Rational::from(value))))
+            .collect()
+    }
 }

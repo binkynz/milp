@@ -34,7 +34,7 @@ pub fn scale_problem(raw: &RawProblem) -> Result<ScaledProblem, Error> {
         col_scales.push(if column.kind.is_integral() {
             PositiveRational::ONE
         } else {
-            base_scale(&domain)
+            ScaleFactors::base_scale(&domain)
         })?;
         domains.push(domain)?;
     }
@@ -62,29 +62,31 @@ fn integral_hull(col: OrigCol, column: &RawColumn) -> Result<Interval<Rational>,
     })
 }
 
-/// Finite endpoints of a domain.
-fn finite_bounds(domain: &Interval<Rational>) -> impl Iterator<Item = &Rational> + Clone {
-    [domain.lower(), domain.upper()]
-        .into_iter()
-        .filter_map(Endpoint::as_finite)
-}
-
-/// Starting scale of a continuous column.
-///
-/// Clears the denominators of the bounds. If their odd parts would still be too large for any
-/// power of two to help, common factors of the numerators are divided out as well.
-fn base_scale(domain: &Interval<Rational>) -> PositiveRational {
-    let bounds = finite_bounds(domain);
-    let scale = bounds
-        .clone()
-        .fold(PositiveRational::ONE, |acc, bound| acc.gcd_rational(bound));
-    for bound in bounds.clone() {
-        let magnitude = Magnitude::of(&(bound / &scale));
-        if magnitude.is_some_and(|size| size.odd_bits > i64::from(BOUND_LIMIT.ilog2())) {
-            return PositiveRational::common_divisor(bounds).unwrap_or(scale);
-        }
+impl ScaleFactors {
+    /// Finite endpoints of a domain.
+    fn finite_bounds(domain: &Interval<Rational>) -> impl Iterator<Item = &Rational> + Clone {
+        [domain.lower(), domain.upper()]
+            .into_iter()
+            .filter_map(Endpoint::as_finite)
     }
-    scale
+
+    /// Starting scale of a continuous column.
+    ///
+    /// Clears the denominators of the bounds. If their odd parts would still be too large for any
+    /// power of two to help, common factors of the numerators are divided out as well.
+    fn base_scale(domain: &Interval<Rational>) -> PositiveRational {
+        let bounds = Self::finite_bounds(domain);
+        let scale = bounds
+            .clone()
+            .fold(PositiveRational::ONE, |acc, bound| acc.gcd_rational(bound));
+        for bound in bounds.clone() {
+            let magnitude = Magnitude::of(&(bound / &scale));
+            if magnitude.is_some_and(|size| size.odd_bits > i64::from(BOUND_LIMIT.ilog2())) {
+                return PositiveRational::common_divisor(bounds).unwrap_or(scale);
+            }
+        }
+        scale
+    }
 }
 
 /// Rescales continuous columns by powers of two until every entry fits its limit.
@@ -105,7 +107,7 @@ fn equilibrate(
         let node = system.add_node();
         nodes.push(node)?;
         let scale = col_scales.get_checked(col)?;
-        for bound in finite_bounds(domains.get_checked(col)?) {
+        for bound in ScaleFactors::finite_bounds(domains.get_checked(col)?) {
             // A larger column scale makes the scaled bound smaller, so the column is the unit.
             if let Some(size) = Magnitude::of(&(bound / scale)) {
                 system.constrain(System::ORIGIN, node, size, bound_bits, Entry::Bound(col));

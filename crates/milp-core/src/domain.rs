@@ -49,6 +49,13 @@ impl BoundSide {
             BoundSide::Upper => "upper",
         }
     }
+
+    /// Returns the side that bounds a product with a scalar of the given sign on `self`.
+    #[cfg(feature = "bigint")]
+    #[must_use]
+    pub(crate) const fn supporting(self, is_negative: bool) -> BoundSide {
+        if is_negative { self.other() } else { self }
+    }
 }
 
 impl fmt::Display for BoundSide {
@@ -324,6 +331,16 @@ impl ObjSense {
         match self {
             ObjSense::Minimize => 1,
             ObjSense::Maximize => -1,
+        }
+    }
+
+    /// Returns the side on which a dual proof bounds an objective of this sense.
+    #[cfg(feature = "bigint")]
+    #[must_use]
+    pub(crate) const fn dual_side(self) -> BoundSide {
+        match self {
+            ObjSense::Minimize => BoundSide::Lower,
+            ObjSense::Maximize => BoundSide::Upper,
         }
     }
 }

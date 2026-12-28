@@ -32,9 +32,9 @@ use self::model::{Costs, Terms};
 use self::scaled::Evaluator;
 use crate::coord::{OrigCol, OrigRow};
 use crate::domain::{BoundSide, Endpoint, ObjSense};
-use crate::index::{IndexVec, Key};
+use crate::index::IndexVec;
 use crate::invariant;
-use crate::proof::{self, DualBound, Farkas, Ray, supporting_side};
+use crate::proof::{self, DualBound, Farkas, Ray};
 
 /// Requirements that [`primal`] enforces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,7 +117,7 @@ pub fn primal<'a>(
     for ((col, value), domain) in point.iter().zip(model.domains()) {
         for side in [BoundSide::Lower, BoundSide::Upper] {
             if let Endpoint::Finite(bound) = domain.bound(side) {
-                let excess = excess(value, bound, side);
+                let excess = Violation::excess(value, bound, side);
                 if excess.is_positive() {
                     return Err(Violation::Bound { col, side, excess });
                 }
@@ -148,7 +148,7 @@ pub fn primal<'a>(
                 return Err(Violation::Row {
                     row: line.row,
                     side,
-                    excess: excess(&activity.value(), limit, side),
+                    excess: Violation::excess(&activity.value(), limit, side),
                 });
             }
         }
@@ -226,7 +226,7 @@ pub fn dual<'a>(
     };
     let linear = implied_bound(model, certificate.multipliers(), costs.terms, side)?;
     let implied = linear + costs.offset;
-    let shortfall = excess(&implied, certificate.bound(), side);
+    let shortfall = Violation::excess(&implied, certificate.bound(), side);
     if shortfall.is_positive() {
         return Err(proof::Error::WeakBound {
             implied,
@@ -249,7 +249,8 @@ pub fn ray<'a>(
     certificate: &Ray,
 ) -> Result<Rational, Violation> {
     let model = model.into();
-    let mut direction = zeros(model.col_count());
+    let mut direction = IndexVec::new();
+    direction.fill(model.col_count(), Rational::ZERO);
     for (col, step) in certificate.entries() {
         let col = *col;
         *direction
@@ -258,7 +259,7 @@ pub fn ray<'a>(
     }
     for ((col, step), domain) in direction.iter().zip(model.domains()) {
         for side in [BoundSide::Lower, BoundSide::Upper] {
-            let is_blocked = excess(step, &Rational::ZERO, side).is_positive();
+            let is_blocked = Violation::excess(step, &Rational::ZERO, side).is_positive();
             if is_blocked && domain.bound(side).is_finite() {
                 return Err(proof::Error::RayCrossesBound { col, side }.into());
             }
@@ -301,7 +302,8 @@ fn implied_bound(
     costs: Terms<'_, OrigCol>,
     side: BoundSide,
 ) -> Result<Rational, Violation> {
-    let mut weights = zeros(model.row_count());
+    let mut weights = IndexVec::new();
+    weights.fill(model.row_count(), Rational::ZERO);
     for (row, weight) in multipliers {
         let row = *row;
         *weights
@@ -316,7 +318,7 @@ fn implied_bound(
         if weight.is_zero() {
             continue;
         }
-        let side = supporting_side(side, weight);
+        let side = side.supporting(weight.is_negative());
         let limit = match side {
             BoundSide::Lower => line.lower,
             BoundSide::Upper => line.upper,
@@ -331,7 +333,8 @@ fn implied_bound(
         }
     }
 
-    let mut reduced = zeros(model.col_count());
+    let mut reduced = IndexVec::new();
+    reduced.fill(model.col_count(), Rational::ZERO);
     for (col, cost) in costs {
         *reduced.get_mut(col).ok_or_else(|| unknown_col(col))? += &*cost;
     }
@@ -345,7 +348,7 @@ fn implied_bound(
             continue;
         }
         let rest = cost - combined.value();
-        let side = supporting_side(side, &rest);
+        let side = side.supporting(rest.is_negative());
         let Endpoint::Finite(bound) = domain.bound(side) else {
             return Err(proof::Error::MissingBound { col, side }.into());
         };
@@ -354,18 +357,14 @@ fn implied_bound(
     Ok(total)
 }
 
-/// Distance of `value` past `limit` on `side`, negative or zero if it is not past it.
-fn excess(value: &Rational, limit: &Rational, side: BoundSide) -> Rational {
-    match side {
-        BoundSide::Lower => limit - value,
-        BoundSide::Upper => value - limit,
+impl Violation {
+    /// Distance of `value` past `limit` on `side`, negative or zero if it is not past it.
+    fn excess(value: &Rational, limit: &Rational, side: BoundSide) -> Rational {
+        match side {
+            BoundSide::Lower => limit - value,
+            BoundSide::Upper => value - limit,
+        }
     }
-}
-
-fn zeros<K: Key>(count: usize) -> IndexVec<K, Rational> {
-    let mut table = IndexVec::new();
-    table.fill(count, Rational::ZERO);
-    table
 }
 
 fn check_length(model: Model<'_>, point: &IndexVec<OrigCol, Rational>) -> Result<(), Violation> {

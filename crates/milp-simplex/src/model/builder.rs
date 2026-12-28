@@ -237,7 +237,7 @@ impl Builder {
         if self.bounds.is_empty() {
             return Err(Error::EmptyModel);
         }
-        let matrix = build_matrix(self.row_bounds.len(), self.bounds.len(), &self.entries)?;
+        let matrix = Self::build_matrix(self.row_bounds.len(), self.bounds.len(), &self.entries)?;
         Ok(Model {
             sense: self.sense,
             obj_offset: self.obj_offset,
@@ -247,41 +247,41 @@ impl Builder {
             matrix,
         })
     }
-}
 
-fn build_matrix(
-    row_count: usize,
-    var_count: usize,
-    entries: &[(Row, Var, i64)],
-) -> Result<Matrix<Row, Var, i64>, Error> {
-    let row_count_u32 = slot::checked_len("model.rows", row_count)?;
-    let _ = slot::checked_len("model.vars", var_count)?;
-    let mut buckets: Vec<Vec<(Row, i64)>> = (0..var_count).map(|_| Vec::new()).collect();
-    for &(row, var, coeff) in entries {
-        if row.index() >= row_count || var.index() >= var_count {
-            return Err(Error::DimensionMismatch);
-        }
-        if coeff == 0 {
-            continue;
-        }
-        let bucket = buckets
-            .get_mut(var.index())
-            .ok_or(Error::DimensionMismatch)?;
-        bucket.push((row, coeff));
-    }
-    let mut by_col = Lines::with_capacity(row_count_u32, var_count, entries.len());
-    for mut bucket in buckets {
-        bucket.sort_by_key(|&(row, _)| row);
-        for pair in bucket.windows(2) {
-            if let [(prev, _), (next, _)] = pair
-                && prev == next
-            {
-                return Err(Error::DuplicateEntry);
+    fn build_matrix(
+        row_count: usize,
+        var_count: usize,
+        entries: &[(Row, Var, i64)],
+    ) -> Result<Matrix<Row, Var, i64>, Error> {
+        let row_count_u32 = slot::checked_len("model.rows", row_count)?;
+        let _ = slot::checked_len("model.vars", var_count)?;
+        let mut buckets: Vec<Vec<(Row, i64)>> = (0..var_count).map(|_| Vec::new()).collect();
+        for &(row, var, coeff) in entries {
+            if row.index() >= row_count || var.index() >= var_count {
+                return Err(Error::DimensionMismatch);
             }
+            if coeff == 0 {
+                continue;
+            }
+            let bucket = buckets
+                .get_mut(var.index())
+                .ok_or(Error::DimensionMismatch)?;
+            bucket.push((row, coeff));
         }
-        let _ = by_col.push_line(bucket)?;
+        let mut by_col = Lines::with_capacity(row_count_u32, var_count, entries.len());
+        for mut bucket in buckets {
+            bucket.sort_by_key(|&(row, _)| row);
+            for pair in bucket.windows(2) {
+                if let [(prev, _), (next, _)] = pair
+                    && prev == next
+                {
+                    return Err(Error::DuplicateEntry);
+                }
+            }
+            let _ = by_col.push_line(bucket)?;
+        }
+        Ok(Matrix::from_columns(by_col)?)
     }
-    Ok(Matrix::from_columns(by_col)?)
 }
 
 impl Default for Builder {

@@ -139,6 +139,16 @@ impl RawProblem {
         }
     }
 
+    /// Adds up repeated columns and drops zeros, in ascending column order.
+    pub(crate) fn merge_terms(terms: &[(OrigCol, Rational)]) -> Vec<(OrigCol, Rational)> {
+        let mut merged: BTreeMap<OrigCol, Rational> = BTreeMap::new();
+        for (col, value) in terms {
+            *merged.entry(*col).or_default() += value;
+        }
+        merged.retain(|_, value| !value.is_zero());
+        merged.into_iter().collect()
+    }
+
     /// Appends a column and returns its index.
     ///
     /// # Errors
@@ -226,14 +236,4 @@ fn check_slot(len: usize) -> Result<(), Error> {
     u32::try_from(len)
         .map(|_| ())
         .map_err(|_| Error::CapacityExceeded)
-}
-
-/// Adds up repeated columns and drops zeros, in ascending column order.
-pub(crate) fn merge_terms(terms: &[(OrigCol, Rational)]) -> Vec<(OrigCol, Rational)> {
-    let mut merged: BTreeMap<OrigCol, Rational> = BTreeMap::new();
-    for (col, value) in terms {
-        *merged.entry(*col).or_default() += value;
-    }
-    merged.retain(|_, value| !value.is_zero());
-    merged.into_iter().collect()
 }

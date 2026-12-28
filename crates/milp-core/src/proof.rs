@@ -231,12 +231,3 @@ pub enum Error {
     #[error(transparent)]
     Invariant(#[from] invariant::Error),
 }
-
-/// Returns the side of a quantity that bounds its product with `weight` on `side`.
-pub(crate) fn supporting_side(side: BoundSide, weight: &Rational) -> BoundSide {
-    if weight.is_negative() {
-        side.other()
-    } else {
-        side
-    }
-}

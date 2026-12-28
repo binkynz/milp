@@ -77,6 +77,13 @@ impl Certificate {
         }
         self.verify()
     }
+
+    fn rational_terms(terms: &[(OrigCol, i64)]) -> Vec<(OrigCol, Rational)> {
+        terms
+            .iter()
+            .map(|&(col, coefficient)| (col, Rational::from(coefficient)))
+            .collect()
+    }
 }
 
 /// Every statement that may be listed as an axiom.
@@ -117,7 +124,7 @@ fn objective(problem: &Problem, index: usize) -> Result<Objective, Error> {
         .ok_or(Error::UnknownObjective { index })?;
     Ok(Objective {
         sense: source.sense,
-        terms: rational_terms(&source.terms),
+        terms: Certificate::rational_terms(&source.terms),
     })
 }
 
@@ -154,12 +161,5 @@ fn bound_facts(col: OrigCol, column: &Column) -> Vec<Fact> {
 }
 
 fn row_terms(row: &Constraint) -> Vec<(OrigCol, Rational)> {
-    rational_terms(&row.terms)
-}
-
-fn rational_terms(terms: &[(OrigCol, i64)]) -> Vec<(OrigCol, Rational)> {
-    terms
-        .iter()
-        .map(|&(col, coefficient)| (col, Rational::from(coefficient)))
-        .collect()
+    Certificate::rational_terms(&row.terms)
 }

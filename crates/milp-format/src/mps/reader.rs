@@ -344,7 +344,7 @@ impl<'a> Reader<'a> {
             });
         }
         if self.row_index.insert(name, count).is_some() {
-            return Err(duplicate(line, "row", name));
+            return Err(Self::duplicate(line, "row", name));
         }
         self.rows.push(RowDraft {
             name,
@@ -366,7 +366,7 @@ impl<'a> Reader<'a> {
             _ => self.declare_column(line, name)?,
         };
         for pair in pairs.into_iter().flatten() {
-            let value = number(line, pair.value)?;
+            let value = Self::number(line, pair.value)?;
             let row = self.row_mut(line, pair.row)?;
             if !value.is_zero() {
                 row.terms.push((col, value));
@@ -385,7 +385,7 @@ impl<'a> Reader<'a> {
             });
         }
         if self.col_index.contains_key(name) {
-            return Err(duplicate(line, "column", name));
+            return Err(Self::duplicate(line, "column", name));
         }
         let kind = match self.integer_since {
             Some(_) => VarKind::Integer,
@@ -424,10 +424,10 @@ impl<'a> Reader<'a> {
         slot: impl for<'r> Fn(&'r mut RowDraft<'a>) -> (&'static str, &'r mut Option<Rational>),
     ) -> Result<(), Error> {
         for pair in card.pairs.into_iter().flatten() {
-            let value = number(line, pair.value)?;
+            let value = Self::number(line, pair.value)?;
             let (kind, slot) = slot(self.row_mut(line, pair.row)?);
             if applies && slot.replace(value).is_some() {
-                return Err(duplicate(line, kind, pair.row));
+                return Err(Self::duplicate(line, kind, pair.row));
             }
         }
         Ok(())
@@ -444,13 +444,13 @@ impl<'a> Reader<'a> {
         let draft = index
             .get(column)
             .and_then(|&col| self.cols.get_mut(col))
-            .ok_or_else(|| unknown(line, "column", column))?;
+            .ok_or_else(|| Self::unknown(line, "column", column))?;
         // Types without a value tolerate one, as long as it is a number.
-        let value = value.map_or(Ok(Rational::ZERO), |text| number(line, text))?;
+        let value = value.map_or(Ok(Rational::ZERO), |text| Self::number(line, text))?;
         if self.bound_set.accepts(set) {
             draft.bound_line = line.number;
             if !draft.apply(kind, value) {
-                return Err(duplicate(line, "bound", column));
+                return Err(Self::duplicate(line, "bound", column));
             }
         }
         Ok(())
@@ -460,7 +460,7 @@ impl<'a> Reader<'a> {
         self.row_index
             .get(name)
             .and_then(|&index| self.rows.get_mut(index))
-            .ok_or_else(|| unknown(line, "row", name))
+            .ok_or_else(|| Self::unknown(line, "row", name))
     }
 
     /// Picks the objective and builds the model.
@@ -518,35 +518,35 @@ impl<'a> Reader<'a> {
         problem.validate()?;
         Ok(problem)
     }
-}
 
-/// Parses a decimal literal without rounding.
-fn number(line: Line<'_>, text: &str) -> Result<Rational, Error> {
-    match text.parse::<Decimal>() {
-        Ok(value) => Ok(value.to_rational()),
-        Err(error) => Err(Error::InvalidNumber {
-            format: "mps",
+    /// Parses a decimal literal without rounding.
+    fn number(line: Line<'_>, text: &str) -> Result<Rational, Error> {
+        match text.parse::<Decimal>() {
+            Ok(value) => Ok(value.to_rational()),
+            Err(error) => Err(Error::InvalidNumber {
+                format: "mps",
+                line: line.number,
+                reason: match error {
+                    decimal::Error::ScaleOutOfRange => "the decimal exponent is out of range",
+                    _ => "not a decimal number",
+                },
+            }),
+        }
+    }
+
+    fn duplicate(line: Line<'_>, kind: &'static str, name: &str) -> Error {
+        Error::DuplicateName {
+            kind,
+            name: name.to_owned(),
             line: line.number,
-            reason: match error {
-                decimal::Error::ScaleOutOfRange => "the decimal exponent is out of range",
-                _ => "not a decimal number",
-            },
-        }),
+        }
     }
-}
 
-fn duplicate(line: Line<'_>, kind: &'static str, name: &str) -> Error {
-    Error::DuplicateName {
-        kind,
-        name: name.to_owned(),
-        line: line.number,
-    }
-}
-
-fn unknown(line: Line<'_>, kind: &'static str, name: &str) -> Error {
-    Error::UnknownName {
-        kind,
-        name: name.to_owned(),
-        line: line.number,
+    fn unknown(line: Line<'_>, kind: &'static str, name: &str) -> Error {
+        Error::UnknownName {
+            kind,
+            name: name.to_owned(),
+            line: line.number,
+        }
     }
 }

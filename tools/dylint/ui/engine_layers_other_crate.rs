@@ -1,5 +1,5 @@
 // compile-flags: --crate-name other_crate
-#![allow(dead_code, unused_imports)]
+#![allow(dead_code, unused_imports, orphan_free_fn)]
 
 mod engine {
     pub mod policy {

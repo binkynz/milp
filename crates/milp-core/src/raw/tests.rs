@@ -2,7 +2,7 @@
 
 use milp_exact::Rational;
 
-use super::{RawColumn, RawConstraint, RawLevel, RawObjective, RawProblem, RawRow, merge_terms};
+use super::{RawColumn, RawConstraint, RawLevel, RawObjective, RawProblem, RawRow};
 use crate::coord::{OrigCol, OrigRow};
 use crate::domain::{Endpoint, Interval, ObjSense, RelSense, VarKind};
 use crate::scale::Error;
@@ -83,7 +83,7 @@ fn merging_adds_duplicates_exactly_and_drops_zeros() {
         (a, ratio(-1, 2)),
         (b, Rational::ZERO),
     ];
-    assert_eq!(merge_terms(&terms), vec![(c, ratio(1, 2))]);
+    assert_eq!(RawProblem::merge_terms(&terms), vec![(c, ratio(1, 2))]);
 }
 
 #[test]

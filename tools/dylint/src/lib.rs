@@ -40,6 +40,7 @@ pub extern "Rust" fn register_lints(sess: &rustc_session::Session, lint_store: &
         float_partial_eq::DERIVED_FLOAT_PARTIAL_ORD,
         swallowed_conversion::SWALLOWED_CONVERSION_ERROR,
         foreign_free_fn::FOREIGN_FREE_FN,
+        foreign_free_fn::ORPHAN_FREE_FN,
     ]);
 
     lint_store.register_pre_expansion_lint_pass(Box::new(|| {
