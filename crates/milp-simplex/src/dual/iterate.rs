@@ -83,7 +83,7 @@ impl DualEngine<'_, '_> {
 
     /// Picks the basic column with the largest weighted violation, or under Bland's rule
     /// the violated column of lowest index.
-    fn select_leaving(&self) -> Result<Option<LeavingRow>, Error> {
+    pub(super) fn select_leaving(&self) -> Result<Option<LeavingRow>, Error> {
         let state = self.core.state();
         let primal_tol = self.core.policy().primal_tol().get();
         let mut best: Option<(LeavingRow, f64)> = None;
@@ -116,7 +116,8 @@ impl DualEngine<'_, '_> {
             let score = match self.progress.rule {
                 RatioRule::Bland => 0.0,
                 RatioRule::HarrisFlip => {
-                    row.excess * row.excess / self.core.weights().weight(position)
+                    // Unsquared, so that a large violation cannot overflow.
+                    row.excess.abs() / self.core.weights().weight(position).sqrt()
                 }
             };
             let wins = best.is_none_or(|(held, held_score)| {
@@ -163,12 +164,17 @@ impl DualEngine<'_, '_> {
     }
 
     /// Collects the columns whose reduced costs block the dual step of `leaving`.
-    fn collect_candidates(&mut self, leaving: LeavingRow) -> Result<(), Error> {
+    pub(super) fn collect_candidates(&mut self, leaving: LeavingRow) -> Result<(), Error> {
         let pivot_tol = self.core.policy().pivot_tol().get();
         let zero_tol = self.core.policy().zero_tol().get();
         self.ratio.clear();
         for &col in self.row_vals.touched() {
             let value = self.row_vals.get(col).ok_or(Error::DimensionMismatch)?;
+            if !value.is_finite() {
+                return Err(Error::NumericalFailure {
+                    stage: "dual_price_row",
+                });
+            }
             let oriented = leaving.direction() * value;
             let status = self
                 .core
@@ -182,7 +188,7 @@ impl DualEngine<'_, '_> {
                 Status::SuperBasic => oriented != 0.0,
                 Status::Fixed | Status::Basic { .. } => false,
             };
-            if !blocks && value.is_finite() {
+            if !blocks {
                 continue;
             }
             let width = self.range(col)?.width();
@@ -205,7 +211,11 @@ impl DualEngine<'_, '_> {
     }
 
     /// Solves for the entering tableau column, returning `false` when its pivot is unusable.
-    fn solve_entering(&mut self, leaving: LeavingRow, entering: Candidate) -> Result<bool, Error> {
+    pub(super) fn solve_entering(
+        &mut self,
+        leaving: LeavingRow,
+        entering: Candidate,
+    ) -> Result<bool, Error> {
         self.core
             .extract_col_sparse(self.model, entering.col, &mut self.spike)?;
         self.core
@@ -218,10 +228,14 @@ impl DualEngine<'_, '_> {
             .row_vals
             .get(entering.col)
             .ok_or(Error::DimensionMismatch)?;
-        let agrees = (pivot - expected).abs() <= PIVOT_AGREEMENT * (1.0 + pivot.abs());
-        let usable = pivot.abs() > self.core.policy().pivot_tol().get();
-        // A fresh factorization is as accurate as the solves get.
-        Ok(usable && (agrees || self.eta_count() == 0))
+        // An infinite entry would satisfy any relative bound.
+        if !pivot.is_finite() || !expected.is_finite() {
+            return Ok(false);
+        }
+        let largest = pivot.abs().max(expected.abs());
+        let agrees =
+            pivot * expected > 0.0 && (pivot - expected).abs() <= PIVOT_AGREEMENT * largest;
+        Ok(agrees && pivot.abs() > self.core.policy().pivot_tol().get())
     }
 
     /// Solves for the basic primal change `B^-1 sum_j a_j delta_j` of all bound flips.

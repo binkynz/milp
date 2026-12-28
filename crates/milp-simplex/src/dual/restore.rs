@@ -17,7 +17,7 @@ const PERTURB_FACTOR: f64 = 50.0;
 impl DualEngine<'_, '_> {
     pub(super) fn start(&mut self) -> Result<Step, Error> {
         if self.core.factor().is_none() {
-            self.rebuild_factor()?;
+            let _ = self.rebuild_factor()?;
         }
         // Devex weights only mean something against a framework this solve has recorded.
         if matches!(self.core.weights(), PricingWeights::Devex { .. }) {
@@ -42,9 +42,11 @@ impl DualEngine<'_, '_> {
     }
 
     /// Rebuilds the factorization mid-solve, keeping cost shifts and absorbing residual
-    /// dual infeasibility into new ones.
+    /// dual infeasibility into new ones. A fallback to the logical basis drops all shifts.
     pub(super) fn refresh(&mut self) -> Result<(), Error> {
-        self.rebuild_factor()?;
+        if !self.rebuild_factor()? {
+            return self.settle();
+        }
         self.core.recompute_duals(self.model, self.control)?;
         self.apply_shifts()?;
         if !self.place_nonbasics()? {
@@ -96,14 +98,16 @@ impl DualEngine<'_, '_> {
     }
 
     /// Refactorizes the active basis, falling back to the logical one when it is singular.
-    pub(super) fn rebuild_factor(&mut self) -> Result<(), Error> {
+    /// Returns `false` after such a fallback.
+    pub(super) fn rebuild_factor(&mut self) -> Result<bool, Error> {
         match self.core.refactorize(self.model, self.control) {
             Err(err) if Self::is_recoverable(err) => {
                 // The old factors no longer describe the partition.
                 self.core.invalidate_factor();
-                self.reset_to_logical()
+                self.reset_to_logical()?;
+                Ok(false)
             }
-            result => result,
+            result => result.map(|()| true),
         }
     }
 

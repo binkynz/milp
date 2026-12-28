@@ -31,7 +31,6 @@ use self::ratio::RatioTest;
 use crate::basis::SimplexCore;
 use crate::counter::RunControl;
 use crate::error::Error;
-use crate::factor::Factorization;
 use crate::model::Model;
 use crate::outcome::PhaseOutcome;
 use crate::slot::{self, Col, Position, Row, Var};
@@ -185,11 +184,12 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
     /// Returns `true` when the state is not a direct solve of a fresh factorization
     /// under the original costs.
     fn is_dirty(&self) -> bool {
-        self.progress.shifted || self.progress.pivots_since_recompute > 0 || self.eta_count() > 0
-    }
-
-    fn eta_count(&self) -> u32 {
-        self.core.factor().map_or(0, Factorization::eta_count)
+        self.progress.shifted
+            || self.progress.pivots_since_recompute > 0
+            || self
+                .core
+                .factor()
+                .is_none_or(|factor| factor.eta_count() > 0)
     }
 
     /// Rebuilds a clean state before any terminal claim. The loop then re-derives the
@@ -198,7 +198,7 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
         if !self.progress.begin_clean_up() {
             return Ok(Step::Finish(PhaseOutcome::NumericalLimit));
         }
-        self.rebuild_factor()?;
+        let _ = self.rebuild_factor()?;
         self.settle()?;
         Ok(Step::Continue)
     }
@@ -210,6 +210,9 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
         let dual_feasible = self.is_dual_feasible()?;
         if self.aux_bounds.is_some() {
             if !dual_feasible {
+                if !self.is_primal_consistent() {
+                    return Ok(Step::Breakdown);
+                }
                 let outcome = self
                     .recession_ray()?
                     .map_or(PhaseOutcome::NumericalLimit, |ray| {
@@ -231,7 +234,7 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
             return self.clean_up();
         }
         // The origin satisfies every Phase I box, so a blocked row there is roundoff.
-        if self.aux_bounds.is_some() || margin <= leaving.tol {
+        if self.aux_bounds.is_some() || !margin.is_finite() || margin <= leaving.tol {
             return Ok(Step::Finish(PhaseOutcome::NumericalLimit));
         }
         if !self.is_pivot_row_consistent(leaving)? {

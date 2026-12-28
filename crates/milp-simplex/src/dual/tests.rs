@@ -22,7 +22,7 @@ use crate::model::Model;
 use crate::outcome::PhaseOutcome;
 use crate::policy::{PricingMode, RefactorLimits, ScalingMode, SimplexPolicy};
 use crate::slot::{Col, Row, Var};
-use crate::state::structural_col;
+use crate::state::{Status, structural_col};
 
 const PRICING_MODES: [PricingMode; 3] = [
     PricingMode::Dantzig,
@@ -620,6 +620,115 @@ fn ratio_test_reports_unreachable_rows_and_rejects_non_finite_input() {
         ratio.select(RatioRule::HarrisFlip, 1.0, 1e-7),
         Err(Error::NumericalFailure { .. })
     ));
+}
+
+#[test]
+fn infinite_pivot_row_entries_are_rejected() {
+    for rule in [RatioRule::HarrisFlip, RatioRule::Bland] {
+        for oriented in [f64::INFINITY, f64::NEG_INFINITY] {
+            let mut ratio = ratio_test(&[(1.0, 1.0, None), (1.0, oriented, None)]);
+            assert!(matches!(
+                ratio.select(rule, 1.0, 1e-7),
+                Err(Error::NumericalFailure {
+                    stage: "dual_ratio_test"
+                })
+            ));
+        }
+    }
+
+    let model = covering_model(7);
+    let mut core = SimplexCore::new(&model, SimplexPolicy::default()).expect("core");
+    let mut clock = clock();
+    let mut control = RunControl::new(&mut clock);
+    let mut engine = DualEngine::new(&model, &mut core, &mut control).expect("engine");
+    let _ = engine.start().expect("start");
+    let leaving = engine.select_leaving().expect("finite").expect("violated");
+    // One sign blocks the dual step and the other does not; both are failures.
+    for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        engine.row_vals.clear();
+        engine.row_vals.set(Col::new(0), value).expect("column");
+        assert!(matches!(
+            engine.collect_candidates(leaving),
+            Err(Error::NumericalFailure {
+                stage: "dual_price_row"
+            })
+        ));
+    }
+}
+
+#[test]
+fn disagreeing_pivots_are_rejected_on_a_fresh_factorization() {
+    let model = covering_model(7);
+    let mut core = SimplexCore::new(&model, SimplexPolicy::default()).expect("core");
+    let mut clock = clock();
+    let mut control = RunControl::new(&mut clock);
+    let mut engine = DualEngine::new(&model, &mut core, &mut control).expect("engine");
+    let _ = engine.start().expect("start");
+    assert_eq!(engine.core.factor().expect("factor").eta_count(), 0);
+
+    let leaving = engine.select_leaving().expect("finite").expect("violated");
+    engine.unit.set(leaving.position, 1.0).expect("position");
+    engine
+        .core
+        .solve_btran_sparse(&engine.unit, &mut engine.rho, &mut engine.work)
+        .expect("btran");
+    engine.price_row().expect("price");
+    engine.collect_candidates(leaving).expect("candidates");
+    let entering = engine
+        .ratio
+        .select(RatioRule::HarrisFlip, leaving.excess.abs(), leaving.tol)
+        .expect("finite")
+        .expect("entering");
+    let priced = engine.row_vals.get(entering.col).expect("entry");
+    assert!(engine.solve_entering(leaving, entering).expect("solve"));
+
+    for wrong in [
+        -priced,
+        4.5 * priced,
+        priced / 4.5,
+        priced * (1.0 + 1e-6),
+        priced.signum() * f64::INFINITY,
+        f64::NAN,
+    ] {
+        engine.row_vals.set(entering.col, wrong).expect("column");
+        assert!(
+            !engine.solve_entering(leaving, entering).expect("solve"),
+            "accepted {wrong} against {priced}"
+        );
+    }
+}
+
+#[test]
+fn refresh_drops_shifts_when_the_basis_turns_singular() {
+    // Column 1 is empty, so any basis holding it is singular.
+    let model = model(
+        ObjSense::Minimize,
+        &[(at_least(0), 1), (at_least(0), 1)],
+        &[(at_least(2), &[1, 0])],
+    );
+    let mut core = SimplexCore::new(&model, SimplexPolicy::default()).expect("core");
+    let mut clock = clock();
+    let mut control = RunControl::new(&mut clock);
+    let mut engine = DualEngine::new(&model, &mut core, &mut control).expect("engine");
+    let _ = engine.start().expect("start");
+    let leaving = engine.select_leaving().expect("finite").expect("violated");
+    engine.perturb().expect("perturb");
+    engine
+        .core
+        .state_mut()
+        .partition_mut()
+        .pivot(leaving.position, Col::new(1), Status::AtLower)
+        .expect("pivot");
+    engine.core.invalidate_factor();
+    engine.refresh().expect("refresh");
+    assert_eq!(engine.progress.logical_resets, 1);
+    assert!(!engine.is_dirty());
+
+    engine.core.invalidate_factor();
+    assert!(engine.is_dirty());
+    let outcome = engine.run().expect("solve");
+    assert!(matches!(outcome, PhaseOutcome::Optimal), "{outcome:?}");
+    let _ = certify_optimal(&model, &core);
 }
 
 /// Dense pseudo-random model that needs many pivots and mixes every bound kind.

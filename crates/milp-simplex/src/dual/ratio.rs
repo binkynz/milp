@@ -107,7 +107,11 @@ impl RatioTest {
         primal_tol: f64,
     ) -> Result<Option<Candidate>, Error> {
         if self.candidates.iter().any(|cand| {
-            !cand.ratio().is_finite() || !cand.relaxed_floor.is_finite() || cand.oriented == 0.0
+            // An infinite entry would pass as a finite ratio of zero.
+            !cand.oriented.is_finite()
+                || cand.oriented == 0.0
+                || !cand.ratio().is_finite()
+                || !cand.relaxed_floor.is_finite()
         }) {
             return Err(Error::NumericalFailure {
                 stage: "dual_ratio_test",
