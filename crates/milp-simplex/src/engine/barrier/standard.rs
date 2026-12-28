@@ -150,43 +150,53 @@ impl<'s> StandardForm<'s> {
         let model = view.model();
         let primal_tol = numerics.primal_tol().get();
         let mut anchors: IndexVec<LpCol, f64> = IndexVec::with_capacity(model.var_count());
-        for col in model.bounds().keys() {
-            let interval = view.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-            let anchor = match (interval.lower(), interval.upper()) {
-                (&Endpoint::Finite(lo), _) => i64_to_f64(lo),
-                (Endpoint::Unbounded, &Endpoint::Finite(hi)) => i64_to_f64(hi),
-                (Endpoint::Unbounded, Endpoint::Unbounded) => 0.0,
-            };
-            let _ = anchors.push(scaling.scale_primal(col, anchor)?)?;
+        if model.var_count() > 0 {
+            for col in model.bounds().keys() {
+                let interval = view.col_bounds(col).ok_or(Error::DimensionMismatch)?;
+                let anchor = match (interval.lower(), interval.upper()) {
+                    (&Endpoint::Finite(lo), _) => i64_to_f64(lo),
+                    (Endpoint::Unbounded, &Endpoint::Finite(hi)) => i64_to_f64(hi),
+                    (Endpoint::Unbounded, Endpoint::Unbounded) => 0.0,
+                };
+                let _ = anchors.push(scaling.scale_primal(col, anchor)?)?;
+            }
         }
 
         let mut rows: IndexVec<StdRow, LpRow> = IndexVec::new();
         let mut row_slots: IndexVec<LpRow, Option<StdRow>> =
             IndexVec::with_capacity(model.row_count());
         let mut rhs: IndexVec<StdRow, f64> = IndexVec::new();
-        for row in model.row_bounds().keys() {
-            let interval = view.row_bounds(row).ok_or(Error::DimensionMismatch)?;
-            let side = match (interval.lower(), interval.upper()) {
-                (&Endpoint::Finite(side), _) | (Endpoint::Unbounded, &Endpoint::Finite(side)) => {
-                    side
+        if model.row_count() > 0 {
+            for row in model.row_bounds().keys() {
+                let interval = view.row_bounds(row).ok_or(Error::DimensionMismatch)?;
+                let side = match (interval.lower(), interval.upper()) {
+                    (&Endpoint::Finite(side), _)
+                    | (Endpoint::Unbounded, &Endpoint::Finite(side)) => side,
+                    (Endpoint::Unbounded, Endpoint::Unbounded) => {
+                        let _ = row_slots.push(None)?;
+                        continue;
+                    }
+                };
+                match AnchoredRow::compute(view, scaling, &anchors, row)? {
+                    RowActivity::Constant(exact) => {
+                        let is_infeasible = match exact {
+                            Some(exact_row) => exact_row.violates(&interval, primal_tol),
+                            None => AnchoredRow::compute_scaled(view, scaling, &anchors, row)?
+                                .violates_scaled(&interval, scaling, row, primal_tol)?,
+                        };
+                        if is_infeasible {
+                            return Ok(Conversion::Infeasible);
+                        }
+                        let _ = row_slots.push(None)?;
+                    }
+                    RowActivity::Variable(activity) => {
+                        let slot = rows.push(row)?;
+                        let _ = row_slots.push(Some(slot))?;
+                        let _ =
+                            rhs.push(scaling.scale_row_value(row, i64_to_f64(side))? - activity)?;
+                    }
                 }
-                (Endpoint::Unbounded, Endpoint::Unbounded) => {
-                    let _ = row_slots.push(None)?;
-                    continue;
-                }
-            };
-            let anchored = AnchoredRow::compute(view, scaling, &anchors, row)?;
-            if anchored.is_constant {
-                if anchored.violates(&interval, scaling, row, primal_tol)? {
-                    return Ok(Conversion::Infeasible);
-                }
-                let _ = row_slots.push(None)?;
-                continue;
             }
-            let slot = rows.push(row)?;
-            let _ = row_slots.push(Some(slot))?;
-            let _ =
-                rhs.push(scaling.scale_row_value(row, i64_to_f64(side))? - anchored.activity)?;
         }
 
         let scaled_cost = |col: LpCol| -> Result<f64, Error> {
@@ -288,6 +298,9 @@ impl<'s> StandardForm<'s> {
         mut self,
         upper: &IndexVec<StdCol, Option<f64>>,
     ) -> Result<StandardForm<'s>, Error> {
+        if self.program.rhs.is_empty() && self.program.costs.is_empty() {
+            return Ok(self);
+        }
         let rhs_norm = self.program.rhs.norm_inf();
         let magnitude = if rhs_norm.total_cmp(&0.0).is_gt() {
             rhs_norm
@@ -354,16 +367,26 @@ impl<'s> StandardForm<'s> {
         self.program.costs.len()
     }
 
-    /// Computes `A x`.
+    /// Computes `A x` into `out`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::DimensionMismatch`] when `x` has the wrong length.
-    pub(crate) fn mul(&self, x: &IndexVec<StdCol, f64>) -> Result<IndexVec<StdRow, f64>, Error> {
-        if x.len() != self.col_count() {
+    /// Returns [`Error::DimensionMismatch`] when `x` or `out` has the wrong length.
+    pub(crate) fn mul_into(
+        &self,
+        x: &IndexVec<StdCol, f64>,
+        out: &mut IndexVec<StdRow, f64>,
+    ) -> Result<(), Error> {
+        if x.len() != self.col_count() || out.len() != self.row_count() {
             return Err(Error::DimensionMismatch);
         }
-        let mut out: IndexVec<StdRow, f64> = IndexVec::constant(self.row_count(), 0.0);
+        if self.row_count() == 0 {
+            return Ok(());
+        }
+        if self.col_count() == 0 {
+            out.as_mut_slice().fill(0.0);
+            return Ok(());
+        }
         for (row, slot) in out.iter_mut() {
             let (cols, coeffs) = self
                 .program
@@ -376,7 +399,56 @@ impl<'s> StandardForm<'s> {
             }
             *slot = sum;
         }
+        Ok(())
+    }
+
+    /// Computes `A x`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] when `x` has the wrong length.
+    pub(crate) fn mul(&self, x: &IndexVec<StdCol, f64>) -> Result<IndexVec<StdRow, f64>, Error> {
+        if x.len() != self.col_count() {
+            return Err(Error::DimensionMismatch);
+        }
+        let mut out: IndexVec<StdRow, f64> = IndexVec::constant(self.row_count(), 0.0);
+        self.mul_into(x, &mut out)?;
         Ok(out)
+    }
+
+    /// Computes `A^T y` into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] when `y` or `out` has the wrong length.
+    pub(crate) fn mul_transpose_into(
+        &self,
+        y: &IndexVec<StdRow, f64>,
+        out: &mut IndexVec<StdCol, f64>,
+    ) -> Result<(), Error> {
+        if y.len() != self.row_count() || out.len() != self.col_count() {
+            return Err(Error::DimensionMismatch);
+        }
+        if self.col_count() == 0 {
+            return Ok(());
+        }
+        if self.row_count() == 0 {
+            out.as_mut_slice().fill(0.0);
+            return Ok(());
+        }
+        for (col, slot) in out.iter_mut() {
+            let (rows, coeffs) = self
+                .program
+                .matrix
+                .col(col)
+                .ok_or(Error::DimensionMismatch)?;
+            let mut sum = 0.0;
+            for (&row, &coeff) in rows.iter().zip(coeffs) {
+                sum += coeff * *y.get_checked(row)?;
+            }
+            *slot = sum;
+        }
+        Ok(())
     }
 
     /// Computes `A^T y`.
@@ -392,18 +464,7 @@ impl<'s> StandardForm<'s> {
             return Err(Error::DimensionMismatch);
         }
         let mut out: IndexVec<StdCol, f64> = IndexVec::constant(self.col_count(), 0.0);
-        for (col, slot) in out.iter_mut() {
-            let (rows, coeffs) = self
-                .program
-                .matrix
-                .col(col)
-                .ok_or(Error::DimensionMismatch)?;
-            let mut sum = 0.0;
-            for (&row, &coeff) in rows.iter().zip(coeffs) {
-                sum += coeff * *y.get_checked(row)?;
-            }
-            *slot = sum;
-        }
+        self.mul_transpose_into(y, &mut out)?;
         Ok(out)
     }
 
@@ -491,16 +552,137 @@ impl<'s> StandardForm<'s> {
     }
 }
 
-/// Activity of one row with every variable at its anchor.
+/// Classification of a row evaluated with every variable at its anchor.
+#[derive(Clone, Copy, Debug)]
+enum RowActivity {
+    /// Every column in the row is fixed, checked in exact `i128` arithmetic when possible.
+    Constant(Option<ExactRow>),
+    /// At least one column is unfixed; carries the scaled anchor activity.
+    Variable(f64),
+}
+
+/// Exact `i128` activity and largest absolute term magnitude of a constant row.
+#[derive(Clone, Copy, Debug)]
+struct ExactRow {
+    activity: i128,
+    magnitude: u128,
+}
+
+impl ExactRow {
+    fn violates(self, interval: &Interval<i64>, tol: f64) -> bool {
+        let lower_hit = match interval.lower().as_finite() {
+            Some(&lo) => {
+                let side = i128::from(lo);
+                if side <= self.activity {
+                    false
+                } else {
+                    let deficit = AnchoredRow::u128_to_f64(side.abs_diff(self.activity));
+                    let scale = AnchoredRow::u128_to_f64(side.unsigned_abs().max(self.magnitude));
+                    deficit.total_cmp(&(tol * scale)).is_gt()
+                }
+            }
+            None => false,
+        };
+        let upper_hit = match interval.upper().as_finite() {
+            Some(&hi) => {
+                let side = i128::from(hi);
+                if self.activity <= side {
+                    false
+                } else {
+                    let deficit = AnchoredRow::u128_to_f64(self.activity.abs_diff(side));
+                    let scale = AnchoredRow::u128_to_f64(side.unsigned_abs().max(self.magnitude));
+                    deficit.total_cmp(&(tol * scale)).is_gt()
+                }
+            }
+            None => false,
+        };
+        lower_hit || upper_hit
+    }
+}
+
+/// Helper for exact and scaled row-anchor evaluation.
 #[derive(Clone, Copy, Debug)]
 struct AnchoredRow {
     activity: f64,
     magnitude: f64,
-    is_constant: bool,
 }
 
 impl AnchoredRow {
+    fn u128_to_f64(value: u128) -> f64 {
+        let [
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+        ] = value.to_le_bytes();
+        let lo = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        let hi = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+        mul_pow2(u64_to_f64(hi), 64) + u64_to_f64(lo)
+    }
+
     fn compute(
+        view: WorkingView<'_>,
+        scaling: &Scaling,
+        anchors: &IndexVec<LpCol, f64>,
+        row: LpRow,
+    ) -> Result<RowActivity, Error> {
+        let model = view.model();
+        let (cols, coeffs) = model.row(row).ok_or(Error::DimensionMismatch)?;
+        let mut is_constant = true;
+        for &col in cols {
+            if !view
+                .col_bounds(col)
+                .ok_or(Error::DimensionMismatch)?
+                .is_fixed()
+            {
+                is_constant = false;
+                break;
+            }
+        }
+        if is_constant {
+            let mut exact = Some(ExactRow {
+                activity: 0_i128,
+                magnitude: 0_u128,
+            });
+            for (&col, &coeff) in cols.iter().zip(coeffs) {
+                let Some(state) = exact.as_mut() else {
+                    break;
+                };
+                let interval = view.col_bounds(col).ok_or(Error::DimensionMismatch)?;
+                let Some(&fixed) = interval.lower().as_finite() else {
+                    return Err(Error::InvalidBound);
+                };
+                let term = i128::from(coeff).checked_mul(i128::from(fixed));
+                let next = term.and_then(|value| {
+                    state
+                        .activity
+                        .checked_add(value)
+                        .map(|sum| (sum, state.magnitude.max(value.unsigned_abs())))
+                });
+                exact = next.map(|(activity, magnitude)| ExactRow {
+                    activity,
+                    magnitude,
+                });
+            }
+            return Ok(RowActivity::Constant(exact));
+        }
+        let scaled = Self::compute_scaled(view, scaling, anchors, row)?;
+        Ok(RowActivity::Variable(scaled.activity))
+    }
+
+    fn compute_scaled(
         view: WorkingView<'_>,
         scaling: &Scaling,
         anchors: &IndexVec<LpCol, f64>,
@@ -511,20 +693,17 @@ impl AnchoredRow {
         let mut out = AnchoredRow {
             activity: 0.0,
             magnitude: 0.0,
-            is_constant: true,
         };
         for (&col, &coeff) in cols.iter().zip(coeffs) {
             let term =
                 scaling.scale_coeff(row, col, i64_to_f64(coeff))? * *anchors.get_checked(col)?;
             out.activity += term;
             out.magnitude = f64_max(out.magnitude, term.abs());
-            let interval = view.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-            out.is_constant &= interval.is_fixed();
         }
         Ok(out)
     }
 
-    fn violates(
+    fn violates_scaled(
         &self,
         interval: &Interval<i64>,
         scaling: &Scaling,

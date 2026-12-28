@@ -42,10 +42,17 @@ impl Tightened {
     }
 }
 
-/// Removed row whose multiplier must be rebuilt during recovery.
+/// Selects whether [`Step::lift_singleton_cols`] lifts a primal point or a recession ray.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum LiftMode {
+    Primal,
+    Ray,
+}
+
+/// Removed row or tightened bound whose multiplier or primal value must be rebuilt.
 ///
-/// Rows dropped as redundant and variables moved to a bound need no record: a zero
-/// multiplier and the unchanged reduced-cost sign already certify them.
+/// Rows dropped as redundant and variables fixed directly by valid dual bounds need no
+/// record: a zero multiplier and unchanged dual signs already certify them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     /// Row with one open variable whose bounds replaced the row.
@@ -60,6 +67,21 @@ pub(super) enum Step {
         row: LpRow,
         side: BoundSide,
         cols: Vec<(LpCol, i64)>,
+    },
+    /// Active row that strictly tightened `side` of `col` via exact implied bounds.
+    ImpliedBound {
+        row: LpRow,
+        col: LpCol,
+        coeff: i64,
+        side: BoundSide,
+    },
+    /// Free or implied-free singleton column eliminated together with its sole active row.
+    SingletonCol {
+        row: LpRow,
+        col: LpCol,
+        coeff: i64,
+        side: BoundSide,
+        y_min: i64,
     },
 }
 
@@ -152,13 +174,35 @@ impl Costs {
 }
 
 impl Step {
-    /// Rebuilds the multiplier of the removed row, given the multipliers of all later rows.
-    fn multiplier(
+    fn div_cert_i64(num: &CertValue, denom: i64) -> Result<CertValue, Error> {
+        if denom == 0 {
+            return Err(Error::InvalidCoefficient);
+        }
+        if let Some(v) = num.as_value()
+            && let Some(q) = v.checked_div(&Value::from_i64(denom))
+        {
+            return Ok(CertValue::Small(q));
+        }
+        #[cfg(feature = "bigint")]
+        {
+            use milp_exact::Rational;
+            let q =
+                (num.to_rational() / Rational::from(denom)).map_err(|_| Error::ExactOverflow)?;
+            Ok(CertValue::from_rational(q))
+        }
+        #[cfg(not(feature = "bigint"))]
+        {
+            Err(Error::ExactOverflow)
+        }
+    }
+
+    /// Applies one dual-multiplier recovery step onto `dual`.
+    fn apply(
         &self,
         model: &Model,
-        dual: &IndexVec<LpRow, CertValue>,
+        dual: &mut IndexVec<LpRow, CertValue>,
         costs: Costs,
-    ) -> Result<(LpRow, CertValue), Error> {
+    ) -> Result<(), Error> {
         match self {
             Step::Singleton {
                 row,
@@ -172,68 +216,152 @@ impl Step {
                     Tightened::Upper => rc.is_negative(),
                     Tightened::Both => true,
                 };
-                if rc.is_zero() || !from_row {
-                    return Ok((*row, CertValue::ZERO));
-                }
-                if let Some(rc_v) = rc.as_value()
-                    && let Some(y) = rc_v.checked_div(&Value::from_i64(*coeff))
-                {
-                    return Ok((*row, CertValue::Small(y)));
-                }
-                #[cfg(feature = "bigint")]
-                {
-                    use milp_exact::Rational;
-                    let y = (rc.to_rational() / Rational::from(*coeff))
-                        .map_err(|_| Error::ExactOverflow)?;
-                    Ok((*row, CertValue::from_rational(y)))
-                }
-                #[cfg(not(feature = "bigint"))]
-                {
-                    Err(Error::ExactOverflow)
-                }
+                let y = if rc.is_zero() || !from_row {
+                    CertValue::ZERO
+                } else {
+                    Self::div_cert_i64(&rc, *coeff)?
+                };
+                *dual.get_mut(*row).ok_or(Error::DimensionMismatch)? = y;
+                Ok(())
             }
             Step::Forcing { row, side, cols } => {
                 let mut y = CertValue::ZERO;
                 for &(col, coeff) in cols {
+                    if coeff == 0 {
+                        continue;
+                    }
                     let rc = costs.reduced_cert(model, dual, col)?;
-                    let ratio = if let Some(rc_v) = rc.as_value()
-                        && let Some(q) = rc_v.checked_div(&Value::from_i64(coeff))
-                    {
-                        CertValue::Small(q)
-                    } else {
-                        #[cfg(feature = "bigint")]
-                        {
-                            use milp_exact::Rational;
-                            CertValue::from_rational(
-                                (rc.to_rational() / Rational::from(coeff))
-                                    .map_err(|_| Error::ExactOverflow)?,
-                            )
-                        }
-                        #[cfg(not(feature = "bigint"))]
-                        {
-                            return Err(Error::ExactOverflow);
-                        }
-                    };
+                    let ratio = Self::div_cert_i64(&rc, coeff)?;
                     y = match side {
                         BoundSide::Lower => y.max(ratio),
                         BoundSide::Upper => y.min(ratio),
                     };
                 }
-                Ok((*row, y))
+                *dual.get_mut(*row).ok_or(Error::DimensionMismatch)? = y;
+                Ok(())
             }
+            Step::ImpliedBound {
+                row,
+                col,
+                coeff,
+                side,
+            } => {
+                if *coeff == 0 {
+                    return Ok(());
+                }
+                let rc = costs.reduced_cert(model, dual, *col)?;
+                let from_row = match side {
+                    BoundSide::Lower => !rc.is_negative(),
+                    BoundSide::Upper => rc.is_negative(),
+                };
+                if rc.is_zero() || !from_row {
+                    return Ok(());
+                }
+                let delta = Self::div_cert_i64(&rc, *coeff)?;
+                let cur = dual.get(*row).ok_or(Error::DimensionMismatch)?;
+                let next = if let (Some(a), Some(b)) = (cur.as_value(), delta.as_value())
+                    && let Some(sum) = a.checked_add(&b)
+                {
+                    CertValue::Small(sum)
+                } else {
+                    #[cfg(feature = "bigint")]
+                    {
+                        CertValue::from_rational(cur.to_rational() + delta.to_rational())
+                    }
+                    #[cfg(not(feature = "bigint"))]
+                    {
+                        return Err(Error::ExactOverflow);
+                    }
+                };
+                *dual.get_mut(*row).ok_or(Error::DimensionMismatch)? = next;
+                Ok(())
+            }
+            Step::SingletonCol { .. } => Ok(()),
         }
     }
 
     /// Replays `steps` in reverse, filling the multipliers of removed rows in `dual`.
+    ///
+    /// For [`Costs::Objective`], singleton-column multipliers are pre-seeded first so
+    /// every earlier step sees the exact working reduced costs that existed when it ran.
     pub(super) fn replay(
         steps: &[Step],
         model: &Model,
         dual: &mut IndexVec<LpRow, CertValue>,
         costs: Costs,
     ) -> Result<(), Error> {
+        if matches!(costs, Costs::Objective) {
+            for step in steps {
+                if let Step::SingletonCol { row, y_min, .. } = step {
+                    *dual.get_mut(*row).ok_or(Error::DimensionMismatch)? =
+                        CertValue::from_i64(*y_min);
+                }
+            }
+        }
         for step in steps.iter().rev() {
-            let (row, y) = step.multiplier(model, dual, costs)?;
-            *dual.get_mut(row).ok_or(Error::DimensionMismatch)? = y;
+            step.apply(model, dual, costs)?;
+        }
+        Ok(())
+    }
+
+    /// Reconstructs values of eliminated singleton columns in reverse elimination order.
+    pub(super) fn lift_singleton_cols(
+        steps: &[Step],
+        model: &Model,
+        values: &mut IndexVec<LpCol, CertValue>,
+        mode: LiftMode,
+    ) -> Result<(), Error> {
+        for step in steps.iter().rev() {
+            let Step::SingletonCol {
+                row,
+                col,
+                coeff,
+                side,
+                ..
+            } = step
+            else {
+                continue;
+            };
+            let rhs = match mode {
+                LiftMode::Primal => model
+                    .row_bound(*row)
+                    .ok_or(Error::DimensionMismatch)?
+                    .side(*side)
+                    .finite()
+                    .ok_or(Error::InvalidBound)?,
+                LiftMode::Ray => 0,
+            };
+            let (cols, coeffs) = model.row(*row).ok_or(Error::DimensionMismatch)?;
+            let mut acc = CertValue::from_i64(rhs);
+            for (&other, &a) in cols.iter().zip(coeffs) {
+                if other == *col || a == 0 {
+                    continue;
+                }
+                let val = values.get(other).ok_or(Error::DimensionMismatch)?;
+                if val.is_zero() {
+                    continue;
+                }
+                acc = if let (Some(lhs), Some(v)) = (acc.as_value(), val.as_value())
+                    && let Some(term) = Value::from_i64(a).checked_mul(&v)
+                    && let Some(diff) = lhs.checked_sub(&term)
+                {
+                    CertValue::Small(diff)
+                } else {
+                    #[cfg(feature = "bigint")]
+                    {
+                        use milp_exact::Rational;
+                        CertValue::from_rational(
+                            acc.to_rational() - Rational::from(a) * val.to_rational(),
+                        )
+                    }
+                    #[cfg(not(feature = "bigint"))]
+                    {
+                        return Err(Error::ExactOverflow);
+                    }
+                };
+            }
+            let recovered = Self::div_cert_i64(&acc, *coeff)?;
+            *values.get_mut(*col).ok_or(Error::DimensionMismatch)? = recovered;
         }
         Ok(())
     }
@@ -343,6 +471,7 @@ impl Postsolve {
 
     fn lift_primal(
         &self,
+        original: &Model,
         reduced: &IndexVec<LpCol, CertValue>,
     ) -> Result<IndexVec<LpCol, CertValue>, Error> {
         if reduced.len() != self.cols.len() {
@@ -357,7 +486,27 @@ impl Postsolve {
             let target = self.orig_col(red_col)?;
             *primal.get_mut(target).ok_or(Error::DimensionMismatch)? = x.clone();
         }
+        Step::lift_singleton_cols(&self.steps, original, &mut primal, LiftMode::Primal)?;
         Ok(primal)
+    }
+
+    fn lift_direction(
+        &self,
+        original: &Model,
+        reduced_dir: &[(LpCol, CertValue)],
+    ) -> Result<Vec<(LpCol, CertValue)>, Error> {
+        let mut dir: IndexVec<LpCol, CertValue> = IndexVec::new();
+        dir.fill(self.shape.vars, CertValue::ZERO);
+        for (red_col, d) in reduced_dir {
+            let target = self.orig_col(*red_col)?;
+            *dir.get_mut(target).ok_or(Error::DimensionMismatch)? = d.clone();
+        }
+        Step::lift_singleton_cols(&self.steps, original, &mut dir, LiftMode::Ray)?;
+        Ok(dir
+            .iter()
+            .filter(|(_, d)| !d.is_zero())
+            .map(|(col, d)| (col, d.clone()))
+            .collect())
     }
 
     /// Lifts and re-certifies an optimal certificate from the reduced model onto `original`.
@@ -367,7 +516,7 @@ impl Postsolve {
         cert: &OptimalityCertificate,
     ) -> Result<OptimalityCertificate, Error> {
         self.check_original(original)?;
-        let primal = self.lift_primal(cert.primal())?;
+        let primal = self.lift_primal(original, cert.primal())?;
         if cert.dual().len() != self.rows.len() {
             return Err(Error::DimensionMismatch);
         }
@@ -403,21 +552,17 @@ impl Postsolve {
         reduced_ray: &UnboundedRayCertificate,
     ) -> Result<UnboundedRayCertificate, Error> {
         self.check_original(original)?;
-        let base = self.lift_primal(reduced_ray.base_primal())?;
-        let mut direction: Vec<(LpCol, CertValue)> =
-            Vec::with_capacity(reduced_ray.direction().len());
-        for (red_col, d) in reduced_ray.direction() {
-            let target = self.orig_col(*red_col)?;
-            direction.push((target, d.clone()));
-        }
+        let base = self.lift_primal(original, reduced_ray.base_primal())?;
+        let direction = self.lift_direction(original, reduced_ray.direction())?;
         UnboundedRayCertificate::verify_exact(original, &base, &direction)
     }
 
     /// Recovers a reduced basis [`Partition`] onto the unpresolved `original` model.
     ///
-    /// Removed rows keep their logical slack basic, fixed/substituted variables take
-    /// [`Status::Fixed`], kept nonbasic columns preserve their statuses, and kept basic
-    /// structurals occupy the basis slots vacated by nonbasic kept logicals.
+    /// Removed rows keep their logical slack basic (except singleton-column pairs, which
+    /// swap the eliminated structural into its row's slot), fixed/substituted variables
+    /// take [`Status::Fixed`], kept nonbasic columns preserve their statuses, and kept
+    /// basic structurals occupy the basis slots vacated by nonbasic kept logicals.
     pub(crate) fn recover_basis(
         &self,
         original: &Model,
@@ -438,6 +583,25 @@ impl Postsolve {
 
         for &(orig_col, _) in &self.fixed {
             partition.set_nonbasic_status(structural_col(orig_col), Status::Fixed)?;
+        }
+
+        for step in &self.steps {
+            let Step::SingletonCol { row, col, side, .. } = *step else {
+                continue;
+            };
+            let leaving_status = if original
+                .row_bound(row)
+                .ok_or(Error::DimensionMismatch)?
+                .is_fixed()
+            {
+                Status::Fixed
+            } else if side == BoundSide::Lower {
+                Status::AtLower
+            } else {
+                Status::AtUpper
+            };
+            let slot = TableKind::StateRows.key_from_usize::<Position>(row.index())?;
+            let _ = partition.pivot(slot, structural_col(col), leaving_status)?;
         }
 
         let mut basic_structurals: Vec<Col> = Vec::new();

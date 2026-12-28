@@ -54,7 +54,7 @@ impl BoundsView for Model {
 pub(crate) const DEFAULT_MAX_EXP: u32 = 30;
 
 /// Default maximum number of alternating row/column equilibration passes.
-pub(crate) const DEFAULT_MAX_PASSES: u32 = 8;
+pub(crate) const DEFAULT_MAX_PASSES: u32 = 16;
 
 /// Dyadic row and column scaling exponents for a linear program.
 #[derive(Clone, Debug, PartialEq, Eq)]

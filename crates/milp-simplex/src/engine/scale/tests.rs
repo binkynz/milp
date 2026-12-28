@@ -85,3 +85,107 @@ fn equilibration_caps_excessive_max_exp() {
     let eq = Scaling::equilibrate(&WorkingView::from_model(&model), u32::MAX, 2);
     assert_eq!(eq.max_exp(), 60);
 }
+
+#[test]
+fn equilibration_is_deterministic_bounded_and_improves_ill_conditioned_spread() {
+    assert_eq!(DEFAULT_MAX_PASSES, 16);
+
+    // Skewed 4x4 matrix with raw spread 2^36 and extreme cost/bound magnitudes.
+    let mut builder = Model::builder();
+    let x0 = builder.add_var(box_bound(0, 1_000_000), 1).expect("x0");
+    let x1 = builder.add_var(box_bound(0, 1_000), 1_048_576).expect("x1");
+    let x2 = builder
+        .add_var(box_bound(0, 100), 1_073_741_824)
+        .expect("x2");
+    let x3 = builder.add_var(box_bound(0, 10), i64::MAX / 4).expect("x3");
+    let r0 = builder
+        .add_row_with_entries(
+            box_bound(0, 1_048_576),
+            &[(x0, 1), (x1, 1_024), (x2, 1_048_576), (x3, 1)],
+        )
+        .expect("r0");
+    let r1 = builder
+        .add_row_with_entries(
+            box_bound(0, 1_073_741_824),
+            &[(x0, 1_024), (x1, 1_048_576), (x2, 1_073_741_824)],
+        )
+        .expect("r1");
+    let r2 = builder
+        .add_row_with_entries(
+            box_bound(0, 1_099_511_627_776),
+            &[
+                (x0, 1_048_576),
+                (x2, 1_099_511_627_776),
+                (x3, 1_073_741_824),
+            ],
+        )
+        .expect("r2");
+    let r3 = builder
+        .add_row_with_entries(box_bound(0, 16), &[(x0, 1), (x3, 1_024)])
+        .expect("r3");
+    let model = builder.build().expect("model");
+    let view = WorkingView::from_model(&model);
+
+    let off = Scaling::compute(&view, ScalingMode::Off);
+    let raw_spread = off.max_spread(&model).expect("raw spread");
+
+    let first = Scaling::compute(&view, ScalingMode::Equilibrate);
+    let second = Scaling::compute(&view, ScalingMode::Equilibrate);
+    assert_eq!(first, second);
+
+    let scaled_spread = first.max_spread(&model).expect("scaled spread");
+    assert!(
+        scaled_spread.total_cmp(&(raw_spread / 64.0)).is_lt(),
+        "expected strong spread reduction: raw={raw_spread}, scaled={scaled_spread}"
+    );
+    assert_eq!(
+        first.max_exp(),
+        i32::try_from(DEFAULT_MAX_EXP).expect("exp")
+    );
+    for row in [r0, r1, r2, r3] {
+        let exp = first.row_exp(row).expect("row exp");
+        assert!(exp.abs() <= first.max_exp());
+        assert!(exp.abs() <= 60);
+    }
+    for col in [x0, x1, x2, x3] {
+        let exp = first.col_exp(col).expect("col exp");
+        assert!(exp.abs() <= first.max_exp());
+        assert!(exp.abs() <= 60);
+    }
+
+    // Even with an unbounded request, every row/col exponent stays capped within MAX_ALLOWED_EXP.
+    let wide = Scaling::equilibrate(&view, u32::MAX, DEFAULT_MAX_PASSES);
+    assert_eq!(wide.max_exp(), 60);
+    for row in [r0, r1, r2, r3] {
+        assert!(wide.row_exp(row).expect("row exp").abs() <= 60);
+    }
+    for col in [x0, x1, x2, x3] {
+        assert!(wide.col_exp(col).expect("col exp").abs() <= 60);
+    }
+}
+
+#[test]
+fn equilibration_handles_well_scaled_and_zero_nnz_models() {
+    let mut empty_builder = Model::builder();
+    let _x = empty_builder.add_var(box_bound(0, 1), 1).expect("x");
+    let empty_model = empty_builder.build().expect("empty");
+    let empty_eq = Scaling::compute(
+        &WorkingView::from_model(&empty_model),
+        ScalingMode::Equilibrate,
+    );
+    assert!(empty_eq.is_identity());
+
+    let mut unit_builder = Model::builder();
+    let x0 = unit_builder.add_var(box_bound(0, 1), 1).expect("x0");
+    let x1 = unit_builder.add_var(box_bound(0, 1), 2).expect("x1");
+    let _r0 = unit_builder
+        .add_row_with_entries(box_bound(0, 2), &[(x0, 1), (x1, 1)])
+        .expect("r0");
+    let unit_model = unit_builder.build().expect("unit");
+    let unit_eq = Scaling::compute(
+        &WorkingView::from_model(&unit_model),
+        ScalingMode::Equilibrate,
+    );
+    let spread = unit_eq.max_spread(&unit_model).expect("spread");
+    assert!(spread.total_cmp(&2.0).is_le());
+}

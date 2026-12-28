@@ -10,7 +10,11 @@
 //! - rows whose implied activity lies inside their bounds are dropped;
 //! - rows whose implied activity meets one bound exactly force their variables;
 //! - rows with one open variable become bounds on it, if those bounds are exact `i64`;
-//! - variables that cost and every row push toward one finite bound are fixed there;
+//! - bounded rows tighten exact `i64` implied bounds on open variables;
+//! - variables whose reduced cost is provably signed from row signs and singleton columns
+//!   are fixed at the corresponding finite bound;
+//! - free or implied-free singleton columns are eliminated with their sole active row
+//!   when exact `i64` objective substitution succeeds;
 //! - fixed variables are substituted out, unless a shifted `i64` bound would overflow.
 //!
 //! # References

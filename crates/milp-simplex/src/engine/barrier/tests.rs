@@ -10,6 +10,7 @@ use super::fixtures::{
 };
 use super::ordering::Elimination;
 use super::standard::{Conversion, StandardForm, StdCol, StdRow};
+use super::symbolic::{DenseSplit, MAX_DENSE_COLS};
 use super::{BarrierOutcome, BarrierPoint, solve_barrier};
 use crate::counter::{RunControl, StopKind};
 use crate::engine::bound::WorkingView;
@@ -595,6 +596,253 @@ fn constant_rows_use_the_policy_tolerance() {
     };
     assert!(check_tol(1e-6));
     assert!(!check_tol(1e-3));
+}
+
+#[test]
+fn empty_and_all_fixed_models_take_fast_paths() {
+    let all_fixed = model(
+        ObjSense::Minimize,
+        &[((Some(2), Some(2)), 5), ((Some(-3), Some(-3)), 1)],
+        &[((Some(-1), Some(-1)), &[1, 1])],
+    );
+    assert_optimal(&all_fixed, 7.0);
+
+    let all_fixed_infeasible = model(
+        ObjSense::Minimize,
+        &[((Some(2), Some(2)), 5)],
+        &[((Some(3), Some(3)), &[1])],
+    );
+    assert!(matches!(
+        solve(&all_fixed_infeasible),
+        BarrierOutcome::PrimalInfeasible
+    ));
+
+    let rowless = model(ObjSense::Minimize, &[(NONNEG, 2), (NONNEG, 3)], &[]);
+    with_standard_form(&rowless, |form| {
+        assert_eq!(form.row_count(), 0);
+        let x: IndexVec<StdCol, f64> = IndexVec::constant(form.col_count(), 1.0);
+        let y: IndexVec<StdRow, f64> = IndexVec::new();
+        assert_eq!(form.mul(&x).expect("mul").len(), 0);
+        assert_eq!(
+            form.mul_transpose(&y).expect("mul_transpose").len(),
+            form.col_count()
+        );
+        let order = min_degree(&form);
+        assert_eq!(order.steps().len(), 0);
+        let mut factor = analyzed(&form, order);
+        let mut clock = unlimited_clock();
+        let mut control = RunControl::new(&mut clock);
+        let weights: IndexVec<StdCol, f64> = IndexVec::constant(form.col_count(), 1.0);
+        assert!(
+            factor
+                .factorize(&form, &weights, 1e-12, &mut control)
+                .expect("factorize")
+                .is_none()
+        );
+        assert_eq!(
+            factor
+                .solve(&form, &weights, &y, &mut control)
+                .expect("solve")
+                .len(),
+            0
+        );
+    });
+}
+
+#[test]
+fn constant_rows_use_exact_i128_arithmetic() {
+    let big = 10_000_000_000_000_000_i64;
+    let exact_feasible = model(
+        ObjSense::Minimize,
+        &[
+            ((Some(big), Some(big)), 0),
+            ((Some(1), Some(1)), 0),
+            ((Some(big), Some(big)), 0),
+        ],
+        &[((Some(1), Some(1)), &[1, 1, -1])],
+    );
+    let exact_infeasible = model(
+        ObjSense::Minimize,
+        &[
+            ((Some(big), Some(big)), 0),
+            ((Some(1), Some(1)), 0),
+            ((Some(big), Some(big)), 0),
+        ],
+        &[((Some(2), Some(2)), &[1, 1, -1])],
+    );
+    let policy = SimplexPolicy::builder()
+        .zero_tol(FiniteF64::new(1e-20).expect("finite"))
+        .pivot_tol(FiniteF64::new(1e-19).expect("finite"))
+        .primal_tol(FiniteF64::new(1e-18).expect("finite"))
+        .build()
+        .expect("policy");
+    let numerics = policy.numerics();
+
+    let view_ok = WorkingView::from_model(&exact_feasible);
+    let scaling_ok = Scaling::compute(&view_ok, ScalingMode::Off);
+    assert!(matches!(
+        StandardForm::convert(view_ok, &scaling_ok, numerics).expect("convert"),
+        Conversion::Ready(_)
+    ));
+
+    let view_bad = WorkingView::from_model(&exact_infeasible);
+    let scaling_bad = Scaling::compute(&view_bad, ScalingMode::Off);
+    assert!(matches!(
+        StandardForm::convert(view_bad, &scaling_bad, numerics).expect("convert"),
+        Conversion::Infeasible
+    ));
+}
+
+/// Builds a model with `row_count` equality rows, sparse unit columns on every row, and
+/// `dense_count` dense columns touching `dense_nnz` rows each.
+fn with_dense_columns(
+    row_count: usize,
+    dense_count: usize,
+    dense_nnz: usize,
+    identical_dense: bool,
+) -> Model {
+    let mut builder = Model::builder();
+    let rows: Vec<LpRow> = (0..row_count)
+        .map(|_| builder.add_row(span((Some(2), Some(2)))).expect("row"))
+        .collect();
+    for &row in &rows {
+        builder
+            .add_col_with_entries(span(NONNEG), 3, &[(row, 1)])
+            .expect("sparse");
+    }
+    for dense_idx in 0..dense_count {
+        let shift = if identical_dense {
+            0
+        } else {
+            dense_idx % row_count
+        };
+        let entries: Vec<(LpRow, i64)> = (0..dense_nnz)
+            .map(|offset| {
+                let row = *rows.get((shift + offset) % row_count).expect("row index");
+                let coeff = if identical_dense || (offset + dense_idx) % 2 == 0 {
+                    1
+                } else {
+                    2
+                };
+                (row, coeff)
+            })
+            .collect();
+        builder
+            .add_col_with_entries(span(NONNEG), 1, &entries)
+            .expect("dense");
+    }
+    builder.build().expect("model")
+}
+
+#[test]
+fn dense_columns_split_to_smw_and_solve_accurately() {
+    let lp = with_dense_columns(40, 2, 36, false);
+    with_standard_form(&lp, |form| {
+        let split = DenseSplit::classify(form.matrix(), MAX_DENSE_COLS).expect("split");
+        assert_eq!(split.dense_cols().len(), 2);
+        assert_eq!(
+            split.sparse_cols().len() + split.dense_cols().len(),
+            form.col_count()
+        );
+        let order = min_degree(&form);
+        let mut factor = analyzed(&form, order);
+        assert_eq!(factor.dense_col_count(), 2);
+
+        let weights: IndexVec<StdCol, f64> =
+            IndexVec::try_from_iter([0.25, 1.0, 4.0].into_iter().cycle().take(form.col_count()))
+                .expect("weights");
+        let mut clock = unlimited_clock();
+        let mut control = RunControl::new(&mut clock);
+        assert!(
+            factor
+                .factorize(&form, &weights, 1e-12, &mut control)
+                .expect("factorize")
+                .is_none()
+        );
+        assert_eq!(factor.dense_col_count(), 2);
+        let x = factor
+            .solve(&form, &weights, form.rhs(), &mut control)
+            .expect("solve");
+        let mut image = form.mul_transpose(&x).expect("transpose");
+        for (col, slot) in image.iter_mut() {
+            *slot *= *weights.get_checked(col).expect("weight");
+        }
+        let mut rest = form.mul(&image).expect("mul");
+        assert!(rest.axpy(-1.0, form.rhs()).is_ok());
+        assert!(rest.norm_inf() / (1.0 + form.rhs().norm_inf()) < 1e-10);
+    });
+    let outcome = solve(&lp);
+    let BarrierOutcome::Optimal(point) = outcome else {
+        panic!("expected optimal, got {outcome:?}");
+    };
+    let accuracy = point
+        .accuracy(WorkingView::from_model(&lp))
+        .expect("accuracy");
+    assert!(accuracy.primal <= 1e-7 && accuracy.dual <= 1e-7);
+}
+
+#[test]
+fn dense_split_caps_at_max_dense_cols_and_deduplicates_cliques() {
+    let many_dense = with_dense_columns(40, MAX_DENSE_COLS + 6, 35, false);
+    with_standard_form(&many_dense, |form| {
+        let split = DenseSplit::classify(form.matrix(), MAX_DENSE_COLS).expect("split");
+        assert_eq!(split.dense_cols().len(), MAX_DENSE_COLS);
+        assert_eq!(
+            split.sparse_cols().len() + split.dense_cols().len(),
+            form.col_count()
+        );
+        let order = min_degree(&form);
+        assert_eq!(order.steps().len(), form.row_count());
+    });
+
+    let mut builder = Model::builder();
+    let rows: Vec<LpRow> = (0..12)
+        .map(|_| builder.add_row(span((Some(1), Some(1)))).expect("row"))
+        .collect();
+    for idx in 0..80 {
+        let base = idx % 4;
+        let entries: Vec<(LpRow, i64)> = (0..4)
+            .map(|offset| (*rows.get((base + offset * 3) % 12).expect("row"), 1))
+            .collect();
+        builder
+            .add_col_with_entries(span(NONNEG), 1, &entries)
+            .expect("dup");
+    }
+    let dup_model = builder.build().expect("model");
+    with_standard_form(&dup_model, |form| {
+        let order = min_degree(&form);
+        let weights = IndexVec::constant(form.col_count(), 1.0);
+        assert!(factor_residual(&form, order, &weights) < 1e-10);
+    });
+}
+
+#[test]
+fn smw_falls_back_to_sparse_on_indefinite_schur() {
+    let lp = with_dense_columns(40, 2, 36, true);
+    with_standard_form(&lp, |form| {
+        let order = min_degree(&form);
+        let mut factor = analyzed(&form, order);
+        assert_eq!(factor.dense_col_count(), 2);
+
+        let mut weights: IndexVec<StdCol, f64> = IndexVec::constant(form.col_count(), 1.0);
+        let split = DenseSplit::classify(form.matrix(), MAX_DENSE_COLS).expect("split");
+        for &col in split.dense_cols() {
+            *weights.get_checked_mut(col).expect("dense weight") = 1e18;
+        }
+        let mut clock = unlimited_clock();
+        let mut control = RunControl::new(&mut clock);
+        assert!(
+            factor
+                .factorize(&form, &weights, 1e-15, &mut control)
+                .expect("factorize")
+                .is_none()
+        );
+        assert_eq!(factor.dense_col_count(), 0);
+        let x = factor
+            .solve(&form, &weights, form.rhs(), &mut control)
+            .expect("solve");
+        assert!(x.norm_inf().is_finite());
+    });
 }
 
 proptest! {

@@ -1,9 +1,13 @@
 use std::ops::ControlFlow;
 
 use milp_core::domain::ObjSense;
+use milp_core::index::IndexVec;
 
-use super::space::Iterate;
-use super::{Engine, MAX_REGULARIZATION, Progress};
+use super::space::{Iterate, StepLengths};
+use super::{
+    BASE_REGULARIZATION, CLEAN_STEPS_TO_RELAX, Engine, MAX_REGULARIZATION, Progress,
+    REGULARIZATION_GROWTH,
+};
 use crate::counter::RunControl;
 use crate::engine::barrier::BarrierOutcome;
 use crate::engine::barrier::fixtures::{NONNEG, model, unlimited_clock};
@@ -187,4 +191,55 @@ fn non_finite_residuals_never_yield_a_step() {
             assert!(matches!(progress, Progress::Breakdown), "{progress:?}");
         });
     }
+}
+
+#[test]
+fn split_step_lengths_advance_independently() {
+    with_engine(|engine, _| {
+        let mut point = engine.state.point.clone();
+        point.tau = 1.0;
+        point.kappa = 1.0;
+        *point.x.get_checked_mut(StdCol::new(0)).expect("col") = 1.0;
+        *point.z.get_checked_mut(StdCol::new(0)).expect("col") = 1.0;
+        let mut dir = Iterate {
+            x: IndexVec::constant(point.x.len(), 0.0),
+            z: IndexVec::constant(point.z.len(), 0.0),
+            cap_slack: IndexVec::constant(point.cap_slack.len(), 0.0),
+            cap_dual: IndexVec::constant(point.cap_dual.len(), 0.0),
+            y: IndexVec::constant(point.y.len(), 0.0),
+            tau: 0.0,
+            kappa: 0.0,
+        };
+        *dir.x.get_checked_mut(StdCol::new(0)).expect("col") = -4.0;
+        *dir.z.get_checked_mut(StdCol::new(0)).expect("col") = -2.0;
+        let steps = point.max_steps(&dir).expect("steps");
+        assert!((steps.primal - 0.25).abs() < 1e-12);
+        assert!((steps.dual - 0.5).abs() < 1e-12);
+        let predicted = point.complementarity_after(steps, &dir).expect("predicted");
+        point.advance(steps, &dir).expect("advance");
+        let actual = point.complementarity().expect("actual");
+        assert!((predicted - actual).abs() < 1e-12);
+        assert!((*point.x.get_checked(StdCol::new(0)).expect("x")).abs() < 1e-12);
+        assert!((*point.z.get_checked(StdCol::new(0)).expect("z")).abs() < 1e-12);
+        assert!((StepLengths::uniform(0.3).min() - 0.3).abs() < 1e-12);
+    });
+}
+
+#[test]
+fn relaxable_regularization_escalates_and_relaxes() {
+    with_engine(|engine, _| {
+        assert!((engine.state.regularization - BASE_REGULARIZATION).abs() < 1e-18);
+        engine.state.regularization = BASE_REGULARIZATION * REGULARIZATION_GROWTH;
+        let raised = engine.state.regularization;
+        engine.update_regularization_after_step(0.01);
+        assert!((engine.state.regularization - raised).abs() < 1e-18);
+        for _ in 0..CLEAN_STEPS_TO_RELAX {
+            engine.update_regularization_after_step(0.5);
+        }
+        assert!(engine.state.regularization < raised);
+        for _ in 0..(CLEAN_STEPS_TO_RELAX * 4) {
+            engine.update_regularization_after_step(0.5);
+        }
+        assert!((engine.state.regularization - BASE_REGULARIZATION).abs() < 1e-18);
+    });
 }

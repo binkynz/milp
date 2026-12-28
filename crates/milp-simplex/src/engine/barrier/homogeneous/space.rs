@@ -1,4 +1,4 @@
-//! Homogeneous self-dual iterate, residual, target, and Newton-step data types.
+//! Homogeneous self-dual iterate, step-length, residual, and Newton data types.
 
 use milp_core::index::{IndexVec, Key};
 use milp_core::units::Peak;
@@ -7,6 +7,41 @@ use milp_core::util::f64_min;
 use crate::counter::StopKind;
 use crate::engine::barrier::standard::{StdCap, StdCol, StdRow};
 use crate::error::{Error, Stage};
+
+/// Split primal and dual step lengths in `[0, 1]`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StepLengths {
+    pub(super) primal: f64,
+    pub(super) dual: f64,
+}
+
+impl StepLengths {
+    /// Returns identical primal and dual step lengths.
+    pub(super) const fn uniform(step: f64) -> Self {
+        Self {
+            primal: step,
+            dual: step,
+        }
+    }
+
+    /// Returns the smaller of the primal and dual step lengths, propagating `NaN`.
+    pub(super) fn min(self) -> f64 {
+        f64_min(self.primal, self.dual)
+    }
+
+    /// Scales both step lengths by `factor`.
+    pub(super) fn scaled(self, factor: f64) -> Self {
+        Self {
+            primal: factor * self.primal,
+            dual: factor * self.dual,
+        }
+    }
+
+    /// Returns `true` when both step lengths are finite.
+    pub(super) fn is_finite(self) -> bool {
+        self.primal.is_finite() && self.dual.is_finite()
+    }
+}
 
 /// Point or direction in the homogeneous primal-dual space.
 #[derive(Clone, Debug)]
@@ -21,16 +56,19 @@ pub(super) struct Iterate {
 }
 
 impl Iterate {
-    /// Returns the largest step in `[0, 1]` along `dir` that keeps `self` nonnegative.
+    /// Returns the largest split primal and dual steps in `[0, 1]` along `dir` that keep
+    /// all sign-constrained entries nonnegative.
     ///
-    /// Reports [`Error::NumericalFailure`] when a sign-constrained entry is not finite.
-    pub(super) fn max_step(&self, dir: &Iterate) -> Result<f64, Error> {
-        let mut step = Self::scalar_step(self.tau, dir.tau, 1.0)?;
-        step = Self::scalar_step(self.kappa, dir.kappa, step)?;
-        step = Self::table_step(&self.x, &dir.x, step)?;
-        step = Self::table_step(&self.z, &dir.z, step)?;
-        step = Self::table_step(&self.cap_slack, &dir.cap_slack, step)?;
-        Self::table_step(&self.cap_dual, &dir.cap_dual, step)
+    /// Reports [`Error::NumericalFailure`] when any sign-constrained entry is not finite.
+    pub(super) fn max_steps(&self, dir: &Iterate) -> Result<StepLengths, Error> {
+        let mut primal = Self::scalar_step(self.tau, dir.tau, 1.0)?;
+        primal = Self::table_step(&self.x, &dir.x, primal)?;
+        primal = Self::table_step(&self.cap_slack, &dir.cap_slack, primal)?;
+
+        let mut dual = Self::scalar_step(self.kappa, dir.kappa, 1.0)?;
+        dual = Self::table_step(&self.z, &dir.z, dual)?;
+        dual = Self::table_step(&self.cap_dual, &dir.cap_dual, dual)?;
+        Ok(StepLengths { primal, dual })
     }
 
     fn table_step<K: Key>(
@@ -68,17 +106,19 @@ impl Iterate {
             && self.y.norm_inf().is_finite()
     }
 
-    pub(super) fn advance(&mut self, step: f64, dir: &Iterate) -> Result<(), Error> {
-        if self.x.axpy(step, &dir.x).is_err()
-            || self.z.axpy(step, &dir.z).is_err()
-            || self.cap_slack.axpy(step, &dir.cap_slack).is_err()
-            || self.cap_dual.axpy(step, &dir.cap_dual).is_err()
-            || self.y.axpy(step, &dir.y).is_err()
+    /// Advances primal variables `(x, cap_slack, tau)` by `steps.primal` and dual
+    /// variables `(y, z, cap_dual, kappa)` by `steps.dual`.
+    pub(super) fn advance(&mut self, steps: StepLengths, dir: &Iterate) -> Result<(), Error> {
+        if self.x.axpy(steps.primal, &dir.x).is_err()
+            || self.cap_slack.axpy(steps.primal, &dir.cap_slack).is_err()
+            || self.z.axpy(steps.dual, &dir.z).is_err()
+            || self.cap_dual.axpy(steps.dual, &dir.cap_dual).is_err()
+            || self.y.axpy(steps.dual, &dir.y).is_err()
         {
             return Err(Error::DimensionMismatch);
         }
-        self.tau += step * dir.tau;
-        self.kappa += step * dir.kappa;
+        self.tau += steps.primal * dir.tau;
+        self.kappa += steps.dual * dir.kappa;
         Ok(())
     }
 
@@ -89,6 +129,27 @@ impl Iterate {
                 .dot(&self.cap_dual)
                 .ok_or(Error::DimensionMismatch)?
             + self.tau * self.kappa)
+    }
+
+    /// Computes complementarity after hypothetically stepping along `dir` by `steps`.
+    pub(super) fn complementarity_after(
+        &self,
+        steps: StepLengths,
+        dir: &Iterate,
+    ) -> Result<f64, Error> {
+        let mut sum = (self.tau + steps.primal * dir.tau) * (self.kappa + steps.dual * dir.kappa);
+        for (col, &x) in self.x.iter() {
+            let next_x = x + steps.primal * *dir.x.get_checked(col)?;
+            let next_z = *self.z.get_checked(col)? + steps.dual * *dir.z.get_checked(col)?;
+            sum += next_x * next_z;
+        }
+        for (slot, &slack) in self.cap_slack.iter() {
+            let next_w = slack + steps.primal * *dir.cap_slack.get_checked(slot)?;
+            let next_v =
+                *self.cap_dual.get_checked(slot)? + steps.dual * *dir.cap_dual.get_checked(slot)?;
+            sum += next_w * next_v;
+        }
+        Ok(sum)
     }
 }
 
@@ -139,12 +200,12 @@ pub(super) struct TauColumn {
     pub(super) pivot: f64,
 }
 
-/// Search direction together with the step and residual reduction chosen for it.
+/// Search direction together with the split steps and residual reduction chosen for it.
 #[derive(Clone, Debug)]
 pub(super) struct Search {
     pub(super) dir: Iterate,
-    /// Damped step length.
-    pub(super) step: f64,
+    /// Damped primal and dual step lengths.
+    pub(super) steps: StepLengths,
     /// Fraction of the linear residuals that a full step removes.
     pub(super) eta: f64,
 }
@@ -152,8 +213,8 @@ pub(super) struct Search {
 /// Result of one factorization and step computation.
 #[derive(Clone, Debug)]
 pub(super) enum Progress {
-    /// Direction and damped step length.
-    Step(Box<Iterate>, f64),
+    /// Direction and damped split step lengths.
+    Step(Box<Iterate>, StepLengths),
     /// A stop condition fired during factorization or the solves.
     Stopped(StopKind),
     /// No usable direction exists even at the strongest regularization.

@@ -12,7 +12,13 @@
 //!
 //! A limit with `tau > 0` yields an optimal pair; one with `kappa > 0` proves primal or
 //! dual infeasibility. Each iteration factors the normal equations once and solves for an
-//! affine predictor and a centered second-order corrector.
+//! affine predictor and a centered second-order corrector with split primal/dual step
+//! lengths and relaxable diagonal regularization.
+//!
+//! Submodules:
+//! - `space`: iterate, split step lengths, residuals, targets, and Newton containers.
+//! - `step`: Mehrotra predictor-corrector directions and condensed solves.
+//! - `terminate`: residual evaluation and optimality/infeasibility checks.
 //!
 //! References: X. Xu, P.-F. Hung, and Y. Ye (1996), "A simplified homogeneous and
 //! self-dual linear programming algorithm and its implementation", *Annals of Operations
@@ -20,19 +26,20 @@
 //! method", *SIAM Journal on Optimization*.
 
 mod space;
+mod step;
+mod terminate;
 
 use std::ops::ControlFlow;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::IndexVec;
-use milp_core::units::Peak;
-use milp_core::util::{f64_max, f64_min, u64_to_f64, usize_to_u64};
+use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
-use self::space::{Condensed, Iterate, Progress, Residuals, Search, Targets, TauColumn};
+use self::space::{Iterate, Progress, Residuals, Search, StepLengths};
+use super::BarrierOutcome;
 use super::cholesky::NormalFactor;
 use super::ordering::Elimination;
-use super::standard::{StandardForm, StdCap, StdCol, StdRow};
-use super::{BarrierOutcome, BarrierPoint};
+use super::standard::{StandardForm, StdCol};
 use crate::counter::{RunControl, StopKind};
 use crate::engine::bound::WorkingView;
 use crate::error::{Error, Stage};
@@ -56,14 +63,20 @@ const RECENTER: f64 = 0.5;
 /// Fraction of the distance to the boundary taken by each step.
 const BOUNDARY_FRACTION: f64 = 0.9995;
 
-/// Initial diagonal shift of the normal equations, relative to each diagonal entry.
-const MIN_REGULARIZATION: f64 = 1e-15;
+/// Starting (and relaxed floor) relative diagonal shift of the normal equations.
+const BASE_REGULARIZATION: f64 = 1e-12;
 
 /// Largest relative diagonal shift of the normal equations.
-const MAX_REGULARIZATION: f64 = 1e-11;
+const MAX_REGULARIZATION: f64 = 1e-6;
 
-/// Growth of the diagonal shift after a harmful direction.
+/// Growth of the diagonal shift after a factorization or direction failure.
 const REGULARIZATION_GROWTH: f64 = 100.0;
+
+/// Relaxation factor applied after consecutive clean steps.
+const REGULARIZATION_RELAX: f64 = 0.1;
+
+/// Consecutive clean steps required before relaxing regularization back toward baseline.
+const CLEAN_STEPS_TO_RELAX: u32 = 2;
 
 /// A full step may leave at most this multiple of the current residual.
 const HARM_FACTOR: f64 = 2.0;
@@ -112,6 +125,8 @@ struct BarrierState {
     weights: IndexVec<StdCol, f64>,
     /// Relative diagonal shift of the normal equations.
     regularization: f64,
+    /// Consecutive clean steps completed at the current regularization.
+    clean_steps: u32,
 }
 
 /// Interior-point iteration state.
@@ -171,7 +186,8 @@ impl<'a> Engine<'a> {
                     kappa: 1.0,
                 },
                 weights: IndexVec::constant(cols, 1.0),
-                regularization: MIN_REGULARIZATION,
+                regularization: BASE_REGULARIZATION,
+                clean_steps: 0,
             },
         }))
     }
@@ -198,12 +214,13 @@ impl<'a> Engine<'a> {
             }
             control.record_iteration();
             self.update_weights()?;
-            let (dir, step) = match self.solve_step(&residuals, control)? {
-                Progress::Step(dir, step) => (dir, step),
+            let (dir, steps) = match self.solve_step(&residuals, control)? {
+                Progress::Step(dir, steps) => (dir, steps),
                 Progress::Stopped(stop) => return Ok(BarrierOutcome::Stopped(stop)),
                 Progress::Breakdown => return Ok(BarrierOutcome::NumericalLimit),
             };
-            if step.total_cmp(&STALL_STEP).is_lt() {
+            let min_step = steps.min();
+            if min_step.total_cmp(&STALL_STEP).is_lt() {
                 stalls += 1;
                 if stalls >= MAX_STALLS {
                     return Ok(BarrierOutcome::NumericalLimit);
@@ -211,17 +228,39 @@ impl<'a> Engine<'a> {
             } else {
                 stalls = 0;
             }
-            self.state.point.advance(step, &dir)?;
+            self.state.point.advance(steps, &dir)?;
+            self.update_regularization_after_step(min_step);
         }
         Ok(BarrierOutcome::NumericalLimit)
     }
 
-    /// Factors the normal equations and computes one damped step.
-    ///
-    /// Dependent rows with contradictory right-hand sides can amplify rounding until the
-    /// direction adds more residual than it removes, or until it is not finite at all. The
-    /// regularization then grows, and keeps its value for later iterations. At the strongest
-    /// regularization a harmful direction is accepted, but a non-finite one never is.
+    /// Relaxes regularization gently back toward [`BASE_REGULARIZATION`] after clean steps.
+    fn update_regularization_after_step(&mut self, min_step: f64) {
+        if min_step.total_cmp(&SHORT_STEP).is_lt() {
+            self.state.clean_steps = 0;
+            return;
+        }
+        if self
+            .state
+            .regularization
+            .total_cmp(&BASE_REGULARIZATION)
+            .is_le()
+        {
+            self.state.clean_steps = 0;
+            return;
+        }
+        self.state.clean_steps = self.state.clean_steps.saturating_add(1);
+        if self.state.clean_steps >= CLEAN_STEPS_TO_RELAX {
+            self.state.clean_steps = 0;
+            self.state.regularization = f64_max(
+                self.state.regularization * REGULARIZATION_RELAX,
+                BASE_REGULARIZATION,
+            );
+        }
+    }
+
+    /// Factors the normal equations and computes one damped split step, escalating
+    /// regularization only when factorization or the resulting direction fails.
     fn solve_step(
         &mut self,
         residuals: &Residuals,
@@ -241,14 +280,15 @@ impl<'a> Engine<'a> {
                 }
                 other => return other,
             }
-            self.state.regularization *= REGULARIZATION_GROWTH;
+            self.state.clean_steps = 0;
+            self.state.regularization = f64_min(
+                self.state.regularization * REGULARIZATION_GROWTH,
+                MAX_REGULARIZATION,
+            );
         }
     }
 
-    /// Computes one damped step at the current regularization.
-    ///
-    /// Reports [`Progress::Breakdown`] when the direction is unusable, or harmful while
-    /// `is_strongest` is `false`.
+    /// Computes one damped split step at the current regularization.
     fn attempt_step(
         &mut self,
         residuals: &Residuals,
@@ -265,20 +305,40 @@ impl<'a> Engine<'a> {
             return Ok(Progress::Stopped(stop));
         }
         let column = self.tau_column(control)?;
-        let Search { dir, step, eta } = self.search_direction(residuals, &column, control)?;
-        // A stop cuts refinement short, so the direction must not be used after one.
+        let Search { dir, steps, eta } = self.search_direction(residuals, &column, control)?;
         if let Some(stop) = control.stop_reason() {
             return Ok(Progress::Stopped(stop));
         }
         let error = self.newton_error(residuals, &dir, eta)?.norm();
-        if !step.is_finite() || !error.is_finite() || !dir.is_finite() {
+        if !steps.is_finite() || !error.is_finite() || !dir.is_finite() {
             return Ok(Progress::Breakdown);
         }
         let limit = HARM_FACTOR * f64_max(residuals.norm(), HARMLESS_ERROR);
-        if is_strongest || error.total_cmp(&limit).is_le() {
-            Ok(Progress::Step(Box::new(dir), step))
+        if !is_strongest && error.total_cmp(&limit).is_gt() {
+            return Ok(Progress::Breakdown);
+        }
+        let safe_steps = self.safeguard_split_steps(&dir, steps, limit)?;
+        Ok(Progress::Step(Box::new(dir), safe_steps))
+    }
+
+    /// Falls back to equal step lengths if differing `alpha_p` and `alpha_d` inject a
+    /// harmful residual perturbation through the shared `tau` variable.
+    fn safeguard_split_steps(
+        &self,
+        dir: &Iterate,
+        steps: StepLengths,
+        limit: f64,
+    ) -> Result<StepLengths, Error> {
+        if steps.primal.total_cmp(&steps.dual).is_eq() {
+            return Ok(steps);
+        }
+        let mut trial = self.state.point.clone();
+        trial.advance(steps, dir)?;
+        let trial_norm = self.residuals(&trial)?.norm();
+        if trial_norm.is_finite() && trial_norm.total_cmp(&limit).is_le() {
+            Ok(steps)
         } else {
-            Ok(Progress::Breakdown)
+            Ok(StepLengths::uniform(steps.min()))
         }
     }
 
@@ -289,482 +349,6 @@ impl<'a> Engine<'a> {
         } else {
             Err(Error::NumericalFailure {
                 stage: Stage::BarrierDivisor,
-            })
-        }
-    }
-
-    /// Predicts, picks the centering weight, corrects, and returns the damped step.
-    fn search_direction(
-        &self,
-        residuals: &Residuals,
-        column: &TauColumn,
-        control: &mut RunControl<'_>,
-    ) -> Result<Search, Error> {
-        let mu = self.mean_complementarity()?;
-        let affine_targets = self.targets(0.0, None)?;
-        let affine = self.direction(residuals, column, &affine_targets, 1.0, control)?;
-        let slack = 1.0 - self.state.point.max_step(&affine)?;
-        let sigma = slack * slack * slack;
-
-        let targets = self.targets(sigma * mu, Some(&affine))?;
-        let mut eta = 1.0 - sigma;
-        let mut dir = self.direction(residuals, column, &targets, eta, control)?;
-        let mut step = self.state.point.max_step(&dir)?;
-        if step.total_cmp(&SHORT_STEP).is_lt() {
-            let targets = self.targets(RECENTER * mu, None)?;
-            let centered_eta = 1.0 - RECENTER;
-            let centered = self.direction(residuals, column, &targets, centered_eta, control)?;
-            let centered_step = self.state.point.max_step(&centered)?;
-            if centered_step.total_cmp(&step).is_gt() {
-                dir = centered;
-                step = centered_step;
-                eta = centered_eta;
-            }
-        }
-        Ok(Search {
-            dir,
-            step: BOUNDARY_FRACTION * step,
-            eta,
-        })
-    }
-
-    fn mean_complementarity(&self) -> Result<f64, Error> {
-        let pairs = usize_to_u64(self.ctx.form.col_count())
-            .saturating_add(usize_to_u64(self.ctx.form.caps().len()))
-            .saturating_add(1);
-        Ok(self.state.point.complementarity()? / u64_to_f64(pairs))
-    }
-
-    /// Evaluates the linear residuals of the embedding at `point`.
-    fn residuals(&self, point: &Iterate) -> Result<Residuals, Error> {
-        let mut primal = self.ctx.form.mul(&point.x)?;
-        for (row, slot) in primal.iter_mut() {
-            *slot = *self.ctx.form.rhs().get_checked(row)? * point.tau - *slot;
-        }
-        let mut dual = self.ctx.form.mul_transpose(&point.y)?;
-        for (col, slot) in dual.iter_mut() {
-            *slot = *self.ctx.form.costs().get_checked(col)? * point.tau
-                - *slot
-                - *point.z.get_checked(col)?;
-        }
-        let mut cap = IndexVec::with_capacity(self.ctx.form.caps().len());
-        let primal_obj = self
-            .ctx
-            .form
-            .costs()
-            .dot(&point.x)
-            .ok_or(Error::DimensionMismatch)?;
-        let mut dual_obj = self
-            .ctx
-            .form
-            .rhs()
-            .dot(&point.y)
-            .ok_or(Error::DimensionMismatch)?;
-        for (slot, entry) in self.ctx.form.caps().iter() {
-            let multiplier = *point.cap_dual.get_checked(slot)?;
-            *dual.get_checked_mut(entry.col)? += multiplier;
-            dual_obj -= entry.bound * multiplier;
-            let _ = cap.push(
-                entry.bound * point.tau
-                    - *point.x.get_checked(entry.col)?
-                    - *point.cap_slack.get_checked(slot)?,
-            )?;
-        }
-        Ok(Residuals {
-            primal,
-            cap,
-            dual,
-            gap: point.kappa + primal_obj - dual_obj,
-            primal_obj,
-            dual_obj,
-        })
-    }
-
-    /// Returns a terminal outcome once the iterate proves one.
-    fn classify(&self, residuals: &Residuals) -> Result<Option<BarrierOutcome>, Error> {
-        if let Some(point) = self.optimal_point(residuals)? {
-            return Ok(Some(BarrierOutcome::Optimal(point)));
-        }
-        let tau = self.state.point.tau;
-        let kappa = self.state.point.kappa;
-        if !tau.is_finite()
-            || !kappa.is_finite()
-            || !residuals.primal_obj.is_finite()
-            || !residuals.dual_obj.is_finite()
-            || kappa.total_cmp(&(RAY_RATIO * tau)).is_le()
-        {
-            return Ok(None);
-        }
-        if residuals.dual_obj.total_cmp(&0.0).is_gt() {
-            let mut worst = Peak::ZERO;
-            for (col, &value) in residuals.dual.iter() {
-                worst.raise((*self.ctx.form.costs().get_checked(col)? * tau - value).abs());
-            }
-            let worst = worst.get();
-            if worst.is_finite() && worst.total_cmp(&(RAY_TOL * residuals.dual_obj)).is_le() {
-                return Ok(Some(BarrierOutcome::PrimalInfeasible));
-            }
-        }
-        if residuals.primal_obj.total_cmp(&0.0).is_lt() {
-            let mut worst = Peak::ZERO;
-            for (row, &value) in residuals.primal.iter() {
-                worst.raise((*self.ctx.form.rhs().get_checked(row)? * tau - value).abs());
-            }
-            for (slot, &value) in residuals.cap.iter() {
-                let entry = self
-                    .ctx
-                    .form
-                    .caps()
-                    .get(slot)
-                    .ok_or(Error::DimensionMismatch)?;
-                worst.raise((entry.bound * tau - value).abs());
-            }
-            let worst = worst.get();
-            if worst.is_finite() && worst.total_cmp(&(RAY_TOL * -residuals.primal_obj)).is_le() {
-                return Ok(Some(BarrierOutcome::DualInfeasible));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Recovers the original-space point when both the embedding and the unscaled
-    /// residuals meet the policy tolerances.
-    fn optimal_point(&self, residuals: &Residuals) -> Result<Option<BarrierPoint>, Error> {
-        let tau = self.state.point.tau;
-        if !tau.is_finite() || tau.total_cmp(&0.0).is_le() {
-            return Ok(None);
-        }
-        let primal_tol = TARGET_MARGIN * self.ctx.numerics.primal_tol().get();
-        let dual_tol = TARGET_MARGIN * self.ctx.numerics.dual_tol().get();
-        let mut is_close = residuals
-            .primal
-            .norm_inf()
-            .total_cmp(&(primal_tol * tau * self.ctx.rhs_scale))
-            .is_le()
-            && residuals
-                .dual
-                .norm_inf()
-                .total_cmp(&(dual_tol * tau * self.ctx.cost_scale))
-                .is_le();
-        for (slot, &value) in residuals.cap.iter() {
-            let entry = self
-                .ctx
-                .form
-                .caps()
-                .get(slot)
-                .ok_or(Error::DimensionMismatch)?;
-            let scale = 1.0 + entry.bound.abs();
-            is_close &= value.abs().total_cmp(&(primal_tol * tau * scale)).is_le();
-        }
-        if !is_close {
-            return Ok(None);
-        }
-        let primal_obj = self.ctx.form.unscale_objective(residuals.primal_obj / tau);
-        let dual_obj = self.ctx.form.unscale_objective(residuals.dual_obj / tau);
-        let total = primal_obj + self.ctx.form.offset();
-        if !primal_obj.is_finite() || !dual_obj.is_finite() || !total.is_finite() {
-            return Ok(None);
-        }
-        // Both objectives share the offset, so the gap is taken before adding it.
-        let gap = (primal_obj - dual_obj).abs();
-        // The offset may cancel the objective, so it takes part in the scale.
-        let scale = 1.0 + f64_max(total.abs(), self.ctx.form.offset().abs());
-        if gap
-            .total_cmp(&(f64_min(primal_tol, dual_tol) * scale))
-            .is_gt()
-        {
-            return Ok(None);
-        }
-        let mut x = self.state.point.x.clone();
-        let mut y = self.state.point.y.clone();
-        for value in x.as_mut_slice() {
-            *value /= tau;
-        }
-        for value in y.as_mut_slice() {
-            *value /= tau;
-        }
-        let point = self.ctx.form.recover(self.ctx.view, &x, &y)?;
-        let accuracy = point.accuracy(self.ctx.view)?;
-        let is_accurate = accuracy
-            .primal
-            .total_cmp(&self.ctx.numerics.primal_tol().get())
-            .is_le()
-            && accuracy
-                .dual
-                .total_cmp(&self.ctx.numerics.dual_tol().get())
-                .is_le();
-        Ok(is_accurate.then_some(point))
-    }
-
-    /// Refreshes the diagonal weights from the current iterate.
-    fn update_weights(&mut self) -> Result<(), Error> {
-        let len = self.state.weights.len();
-        for col_idx in 0..len {
-            let col = StdCol::new(u32::try_from(col_idx).map_err(|_| Error::DimensionMismatch)?);
-            let x = Self::divisor(*self.state.point.x.get_checked(col)?)?;
-            *self.state.weights.get_checked_mut(col)? =
-                *self.state.point.z.get_checked(col)? / x + PRIMAL_REGULARIZATION;
-        }
-        for (slot, entry) in self.ctx.form.caps().iter() {
-            *self.state.weights.get_checked_mut(entry.col)? += self.cap_ratio(slot)?;
-        }
-        for value in self.state.weights.as_mut_slice() {
-            *value = 1.0 / *value;
-        }
-        Ok(())
-    }
-
-    /// Returns `v / w` for the cap at `slot`.
-    fn cap_ratio(&self, slot: StdCap) -> Result<f64, Error> {
-        Ok(*self.state.point.cap_dual.get_checked(slot)?
-            / Self::divisor(*self.state.point.cap_slack.get_checked(slot)?)?)
-    }
-
-    /// Builds complementarity targets `center - x z`, less the second-order term of `affine`.
-    fn targets(&self, center: f64, affine: Option<&Iterate>) -> Result<Targets, Error> {
-        let point = &self.state.point;
-        let mut out = Targets {
-            xz: IndexVec::with_capacity(point.x.len()),
-            cap: IndexVec::with_capacity(point.cap_slack.len()),
-            tau_kappa: center - point.tau * point.kappa,
-        };
-        for (col, &x) in point.x.iter() {
-            let mut value = center - x * *point.z.get_checked(col)?;
-            if let Some(dir) = affine {
-                value -= *dir.x.get_checked(col)? * *dir.z.get_checked(col)?;
-            }
-            let _ = out.xz.push(value)?;
-        }
-        for (slot, &slack) in point.cap_slack.iter() {
-            let mut value = center - slack * *point.cap_dual.get_checked(slot)?;
-            if let Some(dir) = affine {
-                value -= *dir.cap_slack.get_checked(slot)? * *dir.cap_dual.get_checked(slot)?;
-            }
-            let _ = out.cap.push(value)?;
-        }
-        if let Some(dir) = affine {
-            out.tau_kappa -= dir.tau * dir.kappa;
-        }
-        Ok(out)
-    }
-
-    /// Solves for the part of the direction proportional to `d tau`.
-    ///
-    /// Reports [`Error::NumericalFailure`] unless the pivot is finite and positive.
-    fn tau_column(&self, control: &mut RunControl<'_>) -> Result<TauColumn, Error> {
-        // Costs shifted by the cap coupling `u v / w`.
-        let mut lean = self.ctx.form.costs().clone();
-        for (slot, entry) in self.ctx.form.caps().iter() {
-            let ratio = self.cap_ratio(slot)?;
-            *lean.get_checked_mut(entry.col)? -= entry.bound * ratio;
-        }
-        let Condensed { y, x } = self.condensed_solve(self.ctx.form.rhs(), &lean, control)?;
-        // `kappa / tau + b^T y - c^T x + u^T (v / w) (u - x)` collapses to this sum of
-        // squares, which stays positive where the direct form would cancel.
-        let mut pivot = self.state.point.kappa / Self::divisor(self.state.point.tau)?;
-        for (col, &value) in x.iter() {
-            let inverse = *self.state.point.z.get_checked(col)?
-                / Self::divisor(*self.state.point.x.get_checked(col)?)?;
-            pivot += (inverse + PRIMAL_REGULARIZATION) * value * value;
-        }
-        for (row, &value) in y.iter() {
-            pivot += *self.state.factor.shifts().get_checked(row)? * value * value;
-        }
-        for (slot, entry) in self.ctx.form.caps().iter() {
-            let ratio = self.cap_ratio(slot)?;
-            let slide = entry.bound - *x.get_checked(entry.col)?;
-            pivot += ratio * slide * slide;
-        }
-        let pivot = Self::divisor(pivot)?;
-        Ok(TauColumn { y, x, pivot })
-    }
-
-    /// Solves the condensed system for the given right-hand sides.
-    fn condensed_solve(
-        &self,
-        primal: &IndexVec<StdRow, f64>,
-        dual: &IndexVec<StdCol, f64>,
-        control: &mut RunControl<'_>,
-    ) -> Result<Condensed, Error> {
-        let mut weighted = dual.clone();
-        for (col, slot) in weighted.iter_mut() {
-            *slot *= *self.state.weights.get_checked(col)?;
-        }
-        let mut rhs = self.ctx.form.mul(&weighted)?;
-        if rhs.axpy(1.0, primal).is_err() {
-            return Err(Error::DimensionMismatch);
-        }
-        let y = self
-            .state
-            .factor
-            .solve(self.ctx.form, &self.state.weights, &rhs, control)?;
-        let mut x = self.ctx.form.mul_transpose(&y)?;
-        for (col, slot) in x.iter_mut() {
-            *slot = (*slot - *dual.get_checked(col)?) * *self.state.weights.get_checked(col)?;
-        }
-        let _ = control.record(CounterFamily::Scan, self.ctx.scan_ops);
-        if !y.norm_inf().is_finite() || !x.norm_inf().is_finite() {
-            return Err(Error::NumericalFailure {
-                stage: Stage::BarrierCondensed,
-            });
-        }
-        Ok(Condensed { y, x })
-    }
-
-    /// Solves the Newton system that reduces every linear residual by factor `1 - eta`.
-    ///
-    /// Near a solution, or when the `d tau` column is huge because `b` is outside the
-    /// range of `A`, the reduced solve cancels. Refining the full system recovers the
-    /// lost digits. A stop condition ends refinement early.
-    fn direction(
-        &self,
-        residuals: &Residuals,
-        column: &TauColumn,
-        targets: &Targets,
-        eta: f64,
-        control: &mut RunControl<'_>,
-    ) -> Result<Iterate, Error> {
-        let mut dir = self.reduced_direction(residuals, column, targets, eta, control)?;
-        let accepted = REFINE_TOL * eta * residuals.norm() + REFINE_FLOOR;
-        let mut error = self.newton_error(residuals, &dir, eta)?;
-        let mut norm = error.norm();
-        let settled = Targets {
-            xz: IndexVec::constant(self.state.point.x.len(), 0.0),
-            cap: IndexVec::constant(self.state.point.cap_slack.len(), 0.0),
-            tau_kappa: 0.0,
-        };
-        for _ in 0..MAX_REFINEMENTS {
-            if norm.total_cmp(&accepted).is_le() || control.is_stopped() {
-                break;
-            }
-            let mut trial = match self.reduced_direction(&error, column, &settled, 1.0, control) {
-                Ok(trial) => trial,
-                // The unrefined direction is still finite and may be good enough.
-                Err(Error::NumericalFailure { .. }) => break,
-                Err(other) => return Err(other),
-            };
-            trial.advance(1.0, &dir)?;
-            let next = self.newton_error(residuals, &trial, eta)?;
-            let _ = control.record(CounterFamily::Scan, self.ctx.scan_ops);
-            let next_norm = next.norm();
-            if !next_norm.is_finite() || next_norm.total_cmp(&(0.5 * norm)).is_gt() {
-                break;
-            }
-            dir = trial;
-            norm = next_norm;
-            error = next;
-        }
-        Ok(dir)
-    }
-
-    /// Returns the part of `eta * residuals` that `dir` fails to remove.
-    fn newton_error(
-        &self,
-        residuals: &Residuals,
-        dir: &Iterate,
-        eta: f64,
-    ) -> Result<Residuals, Error> {
-        let mut error = self.residuals(dir)?;
-        if error.primal.axpy(eta, &residuals.primal).is_err()
-            || error.cap.axpy(eta, &residuals.cap).is_err()
-            || error.dual.axpy(eta, &residuals.dual).is_err()
-        {
-            return Err(Error::DimensionMismatch);
-        }
-        error.gap += eta * residuals.gap;
-        Ok(error)
-    }
-
-    /// Solves the Newton system once by elimination.
-    ///
-    /// Reports [`Error::NumericalFailure`] when a denominator has underflowed or the
-    /// direction is not finite.
-    fn reduced_direction(
-        &self,
-        residuals: &Residuals,
-        column: &TauColumn,
-        targets: &Targets,
-        eta: f64,
-        control: &mut RunControl<'_>,
-    ) -> Result<Iterate, Error> {
-        let point = &self.state.point;
-        let tau = Self::divisor(point.tau)?;
-        let mut primal = residuals.primal.clone();
-        for value in primal.as_mut_slice() {
-            *value *= eta;
-        }
-        let mut dual: IndexVec<StdCol, f64> = IndexVec::with_capacity(point.x.len());
-        for (col, &x) in point.x.iter() {
-            let x = Self::divisor(x)?;
-            let _ = dual.push(
-                eta * *residuals.dual.get_checked(col)? - *targets.xz.get_checked(col)? / x,
-            )?;
-        }
-        // `cap_rest` is the part of `d v` that depends on neither `d x` nor `d tau`.
-        let mut cap_rest: IndexVec<StdCap, f64> = IndexVec::with_capacity(point.cap_slack.len());
-        let mut gap = eta * residuals.gap + targets.tau_kappa / tau;
-        for (slot, entry) in self.ctx.form.caps().iter() {
-            let rest = (*targets.cap.get_checked(slot)?
-                - *point.cap_dual.get_checked(slot)? * eta * *residuals.cap.get_checked(slot)?)
-                / Self::divisor(*point.cap_slack.get_checked(slot)?)?;
-            *dual.get_checked_mut(entry.col)? += rest;
-            gap += entry.bound * rest;
-            let _ = cap_rest.push(rest)?;
-        }
-        let Condensed {
-            y: mut dy,
-            x: mut dx,
-        } = self.condensed_solve(&primal, &dual, control)?;
-        gap += self
-            .ctx
-            .form
-            .costs()
-            .dot(&dx)
-            .ok_or(Error::DimensionMismatch)?
-            - self
-                .ctx
-                .form
-                .rhs()
-                .dot(&dy)
-                .ok_or(Error::DimensionMismatch)?;
-        for (slot, entry) in self.ctx.form.caps().iter() {
-            let ratio = self.cap_ratio(slot)?;
-            gap += entry.bound * ratio * *dx.get_checked(entry.col)?;
-        }
-        let dtau = gap / Self::divisor(column.pivot)?;
-        if dy.axpy(dtau, &column.y).is_err() || dx.axpy(dtau, &column.x).is_err() {
-            return Err(Error::DimensionMismatch);
-        }
-
-        let mut dz: IndexVec<StdCol, f64> = IndexVec::with_capacity(dx.len());
-        for (col, &delta) in dx.iter() {
-            let value = (*targets.xz.get_checked(col)? - *point.z.get_checked(col)? * delta)
-                / *point.x.get_checked(col)?;
-            let _ = dz.push(value)?;
-        }
-        let mut cap_slack = IndexVec::with_capacity(cap_rest.len());
-        let mut cap_dual = IndexVec::with_capacity(cap_rest.len());
-        for (slot, entry) in self.ctx.form.caps().iter() {
-            let ratio = self.cap_ratio(slot)?;
-            let slide = entry.bound * dtau - *dx.get_checked(entry.col)?;
-            let _ = cap_slack.push(eta * *residuals.cap.get_checked(slot)? + slide)?;
-            let _ = cap_dual.push(*cap_rest.get_checked(slot)? - ratio * slide)?;
-        }
-        let kappa = (targets.tau_kappa - point.kappa * dtau) / tau;
-        let dir = Iterate {
-            x: dx,
-            z: dz,
-            cap_slack,
-            cap_dual,
-            y: dy,
-            tau: dtau,
-            kappa,
-        };
-        if dir.is_finite() {
-            Ok(dir)
-        } else {
-            Err(Error::NumericalFailure {
-                stage: Stage::BarrierDirection,
             })
         }
     }

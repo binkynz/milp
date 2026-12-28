@@ -894,3 +894,261 @@ proptest! {
         prop_assert_eq!(format!("{outcome:?}"), format!("{:?}", run(&lp)));
     }
 }
+
+#[test]
+fn implied_bound_tightening_on_mixed_exact_and_fractional_singleton_row() {
+    // 6 <= 3x <= 11 has exact lower bound x >= 2 and fractional upper bound x <= 11/3.
+    let rows: [(Bounds, &[(usize, i64)]); 1] = [((Some(6), Some(11)), &[(0, 3)])];
+    for sense in [MIN, MAX] {
+        let lp = model(sense, 4, &[(NONNEG, 1)], &rows);
+        let outcome = check(&lp);
+        let Outcome::Reduced(reduced) = outcome else {
+            panic!("expected reduced model keeping fractional upper bound");
+        };
+        assert_eq!(
+            reduced.model().var_bounds(LpCol::new(0)),
+            Some(&interval((Some(2), None)))
+        );
+    }
+    // Negative coefficient on ranged row: -11 <= -3x <= -6 tightens x >= 2 exactly.
+    let neg_rows: [(Bounds, &[(usize, i64)]); 1] = [((Some(-11), Some(-6)), &[(0, -3)])];
+    let lp = model(MIN, 0, &[(NONNEG, 2)], &neg_rows);
+    let outcome = check(&lp);
+    let Outcome::Reduced(reduced) = outcome else {
+        panic!("expected reduced model");
+    };
+    assert_eq!(
+        reduced.model().var_bounds(LpCol::new(0)),
+        Some(&interval((Some(2), None)))
+    );
+}
+
+#[test]
+fn implied_bound_tightening_on_bounded_and_ranged_rows_recovers_exact_certificates() {
+    // Row 0 tightens x0 <= 10 (and x1 <= 10), keeping both rows active in the core.
+    let rows: [(Bounds, &[(usize, i64)]); 2] = [
+        ((Some(2), Some(10)), &[(0, 1), (1, 1)]),
+        ((Some(-5), Some(12)), &[(0, 2), (1, -1)]),
+    ];
+    let cols = [((Some(0), Some(100)), -3), ((Some(0), Some(100)), -1)];
+    for sense in [MIN, MAX] {
+        let lp = model(sense, 5, &cols, &rows);
+        let outcome = check(&lp);
+        let Outcome::Reduced(reduced) = outcome else {
+            panic!("expected reduced");
+        };
+        assert_eq!(
+            reduced.model().var_bounds(LpCol::new(0)),
+            Some(&interval((Some(0), Some(10))))
+        );
+    }
+
+    // Free variable bounded by a ranged row with a negative coefficient.
+    let free_rows: [(Bounds, &[(usize, i64)]); 2] = [
+        ((Some(2), Some(8)), &[(0, -2), (1, 2)]),
+        ((Some(-4), Some(6)), &[(0, 1), (1, 3)]),
+    ];
+    let free_cols = [(FREE, -1), ((Some(0), Some(4)), 2)];
+    let _ = check(&model(MIN, 0, &free_cols, &free_rows));
+    let _ = check(&model(MAX, 0, &free_cols, &free_rows));
+
+    // Implied-bound tightening exposing exact infeasibility lifts cleanly through Farkas.
+    let infeas_rows: [(Bounds, &[(usize, i64)]); 2] = [
+        ((None, Some(6)), &[(0, 1), (1, 1)]),
+        ((Some(7), None), &[(0, 1)]),
+    ];
+    let infeas = model(
+        MIN,
+        0,
+        &[((Some(0), Some(50)), 1), ((Some(0), Some(50)), 1)],
+        &infeas_rows,
+    );
+    assert!(matches!(check(&infeas), Outcome::Infeasible(_)));
+}
+
+#[test]
+fn dual_bound_fixing_uses_singleton_columns_and_preserves_certificates() {
+    // Row 0 is an equality; x1 (singleton, >= 0, cost 1) bounds y0 <= 1,
+    // so rc_0 = 5 - y0 - y1 >= 4 > 0 fixes x0 = 0 even though row 0 is an equality.
+    let rows: [(Bounds, &[(usize, i64)]); 2] = [
+        ((Some(4), Some(4)), &[(0, 1), (1, 1)]),
+        ((None, Some(3)), &[(0, 1), (2, 1)]),
+    ];
+    let cols = [(NONNEG, 5), (NONNEG, 1), ((Some(0), Some(10)), 2)];
+    for sense in [MIN, MAX] {
+        let lp = model(sense, 2, &cols, &rows);
+        let outcome = check(&lp);
+        // x0 is dual-bound fixed to 0 via x1's singleton-column bound, collapsing both rows.
+        assert!(
+            matches!(outcome, Outcome::Optimal(_) | Outcome::Reduced(_)),
+            "unexpected outcome: {outcome:?}"
+        );
+        if let Outcome::Reduced(reduced) = outcome {
+            assert!(reduced.model().var_count() < 3);
+        }
+    }
+
+    // Fractional ratio from singleton column (c1 / a01 = 1/3) fixes x0 = 0 directly.
+    // The extra term `-x3` (`x3 >= 0`) keeps `x1` unbounded above during row propagation.
+    let frac_rows: [(Bounds, &[(usize, i64)]); 2] = [
+        ((Some(6), Some(6)), &[(0, 1), (1, 3), (3, -1)]),
+        ((None, Some(4)), &[(0, 2), (2, 1)]),
+    ];
+    let frac_cols = [
+        (NONNEG, 2),
+        (NONNEG, 1),
+        ((Some(-5), Some(5)), 0),
+        (NONNEG, 1),
+    ];
+    let frac_outcome = check(&model(MIN, 0, &frac_cols, &frac_rows));
+    assert_eq!(reduced_shape(&frac_outcome).0, 2);
+
+    // Upper-bound dual fixing via negative coefficient and rc_hi <= 0.
+    let upper_rows: [(Bounds, &[(usize, i64)]); 2] = [
+        ((Some(2), Some(2)), &[(0, -1), (1, 1)]),
+        ((None, Some(5)), &[(0, -1), (2, 1)]),
+    ];
+    let upper_cols = [
+        ((Some(0), Some(4)), -5),
+        (NONNEG, 1),
+        ((Some(0), Some(10)), 1),
+    ];
+    assert!(matches!(
+        check(&model(MIN, 0, &upper_cols, &upper_rows)),
+        Outcome::Optimal(_)
+    ));
+    let _ = check(&model(MAX, 0, &upper_cols, &upper_rows));
+
+    // Dual-infeasible singleton column must never cause an unsound variable fixing.
+    let dual_bad_rows: [(Bounds, &[(usize, i64)]); 1] = [((None, Some(5)), &[(0, 1), (1, 1)])];
+    let dual_bad = model(MIN, 0, [(NONNEG, 5), (FREE, 2)].as_slice(), &dual_bad_rows);
+    assert!(matches!(check(&dual_bad), Outcome::Unbounded(_)));
+
+    // Infeasible LP with equality row and singleton column lifts Farkas cleanly.
+    let inf_rows: [(Bounds, &[(usize, i64)]); 2] = [
+        ((Some(4), Some(4)), &[(0, 1), (1, 1)]),
+        ((None, Some(-1)), &[(0, 1)]),
+    ];
+    let inf_lp = model(MIN, 0, &[(NONNEG, 5), (NONNEG, 1)], &inf_rows);
+    assert!(matches!(check(&inf_lp), Outcome::Infeasible(_)));
+}
+
+#[test]
+fn singleton_column_and_implied_free_reduction_preserve_all_outcomes_and_basis() {
+    // Free singleton column x0 in equality, inequality, and ranged rows (MIN and MAX).
+    let eq_rows: [(Bounds, &[(usize, i64)]); 3] = [
+        ((Some(5), Some(5)), &[(0, 1), (1, 1), (2, 2)]),
+        ((Some(-4), Some(4)), &[(1, 1), (2, 2)]),
+        ((Some(-3), Some(5)), &[(1, 3), (2, -1)]),
+    ];
+    let eq_cols = [(FREE, 3), (FREE, 1), (FREE, 2)];
+    for sense in [MIN, MAX] {
+        let lp = model(sense, -2, &eq_cols, &eq_rows);
+        let outcome = check(&lp);
+        assert_eq!(reduced_shape(&outcome), (2, 2));
+        if let Outcome::Reduced(reduced) = outcome {
+            let red_part =
+                Partition::new_logical(reduced.model().bounds().as_slice().iter().copied(), 2, 2)
+                    .expect("reduced partition");
+            let recovered = reduced
+                .postsolve()
+                .recover_basis(&lp, &red_part)
+                .expect("recover basis");
+            recovered.verify().expect("valid bijection");
+            assert!(recovered.is_basic(structural_col(LpCol::new(0))));
+        }
+    }
+
+    // Implied-free bounded singleton column with negative coefficient on a ranged row.
+    let imp_rows: [(Bounds, &[(usize, i64)]); 1] = [((Some(2), Some(8)), &[(0, -1), (1, 1)])];
+    let imp_cols = [((Some(-10), Some(10)), 2), ((Some(0), Some(4)), 1)];
+    for sense in [MIN, MAX] {
+        let outcome = check(&model(sense, 3, &imp_cols, &imp_rows));
+        assert!(matches!(outcome, Outcome::Optimal(_)));
+    }
+
+    // Chained singleton-column eliminations require pre-seeded dual replay and reverse primal lift.
+    let chain_rows: [(Bounds, &[(usize, i64)]); 2] = [
+        ((Some(5), Some(5)), &[(0, 1), (1, 1)]),
+        ((None, Some(4)), &[(1, 1), (2, 1)]),
+    ];
+    let chain_cols = [(FREE, 10), (FREE, 3), ((Some(0), Some(3)), 1)];
+    assert!(matches!(
+        check(&model(MIN, 1, &chain_cols, &chain_rows)),
+        Outcome::Optimal(_)
+    ));
+    let _ = check(&model(MAX, 1, &chain_cols, &chain_rows));
+
+    // Interleaved ImpliedBound + SingletonCol on the same inequality row.
+    let inter_rows: [(Bounds, &[(usize, i64)]); 1] = [((None, Some(5)), &[(0, 1), (1, 1)])];
+    let inter_cols = [((Some(0), Some(10)), -2), ((Some(0), Some(10)), -5)];
+    assert!(matches!(
+        check(&model(MIN, 0, &inter_cols, &inter_rows)),
+        Outcome::Optimal(_)
+    ));
+    let _ = check(&model(MAX, 0, &inter_cols, &inter_rows));
+
+    // Implied-equal bound tightening fixes x0 = 5 directly and preserves optimality.
+    let eq_fix_rows: [(Bounds, &[(usize, i64)]); 2] = [
+        ((Some(5), None), &[(0, 1), (1, 1)]),
+        ((None, Some(5)), &[(0, 1), (2, -1)]),
+    ];
+    let eq_fix_cols = [
+        ((Some(0), Some(10)), 1),
+        ((Some(-10), Some(0)), 2),
+        ((Some(0), Some(10)), 3),
+    ];
+    assert!(matches!(
+        check(&model(MIN, 0, &eq_fix_cols, &eq_fix_rows)),
+        Outcome::Optimal(_)
+    ));
+    assert!(matches!(
+        check(&model(MAX, 0, &eq_fix_cols, &eq_fix_rows)),
+        Outcome::Optimal(_)
+    ));
+
+    // Unbounded ray lifted through ImpliedBound tightening.
+    let unb_ib_rows: [(Bounds, &[(usize, i64)]); 1] = [((Some(4), None), &[(0, 1), (1, 2)])];
+    let unb_ib_cols = [((Some(0), Some(2)), -1), (NONNEG, -3)];
+    assert!(matches!(
+        check(&model(MIN, 0, &unb_ib_cols, &unb_ib_rows)),
+        Outcome::Unbounded(_)
+    ));
+
+    // Unbounded ray lifted cleanly through a free singleton column.
+    let unb_rows: [(Bounds, &[(usize, i64)]); 1] = [((None, Some(10)), &[(0, 1), (1, 1)])];
+    let unb_cols = [(FREE, 0), (NONNEG, -1)];
+    assert!(matches!(
+        check(&model(MIN, 0, &unb_cols, &unb_rows)),
+        Outcome::Unbounded(_)
+    ));
+    let unb_max_cols = [(FREE, 0), (NONNEG, 1)];
+    assert!(matches!(
+        check(&model(MAX, 0, &unb_max_cols, &unb_rows)),
+        Outcome::Unbounded(_)
+    ));
+
+    // Infeasible LP with an eliminated free singleton column still lifts Farkas cleanly.
+    let inf_valid: [(Bounds, &[(usize, i64)]); 2] = [
+        ((Some(5), Some(5)), &[(0, 1), (1, 1)]),
+        ((Some(4), None), &[(1, 1)]),
+    ];
+    let inf_cols = [(FREE, 2), ((Some(0), Some(2)), 1)];
+    assert!(matches!(
+        check(&model(MIN, 0, &inf_cols, &inf_valid)),
+        Outcome::Infeasible(_)
+    ));
+}
+
+#[test]
+fn singleton_col_refuses_overflowing_objective_substitution() {
+    let big = i64::MAX;
+    let rows: [(Bounds, &[(usize, i64)]); 3] = [
+        ((Some(2), Some(2)), &[(0, 1), (1, 1), (2, 1)]),
+        ((Some(-4), Some(4)), &[(1, 1), (2, 2)]),
+        ((Some(-3), Some(5)), &[(1, 3), (2, -1)]),
+    ];
+    let cols = [(FREE, big), (FREE, 1), (FREE, 1)];
+    let lp = model(MIN, 1, &cols, &rows);
+    assert_eq!(reduced_shape(&check(&lp)), (3, 3));
+}

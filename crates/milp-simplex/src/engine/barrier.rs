@@ -6,8 +6,9 @@
 //! certificates.
 //!
 //! - `standard`: scaled standard-form conversion and point recovery.
-//! - `ordering`: minimum-degree elimination order.
-//! - `cholesky`: sparse `L D L^T` of the normal equations with iterative refinement.
+//! - `ordering`: minimum-degree elimination order with clique deduplication.
+//! - `symbolic`: dense-column splitting and static CSC symbolic analysis.
+//! - `cholesky`: static CSC `L D L^T` with Sherman-Morrison-Woodbury dense columns.
 //! - `homogeneous`: predictor-corrector iterations and termination.
 
 mod cholesky;
@@ -16,6 +17,7 @@ pub(crate) mod fixtures;
 mod homogeneous;
 mod ordering;
 mod standard;
+mod symbolic;
 
 use std::ops::ControlFlow;
 
@@ -24,7 +26,7 @@ use milp_core::index::IndexVec;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, i64_to_f64};
 
-use self::homogeneous::Engine;
+pub(crate) use self::homogeneous::Engine;
 use self::standard::{Conversion, StandardForm};
 use crate::counter::{RunControl, StopKind};
 use crate::engine::bound::WorkingView;

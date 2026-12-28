@@ -5,19 +5,23 @@
 //! merges the cliques that contain it into one. Degrees are the usual approximate upper
 //! bounds from the quotient-graph minimum-degree method, and ties break on row index.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::{BitSet, IndexVec, define_index_id};
 use milp_core::sparse::Matrix;
-use milp_core::util::usize_to_u64;
+use milp_core::util::{u32_to_usize, usize_to_u64};
 
 use super::standard::{StdCol, StdRow};
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
 #[cfg(test)]
 use crate::error::TableKind;
+
+/// Minimum column nonzeros before a column may be classified as dense.
+pub(super) const DENSE_COL_MIN_NNZ: usize = 32;
 
 define_index_id! {
     /// Pivot position in the elimination order.
@@ -48,9 +52,17 @@ impl Elimination {
         Elimination::from_steps(IndexVec::try_from_iter((0..count).map(StdRow::new))?)
     }
 
+    /// Returns `true` when a column with `col_nnz` entries over `row_count` rows would
+    /// cause quadratic clique blowup in the sparse normal-equation graph.
+    pub(super) fn is_dense_column(col_nnz: usize, row_count: usize) -> bool {
+        col_nnz >= DENSE_COL_MIN_NNZ
+            && col_nnz.saturating_mul(col_nnz) > row_count.saturating_mul(4)
+    }
+
     /// Computes a minimum-degree order for the pattern of `A D A^T`.
     ///
-    /// Work is charged and stop conditions are polled per column and per pivot.
+    /// Dense columns are excluded from the clique cover and identical column cliques are
+    /// deduplicated. Work is charged and stop conditions are polled per column and pivot.
     ///
     /// # Errors
     ///
@@ -59,6 +71,19 @@ impl Elimination {
         matrix: &Matrix<StdRow, StdCol, f64>,
         control: &mut RunControl<'_>,
     ) -> Result<ControlFlow<StopKind, Elimination>, Error> {
+        let row_count = u32_to_usize(matrix.row_count());
+        if row_count == 0 {
+            return Ok(ControlFlow::Continue(Elimination {
+                steps: IndexVec::new(),
+                ranks: IndexVec::new(),
+            }));
+        }
+        if matrix.col_count() == 0 {
+            return Elimination::from_steps(IndexVec::try_from_iter(
+                (0..matrix.row_count()).map(StdRow::new),
+            )?)
+            .map(ControlFlow::Continue);
+        }
         match QuotientGraph::new(matrix, control)? {
             ControlFlow::Continue(graph) => graph.eliminate(control),
             ControlFlow::Break(stop) => Ok(ControlFlow::Break(stop)),
@@ -102,30 +127,39 @@ impl QuotientGraph {
         matrix: &Matrix<StdRow, StdCol, f64>,
         control: &mut RunControl<'_>,
     ) -> Result<ControlFlow<StopKind, QuotientGraph>, Error> {
-        let row_count = matrix.row_count();
+        let row_count = u32_to_usize(matrix.row_count());
         let mut graph = QuotientGraph {
             cliques: IndexVec::new(),
             member_of: IndexVec::try_from_iter((0..row_count).map(|_| Vec::new()))?,
             degrees: IndexVec::try_from_iter((0..row_count).map(|_| 0))?,
             queue: BTreeSet::new(),
-            marked: BitSet::new(row_count),
+            marked: BitSet::new(matrix.row_count()),
             ops: 0,
         };
+        let mut seen: BTreeSet<Cow<'_, [StdRow]>> = BTreeSet::new();
         for col in (0..matrix.col_count()).map(StdCol::new) {
             let (rows, _) = matrix.col(col).ok_or(Error::DimensionMismatch)?;
-            if rows.len() < 2 {
+            if rows.len() < 2 || Elimination::is_dense_column(rows.len(), row_count) {
                 continue;
             }
-            let clique = graph.cliques.push(rows.to_vec())?;
-            for &row in rows {
-                graph
-                    .member_of
-                    .get_mut(row)
-                    .ok_or(Error::DimensionMismatch)?
-                    .push(clique);
-                *graph.degrees.get_checked_mut(row)? += rows.len() - 1;
-            }
             graph.ops += usize_to_u64(rows.len());
+            let canonical = Self::canonical_clique(rows);
+            if canonical.len() >= 2
+                && !Elimination::is_dense_column(canonical.len(), row_count)
+                && seen.insert(canonical.clone())
+            {
+                let clique = graph.cliques.push(canonical.into_owned())?;
+                let members = graph.cliques.get(clique).ok_or(Error::DimensionMismatch)?;
+                let added = members.len() - 1;
+                for &row in members {
+                    graph
+                        .member_of
+                        .get_mut(row)
+                        .ok_or(Error::DimensionMismatch)?
+                        .push(clique);
+                    *graph.degrees.get_checked_mut(row)? += added;
+                }
+            }
             if let Some(stop) = graph.checkpoint(control) {
                 return Ok(ControlFlow::Break(stop));
             }
@@ -136,6 +170,21 @@ impl QuotientGraph {
             graph.queue.insert((*degree, row));
         }
         Ok(ControlFlow::Continue(graph))
+    }
+
+    /// Returns a strictly ascending, duplicate-free view of `rows`, borrowing when possible.
+    fn canonical_clique(rows: &[StdRow]) -> Cow<'_, [StdRow]> {
+        if rows.windows(2).all(|pair| match pair {
+            [left, right] => left < right,
+            _ => true,
+        }) {
+            Cow::Borrowed(rows)
+        } else {
+            let mut sorted = rows.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            Cow::Owned(sorted)
+        }
     }
 
     /// Charges the operations accumulated since the last call and polls for a stop.
