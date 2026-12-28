@@ -399,6 +399,65 @@ impl Recompute {
         Ok((maintenance::Health::of(primal.and(dual), solve), flipped))
     }
 
+    /// Checks `y` and `d` under the current factor without flipping any nonbasic variable:
+    /// returns whether the factor is clean and whether any non-fixed nonbasic (or interior free
+    /// nonbasic) is dual-infeasible beyond tolerance.
+    pub(crate) fn check_duals_preserving(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+        tolerances: &policy::SimplexPolicy,
+    ) -> Result<(maintenance::Health, bool), session::InvariantError> {
+        let dual = self.duals(inverse, scaling, state, tolerances.acceptance.residual)?;
+        self.charge(counter::Pass::over(u64::from(state.partition().vars())));
+        let infeasible = self.any_dual_infeasible(state, tolerances.numerical.feasibility.dual)?;
+        let solve = self.solve_error(inverse, scaling, state, tolerances.acceptance.solve_error)?;
+        Ok((maintenance::Health::of(dual, solve), infeasible))
+    }
+
+    fn any_dual_infeasible(
+        &self,
+        state: &state::State,
+        tolerance: f64,
+    ) -> Result<bool, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: &"recompute::any_dual_infeasible",
+        };
+        let partition = state.partition();
+        let domain = state.domain();
+        let price = state.price();
+        let vars = partition.vars();
+        let sides = partition.side_slice();
+        let reduced = price.reduced_slice();
+        for slot in 0..vars {
+            let var = slot::Var::from_slot(slot);
+            let side = *sides.get(slot as usize).ok_or(missing)?;
+            let d = *reduced.get(slot as usize).ok_or(missing)?;
+            if side == 0 || domain.fixed(var)? {
+                continue;
+            }
+            if !d.is_finite() || f64::from(side) * d < -tolerance {
+                return Ok(true);
+            }
+        }
+        if self.preserves_free() {
+            let primal = state.primal();
+            for var in domain.free() {
+                let (d, value) = (price.reduced(var)?, primal.value(var)?);
+                if partition.is_basic(var)?
+                    || d.is_nan()
+                    || d.abs() <= tolerance
+                    || !domain.is_free_interior(var, value)
+                {
+                    continue;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Solves for the sum of at most `SOLVE_ERROR_COLUMNS` basic columns spread evenly over the
     /// positions, whose exact solution is one at their positions and zero elsewhere, and measures
     /// how far the factor misses it. A factor that passed and has taken no update since is not tested

@@ -252,6 +252,14 @@ impl<'b> DualBasis<'b> {
         self.shared.verify_duals(env, self.pricing, budget, reason)
     }
 
+    pub(crate) fn verify_duals_if_feasible(
+        &mut self,
+        state: &mut state::State,
+        scaling: &scale::Scaling,
+    ) -> Result<bool, session::InvariantError> {
+        self.shared.verify_duals_if_feasible(state, scaling)
+    }
+
     pub(crate) fn sample(
         &mut self,
         sample: &mut trace::Sample,

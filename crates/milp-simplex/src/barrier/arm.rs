@@ -33,7 +33,8 @@ enum Stage {
 #[derive(Debug)]
 struct Polish {
     session: session::Session,
-    // Where the primal method starts over if the dual one runs into numerical trouble.
+    // Where the primal method starts over if the dual one runs into numerical trouble or doubts
+    // its optimum.
     landing: Option<snapshot::Snapshot>,
 }
 
@@ -261,12 +262,18 @@ impl Polish {
             bound: solve::Bound::SteeringOnly,
         };
         let cause = match self.session.solve_with_clock(request, cancel, clock)? {
-            // An optimum on a stand-in for an open side is not a vertex yet.
-            solve::Outcome::Optimal(view)
-                if view.vertex_confirmation() == solve::solution::VertexConfirmation::Confirmed =>
-            {
-                return Ok((Stage::Settled(Box::new(self.session)), true));
-            }
+            solve::Outcome::Optimal(view) => match view.vertex_confirmation() {
+                solve::solution::VertexConfirmation::Confirmed => {
+                    return Ok((Stage::Settled(Box::new(self.session)), true));
+                }
+                solve::solution::VertexConfirmation::Doubted => {
+                    return self.retry_primal();
+                }
+                // An optimum on a stand-in for an open side is not a vertex yet.
+                solve::solution::VertexConfirmation::SteeredSurrogate => {
+                    return Ok((Stage::Retired, true));
+                }
+            },
             solve::Outcome::Unsolved(solve::Unsolved { cause, .. }) => cause,
             _ => return Ok((Stage::Retired, true)),
         };
@@ -275,15 +282,18 @@ impl Polish {
                 let progressed = self.session.counters().pivots > before;
                 Ok((Stage::Polish(self), progressed))
             }
-            solve::Cause::Numerical(_) => {
-                let Some(landing) = self.landing.take() else {
-                    return Ok((Stage::Retired, true));
-                };
-                self.session.load(&landing)?;
-                self.session.set_method(policy::Method::Primal)?;
-                Ok((Stage::Polish(self), true))
-            }
+            solve::Cause::Numerical(_) => self.retry_primal(),
         }
+    }
+
+    // Restarts once from the landing basis with primal simplex when dual polish fails or doubts.
+    fn retry_primal(mut self: Box<Self>) -> Result<(Stage, bool), barrier::Error> {
+        let Some(landing) = self.landing.take() else {
+            return Ok((Stage::Retired, true));
+        };
+        self.session.load(&landing)?;
+        self.session.set_method(policy::Method::Primal)?;
+        Ok((Stage::Polish(self), true))
     }
 }
 
@@ -327,5 +337,35 @@ mod tests {
         arm.stage = stage;
         arm.advance(u64::MAX, u64::MAX, None, &mut clock).unwrap();
         assert!(arm.take().unwrap().is_optimal());
+    }
+
+    #[test]
+    fn retry_primal_uses_landing_once_then_retires() {
+        let program = fixture::Planted {
+            rows: 12,
+            columns: 24,
+            dense: 0,
+            seed: 2,
+        }
+        .program();
+        let model = Arc::new(program.model);
+        let mut session = session::Session::new(model, policy::SimplexPolicy::default());
+        session.set_method(policy::Method::Dual).unwrap();
+        let snapshot = session.basis(snapshot::Weights::Drop);
+        let polish = Box::new(Polish {
+            session,
+            landing: Some(snapshot),
+        });
+
+        let (stage, progressed) = polish.retry_primal().unwrap();
+        assert!(progressed);
+        let Stage::Polish(next) = stage else {
+            panic!("expected primal retry stage");
+        };
+        assert!(next.landing.is_none());
+
+        let (stage, progressed) = next.retry_primal().unwrap();
+        assert!(progressed);
+        assert!(matches!(stage, Stage::Retired));
     }
 }

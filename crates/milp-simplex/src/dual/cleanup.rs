@@ -625,6 +625,84 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_cleanup_rounds_skip_primal_cleanup_when_restored_costs_are_dual_feasible() {
+        // Minimize 2*x0 + x1 s.t. x0 + x1 <= 4, x0 >= 0, x1 >= 0.
+        // Slack basis (0, 0) is already optimal under true costs; perturbing x0 positively keeps
+        // the restored basis dual-feasible, so acceptance skips cleanup::solve and keeps trust.
+        let mut build = builder::Builder::new();
+        let x0 = build.column(fixture::bounds(0, 10)).unwrap();
+        let x1 = build.column(fixture::bounds(0, 10)).unwrap();
+        build
+            .row(fixture::terms([(x0, 1), (x1, 1)]), row::Range::AtMost(4))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([(x0, 2), (x1, 1)])).unwrap();
+        let model = Arc::new(build.build());
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let defaults = policy::SimplexPolicy::default();
+        let test_policy = policy::SimplexPolicy {
+            pricing: policy::PricingPolicy {
+                devex: policy::Devex::Off,
+                chuzr: policy::Chuzr::Gauged,
+                ..policy::PricingPolicy::default()
+            },
+            ..policy::SimplexPolicy::default()
+        };
+        let mut shared = basis::Basis::new(&scaling, test_policy);
+        let mut pricing = pricing::Pricing::new(
+            (scaling.rows(), scaling.structurals()),
+            (test_policy.pricing.devex, test_policy.pricing.chuzr),
+        );
+        let mut counters = counter::Counters::default();
+        let mut step = iteration::StepState {
+            ratio: ratio::Ratio::default(),
+            perturbation: perturbation::Perturbation::new(
+                defaults.perturbation.mode,
+                defaults.perturbation.raise,
+            ),
+            budget: crate::basis::work::Budget::new(
+                solve::Pivots::new(1_000),
+                crate::basis::work::Work::NONE,
+            ),
+            progress: iteration::Progress::new(),
+        };
+
+        assert!(
+            dual_basis::DualBasis::new(&mut shared, &mut pricing)
+                .refactor(&mut st, &scaling, &mut counters, None, None)
+                .unwrap()
+                .is_some()
+        );
+        dual_basis::DualBasis::new(&mut shared, &mut pricing)
+            .primal(&mut st, &scaling)
+            .unwrap();
+
+        st.perturb(x0.into(), 1.0).unwrap();
+        let mut acc = acceptance::Acceptance::new(0);
+        let allowance = state::domain::Allowance::Loose(policy::Feasibility::default().primal);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let verdict = acc
+            .accept(
+                dual_basis::DualBasis::new(&mut shared, &mut pricing),
+                &mut step,
+                (&mut st, &scaling, &mut counters),
+                allowance,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+
+        assert_eq!(verdict, acceptance::Verdict::Optimal);
+        assert_eq!(acc.branch(), acceptance::Branch::Altered);
+        assert_eq!(counters.pivots, 0);
+        assert!(matches!(
+            shared.trust().standing(),
+            basis::maintenance::Standing::Verified(_)
+        ));
+        assert!(shared.maintenance.recompute.take_passed() > 0);
+    }
+
+    #[test]
     fn find_entering_prefers_largest_violation_then_lowest_var() {
         let mut build = builder::Builder::new();
         let x0 = build.column(fixture::bounds(0, 10)).unwrap();

@@ -296,6 +296,29 @@ impl super::Basis {
         Ok(verified)
     }
 
+    /// Checks dual feasibility after restoring costs without flipping any nonbasic variable.
+    /// Returns `true` when the current factor is clean and dual-feasible as it stands; otherwise
+    /// leaves the basis primal-feasible for cleanup.
+    pub(crate) fn verify_duals_if_feasible(
+        &mut self,
+        state: &mut state::State,
+        scaling: &scale::Scaling,
+    ) -> Result<bool, session::InvariantError> {
+        let (health, infeasible) = self.maintenance.recompute.check_duals_preserving(
+            &mut self.inverse,
+            scaling,
+            state,
+            &self.tolerances.policy,
+        )?;
+        if health == maintenance::Health::Clean && !infeasible {
+            self.maintenance
+                .trust
+                .verified(Verified::Trusted(Moved::Kept));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn run_verification(
         &mut self,
         mut attempt: Attempt,

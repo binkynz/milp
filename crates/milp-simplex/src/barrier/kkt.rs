@@ -516,10 +516,22 @@ impl Solver {
         }
         let rhs = self.arrange(systems, &rows)?;
         let whole = whole.unwrap_or(rows);
+        let goals = self.refine_goals(&rhs, &whole, spare);
+        self.conjugate(form, rhs, &goals, clock)
+    }
+
+    // Per-equation CG tolerances, clamping rows by `spare.rows` and left-out columns by
+    // `spare.columns`.
+    fn refine_goals<const N: usize>(
+        &self,
+        rhs: &[lanes::Lanes<N>],
+        whole: &[lanes::Lanes<N>],
+        spare: [Spare; N],
+    ) -> Vec<lanes::Lanes<N>> {
         let mut lanes = spare.into_iter().enumerate();
         let goal: lanes::Lanes<N> = std::array::from_fn(|_| {
             lanes.next().map_or(0.0, |(at, spare)| {
-                let largest = lanes::lane(&whole, at)
+                let largest = lanes::lane(whole, at)
                     .fold(0.0, |norm, value| kernel::max_norm(value.abs(), norm));
                 if largest.is_finite() {
                     (CONJUGATE_GOAL * largest.max(1e-12)).max(spare.rows)
@@ -528,14 +540,20 @@ impl Solver {
                 }
             })
         });
-        let goals: Vec<lanes::Lanes<N>> = PermIdx::all()
-            .zip(&rhs)
+        PermIdx::all()
+            .zip(rhs)
             .map(|(at, entry)| match self.matrix.left_out(at) {
-                Some(_) => entry.map(|entry| CONJUGATE_GOAL * (1.0 + entry.abs())),
+                Some(_) => lanes::zipped(*entry, spare.map(|s| s.columns), |entry, spare| {
+                    let base = CONJUGATE_GOAL * (1.0 + entry.abs());
+                    if base.is_finite() {
+                        base.max(spare)
+                    } else {
+                        base
+                    }
+                }),
                 None => goal,
             })
-            .collect();
-        self.conjugate(form, rhs, &goals, clock)
+            .collect()
     }
 
     // The solutions with multipliers `y` and the values `value_of` gives for each column and its
@@ -932,6 +950,46 @@ mod tests {
         );
         assert!(last <= first, "{last} vs {first}");
         Ok(())
+    }
+
+    #[test]
+    fn left_out_column_cg_goals_are_clamped_by_spare_columns() {
+        let form = planted(60, 3);
+        let kept: Vec<bool> = (0..form.by_column.count())
+            .map(|column| form.by_column.length(column).unwrap() <= 30)
+            .collect();
+        let mut clock = fixture::clock();
+        let solver = fixture::solver(&form, &kept, &mut clock);
+        assert!(solver.separated(&form) > 0);
+
+        let dim = solver.symbolic.dimension();
+        let rhs = vec![[1.0, 2.0]; dim];
+        let whole = vec![[1.0, 2.0]; form.equations()];
+        let spare = [
+            kkt::Spare {
+                columns: 1e-2,
+                rows: 1e-3,
+            },
+            kkt::Spare {
+                columns: 0.0,
+                rows: 0.0,
+            },
+        ];
+        let goals = solver.refine_goals(&rhs, &whole, spare);
+        let mut saw_left_out = false;
+        let mut saw_row = false;
+        for (at, [first, second]) in kkt::PermIdx::all().zip(goals) {
+            if solver.matrix.left_out(at).is_some() {
+                saw_left_out = true;
+                assert_eq!(first, 1e-2);
+                assert_eq!(second, kkt::CONJUGATE_GOAL * (1.0 + 2.0));
+            } else {
+                saw_row = true;
+                assert_eq!(first, 1e-3);
+                assert_eq!(second, kkt::CONJUGATE_GOAL * 2.0);
+            }
+        }
+        assert!(saw_left_out && saw_row);
     }
 
     #[test]

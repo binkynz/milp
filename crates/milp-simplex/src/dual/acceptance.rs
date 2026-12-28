@@ -149,6 +149,10 @@ impl Acceptance {
         if self.rounds >= self.limit {
             step.perturbation.stop();
             state.restore_costs();
+            if basis.verify_duals_if_feasible(state, scaling)? {
+                self.branch = Branch::Altered;
+                return Ok(Verdict::Optimal);
+            }
             let env = (state, scaling, counters);
             return self.clean(&mut basis, step, env, allowance, cancel, clock);
         }
