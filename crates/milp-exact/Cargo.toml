@@ -20,6 +20,9 @@ num-integer = { workspace = true, optional = true }
 num-rational = { workspace = true, optional = true }
 num-traits = { workspace = true, optional = true }
 
+[dev-dependencies]
+proptest = { workspace = true }
+
 [package.metadata.docs.rs]
 all-features = true
 

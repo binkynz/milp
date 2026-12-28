@@ -33,6 +33,8 @@ num-rational = "0.4.2"
 num-traits = "0.2.19"
 flate2 = "1.1.9"
 sha2 = "0.10.7"
+proptest = "1.5"
+stateright = "0.31.0"
 
 [profile.release]
 codegen-units = 1

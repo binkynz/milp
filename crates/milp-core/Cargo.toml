@@ -21,6 +21,10 @@ milp-exact = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true, optional = true }
 
+[dev-dependencies]
+proptest = { workspace = true }
+stateright = { workspace = true }
+
 [package.metadata.docs.rs]
 all-features = true
 
