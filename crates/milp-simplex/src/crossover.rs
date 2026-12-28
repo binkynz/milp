@@ -26,7 +26,6 @@ use milp_core::sparse::Scattered;
 use milp_core::util::usize_to_u64;
 
 use crate::barrier::BarrierPoint;
-use crate::barrier::vector::{Dense, Table};
 use crate::basis::{RefactorReason, SimplexCore};
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
@@ -34,6 +33,7 @@ use crate::model::Model;
 use crate::outcome::PhaseOutcome;
 use crate::slot::{self, Col, Position, Row, Var};
 use crate::state::{self, Status};
+use crate::vector::{Dense, Table};
 
 /// Relative distance from a bound within which a variable always snaps to it.
 const SNAP_TOL: f64 = 1e-7;

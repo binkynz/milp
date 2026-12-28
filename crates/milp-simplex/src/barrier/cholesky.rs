@@ -15,9 +15,9 @@ use milp_core::util::usize_to_u64;
 
 use super::ordering::{Elimination, Step};
 use super::standard::{StandardForm, StdCol, StdRow};
-use super::vector::{Dense, Table};
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
+use crate::vector::{Dense, Table};
 
 /// Relative residual at which refinement stops.
 const REFINE_TARGET: f64 = 1e-13;

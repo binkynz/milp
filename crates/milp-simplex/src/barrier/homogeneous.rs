@@ -28,12 +28,12 @@ use milp_core::util::{u64_to_f64, usize_to_u64};
 use super::cholesky::NormalFactor;
 use super::ordering::Elimination;
 use super::standard::{StandardForm, StdCap, StdCol, StdRow};
-use super::vector::{Dense, Peak, Table};
 use super::{BarrierOutcome, BarrierPoint};
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
 use crate::model::Model;
 use crate::policy::SimplexPolicy;
+use crate::vector::{Dense, Peak, Table};
 
 /// Iterations after which the solve reports a numerical limit.
 const MAX_ITERATIONS: u32 = 200;

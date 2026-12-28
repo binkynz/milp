@@ -12,12 +12,12 @@ use milp_core::util::{i64_to_f64, usize_to_u64};
 
 use super::CrossoverEngine;
 use super::ratio::Rule;
-use crate::barrier::vector::{Dense, Table};
 use crate::counter::RunControl;
 use crate::error::Error;
 use crate::outcome::PhaseOutcome;
 use crate::slot::{Col, Position, Row, Var};
 use crate::state::{self, Status};
+use crate::vector::{Dense, Table};
 
 /// Moves shorter than this count as degenerate.
 const DEGENERATE_STEP: f64 = 1e-11;

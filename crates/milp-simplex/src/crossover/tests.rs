@@ -10,7 +10,6 @@ use crate::barrier::fixtures::{
     FREE, NONNEG, any_model, dual_bound, feasible_model, model, objective, objective_scale,
     sparse_model, transport, unlimited_clock,
 };
-use crate::barrier::vector::{Dense, Table};
 use crate::barrier::{BarrierOutcome, BarrierPoint, solve_barrier};
 use crate::basis::SimplexCore;
 use crate::counter::{RunControl, StopKind};
@@ -20,6 +19,7 @@ use crate::outcome::PhaseOutcome;
 use crate::policy::{ScalingMode, SimplexPolicy};
 use crate::slot::{Row, Var};
 use crate::state::{Status, logical_col, structural_col};
+use crate::vector::{Dense, Table};
 
 const TOL: f64 = 1e-6;
 

@@ -6,11 +6,11 @@ use super::{Engine, Iterate, MAX_REGULARIZATION, Progress};
 use crate::barrier::BarrierOutcome;
 use crate::barrier::fixtures::{NONNEG, model, unlimited_clock};
 use crate::barrier::standard::{Conversion, StandardForm, StdCap, StdCol, StdRow};
-use crate::barrier::vector::Table;
 use crate::counter::RunControl;
 use crate::error::Error;
 use crate::model::Model;
 use crate::policy::SimplexPolicy;
+use crate::vector::Table;
 
 const BAD: [f64; 4] = [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
 

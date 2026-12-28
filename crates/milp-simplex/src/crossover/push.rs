@@ -11,11 +11,11 @@ use milp_core::util::{i64_to_f64, sort_by_score_desc, usize_to_u64};
 
 use super::CrossoverEngine;
 use super::ratio::Rule;
-use crate::barrier::vector::Table;
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
 use crate::slot::{self, Col, Position};
 use crate::state::{self, Status};
+use crate::vector::Table;
 
 /// Nonbasic variable that stops a dual move.
 #[derive(Clone, Copy, Debug)]

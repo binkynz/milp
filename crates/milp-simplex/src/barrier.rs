@@ -9,7 +9,6 @@
 //! - `ordering`: minimum-degree elimination order.
 //! - `cholesky`: sparse `L D L^T` of the normal equations with iterative refinement.
 //! - `homogeneous`: predictor-corrector iterations and termination.
-//! - `vector`: checked access and dense kernels.
 
 mod cholesky;
 #[cfg(test)]
@@ -17,7 +16,6 @@ pub(crate) mod fixtures;
 mod homogeneous;
 mod ordering;
 mod standard;
-pub(crate) mod vector;
 
 use std::ops::ControlFlow;
 
@@ -27,12 +25,12 @@ use milp_core::util::i64_to_f64;
 
 use self::homogeneous::Engine;
 use self::standard::{Conversion, StandardForm};
-use self::vector::{Peak, Table};
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
 use crate::model::Model;
 use crate::policy::SimplexPolicy;
 use crate::slot::{Row, Var};
+use crate::vector::{Peak, Table};
 
 /// Unscaled primal-dual iterate produced by an interior-point barrier solve.
 ///

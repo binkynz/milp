@@ -3,10 +3,10 @@
 use milp_core::domain::BoundSide;
 
 use super::CrossoverEngine;
-use crate::barrier::vector::Table;
 use crate::error::Error;
 use crate::slot::{Col, Position};
 use crate::state::Status;
+use crate::vector::Table;
 
 /// Smallest usable pivot relative to the largest entry of its row or column.
 const RELATIVE_PIVOT_TOL: f64 = 1e-7;

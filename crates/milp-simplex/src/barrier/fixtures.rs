@@ -9,9 +9,9 @@ use milp_core::index::IndexVec;
 use milp_core::util::i64_to_f64;
 use proptest::prelude::*;
 
-use super::vector::Table;
 use crate::model::Model;
 use crate::slot::{Row, Var};
+use crate::vector::Table;
 
 pub(crate) fn unlimited_clock() -> DetClock {
     DetClock::new(WorkerId::new(0), FamilyWeights::default())

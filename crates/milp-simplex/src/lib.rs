@@ -61,6 +61,7 @@ mod crossover;
 mod dual;
 mod primal;
 mod sifting;
+mod vector;
 
 pub use self::error::Error;
 pub use self::outcome::LpOutcome;

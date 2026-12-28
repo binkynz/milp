@@ -19,12 +19,12 @@ use milp_core::util::{i64_to_f64, u64_to_f64};
 use milp_exact::dyadic::mul_pow2;
 
 use super::BarrierPoint;
-use super::vector::{Dense, Table};
 use crate::error::Error;
 use crate::model::Model;
 use crate::policy::SimplexPolicy;
 use crate::scale::Scaling;
 use crate::slot::{self, Row, Var};
+use crate::vector::{Dense, Table};
 
 /// Largest exponent magnitude used to normalize `b` and `c`.
 const MAX_NORM_EXP: i32 = 200;

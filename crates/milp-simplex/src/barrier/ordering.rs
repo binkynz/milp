@@ -14,9 +14,9 @@ use milp_core::sparse::Matrix;
 use milp_core::util::usize_to_u64;
 
 use super::standard::{StdCol, StdRow};
-use super::vector::Table;
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
+use crate::vector::Table;
 
 define_index_id! {
     /// Pivot position in the elimination order.

@@ -10,13 +10,13 @@ use super::fixtures::{
 };
 use super::ordering::Elimination;
 use super::standard::{Conversion, StandardForm, StdCol, StdRow};
-use super::vector::{Dense, Peak, Table};
 use super::{BarrierOutcome, BarrierPoint, solve_barrier};
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
 use crate::model::Model;
 use crate::policy::{ScalingMode, SimplexPolicy};
 use crate::slot::{Row, Var};
+use crate::vector::{Dense, Peak, Table};
 
 fn solve(model: &Model) -> BarrierOutcome {
     let mut clock = unlimited_clock();
