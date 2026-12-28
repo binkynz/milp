@@ -1,25 +1,24 @@
 //! Unit tests for `ThreadPool` reference lifetime and cancellation-hook isolation.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use super::{ThreadPool, run_dedicated};
 use crate::clock::CancelToken;
 use crate::coord::WorkerId;
 use crate::exec::{Error, SolveId, ThreadPoolConfig, WorkerCount};
-use crate::util;
 
 fn signal_flag(pair: &(Mutex<bool>, Condvar)) {
-    let mut guard = util::lock_unpoisoned(&pair.0);
+    let mut guard = pair.0.lock().unwrap();
     *guard = true;
     pair.1.notify_all();
 }
 
 fn wait_flag(pair: &(Mutex<bool>, Condvar)) {
-    let mut guard = util::lock_unpoisoned(&pair.0);
+    let mut guard = pair.0.lock().unwrap();
     while !*guard {
-        guard = pair.1.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        guard = pair.1.wait(guard).unwrap();
     }
 }
 
@@ -83,7 +82,7 @@ fn cancel_hook_panic_on_pool_worker_keeps_pool_alive() {
         err,
         Err(Error::WorkerPanicked {
             solve,
-            worker: WorkerId::new(1),
+            worker: Some(WorkerId::new(1)),
         })
     );
 
@@ -114,7 +113,7 @@ fn cancel_hook_panic_on_main_worker_is_isolated() {
         err,
         Err(Error::WorkerPanicked {
             solve,
-            worker: WorkerId::MAIN,
+            worker: Some(WorkerId::MAIN),
         })
     );
 
@@ -158,7 +157,7 @@ fn cancel_hook_panic_in_await_barrier_is_isolated() {
         err,
         Err(Error::WorkerPanicked {
             solve,
-            worker: WorkerId::new(2),
+            worker: Some(WorkerId::new(2)),
         })
     );
 
@@ -216,7 +215,7 @@ fn cancel_hook_panic_in_run_dedicated_returns_error() {
         false
     });
 
-    let solve = SolveId::new(42);
+    let solve = SolveId::Caller(42);
     let err = run_dedicated(solve, workers, Some(&cancel), &|worker| {
         if worker == WorkerId::MAIN {
             wait_flag(&fired);

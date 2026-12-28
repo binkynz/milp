@@ -1,10 +1,12 @@
 //! Exact integer-scaled ratio units and validated totally ordered floating-point scalars.
 //!
 //! Provides:
-//! - [`PerMille`] (parts per thousand) and [`Ppm`] (parts per million) with overflow-safe
-//!   `u128` scaling helpers.
+//! - [`ScaledRatio<DENOM>`] with [`PerMille`] (`DENOM = 1_000`) and [`Ppm`]
+//!   (`DENOM = 1_000_000`) aliases and overflow-safe `u128` scaling helpers.
 //! - [`FiniteF64`], a validated finite (non-NaN, non-infinite) `f64` implementing
-//!   `Eq`, `Ord`, `PartialEq`, `PartialOrd`, and `Hash` consistently via [`f64::total_cmp`].
+//!   `Eq`, `Ord`, `PartialEq`, `PartialOrd`, and `Hash` consistently via [`f64::total_cmp`],
+//!   plus refined domain wrappers [`PositiveFiniteF64`], [`OpenUnitF64`],
+//!   [`UnitHalfOpenF64`], and [`GeOneF64`].
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -19,136 +21,109 @@ pub use crate::finite_f64;
 #[error("expected a finite floating-point value")]
 pub struct NotFiniteError;
 
-/// Exact integer-scaled ratio in parts per thousand (`value / 1_000`).
+/// Error returned when a floating-point value lies outside a refined type's domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("expected a floating-point value in {range}")]
+pub struct FloatRangeError {
+    /// Human-readable description of the required interval.
+    pub range: &'static str,
+}
+
+/// Exact integer-scaled ratio (`value / DENOM`) with overflow-safe `u128` scaling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct PerMille(u32);
+pub struct ScaledRatio<const DENOM: u32>(u32);
 
-impl PerMille {
-    /// Denominator representing `1.0` (`1_000`).
-    pub const DENOM: u32 = 1_000;
+impl<const DENOM: u32> ScaledRatio<DENOM> {
+    /// Denominator representing `1.0`.
+    pub const DENOM: u32 = DENOM;
 
-    /// Zero ratio (`0 / 1_000`).
-    pub const ZERO: PerMille = PerMille(0);
+    /// Zero ratio (`0 / DENOM`).
+    pub const ZERO: ScaledRatio<DENOM> = ScaledRatio(0);
 
-    /// Unit ratio (`1_000 / 1_000`).
-    pub const ONE: PerMille = PerMille(PerMille::DENOM);
+    /// Unit ratio (`DENOM / DENOM`).
+    pub const ONE: ScaledRatio<DENOM> = ScaledRatio(DENOM);
 
-    /// Wraps a raw parts-per-thousand numerator.
+    /// Wraps a raw scaled numerator.
     #[must_use]
-    pub const fn new(value: u32) -> PerMille {
-        PerMille(value)
+    pub const fn new(value: u32) -> ScaledRatio<DENOM> {
+        ScaledRatio(value)
     }
 
-    /// Returns the raw parts-per-thousand numerator.
+    /// Returns the raw scaled numerator.
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0
     }
 
-    /// Computes `floor(value * self / 1_000)` using exact `u128` intermediate math,
-    /// saturating to `u64::MAX`.
+    /// Computes `floor(value * self / DENOM)` using exact `u128` intermediate math,
+    /// saturating to `u64::MAX`. Returns `0` if `DENOM == 0`.
     #[must_use]
     pub fn scale_u64(self, value: u64) -> u64 {
+        if DENOM == 0 {
+            return 0;
+        }
         let numerator = u128::from(value) * u128::from(self.0);
-        let quotient = numerator / u128::from(PerMille::DENOM);
-        crate::util::saturating_u64(quotient)
+        let quotient = numerator / u128::from(DENOM);
+        Self::saturate_u64(quotient)
     }
 
-    /// Computes `ceil(value * self / 1_000)` using exact `u128` intermediate math,
-    /// saturating to `u64::MAX`.
+    /// Computes `ceil(value * self / DENOM)` using exact `u128` intermediate math,
+    /// saturating to `u64::MAX`. Returns `0` if `DENOM == 0`.
     #[must_use]
     pub fn scale_u64_ceil(self, value: u64) -> u64 {
-        let denom = u128::from(PerMille::DENOM);
+        if DENOM == 0 {
+            return 0;
+        }
+        let denom = u128::from(DENOM);
         let numerator = u128::from(value) * u128::from(self.0);
         let quotient = numerator.saturating_add(denom - 1) / denom;
-        crate::util::saturating_u64(quotient)
+        Self::saturate_u64(quotient)
     }
 
+    const fn saturate_u64(value: u128) -> u64 {
+        if (value >> 64) != 0 {
+            return u64::MAX;
+        }
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = value.to_le_bytes();
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+    }
+
+    /// Converts this ratio to a floating-point value.
+    #[must_use]
+    pub fn as_f64(self) -> f64 {
+        f64::from(self.0) / f64::from(DENOM)
+    }
+}
+
+impl<const DENOM: u32> fmt::Display for ScaledRatio<DENOM> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{DENOM}", self.0)
+    }
+}
+
+/// Exact integer-scaled ratio in parts per thousand (`value / 1_000`).
+pub type PerMille = ScaledRatio<1_000>;
+
+/// Exact integer-scaled ratio in parts per million (`value / 1_000_000`).
+pub type Ppm = ScaledRatio<1_000_000>;
+
+impl PerMille {
     /// Converts this ratio to [`Ppm`], saturating at `u32::MAX`.
     #[must_use]
     pub const fn to_ppm(self) -> Ppm {
         Ppm::new(self.0.saturating_mul(1_000))
     }
-
-    /// Converts this ratio to a floating-point value.
-    #[must_use]
-    pub fn as_f64(self) -> f64 {
-        f64::from(self.0) / f64::from(PerMille::DENOM)
-    }
 }
-
-impl fmt::Display for PerMille {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}/{}", self.0, PerMille::DENOM)
-    }
-}
-
-/// Exact integer-scaled ratio in parts per million (`value / 1_000_000`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct Ppm(u32);
 
 impl Ppm {
-    /// Denominator representing `1.0` (`1_000_000`).
-    pub const DENOM: u32 = 1_000_000;
-
     /// Non-zero 64-bit denominator representing `1.0` (`1_000_000`).
     pub const DENOM_NONZERO: NonZeroU64 = NonZeroU64::MIN.saturating_add(999_999);
-
-    /// Zero ratio (`0 / 1_000_000`).
-    pub const ZERO: Ppm = Ppm(0);
-
-    /// Unit ratio (`1_000_000 / 1_000_000`).
-    pub const ONE: Ppm = Ppm(Ppm::DENOM);
-
-    /// Wraps a raw parts-per-million numerator.
-    #[must_use]
-    pub const fn new(value: u32) -> Ppm {
-        Ppm(value)
-    }
-
-    /// Returns the raw parts-per-million numerator.
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// Computes `floor(value * self / 1_000_000)` using exact `u128` intermediate math,
-    /// saturating to `u64::MAX`.
-    #[must_use]
-    pub fn scale_u64(self, value: u64) -> u64 {
-        let numerator = u128::from(value) * u128::from(self.0);
-        let quotient = numerator / u128::from(Ppm::DENOM);
-        crate::util::saturating_u64(quotient)
-    }
-
-    /// Computes `ceil(value * self / 1_000_000)` using exact `u128` intermediate math,
-    /// saturating to `u64::MAX`.
-    #[must_use]
-    pub fn scale_u64_ceil(self, value: u64) -> u64 {
-        let denom = u128::from(Ppm::DENOM);
-        let numerator = u128::from(value) * u128::from(self.0);
-        let quotient = numerator.saturating_add(denom - 1) / denom;
-        crate::util::saturating_u64(quotient)
-    }
-
-    /// Converts this ratio to a floating-point value.
-    #[must_use]
-    pub fn as_f64(self) -> f64 {
-        f64::from(self.0) / f64::from(Ppm::DENOM)
-    }
 }
 
 impl From<PerMille> for Ppm {
     fn from(value: PerMille) -> Ppm {
         value.to_ppm()
-    }
-}
-
-impl fmt::Display for Ppm {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} ppm", self.0)
     }
 }
 
@@ -240,6 +215,143 @@ impl From<FiniteF64> for f64 {
 impl fmt::Display for FiniteF64 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.0)
+    }
+}
+
+macro_rules! define_refined_f64 {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident,
+        range = $range:literal,
+        check = |$val:ident| $pred:expr
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[repr(transparent)]
+        pub struct $name(FiniteF64);
+
+        impl $name {
+            /// Validates `value` against this type's domain.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`FloatRangeError`] if `value` is outside `$range`.
+            pub const fn new($val: f64) -> Result<$name, FloatRangeError> {
+                if $pred {
+                    Ok($name(FiniteF64($val)))
+                } else {
+                    Err(FloatRangeError { range: $range })
+                }
+            }
+
+            /// Returns the wrapped `f64`.
+            #[must_use]
+            pub const fn get(self) -> f64 {
+                self.0.get()
+            }
+
+            /// Widens this value into [`FiniteF64`].
+            #[must_use]
+            pub const fn as_finite(self) -> FiniteF64 {
+                self.0
+            }
+        }
+
+        impl TryFrom<f64> for $name {
+            type Error = FloatRangeError;
+
+            fn try_from(value: f64) -> Result<$name, FloatRangeError> {
+                $name::new(value)
+            }
+        }
+
+        impl From<$name> for FiniteF64 {
+            fn from(value: $name) -> FiniteF64 {
+                value.0
+            }
+        }
+
+        impl From<$name> for f64 {
+            fn from(value: $name) -> f64 {
+                value.0.get()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(&self.0, formatter)
+            }
+        }
+    };
+}
+
+define_refined_f64! {
+    /// Validated strictly positive finite `f64` in `(0.0, +inf)`.
+    pub struct PositiveFiniteF64,
+    range = "(0, +inf)",
+    check = |value| value.is_finite() && value > 0.0
+}
+
+define_refined_f64! {
+    /// Validated finite `f64` in the open unit interval `(0.0, 1.0)`.
+    pub struct OpenUnitF64,
+    range = "(0, 1)",
+    check = |value| value.is_finite() && value > 0.0 && value < 1.0
+}
+
+define_refined_f64! {
+    /// Validated finite `f64` in the half-open unit interval `[+0.0, 1.0)`.
+    pub struct UnitHalfOpenF64,
+    range = "[+0, 1)",
+    check = |value| value.is_finite() && value >= 0.0 && !value.is_sign_negative() && value < 1.0
+}
+
+define_refined_f64! {
+    /// Validated finite `f64` in `[1.0, +inf)`.
+    pub struct GeOneF64,
+    range = "[1, +inf)",
+    check = |value| value.is_finite() && value >= 1.0
+}
+
+impl OpenUnitF64 {
+    /// Widens this value into [`PositiveFiniteF64`].
+    #[must_use]
+    pub const fn as_positive(self) -> PositiveFiniteF64 {
+        PositiveFiniteF64(self.0)
+    }
+
+    /// Widens this value into [`UnitHalfOpenF64`].
+    #[must_use]
+    pub const fn as_unit_half_open(self) -> UnitHalfOpenF64 {
+        UnitHalfOpenF64(self.0)
+    }
+}
+
+impl UnitHalfOpenF64 {
+    /// Positive zero (`0.0`).
+    pub const ZERO: UnitHalfOpenF64 = UnitHalfOpenF64(FiniteF64::ZERO);
+}
+
+impl Default for UnitHalfOpenF64 {
+    fn default() -> UnitHalfOpenF64 {
+        UnitHalfOpenF64::ZERO
+    }
+}
+
+impl GeOneF64 {
+    /// Unit value (`1.0`).
+    pub const ONE: GeOneF64 = GeOneF64(FiniteF64::ONE);
+
+    /// Widens this value into [`PositiveFiniteF64`].
+    #[must_use]
+    pub const fn as_positive(self) -> PositiveFiniteF64 {
+        PositiveFiniteF64(self.0)
+    }
+}
+
+impl Default for GeOneF64 {
+    fn default() -> GeOneF64 {
+        GeOneF64::ONE
     }
 }
 

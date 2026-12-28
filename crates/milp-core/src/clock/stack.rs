@@ -197,30 +197,21 @@ impl ClockStack {
         cost
     }
 
-    /// Low-level sans-IO frame push returning the previous depth to pass to [`Self::pop_to`].
-    ///
-    /// Prefer [`Self::push_budget`], [`Self::push_budget_with_stop`], or [`Self::push_stop`]
-    /// in solver code so LIFO unwinding is enforced by RAII.
-    pub fn push_frame(&mut self, budget: Option<BudgetCap>, stop: Option<StopCap>) -> usize {
+    fn push_frame(&mut self, budget: Option<BudgetCap>, stop: Option<StopCap>) -> usize {
         self.lane_mut().push_frame(budget, stop)
     }
 
-    /// Low-level sans-IO frame pop restoring the active lane to `depth`.
-    pub fn pop_to(&mut self, depth: usize) {
+    fn pop_to(&mut self, depth: usize) {
         self.lane_mut().pop_to(depth);
     }
 
-    /// Low-level sans-IO dummy-lane entry returning the previous dummy depth.
-    ///
-    /// Prefer [`Self::enter_dummy`] in solver code so isolation is enforced by RAII.
-    pub fn enter_dummy_lane(&mut self) -> usize {
+    fn enter_dummy_lane(&mut self) -> usize {
         let saved = self.dummies.len();
         self.dummies.push(ClockLane::default());
         saved
     }
 
-    /// Low-level sans-IO dummy-lane exit restoring the dummy stack to `depth`.
-    pub fn exit_dummy_to(&mut self, depth: usize) {
+    fn exit_dummy_to(&mut self, depth: usize) {
         self.dummies.truncate(depth);
     }
 

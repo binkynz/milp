@@ -60,7 +60,7 @@ impl Integer for Wide {
         }
         // Low limbs of a product depend only on low limbs, so sign extension needs no care.
         let mut limbs = [0; LIMBS];
-        let words = bits.div_ceil(word::BITS) as usize;
+        let words = usize::try_from(bits.div_ceil(word::BITS)).ok()?;
         limb::multiply(limbs.get_mut(..words)?, &self.limbs, &other.limbs);
         limb::mask_low(&mut limbs, bits);
         Some(Self { limbs })

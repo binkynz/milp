@@ -151,11 +151,11 @@ impl Iterate {
     }
 
     fn advance(&mut self, step: f64, dir: &Iterate) -> Result<(), Error> {
-        if !self.x.axpy(step, &dir.x)
-            || !self.z.axpy(step, &dir.z)
-            || !self.cap_slack.axpy(step, &dir.cap_slack)
-            || !self.cap_dual.axpy(step, &dir.cap_dual)
-            || !self.y.axpy(step, &dir.y)
+        if self.x.axpy(step, &dir.x).is_err()
+            || self.z.axpy(step, &dir.z).is_err()
+            || self.cap_slack.axpy(step, &dir.cap_slack).is_err()
+            || self.cap_dual.axpy(step, &dir.cap_dual).is_err()
+            || self.y.axpy(step, &dir.y).is_err()
         {
             return Err(Error::DimensionMismatch);
         }
@@ -697,7 +697,7 @@ impl<'a> Engine<'a> {
             *slot *= self.weights.at(col)?;
         }
         let mut rhs = self.form.mul(&weighted)?;
-        if !rhs.axpy(1.0, primal) {
+        if rhs.axpy(1.0, primal).is_err() {
             return Err(Error::DimensionMismatch);
         }
         let y = self.factor.solve(self.form, &self.weights, &rhs, control)?;
@@ -768,9 +768,9 @@ impl<'a> Engine<'a> {
         eta: f64,
     ) -> Result<Residuals, Error> {
         let mut error = self.residuals(dir)?;
-        if !error.primal.axpy(eta, &residuals.primal)
-            || !error.cap.axpy(eta, &residuals.cap)
-            || !error.dual.axpy(eta, &residuals.dual)
+        if error.primal.axpy(eta, &residuals.primal).is_err()
+            || error.cap.axpy(eta, &residuals.cap).is_err()
+            || error.dual.axpy(eta, &residuals.dual).is_err()
         {
             return Err(Error::DimensionMismatch);
         }
@@ -823,7 +823,7 @@ impl<'a> Engine<'a> {
             gap += entry.bound * ratio * dx.at(entry.col)?;
         }
         let dtau = gap / Self::divisor(column.pivot)?;
-        if !dy.axpy(dtau, &column.y) || !dx.axpy(dtau, &column.x) {
+        if dy.axpy(dtau, &column.y).is_err() || dx.axpy(dtau, &column.x).is_err() {
             return Err(Error::DimensionMismatch);
         }
 

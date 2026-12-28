@@ -4,7 +4,10 @@ use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_middle::ty::{self, Ty};
 use rustc_span::sym;
 
-use crate::util::{def_path_segments, emit_hir_lint, is_diagnostic_adt, is_in_test_code};
+use crate::util::{
+    def_path_segments, emit_hir_lint, is_diagnostic_adt, is_enforced_crate, is_in_test_code,
+    is_result_ok_pat,
+};
 
 declare_lint! {
     /// Rejects silently defaulting a `TryFrom`/`TryInto` conversion error or `TryFromIntError`.
@@ -66,30 +69,82 @@ fn is_try_from_int_result<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> bool {
             .is_some_and(|seg| seg == "TryFromIntError")
 }
 
+fn unwrap_ok_call<'tcx>(expr: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+    let ExprKind::MethodCall(seg, inner, [], _) = expr.peel_blocks().peel_drop_temps().kind else {
+        return None;
+    };
+    (seg.ident.name.as_str() == "ok").then_some(inner)
+}
+
 impl<'tcx> LateLintPass<'tcx> for SwallowedConversionError {
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) {
-        let ExprKind::MethodCall(seg, receiver, _args, _span) = expr.kind else {
-            return;
-        };
-        let method = seg.ident.name.as_str();
-        if !SWALLOW_METHODS.contains(&method)
-            || expr.span.from_expansion()
+        if expr.span.from_expansion()
             || expr.span.in_external_macro(cx.tcx.sess.source_map())
             || is_in_test_code(cx, expr.hir_id)
         {
             return;
         }
-        let recv_ty = cx.typeck_results().expr_ty(receiver);
-        if is_try_conversion_expr(cx, receiver) || is_try_from_int_result(cx, recv_ty) {
-            emit_hir_lint(
-                cx,
-                SWALLOWED_CONVERSION_ERROR,
-                expr.span,
-                format!("`.{method}()` silently discards a fallible conversion error in `{recv_ty}`"),
-                Some(
-                    "propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a canonical helper in `milp_core::util`".into(),
-                ),
-            );
+        match expr.kind {
+            ExprKind::MethodCall(seg, receiver, _args, _span) => {
+                let method = seg.ident.name.as_str();
+                if !SWALLOW_METHODS.contains(&method) {
+                    return;
+                }
+                let recv_ty = cx.typeck_results().expr_ty(receiver);
+                if is_try_conversion_expr(cx, receiver) || is_try_from_int_result(cx, recv_ty) {
+                    emit_hir_lint(
+                        cx,
+                        SWALLOWED_CONVERSION_ERROR,
+                        expr.span,
+                        format!(
+                            "`.{method}()` silently discards a fallible conversion error in `{recv_ty}`"
+                        ),
+                        Some(
+                            "propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a canonical helper in `milp_core::util`".into(),
+                        ),
+                    );
+                    return;
+                }
+                if is_enforced_crate(cx)
+                    && let Some(inner) = unwrap_ok_call(receiver)
+                {
+                    let inner_ty = cx.typeck_results().expr_ty(inner);
+                    if is_try_conversion_expr(cx, inner) || is_try_from_int_result(cx, inner_ty) {
+                        emit_hir_lint(
+                            cx,
+                            SWALLOWED_CONVERSION_ERROR,
+                            expr.span,
+                            format!(
+                                "`.ok().{method}()` silently discards a fallible conversion error in `{inner_ty}`"
+                            ),
+                            Some(
+                                "propagate the error with `?`, return an `Option`, or use a canonical helper in `milp_core::util`".into(),
+                            ),
+                        );
+                    }
+                }
+            }
+            ExprKind::Let(let_expr) => {
+                if !is_enforced_crate(cx) || !is_result_ok_pat(cx, let_expr.pat) {
+                    return;
+                }
+                let init_ty = cx.typeck_results().expr_ty(let_expr.init);
+                if is_try_conversion_expr(cx, let_expr.init) || is_try_from_int_result(cx, init_ty)
+                {
+                    emit_hir_lint(
+                        cx,
+                        SWALLOWED_CONVERSION_ERROR,
+                        expr.span,
+                        format!(
+                            "`let Ok(...)` silently discards a fallible conversion error in `{init_ty}`"
+                        ),
+                        Some(
+                            "propagate the error with `?`, match explicitly on `Err`, or use a canonical helper in `milp_core::util`".into(),
+                        ),
+                    );
+                }
+            }
+            _ => {}
         }
     }
 }

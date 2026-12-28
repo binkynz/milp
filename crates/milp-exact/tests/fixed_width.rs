@@ -16,7 +16,8 @@ use proptest::prelude::*;
 /// neighbours of each power of two, both ends of the range included.
 fn integer(bits: u32) -> impl Strategy<Value = BigInt> {
     let limb = prop_oneof![3 => any::<u32>(), 1 => Just(0), 1 => Just(u32::MAX)];
-    let limbs = prop::collection::vec(limb, 0..=bits.div_ceil(32) as usize);
+    let max_limbs = usize::try_from(bits.div_ceil(32)).unwrap_or(0);
+    let limbs = prop::collection::vec(limb, 0..=max_limbs);
     let edge =
         (0..bits, -2_i64..=2).prop_map(|(power, offset)| (BigInt::from(1) << power) + offset);
     let magnitude = prop_oneof![
@@ -55,6 +56,10 @@ macro_rules! integer_suite {
             const BITS: u32 = $integer::BITS;
 
             /// Assembles a value one limb at a time, or returns `None` when it does not fit.
+            #[expect(
+                clippy::redundant_pub_crate,
+                reason = "helper is called by sibling macro-generated module"
+            )]
             pub(super) fn build(value: &BigInt) -> Option<$integer> {
                 let (sign, limbs) = value.to_u64_digits();
                 limbs

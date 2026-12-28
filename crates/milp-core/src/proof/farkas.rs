@@ -121,7 +121,7 @@ impl DualBound {
     }
 
     /// Compares a derived bound on `side` with the claimed one.
-    pub(crate) fn accept(&self, implied: Rational, side: BoundSide) -> Result<Rational, Error> {
+    fn accept(&self, implied: Rational, side: BoundSide) -> Result<Rational, Error> {
         let is_weaker = match side {
             BoundSide::Lower => implied < self.bound,
             BoundSide::Upper => implied > self.bound,

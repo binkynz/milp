@@ -16,7 +16,7 @@ use milp_exact::Rational;
 use milp_exact::decimal::Decimal;
 
 use super::card::MARKER;
-use crate::error::Error;
+use crate::error::{Error, Format};
 
 /// Row ready for output, objective included.
 struct Line<'a> {
@@ -58,9 +58,17 @@ struct Matrix(IndexVec<OrigCol, BTreeMap<usize, Rational>>);
 
 impl Matrix {
     /// Transposes objective and rows, adding up repeated terms.
-    fn transpose(problem: &RawProblem) -> Matrix {
+    fn transpose(problem: &RawProblem) -> Result<Matrix, Error> {
         let mut cols: IndexVec<OrigCol, BTreeMap<usize, Rational>> =
-            problem.cols.iter().map(|_| BTreeMap::new()).collect();
+            IndexVec::with_capacity(problem.cols.len());
+        for _ in problem.cols.iter() {
+            cols.push(BTreeMap::new())
+                .map_err(|err| Error::CapacityExceeded {
+                    kind: crate::error::SymbolKind::Column,
+                    count: err.count,
+                    max: err.max,
+                })?;
+        }
         let rows = problem.rows.iter().map(|(_, row)| &row.terms);
         let all = problem.objectives.iter().map(|obj| &obj.terms).chain(rows);
         for (row, terms) in all.enumerate() {
@@ -70,7 +78,7 @@ impl Matrix {
                 }
             }
         }
-        Matrix(cols)
+        Ok(Matrix(cols))
     }
 }
 
@@ -133,7 +141,7 @@ impl Writer {
     }
 
     fn columns(&mut self, problem: &RawProblem, lines: &[Line<'_>]) -> Result<(), Error> {
-        let matrix = Matrix::transpose(problem);
+        let matrix = Matrix::transpose(problem)?;
         self.line(format_args!("COLUMNS"))?;
         let mut integral = false;
         for (col, column) in problem.cols.iter() {
@@ -262,7 +270,7 @@ fn check_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), Error> {
 /// Converts to a terminating decimal, which exists when the denominator is `2^a * 5^b`.
 fn decimal(value: &Rational) -> Result<Decimal, Error> {
     Decimal::try_from_rational(value).map_err(|err| match err {
-        milp_exact::decimal::Error::InvalidLiteral => {
+        milp_exact::decimal::Error::NonTerminating | milp_exact::decimal::Error::InvalidLiteral => {
             unsupported("number without a finite decimal form")
         }
         milp_exact::decimal::Error::ScaleOutOfRange => {
@@ -274,7 +282,7 @@ fn decimal(value: &Rational) -> Result<Decimal, Error> {
 
 const fn unsupported(feature: &'static str) -> Error {
     Error::Unsupported {
-        format: "mps",
+        format: Format::Mps,
         feature,
         line: None,
     }

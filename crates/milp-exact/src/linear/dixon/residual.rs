@@ -63,7 +63,7 @@ impl Residuals {
                 Residual::Narrow(value) if row.wide().is_empty() => {
                     advance_narrow(*value, row, digits)
                 }
-                _ => None,
+                Residual::Narrow(_) | Residual::Wide(_) => None,
             };
             *value = if let Some(next) = next {
                 Residual::Narrow(next)

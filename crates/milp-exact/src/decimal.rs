@@ -33,6 +33,8 @@ pub enum Error {
     InvalidLiteral,
     /// The normalized scale exceeded [`Decimal::MAX_SCALE`] in magnitude.
     ScaleOutOfRange,
+    /// The reduced denominator has a prime factor other than `2` or `5`.
+    NonTerminating,
 }
 
 impl fmt::Display for Error {
@@ -40,6 +42,7 @@ impl fmt::Display for Error {
         formatter.write_str(match self {
             Self::InvalidLiteral => "invalid decimal literal",
             Self::ScaleOutOfRange => "the decimal exponent is out of range",
+            Self::NonTerminating => "the rational has a non-terminating decimal expansion",
         })
     }
 }
@@ -93,12 +96,12 @@ impl Decimal {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidLiteral`] when the denominator has a prime factor other than
+    /// Returns [`Error::NonTerminating`] when the denominator has a prime factor other than
     /// `2` or `5`, or [`Error::ScaleOutOfRange`] when the resulting scale exceeds
     /// [`Decimal::MAX_SCALE`].
     pub fn try_from_rational(value: &Rational) -> Result<Self, Error> {
         let denominator = value.denominator();
-        let twos = denominator.trailing_zeros().ok_or(Error::InvalidLiteral)?;
+        let twos = denominator.trailing_zeros().ok_or(Error::NonTerminating)?;
         let twos = i32::try_from(twos).map_err(|_| Error::ScaleOutOfRange)?;
         if twos > Self::MAX_SCALE {
             return Err(Error::ScaleOutOfRange);
@@ -116,7 +119,7 @@ impl Decimal {
             fives += 1;
         }
         if rest != one {
-            return Err(Error::InvalidLiteral);
+            return Err(Error::NonTerminating);
         }
         let scale = twos.max(fives);
         let power = Self::new(one, -scale)?;
@@ -206,6 +209,37 @@ impl From<i64> for Decimal {
             mantissa: BigInt::from(mantissa),
             scale,
         }
+    }
+}
+
+impl From<i128> for Decimal {
+    fn from(value: i128) -> Self {
+        let (mut mantissa, mut scale) = (value, 0);
+        // At most 38 zeros end a nonzero `i128`, so the scale stays in range.
+        while mantissa != 0 && mantissa % 10 == 0 {
+            mantissa /= 10;
+            scale -= 1;
+        }
+        Self {
+            mantissa: BigInt::from(mantissa),
+            scale,
+        }
+    }
+}
+
+impl TryFrom<&Rational> for Decimal {
+    type Error = Error;
+
+    fn try_from(value: &Rational) -> Result<Self, Self::Error> {
+        Self::try_from_rational(value)
+    }
+}
+
+impl TryFrom<Rational> for Decimal {
+    type Error = Error;
+
+    fn try_from(value: Rational) -> Result<Self, Self::Error> {
+        Self::try_from_rational(&value)
     }
 }
 

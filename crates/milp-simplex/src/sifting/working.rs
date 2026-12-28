@@ -2,7 +2,7 @@
 
 use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::IndexVec;
-use milp_core::util::{narrow_model_i64, shift_endpoint_i128};
+use milp_core::util::narrow_model_i64;
 
 use super::SiftingEngine;
 use super::pricing::{Candidate, Objective};
@@ -77,19 +77,20 @@ impl SiftingEngine<'_, '_> {
         for cand in ranked.iter().take(Self::seed_target(self.model)) {
             let _ = self.active.insert(cand.var);
         }
-        self.columns = self.active.iter().collect();
+        self.columns = IndexVec::try_from_iter(self.active.iter())?;
         self.pending_ops = self.pending_ops.saturating_add(ranked.len());
         Ok(())
     }
 
     /// Moves every priced column into the working set.
-    pub(super) fn add_vars(&mut self) {
+    pub(super) fn add_vars(&mut self) -> Result<(), Error> {
         self.recent.clear();
         for cand in self.priced.drain(..) {
             let _ = self.active.insert(cand.var);
             let _ = self.recent.insert(cand.var);
         }
-        self.columns = self.active.iter().collect();
+        self.columns = IndexVec::try_from_iter(self.active.iter())?;
+        Ok(())
     }
 
     /// Shrinks an oversized working set to half its limit, dropping columns of largest
@@ -125,7 +126,7 @@ impl SiftingEngine<'_, '_> {
             let _ = self.active.remove(cand.var);
             let _ = self.purged.insert(cand.var);
         }
-        self.columns = self.active.iter().collect();
+        self.columns = IndexVec::try_from_iter(self.active.iter())?;
         Ok(())
     }
 
@@ -209,8 +210,8 @@ impl SiftingEngine<'_, '_> {
     /// Returns `interval - shift`, or `None` when a finite endpoint leaves the model range.
     fn shifted(interval: &Interval<i64>, shift: i128) -> Option<Interval<i64>> {
         let delta = shift.checked_neg()?;
-        let lo = shift_endpoint_i128(*interval.lower(), delta)?;
-        let hi = shift_endpoint_i128(*interval.upper(), delta)?;
+        let lo = interval.lower().shift_i128(delta)?;
+        let hi = interval.upper().shift_i128(delta)?;
         Interval::new(lo, hi).ok()
     }
 }

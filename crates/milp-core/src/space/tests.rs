@@ -10,7 +10,7 @@ use super::node::Ancestry;
 use super::validity::{HoldValidity, Premise};
 use super::{Error, LevelId, Rank};
 use crate::clock::Ops;
-use crate::coord::{CutId, FamilyId, NodeId, OrigCol, OrigRow};
+use crate::coord::{CutId, FamilyId, NodeId, ObjectiveId, OrigCol, OrigRow};
 use crate::domain::{Interval, ObjSense, VarKind};
 use crate::index::IndexVec;
 use crate::problem::{self, Builder, Column, Constraint, ConstraintKind, Level, Objective};
@@ -22,7 +22,7 @@ fn rational(numerator: i128, denominator: i128) -> Rational {
 }
 
 fn point(values: &[i64]) -> IndexVec<OrigCol, Rational> {
-    values.iter().copied().map(Rational::from).collect()
+    IndexVec::try_from_iter(values.iter().copied().map(Rational::from)).unwrap()
 }
 
 fn node(id: u64) -> NodeId {
@@ -68,11 +68,11 @@ fn builder() -> Builder {
 #[test]
 fn ranks_compare_levels_in_order_of_priority() {
     let mut builder = builder();
-    for (priority, weight, objective_index) in [(1, 1, 2), (7, 2, 0), (7, 3, 1)] {
+    for (priority, weight, objective) in [(1, 1, 2), (7, 2, 0), (7, 3, 1)] {
         builder.add_level(Level {
             priority,
             weight: Rational::from(weight),
-            objective_index,
+            objective: ObjectiveId::new(objective),
         });
     }
     let problem = builder.build().unwrap();
@@ -394,4 +394,52 @@ fn locks_add_up_and_unknown_locks_block_everything() {
         |col, step: i64| families.is_unlocked_along(&[(OrigCol::new(col), Rational::from(step))]);
     assert!(is_unlocked(0, -1) && is_unlocked(2, 1));
     assert!(!is_unlocked(0, 1) && !is_unlocked(1, -1));
+}
+
+#[test]
+fn cloned_machine_rejects_guards_from_source() {
+    let source = HoldValidity::new();
+    let guard = source.mint(Premise::Model).unwrap();
+    assert_eq!(guard.machine(), source.id());
+    assert!(source.is_valid(&guard));
+
+    let clone = source.clone();
+    assert_ne!(clone.id(), source.id());
+    assert_eq!(clone, source);
+    assert!(!clone.is_valid(&guard));
+    assert_eq!(
+        clone.check(&guard),
+        Err(Error::ForeignGuard {
+            guard: source.id(),
+            machine: clone.id(),
+        })
+    );
+    let own = clone.mint(Premise::Model).unwrap();
+    assert_eq!(
+        clone.join(&guard, &own),
+        Err(Error::ForeignGuard {
+            guard: source.id(),
+            machine: clone.id(),
+        })
+    );
+}
+
+#[test]
+fn unsorted_or_duplicate_family_support_is_rejected() {
+    let id = FamilyId::new(7);
+    for support in [
+        [OrigCol::new(1), OrigCol::new(0)],
+        [OrigCol::new(2), OrigCol::new(2)],
+    ] {
+        let family: Arc<dyn Family> = Arc::new(Budget {
+            id,
+            support,
+            limit: 0,
+            reply: None,
+        });
+        assert_eq!(
+            Families::new([family]).unwrap_err(),
+            Error::UnsortedFamilySupport { family: id }
+        );
+    }
 }

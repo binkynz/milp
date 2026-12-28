@@ -43,47 +43,20 @@ pub use self::pipeline::scale_problem;
 )]
 pub use self::unscale::ScaleFactors;
 use crate::coord::{OrigCol, OrigRow};
+use crate::index::CapacityError;
 use crate::invariant;
 use crate::problem::{self, Problem};
 
 /// Greatest magnitude of a finite column bound or row side.
-pub const BOUND_LIMIT: i64 = 1_i64 << 53;
+pub const BOUND_LIMIT: i64 = 1_i64 << 56;
 
 /// Greatest magnitude of a row or objective coefficient.
-pub const COEFFICIENT_LIMIT: i64 = 1_i64 << 46;
+pub const COEFFICIENT_LIMIT: i64 = 1_i64 << 49;
 
-/// Reasons a raw problem is invalid, cannot be scaled, or cannot be mapped back.
+/// Reasons a raw problem cannot be scaled or mapped back between spaces.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    /// A row or objective refers to a column that does not exist.
-    #[error("`{name}` refers to unknown column {col}")]
-    InvalidColIndex {
-        /// Name of the row or objective.
-        name: String,
-        /// Column it refers to.
-        col: OrigCol,
-    },
-    /// A level or a caller refers to an objective that does not exist.
-    #[error("no objective at position {index}")]
-    InvalidObjectiveIndex {
-        /// Position referred to.
-        index: usize,
-    },
-    /// The weight of a level is zero or negative.
-    #[error("the weight of level {index} is not positive")]
-    NonPositiveWeight {
-        /// Position of the level.
-        index: usize,
-    },
-    /// The bounds of a binary column leave `[0, 1]`.
-    #[error("the bounds of binary column `{name}` ({col}) leave [0, 1]")]
-    InvalidBinaryBound {
-        /// Index of the column.
-        col: OrigCol,
-        /// Name of the column.
-        name: String,
-    },
     /// The bounds of an integral column contain no integer.
     #[error("the bounds of integral column `{name}` ({col}) contain no integer")]
     EmptyInterval {
@@ -92,7 +65,7 @@ pub enum Error {
         /// Name of the column.
         name: String,
     },
-    /// The lower side of a range exceeds its upper side.
+    /// The lower side of a rational range exceeds its upper side.
     #[error("range `{name}` ({row}) is inverted")]
     InvertedRange {
         /// Index of the row.
@@ -136,29 +109,30 @@ pub enum Error {
         /// Name of the column.
         name: String,
     },
-    /// The model has more entries than `u32` can index.
-    #[error("the model has more entries than a 32-bit index can address")]
-    CapacityExceeded,
     /// A conversion was asked for a column that does not exist.
     #[error("unknown column {col}")]
     UnknownCol {
         /// Column asked for.
         col: OrigCol,
     },
-    /// A point does not have one value per column.
-    #[error("expected a point with {expected} values, got {actual}")]
-    PointLength {
-        /// Number of columns.
-        expected: usize,
-        /// Number of values given.
-        actual: usize,
+    /// A conversion was asked for a row that does not exist.
+    #[error("unknown row {row}")]
+    UnknownRow {
+        /// Row asked for.
+        row: OrigRow,
     },
-    /// The scaled problem was rejected by its builder.
+    /// Model validation or builder error shared with [`problem::Error`].
     #[error(transparent)]
     Problem(#[from] problem::Error),
     /// Internal invariant failure.
     #[error(transparent)]
     Invariant(#[from] invariant::Error),
+}
+
+impl From<CapacityError> for Error {
+    fn from(error: CapacityError) -> Error {
+        Error::Problem(problem::Error::Capacity(error))
+    }
 }
 
 /// Integer problem together with the factors that map it back to the raw one.

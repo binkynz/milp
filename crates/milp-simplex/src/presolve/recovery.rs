@@ -194,15 +194,15 @@ pub struct Postsolve {
 
 impl Postsolve {
     /// Creates the stack for `model` with nothing reduced.
-    pub(super) fn identity(model: &Model) -> Postsolve {
-        Postsolve {
+    pub(super) fn identity(model: &Model) -> Result<Postsolve, Error> {
+        Ok(Postsolve {
             original_vars: model.var_count(),
             original_rows: model.row_count(),
-            vars: model.bounds().keys().collect(),
-            rows: model.row_bounds().keys().collect(),
+            vars: IndexVec::try_from_iter(model.bounds().keys())?,
+            rows: IndexVec::try_from_iter(model.row_bounds().keys())?,
             fixed: Vec::new(),
             steps: Vec::new(),
-        }
+        })
     }
 
     /// Creates the stack for `model` from its kept indices, substitutions, and steps.

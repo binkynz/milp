@@ -20,9 +20,9 @@ use milp_exact::Rational;
 
 pub use self::builder::Builder;
 pub use self::linear::{Constraint, ConstraintKind, Objective};
-use crate::coord::{OrigCol, OrigRow};
+use crate::coord::{ObjectiveId, OrigCol, OrigRow};
 use crate::domain::{Interval, VarKind};
-use crate::index::IndexVec;
+use crate::index::{CapacityError, IndexVec};
 use crate::invariant;
 
 /// Reasons a problem cannot be built or evaluated.
@@ -84,8 +84,8 @@ pub enum Error {
         upper: i64,
     },
     /// A table has more entries than `u32` can index.
-    #[error("the problem has more entries than a 32-bit index can address")]
-    CapacityExceeded,
+    #[error(transparent)]
+    Capacity(#[from] CapacityError),
     /// A point does not have one value per column.
     #[error("expected a point with {expected} values, got {actual}")]
     PointLength {
@@ -129,21 +129,15 @@ pub struct Level {
     pub priority: u32,
     /// Positive weight of the objective among those that share its priority.
     pub weight: Rational,
-    /// Position of the objective in [`Problem::objectives`].
-    pub objective_index: usize,
+    /// Identifier of the objective in [`Problem::objectives`].
+    pub objective: ObjectiveId,
 }
 
-/// Name and dimensions of a [`Problem`].
+/// Name and metadata of a [`Problem`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Metadata {
     /// Symbolic name.
     pub name: String,
-    /// Number of columns.
-    pub col_count: usize,
-    /// Number of rows.
-    pub row_count: usize,
-    /// Number of objectives.
-    pub obj_count: usize,
 }
 
 /// Validated mixed-integer linear problem with integer data.

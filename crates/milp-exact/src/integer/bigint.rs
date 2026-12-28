@@ -112,10 +112,10 @@ impl Integer for BigInt {
 }
 
 const fn saturating_u32(value: u64) -> u32 {
-    if value > u32::MAX as u64 {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = value.to_le_bytes();
+    if b4 | b5 | b6 | b7 != 0 {
         return u32::MAX;
     }
-    let [b0, b1, b2, b3, ..] = value.to_le_bytes();
     u32::from_le_bytes([b0, b1, b2, b3])
 }
 

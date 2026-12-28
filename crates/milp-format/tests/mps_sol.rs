@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::num::NonZeroUsize;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -18,9 +19,9 @@ use milp_core::domain::{Endpoint, Interval, ObjSense, VarKind};
 use milp_core::raw::{RawColumn, RawConstraint, RawLevel, RawObjective, RawProblem, RawRow};
 use milp_core::rng::DeterministicRng;
 use milp_exact::Rational;
-use milp_format::Error;
 use milp_format::mps::{self, Layout, ReadOptions, read_str};
 use milp_format::sol::{self, Solution};
+use milp_format::{Error, Format, ParseReason, SymbolKind};
 
 const FREE: ReadOptions = ReadOptions {
     layout: Layout::Free,
@@ -74,8 +75,14 @@ fn auto(text: &str) -> Result<RawProblem, Error> {
 
 fn limited(max_bytes: usize) -> ReadOptions {
     ReadOptions {
-        max_bytes: Some(max_bytes),
+        max_bytes: Some(NonZeroUsize::new(max_bytes).unwrap()),
         ..AUTO
+    }
+}
+
+fn sol_limited(max_bytes: usize) -> sol::ReadOptions {
+    sol::ReadOptions {
+        max_bytes: Some(NonZeroUsize::new(max_bytes).unwrap()),
     }
 }
 
@@ -323,7 +330,7 @@ fn objective_name_selects_among_free_rows() {
         assert!(matches!(
             auto(&format!("OBJNAME {name}\n{body}")),
             Err(Error::UnknownName {
-                kind: "objective",
+                kind: SymbolKind::Objective,
                 line: 1,
                 ..
             })
@@ -425,7 +432,7 @@ fn rejected_bounds() {
     ] {
         assert!(matches!(
             bounded(text),
-            Err(Error::Unsupported { format: "mps", feature: found, line: Some(8) })
+            Err(Error::Unsupported { format: Format::Mps, feature: found, line: Some(8) })
                 if found == feature
         ));
     }
@@ -440,7 +447,7 @@ fn rejected_bounds() {
             matches!(
                 bounded(text),
                 Err(Error::DuplicateName {
-                    kind: "bound",
+                    kind: SymbolKind::Bound,
                     line: 9,
                     ..
                 })
@@ -515,29 +522,38 @@ fn unnamed_and_named_vectors_do_not_merge() {
 
 #[test]
 fn duplicate_and_unknown_names() {
-    let duplicate = |text: &str, expected: &str| {
+    let duplicate = |text: &str, expected: SymbolKind| {
         assert!(
             matches!(auto(text), Err(Error::DuplicateName { kind, .. }) if kind == expected),
             "{text}"
         );
     };
-    let unknown = |text: &str, expected: &str| {
+    let unknown = |text: &str, expected: SymbolKind| {
         assert!(
             matches!(auto(text), Err(Error::UnknownName { kind, .. }) if kind == expected),
             "{text}"
         );
     };
-    duplicate("ROWS\n N c\n L c\nCOLUMNS\nENDATA\n", "row");
+    duplicate("ROWS\n N c\n L c\nCOLUMNS\nENDATA\n", SymbolKind::Row);
     duplicate(
         "ROWS\n N c\nCOLUMNS\n    x c 1\n    y c 1\n    x c 1\nENDATA\n",
-        "column",
+        SymbolKind::Column,
     );
-    duplicate(&with_sections("L", "RHS\n    s r 1\n    s r 1\n"), "rhs");
-    duplicate(&with_sections("L", "RANGES\n    s r 1 r 1\n"), "range");
-    unknown("ROWS\n N c\nCOLUMNS\n    x d 1\nENDATA\n", "row");
-    unknown(&with_sections("L", "RHS\n    s z 1\n"), "row");
-    unknown(&with_sections("L", "RANGES\n    s z 1\n"), "row");
-    unknown(&with_sections("L", "BOUNDS\n UP B z 1\n"), "column");
+    duplicate(
+        &with_sections("L", "RHS\n    s r 1\n    s r 1\n"),
+        SymbolKind::Rhs,
+    );
+    duplicate(
+        &with_sections("L", "RANGES\n    s r 1 r 1\n"),
+        SymbolKind::Range,
+    );
+    unknown("ROWS\n N c\nCOLUMNS\n    x d 1\nENDATA\n", SymbolKind::Row);
+    unknown(&with_sections("L", "RHS\n    s z 1\n"), SymbolKind::Row);
+    unknown(&with_sections("L", "RANGES\n    s z 1\n"), SymbolKind::Row);
+    unknown(
+        &with_sections("L", "BOUNDS\n UP B z 1\n"),
+        SymbolKind::Column,
+    );
 }
 
 #[test]
@@ -577,7 +593,7 @@ fn malformed_documents() {
             matches!(
                 auto(text),
                 Err(Error::UnexpectedEof {
-                    format: "mps",
+                    format: Format::Mps,
                     expected: "ENDATA"
                 })
             ),
@@ -604,7 +620,7 @@ fn invalid_numbers() {
             matches!(
                 auto(&text),
                 Err(Error::InvalidNumber {
-                    format: "mps",
+                    format: Format::Mps,
                     line: 4,
                     ..
                 })
@@ -620,7 +636,7 @@ fn raw_input_is_capped() {
     let limit = SMALL.len() - 1;
     assert!(matches!(
         read_str(SMALL, limited(limit)),
-        Err(Error::InputTooLarge { format: "mps", limit: found }) if found == limit
+        Err(Error::InputTooLarge { format: Format::Mps, limit: found }) if found == limit
     ));
     assert!(read_str(SMALL, limited(usize::MAX)).is_ok());
 }
@@ -644,7 +660,10 @@ fn gzip_input_is_capped_after_decompression() {
     assert!(bomb.len() < limit);
     assert!(matches!(
         mps::read_gzip(&bomb[..], limited(limit)),
-        Err(Error::InputTooLarge { format: "mps", .. })
+        Err(Error::InputTooLarge {
+            format: Format::Mps,
+            ..
+        })
     ));
     let truncated = packed.get(..packed.len() / 2).unwrap();
     for broken in [truncated, SMALL.as_bytes()] {
@@ -723,12 +742,18 @@ fn paths_detect_compression() {
     };
     let sol_path = path("solution.txt");
     sol::write_path(&solution, &sol_path).unwrap();
-    assert_eq!(sol::read_path(&sol_path).unwrap(), solution);
+    assert_eq!(
+        sol::read_path(&sol_path, sol::ReadOptions::default()).unwrap(),
+        solution
+    );
 
     for file in [magic, plain, packed, sol_path] {
         std::fs::remove_file(&*file).unwrap();
         assert!(matches!(mps::read_path(&file, AUTO), Err(Error::Io { .. })));
-        assert!(matches!(sol::read_path(&file), Err(Error::Io { .. })));
+        assert!(matches!(
+            sol::read_path(&file, sol::ReadOptions::default()),
+            Err(Error::Io { .. })
+        ));
     }
 }
 
@@ -782,7 +807,7 @@ fn unwritable_models() {
             matches!(
                 result,
                 Err(Error::Unsupported {
-                    format: "mps",
+                    format: Format::Mps,
                     line: None,
                     ..
                 })
@@ -797,13 +822,13 @@ fn unwritable_models() {
     };
     rejected(&|problem| {
         let copy = problem.objectives.first().unwrap().clone();
-        problem.add_objective(copy);
+        drop(problem.add_objective(copy));
     });
     rejected(&|problem| {
         problem.levels.push(RawLevel {
             priority: 1,
             weight: int(1),
-            objective_index: 0,
+            objective: milp_core::coord::ObjectiveId::new(0),
         });
     });
     rejected(&|problem| {
@@ -926,8 +951,33 @@ fn solutions_round_trip() {
     ];
     for (solution, text) in cases {
         assert_eq!(sol::write_string(&solution).unwrap(), text);
-        assert_eq!(sol::read_str(text).unwrap(), solution);
+        assert_eq!(
+            sol::read_str(text, sol::ReadOptions::default()).unwrap(),
+            solution
+        );
     }
+}
+
+#[test]
+fn solution_input_is_capped() {
+    let text = "OPTIMAL\nOBJECTIVE 1/3\nx 2/7\n";
+    assert!(sol::read_str(text, sol_limited(text.len())).is_ok());
+    let limit = text.len() - 1;
+    assert!(matches!(
+        sol::read_str(text, sol_limited(limit)),
+        Err(Error::InputTooLarge {
+            format: Format::Sol,
+            limit: found,
+        }) if found == limit
+    ));
+    let single_line = "A".repeat(1024);
+    assert!(matches!(
+        sol::read_str(&single_line, sol_limited(64)),
+        Err(Error::InputTooLarge {
+            format: Format::Sol,
+            limit: 64,
+        })
+    ));
 }
 
 #[test]
@@ -941,11 +991,15 @@ fn solution_values_may_be_fractions_or_decimals() {
             ("c".to_owned(), int(3)),
         ]),
     };
-    assert_eq!(sol::read_str(text).unwrap(), expected);
+    assert_eq!(
+        sol::read_str(text, sol::ReadOptions::default()).unwrap(),
+        expected
+    );
 }
 
 #[test]
 fn malformed_solutions() {
+    let opts = sol::ReadOptions::default();
     for text in [
         "INFEASIBLE\nOBJECTIVE 1\n",
         "INFEASIBLE\nx 1\n",
@@ -957,32 +1011,41 @@ fn malformed_solutions() {
         "FEASIBLE\nx 1\nOBJECTIVE 1\n",
     ] {
         assert!(
-            matches!(sol::read_str(text), Err(Error::Parse { format: "sol", .. })),
+            matches!(
+                sol::read_str(text, opts),
+                Err(Error::Parse {
+                    format: Format::Sol,
+                    ..
+                })
+            ),
             "{text}"
         );
     }
     for (text, expected) in [
-        ("FEASIBLE\nx 1\nx 1\n", "column"),
-        ("FEASIBLE\nOBJECTIVE 1\nOBJECTIVE 1\n", "objective"),
+        ("FEASIBLE\nx 1\nx 1\n", SymbolKind::Column),
+        (
+            "FEASIBLE\nOBJECTIVE 1\nOBJECTIVE 1\n",
+            SymbolKind::Objective,
+        ),
     ] {
         assert!(matches!(
-            sol::read_str(text),
+            sol::read_str(text, opts),
             Err(Error::DuplicateName { kind, line: 3, .. }) if kind == expected
         ));
     }
-    let literal = "expected an integer, a fraction, or a decimal number";
+    let literal = ParseReason::InvalidNumberLiteral;
     for (value, expected) in [
-        ("1/0", "the denominator is zero"),
+        ("1/0", ParseReason::ZeroDenominator),
         ("x", literal),
         ("1.5/2", literal),
         ("inf", literal),
-        ("1e99999", "the decimal exponent is out of range"),
+        ("1e99999", ParseReason::ScaleOutOfRange),
     ] {
         assert!(
             matches!(
-                sol::read_str(&format!("FEASIBLE\nx {value}\n")),
+                sol::read_str(&format!("FEASIBLE\nx {value}\n"), opts),
                 Err(Error::InvalidNumber {
-                    format: "sol",
+                    format: Format::Sol,
                     line: 2,
                     reason,
                 }) if reason == expected
@@ -992,8 +1055,11 @@ fn malformed_solutions() {
     }
     for text in ["", "OPTIMAL\nx 1\n"] {
         assert!(matches!(
-            sol::read_str(text),
-            Err(Error::UnexpectedEof { format: "sol", .. })
+            sol::read_str(text, opts),
+            Err(Error::UnexpectedEof {
+                format: Format::Sol,
+                ..
+            })
         ));
     }
     for name in ["", "two words", "bell\u{7}", "OBJECTIVE"] {
@@ -1003,7 +1069,10 @@ fn malformed_solutions() {
         };
         assert!(matches!(
             sol::write_string(&solution),
-            Err(Error::Unsupported { format: "sol", .. })
+            Err(Error::Unsupported {
+                format: Format::Sol,
+                ..
+            })
         ));
     }
 }
@@ -1077,12 +1146,14 @@ fn problem(rng: &mut DeterministicRng) -> RawProblem {
     let cols: Vec<OrigCol> = (0..rng.next_index(6))
         .map(|index| problem.add_col(column(rng, index)).unwrap())
         .collect();
-    problem.add_objective(RawObjective {
-        name: "obj".to_owned(),
-        sense: [ObjSense::Minimize, ObjSense::Maximize][rng.next_index(2)],
-        offset: decimal(rng),
-        terms: terms(rng, &cols),
-    });
+    problem
+        .add_objective(RawObjective {
+            name: "obj".to_owned(),
+            sense: [ObjSense::Minimize, ObjSense::Maximize][rng.next_index(2)],
+            offset: decimal(rng),
+            terms: terms(rng, &cols),
+        })
+        .unwrap();
     for index in 0..rng.next_index(6) {
         let constraint = match rng.next_index(5) {
             0 => RawConstraint::Le(decimal(rng)),
@@ -1163,6 +1234,10 @@ fn property_solutions_read_back_equal() {
             },
         };
         let text = sol::write_string(&solution).unwrap();
-        assert_eq!(sol::read_str(&text).unwrap(), solution, "{text}");
+        assert_eq!(
+            sol::read_str(&text, sol::ReadOptions::default()).unwrap(),
+            solution,
+            "{text}"
+        );
     });
 }

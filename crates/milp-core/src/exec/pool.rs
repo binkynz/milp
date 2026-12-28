@@ -3,18 +3,15 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU64;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::{fmt, thread};
 
 use crate::clock::CancelToken;
 use crate::coord::WorkerId;
 use crate::exec::{Error, SolveId, ThreadPoolConfig, WorkerCount, run_inline_only};
-use crate::util;
-
-/// Allocated solve IDs start above `u32::MAX` so fixed caller IDs in `u32` never collide.
-const FIRST_ALLOCATED_SOLVE: u64 = 1 << 32;
 
 thread_local! {
     static WORKER_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -57,7 +54,32 @@ enum PoolShutdown {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueueHealth {
     Healthy,
-    Poisoned,
+    Poisoned { worker: Option<WorkerId> },
+}
+
+impl QueueHealth {
+    const fn is_poisoned(self) -> bool {
+        matches!(self, QueueHealth::Poisoned { .. })
+    }
+
+    fn poison(&mut self, worker: WorkerId) {
+        match self {
+            QueueHealth::Healthy => {
+                *self = QueueHealth::Poisoned {
+                    worker: Some(worker),
+                };
+            }
+            QueueHealth::Poisoned { worker: existing } => {
+                existing.get_or_insert(worker);
+            }
+        }
+    }
+
+    fn poison_unknown(&mut self) {
+        if matches!(self, QueueHealth::Healthy) {
+            *self = QueueHealth::Poisoned { worker: None };
+        }
+    }
 }
 
 struct QueuedTask {
@@ -70,7 +92,6 @@ struct SolveQueue {
     tasks: VecDeque<QueuedTask>,
     in_flight: usize,
     health: QueueHealth,
-    panicked_worker: Option<WorkerId>,
     barrier: Arc<Condvar>,
 }
 
@@ -102,8 +123,7 @@ impl fmt::Debug for PoolInner {
 
 impl Drop for PoolInner {
     fn drop(&mut self) {
-        {
-            let mut state = util::lock_unpoisoned(&self.shared.state);
+        if let Ok(mut state) = self.shared.state.lock() {
             state.shutdown = PoolShutdown::ShuttingDown;
         }
         self.shared.work_available.notify_all();
@@ -132,9 +152,11 @@ impl Drop for SolveDrainGuard {
         let Some(shared) = self.shared.take() else {
             return;
         };
-        let mut state = util::lock_unpoisoned(&shared.state);
+        let Ok(mut state) = shared.state.lock() else {
+            return;
+        };
         if let Some(queue) = state.solves.get_mut(&self.solve) {
-            queue.health = QueueHealth::Poisoned;
+            queue.health.poison_unknown();
             queue.tasks.clear();
         }
         while let Some(barrier_ref) = state
@@ -143,9 +165,10 @@ impl Drop for SolveDrainGuard {
             .filter(|q| q.in_flight > 0)
             .map(|q| Arc::clone(&q.barrier))
         {
-            state = barrier_ref
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            match barrier_ref.wait(state) {
+                Ok(next) => state = next,
+                Err(_) => return,
+            }
         }
         state.solves.remove(&self.solve);
     }
@@ -160,13 +183,21 @@ impl<R> Slots<R> {
 
     fn fill(&self, worker: WorkerId, task: &impl Fn(WorkerId) -> R) {
         let out = task(worker);
-        if let Some(slot) = util::lock_unpoisoned(&self.0).get_mut(worker.index()) {
+        if let Ok(mut slots) = self.0.lock()
+            && let Some(slot) = slots.get_mut(worker.index())
+        {
             *slot = Some(out);
         }
     }
 
     fn collect(&self, solve: SolveId) -> Result<Vec<R>, Error> {
-        util::lock_unpoisoned(&self.0)
+        let Ok(mut slots) = self.0.lock() else {
+            return Err(Error::WorkerPanicked {
+                solve,
+                worker: None,
+            });
+        };
+        slots
             .iter_mut()
             .map(Option::take)
             .collect::<Option<Vec<R>>>()
@@ -187,6 +218,19 @@ fn run_queued_task(task: QueuedTask, poisoned: bool) -> bool {
     .is_err()
 }
 
+fn next_solve_cursor(id: SolveId) -> SolveId {
+    match id {
+        SolveId::Caller(n) => match n.checked_add(1) {
+            Some(next) => SolveId::Caller(next),
+            None => SolveId::Pool(NonZeroU64::MIN),
+        },
+        SolveId::Pool(n) => match n.get().checked_add(1).and_then(NonZeroU64::new) {
+            Some(next) => SolveId::Pool(next),
+            None => SolveId::Caller(0),
+        },
+    }
+}
+
 fn pick_fair_solve(state: &mut PoolState) -> Option<(SolveId, QueuedTask)> {
     let target = state
         .solves
@@ -198,7 +242,7 @@ fn pick_fair_solve(state: &mut PoolState) -> Option<(SolveId, QueuedTask)> {
     let queue = state.solves.get_mut(&target)?;
     let task = queue.tasks.pop_front()?;
     queue.in_flight = queue.in_flight.saturating_add(1);
-    state.rr_cursor = SolveId::new(target.get().wrapping_add(1));
+    state.rr_cursor = next_solve_cursor(target);
 
     Some((target, task))
 }
@@ -206,34 +250,37 @@ fn pick_fair_solve(state: &mut PoolState) -> Option<(SolveId, QueuedTask)> {
 fn pool_worker_loop(shared: &Arc<PoolShared>) {
     loop {
         let (solve, task, poisoned) = {
-            let mut state = util::lock_unpoisoned(&shared.state);
+            let Ok(mut state) = shared.state.lock() else {
+                return;
+            };
             loop {
                 if let Some((solve, task)) = pick_fair_solve(&mut state) {
                     let poisoned = state
                         .solves
                         .get(&solve)
-                        .is_some_and(|queue| queue.health == QueueHealth::Poisoned);
+                        .is_some_and(|queue| queue.health.is_poisoned());
                     break (solve, task, poisoned);
                 }
                 if state.shutdown == PoolShutdown::ShuttingDown {
                     return;
                 }
-                state = shared
-                    .work_available
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+                match shared.work_available.wait(state) {
+                    Ok(next) => state = next,
+                    Err(_) => return,
+                }
             }
         };
 
         let worker = task.worker;
         let panicked = run_queued_task(task, poisoned);
 
-        let mut state = util::lock_unpoisoned(&shared.state);
+        let Ok(mut state) = shared.state.lock() else {
+            return;
+        };
         if let Some(queue) = state.solves.get_mut(&solve) {
             queue.in_flight = queue.in_flight.saturating_sub(1);
             if panicked {
-                queue.health = QueueHealth::Poisoned;
-                queue.panicked_worker.get_or_insert(worker);
+                queue.health.poison(worker);
             }
             if queue.tasks.is_empty() && queue.in_flight == 0 {
                 queue.barrier.notify_all();
@@ -268,11 +315,11 @@ impl ThreadPool {
         let shared = Arc::new(PoolShared {
             state: Mutex::new(PoolState {
                 solves: BTreeMap::new(),
-                rr_cursor: SolveId::new(0),
+                rr_cursor: SolveId::Caller(0),
                 shutdown: PoolShutdown::Running,
             }),
             work_available: Condvar::new(),
-            next_solve: AtomicU64::new(FIRST_ALLOCATED_SOLVE),
+            next_solve: AtomicU64::new(1),
         });
 
         let mut inner = PoolInner {
@@ -310,8 +357,12 @@ impl ThreadPool {
     /// Allocates a unique [`SolveId`] from this pool's monotonic counter.
     #[must_use]
     pub fn next_solve_id(&self) -> SolveId {
-        let id = self.inner.shared.next_solve.fetch_add(1, Ordering::Relaxed);
-        SolveId::new(id)
+        loop {
+            let raw = self.inner.shared.next_solve.fetch_add(1, Ordering::Relaxed);
+            if let Some(id) = NonZeroU64::new(raw) {
+                return SolveId::Pool(id);
+            }
+        }
     }
 
     /// Executes one synchronous epoch for `solve` across `workers` logical workers.
@@ -344,7 +395,12 @@ impl ThreadPool {
         let tasks = build_tasks(workers, &results, &task_arc, cancel_arc.as_ref());
 
         {
-            let mut state = util::lock_unpoisoned(&self.inner.shared.state);
+            let Ok(mut state) = self.inner.shared.state.lock() else {
+                return Err(Error::WorkerPanicked {
+                    solve,
+                    worker: None,
+                });
+            };
             if state.shutdown == PoolShutdown::ShuttingDown {
                 return Err(Error::PoolShutDown);
             }
@@ -357,7 +413,6 @@ impl ThreadPool {
                     tasks,
                     in_flight: 0,
                     health: QueueHealth::Healthy,
-                    panicked_worker: None,
                     barrier: Arc::clone(&barrier),
                 },
             );
@@ -370,14 +425,11 @@ impl ThreadPool {
         };
 
         self.run_main_and_help(solve, cancel, &results, &task_arc);
-        let (panicked_worker, was_poisoned) = self.await_barrier(solve);
+        let health = self.await_barrier(solve);
         drain_guard.disarm();
 
-        if was_poisoned {
-            return Err(Error::WorkerPanicked {
-                solve,
-                worker: panicked_worker.unwrap_or(WorkerId::MAIN),
-            });
+        if let QueueHealth::Poisoned { worker } = health {
+            return Err(Error::WorkerPanicked { solve, worker });
         }
         results.collect(solve)
     }
@@ -393,11 +445,13 @@ impl ThreadPool {
         R: Send + 'static,
     {
         let poisoned = {
-            let state = util::lock_unpoisoned(&self.inner.shared.state);
+            let Ok(state) = self.inner.shared.state.lock() else {
+                return;
+            };
             state
                 .solves
                 .get(&solve)
-                .is_some_and(|queue| queue.health == QueueHealth::Poisoned)
+                .is_some_and(|queue| queue.health.is_poisoned())
         };
         if poisoned {
             return;
@@ -412,27 +466,27 @@ impl ThreadPool {
         }
     }
 
-    fn await_barrier(&self, solve: SolveId) -> (Option<WorkerId>, bool) {
+    fn await_barrier(&self, solve: SolveId) -> QueueHealth {
         loop {
             let claimed = {
-                let mut state = util::lock_unpoisoned(&self.inner.shared.state);
+                let Ok(mut state) = self.inner.shared.state.lock() else {
+                    return QueueHealth::Poisoned { worker: None };
+                };
                 let Some(queue) = state.solves.get_mut(&solve) else {
-                    return (None, false);
+                    return QueueHealth::Healthy;
                 };
                 if let Some(queued) = queue.tasks.pop_front() {
-                    let poisoned = queue.health == QueueHealth::Poisoned;
+                    let poisoned = queue.health.is_poisoned();
                     Some((queued, poisoned))
                 } else if queue.in_flight > 0 {
                     let barrier_ref = Arc::clone(&queue.barrier);
-                    let _waited = barrier_ref
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
+                    if barrier_ref.wait(state).is_err() {
+                        return QueueHealth::Poisoned { worker: None };
+                    }
                     continue;
                 } else {
                     let finished = state.solves.remove(&solve);
-                    return finished.map_or((None, false), |q| {
-                        (q.panicked_worker, q.health == QueueHealth::Poisoned)
-                    });
+                    return finished.map_or(QueueHealth::Healthy, |q| q.health);
                 }
             };
 
@@ -446,10 +500,10 @@ impl ThreadPool {
     }
 
     fn record_panic(&self, solve: SolveId, worker: WorkerId) {
-        let mut state = util::lock_unpoisoned(&self.inner.shared.state);
-        if let Some(queue) = state.solves.get_mut(&solve) {
-            queue.health = QueueHealth::Poisoned;
-            queue.panicked_worker.get_or_insert(worker);
+        if let Ok(mut state) = self.inner.shared.state.lock()
+            && let Some(queue) = state.solves.get_mut(&solve)
+        {
+            queue.health.poison(worker);
         }
     }
 }
@@ -501,8 +555,10 @@ where
                 results.fill(worker, task);
             }
         });
-        if outcome.is_err() {
-            util::lock_unpoisoned(&panicked).get_or_insert(worker);
+        if outcome.is_err()
+            && let Ok(mut slot) = panicked.lock()
+        {
+            slot.get_or_insert(worker);
         }
     };
 
@@ -514,9 +570,19 @@ where
         run(WorkerId::MAIN);
     });
 
-    if let Some(worker) = *util::lock_unpoisoned(&panicked) {
-        return Err(Error::WorkerPanicked { solve, worker });
+    let Ok(slot) = panicked.lock() else {
+        return Err(Error::WorkerPanicked {
+            solve,
+            worker: None,
+        });
+    };
+    if let Some(worker) = *slot {
+        return Err(Error::WorkerPanicked {
+            solve,
+            worker: Some(worker),
+        });
     }
+    drop(slot);
     results.collect(solve)
 }
 

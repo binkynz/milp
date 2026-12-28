@@ -28,7 +28,7 @@ mod tests;
 use milp_exact::Rational;
 
 pub use self::model::Model;
-use self::model::{Costs, Terms};
+use self::model::Terms;
 use self::scaled::Evaluator;
 use crate::coord::{OrigCol, OrigRow};
 use crate::domain::{BoundSide, Endpoint, ObjSense};
@@ -45,10 +45,10 @@ pub enum Requirement {
     Relaxed,
 }
 
-/// Reasons a point or certificate is refused.
+/// Malformed model or caller input errors that prevent verification from completing.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum Violation {
+pub enum Error {
     /// The point does not have one value per column.
     #[error("expected a point with {expected} values, got {actual}")]
     PointLength {
@@ -57,6 +57,39 @@ pub enum Violation {
         /// Number of values given.
         actual: usize,
     },
+    /// A binary column's bounds do not intersect `[0, 1]`.
+    #[error("binary column {col} has bounds outside [0, 1]")]
+    InvalidBinaryBounds {
+        /// Column at fault.
+        col: OrigCol,
+    },
+    /// A model row or objective refers to a column that does not exist.
+    #[error("unknown column {col}")]
+    UnknownCol {
+        /// Column referred to.
+        col: OrigCol,
+    },
+    /// A model lookup refers to a row that does not exist.
+    #[error("unknown row {row}")]
+    UnknownRow {
+        /// Row referred to.
+        row: OrigRow,
+    },
+    /// No objective exists at the requested position.
+    #[error("no objective at position {index}")]
+    UnknownObjective {
+        /// Position referred to.
+        index: usize,
+    },
+    /// Internal invariant failure.
+    #[error(transparent)]
+    Invariant(#[from] invariant::Error),
+}
+
+/// Reasons a candidate point or certificate is rejected against a valid model.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Rejection {
     /// The value of a column is past a bound.
     #[error("{col} is past its {side} bound")]
     Bound {
@@ -96,42 +129,42 @@ pub enum Violation {
     /// A certificate does not prove its claim.
     #[error(transparent)]
     Proof(#[from] proof::Error),
-    /// Internal invariant failure.
-    #[error(transparent)]
-    Invariant(#[from] invariant::Error),
 }
 
 /// Checks `point` and returns the exact value of every objective, offsets included.
 ///
 /// # Errors
 ///
-/// Returns the first violation in the order columns, rows, or an error when the model refers to a
-/// column that does not exist.
+/// Returns `Err(Error)` if the model or point length is invalid, or `Ok(Err(Rejection))` for the
+/// first feasibility violation in the order columns, rows.
 pub fn primal<'a>(
     model: impl Into<Model<'a>>,
     point: &IndexVec<OrigCol, Rational>,
     requirement: Requirement,
-) -> Result<Vec<Rational>, Violation> {
+) -> Result<Result<Vec<Rational>, Rejection>, Error> {
     let model = model.into();
     check_length(model, point)?;
-    for ((col, value), domain) in point.iter().zip(model.domains()) {
+    let domains = model.domains()?;
+    for ((col, value), domain) in point.iter().zip(&domains) {
         for side in [BoundSide::Lower, BoundSide::Upper] {
             if let Endpoint::Finite(bound) = domain.bound(side) {
-                let excess = Violation::excess(value, bound, side);
+                let excess = Rejection::excess(value, bound, side);
                 if excess.is_positive() {
-                    return Err(Violation::Bound { col, side, excess });
+                    return Ok(Err(Rejection::Bound { col, side, excess }));
                 }
             }
         }
         if requirement == Requirement::Integral && domain.is_integral() && !value.is_integer() {
             let value = value.clone();
-            return Err(Violation::Fractional { col, value });
+            return Ok(Err(Rejection::Fractional { col, value }));
         }
     }
 
     let evaluator = Evaluator::new(point);
     for line in model.rows() {
-        let activity = evaluator.dot(&line.terms).map_err(unknown_col)?;
+        let activity = evaluator
+            .dot(&line.terms)
+            .map_err(|col| Error::UnknownCol { col })?;
         for (side, limit) in [
             (BoundSide::Lower, &line.lower),
             (BoundSide::Upper, &line.upper),
@@ -145,17 +178,18 @@ pub fn primal<'a>(
                 BoundSide::Upper => order.is_gt(),
             };
             if is_past {
-                return Err(Violation::Row {
+                return Ok(Err(Rejection::Row {
                     row: line.row,
                     side,
-                    excess: Violation::excess(&activity.value(), limit, side),
-                });
+                    excess: Rejection::excess(&activity.value(), limit, side),
+                }));
             }
         }
     }
-    (0..model.objective_count())
+    let values = (0..model.objective_count())
         .map(|index| objective_value(model, index, &evaluator))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Ok(values))
 }
 
 /// Checks that the objective at position `index` has the value `claimed` at `point`.
@@ -164,46 +198,51 @@ pub fn primal<'a>(
 ///
 /// # Errors
 ///
-/// Returns [`Violation::Objective`] with the exact value when the claim is wrong, and another error
-/// when the point is too short or there is no such objective.
+/// Returns `Err(Error)` when the point length is wrong, the objective does not exist, or the
+/// objective references an unknown column; returns `Ok(Err(Rejection::Objective))` when the claim
+/// differs from the exact value.
 pub fn objective<'a>(
     model: impl Into<Model<'a>>,
     index: usize,
     point: &IndexVec<OrigCol, Rational>,
     claimed: &Rational,
-) -> Result<(), Violation> {
+) -> Result<Result<(), Rejection>, Error> {
     let model = model.into();
     check_length(model, point)?;
     let actual = objective_value(model, index, &Evaluator::new(point))?;
     if actual != *claimed {
-        return Err(Violation::Objective {
+        return Ok(Err(Rejection::Objective {
             actual,
             claimed: claimed.clone(),
-        });
+        }));
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Checks a proof of infeasibility and returns the positive lower bound on zero that it derives.
 ///
 /// # Errors
 ///
-/// Returns [`Violation::Proof`] with the reason when the certificate is refused.
+/// Returns `Err(Error)` if the model is malformed, or `Ok(Err(Rejection::Proof))` when the
+/// certificate is refused.
 pub fn farkas<'a>(
     model: impl Into<Model<'a>>,
     certificate: &Farkas,
-) -> Result<Rational, Violation> {
+) -> Result<Result<Rational, Rejection>, Error> {
     let costs = Vec::new();
-    let bound = implied_bound(
+    let bound = match implied_bound(
         model.into(),
         certificate.multipliers(),
         costs,
         BoundSide::Lower,
-    )?;
+    )? {
+        Ok(bound) => bound,
+        Err(rejection) => return Ok(Err(rejection)),
+    };
     if !bound.is_positive() {
-        return Err(proof::Error::NoContradiction { bound }.into());
+        return Ok(Err(proof::Error::NoContradiction { bound }.into()));
     }
-    Ok(bound)
+    Ok(Ok(bound))
 }
 
 /// Checks the bound on an objective and returns the bound that its multipliers derive.
@@ -213,28 +252,37 @@ pub fn farkas<'a>(
 ///
 /// # Errors
 ///
-/// Returns [`Violation::Proof`] with the reason when the certificate is refused.
+/// Returns `Err(Error)` if the model is malformed or the objective index is unknown, or
+/// `Ok(Err(Rejection::Proof))` when the certificate is refused.
 pub fn dual<'a>(
     model: impl Into<Model<'a>>,
     certificate: &DualBound,
-) -> Result<Rational, Violation> {
+) -> Result<Result<Rational, Rejection>, Error> {
     let model = model.into();
-    let costs = objective_line(model, certificate.objective_index())?;
+    let Some(costs) = model.objective(certificate.objective_index()) else {
+        return Ok(Err(proof::Error::UnknownObjective {
+            index: certificate.objective_index(),
+        }
+        .into()));
+    };
     let side = match costs.sense {
         ObjSense::Minimize => BoundSide::Lower,
         ObjSense::Maximize => BoundSide::Upper,
     };
-    let linear = implied_bound(model, certificate.multipliers(), costs.terms, side)?;
+    let linear = match implied_bound(model, certificate.multipliers(), costs.terms, side)? {
+        Ok(linear) => linear,
+        Err(rejection) => return Ok(Err(rejection)),
+    };
     let implied = linear + costs.offset;
-    let shortfall = Violation::excess(&implied, certificate.bound(), side);
+    let shortfall = Rejection::excess(&implied, certificate.bound(), side);
     if shortfall.is_positive() {
-        return Err(proof::Error::WeakBound {
+        return Ok(Err(proof::Error::WeakBound {
             implied,
             claimed: certificate.bound().clone(),
         }
-        .into());
+        .into()));
     }
-    Ok(implied)
+    Ok(Ok(implied))
 }
 
 /// Checks that a ray stays feasible and improves the objective at position `index`, and returns the
@@ -242,54 +290,64 @@ pub fn dual<'a>(
 ///
 /// # Errors
 ///
-/// Returns [`Violation::Proof`] with the reason when the ray is refused.
+/// Returns `Err(Error)` if the model is malformed, or `Ok(Err(Rejection::Proof))` when the ray is
+/// refused.
 pub fn ray<'a>(
     model: impl Into<Model<'a>>,
     index: usize,
     certificate: &Ray,
-) -> Result<Rational, Violation> {
+) -> Result<Result<Rational, Rejection>, Error> {
     let model = model.into();
+    let domains = model.domains()?;
     let mut direction = IndexVec::new();
     direction.fill(model.col_count(), Rational::ZERO);
     for (col, step) in certificate.entries() {
         let col = *col;
-        *direction
-            .get_mut(col)
-            .ok_or(proof::Error::UnknownCol { col })? = step.clone();
+        let Some(slot) = direction.get_mut(col) else {
+            return Ok(Err(proof::Error::UnknownCol { col }.into()));
+        };
+        *slot = step.clone();
     }
-    for ((col, step), domain) in direction.iter().zip(model.domains()) {
+    for ((col, step), domain) in direction.iter().zip(&domains) {
         for side in [BoundSide::Lower, BoundSide::Upper] {
-            let is_blocked = Violation::excess(step, &Rational::ZERO, side).is_positive();
+            let is_blocked = Rejection::excess(step, &Rational::ZERO, side).is_positive();
             if is_blocked && domain.bound(side).is_finite() {
-                return Err(proof::Error::RayCrossesBound { col, side }.into());
+                return Ok(Err(proof::Error::RayCrossesBound { col, side }.into()));
             }
         }
     }
 
     let evaluator = Evaluator::new(&direction);
     for line in model.rows() {
-        let rate = evaluator.dot(&line.terms).map_err(unknown_col)?;
+        let rate = evaluator
+            .dot(&line.terms)
+            .map_err(|col| Error::UnknownCol { col })?;
         let order = rate.compare(&Rational::ZERO);
         let row = line.row;
         if order.is_lt() && line.lower.is_finite() {
             let side = BoundSide::Lower;
-            return Err(proof::Error::RayCrossesRow { row, side }.into());
+            return Ok(Err(proof::Error::RayCrossesRow { row, side }.into()));
         }
         if order.is_gt() && line.upper.is_finite() {
             let side = BoundSide::Upper;
-            return Err(proof::Error::RayCrossesRow { row, side }.into());
+            return Ok(Err(proof::Error::RayCrossesRow { row, side }.into()));
         }
     }
-    let costs = objective_line(model, index)?;
-    let slope = evaluator.dot(&costs.terms).map_err(unknown_col)?.value();
+    let Some(costs) = model.objective(index) else {
+        return Ok(Err(proof::Error::UnknownObjective { index }.into()));
+    };
+    let slope = evaluator
+        .dot(&costs.terms)
+        .map_err(|col| Error::UnknownCol { col })?
+        .value();
     let is_improving = match costs.sense {
         ObjSense::Minimize => slope.is_negative(),
         ObjSense::Maximize => slope.is_positive(),
     };
     if !is_improving {
-        return Err(proof::Error::RayNotImproving { slope }.into());
+        return Ok(Err(proof::Error::RayNotImproving { slope }.into()));
     }
-    Ok(slope)
+    Ok(Ok(slope))
 }
 
 /// Bounds the linear form `costs` on `side` over the linear relaxation of `model`.
@@ -301,14 +359,16 @@ fn implied_bound(
     multipliers: &[(OrigRow, Rational)],
     costs: Terms<'_, OrigCol>,
     side: BoundSide,
-) -> Result<Rational, Violation> {
+) -> Result<Result<Rational, Rejection>, Error> {
+    let domains = model.domains()?;
     let mut weights = IndexVec::new();
     weights.fill(model.row_count(), Rational::ZERO);
     for (row, weight) in multipliers {
         let row = *row;
-        *weights
-            .get_mut(row)
-            .ok_or(proof::Error::UnknownRow { row })? = weight.clone();
+        let Some(slot) = weights.get_mut(row) else {
+            return Ok(Err(proof::Error::UnknownRow { row }.into()));
+        };
+        *slot = weight.clone();
     }
 
     let mut limits: Terms<'_, OrigRow> = Vec::with_capacity(multipliers.len());
@@ -324,11 +384,11 @@ fn implied_bound(
             BoundSide::Upper => line.upper,
         };
         let Endpoint::Finite(limit) = limit else {
-            return Err(proof::Error::MissingSide { row, side }.into());
+            return Ok(Err(proof::Error::MissingSide { row, side }.into()));
         };
         limits.push((row, limit));
         for (col, coefficient) in line.terms {
-            let column = columns.get_mut(col).ok_or_else(|| unknown_col(col))?;
+            let column = columns.get_mut(col).ok_or(Error::UnknownCol { col })?;
             column.push((row, coefficient));
         }
     }
@@ -336,28 +396,31 @@ fn implied_bound(
     let mut reduced = IndexVec::new();
     reduced.fill(model.col_count(), Rational::ZERO);
     for (col, cost) in costs {
-        *reduced.get_mut(col).ok_or_else(|| unknown_col(col))? += &*cost;
+        *reduced.get_mut(col).ok_or(Error::UnknownCol { col })? += &*cost;
     }
     let evaluator = Evaluator::new(&weights);
-    let mut total = evaluator.dot(&limits).map_err(unknown_row)?.value();
-    for (((col, cost), (_, column)), domain) in
-        reduced.iter().zip(columns.iter()).zip(model.domains())
-    {
-        let combined = evaluator.dot(column).map_err(unknown_row)?;
+    let mut total = evaluator
+        .dot(&limits)
+        .map_err(|row| Error::UnknownRow { row })?
+        .value();
+    for (((col, cost), (_, column)), domain) in reduced.iter().zip(columns.iter()).zip(&domains) {
+        let combined = evaluator
+            .dot(column)
+            .map_err(|row| Error::UnknownRow { row })?;
         if combined.compare(cost).is_eq() {
             continue;
         }
         let rest = cost - combined.value();
         let side = side.supporting(rest.is_negative());
         let Endpoint::Finite(bound) = domain.bound(side) else {
-            return Err(proof::Error::MissingBound { col, side }.into());
+            return Ok(Err(proof::Error::MissingBound { col, side }.into()));
         };
         total += rest * &**bound;
     }
-    Ok(total)
+    Ok(Ok(total))
 }
 
-impl Violation {
+impl Rejection {
     /// Distance of `value` past `limit` on `side`, negative or zero if it is not past it.
     fn excess(value: &Rational, limit: &Rational, side: BoundSide) -> Rational {
         match side {
@@ -367,34 +430,24 @@ impl Violation {
     }
 }
 
-fn check_length(model: Model<'_>, point: &IndexVec<OrigCol, Rational>) -> Result<(), Violation> {
+fn check_length(model: Model<'_>, point: &IndexVec<OrigCol, Rational>) -> Result<(), Error> {
     let (expected, actual) = (model.col_count(), point.len());
     if expected != actual {
-        return Err(Violation::PointLength { expected, actual });
+        return Err(Error::PointLength { expected, actual });
     }
     Ok(())
-}
-
-fn objective_line(model: Model<'_>, index: usize) -> Result<Costs<'_>, Violation> {
-    model
-        .objective(index)
-        .ok_or_else(|| proof::Error::UnknownObjective { index }.into())
 }
 
 fn objective_value(
     model: Model<'_>,
     index: usize,
     evaluator: &Evaluator<'_, OrigCol>,
-) -> Result<Rational, Violation> {
-    let costs = objective_line(model, index)?;
-    let linear = evaluator.dot(&costs.terms).map_err(unknown_col)?;
+) -> Result<Rational, Error> {
+    let costs = model
+        .objective(index)
+        .ok_or(Error::UnknownObjective { index })?;
+    let linear = evaluator
+        .dot(&costs.terms)
+        .map_err(|col| Error::UnknownCol { col })?;
     Ok(linear.value() + costs.offset)
-}
-
-fn unknown_col(col: OrigCol) -> Violation {
-    proof::Error::UnknownCol { col }.into()
-}
-
-fn unknown_row(row: OrigRow) -> Violation {
-    proof::Error::UnknownRow { row }.into()
 }

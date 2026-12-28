@@ -1,0 +1,63 @@
+error: struct `BadModelBorrow` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:17:1
+   |
+LL | / struct BadModelBorrow<'a> {
+LL | |     model: &'a Model,
+LL | |     a: Scattered,
+LL | |     b: BitSet,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+   = note: `#[deny(mixed_scratch_owner)]` on by default
+
+error: struct `BadCoreMutBorrow` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:23:1
+   |
+LL | / struct BadCoreMutBorrow<'a> {
+LL | |     core: &'a mut SimplexCore,
+LL | |     a: Worklist,
+LL | |     b: SolveScratch,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: struct `BadOwnedState` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:29:1
+   |
+LL | / struct BadOwnedState {
+LL | |     fact: Factorization,
+LL | |     a: DfsScratch,
+LL | |     b: EtaElimScratch,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: struct `BadWithState` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:35:1
+   |
+LL | / struct BadWithState {
+LL | |     state: State,
+LL | |     a: Scattered,
+LL | |     b: Worklist,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: struct `BadWithNormalFactor` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:41:1
+   |
+LL | / struct BadWithNormalFactor {
+LL | |     normal: NormalFactor,
+LL | |     a: BitSet,
+LL | |     b: SolveScratch,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: aborting due to 5 previous errors
+

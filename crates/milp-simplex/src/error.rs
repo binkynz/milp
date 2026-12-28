@@ -66,14 +66,22 @@ pub enum Error {
     Invariant(#[from] milp_core::InvariantError),
 }
 
+impl From<milp_core::index::CapacityError> for Error {
+    fn from(err: milp_core::index::CapacityError) -> Error {
+        Error::CapacityExceeded {
+            kind: err.kind.as_str(),
+            count: err.count,
+            max: err.max,
+        }
+    }
+}
+
 impl From<milp_core::sparse::Error> for Error {
     fn from(err: milp_core::sparse::Error) -> Error {
         match err {
-            milp_core::sparse::Error::CapacityExceeded { kind, count, max } => {
-                Error::CapacityExceeded { kind, count, max }
-            }
+            milp_core::sparse::Error::Capacity(cap) => Error::from(cap),
             // Maps `IndexOutOfRange` (and any future sparse error variant).
-            _ => Error::DimensionMismatch,
+            milp_core::sparse::Error::IndexOutOfRange { .. } | _ => Error::DimensionMismatch,
         }
     }
 }

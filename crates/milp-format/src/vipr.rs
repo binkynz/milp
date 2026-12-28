@@ -16,10 +16,13 @@ use std::io::{BufReader, BufWriter};
 #[cfg(feature = "fs")]
 use std::path::Path;
 
+use milp_core::InvariantError;
+use milp_core::invariant::Origin;
 use milp_core::problem::Problem;
 use milp_core::proof::vipr::Certificate;
 
 use crate::error::Error;
+pub use crate::limit::ReadOptions;
 
 /// SHA-256 integrity digest computed over exact VIPR 1.0 wire bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -63,12 +66,18 @@ pub struct VerifyReport {
 
 /// Parses a VIPR 1.0 [`Certificate`] while computing the SHA-256 [`Digest`] of its wire bytes.
 ///
+/// Enforces [`ReadOptions::max_bytes`] incrementally while scanning lines so
+/// oversized inputs (including newline-free streams) fail without unbounded allocation.
+///
 /// # Errors
 ///
 /// Returns [`Error`] on syntax errors, invalid numbers, unsupported versions,
-/// capacity violations, or I/O failures.
-pub fn read_certificate<R: BufRead>(reader: R) -> Result<(Certificate, Digest), Error> {
-    parse::Scanner::new(reader).parse_certificate()
+/// capacity violations, input size violations, or I/O failures.
+pub fn read_certificate<R: BufRead>(
+    reader: R,
+    options: ReadOptions,
+) -> Result<(Certificate, Digest), Error> {
+    parse::Scanner::new(reader, options.max_bytes).parse_certificate()
 }
 
 /// Parses a VIPR 1.0 [`Certificate`] from an in-memory string.
@@ -76,8 +85,11 @@ pub fn read_certificate<R: BufRead>(reader: R) -> Result<(Certificate, Digest), 
 /// # Errors
 ///
 /// Returns [`Error`] for the same conditions as [`read_certificate`].
-pub fn read_certificate_str(text: &str) -> Result<(Certificate, Digest), Error> {
-    read_certificate(Cursor::new(text.as_bytes()))
+pub fn read_certificate_str(
+    text: &str,
+    options: ReadOptions,
+) -> Result<(Certificate, Digest), Error> {
+    read_certificate(Cursor::new(text.as_bytes()), options)
 }
 
 /// Writes a [`Certificate`] in VIPR 1.0 text format and returns the SHA-256 [`Digest`]
@@ -87,7 +99,10 @@ pub fn read_certificate_str(text: &str) -> Result<(Certificate, Digest), Error> 
 ///
 /// Returns [`Error::Io`] on write failure or [`Error::Unsupported`] if a label contains
 /// whitespace or a `%` comment marker.
-pub fn write_certificate<W: Write>(cert: &Certificate, writer: W) -> Result<Digest, Error> {
+pub fn write_certificate<State, W: Write>(
+    cert: &Certificate<State>,
+    writer: W,
+) -> Result<Digest, Error> {
     emit::Emitter::new(writer).write_certificate(cert)
 }
 
@@ -96,14 +111,13 @@ pub fn write_certificate<W: Write>(cert: &Certificate, writer: W) -> Result<Dige
 /// # Errors
 ///
 /// Returns [`Error`] for the same conditions as [`write_certificate`].
-pub fn write_certificate_string(cert: &Certificate) -> Result<(String, Digest), Error> {
+pub fn write_certificate_string<State>(
+    cert: &Certificate<State>,
+) -> Result<(String, Digest), Error> {
     let mut bytes = Vec::new();
     let digest = write_certificate(cert, &mut bytes)?;
-    let text = String::from_utf8(bytes).map_err(|_| Error::Parse {
-        format: "vipr",
-        line: 0,
-        reason: "emitted non-UTF-8 output",
-    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| InvariantError::new(Origin::Format, "VIPR writer emitted non-UTF-8 output"))?;
     Ok((text, digest))
 }
 
@@ -112,19 +126,20 @@ pub fn write_certificate_string(cert: &Certificate) -> Result<(String, Digest), 
 ///
 /// # Errors
 ///
-/// Returns [`Error`] on parse failure, proof mismatch, or I/O error.
+/// Returns [`Error`] on parse failure, size-limit violation, proof mismatch, or I/O error.
 pub fn check_certificate<R: BufRead>(
     reader: R,
     problem: &Problem,
     objective_index: usize,
+    options: ReadOptions,
 ) -> Result<VerifyReport, Error> {
-    let (cert, digest) = read_certificate(reader)?;
-    cert.verify_against(problem, objective_index)?;
+    let (cert, digest) = read_certificate(reader, options)?;
+    let verified = cert.verify_against(problem, objective_index)?;
     Ok(VerifyReport {
         digest,
-        axioms: cert.axioms.len(),
-        steps: cert.steps.len(),
-        solutions: cert.solutions.len(),
+        axioms: verified.axioms().len(),
+        steps: verified.steps().len(),
+        solutions: verified.solutions().len(),
     })
 }
 
@@ -132,15 +147,18 @@ pub fn check_certificate<R: BufRead>(
 ///
 /// # Errors
 ///
-/// Returns [`Error`] on filesystem or parse failures.
+/// Returns [`Error`] on filesystem, size-limit, or parse failures.
 #[cfg(feature = "fs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
-pub fn read_certificate_path(path: &Path) -> Result<(Certificate, Digest), Error> {
+pub fn read_certificate_path(
+    path: &Path,
+    options: ReadOptions,
+) -> Result<(Certificate, Digest), Error> {
     let file = File::open(path).map_err(|source| Error::Io {
         context: "opening vipr file",
         source,
     })?;
-    read_certificate(BufReader::new(file))
+    read_certificate(BufReader::new(file), options)
 }
 
 /// Writes a VIPR 1.0 [`Certificate`] to a filesystem path.
@@ -150,7 +168,10 @@ pub fn read_certificate_path(path: &Path) -> Result<(Certificate, Digest), Error
 /// Returns [`Error`] on filesystem write failures or unsupported labels.
 #[cfg(feature = "fs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
-pub fn write_certificate_path(cert: &Certificate, path: &Path) -> Result<Digest, Error> {
+pub fn write_certificate_path<State>(
+    cert: &Certificate<State>,
+    path: &Path,
+) -> Result<Digest, Error> {
     let file = File::create(path).map_err(|source| Error::Io {
         context: "creating vipr file",
         source,
@@ -164,17 +185,18 @@ pub fn write_certificate_path(cert: &Certificate, path: &Path) -> Result<Digest,
 ///
 /// # Errors
 ///
-/// Returns [`Error`] on filesystem, parse, or proof verification failures.
+/// Returns [`Error`] on filesystem, size-limit, parse, or proof verification failures.
 #[cfg(feature = "fs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
 pub fn check_certificate_path(
     path: &Path,
     problem: &Problem,
     objective_index: usize,
+    options: ReadOptions,
 ) -> Result<VerifyReport, Error> {
     let file = File::open(path).map_err(|source| Error::Io {
         context: "opening vipr file",
         source,
     })?;
-    check_certificate(BufReader::new(file), problem, objective_index)
+    check_certificate(BufReader::new(file), problem, objective_index, options)
 }

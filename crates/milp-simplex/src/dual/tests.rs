@@ -65,25 +65,24 @@ fn clock() -> DetClock {
 
 /// Recovers the nearby small-denominator rational of a basic solution coordinate.
 fn rational(value: f64) -> Value {
-    Value::reconstruct_f64(value, 1_000_000_000, 1e-12).expect("rational")
+    crate::solve::TestCertifier::reconstruct_f64(value, 1_000_000_000, 1e-12).expect("rational")
 }
 
 fn exact_primal(model: &Model, core: &SimplexCore) -> IndexVec<Var, Value> {
-    model
-        .bounds()
-        .keys()
-        .map(|var| {
-            let scaled = core.state().primal().get(structural_col(var));
-            rational(core.scaling().unscale_primal(var, *scaled.expect("x")))
-        })
-        .collect()
+    IndexVec::try_from_iter(model.bounds().keys().map(|var| {
+        let scaled = core.state().primal().get(structural_col(var));
+        rational(core.scaling().unscale_primal(var, *scaled.expect("x")))
+    }))
+    .expect("primal")
 }
 
 fn exact_dual(core: &SimplexCore) -> IndexVec<Row, Value> {
     let dual = core.state().dual();
-    dual.iter()
-        .map(|(row, &y)| rational(core.scaling().unscale_dual(row, y)))
-        .collect()
+    IndexVec::try_from_iter(
+        dual.iter()
+            .map(|(row, &y)| rational(core.scaling().unscale_dual(row, y))),
+    )
+    .expect("dual")
 }
 
 fn float_objective(model: &Model, core: &SimplexCore) -> f64 {
@@ -135,7 +134,8 @@ fn assert_recession_ray(model: &Model, ray: &IndexVec<Var, f64>) {
             .expect("row");
     }
     let recession = builder.build().expect("recession cone");
-    let origin: IndexVec<Var, Value> = model.bounds().keys().map(|_| Value::ZERO).collect();
+    let origin: IndexVec<Var, Value> =
+        IndexVec::try_from_iter(model.bounds().keys().map(|_| Value::ZERO)).expect("origin");
     let _ = UnboundedRayCertificate::verify(&recession, &origin, &exact_ray(ray))
         .expect("improving recession ray");
 }
@@ -300,7 +300,8 @@ fn large_sibling_cost_does_not_hide_dual_infeasibility() {
     let PhaseOutcome::DualInfeasible { ray } = outcome else {
         panic!("expected dual infeasible, got {outcome:?}");
     };
-    let base: IndexVec<Var, Value> = [10, 0].into_iter().map(Value::from_i64).collect();
+    let base: IndexVec<Var, Value> =
+        IndexVec::try_from_iter([10, 0].into_iter().map(Value::from_i64)).expect("base");
     let cert = UnboundedRayCertificate::verify(&open, &base, &exact_ray(&ray)).expect("ray");
     assert!(cert.obj_rate() < Value::ZERO);
 }

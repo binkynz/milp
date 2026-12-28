@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::check::{self, Requirement, Violation};
+use milp_core::check::{self, Rejection, Requirement};
 use milp_core::coord::{OrigCol, OrigRow};
 use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense, RelSense, VarKind};
 use milp_core::index::IndexVec;
@@ -140,7 +140,8 @@ fn assemble(
         },
         offset,
         terms: terms(&costs),
-    });
+    })
+    .unwrap();
     (raw, inside)
 }
 
@@ -157,10 +158,12 @@ fn model() -> impl Strategy<Value = (RawProblem, Point)> {
 }
 
 fn to_grid(scaled: &ScaledProblem, point: &Point) -> Point {
-    point
-        .iter()
-        .map(|(col, value)| scaled.factors.scale_value(col, value).unwrap())
-        .collect()
+    IndexVec::try_from_iter(
+        point
+            .iter()
+            .map(|(col, value)| scaled.factors.scale_value(col, value).unwrap()),
+    )
+    .unwrap()
 }
 
 /// Raw row behind a row of the scaled problem.
@@ -217,10 +220,16 @@ fn enclose(raw: &mut RawProblem, inside: &Point) {
 }
 
 /// Whether both verifiers derive the same value or both refuse. An internal failure is neither.
-fn agree(solver: &Result<Rational, Error>, checker: &Result<Rational, Violation>) -> bool {
+fn agree(
+    solver: &Result<Rational, Error>,
+    checker: &Result<Result<Rational, Rejection>, check::Error>,
+) -> bool {
+    let Ok(checker) = checker else {
+        return false;
+    };
     match (solver, checker) {
         (Ok(first), Ok(second)) => first == second,
-        (Err(Error::Invariant(_)), _) | (_, Err(Violation::Invariant(_))) => false,
+        (Err(Error::Invariant(_)), _) => false,
         (Err(_), Err(_)) => true,
         _ => false,
     }
@@ -235,27 +244,29 @@ proptest! {
         is_integral_shift in any::<bool>(),
     ) {
         let scaled = scale_problem(&raw).unwrap();
-        prop_assert!(check::primal(&raw, &inside, Requirement::Integral).is_ok());
-        let nearby = inside
-            .iter()
-            .zip(&shift)
-            .map(|((_, value), step)| {
-                let step = if is_integral_shift { Rational::from(step.floor()) } else { step.clone() };
-                value + step
-            })
-            .collect();
+        prop_assert!(check::primal(&raw, &inside, Requirement::Integral).unwrap().is_ok());
+        let nearby = IndexVec::try_from_iter(
+            inside
+                .iter()
+                .zip(&shift)
+                .map(|((_, value), step)| {
+                    let step = if is_integral_shift { Rational::from(step.floor()) } else { step.clone() };
+                    value + step
+                }),
+        )
+        .unwrap();
         for point in [&inside, &nearby] {
             let on_grid = to_grid(&scaled, point);
             prop_assert_eq!(&scaled.factors.unscale_solution(&on_grid).unwrap(), point);
-            let raw_values = check::primal(&raw, point, Requirement::Integral);
-            let values = check::primal(&scaled.problem, &on_grid, Requirement::Integral);
+            let raw_values = check::primal(&raw, point, Requirement::Integral).unwrap();
+            let values = check::primal(&scaled.problem, &on_grid, Requirement::Integral).unwrap();
             prop_assert_eq!(raw_values.is_ok(), values.is_ok());
             prop_assert_eq!(scaled.problem.is_feasible(&on_grid).unwrap(), values.is_ok());
 
             let value = scaled.problem.objectives().first().unwrap().value(&on_grid).unwrap();
             let original = scaled.factors.unscale_objective(0, &value).unwrap();
-            prop_assert_eq!(check::objective(&raw, 0, point, &original), Ok(()));
-            prop_assert_eq!(check::objective(&scaled.problem, 0, &on_grid, &value), Ok(()));
+            prop_assert_eq!(check::objective(&raw, 0, point, &original), Ok(Ok(())));
+            prop_assert_eq!(check::objective(&scaled.problem, 0, &on_grid, &value), Ok(Ok(())));
             if let Ok(raw_values) = raw_values {
                 prop_assert_eq!(raw_values, vec![original]);
             }
@@ -312,18 +323,18 @@ proptest! {
         };
         let certificate = claim(implied.clone());
         prop_assert_eq!(certificate.verify(problem), Ok(implied.clone()));
-        prop_assert_eq!(check::dual(problem, &certificate), Ok(implied.clone()));
+        prop_assert_eq!(check::dual(problem, &certificate), Ok(Ok(implied.clone())));
         let stronger = claim(&implied + &toward_optimum);
         prop_assert!(stronger.verify(problem).is_err());
-        prop_assert!(check::dual(problem, &stronger).is_err());
+        prop_assert!(check::dual(problem, &stronger).unwrap().is_err());
 
         let scale = scaled.factors.obj_scales().first().unwrap();
         let bound = scaled.factors.unscale_objective(0, &implied).unwrap();
         let on_raw = to_raw_multipliers(&scaled, &multipliers, scale.as_rational());
         let on_raw = DualBound::new(0, bound.clone(), on_raw).unwrap();
-        prop_assert_eq!(check::dual(&raw, &on_raw), Ok(bound.clone()));
+        prop_assert_eq!(check::dual(&raw, &on_raw), Ok(Ok(bound.clone())));
 
-        let value = check::primal(&raw, &inside, Requirement::Integral).unwrap().remove(0);
+        let value = check::primal(&raw, &inside, Requirement::Integral).unwrap().unwrap().remove(0);
         match sense {
             ObjSense::Minimize => prop_assert!(bound <= value),
             ObjSense::Maximize => prop_assert!(bound >= value),
@@ -352,11 +363,11 @@ proptest! {
         let second = OrigRow::new(first.get() + 1);
         let multipliers = vec![(first, -&factor), (second, Rational::ONE)];
         let certificate = Farkas::new(multipliers).unwrap();
-        prop_assert!(check::farkas(&raw, &certificate).is_err());
+        prop_assert!(check::farkas(&raw, &certificate).unwrap().is_err());
 
         let raised = RawConstraint::Ge((&activity * &factor) + &gap);
         raw.rows.get_mut(second).unwrap().constraint = raised;
-        prop_assert_eq!(check::farkas(&raw, &certificate), Ok(gap));
+        prop_assert_eq!(check::farkas(&raw, &certificate), Ok(Ok(gap)));
 
         let scaled = scale_problem(&raw).unwrap();
         let factors = scaled.factors.row_scales();
@@ -368,7 +379,7 @@ proptest! {
         });
         let on_grid = Farkas::new(on_grid.collect()).unwrap();
         prop_assert!(on_grid.verify(&scaled.problem).is_ok());
-        prop_assert!(check::farkas(&scaled.problem, &on_grid).is_ok());
+        prop_assert!(check::farkas(&scaled.problem, &on_grid).unwrap().is_ok());
     }
 
     /// An accepted ray keeps a feasible point feasible and changes the objective by its slope.
@@ -379,7 +390,7 @@ proptest! {
         length in positive(),
     ) {
         // Drop the sides that block the direction, so that most rays are accepted.
-        let direction: Point = steps.iter().cloned().collect();
+        let direction: Point = IndexVec::try_from_iter(steps.iter().cloned()).unwrap();
         for ((_, column), step) in raw.cols.iter_mut().zip(&steps) {
             if column.kind == VarKind::Binary {
                 column.kind = VarKind::Integer;
@@ -406,7 +417,7 @@ proptest! {
             Ray::new(entries.map(|(col, step)| (col, step.clone())).collect()).unwrap()
         };
         let scaled = scale_problem(&raw).unwrap();
-        let on_raw = check::ray(&raw, 0, &entries(&direction));
+        let on_raw = check::ray(&raw, 0, &entries(&direction)).unwrap();
         let grid_ray = entries(&to_grid(&scaled, &direction));
         let on_grid = grid_ray.verify(&scaled.problem, 0);
         prop_assert_eq!(on_raw.is_ok(), !slope.is_zero());
@@ -418,13 +429,15 @@ proptest! {
             prop_assert_eq!(on_grid / scale, slope.clone());
         }
 
-        let moved = inside
-            .iter()
-            .zip(&steps)
-            .map(|((_, value), step)| value + step * &length)
-            .collect();
-        let before = check::primal(&raw, &inside, Requirement::Relaxed).unwrap().remove(0);
-        let after = check::primal(&raw, &moved, Requirement::Relaxed).unwrap().remove(0);
+        let moved = IndexVec::try_from_iter(
+            inside
+                .iter()
+                .zip(&steps)
+                .map(|((_, value), step)| value + step * &length),
+        )
+        .unwrap();
+        let before = check::primal(&raw, &inside, Requirement::Relaxed).unwrap().unwrap().remove(0);
+        let after = check::primal(&raw, &moved, Requirement::Relaxed).unwrap().unwrap().remove(0);
         prop_assert_eq!(after - before, slope * length);
     }
 
@@ -442,7 +455,7 @@ proptest! {
         let point = to_grid(&scaled, &inside);
         let goal = Goal::Range(Interval::unbounded());
         let mut certificate = Certificate::for_problem(&scaled.problem, 0, goal).unwrap();
-        certificate.solutions.push(Solution {
+        certificate.solutions_mut().push(Solution {
             name: "inside".to_owned(),
             values: point.iter().map(|(col, value)| (col, value.clone())).collect(),
         });
@@ -451,7 +464,7 @@ proptest! {
         let mut sum: BTreeMap<OrigCol, Rational> = BTreeMap::new();
         let mut side = Rational::ZERO;
         let mut multipliers = Vec::new();
-        for ((id, axiom), weight) in (0..).zip(&certificate.axioms).zip(weights) {
+        for ((id, axiom), weight) in (0..).zip(certificate.axioms()).zip(weights) {
             let sign = if axiom.statement.sense() == RelSense::Le { -weight } else { weight };
             let multiplier = Rational::new(i128::from(sign), i128::from(divisor)).unwrap();
             for (col, value) in axiom.statement.terms() {
@@ -469,8 +482,8 @@ proptest! {
         let mut verify = |step, rhs: Rational| {
             let statement = Statement::new(sum.clone(), RelSense::Ge, rhs);
             let fact = Fact { name: String::new(), statement };
-            certificate.steps = vec![Derivation { fact, step }];
-            certificate.verify_against(&scaled.problem, 0)
+            *certificate.steps_mut() = vec![Derivation { fact, step }];
+            certificate.clone().verify_against(&scaled.problem, 0).map(|_| ())
         };
         let step = FactId::new(u32::try_from(multipliers.len()).unwrap());
         prop_assert!(activity >= side);

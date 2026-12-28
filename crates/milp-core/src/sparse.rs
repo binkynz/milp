@@ -9,7 +9,7 @@ mod scattered;
 use std::ops::Range;
 
 pub use self::scattered::Scattered;
-use crate::index::Key;
+use crate::index::{CapacityError, Key, TableKind};
 use crate::util::u32_to_usize;
 
 /// Errors returned when constructing or mutating sparse storage or accumulators.
@@ -17,15 +17,8 @@ use crate::util::u32_to_usize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// A compressed offset table or line count would exceed `u32::MAX`.
-    #[error("{kind} count {count} exceeds maximum {max}")]
-    CapacityExceeded {
-        /// Human-readable table role (for example, `"lines"` or `"nonzeros"`).
-        kind: &'static str,
-        /// Observed element count.
-        count: usize,
-        /// Maximum supported count (`u32::MAX`).
-        max: u32,
-    },
+    #[error(transparent)]
+    Capacity(#[from] CapacityError),
     /// A minor index or accumulator key fell outside `0..limit`.
     #[error("sparse index {index} is outside 0..{limit}")]
     IndexOutOfRange {
@@ -36,12 +29,10 @@ pub enum Error {
     },
 }
 
-fn checked_u32(kind: &'static str, count: usize) -> Result<u32, Error> {
-    u32::try_from(count).map_err(|_| Error::CapacityExceeded {
-        kind,
-        count,
-        max: u32::MAX,
-    })
+impl Error {
+    fn checked_u32(kind: TableKind, count: usize) -> Result<u32, Error> {
+        u32::try_from(count).map_err(|_| CapacityError::u32_overflow(kind, count).into())
+    }
 }
 
 /// Compressed sparse collection of lines indexed by `0..line_count`, storing `(I, V)` entries.
@@ -50,8 +41,7 @@ pub struct Lines<I, V> {
     starts: Vec<u32>,
     indices: Vec<I>,
     values: Vec<V>,
-    major_count: u32,
-    minor_count: u32,
+    minor_width: u32,
 }
 
 impl<I, V> Lines<I, V> {
@@ -62,8 +52,7 @@ impl<I, V> Lines<I, V> {
             starts: vec![0],
             indices: Vec::new(),
             values: Vec::new(),
-            major_count: 0,
-            minor_count,
+            minor_width: minor_count,
         }
     }
 
@@ -76,21 +65,21 @@ impl<I, V> Lines<I, V> {
             starts,
             indices: Vec::with_capacity(nnz_capacity),
             values: Vec::with_capacity(nnz_capacity),
-            major_count: 0,
-            minor_count,
+            minor_width: minor_count,
         }
     }
 
     /// Returns the number of stored major lines.
     #[must_use]
     pub const fn line_count(&self) -> u32 {
-        self.major_count
+        let [b0, b1, b2, b3, ..] = self.starts.len().saturating_sub(1).to_le_bytes();
+        u32::from_le_bytes([b0, b1, b2, b3])
     }
 
     /// Returns the exclusive upper bound on minor indices.
     #[must_use]
     pub const fn minor_count(&self) -> u32 {
-        self.minor_count
+        self.minor_width
     }
 
     /// Returns the total number of stored nonzero entries.
@@ -132,33 +121,35 @@ impl<I: Key, V> Lines<I, V> {
     /// # Errors
     ///
     /// Returns [`Error::IndexOutOfRange`] if any minor index is `>= minor_count`, or
-    /// [`Error::CapacityExceeded`] if the line count or total nonzeros would exceed `u32::MAX`.
+    /// [`Error::Capacity`] if the line count or total nonzeros would exceed `u32::MAX`.
     pub fn push_line(&mut self, entries: impl IntoIterator<Item = (I, V)>) -> Result<u32, Error> {
-        let line_id = checked_u32("lines", self.starts.len().saturating_sub(1))?;
+        let line_id = Error::checked_u32(TableKind::Lines, self.starts.len().saturating_sub(1))?;
+        let _ = self
+            .line_count()
+            .checked_add(1)
+            .ok_or_else(|| CapacityError::u32_overflow(TableKind::Lines, self.starts.len()))?;
         let saved_len = self.indices.len();
         for (index, value) in entries {
-            if index.get() >= self.minor_count {
+            if index.get() >= self.minor_width {
                 self.indices.truncate(saved_len);
                 self.values.truncate(saved_len);
                 return Err(Error::IndexOutOfRange {
                     index: index.get(),
-                    limit: self.minor_count,
+                    limit: self.minor_width,
                 });
             }
             self.indices.push(index);
             self.values.push(value);
         }
-        let end = checked_u32("nonzeros", self.indices.len())?;
-        let next_count = self
-            .major_count
-            .checked_add(1)
-            .ok_or(Error::CapacityExceeded {
-                kind: "lines",
-                count: self.starts.len(),
-                max: u32::MAX,
-            })?;
+        let end = match Error::checked_u32(TableKind::Nonzeros, self.indices.len()) {
+            Ok(end) => end,
+            Err(err) => {
+                self.indices.truncate(saved_len);
+                self.values.truncate(saved_len);
+                return Err(err);
+            }
+        };
         self.starts.push(end);
-        self.major_count = next_count;
         Ok(line_id)
     }
 
@@ -168,15 +159,16 @@ impl<I: Key, V> Lines<I, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::CapacityExceeded`] if line or nonzero counts exceed `u32::MAX`.
+    /// Returns [`Error::Capacity`] if line or nonzero counts exceed `u32::MAX`.
     pub fn transpose<L: Key>(&self) -> Result<Lines<L, V>, Error>
     where
         V: Copy,
     {
-        let major_count = checked_u32("lines", self.starts.len().saturating_sub(1))?;
-        let new_lines = u32_to_usize(self.minor_count);
+        let major_count =
+            Error::checked_u32(TableKind::Lines, self.starts.len().saturating_sub(1))?;
+        let new_lines = u32_to_usize(self.minor_width);
         let nnz = self.indices.len();
-        let _ = checked_u32("nonzeros", nnz)?;
+        let _ = Error::checked_u32(TableKind::Nonzeros, nnz)?;
 
         let mut counts = vec![0_u32; new_lines];
         for idx in &self.indices {
@@ -216,8 +208,7 @@ impl<I: Key, V> Lines<I, V> {
             starts,
             indices,
             values,
-            major_count: self.minor_count,
-            minor_count: major_count,
+            minor_width: major_count,
         })
     }
 }
@@ -234,7 +225,7 @@ impl<R: Key, C: Key, V: Copy> Matrix<R, C, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::CapacityExceeded`] if row, column, or nonzero counts exceed `u32::MAX`.
+    /// Returns [`Error::Capacity`] if row, column, or nonzero counts exceed `u32::MAX`.
     pub fn from_columns(by_col: Lines<R, V>) -> Result<Self, Error> {
         let by_row = by_col.transpose()?;
         Ok(Self { by_col, by_row })

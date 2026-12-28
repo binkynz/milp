@@ -291,13 +291,19 @@ impl ClockDelta {
     }
 }
 
+/// Per-worker cumulative work and unweighted operation tally.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Tally {
+    work: Work,
+    stats: UnweightedStats,
+}
+
 /// Coordinator-owned deterministic clock aggregating worker [`ClockDelta`]s at epoch
 /// barriers in canonical [`WorkerId`] order.
 #[derive(Clone, Debug)]
 pub struct GlobalClock {
     weights: FamilyWeights,
-    worker_work: BTreeMap<WorkerId, Work>,
-    worker_stats: BTreeMap<WorkerId, UnweightedStats>,
+    workers: BTreeMap<WorkerId, Tally>,
     level_work: Work,
     level_stats: UnweightedStats,
     historical_work: Work,
@@ -311,8 +317,7 @@ impl GlobalClock {
     pub fn new(weights: FamilyWeights) -> GlobalClock {
         GlobalClock {
             weights,
-            worker_work: BTreeMap::new(),
-            worker_stats: BTreeMap::new(),
+            workers: BTreeMap::new(),
             level_work: Work::ZERO,
             level_stats: UnweightedStats::ZERO,
             historical_work: Work::ZERO,
@@ -330,8 +335,7 @@ impl GlobalClock {
     ) -> GlobalClock {
         GlobalClock {
             weights,
-            worker_work: BTreeMap::new(),
-            worker_stats: BTreeMap::new(),
+            workers: BTreeMap::new(),
             level_work: Work::ZERO,
             level_stats: UnweightedStats::ZERO,
             historical_work,
@@ -353,22 +357,16 @@ impl GlobalClock {
         sorted.sort_by_key(ClockDelta::worker);
 
         for delta in sorted {
-            let entry_work = self.worker_work.entry(delta.worker).or_insert(Work::ZERO);
-            *entry_work = entry_work.saturating_add(delta.work);
-
-            let entry_stats = self
-                .worker_stats
-                .entry(delta.worker)
-                .or_insert(UnweightedStats::ZERO);
-            entry_stats.merge(&delta.stats);
-
+            let tally = self.workers.entry(delta.worker).or_default();
+            tally.work = tally.work.saturating_add(delta.work);
+            tally.stats.merge(&delta.stats);
             self.level_stats.merge(&delta.stats);
         }
 
         self.level_work = self
-            .worker_work
+            .workers
             .values()
-            .copied()
+            .map(|tally| tally.work)
             .fold(Work::ZERO, Work::saturating_add);
         self.epoch = self.epoch.saturating_add(1);
     }
@@ -384,8 +382,7 @@ impl GlobalClock {
     pub fn roll_over(&mut self) {
         self.historical_work = self.historical_work.saturating_add(self.level_work);
         self.historical_stats.merge(&self.level_stats);
-        self.worker_work.clear();
-        self.worker_stats.clear();
+        self.workers.clear();
         self.level_work = Work::ZERO;
         self.level_stats = UnweightedStats::ZERO;
     }
@@ -411,7 +408,9 @@ impl GlobalClock {
     /// Returns work merged for `worker` in the current phase/level.
     #[must_use]
     pub fn worker_work(&self, worker: WorkerId) -> Work {
-        self.worker_work.get(&worker).copied().unwrap_or(Work::ZERO)
+        self.workers
+            .get(&worker)
+            .map_or(Work::ZERO, |tally| tally.work)
     }
 
     /// Returns unweighted operation counts for the current phase/level.

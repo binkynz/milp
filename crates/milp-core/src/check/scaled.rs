@@ -26,9 +26,11 @@ struct Scaled<T> {
     coordinates: T,
 }
 
-impl<T: FromIterator<Coordinate>> Scaled<T> {
-    /// Scales `values`, or returns `None` when a part does not fit.
-    fn new<'a>(values: impl Iterator<Item = &'a Rational> + Clone) -> Option<Scaled<T>> {
+impl<T> Scaled<T> {
+    /// Scales `values` into `Vec<Coordinate>`, or returns `None` when a part does not fit.
+    fn scale_iter<'a>(
+        values: impl Iterator<Item = &'a Rational> + Clone,
+    ) -> Option<(i128, Vec<Coordinate>)> {
         let denominator = Scaled::<()>::common_denominator(values.clone())?;
         let coordinates = values
             .map(|value| {
@@ -40,7 +42,25 @@ impl<T: FromIterator<Coordinate>> Scaled<T> {
                     .checked_mul(denominator / own)
                     .map(Coordinate::Fraction)
             })
-            .collect::<Option<_>>()?;
+            .collect::<Option<Vec<_>>>()?;
+        Some((denominator, coordinates))
+    }
+}
+
+impl Scaled<Vec<Coordinate>> {
+    fn from_values<'a>(values: impl Iterator<Item = &'a Rational> + Clone) -> Option<Self> {
+        let (denominator, coordinates) = Scaled::<()>::scale_iter(values)?;
+        Some(Scaled {
+            denominator,
+            coordinates,
+        })
+    }
+}
+
+impl<K: Key> Scaled<IndexVec<K, Coordinate>> {
+    fn from_values<'a>(values: impl Iterator<Item = &'a Rational> + Clone) -> Option<Self> {
+        let (denominator, coordinates) = Scaled::<()>::scale_iter(values)?;
+        let coordinates = IndexVec::try_from_iter(coordinates).ok()?;
         Some(Scaled {
             denominator,
             coordinates,
@@ -59,7 +79,7 @@ impl<'a, K: Key> Evaluator<'a, K> {
     pub(super) fn new(point: &'a IndexVec<K, Rational>) -> Evaluator<'a, K> {
         Evaluator {
             point,
-            shared: Scaled::new(point.as_slice().iter()),
+            shared: Scaled::<IndexVec<K, Coordinate>>::from_values(point.as_slice().iter()),
         }
     }
 
@@ -99,7 +119,8 @@ impl<'a, K: Key> Evaluator<'a, K> {
             }
             shared.denominator
         } else {
-            let own: Scaled<Vec<_>> = Scaled::new(factors.iter().map(|(_, value)| *value))?;
+            let own =
+                Scaled::<Vec<Coordinate>>::from_values(factors.iter().map(|(_, value)| *value))?;
             for ((coefficient, _), coordinate) in factors.iter().zip(own.coordinates) {
                 add(coefficient, coordinate)?;
             }

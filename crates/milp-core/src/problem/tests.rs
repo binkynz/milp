@@ -3,7 +3,7 @@
 use milp_exact::Rational;
 
 use super::{Builder, Column, Constraint, ConstraintKind, Error, Level, Objective, Problem};
-use crate::coord::{OrigCol, OrigRow};
+use crate::coord::{ObjectiveId, OrigCol, OrigRow};
 use crate::domain::{Endpoint, Interval, ObjSense, RelSense, VarKind};
 use crate::index::IndexVec;
 use crate::row_origin::RowRef;
@@ -40,10 +40,12 @@ fn objective(offset: Rational, terms: Vec<(OrigCol, i64)>) -> Objective {
 }
 
 fn point(values: &[(i128, i128)]) -> IndexVec<OrigCol, Rational> {
-    values
-        .iter()
-        .map(|&(numerator, denominator)| Rational::new(numerator, denominator).unwrap())
-        .collect()
+    IndexVec::try_from_iter(
+        values
+            .iter()
+            .map(|&(numerator, denominator)| Rational::new(numerator, denominator).unwrap()),
+    )
+    .unwrap()
 }
 
 /// Integer `x` in `[0, 10]`, continuous `y >= 0`, and `1 <= 2x - 3y <= 4`.
@@ -68,16 +70,20 @@ fn sample() -> Problem {
 fn an_empty_problem_builds() {
     let problem = Builder::new("empty").build().unwrap();
     assert_eq!(problem.metadata().name, "empty");
-    assert_eq!(problem.metadata().col_count, 0);
+    assert!(problem.cols().is_empty());
     assert_eq!(problem.is_feasible(&IndexVec::new()), Ok(true));
 }
 
 #[test]
-fn metadata_counts_the_model() {
+fn metadata_keeps_the_name_and_tables_report_counts() {
     let problem = sample();
-    let metadata = problem.metadata();
+    assert_eq!(problem.metadata().name, "sample");
     assert_eq!(
-        (metadata.col_count, metadata.row_count, metadata.obj_count),
+        (
+            problem.cols().len(),
+            problem.rows().len(),
+            problem.objectives().len(),
+        ),
         (2, 1, 1)
     );
 }
@@ -220,10 +226,10 @@ fn row_sides_are_limited_and_ordered() {
 
 #[test]
 fn levels_are_validated_and_ordered_by_priority() {
-    let level = |priority, objective_index, weight: i32| Level {
+    let level = |priority, objective: u32, weight: i32| Level {
         priority,
         weight: Rational::from(weight),
-        objective_index,
+        objective: ObjectiveId::new(objective),
     };
     let build = |levels: &[Level]| -> Result<Problem, Error> {
         let mut builder = Builder::new("m");
@@ -239,9 +245,16 @@ fn levels_are_validated_and_ordered_by_priority() {
     let order: Vec<_> = problem
         .levels()
         .iter()
-        .map(|entry| (entry.priority, entry.objective_index))
+        .map(|entry| (entry.priority, entry.objective))
         .collect();
-    assert_eq!(order, vec![(5, 1), (1, 0), (1, 2)]);
+    assert_eq!(
+        order,
+        vec![
+            (5, ObjectiveId::new(1)),
+            (1, ObjectiveId::new(0)),
+            (1, ObjectiveId::new(2)),
+        ]
+    );
 
     assert_eq!(
         build(&[level(1, 3, 1)]),

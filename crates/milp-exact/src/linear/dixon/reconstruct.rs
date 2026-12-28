@@ -10,6 +10,7 @@ use num_bigint::{BigInt, BigUint};
 use super::euclid::Euclid;
 use super::evaluate::Evaluator;
 use super::field::{DIGIT_BITS, Field};
+use crate::integer::word;
 use crate::linear::solution::ScaledSolution;
 use crate::linear::{Error, Options};
 
@@ -51,7 +52,7 @@ impl Bounds {
         let half: BigUint = &modulus >> 1_u32;
         let (numerator, growth) = match hint {
             Some(hint) => {
-                let bits = (hint.margin * DIGIT_BITS as usize) / 2;
+                let bits = (hint.margin * usize::try_from(DIGIT_BITS).ok()?) / 2;
                 (&half >> bits, BigUint::from(1_u32) << bits)
             }
             None => (half.sqrt(), half.sqrt()),
@@ -174,6 +175,6 @@ impl<F: Field> Reconstructor<F> {
 
 /// Estimated word operations of evaluating and reducing one unknown.
 fn evaluation_cost(steps: usize) -> u64 {
-    let steps = steps as u64;
+    let steps = word::usize_to_u64(steps);
     steps.saturating_mul(steps).saturating_add(1)
 }

@@ -8,6 +8,7 @@ use super::factor::{Factor, Side};
 use super::field::{DIGIT_BITS, Field};
 use super::reconstruct::{Digits, Hint, Reconstructor};
 use super::residual::Residuals;
+use crate::integer::word;
 use crate::linear::solution::ScaledSolution;
 use crate::linear::{Error, Options};
 
@@ -24,7 +25,7 @@ pub(super) fn lift<F: Field>(
     } = problem;
     let unknowns = matrix.dimension();
     let schedule = Schedule::new(max_steps::<F>(matrix, constants), problem);
-    let cost = (unknowns + matrix.entries() + factor.entries()) as u64;
+    let cost = word::usize_to_u64(unknowns + matrix.entries() + factor.entries());
 
     let mut residuals = Residuals::new(constants);
     let mut digits = Digits {

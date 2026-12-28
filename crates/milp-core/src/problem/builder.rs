@@ -4,9 +4,9 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use super::{Column, Constraint, ConstraintKind, Error, Level, Metadata, Objective, Problem};
-use crate::coord::{OrigCol, OrigRow};
+use crate::coord::{ObjectiveId, OrigCol, OrigRow};
 use crate::domain::{Endpoint, VarKind};
-use crate::index::IndexVec;
+use crate::index::{CapacityError, IndexVec, TableKind};
 use crate::scale::{BOUND_LIMIT, COEFFICIENT_LIMIT};
 
 /// Collects and checks the parts of a [`Problem`].
@@ -52,8 +52,10 @@ impl Builder {
         {
             return Err(Error::InvalidBinaryBound { name: column.name });
         }
-        check_slot(self.cols.len())?;
-        Ok(self.cols.push(column)?)
+        Ok(self
+            .cols
+            .push(column)
+            .map_err(|err| err.with_kind(TableKind::Columns))?)
     }
 
     /// Adds a row, merging repeated columns and dropping zeros, and returns its index.
@@ -81,20 +83,30 @@ impl Builder {
             }
         }
         row.terms = self.merge_terms(&row.name, &row.terms)?;
-        check_slot(self.rows.len())?;
-        Ok(self.rows.push(row)?)
+        Ok(self
+            .rows
+            .push(row)
+            .map_err(|err| err.with_kind(TableKind::Rows))?)
     }
 
-    /// Adds an objective, merging repeated columns and dropping zeros, and returns its position.
+    /// Adds an objective, merging repeated columns and dropping zeros, and returns its ID.
     ///
     /// # Errors
     ///
-    /// Returns an error when a column is unknown or a merged coefficient is past
-    /// [`COEFFICIENT_LIMIT`].
-    pub fn add_objective(&mut self, mut objective: Objective) -> Result<usize, Error> {
+    /// Returns an error when a column is unknown, a merged coefficient is past
+    /// [`COEFFICIENT_LIMIT`], or the objective count would exceed `u32::MAX`.
+    pub fn add_objective(&mut self, mut objective: Objective) -> Result<ObjectiveId, Error> {
         objective.terms = self.merge_terms(&objective.name, &objective.terms)?;
+        let len = self.objectives.len();
+        let next_len = len
+            .checked_add(1)
+            .ok_or_else(|| CapacityError::u32_overflow(TableKind::Objectives, usize::MAX))?;
+        u32::try_from(next_len)
+            .map_err(|_| CapacityError::u32_overflow(TableKind::Objectives, next_len))?;
+        let raw = u32::try_from(len)
+            .map_err(|_| CapacityError::u32_overflow(TableKind::Objectives, next_len))?;
         self.objectives.push(objective);
-        Ok(self.objectives.len() - 1)
+        Ok(ObjectiveId::new(raw))
     }
 
     /// Adds an objective to a priority level.
@@ -110,9 +122,9 @@ impl Builder {
     /// positive.
     pub fn build(mut self) -> Result<Problem, Error> {
         for (index, level) in self.levels.iter().enumerate() {
-            if level.objective_index >= self.objectives.len() {
+            if level.objective.index() >= self.objectives.len() {
                 return Err(Error::InvalidObjectiveIndex {
-                    index: level.objective_index,
+                    index: level.objective.index(),
                 });
             }
             if !level.weight.is_positive() {
@@ -121,12 +133,7 @@ impl Builder {
         }
         self.levels.sort_by_key(|level| Reverse(level.priority));
         Ok(Problem {
-            metadata: Metadata {
-                name: self.name,
-                col_count: self.cols.len(),
-                row_count: self.rows.len(),
-                obj_count: self.objectives.len(),
-            },
+            metadata: Metadata { name: self.name },
             cols: self.cols,
             rows: self.rows,
             objectives: self.objectives,
@@ -157,7 +164,7 @@ impl Builder {
                 Ok(word) if word.unsigned_abs() <= COEFFICIENT_LIMIT.unsigned_abs() => {
                     Ok((col, word))
                 }
-                _ => Err(Error::CoefficientLimit {
+                Ok(_) | Err(_) => Err(Error::CoefficientLimit {
                     name: name.to_owned(),
                     col,
                     value,
@@ -175,11 +182,4 @@ fn check_bound(name: &str, value: i64) -> Result<(), Error> {
         });
     }
     Ok(())
-}
-
-/// Checks that the next slot of a table of `len` entries has a `u32` index.
-fn check_slot(len: usize) -> Result<(), Error> {
-    crate::util::checked_u32(len)
-        .map(|_| ())
-        .ok_or(Error::CapacityExceeded)
 }

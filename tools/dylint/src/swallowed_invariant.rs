@@ -7,7 +7,10 @@ use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_middle::ty::{self, GenericArgKind, Ty};
 use rustc_span::{Span, sym};
 
-use crate::util::{def_path_segments, emit_hir_lint, is_diagnostic_adt, is_in_test_code};
+use crate::util::{
+    def_path_segments, emit_hir_lint, is_diagnostic_adt, is_enforced_crate, is_in_test_code,
+    is_result_ok_pat,
+};
 
 declare_lint! {
     /// Rejects discarding or defaulting a `Result<_, E>` whose error type transitively contains
@@ -80,22 +83,42 @@ fn is_exempt(cx: &LateContext<'_>, span: Span, hir_id: HirId) -> bool {
 
 impl<'tcx> LateLintPass<'tcx> for SwallowedInvariantError {
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) {
-        let ExprKind::MethodCall(seg, receiver, _args, _span) = expr.kind else {
-            return;
-        };
-        let method = seg.ident.name.as_str();
-        if !SWALLOW_METHODS.contains(&method) || is_exempt(cx, expr.span, expr.hir_id) {
-            return;
-        }
-        let recv_ty = cx.typeck_results().expr_ty(receiver);
-        if is_invariant_result(cx, recv_ty) {
-            emit_hir_lint(
-                cx,
-                SWALLOWED_INVARIANT_ERROR,
-                expr.span,
-                format!("`.{method}()` swallows an invariant error in `{recv_ty}`"),
-                Some("propagate the error with `?` or handle it explicitly".into()),
-            );
+        match expr.kind {
+            ExprKind::MethodCall(seg, receiver, _args, _span) => {
+                let method = seg.ident.name.as_str();
+                if !SWALLOW_METHODS.contains(&method) || is_exempt(cx, expr.span, expr.hir_id) {
+                    return;
+                }
+                let recv_ty = cx.typeck_results().expr_ty(receiver);
+                if is_invariant_result(cx, recv_ty) {
+                    emit_hir_lint(
+                        cx,
+                        SWALLOWED_INVARIANT_ERROR,
+                        expr.span,
+                        format!("`.{method}()` swallows an invariant error in `{recv_ty}`"),
+                        Some("propagate the error with `?` or handle it explicitly".into()),
+                    );
+                }
+            }
+            ExprKind::Let(let_expr) => {
+                if !is_enforced_crate(cx)
+                    || is_exempt(cx, expr.span, expr.hir_id)
+                    || !is_result_ok_pat(cx, let_expr.pat)
+                {
+                    return;
+                }
+                let init_ty = cx.typeck_results().expr_ty(let_expr.init);
+                if is_invariant_result(cx, init_ty) {
+                    emit_hir_lint(
+                        cx,
+                        SWALLOWED_INVARIANT_ERROR,
+                        expr.span,
+                        format!("`let Ok(...)` swallows an invariant error in `{init_ty}`"),
+                        Some("propagate the error with `?` or handle it explicitly".into()),
+                    );
+                }
+            }
+            _ => {}
         }
     }
 

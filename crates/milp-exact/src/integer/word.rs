@@ -10,13 +10,28 @@ pub(crate) const BITS: u32 = u64::BITS;
 /// Low 64 bits of a double word.
 #[inline]
 pub(crate) const fn low(value: u128) -> u64 {
-    (value & 0xFFFF_FFFF_FFFF_FFFF) as u64
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = value.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
 }
 
 /// High 64 bits of a double word.
 #[inline]
 pub(crate) const fn high(value: u128) -> u64 {
-    (value >> 64) as u64
+    let [.., b0, b1, b2, b3, b4, b5, b6, b7] = value.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+}
+
+/// Lossless conversion from `usize` to `u64` on targets up to 64 bits wide.
+#[inline]
+pub(crate) fn usize_to_u64(value: usize) -> u64 {
+    const {
+        assert!(usize::BITS <= u64::BITS);
+    }
+    let mut out = 0_u64;
+    for &byte in value.to_le_bytes().iter().rev() {
+        out = (out << 8) | u64::from(byte);
+    }
+    out
 }
 
 /// The double word `high * 2^64 + low`.

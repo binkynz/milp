@@ -20,6 +20,7 @@ use num_bigint::BigInt;
 use super::matrix::{Matrix, Row};
 use super::solution::{ScaledSolution, SolveResult};
 use super::{Error, Options};
+use crate::integer::word;
 use crate::rational::Rational;
 
 /// Solves the system, charging every step to the limit in `options`.
@@ -207,7 +208,7 @@ impl Equation {
 fn substitute(pivots: &[Pivot], options: &mut Options<'_>) -> Result<Vec<Rational>, Error> {
     let mut values = vec![Rational::ZERO; pivots.len()];
     for pivot in pivots.iter().rev() {
-        options.spend(1 + pivot.equation.terms.len() as u64)?;
+        options.spend(1 + word::usize_to_u64(pivot.equation.terms.len()))?;
         // Every other unknown of a pivot was eliminated later, so its value is already final.
         let known = pivot
             .equation

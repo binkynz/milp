@@ -12,7 +12,8 @@ use num_bigint::BigInt;
 use num_integer::Integer as _;
 use proptest::prelude::*;
 
-use super::{Dyadic, Error, Rational};
+use super::{Error, Rational};
+use crate::dyadic::Dyadic;
 
 fn ratio(numerator: i128, denominator: i128) -> Rational {
     Rational::new(numerator, denominator).unwrap()
@@ -351,6 +352,41 @@ fn positive_rational_enforces_sign_and_divides_infallibly() {
         PositiveRational::common_divisor(&[ratio(3, 2), ratio(-9, 4)]),
         Some(PositiveRational::new(ratio(3, 4)).unwrap())
     );
+    let nz = std::num::NonZeroU64::new(7).unwrap();
+    assert_eq!(
+        PositiveRational::from(nz),
+        PositiveRational::from_nonzero_u64(nz)
+    );
+}
+
+#[test]
+fn conversion_lattice_round_trips_wide_vast_and_value() {
+    use crate::value::Value;
+    use crate::vast::Vast;
+    use crate::wide::Wide;
+
+    for wide in [
+        Wide::MIN,
+        Wide::from_i64(-42),
+        Wide::ZERO,
+        Wide::ONE,
+        Wide::MAX,
+    ] {
+        let rat = Rational::from(wide);
+        assert_eq!(Wide::try_from(&rat), Ok(wide));
+        assert_eq!(Wide::from_bigint(&wide.to_bigint()), Some(wide));
+        let vast = Vast::from(wide);
+        assert_eq!(Vast::from_bigint(&vast.to_bigint()), Some(vast.clone()));
+        assert_eq!(Rational::from(vast), rat);
+    }
+    let val = Value::new(Wide::MAX, Wide::MAX.checked_sub(&Wide::ONE).unwrap()).unwrap();
+    let rat = Rational::from(val);
+    assert_eq!(Value::try_from(&rat), Ok(val));
+    assert_eq!(Wide::try_from(&rat), Err(Error::NotInteger));
+
+    let too_big_int = Rational::from(BigInt::from(1) << 400);
+    assert_eq!(Wide::try_from(&too_big_int), Err(Error::OutOfRange));
+    assert_eq!(Value::try_from(&too_big_int), Err(Error::OutOfRange));
 }
 
 #[test]

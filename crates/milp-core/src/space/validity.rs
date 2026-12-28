@@ -27,8 +27,13 @@
 //! - Tightening a hold keeps its guards, because whatever holds up to a limit also holds up to a
 //!   smaller one.
 //!
-//! The machine is a plain value without I/O. Guards belong to the machine that issued them; after
-//! cloning a machine, guards issued by one copy must not be presented to the other.
+//! The machine is a plain value without I/O. Each instance (including every [`Clone`]) carries a
+//! unique [`MachineId`], and guards issued by one instance are rejected by every other.
+
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use milp_exact::Rational;
 
@@ -36,6 +41,35 @@ use super::Error;
 use super::hold::{Hold, HoldId};
 use super::node::Ancestry;
 use crate::coord::NodeId;
+
+/// Unique identifier assigned to each [`HoldValidity`] instance (refreshed on [`Clone`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct MachineId(NonZeroU64);
+
+impl MachineId {
+    /// Returns the raw non-zero identifier.
+    #[must_use]
+    pub const fn get(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+impl fmt::Display for MachineId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "machine#{}", self.0)
+    }
+}
+
+fn next_machine_id() -> MachineId {
+    static NEXT_MACHINE_ID: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let raw = NEXT_MACHINE_ID.fetch_add(1, Ordering::Relaxed);
+        if let Some(id) = NonZeroU64::new(raw) {
+            return MachineId(id);
+        }
+    }
+}
 
 /// Single fact that a claim can rest on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -58,12 +92,19 @@ pub enum Premise {
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ValidityGuard {
+    machine: MachineId,
     hold: Option<HoldId>,
     node: NodeId,
     is_symmetry_dependent: bool,
 }
 
 impl ValidityGuard {
+    /// Returns the identifier of the machine that issued this guard.
+    #[must_use]
+    pub const fn machine(&self) -> MachineId {
+        self.machine
+    }
+
     /// Returns the latest hold the claim rests on.
     #[must_use]
     pub const fn hold(&self) -> Option<HoldId> {
@@ -97,23 +138,73 @@ struct Placed {
 }
 
 /// State machine of level holds, node splits, and withdrawals.
+///
+/// Cloning creates an independent machine with a fresh [`MachineId`] so guards issued by the
+/// source cannot be presented to the clone. Equality and hashing compare logical state only.
 #[expect(
     clippy::module_name_repetitions,
     reason = "canonical state machine name required at crate::space::validity"
 )]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub struct HoldValidity {
+    id: MachineId,
     ancestry: Ancestry,
     holds: Vec<Placed>,
     /// Number of holds ever placed, which is the next free identifier.
-    placed_count: u32,
+    next_hold: u32,
+}
+
+impl Clone for HoldValidity {
+    fn clone(&self) -> HoldValidity {
+        HoldValidity {
+            id: next_machine_id(),
+            ancestry: self.ancestry.clone(),
+            holds: self.holds.clone(),
+            next_hold: self.next_hold,
+        }
+    }
+}
+
+impl Default for HoldValidity {
+    fn default() -> HoldValidity {
+        HoldValidity::new()
+    }
+}
+
+impl PartialEq for HoldValidity {
+    fn eq(&self, other: &HoldValidity) -> bool {
+        self.ancestry == other.ancestry
+            && self.holds == other.holds
+            && self.next_hold == other.next_hold
+    }
+}
+
+impl Eq for HoldValidity {}
+
+impl Hash for HoldValidity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.ancestry.hash(state);
+        self.holds.hash(state);
+        self.next_hold.hash(state);
+    }
 }
 
 impl HoldValidity {
-    /// Starts with an unsplit root and no holds.
+    /// Starts with an unsplit root, no holds, and a unique [`MachineId`].
     #[must_use]
     pub fn new() -> HoldValidity {
-        HoldValidity::default()
+        HoldValidity {
+            id: next_machine_id(),
+            ancestry: Ancestry::new(),
+            holds: Vec::new(),
+            next_hold: 0,
+        }
+    }
+
+    /// Returns this machine's unique identifier.
+    #[must_use]
+    pub const fn id(&self) -> MachineId {
+        self.id
     }
 
     /// Returns the search tree.
@@ -143,11 +234,11 @@ impl HoldValidity {
             });
         }
         let next = self
-            .placed_count
+            .next_hold
             .checked_add(1)
             .ok_or(Error::CapacityExceeded)?;
-        let id = HoldId::new(self.placed_count);
-        self.placed_count = next;
+        let id = HoldId::new(self.next_hold);
+        self.next_hold = next;
         self.holds.push(Placed { id, hold });
         Ok(id)
     }
@@ -205,6 +296,7 @@ impl HoldValidity {
     /// Returns an error when the premise names a hold or node that is not in force.
     pub fn mint(&self, premise: Premise) -> Result<ValidityGuard, Error> {
         let global = ValidityGuard {
+            machine: self.id,
             hold: None,
             node: NodeId::ROOT,
             is_symmetry_dependent: false,
@@ -233,8 +325,9 @@ impl HoldValidity {
     ///
     /// # Errors
     ///
-    /// Returns an error when either guard has expired, and [`Error::UnrelatedNodes`] when no node
-    /// lies in both scopes.
+    /// Returns [`Error::ForeignGuard`] when either guard belongs to another machine, another
+    /// error when either guard has expired, and [`Error::UnrelatedNodes`] when no node lies in
+    /// both scopes.
     pub fn join(
         &self,
         first: &ValidityGuard,
@@ -250,6 +343,7 @@ impl HoldValidity {
                 second: second.node,
             })?;
         Ok(ValidityGuard {
+            machine: self.id,
             // `None` sorts first, and of two holds in force the later one implies the earlier one.
             hold: first.hold.max(second.hold),
             node,
@@ -257,12 +351,19 @@ impl HoldValidity {
         })
     }
 
-    /// Checks that every premise behind `guard` is still in force.
+    /// Checks that `guard` was issued by this machine and every premise behind it is in force.
     ///
     /// # Errors
     ///
-    /// Returns an error that names the hold or node that is not.
+    /// Returns [`Error::ForeignGuard`] for guards from another machine, or an error naming the
+    /// hold or node that is no longer in force.
     pub fn check(&self, guard: &ValidityGuard) -> Result<(), Error> {
+        if guard.machine != self.id {
+            return Err(Error::ForeignGuard {
+                guard: guard.machine,
+                machine: self.id,
+            });
+        }
         if let Some(id) = guard.hold {
             self.position(id)?;
         }
@@ -285,7 +386,7 @@ impl HoldValidity {
 
     /// Finds a hold in force in the stack, which is sorted by identifier.
     fn position(&self, id: HoldId) -> Result<usize, Error> {
-        if id.get() >= self.placed_count {
+        if id.get() >= self.next_hold {
             return Err(Error::UnknownHold { hold: id });
         }
         self.holds

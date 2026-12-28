@@ -290,13 +290,13 @@ fn split_proof() -> Certificate {
     use RelSense::{Ge, Le};
     let goal = Goal::Range(Interval::point(int(2)));
     let mut certificate = Certificate::for_problem(&integer_problem(), 0, goal).unwrap();
-    assert_eq!(certificate.axioms.len(), 6);
-    certificate.solutions.push(Solution {
+    assert_eq!(certificate.axioms().len(), 6);
+    certificate.solutions_mut().push(Solution {
         name: "best".to_owned(),
         values: BTreeMap::from([(X, int(1)), (Y, int(2))]),
     });
     let y_two = || statement(&[(Y, 1)], Ge, int(2));
-    certificate.steps = vec![
+    *certificate.steps_mut() = vec![
         derive(statement(&[(X, 1)], Le, int(1)), ProofStep::Assumption),
         derive(statement(&[(X, 1)], Ge, int(2)), ProofStep::Assumption),
         // 2y >= 5 - 2x >= 3, so y >= 1.5, and rounding gives y >= 2.
@@ -324,28 +324,28 @@ fn split_proof() -> Certificate {
 
 #[test]
 fn a_split_proof_verifies_against_its_problem() {
-    let certificate = split_proof();
-    assert_eq!(certificate.verify(), Ok(()));
-    assert_eq!(certificate.verify_against(&integer_problem(), 0), Ok(()));
+    let verified = split_proof().verify().unwrap();
+    assert_eq!(verified.check_against(&integer_problem(), 0), Ok(()));
+    assert!(split_proof().verify_against(&integer_problem(), 0).is_ok());
 }
 
 #[test]
 fn open_assumptions_never_prove_the_goal() {
     let mut certificate = split_proof();
-    certificate.steps.pop();
+    certificate.steps_mut().pop();
     assert_eq!(
-        certificate.verify(),
+        certificate.clone().verify(),
         Err(Error::OpenAssumption {
             fact: fact(9),
             assumption: fact(7)
         })
     );
-    certificate.steps.truncate(2);
+    certificate.steps_mut().truncate(2);
     assert_eq!(certificate.verify(), Err(Error::UnprovedGoal));
 
     // Swapping the cases discharges the wrong assumptions, so both stay open.
     let mut certificate = split_proof();
-    certificate.steps.get_mut(4).unwrap().step = ProofStep::Unsplit {
+    certificate.steps_mut().get_mut(4).unwrap().step = ProofStep::Unsplit {
         first: fact(8),
         first_case: fact(7),
         second: fact(9),
@@ -366,10 +366,10 @@ fn splits_must_cover_every_integer_point() {
     let invalid = Err(Error::InvalidSplit { step: fact(10) });
     let with_case = |statement: Statement| {
         let mut certificate = split_proof();
-        certificate.steps.get_mut(1).unwrap().fact.statement = statement;
+        certificate.steps_mut().get_mut(1).unwrap().fact.statement = statement;
         // Keep the second branch derivable so that only the split itself is at fault.
-        *certificate.steps.get_mut(3).unwrap() = derive(
-            certificate.steps.get(3).unwrap().fact.statement.clone(),
+        *certificate.steps_mut().get_mut(3).unwrap() = derive(
+            certificate.steps().get(3).unwrap().fact.statement.clone(),
             ProofStep::Rounded(combination(&[(1, half(1)), (6, int(-1))])),
         );
         certificate
@@ -385,11 +385,11 @@ fn splits_must_cover_every_integer_point() {
     }
 
     let mut continuous = split_proof();
-    continuous.vars.get_mut(X).unwrap().is_integral = false;
+    continuous.vars_mut().get_mut(X).unwrap().is_integral = false;
     assert_eq!(continuous.verify(), invalid);
 
     let mut not_assumed = split_proof();
-    not_assumed.steps.get_mut(4).unwrap().step = ProofStep::Unsplit {
+    not_assumed.steps_mut().get_mut(4).unwrap().step = ProofStep::Unsplit {
         first: fact(8),
         first_case: fact(3),
         second: fact(9),
@@ -403,8 +403,8 @@ fn split_cases_must_be_integral_assumptions() {
     let invalid = Err(Error::InvalidSplit { step: fact(8) });
     let split = |below: Statement, above: Statement, first_case: u32| {
         let mut certificate = split_proof();
-        certificate.goal = Goal::Range(Interval::unbounded());
-        certificate.steps = vec![
+        certificate.set_goal(Goal::Range(Interval::unbounded()));
+        *certificate.steps_mut() = vec![
             derive(below, ProofStep::Assumption),
             derive(above, ProofStep::Assumption),
             derive(
@@ -421,7 +421,7 @@ fn split_cases_must_be_integral_assumptions() {
     };
     let below = |rhs| statement(&[(X, 1)], RelSense::Le, rhs);
     let above = |rhs| statement(&[(X, 1)], RelSense::Ge, rhs);
-    assert_eq!(split(below(int(5)), above(int(6)), 6), Ok(()));
+    assert!(split(below(int(5)), above(int(6)), 6).is_ok());
     // The bound x <= 5 fits as a case, but it was not assumed.
     assert_eq!(split(below(int(5)), above(int(6)), 3), invalid);
     // One apart, but x = 1 lies in neither case.
@@ -431,7 +431,7 @@ fn split_cases_must_be_integral_assumptions() {
 #[test]
 fn a_branch_that_rests_on_the_other_case_stays_open() {
     let mut certificate = split_proof();
-    certificate.steps.get_mut(4).unwrap().step = ProofStep::Unsplit {
+    certificate.steps_mut().get_mut(4).unwrap().step = ProofStep::Unsplit {
         first: fact(8),
         first_case: fact(6),
         second: fact(8),
@@ -451,8 +451,8 @@ fn steps_must_follow_from_facts_before_them() {
     use RelSense::{Eq, Ge, Le};
     let verify = |derivation: Derivation| {
         let mut certificate = split_proof();
-        certificate.goal = Goal::Range(Interval::unbounded());
-        certificate.steps = vec![derivation];
+        certificate.set_goal(Goal::Range(Interval::unbounded()));
+        *certificate.steps_mut() = vec![derivation];
         certificate.verify()
     };
     let step = fact(6);
@@ -465,8 +465,8 @@ fn steps_must_follow_from_facts_before_them() {
         (0, Rational::new(-1, 4).unwrap()),
         (1, Rational::new(1, 4).unwrap()),
     ];
-    assert_eq!(verify(derive(on_y(Ge, int(1)), linear(&sum))), Ok(()));
-    assert_eq!(verify(derive(on_y(Ge, int(0)), linear(&sum))), Ok(()));
+    assert!(verify(derive(on_y(Ge, int(1)), linear(&sum))).is_ok());
+    assert!(verify(derive(on_y(Ge, int(0)), linear(&sum))).is_ok());
     for wrong in [on_y(Ge, int(2)), on_y(Le, int(1)), on_y(Eq, int(1))] {
         let refused = Err(Error::NotImplied { step });
         assert_eq!(verify(derive(wrong, linear(&sum))), refused);
@@ -483,7 +483,7 @@ fn steps_must_follow_from_facts_before_them() {
     );
     // A zero multiplier has no direction.
     let zero = linear(&[(0, int(0)), (4, int(1))]);
-    assert_eq!(verify(derive(on_y(Ge, int(0)), zero)), Ok(()));
+    assert!(verify(derive(on_y(Ge, int(0)), zero)).is_ok());
     for later in [6, 7] {
         assert_eq!(
             verify(derive(on_y(Ge, int(0)), linear(&[(later, int(1))]))),
@@ -500,10 +500,10 @@ fn steps_must_follow_from_facts_before_them() {
     // x + y >= 2.5 rounds up, and -x - y <= -2.5 rounds down to the same fact.
     let both = [(X, 1), (Y, 1)];
     let up = derive(statement(&both, Ge, int(3)), rounded(&[(1, half(1))]));
-    assert_eq!(verify(up), Ok(()));
+    assert!(verify(up).is_ok());
     let negated = [(X, -1), (Y, -1)];
     let down = derive(statement(&negated, Le, int(-3)), rounded(&[(1, half(-1))]));
-    assert_eq!(verify(down), Ok(()));
+    assert!(verify(down).is_ok());
 }
 
 #[test]
@@ -514,13 +514,13 @@ fn equalities_only_round_when_already_integral() {
         let problem = problem(&cols, &rows, (ObjSense::Minimize, 0, vec![]));
         let goal = Goal::Range(Interval::unbounded());
         let mut certificate = Certificate::for_problem(&problem, 0, goal).unwrap();
-        certificate.steps = vec![derive(
+        *certificate.steps_mut() = vec![derive(
             statement(&[(X, 1)], RelSense::Eq, half(i128::from(rhs))),
             ProofStep::Rounded(combination(&[(0, half(1))])),
         )];
         certificate.verify()
     };
-    assert_eq!(equality(4), Ok(()));
+    assert!(equality(4).is_ok());
     assert_eq!(equality(3), Err(Error::UnroundableStep { step: fact(3) }));
 }
 
@@ -529,22 +529,22 @@ fn solution_steps_state_the_best_objective_value() {
     use RelSense::{Ge, Le};
     let verify = |statement: Statement, keep: bool| {
         let mut certificate = split_proof();
-        certificate.goal = Goal::Range(Interval::unbounded());
-        certificate.steps = vec![derive(statement, ProofStep::Solution)];
+        certificate.set_goal(Goal::Range(Interval::unbounded()));
+        *certificate.steps_mut() = vec![derive(statement, ProofStep::Solution)];
         let worse = Solution {
             name: "worse".to_owned(),
             values: BTreeMap::from([(X, int(3)), (Y, int(3))]),
         };
-        certificate.solutions.push(worse);
+        certificate.solutions_mut().push(worse);
         if !keep {
-            certificate.solutions.clear();
+            certificate.solutions_mut().clear();
         }
         certificate.verify()
     };
     let step = fact(6);
     let on_y = |sense, rhs| statement(&[(Y, 1)], sense, int(rhs));
-    assert_eq!(verify(on_y(Le, 2), true), Ok(()));
-    assert_eq!(verify(on_y(Le, 3), true), Ok(()));
+    assert!(verify(on_y(Le, 2), true).is_ok());
+    assert!(verify(on_y(Le, 3), true).is_ok());
     for wrong in [on_y(Le, 1), on_y(Ge, 2)] {
         assert_eq!(verify(wrong, true), Err(Error::NotImplied { step }));
     }
@@ -558,7 +558,7 @@ fn solution_steps_state_the_best_objective_value() {
 fn solutions_are_checked_exactly() {
     let verify = |x: Rational, y: Rational| {
         let mut certificate = split_proof();
-        certificate.solutions.get_mut(0).unwrap().values = BTreeMap::from([(X, x), (Y, y)]);
+        certificate.solutions_mut().get_mut(0).unwrap().values = BTreeMap::from([(X, x), (Y, y)]);
         certificate.verify()
     };
     assert_eq!(
@@ -575,12 +575,12 @@ fn solutions_are_checked_exactly() {
     assert_eq!(verify(int(1), int(3)), Err(Error::UnattainedGoal));
 
     let mut none = split_proof();
-    none.solutions.clear();
+    none.solutions_mut().clear();
     assert_eq!(none.verify(), Err(Error::UnattainedGoal));
     let mut unknown = split_proof();
     let col = OrigCol::new(2);
     unknown
-        .solutions
+        .solutions_mut()
         .get_mut(0)
         .unwrap()
         .values
@@ -597,27 +597,27 @@ fn certificates_about_other_problems_are_refused() {
         certificate.verify_against(&problem, 0).unwrap_err()
     };
     assert_eq!(
-        refuse(&|c| c.vars.get_mut(Y).unwrap().is_integral = false),
+        refuse(&|c| c.vars_mut().get_mut(Y).unwrap().is_integral = false),
         Error::ForeignVariables
     );
     assert_eq!(
-        refuse(&|c| c.objective.terms = vec![(X, int(1))]),
+        refuse(&|c| c.objective_mut().terms = vec![(X, int(1))]),
         Error::ForeignObjective
     );
     assert_eq!(
-        refuse(&|c| c.objective.sense = ObjSense::Maximize),
+        refuse(&|c| c.objective_mut().sense = ObjSense::Maximize),
         Error::ForeignObjective
     );
     assert_eq!(
-        refuse(&|c| c.axioms.get_mut(5).unwrap().statement =
+        refuse(&|c| c.axioms_mut().get_mut(5).unwrap().statement =
             statement(&[(Y, 1)], RelSense::Le, int(4))),
         Error::ForeignAxiom { fact: fact(5) }
     );
     // Dropping an axiom is allowed, but then a point that violates it is still no solution.
     assert_eq!(
         refuse(&|c| {
-            c.axioms.remove(1);
-            c.solutions.get_mut(0).unwrap().values = BTreeMap::new();
+            c.axioms_mut().remove(1);
+            c.solutions_mut().get_mut(0).unwrap().values = BTreeMap::new();
         }),
         Error::ForeignSolution { index: 0 }
     );
@@ -632,14 +632,14 @@ fn equalities_may_be_listed_as_inequalities() {
     let problem = bounded();
     let goal = Goal::Range(Interval::new(Endpoint::Unbounded, Endpoint::Finite(half(13))).unwrap());
     let mut certificate = Certificate::for_problem(&problem, 0, goal).unwrap();
-    certificate.axioms.get_mut(1).unwrap().statement =
+    certificate.axioms_mut().get_mut(1).unwrap().statement =
         statement(&[(X, 1), (Y, -1)], RelSense::Le, int(1));
     // The objective without its constant is at most 6.5.
-    certificate.steps = vec![derive(
+    *certificate.steps_mut() = vec![derive(
         statement(&[(X, 2), (Y, 1)], RelSense::Le, half(13)),
         ProofStep::Linear(combination(&[(0, half(3)), (1, half(1))])),
     )];
-    assert_eq!(certificate.verify_against(&problem, 0), Ok(()));
+    assert!(certificate.verify_against(&problem, 0).is_ok());
 }
 
 #[test]
@@ -650,9 +650,9 @@ fn contradictions_prove_infeasibility() {
         (ObjSense::Minimize, 0, vec![(X, 1)]),
     );
     let mut certificate = Certificate::for_problem(&problem, 0, Goal::Infeasible).unwrap();
-    assert_eq!(certificate.verify(), Err(Error::UnprovedGoal));
+    assert_eq!(certificate.clone().verify(), Err(Error::UnprovedGoal));
     let on_x = |sense, rhs| statement(&[(X, 1)], sense, int(rhs));
-    certificate.steps = vec![
+    *certificate.steps_mut() = vec![
         derive(
             on_x(RelSense::Ge, 2),
             ProofStep::Rounded(combination(&[(0, half(1))])),
@@ -666,5 +666,5 @@ fn contradictions_prove_infeasibility() {
             ProofStep::Linear(combination(&[(4, int(1)), (5, int(-1))])),
         ),
     ];
-    assert_eq!(certificate.verify_against(&problem, 0), Ok(()));
+    assert!(certificate.verify_against(&problem, 0).is_ok());
 }

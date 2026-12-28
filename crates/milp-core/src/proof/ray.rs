@@ -105,12 +105,12 @@ impl Ray {
     }
 
     /// Returns the side that a quantity with this nonzero rate of change approaches.
-    pub(crate) fn heading(rate: &Rational) -> BoundSide {
+    fn heading(rate: &Rational) -> BoundSide {
         BoundSide::Upper.supporting(rate.is_negative())
     }
 
     /// Accepts a slope that improves an objective of the given sense.
-    pub(crate) fn accept_slope(slope: Rational, sense: ObjSense) -> Result<Rational, Error> {
+    fn accept_slope(slope: Rational, sense: ObjSense) -> Result<Rational, Error> {
         let is_improving = match sense {
             ObjSense::Minimize => slope.is_negative(),
             ObjSense::Maximize => slope.is_positive(),
@@ -119,5 +119,27 @@ impl Ray {
             return Err(Error::RayNotImproving { slope });
         }
         Ok(slope)
+    }
+}
+
+impl crate::scale::ScaleFactors {
+    /// Converts a scaled recession [`Ray`] to the original variable space (`d_j = s_j * d'_j`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::scale::Error::UnknownCol`] when any ray entry names an unknown column.
+    pub fn unscale_ray(&self, ray: &Ray) -> Result<Ray, crate::scale::Error> {
+        let entries = ray
+            .entries()
+            .iter()
+            .map(|(col, step)| Ok((*col, self.col_scale(*col)? * step)))
+            .collect::<Result<Vec<_>, crate::scale::Error>>()?;
+        Ray::new(entries).map_err(|_| {
+            crate::invariant::Error::new(
+                crate::invariant::Origin::Core,
+                "unscaled ray broke canonical form",
+            )
+            .into()
+        })
     }
 }

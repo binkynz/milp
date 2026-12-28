@@ -4,10 +4,11 @@ use milp_exact::{PositiveRational, Rational};
 use proptest::prelude::*;
 
 use super::{BOUND_LIMIT, COEFFICIENT_LIMIT, Error, ScaledProblem, scale_problem};
-use crate::coord::{OrigCol, OrigRow};
+use crate::coord::{ObjectiveId, OrigCol, OrigRow};
 use crate::domain::{Endpoint, Interval, ObjSense, VarKind};
 use crate::index::IndexVec;
-use crate::problem::ConstraintKind;
+use crate::problem::{self, ConstraintKind};
+use crate::proof::Ray;
 use crate::raw::{RawColumn, RawConstraint, RawLevel, RawObjective, RawProblem, RawRow};
 use crate::row_origin::RowRef;
 
@@ -63,7 +64,8 @@ fn add_objective(raw: &mut RawProblem, offset: Rational, coefficients: &[Rationa
         sense: ObjSense::Minimize,
         offset,
         terms: terms(coefficients),
-    });
+    })
+    .unwrap();
 }
 
 /// Integer coefficients divided back by `factor` and the column scales.
@@ -399,7 +401,7 @@ fn an_unrepresentable_side_is_reported_on_its_row() {
 
 #[test]
 fn a_column_pulled_apart_by_its_bound_and_a_row_is_refused() {
-    // The row allows units of at most 2^46; a bound of 2^e needs units of at least 2^(e - 53).
+    // The row allows units of at most 2^49; a bound of 2^e needs units of at least 2^(e - 56).
     let build = |exponent| {
         let mut raw = model(&[
             unbounded(VarKind::Integer),
@@ -412,9 +414,9 @@ fn a_column_pulled_apart_by_its_bound_and_a_row_is_refused() {
         );
         raw
     };
-    assert_scales(&build(99));
+    assert_scales(&build(105));
     assert!(matches!(
-        scale_problem(&build(100)),
+        scale_problem(&build(106)),
         Err(Error::UnrepresentableBound { .. } | Error::UnrepresentableCoefficient { .. })
     ));
 }
@@ -426,7 +428,7 @@ fn objective_offsets_and_level_weights_follow_the_objective_scale() {
     raw.levels.push(RawLevel {
         priority: 2,
         weight: ratio(5, 1),
-        objective_index: 0,
+        objective: ObjectiveId::new(0),
     });
     let scaled = assert_scales(&raw);
     assert_eq!(
@@ -442,12 +444,19 @@ fn objective_offsets_and_level_weights_follow_the_objective_scale() {
 
 #[test]
 fn values_convert_between_the_two_spaces() {
-    let raw = model(&[
+    let mut raw = model(&[
         unbounded(VarKind::Integer),
         (VarKind::Continuous, finite(ratio(1, 3), ratio(5, 3))),
     ]);
+    add_row(
+        &mut raw,
+        RawConstraint::Le(ratio(7, 6)),
+        &[ratio(1, 2), ratio(1, 3)],
+    );
+    add_objective(&mut raw, Rational::ZERO, &[ratio(3, 4), ratio(1, 2)]);
     let factors = scale_problem(&raw).unwrap().factors;
-    let point: IndexVec<OrigCol, Rational> = [ratio(4, 1), ratio(5, 1)].into_iter().collect();
+    let point: IndexVec<OrigCol, Rational> =
+        IndexVec::try_from_iter([ratio(4, 1), ratio(5, 1)]).unwrap();
     let original = factors.unscale_solution(&point).unwrap();
     assert_eq!(original.as_slice(), [ratio(4, 1), ratio(5, 3)]);
     assert_eq!(
@@ -455,21 +464,59 @@ fn values_convert_between_the_two_spaces() {
         Ok(ratio(5, 1))
     );
 
-    let missing = OrigCol::new(2);
+    let r0 = OrigRow::new(0);
+    let c1 = OrigCol::new(1);
+    let row_scale = factors.row_scales().get(r0).unwrap();
+    let col_scale = factors.col_scales().get(c1).unwrap();
+    let obj_scale = factors.obj_scales().first().unwrap();
+    let sample = ratio(5, 7);
     assert_eq!(
-        factors.unscale_value(missing, &Rational::ONE),
-        Err(Error::UnknownCol { col: missing })
+        factors.unscale_dual(0, r0, &sample),
+        Ok((&sample * row_scale) / obj_scale)
+    );
+    assert_eq!(
+        factors.unscale_reduced_cost(0, c1, &sample),
+        Ok(&sample / (obj_scale * col_scale))
+    );
+    assert_eq!(factors.unscale_farkas(r0, &sample), Ok(&sample * row_scale));
+    let ray = Ray::new(vec![(c1, ratio(3, 2))]).unwrap();
+    assert_eq!(
+        factors.unscale_ray(&ray).unwrap().entries(),
+        &[(c1, ratio(3, 2) * col_scale)]
+    );
+
+    let missing_col = OrigCol::new(2);
+    let missing_row = OrigRow::new(5);
+    assert_eq!(
+        factors.unscale_value(missing_col, &Rational::ONE),
+        Err(Error::UnknownCol { col: missing_col })
+    );
+    assert_eq!(
+        factors.unscale_farkas(missing_row, &Rational::ONE),
+        Err(Error::UnknownRow { row: missing_row })
+    );
+    assert_eq!(
+        factors.unscale_dual(0, missing_row, &Rational::ONE),
+        Err(Error::UnknownRow { row: missing_row })
+    );
+    assert_eq!(
+        factors.unscale_reduced_cost(1, c1, &Rational::ONE),
+        Err(Error::Problem(problem::Error::InvalidObjectiveIndex {
+            index: 1
+        }))
     );
     assert_eq!(
         factors.unscale_solution(&IndexVec::new()),
-        Err(Error::PointLength {
+        Err(Error::Problem(problem::Error::PointLength {
             expected: 2,
             actual: 0
-        })
+        }))
     );
     assert_eq!(
-        factors.unscale_objective(0, &Rational::ONE),
-        Err(Error::InvalidObjectiveIndex { index: 0 })
+        factors.unscale_objective(1, &Rational::ONE),
+        Err(Error::Problem(problem::Error::InvalidObjectiveIndex {
+            index: 1
+        }))
     );
 }
 
@@ -479,7 +526,7 @@ fn invalid_models_are_rejected_before_scaling() {
     add_row(&mut raw, RawConstraint::Free, &[Rational::ONE]);
     assert!(matches!(
         scale_problem(&raw),
-        Err(Error::InvalidColIndex { .. })
+        Err(Error::Problem(problem::Error::InvalidColIndex { .. }))
     ));
 }
 

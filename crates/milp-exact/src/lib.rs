@@ -29,10 +29,12 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod algebra;
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 pub mod decimal;
 pub mod dyadic;
+pub mod elim;
 pub mod integer;
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
@@ -51,4 +53,5 @@ pub use rational::Rational;
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 pub use rational::strict::PositiveRational;
 
+pub use self::algebra::ExactScalar;
 pub use self::dyadic::Dyadic;

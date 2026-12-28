@@ -144,7 +144,7 @@ pub(crate) fn multiply(product: &mut [u64], first: &[u64], second: &[u64]) {
 /// Shifts left by `bits` modulo the width of `limbs`.
 pub(crate) fn shift_left(limbs: &mut [u64], bits: u32) {
     let (words, rest) = split_shift(bits);
-    let words = words.min(limbs.len());
+    let words = min_words(words, limbs.len());
     if words > 0 {
         limbs.rotate_right(words);
         limbs.iter_mut().take(words).for_each(|limb| *limb = 0);
@@ -162,7 +162,7 @@ pub(crate) fn shift_left(limbs: &mut [u64], bits: u32) {
 /// Shifts right by `bits`, feeding `fill` (all zeros or all ones) in from above.
 pub(crate) fn shift_right(limbs: &mut [u64], bits: u32, fill: u64) {
     let (words, rest) = split_shift(bits);
-    let words = words.min(limbs.len());
+    let words = min_words(words, limbs.len());
     if words > 0 {
         limbs.rotate_left(words);
         limbs
@@ -184,6 +184,7 @@ pub(crate) fn shift_right(limbs: &mut [u64], bits: u32, fill: u64) {
 /// Reduces `limbs` modulo `2^bits`.
 pub(crate) fn mask_low(limbs: &mut [u64], bits: u32) {
     let (words, rest) = split_shift(bits);
+    let words = min_words(words, limbs.len());
     let mut tail = limbs.iter_mut().skip(words);
     if rest > 0
         && let Some(limb) = tail.next()
@@ -309,6 +310,14 @@ pub(crate) fn decimal(limbs: &mut [u64]) -> String {
 }
 
 /// Splits a bit shift into whole limbs and the bits left over.
-fn split_shift(bits: u32) -> (usize, u32) {
-    ((bits / word::BITS) as usize, bits % word::BITS)
+fn split_shift(bits: u32) -> (u32, u32) {
+    (bits / word::BITS, bits % word::BITS)
+}
+
+/// Caps a limb count at `len` without truncating casts.
+fn min_words(words: u32, len: usize) -> usize {
+    match usize::try_from(words) {
+        Ok(count) => count.min(len),
+        Err(_) => len,
+    }
 }

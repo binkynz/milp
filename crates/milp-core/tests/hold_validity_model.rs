@@ -12,6 +12,7 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 
 use milp_core::coord::NodeId;
 use milp_core::space::hold::{Hold, HoldId};
@@ -35,7 +36,7 @@ struct NodeRecord {
 }
 
 /// Guard with everything it was derived from; the root is not a premise.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 struct Claim {
     guard: ValidityGuard,
     holds: BTreeSet<HoldId>,
@@ -43,14 +44,61 @@ struct Claim {
     has_symmetry: bool,
 }
 
+impl PartialEq for Claim {
+    fn eq(&self, other: &Claim) -> bool {
+        self.guard.hold() == other.guard.hold()
+            && self.guard.node() == other.guard.node()
+            && self.guard.is_symmetry_dependent() == other.guard.is_symmetry_dependent()
+            && self.holds == other.holds
+            && self.nodes == other.nodes
+            && self.has_symmetry == other.has_symmetry
+    }
+}
+
+impl Eq for Claim {}
+
+impl Hash for Claim {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.guard.hold().hash(state);
+        self.guard.node().hash(state);
+        self.guard.is_symmetry_dependent().hash(state);
+        self.holds.hash(state);
+        self.nodes.hash(state);
+        self.has_symmetry.hash(state);
+    }
+}
+
 /// Machine, oracle, and the first broken transition rule.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 struct State {
     machine: HoldValidity,
     holds: BTreeMap<HoldId, HoldRecord>,
     nodes: BTreeMap<NodeId, NodeRecord>,
     claims: Vec<Claim>,
+    history: Vec<Action>,
     violation: Option<&'static str>,
+}
+
+impl PartialEq for State {
+    fn eq(&self, other: &State) -> bool {
+        self.machine == other.machine
+            && self.holds == other.holds
+            && self.nodes == other.nodes
+            && self.claims == other.claims
+            && self.violation == other.violation
+    }
+}
+
+impl Eq for State {}
+
+impl Hash for State {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.machine.hash(state);
+        self.holds.hash(state);
+        self.nodes.hash(state);
+        self.claims.hash(state);
+        self.violation.hash(state);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -85,6 +133,7 @@ impl State {
             holds: BTreeMap::new(),
             nodes: BTreeMap::from([(NodeId::ROOT, root)]),
             claims: Vec::new(),
+            history: Vec::new(),
             violation: None,
         }
     }
@@ -216,7 +265,7 @@ impl State {
                     Premise::Node(node) if node != NodeId::ROOT => {
                         claim.nodes.insert(node);
                     }
-                    _ => {}
+                    Premise::Model | Premise::Node(_) | Premise::Symmetry => {}
                 }
                 self.claims.push(claim);
             }
@@ -237,12 +286,38 @@ impl State {
         }
     }
 
-    fn step(&self, action: Action) -> State {
-        let mut next = self.clone();
-        let outcome = drive(&mut next.machine, &self.claims, action);
+    fn rebuild(&self) -> (HoldValidity, Vec<Claim>) {
+        let mut machine = HoldValidity::new();
+        let mut claims: Vec<Claim> = Vec::new();
+        for &action in &self.history {
+            let outcome = drive(&mut machine, &claims, action).unwrap();
+            match (action, outcome) {
+                (Action::Mint(premise), Outcome::Issued(guard)) => {
+                    claims.push(Claim {
+                        guard,
+                        holds: BTreeSet::new(),
+                        nodes: BTreeSet::new(),
+                        has_symmetry: premise == Premise::Symmetry,
+                    });
+                }
+                (Action::Join { first, .. }, Outcome::Issued(guard)) => {
+                    claims.get_mut(first).unwrap().guard = guard;
+                }
+                _ => {}
+            }
+        }
+        (machine, claims)
+    }
 
-        let mut repeated = self.machine.clone();
-        if drive(&mut repeated, &self.claims, action) != outcome || repeated != next.machine {
+    fn step(&self, action: Action) -> State {
+        let (mut next_machine, mut next_claims) = self.rebuild();
+        let (mut repeated_machine, repeated_claims) = self.rebuild();
+        let outcome = drive(&mut next_machine, &next_claims, action);
+        let repeat_outcome = drive(&mut repeated_machine, &repeated_claims, action);
+
+        let mut next = self.clone();
+        next.machine = next_machine;
+        if !same_outcome(&repeat_outcome, &outcome) || repeated_machine != next.machine {
             next.violation
                 .get_or_insert("a transition is not deterministic");
         }
@@ -251,18 +326,28 @@ impl State {
                 .get_or_insert("the machine and the oracle disagree on a transition");
             return next;
         }
+        for (claim, rebuilt) in next.claims.iter_mut().zip(next_claims.drain(..)) {
+            claim.guard = rebuilt.guard;
+        }
         match outcome {
-            Ok(outcome) => next.record(action, outcome),
+            Ok(outcome) => {
+                next.record(action, outcome);
+                next.history.push(action);
+            }
             Err(_) if next.machine != self.machine => {
                 next.violation
                     .get_or_insert("a refused transition changed the state");
             }
             Err(_) => {}
         }
-        let is_revived = |claim: &Claim| {
-            !self.machine.is_valid(&claim.guard) && next.machine.is_valid(&claim.guard)
-        };
-        if self.claims.iter().any(is_revived) {
+        let (before_machine, before_claims) = self.rebuild();
+        let is_revived = before_claims
+            .iter()
+            .zip(&next.claims)
+            .any(|(before, after)| {
+                !before_machine.is_valid(&before.guard) && next.machine.is_valid(&after.guard)
+            });
+        if is_revived {
             next.violation
                 .get_or_insert("an expired guard became valid again");
         }
@@ -294,6 +379,21 @@ impl State {
             .holds()
             .map(|(id, hold)| (id, hold.level.get(), hold.limit.clone()))
             .eq(expected)
+    }
+}
+
+/// Compares outcomes ignoring machine instance IDs, which differ across rebuilt machines.
+fn same_outcome(left: &Result<Outcome, Error>, right: &Result<Outcome, Error>) -> bool {
+    match (left, right) {
+        (Ok(Outcome::Done), Ok(Outcome::Done)) => true,
+        (Ok(Outcome::Placed(a)), Ok(Outcome::Placed(b))) => a == b,
+        (Ok(Outcome::Issued(a)), Ok(Outcome::Issued(b))) => {
+            a.hold() == b.hold()
+                && a.node() == b.node()
+                && a.is_symmetry_dependent() == b.is_symmetry_dependent()
+        }
+        (Err(a), Err(b)) => a == b,
+        _ => false,
     }
 }
 

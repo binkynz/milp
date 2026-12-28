@@ -71,5 +71,54 @@ LL |     #[cfg(test)]
    |
    = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
 
-error: aborting due to 9 previous errors
+error: `#[cfg(test)]` is not allowed on a production struct field
+  --> $DIR/cfg_test_in_prod.rs:102:5
+   |
+LL |     #[cfg_attr(test, allow(dead_code))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg_attr(not(test), expect|allow(...))]` is not allowed in production code
+  --> $DIR/cfg_test_in_prod.rs:107:1
+   |
+LL | #[cfg_attr(not(test), expect(dead_code))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: fix the warning or dead code in production instead of suppressing it under `cfg_attr(not(test), ...)`
+
+error: `#[cfg_attr(not(test), expect|allow(...))]` is not allowed in production code
+  --> $DIR/cfg_test_in_prod.rs:112:5
+   |
+LL |     #[cfg_attr(not(test), expect(dead_code))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: fix the warning or dead code in production instead of suppressing it under `cfg_attr(not(test), ...)`
+
+error: `#[cfg_attr(dylint_lib = "milp_dylint", ...)]` lint suppression is not allowed
+  --> $DIR/cfg_test_in_prod.rs:116:1
+   |
+LL | #[cfg_attr(dylint_lib = "milp_dylint", expect(dead_code))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: fix the underlying structural violation instead of suppressing `milp_dylint`
+   = note: `#[deny(forbid_dylint_suppression)]` on by default
+
+error: `#[cfg_attr(dylint_lib = "milp_dylint", ...)]` lint suppression is not allowed
+  --> $DIR/cfg_test_in_prod.rs:119:1
+   |
+LL | #[cfg_attr(dylint_lib = "milp_dylint", allow(dead_code))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: fix the underlying structural violation instead of suppressing `milp_dylint`
+
+error: `#[cfg(test)]` is not allowed on a statement inside a non-test function
+  --> $DIR/cfg_test_in_prod.rs:123:5
+   |
+LL |     #[cfg_attr(test, allow(unused_variables))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
+
+error: aborting due to 15 previous errors
 

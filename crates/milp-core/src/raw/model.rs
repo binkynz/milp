@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 
 use milp_exact::Rational;
 
-use crate::coord::{OrigCol, OrigRow};
+use crate::coord::{ObjectiveId, OrigCol, OrigRow};
 use crate::domain::{Endpoint, Interval, ObjSense, RelSense, VarKind};
-use crate::index::IndexVec;
+use crate::index::{CapacityError, IndexVec, TableKind};
+use crate::problem;
 use crate::scale::Error;
 
 /// Decision variable with exact rational bounds.
@@ -107,8 +108,8 @@ pub struct RawLevel {
     pub priority: u32,
     /// Positive weight of the objective among those that share its priority.
     pub weight: Rational,
-    /// Position of the objective in [`RawProblem::objectives`].
-    pub objective_index: usize,
+    /// Identifier of the objective in [`RawProblem::objectives`].
+    pub objective: ObjectiveId,
 }
 
 /// Mixed-integer linear model over exact rationals.
@@ -153,26 +154,42 @@ impl RawProblem {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::CapacityExceeded`] when the index does not fit in `u32`.
+    /// Returns [`Error::Problem`] with [`problem::Error::Capacity`] when the index does not fit in `u32`.
     pub fn add_col(&mut self, column: RawColumn) -> Result<OrigCol, Error> {
-        check_slot(self.cols.len())?;
-        Ok(self.cols.push(column)?)
+        Ok(self
+            .cols
+            .push(column)
+            .map_err(|err| err.with_kind(TableKind::Columns))?)
     }
 
     /// Appends a row and returns its index.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::CapacityExceeded`] when the index does not fit in `u32`.
+    /// Returns [`Error::Problem`] with [`problem::Error::Capacity`] when the index does not fit in `u32`.
     pub fn add_row(&mut self, row: RawRow) -> Result<OrigRow, Error> {
-        check_slot(self.rows.len())?;
-        Ok(self.rows.push(row)?)
+        Ok(self
+            .rows
+            .push(row)
+            .map_err(|err| err.with_kind(TableKind::Rows))?)
     }
 
-    /// Appends an objective and returns its position.
-    pub fn add_objective(&mut self, objective: RawObjective) -> usize {
+    /// Appends an objective and returns its identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Problem`] with [`problem::Error::Capacity`] when the index does not fit in `u32`.
+    pub fn add_objective(&mut self, objective: RawObjective) -> Result<ObjectiveId, Error> {
+        let len = self.objectives.len();
+        let next_len = len
+            .checked_add(1)
+            .ok_or_else(|| CapacityError::u32_overflow(TableKind::Objectives, usize::MAX))?;
+        u32::try_from(next_len)
+            .map_err(|_| CapacityError::u32_overflow(TableKind::Objectives, next_len))?;
+        let raw = u32::try_from(len)
+            .map_err(|_| CapacityError::u32_overflow(TableKind::Objectives, next_len))?;
         self.objectives.push(objective);
-        self.objectives.len() - 1
+        Ok(ObjectiveId::new(raw))
     }
 
     /// Checks column references, ranges, binary bounds, and levels.
@@ -181,7 +198,7 @@ impl RawProblem {
     ///
     /// Returns the first violation in the order columns, rows, objectives, levels.
     pub fn validate(&self) -> Result<(), Error> {
-        for (col, column) in self.cols.iter() {
+        for (_, column) in self.cols.iter() {
             let (lower, upper) = (column.bounds.lower(), column.bounds.upper());
             if column.kind == VarKind::Binary
                 && !(lower.as_finite().is_some_and(|lower| !lower.is_negative())
@@ -189,10 +206,10 @@ impl RawProblem {
                         .as_finite()
                         .is_some_and(|upper| *upper <= Rational::ONE))
             {
-                return Err(Error::InvalidBinaryBound {
-                    col,
+                return Err(problem::Error::InvalidBinaryBound {
                     name: column.name.clone(),
-                });
+                }
+                .into());
             }
         }
         for (row, entry) in self.rows.iter() {
@@ -208,13 +225,14 @@ impl RawProblem {
             self.check_terms(&objective.name, &objective.terms)?;
         }
         for (index, level) in self.levels.iter().enumerate() {
-            if level.objective_index >= self.objectives.len() {
-                return Err(Error::InvalidObjectiveIndex {
-                    index: level.objective_index,
-                });
+            if level.objective.index() >= self.objectives.len() {
+                return Err(problem::Error::InvalidObjectiveIndex {
+                    index: level.objective.index(),
+                }
+                .into());
             }
             if !level.weight.is_positive() {
-                return Err(Error::NonPositiveWeight { index });
+                return Err(problem::Error::NonPositiveWeight { index }.into());
             }
         }
         Ok(())
@@ -222,18 +240,12 @@ impl RawProblem {
 
     fn check_terms(&self, name: &str, terms: &[(OrigCol, Rational)]) -> Result<(), Error> {
         match terms.iter().find(|(col, _)| col.index() >= self.cols.len()) {
-            Some(&(col, _)) => Err(Error::InvalidColIndex {
+            Some(&(col, _)) => Err(problem::Error::InvalidColIndex {
                 name: name.to_owned(),
                 col,
-            }),
+            }
+            .into()),
             None => Ok(()),
         }
     }
-}
-
-/// Checks that the next slot of a table of `len` entries has a `u32` index.
-fn check_slot(len: usize) -> Result<(), Error> {
-    crate::util::checked_u32(len)
-        .map(|_| ())
-        .ok_or(Error::CapacityExceeded)
 }

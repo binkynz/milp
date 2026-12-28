@@ -28,4 +28,7 @@ disallowed-methods = [
   { path = "f32::from_bits", reason = "Use milp_exact::Dyadic instead of hand-rolled IEEE-754 bit construction." },
   { path = "std::time::Instant::now", reason = "Wall-clock reads break determinism and wasm32 portability; use Work/BudgetCap." },
   { path = "std::time::SystemTime::now", reason = "Wall-clock reads break determinism and wasm32 portability; use Work/BudgetCap." },
+  { path = "f64::clamp", reason = "f64::clamp discards NaN or panics on unordered bounds; use explicit NaN-safe total_cmp logic." },
+  { path = "f32::clamp", reason = "f32::clamp discards NaN or panics on unordered bounds; use explicit NaN-safe total_cmp logic." },
+  { path = "std::sync::PoisonError::into_inner", reason = "Recovering a poisoned mutex hides panics and broken invariants; propagate the error instead." },
 ]

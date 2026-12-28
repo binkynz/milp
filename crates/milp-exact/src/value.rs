@@ -5,9 +5,11 @@
 //! part leaves the 384-bit range. Comparison is total and never overflows.
 
 use std::fmt;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use crate::dyadic::Dyadic;
 use crate::integer::Fraction;
+use crate::vast::Vast;
 use crate::wide::Wide;
 
 /// An exact rational number with a 384-bit numerator and a positive 384-bit denominator.
@@ -72,49 +74,59 @@ impl Value {
         Dyadic::from_f64(value).and_then(Self::from_dyadic)
     }
 
-    /// Reconstructs a small-denominator [`Value`] approximating finite `value` via bounded
-    /// continued fractions within relative tolerance `tol * (1 + |value|)`.
+    /// Finds the smallest-denominator continued-fraction convergent `p / q` of `target` with
+    /// `1 <= q <= max_denom` satisfying the exact cross-multiplied inequality
+    /// `|p - q * target| <= abs_tol * q` within at most `max_steps` Euclidean steps.
     ///
-    /// Snaps magnitudes `<= 1e-13` to [`Value::ZERO`] and returns `None` for non-finite
-    /// inputs, non-positive `max_denom`, invalid `tol`, or magnitudes above `1e18`.
+    /// Uses only exact integer arithmetic over [`Wide`] and [`Vast`]; returns `None` when
+    /// `abs_tol` is negative or no convergent within `max_denom` and `max_steps` meets the bound.
     #[must_use]
-    pub fn reconstruct_f64(value: f64, max_denom: i64, tol: f64) -> Option<Self> {
-        const MAX_CF_STEPS: usize = 64;
-        const ZERO_SNAP_TOL: f64 = 1e-13;
-        const MAX_CF_MAG: f64 = 1e18;
-
-        if !value.is_finite() || max_denom <= 0 || !tol.is_finite() || tol < 0.0 {
+    pub fn from_convergent_exact(
+        target: &Self,
+        max_denom: NonZeroU64,
+        abs_tol: &Self,
+        max_steps: NonZeroU32,
+    ) -> Option<Self> {
+        if abs_tol.is_negative() {
             return None;
         }
-        let abs_val = value.abs();
-        if abs_val <= ZERO_SNAP_TOL {
+        if target.is_zero() {
             return Some(Self::ZERO);
         }
-        if abs_val > MAX_CF_MAG {
-            return None;
+        let negative = target.is_negative();
+        let abs_target = target.checked_abs()?;
+        if abs_target <= *abs_tol {
+            return Some(Self::ZERO);
         }
-        let negative = value.is_sign_negative();
-        let scale = 1.0 + abs_val;
-        let max_d = i128::from(max_denom);
 
-        let mut x = abs_val;
-        let mut p_prev = 0_i128;
-        let mut p_curr = 1_i128;
-        let mut q_prev = 1_i128;
-        let mut q_curr = 0_i128;
+        let max_d = Wide::from_i128(i128::from(max_denom.get()));
+        let t_num = Vast::from_wide(&abs_target.numerator());
+        let t_den = Vast::from_wide(&abs_target.denominator());
+        let tol_num = Vast::from_wide(&abs_tol.numerator());
+        let tol_den = Vast::from_wide(&abs_tol.denominator());
 
-        for _ in 0..MAX_CF_STEPS {
-            let floor_val = x.floor();
-            if !(0.0..=MAX_CF_MAG).contains(&floor_val) {
+        let mut rem_num = abs_target.numerator();
+        let mut rem_den = abs_target.denominator();
+        let mut p_prev = Wide::ZERO;
+        let mut p_curr = Wide::ONE;
+        let mut q_prev = Wide::ONE;
+        let mut q_curr = Wide::ZERO;
+
+        for _ in 0..max_steps.get() {
+            if rem_den.is_zero() {
                 break;
             }
-            let Some(a) = Dyadic::from_f64(floor_val).and_then(|d| d.scaled_i128(0)) else {
+            let (quot, rem) = rem_num.div_rem(&rem_den)?;
+            let Some(p_next) = quot
+                .checked_mul(&p_curr)
+                .and_then(|t| t.checked_add(&p_prev))
+            else {
                 break;
             };
-            let Some(p_next) = a.checked_mul(p_curr).and_then(|t| t.checked_add(p_prev)) else {
-                break;
-            };
-            let Some(q_next) = a.checked_mul(q_curr).and_then(|t| t.checked_add(q_prev)) else {
+            let Some(q_next) = quot
+                .checked_mul(&q_curr)
+                .and_then(|t| t.checked_add(&q_prev))
+            else {
                 break;
             };
             if q_next > max_d {
@@ -125,37 +137,42 @@ impl Value {
             q_prev = q_curr;
             q_curr = q_next;
 
-            let approx = Wide::from_i128(p_curr).to_f64() / Wide::from_i128(q_curr).to_f64();
-            if approx.is_finite() && (approx - abs_val).abs() <= tol * scale {
+            if convergent_within_tol(&p_curr, &q_curr, &t_num, &t_den, &tol_num, &tol_den)? {
                 let signed_p = if negative {
                     p_curr.checked_neg()?
                 } else {
                     p_curr
                 };
-                return Self::new(Wide::from_i128(signed_p), Wide::from_i128(q_curr));
+                return Self::new(signed_p, q_curr);
             }
-            let frac = x - floor_val;
-            if frac <= ZERO_SNAP_TOL {
-                break;
-            }
-            x = 1.0 / frac;
-            if !x.is_finite() || x > MAX_CF_MAG {
-                break;
-            }
-        }
-
-        if q_curr > 0 {
-            let approx = Wide::from_i128(p_curr).to_f64() / Wide::from_i128(q_curr).to_f64();
-            if approx.is_finite() && (approx - abs_val).abs() <= tol * scale {
-                let signed_p = if negative {
-                    p_curr.checked_neg()?
-                } else {
-                    p_curr
-                };
-                return Self::new(Wide::from_i128(signed_p), Wide::from_i128(q_curr));
-            }
+            rem_num = rem_den;
+            rem_den = rem;
         }
         None
+    }
+
+    /// Converts without loss to an arbitrary-precision [`Rational`](crate::rational::Rational).
+    #[cfg(feature = "bigint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+    #[must_use]
+    pub fn to_rational(&self) -> crate::rational::Rational {
+        crate::rational::Rational::from_reduced(
+            self.numerator().to_bigint(),
+            self.denominator().to_bigint(),
+        )
+    }
+
+    /// Narrows a [`Rational`](crate::rational::Rational) to [`Value`], returning `None` when
+    /// the reduced numerator or denominator falls outside the 384-bit [`Wide`] range.
+    #[cfg(feature = "bigint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+    #[must_use]
+    pub fn from_rational(value: &crate::rational::Rational) -> Option<Self> {
+        let numerator = Wide::from_bigint(&value.numerator())?;
+        let denominator = Wide::from_bigint(&value.denominator())?;
+        Some(Self {
+            ratio: Fraction::from_reduced(numerator, denominator),
+        })
     }
 
     /// The reduced numerator, which carries the sign.
@@ -174,6 +191,12 @@ impl Value {
     #[must_use]
     pub fn is_zero(&self) -> bool {
         self.ratio.is_zero()
+    }
+
+    /// Whether the value is strictly greater than zero.
+    #[must_use]
+    pub fn is_positive(&self) -> bool {
+        !self.is_negative() && !self.is_zero()
     }
 
     /// Whether the value is below zero.
@@ -228,6 +251,12 @@ impl Value {
             .map(|ratio| Self { ratio })
     }
 
+    /// Returns `1 / self`, or `None` when `self` is zero or a reduced part is out of range.
+    #[must_use]
+    pub fn checked_recip(&self) -> Option<Self> {
+        self.ratio.checked_recip().map(|ratio| Self { ratio })
+    }
+
     /// Returns `self / other`, or `None` when `other` is zero or the reciprocal of `other` or the
     /// result is out of range.
     #[must_use]
@@ -248,6 +277,64 @@ impl Value {
     pub fn checked_abs(&self) -> Option<Self> {
         self.ratio.checked_abs().map(|ratio| Self { ratio })
     }
+}
+
+impl From<i64> for Value {
+    fn from(value: i64) -> Self {
+        Self::from_i64(value)
+    }
+}
+
+impl From<i128> for Value {
+    fn from(value: i128) -> Self {
+        Self::from_i128(value)
+    }
+}
+
+impl From<Wide> for Value {
+    fn from(value: Wide) -> Self {
+        Self::from_integer(value)
+    }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl TryFrom<&crate::rational::Rational> for Value {
+    type Error = crate::rational::Error;
+
+    fn try_from(value: &crate::rational::Rational) -> Result<Self, Self::Error> {
+        Self::from_rational(value).ok_or(crate::rational::Error::OutOfRange)
+    }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl TryFrom<crate::rational::Rational> for Value {
+    type Error = crate::rational::Error;
+
+    fn try_from(value: crate::rational::Rational) -> Result<Self, Self::Error> {
+        Self::try_from(&value)
+    }
+}
+
+/// Checks `|p * t_den - q * t_num| * tol_den <= tol_num * q * t_den` exactly in [`Vast`].
+fn convergent_within_tol(
+    p: &Wide,
+    q: &Wide,
+    t_num: &Vast,
+    t_den: &Vast,
+    tol_num: &Vast,
+    tol_den: &Vast,
+) -> Option<bool> {
+    let p_vast = Vast::from_wide(p);
+    let q_vast = Vast::from_wide(q);
+    let lhs = p_vast
+        .checked_mul(t_den)?
+        .checked_sub(&q_vast.checked_mul(t_num)?)?
+        .checked_abs()?
+        .checked_mul(tol_den)?;
+    let rhs = tol_num.checked_mul(&q_vast)?.checked_mul(t_den)?;
+    Some(lhs <= rhs)
 }
 
 impl fmt::Display for Value {

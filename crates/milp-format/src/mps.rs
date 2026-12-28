@@ -28,19 +28,22 @@ mod reader;
 mod writer;
 
 use std::io::{BufRead, Cursor, Read, Write};
+use std::num::NonZeroUsize;
 #[cfg(feature = "fs")]
 use std::{fs::File, io::BufReader, path::Path};
 
 use flate2::read::MultiGzDecoder;
 #[cfg(feature = "fs")]
 use flate2::{Compression, write::GzEncoder};
+use milp_core::InvariantError;
+use milp_core::invariant::Origin;
 use milp_core::raw::RawProblem;
-use milp_core::util::usize_to_u64;
 
 use self::card::Splitter;
 use self::reader::Reader;
 use self::writer::Writer;
-use crate::error::Error;
+use crate::error::{Error, Format, ParseReason};
+use crate::limit::ByteBudget;
 
 /// Column-alignment layout used when lexing MPS records.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -60,7 +63,7 @@ pub struct ReadOptions {
     /// Column-alignment layout mode.
     pub layout: Layout,
     /// Optional cap on input bytes (for gzip, caps decompressed bytes).
-    pub max_bytes: Option<usize>,
+    pub max_bytes: Option<NonZeroUsize>,
 }
 
 /// Reads an exact [`RawProblem`] from a buffered MPS stream.
@@ -70,7 +73,11 @@ pub struct ReadOptions {
 /// Returns [`Error`] on syntax errors, duplicate/unknown names, invalid numbers,
 /// input size violations, unsupported sections, or I/O failures.
 pub fn read_raw<R: BufRead>(reader: R, options: ReadOptions) -> Result<RawProblem, Error> {
-    parse(&read_limited(reader, options, "MPS read")?, options.layout)
+    let mut budget = ByteBudget::new(options.max_bytes);
+    parse(
+        &budget.read_all(reader, Format::Mps, "MPS read")?,
+        options.layout,
+    )
 }
 
 /// Reads an exact [`RawProblem`] from an in-memory MPS string.
@@ -90,7 +97,12 @@ pub fn read_str(text: &str, options: ReadOptions) -> Result<RawProblem, Error> {
 ///
 /// Returns [`Error`] on decompression, size-limit, syntax, or validation failures.
 pub fn read_gzip<R: Read>(reader: R, options: ReadOptions) -> Result<RawProblem, Error> {
-    let bytes = read_limited(MultiGzDecoder::new(reader), options, "gzip decompression")?;
+    let mut budget = ByteBudget::new(options.max_bytes);
+    let bytes = budget.read_all(
+        MultiGzDecoder::new(reader),
+        Format::Mps,
+        "gzip decompression",
+    )?;
     parse(&bytes, options.layout)
 }
 
@@ -120,10 +132,8 @@ pub fn write_raw<W: Write>(problem: &RawProblem, mut writer: W) -> Result<(), Er
 pub fn write_string(problem: &RawProblem) -> Result<String, Error> {
     let mut bytes = Vec::new();
     write_raw(problem, &mut bytes)?;
-    String::from_utf8(bytes).map_err(|_| Error::Parse {
-        format: "mps",
-        line: 0,
-        reason: "emitted non-UTF-8 output",
+    String::from_utf8(bytes).map_err(|_| {
+        InvariantError::new(Origin::Format, "MPS writer emitted non-UTF-8 output").into()
     })
 }
 
@@ -178,37 +188,13 @@ pub fn write_path(problem: &RawProblem, path: &Path) -> Result<(), Error> {
     std::fs::write(path, bytes).map_err(error)
 }
 
-/// Reads everything, failing once the input is longer than the configured cap.
-fn read_limited<R: Read>(
-    mut reader: R,
-    options: ReadOptions,
-    context: &'static str,
-) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    let error = |source| Error::Io { context, source };
-    let Some(limit) = options.max_bytes else {
-        reader.read_to_end(&mut bytes).map_err(error)?;
-        return Ok(bytes);
-    };
-    // One byte past the cap tells an input that ends there from a longer one.
-    let cap = usize_to_u64(limit).saturating_add(1);
-    reader.take(cap).read_to_end(&mut bytes).map_err(error)?;
-    if bytes.len() > limit {
-        return Err(Error::InputTooLarge {
-            format: "mps",
-            limit,
-        });
-    }
-    Ok(bytes)
-}
-
 fn parse(bytes: &[u8], layout: Layout) -> Result<RawProblem, Error> {
     let text = std::str::from_utf8(bytes).map_err(|error| {
         let valid = bytes.iter().take(error.valid_up_to());
         Error::Parse {
-            format: "mps",
+            format: Format::Mps,
             line: valid.filter(|&&byte| byte == b'\n').count() + 1,
-            reason: "text is not UTF-8",
+            reason: ParseReason::InvalidUtf8,
         }
     })?;
     let attempt = |splitter| Reader::parse(text, splitter);

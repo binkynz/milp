@@ -75,7 +75,10 @@ fn assert_all_methods_agree(model: &Model, expected_obj: Value) {
                         "method={method:?} presolve={presolve:?}"
                     );
                 }
-                _ => panic!(
+                LpOutcome::Infeasible(_)
+                | LpOutcome::Unbounded(_)
+                | LpOutcome::DualInfeasible
+                | LpOutcome::Stopped(_) => panic!(
                     "unexpected outcome {outcome:?} for method={method:?} presolve={presolve:?}"
                 ),
             }

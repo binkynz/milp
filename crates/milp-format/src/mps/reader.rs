@@ -4,13 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::coord::OrigCol;
 use milp_core::domain::{Endpoint, Interval, ObjSense, RelSense, VarKind};
-use milp_core::index::IndexVec;
+use milp_core::index::{IndexVec, define_index_id};
 use milp_core::raw::{RawColumn, RawConstraint, RawObjective, RawProblem, RawRow};
 use milp_exact::Rational;
 use milp_exact::decimal::{self, Decimal};
 
 use super::card::{BoundCard, BoundKind, ColumnCard, Line, Splitter, VectorCard};
-use crate::error::Error;
+use crate::error::{Error, Format, ParseReason, SymbolKind};
+
+define_index_id! {
+    /// Zero-based index of a row draft while parsing an MPS document.
+    struct DraftRow;
+}
 
 /// Part of the file that data records belong to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -121,9 +126,9 @@ impl ColumnDraft<'_> {
             Endpoint::Unbounded
         });
         let bounds = Interval::new(lower, upper).map_err(|_| Error::Parse {
-            format: "mps",
+            format: Format::Mps,
             line: self.bound_line,
-            reason: "the lower bound of a column exceeds its upper bound",
+            reason: ParseReason::InvertedBounds,
         })?;
         Ok(RawColumn {
             name: self.name.to_owned(),
@@ -145,63 +150,247 @@ impl<'a> Selection<'a> {
     }
 }
 
+/// First-vector filters for `RHS`, `RANGES`, and `BOUNDS`.
+#[derive(Default)]
+struct Selections<'a> {
+    rhs: Selection<'a>,
+    range: Selection<'a>,
+    bound: Selection<'a>,
+}
+
+/// Section and record cursor tracked while scanning lines.
+struct RecordCursor<'a> {
+    splitter: Splitter,
+    section: Option<Section>,
+    seen: BTreeSet<Section>,
+    /// Column of the previous record.
+    current: Option<(&'a str, OrigCol)>,
+    /// Line of the integrality marker that is still open.
+    integer_since: Option<usize>,
+}
+
+impl<'a> RecordCursor<'a> {
+    fn new(splitter: Splitter) -> RecordCursor<'a> {
+        RecordCursor {
+            splitter,
+            section: None,
+            seen: BTreeSet::new(),
+            current: None,
+            integer_since: None,
+        }
+    }
+
+    fn marker(&mut self, line: Line<'a>, keyword: &str) -> Result<(), Error> {
+        self.current = None;
+        self.integer_since = match (keyword, self.integer_since) {
+            ("'INTORG'", None) => Some(line.number),
+            ("'INTEND'", Some(_)) => None,
+            ("'INTORG'", Some(_)) => return Err(line.error(ParseReason::NestedIntOrg)),
+            ("'INTEND'", None) => return Err(line.error(ParseReason::UnmatchedIntEnd)),
+            _ => return Err(line.error(ParseReason::UnknownMarker)),
+        };
+        Ok(())
+    }
+}
+
+/// Partially constructed problem symbols and records.
+#[derive(Default)]
+struct ModelDraft<'a> {
+    name: &'a str,
+    sense: Option<ObjSense>,
+    objective: Option<(&'a str, usize)>,
+    row_index: BTreeMap<&'a str, DraftRow>,
+    rows: IndexVec<DraftRow, RowDraft<'a>>,
+    col_index: BTreeMap<&'a str, OrigCol>,
+    cols: IndexVec<OrigCol, ColumnDraft<'a>>,
+}
+
+impl<'a> ModelDraft<'a> {
+    fn set_objective_sense(&mut self, line: Line<'a>, text: &str) -> Result<(), Error> {
+        let matches = |words: [&str; 2]| words.iter().any(|word| text.eq_ignore_ascii_case(word));
+        let sense = if matches(["MIN", "MINIMIZE"]) {
+            ObjSense::Minimize
+        } else if matches(["MAX", "MAXIMIZE"]) {
+            ObjSense::Maximize
+        } else {
+            return Err(line.error(ParseReason::UnknownObjSense));
+        };
+        match self.sense.replace(sense) {
+            Some(_) => Err(line.error(ParseReason::RepeatedObjSense)),
+            None => Ok(()),
+        }
+    }
+
+    fn set_objective_name(&mut self, line: Line<'a>, name: &'a str) -> Result<(), Error> {
+        match self.objective.replace((name, line.number)) {
+            Some(_) => Err(line.error(ParseReason::RepeatedObjName)),
+            None => Ok(()),
+        }
+    }
+
+    fn add_row(
+        &mut self,
+        line: Line<'a>,
+        sense: Option<RelSense>,
+        name: &'a str,
+    ) -> Result<(), Error> {
+        if self.row_index.contains_key(name) {
+            return Err(duplicate(line, SymbolKind::Row, name));
+        }
+        let row_id = self
+            .rows
+            .push(RowDraft {
+                name,
+                sense,
+                terms: Vec::new(),
+                rhs: None,
+                range: None,
+            })
+            .map_err(|err| Error::CapacityExceeded {
+                kind: SymbolKind::Row,
+                count: err.count,
+                max: err.max,
+            })?;
+        self.row_index.insert(name, row_id);
+        Ok(())
+    }
+
+    fn add_column(
+        &mut self,
+        line: Line<'a>,
+        name: &'a str,
+        kind: VarKind,
+    ) -> Result<OrigCol, Error> {
+        if self.col_index.contains_key(name) {
+            return Err(duplicate(line, SymbolKind::Column, name));
+        }
+        let col = self
+            .cols
+            .push(ColumnDraft {
+                name,
+                kind,
+                lower: None,
+                upper: None,
+                bound_line: line.number,
+            })
+            .map_err(|err| Error::CapacityExceeded {
+                kind: SymbolKind::Column,
+                count: err.count,
+                max: err.max,
+            })?;
+        self.col_index.insert(name, col);
+        Ok(col)
+    }
+
+    fn row_mut(&mut self, line: Line<'a>, name: &str) -> Result<&mut RowDraft<'a>, Error> {
+        self.row_index
+            .get(name)
+            .and_then(|&id| self.rows.get_mut(id))
+            .ok_or_else(|| unknown(line, SymbolKind::Row, name))
+    }
+
+    /// Picks the objective and builds the model.
+    fn finish(self, open_integer_since: Option<usize>) -> Result<RawProblem, Error> {
+        if let Some(line) = open_integer_since {
+            return Err(Error::Parse {
+                format: Format::Mps,
+                line,
+                reason: ParseReason::UnclosedIntOrg,
+            });
+        }
+        let objective = {
+            let mut free = self.rows.iter().filter(|(_, row)| row.sense.is_none());
+            match self.objective {
+                None => free.next(),
+                Some((name, line)) => {
+                    Some(free.find(|(_, row)| row.name == name).ok_or_else(|| {
+                        Error::UnknownName {
+                            kind: SymbolKind::Objective,
+                            name: name.to_owned(),
+                            line,
+                        }
+                    })?)
+                }
+            }
+            .map(|(row_id, _)| row_id)
+        };
+
+        let mut problem = RawProblem::new(self.name);
+        // Taking the drafts apart by value needs the owned entries behind each IndexVec.
+        let mut cols = self.cols;
+        let mut col_drafts = Vec::with_capacity(cols.len());
+        while let Some((_, draft)) = cols.pop() {
+            col_drafts.push(draft);
+        }
+        for draft in col_drafts.into_iter().rev() {
+            problem.add_col(draft.finish()?)?;
+        }
+        let mut rows = self.rows;
+        let mut row_drafts = Vec::with_capacity(rows.len());
+        while let Some((row_id, draft)) = rows.pop() {
+            row_drafts.push((row_id, draft));
+        }
+        for (row_id, row) in row_drafts.into_iter().rev() {
+            if Some(row_id) == objective {
+                problem.add_objective(RawObjective {
+                    name: row.name.to_owned(),
+                    sense: self.sense.unwrap_or(ObjSense::Minimize),
+                    offset: -row.rhs.unwrap_or_default(),
+                    terms: row.terms,
+                })?;
+            } else {
+                problem.add_row(RawRow {
+                    name: row.name.to_owned(),
+                    constraint: row.constraint(),
+                    terms: row.terms,
+                })?;
+            }
+        }
+        problem.validate()?;
+        Ok(problem)
+    }
+}
+
+/// How far parsing progressed before failing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Progress {
+    /// Failed while inspecting the given one-based line number.
+    Line(usize),
+    /// Every record was accepted; failed at EOF or model finalization.
+    End,
+}
+
 /// Error together with how far parsing got.
 pub(super) struct Failure {
     /// Cause, which may refer to an earlier line.
     pub(super) error: Error,
-    /// Number of the last line looked at, or `usize::MAX` when every record was accepted.
-    pub(super) reached: usize,
+    /// Progress reached before failure.
+    pub(super) reached: Progress,
 }
 
 impl Failure {
     const fn at_end(error: Error) -> Failure {
         Failure {
             error,
-            reached: usize::MAX,
+            reached: Progress::End,
         }
     }
 }
 
 /// Parser state between lines.
 pub(super) struct Reader<'a> {
-    splitter: Splitter,
-    section: Option<Section>,
-    seen: BTreeSet<Section>,
-    name: &'a str,
-    sense: Option<ObjSense>,
-    objective: Option<(&'a str, usize)>,
-    row_index: BTreeMap<&'a str, usize>,
-    rows: Vec<RowDraft<'a>>,
-    col_index: BTreeMap<&'a str, OrigCol>,
-    cols: IndexVec<OrigCol, ColumnDraft<'a>>,
-    /// Column of the previous record.
-    current: Option<(&'a str, OrigCol)>,
-    /// Line of the integrality marker that is still open.
-    integer_since: Option<usize>,
-    rhs_set: Selection<'a>,
-    range_set: Selection<'a>,
-    bound_set: Selection<'a>,
+    draft: ModelDraft<'a>,
+    cursor: RecordCursor<'a>,
+    selections: Selections<'a>,
 }
 
 impl<'a> Reader<'a> {
     /// Parses a whole document. Text after `ENDATA` is ignored.
     pub(super) fn parse(text: &'a str, splitter: Splitter) -> Result<RawProblem, Failure> {
         let mut reader = Reader {
-            splitter,
-            section: None,
-            seen: BTreeSet::new(),
-            name: "",
-            sense: None,
-            objective: None,
-            row_index: BTreeMap::new(),
-            rows: Vec::new(),
-            col_index: BTreeMap::new(),
-            cols: IndexVec::new(),
-            current: None,
-            integer_since: None,
-            rhs_set: Selection::default(),
-            range_set: Selection::default(),
-            bound_set: Selection::default(),
+            draft: ModelDraft::default(),
+            cursor: RecordCursor::new(splitter),
+            selections: Selections::default(),
         };
         for (index, text) in text.lines().enumerate() {
             let line = Line {
@@ -218,14 +407,17 @@ impl<'a> Reader<'a> {
             };
             result.map_err(|error| Failure {
                 error,
-                reached: line.number,
+                reached: Progress::Line(line.number),
             })?;
-            if reader.section == Some(Section::End) {
-                return reader.finish().map_err(Failure::at_end);
+            if reader.cursor.section == Some(Section::End) {
+                return reader
+                    .draft
+                    .finish(reader.cursor.integer_since)
+                    .map_err(Failure::at_end);
             }
         }
         Err(Failure::at_end(Error::UnexpectedEof {
-            format: "mps",
+            format: Format::Mps,
             expected: "ENDATA",
         }))
     }
@@ -254,11 +446,11 @@ impl<'a> Reader<'a> {
             "CSECTION" => return Err(line.unsupported("conic constraints")),
             "LAZYCONS" | "USERCUTS" => return Err(line.unsupported("lazy constraints and cuts")),
             // The direction may also stand unindented on its own line.
-            _ if self.section == Some(Section::ObjSense) => return self.data(line),
-            _ => return Err(line.error("unknown section")),
+            _ if self.cursor.section == Some(Section::ObjSense) => return self.data(line),
+            _ => return Err(line.error(ParseReason::UnknownSection)),
         };
-        if !self.seen.insert(section) {
-            return Err(line.error("repeated section"));
+        if !self.cursor.seen.insert(section) {
+            return Err(line.error(ParseReason::RepeatedSection));
         }
         let required = match section {
             Section::Name | Section::ObjSense | Section::ObjName | Section::Rows => None,
@@ -267,151 +459,97 @@ impl<'a> Reader<'a> {
                 Some(Section::Columns)
             }
         };
-        if required.is_some_and(|required| !self.seen.contains(&required)) {
-            return Err(line.error("section before the ROWS or COLUMNS it depends on"));
+        if required.is_some_and(|needed| !self.cursor.seen.contains(&needed)) {
+            return Err(line.error(ParseReason::OutOfOrderSection));
         }
-        self.section = Some(section);
+        self.cursor.section = Some(section);
         match section {
-            Section::Name => self.name = rest,
-            _ if rest.is_empty() => {}
-            Section::ObjSense => self.objective_sense(line, rest)?,
-            Section::ObjName => self.objective_name(line, rest)?,
-            _ => return Err(line.error("unexpected text after a section keyword")),
+            Section::Name => self.draft.name = rest,
+            Section::ObjSense => {
+                if !rest.is_empty() {
+                    self.draft.set_objective_sense(line, rest)?;
+                }
+            }
+            Section::ObjName => {
+                if !rest.is_empty() {
+                    self.draft.set_objective_name(line, rest)?;
+                }
+            }
+            Section::Rows
+            | Section::Columns
+            | Section::Rhs
+            | Section::Ranges
+            | Section::Bounds
+            | Section::End => {
+                if !rest.is_empty() {
+                    return Err(line.error(ParseReason::UnexpectedSectionText));
+                }
+            }
         }
         Ok(())
     }
 
     fn data(&mut self, line: Line<'a>) -> Result<(), Error> {
-        match self.section {
-            Some(Section::ObjSense) => self.objective_sense(line, line.text.trim()),
-            Some(Section::ObjName) => self.objective_name(line, line.text.trim()),
+        match self.cursor.section {
+            Some(Section::ObjSense) => self.draft.set_objective_sense(line, line.text.trim()),
+            Some(Section::ObjName) => self.draft.set_objective_name(line, line.text.trim()),
             Some(Section::Rows) => self.row(line),
             Some(Section::Columns) => self.column(line),
             Some(Section::Rhs) => {
-                let card = self.splitter.vector(line)?;
-                let applies = self.rhs_set.accepts(card.set);
-                self.vector(line, card, applies, |row| ("rhs", &mut row.rhs))
+                let card = self.cursor.splitter.vector(line)?;
+                let applies = self.selections.rhs.accepts(card.set);
+                self.vector(line, card, applies, |row| (SymbolKind::Rhs, &mut row.rhs))
             }
             Some(Section::Ranges) => {
-                let card = self.splitter.vector(line)?;
-                let applies = self.range_set.accepts(card.set);
-                self.vector(line, card, applies, |row| ("range", &mut row.range))
+                let card = self.cursor.splitter.vector(line)?;
+                let applies = self.selections.range.accepts(card.set);
+                self.vector(line, card, applies, |row| {
+                    (SymbolKind::Range, &mut row.range)
+                })
             }
             Some(Section::Bounds) => self.bound(line),
             None | Some(Section::Name | Section::End) => {
-                Err(line.error("data record outside a section"))
+                Err(line.error(ParseReason::DataOutsideSection))
             }
-        }
-    }
-
-    fn objective_sense(&mut self, line: Line<'a>, text: &str) -> Result<(), Error> {
-        let matches = |words: [&str; 2]| words.iter().any(|word| text.eq_ignore_ascii_case(word));
-        let sense = if matches(["MIN", "MINIMIZE"]) {
-            ObjSense::Minimize
-        } else if matches(["MAX", "MAXIMIZE"]) {
-            ObjSense::Maximize
-        } else {
-            return Err(line.error("unknown objective sense"));
-        };
-        match self.sense.replace(sense) {
-            Some(_) => Err(line.error("repeated objective sense")),
-            None => Ok(()),
-        }
-    }
-
-    fn objective_name(&mut self, line: Line<'a>, name: &'a str) -> Result<(), Error> {
-        match self.objective.replace((name, line.number)) {
-            Some(_) => Err(line.error("repeated objective name")),
-            None => Ok(()),
         }
     }
 
     fn row(&mut self, line: Line<'a>) -> Result<(), Error> {
-        let (kind, name) = self.splitter.row(line)?;
+        let (kind, name) = self.cursor.splitter.row(line)?;
         let sense = match kind {
             "N" => None,
             "L" => Some(RelSense::Le),
             "E" => Some(RelSense::Eq),
             "G" => Some(RelSense::Ge),
-            _ => return Err(line.error("unknown row type")),
+            _ => return Err(line.error(ParseReason::UnknownRowType)),
         };
-        let count = self.rows.len();
-        if u32::try_from(count).is_err() {
-            return Err(Error::CapacityExceeded {
-                kind: "rows",
-                count,
-                max: u32::MAX,
-            });
-        }
-        if self.row_index.insert(name, count).is_some() {
-            return Err(Self::duplicate(line, "row", name));
-        }
-        self.rows.push(RowDraft {
-            name,
-            sense,
-            terms: Vec::new(),
-            rhs: None,
-            range: None,
-        });
-        Ok(())
+        self.draft.add_row(line, sense, name)
     }
 
     fn column(&mut self, line: Line<'a>) -> Result<(), Error> {
-        let (name, pairs) = match self.splitter.column(line)? {
-            ColumnCard::Marker(keyword) => return self.marker(line, keyword),
+        let (name, pairs) = match self.cursor.splitter.column(line)? {
+            ColumnCard::Marker(keyword) => return self.cursor.marker(line, keyword),
             ColumnCard::Entries { name, pairs } => (name, pairs),
         };
-        let col = match self.current {
+        let col = match self.cursor.current {
             Some((current, col)) if current == name => col,
-            _ => self.declare_column(line, name)?,
+            _ => {
+                let kind = match self.cursor.integer_since {
+                    Some(_) => VarKind::Integer,
+                    None => VarKind::Continuous,
+                };
+                let col = self.draft.add_column(line, name, kind)?;
+                self.cursor.current = Some((name, col));
+                col
+            }
         };
         for pair in pairs.into_iter().flatten() {
             let value = Self::number(line, pair.value)?;
-            let row = self.row_mut(line, pair.row)?;
+            let row = self.draft.row_mut(line, pair.row)?;
             if !value.is_zero() {
                 row.terms.push((col, value));
             }
         }
-        Ok(())
-    }
-
-    fn declare_column(&mut self, line: Line<'a>, name: &'a str) -> Result<OrigCol, Error> {
-        let count = self.cols.len();
-        if u32::try_from(count).is_err() {
-            return Err(Error::CapacityExceeded {
-                kind: "columns",
-                count,
-                max: u32::MAX,
-            });
-        }
-        if self.col_index.contains_key(name) {
-            return Err(Self::duplicate(line, "column", name));
-        }
-        let kind = match self.integer_since {
-            Some(_) => VarKind::Integer,
-            None => VarKind::Continuous,
-        };
-        let col = self.cols.push(ColumnDraft {
-            name,
-            kind,
-            lower: None,
-            upper: None,
-            bound_line: line.number,
-        })?;
-        self.col_index.insert(name, col);
-        self.current = Some((name, col));
-        Ok(col)
-    }
-
-    fn marker(&mut self, line: Line<'a>, keyword: &str) -> Result<(), Error> {
-        self.current = None;
-        self.integer_since = match (keyword, self.integer_since) {
-            ("'INTORG'", None) => Some(line.number),
-            ("'INTEND'", Some(_)) => None,
-            ("'INTORG'", Some(_)) => return Err(line.error("INTORG inside an integer block")),
-            ("'INTEND'", None) => return Err(line.error("INTEND outside an integer block")),
-            _ => return Err(line.error("unknown marker")),
-        };
         Ok(())
     }
 
@@ -421,102 +559,42 @@ impl<'a> Reader<'a> {
         line: Line<'a>,
         card: VectorCard<'a>,
         applies: bool,
-        slot: impl for<'r> Fn(&'r mut RowDraft<'a>) -> (&'static str, &'r mut Option<Rational>),
+        slot: impl for<'r> Fn(&'r mut RowDraft<'a>) -> (SymbolKind, &'r mut Option<Rational>),
     ) -> Result<(), Error> {
         for pair in card.pairs.into_iter().flatten() {
             let value = Self::number(line, pair.value)?;
-            let (kind, slot) = slot(self.row_mut(line, pair.row)?);
-            if applies && slot.replace(value).is_some() {
-                return Err(Self::duplicate(line, kind, pair.row));
+            let (kind, target) = slot(self.draft.row_mut(line, pair.row)?);
+            if applies && target.replace(value).is_some() {
+                return Err(duplicate(line, kind, pair.row));
             }
         }
         Ok(())
     }
 
     fn bound(&mut self, line: Line<'a>) -> Result<(), Error> {
-        let index = &self.col_index;
+        let index = &self.draft.col_index;
         let BoundCard {
             kind,
             set,
             column,
             value,
-        } = self.splitter.bound(line, |name| index.contains_key(name))?;
+        } = self
+            .cursor
+            .splitter
+            .bound(line, |name| index.contains_key(name))?;
         let draft = index
             .get(column)
-            .and_then(|&col| self.cols.get_mut(col))
-            .ok_or_else(|| Self::unknown(line, "column", column))?;
+            .and_then(|&col| self.draft.cols.get_mut(col))
+            .ok_or_else(|| unknown(line, SymbolKind::Column, column))?;
         // Types without a value tolerate one, as long as it is a number.
         let value = value.map_or(Ok(Rational::ZERO), |text| Self::number(line, text))?;
-        if self.bound_set.accepts(set) {
+        if self.selections.bound.accepts(set) {
             draft.bound_line = line.number;
             if !draft.apply(kind, value) {
-                return Err(Self::duplicate(line, "bound", column));
+                return Err(duplicate(line, SymbolKind::Bound, column));
             }
         }
         Ok(())
-    }
-
-    fn row_mut(&mut self, line: Line<'a>, name: &str) -> Result<&mut RowDraft<'a>, Error> {
-        self.row_index
-            .get(name)
-            .and_then(|&index| self.rows.get_mut(index))
-            .ok_or_else(|| Self::unknown(line, "row", name))
-    }
-
-    /// Picks the objective and builds the model.
-    fn finish(self) -> Result<RawProblem, Error> {
-        if let Some(line) = self.integer_since {
-            return Err(Error::Parse {
-                format: "mps",
-                line,
-                reason: "INTORG without INTEND",
-            });
-        }
-        let mut free = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.sense.is_none());
-        let objective = match self.objective {
-            None => free.next(),
-            Some((name, line)) => Some(free.find(|(_, row)| row.name == name).ok_or_else(
-                || Error::UnknownName {
-                    kind: "objective",
-                    name: name.to_owned(),
-                    line,
-                },
-            )?),
-        };
-        let objective = objective.map(|(index, _)| index);
-
-        let mut problem = RawProblem::new(self.name);
-        // Taking the drafts apart by value needs the owned vector behind the index.
-        let mut cols = self.cols;
-        let mut drafts = Vec::with_capacity(cols.len());
-        while let Some((_, draft)) = cols.pop() {
-            drafts.push(draft);
-        }
-        for draft in drafts.into_iter().rev() {
-            problem.add_col(draft.finish()?)?;
-        }
-        for (index, row) in self.rows.into_iter().enumerate() {
-            if Some(index) == objective {
-                problem.add_objective(RawObjective {
-                    name: row.name.to_owned(),
-                    sense: self.sense.unwrap_or(ObjSense::Minimize),
-                    offset: -row.rhs.unwrap_or_default(),
-                    terms: row.terms,
-                });
-            } else {
-                problem.add_row(RawRow {
-                    name: row.name.to_owned(),
-                    constraint: row.constraint(),
-                    terms: row.terms,
-                })?;
-            }
-        }
-        problem.validate()?;
-        Ok(problem)
     }
 
     /// Parses a decimal literal without rounding.
@@ -524,29 +602,29 @@ impl<'a> Reader<'a> {
         match text.parse::<Decimal>() {
             Ok(value) => Ok(value.to_rational()),
             Err(error) => Err(Error::InvalidNumber {
-                format: "mps",
+                format: Format::Mps,
                 line: line.number,
                 reason: match error {
-                    decimal::Error::ScaleOutOfRange => "the decimal exponent is out of range",
-                    _ => "not a decimal number",
+                    decimal::Error::ScaleOutOfRange => ParseReason::ScaleOutOfRange,
+                    decimal::Error::InvalidLiteral | _ => ParseReason::InvalidDecimal,
                 },
             }),
         }
     }
+}
 
-    fn duplicate(line: Line<'_>, kind: &'static str, name: &str) -> Error {
-        Error::DuplicateName {
-            kind,
-            name: name.to_owned(),
-            line: line.number,
-        }
+fn duplicate(line: Line<'_>, kind: SymbolKind, name: &str) -> Error {
+    Error::DuplicateName {
+        kind,
+        name: name.to_owned(),
+        line: line.number,
     }
+}
 
-    fn unknown(line: Line<'_>, kind: &'static str, name: &str) -> Error {
-        Error::UnknownName {
-            kind,
-            name: name.to_owned(),
-            line: line.number,
-        }
+fn unknown(line: Line<'_>, kind: SymbolKind, name: &str) -> Error {
+    Error::UnknownName {
+        kind,
+        name: name.to_owned(),
+        line: line.number,
     }
 }

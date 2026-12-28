@@ -1,5 +1,7 @@
 //! Work reserve policies typed strictly over [`Work`].
 
+use std::num::NonZeroU64;
+
 use super::Work;
 
 /// Portion of a frame's planning [`Work`] held back to verify or finish its result.
@@ -8,8 +10,8 @@ use super::Work;
 /// policy depends only on planning figures, it never observes remaining global work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ReservePolicy {
-    floor_parts: Option<u64>,
-    cap_parts: Option<u64>,
+    floor_parts: Option<NonZeroU64>,
+    cap_parts: Option<NonZeroU64>,
 }
 
 impl ReservePolicy {
@@ -23,7 +25,7 @@ impl ReservePolicy {
     #[must_use]
     pub const fn at_least_one_in(self, parts: u64) -> ReservePolicy {
         ReservePolicy {
-            floor_parts: Some(parts),
+            floor_parts: NonZeroU64::new(parts),
             ..self
         }
     }
@@ -32,7 +34,7 @@ impl ReservePolicy {
     #[must_use]
     pub const fn at_most_one_in(self, parts: u64) -> ReservePolicy {
         ReservePolicy {
-            cap_parts: Some(parts),
+            cap_parts: NonZeroU64::new(parts),
             ..self
         }
     }
@@ -40,7 +42,7 @@ impl ReservePolicy {
     /// Computes the reserved [`Work`] from `total` when completion requires `need`.
     #[must_use]
     pub fn reserve_for(self, total: Work, need: Work) -> Work {
-        let share = |parts: Option<u64>| parts.and_then(|p| total.checked_div(p));
+        let share = |parts: Option<NonZeroU64>| parts.and_then(|p| total.checked_div(p.get()));
         let met = share(self.cap_parts).map_or(need, |cap| need.min(cap));
         share(self.floor_parts).map_or(met, |floor| met.max(floor))
     }

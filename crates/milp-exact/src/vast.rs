@@ -73,6 +73,45 @@ impl Vast {
         self.to_wide().and_then(Wide::to_i128)
     }
 
+    /// Converts without loss to an arbitrary-precision integer.
+    #[cfg(feature = "bigint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+    #[must_use]
+    pub fn to_bigint(&self) -> num_bigint::BigInt {
+        let active = self.magnitude.active();
+        let mut bytes = Vec::with_capacity(active.len() * 8);
+        for &limb in active {
+            bytes.extend_from_slice(&limb.to_le_bytes());
+        }
+        let sign = if self.is_zero() {
+            num_bigint::Sign::NoSign
+        } else if self.is_negative {
+            num_bigint::Sign::Minus
+        } else {
+            num_bigint::Sign::Plus
+        };
+        num_bigint::BigInt::from_bytes_le(sign, &bytes)
+    }
+
+    /// Narrows an arbitrary-precision integer to [`Vast`], or returns `None` when out of range.
+    #[cfg(feature = "bigint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+    #[must_use]
+    pub fn from_bigint(value: &num_bigint::BigInt) -> Option<Self> {
+        let mut mag = [0_u64; limb::LIMBS];
+        let mut digits = value.iter_u64_digits();
+        for slot in &mut mag {
+            match digits.next() {
+                Some(limb) => *slot = limb,
+                None => break,
+            }
+        }
+        if digits.next().is_some() {
+            return None;
+        }
+        Self::from_magnitude(Magnitude::new(&mag), *value < num_bigint::BigInt::ZERO)
+    }
+
     /// Whether the value is zero.
     #[must_use]
     pub const fn is_zero(&self) -> bool {
@@ -172,6 +211,52 @@ impl Vast {
             is_negative: negative && !magnitude.is_zero(),
             magnitude,
         }
+    }
+}
+
+impl From<i64> for Vast {
+    fn from(value: i64) -> Self {
+        Self::from_i64(value)
+    }
+}
+
+impl From<i128> for Vast {
+    fn from(value: i128) -> Self {
+        Self::from_i128(value)
+    }
+}
+
+impl From<Wide> for Vast {
+    fn from(value: Wide) -> Self {
+        Self::from_wide(&value)
+    }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl From<Vast> for num_bigint::BigInt {
+    fn from(value: Vast) -> Self {
+        value.to_bigint()
+    }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl TryFrom<&num_bigint::BigInt> for Vast {
+    type Error = crate::rational::Error;
+
+    fn try_from(value: &num_bigint::BigInt) -> Result<Self, Self::Error> {
+        Self::from_bigint(value).ok_or(crate::rational::Error::OutOfRange)
+    }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl TryFrom<num_bigint::BigInt> for Vast {
+    type Error = crate::rational::Error;
+
+    fn try_from(value: num_bigint::BigInt) -> Result<Self, Self::Error> {
+        Self::try_from(&value)
     }
 }
 

@@ -71,7 +71,7 @@ impl Deadline {
     pub fn tighten(self, other: Deadline) -> Deadline {
         match (self.0, other.0) {
             (Some(a), Some(b)) => Deadline(Some(a.min(b))),
-            _ => Deadline(self.0.or(other.0)),
+            (a, b) => Deadline(a.or(b)),
         }
     }
 

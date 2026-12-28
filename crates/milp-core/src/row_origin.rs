@@ -108,7 +108,11 @@ impl RowRef {
     pub const fn as_orig_row(&self) -> Option<OrigRow> {
         match self {
             RowRef::Original(row) => Some(*row),
-            _ => None,
+            RowRef::Cut { .. }
+            | RowRef::Pool(_)
+            | RowRef::Branch { .. }
+            | RowRef::Lazy { .. }
+            | RowRef::Auxiliary => None,
         }
     }
 

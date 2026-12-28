@@ -104,10 +104,24 @@ pub enum Error {
     /// An absolute hold tolerance is negative.
     #[error("the hold tolerance is negative")]
     NegativeTolerance,
+    /// A validity guard belongs to a different [`validity::HoldValidity`] machine.
+    #[error("validity guard belongs to machine {guard}, not {machine}")]
+    ForeignGuard {
+        /// Machine that issued the guard.
+        guard: validity::MachineId,
+        /// Machine asked to check or join the guard.
+        machine: validity::MachineId,
+    },
     /// Two lazy families share an identifier.
     #[error("lazy family {family} is registered twice")]
     DuplicateFamily {
         /// Repeated identifier.
+        family: FamilyId,
+    },
+    /// A lazy family's support slice is not strictly ascending.
+    #[error("lazy family {family} has unsorted or duplicate support columns")]
+    UnsortedFamilySupport {
+        /// Family at fault.
         family: FamilyId,
     },
     /// A lazy family rejected a point without giving a usable row.
@@ -160,14 +174,16 @@ impl Rank {
         };
         let mut levels = IndexVec::new();
         if problem.levels().is_empty() && !problem.objectives().is_empty() {
-            levels.push(minimized(0)?)?;
+            levels
+                .push(minimized(0)?)
+                .map_err(|_| Error::CapacityExceeded)?;
         }
         for group in problem.levels().chunk_by(|a, b| a.priority == b.priority) {
             let mut value = Rational::ZERO;
             for level in group {
-                value += &level.weight * minimized(level.objective_index)?;
+                value += &level.weight * minimized(level.objective.index())?;
             }
-            levels.push(value)?;
+            levels.push(value).map_err(|_| Error::CapacityExceeded)?;
         }
         Ok(Rank { levels })
     }

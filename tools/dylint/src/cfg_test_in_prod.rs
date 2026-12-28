@@ -4,19 +4,33 @@ use rustc_lint::{EarlyContext, EarlyLintPass};
 use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_span::Span;
 
-use crate::util::{ast_has_cfg_test, ast_has_test_attr, emit_ast_lint};
+use crate::util::{
+    ast_has_cfg_attr_dylint_suppression, ast_has_cfg_attr_not_test_suppression, ast_has_cfg_test,
+    ast_has_cfg_test_gate, ast_has_test_attr, emit_ast_lint,
+};
 
 declare_lint! {
-    /// Rejects `#[cfg(test)]` attributes on struct fields, enum variants, or statements/expressions in non-test functions.
+    /// Rejects `#[cfg(test)]` (and `#[cfg_attr(test|not(test), ...)]`) on production types or logic.
     pub CFG_TEST_IN_PROD,
     Deny,
     "`#[cfg(test)]` on struct field, enum variant, or statement/expression in production code"
 }
 
-declare_lint_pass!(CfgTestInProd => [CFG_TEST_IN_PROD]);
+declare_lint! {
+    /// Rejects `#[cfg_attr(dylint_lib = "milp_dylint", expect|allow(...))]` suppressions.
+    pub FORBID_DYLINT_SUPPRESSION,
+    Deny,
+    "`#[cfg_attr(dylint_lib = \"milp_dylint\", expect|allow(...))]` suppresses a workspace lint"
+}
+
+declare_lint_pass!(CfgTestInProd => [CFG_TEST_IN_PROD, FORBID_DYLINT_SUPPRESSION]);
 
 const TYPE_HELP: &str = "keep production types identical in test and non-test profiles";
 const LOGIC_HELP: &str = "move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`";
+const NOT_TEST_HELP: &str =
+    "fix the warning or dead code in production instead of suppressing it under `cfg_attr(not(test), ...)`";
+const DYLINT_SUPPRESSION_HELP: &str =
+    "fix the underlying structural violation instead of suppressing `milp_dylint`";
 
 struct CfgTestWalker<'a, 'cx> {
     cx: &'a EarlyContext<'cx>,
@@ -25,7 +39,7 @@ struct CfgTestWalker<'a, 'cx> {
 }
 
 impl CfgTestWalker<'_, '_> {
-    /// Reports a `#[cfg(test)]` in `attrs` unless it or the node carrying it comes from a macro.
+    /// Reports a `#[cfg(test)]` or `#[cfg_attr(test, ...)]` in `attrs` unless macro-generated.
     fn report(&self, attrs: &[ast::Attribute], node_span: Span, message: &str, help: &str) {
         if let Some(attr_span) = ast_has_cfg_test(attrs)
             && !attr_span.from_expansion()
@@ -61,12 +75,12 @@ impl CfgTestWalker<'_, '_> {
 
         match &item.kind {
             ast::ItemKind::Mod(..) => {
-                if ast_has_cfg_test(&item.attrs).is_some() {
+                if ast_has_cfg_test_gate(&item.attrs) {
                     self.in_test_mod = true;
                 }
             }
             ast::ItemKind::Fn(..) => {
-                if ast_has_cfg_test(&item.attrs).is_some() || ast_has_test_attr(&item.attrs) {
+                if ast_has_cfg_test_gate(&item.attrs) || ast_has_test_attr(&item.attrs) {
                     self.in_test_fn = true;
                 }
             }
@@ -92,6 +106,32 @@ impl CfgTestWalker<'_, '_> {
 }
 
 impl<'ast> Visitor<'ast> for CfgTestWalker<'_, '_> {
+    fn visit_attribute(&mut self, attr: &'ast ast::Attribute) {
+        if !attr.span.from_expansion() {
+            if ast_has_cfg_attr_dylint_suppression(attr) {
+                emit_ast_lint(
+                    self.cx,
+                    FORBID_DYLINT_SUPPRESSION,
+                    attr.span,
+                    "`#[cfg_attr(dylint_lib = \"milp_dylint\", ...)]` lint suppression is not allowed",
+                    Some(DYLINT_SUPPRESSION_HELP.into()),
+                );
+            } else if !self.in_test_mod
+                && !self.in_test_fn
+                && ast_has_cfg_attr_not_test_suppression(attr)
+            {
+                emit_ast_lint(
+                    self.cx,
+                    CFG_TEST_IN_PROD,
+                    attr.span,
+                    "`#[cfg_attr(not(test), expect|allow(...))]` is not allowed in production code",
+                    Some(NOT_TEST_HELP.into()),
+                );
+            }
+        }
+        visit::walk_attribute(self, attr);
+    }
+
     fn visit_item(&mut self, item: &'ast ast::Item) {
         self.visit_item_inner(item);
     }
@@ -99,7 +139,7 @@ impl<'ast> Visitor<'ast> for CfgTestWalker<'_, '_> {
     fn visit_assoc_item(&mut self, item: &'ast ast::AssocItem, ctxt: ast::visit::AssocCtxt) {
         let prev_fn = self.in_test_fn;
         if matches!(item.kind, ast::AssocItemKind::Fn(..))
-            && (ast_has_cfg_test(&item.attrs).is_some() || ast_has_test_attr(&item.attrs))
+            && (ast_has_cfg_test_gate(&item.attrs) || ast_has_test_attr(&item.attrs))
         {
             self.in_test_fn = true;
         }

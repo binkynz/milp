@@ -5,6 +5,7 @@ use milp_core::index::IndexVec;
 
 use crate::error::Error;
 use crate::slot::{self, Col, Position, Row, Var};
+pub use crate::slot::{logical_col, structural_col};
 
 /// Classification of an extended column index as structural variable or row logical.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -113,44 +114,6 @@ impl Status {
             | Status::Fixed => None,
         }
     }
-}
-
-/// Converts a structural [`Var`] into its extended [`Col`] index.
-#[cfg_attr(
-    dylint_lib = "milp_dylint",
-    expect(
-        orphan_free_fn,
-        reason = "public index mapping helper bridging Var and Col"
-    )
-)]
-#[inline]
-#[must_use]
-pub const fn structural_col(var: Var) -> Col {
-    Col::new(var.get())
-}
-
-/// Converts a row logical [`Row`] into its extended [`Col`] index.
-///
-/// # Errors
-///
-/// Returns [`Error::CapacityExceeded`] when `var_count + row.index()` exceeds `u32::MAX`.
-#[cfg_attr(
-    dylint_lib = "milp_dylint",
-    expect(
-        orphan_free_fn,
-        reason = "public index mapping helper bridging Row and Col"
-    )
-)]
-#[inline]
-pub fn logical_col(var_count: usize, row: Row) -> Result<Col, Error> {
-    let raw = var_count
-        .checked_add(row.index())
-        .ok_or(Error::CapacityExceeded {
-            kind: "state.cols",
-            count: usize::MAX,
-            max: u32::MAX,
-        })?;
-    slot::key_from_usize("state.cols", raw)
 }
 
 /// Classifies `col` as structural or logical given `var_count`.

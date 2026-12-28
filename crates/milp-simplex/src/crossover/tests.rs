@@ -29,17 +29,22 @@ fn interior_point(model: &Model) -> BarrierPoint {
     let outcome = solve_barrier(model, &SimplexPolicy::default(), &mut control).expect("barrier");
     match outcome {
         BarrierOutcome::Optimal(point) => point,
-        other => panic!("expected optimal barrier, got {other:?}"),
+        other @ (BarrierOutcome::PrimalInfeasible
+        | BarrierOutcome::DualInfeasible
+        | BarrierOutcome::Stopped(_)
+        | BarrierOutcome::NumericalLimit) => panic!("expected optimal barrier, got {other:?}"),
     }
 }
 
 /// Point with every primal at `value` and zero duals, usually far from any solution.
 fn flat_point(model: &Model, value: f64) -> BarrierPoint {
-    let reduced_costs = model
-        .bounds()
-        .keys()
-        .map(|var| i64_to_f64(model.min_obj_coeff(var).expect("cost")))
-        .collect();
+    let reduced_costs = IndexVec::try_from_iter(
+        model
+            .bounds()
+            .keys()
+            .map(|var| i64_to_f64(model.min_obj_coeff(var).expect("cost"))),
+    )
+    .expect("reduced_costs");
     BarrierPoint {
         primal: IndexVec::constant(model.var_count(), value),
         dual: IndexVec::constant(model.row_count(), 0.0),
@@ -58,14 +63,11 @@ fn run(model: &Model, point: &BarrierPoint) -> (PhaseOutcome, SimplexCore) {
 }
 
 fn unscaled_primal(model: &Model, core: &SimplexCore) -> IndexVec<Var, f64> {
-    model
-        .bounds()
-        .keys()
-        .map(|var| {
-            let value = core.state().primal().at(structural_col(var)).expect("x");
-            core.scaling().unscale_primal(var, value)
-        })
-        .collect()
+    IndexVec::try_from_iter(model.bounds().keys().map(|var| {
+        let value = core.state().primal().at(structural_col(var)).expect("x");
+        core.scaling().unscale_primal(var, value)
+    }))
+    .expect("primal")
 }
 
 /// Checks the basis, all residuals, and the duality gap; returns the objective value.
@@ -101,20 +103,20 @@ fn check_optimal(model: &Model, core: &SimplexCore) -> Result<f64, String> {
         }
     }
     let primal = unscaled_primal(model, core);
-    let dual: IndexVec<Row, f64> = state
-        .dual()
-        .iter()
-        .map(|(row, &value)| core.scaling().unscale_dual(row, value))
-        .collect();
-    let reduced_costs: IndexVec<Var, f64> = model
-        .bounds()
-        .keys()
-        .map(|var| {
+    let dual: IndexVec<Row, f64> = IndexVec::try_from_iter(
+        state
+            .dual()
+            .iter()
+            .map(|(row, &value)| core.scaling().unscale_dual(row, value)),
+    )
+    .expect("dual");
+    let reduced_costs: IndexVec<Var, f64> =
+        IndexVec::try_from_iter(model.bounds().keys().map(|var| {
             let value = state.reduced_costs().at(structural_col(var)).expect("rc");
             // Reduced costs scale like objective coefficients.
             milp_exact::dyadic::mul_pow2(value, -core.scaling().col_exp(var))
-        })
-        .collect();
+        }))
+        .expect("reduced_costs");
     let value = objective(model, &primal);
     let min_value = f64::from(model.sense().sign()) * value;
     let gap = (min_value - dual_bound(model, &dual, &reduced_costs)).abs();
@@ -433,9 +435,9 @@ fn pinned_basic_inside_its_bound_blocks_without_a_reverse_step() {
         &[((Some(0), Some(100)), &[1, 1])],
     );
     let point = BarrierPoint {
-        primal: [0.9, -0.8995].into_iter().collect(),
-        dual: [1.0].into_iter().collect(),
-        reduced_costs: [0.0, 0.0].into_iter().collect(),
+        primal: IndexVec::try_from_iter([0.9, -0.8995]).expect("primal"),
+        dual: IndexVec::try_from_iter([1.0]).expect("dual"),
+        reduced_costs: IndexVec::try_from_iter([0.0, 0.0]).expect("reduced_costs"),
     };
     with_loaded(&lp, &point, |engine, control| {
         let col = structural_col(Var::new(0));

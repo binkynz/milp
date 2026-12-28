@@ -1,10 +1,14 @@
 //! Replay of a certificate.
 
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 
 use milp_exact::Rational;
 
-use super::{Certificate, Derivation, Fact, FactId, Goal, Objective, ProofStep, Statement};
+use super::{
+    Certificate, Derivation, Fact, FactId, Goal, Objective, ProofStep, Statement, Unverified,
+    Verified,
+};
 use crate::coord::OrigCol;
 use crate::domain::{BoundSide, ObjSense, RelSense};
 use crate::index::{IndexVec, Key};
@@ -35,36 +39,52 @@ impl Objective {
     }
 }
 
-impl Certificate {
-    /// Verifies that the goal follows from the axioms.
+impl Certificate<Unverified> {
+    /// Verifies that the goal follows from the axioms, promoting this draft to
+    /// [`Certificate<Verified>`].
     ///
     /// # Errors
     ///
     /// Returns an error that names the first solution or step at fault, or says why the goal is not
     /// proved.
-    pub fn verify(&self) -> Result<(), Error> {
+    pub fn verify(self) -> Result<Certificate<Verified>, Error> {
         self.check_columns()?;
         let best = self.check_solutions()?;
         let cutoff = best
             .as_ref()
             .map(|value| self.objective.no_worse_than(value.clone()));
         let mut replay = Replay {
-            certificate: self,
+            certificate: &self,
             facts: IndexVec::with_capacity(self.axioms.len() + self.steps.len()),
         };
         for (_, axiom) in self.numbered_axioms()? {
-            replay.facts.push(Known {
-                statement: &axiom.statement,
-                assumptions: BTreeSet::new(),
-                is_assumption: false,
-            })?;
+            replay
+                .facts
+                .push(Known {
+                    statement: &axiom.statement,
+                    assumptions: BTreeSet::new(),
+                    is_assumption: false,
+                })
+                .map_err(|_| Error::CapacityExceeded)?;
         }
         for derivation in &self.steps {
             replay.advance(derivation, cutoff.as_ref())?;
         }
-        self.check_goal(&replay, best.as_ref())
+        self.check_goal(&replay, best.as_ref())?;
+        drop(replay);
+        Ok(Certificate {
+            vars: self.vars,
+            objective: self.objective,
+            axioms: self.axioms,
+            goal: self.goal,
+            solutions: self.solutions,
+            steps: self.steps,
+            state: PhantomData,
+        })
     }
+}
 
+impl<State> Certificate<State> {
     /// Numbers the axioms, after checking that every fact has an index.
     pub(super) fn numbered_axioms(&self) -> Result<impl Iterator<Item = (FactId, &Fact)>, Error> {
         let fact_count = self.axioms.len().saturating_add(self.steps.len());
@@ -116,7 +136,7 @@ impl Certificate {
         Ok(best)
     }
 
-    fn check_goal(&self, replay: &Replay<'_>, best: Option<&Rational>) -> Result<(), Error> {
+    fn check_goal(&self, replay: &Replay<'_, State>, best: Option<&Rational>) -> Result<(), Error> {
         let interval = match &self.goal {
             Goal::Infeasible => {
                 let contradiction = Statement::new([], RelSense::Ge, Rational::ONE);
@@ -164,12 +184,12 @@ struct Known<'a> {
 }
 
 /// Accepted facts of a certificate.
-struct Replay<'a> {
-    certificate: &'a Certificate,
+struct Replay<'a, State> {
+    certificate: &'a Certificate<State>,
     facts: IndexVec<FactId, Known<'a>>,
 }
 
-impl<'a> Replay<'a> {
+impl<'a, State> Replay<'a, State> {
     /// Verifies the next step and adds its fact.
     fn advance(
         &mut self,
@@ -225,11 +245,13 @@ impl<'a> Replay<'a> {
                 BTreeSet::new()
             }
         };
-        self.facts.push(Known {
-            statement,
-            assumptions,
-            is_assumption: derivation.step == ProofStep::Assumption,
-        })?;
+        self.facts
+            .push(Known {
+                statement,
+                assumptions,
+                is_assumption: derivation.step == ProofStep::Assumption,
+            })
+            .map_err(|_| Error::CapacityExceeded)?;
         Ok(())
     }
 

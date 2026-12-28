@@ -111,7 +111,7 @@ impl<'a, 'clock> SiftingEngine<'a, 'clock> {
         let var_count = slot::checked_len("sifting.vars", model.var_count())?;
         let mut multipliers = IndexVec::with_capacity(model.row_count());
         multipliers.fill(model.row_count(), 0.0);
-        let identity: IndexVec<Var, Var> = model.bounds().keys().collect();
+        let identity: IndexVec<Var, Var> = IndexVec::try_from_iter(model.bounds().keys())?;
         let mut resting = IndexVec::with_capacity(model.var_count());
         resting.fill(model.var_count(), Status::SuperBasic);
         let incoming = WarmBasis::capture(core, &identity, var_count, &mut resting)?;
@@ -186,7 +186,7 @@ impl<'a, 'clock> SiftingEngine<'a, 'clock> {
                     return self.finalize_or_polish().map(Step::Finish);
                 }
                 self.purge()?;
-                self.add_vars();
+                self.add_vars()?;
                 Ok(Step::Continue)
             }
             PhaseOutcome::PrimalInfeasible { farkas } => {
@@ -195,7 +195,7 @@ impl<'a, 'clock> SiftingEngine<'a, 'clock> {
                     return self.stop(stop);
                 }
                 if !self.priced.is_empty() {
-                    self.add_vars();
+                    self.add_vars()?;
                     return Ok(Step::Continue);
                 }
                 if !self.is_farkas_proof()? {
@@ -259,7 +259,7 @@ impl<'a, 'clock> SiftingEngine<'a, 'clock> {
         let Some(warm) = &self.warm else {
             return Ok(false);
         };
-        let identity: IndexVec<Var, Var> = self.model.bounds().keys().collect();
+        let identity: IndexVec<Var, Var> = IndexVec::try_from_iter(self.model.bounds().keys())?;
         let partition = warm.partition(&self.resting, &identity, self.core.state().bounds())?;
         let lifted = WarmBasis::install(partition, self.model, self.core, self.control)
             .and_then(|()| self.refresh_core());

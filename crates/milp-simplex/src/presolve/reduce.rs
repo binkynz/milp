@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval};
 use milp_core::index::{BitSet, IndexVec, Key};
-use milp_core::util::{narrow_model_i64, shift_endpoint_i128, u32_to_usize, usize_to_u64};
+use milp_core::util::{narrow_model_i64, u32_to_usize, usize_to_u64};
 use milp_exact::value::Value;
 use milp_exact::wide::Wide;
 
@@ -138,23 +138,23 @@ impl<'m> Reducer<'m> {
                 self.charge_check(control);
                 self.resolve()
             }
-            Verdict::Settled if self.is_untouched() => return Ok(self.pass_through(control)),
+            Verdict::Settled if self.is_untouched() => return self.pass_through(control),
             Verdict::Settled => return self.finish(control),
         };
         match resolved {
             // The certificate left the exact range, so hand the model over untouched.
-            Err(Error::NumericalFailure { .. }) => Ok(self.pass_through(control)),
+            Err(Error::NumericalFailure { .. }) => self.pass_through(control),
             other => other,
         }
     }
 
     /// Returns the input model unchanged, with nothing to undo.
-    fn pass_through(&self, control: &mut RunControl<'_>) -> Outcome {
+    fn pass_through(&self, control: &mut RunControl<'_>) -> Result<Outcome, Error> {
         let _ = control.record(CounterFamily::Scan, Ops::new(self.size()));
-        Outcome::Reduced(Reduced {
+        Ok(Outcome::Reduced(Reduced {
             model: Box::new(self.model.clone()),
-            postsolve: Postsolve::identity(self.model),
-        })
+            postsolve: Postsolve::identity(self.model)?,
+        }))
     }
 
     /// Returns `true` when no row was dropped and no variable is fixed.
@@ -648,6 +648,6 @@ impl Shifted {
     }
 
     fn shift(endpoint: Endpoint<i64>, delta: i128) -> Option<Endpoint<i64>> {
-        shift_endpoint_i128(endpoint, delta.checked_neg()?)
+        endpoint.shift_i128(delta.checked_neg()?)
     }
 }

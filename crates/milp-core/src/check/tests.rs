@@ -7,7 +7,7 @@ use proptest::prelude::*;
 
 use super::model::Terms;
 use super::scaled::Evaluator;
-use super::{Requirement, Violation, dual, farkas, objective, primal, ray};
+use super::{Error, Rejection, Requirement, dual, farkas, objective, primal, ray};
 use crate::coord::{OrigCol, OrigRow};
 use crate::domain::{BoundSide, Endpoint, Interval, ObjSense, VarKind};
 use crate::index::IndexVec;
@@ -29,7 +29,7 @@ fn int(value: i64) -> Rational {
 }
 
 fn point(values: &[Rational]) -> IndexVec<OrigCol, Rational> {
-    values.iter().cloned().collect()
+    IndexVec::try_from_iter(values.iter().cloned()).unwrap()
 }
 
 fn at_least_zero() -> Interval<Rational> {
@@ -70,7 +70,8 @@ fn mixed() -> RawProblem {
         sense: ObjSense::Maximize,
         offset: ratio(1, 2),
         terms: vec![(X, int(1)), (Y, int(1))],
-    });
+    })
+    .unwrap();
     raw
 }
 
@@ -78,15 +79,19 @@ fn mixed() -> RawProblem {
 fn a_feasible_point_reports_every_objective() {
     let raw = mixed();
     let feasible = point(&[int(1), int(3)]);
-    let values = Ok(vec![ratio(9, 2)]);
+    let values = Ok(Ok(vec![ratio(9, 2)]));
     assert_eq!(primal(&raw, &feasible, Requirement::Integral), values);
 
     let scaled = scale_problem(&raw).unwrap();
-    let on_grid = feasible
-        .iter()
-        .map(|(col, value)| scaled.factors.scale_value(col, value).unwrap())
-        .collect();
-    let values = primal(&scaled.problem, &on_grid, Requirement::Integral).unwrap();
+    let on_grid = IndexVec::try_from_iter(
+        feasible
+            .iter()
+            .map(|(col, value)| scaled.factors.scale_value(col, value).unwrap()),
+    )
+    .unwrap();
+    let values = primal(&scaled.problem, &on_grid, Requirement::Integral)
+        .unwrap()
+        .unwrap();
     let value = values.first().unwrap();
     let original = scaled.factors.unscale_objective(0, value);
     assert_eq!(original, Ok(ratio(9, 2)));
@@ -95,10 +100,14 @@ fn a_feasible_point_reports_every_objective() {
 #[test]
 fn violations_name_the_place_and_the_distance() {
     let raw = mixed();
-    let check = |x, y| primal(&raw, &point(&[x, y]), Requirement::Integral).unwrap_err();
+    let check = |x, y| {
+        primal(&raw, &point(&[x, y]), Requirement::Integral)
+            .unwrap()
+            .unwrap_err()
+    };
     assert_eq!(
         check(ratio(-1, 7), int(1)),
-        Violation::Bound {
+        Rejection::Bound {
             col: X,
             side: BoundSide::Lower,
             excess: ratio(1, 7)
@@ -107,11 +116,11 @@ fn violations_name_the_place_and_the_distance() {
     let value = ratio(1, 2);
     assert_eq!(
         check(value.clone(), int(1)),
-        Violation::Fractional { col: X, value }
+        Rejection::Fractional { col: X, value }
     );
     assert_eq!(
         check(int(1), int(4)),
-        Violation::Row {
+        Rejection::Row {
             row: R0,
             side: BoundSide::Upper,
             excess: ratio(1, 3)
@@ -119,7 +128,7 @@ fn violations_name_the_place_and_the_distance() {
     );
     assert_eq!(
         check(int(1), ratio(1, 3)),
-        Violation::Row {
+        Rejection::Row {
             row: R1,
             side: BoundSide::Lower,
             excess: ratio(1, 6)
@@ -128,7 +137,7 @@ fn violations_name_the_place_and_the_distance() {
     let short = primal(&raw, &point(&[int(0)]), Requirement::Integral);
     assert_eq!(
         short,
-        Err(Violation::PointLength {
+        Err(Error::PointLength {
             expected: 2,
             actual: 1
         })
@@ -136,7 +145,7 @@ fn violations_name_the_place_and_the_distance() {
     let fractional = point(&[ratio(1, 2), int(1)]);
     assert_eq!(
         primal(&raw, &fractional, Requirement::Relaxed),
-        Ok(vec![int(2)])
+        Ok(Ok(vec![int(2)]))
     );
 }
 
@@ -150,16 +159,16 @@ fn a_violation_below_any_float_resolution_is_found() {
     let past = point(&[int(1), int(3) + &tiny]);
     assert_eq!(
         primal(&raw, &past, Requirement::Integral),
-        Err(Violation::Row {
+        Ok(Err(Rejection::Row {
             row: R0,
             side: BoundSide::Upper,
             excess: tiny
-        })
+        }))
     );
 }
 
 #[test]
-fn binary_columns_stay_within_zero_and_one_whatever_their_bounds_say() {
+fn binary_columns_stay_within_zero_and_one_and_reject_disjoint_bounds() {
     let mut raw = mixed();
     raw.cols.get_mut(X).unwrap().kind = VarKind::Binary;
     raw.cols.get_mut(X).unwrap().bounds = Interval::unbounded();
@@ -167,11 +176,21 @@ fn binary_columns_stay_within_zero_and_one_whatever_their_bounds_say() {
         let excess = Rational::ONE;
         assert_eq!(
             primal(&raw, &point(&[int(value), int(1)]), Requirement::Integral),
-            Err(Violation::Bound {
+            Ok(Err(Rejection::Bound {
                 col: X,
                 side,
                 excess
-            })
+            }))
+        );
+    }
+
+    // Disjoint bounds like [2, 5] or [-3, -1] must fail model validation instead of clamping one side.
+    for (lo, hi) in [(2, 5), (-3, -1)] {
+        raw.cols.get_mut(X).unwrap().bounds =
+            Interval::new(Endpoint::Finite(int(lo)), Endpoint::Finite(int(hi))).unwrap();
+        assert_eq!(
+            primal(&raw, &point(&[int(0), int(1)]), Requirement::Integral),
+            Err(Error::InvalidBinaryBounds { col: X })
         );
     }
 }
@@ -180,19 +199,18 @@ fn binary_columns_stay_within_zero_and_one_whatever_their_bounds_say() {
 fn objective_claims_must_be_exact() {
     let raw = mixed();
     let at = point(&[int(1), int(3)]);
-    assert_eq!(objective(&raw, 0, &at, &ratio(9, 2)), Ok(()));
+    assert_eq!(objective(&raw, 0, &at, &ratio(9, 2)), Ok(Ok(())));
     let claimed = ratio(9, 2) + Rational::ONE.mul_pow2(-90);
     assert_eq!(
         objective(&raw, 0, &at, &claimed),
-        Err(Violation::Objective {
+        Ok(Err(Rejection::Objective {
             actual: ratio(9, 2),
             claimed
-        })
+        }))
     );
-    let unknown = proof::Error::UnknownObjective { index: 1 };
     assert_eq!(
         objective(&raw, 1, &at, &Rational::ZERO),
-        Err(Violation::Proof(unknown))
+        Err(Error::UnknownObjective { index: 1 })
     );
 }
 
@@ -202,34 +220,34 @@ fn dual_bounds_hold_on_the_raw_model() {
     // Three times row 0 is 3x/2 + y <= 9/2, which covers x + y because x >= 0.
     let multipliers = vec![(R0, int(3))];
     let certificate = DualBound::new(0, int(5), multipliers.clone()).unwrap();
-    assert_eq!(dual(&raw, &certificate), Ok(int(5)));
+    assert_eq!(dual(&raw, &certificate), Ok(Ok(int(5))));
     let claimed = ratio(49, 10);
     let certificate = DualBound::new(0, claimed.clone(), multipliers).unwrap();
     assert_eq!(
         dual(&raw, &certificate),
-        Err(Violation::Proof(proof::Error::WeakBound {
+        Ok(Err(Rejection::Proof(proof::Error::WeakBound {
             implied: int(5),
             claimed
-        }))
+        })))
     );
 
     let refuse = |multipliers| {
         let certificate = DualBound::new(0, int(100), multipliers).unwrap();
-        dual(&raw, &certificate).unwrap_err()
+        dual(&raw, &certificate).unwrap().unwrap_err()
     };
     let side = BoundSide::Upper;
     assert_eq!(
         refuse(vec![(R0, int(1))]),
-        Violation::Proof(proof::Error::MissingBound { col: X, side })
+        Rejection::Proof(proof::Error::MissingBound { col: X, side })
     );
     assert_eq!(
         refuse(vec![(R0, int(3)), (R1, int(1))]),
-        Violation::Proof(proof::Error::MissingSide { row: R1, side })
+        Rejection::Proof(proof::Error::MissingSide { row: R1, side })
     );
     let row = OrigRow::new(2);
     assert_eq!(
         refuse(vec![(row, int(1))]),
-        Violation::Proof(proof::Error::UnknownRow { row })
+        Rejection::Proof(proof::Error::UnknownRow { row })
     );
 }
 
@@ -239,13 +257,13 @@ fn farkas_proofs_hold_on_the_raw_model() {
     let certificate = Farkas::new(vec![(R0, int(-3)), (R1, int(1))]).unwrap();
     assert!(matches!(
         farkas(&raw, &certificate),
-        Err(Violation::Proof(
+        Ok(Err(Rejection::Proof(
             proof::Error::MissingBound { .. } | proof::Error::NoContradiction { .. }
-        ))
+        )))
     ));
     // y - x/4 >= 5 while 3x/2 + y <= 9/2.
     raw.rows.get_mut(R1).unwrap().constraint = RawConstraint::Ge(int(5));
-    assert_eq!(farkas(&raw, &certificate), Ok(ratio(1, 2)));
+    assert_eq!(farkas(&raw, &certificate), Ok(Ok(ratio(1, 2))));
 }
 
 #[test]
@@ -254,39 +272,39 @@ fn rays_hold_on_the_raw_model() {
     let along = |x: i64, y: i64| Ray::new(vec![(X, int(x)), (Y, int(y))]).unwrap();
     assert_eq!(
         ray(&raw, 0, &along(1, 1)),
-        Err(Violation::Proof(proof::Error::RayCrossesRow {
+        Ok(Err(Rejection::Proof(proof::Error::RayCrossesRow {
             row: R0,
             side: BoundSide::Upper
-        }))
+        })))
     );
     raw.rows.get_mut(R0).unwrap().constraint = RawConstraint::Free;
-    assert_eq!(ray(&raw, 0, &along(1, 1)), Ok(int(2)));
+    assert_eq!(ray(&raw, 0, &along(1, 1)), Ok(Ok(int(2))));
     assert_eq!(
         ray(&raw, 0, &along(5, 1)),
-        Err(Violation::Proof(proof::Error::RayCrossesRow {
+        Ok(Err(Rejection::Proof(proof::Error::RayCrossesRow {
             row: R1,
             side: BoundSide::Lower
-        }))
+        })))
     );
     assert_eq!(
         ray(&raw, 0, &along(-1, 1)),
-        Err(Violation::Proof(proof::Error::RayCrossesBound {
+        Ok(Err(Rejection::Proof(proof::Error::RayCrossesBound {
             col: X,
             side: BoundSide::Lower
-        }))
+        })))
     );
     raw.objectives.first_mut().unwrap().sense = ObjSense::Minimize;
     assert_eq!(
         ray(&raw, 0, &along(1, 1)),
-        Err(Violation::Proof(proof::Error::RayNotImproving {
+        Ok(Err(Rejection::Proof(proof::Error::RayNotImproving {
             slope: int(2)
-        }))
+        })))
     );
     let col = OrigCol::new(2);
     let unknown = Ray::new(vec![(col, int(1))]).unwrap();
     assert_eq!(
         ray(&raw, 0, &unknown),
-        Err(Violation::Proof(proof::Error::UnknownCol { col }))
+        Ok(Err(Rejection::Proof(proof::Error::UnknownCol { col })))
     );
 }
 
@@ -297,7 +315,7 @@ fn unknown_columns_in_raw_rows_are_reported() {
     raw.rows.get_mut(R0).unwrap().terms.push((col, int(1)));
     assert_eq!(
         primal(&raw, &point(&[int(0), int(1)]), Requirement::Integral),
-        Err(Violation::Proof(proof::Error::UnknownCol { col }))
+        Err(Error::UnknownCol { col })
     );
 }
 
@@ -312,7 +330,7 @@ fn naive(factors: &[(Rational, Rational)]) -> Rational {
 
 /// Checks value and comparisons of the evaluator against [`naive`].
 fn assert_evaluates(factors: &[(Rational, Rational)], limit: &Rational) {
-    let point = factors.iter().map(|(_, value)| value.clone()).collect();
+    let point = IndexVec::try_from_iter(factors.iter().map(|(_, value)| value.clone())).unwrap();
     let terms: Terms<'_, OrigCol> = (0..)
         .map(OrigCol::new)
         .zip(factors)

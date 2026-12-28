@@ -151,6 +151,22 @@ impl<T> Endpoint<T> {
     }
 }
 
+impl Endpoint<i64> {
+    /// Shifts a finite `i64` endpoint by `delta` in `i128` and narrows back via
+    /// [`crate::util::narrow_model_i64`], leaving [`Endpoint::Unbounded`] unchanged.
+    #[inline]
+    #[must_use]
+    pub fn shift_i128(self, delta: i128) -> Option<Endpoint<i64>> {
+        match self {
+            Endpoint::Unbounded => Some(Endpoint::Unbounded),
+            Endpoint::Finite(bound) => i128::from(bound)
+                .checked_add(delta)
+                .and_then(crate::util::narrow_model_i64)
+                .map(Endpoint::Finite),
+        }
+    }
+}
+
 /// Validated non-empty closed interval `[lower, upper]` over ordered scalar `T`.
 ///
 /// The invariant `lower <= upper` holds for every constructed instance.

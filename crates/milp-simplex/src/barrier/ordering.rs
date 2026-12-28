@@ -44,7 +44,7 @@ impl Elimination {
     #[cfg(test)]
     pub(crate) fn natural(row_count: usize) -> Result<Elimination, Error> {
         let count = crate::slot::checked_len("barrier.rows", row_count)?;
-        Elimination::from_steps((0..count).map(StdRow::new).collect())
+        Elimination::from_steps(IndexVec::try_from_iter((0..count).map(StdRow::new))?)
     }
 
     /// Computes a minimum-degree order for the pattern of `A D A^T`.
@@ -104,8 +104,8 @@ impl QuotientGraph {
         let row_count = matrix.row_count();
         let mut graph = QuotientGraph {
             cliques: IndexVec::new(),
-            member_of: (0..row_count).map(|_| Vec::new()).collect(),
-            degrees: (0..row_count).map(|_| 0).collect(),
+            member_of: IndexVec::try_from_iter((0..row_count).map(|_| Vec::new()))?,
+            degrees: IndexVec::try_from_iter((0..row_count).map(|_| 0))?,
             queue: BTreeSet::new(),
             marked: BitSet::new(row_count),
             ops: 0,

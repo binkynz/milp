@@ -6,13 +6,23 @@
 //! uncertified [`LpOutcome::DualInfeasible`], certification failure, or numerical
 //! breakdown, the solver falls back to the unpresolved model.
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "non-public module cannot use pub items under unreachable_pub"
+)]
 mod certify;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "non-public module cannot use pub items under unreachable_pub"
+)]
 mod dispatch;
 mod exact_lu;
 
 use milp_core::index::IndexVec;
 use milp_exact::value::Value;
 
+#[cfg(test)]
+pub(crate) use self::certify::Certifier as TestCertifier;
 use self::certify::{Certifier, CertifyResult};
 use self::dispatch::Dispatcher;
 pub(crate) use self::dispatch::SolveContext;

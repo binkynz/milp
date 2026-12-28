@@ -23,6 +23,12 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod error;
+#[cfg(any(feature = "mps", feature = "vipr"))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "non-public module cannot use pub items under unreachable_pub"
+)]
+mod limit;
 #[cfg(feature = "mps")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mps")))]
 pub mod mps;
@@ -33,4 +39,7 @@ pub mod sol;
 #[cfg_attr(docsrs, doc(cfg(feature = "vipr")))]
 pub mod vipr;
 
-pub use self::error::Error;
+pub use self::error::{Error, Format, ParseReason, SymbolKind};
+#[cfg(any(feature = "mps", feature = "vipr"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "mps", feature = "vipr"))))]
+pub use self::limit::ReadOptions;

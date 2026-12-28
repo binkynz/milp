@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::BufRead;
+use std::num::NonZeroUsize;
 use std::str::FromStr;
 
 use milp_core::coord::OrigCol;
@@ -15,9 +16,8 @@ use milp_exact::Rational;
 use sha2::{Digest as _, Sha256};
 
 use super::Digest;
-use crate::error::Error;
-
-const FORMAT: &str = "vipr";
+use crate::error::{Error, Format, ParseReason, SymbolKind};
+use crate::limit::ByteBudget;
 
 /// Token paired with its one-based source line number.
 struct Token {
@@ -29,28 +29,32 @@ impl Token {
     fn parse_usize(&self) -> Result<usize, Error> {
         if self.text.is_empty() || !self.text.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(Error::InvalidNumber {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: self.line,
-                reason: "expected non-negative integer",
+                reason: ParseReason::ExpectedNonNegativeInt,
             });
         }
         self.text
             .parse::<usize>()
             .map_err(|_| Error::InvalidNumber {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: self.line,
-                reason: "integer out of range",
+                reason: ParseReason::IntegerOutOfRange,
             })
     }
 
     fn parse_rational(&self) -> Result<Rational, Error> {
         Rational::from_str(&self.text).map_err(|err| {
             let reason = match err {
-                milp_exact::rational::Error::ZeroDenominator => "denominator is zero",
-                _ => "invalid rational literal",
+                milp_exact::rational::Error::ZeroDenominator => ParseReason::ZeroDenominator,
+                milp_exact::rational::Error::DivisionByZero
+                | milp_exact::rational::Error::NotFinite
+                | milp_exact::rational::Error::InvalidLiteral
+                | milp_exact::rational::Error::NonPositive
+                | _ => ParseReason::InvalidRational,
             };
             Error::InvalidNumber {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: self.line,
                 reason,
             }
@@ -61,6 +65,7 @@ impl Token {
 /// Streaming VIPR 1.0 reader that hashes every exact wire byte read.
 pub(super) struct Scanner<R> {
     reader: R,
+    budget: ByteBudget,
     hasher: Sha256,
     line_buf: Vec<u8>,
     tokens: VecDeque<Token>,
@@ -69,10 +74,11 @@ pub(super) struct Scanner<R> {
 }
 
 impl<R: BufRead> Scanner<R> {
-    /// Creates a new scanner over `reader`.
-    pub(super) fn new(reader: R) -> Scanner<R> {
+    /// Creates a new scanner over `reader` with an optional byte cap.
+    pub(super) fn new(reader: R, max_bytes: Option<NonZeroUsize>) -> Scanner<R> {
         Scanner {
             reader,
+            budget: ByteBudget::new(max_bytes),
             hasher: Sha256::new(),
             line_buf: Vec::new(),
             tokens: VecDeque::new(),
@@ -94,34 +100,26 @@ impl<R: BufRead> Scanner<R> {
 
         if let Some(tok) = self.next_token()? {
             return Err(Error::Parse {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: tok.line,
-                reason: "unexpected trailing content after DER section",
+                reason: ParseReason::TrailingContent,
             });
         }
 
         let digest = Digest::new(self.hasher.finalize().into());
-        let cert = Certificate {
-            vars,
-            objective,
-            axioms,
-            goal,
-            solutions,
-            steps,
-        };
+        let cert = Certificate::draft(vars, objective, axioms, goal, solutions, steps);
         Ok((cert, digest))
     }
 
     fn refill_tokens(&mut self) -> Result<(), Error> {
         while self.tokens.is_empty() && !self.eof {
             self.line_buf.clear();
-            let read = self
-                .reader
-                .read_until(b'\n', &mut self.line_buf)
-                .map_err(|source| Error::Io {
-                    context: "reading vipr stream",
-                    source,
-                })?;
+            let read = self.budget.read_line(
+                &mut self.reader,
+                &mut self.line_buf,
+                Format::Vipr,
+                "reading vipr stream",
+            )?;
             if read == 0 {
                 self.eof = true;
                 break;
@@ -129,9 +127,9 @@ impl<R: BufRead> Scanner<R> {
             self.hasher.update(self.line_buf.as_slice());
             self.line_num = self.line_num.saturating_add(1);
             let text = std::str::from_utf8(self.line_buf.as_slice()).map_err(|_| Error::Parse {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: self.line_num,
-                reason: "invalid UTF-8 byte sequence",
+                reason: ParseReason::InvalidUtf8,
             })?;
             let content = match text.split_once('%') {
                 Some((before, _)) => before,
@@ -155,7 +153,7 @@ impl<R: BufRead> Scanner<R> {
 
     fn expect_token(&mut self, expected: &'static str) -> Result<Token, Error> {
         self.next_token()?.ok_or(Error::UnexpectedEof {
-            format: FORMAT,
+            format: Format::Vipr,
             expected,
         })
     }
@@ -164,9 +162,9 @@ impl<R: BufRead> Scanner<R> {
         let tok = self.expect_token(keyword)?;
         if tok.text != keyword {
             return Err(Error::Parse {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: tok.line,
-                reason: "unexpected section keyword",
+                reason: ParseReason::UnexpectedSectionKeyword,
             });
         }
         Ok(())
@@ -176,15 +174,15 @@ impl<R: BufRead> Scanner<R> {
         let kw = self.expect_token("VER")?;
         if kw.text != "VER" {
             return Err(Error::Parse {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: kw.line,
-                reason: "expected VER header",
+                reason: ParseReason::ExpectedVerHeader,
             });
         }
         let version = self.expect_token("version number")?;
         if version.text != "1.0" {
             return Err(Error::Unsupported {
-                format: FORMAT,
+                format: Format::Vipr,
                 feature: "version",
                 line: Some(version.line),
             });
@@ -196,7 +194,7 @@ impl<R: BufRead> Scanner<R> {
         self.expect_keyword("VAR")?;
         let (count, _) = self.read_usize("variable count")?;
         let var_count = u32::try_from(count).map_err(|_| Error::CapacityExceeded {
-            kind: "variables",
+            kind: SymbolKind::Variable,
             count,
             max: u32::MAX,
         })?;
@@ -206,6 +204,11 @@ impl<R: BufRead> Scanner<R> {
             vars.push(Variable {
                 name,
                 is_integral: false,
+            })
+            .map_err(|err| Error::CapacityExceeded {
+                kind: SymbolKind::Variable,
+                count: err.count,
+                max: err.max,
             })?;
         }
         Ok((vars, var_count))
@@ -220,9 +223,9 @@ impl<R: BufRead> Scanner<R> {
         let (count, count_line) = self.read_usize("integral variable count")?;
         if count > vars.len() {
             return Err(Error::Parse {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: count_line,
-                reason: "integral variable count exceeds variable count",
+                reason: ParseReason::IntCountExceedsVars,
             });
         }
         let mut seen = BTreeSet::new();
@@ -230,9 +233,9 @@ impl<R: BufRead> Scanner<R> {
             let (col, line) = self.read_col(var_count)?;
             if !seen.insert(col) {
                 return Err(Error::Parse {
-                    format: FORMAT,
+                    format: Format::Vipr,
                     line,
-                    reason: "duplicate variable index in INT",
+                    reason: ParseReason::DuplicateIntIndex,
                 });
             }
             vars.get_checked_mut(col)?.is_integral = true;
@@ -248,9 +251,9 @@ impl<R: BufRead> Scanner<R> {
             "max" => ObjSense::Maximize,
             _ => {
                 return Err(Error::Parse {
-                    format: FORMAT,
+                    format: Format::Vipr,
                     line: sense_tok.line,
-                    reason: "expected 'min' or 'max' for OBJ sense",
+                    reason: ParseReason::InvalidObjSense,
                 });
             }
         };
@@ -269,13 +272,13 @@ impl<R: BufRead> Scanner<R> {
         let (bound_count, bound_line) = self.read_usize("bound count")?;
         if bound_count > count {
             return Err(Error::Parse {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: bound_line,
-                reason: "bound count exceeds constraint count",
+                reason: ParseReason::BoundCountExceedsConstraints,
             });
         }
         u32::try_from(count).map_err(|_| Error::CapacityExceeded {
-            kind: "axioms",
+            kind: SymbolKind::Axiom,
             count,
             max: u32::MAX,
         })?;
@@ -295,16 +298,16 @@ impl<R: BufRead> Scanner<R> {
                 let lb = self.read_lower_endpoint()?;
                 let ub = self.read_upper_endpoint()?;
                 let interval = Interval::new(lb, ub).map_err(|_| Error::Parse {
-                    format: FORMAT,
+                    format: Format::Vipr,
                     line: mode.line,
-                    reason: "goal lower bound exceeds upper bound",
+                    reason: ParseReason::InvertedBounds,
                 })?;
                 Ok(Goal::Range(interval))
             }
             _ => Err(Error::Parse {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: mode.line,
-                reason: "expected 'infeas' or 'range' after RTP",
+                reason: ParseReason::InvalidGoalMode,
             }),
         }
     }
@@ -317,9 +320,9 @@ impl<R: BufRead> Scanner<R> {
         }
         if next.text != "SOL" {
             return Err(Error::Parse {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: next.line,
-                reason: "expected SOL or DER section",
+                reason: ParseReason::ExpectedSolOrDer,
             });
         }
         let (count, _) = self.read_usize("solution count")?;
@@ -353,9 +356,9 @@ impl<R: BufRead> Scanner<R> {
             let (col, line) = self.read_col(var_count)?;
             if !seen.insert(col) {
                 return Err(Error::Parse {
-                    format: FORMAT,
+                    format: Format::Vipr,
                     line,
-                    reason: "duplicate variable index in SOL",
+                    reason: ParseReason::DuplicateSolIndex,
                 });
             }
             let value = self.read_rational("solution value")?;
@@ -376,12 +379,12 @@ impl<R: BufRead> Scanner<R> {
         let total = axiom_count
             .checked_add(count)
             .ok_or(Error::CapacityExceeded {
-                kind: "facts",
+                kind: SymbolKind::Fact,
                 count: usize::MAX,
                 max: u32::MAX,
             })?;
         u32::try_from(total).map_err(|_| Error::CapacityExceeded {
-            kind: "facts",
+            kind: SymbolKind::Fact,
             count: total,
             max: u32::MAX,
         })?;
@@ -404,9 +407,9 @@ impl<R: BufRead> Scanner<R> {
             "G" => RelSense::Ge,
             _ => {
                 return Err(Error::Parse {
-                    format: FORMAT,
+                    format: Format::Vipr,
                     line: sense_tok.line,
-                    reason: "expected 'L', 'E', or 'G' constraint sense",
+                    reason: ParseReason::InvalidConstraintSense,
                 });
             }
         };
@@ -446,9 +449,9 @@ impl<R: BufRead> Scanner<R> {
         let open = self.next_brace_token("'{'")?;
         if open.text != "{" {
             return Err(Error::Parse {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: open.line,
-                reason: "expected '{' to start derivation reason",
+                reason: ParseReason::ExpectedOpenBrace,
             });
         }
         let kind = self.next_brace_token("derivation reason")?;
@@ -465,18 +468,18 @@ impl<R: BufRead> Scanner<R> {
             },
             _ => {
                 return Err(Error::Parse {
-                    format: FORMAT,
+                    format: Format::Vipr,
                     line: kind.line,
-                    reason: "unknown derivation reason",
+                    reason: ParseReason::UnknownDerivationReason,
                 });
             }
         };
         let close = self.next_brace_token("'}'")?;
         if close.text != "}" {
             return Err(Error::Parse {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: close.line,
-                reason: "expected '}' to end derivation reason",
+                reason: ParseReason::ExpectedCloseBrace,
             });
         }
         Ok(step)
@@ -546,7 +549,7 @@ impl<R: BufRead> Scanner<R> {
         u32::try_from(index)
             .map(FactId::new)
             .map_err(|_| Error::CapacityExceeded {
-                kind: "facts",
+                kind: SymbolKind::Fact,
                 count: index,
                 max: u32::MAX,
             })
@@ -555,15 +558,15 @@ impl<R: BufRead> Scanner<R> {
     fn read_life(&mut self) -> Result<i64, Error> {
         let tok = self.expect_token("derivation lifetime")?;
         let value = tok.text.parse::<i64>().map_err(|_| Error::InvalidNumber {
-            format: FORMAT,
+            format: Format::Vipr,
             line: tok.line,
-            reason: "expected integer lifetime",
+            reason: ParseReason::InvalidLifetime,
         })?;
         if value < -1 {
             return Err(Error::InvalidNumber {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: tok.line,
-                reason: "lifetime must be at least -1",
+                reason: ParseReason::LifetimeOutOfRange,
             });
         }
         Ok(value)
@@ -578,15 +581,15 @@ impl<R: BufRead> Scanner<R> {
     fn read_col(&mut self, var_count: u32) -> Result<(OrigCol, usize), Error> {
         let (index, line) = self.read_usize("variable index")?;
         let raw = u32::try_from(index).map_err(|_| Error::Parse {
-            format: FORMAT,
+            format: Format::Vipr,
             line,
-            reason: "variable index out of range",
+            reason: ParseReason::VarIndexOutOfRange,
         })?;
         if raw >= var_count {
             return Err(Error::Parse {
-                format: FORMAT,
+                format: Format::Vipr,
                 line,
-                reason: "variable index out of range",
+                reason: ParseReason::VarIndexOutOfRange,
             });
         }
         Ok((OrigCol::new(raw), line))
@@ -602,9 +605,9 @@ impl<R: BufRead> Scanner<R> {
         match tok.text.as_str() {
             "-inf" => Ok(Endpoint::Unbounded),
             "inf" | "+inf" => Err(Error::InvalidNumber {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: tok.line,
-                reason: "lower goal endpoint cannot be +inf",
+                reason: ParseReason::InvalidGoalEndpoint,
             }),
             _ => tok.parse_rational().map(Endpoint::Finite),
         }
@@ -615,9 +618,9 @@ impl<R: BufRead> Scanner<R> {
         match tok.text.as_str() {
             "inf" | "+inf" => Ok(Endpoint::Unbounded),
             "-inf" => Err(Error::InvalidNumber {
-                format: FORMAT,
+                format: Format::Vipr,
                 line: tok.line,
-                reason: "upper goal endpoint cannot be -inf",
+                reason: ParseReason::InvalidGoalEndpoint,
             }),
             _ => tok.parse_rational().map(Endpoint::Finite),
         }

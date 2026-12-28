@@ -46,7 +46,9 @@ impl Dispatcher {
                     Method::Dual
                 }
             }
-            explicit => explicit,
+            explicit @ (Method::Dual | Method::Primal | Method::Sifting | Method::Barrier) => {
+                explicit
+            }
         }
     }
 

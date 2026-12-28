@@ -26,10 +26,14 @@ use std::io::{BufRead, Cursor, Write};
 #[cfg(feature = "fs")]
 use std::{fs::File, io::BufReader, path::Path};
 
+use milp_core::InvariantError;
+use milp_core::invariant::Origin;
 use milp_exact::decimal::{self, Decimal};
 use milp_exact::rational::{self, Rational};
 
-use crate::error::Error;
+use crate::error::{Error, Format, ParseReason, SymbolKind};
+use crate::limit::ByteBudget;
+pub use crate::limit::ReadOptions;
 
 /// Exact solution record parsed from or emitted to `.sol` text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,9 +87,9 @@ impl Status {
             "UNBOUNDED" => Ok(Status::Unbounded),
             "UNKNOWN" => Ok(Status::Unknown),
             _ => Err(Error::Parse {
-                format: "sol",
+                format: Format::Sol,
                 line,
-                reason: "unknown status",
+                reason: ParseReason::UnknownStatus,
             }),
         }
     }
@@ -95,15 +99,21 @@ impl Status {
 fn parse_value(text: &str, line: usize) -> Result<Rational, Error> {
     let reason = match text.parse::<Rational>() {
         Ok(value) => return Ok(value),
-        Err(rational::Error::ZeroDenominator) => "the denominator is zero",
-        Err(_) => match text.parse::<Decimal>() {
+        Err(rational::Error::ZeroDenominator) => ParseReason::ZeroDenominator,
+        Err(
+            rational::Error::DivisionByZero
+            | rational::Error::NotFinite
+            | rational::Error::InvalidLiteral
+            | rational::Error::NonPositive
+            | _,
+        ) => match text.parse::<Decimal>() {
             Ok(value) => return Ok(value.to_rational()),
-            Err(decimal::Error::ScaleOutOfRange) => "the decimal exponent is out of range",
-            Err(_) => "expected an integer, a fraction, or a decimal number",
+            Err(decimal::Error::ScaleOutOfRange) => ParseReason::ScaleOutOfRange,
+            Err(decimal::Error::InvalidLiteral | _) => ParseReason::InvalidNumberLiteral,
         },
     };
     Err(Error::InvalidNumber {
-        format: "sol",
+        format: Format::Sol,
         line,
         reason,
     })
@@ -111,19 +121,33 @@ fn parse_value(text: &str, line: usize) -> Result<Rational, Error> {
 
 /// Reads an exact [`Solution`] from a buffered `.sol` stream.
 ///
+/// Enforces [`ReadOptions::max_bytes`] incrementally while scanning lines so
+/// oversized inputs (including newline-free streams) fail without unbounded allocation.
+///
 /// # Errors
 ///
-/// Returns [`Error`] on syntax errors, duplicate names, invalid numbers, or I/O failures.
-pub fn read<R: BufRead>(reader: R) -> Result<Solution, Error> {
+/// Returns [`Error`] on syntax errors, duplicate names, invalid numbers,
+/// input size violations, or I/O failures.
+pub fn read<R: BufRead>(mut reader: R, options: ReadOptions) -> Result<Solution, Error> {
+    let mut budget = ByteBudget::new(options.max_bytes);
+    let mut line_buf = Vec::new();
+    let mut line = 0_usize;
     let mut status = None;
     let mut objective = None;
     let mut values = BTreeMap::new();
-    for (index, text) in reader.lines().enumerate() {
-        let line = index + 1;
-        let text = text.map_err(|source| Error::Io {
-            context: "solution read",
-            source,
+    loop {
+        line_buf.clear();
+        let bytes = budget.read_line(&mut reader, &mut line_buf, Format::Sol, "solution read")?;
+        if bytes == 0 {
+            break;
+        }
+        line = line.saturating_add(1);
+        let raw = std::str::from_utf8(&line_buf).map_err(|_| Error::Parse {
+            format: Format::Sol,
+            line,
+            reason: ParseReason::InvalidUtf8,
         })?;
+        let text = raw.trim_end_matches(['\r', '\n']);
         if text.trim().is_empty() {
             continue;
         }
@@ -133,31 +157,31 @@ pub fn read<R: BufRead>(reader: R) -> Result<Solution, Error> {
         };
         if matches!(status, Status::Infeasible | Status::Unbounded) {
             return Err(Error::Parse {
-                format: "sol",
+                format: Format::Sol,
                 line,
-                reason: "an infeasible or unbounded solution carries no values",
+                reason: ParseReason::ValuesOnTerminalStatus,
             });
         }
         let mut tokens = text.split_whitespace();
         let (Some(name), Some(value), None) = (tokens.next(), tokens.next(), tokens.next()) else {
             return Err(Error::Parse {
-                format: "sol",
+                format: Format::Sol,
                 line,
-                reason: "expected a name and a value",
+                reason: ParseReason::InvalidSolutionRecord,
             });
         };
         if name == OBJECTIVE && !values.is_empty() {
             return Err(Error::Parse {
-                format: "sol",
+                format: Format::Sol,
                 line,
-                reason: "the objective must precede the variables",
+                reason: ParseReason::ObjectiveAfterVariable,
             });
         }
         let value = parse_value(value, line)?;
         let (kind, previous) = if name == OBJECTIVE {
-            ("objective", objective.replace(value))
+            (SymbolKind::Objective, objective.replace(value))
         } else {
-            ("column", values.insert(name.to_owned(), value))
+            (SymbolKind::Column, values.insert(name.to_owned(), value))
         };
         if previous.is_some() {
             return Err(Error::DuplicateName {
@@ -168,7 +192,7 @@ pub fn read<R: BufRead>(reader: R) -> Result<Solution, Error> {
         }
     }
     let missing = |expected| Error::UnexpectedEof {
-        format: "sol",
+        format: Format::Sol,
         expected,
     };
     Ok(match status.ok_or_else(|| missing("status line"))? {
@@ -188,8 +212,8 @@ pub fn read<R: BufRead>(reader: R) -> Result<Solution, Error> {
 /// # Errors
 ///
 /// Returns [`Error`] for the same conditions as [`read`].
-pub fn read_str(text: &str) -> Result<Solution, Error> {
-    read(Cursor::new(text.as_bytes()))
+pub fn read_str(text: &str, options: ReadOptions) -> Result<Solution, Error> {
+    read(Cursor::new(text.as_bytes()), options)
 }
 
 /// Writes an exact [`Solution`] in deterministic `.sol` text format.
@@ -213,7 +237,7 @@ pub fn write<W: Write>(solution: &Solution, mut writer: W) -> Result<(), Error> 
             || name.contains(|c: char| c.is_whitespace() || c.is_control())
     }) {
         return Err(Error::Unsupported {
-            format: "sol",
+            format: Format::Sol,
             feature: "empty or reserved names or names with whitespace or controls",
             line: None,
         });
@@ -242,10 +266,8 @@ pub fn write<W: Write>(solution: &Solution, mut writer: W) -> Result<(), Error> 
 pub fn write_string(solution: &Solution) -> Result<String, Error> {
     let mut bytes = Vec::new();
     write(solution, &mut bytes)?;
-    String::from_utf8(bytes).map_err(|_| Error::Parse {
-        format: "sol",
-        line: 0,
-        reason: "emitted non-UTF-8 output",
+    String::from_utf8(bytes).map_err(|_| {
+        InvariantError::new(Origin::Format, "solution writer emitted non-UTF-8 output").into()
     })
 }
 
@@ -253,15 +275,15 @@ pub fn write_string(solution: &Solution) -> Result<String, Error> {
 ///
 /// # Errors
 ///
-/// Returns [`Error`] on filesystem or parse failures.
+/// Returns [`Error`] on filesystem, size-limit, or parse failures.
 #[cfg(feature = "fs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
-pub fn read_path(path: &Path) -> Result<Solution, Error> {
+pub fn read_path(path: &Path, options: ReadOptions) -> Result<Solution, Error> {
     let file = File::open(path).map_err(|source| Error::Io {
         context: "solution file read",
         source,
     })?;
-    read(BufReader::new(file))
+    read(BufReader::new(file), options)
 }
 
 /// Writes an exact [`Solution`] to a filesystem path.

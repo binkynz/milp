@@ -20,7 +20,15 @@
 //! `order` and `rank`.
 
 mod eta;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "non-public module cannot use pub items under unreachable_pub"
+)]
 mod lu;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "non-public module cannot use pub items under unreachable_pub"
+)]
 mod solve;
 
 use milp_core::index::IndexVec;

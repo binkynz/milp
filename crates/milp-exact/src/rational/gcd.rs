@@ -6,6 +6,10 @@
 //! cofactors from the `lehmer` submodule that retire about twice as many bits per pass as the
 //! single-word kernel for fixed-width integers. The cost is quadratic in the operand length.
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "non-public module cannot use pub items under unreachable_pub"
+)]
 mod lehmer;
 
 use num_bigint::{BigInt, BigUint};
@@ -24,8 +28,14 @@ pub(crate) fn gcd(first: &BigInt, second: &BigInt) -> BigInt {
     if *small == BigUint::ZERO {
         return BigInt::from(large.clone());
     }
-    if let Ok(small) = u128::try_from(small) {
-        return BigInt::from(gcd_double_word(large, small));
+    if small.bits() <= 128 {
+        let mut digits = small.iter_u64_digits();
+        let low = digits.next().unwrap_or(0);
+        let high = digits.next().unwrap_or(0);
+        return BigInt::from(gcd_double_word(
+            large,
+            crate::integer::word::join(low, high),
+        ));
     }
     let zeros = |value: &BigUint| value.trailing_zeros().unwrap_or(0);
     if is_power_of_two(large) || is_power_of_two(small) {
@@ -60,8 +70,11 @@ fn gcd_double_word(large: &BigUint, small: u128) -> u128 {
     if small == 1 {
         return 1;
     }
-    let residue = if let Ok(value) = u128::try_from(large) {
-        value
+    let residue = if large.bits() <= 128 {
+        let mut digits = large.iter_u64_digits();
+        let low = digits.next().unwrap_or(0);
+        let high = digits.next().unwrap_or(0);
+        crate::integer::word::join(low, high)
     } else {
         // `large % small < small <= u128::MAX`, so at most two 64-bit limbs exist.
         let rem = large % small;

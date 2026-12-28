@@ -368,7 +368,7 @@ fn factor_residual(
         *slot *= weights.at(col).expect("weight");
     }
     let mut rest = form.mul(&image).expect("mul");
-    assert!(rest.axpy(-1.0, form.rhs()));
+    assert!(rest.axpy(-1.0, form.rhs()).is_ok());
     rest.norm_inf() / (1.0 + form.rhs().norm_inf())
 }
 
@@ -392,11 +392,9 @@ fn minimum_degree_reduces_fill_and_solves_accurately() {
             "{ordered_fill} vs {natural_fill}"
         );
 
-        let weights: IndexVec<StdCol, f64> = [0.1, 1.0, 40.0]
-            .into_iter()
-            .cycle()
-            .take(form.col_count())
-            .collect();
+        let weights: IndexVec<StdCol, f64> =
+            IndexVec::try_from_iter([0.1, 1.0, 40.0].into_iter().cycle().take(form.col_count()))
+                .expect("weights");
         assert!(factor_residual(&form, natural, &weights) < 1e-10);
         assert!(factor_residual(&form, ordered, &weights) < 1e-10);
     }
@@ -440,7 +438,7 @@ fn mismatched_lengths_are_reported() {
         Some(Error::DimensionMismatch)
     );
     assert!(long.dot(form.rhs()).is_none());
-    assert!(!long.clone().axpy(1.0, form.rhs()));
+    assert!(long.clone().axpy(1.0, form.rhs()).is_err());
     assert_eq!(
         long.at(StdRow::new(99)).err(),
         Some(Error::DimensionMismatch)
@@ -481,9 +479,9 @@ fn accuracy_exposes_non_finite_points() {
         &[((Some(2), Some(2)), &[1, 1, 1, 0]), (FREE, &[1, 0, 1, 0])],
     );
     let good = BarrierPoint {
-        primal: [0.0, 2.0, 0.0, 0.0].into_iter().collect(),
-        dual: [0.0, 0.0].into_iter().collect(),
-        reduced_costs: [1.0, 0.0, 1.0, 0.0].into_iter().collect(),
+        primal: IndexVec::try_from_iter([0.0, 2.0, 0.0, 0.0]).expect("primal"),
+        dual: IndexVec::try_from_iter([0.0, 0.0]).expect("dual"),
+        reduced_costs: IndexVec::try_from_iter([1.0, 0.0, 1.0, 0.0]).expect("reduced_costs"),
     };
     let accuracy = good.accuracy(&lp).expect("accuracy");
     assert!(accuracy.primal <= 0.0 && accuracy.dual <= 0.0);

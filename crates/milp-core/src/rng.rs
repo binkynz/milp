@@ -8,8 +8,6 @@
 //! - G. L. Steele Jr., D. Lea, and C. H. Flood (2014), "Fast Splittable Pseudorandom
 //!   Number Generators", *Proceedings of OOPSLA 2014*, ACM, pp. 453-472.
 
-use crate::coord::WorkerId;
-
 const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const MIX_1: u64 = 0xBF58_476D_1CE4_E5B9;
 const MIX_2: u64 = 0x94D0_49BB_1331_11EB;
@@ -35,12 +33,16 @@ impl DeterministicRng {
         }
     }
 
-    /// Creates a deterministic stream keyed by `(seed, level, restart, worker)`.
-    #[must_use]
-    pub fn from_context(seed: u64, level: u32, restart: u32, worker: WorkerId) -> DeterministicRng {
+    /// Builds a deterministic stream keyed by `(seed, level, restart, worker)`.
+    pub(crate) fn from_worker_coords(
+        seed: u64,
+        level: u32,
+        restart: u32,
+        worker: u16,
+    ) -> DeterministicRng {
         let coords = (u64::from(restart) << 32) | u64::from(level);
         let mut s = Self::mix((seed ^ GAMMA).wrapping_add(coords));
-        s = Self::mix(s ^ (u64::from(worker.get()).wrapping_mul(MIX_1)));
+        s = Self::mix(s ^ (u64::from(worker).wrapping_mul(MIX_1)));
         s = Self::mix(s.wrapping_add(GAMMA));
         DeterministicRng { state: s }
     }
@@ -59,12 +61,24 @@ impl DeterministicRng {
 
     /// Advances the stream and returns the upper 32 bits.
     pub const fn next_u32(&mut self) -> u32 {
-        crate::util::split_u64(self.next_u64()).0
+        let [_, _, _, _, h0, h1, h2, h3] = self.next_u64().to_le_bytes();
+        u32::from_le_bytes([h0, h1, h2, h3])
     }
 
     /// Returns a uniformly distributed index in `0..upper` (`0` when `upper <= 1`).
     pub fn next_index(&mut self, upper: usize) -> usize {
-        let value = self.next_bounded(crate::util::usize_to_u64(upper));
+        let upper_u64 = {
+            #[cfg(target_pointer_width = "64")]
+            {
+                u64::from_le_bytes(upper.to_le_bytes())
+            }
+            #[cfg(target_pointer_width = "32")]
+            {
+                let [b0, b1, b2, b3] = upper.to_le_bytes();
+                u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+            }
+        };
+        let value = self.next_bounded(upper_u64);
         #[cfg(target_pointer_width = "64")]
         {
             usize::from_le_bytes(value.to_le_bytes())

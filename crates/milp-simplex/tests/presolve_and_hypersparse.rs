@@ -344,6 +344,10 @@ mod reference {
     use milp_simplex::model::Model;
     use milp_simplex::slot::{Row, Var};
 
+    #[expect(
+        clippy::redundant_pub_crate,
+        reason = "helper is called by sibling test module"
+    )]
     pub(super) fn int(value: i64) -> Value {
         Value::from_i64(value)
     }
@@ -361,6 +365,10 @@ mod reference {
     }
 
     /// Certified answer from the reference solver.
+    #[expect(
+        clippy::redundant_pub_crate,
+        reason = "enum is matched by sibling test module"
+    )]
     pub(super) enum Solved {
         Optimal(OptimalityCertificate),
         Infeasible(FarkasCertificate),
@@ -520,20 +528,21 @@ mod reference {
         }
 
         fn map(&self, z: &[Value], with_shift: bool) -> IndexVec<Var, Value> {
-            self.shift
-                .iter()
-                .zip(&self.parts)
-                .map(|(&shift, parts)| {
-                    let base = if with_shift { shift } else { Value::ZERO };
-                    parts.iter().fold(base, |acc, &(col, sign)| {
-                        add(acc, mul(int(sign), *z.get(col).expect("col")))
-                    })
+            IndexVec::try_from_iter(self.shift.iter().zip(&self.parts).map(|(&shift, parts)| {
+                let base = if with_shift { shift } else { Value::ZERO };
+                parts.iter().fold(base, |acc, &(col, sign)| {
+                    add(acc, mul(int(sign), *z.get(col).expect("col")))
                 })
-                .collect()
+            }))
+            .expect("mapped")
         }
     }
 
     /// Solves `model` exactly and certifies the answer on it.
+    #[expect(
+        clippy::redundant_pub_crate,
+        reason = "helper is called by sibling test module"
+    )]
     pub(super) fn solve_exact(model: &Model) -> Solved {
         let standard = Standard::new(model);
         let count = standard.lines.len();
@@ -713,7 +722,11 @@ mod reductions {
                     ),
                 }
             }
-            other => other.clone(),
+            other @ (Outcome::Optimal(_)
+            | Outcome::Infeasible(_)
+            | Outcome::Unbounded(_)
+            | Outcome::Stopped(_)
+            | _) => other.clone(),
         };
         match (recovered, solve_exact(model)) {
             (Outcome::Optimal(cert), Solved::Optimal(reference)) => {
@@ -734,14 +747,22 @@ mod reductions {
     fn optimal(outcome: Outcome) -> OptimalityCertificate {
         match outcome {
             Outcome::Optimal(cert) => cert,
-            other => panic!("expected optimal, got {other:?}"),
+            other @ (Outcome::Reduced(_)
+            | Outcome::Infeasible(_)
+            | Outcome::Unbounded(_)
+            | Outcome::Stopped(_)
+            | _) => panic!("expected optimal, got {other:?}"),
         }
     }
 
     fn reduced_shape(outcome: &Outcome) -> (usize, usize) {
         match outcome {
             Outcome::Reduced(reduced) => (reduced.model().var_count(), reduced.model().row_count()),
-            other => panic!("expected a reduced model, got {other:?}"),
+            other @ (Outcome::Optimal(_)
+            | Outcome::Infeasible(_)
+            | Outcome::Unbounded(_)
+            | Outcome::Stopped(_)
+            | _) => panic!("expected a reduced model, got {other:?}"),
         }
     }
 

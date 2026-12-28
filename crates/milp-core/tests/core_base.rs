@@ -8,22 +8,25 @@ use std::collections::BTreeSet;
 use milp_core::InvariantError;
 use milp_core::clock::Work;
 use milp_core::coord::{
-    BlockCol, BlockRow, ColMap, CutId, CutRow, FamilyId, LpCol, LpRow, NodeId, OrigCol, OrigRow,
-    PresolvedCol, PresolvedRow, RowMap, RuleId, WorkerId,
+    BlockCol, BlockRow, ColMap, CutId, CutRow, FamilyId, LpCol, LpRow, NodeId, ObjectiveId,
+    OrigCol, OrigRow, PresolvedCol, PresolvedRow, RowMap, RuleId, SpaceMap, WorkerId,
 };
 use milp_core::domain::{self, BoundSide, Endpoint, Interval, ObjSense, RelSense, VarKind};
-use milp_core::index::{BitSet, IndexVec, define_index_id};
+use milp_core::index::{BitSet, DimensionError, IndexVec, define_index_id};
 use milp_core::invariant::{self, Origin};
 use milp_core::pacing::{
-    DEFAULT_CALL_SLICE_SHARE, DEFAULT_LP_WORK_SHARE, RuleAllowance, RuleAllowanceInput,
-    regime_multiplier, roi_factor,
+    DEFAULT_CALL_SLICE_SHARE, DEFAULT_LP_WORK_SHARE, GapState, LaunchDecision, RuleAllowance,
+    RuleHistory, RulePacingPolicy, SearchContext, TrialStats,
 };
 use milp_core::rng::DeterministicRng;
 use milp_core::sparse::{self, Lines, Matrix, Scattered};
-use milp_core::units::{FiniteF64, NotFiniteError, PerMille, Ppm};
+use milp_core::units::{
+    FiniteF64, FloatRangeError, GeOneF64, NotFiniteError, OpenUnitF64, PerMille, PositiveFiniteF64,
+    Ppm, ScaledRatio, UnitHalfOpenF64,
+};
 use milp_core::util::{
-    f64_to_u64_saturating, fnv1a_64, fnv1a_64_update, i64_to_f64, saturating_u64, set_bits,
-    sort_by_score_desc, split_u64, u32_to_usize, u64_to_f64, usize_to_u64,
+    f64_to_u64_saturating, i64_to_f64, saturating_u64, set_bits, sort_by_score_desc, split_u64,
+    u16_to_usize, u32_to_usize, u64_to_f64, usize_to_u64,
 };
 use proptest::prelude::*;
 
@@ -82,6 +85,44 @@ fn units_scale_without_overflow_and_order_finites() {
     set.insert(pos_zero);
     set.insert(neg_zero);
     assert_eq!(set.len(), 3);
+
+    assert_eq!(ScaledRatio::<1_000>::DENOM, PerMille::DENOM);
+    assert_eq!(ScaledRatio::<100>::new(25).scale_u64(400), 100);
+    assert!(PositiveFiniteF64::new(0.0).is_err());
+    assert!(PositiveFiniteF64::new(-1.0).is_err());
+    assert!(
+        PositiveFiniteF64::new(2.5)
+            .unwrap()
+            .get()
+            .total_cmp(&2.5)
+            .is_eq()
+    );
+    assert!(OpenUnitF64::new(0.0).is_err());
+    assert!(OpenUnitF64::new(1.0).is_err());
+    assert!(
+        OpenUnitF64::new(0.5)
+            .unwrap()
+            .as_positive()
+            .get()
+            .total_cmp(&0.5)
+            .is_eq()
+    );
+    assert_eq!(
+        UnitHalfOpenF64::new(-0.0),
+        Err(FloatRangeError { range: "[+0, 1)" })
+    );
+    assert_eq!(UnitHalfOpenF64::new(0.0), Ok(UnitHalfOpenF64::ZERO));
+    assert!(UnitHalfOpenF64::new(1.0).is_err());
+    assert!(GeOneF64::new(0.99).is_err());
+    assert_eq!(GeOneF64::new(1.0), Ok(GeOneF64::ONE));
+    assert!(
+        GeOneF64::new(3.0)
+            .unwrap()
+            .as_positive()
+            .get()
+            .total_cmp(&3.0)
+            .is_eq()
+    );
 }
 
 #[test]
@@ -89,7 +130,8 @@ fn index_vec_operations_are_checked() {
     let mut table: IndexVec<TestSlot, i32> = IndexVec::with_capacity(2);
     assert!(table.is_empty());
     let k0 = table.push(10).unwrap();
-    let k1 = table.push(20).unwrap();
+    table.push_discard(20).unwrap();
+    let k1 = TestSlot::new(1);
     assert_eq!(k0.index(), 0);
     assert_eq!(k1.get(), 1);
     assert_eq!(table.get(k1), Some(&20));
@@ -106,6 +148,19 @@ fn index_vec_operations_are_checked() {
     table.fill(3, 7);
     assert_eq!(table.keys().count(), 3);
     assert_eq!(table.iter().map(|(_, v)| *v).sum::<i32>(), 21);
+
+    let mut a: IndexVec<TestSlot, f64> = IndexVec::try_from_iter([1.0, 2.0]).unwrap();
+    let b: IndexVec<TestSlot, f64> = IndexVec::try_from_iter([3.0, 4.0]).unwrap();
+    let c: IndexVec<TestSlot, f64> = IndexVec::try_from_iter([5.0]).unwrap();
+    assert_eq!(a.axpy(2.0, &b), Ok(()));
+    assert_eq!(a.as_slice(), &[7.0, 10.0]);
+    assert_eq!(
+        a.axpy(1.0, &c),
+        Err(DimensionError {
+            expected: 2,
+            actual: 1
+        })
+    );
 }
 
 #[test]
@@ -121,15 +176,17 @@ fn coord_sizes_display_and_map_composition() {
     assert_eq!(size_of::<CutRow>(), size_of::<u32>());
     assert_eq!(size_of::<RuleId>(), size_of::<u32>());
     assert_eq!(size_of::<FamilyId>(), size_of::<u32>());
+    assert_eq!(size_of::<ObjectiveId>(), size_of::<u32>());
     assert_eq!(size_of::<NodeId>(), size_of::<u64>());
     assert_eq!(size_of::<CutId>(), size_of::<u64>());
     assert_eq!(size_of::<WorkerId>(), size_of::<u16>());
 
+    assert_eq!(ObjectiveId::new(3).to_string(), "obj#3");
     assert_eq!(NodeId::ROOT.to_string(), "node#0");
     assert_eq!(WorkerId::MAIN.to_string(), "worker#0");
     assert_eq!(CutId::new(7).to_string(), "cut#7");
 
-    let mut orig_to_pre: ColMap<OrigCol, PresolvedCol> = ColMap::new();
+    let mut orig_to_pre: SpaceMap<OrigCol, PresolvedCol> = ColMap::new();
     let c0 = orig_to_pre.push(Some(PresolvedCol::new(1))).unwrap();
     let c1 = orig_to_pre.push(None).unwrap();
     let c2 = orig_to_pre.push(Some(PresolvedCol::new(0))).unwrap();
@@ -198,6 +255,12 @@ fn domain_intervals_and_enums_behave_unambiguously() {
         inter.intersect(&disjoint),
         Err(domain::Error::EmptyIntersection)
     );
+    assert_eq!(
+        Endpoint::Finite(10_i64).shift_i128(-3),
+        Some(Endpoint::Finite(7))
+    );
+    assert_eq!(Endpoint::Unbounded.shift_i128(5), Some(Endpoint::Unbounded));
+    assert_eq!(Endpoint::Finite(i64::MIN + 1).shift_i128(-1), None);
 }
 
 #[test]
@@ -226,74 +289,106 @@ fn rng_is_deterministic_and_splits_cleanly() {
 
 #[test]
 fn pacing_enforces_roi_regime_and_cap_clamping() {
-    assert!((roi_factor(0, 0).get() - 5.0).abs() < 1e-12);
-    assert!((roi_factor(0, 3).get() - 2.0).abs() < 1e-12);
-    assert_eq!(regime_multiplier(None, false), FiniteF64::new(2.0).unwrap());
+    assert!(
+        (TrialStats {
+            successes: 0,
+            failures: 0,
+        }
+        .roi_factor()
+        .get()
+            - 5.0)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (TrialStats {
+            successes: 0,
+            failures: 3,
+        }
+        .roi_factor()
+        .get()
+            - 2.0)
+            .abs()
+            < 1e-12
+    );
     assert_eq!(
-        regime_multiplier(Some(FiniteF64::new(0.25).unwrap()), false),
+        GapState::Open.regime_multiplier(),
         FiniteF64::new(2.0).unwrap()
     );
     assert_eq!(
-        regime_multiplier(Some(FiniteF64::new(0.10).unwrap()), false),
+        GapState::Finite(FiniteF64::new(0.25).unwrap()).regime_multiplier(),
+        FiniteF64::new(2.0).unwrap()
+    );
+    assert_eq!(
+        GapState::Finite(FiniteF64::new(0.10).unwrap()).regime_multiplier(),
         FiniteF64::ONE
     );
     assert_eq!(
-        regime_multiplier(Some(FiniteF64::ZERO), false),
+        GapState::Finite(FiniteF64::ZERO).regime_multiplier(),
         FiniteF64::ZERO
     );
-    assert_eq!(
-        regime_multiplier(Some(FiniteF64::new(0.50).unwrap()), true),
-        FiniteF64::ZERO
-    );
+    assert_eq!(GapState::Closed.regime_multiplier(), FiniteF64::ZERO);
 
     let cap = Work::new(2_097_152);
-    let res = RuleAllowance::compute(RuleAllowanceInput {
-        root_credit: Work::ZERO,
-        total_lp_work: Work::new(20_000_000),
-        nodes_processed: 0,
-        successes: 0,
-        calls: 1,
-        spent: cap,
-        prior_cost: Work::new(100_000),
-        relative_gap: None,
-        is_gap_closed: false,
-        min_useful_floor: Work::ZERO,
-        per_call_cap: Some(cap),
-        use_min_useful_floor: true,
-        lp_work_share: DEFAULT_LP_WORK_SHARE,
-        call_slice_share: DEFAULT_CALL_SLICE_SHARE,
-    });
+    let res = RuleAllowance::compute(
+        SearchContext {
+            total_lp_work: Work::new(20_000_000),
+            nodes_processed: 0,
+            gap: GapState::Open,
+        },
+        RuleHistory {
+            trials: TrialStats {
+                successes: 0,
+                failures: 1,
+            },
+            spent: cap,
+            prior_cost: Work::new(100_000),
+        },
+        RulePacingPolicy {
+            root_credit: Work::ZERO,
+            min_useful_floor: Work::ZERO,
+            per_call_cap: Some(cap),
+            use_min_useful_floor: true,
+            lp_work_share: DEFAULT_LP_WORK_SHARE,
+            call_slice_share: DEFAULT_CALL_SLICE_SHARE,
+        },
+    );
     assert_eq!(res.min_useful, cap);
-    assert!(res.can_launch);
-    assert_eq!(res.call_slice, cap);
+    assert_eq!(res.decision, LaunchDecision::Launch(cap));
+    assert!(res.decision.can_launch());
+    assert_eq!(res.decision.call_slice(), cap);
 
-    let closed = RuleAllowance::compute(RuleAllowanceInput {
-        root_credit: Work::from_units(100),
-        total_lp_work: Work::from_units(1_000),
-        nodes_processed: 0,
-        successes: 5,
-        calls: 5,
-        spent: Work::ZERO,
-        prior_cost: Work::ZERO,
-        relative_gap: None,
-        is_gap_closed: true,
-        min_useful_floor: Work::ZERO,
-        per_call_cap: None,
-        use_min_useful_floor: false,
-        lp_work_share: DEFAULT_LP_WORK_SHARE,
-        call_slice_share: DEFAULT_CALL_SLICE_SHARE,
-    });
-    assert!(!closed.can_launch);
+    let closed = RuleAllowance::compute(
+        SearchContext {
+            total_lp_work: Work::from_units(1_000),
+            nodes_processed: 0,
+            gap: GapState::Closed,
+        },
+        RuleHistory {
+            trials: TrialStats {
+                successes: 5,
+                failures: 0,
+            },
+            spent: Work::ZERO,
+            prior_cost: Work::ZERO,
+        },
+        RulePacingPolicy {
+            root_credit: Work::from_units(100),
+            min_useful_floor: Work::ZERO,
+            per_call_cap: None,
+            use_min_useful_floor: false,
+            lp_work_share: DEFAULT_LP_WORK_SHARE,
+            call_slice_share: DEFAULT_CALL_SLICE_SHARE,
+        },
+    );
+    assert_eq!(closed.decision, LaunchDecision::Hold);
+    assert!(!closed.decision.can_launch());
     assert_eq!(closed.allowance, Work::ZERO);
-    assert_eq!(closed.call_slice, Work::ZERO);
+    assert_eq!(closed.decision.call_slice(), Work::ZERO);
 }
 
 #[test]
-fn util_hash_and_sort_are_deterministic() {
-    let whole = fnv1a_64(b"milp-core");
-    let part = fnv1a_64_update(fnv1a_64(b"milp-"), b"core");
-    assert_eq!(whole, part);
-
+fn util_sort_is_deterministic() {
     let mut items = [(1_u32, 0.5_f64), (3, 1.0), (2, 1.0), (0, -0.0), (4, 0.0)];
     sort_by_score_desc(&mut items, |x| x.1, |x| x.0);
     assert_eq!(items.map(|x| x.0), [2, 3, 1, 4, 0]);
@@ -301,6 +396,8 @@ fn util_hash_and_sort_are_deterministic() {
 
 #[test]
 fn util_conversions_are_exact() {
+    assert_eq!(u16_to_usize(0), 0);
+    assert_eq!(u16_to_usize(u16::MAX), usize::from(u16::MAX));
     assert_eq!(u32_to_usize(0), 0);
     assert_eq!(u32_to_usize(1), 1);
     assert_eq!(u32_to_usize(u32::MAX), usize::try_from(u32::MAX).unwrap());
@@ -518,8 +615,8 @@ proptest! {
     }
 
     #[test]
-    fn roi_always_lies_in_unit_range(successes in any::<u64>(), calls in any::<u64>()) {
-        let roi = roi_factor(successes, calls).get();
+    fn roi_always_lies_in_unit_range(successes in any::<u64>(), failures in any::<u64>()) {
+        let roi = TrialStats { successes, failures }.roi_factor().get();
         prop_assert!(roi.is_finite());
         prop_assert!((1.0..=5.0).contains(&roi));
     }

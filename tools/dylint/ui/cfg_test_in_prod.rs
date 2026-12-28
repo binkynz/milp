@@ -98,4 +98,31 @@ macro_rules! cfg_test_items {
 
 cfg_test_items!(FromMacro, from_macro);
 
+struct BadCfgAttrStruct {
+    #[cfg_attr(test, allow(dead_code))]
+    tagged: u32,
+    real: u32,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+fn bad_not_test_expect() {}
+
+struct BadMethodCarrier;
+impl BadMethodCarrier {
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn helper(&self) {}
+}
+
+#[cfg_attr(dylint_lib = "milp_dylint", expect(dead_code))]
+fn bad_dylint_expect() {}
+
+#[cfg_attr(dylint_lib = "milp_dylint", allow(dead_code))]
+fn bad_dylint_allow() {}
+
+fn bad_cfg_attr_stmt() {
+    #[cfg_attr(test, allow(unused_variables))]
+    let probe = 1u32;
+    let _ = 0u32;
+}
+
 fn main() {}

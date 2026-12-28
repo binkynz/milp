@@ -3,8 +3,9 @@
 use milp_exact::Rational;
 
 use super::{RawColumn, RawConstraint, RawLevel, RawObjective, RawProblem, RawRow};
-use crate::coord::{OrigCol, OrigRow};
+use crate::coord::{ObjectiveId, OrigCol, OrigRow};
 use crate::domain::{Endpoint, Interval, ObjSense, RelSense, VarKind};
+use crate::problem;
 use crate::scale::Error;
 
 fn ratio(numerator: i128, denominator: i128) -> Rational {
@@ -101,19 +102,19 @@ fn unknown_columns_are_rejected_in_rows_and_objectives() {
         .unwrap();
     assert_eq!(
         in_row.validate(),
-        Err(Error::InvalidColIndex {
+        Err(Error::Problem(problem::Error::InvalidColIndex {
             name: "r".to_owned(),
             col
-        })
+        }))
     );
 
-    in_objective.add_objective(objective(terms));
+    in_objective.add_objective(objective(terms)).unwrap();
     assert_eq!(
         in_objective.validate(),
-        Err(Error::InvalidColIndex {
+        Err(Error::Problem(problem::Error::InvalidColIndex {
             name: "cost".to_owned(),
             col
-        })
+        }))
     );
 }
 
@@ -145,10 +146,9 @@ fn binary_bounds_must_stay_within_zero_and_one() {
     let finite = |lower: Rational, upper: Rational| {
         Interval::new(Endpoint::Finite(lower), Endpoint::Finite(upper)).unwrap()
     };
-    let error = Err(Error::InvalidBinaryBound {
-        col: OrigCol::new(0),
+    let error = Err(Error::Problem(problem::Error::InvalidBinaryBound {
         name: "x".to_owned(),
-    });
+    }));
     assert_eq!(check(finite(Rational::ZERO, Rational::ONE)), Ok(()));
     assert_eq!(check(Interval::point(Rational::ONE)), Ok(()));
     assert_eq!(check(finite(Rational::ZERO, ratio(3, 2))), error);
@@ -158,22 +158,29 @@ fn binary_bounds_must_stay_within_zero_and_one() {
 
 #[test]
 fn levels_need_a_known_objective_and_a_positive_weight() {
-    let check = |objective_index, weight| {
+    let check = |objective_index: u32, weight| {
         let mut problem = RawProblem::new("m");
-        problem.add_objective(objective(Vec::new()));
+        problem.add_objective(objective(Vec::new())).unwrap();
         problem.levels.push(RawLevel {
             priority: 1,
             weight,
-            objective_index,
+            objective: ObjectiveId::new(objective_index),
         });
         problem.validate()
     };
     assert_eq!(check(0, ratio(1, 7)), Ok(()));
     assert_eq!(
         check(1, Rational::ONE),
-        Err(Error::InvalidObjectiveIndex { index: 1 })
+        Err(Error::Problem(problem::Error::InvalidObjectiveIndex {
+            index: 1
+        }))
     );
     for weight in [Rational::ZERO, ratio(-1, 2)] {
-        assert_eq!(check(0, weight), Err(Error::NonPositiveWeight { index: 0 }));
+        assert_eq!(
+            check(0, weight),
+            Err(Error::Problem(problem::Error::NonPositiveWeight {
+                index: 0
+            }))
+        );
     }
 }

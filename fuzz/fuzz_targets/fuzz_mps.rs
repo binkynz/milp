@@ -1,5 +1,7 @@
 #![no_main]
 
+use std::num::NonZeroUsize;
+
 use libfuzzer_sys::fuzz_target;
 use milp_core::scale::scale_problem;
 use milp_format::mps::{ReadOptions, read_str};
@@ -9,7 +11,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let options = ReadOptions {
-        max_bytes: Some(64 * 1024),
+        max_bytes: NonZeroUsize::new(64 * 1024),
         ..ReadOptions::default()
     };
     if let Ok(raw) = read_str(text, options) {

@@ -4,6 +4,8 @@
 //! full 384-bit [`Value`] arithmetic by [`OptimalityCertificate::verify`],
 //! [`FarkasCertificate::verify`], or [`UnboundedRayCertificate::verify`].
 
+use std::num::{NonZeroU32, NonZeroU64};
+
 use milp_core::domain::Endpoint;
 use milp_core::index::IndexVec;
 use milp_core::units::Peak;
@@ -27,6 +29,35 @@ const DEFAULT_MAX_DENOM: i64 = 1_000_000;
 const DEFAULT_CF_TOL: f64 = 1e-9;
 /// Magnitude below which floating-point values snap directly to exact zero.
 const ZERO_SNAP_TOL: f64 = 1e-13;
+/// Largest magnitude attempted during continued-fraction reconstruction.
+const MAX_CF_MAG: f64 = 1e18;
+/// Maximum Euclidean continued-fraction steps per reconstruction.
+const MAX_CF_STEPS: u32 = 64;
+
+impl Certifier<'_> {
+    /// Reconstructs a small-denominator [`Value`] approximating finite `value` via exact
+    /// continued-fraction convergents within relative tolerance `tol * (1 + |value|)`.
+    ///
+    /// Snaps magnitudes `<= 1e-13` to [`Value::ZERO`] and returns `None` for non-finite
+    /// inputs, non-positive `max_denom`, invalid `tol`, or magnitudes above `1e18`.
+    pub(crate) fn reconstruct_f64(value: f64, max_denom: i64, tol: f64) -> Option<Value> {
+        if !value.is_finite() || max_denom <= 0 || !tol.is_finite() || tol < 0.0 {
+            return None;
+        }
+        let abs_val = value.abs();
+        if abs_val <= ZERO_SNAP_TOL {
+            return Some(Value::ZERO);
+        }
+        if abs_val > MAX_CF_MAG {
+            return None;
+        }
+        let max_d = NonZeroU64::new(u64::try_from(max_denom).ok()?)?;
+        let max_steps = NonZeroU32::new(MAX_CF_STEPS)?;
+        let target = Value::from_f64(value)?;
+        let abs_tol = Value::from_f64(tol * (1.0 + abs_val))?;
+        Value::from_convergent_exact(&target, max_d, &abs_tol, max_steps)
+    }
+}
 
 /// Verified unbounded ray paired with its exact primal-feasible base point.
 pub(super) struct UnboundedProof {
@@ -46,7 +77,7 @@ pub(super) enum CertifyResult<T> {
 }
 
 /// Exact certificate builder backed by fast reconstruction and sparse exact LU fallback.
-pub(super) struct Certifier<'a> {
+pub(crate) struct Certifier<'a> {
     model: &'a Model,
 }
 
@@ -413,7 +444,9 @@ enum ReconMode {
 impl ReconMode {
     fn convert(self, value: f64) -> Option<Value> {
         match self {
-            ReconMode::Rational => Value::reconstruct_f64(value, DEFAULT_MAX_DENOM, DEFAULT_CF_TOL),
+            ReconMode::Rational => {
+                Certifier::reconstruct_f64(value, DEFAULT_MAX_DENOM, DEFAULT_CF_TOL)
+            }
             ReconMode::Dyadic => {
                 if !value.is_finite() {
                     return None;
@@ -433,32 +466,40 @@ mod tests {
     use milp_exact::value::Value;
     use milp_exact::wide::Wide;
 
+    use super::Certifier;
+
     #[test]
     fn reconstructs_common_rationals_and_rejects_non_finite() {
-        let third = Value::reconstruct_f64(1.0 / 3.0, 1_000, 1e-9);
+        let third = Certifier::reconstruct_f64(1.0 / 3.0, 1_000, 1e-9);
         assert_eq!(third, Value::new(Wide::from_i64(1), Wide::from_i64(3)));
 
-        let neg_seventh = Value::reconstruct_f64(-2.0 / 7.0, 1_000, 1e-9);
+        let neg_seventh = Certifier::reconstruct_f64(-2.0 / 7.0, 1_000, 1e-9);
         assert_eq!(
             neg_seventh,
             Value::new(Wide::from_i64(-2), Wide::from_i64(7))
         );
 
-        assert_eq!(Value::reconstruct_f64(-0.0, 1_000, 1e-9), Some(Value::ZERO));
         assert_eq!(
-            Value::reconstruct_f64(1e-15, 1_000, 1e-9),
+            Certifier::reconstruct_f64(-0.0, 1_000, 1e-9),
             Some(Value::ZERO)
         );
-        assert_eq!(Value::reconstruct_f64(f64::NAN, 1_000, 1e-9), None);
-        assert_eq!(Value::reconstruct_f64(f64::INFINITY, 1_000, 1e-9), None);
-        assert_eq!(Value::reconstruct_f64(f64::NEG_INFINITY, 1_000, 1e-9), None);
-        assert_eq!(Value::reconstruct_f64(1e154, 1_000, 1e-9), None);
+        assert_eq!(
+            Certifier::reconstruct_f64(1e-15, 1_000, 1e-9),
+            Some(Value::ZERO)
+        );
+        assert_eq!(Certifier::reconstruct_f64(f64::NAN, 1_000, 1e-9), None);
+        assert_eq!(Certifier::reconstruct_f64(f64::INFINITY, 1_000, 1e-9), None);
+        assert_eq!(
+            Certifier::reconstruct_f64(f64::NEG_INFINITY, 1_000, 1e-9),
+            None
+        );
+        assert_eq!(Certifier::reconstruct_f64(1e154, 1_000, 1e-9), None);
     }
 
     #[test]
     fn reconstruct_handles_full_ieee_edge_alphabet_without_panic() {
         for &value in milp_testkit::numeric::IEEE_EDGE_F64 {
-            let result = Value::reconstruct_f64(value, 1_000_000, 1e-9);
+            let result = Certifier::reconstruct_f64(value, 1_000_000, 1e-9);
             if !value.is_finite() || value.abs() > 1e18 {
                 assert_eq!(result, None, "value={value:?}");
             } else if value.abs() <= 1e-13 {

@@ -68,7 +68,7 @@ fn var(idx: usize) -> Var {
 
 /// Recovers the nearby small-denominator rational of a basic solution coordinate.
 fn rational(value: f64) -> Value {
-    Value::reconstruct_f64(value, 1_000_000_000, 1e-12).expect("rational")
+    crate::solve::TestCertifier::reconstruct_f64(value, 1_000_000_000, 1e-12).expect("rational")
 }
 
 /// Recovers a ray entry by entry. Its raw entries are ratios of small determinants, which
@@ -79,20 +79,18 @@ fn exact_ray<K: Key>(ray: &IndexVec<K, f64>) -> Vec<(K, Value)> {
 }
 
 fn certify_optimal(model: &Model, core: &SimplexCore) -> Value {
-    let primal = model
-        .bounds()
-        .keys()
-        .map(|var| {
-            let scaled = core.state().primal().get(structural_col(var));
-            rational(core.scaling().unscale_primal(var, *scaled.expect("x")))
-        })
-        .collect();
-    let dual = core
-        .state()
-        .dual()
-        .iter()
-        .map(|(row, &y)| rational(core.scaling().unscale_dual(row, y)))
-        .collect();
+    let primal = IndexVec::try_from_iter(model.bounds().keys().map(|var| {
+        let scaled = core.state().primal().get(structural_col(var));
+        rational(core.scaling().unscale_primal(var, *scaled.expect("x")))
+    }))
+    .expect("primal");
+    let dual = IndexVec::try_from_iter(
+        core.state()
+            .dual()
+            .iter()
+            .map(|(row, &y)| rational(core.scaling().unscale_dual(row, y))),
+    )
+    .expect("dual");
     OptimalityCertificate::verify(model, primal, dual)
         .expect("optimality certificate")
         .objective()
@@ -117,7 +115,8 @@ fn certify_ray(model: &Model, ray: &IndexVec<Var, f64>) {
             .expect("column");
     }
     let recession = builder.build().expect("recession cone");
-    let origin: IndexVec<Var, Value> = model.bounds().keys().map(|_| Value::ZERO).collect();
+    let origin: IndexVec<Var, Value> =
+        IndexVec::try_from_iter(model.bounds().keys().map(|_| Value::ZERO)).expect("origin");
     let _ = UnboundedRayCertificate::verify(&recession, &origin, &exact_ray(ray)).expect("ray");
 }
 
@@ -456,7 +455,7 @@ fn purge_never_drops_the_same_column_twice() {
     let activate_all = |engine: &mut SiftingEngine<'_, '_>| {
         engine.active.fill_all();
         engine.recent.clear();
-        engine.columns = engine.active.iter().collect();
+        engine.columns = IndexVec::try_from_iter(engine.active.iter()).expect("columns");
     };
     activate_all(&mut engine);
     engine.purge().expect("purge");
@@ -885,7 +884,7 @@ fn errors_leave_the_core_in_full_dimensions() {
         let warm: &WarmBasis = engine.warm.as_ref().expect("warm");
         let basic = lp.bounds().keys().find(|&var| warm.is_basic(var));
         let _ = engine.active.remove(basic.expect("basic column"));
-        engine.columns = engine.active.iter().collect();
+        engine.columns = IndexVec::try_from_iter(engine.active.iter()).expect("columns");
         assert!(matches!(engine.run(), Err(Error::DimensionMismatch)));
     }
     assert_full_dimension(&lp, &core);

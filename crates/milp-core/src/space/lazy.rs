@@ -63,15 +63,24 @@ pub struct Families {
 }
 
 impl Families {
-    /// Registers `families`.
+    /// Registers `families`, verifying unique identifiers and strictly ascending supports.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::DuplicateFamily`] when two families share an identifier.
+    /// Returns [`Error::UnsortedFamilySupport`] when a family's support is unsorted or contains
+    /// duplicates, and [`Error::DuplicateFamily`] when two families share an identifier.
     pub fn new(families: impl IntoIterator<Item = Arc<dyn Family>>) -> Result<Families, Error> {
         let mut table = BTreeMap::new();
         for family in families {
             let id = family.id();
+            let support = family.support();
+            if !support
+                .iter()
+                .zip(support.iter().skip(1))
+                .all(|(prev, next)| prev < next)
+            {
+                return Err(Error::UnsortedFamilySupport { family: id });
+            }
             if table.insert(id, family).is_some() {
                 return Err(Error::DuplicateFamily { family: id });
             }

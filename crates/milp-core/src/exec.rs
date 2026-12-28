@@ -9,7 +9,7 @@
 mod pool;
 
 use std::fmt;
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU64};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[cfg(feature = "threads")]
@@ -85,7 +85,7 @@ impl WorkerCount {
 
     /// Returns the worker count as `usize`.
     #[must_use]
-    pub const fn as_usize(self) -> usize {
+    pub fn as_usize(self) -> usize {
         crate::util::u16_to_usize(self.0.get())
     }
 }
@@ -98,26 +98,19 @@ impl fmt::Display for WorkerCount {
 
 /// Unique identifier partitioning concurrent solves sharing a pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct SolveId(u64);
-
-impl SolveId {
-    /// Wraps a raw `u64` solve identifier.
-    #[must_use]
-    pub const fn new(id: u64) -> SolveId {
-        SolveId(id)
-    }
-
-    /// Returns the raw `u64` solve identifier.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
+pub enum SolveId {
+    /// Caller-supplied identifier in the `u32` namespace.
+    Caller(u32),
+    /// Pool-allocated identifier disjoint from [`SolveId::Caller`].
+    Pool(NonZeroU64),
 }
 
 impl fmt::Display for SolveId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "solve#{}", self.0)
+        match self {
+            SolveId::Caller(id) => write!(formatter, "solve#c{id}"),
+            SolveId::Pool(id) => write!(formatter, "solve#p{id}"),
+        }
     }
 }
 
@@ -196,12 +189,12 @@ pub enum Error {
         solve: SolveId,
     },
     /// Epoch aborted because a worker panicked; other solves remain isolated.
-    #[error("{solve} aborted due to panic in {worker}")]
+    #[error("{}", format_worker_panic(*solve, *worker))]
     WorkerPanicked {
         /// Affected solve identifier.
         solve: SolveId,
-        /// First logical worker observed panicking.
-        worker: WorkerId,
+        /// First logical worker observed panicking, if identified.
+        worker: Option<WorkerId>,
     },
     /// Epoch halted early because cancellation was signaled.
     #[error("{solve} cancelled")]
@@ -270,9 +263,9 @@ impl Execution {
     #[must_use]
     pub fn next_solve_id(&self) -> SolveId {
         match self {
-            Execution::Inline => SolveId::new(0),
+            Execution::Inline => SolveId::Caller(0),
             #[cfg(feature = "threads")]
-            Execution::Dedicated(_) => SolveId::new(0),
+            Execution::Dedicated(_) => SolveId::Caller(0),
             #[cfg(feature = "threads")]
             Execution::Pool { pool, .. } => pool.next_solve_id(),
         }
@@ -365,7 +358,14 @@ where
         Ok(value) => Ok(vec![value]),
         Err(_) => Err(Error::WorkerPanicked {
             solve,
-            worker: WorkerId::MAIN,
+            worker: Some(WorkerId::MAIN),
         }),
+    }
+}
+
+fn format_worker_panic(solve: SolveId, worker: Option<WorkerId>) -> String {
+    match worker {
+        Some(worker) => format!("{solve} aborted due to panic in {worker}"),
+        None => format!("{solve} aborted due to panic in an unidentified worker"),
     }
 }

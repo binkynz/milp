@@ -31,7 +31,11 @@ pub(super) struct Evaluator<F> {
 impl<F: Field> Evaluator<F> {
     /// Horner steps between carries. A step grows slots by a factor of at most `c + 1`, a power of
     /// two, so slots that start below `2^61` stay below `2^122`.
-    const CARRY_INTERVAL: usize = (60 / (F::COMPLEMENT + 1).ilog2()) as usize;
+    const CARRY_INTERVAL: u16 = {
+        let interval = 60 / (F::COMPLEMENT + 1).ilog2();
+        let [b0, b1, ..] = interval.to_le_bytes();
+        u16::from_le_bytes([b0, b1])
+    };
 
     pub(super) fn new() -> Self {
         Self {
@@ -73,7 +77,7 @@ impl<F: Field> Evaluator<F> {
     fn horner(&mut self, digits: &[F]) -> BigInt {
         let complement = i128::from(F::COMPLEMENT);
         self.slots.clear();
-        for block in digits.rchunks(Self::CARRY_INTERVAL) {
+        for block in digits.rchunks(usize::from(Self::CARRY_INTERVAL)) {
             for digit in block.iter().rev() {
                 let mut below = i128::from(digit.value());
                 for slot in &mut self.slots {

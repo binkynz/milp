@@ -90,11 +90,12 @@ impl NormalFactor {
             }
         }
         let fill = counts.as_slice().iter().sum();
-        let lower = counts
-            .as_slice()
-            .iter()
-            .map(|&count| Vec::with_capacity(count))
-            .collect();
+        let lower = IndexVec::try_from_iter(
+            counts
+                .as_slice()
+                .iter()
+                .map(|&count| Vec::with_capacity(count)),
+        )?;
         visited.fill(dim, None);
         Ok(ControlFlow::Continue(NormalFactor {
             order,
@@ -294,7 +295,7 @@ impl NormalFactor {
             *slot *= weights.at(col)?;
         }
         let mut out = rhs.clone();
-        if !out.axpy(-1.0, &form.mul(&image)?) {
+        if out.axpy(-1.0, &form.mul(&image)?).is_err() {
             return Err(Error::DimensionMismatch);
         }
         for (row, slot) in out.iter_mut() {
@@ -339,7 +340,7 @@ impl NormalFactor {
                 break;
             }
             let mut trial = self.solve_once(&residual)?;
-            if !trial.axpy(1.0, &best) {
+            if trial.axpy(1.0, &best).is_err() {
                 return Err(Error::DimensionMismatch);
             }
             let next = self.residual(form, weights, rhs, &trial)?;

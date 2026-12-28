@@ -128,27 +128,27 @@ fn inline_execution_runs_and_isolates_panics() {
 
     let exec = Execution::Inline;
     let out = exec
-        .run_epoch(SolveId::new(1), None, WorkerId::get)
+        .run_epoch(SolveId::Caller(1), None, WorkerId::get)
         .unwrap();
     assert_eq!(out, vec![0]);
 
     let cancelled = CancelToken::new();
     cancelled.cancel();
     assert_eq!(
-        exec.execute_epoch(SolveId::new(2), Some(&cancelled), WorkerId::get),
+        exec.execute_epoch(SolveId::Caller(2), Some(&cancelled), WorkerId::get),
         Err(exec::Error::Cancelled {
-            solve: SolveId::new(2)
+            solve: SolveId::Caller(2)
         })
     );
 
-    let panicked = exec.execute_epoch(SolveId::new(3), None, |_| -> u32 {
+    let panicked = exec.execute_epoch(SolveId::Caller(3), None, |_| -> u32 {
         panic!("boom");
     });
     assert_eq!(
         panicked,
         Err(exec::Error::WorkerPanicked {
-            solve: SolveId::new(3),
-            worker: WorkerId::MAIN
+            solve: SolveId::Caller(3),
+            worker: Some(WorkerId::MAIN),
         })
     );
 }
@@ -194,7 +194,7 @@ fn thread_pool_enforces_order_nesting_and_panic_isolation() {
     // Dedicated mode with WorkerCount::ONE and > 1.
     let ded = Execution::Dedicated(WorkerCount::new(3).unwrap());
     assert_eq!(
-        ded.execute_epoch(SolveId::new(9), None, WorkerId::get)
+        ded.execute_epoch(SolveId::Caller(9), None, WorkerId::get)
             .unwrap(),
         vec![0, 1, 2]
     );

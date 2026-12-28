@@ -131,7 +131,7 @@ impl SimplexCore {
     }
 
     /// Returns the total number of full dual or primal recomputations executed so far.
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn recompute_count(&self) -> u64 {
         self.recompute_count

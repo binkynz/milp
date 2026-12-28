@@ -15,6 +15,7 @@ use std::mem;
 use std::ops::Range;
 
 use super::field::Field;
+use crate::integer::word;
 use crate::linear::matrix::Matrix;
 use crate::linear::{Error, Options};
 
@@ -55,7 +56,7 @@ struct Step<F> {
 impl<F: Field> Factor<F> {
     /// Factors `matrix`, or returns `None` when it is singular modulo the prime.
     pub(super) fn new(matrix: &Matrix, options: &mut Options<'_>) -> Result<Option<Self>, Error> {
-        options.spend(matrix.entries() as u64)?;
+        options.spend(word::usize_to_u64(matrix.entries()))?;
         let mut elimination = Elimination::new(matrix);
         for _ in 0..matrix.dimension() {
             let Some((row, column)) = elimination.select() else {
@@ -263,8 +264,8 @@ impl<F: Field> Elimination<F> {
 
     /// Estimated word operations of eliminating with the given pivot.
     fn cost(&self, row: usize, column: usize) -> u64 {
-        let length = self.rows.get(row).map_or(0, Vec::len) as u64;
-        let degree = self.columns.get(column).map_or(0, |column| column.degree) as u64;
+        let length = word::usize_to_u64(self.rows.get(row).map_or(0, Vec::len));
+        let degree = word::usize_to_u64(self.columns.get(column).map_or(0, |column| column.degree));
         length.saturating_mul(degree)
     }
 

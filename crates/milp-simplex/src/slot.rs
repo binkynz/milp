@@ -55,5 +55,29 @@ pub(crate) fn key_from_usize<K: Key>(kind: &'static str, index: usize) -> Result
     })
 }
 
+/// Converts a structural [`Var`] into its extended [`Col`] index.
+#[inline]
+#[must_use]
+pub const fn structural_col(var: Var) -> Col {
+    Col::new(var.get())
+}
+
+/// Converts a row logical [`Row`] into its extended [`Col`] index.
+///
+/// # Errors
+///
+/// Returns [`Error::CapacityExceeded`] when `var_count + row.index()` exceeds `u32::MAX`.
+#[inline]
+pub fn logical_col(var_count: usize, row: Row) -> Result<Col, Error> {
+    let raw = var_count
+        .checked_add(row.index())
+        .ok_or(Error::CapacityExceeded {
+            kind: "state.cols",
+            count: usize::MAX,
+            max: u32::MAX,
+        })?;
+    key_from_usize("state.cols", raw)
+}
+
 #[cfg(test)]
 mod tests;

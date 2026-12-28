@@ -6,6 +6,7 @@
 
 mod bitset;
 
+use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
 
@@ -13,6 +14,100 @@ pub use self::bitset::BitSet;
 #[doc(inline)]
 pub use crate::define_index_id;
 use crate::invariant::{self, Origin};
+
+/// Closed set of dense tables and index spaces bounded by `u32::MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TableKind {
+    /// Dense [`IndexVec`] table.
+    IndexTable,
+    /// Compressed sparse major line table.
+    Lines,
+    /// Compressed sparse nonzero storage.
+    Nonzeros,
+    /// Partial mapping between typed index spaces.
+    SpaceMap,
+    /// Problem column table.
+    Columns,
+    /// Problem constraint table.
+    Rows,
+    /// Problem objective table.
+    Objectives,
+    /// Certificate fact table.
+    Facts,
+    /// Level hold stack.
+    Holds,
+}
+
+impl TableKind {
+    /// Returns the stable lowercase label for this table kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TableKind::IndexTable => "index table",
+            TableKind::Lines => "lines",
+            TableKind::Nonzeros => "nonzeros",
+            TableKind::SpaceMap => "space map",
+            TableKind::Columns => "columns",
+            TableKind::Rows => "rows",
+            TableKind::Objectives => "objectives",
+            TableKind::Facts => "facts",
+            TableKind::Holds => "holds",
+        }
+    }
+}
+
+impl fmt::Display for TableKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Error returned when a `u32`-indexed table or sparse offset array would exceed `u32::MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("{kind} count {count} exceeds maximum {max}")]
+pub struct CapacityError {
+    /// Table or index space that overflowed.
+    pub kind: TableKind,
+    /// Observed element count.
+    pub count: usize,
+    /// Maximum supported count (`u32::MAX`).
+    pub max: u32,
+}
+
+impl CapacityError {
+    /// Constructs a `u32::MAX` capacity overflow error for `kind` at observed `count`.
+    #[must_use]
+    pub const fn u32_overflow(kind: TableKind, count: usize) -> CapacityError {
+        CapacityError {
+            kind,
+            count,
+            max: u32::MAX,
+        }
+    }
+
+    /// Returns a copy of this error attributed to `kind`.
+    #[must_use]
+    pub const fn with_kind(self, kind: TableKind) -> CapacityError {
+        CapacityError { kind, ..self }
+    }
+}
+
+/// Error returned when two dense [`IndexVec`] operands have incompatible lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("vector length mismatch: expected {expected}, got {actual}")]
+pub struct DimensionError {
+    /// Length of the destination operand.
+    pub expected: usize,
+    /// Length of the source operand.
+    pub actual: usize,
+}
+
+fn checked_next_slot(kind: TableKind, len: usize) -> Result<u32, CapacityError> {
+    let overflow = || CapacityError::u32_overflow(kind, len.saturating_add(1));
+    let next_len = len.checked_add(1).ok_or_else(overflow)?;
+    u32::try_from(next_len).map_err(|_| overflow())?;
+    u32::try_from(len).map_err(|_| overflow())
+}
 
 /// Implementation detail sealing [`Key`] to types created by [`define_index_id!`].
 #[doc(hidden)]
@@ -199,16 +294,61 @@ impl<K: Key, V> IndexVec<K, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`invariant::Error`] if the table length would exceed `u32::MAX`.
-    pub fn push(&mut self, value: V) -> Result<K, invariant::Error> {
-        let raw = u32::try_from(self.values.len())
-            .map_err(|_| invariant::Error::new(Origin::Core, "index table exceeded u32::MAX"))?;
+    /// Returns [`CapacityError`] if the table length would exceed `u32::MAX`.
+    pub fn push(&mut self, value: V) -> Result<K, CapacityError> {
+        let raw = checked_next_slot(TableKind::IndexTable, self.values.len())?;
         self.values.push(value);
         Ok(K::from_index(raw))
     }
 
-    /// Removes and returns the last `(key, value)` pair, or `None` if empty.
+    /// Appends `value` without returning its newly assigned key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapacityError`] if the table length would exceed `u32::MAX`.
+    pub fn push_discard(&mut self, value: V) -> Result<(), CapacityError> {
+        self.push(value).map(|_| ())
+    }
+
+    /// Collects items from `iter`, failing cleanly if the element count would exceed `u32::MAX`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapacityError`] if `iter` yields more than `u32::MAX` elements.
+    pub fn try_from_iter(
+        iter: impl IntoIterator<Item = V>,
+    ) -> Result<IndexVec<K, V>, CapacityError> {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let max_len = {
+            #[cfg(target_pointer_width = "64")]
+            {
+                let [b0, b1, b2, b3] = u32::MAX.to_le_bytes();
+                usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+            }
+            #[cfg(target_pointer_width = "32")]
+            {
+                usize::from_le_bytes(u32::MAX.to_le_bytes())
+            }
+        };
+        let mut values = Vec::with_capacity(lower.min(max_len));
+        for value in iter {
+            checked_next_slot(TableKind::IndexTable, values.len())?;
+            values.push(value);
+        }
+        Ok(IndexVec {
+            values,
+            marker: PhantomData,
+        })
+    }
+
+    /// Removes and returns the last `(key, value)` pair, or `None` if empty or if
+    /// `self.len() > u32::MAX` (without mutating the table).
     pub fn pop(&mut self) -> Option<(K, V)> {
+        let len = self.values.len();
+        if len == 0 || u32::try_from(len).is_err() {
+            return None;
+        }
         let value = self.values.pop()?;
         let raw = u32::try_from(self.values.len()).ok()?;
         Some((K::from_index(raw), value))
@@ -303,6 +443,15 @@ impl<K: Key, V> IndexVec<K, V> {
             .zip(self.values.iter_mut())
             .map(|(slot, value)| (K::from_index(slot), value))
     }
+
+    /// Transforms every entry in place of key order, preserving the table length invariant.
+    #[must_use]
+    pub fn map_values<U>(&self, f: impl FnMut(&V) -> U) -> IndexVec<K, U> {
+        IndexVec {
+            values: self.values.iter().map(f).collect(),
+            marker: PhantomData,
+        }
+    }
 }
 
 impl<K: Key> IndexVec<K, f64> {
@@ -321,16 +470,22 @@ impl<K: Key> IndexVec<K, f64> {
         )
     }
 
-    /// Adds `alpha * other` to `self`, returning `false` if lengths disagree.
-    #[must_use]
-    pub fn axpy(&mut self, alpha: f64, other: &IndexVec<K, f64>) -> bool {
+    /// Adds `alpha * other` to `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DimensionError`] if lengths disagree.
+    pub fn axpy(&mut self, alpha: f64, other: &IndexVec<K, f64>) -> Result<(), DimensionError> {
         if self.values.len() != other.values.len() {
-            return false;
+            return Err(DimensionError {
+                expected: self.values.len(),
+                actual: other.values.len(),
+            });
         }
         for (slot, delta) in self.values.iter_mut().zip(&other.values) {
             *slot += alpha * delta;
         }
-        true
+        Ok(())
     }
 
     /// Returns the largest absolute entry (`0.0` when empty, `NaN` if any entry is `NaN`).
@@ -347,14 +502,5 @@ impl<K: Key> IndexVec<K, f64> {
 impl<K: Key, V> Default for IndexVec<K, V> {
     fn default() -> IndexVec<K, V> {
         IndexVec::new()
-    }
-}
-
-impl<K, V> FromIterator<V> for IndexVec<K, V> {
-    fn from_iter<I: IntoIterator<Item = V>>(iter: I) -> IndexVec<K, V> {
-        IndexVec {
-            values: iter.into_iter().collect(),
-            marker: PhantomData,
-        }
     }
 }

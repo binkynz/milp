@@ -55,11 +55,35 @@ pub mod slot;
 pub mod solve;
 pub mod state;
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "non-public module cannot use pub items under unreachable_pub"
+)]
 mod barrier;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "non-public module cannot use pub items under unreachable_pub"
+)]
 mod crossover;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "non-public module cannot use pub items under unreachable_pub"
+)]
 mod dual;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "non-public module cannot use pub items under unreachable_pub"
+)]
 mod primal;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "non-public module cannot use pub items under unreachable_pub"
+)]
 mod sifting;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "non-public module cannot use pub items under unreachable_pub"
+)]
 mod vector;
 
 pub use self::error::Error;

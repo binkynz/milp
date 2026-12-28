@@ -1,9 +1,47 @@
 use rustc_ast as ast;
 use rustc_attr_ir::{Attribute, AttributeKind, CfgEntry};
-use rustc_hir::HirId;
+use rustc_hir::def::{CtorOf, DefKind, Res};
+use rustc_hir::def_id::LOCAL_CRATE;
+use rustc_hir::{HirId, Pat, PatKind};
 use rustc_lint::{EarlyContext, LateContext, Lint, LintContext};
-use rustc_middle::ty::AdtDef;
+use rustc_middle::ty::{self, AdtDef, Ty};
 use rustc_span::{Span, Symbol, sym};
+
+/// Crates currently covered by structural lints and tightened Result checks.
+/// `milp_simplex` is intentionally deferred until its internal refactor completes.
+pub const ENFORCED_CRATES: &[&str] = &["milp_exact", "milp_core", "milp_format", "milp"];
+
+pub fn is_enforced_crate(cx: &LateContext<'_>) -> bool {
+    ENFORCED_CRATES.contains(&cx.tcx.crate_name(LOCAL_CRATE).as_str())
+}
+
+/// Strips any nesting of `Option` and `Box` from `ty`.
+pub fn peel_option_box<'tcx>(cx: &LateContext<'tcx>, mut ty: Ty<'tcx>) -> Ty<'tcx> {
+    while let ty::Adt(adt_def, args) = *ty.kind()
+        && (adt_def.is_box() || is_diagnostic_adt(cx, adt_def, sym::Option))
+    {
+        ty = args.type_at(0);
+    }
+    ty
+}
+
+/// Returns `true` if `pat` matches `Result::Ok(..)`.
+pub fn is_result_ok_pat<'tcx>(cx: &LateContext<'tcx>, pat: &'tcx Pat<'tcx>) -> bool {
+    let PatKind::TupleStruct(qpath, ..) = pat.kind else {
+        return false;
+    };
+    let Res::Def(DefKind::Ctor(CtorOf::Variant, _), ctor_id) =
+        cx.qpath_res(&qpath, pat.hir_id)
+    else {
+        return false;
+    };
+    let variant_id = cx.tcx.parent(ctor_id);
+    if cx.tcx.item_name(variant_id) != sym::Ok {
+        return false;
+    }
+    let enum_id = cx.tcx.parent(variant_id);
+    cx.tcx.get_diagnostic_item(sym::Result) == Some(enum_id)
+}
 
 struct PlainDiag {
     message: String,
@@ -132,12 +170,71 @@ fn meta_item_has_positive_test(item: &ast::MetaItemInner) -> bool {
     false
 }
 
+fn meta_item_has_negated_test(item: &ast::MetaItemInner) -> bool {
+    let Some(meta) = item.meta_item() else {
+        return false;
+    };
+    if meta.has_name(sym::not)
+        && let Some(inner) = meta.meta_item_list()
+        && inner.len() == 1
+        && let Some(sub) = inner[0].meta_item()
+    {
+        return sub.has_name(sym::test) && sub.is_word();
+    }
+    if meta.has_name(sym::all)
+        && let Some(inner) = meta.meta_item_list()
+    {
+        return inner.iter().any(meta_item_has_negated_test);
+    }
+    if meta.has_name(sym::any)
+        && let Some(inner) = meta.meta_item_list()
+    {
+        return !inner.is_empty() && inner.iter().all(meta_item_has_negated_test);
+    }
+    false
+}
+
+fn meta_item_mentions_milp_dylint(item: &ast::MetaItemInner) -> bool {
+    let Some(meta) = item.meta_item() else {
+        return false;
+    };
+    if meta.has_name(Symbol::intern("dylint_lib"))
+        && let Some(val) = meta.value_str()
+    {
+        return val.as_str() == "milp_dylint";
+    }
+    if (meta.has_name(sym::all) || meta.has_name(sym::any))
+        && let Some(inner) = meta.meta_item_list()
+    {
+        return inner.iter().any(meta_item_mentions_milp_dylint);
+    }
+    false
+}
+
+fn meta_item_is_expect_or_allow(item: &ast::MetaItemInner) -> bool {
+    let Some(meta) = item.meta_item() else {
+        return false;
+    };
+    meta.has_name(sym::expect) || meta.has_name(sym::allow)
+}
+
 pub fn ast_has_test_attr(attrs: &[ast::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.has_name(sym::test) || attr.path().last().is_some_and(|s| *s == sym::test)
     })
 }
 
+/// Returns `true` if `attrs` contains a `#[cfg(...)]` gate requiring `test`.
+pub fn ast_has_cfg_test_gate(attrs: &[ast::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.has_name(sym::cfg)
+            && attr
+                .meta_item_list()
+                .is_some_and(|list| meta_list_has_positive_test(&list, false))
+    })
+}
+
+/// Returns the span of a `#[cfg(test)]` or `#[cfg_attr(test, ...)]` attribute in `attrs`.
 pub fn ast_has_cfg_test(attrs: &[ast::Attribute]) -> Option<Span> {
     for attr in attrs {
         if attr.has_name(sym::cfg)
@@ -147,8 +244,37 @@ pub fn ast_has_cfg_test(attrs: &[ast::Attribute]) -> Option<Span> {
         {
             return Some(attr.span);
         }
+        if attr.has_name(sym::cfg_attr)
+            && let Some(list) = attr.meta_item_list()
+            && let Some((cond, _targets)) = list.split_first()
+            && meta_item_has_positive_test(cond)
+        {
+            return Some(attr.span);
+        }
     }
     None
+}
+
+/// Returns `true` for `#[cfg_attr(not(test), expect|allow(...))]`.
+pub fn ast_has_cfg_attr_not_test_suppression(attr: &ast::Attribute) -> bool {
+    attr.has_name(sym::cfg_attr)
+        && attr.meta_item_list().is_some_and(|list| {
+            list.split_first().is_some_and(|(cond, targets)| {
+                meta_item_has_negated_test(cond)
+                    && targets.iter().any(meta_item_is_expect_or_allow)
+            })
+        })
+}
+
+/// Returns `true` for `#[cfg_attr(dylint_lib = "milp_dylint", expect|allow(...))]`.
+pub fn ast_has_cfg_attr_dylint_suppression(attr: &ast::Attribute) -> bool {
+    attr.has_name(sym::cfg_attr)
+        && attr.meta_item_list().is_some_and(|list| {
+            list.split_first().is_some_and(|(cond, targets)| {
+                meta_item_mentions_milp_dylint(cond)
+                    && targets.iter().any(meta_item_is_expect_or_allow)
+            })
+        })
 }
 
 /// Returns the path segments of `def_id` (excluding crate root).

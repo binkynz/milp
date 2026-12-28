@@ -34,6 +34,7 @@ mod verify;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::marker::PhantomData;
 
 use milp_exact::Rational;
 
@@ -239,19 +240,113 @@ pub enum Goal {
     Range(Interval<Rational>),
 }
 
-/// Complete VIPR proof.
+/// Typestate marker for a certificate whose steps have not yet been verified.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Unverified;
+
+/// Typestate marker for a certificate that has passed verification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Verified;
+
+/// Complete VIPR proof parameterized by its verification state.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Certificate {
-    /// Variables of the model.
-    pub vars: IndexVec<OrigCol, Variable>,
-    /// Objective of the model.
-    pub objective: Objective,
-    /// Facts taken from the model.
-    pub axioms: Vec<Fact>,
-    /// Relation to prove.
-    pub goal: Goal,
-    /// Feasible points.
-    pub solutions: Vec<Solution>,
-    /// Derived facts; each may use all facts before it.
-    pub steps: Vec<Derivation>,
+pub struct Certificate<State = Unverified> {
+    vars: IndexVec<OrigCol, Variable>,
+    objective: Objective,
+    axioms: Vec<Fact>,
+    goal: Goal,
+    solutions: Vec<Solution>,
+    steps: Vec<Derivation>,
+    state: PhantomData<State>,
+}
+
+impl<State> Certificate<State> {
+    /// Returns the declared variables.
+    #[must_use]
+    pub const fn vars(&self) -> &IndexVec<OrigCol, Variable> {
+        &self.vars
+    }
+
+    /// Returns the model objective.
+    #[must_use]
+    pub const fn objective(&self) -> &Objective {
+        &self.objective
+    }
+
+    /// Returns the facts taken from the model.
+    #[must_use]
+    pub fn axioms(&self) -> &[Fact] {
+        &self.axioms
+    }
+
+    /// Returns the relation the certificate sets out to prove.
+    #[must_use]
+    pub const fn goal(&self) -> &Goal {
+        &self.goal
+    }
+
+    /// Returns the listed feasible points.
+    #[must_use]
+    pub fn solutions(&self) -> &[Solution] {
+        &self.solutions
+    }
+
+    /// Returns the derived steps in replay order.
+    #[must_use]
+    pub fn steps(&self) -> &[Derivation] {
+        &self.steps
+    }
+}
+
+impl Certificate<Unverified> {
+    /// Constructs an unverified proof draft from its sections.
+    #[must_use]
+    pub fn draft(
+        vars: IndexVec<OrigCol, Variable>,
+        objective: Objective,
+        axioms: Vec<Fact>,
+        goal: Goal,
+        solutions: Vec<Solution>,
+        steps: Vec<Derivation>,
+    ) -> Certificate<Unverified> {
+        Certificate {
+            vars,
+            objective,
+            axioms,
+            goal,
+            solutions,
+            steps,
+            state: PhantomData,
+        }
+    }
+
+    /// Mutable access to declared variables before verification.
+    pub fn vars_mut(&mut self) -> &mut IndexVec<OrigCol, Variable> {
+        &mut self.vars
+    }
+
+    /// Mutable access to the objective before verification.
+    pub fn objective_mut(&mut self) -> &mut Objective {
+        &mut self.objective
+    }
+
+    /// Mutable access to axioms before verification.
+    pub fn axioms_mut(&mut self) -> &mut Vec<Fact> {
+        &mut self.axioms
+    }
+
+    /// Replaces the goal before verification.
+    pub fn set_goal(&mut self, goal: Goal) {
+        self.goal = goal;
+    }
+
+    /// Mutable access to listed solutions before verification.
+    pub fn solutions_mut(&mut self) -> &mut Vec<Solution> {
+        &mut self.solutions
+    }
+
+    /// Mutable access to derived steps before verification.
+    pub fn steps_mut(&mut self) -> &mut Vec<Derivation> {
+        &mut self.steps
+    }
 }

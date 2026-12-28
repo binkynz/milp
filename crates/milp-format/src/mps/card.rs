@@ -1,6 +1,6 @@
 //! Splits MPS data records into fields, by column ranges or by whitespace.
 
-use crate::error::Error;
+use crate::error::{Error, Format, ParseReason};
 
 /// One input line and its one-based number.
 #[derive(Clone, Copy, Debug)]
@@ -13,9 +13,9 @@ pub(super) struct Line<'a> {
 
 impl<'a> Line<'a> {
     /// Reports a violated rule on this line.
-    pub(super) const fn error(self, reason: &'static str) -> Error {
+    pub(super) const fn error(self, reason: ParseReason) -> Error {
         Error::Parse {
-            format: "mps",
+            format: Format::Mps,
             line: self.number,
             reason,
         }
@@ -24,7 +24,7 @@ impl<'a> Line<'a> {
     /// Reports an unsupported feature on this line.
     pub(super) const fn unsupported(self, feature: &'static str) -> Error {
         Error::Unsupported {
-            format: "mps",
+            format: Format::Mps,
             feature,
             line: Some(self.number),
         }
@@ -107,7 +107,7 @@ impl BoundKind {
             "UI" => BoundKind::IntegerUpper,
             "SC" => return Err(line.unsupported("semi-continuous bound")),
             "SI" => return Err(line.unsupported("semi-integer bound")),
-            _ => return Err(line.error("unknown bound type")),
+            _ => return Err(line.error(ParseReason::UnknownBoundType)),
         })
     }
 
@@ -152,10 +152,10 @@ pub(super) enum Splitter {
 impl Splitter {
     /// Splits a `ROWS` record into row type and name.
     pub(super) fn row(self, line: Line<'_>) -> Result<(&str, &str), Error> {
-        const REASON: &str = "a row record needs a type and a name";
+        const REASON: ParseReason = ParseReason::InvalidRowRecord;
         match self {
-            Splitter::Free => match Tokens::split(line)?.as_slice() {
-                &[kind, name] => Ok((kind, name)),
+            Splitter::Free => match Tokens::split(line)?.0 {
+                [Some(kind), Some(name), None, None, None] => Ok((kind, name)),
                 _ => Err(line.error(REASON)),
             },
             Splitter::Fixed => {
@@ -173,7 +173,7 @@ impl Splitter {
 
     /// Splits a `COLUMNS` record.
     pub(super) fn column(self, line: Line<'_>) -> Result<ColumnCard<'_>, Error> {
-        const REASON: &str = "a column record needs a name and one or two row and value pairs";
+        const REASON: ParseReason = ParseReason::InvalidColumnRecord;
         let VectorCard { set, pairs } = match self {
             Splitter::Free => Tokens::split(line)?.entries(line, REASON)?,
             Splitter::Fixed => {
@@ -198,7 +198,7 @@ impl Splitter {
 
     /// Splits an `RHS` or `RANGES` record.
     pub(super) fn vector(self, line: Line<'_>) -> Result<VectorCard<'_>, Error> {
-        const REASON: &str = "a record needs one or two row and value pairs";
+        const REASON: ParseReason = ParseReason::InvalidVectorRecord;
         match self {
             Splitter::Free => Tokens::split(line)?.entries(line, REASON),
             Splitter::Fixed => Fields::split(line)?.entries(line, REASON),
@@ -211,7 +211,7 @@ impl Splitter {
         line: Line<'_>,
         is_column: impl Fn(&str) -> bool,
     ) -> Result<BoundCard<'_>, Error> {
-        const REASON: &str = "wrong number of fields in a bound record";
+        const REASON: ParseReason = ParseReason::InvalidBoundRecord;
         let card = match self {
             Splitter::Fixed => {
                 let fields = Fields::split(line)?;
@@ -228,17 +228,24 @@ impl Splitter {
             }
             Splitter::Free => {
                 let tokens = Tokens::split(line)?;
-                let (kind, rest) = match tokens.as_slice() {
-                    [kind, rest @ ..] => (BoundKind::parse(line, kind)?, rest),
-                    [] => return Err(line.error(REASON)),
-                };
-                let (set, column, value) = match *rest {
-                    [column] => (None, column, None),
-                    [set, column] if !kind.needs_value() && is_column(column) => {
-                        (Some(set), column, None)
+                let (kind, set, column, value) = match tokens.0 {
+                    [Some(kind), Some(column), None, None, None] => {
+                        (BoundKind::parse(line, kind)?, None, column, None)
                     }
-                    [column, value] => (None, column, Some(value)),
-                    [set, column, value] => (Some(set), column, Some(value)),
+                    [Some(kind), Some(set), Some(column), None, None] => {
+                        let parsed = BoundKind::parse(line, kind)?;
+                        if !parsed.needs_value() && is_column(column) {
+                            (parsed, Some(set), column, None)
+                        } else {
+                            (parsed, None, set, Some(column))
+                        }
+                    }
+                    [Some(kind), Some(set), Some(column), Some(value), None] => (
+                        BoundKind::parse(line, kind)?,
+                        Some(set),
+                        column,
+                        Some(value),
+                    ),
                     _ => return Err(line.error(REASON)),
                 };
                 BoundCard {
@@ -250,7 +257,7 @@ impl Splitter {
             }
         };
         if card.kind.needs_value() && card.value.is_none() {
-            return Err(line.error("the bound type needs a value"));
+            return Err(line.error(ParseReason::MissingBoundValue));
         }
         Ok(card)
     }
@@ -269,41 +276,34 @@ impl Pair<'_> {
     }
 }
 
-/// Whitespace-separated fields of one record.
-struct Tokens<'a> {
-    items: [&'a str; 5],
-    len: usize,
-}
+/// Whitespace-separated fields of one record (at most five).
+struct Tokens<'a>([Option<&'a str>; 5]);
 
 impl<'a> Tokens<'a> {
     fn split(line: Line<'a>) -> Result<Tokens<'a>, Error> {
-        let mut tokens = Tokens {
-            items: [""; 5],
-            len: 0,
-        };
+        let mut items = [None; 5];
+        let mut slots = items.iter_mut();
         for token in line.text.split_whitespace() {
-            let slot = tokens
-                .items
-                .get_mut(tokens.len)
-                .ok_or_else(|| line.error("too many fields in a record"))?;
-            *slot = token;
-            tokens.len += 1;
+            let slot = slots
+                .next()
+                .ok_or_else(|| line.error(ParseReason::TooManyFields))?;
+            *slot = Some(token);
         }
-        Ok(tokens)
-    }
-
-    fn as_slice(&self) -> &[&'a str] {
-        self.items.get(..self.len).unwrap_or(&[])
+        Ok(Tokens(items))
     }
 
     /// Reads an optional leading name and one or two pairs.
-    fn entries(&self, line: Line<'a>, reason: &'static str) -> Result<VectorCard<'a>, Error> {
+    fn entries(&self, line: Line<'a>, reason: ParseReason) -> Result<VectorCard<'a>, Error> {
         let pair = |row, value| Some(Pair { row, value });
-        let (set, pairs) = match *self.as_slice() {
-            [row, value] => (None, [pair(row, value), None]),
-            [set, row, value] => (Some(set), [pair(row, value), None]),
-            [row, value, other, second] => (None, [pair(row, value), pair(other, second)]),
-            [set, row, value, other, second] => {
+        let (set, pairs) = match self.0 {
+            [Some(row), Some(value), None, None, None] => (None, [pair(row, value), None]),
+            [Some(set), Some(row), Some(value), None, None] => {
+                (Some(set), [pair(row, value), None])
+            }
+            [Some(row), Some(value), Some(other), Some(second), None] => {
+                (None, [pair(row, value), pair(other, second)])
+            }
+            [Some(set), Some(row), Some(value), Some(other), Some(second)] => {
                 (Some(set), [pair(row, value), pair(other, second)])
             }
             _ => return Err(line.error(reason)),
@@ -322,25 +322,25 @@ struct Fields<'a> {
 
 impl<'a> Fields<'a> {
     /// Zero-based byte columns that no field covers.
-    const GAPS: [(usize, usize); 7] = [
-        (0, 1),
-        (3, 4),
-        (12, 14),
-        (22, 24),
-        (36, 39),
-        (47, 49),
-        (61, usize::MAX),
+    const GAPS: [(usize, Option<usize>); 7] = [
+        (0, Some(1)),
+        (3, Some(4)),
+        (12, Some(14)),
+        (22, Some(24)),
+        (36, Some(39)),
+        (47, Some(49)),
+        (61, None),
     ];
 
     fn split(line: Line<'a>) -> Result<Fields<'a>, Error> {
         if !line.text.is_ascii() || line.text.contains('\t') {
-            return Err(line.error("a fixed-column record must be ASCII without tabs"));
+            return Err(line.error(ParseReason::NonAsciiOrTabInFixed));
         }
-        if Self::GAPS
-            .iter()
-            .any(|&(start, end)| !line.field(start, end).is_empty())
-        {
-            return Err(line.error("text outside the fields of a fixed-column record"));
+        if Self::GAPS.iter().any(|&(start, end)| match end {
+            Some(stop) => !line.field(start, stop).is_empty(),
+            None => !line.text.get(start..).map_or("", str::trim).is_empty(),
+        }) {
+            return Err(line.error(ParseReason::TextOutsideFixedFields));
         }
         Ok(Fields {
             kind: line.field(1, 3),
@@ -362,7 +362,7 @@ impl<'a> Fields<'a> {
     }
 
     /// Reads an optional leading name and one or two pairs.
-    fn entries(self, line: Line<'a>, reason: &'static str) -> Result<VectorCard<'a>, Error> {
+    fn entries(self, line: Line<'a>, reason: ParseReason) -> Result<VectorCard<'a>, Error> {
         if !self.kind.is_empty()
             || !self.first.is_complete()
             || !(self.second.is_empty() || self.second.is_complete())

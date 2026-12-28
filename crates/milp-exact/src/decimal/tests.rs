@@ -89,7 +89,7 @@ fn arithmetic_aligns_scales() {
     assert_eq!(sum, Some(decimal("-298.75")));
     assert_eq!(
         decimal("1.25").checked_add(&decimal("8.75")),
-        Some(Decimal::from(10))
+        Some(Decimal::from(10_i64))
     );
     assert_eq!(
         decimal("0.5").checked_mul(&decimal("-0.2")),
@@ -109,6 +109,19 @@ fn conversion_to_rational_is_exact() {
     assert_eq!(
         decimal("3e40").to_rational(),
         Rational::from(BigInt::from(3) * BigInt::from(10).pow(40))
+    );
+    assert_eq!(
+        Rational::from(decimal("0.25")),
+        Rational::new(1, 4).unwrap()
+    );
+    assert_eq!(Decimal::from(i128::MAX).to_string(), i128::MAX.to_string());
+    assert_eq!(
+        Decimal::try_from(&Rational::new(1, 3).unwrap()),
+        Err(Error::NonTerminating)
+    );
+    assert_eq!(
+        Decimal::try_from(Rational::new(3, 8).unwrap()),
+        Ok(decimal("0.375"))
     );
 }
 

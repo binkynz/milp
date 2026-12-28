@@ -5,8 +5,7 @@
 
 use std::fmt;
 
-use crate::index::{self, IndexVec};
-use crate::invariant;
+use crate::index::{self, CapacityError, IndexVec, Key, TableKind};
 
 index::define_index_id! {
     /// Column index in the original input problem space.
@@ -63,6 +62,11 @@ index::define_index_id! {
     pub struct FamilyId;
 }
 
+index::define_index_id! {
+    /// Identifier of an objective within a model.
+    pub struct ObjectiveId;
+}
+
 macro_rules! impl_id_display {
     ($($ty:ty => $prefix:literal),+ $(,)?) => {
         $(
@@ -87,6 +91,7 @@ impl_id_display! {
     CutRow => "crow",
     RuleId => "rule",
     FamilyId => "fam",
+    ObjectiveId => "obj",
 }
 
 /// Stable 64-bit identifier of a branch-and-bound search node.
@@ -140,7 +145,7 @@ impl WorkerId {
 
     /// Returns the worker index as `usize`.
     #[must_use]
-    pub const fn index(self) -> usize {
+    pub fn index(self) -> usize {
         crate::util::u16_to_usize(self.0)
     }
 }
@@ -176,88 +181,59 @@ impl fmt::Display for CutId {
     }
 }
 
-mod sealed {
-    pub trait ColSpaceSealed {}
-    pub trait RowSpaceSealed {}
-}
-
-/// Marker trait sealing column index spaces accepted by [`ColMap`].
-pub trait ColSpace: sealed::ColSpaceSealed + index::Key {}
-
-/// Marker trait sealing row index spaces accepted by [`RowMap`].
-pub trait RowSpace: sealed::RowSpaceSealed + index::Key {}
-
-impl sealed::ColSpaceSealed for OrigCol {}
-impl sealed::ColSpaceSealed for PresolvedCol {}
-impl sealed::ColSpaceSealed for BlockCol {}
-impl sealed::ColSpaceSealed for LpCol {}
-impl ColSpace for OrigCol {}
-impl ColSpace for PresolvedCol {}
-impl ColSpace for BlockCol {}
-impl ColSpace for LpCol {}
-
-impl sealed::RowSpaceSealed for OrigRow {}
-impl sealed::RowSpaceSealed for PresolvedRow {}
-impl sealed::RowSpaceSealed for BlockRow {}
-impl sealed::RowSpaceSealed for LpRow {}
-impl sealed::RowSpaceSealed for CutRow {}
-impl RowSpace for OrigRow {}
-impl RowSpace for PresolvedRow {}
-impl RowSpace for BlockRow {}
-impl RowSpace for LpRow {}
-impl RowSpace for CutRow {}
-
-/// Typed partial mapping from column space `Src` to column space `Dst`.
+/// Typed partial mapping from index space `Src` to index space `Dst`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ColMap<Src, Dst> {
+pub struct SpaceMap<Src, Dst> {
     entries: IndexVec<Src, Option<Dst>>,
 }
 
-impl<Src: ColSpace, Dst: ColSpace> ColMap<Src, Dst> {
-    /// Creates an empty column map.
+impl<Src: Key, Dst: Key> SpaceMap<Src, Dst> {
+    /// Creates an empty space map.
     #[must_use]
-    pub fn new() -> ColMap<Src, Dst> {
-        ColMap {
+    pub fn new() -> SpaceMap<Src, Dst> {
+        SpaceMap {
             entries: IndexVec::new(),
         }
     }
 
-    /// Creates an empty column map preallocated for `capacity` source columns.
+    /// Creates an empty space map preallocated for `capacity` source entries.
     #[must_use]
-    pub fn with_capacity(capacity: usize) -> ColMap<Src, Dst> {
-        ColMap {
+    pub fn with_capacity(capacity: usize) -> SpaceMap<Src, Dst> {
+        SpaceMap {
             entries: IndexVec::with_capacity(capacity),
         }
     }
 
-    /// Wraps a dense index vector of optional target columns.
+    /// Wraps a dense index vector of optional target indices.
     #[must_use]
-    pub fn from_entries(entries: IndexVec<Src, Option<Dst>>) -> ColMap<Src, Dst> {
-        ColMap { entries }
+    pub fn from_entries(entries: IndexVec<Src, Option<Dst>>) -> SpaceMap<Src, Dst> {
+        SpaceMap { entries }
     }
 
-    /// Appends the next source column's optional target column.
+    /// Appends the next source entry's optional target index.
     ///
     /// # Errors
     ///
-    /// Returns [`invariant::Error`] if the map length would exceed `u32::MAX`.
-    pub fn push(&mut self, target: Option<Dst>) -> Result<Src, invariant::Error> {
-        self.entries.push(target)
+    /// Returns [`CapacityError`] if the map length would exceed `u32::MAX`.
+    pub fn push(&mut self, target: Option<Dst>) -> Result<Src, CapacityError> {
+        self.entries
+            .push(target)
+            .map_err(|err| err.with_kind(TableKind::SpaceMap))
     }
 
-    /// Looks up the target column for `src`, returning `None` if unmapped or out of bounds.
+    /// Looks up the target index for `src`, returning `None` if unmapped or out of bounds.
     #[must_use]
     pub fn get(&self, src: Src) -> Option<Dst> {
         self.entries.get(src).copied().flatten()
     }
 
-    /// Returns the number of source column slots recorded.
+    /// Returns the number of source slots recorded.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` when no source column slots are recorded.
+    /// Returns `true` when no source slots are recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -270,97 +246,36 @@ impl<Src: ColSpace, Dst: ColSpace> ColMap<Src, Dst> {
 
     /// Composes `self: Src -> Dst` with `next: Dst -> Out` into `Src -> Out`.
     #[must_use]
-    pub fn compose<Out: ColSpace>(&self, next: &ColMap<Dst, Out>) -> ColMap<Src, Out> {
-        let entries = self
-            .entries
-            .iter()
-            .map(|(_, target)| target.and_then(|mid| next.get(mid)))
-            .collect();
-        ColMap { entries }
-    }
-}
-
-impl<Src: ColSpace, Dst: ColSpace> Default for ColMap<Src, Dst> {
-    fn default() -> ColMap<Src, Dst> {
-        ColMap::new()
-    }
-}
-
-/// Typed partial mapping from row space `Src` to row space `Dst`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RowMap<Src, Dst> {
-    entries: IndexVec<Src, Option<Dst>>,
-}
-
-impl<Src: RowSpace, Dst: RowSpace> RowMap<Src, Dst> {
-    /// Creates an empty row map.
-    #[must_use]
-    pub fn new() -> RowMap<Src, Dst> {
-        RowMap {
-            entries: IndexVec::new(),
+    pub fn compose<Out: Key>(&self, next: &SpaceMap<Dst, Out>) -> SpaceMap<Src, Out> {
+        SpaceMap {
+            entries: self
+                .entries
+                .map_values(|target| target.and_then(|mid| next.get(mid))),
         }
     }
+}
 
-    /// Creates an empty row map preallocated for `capacity` source rows.
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> RowMap<Src, Dst> {
-        RowMap {
-            entries: IndexVec::with_capacity(capacity),
-        }
-    }
-
-    /// Wraps a dense index vector of optional target rows.
-    #[must_use]
-    pub fn from_entries(entries: IndexVec<Src, Option<Dst>>) -> RowMap<Src, Dst> {
-        RowMap { entries }
-    }
-
-    /// Appends the next source row's optional target row.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`invariant::Error`] if the map length would exceed `u32::MAX`.
-    pub fn push(&mut self, target: Option<Dst>) -> Result<Src, invariant::Error> {
-        self.entries.push(target)
-    }
-
-    /// Looks up the target row for `src`, returning `None` if unmapped or out of bounds.
-    #[must_use]
-    pub fn get(&self, src: Src) -> Option<Dst> {
-        self.entries.get(src).copied().flatten()
-    }
-
-    /// Returns the number of source row slots recorded.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns `true` when no source row slots are recorded.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Iterates over all `(src, Option<dst>)` entries in ascending source order.
-    pub fn iter(&self) -> impl Iterator<Item = (Src, Option<Dst>)> + '_ {
-        self.entries.iter().map(|(src, dst)| (src, *dst))
-    }
-
-    /// Composes `self: Src -> Dst` with `next: Dst -> Out` into `Src -> Out`.
-    #[must_use]
-    pub fn compose<Out: RowSpace>(&self, next: &RowMap<Dst, Out>) -> RowMap<Src, Out> {
-        let entries = self
-            .entries
-            .iter()
-            .map(|(_, target)| target.and_then(|mid| next.get(mid)))
-            .collect();
-        RowMap { entries }
+impl<Src: Key, Dst: Key> Default for SpaceMap<Src, Dst> {
+    fn default() -> SpaceMap<Src, Dst> {
+        SpaceMap::new()
     }
 }
 
-impl<Src: RowSpace, Dst: RowSpace> Default for RowMap<Src, Dst> {
-    fn default() -> RowMap<Src, Dst> {
-        RowMap::new()
+/// Typed partial mapping between column spaces.
+pub type ColMap<Src, Dst> = SpaceMap<Src, Dst>;
+
+/// Typed partial mapping between row spaces.
+pub type RowMap<Src, Dst> = SpaceMap<Src, Dst>;
+
+impl crate::rng::DeterministicRng {
+    /// Creates a deterministic stream keyed by `(seed, level, restart, worker)`.
+    #[must_use]
+    pub fn from_context(
+        seed: u64,
+        level: u32,
+        restart: u32,
+        worker: WorkerId,
+    ) -> crate::rng::DeterministicRng {
+        crate::rng::DeterministicRng::from_worker_coords(seed, level, restart, worker.get())
     }
 }

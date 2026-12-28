@@ -1,6 +1,7 @@
 //! Unit and property tests for [`Value`].
 
 use std::collections::BTreeSet;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use proptest::prelude::*;
 
@@ -103,6 +104,86 @@ fn from_f64_converts_exact_dyadics_and_rejects_out_of_range() {
     assert_eq!(Value::from_f64(1024.0), Some(Value::from_i64(1024)));
     assert_eq!(Value::from_f64(1e200), None);
     assert_eq!(Value::from_f64(1e-200), None);
+}
+
+#[test]
+fn is_positive_and_checked_recip_cover_signs_and_bounds() {
+    assert!(!Value::ZERO.is_positive());
+    assert!(Value::ONE.is_positive());
+    assert!(value(3, 7).is_positive());
+    assert!(!value(-3, 7).is_positive());
+
+    assert_eq!(Value::ZERO.checked_recip(), None);
+    assert_eq!(Value::ONE.checked_recip(), Some(Value::ONE));
+    assert_eq!(value(3, 7).checked_recip(), Some(value(7, 3)));
+    assert_eq!(value(-3, 7).checked_recip(), Some(value(-7, 3)));
+    assert_eq!(Value::from_integer(Wide::MIN).checked_recip(), None);
+    assert_eq!(
+        Value::from_integer(Wide::MAX).checked_recip(),
+        Value::new(Wide::ONE, Wide::MAX)
+    );
+}
+
+#[test]
+fn from_convergent_exact_recovers_exact_and_bounded_rationals() {
+    let nz64 = |n| NonZeroU64::new(n).unwrap();
+    let nz32 = |n| NonZeroU32::new(n).unwrap();
+
+    // Exact rational with zero tolerance and negative sign.
+    let target = value(-2, 7);
+    assert_eq!(
+        Value::from_convergent_exact(&target, nz64(10), &Value::ZERO, nz32(16)),
+        Some(target)
+    );
+    // Zero and small magnitude within exact abs_tol snap to zero.
+    assert_eq!(
+        Value::from_convergent_exact(&Value::ZERO, nz64(10), &Value::ZERO, nz32(1)),
+        Some(Value::ZERO)
+    );
+    assert_eq!(
+        Value::from_convergent_exact(&value(1, 1000), nz64(10), &value(1, 100), nz32(8)),
+        Some(Value::ZERO)
+    );
+    // Negative tolerance is rejected.
+    assert_eq!(
+        Value::from_convergent_exact(&value(1, 3), nz64(10), &value(-1, 100), nz32(8)),
+        None
+    );
+    // Continued fraction approximation of 355/113.
+    let pi_approx = value(355, 113);
+    assert_eq!(
+        Value::from_convergent_exact(&pi_approx, nz64(10), &value(1, 100), nz32(16)),
+        Some(value(22, 7))
+    );
+    assert_eq!(
+        Value::from_convergent_exact(&pi_approx, nz64(10), &value(1, 1000), nz32(16)),
+        None
+    );
+    // Step limit stops early.
+    assert_eq!(
+        Value::from_convergent_exact(&pi_approx, nz64(10), &value(1, 100), nz32(1)),
+        None
+    );
+    // Cross-multiplication remains exact for near-Wide::MAX values.
+    let big_num = Wide::MAX.checked_sub(&Wide::ONE).unwrap();
+    let near_one = Value::new(big_num, Wide::MAX).unwrap();
+    assert_eq!(
+        Value::from_convergent_exact(&near_one, nz64(10), &value(1, 100), nz32(8)),
+        Some(Value::ONE)
+    );
+}
+
+#[test]
+fn lossless_from_impls_preserve_values() {
+    assert_eq!(Value::from(42_i64), Value::from_i64(42));
+    assert_eq!(Value::from(-99_i128), Value::from_i128(-99));
+    assert_eq!(Value::from(Wide::MAX), Value::from_integer(Wide::MAX));
+    assert_eq!(Wide::from(42_i64), Wide::from_i64(42));
+    assert_eq!(Wide::from(-99_i128), Wide::from_i128(-99));
+    assert_eq!(
+        crate::vast::Vast::from(Wide::MIN).to_wide(),
+        Some(Wide::MIN)
+    );
 }
 
 #[test]

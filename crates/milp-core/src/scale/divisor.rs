@@ -15,7 +15,7 @@ impl Magnitude {
     pub(super) fn of(integer: &Rational) -> Option<Magnitude> {
         let numerator = integer.numerator();
         let twos = i64::from(Integer::trailing_zeros(&*numerator)?);
-        let width = i64::from(Integer::bit_length(&*numerator)) - twos;
+        let width = i64::from(Integer::bit_length(&*numerator)).checked_sub(twos)?;
         Some(Magnitude {
             twos,
             // An odd number above one stays strictly below the next power of two.

@@ -1,0 +1,43 @@
+error: `let Ok(...)` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion_strict.rs:5:8
+   |
+LL |     if let Ok(val) = u32::try_from(x) { val } else { 0 }
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, match explicitly on `Err`, or use a canonical helper in `milp_core::util`
+   = note: `#[deny(swallowed_conversion_error)]` on by default
+
+error: `let Ok(...)` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion_strict.rs:9:16
+   |
+LL |     if flag && let Ok(val) = u32::try_from(x) { val } else { 0 }
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, match explicitly on `Err`, or use a canonical helper in `milp_core::util`
+
+error: `.ok().unwrap_or()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion_strict.rs:13:5
+   |
+LL |     u32::try_from(x).ok().unwrap_or(0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return an `Option`, or use a canonical helper in `milp_core::util`
+
+error: `.ok().unwrap_or_default()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion_strict.rs:17:5
+   |
+LL |     u32::try_from(x).ok().unwrap_or_default()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return an `Option`, or use a canonical helper in `milp_core::util`
+
+error: `.ok().unwrap_or_else()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion_strict.rs:21:5
+   |
+LL |     u32::try_from(x).ok().unwrap_or_else(|| 7)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return an `Option`, or use a canonical helper in `milp_core::util`
+
+error: aborting due to 5 previous errors
+

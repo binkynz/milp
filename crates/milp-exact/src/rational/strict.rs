@@ -121,6 +121,12 @@ impl From<PositiveRational> for Rational {
     }
 }
 
+impl From<NonZeroU64> for PositiveRational {
+    fn from(value: NonZeroU64) -> Self {
+        Self::from_nonzero_u64(value)
+    }
+}
+
 impl TryFrom<Rational> for PositiveRational {
     type Error = Error;
 

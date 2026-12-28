@@ -73,8 +73,12 @@ impl System {
         integer: Magnitude,
         bits: u32,
         entry: Entry,
-    ) {
+    ) -> Result<(), invariant::Error> {
         let Magnitude { twos, odd_bits } = integer;
+        let limit_weight = i64::from(bits)
+            .checked_sub(odd_bits)
+            .and_then(|weight| weight.checked_sub(twos))
+            .ok_or_else(|| invariant::Error::new(Origin::Core, "scaling edge weight overflow"))?;
         self.edges.push(Edge {
             from: value,
             to: unit,
@@ -84,9 +88,10 @@ impl System {
         self.edges.push(Edge {
             from: unit,
             to: value,
-            weight: i64::from(bits) - odd_bits - twos,
+            weight: limit_weight,
             entry: Some(entry),
         });
+        Ok(())
     }
 
     /// Returns `true` if all exponents can stay zero.
@@ -98,11 +103,18 @@ impl System {
     ///
     /// Returns an entry that takes part in a contradiction when there are none.
     pub(super) fn solve(&mut self) -> Result<Option<Entry>, invariant::Error> {
-        let mut parents: Vec<Option<Edge>> = vec![None; self.exponents.len()];
-        loop {
+        let max_iterations = self.exponents.len();
+        let mut parents: Vec<Option<Edge>> = vec![None; max_iterations];
+        for _ in 0..max_iterations {
             let mut is_changed = false;
             for edge in &self.edges {
-                let candidate = *edge.from.of(&self.exponents)? + edge.weight;
+                let candidate = edge
+                    .from
+                    .of(&self.exponents)?
+                    .checked_add(edge.weight)
+                    .ok_or_else(|| {
+                        invariant::Error::new(Origin::Core, "scaling exponent overflow")
+                    })?;
                 let exponent = edge.to.of_mut(&mut self.exponents)?;
                 if candidate < *exponent {
                     *exponent = candidate;
@@ -117,11 +129,20 @@ impl System {
                 return limit_on_cycle(&parents, node).map(Some);
             }
         }
+        if let Some(node) = find_cycle(&parents)? {
+            return limit_on_cycle(&parents, node).map(Some);
+        }
+        Err(invariant::Error::new(
+            Origin::Core,
+            "scaling difference constraints exceeded iteration limit",
+        ))
     }
 
     /// Returns the solved exponent of `node` relative to [`ORIGIN`](Self::ORIGIN).
     pub(super) fn exponent(&self, node: Node) -> Result<i64, invariant::Error> {
-        Ok(*node.of(&self.exponents)? - *System::ORIGIN.of(&self.exponents)?)
+        node.of(&self.exponents)?
+            .checked_sub(*System::ORIGIN.of(&self.exponents)?)
+            .ok_or_else(|| invariant::Error::new(Origin::Core, "scaling exponent overflow"))
     }
 }
 

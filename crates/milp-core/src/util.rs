@@ -1,17 +1,9 @@
-//! Shared lossless numeric conversions, bit iteration, hashing, and deterministic sorting.
+//! Shared lossless numeric conversions, bit iteration, and deterministic sorting.
 
 use std::iter::FusedIterator;
-#[cfg(feature = "threads")]
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[cfg(not(any(target_pointer_width = "32", target_pointer_width = "64")))]
 compile_error!("milp-core requires a 32-bit or 64-bit pointer width");
-
-/// Standard 64-bit FNV-1a offset basis.
-pub const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-
-/// Standard 64-bit FNV-1a prime multiplier.
-pub const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Losslessly widens a `u32` to `usize` on 32-bit and 64-bit targets.
 #[must_use]
@@ -140,23 +132,6 @@ impl ExactSizeIterator for BitIter {}
 
 impl FusedIterator for BitIter {}
 
-/// Computes the deterministic 64-bit FNV-1a hash of `bytes`.
-#[must_use]
-pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
-    fnv1a_64_update(FNV1A_64_OFFSET_BASIS, bytes)
-}
-
-/// Folds `bytes` into an existing 64-bit FNV-1a hash `state`.
-#[must_use]
-pub const fn fnv1a_64_update(mut state: u64, mut bytes: &[u8]) -> u64 {
-    while let Some((&byte, rest)) = bytes.split_first() {
-        state ^= byte as u64;
-        state = state.wrapping_mul(FNV1A_64_PRIME);
-        bytes = rest;
-    }
-    state
-}
-
 /// Sorts `items` by descending `score` under [`f64::total_cmp`], breaking ties by
 /// ascending `key`.
 pub fn sort_by_score_desc<T, K: Ord>(
@@ -171,16 +146,11 @@ pub fn sort_by_score_desc<T, K: Ord>(
     });
 }
 
-#[cfg(feature = "threads")]
-pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Widens `u16` to `usize` losslessly in `const` contexts.
+/// Widens `u16` to `usize` losslessly.
 #[inline]
 #[must_use]
-pub const fn u16_to_usize(value: u16) -> usize {
-    value as usize
+pub fn u16_to_usize(value: u16) -> usize {
+    usize::from(value)
 }
 
 /// Widens `u32` to `u64` losslessly in `const` contexts.
@@ -217,20 +187,6 @@ pub fn f64_min(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Clamps `value` to `[lo, hi]` using [`f64_max`] and [`f64_min`], propagating `NaN`.
-#[inline]
-#[must_use]
-pub fn f64_clamp(value: f64, lo: f64, hi: f64) -> f64 {
-    f64_min(f64_max(value, lo), hi)
-}
-
-/// Validates that `count` fits in `u32`, returning `None` on overflow.
-#[inline]
-#[must_use]
-pub fn checked_u32(count: usize) -> Option<u32> {
-    u32::try_from(count).ok()
-}
-
 /// Narrows an exact `i128` model coefficient or bound to `i64`, rejecting `i64::MIN`
 /// so exact negation and magnitude extraction never overflow.
 #[inline]
@@ -238,23 +194,6 @@ pub fn checked_u32(count: usize) -> Option<u32> {
 pub fn narrow_model_i64(value: i128) -> Option<i64> {
     match i64::try_from(value) {
         Ok(narrowed) if narrowed != i64::MIN => Some(narrowed),
-        _ => None,
-    }
-}
-
-/// Shifts a finite `i64` endpoint by `delta` in `i128` and narrows back via
-/// [`narrow_model_i64`], leaving [`crate::domain::Endpoint::Unbounded`] unchanged.
-#[inline]
-#[must_use]
-pub fn shift_endpoint_i128(
-    endpoint: crate::domain::Endpoint<i64>,
-    delta: i128,
-) -> Option<crate::domain::Endpoint<i64>> {
-    match endpoint {
-        crate::domain::Endpoint::Unbounded => Some(crate::domain::Endpoint::Unbounded),
-        crate::domain::Endpoint::Finite(bound) => i128::from(bound)
-            .checked_add(delta)
-            .and_then(narrow_model_i64)
-            .map(crate::domain::Endpoint::Finite),
+        Ok(_) | Err(_) => None,
     }
 }

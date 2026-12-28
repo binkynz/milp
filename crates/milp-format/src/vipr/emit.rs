@@ -10,9 +10,7 @@ use milp_exact::Rational;
 use sha2::{Digest as _, Sha256};
 
 use super::Digest;
-use crate::error::Error;
-
-const FORMAT: &str = "vipr";
+use crate::error::{Error, Format};
 
 /// Writer wrapper that updates a [`Sha256`] state with the exact bytes written.
 struct HashingWriter<W> {
@@ -51,15 +49,18 @@ impl<W: Write> Emitter<W> {
     }
 
     /// Writes `cert` and returns the SHA-256 [`Digest`] of the emitted wire bytes.
-    pub(super) fn write_certificate(mut self, cert: &Certificate) -> Result<Digest, Error> {
+    pub(super) fn write_certificate<State>(
+        mut self,
+        cert: &Certificate<State>,
+    ) -> Result<Digest, Error> {
         self.write_str("VER 1.0\n")?;
         self.write_vars(cert)?;
         self.write_int(cert)?;
         self.write_objective(cert)?;
-        self.write_axioms(&cert.axioms)?;
-        self.write_goal(&cert.goal)?;
-        self.write_solutions(&cert.solutions)?;
-        self.write_derivations(&cert.steps)?;
+        self.write_axioms(cert.axioms())?;
+        self.write_goal(cert.goal())?;
+        self.write_solutions(cert.solutions())?;
+        self.write_derivations(cert.steps())?;
         self.writer.flush().map_err(|source| Error::Io {
             context: "flushing vipr stream",
             source,
@@ -67,19 +68,23 @@ impl<W: Write> Emitter<W> {
         Ok(Digest::new(self.writer.hasher.finalize().into()))
     }
 
-    fn write_vars(&mut self, cert: &Certificate) -> Result<(), Error> {
-        self.write_line(format_args!("VAR {}", cert.vars.len()))?;
-        for (col, var) in cert.vars.iter() {
+    fn write_vars<State>(&mut self, cert: &Certificate<State>) -> Result<(), Error> {
+        self.write_line(format_args!("VAR {}", cert.vars().len()))?;
+        for (col, var) in cert.vars().iter() {
             self.write_label(&var.name, "x", col.index())?;
             self.write_str("\n")?;
         }
         Ok(())
     }
 
-    fn write_int(&mut self, cert: &Certificate) -> Result<(), Error> {
-        let count = cert.vars.iter().filter(|(_, var)| var.is_integral).count();
+    fn write_int<State>(&mut self, cert: &Certificate<State>) -> Result<(), Error> {
+        let count = cert
+            .vars()
+            .iter()
+            .filter(|(_, var)| var.is_integral)
+            .count();
         self.write_fmt(format_args!("INT {count}"))?;
-        for (col, var) in cert.vars.iter() {
+        for (col, var) in cert.vars().iter() {
             if var.is_integral {
                 self.write_fmt(format_args!(" {}", col.get()))?;
             }
@@ -87,14 +92,14 @@ impl<W: Write> Emitter<W> {
         self.write_str("\n")
     }
 
-    fn write_objective(&mut self, cert: &Certificate) -> Result<(), Error> {
-        let sense = match cert.objective.sense {
+    fn write_objective<State>(&mut self, cert: &Certificate<State>) -> Result<(), Error> {
+        let sense = match cert.objective().sense {
             ObjSense::Minimize => "min",
             ObjSense::Maximize => "max",
         };
         self.write_line(format_args!("OBJ {sense}"))?;
         let mut merged: BTreeMap<OrigCol, Rational> = BTreeMap::new();
-        for (col, coeff) in &cert.objective.terms {
+        for (col, coeff) in &cert.objective().terms {
             *merged.entry(*col).or_default() += coeff;
         }
         merged.retain(|_, coeff| !coeff.is_zero());
@@ -234,7 +239,7 @@ impl<W: Write> Emitter<W> {
         }
         if name.bytes().any(|b| b.is_ascii_whitespace() || b == b'%') {
             return Err(Error::Unsupported {
-                format: FORMAT,
+                format: Format::Vipr,
                 feature: "name with whitespace or comment marker",
                 line: None,
             });

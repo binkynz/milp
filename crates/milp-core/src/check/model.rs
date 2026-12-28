@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use milp_exact::Rational;
 
+use super::Error;
 use crate::coord::{OrigCol, OrigRow};
 use crate::domain::{BoundSide, Endpoint, Interval, ObjSense, VarKind};
 use crate::problem::Problem;
@@ -90,21 +91,29 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Iterates over the domains in column order.
-    pub(super) fn domains(self) -> Box<dyn Iterator<Item = Domain<'a>> + 'a> {
+    /// Collects and validates the column domains in column order.
+    pub(super) fn domains(self) -> Result<Vec<Domain<'a>>, Error> {
         match self {
-            Model::Raw(raw) => Box::new(raw.cols.iter().map(|(_, column)| {
-                let bounds = &column.bounds;
-                domain(column.kind, |side| {
-                    bounds.side(side).as_ref().map(Cow::Borrowed)
+            Model::Raw(raw) => raw
+                .cols
+                .iter()
+                .map(|(col, column)| {
+                    let bounds = &column.bounds;
+                    domain(col, column.kind, |side| {
+                        bounds.side(side).as_ref().map(Cow::Borrowed)
+                    })
                 })
-            })),
-            Model::Grid(problem) => Box::new(problem.cols().iter().map(|(_, column)| {
-                let bounds: &Interval<i64> = &column.bounds;
-                domain(column.kind, |side| {
-                    bounds.side(side).map(|v| Cow::Owned(Rational::from(v)))
+                .collect(),
+            Model::Grid(problem) => problem
+                .cols()
+                .iter()
+                .map(|(col, column)| {
+                    let bounds: &Interval<i64> = &column.bounds;
+                    domain(col, column.kind, |side| {
+                        bounds.side(side).map(|v| Cow::Owned(Rational::from(v)))
+                    })
                 })
-            })),
+                .collect(),
         }
     }
 
@@ -149,16 +158,23 @@ impl<'a> Model<'a> {
 }
 
 fn domain<'a>(
+    col: OrigCol,
     kind: VarKind,
     bound: impl Fn(BoundSide) -> Endpoint<Cow<'a, Rational>>,
-) -> Domain<'a> {
+) -> Result<Domain<'a>, Error> {
     let (mut lower, mut upper) = (bound(BoundSide::Lower), bound(BoundSide::Upper));
     if kind == VarKind::Binary {
         // Raw models are plain data, so their bounds need not respect the kind.
+        // Reject domains disjoint from [0, 1] rather than clamping one side into an inverted pair.
         let (zero, one) = (
             Cow::Owned(Rational::from(0_i64)),
             Cow::Owned(Rational::from(1_i64)),
         );
+        if lower.as_finite().is_some_and(|lower| *lower > one)
+            || upper.as_finite().is_some_and(|upper| *upper < zero)
+        {
+            return Err(Error::InvalidBinaryBounds { col });
+        }
         if lower.as_finite().is_none_or(|lower| *lower < zero) {
             lower = Endpoint::Finite(zero);
         }
@@ -166,11 +182,11 @@ fn domain<'a>(
             upper = Endpoint::Finite(one);
         }
     }
-    Domain {
+    Ok(Domain {
         lower,
         upper,
         is_integral: kind.is_integral(),
-    }
+    })
 }
 
 impl<'a> Model<'a> {

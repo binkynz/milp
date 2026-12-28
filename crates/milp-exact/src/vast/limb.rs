@@ -98,7 +98,7 @@ impl Magnitude {
     /// Returns `self * other mod 2^bits`, or that of the negated product when `negate` is set.
     pub(super) fn mul_low(&self, other: &Self, bits: u32, negate: bool) -> Option<Self> {
         let mut limbs = [0; LIMBS];
-        let low = limbs.get_mut(..bits.div_ceil(word::BITS) as usize)?;
+        let low = limbs.get_mut(..usize::try_from(bits.div_ceil(word::BITS)).ok()?)?;
         limb::multiply(low, self.active(), other.active());
         if negate {
             limb::negate(low);

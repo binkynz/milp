@@ -1,5 +1,8 @@
+use std::hash::{Hash, Hasher};
+
 use milp_core::clock::{
-    BudgetCap, ClockStack, CounterFamily, FamilyWeights, Ops, StopCap, Work, WorkMark,
+    BudgetCap, BudgetGuard, ClockStack, ClockView, CounterFamily, DummyGuard, FamilyWeights, Ops,
+    StopCap, StopGuard, Work, WorkMark,
 };
 use stateright::{Checker, Model, Property};
 
@@ -7,23 +10,136 @@ fn unit_weights() -> FamilyWeights {
     FamilyWeights::new([1; CounterFamily::COUNT])
 }
 
-fn effective_deadline_matches(stack: &ClockStack) -> bool {
-    let expected = match (
-        stack.current_budget_deadline(),
-        stack.current_stop_deadline(),
-    ) {
-        (Some(b), Some(s)) => Some(b.min(s)),
-        (b, s) => b.or(s),
-    };
-    stack.current_effective_deadline() == expected
-        && stack.is_expired() == expected.is_some_and(|d| stack.now() >= d)
+/// Abstract scope interface driving [`ClockStack`] exclusively through public RAII guards.
+trait Scope {
+    fn view(&self) -> ClockView<'_>;
+    fn charge(&mut self, delta: Work);
+    fn record(&mut self, weights: FamilyWeights, family: CounterFamily, ops: Ops) -> Work;
+    fn is_expired(&self) -> bool;
+    fn budget_remaining(&self) -> Option<Work>;
+    fn with_budget(&mut self, cap: BudgetCap, f: &mut dyn FnMut(&mut dyn Scope));
+    fn with_stop(&mut self, cap: StopCap, f: &mut dyn FnMut(&mut dyn Scope));
+    fn with_dummy(&mut self, f: &mut dyn FnMut(&mut dyn Scope));
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct PrefixState {
-    s1: ClockStack,
-    s2: ClockStack,
-    violation: Option<&'static str>,
+impl Scope for ClockStack {
+    fn view(&self) -> ClockView<'_> {
+        ClockStack::view(self)
+    }
+    fn charge(&mut self, delta: Work) {
+        ClockStack::charge(self, delta);
+    }
+    fn record(&mut self, weights: FamilyWeights, family: CounterFamily, ops: Ops) -> Work {
+        ClockStack::record(self, weights, family, ops)
+    }
+    fn is_expired(&self) -> bool {
+        ClockStack::is_expired(self)
+    }
+    fn budget_remaining(&self) -> Option<Work> {
+        self.current_budget_remaining()
+    }
+    fn with_budget(&mut self, cap: BudgetCap, f: &mut dyn FnMut(&mut dyn Scope)) {
+        let mut guard = self.push_budget(cap);
+        f(&mut guard);
+    }
+    fn with_stop(&mut self, cap: StopCap, f: &mut dyn FnMut(&mut dyn Scope)) {
+        let mut guard = self.push_stop(cap);
+        f(&mut guard);
+    }
+    fn with_dummy(&mut self, f: &mut dyn FnMut(&mut dyn Scope)) {
+        let mut guard = self.enter_dummy();
+        f(&mut guard);
+    }
+}
+
+impl Scope for BudgetGuard<'_> {
+    fn view(&self) -> ClockView<'_> {
+        BudgetGuard::view(self)
+    }
+    fn charge(&mut self, delta: Work) {
+        BudgetGuard::charge(self, delta);
+    }
+    fn record(&mut self, weights: FamilyWeights, family: CounterFamily, ops: Ops) -> Work {
+        BudgetGuard::record(self, weights, family, ops)
+    }
+    fn is_expired(&self) -> bool {
+        BudgetGuard::is_expired(self)
+    }
+    fn budget_remaining(&self) -> Option<Work> {
+        Some(self.remaining())
+    }
+    fn with_budget(&mut self, cap: BudgetCap, f: &mut dyn FnMut(&mut dyn Scope)) {
+        let mut guard = self.push_budget(cap);
+        f(&mut guard);
+    }
+    fn with_stop(&mut self, cap: StopCap, f: &mut dyn FnMut(&mut dyn Scope)) {
+        let mut guard = self.push_stop(cap);
+        f(&mut guard);
+    }
+    fn with_dummy(&mut self, f: &mut dyn FnMut(&mut dyn Scope)) {
+        let mut guard = self.enter_dummy();
+        f(&mut guard);
+    }
+}
+
+impl Scope for StopGuard<'_> {
+    fn view(&self) -> ClockView<'_> {
+        StopGuard::view(self)
+    }
+    fn charge(&mut self, delta: Work) {
+        StopGuard::charge(self, delta);
+    }
+    fn record(&mut self, weights: FamilyWeights, family: CounterFamily, ops: Ops) -> Work {
+        StopGuard::record(self, weights, family, ops)
+    }
+    fn is_expired(&self) -> bool {
+        self.is_stopped()
+    }
+    fn budget_remaining(&self) -> Option<Work> {
+        None
+    }
+    fn with_budget(&mut self, cap: BudgetCap, f: &mut dyn FnMut(&mut dyn Scope)) {
+        let mut guard = self.push_budget(cap);
+        f(&mut guard);
+    }
+    fn with_stop(&mut self, cap: StopCap, f: &mut dyn FnMut(&mut dyn Scope)) {
+        let mut guard = self.push_stop(cap);
+        f(&mut guard);
+    }
+    fn with_dummy(&mut self, f: &mut dyn FnMut(&mut dyn Scope)) {
+        let mut guard = self.enter_dummy();
+        f(&mut guard);
+    }
+}
+
+impl Scope for DummyGuard<'_> {
+    fn view(&self) -> ClockView<'_> {
+        DummyGuard::view(self)
+    }
+    fn charge(&mut self, delta: Work) {
+        DummyGuard::charge(self, delta);
+    }
+    fn record(&mut self, weights: FamilyWeights, family: CounterFamily, ops: Ops) -> Work {
+        DummyGuard::record(self, weights, family, ops)
+    }
+    fn is_expired(&self) -> bool {
+        false
+    }
+    fn budget_remaining(&self) -> Option<Work> {
+        None
+    }
+    fn with_budget(&mut self, cap: BudgetCap, f: &mut dyn FnMut(&mut dyn Scope)) {
+        let mut guard = self.push_budget(cap);
+        f(&mut guard);
+    }
+    fn with_stop(&mut self, cap: StopCap, f: &mut dyn FnMut(&mut dyn Scope)) {
+        let mut guard = self.push_stop(cap);
+        f(&mut guard);
+    }
+    fn with_dummy(&mut self, f: &mut dyn FnMut(&mut dyn Scope)) {
+        let mut guard = self.enter_dummy();
+        f(&mut guard);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,6 +149,114 @@ enum PrefixAction {
     PushBudget(u64),
     PushStop(u64),
     Pop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FrameSummary {
+    budget: Option<WorkMark>,
+    stop: Option<WorkMark>,
+}
+
+#[derive(Clone, Debug)]
+struct PrefixState {
+    now: WorkMark,
+    node_ops: Ops,
+    frames: Vec<FrameSummary>,
+    violation: Option<&'static str>,
+    history: Vec<PrefixAction>,
+}
+
+impl PartialEq for PrefixState {
+    fn eq(&self, other: &PrefixState) -> bool {
+        self.now == other.now
+            && self.node_ops == other.node_ops
+            && self.frames == other.frames
+            && self.violation == other.violation
+    }
+}
+
+impl Eq for PrefixState {}
+
+impl Hash for PrefixState {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.now.hash(state);
+        self.node_ops.hash(state);
+        self.frames.hash(state);
+        self.violation.hash(state);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrefixSnapshot {
+    now: WorkMark,
+    node_ops: Ops,
+    budget_remaining: Option<Work>,
+    is_expired: bool,
+}
+
+fn replay_prefix(
+    scope: &mut dyn Scope,
+    actions: &[PrefixAction],
+    depth: usize,
+    out: &mut Option<PrefixSnapshot>,
+) -> usize {
+    let mut i = 0;
+    while i < actions.len() {
+        let Some(&action) = actions.get(i) else {
+            break;
+        };
+        i += 1;
+        match action {
+            PrefixAction::Charge(delta) => scope.charge(Work::new(delta)),
+            PrefixAction::RecordNode => {
+                let _ = scope.record(unit_weights(), CounterFamily::Node, Ops::new(1));
+            }
+            PrefixAction::PushBudget(cap) => {
+                let mut consumed = 0;
+                scope.with_budget(BudgetCap::new(Work::new(cap)), &mut |child| {
+                    consumed =
+                        replay_prefix(child, actions.get(i..).unwrap_or(&[]), depth + 1, out);
+                });
+                i += consumed;
+            }
+            PrefixAction::PushStop(cap) => {
+                let mut consumed = 0;
+                scope.with_stop(StopCap::new(Work::new(cap)), &mut |child| {
+                    consumed =
+                        replay_prefix(child, actions.get(i..).unwrap_or(&[]), depth + 1, out);
+                });
+                i += consumed;
+            }
+            PrefixAction::Pop => {
+                if depth > 0 {
+                    return i;
+                }
+            }
+        }
+    }
+    if out.is_none() {
+        *out = Some(PrefixSnapshot {
+            now: scope.view().now(),
+            node_ops: scope.view().ops(CounterFamily::Node),
+            budget_remaining: scope.budget_remaining(),
+            is_expired: scope.is_expired(),
+        });
+    }
+    i
+}
+
+fn run_prefix(stop_root: u64, history: &[PrefixAction]) -> PrefixSnapshot {
+    let mut stack = ClockStack::new();
+    let mut snap = None;
+    stack.with_stop(StopCap::new(Work::new(stop_root)), &mut |child| {
+        let _ = replay_prefix(child, history, 0, &mut snap);
+    });
+    snap.unwrap_or(PrefixSnapshot {
+        now: WorkMark::ZERO,
+        node_ops: Ops::ZERO,
+        budget_remaining: None,
+        is_expired: false,
+    })
 }
 
 struct PrefixAndInheritanceModel {
@@ -47,99 +271,92 @@ impl Model for PrefixAndInheritanceModel {
     type Action = PrefixAction;
 
     fn init_states(&self) -> Vec<Self::State> {
-        let mut s1 = ClockStack::new();
-        let mut s2 = ClockStack::new();
-        let _ = s1.push_frame(None, Some(StopCap::new(Work::new(self.stop_l1))));
-        let _ = s2.push_frame(None, Some(StopCap::new(Work::new(self.stop_l2))));
         vec![PrefixState {
-            s1,
-            s2,
+            now: WorkMark::ZERO,
+            node_ops: Ops::ZERO,
+            frames: vec![FrameSummary {
+                budget: None,
+                stop: Some(WorkMark::new(self.stop_l1)),
+            }],
             violation: None,
+            history: Vec::new(),
         }]
     }
 
     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
-        if state.s1.now().get() < self.max_work {
+        if state.now.get() < self.max_work {
             actions.push(PrefixAction::Charge(1));
             actions.push(PrefixAction::Charge(2));
             actions.push(PrefixAction::RecordNode);
         }
-        if state.s1.depth() < self.max_depth {
+        if state.frames.len() < self.max_depth {
             actions.push(PrefixAction::PushBudget(2));
             actions.push(PrefixAction::PushBudget(5));
             actions.push(PrefixAction::PushStop(3));
         }
-        if state.s1.depth() > 1 {
+        if state.frames.len() > 1 {
             actions.push(PrefixAction::Pop);
         }
     }
 
     fn next_state(&self, last: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = last.clone();
-        let prev_now = last.s1.now();
-        let prev_budget = last.s1.current_budget_deadline();
-        let prev_stop = last.s1.current_stop_deadline();
-        let weights = unit_weights();
-
+        next.history.push(action);
+        let prev_frame = last.frames.last().cloned().unwrap_or(FrameSummary {
+            budget: None,
+            stop: None,
+        });
         match action {
-            PrefixAction::Charge(delta) => {
-                next.s1.charge(Work::new(delta));
-                next.s2.charge(Work::new(delta));
-                if next.s1.now() < prev_now {
-                    next.violation.get_or_insert("non-monotonic charge");
-                }
-            }
+            PrefixAction::Charge(delta) => next.now = next.now.saturating_add(Work::new(delta)),
             PrefixAction::RecordNode => {
-                let _ = next.s1.record(weights, CounterFamily::Node, Ops::new(1));
-                let _ = next.s2.record(weights, CounterFamily::Node, Ops::new(1));
-                if next.s1.now() < prev_now {
-                    next.violation.get_or_insert("non-monotonic record");
-                }
+                next.now = next.now.saturating_add(Work::new(1));
+                next.node_ops = next.node_ops.saturating_add(Ops::new(1));
             }
             PrefixAction::PushBudget(cap) => {
-                let _ = next
-                    .s1
-                    .push_frame(Some(BudgetCap::new(Work::new(cap))), None);
-                let _ = next
-                    .s2
-                    .push_frame(Some(BudgetCap::new(Work::new(cap))), None);
-                let bound = prev_now.saturating_add(Work::new(cap));
-                let ok = match next.s1.current_budget_deadline() {
-                    Some(nb) => nb <= bound && prev_budget.is_none_or(|pb| nb <= pb),
-                    None => false,
-                };
-                if !ok || next.s1.current_stop_deadline() != prev_stop {
-                    next.violation.get_or_insert("budget deadline inheritance");
-                }
+                let own = last.now.saturating_add(Work::new(cap));
+                let budget = Some(prev_frame.budget.map_or(own, |prev| prev.min(own)));
+                next.frames.push(FrameSummary {
+                    budget,
+                    stop: prev_frame.stop,
+                });
             }
             PrefixAction::PushStop(cap) => {
-                let _ = next.s1.push_frame(None, Some(StopCap::new(Work::new(cap))));
-                let _ = next.s2.push_frame(None, Some(StopCap::new(Work::new(cap))));
-                let bound = prev_now.saturating_add(Work::new(cap));
-                let ok = match next.s1.current_stop_deadline() {
-                    Some(ns) => ns <= bound && prev_stop.is_none_or(|ps| ns <= ps),
-                    None => false,
-                };
-                if !ok || next.s1.current_budget_deadline() != prev_budget {
-                    next.violation.get_or_insert("stop deadline inheritance");
-                }
+                let own = last.now.saturating_add(Work::new(cap));
+                let stop = Some(prev_frame.stop.map_or(own, |prev| prev.min(own)));
+                next.frames.push(FrameSummary {
+                    budget: prev_frame.budget,
+                    stop,
+                });
             }
             PrefixAction::Pop => {
-                let target = next.s1.depth().saturating_sub(1);
-                next.s1.pop_to(target);
-                next.s2.pop_to(target);
+                let _ = next.frames.pop();
             }
         }
 
-        if !effective_deadline_matches(&next.s1) || !effective_deadline_matches(&next.s2) {
+        let s1 = run_prefix(self.stop_l1, &next.history);
+        let s2 = run_prefix(self.stop_l2, &next.history);
+        if s1.now < last.now {
+            next.violation.get_or_insert("non-monotonic advance");
+        }
+        let cur = next.frames.last().cloned().unwrap_or(FrameSummary {
+            budget: None,
+            stop: None,
+        });
+        let eff1 = match (cur.budget, cur.stop) {
+            (Some(b), Some(s)) => Some(b.min(s)),
+            (b, s) => b.or(s),
+        };
+        if s1.now != next.now || s1.node_ops != next.node_ops {
+            next.violation.get_or_insert("view mismatch");
+        }
+        if s1.is_expired != eff1.is_some_and(|d| next.now >= d) {
             next.violation.get_or_insert("effective deadline mismatch");
         }
-        if next.s1.now() < WorkMark::new(self.stop_l1) {
-            let prefix_eq = next.s1.view().now() == next.s2.view().now()
-                && next.s1.view().stats() == next.s2.view().stats()
-                && next.s1.current_budget_deadline() == next.s2.current_budget_deadline()
-                && next.s1.current_budget_remaining() == next.s2.current_budget_remaining()
-                && next.s1.is_expired() == next.s2.is_expired();
+        if s1.now < WorkMark::new(self.stop_l1) {
+            let prefix_eq = s1.now == s2.now
+                && s1.node_ops == s2.node_ops
+                && s1.budget_remaining == s2.budget_remaining
+                && s1.is_expired == s2.is_expired;
             if !prefix_eq {
                 next.violation.get_or_insert("prefix invariance before L1");
             }
@@ -159,13 +376,6 @@ impl Model for PrefixAndInheritanceModel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct DummyState {
-    stack: ClockStack,
-    saved: Vec<ClockStack>,
-    violation: Option<&'static str>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DummyAction {
     Charge(u64),
@@ -177,6 +387,95 @@ enum DummyAction {
     ExitDummy,
 }
 
+#[derive(Clone, Debug)]
+struct DummyState {
+    dummy_depth: usize,
+    frames: Vec<FrameSummary>,
+    dummy_work: u64,
+    cut_ops: Ops,
+    violation: Option<&'static str>,
+    history: Vec<DummyAction>,
+}
+
+impl PartialEq for DummyState {
+    fn eq(&self, other: &DummyState) -> bool {
+        self.dummy_depth == other.dummy_depth
+            && self.frames == other.frames
+            && self.dummy_work == other.dummy_work
+            && self.cut_ops == other.cut_ops
+            && self.violation == other.violation
+    }
+}
+
+impl Eq for DummyState {}
+
+impl Hash for DummyState {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.dummy_depth.hash(state);
+        self.frames.hash(state);
+        self.dummy_work.hash(state);
+        self.cut_ops.hash(state);
+        self.violation.hash(state);
+    }
+}
+
+fn replay_dummy(
+    scope: &mut dyn Scope,
+    actions: &[DummyAction],
+    in_dummy: bool,
+    violation: &mut Option<&'static str>,
+) -> usize {
+    let mut i = 0;
+    while i < actions.len() {
+        let Some(&action) = actions.get(i) else {
+            break;
+        };
+        i += 1;
+        match action {
+            DummyAction::Charge(delta) => scope.charge(Work::new(delta)),
+            DummyAction::RecordCut => {
+                let _ = scope.record(unit_weights(), CounterFamily::Cut, Ops::new(1));
+            }
+            DummyAction::PushBudget(cap) => {
+                let mut consumed = 0;
+                scope.with_budget(BudgetCap::new(Work::new(cap)), &mut |child| {
+                    consumed =
+                        replay_dummy(child, actions.get(i..).unwrap_or(&[]), in_dummy, violation);
+                });
+                i += consumed;
+            }
+            DummyAction::PushStop(cap) => {
+                let mut consumed = 0;
+                scope.with_stop(StopCap::new(Work::new(cap)), &mut |child| {
+                    consumed =
+                        replay_dummy(child, actions.get(i..).unwrap_or(&[]), in_dummy, violation);
+                });
+                i += consumed;
+            }
+            DummyAction::Pop => return i,
+            DummyAction::EnterDummy => {
+                let before_now = scope.view().now();
+                let before_stats = *scope.view().stats();
+                let mut consumed = 0;
+                scope.with_dummy(&mut |child| {
+                    consumed =
+                        replay_dummy(child, actions.get(i..).unwrap_or(&[]), true, violation);
+                });
+                i += consumed;
+                if scope.view().now() != before_now || *scope.view().stats() != before_stats {
+                    violation.get_or_insert("dummy guard isolation broken");
+                }
+            }
+            DummyAction::ExitDummy => {
+                if in_dummy {
+                    return i;
+                }
+            }
+        }
+    }
+    i
+}
+
 struct DummyIsolationModel;
 
 impl Model for DummyIsolationModel {
@@ -184,57 +483,32 @@ impl Model for DummyIsolationModel {
     type Action = DummyAction;
 
     fn init_states(&self) -> Vec<Self::State> {
-        let mut s_empty = ClockStack::new();
-        let mut s_charged = ClockStack::new();
-        s_charged.charge(Work::new(3));
-        let _ = s_charged.record(unit_weights(), CounterFamily::Node, Ops::new(2));
-
-        let mut s_framed = ClockStack::new();
-        let _ = s_framed.push_frame(
-            Some(BudgetCap::new(Work::new(5))),
-            Some(StopCap::new(Work::new(4))),
-        );
-        s_framed.charge(Work::new(2));
-
-        let mut states = Vec::new();
-        for mut stack in [s_empty, s_charged, s_framed] {
-            let saved = vec![stack.clone()];
-            let _ = stack.enter_dummy_lane();
-            states.push(DummyState {
-                stack,
-                saved,
-                violation: None,
-            });
-        }
-        // Also ensure empty initial state has clean dummy depth check.
-        s_empty = ClockStack::new();
-        let _ = s_empty.push_frame(Some(BudgetCap::new(Work::new(10))), None);
-        let saved = vec![s_empty.clone()];
-        let _ = s_empty.enter_dummy_lane();
-        states.push(DummyState {
-            stack: s_empty,
-            saved,
+        vec![DummyState {
+            dummy_depth: 1,
+            frames: Vec::new(),
+            dummy_work: 0,
+            cut_ops: Ops::ZERO,
             violation: None,
-        });
-        states
+            history: vec![DummyAction::EnterDummy],
+        }]
     }
 
     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
-        if !state.stack.is_in_dummy() {
+        if state.dummy_depth == 0 {
             return;
         }
-        if state.stack.now().get() < 2 {
+        if state.dummy_work < 2 {
             actions.push(DummyAction::Charge(1));
             actions.push(DummyAction::RecordCut);
         }
-        if state.stack.depth() < 2 {
+        if state.frames.len() < 2 {
             actions.push(DummyAction::PushBudget(2));
             actions.push(DummyAction::PushStop(1));
         }
-        if state.stack.depth() > 0 {
+        if !state.frames.is_empty() {
             actions.push(DummyAction::Pop);
         }
-        if state.stack.dummy_depth() < 2 {
+        if state.dummy_depth < 2 {
             actions.push(DummyAction::EnterDummy);
         }
         actions.push(DummyAction::ExitDummy);
@@ -242,45 +516,38 @@ impl Model for DummyIsolationModel {
 
     fn next_state(&self, last: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = last.clone();
+        next.history.push(action);
         match action {
-            DummyAction::Charge(delta) => next.stack.charge(Work::new(delta)),
+            DummyAction::Charge(delta) => next.dummy_work = next.dummy_work.saturating_add(delta),
             DummyAction::RecordCut => {
-                let _ = next
-                    .stack
-                    .record(unit_weights(), CounterFamily::Cut, Ops::new(1));
+                next.dummy_work = next.dummy_work.saturating_add(1);
+                next.cut_ops = next.cut_ops.saturating_add(Ops::new(1));
             }
-            DummyAction::PushBudget(cap) => {
-                let _ = next
-                    .stack
-                    .push_frame(Some(BudgetCap::new(Work::new(cap))), None);
-            }
-            DummyAction::PushStop(cap) => {
-                let _ = next
-                    .stack
-                    .push_frame(None, Some(StopCap::new(Work::new(cap))));
-            }
+            DummyAction::PushBudget(cap) => next.frames.push(FrameSummary {
+                budget: Some(WorkMark::new(next.dummy_work.saturating_add(cap))),
+                stop: None,
+            }),
+            DummyAction::PushStop(cap) => next.frames.push(FrameSummary {
+                budget: None,
+                stop: Some(WorkMark::new(next.dummy_work.saturating_add(cap))),
+            }),
             DummyAction::Pop => {
-                let target = next.stack.depth().saturating_sub(1);
-                next.stack.pop_to(target);
+                let _ = next.frames.pop();
             }
-            DummyAction::EnterDummy => {
-                next.saved.push(next.stack.clone());
-                let _ = next.stack.enter_dummy_lane();
-            }
-            DummyAction::ExitDummy => {
-                let target = next.stack.dummy_depth().saturating_sub(1);
-                next.stack.exit_dummy_to(target);
-                match next.saved.pop() {
-                    Some(expected) if next.stack == expected => {}
-                    _ => {
-                        next.violation.get_or_insert("dummy lane isolation broken");
-                    }
-                }
-            }
+            DummyAction::EnterDummy => next.dummy_depth += 1,
+            DummyAction::ExitDummy => next.dummy_depth = next.dummy_depth.saturating_sub(1),
         }
-        if !effective_deadline_matches(&next.stack) {
-            next.violation.get_or_insert("effective deadline mismatch");
+
+        let mut stack = ClockStack::new();
+        stack.charge(Work::new(3));
+        let _ = stack.record(unit_weights(), CounterFamily::Node, Ops::new(2));
+        let baseline = stack.clone();
+        let mut violation = None;
+        let _ = replay_dummy(&mut stack, &next.history, false, &mut violation);
+        if next.dummy_depth == 0 && stack != baseline {
+            violation.get_or_insert("enclosing lane not restored bit-for-bit");
         }
+        next.violation = violation;
         Some(next)
     }
 

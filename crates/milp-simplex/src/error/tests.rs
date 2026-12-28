@@ -55,11 +55,11 @@ fn converts_from_invariant_error() {
 
 #[test]
 fn converts_from_sparse_error() {
-    let cap = milp_core::sparse::Error::CapacityExceeded {
-        kind: "lines",
+    let cap = milp_core::sparse::Error::Capacity(milp_core::index::CapacityError {
+        kind: milp_core::index::TableKind::Lines,
         count: 99,
         max: u32::MAX,
-    };
+    });
     assert_eq!(
         Error::from(cap),
         Error::CapacityExceeded {

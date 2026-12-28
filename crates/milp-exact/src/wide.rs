@@ -5,8 +5,16 @@
 //! comparison, and shifts are linear in the limb count; multiplication and division are quadratic
 //! in the limbs in use. An operation whose exact result is out of range returns `None`.
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) module cannot use pub items under unreachable_pub"
+)]
 pub(crate) mod gcd;
 mod integer;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) module cannot use pub items under unreachable_pub"
+)]
 pub(crate) mod limb;
 
 use std::cmp::Ordering;
@@ -222,6 +230,51 @@ impl Wide {
         limbs
     }
 
+    /// Number of active 64-bit limbs in `|self|`, counting at least `1` for zero.
+    pub(crate) fn used_limbs(&self) -> u64 {
+        let count = limb::significant(&self.magnitude());
+        crate::integer::word::usize_to_u64(count).max(1)
+    }
+
+    /// Converts without loss to an arbitrary-precision integer.
+    #[cfg(feature = "bigint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+    #[must_use]
+    pub fn to_bigint(&self) -> num_bigint::BigInt {
+        let mag = self.magnitude();
+        let mut bytes = [0_u8; LIMBS * 8];
+        for (chunk, &limb) in bytes.chunks_exact_mut(8).zip(&mag) {
+            chunk.copy_from_slice(&limb.to_le_bytes());
+        }
+        let sign = if self.is_zero() {
+            num_bigint::Sign::NoSign
+        } else if self.is_negative() {
+            num_bigint::Sign::Minus
+        } else {
+            num_bigint::Sign::Plus
+        };
+        num_bigint::BigInt::from_bytes_le(sign, &bytes)
+    }
+
+    /// Narrows an arbitrary-precision integer to [`Wide`], or returns `None` when out of range.
+    #[cfg(feature = "bigint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+    #[must_use]
+    pub fn from_bigint(value: &num_bigint::BigInt) -> Option<Self> {
+        let mut mag = [0_u64; LIMBS];
+        let mut digits = value.iter_u64_digits();
+        for slot in &mut mag {
+            match digits.next() {
+                Some(limb) => *slot = limb,
+                None => break,
+            }
+        }
+        if digits.next().is_some() {
+            return None;
+        }
+        Self::from_magnitude(mag, *value < num_bigint::BigInt::ZERO)
+    }
+
     /// Applies a sign to an unsigned magnitude, or returns `None` when out of range.
     pub(crate) fn from_magnitude(magnitude: [u64; LIMBS], negative: bool) -> Option<Self> {
         let mut value = Self { limbs: magnitude };
@@ -230,6 +283,46 @@ impl Wide {
         }
         // Out-of-range magnitudes land on the wrong side of zero.
         (value.is_negative() == negative || value.is_zero()).then_some(value)
+    }
+}
+
+impl From<i64> for Wide {
+    fn from(value: i64) -> Self {
+        Self::from_i64(value)
+    }
+}
+
+impl From<i128> for Wide {
+    fn from(value: i128) -> Self {
+        Self::from_i128(value)
+    }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl From<Wide> for num_bigint::BigInt {
+    fn from(value: Wide) -> Self {
+        value.to_bigint()
+    }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl TryFrom<&num_bigint::BigInt> for Wide {
+    type Error = crate::rational::Error;
+
+    fn try_from(value: &num_bigint::BigInt) -> Result<Self, Self::Error> {
+        Self::from_bigint(value).ok_or(crate::rational::Error::OutOfRange)
+    }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl TryFrom<num_bigint::BigInt> for Wide {
+    type Error = crate::rational::Error;
+
+    fn try_from(value: num_bigint::BigInt) -> Result<Self, Self::Error> {
+        Self::try_from(&value)
     }
 }
 

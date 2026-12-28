@@ -6,9 +6,13 @@
 //! forms as needed: arithmetic never overflows, rounds, or wraps.
 //!
 //! Operators are total except for division, which returns a [`Result`] because the divisor may be
-//! zero. [`Dyadic`] and the methods next to it handle powers of two and binary floats.
+//! zero. [`Dyadic`](crate::dyadic::Dyadic) and the methods next to it handle powers of two and binary floats.
 
 mod dyadic;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) module cannot use pub items under unreachable_pub"
+)]
 pub(crate) mod gcd;
 mod ops;
 pub(crate) mod strict;
@@ -20,8 +24,11 @@ use std::str::FromStr;
 use num_bigint::BigInt;
 
 use self::gcd::{gcd, lcm};
-pub use crate::dyadic::Dyadic;
+use crate::decimal::Decimal;
 use crate::integer::{Fraction, gcd_u128, lcm_u128};
+use crate::value::Value;
+use crate::vast::Vast;
+use crate::wide::Wide;
 
 /// An exact rational number of any size.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -50,6 +57,10 @@ pub enum Error {
     InvalidLiteral,
     /// A value expected to be strictly positive was zero or negative.
     NonPositive,
+    /// A value did not fit in the target fixed-width representation.
+    OutOfRange,
+    /// A value expected to be an integer had a denominator greater than one.
+    NotInteger,
 }
 
 impl fmt::Display for Error {
@@ -60,6 +71,8 @@ impl fmt::Display for Error {
             Self::NotFinite => "the float is not finite",
             Self::InvalidLiteral => "invalid rational literal",
             Self::NonPositive => "the value must be strictly positive",
+            Self::OutOfRange => "the value is out of range for the target type",
+            Self::NotInteger => "the value is not an integer",
         })
     }
 }
@@ -136,8 +149,16 @@ impl Rational {
         }
     }
 
+    /// Returns `(numerator, denominator)` when this rational fits in the small `i128` tier.
+    pub(crate) const fn small_ratio(&self) -> Option<(i128, i128)> {
+        match &self.repr {
+            Repr::Small(ratio) => Some((*ratio.numerator(), *ratio.denominator())),
+            Repr::Big(_) => None,
+        }
+    }
+
     /// The reduced fraction in arbitrary precision, borrowed when it is already stored that way.
-    fn to_big(&self) -> Cow<'_, Fraction<BigInt>> {
+    pub(crate) fn to_big(&self) -> Cow<'_, Fraction<BigInt>> {
         match &self.repr {
             Repr::Small(ratio) => Cow::Owned(Fraction::from_reduced(
                 BigInt::from(*ratio.numerator()),
@@ -324,6 +345,49 @@ impl From<BigInt> for Rational {
     }
 }
 
+impl From<Wide> for Rational {
+    fn from(value: Wide) -> Self {
+        Self::from(value.to_bigint())
+    }
+}
+
+impl From<Vast> for Rational {
+    fn from(value: Vast) -> Self {
+        Self::from(value.to_bigint())
+    }
+}
+
+impl From<Value> for Rational {
+    fn from(value: Value) -> Self {
+        value.to_rational()
+    }
+}
+
+impl From<Decimal> for Rational {
+    fn from(value: Decimal) -> Self {
+        value.to_rational()
+    }
+}
+
+impl TryFrom<&Rational> for Wide {
+    type Error = Error;
+
+    fn try_from(value: &Rational) -> Result<Self, Self::Error> {
+        if !value.is_integer() {
+            return Err(Error::NotInteger);
+        }
+        Self::from_bigint(&value.numerator()).ok_or(Error::OutOfRange)
+    }
+}
+
+impl TryFrom<Rational> for Wide {
+    type Error = Error;
+
+    fn try_from(value: Rational) -> Result<Self, Self::Error> {
+        Self::try_from(&value)
+    }
+}
+
 impl fmt::Display for Rational {
     /// Writes `numerator/denominator`, or the numerator alone for an integer.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -339,7 +403,7 @@ impl FromStr for Rational {
 
     /// Parses an integer or `numerator/denominator`, each with an optional sign.
     ///
-    /// Decimal notation is handled by [`Decimal`](crate::decimal::Decimal).
+    /// Decimal notation is handled by [`Decimal`].
     fn from_str(text: &str) -> Result<Self, Error> {
         match text.split_once('/') {
             Some((numerator, denominator)) => {
