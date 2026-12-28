@@ -7,6 +7,8 @@
 //! Refinement targets the shifted matrix, and callers account for `S` explicitly, so
 //! dependent rows with inconsistent right-hand sides still yield a usable direction.
 
+use std::ops::ControlFlow;
+
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::IndexVec;
 use milp_core::util::usize_to_u64;
@@ -42,10 +44,16 @@ pub(crate) struct NormalFactor {
 impl NormalFactor {
     /// Analyzes the pattern of `A D A^T` under elimination order `order`.
     ///
+    /// Work is charged and stop conditions are polled after every row.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] when `order` does not cover the rows of `form`.
-    pub(crate) fn analyze(form: &StandardForm, order: Elimination) -> Result<NormalFactor, Error> {
+    pub(crate) fn analyze(
+        form: &StandardForm,
+        order: Elimination,
+        control: &mut RunControl<'_>,
+    ) -> Result<ControlFlow<StopKind, NormalFactor>, Error> {
         let dim = form.row_count();
         if order.steps().len() != dim {
             return Err(Error::DimensionMismatch);
@@ -57,10 +65,12 @@ impl NormalFactor {
         let mut counts: IndexVec<Step, usize> = IndexVec::with_capacity(dim);
         counts.fill(dim, 0);
         for (step, &row) in order.steps().iter() {
+            let mut ops = 1_u64;
             *visited.at_mut(step)? = Some(step);
             let (cols, _) = form.matrix().row(row).ok_or(Error::DimensionMismatch)?;
             for &col in cols {
                 let (rows, _) = form.matrix().col(col).ok_or(Error::DimensionMismatch)?;
+                ops += usize_to_u64(rows.len());
                 for &other in rows {
                     let mut cursor = order.ranks().at(other)?;
                     if cursor > step {
@@ -70,8 +80,13 @@ impl NormalFactor {
                         *visited.at_mut(cursor)? = Some(step);
                         *counts.at_mut(cursor)? += 1;
                         cursor = *parents.at_mut(cursor)?.get_or_insert(step);
+                        ops += 1;
                     }
                 }
+            }
+            let _ = control.record(CounterFamily::Factorisation, Ops::new(ops));
+            if let Some(stop) = control.stop_reason() {
+                return Ok(ControlFlow::Break(stop));
             }
         }
         let fill = counts.as_slice().iter().sum();
@@ -81,7 +96,7 @@ impl NormalFactor {
             .map(|&count| Vec::with_capacity(count))
             .collect();
         visited.fill(dim, None);
-        Ok(NormalFactor {
+        Ok(ControlFlow::Continue(NormalFactor {
             order,
             parents,
             lower,
@@ -91,7 +106,7 @@ impl NormalFactor {
             work: Dense::constant(dim, 0.0),
             visited,
             pattern: Vec::new(),
-        })
+        }))
     }
 
     /// Returns the number of off-diagonal nonzeros in `L`.
@@ -118,7 +133,7 @@ impl NormalFactor {
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] when `weights` has the wrong length, or
-    /// [`Error::NumericalFailure`] on a non-finite pivot.
+    /// [`Error::NumericalFailure`] on a non-finite or vanishing pivot.
     pub(crate) fn factorize(
         &mut self,
         form: &StandardForm,
@@ -161,7 +176,7 @@ impl NormalFactor {
         // Tree paths were stored root first, so reverse order visits children first.
         while let Some(source) = self.pattern.pop() {
             let value = std::mem::replace(self.work.at_mut(source)?, 0.0);
-            let column = self.lower.get_mut(source).ok_or(Error::DimensionMismatch)?;
+            let column = self.lower.at_mut(source)?;
             for &(target, coeff) in column.iter() {
                 *self.work.at_mut(target)? -= coeff * value;
             }
@@ -170,13 +185,20 @@ impl NormalFactor {
             pivot -= multiplier * value;
             column.push((step, multiplier));
         }
-        if !pivot.is_finite() {
+        // In exact arithmetic no pivot is smaller than its shift. The maximum would hide a
+        // `NaN` pivot, so that is checked separately.
+        let denom = pivot.max(shift);
+        let inverse = 1.0 / denom;
+        if !pivot.is_finite()
+            || !denom.is_finite()
+            || denom.total_cmp(&0.0).is_le()
+            || !inverse.is_finite()
+        {
             return Err(Error::NumericalFailure {
                 stage: "barrier_factor",
             });
         }
-        // In exact arithmetic no pivot is smaller than its shift.
-        *self.pivot_inv.at_mut(step)? = 1.0 / pivot.max(shift);
+        *self.pivot_inv.at_mut(step)? = inverse;
         Ok(ops)
     }
 
@@ -281,6 +303,9 @@ impl NormalFactor {
 
     /// Solves `(A D A^T + S) x = rhs`, refining while the residual is large and still shrinking.
     ///
+    /// A stop condition ends refinement early, so callers must poll `control` before relying
+    /// on the accuracy of the result.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] on mismatched vector lengths, or
@@ -308,7 +333,7 @@ impl NormalFactor {
         }
         let target = REFINE_TARGET * rhs.norm_inf();
         for _ in 0..MAX_REFINEMENTS {
-            if norm.total_cmp(&target).is_le() {
+            if norm.total_cmp(&target).is_le() || control.is_stopped() {
                 break;
             }
             let mut trial = self.solve_once(&residual)?;

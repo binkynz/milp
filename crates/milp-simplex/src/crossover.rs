@@ -80,6 +80,12 @@ struct CrossoverEngine<'a> {
     /// Basis image `B^-1 a` of the most recently loaded column.
     image: Scattered<Position>,
     work: IndexVec<Position, f64>,
+    /// Unit right-hand side of the pivot row solve.
+    unit: Scattered<Position>,
+    /// Row of `B^-1` found by the pivot row solve.
+    multipliers: Scattered<Row>,
+    /// Accumulator for the entries of the pivot row.
+    row_values: Scattered<Col>,
 }
 
 impl<'a> CrossoverEngine<'a> {
@@ -90,6 +96,7 @@ impl<'a> CrossoverEngine<'a> {
         }
         let col_count = state.col_count();
         let rows = slot::checked_len("crossover.rows", model.row_count())?;
+        let cols = slot::checked_len("crossover.cols", col_count)?;
         Ok(CrossoverEngine {
             model,
             core,
@@ -97,6 +104,9 @@ impl<'a> CrossoverEngine<'a> {
             column: Scattered::new(rows),
             image: Scattered::new(rows),
             work: Dense::constant(model.row_count(), 0.0),
+            unit: Scattered::new(rows),
+            multipliers: Scattered::new(rows),
+            row_values: Scattered::new(cols),
         })
     }
 
@@ -322,8 +332,8 @@ impl<'a> CrossoverEngine<'a> {
         let mut reason =
             self.core
                 .pivot(self.model, position, entering, leaving_status, control)?;
-        let mut needs_rebuild = reason.is_some();
-        if reason == Some(RefactorReason::SingularUpdate) {
+        let is_retry = reason == Some(RefactorReason::SingularUpdate);
+        if is_retry {
             self.core.refactorize(self.model, control)?;
             reason = self
                 .core
@@ -335,9 +345,11 @@ impl<'a> CrossoverEngine<'a> {
             return Ok(false);
         }
         self.core.sync_nonbasic_primal(leaving)?;
-        needs_rebuild |= reason.is_some();
-        if needs_rebuild {
+        if reason.is_some() {
             self.rebuild(control)?;
+        } else if is_retry {
+            // The factors are fresh, but the values moved along an image of the stale ones.
+            self.core.recompute_primal_basic(self.model, control)?;
         }
         Ok(true)
     }

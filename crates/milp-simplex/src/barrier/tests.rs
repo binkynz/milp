@@ -1,6 +1,7 @@
 use milp_core::clock::{StopCap, Work};
 use milp_core::domain::ObjSense;
 use milp_core::index::IndexVec;
+use milp_core::units::FiniteF64;
 use proptest::prelude::*;
 
 use super::cholesky::NormalFactor;
@@ -9,13 +10,13 @@ use super::fixtures::{
 };
 use super::ordering::Elimination;
 use super::standard::{Conversion, StandardForm, StdCol, StdRow};
-use super::vector::{Dense, Table};
+use super::vector::{Dense, Peak, Table};
 use super::{BarrierOutcome, BarrierPoint, solve_barrier};
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
 use crate::model::Model;
 use crate::policy::{ScalingMode, SimplexPolicy};
-use crate::slot::Row;
+use crate::slot::{Row, Var};
 
 fn solve(model: &Model) -> BarrierOutcome {
     let mut clock = unlimited_clock();
@@ -326,6 +327,24 @@ fn grid(side: usize) -> Model {
     builder.build().expect("model")
 }
 
+fn min_degree(form: &StandardForm) -> Elimination {
+    let mut clock = unlimited_clock();
+    let mut control = RunControl::new(&mut clock);
+    Elimination::minimum_degree(form.matrix(), &mut control)
+        .expect("order")
+        .continue_value()
+        .expect("unlimited")
+}
+
+fn analyzed(form: &StandardForm, order: Elimination) -> NormalFactor {
+    let mut clock = unlimited_clock();
+    let mut control = RunControl::new(&mut clock);
+    NormalFactor::analyze(form, order, &mut control)
+        .expect("analyze")
+        .continue_value()
+        .expect("unlimited")
+}
+
 fn factor_residual(
     form: &StandardForm,
     order: Elimination,
@@ -333,7 +352,7 @@ fn factor_residual(
 ) -> f64 {
     let mut clock = unlimited_clock();
     let mut control = RunControl::new(&mut clock);
-    let mut factor = NormalFactor::analyze(form, order).expect("analyze");
+    let mut factor = analyzed(form, order);
     assert!(
         factor
             .factorize(form, weights, 1e-15, &mut control)
@@ -358,7 +377,7 @@ fn minimum_degree_reduces_fill_and_solves_accurately() {
     for lp in [arrow(40), grid(9)] {
         let form = standard_form(&lp);
         let natural = Elimination::natural(form.row_count()).expect("natural");
-        let ordered = Elimination::minimum_degree(form.matrix()).expect("order");
+        let ordered = min_degree(&form);
         for (step, &row) in ordered.steps().iter() {
             assert_eq!(ordered.ranks().get(row), Some(&step));
         }
@@ -366,12 +385,8 @@ fn minimum_degree_reduces_fill_and_solves_accurately() {
         seen.sort();
         assert_eq!(seen, natural.steps().as_slice());
 
-        let natural_fill = NormalFactor::analyze(&form, natural.clone())
-            .expect("analyze")
-            .fill();
-        let ordered_fill = NormalFactor::analyze(&form, ordered.clone())
-            .expect("analyze")
-            .fill();
+        let natural_fill = analyzed(&form, natural.clone()).fill();
+        let ordered_fill = analyzed(&form, ordered.clone()).fill();
         assert!(
             ordered_fill < natural_fill,
             "{ordered_fill} vs {natural_fill}"
@@ -386,10 +401,8 @@ fn minimum_degree_reduces_fill_and_solves_accurately() {
         assert!(factor_residual(&form, ordered, &weights) < 1e-10);
     }
     let arrow_form = standard_form(&arrow(40));
-    let order = Elimination::minimum_degree(arrow_form.matrix()).expect("order");
-    let fill = NormalFactor::analyze(&arrow_form, order)
-        .expect("analyze")
-        .fill();
+    let order = min_degree(&arrow_form);
+    let fill = analyzed(&arrow_form, order).fill();
     assert_eq!(fill, 39);
 }
 
@@ -449,6 +462,105 @@ fn larger_degenerate_transport_converges() {
     // All rows are equalities with right-hand side one, so the dual objective is `sum y`.
     let dual_obj: f64 = point.dual.as_slice().iter().sum();
     assert!((objective(&lp, &point.primal) - dual_obj).abs() < 1e-5);
+}
+
+#[test]
+fn peak_keeps_nan_of_either_sign() {
+    for nan in [f64::NAN, -f64::NAN] {
+        let mut peak = Peak::ZERO;
+        peak.raise(1.0);
+        peak.raise(nan);
+        peak.raise(f64::INFINITY);
+        assert!(peak.get().is_nan());
+    }
+}
+
+#[test]
+fn accuracy_exposes_non_finite_points() {
+    // Sign checks skip boxed columns, and no row sees the free column at the end.
+    let lp = model(
+        ObjSense::Minimize,
+        &[((Some(0), Some(4)), 1), (FREE, 0), (NONNEG, 1), (FREE, 0)],
+        &[((Some(2), Some(2)), &[1, 1, 1, 0]), (FREE, &[1, 0, 1, 0])],
+    );
+    let good = BarrierPoint {
+        primal: [0.0, 2.0, 0.0, 0.0].into_iter().collect(),
+        dual: [0.0, 0.0].into_iter().collect(),
+        reduced_costs: [1.0, 0.0, 1.0, 0.0].into_iter().collect(),
+    };
+    let accuracy = good.accuracy(&lp).expect("accuracy");
+    assert!(accuracy.primal <= 0.0 && accuracy.dual <= 0.0);
+    for bad in [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for var in (0..4).map(Var::new) {
+            let mut point = good.clone();
+            *point.primal.at_mut(var).expect("var") = bad;
+            let accuracy = point.accuracy(&lp).expect("accuracy");
+            assert!(!accuracy.primal.is_finite(), "{var:?} {bad}: {accuracy:?}");
+
+            let mut point = good.clone();
+            *point.reduced_costs.at_mut(var).expect("var") = bad;
+            let accuracy = point.accuracy(&lp).expect("accuracy");
+            assert!(!accuracy.dual.is_finite(), "{var:?} {bad}: {accuracy:?}");
+        }
+        for row in (0..2).map(Row::new) {
+            let mut point = good.clone();
+            *point.dual.at_mut(row).expect("row") = bad;
+            let accuracy = point.accuracy(&lp).expect("accuracy");
+            assert!(!accuracy.dual.is_finite(), "{row:?} {bad}: {accuracy:?}");
+        }
+    }
+}
+
+#[test]
+fn factorization_rejects_unusable_pivots() {
+    // A single row, so no later pivot can catch what this one lets through.
+    let form = standard_form(&arrow(1));
+    // The tiny weight gives a positive pivot whose reciprocal overflows.
+    for weight in [0.0, 1e-320, f64::NAN, -f64::NAN, f64::INFINITY] {
+        let mut factor = analyzed(&form, min_degree(&form));
+        let mut clock = unlimited_clock();
+        let mut control = RunControl::new(&mut clock);
+        let weights = Dense::constant(form.col_count(), weight);
+        let result = factor.factorize(&form, &weights, 1e-15, &mut control);
+        assert!(
+            matches!(result, Err(Error::NumericalFailure { .. })),
+            "{weight}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn ordering_and_analysis_poll_for_stops() {
+    let form = standard_form(&grid(9));
+    let order = min_degree(&form);
+    let mut clock = unlimited_clock();
+    let mut control = RunControl::new(&mut clock).with_stop(StopCap::new(Work::new(1)));
+    let ordered = Elimination::minimum_degree(form.matrix(), &mut control).expect("order");
+    assert_eq!(ordered.break_value(), Some(StopKind::WorkLimit));
+
+    let mut clock = unlimited_clock();
+    let mut control = RunControl::new(&mut clock).with_stop(StopCap::new(Work::new(1)));
+    let analysis = NormalFactor::analyze(&form, order, &mut control).expect("analyze");
+    assert_eq!(analysis.break_value(), Some(StopKind::WorkLimit));
+}
+
+#[test]
+fn constant_rows_use_the_policy_tolerance() {
+    // The fixed column misses the row bound by a relative 1e-4.
+    let lp = model(
+        ObjSense::Minimize,
+        &[((Some(10_000), Some(10_000)), 1)],
+        &[((Some(10_001), None), &[1])],
+    );
+    let convert = |tol: f64| {
+        let tol = FiniteF64::new(tol).expect("finite");
+        let policy = SimplexPolicy::default()
+            .with_primal_tol(tol)
+            .expect("policy");
+        StandardForm::convert(&lp, &policy).expect("convert")
+    };
+    assert!(matches!(convert(1e-6), Conversion::Infeasible));
+    assert!(matches!(convert(1e-3), Conversion::Ready(_)));
 }
 
 proptest! {

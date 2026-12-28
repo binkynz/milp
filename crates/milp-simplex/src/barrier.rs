@@ -19,13 +19,15 @@ mod ordering;
 mod standard;
 pub(crate) mod vector;
 
+use std::ops::ControlFlow;
+
 use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::IndexVec;
 use milp_core::util::i64_to_f64;
 
 use self::homogeneous::Engine;
 use self::standard::{Conversion, StandardForm};
-use self::vector::Table;
+use self::vector::{Peak, Table};
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
 use crate::model::Model;
@@ -59,65 +61,76 @@ struct Accuracy {
 
 impl BarrierPoint {
     /// Measures bound and dual sign violations against the unscaled `model`.
+    ///
+    /// Non-finite entries yield a non-finite accuracy, which no tolerance accepts.
     fn accuracy(&self, model: &Model) -> Result<Accuracy, Error> {
-        let mut out = Accuracy {
-            primal: 0.0,
-            dual: 0.0,
-        };
+        let mut primal = Peak::ZERO;
+        let mut dual = Peak::ZERO;
         for (var, interval) in model.bounds().iter() {
             let value = self.primal.at(var)?;
-            out.primal = out.primal.max(Self::bound_violation(value, interval, 0.0));
+            primal.raise(Self::bound_violation(value, interval, 0.0));
             let cost = model.min_obj_coeff(var).ok_or(Error::InvalidCoefficient)?;
             let (rows, coeffs) = model.col(var).ok_or(Error::DimensionMismatch)?;
-            let mut scale = 1.0 + i64_to_f64(cost).abs();
+            let mut scale = Peak::ZERO;
+            scale.raise(1.0 + i64_to_f64(cost).abs());
             for (&row, &coeff) in rows.iter().zip(coeffs) {
-                scale = scale.max((i64_to_f64(coeff) * self.dual.at(row)?).abs());
+                scale.raise((i64_to_f64(coeff) * self.dual.at(row)?).abs());
             }
             let violation = Self::sign_violation(self.reduced_costs.at(var)?, interval);
-            out.dual = out.dual.max(violation / scale);
+            dual.raise(violation / scale.get());
         }
         for (row, interval) in model.row_bounds().iter() {
             let (vars, coeffs) = model.row(row).ok_or(Error::DimensionMismatch)?;
             let mut activity = 0.0;
-            let mut magnitude = 0.0_f64;
+            let mut magnitude = Peak::ZERO;
             for (&var, &coeff) in vars.iter().zip(coeffs) {
                 let term = i64_to_f64(coeff) * self.primal.at(var)?;
                 activity += term;
-                magnitude = magnitude.max(term.abs());
+                magnitude.raise(term.abs());
             }
-            out.primal = out
-                .primal
-                .max(Self::bound_violation(activity, interval, magnitude));
+            primal.raise(Self::bound_violation(activity, interval, magnitude.get()));
             let multiplier = self.dual.at(row)?;
             let violation = Self::sign_violation(multiplier, interval);
-            out.dual = out.dual.max(violation / (1.0 + multiplier.abs()));
+            dual.raise(violation / (1.0 + multiplier.abs()));
         }
-        Ok(out)
+        Ok(Accuracy {
+            primal: primal.get(),
+            dual: dual.get(),
+        })
     }
 
+    /// Returns the relative distance of `value` outside `interval`, or infinity when
+    /// `value` is not finite.
     fn bound_violation(value: f64, interval: &Interval<i64>, magnitude: f64) -> f64 {
-        let mut worst = 0.0_f64;
+        if !value.is_finite() {
+            return f64::INFINITY;
+        }
+        let mut worst = Peak::ZERO;
         if let &Endpoint::Finite(lo) = interval.lower() {
             let bound = i64_to_f64(lo);
-            worst = worst.max((bound - value) / (1.0 + bound.abs()).max(magnitude));
+            worst.raise((bound - value) / (1.0 + bound.abs()).max(magnitude));
         }
         if let &Endpoint::Finite(hi) = interval.upper() {
             let bound = i64_to_f64(hi);
-            worst = worst.max((value - bound) / (1.0 + bound.abs()).max(magnitude));
+            worst.raise((value - bound) / (1.0 + bound.abs()).max(magnitude));
         }
-        worst
+        worst.get()
     }
 
-    /// Returns the part of `cost` that no finite bound of `interval` can absorb.
+    /// Returns the part of `cost` that no finite bound of `interval` can absorb, or
+    /// infinity when `cost` is not finite.
     fn sign_violation(cost: f64, interval: &Interval<i64>) -> f64 {
-        let mut worst = 0.0_f64;
+        if !cost.is_finite() {
+            return f64::INFINITY;
+        }
+        let mut worst = Peak::ZERO;
         if interval.lower().is_unbounded() {
-            worst = worst.max(cost);
+            worst.raise(cost);
         }
         if interval.upper().is_unbounded() {
-            worst = worst.max(-cost);
+            worst.raise(-cost);
         }
-        worst
+        worst.get()
     }
 }
 
@@ -155,7 +168,11 @@ pub(crate) fn solve_barrier(
         Conversion::Ready(form) => form,
         Conversion::Infeasible => return Ok(BarrierOutcome::PrimalInfeasible),
     };
-    let outcome = Engine::new(model, policy, &form, control).and_then(|engine| engine.run(control));
+    let outcome = match Engine::new(model, policy, &form, control) {
+        Ok(ControlFlow::Continue(engine)) => engine.run(control),
+        Ok(ControlFlow::Break(stop)) => Ok(BarrierOutcome::Stopped(stop)),
+        Err(error) => Err(error),
+    };
     match outcome {
         Err(Error::NumericalFailure { .. }) => Ok(BarrierOutcome::NumericalLimit),
         other => other,

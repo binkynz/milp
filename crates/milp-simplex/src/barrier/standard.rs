@@ -26,9 +26,6 @@ use crate::policy::SimplexPolicy;
 use crate::scale::Scaling;
 use crate::slot::{self, Row, Var};
 
-/// Relative violation above which a row without free entries is declared infeasible.
-const CONSTANT_ROW_TOL: f64 = 1e-9;
-
 /// Largest exponent magnitude used to normalize `b` and `c`.
 const MAX_NORM_EXP: i32 = 200;
 
@@ -126,12 +123,16 @@ impl ColumnSink {
 impl StandardForm {
     /// Converts `model` under the scaling mode selected by `policy`.
     ///
+    /// A row without free entries is infeasible when its relative violation exceeds the
+    /// primal tolerance of `policy`.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::CapacityExceeded`] when the converted dimensions exceed `u32::MAX`,
     /// or [`Error::DimensionMismatch`] on inconsistent model tables.
     pub(crate) fn convert(model: &Model, policy: &SimplexPolicy) -> Result<Conversion, Error> {
         let scaling = Scaling::compute(model, policy.scaling());
+        let primal_tol = policy.primal_tol().get();
         let mut anchors: IndexVec<Var, f64> = IndexVec::with_capacity(model.var_count());
         for (var, interval) in model.bounds().iter() {
             let anchor = match (interval.lower(), interval.upper()) {
@@ -158,7 +159,7 @@ impl StandardForm {
             };
             let anchored = AnchoredRow::compute(model, &scaling, &anchors, row)?;
             if anchored.is_constant {
-                if anchored.violates(interval, &scaling, row) {
+                if anchored.violates(interval, &scaling, row, primal_tol) {
                     return Ok(Conversion::Infeasible);
                 }
                 let _ = row_slots.push(None)?;
@@ -376,14 +377,16 @@ impl StandardForm {
         Ok(out)
     }
 
-    /// Returns the objective contribution of the variable anchors.
+    /// Returns the objective contribution of the variable anchors, in original
+    /// minimization units.
     pub(crate) const fn offset(&self) -> f64 {
         self.offset
     }
 
-    /// Maps a normalized objective value back to original minimization units.
+    /// Maps a normalized objective value back to original minimization units, leaving out
+    /// [`StandardForm::offset`].
     pub(crate) fn unscale_objective(&self, value: f64) -> f64 {
-        mul_pow2(value, self.primal_exp.saturating_add(self.cost_exp)) + self.offset
+        mul_pow2(value, self.primal_exp.saturating_add(self.cost_exp))
     }
 
     /// Maps a normalized `(x, y)` pair back to original model coordinates.
@@ -393,7 +396,8 @@ impl StandardForm {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::DimensionMismatch`] when a vector has the wrong length.
+    /// Returns [`Error::DimensionMismatch`] when a vector has the wrong length, or
+    /// [`Error::NumericalFailure`] on a non-finite primal value, which clamping would hide.
     pub(crate) fn recover(
         &self,
         model: &Model,
@@ -415,6 +419,11 @@ impl StandardForm {
         for (var, slot) in primal.iter_mut() {
             let interval = model.var_bounds(var).ok_or(Error::DimensionMismatch)?;
             let mut value = self.scaling.unscale_primal(var, *slot);
+            if !value.is_finite() {
+                return Err(Error::NumericalFailure {
+                    stage: "barrier_recover",
+                });
+            }
             if let &Endpoint::Finite(lo) = interval.lower() {
                 value = value.max(i64_to_f64(lo));
             }
@@ -477,12 +486,12 @@ impl AnchoredRow {
         Ok(out)
     }
 
-    fn violates(&self, interval: &Interval<i64>, scaling: &Scaling, row: Row) -> bool {
+    fn violates(&self, interval: &Interval<i64>, scaling: &Scaling, row: Row, tol: f64) -> bool {
         let excess = |bound: i64, sign: f64| {
             let side = scaling.scale_row_value(row, i64_to_f64(bound));
             let scale = side.abs().max(self.magnitude);
             (sign * (side - self.activity))
-                .total_cmp(&(CONSTANT_ROW_TOL * scale))
+                .total_cmp(&(tol * scale))
                 .is_gt()
         };
         interval

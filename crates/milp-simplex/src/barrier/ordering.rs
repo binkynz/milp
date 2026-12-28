@@ -6,14 +6,16 @@
 //! bounds from the quotient-graph minimum-degree method, and ties break on row index.
 
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 
-use milp_core::clock::Ops;
+use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::{BitSet, IndexVec, define_index_id};
 use milp_core::sparse::Matrix;
 use milp_core::util::usize_to_u64;
 
 use super::standard::{StdCol, StdRow};
 use super::vector::Table;
+use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
 
 define_index_id! {
@@ -31,7 +33,6 @@ define_index_id! {
 pub(crate) struct Elimination {
     steps: IndexVec<Step, StdRow>,
     ranks: IndexVec<StdRow, Step>,
-    ops: Ops,
 }
 
 impl Elimination {
@@ -43,31 +44,33 @@ impl Elimination {
     #[cfg(test)]
     pub(crate) fn natural(row_count: usize) -> Result<Elimination, Error> {
         let count = crate::slot::checked_len("barrier.rows", row_count)?;
-        Elimination::from_steps((0..count).map(StdRow::new).collect(), 0)
+        Elimination::from_steps((0..count).map(StdRow::new).collect())
     }
 
     /// Computes a minimum-degree order for the pattern of `A D A^T`.
+    ///
+    /// Work is charged and stop conditions are polled per column and per pivot.
     ///
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] on inconsistent matrix indices.
     pub(crate) fn minimum_degree(
         matrix: &Matrix<StdRow, StdCol, f64>,
-    ) -> Result<Elimination, Error> {
-        QuotientGraph::new(matrix)?.eliminate()
+        control: &mut RunControl<'_>,
+    ) -> Result<ControlFlow<StopKind, Elimination>, Error> {
+        match QuotientGraph::new(matrix, control)? {
+            ControlFlow::Continue(graph) => graph.eliminate(control),
+            ControlFlow::Break(stop) => Ok(ControlFlow::Break(stop)),
+        }
     }
 
-    fn from_steps(steps: IndexVec<Step, StdRow>, ops: u64) -> Result<Elimination, Error> {
+    fn from_steps(steps: IndexVec<Step, StdRow>) -> Result<Elimination, Error> {
         let mut ranks = IndexVec::with_capacity(steps.len());
         ranks.fill(steps.len(), Step::new(0));
         for (step, &row) in steps.iter() {
             *ranks.at_mut(row)? = step;
         }
-        Ok(Elimination {
-            steps,
-            ranks,
-            ops: Ops::new(ops),
-        })
+        Ok(Elimination { steps, ranks })
     }
 
     /// Returns the row eliminated at each step.
@@ -79,11 +82,6 @@ impl Elimination {
     pub(crate) const fn ranks(&self) -> &IndexVec<StdRow, Step> {
         &self.ranks
     }
-
-    /// Returns the operations spent computing this order.
-    pub(crate) const fn ops(&self) -> Ops {
-        self.ops
-    }
 }
 
 /// Clique cover of the not-yet-eliminated rows.
@@ -94,11 +92,15 @@ struct QuotientGraph {
     degrees: IndexVec<StdRow, usize>,
     queue: BTreeSet<(usize, StdRow)>,
     marked: BitSet<StdRow>,
+    /// Operations not yet charged.
     ops: u64,
 }
 
 impl QuotientGraph {
-    fn new(matrix: &Matrix<StdRow, StdCol, f64>) -> Result<QuotientGraph, Error> {
+    fn new(
+        matrix: &Matrix<StdRow, StdCol, f64>,
+        control: &mut RunControl<'_>,
+    ) -> Result<ControlFlow<StopKind, QuotientGraph>, Error> {
         let row_count = matrix.row_count();
         let mut graph = QuotientGraph {
             cliques: IndexVec::new(),
@@ -115,24 +117,33 @@ impl QuotientGraph {
             }
             let clique = graph.cliques.push(rows.to_vec())?;
             for &row in rows {
-                graph
-                    .member_of
-                    .get_mut(row)
-                    .ok_or(Error::DimensionMismatch)?
-                    .push(clique);
+                graph.member_of.at_mut(row)?.push(clique);
                 *graph.degrees.at_mut(row)? += rows.len() - 1;
             }
             graph.ops += usize_to_u64(rows.len());
+            if let Some(stop) = graph.checkpoint(control) {
+                return Ok(ControlFlow::Break(stop));
+            }
         }
         let cap = graph.degrees.len().saturating_sub(1);
         for (row, degree) in graph.degrees.iter_mut() {
             *degree = (*degree).min(cap);
             graph.queue.insert((*degree, row));
         }
-        Ok(graph)
+        Ok(ControlFlow::Continue(graph))
     }
 
-    fn eliminate(mut self) -> Result<Elimination, Error> {
+    /// Charges the operations accumulated since the last call and polls for a stop.
+    fn checkpoint(&mut self, control: &mut RunControl<'_>) -> Option<StopKind> {
+        let ops = Ops::new(std::mem::take(&mut self.ops));
+        let _ = control.record(CounterFamily::Factorisation, ops);
+        control.stop_reason()
+    }
+
+    fn eliminate(
+        mut self,
+        control: &mut RunControl<'_>,
+    ) -> Result<ControlFlow<StopKind, Elimination>, Error> {
         let mut steps: IndexVec<Step, StdRow> = IndexVec::with_capacity(self.degrees.len());
         while let Some((_, pivot)) = self.queue.pop_first() {
             let _ = steps.push(pivot)?;
@@ -145,26 +156,24 @@ impl QuotientGraph {
                 break;
             }
             self.update_degrees(front)?;
+            if let Some(stop) = self.checkpoint(control) {
+                return Ok(ControlFlow::Break(stop));
+            }
         }
-        Elimination::from_steps(steps, self.ops)
+        if let Some(stop) = self.checkpoint(control) {
+            return Ok(ControlFlow::Break(stop));
+        }
+        Elimination::from_steps(steps).map(ControlFlow::Continue)
     }
 
     /// Unions every clique containing `pivot`, dissolving them, and returns the
     /// remaining members in ascending order.
     fn merge_front(&mut self, pivot: StdRow) -> Result<Vec<StdRow>, Error> {
-        let owned = std::mem::take(
-            self.member_of
-                .get_mut(pivot)
-                .ok_or(Error::DimensionMismatch)?,
-        );
+        let owned = std::mem::take(self.member_of.at_mut(pivot)?);
         let mut front: Vec<StdRow> = Vec::new();
         self.marked.insert(pivot);
         for clique in owned {
-            let members = std::mem::take(
-                self.cliques
-                    .get_mut(clique)
-                    .ok_or(Error::DimensionMismatch)?,
-            );
+            let members = std::mem::take(self.cliques.at_mut(clique)?);
             self.ops += usize_to_u64(members.len());
             front.extend(members.into_iter().filter(|&row| self.marked.insert(row)));
         }
@@ -180,10 +189,7 @@ impl QuotientGraph {
     fn update_degrees(&mut self, front: Vec<StdRow>) -> Result<(), Error> {
         let mut touched: Vec<Clique> = Vec::new();
         for &row in &front {
-            let owned = self
-                .member_of
-                .get_mut(row)
-                .ok_or(Error::DimensionMismatch)?;
+            let owned = self.member_of.at_mut(row)?;
             self.ops += usize_to_u64(owned.len());
             // Dissolved cliques are empty and drop out here.
             owned.retain(|&clique| {
@@ -200,10 +206,7 @@ impl QuotientGraph {
             let Some(&clique) = run.first() else {
                 continue;
             };
-            let members = self
-                .cliques
-                .get_mut(clique)
-                .ok_or(Error::DimensionMismatch)?;
+            let members = self.cliques.at_mut(clique)?;
             let rest = members
                 .len()
                 .checked_sub(run.len())
@@ -221,10 +224,7 @@ impl QuotientGraph {
         let created = self.cliques.push(front)?;
         let front = self.cliques.get(created).ok_or(Error::DimensionMismatch)?;
         for &row in front {
-            let owned = self
-                .member_of
-                .get_mut(row)
-                .ok_or(Error::DimensionMismatch)?;
+            let owned = self.member_of.at_mut(row)?;
             let mut degree = inner;
             let mut kept: Vec<Clique> = Vec::with_capacity(owned.len() + 1);
             for &clique in owned.iter() {

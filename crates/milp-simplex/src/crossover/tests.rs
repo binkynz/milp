@@ -4,6 +4,7 @@ use milp_core::index::IndexVec;
 use milp_core::util::i64_to_f64;
 use proptest::prelude::*;
 
+use super::ratio::Rule;
 use super::{CrossoverEngine, crossover};
 use crate::barrier::fixtures::{
     FREE, NONNEG, any_model, dual_bound, feasible_model, model, objective, objective_scale,
@@ -16,9 +17,9 @@ use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
 use crate::model::Model;
 use crate::outcome::PhaseOutcome;
-use crate::policy::SimplexPolicy;
+use crate::policy::{ScalingMode, SimplexPolicy};
 use crate::slot::{Row, Var};
-use crate::state::{Status, structural_col};
+use crate::state::{Status, logical_col, structural_col};
 
 const TOL: f64 = 1e-6;
 
@@ -406,6 +407,125 @@ fn malformed_points_are_rejected() {
     let outcome =
         crossover(&lp, &flat_point(&lp, f64::NAN), &mut core, &mut control).expect("crossover");
     assert!(matches!(outcome, PhaseOutcome::NumericalLimit));
+}
+
+/// Loads `point` into an unscaled engine for `lp` and passes it to `check`.
+fn with_loaded(
+    lp: &Model,
+    point: &BarrierPoint,
+    check: impl FnOnce(&mut CrossoverEngine<'_>, &mut RunControl<'_>),
+) {
+    let policy = SimplexPolicy::default().with_scaling(ScalingMode::Off);
+    let mut core = SimplexCore::new(lp, policy).expect("core");
+    let mut clock = unlimited_clock();
+    let mut control = RunControl::new(&mut clock);
+    let mut engine = CrossoverEngine::new(lp, &mut core).expect("engine");
+    engine.load_point(point, &mut control).expect("load");
+    check(&mut engine, &mut control);
+}
+
+#[test]
+fn pinned_basic_inside_its_bound_blocks_without_a_reverse_step() {
+    // The row activity 5e-4 is held at its lower bound 0 by its dual, and `x` moves it away.
+    let lp = model(
+        ObjSense::Minimize,
+        &[((Some(0), Some(1)), 0), ((Some(-1), Some(1)), 0)],
+        &[((Some(0), Some(100)), &[1, 1])],
+    );
+    let point = BarrierPoint {
+        primal: [0.9, -0.8995].into_iter().collect(),
+        dual: [1.0].into_iter().collect(),
+        reduced_costs: [0.0, 0.0].into_iter().collect(),
+    };
+    with_loaded(&lp, &point, |engine, control| {
+        let col = structural_col(Var::new(0));
+        let logical = logical_col(lp.var_count(), Row::new(0)).expect("logical");
+        assert_eq!(engine.status(col), Ok(Status::SuperBasic));
+        assert!(engine.value(logical).expect("activity") > 1e-4);
+
+        engine.load_image(col, control).expect("image");
+        let blocker = engine
+            .find_blocker(1.0, Rule::Face)
+            .expect("ratio test")
+            .expect("blocker");
+        assert!(blocker.step.abs() <= 0.0, "{blocker:?}");
+        assert_eq!(blocker.status, Status::AtLower);
+
+        engine.push_primal_col(col, control).expect("push");
+        assert!(engine.value(col).expect("value") >= 0.9);
+        assert_eq!(engine.status(logical), Ok(Status::AtLower));
+        assert_eq!(control.tallies().primal_pivots, 1);
+    });
+    let (outcome, core) = run(&lp, &point);
+    assert!(matches!(outcome, PhaseOutcome::Optimal), "{outcome:?}");
+    check_optimal(&lp, &core).expect("optimal basis");
+}
+
+#[test]
+fn basic_slightly_past_its_bound_blocks_at_zero() {
+    let lp = model(
+        ObjSense::Minimize,
+        &[((Some(0), Some(10)), 0)],
+        &[((None, Some(5)), &[1])],
+    );
+    with_loaded(&lp, &flat_point(&lp, 5.0 + 1e-10), |engine, control| {
+        let col = structural_col(Var::new(0));
+        engine.load_image(col, control).expect("image");
+        for rule in [Rule::Face, Rule::Stable, Rule::LowestIndex] {
+            let blocker = engine
+                .find_blocker(1.0, rule)
+                .expect("ratio test")
+                .expect("blocker");
+            assert!(blocker.step.abs() <= 0.0, "{rule:?}: {blocker:?}");
+        }
+    });
+}
+
+#[test]
+fn wrong_signed_reduced_cost_blocks_the_dual_push_at_zero() {
+    let lp = model(
+        ObjSense::Minimize,
+        &[(NONNEG, 1)],
+        &[((Some(0), None), &[1])],
+    );
+    with_loaded(&lp, &flat_point(&lp, 0.0), |engine, _| {
+        let col = structural_col(Var::new(0));
+        assert_eq!(engine.status(col), Ok(Status::AtLower));
+        for (cost, expected) in [(-0.5, 0.0), (0.5, 0.5)] {
+            *engine.reduced.at_mut(col).expect("cost") = cost;
+            let blocker = engine
+                .find_dual_blocker(&[(col, 1.0)], 1.0)
+                .expect("ratio test")
+                .expect("blocker");
+            assert!((blocker.ratio - expected).abs() <= 0.0, "{blocker:?}");
+        }
+    });
+}
+
+#[test]
+fn surviving_bounded_superbasic_is_not_optimal() {
+    let bounded = model(
+        ObjSense::Minimize,
+        &[((Some(0), Some(10)), 0)],
+        &[((None, Some(20)), &[1])],
+    );
+    // Skipping the push leaves the interior variable in place with a zero reduced cost.
+    with_loaded(&bounded, &flat_point(&bounded, 5.0), |engine, control| {
+        let outcome = engine.clean_up(control).expect("cleanup");
+        assert!(
+            matches!(outcome, PhaseOutcome::NumericalLimit),
+            "{outcome:?}"
+        );
+    });
+    let free = model(
+        ObjSense::Minimize,
+        &[(FREE, 0)],
+        &[((None, Some(20)), &[1])],
+    );
+    with_loaded(&free, &flat_point(&free, 5.0), |engine, control| {
+        let outcome = engine.clean_up(control).expect("cleanup");
+        assert!(matches!(outcome, PhaseOutcome::Optimal), "{outcome:?}");
+    });
 }
 
 proptest! {

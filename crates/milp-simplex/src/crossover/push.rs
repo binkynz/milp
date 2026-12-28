@@ -7,7 +7,6 @@
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::BoundSide;
-use milp_core::sparse::Scattered;
 use milp_core::util::{i64_to_f64, sort_by_score_desc, usize_to_u64};
 
 use super::CrossoverEngine;
@@ -15,15 +14,16 @@ use super::ratio::Rule;
 use crate::barrier::vector::Table;
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
-use crate::slot::{self, Col, Position, Row};
+use crate::slot::{self, Col, Position};
 use crate::state::{self, Status};
 
 /// Nonbasic variable that stops a dual move.
 #[derive(Clone, Copy, Debug)]
-struct DualBlocker {
-    col: Col,
-    ratio: f64,
-    speed: f64,
+pub(super) struct DualBlocker {
+    pub(super) col: Col,
+    /// Move length at which its reduced cost reaches zero, clamped at zero.
+    pub(super) ratio: f64,
+    pub(super) speed: f64,
 }
 
 impl CrossoverEngine<'_> {
@@ -67,7 +67,11 @@ impl CrossoverEngine<'_> {
         })
     }
 
-    fn push_primal_col(&mut self, col: Col, control: &mut RunControl<'_>) -> Result<(), Error> {
+    pub(super) fn push_primal_col(
+        &mut self,
+        col: Col,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
         let value = self.value(col)?;
         // Free variables have no bound to reach and are pushed toward zero.
         let (target, status) = match self.nearest_target(col)? {
@@ -94,15 +98,17 @@ impl CrossoverEngine<'_> {
                 .set_nonbasic_status(col, status);
         };
         control.record_iteration();
-        let _ = control.record_primal_pivot();
-        // A rejected exchange leaves the variable superbasic for the cleanup phase.
-        let _ = self.exchange(
+        // A rejected exchange leaves the variable superbasic.
+        let is_accepted = self.exchange(
             blocker.position,
             col,
             blocker.status,
             sign * blocker.step,
             control,
         )?;
+        if is_accepted {
+            let _ = control.record_primal_pivot();
+        }
         Ok(())
     }
 
@@ -160,7 +166,6 @@ impl CrossoverEngine<'_> {
             return Ok(());
         };
         control.record_iteration();
-        let _ = control.record_dual_pivot();
         self.load_image(blocker.col, control)?;
         let status = self.bound_status(leaving, side)?;
         let rate = self.image_at(position)?;
@@ -173,7 +178,8 @@ impl CrossoverEngine<'_> {
         }
         let delta = (self.value(leaving)? - bound) / rate;
         if self.exchange(position, blocker.col, status, delta, control)? {
-            let step = sign * blocker.ratio.max(0.0);
+            let _ = control.record_dual_pivot();
+            let step = sign * blocker.ratio;
             self.shift_costs(&row, step)?;
             *self.reduced.at_mut(leaving)? = cost - step;
             *self.reduced.at_mut(blocker.col)? = 0.0;
@@ -187,41 +193,41 @@ impl CrossoverEngine<'_> {
         position: Position,
         control: &mut RunControl<'_>,
     ) -> Result<Vec<(Col, f64)>, Error> {
-        let rows = slot::checked_len("crossover.rows", self.model.row_count())?;
-        let cols = slot::checked_len("crossover.cols", self.reduced.len())?;
-        let mut unit: Scattered<Position> = Scattered::new(rows);
-        unit.set(position, 1.0)?;
-        let mut multipliers: Scattered<Row> = Scattered::new(rows);
+        // Clearing first drops whatever an earlier failed call left behind.
+        self.unit.clear();
+        self.unit.set(position, 1.0)?;
         self.core
-            .solve_btran_sparse(&unit, &mut multipliers, &mut self.work)?;
+            .solve_btran_sparse(&self.unit, &mut self.multipliers, &mut self.work)?;
         self.charge_solve(control);
 
-        let mut row_values: Scattered<Col> = Scattered::new(cols);
+        self.row_values.clear();
         let mut ops = 0_u64;
-        for (row, multiplier) in multipliers.drain_sorted() {
+        for (row, multiplier) in self.multipliers.drain_sorted() {
             let (vars, coeffs) = self.model.row(row).ok_or(Error::DimensionMismatch)?;
             ops = ops.saturating_add(usize_to_u64(vars.len()));
             for (&var, &coeff) in vars.iter().zip(coeffs) {
                 let scaled = self.core.scaling().scale_coeff(row, var, i64_to_f64(coeff));
-                row_values.accumulate(
+                self.row_values.accumulate(
                     state::structural_col(var),
                     scaled * multiplier,
                     |acc, delta| acc + delta,
                 )?;
             }
-            row_values.set(
+            self.row_values.set(
                 state::logical_col(self.model.var_count(), row)?,
                 -multiplier,
             )?;
         }
         let _ = control.record(CounterFamily::Scan, Ops::new(ops));
-        let mut out = row_values.drain_sorted();
+        let mut out = self.row_values.drain_sorted();
         out.retain(|&(col, _)| !self.core.state().partition().is_basic(col));
         Ok(out)
     }
 
     /// Finds the nonbasic variable whose reduced cost first reaches zero.
-    fn find_dual_blocker(
+    ///
+    /// A reduced cost that already has the wrong sign blocks at zero.
+    pub(super) fn find_dual_blocker(
         &self,
         row: &[(Col, f64)],
         sign: f64,
@@ -239,17 +245,25 @@ impl CrossoverEngine<'_> {
             if speed.total_cmp(&pivot_tol).is_le() {
                 continue;
             }
-            let is_blocking = match self.status(col)? {
-                Status::AtLower => rate.total_cmp(&0.0).is_lt(),
-                Status::AtUpper => rate.total_cmp(&0.0).is_gt(),
-                Status::SuperBasic => true,
-                Status::Fixed | Status::Basic { .. } => false,
+            let cost = self.reduced.at(col)?;
+            // Distance of the reduced cost from the wrong side of zero.
+            let slack = match self.status(col)? {
+                Status::AtLower if rate.total_cmp(&0.0).is_lt() => cost,
+                Status::AtUpper if rate.total_cmp(&0.0).is_gt() => -cost,
+                // Only a zero reduced cost is feasible, so there is no slack to use up.
+                Status::SuperBasic => -cost.abs(),
+                Status::AtLower | Status::AtUpper | Status::Fixed | Status::Basic { .. } => {
+                    continue;
+                }
             };
-            if !is_blocking {
-                continue;
+            let signed = slack / speed;
+            if !signed.is_finite() {
+                return Err(Error::NumericalFailure {
+                    stage: "crossover_dual_ratio",
+                });
             }
-            let ratio = self.reduced.at(col)?.abs() / speed;
-            reach = reach.min(ratio + tol / speed);
+            let ratio = signed.max(0.0);
+            reach = reach.min((signed + tol / speed).max(0.0));
             candidates.push(DualBlocker { col, ratio, speed });
         }
         Ok(candidates

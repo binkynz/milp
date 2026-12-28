@@ -28,7 +28,8 @@ pub(super) enum Rule {
 pub(super) struct Blocker {
     /// Basis position of the blocking variable.
     pub(super) position: Position,
-    /// Move length at which it reaches its bound; slightly negative if already past it.
+    /// Nonnegative move length at which it reaches its bound; zero if it is already past it
+    /// or is held there while the move leads away.
     pub(super) step: f64,
     /// Status of the variable once it rests on that bound.
     pub(super) status: Status,
@@ -40,6 +41,7 @@ struct Candidate {
     position: Position,
     col: Col,
     side: BoundSide,
+    /// Move length to the bound, clamped at zero.
     ratio: f64,
     speed: f64,
 }
@@ -76,7 +78,12 @@ impl CrossoverEngine<'_> {
     /// Finds the basic variable blocking a move of the loaded column in direction `sign`.
     ///
     /// A basic variable outside its bounds blocks only at the bound it violates, and only
-    /// when it moves toward it.
+    /// when it moves toward it. Steps never point backward: a blocker slightly past its
+    /// bound, or pinned to a bound the move leads away from, blocks at zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NumericalFailure`] when a ratio is not finite.
     pub(super) fn find_blocker(&self, sign: f64, rule: Rule) -> Result<Option<Blocker>, Error> {
         let tol = self.core.policy().primal_tol().get();
         let largest = self
@@ -121,9 +128,15 @@ impl CrossoverEngine<'_> {
             let Some((bound, side)) = target else {
                 continue;
             };
-            let ratio = (bound - value) / rate;
+            let signed = (bound - value) / rate;
+            if !signed.is_finite() {
+                return Err(Error::NumericalFailure {
+                    stage: "crossover_ratio",
+                });
+            }
+            let ratio = signed.max(0.0);
             let relaxed = match rule {
-                Rule::Face | Rule::Stable => ratio + tol / speed,
+                Rule::Face | Rule::Stable => (signed + tol / speed).max(0.0),
                 Rule::LowestIndex => ratio,
             };
             reach = reach.min(relaxed);

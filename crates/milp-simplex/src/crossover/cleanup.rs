@@ -17,7 +17,7 @@ use crate::counter::RunControl;
 use crate::error::Error;
 use crate::outcome::PhaseOutcome;
 use crate::slot::{Col, Position, Row, Var};
-use crate::state;
+use crate::state::{self, Status};
 
 /// Moves shorter than this count as degenerate.
 const DEGENERATE_STEP: f64 = 1e-11;
@@ -44,6 +44,9 @@ enum Move {
 
 impl CrossoverEngine<'_> {
     /// Runs primal simplex until optimality, a terminal ray, a stop, or breakdown.
+    ///
+    /// A bounded variable still superbasic at the end means the solution is not basic, which
+    /// is reported as [`PhaseOutcome::NumericalLimit`].
     pub(super) fn clean_up(&mut self, control: &mut RunControl<'_>) -> Result<PhaseOutcome, Error> {
         let limit = usize_to_u64(self.reduced.len())
             .saturating_mul(PIVOTS_PER_COL)
@@ -71,11 +74,11 @@ impl CrossoverEngine<'_> {
                 }
                 return Ok(match multipliers {
                     Some(farkas) => PhaseOutcome::PrimalInfeasible { farkas },
+                    None if self.has_bounded_superbasic()? => PhaseOutcome::NumericalLimit,
                     None => PhaseOutcome::Optimal,
                 });
             };
             control.record_iteration();
-            let _ = control.record_primal_pivot();
             match self.move_entering(entering, sign, rule, control)? {
                 Move::Done(step) => {
                     rejected.clear();
@@ -99,6 +102,19 @@ impl CrossoverEngine<'_> {
             }
         }
         Ok(PhaseOutcome::NumericalLimit)
+    }
+
+    /// Returns `true` when a superbasic variable has a finite bound it should rest on.
+    fn has_bounded_superbasic(&self) -> Result<bool, Error> {
+        for (col, &status) in self.core.state().partition().col_status().iter() {
+            if status == Status::SuperBasic {
+                let interval = self.interval(col)?;
+                if interval.lower().is_finite() || interval.upper().is_finite() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Refreshes `reduced` for the active phase.
@@ -212,10 +228,15 @@ impl CrossoverEngine<'_> {
             lower.map(|bound| (bound, BoundSide::Lower))
         };
         if let Some((bound, side)) = own {
-            let span = (bound - value).abs();
+            let gap = sign * (bound - value);
+            let span = gap.max(0.0);
             if blocker.is_none_or(|blocker| span.total_cmp(&blocker.step).is_le()) {
-                self.advance(entering, bound - value)?;
+                self.advance(entering, sign * span)?;
                 self.set_value(entering, bound)?;
+                if gap.total_cmp(&0.0).is_lt() {
+                    // Snapping back onto a passed bound is not a move along the image.
+                    self.core.recompute_primal_basic(self.model, control)?;
+                }
                 let status = self.bound_status(entering, side)?;
                 self.core
                     .state_mut()
@@ -229,6 +250,7 @@ impl CrossoverEngine<'_> {
         };
         let delta = sign * blocker.step;
         if self.exchange(blocker.position, entering, blocker.status, delta, control)? {
+            let _ = control.record_primal_pivot();
             Ok(Move::Done(blocker.step))
         } else {
             Ok(Move::Rejected)
