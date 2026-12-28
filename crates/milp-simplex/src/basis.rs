@@ -126,6 +126,26 @@ impl SimplexCore {
         self.factor = None;
     }
 
+    /// Installs the solved scaling, state, and factor from a fallback attempt while
+    /// preserving the caller's original policy and refactor trigger configuration.
+    ///
+    /// Pricing weights are reset to match the newly installed basis cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CapacityExceeded`] if the row count exceeds `u32::MAX`.
+    pub(crate) fn install_fallback(&mut self, fallback: SimplexCore) -> Result<(), Error> {
+        let row_count = slot::checked_len("basis.rows", fallback.state.row_count())?;
+        self.scaling = fallback.scaling;
+        self.state = fallback.state;
+        self.factor = fallback.factor;
+        self.weights.reset(row_count);
+        self.recompute_count = self
+            .recompute_count
+            .saturating_add(fallback.recompute_count);
+        Ok(())
+    }
+
     /// Resets the partition to the all-logical basis, resets edge weights, zeroes
     /// superbasic primals while syncing bound primals, invalidates any stale factor,
     /// and refactorizes the fresh logical basis.

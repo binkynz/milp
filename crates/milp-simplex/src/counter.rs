@@ -153,6 +153,34 @@ impl<'a> RunControl<'a> {
         }
     }
 
+    /// Reborrows this controller for a nested phase with an optional iteration limit.
+    ///
+    /// Combines the caller's remaining iteration allowance with `limit` via `min`,
+    /// starts with zeroed [`Tallies`], and inherits active deadlines and cancellation.
+    /// Callers must merge the child's tallies back via [`RunControl::merge_tallies`]
+    /// on both `Ok` and `Err` paths.
+    pub(crate) fn child_with_iteration_limit(&mut self, limit: Option<u64>) -> RunControl<'_> {
+        let start = self.clock.now();
+        let remaining = self
+            .iteration_limit
+            .map(|cap| cap.saturating_sub(self.tallies.iterations));
+        let combined = match (remaining, limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        RunControl {
+            clock: self.clock,
+            cancel: self.cancel,
+            start,
+            stop_deadline: self.stop_deadline,
+            budget_deadline: self.budget_deadline,
+            iteration_limit: combined,
+            tallies: Tallies::ZERO,
+        }
+    }
+
     /// Returns the current monotonic [`WorkMark`].
     #[must_use]
     pub fn now(&self) -> WorkMark {

@@ -14,6 +14,7 @@ use crate::model::Model;
 use crate::outcome::LpOutcome;
 use crate::policy::SimplexPolicy;
 use crate::slot::{Row, Var};
+use crate::solve::SolveContext;
 use crate::{bound, solve};
 
 /// Incremental single-owner LP solving session supporting warm-started bound updates.
@@ -40,7 +41,7 @@ impl Session {
     ///
     /// Returns [`Error`] on numerical failure, dimension mismatch, or internal invariants.
     pub fn solve(&mut self, control: &mut RunControl<'_>) -> Result<LpOutcome, Error> {
-        solve::solve_core(&self.model, &mut self.core, control)
+        solve::solve_core(&self.model, &mut self.core, control, SolveContext::Session)
     }
 
     /// Tightens one endpoint of variable `var` and synchronizes the working model.
@@ -117,3 +118,6 @@ impl Session {
         &self.core
     }
 }
+
+#[cfg(test)]
+mod tests;
