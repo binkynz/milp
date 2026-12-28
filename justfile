@@ -211,6 +211,13 @@ tla: check-hygiene
       "${tlc[@]}" -workers auto -metadir "$work" -config "${spec%.tla}.cfg" "$spec"
     done
 
+# Build a release package tuned for x86-64-v3 (AVX2+FMA) into a separate target directory
+[script]
+build-v3 pkg="milp-cli":
+    target="$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/v3"
+    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-cpu=x86-64-v3" \
+      cargo build --release --target-dir "$target" -p {{ quote(pkg) }}
+
 # Fetch-free benchmark run diffed against the published baseline
 [script]
 canary:

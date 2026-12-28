@@ -116,6 +116,12 @@ just ci     # everything CI runs except TLA+, MSRV, and Nix
 just tla    # model-check the TLA+ specs
 ```
 
+Default `cargo build --release` builds and CI remain portable. On hosts supporting `x86-64-v3`,
+`just build-v3` (or `just build-v3 milp-bench`) compiles with `-C target-cpu=x86-64-v3` into
+`target/v3/release` (following `CARGO_TARGET_DIR`), leaving exact certification and observed search
+trajectories unchanged (`0/109` Netlib and `0/16` root-LP non-wall diffs; `-3.71%` Netlib and
+`-2.66%` root-LP wall time).
+
 ## License
 
 Dual-licensed under [MIT](https://github.com/binkynz/milp/blob/main/LICENSE-MIT) or
