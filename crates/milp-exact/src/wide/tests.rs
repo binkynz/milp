@@ -1,5 +1,10 @@
 //! Unit and property tests for [`Wide`] and the shared limb kernels.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "bit-exact IEEE-754 test assertions"
+)]
+
 use std::collections::BTreeSet;
 
 use proptest::prelude::*;

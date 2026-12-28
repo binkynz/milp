@@ -28,6 +28,22 @@ struct Policy {
     tol: Finite,
 }
 
+#[derive(PartialOrd, PartialEq)]
+struct DirectOrd {
+    x: f64,
+}
+
+impl PartialOrd for Finite {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.0.total_cmp(&other.0))
+    }
+}
+
+#[derive(PartialOrd, PartialEq)]
+struct PolicyOrd {
+    tol: Finite,
+}
+
 #[cfg(test)]
 mod tests {
     #[derive(PartialEq)]

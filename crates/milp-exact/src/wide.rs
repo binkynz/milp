@@ -86,6 +86,10 @@ impl Wide {
     /// The result is exact only when the value has at most 53 significant bits, so it must never
     /// feed a feasibility, bound, or certificate decision.
     #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "canonical IEEE-754 Wide-to-f64 encoder in milp-exact::wide"
+    )]
     pub fn to_f64(self) -> f64 {
         let mut magnitude = self.magnitude();
         let length = limb::bit_length(&magnitude);

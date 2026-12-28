@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "bit-exact IEEE-754 test assertions"
+)]
+
 use std::cmp::Ordering;
 
 use super::{Dyadic, mul_pow2};

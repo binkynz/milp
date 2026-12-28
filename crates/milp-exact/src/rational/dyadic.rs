@@ -88,6 +88,10 @@ fn exact_f64(value: i128) -> Option<f64> {
 }
 
 /// Nearest `f64` to a quotient of positive integers, with ties to even.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "canonical IEEE-754 Rational-to-f64 encoder in milp-exact::rational"
+)]
 fn nearest(numerator: &BigUint, denominator: &BigUint) -> f64 {
     let bits = |value: &BigUint| {
         let raw = value.bits();

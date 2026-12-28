@@ -214,6 +214,10 @@ impl Ord for FiniteF64 {
 }
 
 impl Hash for FiniteF64 {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "FiniteF64 Hash must match total_cmp canonical bit equality"
+    )]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.0.to_bits().hash(state);
     }

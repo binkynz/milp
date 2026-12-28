@@ -1,5 +1,10 @@
 //! Unit and property tests for [`Rational`] and [`Dyadic`].
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "bit-exact IEEE-754 test assertions"
+)]
+
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 

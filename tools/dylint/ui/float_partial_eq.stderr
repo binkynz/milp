@@ -23,5 +23,22 @@ LL | enum FloatEnum {
    |
    = help: use `FiniteF64` for comparable fields, implement `PartialEq` via `total_cmp`, or drop `#[derive(PartialEq)]`
 
-error: aborting due to 3 previous errors
+error: `#[derive(PartialOrd)]` on `DirectOrd` orders raw float field `x: f64` using `partial_cmp`
+  --> $DIR/float_partial_eq.rs:32:1
+   |
+LL | struct DirectOrd {
+   | ^^^^^^^^^^^^^^^^
+   |
+   = help: use `FiniteF64` for comparable fields, implement `PartialOrd` via `total_cmp`, or drop `#[derive(PartialOrd)]`
+   = note: `#[deny(derived_float_partial_ord)]` on by default
+
+error: `#[derive(PartialEq)]` on `DirectOrd` compares raw float field `x: f64` using IEEE equality
+  --> $DIR/float_partial_eq.rs:32:1
+   |
+LL | struct DirectOrd {
+   | ^^^^^^^^^^^^^^^^
+   |
+   = help: use `FiniteF64` for comparable fields, implement `PartialEq` via `total_cmp`, or drop `#[derive(PartialEq)]`
+
+error: aborting due to 5 previous errors
 

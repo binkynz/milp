@@ -1,6 +1,10 @@
 //! Arbitrary-size rationals and decimals checked against an independent rational type.
 
 #![cfg(feature = "bigint")]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "bit-exact IEEE-754 test assertions"
+)]
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 

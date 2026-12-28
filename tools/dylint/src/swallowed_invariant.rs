@@ -7,19 +7,19 @@ use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_middle::ty::{self, GenericArgKind, Ty};
 use rustc_span::{Span, sym};
 
-use crate::util::{emit_hir_lint, is_diagnostic_adt, is_in_test_code};
+use crate::util::{def_path_segments, emit_hir_lint, is_diagnostic_adt, is_in_test_code};
 
 declare_lint! {
     /// Rejects discarding or defaulting a `Result<_, E>` whose error type transitively contains
-    /// `InvariantError` or `invariant::Error`.
+    /// `milp_core::invariant::Error`.
     pub SWALLOWED_INVARIANT_ERROR,
     Deny,
-    "swallowing a `Result` whose error type contains `InvariantError` or `invariant::Error`"
+    "swallowing a `Result` whose error type contains `milp_core::invariant::Error`"
 }
 
 declare_lint_pass!(SwallowedInvariantError => [SWALLOWED_INVARIANT_ERROR]);
 
-const SWALLOW_METHODS: &[&str] = &["ok", "unwrap_or", "unwrap_or_default", "unwrap_or_else"];
+const SWALLOW_METHODS: &[&str] = &["ok", "unwrap_or", "unwrap_or_default", "unwrap_or_else", "map_or"];
 
 /// Returns `true` if `ty` mentions an invariant error in its type structure or, transitively, in
 /// the fields of any type it mentions.
@@ -39,10 +39,9 @@ fn contains_invariant<'tcx>(
         let ty::Adt(adt_def, args) = *inner.kind() else {
             return false;
         };
-        let path = cx.tcx.def_path_str(adt_def.did());
-        if path.contains("InvariantError")
-            || path == "invariant::Error"
-            || path.ends_with("::invariant::Error")
+        let krate = cx.tcx.crate_name(adt_def.did().krate);
+        if krate.as_str() == "milp_core"
+            && def_path_segments(cx, adt_def.did()) == ["invariant", "Error"]
         {
             return true;
         }

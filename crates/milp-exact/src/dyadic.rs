@@ -61,6 +61,10 @@ impl Dyadic {
 
     /// Decodes a finite `f64` exactly, returning `None` for infinities and NaNs.
     #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "canonical IEEE-754 f64 decoder in milp-exact::dyadic"
+    )]
     pub fn from_f64(value: f64) -> Option<Self> {
         if !value.is_finite() {
             return None;
@@ -155,6 +159,10 @@ impl Dyadic {
 }
 
 /// Constructs an exact normal power of two `2^exp` for `-1022 <= exp <= 1023`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "canonical IEEE-754 power-of-two exponent builder in milp-exact::dyadic"
+)]
 fn normal_pow2(exp: i32) -> f64 {
     let biased = if exp >= 0 {
         1_023_u64.saturating_add(u64::from(exp.unsigned_abs()))

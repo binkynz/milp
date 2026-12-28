@@ -30,6 +30,11 @@ impl WorkerDepthGuard {
         WORKER_DEPTH.set(outer.saturating_add(1));
         WorkerDepthGuard { outer }
     }
+
+    fn run<R>(task: impl FnOnce() -> R) -> thread::Result<R> {
+        let _depth = WorkerDepthGuard::enter();
+        catch_unwind(AssertUnwindSafe(task))
+    }
 }
 
 impl Drop for WorkerDepthGuard {
@@ -41,11 +46,6 @@ impl Drop for WorkerDepthGuard {
 /// Returns `true` while the current thread is executing inside a multi-worker epoch task.
 pub(super) fn inside_worker() -> bool {
     WORKER_DEPTH.get() > 0
-}
-
-fn run_as_worker<R>(task: impl FnOnce() -> R) -> thread::Result<R> {
-    let _depth = WorkerDepthGuard::enter();
-    catch_unwind(AssertUnwindSafe(task))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,7 +176,7 @@ impl<R> Slots<R> {
 
 fn run_queued_task(task: QueuedTask, poisoned: bool) -> bool {
     let QueuedTask { cancel, run, .. } = task;
-    run_as_worker(move || {
+    WorkerDepthGuard::run(move || {
         let aborted = poisoned || cancel.as_ref().is_some_and(CancelToken::is_cancelled);
         if aborted {
             drop(run);
@@ -402,7 +402,7 @@ impl ThreadPool {
         if poisoned {
             return;
         }
-        let outcome = run_as_worker(|| {
+        let outcome = WorkerDepthGuard::run(|| {
             if !cancel.is_some_and(CancelToken::is_cancelled) {
                 results.fill(WorkerId::MAIN, &**task_arc);
             }
@@ -496,7 +496,7 @@ where
     let results = Slots::new(workers.as_usize());
     let panicked: Mutex<Option<WorkerId>> = Mutex::new(None);
     let run = |worker: WorkerId| {
-        let outcome = run_as_worker(|| {
+        let outcome = WorkerDepthGuard::run(|| {
             if !cancel.is_some_and(CancelToken::is_cancelled) {
                 results.fill(worker, task);
             }

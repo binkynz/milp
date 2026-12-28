@@ -1,12 +1,15 @@
+// compile-flags: --crate-name milp_core
 #![allow(dead_code)]
-
-#[derive(Debug)]
-struct InvariantError;
 
 mod invariant {
     #[derive(Debug)]
     pub struct Error;
 }
+
+pub use self::invariant::Error as InvariantError;
+
+#[derive(Debug)]
+struct FakeInvariantError;
 
 #[derive(Debug)]
 struct OtherError;
@@ -66,6 +69,14 @@ fn ok_explicit_match(res: Result<u32, invariant::Error>) -> u32 {
 
 fn ok_recursive_error(res: Result<u32, Chain>) -> Option<u32> {
     res.ok()
+}
+
+fn ok_fake_invariant_error(res: Result<u32, FakeInvariantError>) -> Option<u32> {
+    res.ok()
+}
+
+fn bad_map_or(res: Result<u32, InvariantError>) -> u32 {
+    res.map_or(0, |v| v)
 }
 
 fn ok_generic_wrapper(res: Result<u32, Wrapper<OtherError>>) -> Option<u32> {

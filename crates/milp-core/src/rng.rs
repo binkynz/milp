@@ -91,6 +91,10 @@ impl DeterministicRng {
     }
 
     /// Returns a uniformly distributed finite float in `[0.0, 1.0)`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "canonical uniform [0.0, 1.0) IEEE-754 mantissa construction"
+    )]
     pub fn next_f64(&mut self) -> f64 {
         let top_53 = self.next_u64() >> 11;
         f64::from_bits(0x3FF0_0000_0000_0000 | top_53) - 1.0

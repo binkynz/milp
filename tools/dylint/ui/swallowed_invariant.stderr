@@ -1,38 +1,46 @@
-error: `.ok()` swallows an invariant error in `std::result::Result<u32, InvariantError>`
-  --> $DIR/swallowed_invariant.rs:76:5
+error: `.map_or()` swallows an invariant error in `std::result::Result<u32, invariant::Error>`
+  --> $DIR/swallowed_invariant.rs:79:5
+   |
+LL |     res.map_or(0, |v| v)
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+   = note: `#[deny(swallowed_invariant_error)]` on by default
+
+error: `.ok()` swallows an invariant error in `std::result::Result<u32, invariant::Error>`
+  --> $DIR/swallowed_invariant.rs:87:5
    |
 LL |     res.ok()
    |     ^^^^^^^^
    |
    = help: propagate the error with `?` or handle it explicitly
-   = note: `#[deny(swallowed_invariant_error)]` on by default
 
 error: `.unwrap_or()` swallows an invariant error in `std::result::Result<u32, invariant::Error>`
-  --> $DIR/swallowed_invariant.rs:80:5
+  --> $DIR/swallowed_invariant.rs:91:5
    |
 LL |     res.unwrap_or(0)
    |     ^^^^^^^^^^^^^^^^
    |
    = help: propagate the error with `?` or handle it explicitly
 
-error: `.unwrap_or_default()` swallows an invariant error in `std::result::Result<u32, InvariantError>`
-  --> $DIR/swallowed_invariant.rs:84:5
+error: `.unwrap_or_default()` swallows an invariant error in `std::result::Result<u32, invariant::Error>`
+  --> $DIR/swallowed_invariant.rs:95:5
    |
 LL |     res.unwrap_or_default()
    |     ^^^^^^^^^^^^^^^^^^^^^^^
    |
    = help: propagate the error with `?` or handle it explicitly
 
-error: `.unwrap_or_else()` swallows an invariant error in `std::result::Result<u32, std::boxed::Box<InvariantError>>`
-  --> $DIR/swallowed_invariant.rs:88:5
+error: `.unwrap_or_else()` swallows an invariant error in `std::result::Result<u32, std::boxed::Box<invariant::Error>>`
+  --> $DIR/swallowed_invariant.rs:99:5
    |
 LL |     res.unwrap_or_else(|_| 7)
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = help: propagate the error with `?` or handle it explicitly
 
-error: `let _ = ...` swallows an invariant error in `std::result::Result<(), InvariantError>`
-  --> $DIR/swallowed_invariant.rs:92:5
+error: `let _ = ...` swallows an invariant error in `std::result::Result<(), invariant::Error>`
+  --> $DIR/swallowed_invariant.rs:103:5
    |
 LL |     let _ = res;
    |     ^^^^^^^^^^^^
@@ -40,7 +48,7 @@ LL |     let _ = res;
    = help: propagate the error with `?` or handle it explicitly
 
 error: `let _ = ...` swallows an invariant error in `std::result::Result<(), invariant::Error>`
-  --> $DIR/swallowed_invariant.rs:96:5
+  --> $DIR/swallowed_invariant.rs:107:5
    |
 LL |     let _ = res;
    |     ^^^^^^^^^^^^
@@ -48,7 +56,7 @@ LL |     let _ = res;
    = help: propagate the error with `?` or handle it explicitly
 
 error: `.ok()` swallows an invariant error in `std::result::Result<u32, SearchError>`
-  --> $DIR/swallowed_invariant.rs:100:5
+  --> $DIR/swallowed_invariant.rs:111:5
    |
 LL |     res.ok()
    |     ^^^^^^^^
@@ -56,7 +64,7 @@ LL |     res.ok()
    = help: propagate the error with `?` or handle it explicitly
 
 error: `let _ = ...` swallows an invariant error in `std::result::Result<(), SolveError>`
-  --> $DIR/swallowed_invariant.rs:104:5
+  --> $DIR/swallowed_invariant.rs:115:5
    |
 LL |     let _ = res;
    |     ^^^^^^^^^^^^
@@ -64,7 +72,7 @@ LL |     let _ = res;
    = help: propagate the error with `?` or handle it explicitly
 
 error: `.ok()` swallows an invariant error in `std::result::Result<u32, ChainWithInvariant>`
-  --> $DIR/swallowed_invariant.rs:108:5
+  --> $DIR/swallowed_invariant.rs:119:5
    |
 LL |     res.ok()
    |     ^^^^^^^^
@@ -72,15 +80,15 @@ LL |     res.ok()
    = help: propagate the error with `?` or handle it explicitly
 
 error: `.ok()` swallows an invariant error in `std::result::Result<u32, WrapperPair>`
-  --> $DIR/swallowed_invariant.rs:112:5
+  --> $DIR/swallowed_invariant.rs:123:5
    |
 LL |     res.ok()
    |     ^^^^^^^^
    |
    = help: propagate the error with `?` or handle it explicitly
 
-error: `.ok()` swallows an invariant error in `std::result::Result<u32, (Wrapper<OtherError>, Wrapper<InvariantError>)>`
-  --> $DIR/swallowed_invariant.rs:116:5
+error: `.ok()` swallows an invariant error in `std::result::Result<u32, (Wrapper<OtherError>, Wrapper<invariant::Error>)>`
+  --> $DIR/swallowed_invariant.rs:127:5
    |
 LL |     res.ok()
    |     ^^^^^^^^
@@ -88,7 +96,7 @@ LL |     res.ok()
    = help: propagate the error with `?` or handle it explicitly
 
 error: `.ok()` swallows an invariant error in `std::result::Result<u32, [SearchError; 2]>`
-  --> $DIR/swallowed_invariant.rs:120:5
+  --> $DIR/swallowed_invariant.rs:131:5
    |
 LL |     res.ok()
    |     ^^^^^^^^
@@ -96,12 +104,12 @@ LL |     res.ok()
    = help: propagate the error with `?` or handle it explicitly
 
 error: `.ok()` swallows an invariant error in `std::result::Result<u32, &[SearchError]>`
-  --> $DIR/swallowed_invariant.rs:124:5
+  --> $DIR/swallowed_invariant.rs:135:5
    |
 LL |     res.ok()
    |     ^^^^^^^^
    |
    = help: propagate the error with `?` or handle it explicitly
 
-error: aborting due to 13 previous errors
+error: aborting due to 14 previous errors
 

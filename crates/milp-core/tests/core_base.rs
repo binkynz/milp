@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "bit-exact IEEE-754 test assertions"
+)]
+
 use std::collections::BTreeSet;
 
 use milp_core::InvariantError;

@@ -80,10 +80,14 @@ fn tighten(col: PresolvedCol, side: BoundSide, bound: Endpoint) { /* ... */ }
 
 Use the shared primitives in `milp_core::util` instead of ad-hoc `try_from(...).unwrap_or(...)` workarounds or hand-rolled `trailing_zeros` loops:
 
-- **Lossless widenings and splits:** `u32_to_usize`, `usize_to_u64`, `split_u64`, `saturating_u64`, and `u64_to_f64`.
+- **Lossless widenings and splits:** `u32_to_usize`, `usize_to_u64`, `split_u64`, `saturating_u64`, `u64_to_f64`, and `i64_to_f64`.
+- **Saturating float-to-integer truncation:** `f64_to_u64_saturating` (backed by `milp_exact::Dyadic::from_f64`).
 - **Set-bit iteration:** `set_bits(mask)` (`BitIter`, implementing `ExactSizeIterator` and `FusedIterator`).
-- **Fallible narrowing:** validate genuinely narrowing casts (for example, `usize -> u32` matrix or table offsets) at construction boundaries and return `Result` instead of clamping silently with `.unwrap_or(0)` or `.unwrap_or(u32::MAX)`.
-- **Centralized utilities:** place shared low-level helpers in `milp-core::util` (or `milp-exact::integer` for zero-dependency arithmetic) rather than duplicating them across modules.
+- **Fallible narrowing:** validate genuinely narrowing casts (for example, `usize -> u32` matrix or table offsets) at construction boundaries and return `Result` instead of clamping silently with `.unwrap_or(0)` or `.unwrap_or(u32::MAX)` (`SWALLOWED_CONVERSION_ERROR`).
+- **Placement rule:** check `core`/`std` first, then `milp-exact`, `milp-core::util`, or an `impl` on the owning type — never park foreign-signature helpers in a higher crate (`FOREIGN_FREE_FN`).
+- **Methods & domain types:** prefer methods or compact newtypes (for example, `Deadline`, `PositiveRational`) over free helpers.
+- **No speculative `pub fn`s:** default helpers to private or `pub(crate)`.
+- **Fix the root type:** never silence Clippy with `.unwrap_or(0)`, raw `to_bits`/`from_bits`, or fallback `const fn` constructors (`finite_f64!` fails compilation on non-finite constants).
 
 ### Algebraic Enums Over Tagged Structs
 
@@ -167,7 +171,8 @@ Raw `f64` stays inside numerical kernels only, uses `f64::total_cmp` for orderin
 | --- | --- | --- |
 | Ordered map / set | `BTreeMap` / `BTreeSet` | `HashMap` / `HashSet` / `RandomState` |
 | Float ordering | `f64::total_cmp` / `f32::total_cmp` | `partial_cmp` |
-| Effort / timeout | `Work` / `WorkMark` / `BudgetCap` / `StopCap` | `Instant::now` / `SystemTime::now` |
+| Float bit encoding | `milp_exact::Dyadic` / `mul_pow2` | Ad-hoc `to_bits` / `from_bits` |
+| Effort / timeout | `Work` / `WorkMark` / `Deadline` / `BudgetCap` / `StopCap` | `Instant::now` / `SystemTime::now` |
 | Errors | `thiserror::Error` enums | `unwrap()` / `expect()` / `panic!()` |
 | Parallelism | Unified `W = 1..N` pool | `rayon`, `tokio` |
 | Module layout | `foo.rs` + `foo/*.rs` | `foo/mod.rs` (`mod_module_files = "deny"`) |
@@ -188,17 +193,20 @@ Raw `f64` stays inside numerical kernels only, uses `f64::total_cmp` for orderin
 
 ## Custom Dylint Lints (`tools/dylint`)
 
-All seven structural lints run under `just dylint` (UI tests run under `just dylint-test`; on NixOS, `rustup` must precede the Nix Rust toolchain on `PATH` so `tools/dylint/rust-toolchain.toml` is honored). All of them skip macro expansions (except `DERIVED_FLOAT_PARTIAL_EQ`, which inspects `#[derive(PartialEq)]` expansions); the first four and `DERIVED_FLOAT_PARTIAL_EQ` also skip test code.
+All ten structural lints run under `just dylint` (with `--all-features`; UI tests run under `just dylint-test`; on NixOS, `rustup` must precede the Nix Rust toolchain on `PATH` so `tools/dylint/rust-toolchain.toml` is honored). All of them skip macro expansions (except `DERIVED_FLOAT_PARTIAL_EQ` and `DERIVED_FLOAT_PARTIAL_ORD`, which inspect derive expansions); all except `CFG_TEST_IN_PROD` and `ENGINE_MODULE_LAYERS` also skip test code.
 
 | Lint | Rejects |
 | --- | --- |
 | `MIXED_FIELD_VISIBILITY` | Structs whose fields do not all share one visibility (`pub`, `pub(crate)`, `pub(super)`, or private) |
 | `TUPLE_REF_PARAMS` | Function parameters, destructured or not, whose type is a tuple with two or more references |
 | `MUT_BORROW_BAG` | Structs with four or more `&mut` fields, looking through `Option` and `Box` |
-| `SWALLOWED_INVARIANT_ERROR` | Discarding or defaulting (`.ok()`, `.unwrap_or*()`, `let _ = ...`) a `Result` whose error type transitively contains `InvariantError` or `invariant::Error` |
+| `SWALLOWED_INVARIANT_ERROR` | Discarding or defaulting (`.ok()`, `.unwrap_or*()`, `.map_or()`, `let _ = ...`) a `Result` whose error type transitively contains `milp_core::invariant::Error` |
+| `SWALLOWED_CONVERSION_ERROR` | Silently defaulting (`.unwrap_or*()` on `TryFrom`/`TryInto` results or any `Result<_, TryFromIntError>`) instead of propagating with `?`, `.ok()`, or using `milp_core::util` |
+| `FOREIGN_FREE_FN` | Free functions with parameters (outside `milp-exact` and `milp-core::util`) whose signature and bounds reference zero types or traits defined in the current crate |
 | `CFG_TEST_IN_PROD` | `#[cfg(test)]` on production struct fields, enum variants, or statements/expressions in non-test functions |
 | `ENGINE_MODULE_LAYERS` | Imports and inline paths that break the downward layer order of `milp::engine` and `api` |
 | `DERIVED_FLOAT_PARTIAL_EQ` | `#[derive(PartialEq)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialEq` via `total_cmp`, or omit the derive) |
+| `DERIVED_FLOAT_PARTIAL_ORD` | `#[derive(PartialOrd)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialOrd` via `total_cmp`, or omit the derive) |
 
 Dimensional work units (`Work`, `WorkMark`, `Ops`, `BudgetCap`, `StopCap`) are enforced directly by the type system rather than by a name-based raw-integer lint. Structural naming is handled natively by Clippy's `module_name_repetitions`, `enum_variant_names`, and `wrong_self_convention`.
 

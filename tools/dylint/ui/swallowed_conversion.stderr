@@ -1,0 +1,37 @@
+error: `.unwrap_or()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:28:5
+   |
+LL |     u32::try_from(x).unwrap_or(0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a canonical helper in `milp_core::util`
+   = note: `#[deny(swallowed_conversion_error)]` on by default
+
+error: `.unwrap_or()` silently discards a fallible conversion error in `std::result::Result<u64, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:32:5
+   |
+LL | /     u64::try_from(x)
+LL | |         .or_else(|_| u64::try_from(x % 7))
+LL | |         .unwrap_or(0)
+   | |_____________________^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a canonical helper in `milp_core::util`
+
+error: `.unwrap_or_default()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:38:5
+   |
+LL |     x.try_into().unwrap_or_default()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a canonical helper in `milp_core::util`
+
+error: `.unwrap_or_else()` silently discards a fallible conversion error in `std::result::Result<Num, CustomErr>`
+  --> $DIR/swallowed_conversion.rs:42:5
+   |
+LL |     Num::try_from(x).unwrap_or_else(|_| Num(0))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a canonical helper in `milp_core::util`
+
+error: aborting due to 4 previous errors
+
