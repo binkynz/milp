@@ -1,1 +1,11 @@
+# Default repository owner
 * @binkynz
+
+# Critical exactness, safety, lint, and CI surfaces
+/Cargo.toml @binkynz
+/clippy.toml @binkynz
+/deny.toml @binkynz
+/justfile @binkynz
+/tools/dylint/ @binkynz
+/crates/milp-exact/ @binkynz
+/.github/ @binkynz

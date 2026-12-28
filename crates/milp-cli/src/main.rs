@@ -1,7 +1,14 @@
-//! Entry point for the `milp` command-line tool.
+//! Command-line interface for the exact-certified `milp` solver.
 
-use std::process::ExitCode;
+#![deny(missing_docs)]
 
-fn main() -> ExitCode {
-    milp_cli::run_from_env()
+use clap::Parser;
+
+/// Command-line arguments for `milp-cli`.
+#[derive(Debug, Parser)]
+#[command(version = milp::version(), about)]
+struct Cli {}
+
+fn main() {
+    let _ = Cli::parse();
 }

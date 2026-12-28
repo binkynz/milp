@@ -5,65 +5,26 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
-description = "MPS reader/writer, direct Problem IR and RawModel lowering, exact solution codecs, and VIPR 1.0 certificate utilities for milp"
-include = ["src/**", "examples/**"]
-keywords = ["mps", "vipr", "linear-programming", "milp", "optimization"]
-categories = ["algorithms", "encoding", "parser-implementations"]
+readme = "../../README.md"
+description = "MPS, solution (.sol), and VIPR 1.0 proof codecs and independent verifier for exact MILP solving"
+keywords = ["mps", "vipr", "proof-checker", "milp", "optimization"]
+categories = ["encoding", "mathematics", "science"]
+
+[features]
+default = []
+fs = []
+mps = ["dep:flate2", "milp-exact/bigint"]
+vipr = ["dep:sha2", "milp-exact/bigint"]
+
+[dependencies]
+milp-exact = { workspace = true }
+milp-core = { workspace = true }
+thiserror = { workspace = true }
+flate2 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
-
-[features]
-default = ["mps"]
-mps = ["dep:flate2"]
-vipr = ["dep:sha2"]
-
-[dependencies]
-flate2 = { workspace = true, optional = true }
-milp-core = { workspace = true, features = ["bigint"] }
-milp-exact = { workspace = true, features = ["bigint"] }
-num-bigint.workspace = true
-num-integer.workspace = true
-num-rational.workspace = true
-num-traits.workspace = true
-sha2 = { workspace = true, optional = true }
-thiserror.workspace = true
-
-[dev-dependencies]
-milp-testkit.workspace = true
-proptest.workspace = true
-
-[[example]]
-name = "mps_round_trip"
-path = "examples/mps_round_trip.rs"
-required-features = ["mps"]
-
-[[example]]
-name = "vipr_verify"
-path = "examples/vipr_verify.rs"
-required-features = ["vipr"]
-
-[[test]]
-name = "adversarial"
-path = "tests/adversarial.rs"
-required-features = ["mps"]
-
-[[test]]
-name = "mps"
-path = "tests/mps/main.rs"
-required-features = ["mps"]
-
-[[test]]
-name = "mps_problem"
-path = "tests/mps_problem.rs"
-required-features = ["mps"]
-
-[[test]]
-name = "mps_raw"
-path = "tests/mps_raw.rs"
-required-features = ["mps"]
 
 [lints]
 workspace = true

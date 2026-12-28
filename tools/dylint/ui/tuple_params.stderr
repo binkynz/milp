@@ -1,0 +1,59 @@
+error: function parameter is a tuple containing 2 reference types
+  --> $DIR/tuple_params.rs:28:16
+   |
+LL | fn bad_two_mut((first, second): (&mut u32, &mut u32)) {
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass separate parameters or a named context struct instead of packing references in a tuple
+   = note: `#[deny(tuple_ref_params)]` on by default
+
+error: function parameter is a tuple containing 2 reference types
+  --> $DIR/tuple_params.rs:32:19
+   |
+LL | fn bad_two_shared((first, second): (&u32, &u32)) -> u32 {
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass separate parameters or a named context struct instead of packing references in a tuple
+
+error: function parameter is a tuple containing 2 reference types
+  --> $DIR/tuple_params.rs:36:20
+   |
+LL | fn bad_mixed_tuple((first, mid, last): (&mut u32, u32, &u32)) {
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass separate parameters or a named context struct instead of packing references in a tuple
+
+error: function parameter is a tuple containing 2 reference types
+  --> $DIR/tuple_params.rs:40:14
+   |
+LL | fn bad_ident(pair: (&mut u32, &mut u32)) {
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass separate parameters or a named context struct instead of packing references in a tuple
+
+error: function parameter is a tuple containing 2 reference types
+  --> $DIR/tuple_params.rs:44:17
+   |
+LL | fn bad_wildcard(_: (&u32, &u32)) {}
+   |                 ^^^^^^^^^^^^^^^
+   |
+   = help: pass separate parameters or a named context struct instead of packing references in a tuple
+
+error: function parameter is a tuple containing 2 reference types
+  --> $DIR/tuple_params.rs:49:26
+   |
+LL |     fn bad_method(&self, (first, second): (&mut u32, &u32)) {
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass separate parameters or a named context struct instead of packing references in a tuple
+
+error: function parameter is a tuple containing 2 reference types
+  --> $DIR/tuple_params.rs:53:32
+   |
+LL |     fn bad_method_ident(&self, pair: (&mut u32, &u32)) {
+   |                                ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass separate parameters or a named context struct instead of packing references in a tuple
+
+error: aborting due to 7 previous errors
+

@@ -1,89 +1,106 @@
-name: ci
+name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["main", "v2"]
   pull_request:
-  # release.yml runs it on the tagged commit before publishing.
-  workflow_call:
+    branches: ["main", "v2"]
 
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   lint:
+    name: Lint, Boundaries, Doc & Deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      # Pinned: trybuild `.stderr` files hold this compiler's wording.
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.97.1
           components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+      - uses: dtolnay/rust-toolchain@nightly-2026-11-12
+        with:
+          components: llvm-tools-preview, rustc-dev
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: just
-      - run: sudo apt-get update && sudo apt-get install -y ripgrep
-      - uses: Swatinem/rust-cache@v2
-      - run: just check-clean-room "$COMMITS"
-        env:
-          COMMITS: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}
-      - run: just check-hygiene
-      - run: just fmt-check
-      - run: just clippy
-      - run: just check-features
-      - run: just doc
+          tool: cargo-deny, cargo-dylint, dylint-link
+      - name: Install ripgrep and jq
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep jq
+      - name: Clean-room check
+        run: just check-clean-room
+      - name: Hygiene check
+        run: just check-hygiene
+      - name: Nightly rustfmt check
+        run: just fmt-check
+      - name: Clippy (single pass)
+        run: just clippy
+      - name: Custom Dylint lints
+        run: just dylint
+      - name: Crate boundaries
+        run: just check-boundaries
+      - name: Rustdoc (-D warnings)
+        run: just doc
+      - name: cargo-deny
+        run: just deny
 
   test:
-    runs-on: ubuntu-latest
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.97.1
-          # rust-src matches flake.nix so const-eval panic spans in trybuild .stderr match.
-          components: rust-src
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: just,nextest
+          tool: cargo-nextest
+      - name: Run workspace tests (CI profile)
+        shell: bash
+        run: just _nextest ci
+      - name: Build examples
+        shell: bash
+        run: just examples
+
+  wasm:
+    name: WASM32 Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: just test
-      - run: just check-package
-      - run: just examples
+      - uses: extractions/setup-just@v2
+      - name: Check library crates on wasm32-unknown-unknown
+        run: just wasm
+      - name: Check wasm demo
+        run: just wasm-demo
 
   msrv:
+    name: MSRV 1.85 Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --all-targets --all-features
-
-  deny:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: EmbarkStudios/cargo-deny-action@v2
-
-  tla:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v31
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-      - run: nix develop -c just tla
-
-  nix:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v31
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-      - run: nix flake check
+      - name: Check workspace on MSRV 1.85
+        run: |
+          if ls crates/*/Cargo.toml >/dev/null 2>&1; then
+            cargo check --workspace --all-features
+          else
+            echo "No workspace crates present yet; skipping MSRV check."
+          fi

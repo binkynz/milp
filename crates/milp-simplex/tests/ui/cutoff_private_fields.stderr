@@ -1,9 +1,0 @@
-error[E0451]: fields `dual_bound` and `cutoff` of struct `milp_simplex::cert::Cutoff` are private
- --> tests/ui/cutoff_private_fields.rs:7:9
-  |
-6 |     let _cutoff = cert::Cutoff {
-  |                   ------------ in this type
-7 |         dual_bound: todo!(),
-  |         ^^^^^^^^^^ private field
-8 |         cutoff: 0,
-  |         ^^^^^^ private field

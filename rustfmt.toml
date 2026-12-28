@@ -1,0 +1,9 @@
+# Nightly rustfmt configuration.
+# Run via `just fmt` / `just fmt-check`.
+edition = "2024"
+max_width = 100
+imports_granularity = "Module"
+group_imports = "StdExternalCrate"
+use_field_init_shorthand = true
+use_try_shorthand = true
+format_macro_matchers = true

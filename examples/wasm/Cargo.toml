@@ -1,0 +1,33 @@
+[package]
+name = "milp-wasm-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+milp = { path = "../../crates/milp", default-features = false }
+wasm-bindgen = "0.2"
+
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "deny"
+dead_code = "deny"
+unused_variables = "deny"
+unused_imports = "deny"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+module_name_repetitions = "deny"
+enum_variant_names = "deny"
+wrong_self_convention = "deny"
+too_many_lines = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+wildcard_imports = "deny"

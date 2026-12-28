@@ -5,36 +5,24 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
-description = "Core exact MIP domain types, problem representation, coordinate spaces, deterministic work clocks, and scaling"
-include = ["src/**", "examples/**"]
-keywords = ["milp", "mip", "optimization", "exact-arithmetic", "scaling"]
-categories = ["algorithms", "mathematics", "science"]
+readme = "../../README.md"
+description = "Core problem IR, deterministic work accounting, sans-IO clock stack, and execution primitives for exact MILP solving"
+keywords = ["milp", "optimization", "deterministic", "work-budget", "solver"]
+categories = ["mathematics", "algorithms", "science"]
+
+[features]
+default = ["threads"]
+threads = []
+bigint = ["milp-exact/bigint"]
+tracing = ["dep:tracing"]
+
+[dependencies]
+milp-exact = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true, optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
-
-[features]
-default = []
-# Enables exact decimal IR, rational scaling, problem representation, coordinate spaces, and exact verification.
-bigint = ["milp-exact/bigint", "dep:num-bigint", "dep:num-rational", "dep:num-traits"]
-
-[dependencies]
-milp-exact.workspace = true
-num-bigint = { workspace = true, optional = true }
-num-rational = { workspace = true, optional = true }
-num-traits = { workspace = true, optional = true }
-thiserror.workspace = true
-tracing.workspace = true
-
-[dev-dependencies]
-proptest.workspace = true
-
-[[example]]
-name = "problem_and_clock"
-path = "examples/problem_and_clock.rs"
-required-features = ["bigint"]
 
 [lints]
 workspace = true

@@ -1,29 +1,35 @@
-# AGENTS.md
+# Repository Agent Guide
 
-[ARCHITECTURE.md](ARCHITECTURE.md) maps the crates and [CONTRIBUTING.md](CONTRIBUTING.md) covers
-style, extending the solver, and releases.
+Start here, then read [ARCHITECTURE.md](ARCHITECTURE.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+The canonical executable source of truth for checks is [justfile](justfile).
 
-```sh
-just fast           # hygiene, format, clippy, workspace tests
-just test <crate>   # one crate, including doctests
-just ci             # full local CI
-just canary         # quick deterministic benchmark against the baseline
-just tla            # model-check specs/*.tla
-```
+## Commands
 
-## Hard invariants
+- `just fast` — clean-room, hygiene, nightly `fmt-check`, single-pass `clippy`, `dylint`, `dylint-test`, `nextest` under `[profile.fast]` (skips `slow_*`/`deep_*` tests; 32 property cases)
+- `just verify` — `check-boundaries`, `wasm`, `doc` (`-D warnings`), `deny`
+- `just ci` — runs `fast`, `verify`, full `test`, and `examples`
+- `just test <crate>` — run tests for a single crate (e.g., `just test milp-core`)
+- `just fmt` — format with nightly `rustfmt`
 
-1. **Exact math certifies; `f64` only steers.** No bound, cut, prune, or solution is accepted on
-   floating-point evidence.
-2. **Same input, same run.** Order ties by `f64::total_cmp`, then canonical index. Algorithmic code
-   reads committed `ClockView` work, never wall-clock time or the remaining budget.
-3. **Faults are loud.** Return typed errors such as `milp_core::invariant::Error`. Never hide one
-   behind `.ok()`, `unwrap_or_default()`, or `let _ =`. No `unsafe`, unwraps, or panics.
-4. **Dependencies point down.** The five leaf crates (`presolve`, `cuts`, `sym`, `heur`, `cert`)
-   never depend on each other or on `milp-search`.
-5. **Clean room.** Never name external solvers, vendors, or AI tools, and never write local paths or
-   planning jargon in files or commit messages.
+## Five Hard Invariants
 
-Ask before adding a dependency, changing the crate graph, adding a public `Options` field, or
-editing `specs/*.tla`. Never commit `.mps` files. Use a separate `CARGO_TARGET_DIR` when building
-alongside benchmarks.
+1. **Pure safe Rust:** `#![forbid(unsafe_code)]` across every workspace crate; no FFI.
+2. **Exact soundness:** Primal feasibility, dual validity, bounds, and certificates must hold over exact rationals (`Rational`), never unverified floating-point arithmetic.
+3. **Deterministic execution:** Identical inputs, policy, and worker count produce identical outcomes. No `HashMap`/`HashSet`/`RandomState`, no wall-clock reads (`Instant::now`/`SystemTime::now`), no unseeded randomness. All work budgets use `Work`/`WorkMark`/`Ops`/`BudgetCap`/`StopCap`.
+4. **Strict clean-room:** Never mention external or commercial solver names, AI tools/models/vendors or session strings, local filesystem paths, or internal planning identifiers in code, docs, tests, or commits.
+5. **Crate & WASM boundaries:** `milp-exact` has zero default deps; `milp` defaults exclude `milp-format`/`serde`/`clap`/`tracing`; library crates must build cleanly on `wasm32-unknown-unknown --no-default-features`.
+
+## Escalation Gates
+
+Stop and request explicit human review before:
+
+- Weakening any lint in `Cargo.toml`, `clippy.toml`, `deny.toml`, or `tools/dylint/`.
+- Modifying the 6-crate dependency DAG or adding dependencies to `milp-exact`.
+- Changing public API types, certificate formats, or exact-arithmetic rounding rules.
+- Altering `justfile` clean-room or hygiene patterns.
+
+## Data Hygiene
+
+- Never commit `.mps`, `.mps.gz`, or `proptest-regressions/` files.
+- Keep scratch benchmarks, downloaded datasets, and temporary scripts inside `scratch/`.
+- Keep tests deterministic without hardcoded case counts or fixed seeds bypassing runner configuration.

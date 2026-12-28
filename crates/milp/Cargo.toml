@@ -5,79 +5,30 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
-description = "Exact, deterministic linear and mixed-integer linear programming solver with incremental LP, lexicographic objectives, lazy constraints, MPS loading, and verifiable VIPR proofs"
 readme = "../../README.md"
-include = ["src/**", "examples/**"]
-keywords = ["milp", "mip", "lp", "optimization", "exact"]
-categories = ["algorithms", "mathematics", "science"]
+description = "Deterministic, exact-certified mixed-integer linear programming solver with unified modeling, incremental sessions, and VIPR 1.0 proof generation"
+keywords = ["milp", "lp", "optimization", "exact", "vipr"]
+categories = ["mathematics", "algorithms", "science"]
+
+[features]
+default = ["threads"]
+threads = ["milp-core/threads", "milp-simplex/threads"]
+fs = ["milp-format?/fs"]
+mps = ["dep:milp-format", "milp-format/mps"]
+vipr = ["dep:milp-format", "milp-format/vipr"]
+serde = ["dep:serde"]
+tracing = ["milp-core/tracing"]
+
+[dependencies]
+milp-exact = { workspace = true }
+milp-core = { workspace = true }
+milp-simplex = { workspace = true }
+thiserror = { workspace = true }
+milp-format = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true
-
-[features]
-default = []
-# Export and verify independently checkable VIPR 1.0 proof files and multi-level proof directories.
-vipr = ["dep:sha2", "dep:milp-format", "dep:milp-cert", "milp-format/vipr", "milp-search/vipr"]
-# Parse and solve MPS files (plain or .gz) with exact rational scaling back to original units.
-mps = ["dep:milp-format", "milp-format/mps"]
-# Expose lossless `From` conversions between exact values and `num_rational::BigRational`.
-num-rational-interop = []
-
-[dependencies]
-milp-cert = { workspace = true, optional = true }
-milp-core = { workspace = true, features = ["bigint"] }
-milp-exact = { workspace = true, features = ["bigint"] }
-milp-format = { workspace = true, optional = true }
-milp-lp.workspace = true
-milp-model.workspace = true
-milp-search.workspace = true
-milp-simplex.workspace = true
-num-bigint.workspace = true
-num-rational.workspace = true
-num-traits.workspace = true
-sha2 = { workspace = true, optional = true }
-thiserror.workspace = true
-
-[dev-dependencies]
-milp-cuts.workspace = true
-milp-presolve.workspace = true
-milp-testkit.workspace = true
-
-[[example]]
-name = "quickstart"
-path = "examples/quickstart.rs"
-
-[[example]]
-name = "indicators"
-path = "examples/indicators.rs"
-
-[[example]]
-name = "multi_objective"
-path = "examples/multi_objective.rs"
-
-[[example]]
-name = "incremental_lp"
-path = "examples/incremental_lp.rs"
-
-[[example]]
-name = "parallel"
-path = "examples/parallel.rs"
-
-[[example]]
-name = "lazy_constraints"
-path = "examples/lazy_constraints.rs"
-
-[[example]]
-name = "vipr_proof"
-path = "examples/vipr_proof.rs"
-required-features = ["vipr"]
-
-[[example]]
-name = "mps_solve"
-path = "examples/mps_solve.rs"
-required-features = ["mps"]

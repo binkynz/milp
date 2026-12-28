@@ -1,8 +1,23 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
-too-many-lines-threshold = 100
+
+too-many-lines-threshold = 150
+cognitive-complexity-threshold = 30
+too-many-arguments-threshold = 6
+max-struct-bools = 2
+max-fn-params-bools = 2
+
 disallowed-types = [
-  { path = "std::collections::HashMap", reason = "Use BTreeMap/BTreeSet for strict prefix determinism" },
-  { path = "std::collections::HashSet", reason = "Use BTreeMap/BTreeSet for strict prefix determinism" },
+  { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic iteration order across runs and platforms." },
+  { path = "std::collections::HashSet", reason = "Use BTreeSet for deterministic iteration order across runs and platforms." },
+  { path = "std::collections::hash_map::RandomState", reason = "Randomized hashing breaks determinism; use ordered collections." },
+  { path = "std::hash::RandomState", reason = "Randomized hashing breaks determinism; use ordered collections." },
+]
+
+disallowed-methods = [
+  { path = "f64::partial_cmp", reason = "Use total_cmp or explicit NaN-safe ordering helpers." },
+  { path = "f32::partial_cmp", reason = "Use total_cmp or explicit NaN-safe ordering helpers." },
+  { path = "std::time::Instant::now", reason = "Wall-clock reads break determinism and wasm32 portability; use Work/BudgetCap." },
+  { path = "std::time::SystemTime::now", reason = "Wall-clock reads break determinism and wasm32 portability; use Work/BudgetCap." },
 ]

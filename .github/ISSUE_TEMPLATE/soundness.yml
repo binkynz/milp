@@ -1,0 +1,39 @@
+name: Soundness Issue
+description: Report an exactness, dual validity, bound, or certificate verification failure.
+title: "[soundness]: "
+labels: ["soundness", "priority: high"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Failure Category
+      options:
+        - Wrong optimal objective value
+        - Infeasible claim for a feasible instance
+        - Unbounded claim for a bounded instance
+        - Invalid primal or dual solution
+        - Invalid or unverifiable certificate (VIPR)
+        - Non-deterministic result for fixed policy and worker count
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Minimal synthetic model, policy flags, and worker count (`W`) that reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Observed vs Expected
+      description: Exact rational bounds, solution vectors, or verifier output showing the contradiction.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit / Version
+      placeholder: "e.g. 0.1.0-dev / commit SHA"
+    validations:
+      required: true

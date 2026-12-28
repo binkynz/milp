@@ -1,0 +1,75 @@
+error: `#[cfg(test)]` is not allowed on a production struct field
+  --> $DIR/cfg_test_in_prod.rs:50:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+   = note: `#[deny(cfg_test_in_prod)]` on by default
+
+error: `#[cfg(test)]` is not allowed on a production struct field
+  --> $DIR/cfg_test_in_prod.rs:52:5
+   |
+LL |     #[cfg(all(test, unix))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg(test)]` is not allowed on a production struct field
+  --> $DIR/cfg_test_in_prod.rs:57:23
+   |
+LL | struct BadTupleStruct(#[cfg(test)] u32, u32);
+   |                       ^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg(test)]` is not allowed on a production enum variant
+  --> $DIR/cfg_test_in_prod.rs:61:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg(test)]` is not allowed on a production struct field
+  --> $DIR/cfg_test_in_prod.rs:64:9
+   |
+LL |         #[cfg(test)]
+   |         ^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg(test)]` is not allowed on a statement inside a non-test function
+  --> $DIR/cfg_test_in_prod.rs:71:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
+
+error: `#[cfg(test)]` is not allowed on a statement inside a non-test function
+  --> $DIR/cfg_test_in_prod.rs:74:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
+
+error: `#[cfg(test)]` is not allowed on a statement inside a non-test function
+  --> $DIR/cfg_test_in_prod.rs:76:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
+
+error: `#[cfg(test)]` is not allowed on an expression inside a non-test function
+  --> $DIR/cfg_test_in_prod.rs:78:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
+
+error: aborting due to 9 previous errors
+

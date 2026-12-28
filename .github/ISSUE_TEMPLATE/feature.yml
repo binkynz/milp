@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new algorithmic capability, API addition, or tooling improvement.
+title: "[feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation
+      description: What problem does this solve, and why does it belong in milp?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Design
+      description: Describe crate placement, boundary/WASM impact, determinism impact, and public API surface (zero macros).
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification Plan
+      description: How should exactness, determinism, and performance be verified?
+    validations:
+      required: false

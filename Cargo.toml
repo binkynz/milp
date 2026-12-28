@@ -1,86 +1,97 @@
 [workspace]
-members = ["crates/milp-exact", "crates/milp-core", "crates/milp-simplex", "crates/milp-lp", "crates/milp-format", "crates/milp-model", "crates/milp-presolve", "crates/milp-cuts", "crates/milp-sym", "crates/milp-heur", "crates/milp-cert", "crates/milp-search", "crates/milp-testkit", "crates/milp", "crates/milp-cli", "bench"]
-exclude = ["fuzz"]
+members = ["crates/*"]
+exclude = ["fuzz", "tools/dylint", "examples/wasm"]
 resolver = "3"
 
 [workspace.package]
 version = "0.1.0-dev"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/binkynz/milp"
-homepage = "https://github.com/binkynz/milp"
+
+[workspace.metadata.dylint]
+libraries = [{ path = "tools/dylint" }]
 
 [workspace.dependencies]
-milp = { version = "=0.1.0-dev", path = "crates/milp" }
-milp-cert = { version = "=0.1.0-dev", path = "crates/milp-cert" }
-milp-core = { version = "=0.1.0-dev", path = "crates/milp-core" }
-milp-cuts = { version = "=0.1.0-dev", path = "crates/milp-cuts" }
+# Internal workspace crates (exact version pins, default-features disabled)
 milp-exact = { version = "=0.1.0-dev", path = "crates/milp-exact", default-features = false }
+milp-core = { version = "=0.1.0-dev", path = "crates/milp-core", default-features = false }
 milp-format = { version = "=0.1.0-dev", path = "crates/milp-format", default-features = false }
-milp-heur = { version = "=0.1.0-dev", path = "crates/milp-heur" }
-milp-lp = { version = "=0.1.0-dev", path = "crates/milp-lp" }
-milp-model = { version = "=0.1.0-dev", path = "crates/milp-model" }
-milp-presolve = { version = "=0.1.0-dev", path = "crates/milp-presolve" }
-milp-search = { version = "=0.1.0-dev", path = "crates/milp-search" }
-milp-simplex = { version = "=0.1.0-dev", path = "crates/milp-simplex" }
-milp-sym = { version = "=0.1.0-dev", path = "crates/milp-sym" }
+milp-simplex = { version = "=0.1.0-dev", path = "crates/milp-simplex", default-features = false }
+milp = { version = "=0.1.0-dev", path = "crates/milp", default-features = false }
 milp-testkit = { path = "crates/milp-testkit" }
 
-arbitrary = { version = "1.4", features = ["derive"] }
+# External dependencies
+thiserror = "2.0.0"
 clap = { version = "4.5", features = ["derive"] }
-flate2 = "1.1.9"
-insta = "1.39.0"
+serde = { version = "1.0.228", features = ["derive"] }
+tracing = "0.1.41"
 num-bigint = "0.4.6"
 num-integer = "0.1.46"
 num-rational = "0.4.2"
 num-traits = "0.2.19"
-proptest = "1.5"
-rand = "0.8.5"
-rand_chacha = "0.3.1"
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
+flate2 = "1.1.9"
 sha2 = "0.10.7"
-thiserror = "2.0.0"
-tracing = "0.1.41"
-trybuild = "1.0.125"
 
 [profile.release]
 codegen-units = 1
+opt-level = 3
 
 [profile.ci]
-inherits = "release"
+inherits = "dev"
+opt-level = 1
+codegen-units = 16
 debug-assertions = true
 overflow-checks = true
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unreachable_pub = "deny"
+dead_code = "deny"
+unused_variables = "deny"
+unused_imports = "deny"
 deprecated = "warn"
-dead_code = "warn"
-unused_variables = "warn"
-unused_imports = "warn"
+single_use_lifetimes = "warn"
 
 [workspace.lints.clippy]
-cloned_instead_of_copied = "warn"
-large_stack_frames = "warn"
-large_stack_arrays = "warn"
-large_enum_variant = "warn"
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "deny"
+enum_variant_names = "deny"
+wrong_self_convention = "deny"
+too_many_lines = "deny"
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+struct_excessive_bools = "deny"
+fn_params_excessive_bools = "deny"
 disallowed_types = "deny"
+disallowed_methods = "deny"
 mod_module_files = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
-debug_assert_with_mut_call = "deny"
-undocumented_unsafe_blocks = "deny"
-lossy_float_literal = "deny"
 indexing_slicing = "deny"
-filetype_is_file = "deny"
-default_union_representation = "deny"
-wildcard_dependencies = "deny"
-ptr_cast_constness = "deny"
-ptr_as_ptr = "deny"
+let_underscore_must_use = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+wildcard_imports = "deny"
+float_cmp = "deny"
+lossy_float_literal = "deny"
 checked_conversions = "deny"
 cast_lossless = "deny"
 as_underscore = "deny"
+debug_assert_with_mut_call = "deny"
+wildcard_dependencies = "deny"
+undocumented_unsafe_blocks = "deny"
+filetype_is_file = "deny"
+default_union_representation = "deny"
+ptr_cast_constness = "deny"
+ptr_as_ptr = "deny"
 unsafe_derive_deserialize = "deny"
 transmute_ptr_to_ptr = "deny"
+must_use_candidate = "warn"
+cloned_instead_of_copied = "warn"
+large_stack_frames = "warn"
+large_stack_arrays = "warn"
+large_enum_variant = "warn"
