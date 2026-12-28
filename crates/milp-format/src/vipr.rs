@@ -4,8 +4,15 @@
 //! proof AST. Every [`Digest`] is the SHA-256 hash of the exact wire bytes read or
 //! written.
 
+mod emit;
+mod parse;
+
 use std::fmt;
+#[cfg(feature = "fs")]
+use std::fs::File;
 use std::io::{BufRead, Cursor, Write};
+#[cfg(feature = "fs")]
+use std::io::{BufReader, BufWriter};
 #[cfg(feature = "fs")]
 use std::path::Path;
 
@@ -58,13 +65,10 @@ pub struct VerifyReport {
 ///
 /// # Errors
 ///
-/// Returns [`Error`] on syntax errors, invalid numbers, proof errors, or I/O failures.
-pub fn read_certificate<R: BufRead>(_reader: R) -> Result<(Certificate, Digest), Error> {
-    Err(Error::Unsupported {
-        format: "vipr",
-        feature: "read_certificate",
-        line: None,
-    })
+/// Returns [`Error`] on syntax errors, invalid numbers, unsupported versions,
+/// capacity violations, or I/O failures.
+pub fn read_certificate<R: BufRead>(reader: R) -> Result<(Certificate, Digest), Error> {
+    parse::Scanner::new(reader).parse_certificate()
 }
 
 /// Parses a VIPR 1.0 [`Certificate`] from an in-memory string.
@@ -81,13 +85,10 @@ pub fn read_certificate_str(text: &str) -> Result<(Certificate, Digest), Error> 
 ///
 /// # Errors
 ///
-/// Returns [`Error::Io`] on write failure or [`Error::Unsupported`] if unimplemented.
-pub fn write_certificate<W: Write>(_cert: &Certificate, _writer: W) -> Result<Digest, Error> {
-    Err(Error::Unsupported {
-        format: "vipr",
-        feature: "write_certificate",
-        line: None,
-    })
+/// Returns [`Error::Io`] on write failure or [`Error::Unsupported`] if a label contains
+/// whitespace or a `%` comment marker.
+pub fn write_certificate<W: Write>(cert: &Certificate, writer: W) -> Result<Digest, Error> {
+    emit::Emitter::new(writer).write_certificate(cert)
 }
 
 /// Serializes a [`Certificate`] into a VIPR 1.0 [`String`] together with its [`Digest`].
@@ -113,14 +114,17 @@ pub fn write_certificate_string(cert: &Certificate) -> Result<(String, Digest), 
 ///
 /// Returns [`Error`] on parse failure, proof mismatch, or I/O error.
 pub fn check_certificate<R: BufRead>(
-    _reader: R,
-    _problem: &Problem,
-    _objective_index: usize,
+    reader: R,
+    problem: &Problem,
+    objective_index: usize,
 ) -> Result<VerifyReport, Error> {
-    Err(Error::Unsupported {
-        format: "vipr",
-        feature: "check_certificate",
-        line: None,
+    let (cert, digest) = read_certificate(reader)?;
+    cert.verify_against(problem, objective_index)?;
+    Ok(VerifyReport {
+        digest,
+        axioms: cert.axioms.len(),
+        steps: cert.steps.len(),
+        solutions: cert.solutions.len(),
     })
 }
 
@@ -131,27 +135,33 @@ pub fn check_certificate<R: BufRead>(
 /// Returns [`Error`] on filesystem or parse failures.
 #[cfg(feature = "fs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
-pub fn read_certificate_path(_path: &Path) -> Result<(Certificate, Digest), Error> {
-    Err(Error::Unsupported {
-        format: "vipr",
-        feature: "read_certificate_path",
-        line: None,
-    })
+pub fn read_certificate_path(path: &Path) -> Result<(Certificate, Digest), Error> {
+    let file = File::open(path).map_err(|source| Error::Io {
+        context: "opening vipr file",
+        source,
+    })?;
+    read_certificate(BufReader::new(file))
 }
 
 /// Writes a VIPR 1.0 [`Certificate`] to a filesystem path.
 ///
 /// # Errors
 ///
-/// Returns [`Error`] on filesystem write failures.
+/// Returns [`Error`] on filesystem write failures or unsupported labels.
 #[cfg(feature = "fs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
-pub fn write_certificate_path(_cert: &Certificate, _path: &Path) -> Result<Digest, Error> {
-    Err(Error::Unsupported {
-        format: "vipr",
-        feature: "write_certificate_path",
-        line: None,
-    })
+pub fn write_certificate_path(cert: &Certificate, path: &Path) -> Result<Digest, Error> {
+    let file = File::create(path).map_err(|source| Error::Io {
+        context: "creating vipr file",
+        source,
+    })?;
+    let mut writer = BufWriter::new(file);
+    let digest = write_certificate(cert, &mut writer)?;
+    writer.flush().map_err(|source| Error::Io {
+        context: "flushing vipr file",
+        source,
+    })?;
+    Ok(digest)
 }
 
 /// Parses and independently verifies a VIPR 1.0 proof file against objective
@@ -163,13 +173,13 @@ pub fn write_certificate_path(_cert: &Certificate, _path: &Path) -> Result<Diges
 #[cfg(feature = "fs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
 pub fn check_certificate_path(
-    _path: &Path,
-    _problem: &Problem,
-    _objective_index: usize,
+    path: &Path,
+    problem: &Problem,
+    objective_index: usize,
 ) -> Result<VerifyReport, Error> {
-    Err(Error::Unsupported {
-        format: "vipr",
-        feature: "check_certificate_path",
-        line: None,
-    })
+    let file = File::open(path).map_err(|source| Error::Io {
+        context: "opening vipr file",
+        source,
+    })?;
+    check_certificate(BufReader::new(file), problem, objective_index)
 }
