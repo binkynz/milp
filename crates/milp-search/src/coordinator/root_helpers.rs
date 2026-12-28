@@ -130,6 +130,7 @@ fn launch_root_restart(
             accounting,
             restart::root_restart::RestartLaunch {
                 root_basis: tree.root.basis.as_ref(),
+                steering: &mut tree.steering,
                 cut_schedule,
             },
         ),
@@ -212,7 +213,8 @@ fn note_root_restart(
 }
 
 /// Replaces the tree's root-derived state with that of `restarted`, dropping what the previous
-/// formulation left when the restarted root stopped early.
+/// formulation left when the restarted root stopped early, while keeping `tree.steering` (already
+/// remapped on a fresh restart, untouched on resume) and rebroadcasting it to worker slots.
 fn reset_root_state(
     tree: &mut super::ResumableTreeState,
     restarted: Option<Box<restart::root_restart::RestartedRoot>>,
@@ -230,9 +232,6 @@ fn reset_root_state(
         tree.root.basis = r.root_basis;
         tree.rc_handoff.root = r.root_reduced_costs;
     }
-    tree.steering = pseudocost::SteeringTable::new();
-    tree.steering
-        .apply_pending(&tree.coord.tables.pending_pseudocosts);
     tree.barrier_runner.sync_steering(&mut tree.steering);
     tree.barrier_runner
         .sync_symmetry(tree.ctx_arc.symmetry.as_ref());

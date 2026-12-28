@@ -230,7 +230,7 @@ impl RestartMonitor {
                         0.5
                     }
                 }
-                (true, None, Some(_)) => 0.5,
+                // No measurable gain; a first incumbent only seeds last_incumbent_obj.
                 _ => 0.0,
             };
             let ref_f = (ref_work_sub.max(1)) as f64;

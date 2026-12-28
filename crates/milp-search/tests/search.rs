@@ -1363,7 +1363,7 @@ fn parallel_tree_epochs_stop_at_the_work_limit_and_keep_incumbent_stamps() {
             .collect()
     };
     let mut tree_stops = 0_usize;
-    for ticks in [96_u64, 128, 160, 192, 256, 320, 384, 512] {
+    for ticks in [48_u64, 64, 80, 96, 128, 160, 192, 256, 320, 384, 512] {
         let limit = policy::DetBudget::from_ticks(ticks).sub_ticks();
         let events = run(ticks);
         let last_epoch = events.iter().rev().find_map(|ev| match ev {

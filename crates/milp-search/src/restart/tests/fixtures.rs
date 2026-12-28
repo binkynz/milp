@@ -15,6 +15,7 @@ pub(super) struct RestartFixture {
     pub(super) ctx: Arc<state::LevelContext>,
     pub(super) coord: commit::CoordinatorState,
     pub(super) runner: barrier::BarrierRunner,
+    pub(super) steering: branch::pseudocost::SteeringTable,
     pub(super) cols: Vec<problem::column::Id>,
 }
 
@@ -107,6 +108,7 @@ pub(super) fn restart_fixture_on(
         ctx,
         coord,
         runner,
+        steering: branch::pseudocost::SteeringTable::new(),
         cols,
     }
 }
@@ -146,6 +148,7 @@ pub(super) fn run_restart_from(
         },
         super::super::root_restart::RestartLaunch {
             root_basis,
+            steering: &mut fx.steering,
             cut_schedule: root::RootCutSchedule::RunInStage3,
         },
     )

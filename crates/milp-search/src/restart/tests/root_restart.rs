@@ -260,6 +260,85 @@ fn clean_frontier_restart_preserves_tables_and_requires_high_or_eq_fixings() {
 }
 
 #[test]
+fn eq_heavy_clean_frontier_requires_minor_offset() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = problem::builder::Builder::new();
+    let mut cols = Vec::with_capacity(320);
+    for _ in 0..320 {
+        cols.push(b.add_binary()?);
+    }
+    let (Some(&x0), Some(&x1), Some(&x2), Some(&x3), Some(&x4)) = (
+        cols.first(),
+        cols.get(1),
+        cols.get(2),
+        cols.get(3),
+        cols.get(4),
+    ) else {
+        return Err("missing test columns".into());
+    };
+    b.add_linear_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::Equal(1),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )?;
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        vec![(x0, 1)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )?;
+    let prob = Arc::new(b.build()?);
+    assert_eq!(search::eq_row_ratio_pm(&prob), 1_000);
+    let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob))?;
+    let ctx = state::LevelContext::new(bundle, 0, None)?;
+    let mip = policy::MipPolicy::default();
+    let minor_offset = mip.search.par_root.restart_fixing_minor_offset.get();
+    assert_eq!(minor_offset, 3);
+    // At 320 cols, 3 fixings stay below the 10‰ minor ratio so only the eq-ratio path can fire.
+    assert!(
+        minor_offset.saturating_mul(1_000) / 320
+            < mip.search.par_root.restart_fixing_minor_per_mille.get()
+    );
+
+    let eval_with = |fixing_cols: &[problem::column::Id]| -> super::super::RestartDecision {
+        let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
+        frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
+        let mut fixings = reduced_costs::GlobalFixingTable::new();
+        let validity = ctx.problems.problem.validity();
+        let entries: Vec<_> = fixing_cols
+            .iter()
+            .map(|&col| reduced_costs::GlobalFixing::new(col, domain::Side::Lower, 1, validity))
+            .collect();
+        assert_eq!(fixings.merge_fixings(&entries), fixing_cols.len());
+        let coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+            mip_policy: mip,
+            frontier,
+            cut_pool: pool::CutPool::with_capacity(8),
+            fixings,
+            incumbent: None,
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: None,
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+        let mut m = metrics::Metrics::new();
+        // 320 cols -> cols_sqrt = 17, scale = 150 -> 20,400 WU minimum interval.
+        m.record_phase(
+            metrics::Phase::NodeLp,
+            clock::DetClock::work_units_to_sub_ticks(20_400),
+        );
+        super::super::evaluate_restart(&coord, &ctx, &m, &mip, 0, None, None)
+    };
+
+    assert_eq!(eval_with(&[x2]), super::super::RestartDecision::None);
+    assert_eq!(eval_with(&[x2, x3]), super::super::RestartDecision::None);
+    assert_eq!(
+        eval_with(&[x2, x3, x4]),
+        super::super::RestartDecision::CleanFrontier
+    );
+    Ok(())
+}
+
+#[test]
 fn run_restarted_root_propagates_unbounded_with_ray() {
     let mut b = problem::builder::Builder::new();
     let x = b

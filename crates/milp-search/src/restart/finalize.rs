@@ -490,9 +490,10 @@ pub(super) fn fixing_restart_decision(
         u32::try_from(valid_fixings.saturating_mul(1_000) / total_cols).unwrap_or(1_000);
 
     let par_pol = &mip_policy.search.par_root;
+    let minor_offset = par_pol.restart_fixing_minor_offset.get() as usize;
     let high_fixings = fixing_ratio_pm >= par_pol.restart_fixing_ratio_per_mille.get()
         || (fixing_ratio_pm >= par_pol.restart_fixing_minor_per_mille.get()
-            && valid_fixings >= par_pol.restart_fixing_minor_offset.get() as usize);
+            && valid_fixings >= minor_offset);
     let progress_pm = mip_policy.search.epoch.restart.progress_per_mille.get();
     let dual_progress_met = match (
         initial_dual,
@@ -518,8 +519,9 @@ pub(super) fn fixing_restart_decision(
         super::RestartDecision::RestartRoot
     } else if valid_fixings > 0
         && (high_fixings
-            || search::eq_row_ratio_pm(prob)
-                >= mip_policy.search.epoch.restart.eq_ratio_per_mille.get())
+            || (valid_fixings >= minor_offset
+                && search::eq_row_ratio_pm(prob)
+                    >= mip_policy.search.epoch.restart.eq_ratio_per_mille.get()))
     {
         super::RestartDecision::CleanFrontier
     } else {

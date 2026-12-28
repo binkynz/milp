@@ -1056,4 +1056,68 @@ mod tests {
         assert!((st.inference_norm_of(st.column(c2)) - 1.0).abs() < 1e-12);
         assert!(st.inference_norm_of(st.column(c0)) < 1e-12);
     }
+
+    #[test]
+    fn steering_table_remapped_carries_gains_recomputes_globals_and_clears_aux_scores() {
+        let mut st = pseudocost::SteeringTable::new();
+        let id = column::Id::new;
+        let down = branch::BranchDirection::Down;
+        let up = branch::BranchDirection::Up;
+
+        // Kept non-colliding column with sub-PPM precision.
+        st.observe_per_unit(id(0), down, 2e-4);
+        st.observe_per_unit(id(0), up, 5e-4);
+        st.bump_conflict(id(0), 2.0);
+        st.record_inference(id(0), 4.0);
+        st.record_closure(id(0));
+        st.observe_branch_inferences(id(0), down, 3.0);
+        st.observe_branch_inferences(id(0), up, 1.0);
+
+        // Two columns colliding onto destination slot 4; later slot wins without double-counting
+        // globals.
+        st.observe_per_unit(id(1), down, 9.0);
+        st.observe_per_unit(id(1), up, 7.0);
+        st.observe_per_unit(id(6), down, 1.5);
+        st.observe_per_unit(id(6), up, 2.5);
+
+        // Dropped column whose gains must leave the global means.
+        st.observe_per_unit(id(2), down, 100.0);
+        st.observe_per_unit(id(2), up, 200.0);
+
+        // Aux-only column mapped to slot 5 must not allocate a slot.
+        st.bump_conflict(id(3), 5.0);
+        st.record_inference(id(3), 6.0);
+        st.record_closure(id(3));
+        st.observe_branch_inferences(id(3), up, 8.0);
+
+        let out = st.remapped(|col| match col.get() {
+            0 => Some(id(10)),
+            1 | 6 => Some(id(4)),
+            3 => Some(id(5)),
+            _ => None,
+        });
+
+        assert_eq!(out.side_mean(id(10), down), Some((2e-4, 1)));
+        assert_eq!(out.side_mean(id(10), up), Some((5e-4, 1)));
+        assert_eq!(out.side_mean(id(4), down), Some((1.5, 1)));
+        assert_eq!(out.side_mean(id(4), up), Some((2.5, 1)));
+        assert!(out.column(id(5)).is_none());
+
+        let (g_down, g_down_cnt) = out.global_mean(down).expect("global down");
+        let (g_up, g_up_cnt) = out.global_mean(up).expect("global up");
+        assert_eq!(g_down_cnt, 2);
+        assert_eq!(g_up_cnt, 2);
+        assert!((g_down - (2e-4 + 1.5) / 2.0).abs() < 1e-9);
+        assert!((g_up - (5e-4 + 2.5) / 2.0).abs() < 1e-9);
+
+        assert!(!out.has_conflicts());
+        assert!(!out.has_inferences());
+        assert_eq!(out.conflict_norm_of(out.column(id(10))), 0.0);
+        assert_eq!(out.inference_norm_of(out.column(id(10))), 0.0);
+        assert_eq!(
+            pseudocost::SteeringTable::closure_bonus_of(out.column(id(10))),
+            0.0
+        );
+        assert_eq!(out.inference_preferred_direction(id(10)), None);
+    }
 }

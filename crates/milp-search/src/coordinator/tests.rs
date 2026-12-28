@@ -874,3 +874,478 @@ fn run_root_restart_exempts_restarted_root_sub_mip_from_tree_global_headroom() {
             )
     );
 }
+
+#[test]
+fn run_root_restart_carries_steering_gains_and_clears_aux_scores() {
+    let mut mb = problem::builder::Builder::new();
+    let vars: Vec<_> = (0..6_usize).map(|_| mb.add_binary().unwrap()).collect();
+    mb.add_linear_domain(
+        vars.iter().map(|&c| (c, 1_i64)).collect(),
+        domain::Range::AtLeast(2),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        problem::objective::Sense::Minimize,
+        vars.iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap()))
+            .collect::<Vec<_>>(),
+        0_i64,
+        problem::objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    let bundle = branch::state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+    let old_ctx = Arc::new(branch::state::LevelContext::new(bundle, 0, None).unwrap());
+    let lowered =
+        Arc::new(super::direct::lower_kernel_model(&old_ctx.problems.kernel_model).unwrap());
+    let mut mip_policy = policy::MipPolicy::default();
+    mip_policy.presolve.enabled = policy::Switch::Off;
+    mip_policy.cuts.enabled = policy::Switch::Off;
+    mip_policy.search.par_root.enabled = policy::Switch::Off;
+
+    let mut coord = super::commit::CoordinatorState::new(super::commit::CoordinatorInit {
+        mip_policy,
+        frontier: branch::store::FrontierQueue::new(mip_policy.branch.node_selection),
+        cut_pool: milp_cuts::pool::CutPool::with_capacity(16),
+        fixings: branch::reduced_costs::GlobalFixingTable::default(),
+        incumbent: None,
+        incumbent_kernel_pool: Vec::new(),
+        best_dual_bound: None,
+        held_limits: Vec::new(),
+        root_primals: None,
+    });
+    if let Some(&first_var) = vars.first() {
+        coord.fixings.table.mutate(None, |tbl| {
+            assert_eq!(
+                tbl.merge_fixings(&[branch::reduced_costs::GlobalFixing::new(
+                    first_var,
+                    domain::Side::Upper,
+                    0,
+                    old_ctx.objective.base_validity,
+                )]),
+                1
+            );
+        });
+    }
+    let mut steering = branch::pseudocost::SteeringTable::new();
+    for (i, &c) in vars.iter().enumerate() {
+        steering.observe_per_unit(c, branch::BranchDirection::Down, 2e-4 + 1e-4 * (i as f64));
+        steering.observe_per_unit(c, branch::BranchDirection::Up, 5e-4 + 1e-4 * (i as f64));
+        steering.bump_conflict(c, 1.0);
+        steering.record_inference(c, 2.0);
+        steering.record_closure(c);
+        steering.observe_branch_inferences(c, branch::BranchDirection::Up, 3.0);
+    }
+    let barrier_runner = super::barrier::BarrierRunner::new_with_lowered(
+        exec::Execution::Dedicated(exec::WorkerCount::new(2).unwrap()),
+        exec::SolveId::new(1),
+        &old_ctx,
+        lowered,
+        None,
+        &mip_policy,
+        0,
+    )
+    .unwrap();
+    let mut tree = super::ResumableTreeState {
+        ctx_arc: Arc::clone(&old_ctx),
+        coord,
+        barrier_runner,
+        steering,
+        root: super::records::RootCarryover {
+            basis: None,
+            deferred_polish: None,
+            initial_postsolve: Arc::clone(&old_ctx.problems.postsolve),
+            initial_root_dual: None,
+            sub_mip_sub_ticks: 0,
+        },
+        rc_handoff: super::records::ReducedCostHandoff::default(),
+        symmetry: super::records::SymmetryRuntime::default(),
+        restart: super::records::RestartRuntime {
+            restarts_done: 0,
+            monitor: super::restart::RestartMonitor::new(0, None, None),
+            pending_root: None,
+        },
+        prior: super::records::PriorTreeState {
+            metrics: super::metrics::Metrics::new(),
+            heur: super::heur::scheduler::HeurScheduler::default(),
+            #[cfg(feature = "vipr")]
+            vipr_recorder: None,
+        },
+    };
+    let mut gclk = clock::GlobalClock::new(mip_policy.execution.family_weights());
+    let mut gmetrics = super::metrics::Metrics::new();
+    let mut heur_scheduler = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+    let mut heur_delta = heur::scheduler::SchedulerDelta::new();
+    let env = super::tree_loop::TreeResumeEnv {
+        #[cfg(feature = "vipr")]
+        prob: &prob,
+        active_level: problem::objective::LevelId::new(0),
+        mode: super::SolvePhaseMode::Full,
+        table_retention: super::restart::finalize::TableRetention::PreserveWorkingSpace,
+        mip_policy: &mip_policy,
+        cancel: None,
+        #[cfg(not(feature = "vipr"))]
+        cert_pol: milp_model::kernel::cert_policy::CertificationPolicy::from_policy(
+            mip_policy.cert,
+        ),
+    };
+    let step = super::root_helpers::run_root_restart(
+        &mut tree,
+        None,
+        &env,
+        super::SearchAccounting {
+            global_clock: &mut gclk,
+            global_metrics: &mut gmetrics,
+            heur_scheduler: &mut heur_scheduler,
+            heur_delta: &mut heur_delta,
+            observer: &mut crate::NullObserver,
+        },
+    )
+    .unwrap();
+    assert_eq!(step, super::slice_policy::RestartStep::Continue);
+    assert!(!Arc::ptr_eq(&old_ctx, &tree.ctx_arc));
+
+    let mut mapped_count = 0_usize;
+    for (i, &c) in vars.iter().enumerate() {
+        let Some(new_col) = old_ctx
+            .problems
+            .postsolve
+            .unmerged_original_column(c.into())
+            .and_then(|o| tree.ctx_arc.problems.postsolve.unmerged_reduced_column(o))
+            .map(milp_core::space::coord::PresolvedCol::id)
+        else {
+            continue;
+        };
+        mapped_count += 1;
+        let expected_down = 2e-4 + 1e-4 * (i as f64);
+        let expected_up = 5e-4 + 1e-4 * (i as f64);
+        assert_eq!(
+            tree.steering
+                .side_mean(new_col, branch::BranchDirection::Down),
+            Some((expected_down, 1))
+        );
+        assert_eq!(
+            tree.steering
+                .side_mean(new_col, branch::BranchDirection::Up),
+            Some((expected_up, 1))
+        );
+        assert_eq!(
+            branch::pseudocost::SteeringTable::closure_bonus_of(tree.steering.column(new_col)),
+            0.0
+        );
+        assert_eq!(tree.steering.inference_preferred_direction(new_col), None);
+    }
+    assert!(mapped_count > 0);
+    assert!(!tree.steering.has_conflicts());
+    assert!(!tree.steering.has_inferences());
+    assert_eq!(
+        tree.barrier_runner.worker_slot_steering(0),
+        Some(tree.steering.clone())
+    );
+    assert_eq!(
+        tree.barrier_runner.worker_slot_steering(1),
+        Some(tree.steering)
+    );
+}
+
+#[test]
+fn run_root_restart_skipped_leaves_steering_unchanged() {
+    let mut mb = problem::builder::Builder::new();
+    let vars: Vec<_> = (0..4_usize).map(|_| mb.add_binary().unwrap()).collect();
+    mb.add_linear_domain(
+        vars.iter().map(|&c| (c, 1_i64)).collect(),
+        domain::Range::AtLeast(1),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        problem::objective::Sense::Minimize,
+        vars.iter().map(|&c| (c, 1_i64)).collect::<Vec<_>>(),
+        0_i64,
+        problem::objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    let bundle = branch::state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+    let ctx_arc = Arc::new(branch::state::LevelContext::new(bundle, 0, None).unwrap());
+    let lowered =
+        Arc::new(super::direct::lower_kernel_model(&ctx_arc.problems.kernel_model).unwrap());
+    let mip_policy = policy::MipPolicy::default();
+
+    let mut steering = branch::pseudocost::SteeringTable::new();
+    if let Some(&v0) = vars.first() {
+        steering.observe_per_unit(v0, branch::BranchDirection::Down, 3e-4);
+        steering.bump_conflict(v0, 2.0);
+        steering.record_inference(v0, 4.0);
+        steering.record_closure(v0);
+        steering.observe_branch_inferences(v0, branch::BranchDirection::Up, 5.0);
+    }
+    let before = steering.clone();
+    let coord = super::commit::CoordinatorState::new(super::commit::CoordinatorInit {
+        mip_policy,
+        frontier: branch::store::FrontierQueue::new(mip_policy.branch.node_selection),
+        cut_pool: milp_cuts::pool::CutPool::with_capacity(8),
+        fixings: branch::reduced_costs::GlobalFixingTable::default(),
+        incumbent: None,
+        incumbent_kernel_pool: Vec::new(),
+        best_dual_bound: None,
+        held_limits: Vec::new(),
+        root_primals: None,
+    });
+    let barrier_runner = super::barrier::BarrierRunner::new_with_lowered(
+        exec::Execution::Inline,
+        exec::SolveId::new(1),
+        &ctx_arc,
+        lowered,
+        None,
+        &mip_policy,
+        0,
+    )
+    .unwrap();
+    let mut tree = super::ResumableTreeState {
+        ctx_arc: Arc::clone(&ctx_arc),
+        coord,
+        barrier_runner,
+        steering,
+        root: super::records::RootCarryover {
+            basis: None,
+            deferred_polish: None,
+            initial_postsolve: Arc::clone(&ctx_arc.problems.postsolve),
+            initial_root_dual: None,
+            sub_mip_sub_ticks: 0,
+        },
+        rc_handoff: super::records::ReducedCostHandoff::default(),
+        symmetry: super::records::SymmetryRuntime::default(),
+        restart: super::records::RestartRuntime {
+            restarts_done: 0,
+            monitor: super::restart::RestartMonitor::new(0, None, None),
+            pending_root: None,
+        },
+        prior: super::records::PriorTreeState {
+            metrics: super::metrics::Metrics::new(),
+            heur: super::heur::scheduler::HeurScheduler::default(),
+            #[cfg(feature = "vipr")]
+            vipr_recorder: None,
+        },
+    };
+    let mut gclk = clock::GlobalClock::new(mip_policy.execution.family_weights());
+    let mut gmetrics = super::metrics::Metrics::new();
+    let mut heur_scheduler = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+    let mut heur_delta = heur::scheduler::SchedulerDelta::new();
+    let env = super::tree_loop::TreeResumeEnv {
+        #[cfg(feature = "vipr")]
+        prob: &prob,
+        active_level: problem::objective::LevelId::new(0),
+        mode: super::SolvePhaseMode::Full,
+        table_retention: super::restart::finalize::TableRetention::PreserveWorkingSpace,
+        mip_policy: &mip_policy,
+        cancel: None,
+        #[cfg(not(feature = "vipr"))]
+        cert_pol: milp_model::kernel::cert_policy::CertificationPolicy::from_policy(
+            mip_policy.cert,
+        ),
+    };
+    let step = super::root_helpers::run_root_restart(
+        &mut tree,
+        None,
+        &env,
+        super::SearchAccounting {
+            global_clock: &mut gclk,
+            global_metrics: &mut gmetrics,
+            heur_scheduler: &mut heur_scheduler,
+            heur_delta: &mut heur_delta,
+            observer: &mut crate::NullObserver,
+        },
+    )
+    .unwrap();
+    assert_eq!(step, super::slice_policy::RestartStep::Continue);
+    assert!(Arc::ptr_eq(&ctx_arc, &tree.ctx_arc));
+    assert_eq!(tree.steering, before);
+}
+
+#[test]
+fn run_root_restart_quantum_resume_does_not_double_remap_steering() {
+    let mut mb = problem::builder::Builder::new();
+    let vars: Vec<_> = (0..180_usize).map(|_| mb.add_binary().unwrap()).collect();
+    for r in 0..24_usize {
+        let terms: Vec<_> = vars
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (i + r) % 6 == 0)
+            .map(|(_, &v)| (v, 1_i64))
+            .collect();
+        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(
+            u32::try_from(r).unwrap_or(0),
+        ));
+        mb.add_linear_domain(terms, domain::Range::Equal(8), origin)
+            .unwrap();
+    }
+    let obj: Vec<_> = vars
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i64::try_from(1 + (i % 13)).unwrap_or(1)))
+        .collect();
+    mb.add_level(
+        problem::objective::Sense::Minimize,
+        obj,
+        0_i64,
+        problem::objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    let bundle = branch::state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+    let old_ctx = Arc::new(branch::state::LevelContext::new(bundle, 0, None).unwrap());
+    let lowered =
+        Arc::new(super::direct::lower_kernel_model(&old_ctx.problems.kernel_model).unwrap());
+
+    let mut mip_policy = policy::MipPolicy::default();
+    mip_policy.presolve.enabled = policy::Switch::Off;
+    mip_policy.search.par_root.enabled = policy::Switch::On;
+    mip_policy.search.par_root.initial_lp_before_spawn = policy::Switch::Off;
+    mip_policy.search.before_lp_gate.enabled = policy::Switch::Off;
+    mip_policy.execution.workers = policy::WorkerCount::const_clamped(4);
+    mip_policy.execution.work_limit = Some(policy::DetBudget::from_ticks(12));
+
+    let mut coord = super::commit::CoordinatorState::new(super::commit::CoordinatorInit {
+        mip_policy,
+        frontier: branch::store::FrontierQueue::new(mip_policy.branch.node_selection),
+        cut_pool: milp_cuts::pool::CutPool::with_capacity(16),
+        fixings: branch::reduced_costs::GlobalFixingTable::default(),
+        incumbent: None,
+        incumbent_kernel_pool: Vec::new(),
+        best_dual_bound: None,
+        held_limits: Vec::new(),
+        root_primals: None,
+    });
+    if let Some(&first_var) = vars.first() {
+        coord.fixings.table.mutate(None, |tbl| {
+            assert_eq!(
+                tbl.merge_fixings(&[branch::reduced_costs::GlobalFixing::new(
+                    first_var,
+                    domain::Side::Upper,
+                    0,
+                    old_ctx.objective.base_validity,
+                )]),
+                1
+            );
+        });
+    }
+    let mut steering = branch::pseudocost::SteeringTable::new();
+    for &c in vars.iter().take(4) {
+        steering.observe_per_unit(c, branch::BranchDirection::Down, 4e-4);
+        steering.bump_conflict(c, 1.0);
+    }
+    let barrier_runner = super::barrier::BarrierRunner::new_with_lowered(
+        exec::Execution::Dedicated(exec::WorkerCount::new(4).unwrap()),
+        exec::SolveId::new(1),
+        &old_ctx,
+        lowered,
+        None,
+        &mip_policy,
+        0,
+    )
+    .unwrap();
+    let mut tree = super::ResumableTreeState {
+        ctx_arc: Arc::clone(&old_ctx),
+        coord,
+        barrier_runner,
+        steering,
+        root: super::records::RootCarryover {
+            basis: None,
+            deferred_polish: None,
+            initial_postsolve: Arc::clone(&old_ctx.problems.postsolve),
+            initial_root_dual: None,
+            sub_mip_sub_ticks: 0,
+        },
+        rc_handoff: super::records::ReducedCostHandoff::default(),
+        symmetry: super::records::SymmetryRuntime::default(),
+        restart: super::records::RestartRuntime {
+            restarts_done: 0,
+            monitor: super::restart::RestartMonitor::new(0, None, None),
+            pending_root: None,
+        },
+        prior: super::records::PriorTreeState {
+            metrics: super::metrics::Metrics::new(),
+            heur: super::heur::scheduler::HeurScheduler::default(),
+            #[cfg(feature = "vipr")]
+            vipr_recorder: None,
+        },
+    };
+    let mut gclk = clock::GlobalClock::new(mip_policy.execution.family_weights());
+    let mut gmetrics = super::metrics::Metrics::new();
+    let mut heur_scheduler = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+    let mut heur_delta = heur::scheduler::SchedulerDelta::new();
+    let env = super::tree_loop::TreeResumeEnv {
+        #[cfg(feature = "vipr")]
+        prob: &prob,
+        active_level: problem::objective::LevelId::new(0),
+        mode: super::SolvePhaseMode::TreeQuantum,
+        table_retention: super::restart::finalize::TableRetention::PreserveWorkingSpace,
+        mip_policy: &mip_policy,
+        cancel: None,
+        #[cfg(not(feature = "vipr"))]
+        cert_pol: milp_model::kernel::cert_policy::CertificationPolicy::from_policy(
+            mip_policy.cert,
+        ),
+    };
+    let first = super::root_helpers::run_root_restart(
+        &mut tree,
+        None,
+        &env,
+        super::SearchAccounting {
+            global_clock: &mut gclk,
+            global_metrics: &mut gmetrics,
+            heur_scheduler: &mut heur_scheduler,
+            heur_delta: &mut heur_delta,
+            observer: &mut crate::NullObserver,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        first,
+        super::slice_policy::RestartStep::Stopped(clock::StopReason::WorkLimit)
+    );
+    let pending = tree.restart.pending_root.take().expect("suspended root");
+    assert!(!tree.steering.has_conflicts());
+    let mapped_col = vars
+        .iter()
+        .find_map(|&c| {
+            old_ctx
+                .problems
+                .postsolve
+                .unmerged_original_column(c.into())
+                .and_then(|o| tree.ctx_arc.problems.postsolve.unmerged_reduced_column(o))
+                .map(milp_core::space::coord::PresolvedCol::id)
+        })
+        .expect("mapped column");
+    assert_eq!(
+        tree.steering
+            .side_mean(mapped_col, branch::BranchDirection::Down),
+        Some((4e-4, 1))
+    );
+    // Sentinel conflict bump survives resume only if `apply_root_restart` is bypassed.
+    tree.steering.bump_conflict(mapped_col, 1.0);
+    let before_resume = tree.steering.clone();
+
+    let _resumed = super::root_helpers::run_root_restart(
+        &mut tree,
+        Some(pending),
+        &env,
+        super::SearchAccounting {
+            global_clock: &mut gclk,
+            global_metrics: &mut gmetrics,
+            heur_scheduler: &mut heur_scheduler,
+            heur_delta: &mut heur_delta,
+            observer: &mut crate::NullObserver,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.steering, before_resume);
+    assert!(tree.steering.has_conflicts());
+    assert_eq!(
+        tree.barrier_runner.worker_slot_steering(0),
+        Some(tree.steering)
+    );
+}

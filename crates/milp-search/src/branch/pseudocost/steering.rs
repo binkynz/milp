@@ -408,6 +408,57 @@ impl SteeringTable {
         }
     }
 
+    /// Carries full-precision directional gain records onto a re-presolved column space:
+    /// columns follow `remap`, empty (conflict/inference/closure-only) and dropped columns are
+    /// discarded, global gain aggregates are recomputed strictly from kept columns, and
+    /// conflict, inference, closure, and branch-inference histories are cleared.
+    ///
+    /// Production mappings are one-to-one; if `remap` ever maps multiple source slots to the same
+    /// destination slot, the later source slot overwrites both sides and the earlier slot's
+    /// contribution is removed from the global aggregates first.
+    #[must_use]
+    pub(crate) fn remapped(&self, mut remap: impl FnMut(column::Id) -> Option<column::Id>) -> Self {
+        // Recompute globals strictly from kept columns (unlike `PseudocostTable::remapped`, which
+        // keeps prior global sums).
+        let mut out = Self::new();
+        for (slot, col_opt) in self.columns.iter().enumerate() {
+            let Some(col) = col_opt else {
+                continue;
+            };
+            if col.down.count == 0 && col.up.count == 0 {
+                continue;
+            }
+            let Ok(raw_col) = u32::try_from(slot) else {
+                continue;
+            };
+            let Some(new_col) = remap(column::Id::new(raw_col)) else {
+                continue;
+            };
+            let Some(dst) = ensure_steering_slot(&mut out.columns, new_col) else {
+                continue;
+            };
+            out.global_down_nano = out
+                .global_down_nano
+                .saturating_sub(dst.down.scaled_sum_nano())
+                .saturating_add(col.down.scaled_sum_nano());
+            out.global_down_obs = out
+                .global_down_obs
+                .saturating_sub(dst.down.count)
+                .saturating_add(col.down.count);
+            out.global_up_nano = out
+                .global_up_nano
+                .saturating_sub(dst.up.scaled_sum_nano())
+                .saturating_add(col.up.scaled_sum_nano());
+            out.global_up_obs = out
+                .global_up_obs
+                .saturating_sub(dst.up.count)
+                .saturating_add(col.up.count);
+            dst.down = col.down;
+            dst.up = col.up;
+        }
+        out
+    }
+
     fn rescale_conflicts(&mut self) {
         for slot in self.columns.iter_mut().flatten() {
             slot.conflict *= RESCALE_FACTOR;

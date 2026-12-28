@@ -340,7 +340,7 @@ pub struct ParRootPolicy {
     pub restart_fixing_ratio_per_mille: super::PerMille,
     /// Minor global fixing fraction combined with `restart_fixing_minor_offset`.
     pub restart_fixing_minor_per_mille: super::PerMille,
-    /// Fixed minimum number of tightened global bounds paired with minor ratio trigger.
+    /// Minimum tightened global bounds for minor-ratio and equality-heavy `CleanFrontier` paths.
     pub restart_fixing_minor_offset: super::BoundCount,
     /// Guard parallel non-binary cut dissemination against excessive coefficient dynamism.
     pub nonbin_cut_guard: super::Switch,

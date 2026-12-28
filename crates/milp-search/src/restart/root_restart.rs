@@ -15,7 +15,7 @@ use super::carry;
 use super::execute;
 use super::finalize;
 use crate as search;
-use crate::branch::{reduced_costs, state, store, trail};
+use crate::branch::{pseudocost, reduced_costs, state, store, trail};
 use crate::{barrier, commit, coordinator, cut_carry, root, warm};
 
 /// Outcome of [`apply_clean_frontier_restart`].
@@ -66,9 +66,10 @@ pub(crate) struct SuspendedRestartRoot {
     pub(super) carried_below: u64,
 }
 
-/// Previous root basis and cut schedule that [`apply_root_restart`] launches with.
+/// Previous root basis, steering table, and cut schedule that [`apply_root_restart`] launches with.
 pub(crate) struct RestartLaunch<'a> {
     pub(crate) root_basis: Option<&'a basis::BasisState>,
+    pub(crate) steering: &'a mut pseudocost::SteeringTable,
     pub(crate) cut_schedule: root::RootCutSchedule,
 }
 
@@ -126,8 +127,8 @@ pub(super) fn detect_restarted_symmetry_if_due(
 /// stage on it, so the tree resumes from a cut root relaxation rather than a bare node.
 ///
 /// Global cuts carry over when [`carry::RestartMap`] proves them valid on the new formulation.
-/// Clauses are dropped. Pseudocosts only steer, so they carry over on every column both
-/// formulations keep unmerged.
+/// Clauses are dropped. Pseudocosts and full-precision steering gains only steer, so they carry
+/// over on every column both formulations keep unmerged.
 pub(crate) fn apply_root_restart(
     coord: &mut commit::CoordinatorState,
     ctx_arc: &mut Arc<state::LevelContext>,
@@ -173,6 +174,7 @@ pub(crate) fn apply_root_restart(
     };
     let remapped = coord.tables.pseudocosts.shared().remapped(col_map);
     coord.tables.pseudocosts.replace(Arc::new(remapped));
+    *launch.steering = launch.steering.remapped(col_map);
     coord.tables.pending_pseudocosts = std::mem::take(&mut coord.tables.pending_pseudocosts)
         .remap_columns(col_map)
         .unwrap_or_default();

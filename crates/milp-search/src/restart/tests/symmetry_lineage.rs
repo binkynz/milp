@@ -9,7 +9,7 @@ use milp_model::policy;
 
 use super::super::finalize;
 use super::super::root_restart;
-use crate::branch::{reduced_costs, state, store};
+use crate::branch::{pseudocost, reduced_costs, state, store};
 use crate::{self as search, barrier, commit, coordinator, root};
 
 /// Events up to the last one stamped before `limit`. Stage events carry no stamp, so later ones
@@ -164,6 +164,7 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
         let mut heur_scheduler = heur::scheduler::HeurScheduler::default();
         let mut heur_delta = heur::scheduler::SchedulerDelta::new();
         let mut observer = search::NullObserver;
+        let mut steering = pseudocost::SteeringTable::new();
         let outcome = super::super::root_restart::apply_root_restart(
             &mut coord,
             &mut ctx,
@@ -179,6 +180,7 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
             },
             super::super::root_restart::RestartLaunch {
                 root_basis: None,
+                steering: &mut steering,
                 cut_schedule: root::RootCutSchedule::RunInStage3,
             },
         )
@@ -310,6 +312,7 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
         let mut heur_scheduler = heur::scheduler::HeurScheduler::default();
         let mut heur_delta = heur::scheduler::SchedulerDelta::new();
         let mut observer = search::NullObserver;
+        let mut steering = pseudocost::SteeringTable::new();
         let outcome = super::super::root_restart::apply_root_restart(
             &mut coord,
             &mut ctx,
@@ -325,6 +328,7 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
             },
             super::super::root_restart::RestartLaunch {
                 root_basis: None,
+                steering: &mut steering,
                 cut_schedule: root::RootCutSchedule::RunInStage3,
             },
         )

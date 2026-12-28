@@ -412,6 +412,94 @@ fn extreme_bounds_never_poison_restart_monitor_velocity_ema() {
 }
 
 #[test]
+fn first_incumbent_epoch_does_not_spike_peak_velocity_ema() {
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let dual0 = number::Rational::from(0_i64);
+    let dual10 = number::Rational::from(10_i64);
+    let inc100 = crate::test_support::incumbent(
+        heur::PrimalCandidate {
+            values: Vec::new(),
+            objective: number::Rational::from(100_i64),
+            source: heur::CandidateSource::Rounding,
+            rule: None,
+        },
+        vec![number::Rational::from(100_i64)],
+    );
+    let inc90 = crate::test_support::incumbent(
+        heur::PrimalCandidate {
+            values: Vec::new(),
+            objective: number::Rational::from(90_i64),
+            source: heur::CandidateSource::Rounding,
+            rule: None,
+        },
+        vec![number::Rational::from(90_i64)],
+    );
+
+    let mut monitor = super::super::RestartMonitor::new(0, Some(&dual0), None);
+    // Short epoch landing the first incumbent must seed last_incumbent_obj without a spike.
+    monitor.record_epoch(
+        wu(1),
+        Some(&dual0),
+        Some(&inc100),
+        super::super::EpochProgress {
+            dual: super::super::DualProgress::Unchanged,
+            primal: super::super::PrimalProgress::Improved,
+        },
+        wu(1_000),
+    );
+    assert_eq!(monitor.last_incumbent_obj, Some(100.0));
+    assert_eq!(monitor.primal_velocity_ema, 0.0);
+    assert_eq!(monitor.peak_velocity_ema, 0.0);
+
+    // Subsequent normal dual-velocity epoch sets the peak from real dual progress.
+    monitor.record_epoch(
+        wu(1_001),
+        Some(&dual10),
+        Some(&inc100),
+        super::super::EpochProgress {
+            dual: super::super::DualProgress::Improved,
+            primal: super::super::PrimalProgress::Unchanged,
+        },
+        wu(1_000),
+    );
+    assert!(monitor.dual_velocity_ema > 0.0);
+    assert_eq!(monitor.primal_velocity_ema, 0.0);
+    assert_eq!(monitor.peak_velocity_ema, monitor.dual_velocity_ema);
+
+    // A real subsequent incumbent improvement yields positive primal velocity.
+    monitor.record_epoch(
+        wu(2_001),
+        Some(&dual10),
+        Some(&inc90),
+        super::super::EpochProgress {
+            dual: super::super::DualProgress::Unchanged,
+            primal: super::super::PrimalProgress::Improved,
+        },
+        wu(1_000),
+    );
+    assert!(monitor.primal_velocity_ema > 0.0);
+
+    // First incumbent arriving alongside a dual improvement counts only dual_gain,
+    // normalized against the newly landed incumbent objective.
+    let mut both = super::super::RestartMonitor::new(0, Some(&dual0), None);
+    both.record_epoch(
+        wu(1_000),
+        Some(&dual10),
+        Some(&inc100),
+        super::super::EpochProgress {
+            dual: super::super::DualProgress::Improved,
+            primal: super::super::PrimalProgress::Improved,
+        },
+        wu(1_000),
+    );
+    let expected_dual = (1.0 - (-1.0_f64).exp()) * (10.0 / 100.0) / 1_000.0;
+    assert_eq!(both.last_incumbent_obj, Some(100.0));
+    assert_eq!(both.primal_velocity_ema, 0.0);
+    assert!((both.dual_velocity_ema - expected_dual).abs() < 1e-12);
+    assert_eq!(both.peak_velocity_ema, both.dual_velocity_ema);
+}
+
+#[test]
 fn clairvoyant_stall_scaling_ladder_and_end_to_end_solve() {
     use milp_core::{check, exec};
 

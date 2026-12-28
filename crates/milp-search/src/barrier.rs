@@ -560,7 +560,7 @@ mod tests {
     use milp_sym as symmetry;
 
     use crate::barrier;
-    use crate::branch::state;
+    use crate::branch::{pseudocost, state};
 
     #[test]
     fn barrier_runner_syncs_symmetry_into_existing_workers() {
@@ -755,6 +755,12 @@ mod tests {
             let slot_arc = self.slots.get(idx)?;
             let slot = util::lock_unpoisoned(slot_arc);
             Some(slot.lowered.col_map.len())
+        }
+
+        pub(crate) fn worker_slot_steering(&self, idx: usize) -> Option<pseudocost::SteeringTable> {
+            let slot_arc = self.slots.get(idx)?;
+            let slot = util::lock_unpoisoned(slot_arc);
+            Some(slot.state.policies.branch_selector.steering().clone())
         }
     }
 
