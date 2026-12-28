@@ -300,7 +300,7 @@ impl session::LpSession {
 
 /// Entries a basis capture touches: one per packed variable status and one per carried weight,
 /// which the capture reads in variable order from its basic position.
-pub(super) fn capture_entries(captured: &basis::BasisState) -> u64 {
+fn capture_entries(captured: &basis::BasisState) -> u64 {
     let (statuses, weights) = captured.snapshot.footprint();
     u64::from(statuses).saturating_add(u64::from(weights))
 }

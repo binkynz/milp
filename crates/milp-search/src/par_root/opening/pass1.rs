@@ -49,6 +49,12 @@ pub(super) fn run_opening_pass1(
     if global_rem.is_some_and(|rem| warm_spent >= rem) {
         targets.global_clock.absorb(targets.det_clock);
         if let Some(reason) = super::stop_reason(req_in, targets) {
+            if reason != clock::StopReason::Cancelled
+                && targets.primary_lp.has_pending_presolve_warm()
+            {
+                // Opens an already-spent frame, matching the direct-evaluation contract.
+                certify_pending_bound(req_in, targets, &mut acc, Some(1))?;
+            }
             return Ok(Pass1Outcome::Done(stop_with_held_bound(
                 req_in, targets, acc, reason,
             )));
@@ -132,14 +138,14 @@ fn warm_start(
     Ok((warm_out, warm_spent))
 }
 
-/// Certifies the bound of the presolved LP and leaves that LP paused while the steering
-/// heuristics run.
-fn pause_for_steering(
+/// Certifies the paused presolved LP bound unless cancelled, charges the work to root LP, and
+/// raises the opening dual bound.
+fn certify_pending_bound(
     req_in: &super::super::ParRootRequest<'_>,
     targets: &mut super::super::ParRootTargets<'_>,
-    mut acc: super::super::ParRootState,
+    acc: &mut super::super::ParRootState,
     cert_rem: Option<u64>,
-) -> Result<Pass1Outcome, search::SearchError> {
+) -> Result<(), search::SearchError> {
     let cancel = req_in.cancel;
     let t_cert = targets.det_clock.spent_sub_ticks();
     let bound = if clock::CancelToken::any_cancelled(cancel) {
@@ -158,8 +164,20 @@ fn pause_for_steering(
     add_root_lp_work(targets.delta, cert_spent);
     targets.global_clock.absorb(targets.det_clock);
     if let Some(bound) = bound {
-        super::raise_dual_bound(req_in, targets, &mut acc, bound, true);
+        super::raise_dual_bound(req_in, targets, acc, bound, true);
     }
+    Ok(())
+}
+
+/// Certifies the bound of the presolved LP and leaves that LP paused while the steering
+/// heuristics run.
+fn pause_for_steering(
+    req_in: &super::super::ParRootRequest<'_>,
+    targets: &mut super::super::ParRootTargets<'_>,
+    mut acc: super::super::ParRootState,
+    cert_rem: Option<u64>,
+) -> Result<Pass1Outcome, search::SearchError> {
+    certify_pending_bound(req_in, targets, &mut acc, cert_rem)?;
     if let Some(reason) = super::stop_reason(req_in, targets) {
         return Ok(Pass1Outcome::Done(stop_with_held_bound(
             req_in, targets, acc, reason,

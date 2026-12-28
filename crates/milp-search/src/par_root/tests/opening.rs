@@ -161,6 +161,84 @@ fn par_root_with_carried_incumbent_bounds_warm_start_and_certifies_stopped_dual_
     }
 }
 
+#[test]
+fn par_root_pass1_work_limit_on_paused_presolved_lp_certifies_bound()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (prob, _) = reducible_multi_pivot_lp(28, 280);
+    let ctx = fixtures::context(prob);
+    let mut mip_policy = make_policy();
+    let rows = ctx.problems.problem.constraints().len();
+    let burst = budgets::ticks(budgets::ROUNDS_START_TICKS);
+    let warm_req = crate::root_cuts::purge::root_lp_request(&mip_policy, rows, Some(burst));
+    let weights = mip_policy.execution.family_weights();
+    let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model)?);
+
+    // Probe pass 1's exact warm-start request to place the work limit strictly inside the
+    // reduced LP solve (after presolve, before `pause_for_steering`).
+    let mut probe_lp = session::LpSession::from_lowered(Arc::clone(&lowered), mip_policy.lp_bridge);
+    let mut probe_clk = clock::DetClock::new(clock::WorkerId::MAIN, weights);
+    let probe =
+        probe_lp.presolve_warm_start(warm_req, ctx.objective.active_slot, None, &mut probe_clk)?;
+    assert_eq!(probe.status, session::PresolveWarmStatus::BudgetPaused);
+    assert!(probe_lp.has_pending_presolve_warm());
+    let warm_total = probe_clk.spent_sub_ticks();
+    assert!(warm_total > probe.presolve_sub_ticks);
+    let limit = probe.presolve_sub_ticks + (warm_total - probe.presolve_sub_ticks) / 2;
+
+    let opt_policy = policy::MipPolicy::default();
+    let opt_req = crate::root_cuts::purge::root_lp_request(&opt_policy, rows, None);
+    let mut opt_lp = session::LpSession::from_lowered(lowered, opt_policy.lp_bridge);
+    let mut opt_clk = clock::DetClock::new(clock::WorkerId::MAIN, weights);
+    let session::LpOutcome::Optimal {
+        safe_bound: Some(optimum),
+        ..
+    } = opt_lp.solve(opt_req, None, &mut opt_clk)?
+    else {
+        return Err("expected optimal reference root LP".into());
+    };
+    let optimum_bound = ctx.objective.bound_from_safe(optimum.value());
+
+    mip_policy.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(limit));
+    let stopped = fixtures::run_root(&ctx, &mip_policy, 2, None, &mut search::NullObserver);
+    let stopped_bound = match stopped.out {
+        par_root::ParRootOutcome::Stopped {
+            reason: clock::StopReason::WorkLimit,
+            best_dual_bound: Some(bound),
+            ..
+        } => bound,
+        par_root::ParRootOutcome::Stopped {
+            reason,
+            best_dual_bound,
+            ..
+        } => {
+            return Err(format!(
+                "expected WorkLimit stop with certified dual bound, got Stopped {{ reason: {reason:?}, best_dual_bound: {best_dual_bound:?} }}"
+            )
+            .into());
+        }
+        par_root::ParRootOutcome::Infeasible => {
+            return Err("expected WorkLimit stop, got Infeasible".into());
+        }
+        par_root::ParRootOutcome::Unbounded { .. } => {
+            return Err("expected WorkLimit stop, got Unbounded".into());
+        }
+        par_root::ParRootOutcome::ContinueToCuts(_) => {
+            return Err("expected WorkLimit stop, got ContinueToCuts".into());
+        }
+    };
+    assert!(!stopped.lp.has_pending_presolve_warm());
+    assert_eq!(stopped.delta.lp_solves, 0);
+    assert!(stopped.delta.simplex_pivots >= 1);
+    assert!(stopped.delta.simplex_pivots < probe.red_pivots);
+    assert!(stopped_bound <= optimum_bound);
+    assert!(
+        stopped.work > limit,
+        "expected certification work past limit ({} <= {limit})",
+        stopped.work
+    );
+    Ok(())
+}
+
 /// Continuous covering LP whose reduced core needs more pivots than `orig_rows + 1`, next to a
 /// small reducible block so LP presolve shrinks the problem without solving it.
 fn reducible_multi_pivot_lp(core_rows: usize, core_cols: usize) -> (problem::Problem, usize) {

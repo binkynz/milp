@@ -145,6 +145,18 @@ pub(super) fn cut_batch(error: rowset::BatchError) -> session::SessionError {
     }
 }
 
+/// Maps a refused or faulted [`simplex_session::Session::rebuild`] into [`session::SessionError`],
+/// keeping engine faults loud and naming an unknown row.
+pub(super) fn rebuild(error: simplex_session::RebuildError) -> session::SessionError {
+    match error {
+        simplex_session::RebuildError::Invariant(fault) => fault.into(),
+        simplex_session::RebuildError::UnknownRow(row) => session::SessionError::UnknownRow {
+            slot: usize::try_from(row.get()).unwrap_or(usize::MAX),
+        },
+        _ => session::SessionError::CutRejected,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use milp_core::invariant;
@@ -268,5 +280,29 @@ mod tests {
         ] {
             assert_eq!(kept.engine_fault(), Some(broken));
         }
+    }
+
+    #[test]
+    fn rebuild_propagates_fault_and_unknown_row() -> Result<(), Box<dyn std::error::Error>> {
+        let broken = engine_fault();
+        let kept = fault::rebuild(simplex_session::RebuildError::Invariant(broken));
+        assert_eq!(kept.engine_fault(), Some(broken));
+
+        let mut sb = builder::Builder::new();
+        let col = sb.column(milp_simplex::model::column::Bounds::new(0, 5)?)?;
+        let row = sb.row(
+            milp_simplex::model::term::Terms::from_values([(col, 1)])?,
+            milp_core::domain::Range::AtLeast(1),
+        )?;
+        let expected_slot = usize::try_from(row.get()).unwrap_or(usize::MAX);
+        let unknown = fault::rebuild(simplex_session::RebuildError::UnknownRow(row));
+        assert_eq!(unknown.engine_fault(), None);
+        assert_eq!(
+            unknown,
+            session::SessionError::UnknownRow {
+                slot: expected_slot,
+            }
+        );
+        Ok(())
     }
 }
