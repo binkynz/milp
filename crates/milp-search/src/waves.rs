@@ -13,6 +13,10 @@ pub(crate) struct WaveSpec<'a> {
     pub(crate) cancel: Option<&'a clock::CancelToken>,
     pub(crate) planned_caps: &'a [u64],
     pub(crate) global_rem: Option<u64>,
+    /// Whether the wave's leading worker (`wid.index() == first`) may be dropped and re-run alone
+    /// when its cap differs from `wave_rem`. Set `false` when worker 0 owns single-use live state
+    /// (such as a paused primary LP race) that must not be discarded by a lone retry.
+    pub(crate) retry_first: bool,
 }
 
 /// What the batch does after one output is settled.
@@ -31,8 +35,9 @@ pub(crate) enum WaveStep {
 /// `info` reports each output's id, spent work, and whether a stop cap ended it. A wave plans stop
 /// caps before the work of the workers ahead is known. A worker that stopped under a cap other
 /// than the budget really left to it, or that spent more than that budget, is dropped with every
-/// worker after it in the wave and re-run alone with the exact remaining budget. A worker planned
-/// without work never counts as stopped.
+/// worker after it in the wave and re-run alone with the exact remaining budget (unless it is the
+/// wave's leading worker and `spec.retry_first` is `false`). A worker planned without work never
+/// counts as stopped.
 pub(crate) fn run_waves<T, F>(
     spec: WaveSpec<'_>,
     run_worker: Arc<F>,
@@ -92,7 +97,8 @@ where
                 .and_then(|slot_idx| wave.get(slot_idx))
                 .copied()
                 .flatten();
-            if let (Some(actual_rem), Some(cap)) = (wave_rem, stop_cap)
+            if (spec.retry_first || wid.index() > first)
+                && let (Some(actual_rem), Some(cap)) = (wave_rem, stop_cap)
                 && cap != actual_rem
                 && (stopped || spent > actual_rem)
             {
@@ -136,6 +142,7 @@ mod tests {
                 cancel: None,
                 planned_caps: &[10, 10],
                 global_rem: Some(limit),
+                retry_first: true,
             },
             Arc::new(|wid: clock::WorkerId, stop_cap: Option<u64>| {
                 let spent = stop_cap.map_or(10, |cap| cap.min(10));
@@ -167,6 +174,7 @@ mod tests {
                 cancel: None,
                 planned_caps: &[10, 0, 10],
                 global_rem: Some(40),
+                retry_first: true,
             },
             Arc::new(move |wid: clock::WorkerId, stop_cap: Option<u64>| {
                 seen.lock().expect("runs").push(wid.index());
@@ -200,5 +208,60 @@ mod tests {
         let whole = vec![(0, 10, false), (1, 10, false)];
         assert_eq!(settled_outputs(20, 0), (whole.clone(), true));
         assert_eq!(settled_outputs(40, 5), (whole, true));
+    }
+
+    #[test]
+    fn leading_worker_retries_only_when_retry_first_is_enabled() {
+        let run_case = |retry_first: bool| {
+            let workers = exec::WorkerCount::new(2).expect("worker count");
+            let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers)).expect("pool");
+            let execution = exec::Execution::Pool { pool, workers };
+            let attempts = Arc::new(sync::Mutex::new(Vec::new()));
+            let seen = Arc::clone(&attempts);
+            let mut settled = Vec::new();
+            let all_ran = super::run_waves(
+                super::WaveSpec {
+                    execution: &execution,
+                    cancel: None,
+                    planned_caps: &[10, 10],
+                    global_rem: Some(25),
+                    retry_first,
+                },
+                Arc::new(move |wid: clock::WorkerId, stop_cap: Option<u64>| {
+                    let is_first_attempt = {
+                        let mut log = seen.lock().expect("attempts");
+                        log.push((wid.index(), stop_cap));
+                        log.iter().filter(|&&(id, _)| id == wid.index()).count() == 1
+                    };
+                    // Wave 0 gives worker 0 cap=13 (< global_rem=25). On its first attempt, worker 0
+                    // reports a stop under that cap; on a lone retry it receives cap=25 and finishes.
+                    let stopped = wid.index() == 0 && is_first_attempt && stop_cap != Some(25);
+                    let spent = 10;
+                    Ok((wid, spent, stopped))
+                }),
+                |w| *w,
+                |(wid, _, stopped)| {
+                    settled.push((wid.index(), stopped));
+                    Ok(super::WaveStep::Continue(Some(15)))
+                },
+            )
+            .expect("waves run");
+            let w0_caps: Vec<Option<u64>> = attempts
+                .lock()
+                .expect("attempts")
+                .iter()
+                .filter(|&&(id, _)| id == 0)
+                .map(|&(_, cap)| cap)
+                .collect();
+            (w0_caps, settled, all_ran)
+        };
+
+        // Stage 4 (`retry_first = true`): worker 0 is dropped and retried alone with full `25`.
+        assert_eq!(
+            run_case(true),
+            (vec![Some(13), Some(25)], vec![(0, false), (1, false)], true)
+        );
+        // `par_root` with single-use `resume_lp` (`retry_first = false`): worker 0 is settled once.
+        assert_eq!(run_case(false), (vec![Some(13)], vec![(0, true)], false));
     }
 }

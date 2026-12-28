@@ -544,6 +544,7 @@ where
             cancel,
             planned_caps,
             global_rem,
+            retry_first: true,
         },
         run_worker,
         &info,

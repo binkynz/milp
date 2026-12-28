@@ -199,6 +199,13 @@ impl LpSession {
         self.simplex.race_report()
     }
 
+    /// Returns `true` when the underlying simplex session holds a paused engine race that the
+    /// next solve can resume.
+    #[must_use]
+    pub fn has_paused_race(&self) -> bool {
+        self.simplex.has_paused_race()
+    }
+
     /// Lowered model mapping shared with this session.
     #[must_use]
     pub fn lowered(&self) -> &Arc<direct::LoweredModel> {

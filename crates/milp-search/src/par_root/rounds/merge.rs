@@ -29,6 +29,7 @@ pub(super) struct RoundMerge<'a, 'r, 't> {
     pub(super) acc: &'a mut par_root::ParRootState,
     pub(super) cut_loop: &'a mut CutLoopCarry,
     pub(super) cut_loop_settled: bool,
+    pub(super) cut_loop_paused_race: bool,
     pub(super) aux: Option<AuxResult>,
     pub(super) infeasible: bool,
 }
@@ -220,8 +221,16 @@ impl RoundMerge<'_, '_, '_> {
             self.cut_loop.advanced = true;
         }
         if lp.lp_session.is_some() {
-            self.cut_loop.lp = lp.lp_session;
-            self.cut_loop.advanced = true;
+            let next_has_paused = lp
+                .lp_session
+                .as_ref()
+                .is_some_and(|next| next.has_paused_race());
+            let keep_existing = !is_terminal && self.cut_loop_paused_race && !next_has_paused;
+            if !keep_existing {
+                self.cut_loop.lp = lp.lp_session;
+                self.cut_loop.advanced = true;
+                self.cut_loop_paused_race = next_has_paused;
+            }
         }
         if is_terminal || !self.acc.is_lp_settled() {
             self.acc.last_lp_outcome = Some(out);

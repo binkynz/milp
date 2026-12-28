@@ -118,6 +118,11 @@ impl session::Session {
         self.lanes.report
     }
 
+    /// Whether the last solve paused a race that the next solve can resume.
+    pub fn has_paused_race(&self) -> bool {
+        self.history.continuation == driver::Continuation::Continuing && self.lanes.paused.is_some()
+    }
+
     /// The last nearly feasible point of the barrier in a race the last solve paused, one value
     /// per column, or `None` if there is none or its basis has been recovered since.
     ///

@@ -1,8 +1,8 @@
 //! Metered parallel root tasks (`CutLoop`, `DiveWorker`, `AuxLp`) without shape blacklists.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, problem, space, util};
 use milp_heur::{self as heur, scheduler, suite};
 use milp_model::kernel::cut;
 use milp_model::kernel::{metrics, regime};
@@ -61,6 +61,8 @@ pub(crate) struct ParRootEnv {
     pub(crate) heur_scheduler: Box<scheduler::HeurScheduler>,
     /// Settled root propagation the dive rules copy instead of building their own.
     pub(crate) root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
+    /// Paused primary LP carrying a race, handed exclusively to `CutLoop` worker 0.
+    pub(crate) resume_lp: Mutex<Option<Box<session::LpSession>>>,
 }
 
 impl ParRootEnv {
@@ -146,17 +148,27 @@ fn run_cut_loop_task(
     }
     let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec());
     let active_slot = env.ctx.objective.active_level.slot();
-    let mut lp =
-        session::LpSession::from_lowered(Arc::clone(&env.lowered), env.mip_policy.lp_bridge);
-    if active_slot > 0 {
-        lp.activate_objective(active_slot)?;
-    }
-    if let Some(ref bas) = env.initial_basis {
-        let _ = crate::load_basis_or_cold(&mut lp, bas)?;
-    }
+    let mut lp = if worker_id == clock::WorkerId::MAIN
+        && let Some(paused) = util::lock_unpoisoned(&env.resume_lp).take()
+    {
+        *paused
+    } else {
+        let mut fresh =
+            session::LpSession::from_lowered(Arc::clone(&env.lowered), env.mip_policy.lp_bridge);
+        if active_slot > 0 {
+            fresh.activate_objective(active_slot)?;
+        }
+        if let Some(ref bas) = env.initial_basis {
+            let _ = crate::load_basis_or_cold(&mut fresh, bas)?;
+        }
+        fresh
+    };
 
     let t_lp = clk.spent_sub_ticks();
     let mut frame = clk.push_bounded_frame_sub_ticks(frame_cap, stop_cap);
+    // `CutLoop` intentionally runs without Pass 1's cutoff (`cutoff: None`); if Pass 1 paused
+    // after simplex hit a cutoff beyond the horizon, `Race::enter` drops that paused race via
+    // `heat.stands(None)` and continues cleanly with simplex.
     let req = crate::root_cuts::purge::root_lp_request(
         &env.mip_policy,
         env.ctx.problems.problem.constraints().len(),
@@ -598,6 +610,7 @@ mod tests {
             ),
             heur_scheduler: Box::new(scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur)),
             root_prop,
+            resume_lp: std::sync::Mutex::new(None),
         };
         super::run_root_worker_task(
             clock::WorkerId::new(worker),

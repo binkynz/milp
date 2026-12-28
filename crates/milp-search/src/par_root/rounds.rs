@@ -1,11 +1,11 @@
 //! Parallel root portfolio rounds (`CutLoop` + `AuxLp` + `DiveWorker`) and settled
 //! `AuxSettlement` adoption.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use milp_core::{clock, space};
+use milp_core::{clock, space, util};
 use milp_model::kernel::metrics;
-use milp_model::lp_bridge::{direct, session};
+use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
 
 use super::{budgets, root_lp};
@@ -119,6 +119,7 @@ fn round_env(
         ),
         heur_scheduler: Box::new(targets.heur_scheduler.clone()),
         root_prop: req_in.root_prop.cloned(),
+        resume_lp: Mutex::new(None),
     }
 }
 
@@ -149,14 +150,24 @@ fn run_round(
     let planned_caps = worker_budget::par_root_planned_caps(&role_plan, env.cap_spec());
 
     let env = Arc::new(env);
+    let used_resume_lp = targets.primary_lp.has_paused_race();
+    if used_resume_lp {
+        let placeholder =
+            session::LpSession::from_lowered(Arc::clone(&env.lowered), env.mip_policy.lp_bridge);
+        let paused = Box::new(std::mem::replace(targets.primary_lp, placeholder));
+        *util::lock_unpoisoned(&env.resume_lp) = Some(paused);
+    }
     let cancel_owned = cancel.cloned();
-    let run_worker = Arc::new(move |wid: clock::WorkerId, stop_cap: Option<u64>| {
-        let role = role_plan
-            .get(wid.index())
-            .copied()
-            .unwrap_or(search::RootTaskRole::DiveWorker);
-        root_tasks::run_root_worker_task(wid, role, &env, stop_cap, cancel_owned.as_ref())
-    });
+    let run_worker = {
+        let env = Arc::clone(&env);
+        Arc::new(move |wid: clock::WorkerId, stop_cap: Option<u64>| {
+            let role = role_plan
+                .get(wid.index())
+                .copied()
+                .unwrap_or(search::RootTaskRole::DiveWorker);
+            root_tasks::run_root_worker_task(wid, role, &env, stop_cap, cancel_owned.as_ref())
+        })
+    };
 
     // The workers read one shared snapshot, so the split into waves never changes a result.
     let global_rem = search::remaining_work_sub_ticks(req_in.mip_policy, targets.global_clock);
@@ -166,15 +177,17 @@ fn run_round(
         acc,
         cut_loop,
         cut_loop_settled: false,
+        cut_loop_paused_race: false,
         aux: None,
         infeasible: false,
     };
-    let all_ran = waves::run_waves(
+    let ran = waves::run_waves(
         waves::WaveSpec {
             execution: req_in.execution,
             cancel,
             planned_caps: &planned_caps,
             global_rem,
+            retry_first: !used_resume_lp,
         },
         run_worker,
         |w: &root_tasks::RootTaskOutput| {
@@ -185,13 +198,44 @@ fn run_round(
             )
         },
         |w| Ok(round.absorb(w)),
-    )?;
+    );
+    let aux = round.aux;
+    let infeasible = round.infeasible;
+    let restored = if used_resume_lp {
+        restore_primary_lp(targets, cut_loop, &env, acc.best_basis.as_ref())
+    } else {
+        Ok(())
+    };
+    let all_ran = ran?;
+    restored?;
 
     Ok(RoundResult {
-        aux: round.aux,
-        infeasible: round.infeasible,
+        aux,
+        infeasible,
         all_ran,
     })
+}
+
+/// Restores the live `primary_lp` after a round that handed a paused race to `CutLoop` worker 0.
+fn restore_primary_lp(
+    targets: &mut super::ParRootTargets<'_>,
+    cut_loop: &mut merge::CutLoopCarry,
+    env: &root_tasks::ParRootEnv,
+    best_basis: Option<&basis::BasisState>,
+) -> Result<(), search::SearchError> {
+    if let Some(worker_lp) = cut_loop.lp.take() {
+        *targets.primary_lp = *worker_lp;
+        cut_loop.advanced = false;
+    } else if let Some(unclaimed) = util::lock_unpoisoned(&env.resume_lp).take() {
+        *targets.primary_lp = *unclaimed;
+    } else if let Some(bas) = best_basis {
+        // Worker 0 claimed `resume_lp` but returned no session (e.g., cancelled mid-epoch or early
+        // stop on an over-budget verified infeasible result). Load the best known basis instead of
+        // leaving the cold placeholder in `targets.primary_lp`.
+        let _ = crate::load_basis_or_cold(targets.primary_lp, bas)?;
+    }
+
+    Ok(())
 }
 
 /// Roles of one round's workers: the cut loop first, then the auxiliary LP and the dives.
@@ -296,5 +340,64 @@ mod tests {
             plan(&par_policy, 3, false),
             [Role::CutLoop, Role::DiveWorker, Role::CutLoop]
         );
+    }
+
+    #[test]
+    fn restore_primary_lp_loads_best_basis_when_claimed_session_is_dropped_on_cancel() {
+        use std::sync::{Arc, Mutex};
+
+        use milp_core::{clock, space};
+        use milp_cuts::pool;
+        use milp_heur::scheduler;
+        use milp_model::kernel::metrics;
+        use milp_model::lp_bridge::{basis, direct, session};
+
+        use crate::branch::reduced_costs;
+        use crate::par_root::{self, tests::fixtures};
+
+        let ctx = fixtures::context(fixtures::covering_row(6, 5, |i| 1 + i % 3, |i| 2 + i % 5));
+        let mip_policy = policy::MipPolicy::default();
+        let weights = mip_policy.execution.family_weights();
+        let lowered =
+            Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("lower"));
+        let mut lp = session::LpSession::from_lowered(Arc::clone(&lowered), mip_policy.lp_bridge);
+        let best_basis = lp.capture_basis(basis::CaptureWeights::Omit);
+        // Simulate the cold placeholder left behind after worker 0 claimed `resume_lp` and then
+        // exited cancelled without returning a session.
+        let mut placeholder =
+            session::LpSession::from_lowered(Arc::clone(&lowered), mip_policy.lp_bridge);
+        assert!(!placeholder.has_loaded_basis());
+
+        let env = crate::root_tasks::ParRootEnv {
+            ctx: Arc::clone(&ctx),
+            mip_policy,
+            lowered,
+            initial_basis: Some(best_basis.clone()),
+            relaxation: Some(space::Relaxed::new(Vec::new())),
+            incumbent: None,
+            round_index: 0,
+            worker_stage_budget_sub_ticks: 1,
+            root_lp_sub_ticks: 0,
+            dive_setup_sub_ticks: 0,
+            heur_scheduler: Box::new(scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur)),
+            root_prop: None,
+            resume_lp: Mutex::new(None),
+        };
+        let mut targets = par_root::ParRootTargets {
+            primary_lp: &mut placeholder,
+            cut_pool: &mut pool::CutPool::with_capacity(4),
+            fixings: &mut reduced_costs::GlobalFixingTable::new(),
+            global_clock: &mut clock::GlobalClock::new(weights),
+            det_clock: &mut clock::DetClock::new(clock::WorkerId::MAIN, weights),
+            delta: &mut metrics::MetricsDelta::new(),
+            heur_scheduler: &mut scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur),
+            heur_delta: &mut scheduler::SchedulerDelta::new(),
+            observer: &mut search::NullObserver,
+        };
+        let mut cut_loop = super::merge::CutLoopCarry::default();
+        super::restore_primary_lp(&mut targets, &mut cut_loop, &env, Some(&best_basis))
+            .expect("restore");
+
+        assert!(placeholder.has_loaded_basis());
     }
 }
