@@ -100,6 +100,21 @@ fn refactor_trigger_prioritizes_drift_then_etas_then_fill() {
         trigger.check(3, 2.5, 1e-8),
         Some(RefactorReason::FillRatio { .. })
     ));
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            trigger.check(0, 1.0, bad),
+            Some(RefactorReason::SingularUpdate)
+        );
+        assert_eq!(
+            trigger.check(0, bad, 0.0),
+            Some(RefactorReason::SingularUpdate)
+        );
+        assert_eq!(
+            trigger.check(10, bad, 0.0),
+            Some(RefactorReason::SingularUpdate)
+        );
+    }
 }
 
 #[test]

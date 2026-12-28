@@ -188,3 +188,78 @@ fn singular_basis_and_bad_update_report_structured_error() {
         .expect_err("singular update");
     assert!(matches!(upd_err, Error::SingularBasis { dim: 2, .. }));
 }
+
+#[test]
+fn failed_eta_update_leaves_factor_unchanged() {
+    let entries = vec![
+        (Row::new(0), Position::new(0), 1.0),
+        (Row::new(1), Position::new(0), 2.0),
+        (Row::new(1), Position::new(1), 1.0),
+    ];
+    let policy = SimplexPolicy::default();
+    let mut fact = Factorization::from_triplets(2, &entries, &policy).expect("lu");
+
+    let mut rhs: IndexVec<Row, f64> = IndexVec::new();
+    rhs.push(3.0).expect("r0");
+    rhs.push(11.0).expect("r1");
+    let before_x = fact.ftran(&rhs).expect("before ftran");
+    let before_nnz = fact.current_nnz();
+    let before_etas = fact.eta_count();
+
+    // Overflow in L^-1 P * spike produces a finite diagonal and non-finite off-diagonal f_vec entry.
+    let mut overflow_spike: IndexVec<Row, f64> = IndexVec::new();
+    overflow_spike.push(1e308).expect("s0");
+    overflow_spike.push(-1e308).expect("s1");
+    let err = fact
+        .update(
+            Position::new(0),
+            &overflow_spike,
+            policy.pivot_tol().get(),
+            policy.zero_tol().get(),
+        )
+        .expect_err("non-finite f_vec must fail");
+    assert_eq!(
+        err,
+        Error::NumericalFailure {
+            stage: "forrest_tomlin_spike"
+        }
+    );
+    assert_eq!(fact.current_nnz(), before_nnz);
+    assert_eq!(fact.eta_count(), before_etas);
+    let after_x = fact.ftran(&rhs).expect("after ftran");
+    assert!(
+        max_diff(before_x.as_slice(), after_x.as_slice())
+            .total_cmp(&0.0)
+            .is_eq()
+    );
+
+    // Exhausting eta_count capacity must also leave the factor untouched.
+    fact.eta_count = u32::MAX;
+    let mut valid_spike: IndexVec<Row, f64> = IndexVec::new();
+    valid_spike.push(2.0).expect("v0");
+    valid_spike.push(1.0).expect("v1");
+    let cap_err = fact
+        .update(
+            Position::new(0),
+            &valid_spike,
+            policy.pivot_tol().get(),
+            policy.zero_tol().get(),
+        )
+        .expect_err("eta capacity exceeded must fail");
+    assert!(matches!(
+        cap_err,
+        Error::CapacityExceeded {
+            kind: "factor.etas",
+            max: u32::MAX,
+            ..
+        }
+    ));
+    assert_eq!(fact.current_nnz(), before_nnz);
+    assert_eq!(fact.eta_count(), u32::MAX);
+    let after_cap_x = fact.ftran(&rhs).expect("after cap ftran");
+    assert!(
+        max_diff(before_x.as_slice(), after_cap_x.as_slice())
+            .total_cmp(&0.0)
+            .is_eq()
+    );
+}

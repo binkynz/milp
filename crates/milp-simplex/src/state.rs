@@ -13,7 +13,7 @@
 //! dual multiplier `y[i]`.
 
 use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
-use milp_core::index::{IndexVec, Key};
+use milp_core::index::IndexVec;
 use milp_core::util::u64_to_f64;
 
 use crate::error::Error;
@@ -827,11 +827,11 @@ pub fn is_valid_position(row_count: usize, position: Position) -> bool {
     position.index() < row_count
 }
 
-/// Helper converting a `Row` index directly into a `usize` bound check.
+/// Converts a `usize` row index into a typed [`Row`] key when it fits in `u32`.
 #[inline]
 #[must_use]
 pub fn row_key(index: usize) -> Option<Row> {
-    u32::try_from(index).ok().map(Row::from_index)
+    slot::try_key_from_usize(index)
 }
 
 #[cfg(test)]

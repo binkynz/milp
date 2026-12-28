@@ -182,8 +182,8 @@ struct Factors {
     upper_cols: IndexVec<Position, Vec<(Position, f64)>>,
     upper_diag: IndexVec<Position, f64>,
     upper_diag_inv: IndexVec<Position, f64>,
-    raw_lower: Vec<Vec<(Row, f64)>>,
-    raw_upper_rows: Vec<Vec<(Position, f64)>>,
+    raw_lower: IndexVec<Position, Vec<(Row, f64)>>,
+    raw_upper_rows: IndexVec<Position, Vec<(Position, f64)>>,
 }
 
 impl Factors {
@@ -210,6 +210,10 @@ impl Factors {
         upper_diag.fill(dim, 0.0);
         let mut upper_diag_inv = IndexVec::with_capacity(dim);
         upper_diag_inv.fill(dim, 0.0);
+        let mut raw_lower = IndexVec::with_capacity(dim);
+        raw_lower.fill(dim, Vec::new());
+        let mut raw_upper_rows = IndexVec::with_capacity(dim);
+        raw_upper_rows.fill(dim, Vec::new());
         Ok(Factors {
             row_perm,
             inv_row_perm,
@@ -220,15 +224,15 @@ impl Factors {
             upper_cols,
             upper_diag,
             upper_diag_inv,
-            raw_lower: vec![Vec::new(); dim],
-            raw_upper_rows: vec![Vec::new(); dim],
+            raw_lower,
+            raw_upper_rows,
         })
     }
 
     fn finalize_permutations(mut self, dim: usize) -> Result<Factorization, Error> {
         let mut lower_nnz = 0_usize;
-        for (step, raw_col) in self.raw_lower.into_iter().enumerate() {
-            let step_pos = slot::key_from_usize::<Position>("factor.steps", step)?;
+        for (step_pos, raw_col_slot) in self.raw_lower.iter_mut() {
+            let raw_col = std::mem::take(raw_col_slot);
             let mut mapped: Vec<(Position, f64)> = Vec::with_capacity(raw_col.len());
             for (row, val) in raw_col {
                 let row_step = self
@@ -246,8 +250,8 @@ impl Factors {
         }
 
         let mut upper_nnz = dim;
-        for (step, raw_row) in self.raw_upper_rows.into_iter().enumerate() {
-            let step_pos = slot::key_from_usize::<Position>("factor.steps", step)?;
+        for (step_pos, raw_row_slot) in self.raw_upper_rows.iter_mut() {
+            let raw_row = std::mem::take(raw_row_slot);
             let mut mapped: Vec<(Position, f64)> = Vec::with_capacity(raw_row.len());
             for (orig_col, val) in raw_row {
                 let col_step = self
@@ -353,10 +357,10 @@ pub(super) fn factorize(
         for &j in &touched_cols {
             active.refresh_col_max(j);
         }
-        if let Some(raw_l) = factors.raw_lower.get_mut(step) {
+        if let Some(raw_l) = factors.raw_lower.get_mut(step_pos) {
             *raw_l = multipliers;
         }
-        if let Some(raw_u) = factors.raw_upper_rows.get_mut(step) {
+        if let Some(raw_u) = factors.raw_upper_rows.get_mut(step_pos) {
             *raw_u = row_entries;
         }
     }

@@ -72,3 +72,17 @@ fn equilibration_reduces_spread_and_preserves_consistency() {
         Ordering::Equal
     );
 }
+
+#[test]
+fn equilibration_handles_i32_min_max_exp_without_panic() {
+    let mut builder = Model::builder();
+    let x0 = builder.add_var(box_bound(0, 10), 1).expect("x0");
+    let x1 = builder.add_var(box_bound(0, 10), 1).expect("x1");
+    let _r0 = builder
+        .add_row_with_entries(box_bound(0, 100), &[(x0, 1), (x1, 1024)])
+        .expect("r0");
+    let model = builder.build().expect("model");
+
+    let eq = Scaling::equilibrate(&model, i32::MIN, 2);
+    assert_eq!(eq.max_exp(), i32::MAX);
+}

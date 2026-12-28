@@ -47,7 +47,7 @@ impl Scaling {
     /// global base-2 magnitude spread is at most `1`.
     #[must_use]
     pub fn equilibrate(model: &Model, max_exp: i32, max_passes: u32) -> Scaling {
-        let limit = max_exp.abs();
+        let limit = max_exp.saturating_abs();
         let row_count = model.row_count();
         let var_count = model.var_count();
         let mut row_exps: IndexVec<Row, i32> = IndexVec::with_capacity(row_count);

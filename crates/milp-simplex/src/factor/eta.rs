@@ -95,7 +95,7 @@ pub(super) fn update(
         .ok_or(Error::DimensionMismatch)?;
 
     // Compute f = E_t ... E_1 L^-1 P * spike.
-    let mut f_vec = solve::ftran_lower_and_etas(factor, spike)?;
+    let f_vec = solve::ftran_lower_and_etas(factor, spike)?;
 
     // Eliminate off-diagonal entries of row `slot` in ascending rank order.
     let eta_entries = eliminate_leaving_row(factor, slot, zero_tol)?;
@@ -124,8 +124,31 @@ pub(super) fn update(
         });
     }
 
+    // Validate capacity, slots, and off-diagonal `f_vec` finiteness before mutating `factor`.
+    let next_eta_count = factor
+        .eta_count
+        .checked_add(1)
+        .ok_or(Error::CapacityExceeded {
+            kind: "factor.etas",
+            count: factor.etas.len().saturating_add(1),
+            max: u32::MAX,
+        })?;
+    for (row, &val) in f_vec.iter() {
+        if row != slot && !val.is_finite() {
+            return Err(Error::NumericalFailure {
+                stage: "forrest_tomlin_spike",
+            });
+        }
+    }
+    if factor.upper_cols.get(slot).is_none()
+        || factor.upper_diag.get(slot).is_none()
+        || factor.upper_diag_inv.get(slot).is_none()
+    {
+        return Err(Error::DimensionMismatch);
+    }
+
     // Update U structurally: remove old row/col `slot`, shift `slot` to end, insert `f_vec`.
-    replace_upper_slot(factor, slot, old_rank, &mut f_vec, zero_tol)?;
+    replace_upper_slot(factor, slot, old_rank, &f_vec, zero_tol)?;
 
     *factor
         .upper_diag
@@ -140,14 +163,7 @@ pub(super) fn update(
         factor.max_pivot_entry = mag;
     }
 
-    factor.eta_count = factor
-        .eta_count
-        .checked_add(1)
-        .ok_or(Error::CapacityExceeded {
-            kind: "factor.etas",
-            count: factor.etas.len().saturating_add(1),
-            max: u32::MAX,
-        })?;
+    factor.eta_count = next_eta_count;
     factor.eta_nnz = factor.eta_nnz.saturating_add(eta_entries.len());
     factor.etas.push(RowEta {
         target: slot,
@@ -221,7 +237,7 @@ fn replace_upper_slot(
     factor: &mut Factorization,
     slot: Position,
     old_rank: usize,
-    f_vec: &mut IndexVec<Position, f64>,
+    f_vec: &IndexVec<Position, f64>,
     zero_tol: f64,
 ) -> Result<(), Error> {
     // Remove old row `slot` entries from peer columns.
@@ -273,11 +289,6 @@ fn replace_upper_slot(
     for (row, &val) in f_vec.iter() {
         if row == slot || val.abs().total_cmp(&zero_tol).is_le() {
             continue;
-        }
-        if !val.is_finite() {
-            return Err(Error::NumericalFailure {
-                stage: "forrest_tomlin_spike",
-            });
         }
         new_col.push((row, val));
         if let Some(u_row) = factor.upper_rows.get_mut(row) {

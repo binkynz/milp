@@ -281,7 +281,7 @@ impl SimplexCore {
         let mut rhs: IndexVec<Row, f64> = IndexVec::with_capacity(dim);
         rhs.fill(dim, 0.0);
 
-        for (var_idx, vars_col) in model.by_col().all_lines().enumerate() {
+        for (var_idx, rows, coeffs) in model.by_col().all_lines() {
             let var = slot::key_from_usize::<slot::Var>("basis.vars", var_idx)?;
             let col = state::structural_col(var);
             if self.state.partition().is_basic(col) {
@@ -291,7 +291,6 @@ impl SimplexCore {
             if x == 0.0 {
                 continue;
             }
-            let (_, rows, coeffs) = vars_col;
             for (&row, &coeff) in rows.iter().zip(coeffs) {
                 let a = self.scaling.scale_coeff(row, var, signed_i64_to_f64(coeff));
                 if let Some(rhs_slot) = rhs.get_mut(row) {

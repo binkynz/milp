@@ -66,12 +66,23 @@ impl RefactorTrigger {
     }
 
     /// Returns the highest-priority [`RefactorReason`] triggered by the given metrics.
+    ///
+    /// Any non-finite `residual` or `fill_ratio` (`NaN` or infinity) returns
+    /// [`RefactorReason::SingularUpdate`] rather than substituting a finite limit.
     #[must_use]
     pub fn check(&self, eta_count: u32, fill_ratio: f64, residual: f64) -> Option<RefactorReason> {
-        if residual.total_cmp(&self.drift_limit.get()).is_gt() {
-            let finite = FiniteF64::new(residual).unwrap_or(self.drift_limit);
+        let (Ok(finite_residual), Ok(finite_fill)) =
+            (FiniteF64::new(residual), FiniteF64::new(fill_ratio))
+        else {
+            return Some(RefactorReason::SingularUpdate);
+        };
+        if finite_residual
+            .get()
+            .total_cmp(&self.drift_limit.get())
+            .is_gt()
+        {
             return Some(RefactorReason::NumericalDrift {
-                residual: finite,
+                residual: finite_residual,
                 limit: self.drift_limit,
             });
         }
@@ -81,13 +92,13 @@ impl RefactorTrigger {
                 max: self.limits.max_etas,
             });
         }
-        if fill_ratio
+        if finite_fill
+            .get()
             .total_cmp(&self.limits.max_fill_ratio.get())
             .is_gt()
         {
-            let finite = FiniteF64::new(fill_ratio).unwrap_or(self.limits.max_fill_ratio);
             return Some(RefactorReason::FillRatio {
-                ratio: finite,
+                ratio: finite_fill,
                 max: self.limits.max_fill_ratio,
             });
         }

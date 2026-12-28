@@ -167,17 +167,16 @@ impl Scaling {
         let mut min_abs: Option<f64> = None;
         let mut max_abs: Option<f64> = None;
 
-        for (row_idx, vars, coeffs) in model.by_row().all_lines() {
-            let Ok(row_u32) = u32::try_from(row_idx) else {
-                break;
+        for (row, &r_exp) in self.row_exps.iter() {
+            let Some((vars, coeffs)) = model.row(row) else {
+                continue;
             };
-            let row = Row::new(row_u32);
             for (&var, &coeff) in vars.iter().zip(coeffs) {
                 if coeff == 0 {
                     continue;
                 }
                 let mag = u64_to_f64(coeff.unsigned_abs());
-                let scaled = self.scale_coeff(row, var, mag).abs();
+                let scaled = mul_pow2(mag, r_exp.saturating_add(self.col_exp(var))).abs();
                 min_abs = Some(min_abs.map_or(scaled, |cur| {
                     if scaled.total_cmp(&cur).is_lt() {
                         scaled
