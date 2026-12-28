@@ -215,7 +215,7 @@ impl PricingWeights {
         for (pos, weight_slot) in weights.iter_mut() {
             if pos == leaving {
                 let next = gamma_p * inv_alpha_p * inv_alpha_p;
-                *weight_slot = clamp_weight(next, floor);
+                *weight_slot = PricingWeights::clamp_weight(next, floor);
                 continue;
             }
             let alpha_i = pivot_col.get(pos).copied().unwrap_or(0.0);
@@ -225,7 +225,7 @@ impl PricingWeights {
             let ratio = alpha_i * inv_alpha_p;
             let tau_i = tau.get(pos).copied().unwrap_or(0.0);
             let next = *weight_slot - 2.0 * ratio * tau_i + ratio * ratio * gamma_p;
-            *weight_slot = clamp_weight(next, floor);
+            *weight_slot = PricingWeights::clamp_weight(next, floor);
         }
         Ok(())
     }
@@ -277,7 +277,7 @@ impl PricingWeights {
         for (pos, weight_slot) in weights.iter_mut() {
             if pos == leaving {
                 let next = ref_sq * inv_alpha_p * inv_alpha_p;
-                *weight_slot = clamp_weight(next, floor);
+                *weight_slot = PricingWeights::clamp_weight(next, floor);
                 continue;
             }
             let alpha_i = pivot_col.get(pos).copied().unwrap_or(0.0);
@@ -287,7 +287,7 @@ impl PricingWeights {
             let ratio = alpha_i * inv_alpha_p;
             let estimate = ratio * ratio * ref_sq;
             if estimate.is_finite() && estimate.total_cmp(weight_slot).is_gt() {
-                *weight_slot = clamp_weight(estimate, floor);
+                *weight_slot = PricingWeights::clamp_weight(estimate, floor);
             }
         }
         let _ = framework.insert(leaving);
@@ -306,13 +306,13 @@ impl PricingWeights {
             PricingWeights::Dantzig | PricingWeights::SteepestEdge { .. } => 0,
         }
     }
-}
 
-#[inline]
-fn clamp_weight(value: f64, floor: f64) -> f64 {
-    if value.is_finite() && value.total_cmp(&floor).is_gt() {
-        value
-    } else {
-        floor
+    #[inline]
+    fn clamp_weight(value: f64, floor: f64) -> f64 {
+        if value.is_finite() && value.total_cmp(&floor).is_gt() {
+            value
+        } else {
+            floor
+        }
     }
 }

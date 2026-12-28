@@ -1,11 +1,10 @@
 //! Conversion of values between the scaled and the original space.
 
-use milp_exact::Rational;
+use milp_exact::{PositiveRational, Rational};
 
 use super::Error;
 use crate::coord::{OrigCol, OrigRow};
 use crate::index::IndexVec;
-use crate::invariant::{self, Origin};
 
 /// Exact positive factors relating a scaled problem to the raw problem it came from.
 ///
@@ -14,36 +13,36 @@ use crate::invariant::{self, Origin};
 /// the original objective, offset included. All tables are indexed as in the raw problem.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScaleFactors {
-    cols: IndexVec<OrigCol, Rational>,
-    rows: IndexVec<OrigRow, Rational>,
-    objs: Vec<Rational>,
+    cols: IndexVec<OrigCol, PositiveRational>,
+    rows: IndexVec<OrigRow, PositiveRational>,
+    objs: Vec<PositiveRational>,
 }
 
 impl ScaleFactors {
-    /// Bundles factors that are all known to be positive.
+    /// Bundles positive column, row, and objective scale factors.
     pub(super) const fn new(
-        cols: IndexVec<OrigCol, Rational>,
-        rows: IndexVec<OrigRow, Rational>,
-        objs: Vec<Rational>,
+        cols: IndexVec<OrigCol, PositiveRational>,
+        rows: IndexVec<OrigRow, PositiveRational>,
+        objs: Vec<PositiveRational>,
     ) -> ScaleFactors {
         ScaleFactors { cols, rows, objs }
     }
 
     /// Returns the column scales; integral columns have a scale of one.
     #[must_use]
-    pub const fn col_scales(&self) -> &IndexVec<OrigCol, Rational> {
+    pub const fn col_scales(&self) -> &IndexVec<OrigCol, PositiveRational> {
         &self.cols
     }
 
     /// Returns the scale of every raw row; free rows have a scale of one.
     #[must_use]
-    pub const fn row_scales(&self) -> &IndexVec<OrigRow, Rational> {
+    pub const fn row_scales(&self) -> &IndexVec<OrigRow, PositiveRational> {
         &self.rows
     }
 
     /// Returns the objective scales.
     #[must_use]
-    pub fn obj_scales(&self) -> &[Rational] {
+    pub fn obj_scales(&self) -> &[PositiveRational] {
         &self.objs
     }
 
@@ -62,7 +61,7 @@ impl ScaleFactors {
     ///
     /// Returns [`Error::UnknownCol`] when `col` does not exist.
     pub fn scale_value(&self, col: OrigCol, value: &Rational) -> Result<Rational, Error> {
-        Ok(divide(value, self.col_scale(col)?)?)
+        Ok(value / self.col_scale(col)?)
     }
 
     /// Converts a scaled point to the original space.
@@ -97,17 +96,10 @@ impl ScaleFactors {
             .objs
             .get(index)
             .ok_or(Error::InvalidObjectiveIndex { index })?;
-        Ok(divide(value, scale)?)
+        Ok(value / scale)
     }
 
-    fn col_scale(&self, col: OrigCol) -> Result<&Rational, Error> {
+    fn col_scale(&self, col: OrigCol) -> Result<&PositiveRational, Error> {
         self.cols.get(col).ok_or(Error::UnknownCol { col })
     }
-}
-
-/// Divides by a scale factor.
-pub(super) fn divide(value: &Rational, scale: &Rational) -> Result<Rational, invariant::Error> {
-    value
-        .checked_div(scale)
-        .ok_or_else(|| invariant::Error::new(Origin::Core, "scale factor is zero"))
 }

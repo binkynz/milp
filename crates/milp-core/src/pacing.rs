@@ -5,26 +5,17 @@
 //! primal-dual relative gap. Remaining global budgets and wall-clock time are never read.
 
 use crate::clock::Work;
-use crate::units::{FiniteF64, PerMille};
-use crate::util::u64_to_f64;
+use crate::units::{FiniteF64, PerMille, finite_f64};
+use crate::util::{f64_to_u64_saturating, u64_to_f64};
 
 /// Relative primal-dual gap threshold separating wide-gap exploration (`2.0`)
 /// from moderate/closing refinement (`1.0`).
-pub const WIDE_GAP_THRESHOLD: FiniteF64 = match FiniteF64::new(0.20) {
-    Ok(value) => value,
-    Err(_) => FiniteF64::ZERO,
-};
+pub const WIDE_GAP_THRESHOLD: FiniteF64 = finite_f64!(0.20);
 
 /// Node-count denominator scale controlling smooth decay of root credit.
-pub const ROOT_CREDIT_NODE_SCALE: FiniteF64 = match FiniteF64::new(1_000.0) {
-    Ok(value) => value,
-    Err(_) => FiniteF64::ONE,
-};
+pub const ROOT_CREDIT_NODE_SCALE: FiniteF64 = finite_f64!(1_000.0);
 
-const TWO_SCALE: FiniteF64 = match FiniteF64::new(2.0) {
-    Ok(value) => value,
-    Err(_) => FiniteF64::ONE,
-};
+const TWO_SCALE: FiniteF64 = finite_f64!(2.0);
 
 /// Default share of cumulative LP work credited per unit of ROI factor (`50/1000 = 5%`).
 pub const DEFAULT_LP_WORK_SHARE: PerMille = PerMille::new(50);
@@ -164,30 +155,5 @@ impl RuleAllowance {
             can_launch,
             call_slice,
         }
-    }
-}
-
-/// Bit-exact saturating truncation of `f64` to `u64` (`<= 0`, `-0.0`, or `NaN` -> `0`; `>= 2^64` or `+inf` -> `u64::MAX`).
-fn f64_to_u64_saturating(value: f64) -> u64 {
-    let bits = value.to_bits();
-    let sign = bits >> 63;
-    let biased_exp = (bits >> 52) & 0x7FF;
-    let mantissa = bits & 0x000F_FFFF_FFFF_FFFF;
-
-    if biased_exp == 0x7FF && mantissa != 0 {
-        return 0;
-    }
-    if sign == 1 || biased_exp < 1_023 {
-        return 0;
-    }
-    let exp = biased_exp - 1_023;
-    if exp >= 64 {
-        return u64::MAX;
-    }
-    let significand = (1_u64 << 52) | mantissa;
-    if exp >= 52 {
-        significand << (exp - 52)
-    } else {
-        significand >> (52 - exp)
     }
 }

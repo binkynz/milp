@@ -3,25 +3,18 @@
 //! Keeps configuration intentionally minimal: scaling mode, pricing rule,
 //! refactorization limits, iteration cap, and core numerical tolerances.
 
-use milp_core::units::FiniteF64;
+use milp_core::units::{FiniteF64, finite_f64};
 
 use crate::error::Error;
 
-const fn finite(value: f64) -> FiniteF64 {
-    match FiniteF64::new(value) {
-        Ok(valid) => valid,
-        Err(_) => FiniteF64::ZERO,
-    }
-}
-
-const DEFAULT_PRIMAL_TOL: FiniteF64 = finite(1e-7);
-const DEFAULT_DUAL_TOL: FiniteF64 = finite(1e-7);
-const DEFAULT_ZERO_TOL: FiniteF64 = finite(1e-12);
-const DEFAULT_PIVOT_TOL: FiniteF64 = finite(1e-8);
-const DEFAULT_MARKOWITZ_TOL: FiniteF64 = finite(0.1);
-const DEFAULT_GROWTH_LIMIT: FiniteF64 = finite(1e8);
-const DEFAULT_MIN_EDGE_WEIGHT: FiniteF64 = finite(1e-4);
-const DEFAULT_MAX_FILL_RATIO: FiniteF64 = finite(2.0);
+const DEFAULT_PRIMAL_TOL: FiniteF64 = finite_f64!(1e-7);
+const DEFAULT_DUAL_TOL: FiniteF64 = finite_f64!(1e-7);
+const DEFAULT_ZERO_TOL: FiniteF64 = finite_f64!(1e-12);
+const DEFAULT_PIVOT_TOL: FiniteF64 = finite_f64!(1e-8);
+const DEFAULT_MARKOWITZ_TOL: FiniteF64 = finite_f64!(0.1);
+const DEFAULT_GROWTH_LIMIT: FiniteF64 = finite_f64!(1e8);
+const DEFAULT_MIN_EDGE_WEIGHT: FiniteF64 = finite_f64!(1e-4);
+const DEFAULT_MAX_FILL_RATIO: FiniteF64 = finite_f64!(2.0);
 const DEFAULT_MAX_ETAS: u32 = 100;
 
 /// Matrix scaling strategy applied before constructing the working tableau.

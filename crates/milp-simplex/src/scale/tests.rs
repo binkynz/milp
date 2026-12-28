@@ -2,28 +2,12 @@ use std::cmp::Ordering;
 
 use milp_core::domain::{Endpoint, Interval};
 
-use super::{DEFAULT_MAX_EXP, DEFAULT_MAX_PASSES, Scaling, floor_log2_u64, mul_pow2};
+use super::{DEFAULT_MAX_EXP, DEFAULT_MAX_PASSES, Scaling};
 use crate::model::Model;
 use crate::policy::ScalingMode;
 
 fn box_bound(lo: i64, hi: i64) -> Interval<i64> {
     Interval::new(Endpoint::Finite(lo), Endpoint::Finite(hi)).expect("valid")
-}
-
-#[test]
-fn floor_log2_and_scale_pow2_are_exact() {
-    assert_eq!(floor_log2_u64(0), None);
-    assert_eq!(floor_log2_u64(1), Some(0));
-    assert_eq!(floor_log2_u64(2), Some(1));
-    assert_eq!(floor_log2_u64(7), Some(2));
-    assert_eq!(floor_log2_u64(1_u64 << 62), Some(62));
-    assert_eq!(floor_log2_u64(u64::MAX), Some(63));
-
-    assert_eq!(mul_pow2(3.0, 4).total_cmp(&48.0), Ordering::Equal);
-    assert_eq!(mul_pow2(48.0, -4).total_cmp(&3.0), Ordering::Equal);
-    assert_eq!(mul_pow2(0.0, 50).total_cmp(&0.0), Ordering::Equal);
-    assert_eq!(mul_pow2(-0.0, 50).total_cmp(&-0.0), Ordering::Equal);
-    assert_eq!(mul_pow2(7.5, 0).total_cmp(&7.5), Ordering::Equal);
 }
 
 #[test]

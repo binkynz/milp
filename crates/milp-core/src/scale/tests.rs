@@ -1,6 +1,6 @@
 //! Unit and property tests for exact scaling.
 
-use milp_exact::Rational;
+use milp_exact::{PositiveRational, Rational};
 use proptest::prelude::*;
 
 use super::{BOUND_LIMIT, COEFFICIENT_LIMIT, Error, ScaledProblem, scale_problem};
@@ -71,15 +71,15 @@ fn add_objective(raw: &mut RawProblem, offset: Rational, coefficients: &[Rationa
 /// Integer coefficients divided back by `factor` and the column scales.
 fn unscaled_terms(
     scaled: &ScaledProblem,
-    factor: &Rational,
+    factor: &PositiveRational,
     terms: &[(OrigCol, i64)],
 ) -> Vec<(OrigCol, Rational)> {
     terms
         .iter()
         .map(|&(col, value)| {
             let scale = scaled.factors.col_scales().get(col).unwrap();
-            let original = Rational::from(value).checked_div(&(factor * scale));
-            (col, original.unwrap())
+            let original = Rational::from(value) / (factor * scale);
+            (col, original)
         })
         .collect()
 }
@@ -96,12 +96,11 @@ fn assert_round_trip(raw: &RawProblem, scaled: &ScaledProblem) {
     for ((id, row), (_, constraint)) in kept.into_iter().zip(problem.rows().iter()) {
         assert_eq!(constraint.origin, RowRef::Original(id));
         let factor = factors.row_scales().get(id).unwrap();
-        assert!(factor.is_positive());
         assert_eq!(
             unscaled_terms(scaled, factor, &constraint.terms),
             merge_terms(&row.terms)
         );
-        let side = |value: i64| Rational::from(value).checked_div(factor).unwrap();
+        let side = |value: i64| Rational::from(value) / factor;
         let original = match constraint.kind {
             ConstraintKind::Le(value) => RawConstraint::Le(side(value)),
             ConstraintKind::Eq(value) => RawConstraint::Eq(side(value)),
@@ -115,9 +114,8 @@ fn assert_round_trip(raw: &RawProblem, scaled: &ScaledProblem) {
     }
     for ((col, column), (_, source)) in problem.cols().iter().zip(raw.cols.iter()) {
         let scale = factors.col_scales().get(col).unwrap();
-        assert!(scale.is_positive());
         if column.kind.is_integral() {
-            assert_eq!(scale, &Rational::ONE);
+            assert_eq!(scale, &PositiveRational::ONE);
         } else {
             let original = |side: &Endpoint<i64>| side.map(|value| Rational::from(value) * scale);
             assert_eq!(&original(column.bounds.lower()), source.bounds.lower());
@@ -127,7 +125,6 @@ fn assert_round_trip(raw: &RawProblem, scaled: &ScaledProblem) {
     for (index, objective) in problem.objectives().iter().enumerate() {
         let source = raw.objectives.get(index).unwrap();
         let factor = factors.obj_scales().get(index).unwrap();
-        assert!(factor.is_positive());
         assert_eq!(
             unscaled_terms(scaled, factor, &objective.terms),
             merge_terms(&source.terms)
@@ -186,7 +183,10 @@ fn fractional_rows_become_primitive_integer_rows() {
     );
     assert_eq!(
         scaled.factors.row_scales().as_slice(),
-        [ratio(6, 1), ratio(1, 3)]
+        [
+            PositiveRational::new(ratio(6, 1)).unwrap(),
+            PositiveRational::new(ratio(1, 3)).unwrap(),
+        ]
     );
 }
 
@@ -219,7 +219,10 @@ fn free_rows_are_dropped_and_later_rows_keep_their_origin() {
     assert_eq!(scaled.problem.rows().len(), 1);
     assert_eq!(
         scaled.factors.row_scales().as_slice(),
-        [Rational::ONE, ratio(1, 2)]
+        [
+            PositiveRational::ONE,
+            PositiveRational::new(ratio(1, 2)).unwrap(),
+        ]
     );
 }
 
@@ -291,7 +294,7 @@ fn a_model_that_already_fits_keeps_unit_column_scales() {
     );
     assert_eq!(
         assert_scales(&raw).factors.col_scales().as_slice(),
-        [Rational::ONE, Rational::ONE]
+        [PositiveRational::ONE, PositiveRational::ONE]
     );
 }
 
@@ -428,7 +431,10 @@ fn objective_offsets_and_level_weights_follow_the_objective_scale() {
         objective_index: 0,
     });
     let scaled = assert_scales(&raw);
-    assert_eq!(scaled.factors.obj_scales(), [ratio(4, 3)]);
+    assert_eq!(
+        scaled.factors.obj_scales(),
+        [PositiveRational::new(ratio(4, 3)).unwrap()]
+    );
     // Weight times objective is unchanged by scaling.
     assert_eq!(
         scaled.problem.levels().first().unwrap().weight,

@@ -31,6 +31,12 @@ pub trait Key: sealed::Sealed + Copy + Eq + Ord + Hash {
 
     /// Constructs a key from a zero-based `u32` slot index.
     fn from_index(index: u32) -> Self;
+
+    /// Converts a `usize` slot index into a typed key when it fits in `u32`.
+    #[must_use]
+    fn try_from_usize(index: usize) -> Option<Self> {
+        u32::try_from(index).ok().map(Self::from_index)
+    }
 }
 
 /// Defines a `#[repr(transparent)]` `u32` identifier implementing [`Key`].

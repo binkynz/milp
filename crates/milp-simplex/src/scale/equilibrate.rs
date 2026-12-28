@@ -2,42 +2,59 @@
 
 use milp_core::index::IndexVec;
 
-use super::{Scaling, floor_log2_u64};
+use super::Scaling;
 use crate::model::Model;
 use crate::slot::{Row, Var};
 
-#[inline]
-const fn widen(range: Option<(i32, i32)>, value: i32) -> (i32, i32) {
-    match range {
-        Some((lo, hi)) => {
-            let next_lo = if value < lo { value } else { lo };
-            let next_hi = if value > hi { value } else { hi };
-            (next_lo, next_hi)
-        }
-        None => (value, value),
+#[derive(Clone, Copy, Debug)]
+struct ExpRange {
+    lo: i32,
+    hi: i32,
+}
+
+impl ExpRange {
+    fn widen(range: &mut Option<ExpRange>, value: i32) {
+        *range = Some(match *range {
+            Some(cur) => ExpRange {
+                lo: cur.lo.min(value),
+                hi: cur.hi.max(value),
+            },
+            None => ExpRange {
+                lo: value,
+                hi: value,
+            },
+        });
+    }
+
+    const fn center(self) -> i32 {
+        self.lo
+            .saturating_add(self.hi)
+            .saturating_add(1)
+            .div_euclid(2)
+    }
+
+    const fn span(self) -> i32 {
+        self.hi.saturating_sub(self.lo)
     }
 }
 
-#[inline]
-const fn center((lo, hi): (i32, i32)) -> i32 {
-    lo.saturating_add(hi).saturating_add(1).div_euclid(2)
-}
-
 fn log2_spread(model: &Model, row_exp: &IndexVec<Row, i32>, col_exp: &IndexVec<Var, i32>) -> i32 {
-    let mut global: Option<(i32, i32)> = None;
+    let mut global: Option<ExpRange> = None;
     for (row, &r_exp) in row_exp.iter() {
         let Some((vars, coeffs)) = model.row(row) else {
             continue;
         };
         for (&var, &coeff) in vars.iter().zip(coeffs) {
-            if let Some(mag) = floor_log2_u64(coeff.unsigned_abs()) {
+            if let Some(mag) = coeff.unsigned_abs().checked_ilog2() {
                 let c_exp = col_exp.get(var).copied().unwrap_or(0);
-                let scaled_mag = mag.saturating_add(r_exp).saturating_add(c_exp);
-                global = Some(widen(global, scaled_mag));
+                let scaled_mag = i32::from_le_bytes(mag.to_le_bytes())
+                    .saturating_add(r_exp)
+                    .saturating_add(c_exp);
+                ExpRange::widen(&mut global, scaled_mag);
             }
         }
     }
-    global.map_or(0, |(lo, hi)| hi.saturating_sub(lo))
+    global.map_or(0, ExpRange::span)
 }
 
 impl Scaling {
@@ -63,7 +80,7 @@ impl Scaling {
             };
         }
 
-        let mut col_ranges: IndexVec<Var, Option<(i32, i32)>> = IndexVec::with_capacity(var_count);
+        let mut col_ranges: IndexVec<Var, Option<ExpRange>> = IndexVec::with_capacity(var_count);
 
         for _ in 0..max_passes {
             if log2_spread(model, &row_exps, &col_exps) <= 1 {
@@ -75,15 +92,18 @@ impl Scaling {
                 let Some((vars, coeffs)) = model.row(row) else {
                     continue;
                 };
-                let mut range: Option<(i32, i32)> = None;
+                let mut range: Option<ExpRange> = None;
                 for (&var, &coeff) in vars.iter().zip(coeffs) {
-                    if let Some(mag) = floor_log2_u64(coeff.unsigned_abs()) {
+                    if let Some(mag) = coeff.unsigned_abs().checked_ilog2() {
                         let c_exp = col_exps.get(var).copied().unwrap_or(0);
-                        range = Some(widen(range, mag.saturating_add(c_exp)));
+                        ExpRange::widen(
+                            &mut range,
+                            i32::from_le_bytes(mag.to_le_bytes()).saturating_add(c_exp),
+                        );
                     }
                 }
                 if let Some(bounds) = range {
-                    let next = center(bounds).saturating_neg().clamp(-limit, limit);
+                    let next = bounds.center().saturating_neg().clamp(-limit, limit);
                     if *exp_slot != next {
                         *exp_slot = next;
                         changed = true;
@@ -97,17 +117,20 @@ impl Scaling {
                     continue;
                 };
                 for (&var, &coeff) in vars.iter().zip(coeffs) {
-                    if let Some(mag) = floor_log2_u64(coeff.unsigned_abs())
+                    if let Some(mag) = coeff.unsigned_abs().checked_ilog2()
                         && let Some(slot) = col_ranges.get_mut(var)
                     {
-                        *slot = Some(widen(*slot, mag.saturating_add(r_exp)));
+                        ExpRange::widen(
+                            slot,
+                            i32::from_le_bytes(mag.to_le_bytes()).saturating_add(r_exp),
+                        );
                     }
                 }
             }
 
             for (var, exp_slot) in col_exps.iter_mut() {
                 if let Some(bounds) = col_ranges.get(var).copied().flatten() {
-                    let next = center(bounds).saturating_neg().clamp(-limit, limit);
+                    let next = bounds.center().saturating_neg().clamp(-limit, limit);
                     if *exp_slot != next {
                         *exp_slot = next;
                         changed = true;

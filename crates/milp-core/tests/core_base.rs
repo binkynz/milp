@@ -17,8 +17,8 @@ use milp_core::rng::DeterministicRng;
 use milp_core::sparse::{self, Lines, Matrix, Scattered};
 use milp_core::units::{FiniteF64, NotFiniteError, PerMille, Ppm};
 use milp_core::util::{
-    fnv1a_64, fnv1a_64_update, saturating_u64, set_bits, sort_by_score_desc, split_u64,
-    u32_to_usize, u64_to_f64, usize_to_u64,
+    f64_to_u64_saturating, fnv1a_64, fnv1a_64_update, i64_to_f64, saturating_u64, set_bits,
+    sort_by_score_desc, split_u64, u32_to_usize, u64_to_f64, usize_to_u64,
 };
 use proptest::prelude::*;
 
@@ -322,6 +322,44 @@ fn util_conversions_are_exact() {
     );
     assert!(u64_to_f64(u64::MAX).is_finite());
     assert!(u64_to_f64(u64::MAX) >= 1.844_674_407_370_955e19);
+
+    assert_eq!(i64_to_f64(0).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(i64_to_f64(-1).to_bits(), (-1.0_f64).to_bits());
+    assert_eq!(
+        i64_to_f64(1_i64 << 53).to_bits(),
+        (9_007_199_254_740_992.0_f64).to_bits()
+    );
+    assert_eq!(
+        i64_to_f64(-(1_i64 << 53)).to_bits(),
+        (-9_007_199_254_740_992.0_f64).to_bits()
+    );
+    assert!(i64_to_f64(i64::MAX).is_finite());
+    assert!(i64_to_f64(i64::MIN).is_finite());
+
+    assert_eq!(Ppm::DENOM_NONZERO.get(), u64::from(Ppm::DENOM));
+}
+
+#[test]
+fn util_f64_to_u64_saturating_handles_edges() {
+    let two_pow_53 = 1_u64 << 53;
+    assert_eq!(f64_to_u64_saturating(f64::NAN), 0);
+    assert_eq!(f64_to_u64_saturating(f64::NEG_INFINITY), 0);
+    assert_eq!(f64_to_u64_saturating(f64::INFINITY), u64::MAX);
+    assert_eq!(f64_to_u64_saturating(-0.0), 0);
+    assert_eq!(f64_to_u64_saturating(0.0), 0);
+    assert_eq!(f64_to_u64_saturating(-1.0), 0);
+    assert_eq!(f64_to_u64_saturating(f64::MIN_POSITIVE), 0);
+    assert_eq!(f64_to_u64_saturating(f64::from_bits(1)), 0);
+    assert_eq!(f64_to_u64_saturating(0.999), 0);
+    assert_eq!(f64_to_u64_saturating(1.0), 1);
+    assert_eq!(f64_to_u64_saturating(1.999), 1);
+    assert_eq!(f64_to_u64_saturating(9_007_199_254_740_992.0), two_pow_53);
+    assert_eq!(
+        f64_to_u64_saturating(f64::from_bits(0x43EF_FFFF_FFFF_FFFF)),
+        0xFFFF_FFFF_FFFF_F800
+    );
+    assert_eq!(f64_to_u64_saturating(2.0_f64.powi(64)), u64::MAX);
+    assert_eq!(f64_to_u64_saturating(1e100), u64::MAX);
 }
 
 #[test]

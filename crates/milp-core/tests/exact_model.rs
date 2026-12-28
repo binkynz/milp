@@ -319,7 +319,7 @@ proptest! {
 
         let scale = scaled.factors.obj_scales().first().unwrap();
         let bound = scaled.factors.unscale_objective(0, &implied).unwrap();
-        let on_raw = to_raw_multipliers(&scaled, &multipliers, scale);
+        let on_raw = to_raw_multipliers(&scaled, &multipliers, scale.as_rational());
         let on_raw = DualBound::new(0, bound.clone(), on_raw).unwrap();
         prop_assert_eq!(check::dual(&raw, &on_raw), Ok(bound.clone()));
 
@@ -364,7 +364,7 @@ proptest! {
             let raw_row = origin(&scaled.problem, row);
             let multipliers = certificate.multipliers();
             let (_, value) = multipliers.iter().find(|(other, _)| *other == raw_row)?;
-            Some((row, value.checked_div(factors.get(raw_row).unwrap()).unwrap()))
+            Some((row, value / factors.get(raw_row).unwrap()))
         });
         let on_grid = Farkas::new(on_grid.collect()).unwrap();
         prop_assert!(on_grid.verify(&scaled.problem).is_ok());
@@ -415,7 +415,7 @@ proptest! {
         if let Ok(on_grid) = on_grid {
             prop_assert_eq!(on_raw, Ok(slope.clone()));
             let scale = scaled.factors.obj_scales().first().unwrap();
-            prop_assert_eq!(on_grid.checked_div(scale).unwrap(), slope.clone());
+            prop_assert_eq!(on_grid / scale, slope.clone());
         }
 
         let moved = inside

@@ -161,19 +161,22 @@ pub fn implied_row_activity(
         }
         let interval = bounds.get(var).ok_or(Error::DimensionMismatch)?;
         let a = Wide::from_i64(coeff);
-        let (min_term, max_term) = if coeff > 0 {
-            (
-                endpoint_mul(a, *interval.lower()),
-                endpoint_mul(a, *interval.upper()),
-            )
-        } else {
-            (
-                endpoint_mul(a, *interval.upper()),
-                endpoint_mul(a, *interval.lower()),
-            )
+        let mul = |endpoint: Endpoint<i64>| {
+            endpoint
+                .finite()
+                .and_then(|value| a.checked_mul(&Wide::from_i64(value)))
         };
-        lower = checked_sum(lower, min_term);
-        upper = checked_sum(upper, max_term);
+        let (min_term, max_term) = if coeff > 0 {
+            (mul(*interval.lower()), mul(*interval.upper()))
+        } else {
+            (mul(*interval.upper()), mul(*interval.lower()))
+        };
+        lower = lower
+            .zip(min_term)
+            .and_then(|(acc, term)| acc.checked_add(&term));
+        upper = upper
+            .zip(max_term)
+            .and_then(|(acc, term)| acc.checked_add(&term));
     }
 
     let lo_end = lower.map_or(Endpoint::Unbounded, Endpoint::Finite);
@@ -231,20 +234,6 @@ pub fn is_row_infeasible(
         && activity.upper().is_finite()
         && target_lo.is_finite();
     Ok(above || below)
-}
-
-fn endpoint_mul(coeff: Wide, endpoint: Endpoint<i64>) -> Option<Wide> {
-    match endpoint {
-        Endpoint::Finite(value) => coeff.checked_mul(&Wide::from_i64(value)),
-        Endpoint::Unbounded => None,
-    }
-}
-
-fn checked_sum(acc: Option<Wide>, term: Option<Wide>) -> Option<Wide> {
-    match (acc, term) {
-        (Some(a), Some(b)) => a.checked_add(&b),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

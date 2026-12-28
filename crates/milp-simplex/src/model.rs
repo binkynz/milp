@@ -139,6 +139,27 @@ impl Model {
     pub fn row(&self, row: Row) -> Option<(&[Var], &[i64])> {
         self.matrix.row(row)
     }
+
+    /// Returns the minimization-oriented exact objective offset (`-obj_offset` for maximize).
+    #[inline]
+    #[must_use]
+    pub fn min_obj_offset(&self) -> Option<i64> {
+        match self.sense {
+            ObjSense::Minimize => Some(self.obj_offset),
+            ObjSense::Maximize => self.obj_offset.checked_neg(),
+        }
+    }
+
+    /// Returns the minimization-oriented exact variable cost (`-c[var]` for maximize).
+    #[inline]
+    #[must_use]
+    pub fn min_obj_coeff(&self, var: Var) -> Option<i64> {
+        let raw = self.obj_coeff(var)?;
+        match self.sense {
+            ObjSense::Minimize => Some(raw),
+            ObjSense::Maximize => raw.checked_neg(),
+        }
+    }
 }
 
 #[cfg(test)]

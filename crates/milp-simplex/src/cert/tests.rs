@@ -3,21 +3,21 @@ use milp_core::index::IndexVec;
 use milp_exact::value::Value;
 use milp_exact::wide::Wide;
 
-use super::{FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate, dyadic_from_f64};
+use super::{FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate};
 use crate::error::Error;
 use crate::model::Model;
 use crate::slot::Row;
 
 #[test]
 fn dyadic_conversion_is_exact_for_powers_and_halves() {
-    assert_eq!(dyadic_from_f64(0.0), Some(Value::ZERO));
-    assert_eq!(dyadic_from_f64(-0.0), Some(Value::ZERO));
-    assert_eq!(dyadic_from_f64(f64::NAN), None);
-    assert_eq!(dyadic_from_f64(f64::INFINITY), None);
+    assert_eq!(Value::from_f64(0.0), Some(Value::ZERO));
+    assert_eq!(Value::from_f64(-0.0), Some(Value::ZERO));
+    assert_eq!(Value::from_f64(f64::NAN), None);
+    assert_eq!(Value::from_f64(f64::INFINITY), None);
 
     let expected = Value::new(Wide::from_i64(-3), Wide::from_i64(4)).expect("val");
-    assert_eq!(dyadic_from_f64(-0.75), Some(expected));
-    assert_eq!(dyadic_from_f64(1024.0), Some(Value::from_i64(1024)));
+    assert_eq!(Value::from_f64(-0.75), Some(expected));
+    assert_eq!(Value::from_f64(1024.0), Some(Value::from_i64(1024)));
 }
 
 #[test]

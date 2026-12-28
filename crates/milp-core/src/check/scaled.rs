@@ -29,7 +29,7 @@ struct Scaled<T> {
 impl<T: FromIterator<Coordinate>> Scaled<T> {
     /// Scales `values`, or returns `None` when a part does not fit.
     fn new<'a>(values: impl Iterator<Item = &'a Rational> + Clone) -> Option<Scaled<T>> {
-        let denominator = common_denominator(values.clone())?;
+        let denominator = Scaled::<()>::common_denominator(values.clone())?;
         let coordinates = values
             .map(|value| {
                 let (numerator, own) = value.to_i128_parts()?;
@@ -85,7 +85,9 @@ impl<'a, K: Key> Evaluator<'a, K> {
         terms: &Terms<'_, K>,
         factors: &[(&Cow<'_, Rational>, &Rational)],
     ) -> Option<Ratio> {
-        let scale = common_denominator(factors.iter().map(|(coefficient, _)| &***coefficient))?;
+        let scale = Scaled::<()>::common_denominator(
+            factors.iter().map(|(coefficient, _)| &***coefficient),
+        )?;
         let mut dot = Dot::default();
         let mut add = |coefficient: &Rational, coordinate| {
             let (numerator, own) = coefficient.to_i128_parts()?;
@@ -137,12 +139,14 @@ impl Activity<'_> {
     }
 }
 
-/// Least common denominator, or `None` when it or one of the values does not fit in a word.
-fn common_denominator<'a>(values: impl Iterator<Item = &'a Rational>) -> Option<i128> {
-    let mut common = 1_u128;
-    for value in values {
-        let (_, own) = value.to_i128_parts()?;
-        common = lcm_u128(common, own.unsigned_abs())?;
+impl<T> Scaled<T> {
+    /// Least common denominator, or `None` when it or one of the values does not fit in a word.
+    fn common_denominator<'a>(values: impl Iterator<Item = &'a Rational>) -> Option<i128> {
+        let mut common = 1_u128;
+        for value in values {
+            let (_, own) = value.to_i128_parts()?;
+            common = lcm_u128(common, own.unsigned_abs())?;
+        }
+        i128::try_from(common).ok()
     }
-    i128::try_from(common).ok()
 }

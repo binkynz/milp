@@ -15,32 +15,15 @@ use std::collections::BTreeMap;
 
 use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
-use milp_exact::Dyadic;
 use milp_exact::value::Value;
-use milp_exact::wide::Wide;
 
 use crate::error::Error;
 use crate::model::Model;
 use crate::slot::{Row, Var};
-use crate::state::{min_obj_coeff, min_obj_offset};
 
 fn exact_err() -> Error {
     Error::NumericalFailure {
         stage: "exact_arithmetic",
-    }
-}
-
-/// Converts a finite IEEE-754 `f64` to its exact dyadic rational [`Value`].
-///
-/// Returns `None` for non-finite inputs or exponents/mantissas exceeding 384-bit [`Wide`].
-#[must_use]
-pub fn dyadic_from_f64(value: f64) -> Option<Value> {
-    let d = Dyadic::from_f64(value)?;
-    if d.exponent() >= 0 {
-        d.scaled_wide(0).map(Value::from_integer)
-    } else {
-        let shift = d.exponent().unsigned_abs();
-        Value::new(Wide::from_i64(d.mantissa()), Wide::ONE.shl(shift)?)
     }
 }
 
@@ -118,7 +101,7 @@ pub fn exact_reduced_cost(
     if dual.len() != model.row_count() {
         return Err(Error::DimensionMismatch);
     }
-    let c_min = min_obj_coeff(model, var).ok_or(Error::DimensionMismatch)?;
+    let c_min = model.min_obj_coeff(var).ok_or(Error::DimensionMismatch)?;
     let (rows, coeffs) = model.col(var).ok_or(Error::DimensionMismatch)?;
     let mut acc = Value::from_i64(c_min);
     for (&row, &coeff) in rows.iter().zip(coeffs) {
@@ -160,10 +143,12 @@ pub fn exact_objective(model: &Model, primal: &IndexVec<Var, Value>) -> Result<V
 
 /// Computes exact primal violation, dual violation, and minimization-sense duality gap.
 ///
+/// Nonzero multipliers on unbounded sides contribute their magnitude to `max_dual_violation`
+/// rather than returning an error.
+///
 /// # Errors
 ///
-/// Returns [`Error::DimensionMismatch`] on length mismatch,
-/// [`Error::InvalidCertificate`] when a nonzero multiplier multiplies an unbounded side, or
+/// Returns [`Error::DimensionMismatch`] on length mismatch, or
 /// [`Error::NumericalFailure`] on 384-bit arithmetic overflow.
 pub fn exact_residuals(
     model: &Model,
@@ -191,7 +176,7 @@ pub fn exact_residuals(
     }
 
     let mut max_dual_violation = Value::ZERO;
-    let offset_min = min_obj_offset(model).ok_or(Error::InvalidCoefficient)?;
+    let offset_min = model.min_obj_offset().ok_or(Error::InvalidCoefficient)?;
     let mut dual_obj_min = Value::from_i64(offset_min);
 
     for (row, y) in dual.iter() {

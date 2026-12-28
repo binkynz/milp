@@ -6,7 +6,8 @@
 
 pub use milp_core::clock::StopCap;
 use milp_core::clock::{
-    BudgetCap, CancelToken, CounterFamily, DetClock, Ops, SIMPLEX_PIVOT_OPS, Work, WorkMark,
+    BudgetCap, CancelToken, CounterFamily, Deadline, DetClock, Ops, SIMPLEX_PIVOT_OPS, Work,
+    WorkMark,
 };
 
 /// Reason a [`RunControl`] stop check halted execution.
@@ -72,21 +73,6 @@ impl Tallies {
     }
 }
 
-const fn min_mark(a: Option<WorkMark>, b: Option<WorkMark>) -> Option<WorkMark> {
-    match (a, b) {
-        (Some(x), Some(y)) => {
-            if x.get() <= y.get() {
-                Some(x)
-            } else {
-                Some(y)
-            }
-        }
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
-    }
-}
-
 /// Single-owner deterministic execution control wrapping a [`DetClock`].
 ///
 /// Hard [`StopCap`] deadlines are kept separate from planning [`BudgetCap`] deadlines
@@ -96,8 +82,8 @@ pub struct RunControl<'a> {
     clock: &'a mut DetClock,
     cancel: Option<&'a CancelToken>,
     start: WorkMark,
-    stop_deadline: Option<WorkMark>,
-    budget_deadline: Option<WorkMark>,
+    stop_deadline: Deadline,
+    budget_deadline: Deadline,
     iteration_limit: Option<u64>,
     tallies: Tallies,
 }
@@ -111,8 +97,8 @@ impl<'a> RunControl<'a> {
             clock,
             cancel: None,
             start,
-            stop_deadline: None,
-            budget_deadline: None,
+            stop_deadline: Deadline::NONE,
+            budget_deadline: Deadline::NONE,
             iteration_limit: None,
             tallies: Tallies::ZERO,
         }
@@ -121,16 +107,16 @@ impl<'a> RunControl<'a> {
     /// Tightens the hard [`StopCap`] deadline without exposing remaining stop work.
     #[must_use]
     pub fn with_stop(mut self, cap: StopCap) -> RunControl<'a> {
-        let deadline = self.clock.now().saturating_add(cap.get());
-        self.stop_deadline = min_mark(self.stop_deadline, Some(deadline));
+        let deadline = Deadline::at(self.clock.now().saturating_add(cap.get()));
+        self.stop_deadline = self.stop_deadline.tighten(deadline);
         self
     }
 
     /// Tightens the scoped planning [`BudgetCap`] deadline.
     #[must_use]
     pub fn with_budget(mut self, cap: BudgetCap) -> RunControl<'a> {
-        let deadline = self.clock.now().saturating_add(cap.get());
-        self.budget_deadline = min_mark(self.budget_deadline, Some(deadline));
+        let deadline = Deadline::at(self.clock.now().saturating_add(cap.get()));
+        self.budget_deadline = self.budget_deadline.tighten(deadline);
         self
     }
 
@@ -154,14 +140,14 @@ impl<'a> RunControl<'a> {
     /// via [`Tallies::merge`] once the nested phase completes.
     pub fn child(&mut self, budget: Option<BudgetCap>, stop: Option<StopCap>) -> RunControl<'_> {
         let start = self.clock.now();
-        let next_budget = budget.map(|cap| start.saturating_add(cap.get()));
-        let next_stop = stop.map(|cap| start.saturating_add(cap.get()));
+        let next_budget = Deadline::from_option(budget.map(|cap| start.saturating_add(cap.get())));
+        let next_stop = Deadline::from_option(stop.map(|cap| start.saturating_add(cap.get())));
         RunControl {
             clock: self.clock,
             cancel: self.cancel,
             start,
-            stop_deadline: min_mark(self.stop_deadline, next_stop),
-            budget_deadline: min_mark(self.budget_deadline, next_budget),
+            stop_deadline: self.stop_deadline.tighten(next_stop),
+            budget_deadline: self.budget_deadline.tighten(next_budget),
             iteration_limit: self.iteration_limit,
             tallies: Tallies::ZERO,
         }
@@ -196,8 +182,7 @@ impl<'a> RunControl<'a> {
     /// Hard [`StopCap`] deadlines are intentionally excluded to preserve prefix invariance.
     #[must_use]
     pub fn budget_remaining(&self) -> Option<Work> {
-        self.budget_deadline
-            .map(|deadline| deadline.saturating_since(self.clock.now()))
+        self.budget_deadline.remaining(self.clock.now())
     }
 
     /// Records `ops` in `family` and returns the priced deterministic [`Work`].
@@ -264,10 +249,10 @@ impl<'a> RunControl<'a> {
             return Some(StopKind::Cancelled);
         }
         let now = self.clock.now();
-        if self.clock.is_expired() || self.stop_deadline.is_some_and(|deadline| now >= deadline) {
+        if self.clock.is_expired() || self.stop_deadline.is_reached(now) {
             return Some(StopKind::WorkLimit);
         }
-        if self.budget_deadline.is_some_and(|deadline| now >= deadline) {
+        if self.budget_deadline.is_reached(now) {
             return Some(StopKind::BudgetLimit);
         }
         if self

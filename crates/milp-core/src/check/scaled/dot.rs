@@ -81,7 +81,10 @@ impl Ratio {
     /// Compares with `limit`, or returns `None` when a part of `limit` does not fit in a word.
     pub(super) fn compare(&self, limit: &Rational) -> Option<Ordering> {
         let (numerator, denominator) = limit.to_i128_parts()?;
-        let signs = sign(&self.numerator).cmp(&sign(&Wide::from_i128(numerator)));
+        let signs = self
+            .numerator
+            .cmp(&Wide::ZERO)
+            .cmp(&Wide::from_i128(numerator).cmp(&Wide::ZERO));
         if signs.is_ne() {
             return Some(signs);
         }
@@ -106,8 +109,4 @@ impl Ratio {
         let (denominator, _) = self.denominator.div_rem(&common)?;
         Rational::new(numerator.to_i128()?, denominator.to_i128()?).ok()
     }
-}
-
-fn sign(value: &Wide) -> Ordering {
-    value.cmp(&Wide::ZERO)
 }

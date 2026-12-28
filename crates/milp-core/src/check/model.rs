@@ -101,7 +101,9 @@ impl<'a> Model<'a> {
             })),
             Model::Grid(problem) => Box::new(problem.cols().iter().map(|(_, column)| {
                 let bounds: &Interval<i64> = &column.bounds;
-                domain(column.kind, |side| bounds.side(side).map(whole))
+                domain(column.kind, |side| {
+                    bounds.side(side).map(|v| Cow::Owned(Rational::from(v)))
+                })
             })),
         }
     }
@@ -123,8 +125,8 @@ impl<'a> Model<'a> {
                 Line {
                     row: id,
                     terms: widened(&row.terms),
-                    lower: lower.map(whole),
-                    upper: upper.map(whole),
+                    lower: lower.map(|v| Cow::Owned(Rational::from(v))),
+                    upper: upper.map(|v| Cow::Owned(Rational::from(v))),
                 }
             })),
         }
@@ -153,7 +155,10 @@ fn domain<'a>(
     let (mut lower, mut upper) = (bound(BoundSide::Lower), bound(BoundSide::Upper));
     if kind == VarKind::Binary {
         // Raw models are plain data, so their bounds need not respect the kind.
-        let (zero, one) = (whole(0), whole(1));
+        let (zero, one) = (
+            Cow::Owned(Rational::from(0_i64)),
+            Cow::Owned(Rational::from(1_i64)),
+        );
         if lower.as_finite().is_none_or(|lower| *lower < zero) {
             lower = Endpoint::Finite(zero);
         }
@@ -168,10 +173,6 @@ fn domain<'a>(
     }
 }
 
-fn whole<'a>(value: i64) -> Cow<'a, Rational> {
-    Cow::Owned(Rational::from(value))
-}
-
 fn borrowed(terms: &[(OrigCol, Rational)]) -> Terms<'_, OrigCol> {
     terms
         .iter()
@@ -182,6 +183,6 @@ fn borrowed(terms: &[(OrigCol, Rational)]) -> Terms<'_, OrigCol> {
 fn widened<'a>(terms: &[(OrigCol, i64)]) -> Terms<'a, OrigCol> {
     terms
         .iter()
-        .map(|&(col, value)| (col, whole(value)))
+        .map(|&(col, value)| (col, Cow::Owned(Rational::from(value))))
         .collect()
 }

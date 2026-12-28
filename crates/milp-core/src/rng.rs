@@ -31,7 +31,7 @@ impl DeterministicRng {
     #[must_use]
     pub const fn new(seed: u64) -> DeterministicRng {
         DeterministicRng {
-            state: mix(seed ^ GAMMA),
+            state: Self::mix(seed ^ GAMMA),
         }
     }
 
@@ -39,9 +39,9 @@ impl DeterministicRng {
     #[must_use]
     pub fn from_context(seed: u64, level: u32, restart: u32, worker: WorkerId) -> DeterministicRng {
         let coords = (u64::from(restart) << 32) | u64::from(level);
-        let mut s = mix((seed ^ GAMMA).wrapping_add(coords));
-        s = mix(s ^ (u64::from(worker.get()).wrapping_mul(MIX_1)));
-        s = mix(s.wrapping_add(GAMMA));
+        let mut s = Self::mix((seed ^ GAMMA).wrapping_add(coords));
+        s = Self::mix(s ^ (u64::from(worker.get()).wrapping_mul(MIX_1)));
+        s = Self::mix(s.wrapping_add(GAMMA));
         DeterministicRng { state: s }
     }
 
@@ -54,7 +54,7 @@ impl DeterministicRng {
     /// Advances the stream and returns the next 64-bit output.
     pub const fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(GAMMA);
-        mix(self.state)
+        Self::mix(self.state)
     }
 
     /// Advances the stream and returns the upper 32 bits.
@@ -100,7 +100,7 @@ impl DeterministicRng {
     #[must_use]
     pub const fn split(&mut self) -> DeterministicRng {
         DeterministicRng {
-            state: mix(self.next_u64() ^ GAMMA),
+            state: DeterministicRng::mix(self.next_u64() ^ GAMMA),
         }
     }
 
@@ -113,10 +113,10 @@ impl DeterministicRng {
             slice.swap(i, j);
         }
     }
-}
 
-const fn mix(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(MIX_1);
-    z = (z ^ (z >> 27)).wrapping_mul(MIX_2);
-    z ^ (z >> 31)
+    const fn mix(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(MIX_1);
+        z = (z ^ (z >> 27)).wrapping_mul(MIX_2);
+        z ^ (z >> 31)
+    }
 }

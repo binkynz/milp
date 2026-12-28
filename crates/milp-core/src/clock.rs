@@ -39,6 +39,55 @@ pub use self::stack::{BudgetGuard, DummyGuard, StopGuard};
 pub use self::stack::{ClockStack, ClockView};
 use crate::units::{PerMille, Ppm};
 
+/// Optional monotonic [`WorkMark`] deadline supporting tightening and remaining queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct Deadline(Option<WorkMark>);
+
+impl Deadline {
+    /// No deadline.
+    pub const NONE: Deadline = Deadline(None);
+
+    /// Constructs a deadline at `mark`.
+    #[must_use]
+    pub const fn at(mark: WorkMark) -> Deadline {
+        Deadline(Some(mark))
+    }
+
+    /// Wraps an optional deadline mark.
+    #[must_use]
+    pub const fn from_option(mark: Option<WorkMark>) -> Deadline {
+        Deadline(mark)
+    }
+
+    /// Returns the underlying deadline mark, if any.
+    #[must_use]
+    pub const fn get(self) -> Option<WorkMark> {
+        self.0
+    }
+
+    /// Returns the earlier of `self` and `other`.
+    #[must_use]
+    pub fn tighten(self, other: Deadline) -> Deadline {
+        match (self.0, other.0) {
+            (Some(a), Some(b)) => Deadline(Some(a.min(b))),
+            _ => Deadline(self.0.or(other.0)),
+        }
+    }
+
+    /// Returns `true` when this deadline is set and `now >= deadline`.
+    #[must_use]
+    pub fn is_reached(self, now: WorkMark) -> bool {
+        self.0.is_some_and(|mark| now >= mark)
+    }
+
+    /// Returns remaining [`Work`] until this deadline, or `None` when unbounded.
+    #[must_use]
+    pub fn remaining(self, now: WorkMark) -> Option<Work> {
+        self.0.map(|mark| mark.saturating_since(now))
+    }
+}
+
 /// Exact deterministic work amount in fixed-point raw units.
 ///
 /// Binary unit conversions are exact:

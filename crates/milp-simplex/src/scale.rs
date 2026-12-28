@@ -17,6 +17,7 @@ mod equilibrate;
 
 use milp_core::index::IndexVec;
 use milp_core::util::u64_to_f64;
+use milp_exact::dyadic::mul_pow2;
 
 use crate::model::Model;
 use crate::policy::ScalingMode;
@@ -199,67 +200,6 @@ impl Scaling {
             _ => 1.0,
         }
     }
-}
-
-/// Exact integer binary logarithm `floor(log2(mag))` for nonzero `u64`.
-#[must_use]
-pub const fn floor_log2_u64(mag: u64) -> Option<i32> {
-    if mag == 0 {
-        return None;
-    }
-    let mut x = mag;
-    let mut exp = 0_i32;
-    if x >= (1_u64 << 32) {
-        x >>= 32;
-        exp += 32;
-    }
-    if x >= (1_u64 << 16) {
-        x >>= 16;
-        exp += 16;
-    }
-    if x >= (1_u64 << 8) {
-        x >>= 8;
-        exp += 8;
-    }
-    if x >= (1_u64 << 4) {
-        x >>= 4;
-        exp += 4;
-    }
-    if x >= (1_u64 << 2) {
-        x >>= 2;
-        exp += 2;
-    }
-    if x >= 2 {
-        exp += 1;
-    }
-    Some(exp)
-}
-
-fn normal_pow2(exp: i32) -> f64 {
-    let biased = if exp >= 0 {
-        1_023_u64.saturating_add(u64::from(exp.unsigned_abs()))
-    } else {
-        1_023_u64.saturating_sub(u64::from(exp.unsigned_abs()))
-    };
-    f64::from_bits(biased << 52)
-}
-
-/// Multiplies `value` by exact power of two `2^exp` via IEEE 754 exponent construction.
-#[must_use]
-pub fn mul_pow2(value: f64, mut exp: i32) -> f64 {
-    if exp == 0 || !value.is_finite() || value.abs().total_cmp(&0.0).is_eq() {
-        return value;
-    }
-    let mut out = value;
-    while exp > 1_023 {
-        out *= normal_pow2(1_023);
-        exp -= 1_023;
-    }
-    while exp < -1_022 {
-        out *= normal_pow2(-1_022);
-        exp += 1_022;
-    }
-    out * normal_pow2(exp)
 }
 
 #[cfg(test)]

@@ -70,6 +70,42 @@ pub fn u64_to_f64(value: u64) -> f64 {
     f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
 }
 
+/// Converts any signed `i64` to `f64` (exact for magnitudes below `2^53`) without precision-loss casts.
+#[must_use]
+pub fn i64_to_f64(value: i64) -> f64 {
+    let mag = u64_to_f64(value.unsigned_abs());
+    if value < 0 { -mag } else { mag }
+}
+
+/// Saturating truncation of `f64` to `u64` (`<= 0`, `-0.0`, or `NaN` -> `0`; `>= 2^64` or
+/// `+inf` -> `u64::MAX`), implemented via [`milp_exact::Dyadic::from_f64`].
+#[must_use]
+pub fn f64_to_u64_saturating(value: f64) -> u64 {
+    let Some(dyadic) = milp_exact::Dyadic::from_f64(value) else {
+        return if value.is_sign_positive() && value.is_infinite() {
+            u64::MAX
+        } else {
+            0
+        };
+    };
+    if dyadic.mantissa() <= 0 {
+        return 0;
+    }
+    let mag = dyadic.mantissa().unsigned_abs();
+    let exp = dyadic.exponent();
+    if exp >= 0 {
+        let shift = exp.unsigned_abs();
+        if shift >= u64::BITS || mag.leading_zeros() < shift {
+            u64::MAX
+        } else {
+            mag << shift
+        }
+    } else {
+        let shift = exp.unsigned_abs();
+        if shift >= u64::BITS { 0 } else { mag >> shift }
+    }
+}
+
 /// Iterator over the indices of set bits in a `u64` mask in ascending order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitIter(u64);

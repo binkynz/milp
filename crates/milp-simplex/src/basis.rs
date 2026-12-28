@@ -8,7 +8,7 @@ use milp_core::clock::Ops;
 use milp_core::index::IndexVec;
 use milp_core::sparse::Lines;
 use milp_core::units::FiniteF64;
-use milp_core::util::usize_to_u64;
+use milp_core::util::{i64_to_f64, usize_to_u64};
 
 pub use self::trigger::{RefactorReason, RefactorTrigger};
 pub use self::weights::{DEFAULT_DEVEX_RESET_PERIOD, PricingWeights};
@@ -19,7 +19,7 @@ use crate::model::Model;
 use crate::policy::SimplexPolicy;
 use crate::scale::Scaling;
 use crate::slot::{self, Col, Position, Row};
-use crate::state::{self, ColumnKind, State, Status, signed_i64_to_f64};
+use crate::state::{self, ColumnKind, State, Status};
 
 /// Default residual drift multiplier above `primal_tol` / `dual_tol` triggering refactorization.
 const DRIFT_FACTOR: f64 = 100.0;
@@ -198,7 +198,7 @@ impl SimplexCore {
                 let (rows, coeffs) = model.col(var).ok_or(Error::DimensionMismatch)?;
                 for (&row, &coeff) in rows.iter().zip(coeffs) {
                     if let Some(slot_val) = spike.get_mut(row) {
-                        *slot_val = self.scaling.scale_coeff(row, var, signed_i64_to_f64(coeff));
+                        *slot_val = self.scaling.scale_coeff(row, var, i64_to_f64(coeff));
                     }
                 }
             }
@@ -243,7 +243,7 @@ impl SimplexCore {
             if let Some((rows, coeffs)) = model.col(var) {
                 for (&row, &coeff) in rows.iter().zip(coeffs) {
                     let y = self.state.dual().get(row).copied().unwrap_or(0.0);
-                    let a = self.scaling.scale_coeff(row, var, signed_i64_to_f64(coeff));
+                    let a = self.scaling.scale_coeff(row, var, i64_to_f64(coeff));
                     rc -= a * y;
                 }
             }
@@ -294,7 +294,7 @@ impl SimplexCore {
                 continue;
             }
             for (&row, &coeff) in rows.iter().zip(coeffs) {
-                let a = self.scaling.scale_coeff(row, var, signed_i64_to_f64(coeff));
+                let a = self.scaling.scale_coeff(row, var, i64_to_f64(coeff));
                 if let Some(rhs_slot) = rhs.get_mut(row) {
                     *rhs_slot -= a * x;
                 }
@@ -399,7 +399,7 @@ impl SimplexCore {
                         .get(state::structural_col(var))
                         .copied()
                         .unwrap_or(0.0);
-                    let a = self.scaling.scale_coeff(row, var, signed_i64_to_f64(coeff));
+                    let a = self.scaling.scale_coeff(row, var, i64_to_f64(coeff));
                     sum += a * x;
                 }
             }
@@ -449,7 +449,7 @@ fn build_basis_columns(
                     if coeff == 0 {
                         continue;
                     }
-                    let scaled = scaling.scale_coeff(row, var, signed_i64_to_f64(coeff));
+                    let scaled = scaling.scale_coeff(row, var, i64_to_f64(coeff));
                     line_buf.push((row, scaled));
                 }
             }

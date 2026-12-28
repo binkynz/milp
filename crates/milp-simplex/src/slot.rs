@@ -33,19 +33,12 @@ define_index_id! {
 ///
 /// Returns [`Error::CapacityExceeded`] when `count > u32::MAX`.
 #[inline]
-pub fn checked_len(kind: &'static str, count: usize) -> Result<u32, Error> {
+pub(crate) fn checked_len(kind: &'static str, count: usize) -> Result<u32, Error> {
     u32::try_from(count).map_err(|_| Error::CapacityExceeded {
         kind,
         count,
         max: u32::MAX,
     })
-}
-
-/// Converts a `usize` slot index into typed key `K` when it fits in `u32`.
-#[inline]
-#[must_use]
-pub(crate) fn try_key_from_usize<K: Key>(index: usize) -> Option<K> {
-    u32::try_from(index).ok().map(K::from_index)
 }
 
 /// Converts a `usize` slot index into typed key `K`, rejecting values above `u32::MAX`.
@@ -54,8 +47,8 @@ pub(crate) fn try_key_from_usize<K: Key>(index: usize) -> Option<K> {
 ///
 /// Returns [`Error::CapacityExceeded`] when `index > u32::MAX`.
 #[inline]
-pub fn key_from_usize<K: Key>(kind: &'static str, index: usize) -> Result<K, Error> {
-    try_key_from_usize(index).ok_or(Error::CapacityExceeded {
+pub(crate) fn key_from_usize<K: Key>(kind: &'static str, index: usize) -> Result<K, Error> {
+    K::try_from_usize(index).ok_or(Error::CapacityExceeded {
         kind,
         count: index,
         max: u32::MAX,

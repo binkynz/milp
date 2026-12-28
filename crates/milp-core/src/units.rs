@@ -9,6 +9,10 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroU64;
+
+#[doc(inline)]
+pub use crate::finite_f64;
 
 /// Error returned when constructing a [`FiniteF64`] from NaN or infinity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -88,6 +92,9 @@ pub struct Ppm(u32);
 impl Ppm {
     /// Denominator representing `1.0` (`1_000_000`).
     pub const DENOM: u32 = 1_000_000;
+
+    /// Non-zero 64-bit denominator representing `1.0` (`1_000_000`).
+    pub const DENOM_NONZERO: NonZeroU64 = NonZeroU64::MIN.saturating_add(999_999);
 
     /// Zero ratio (`0 / 1_000_000`).
     pub const ZERO: Ppm = Ppm(0);
@@ -230,4 +237,24 @@ impl fmt::Display for FiniteF64 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.0)
     }
+}
+
+/// Constructs a compile-time-checked [`FiniteF64`] constant, failing compilation on `NaN` or
+/// infinity rather than falling back silently.
+#[macro_export]
+macro_rules! finite_f64 {
+    ($value:expr) => {{
+        const VALUE: $crate::units::FiniteF64 = {
+            let raw: f64 = $value;
+            assert!(
+                raw.is_finite(),
+                "finite_f64! requires a finite f64 constant"
+            );
+            match $crate::units::FiniteF64::new(raw) {
+                Ok(valid) => valid,
+                Err(_) => $crate::units::FiniteF64::ZERO,
+            }
+        };
+        VALUE
+    }};
 }

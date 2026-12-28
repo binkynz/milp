@@ -8,11 +8,10 @@
 
 use std::fmt;
 
-use milp_exact::Rational;
+use milp_exact::{PositiveRational, Rational};
 
 use super::{Error, LevelId};
 use crate::index;
-use crate::invariant::{self, Origin};
 use crate::units::Ppm;
 
 index::define_index_id! {
@@ -53,10 +52,8 @@ impl HoldRule {
             HoldRule::Absolute(slack) if slack.is_negative() => Err(Error::NegativeTolerance),
             HoldRule::Absolute(slack) => Ok(optimum + slack),
             HoldRule::Relative(share) => {
-                let share = Rational::new(i128::from(share.get()), i128::from(Ppm::DENOM))
-                    .map_err(|_| {
-                        invariant::Error::new(Origin::Core, "share without denominator")
-                    })?;
+                let share = Rational::from(i128::from(share.get()))
+                    / PositiveRational::from_nonzero_u64(Ppm::DENOM_NONZERO);
                 Ok(optimum + optimum.abs() * share)
             }
         }

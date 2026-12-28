@@ -5,22 +5,22 @@
 //! `Clone + Debug + PartialEq + Eq + Hash` for exhaustive model checking.
 
 use super::{
-    BudgetCap, ClockDelta, CounterFamily, FamilyWeights, Ops, StopCap, UnweightedStats, Work,
-    WorkMark,
+    BudgetCap, ClockDelta, CounterFamily, Deadline, FamilyWeights, Ops, StopCap, UnweightedStats,
+    Work, WorkMark,
 };
 use crate::coord::WorkerId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct FrameEntry {
     start: WorkMark,
-    budget_deadline: Option<WorkMark>,
-    stop_deadline: Option<WorkMark>,
+    budget_deadline: Deadline,
+    stop_deadline: Deadline,
 }
 
 impl FrameEntry {
     #[inline]
-    fn effective_deadline(&self) -> Option<WorkMark> {
-        min_mark(self.budget_deadline, self.stop_deadline)
+    fn effective_deadline(&self) -> Deadline {
+        self.budget_deadline.tighten(self.stop_deadline)
     }
 }
 
@@ -35,28 +35,35 @@ struct ClockLane {
 
 impl ClockLane {
     #[inline]
-    fn current_budget_deadline(&self) -> Option<WorkMark> {
-        self.frames.last().and_then(|frame| frame.budget_deadline)
+    fn current_budget_deadline(&self) -> Deadline {
+        self.frames
+            .last()
+            .map_or(Deadline::NONE, |frame| frame.budget_deadline)
     }
 
     #[inline]
-    fn current_stop_deadline(&self) -> Option<WorkMark> {
-        self.frames.last().and_then(|frame| frame.stop_deadline)
+    fn current_stop_deadline(&self) -> Deadline {
+        self.frames
+            .last()
+            .map_or(Deadline::NONE, |frame| frame.stop_deadline)
     }
 
     #[inline]
-    fn current_effective_deadline(&self) -> Option<WorkMark> {
-        self.frames.last().and_then(FrameEntry::effective_deadline)
+    fn current_effective_deadline(&self) -> Deadline {
+        self.frames
+            .last()
+            .map_or(Deadline::NONE, FrameEntry::effective_deadline)
     }
 
     fn push_frame(&mut self, budget: Option<BudgetCap>, stop: Option<StopCap>) -> usize {
         let prev_depth = self.frames.len();
-        let own_budget = budget.map(|cap| self.now.saturating_add(cap.get()));
-        let own_stop = stop.map(|cap| self.now.saturating_add(cap.get()));
+        let own_budget =
+            Deadline::from_option(budget.map(|cap| self.now.saturating_add(cap.get())));
+        let own_stop = Deadline::from_option(stop.map(|cap| self.now.saturating_add(cap.get())));
         let entry = FrameEntry {
             start: self.now,
-            budget_deadline: min_mark(self.current_budget_deadline(), own_budget),
-            stop_deadline: min_mark(self.current_stop_deadline(), own_stop),
+            budget_deadline: self.current_budget_deadline().tighten(own_budget),
+            stop_deadline: self.current_stop_deadline().tighten(own_stop),
         };
         self.frames.push(entry);
         prev_depth
@@ -68,23 +75,7 @@ impl ClockLane {
 
     #[inline]
     fn is_expired(&self) -> bool {
-        self.current_effective_deadline()
-            .is_some_and(|deadline| self.now >= deadline)
-    }
-}
-
-const fn min_mark(a: Option<WorkMark>, b: Option<WorkMark>) -> Option<WorkMark> {
-    match (a, b) {
-        (Some(x), Some(y)) => {
-            if x.get() <= y.get() {
-                Some(x)
-            } else {
-                Some(y)
-            }
-        }
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
+        self.current_effective_deadline().is_reached(self.now)
     }
 }
 
@@ -160,19 +151,19 @@ impl ClockStack {
     /// Returns the innermost inherited budget deadline, ignoring stop caps.
     #[must_use]
     pub fn current_budget_deadline(&self) -> Option<WorkMark> {
-        self.lane().current_budget_deadline()
+        self.lane().current_budget_deadline().get()
     }
 
     /// Returns the innermost inherited stop deadline, ignoring budget caps.
     #[must_use]
     pub fn current_stop_deadline(&self) -> Option<WorkMark> {
-        self.lane().current_stop_deadline()
+        self.lane().current_stop_deadline().get()
     }
 
     /// Returns the innermost effective deadline (`min(budget, stop)`).
     #[must_use]
     pub fn current_effective_deadline(&self) -> Option<WorkMark> {
-        self.lane().current_effective_deadline()
+        self.lane().current_effective_deadline().get()
     }
 
     /// Returns remaining planning budget ignoring stop caps, or `None` if no budget cap is open.
@@ -180,7 +171,7 @@ impl ClockStack {
     pub fn current_budget_remaining(&self) -> Option<Work> {
         self.lane()
             .current_budget_deadline()
-            .map(|deadline| deadline.saturating_since(self.lane().now))
+            .remaining(self.lane().now)
     }
 
     /// Returns `true` when an open frame's effective deadline has been reached.

@@ -1,9 +1,8 @@
 //! Uniform view of the rows and objectives that share the coefficient grid.
 
-use milp_exact::Rational;
+use milp_exact::{PositiveRational, Rational};
 
-use super::divisor::{common_divisor, to_grid};
-use super::unscale::divide;
+use super::divisor::GridLimit;
 use super::{COEFFICIENT_LIMIT, Error};
 use crate::coord::{OrigCol, OrigRow};
 use crate::index::IndexVec;
@@ -77,7 +76,7 @@ pub(super) struct Line<'a> {
 /// Smallest integer image of a [`Line`] for given column scales.
 #[derive(Clone, Debug)]
 pub(super) struct PrimitiveLine {
-    pub(super) multiplier: Rational,
+    pub(super) multiplier: PositiveRational,
     pub(super) terms: Vec<(OrigCol, Rational)>,
     pub(super) sides: Vec<Rational>,
 }
@@ -112,18 +111,18 @@ impl<'a> Line<'a> {
     /// Applies the column scales and the primitive multiplier.
     pub(super) fn primitive(
         &self,
-        col_scales: &IndexVec<OrigCol, Rational>,
+        col_scales: &IndexVec<OrigCol, PositiveRational>,
     ) -> Result<PrimitiveLine, invariant::Error> {
         let mut terms = Vec::with_capacity(self.terms.len());
         for (col, value) in &self.terms {
             terms.push((*col, value * col_scales.get_checked(*col)?));
         }
         let values = terms.iter().map(|(_, value)| value);
-        let divisor = common_divisor(values.chain(self.sides.iter().copied()))?;
         // An all-zero line has no divisor and is already integral.
-        let multiplier = divisor.checked_recip().unwrap_or(Rational::ONE);
+        let multiplier = PositiveRational::common_divisor(values.chain(self.sides.iter().copied()))
+            .map_or(PositiveRational::ONE, |divisor| divisor.recip());
         for (_, value) in &mut terms {
-            *value *= &multiplier;
+            *value = &*value * &multiplier;
         }
         Ok(PrimitiveLine {
             terms,
@@ -143,9 +142,14 @@ impl<'a> Line<'a> {
                 integral.push((*col, value));
             }
         }
-        let divisor = common_divisor(integral.iter().map(|(_, value)| *value))?;
+        let Some(divisor) =
+            PositiveRational::common_divisor(integral.iter().map(|(_, value)| *value))
+        else {
+            return Ok(());
+        };
+        let limit = GridLimit(COEFFICIENT_LIMIT);
         for (col, value) in integral {
-            if to_grid(&divide(value, &divisor)?, COEFFICIENT_LIMIT).is_none() {
+            if limit.convert(&(value / &divisor)).is_none() {
                 return Err(Entry::Coefficient(self.owner, col).unrepresentable(raw));
             }
         }

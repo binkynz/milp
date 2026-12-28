@@ -1,11 +1,10 @@
 //! Steps from a raw problem to a scaled one.
 
-use milp_exact::Rational;
+use milp_exact::{PositiveRational, Rational};
 
-use super::divisor::{Magnitude, common_divisor, to_grid};
+use super::divisor::{GridLimit, Magnitude};
 use super::line::{Entry, Line, Owner};
 use super::shifts::System;
-use super::unscale::divide;
 use super::{BOUND_LIMIT, COEFFICIENT_LIMIT, Error, ScaleFactors, ScaledProblem};
 use crate::coord::OrigCol;
 use crate::domain::{Endpoint, Interval};
@@ -16,7 +15,7 @@ use crate::raw::{RawColumn, RawConstraint, RawProblem};
 use crate::row_origin::RowRef;
 
 type Domains = IndexVec<OrigCol, Interval<Rational>>;
-type Scales = IndexVec<OrigCol, Rational>;
+type Scales = IndexVec<OrigCol, PositiveRational>;
 
 /// Scales `raw` onto the integer grid.
 ///
@@ -33,9 +32,9 @@ pub fn scale_problem(raw: &RawProblem) -> Result<ScaledProblem, Error> {
     for (col, column) in raw.cols.iter() {
         let domain = integral_hull(col, column)?;
         col_scales.push(if column.kind.is_integral() {
-            Rational::ONE
+            PositiveRational::ONE
         } else {
-            base_scale(&domain)?
+            base_scale(&domain)
         })?;
         domains.push(domain)?;
     }
@@ -74,17 +73,18 @@ fn finite_bounds(domain: &Interval<Rational>) -> impl Iterator<Item = &Rational>
 ///
 /// Clears the denominators of the bounds. If their odd parts would still be too large for any
 /// power of two to help, common factors of the numerators are divided out as well.
-fn base_scale(domain: &Interval<Rational>) -> Result<Rational, invariant::Error> {
-    let one = Rational::ONE;
+fn base_scale(domain: &Interval<Rational>) -> PositiveRational {
     let bounds = finite_bounds(domain);
-    let scale = common_divisor(bounds.clone().chain([&one]))?;
+    let scale = bounds
+        .clone()
+        .fold(PositiveRational::ONE, |acc, bound| acc.gcd_rational(bound));
     for bound in bounds.clone() {
-        let magnitude = Magnitude::of(&divide(bound, &scale)?);
+        let magnitude = Magnitude::of(&(bound / &scale));
         if magnitude.is_some_and(|size| size.odd_bits > i64::from(BOUND_LIMIT.ilog2())) {
-            return common_divisor(bounds);
+            return PositiveRational::common_divisor(bounds).unwrap_or(scale);
         }
     }
-    Ok(scale)
+    scale
 }
 
 /// Rescales continuous columns by powers of two until every entry fits its limit.
@@ -107,7 +107,7 @@ fn equilibrate(
         let scale = col_scales.get_checked(col)?;
         for bound in finite_bounds(domains.get_checked(col)?) {
             // A larger column scale makes the scaled bound smaller, so the column is the unit.
-            if let Some(size) = Magnitude::of(&divide(bound, scale)?) {
+            if let Some(size) = Magnitude::of(&(bound / scale)) {
                 system.constrain(System::ORIGIN, node, size, bound_bits, Entry::Bound(col));
             }
         }
@@ -154,13 +154,16 @@ fn assemble(
     col_scales: Scales,
 ) -> Result<ScaledProblem, Error> {
     let mut builder = Builder::new(raw.name.clone());
+    let bound_limit = GridLimit(BOUND_LIMIT);
+    let coeff_limit = GridLimit(COEFFICIENT_LIMIT);
     for (col, column) in raw.cols.iter() {
         let scale = col_scales.get_checked(col)?;
         let side = |bound: &Endpoint<Rational>| -> Result<Endpoint<i64>, Error> {
             let Endpoint::Finite(bound) = bound else {
                 return Ok(Endpoint::Unbounded);
             };
-            to_grid(&divide(bound, scale)?, BOUND_LIMIT)
+            bound_limit
+                .convert(&(bound / scale))
                 .map(Endpoint::Finite)
                 .ok_or_else(|| Entry::Bound(col).unrepresentable(raw))
         };
@@ -174,7 +177,7 @@ fn assemble(
     }
 
     let mut row_scales = IndexVec::new();
-    row_scales.fill(raw.rows.len(), Rational::ONE);
+    row_scales.fill(raw.rows.len(), PositiveRational::ONE);
     let mut obj_scales = Vec::with_capacity(raw.objectives.len());
     for line in lines {
         let primitive = line.primitive(&col_scales)?;
@@ -183,7 +186,8 @@ fn assemble(
             .terms
             .iter()
             .map(|(col, value)| {
-                to_grid(value, COEFFICIENT_LIMIT)
+                coeff_limit
+                    .convert(value)
                     .map(|word| (*col, word))
                     .ok_or_else(|| Entry::Coefficient(line.owner, *col).unrepresentable(raw))
             })
@@ -192,7 +196,8 @@ fn assemble(
             Owner::Row(row) => {
                 let source = raw.rows.get_checked(row)?;
                 let side = |value: &Rational| {
-                    to_grid(&(value * &multiplier), BOUND_LIMIT)
+                    bound_limit
+                        .convert(&(value * &multiplier))
                         .ok_or_else(|| Entry::Side(row).unrepresentable(raw))
                 };
                 let kind = match &source.constraint {
@@ -237,7 +242,7 @@ fn assemble(
         builder.add_level(Level {
             priority: level.priority,
             // Dividing by the objective scale keeps weighted sums of objectives unchanged.
-            weight: divide(&level.weight, scale)?,
+            weight: &level.weight / scale,
             objective_index: index,
         });
     }

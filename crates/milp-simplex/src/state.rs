@@ -15,7 +15,7 @@
 use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
 use milp_core::sparse::Scattered;
-use milp_core::util::{u32_to_usize, u64_to_f64};
+use milp_core::util::{i64_to_f64, u32_to_usize};
 
 use crate::error::Error;
 use crate::model::Model;
@@ -436,7 +436,7 @@ impl State {
                 ObjSense::Maximize => raw_cost.checked_neg().ok_or(Error::InvalidCoefficient)?,
             };
             let _ = exact_costs.push(min_cost)?;
-            let cost_f64 = signed_i64_to_f64(min_cost);
+            let cost_f64 = i64_to_f64(min_cost);
             let _ = costs.push(scaling.scale_obj(var, cost_f64))?;
         }
 
@@ -480,7 +480,7 @@ impl State {
                 }
                 _ => 0,
             };
-            let scaled = scaling.scale_primal(var, signed_i64_to_f64(value));
+            let scaled = scaling.scale_primal(var, i64_to_f64(value));
             if let Some(slot) = self.primal.get_mut(col) {
                 *slot = scaled;
             }
@@ -498,7 +498,7 @@ impl State {
             if let Some((vars, coeffs)) = model.row(row) {
                 for (&var, &coeff) in vars.iter().zip(coeffs) {
                     let x = self.primal.get(structural_col(var)).copied().unwrap_or(0.0);
-                    let a = scaling.scale_coeff(row, var, signed_i64_to_f64(coeff));
+                    let a = scaling.scale_coeff(row, var, i64_to_f64(coeff));
                     activity += a * x;
                 }
             }
@@ -680,11 +680,11 @@ impl State {
                 let lo = interval
                     .lower()
                     .as_finite()
-                    .map(|&v| scaling.scale_primal(var, signed_i64_to_f64(v)));
+                    .map(|&v| scaling.scale_primal(var, i64_to_f64(v)));
                 let hi = interval
                     .upper()
                     .as_finite()
-                    .map(|&v| scaling.scale_primal(var, signed_i64_to_f64(v)));
+                    .map(|&v| scaling.scale_primal(var, i64_to_f64(v)));
                 Ok((lo, hi))
             }
             ColumnKind::Logical(row) => {
@@ -692,11 +692,11 @@ impl State {
                 let lo = interval
                     .lower()
                     .as_finite()
-                    .map(|&v| scaling.scale_row_value(row, signed_i64_to_f64(v)));
+                    .map(|&v| scaling.scale_row_value(row, i64_to_f64(v)));
                 let hi = interval
                     .upper()
                     .as_finite()
-                    .map(|&v| scaling.scale_row_value(row, signed_i64_to_f64(v)));
+                    .map(|&v| scaling.scale_row_value(row, i64_to_f64(v)));
                 Ok((lo, hi))
             }
         }
@@ -769,14 +769,6 @@ impl State {
     }
 }
 
-/// Converts any signed `i64` to `f64` using lossless magnitude widening.
-#[inline]
-#[must_use]
-pub fn signed_i64_to_f64(value: i64) -> f64 {
-    let mag = u64_to_f64(value.unsigned_abs());
-    if value < 0 { -mag } else { mag }
-}
-
 fn default_nonbasic_status(interval: Interval<i64>) -> Status {
     if interval.is_fixed() {
         Status::Fixed
@@ -787,54 +779,6 @@ fn default_nonbasic_status(interval: Interval<i64>) -> Status {
     } else {
         Status::SuperBasic
     }
-}
-
-/// Returns the minimization-oriented exact objective offset (`-obj_offset` for maximize).
-#[inline]
-#[must_use]
-pub fn min_obj_offset(model: &Model) -> Option<i64> {
-    match model.sense() {
-        ObjSense::Minimize => Some(model.obj_offset()),
-        ObjSense::Maximize => model.obj_offset().checked_neg(),
-    }
-}
-
-/// Returns the minimization-oriented exact variable cost (`-c[var]` for maximize).
-#[inline]
-#[must_use]
-pub fn min_obj_coeff(model: &Model, var: Var) -> Option<i64> {
-    let raw = model.obj_coeff(var)?;
-    match model.sense() {
-        ObjSense::Minimize => Some(raw),
-        ObjSense::Maximize => raw.checked_neg(),
-    }
-}
-
-/// Validates that `row` and `var` lie within `model` dimensions.
-///
-/// # Errors
-///
-/// Returns [`Error::DimensionMismatch`] when `var_len` or `row_len` disagrees with `model`.
-#[inline]
-pub fn check_model_dims(model: &Model, var_len: usize, row_len: usize) -> Result<(), Error> {
-    if model.var_count() != var_len || model.row_count() != row_len {
-        return Err(Error::DimensionMismatch);
-    }
-    Ok(())
-}
-
-/// Checks whether a typed basis position lies within `0..row_count`.
-#[inline]
-#[must_use]
-pub fn is_valid_position(row_count: usize, position: Position) -> bool {
-    position.index() < row_count
-}
-
-/// Converts a `usize` row index into a typed [`Row`] key when it fits in `u32`.
-#[inline]
-#[must_use]
-pub fn row_key(index: usize) -> Option<Row> {
-    slot::try_key_from_usize(index)
 }
 
 #[cfg(test)]
