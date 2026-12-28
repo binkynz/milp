@@ -4,15 +4,29 @@
 //! [`Outcome::Reduced`] is returned, its reduced model is guaranteed to contain at least
 //! one decision variable (`var_count() >= 1`). Empty or trivial models are resolved
 //! immediately into certified terminal outcomes.
+//!
+//! Reductions, each repeated until none applies or the scan effort limit is reached:
+//!
+//! - rows whose implied activity lies inside their bounds are dropped;
+//! - rows whose implied activity meets one bound exactly force their variables;
+//! - rows with one open variable become bounds on it, if those bounds are exact `i64`;
+//! - variables that cost and every row push toward one finite bound are fixed there;
+//! - fixed variables are substituted out, unless a shifted `i64` bound would overflow.
+//!
+//! # References
+//!
+//! - E. D. Andersen and K. D. Andersen (1995), "Presolving in linear programming",
+//!   *Mathematical Programming*.
 
-use milp_core::index::IndexVec;
-use milp_exact::value::Value;
+mod recovery;
+mod reduce;
 
+pub use self::recovery::Postsolve;
+use self::reduce::Reducer;
 use crate::cert::{FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate};
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
 use crate::model::Model;
-use crate::slot::Var;
 
 /// Outcome produced by running exact LP presolve on a [`Model`].
 #[non_exhaustive]
@@ -35,7 +49,7 @@ pub enum Outcome {
 /// Invariant: `self.model.var_count() >= 1`.
 #[derive(Clone, Debug)]
 pub struct Reduced {
-    model: Model,
+    model: Box<Model>,
     postsolve: Postsolve,
 }
 
@@ -55,64 +69,7 @@ impl Reduced {
     /// Consumes this bundle into `(reduced_model, postsolve)`.
     #[must_use]
     pub fn into_parts(self) -> (Model, Postsolve) {
-        (self.model, self.postsolve)
-    }
-}
-
-/// Opaque exact reduction stack mapping reduced-model certificates back to the original [`Model`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Postsolve {
-    original_vars: usize,
-    original_rows: usize,
-}
-
-impl Postsolve {
-    /// Lifts and re-certifies an optimal certificate from the reduced model onto `original`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] if dimensions disagree or exact verification fails.
-    pub fn recover_optimal(
-        &self,
-        _original: &Model,
-        _cert: &OptimalityCertificate,
-    ) -> Result<OptimalityCertificate, Error> {
-        let _ = (self.original_vars, self.original_rows);
-        Err(Error::NumericalFailure {
-            stage: "presolve_recover_optimal_pending",
-        })
-    }
-
-    /// Lifts and re-certifies a Farkas infeasibility certificate onto `original`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] if dimensions disagree or exact verification fails.
-    pub fn recover_infeasible(
-        &self,
-        _original: &Model,
-        _cert: &FarkasCertificate,
-    ) -> Result<FarkasCertificate, Error> {
-        Err(Error::NumericalFailure {
-            stage: "presolve_recover_infeasible_pending",
-        })
-    }
-
-    /// Lifts a reduced feasible base point and improving recession ray onto `original`,
-    /// certifying the recovered ray directly on `original`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] if dimensions disagree or exact verification fails.
-    pub fn recover_unbounded(
-        &self,
-        _original: &Model,
-        _reduced_base: &IndexVec<Var, Value>,
-        _reduced_ray: &UnboundedRayCertificate,
-    ) -> Result<UnboundedRayCertificate, Error> {
-        Err(Error::NumericalFailure {
-            stage: "presolve_recover_unbounded_pending",
-        })
+        (*self.model, self.postsolve)
     }
 }
 
@@ -121,8 +78,9 @@ impl Postsolve {
 /// # Errors
 ///
 /// Returns [`Error`] on invalid model state or internal invariant violations.
-pub fn run(_model: &Model, _control: &mut RunControl<'_>) -> Result<Outcome, Error> {
-    Err(Error::NumericalFailure {
-        stage: "presolve_pending",
-    })
+pub fn run(model: &Model, control: &mut RunControl<'_>) -> Result<Outcome, Error> {
+    if let Some(stop) = control.stop_reason() {
+        return Ok(Outcome::Stopped(stop));
+    }
+    Reducer::new(model)?.run(control)
 }
