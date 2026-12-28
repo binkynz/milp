@@ -98,17 +98,25 @@ impl DualEngine<'_, '_> {
         self.leave_box_phase()
     }
 
-    /// Refactorizes the active basis, falling back to the logical one when it is singular.
-    /// Returns `false` after such a fallback.
+    /// Refactorizes the active basis, repairing singular slots or falling back to the
+    /// logical basis when singular. Returns `false` when the basis changed (and weights
+    /// were restarted).
     pub(super) fn rebuild_factor(&mut self) -> Result<bool, Error> {
-        match self.core.refactorize(self.model, self.control) {
+        match self.core.refactorize_or_repair(self.model, self.control) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                // Singular-slot repair replaced basic columns, so edge norms and Devex
+                // reference framework must be restarted against the new basis.
+                self.restart_weights()?;
+                Ok(false)
+            }
             Err(err) if Self::is_recoverable(err) => {
                 // The old factors no longer describe the partition.
                 self.core.invalidate_factor();
                 self.reset_to_logical()?;
                 Ok(false)
             }
-            result => result.map(|()| true),
+            Err(err) => Err(err),
         }
     }
 
@@ -231,8 +239,12 @@ impl DualEngine<'_, '_> {
                 self.unit.set(position, shift)?;
             }
         }
-        self.core
-            .solve_btran_sparse(&self.unit, &mut self.rho, &mut self.work)?;
+        self.core.solve_btran_sparse_with(
+            &self.unit,
+            &mut self.rho,
+            &mut self.work,
+            &mut self.solve_scratch,
+        )?;
         self.price_row()?;
         for &row in self.rho.touched() {
             let delta = self.rho.get(row).ok_or(Error::DimensionMismatch)?;

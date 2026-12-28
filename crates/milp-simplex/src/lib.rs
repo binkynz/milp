@@ -16,8 +16,7 @@
 //! - [`model`]: immutable exact `i64` LP [`model::Model`] and validated
 //!   [`model::Builder`] backed by [`milp_core::sparse`].
 //! - [`scale`]: deterministic dyadic row/column equilibration ([`scale::Scaling`]).
-//! - [`state`]: single-owner working [`state::State`], [`state::Partition`], and
-//!   [`state::Scratch`] buffers.
+//! - [`state`]: single-owner working [`state::State`] and [`state::Partition`].
 //! - [`factor`]: sparse Markowitz LU [`factor::Factorization`], Forrest-Tomlin
 //!   [`factor::RowEta`] updates, and hyper-sparse FTRAN/BTRAN solves.
 //! - [`basis`]: basis inverse lifecycle ([`basis::SimplexCore`]),

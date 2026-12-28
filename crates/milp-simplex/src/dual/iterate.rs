@@ -61,8 +61,12 @@ impl DualEngine<'_, '_> {
         self.control.record_iteration();
         self.unit.clear();
         self.unit.set(leaving.position, 1.0)?;
-        self.core
-            .solve_btran_sparse(&self.unit, &mut self.rho, &mut self.work)?;
+        self.core.solve_btran_sparse_with(
+            &self.unit,
+            &mut self.rho,
+            &mut self.work,
+            &mut self.solve_scratch,
+        )?;
         self.price_row()?;
 
         self.collect_candidates(leaving)?;
@@ -76,8 +80,12 @@ impl DualEngine<'_, '_> {
         }
         self.solve_flips()?;
         if matches!(self.core.weights(), PricingWeights::SteepestEdge { .. }) {
-            self.core
-                .solve_ftran_sparse(&self.rho, &mut self.tau, &mut self.work)?;
+            self.core.solve_ftran_sparse_with(
+                &self.rho,
+                &mut self.tau,
+                &mut self.work,
+                &mut self.solve_scratch,
+            )?;
         }
         self.commit(leaving, entering)
     }
@@ -139,7 +147,7 @@ impl DualEngine<'_, '_> {
         self.row_vals.clear();
         let partition = self.core.state().partition();
         let scaling = self.core.scaling();
-        let mut scanned = self.model.row_count();
+        let mut scanned = self.rho.touched_count();
         for &row in self.rho.touched() {
             let multiplier = self.rho.get(row).ok_or(Error::DimensionMismatch)?;
             let (vars, coeffs) = self.model.row(row).ok_or(Error::DimensionMismatch)?;
@@ -219,8 +227,12 @@ impl DualEngine<'_, '_> {
     ) -> Result<bool, Error> {
         self.core
             .extract_col_sparse(self.model, entering.col, &mut self.spike)?;
-        self.core
-            .solve_ftran_sparse(&self.spike, &mut self.alpha, &mut self.work)?;
+        self.core.solve_ftran_sparse_with(
+            &self.spike,
+            &mut self.alpha,
+            &mut self.work,
+            &mut self.solve_scratch,
+        )?;
         let pivot = self
             .alpha
             .get(leaving.position)
@@ -258,8 +270,12 @@ impl DualEngine<'_, '_> {
                     .accumulate(row, entry * delta, |acc, term| acc + term)?;
             }
         }
-        self.core
-            .solve_ftran_sparse(&self.flip_rhs, &mut self.flip_sol, &mut self.work)
+        self.core.solve_ftran_sparse_with(
+            &self.flip_rhs,
+            &mut self.flip_sol,
+            &mut self.work,
+            &mut self.solve_scratch,
+        )
     }
 
     /// Changes the basis and applies all sparse primal, dual, and weight updates.
@@ -375,33 +391,21 @@ impl DualEngine<'_, '_> {
                     let entry = self.rho.get(row).ok_or(Error::DimensionMismatch)?;
                     norm_sq += entry * entry;
                 }
-                for &position in self.tau.touched() {
-                    *self.tau_dense.at_mut(position)? =
-                        self.tau.get(position).ok_or(Error::DimensionMismatch)?;
-                }
-                self.scatter_alpha()?;
                 self.core
                     .weights_mut()
-                    .update_steepest_edge(leaving, &self.alpha_dense, &self.tau_dense, norm_sq)
+                    .update_steepest_edge_sparse(leaving, &self.alpha, &self.tau, norm_sq)
                     .map(|()| false)
             }
             PricingWeights::Devex { .. } => {
                 let norm_sq = self.reference_norm_sq(leaving_col)?;
-                self.scatter_alpha()?;
-                self.core.weights_mut().update_devex(
+                self.core.weights_mut().update_devex_sparse(
                     leaving,
-                    &self.alpha_dense,
+                    &self.alpha,
                     norm_sq,
                     DEFAULT_DEVEX_RESET_PERIOD,
                 )
             }
         };
-        for &position in self.alpha.touched() {
-            *self.alpha_dense.at_mut(position)? = 0.0;
-        }
-        for &position in self.tau.touched() {
-            *self.tau_dense.at_mut(position)? = 0.0;
-        }
         let restart = match result {
             Ok(due) => due,
             Err(err) if Self::is_recoverable(err) => true,
@@ -437,14 +441,6 @@ impl DualEngine<'_, '_> {
         self.reference.clear();
         for (_, &col) in self.core.state().partition().basic_cols().iter() {
             let _ = self.reference.insert(col);
-        }
-        Ok(())
-    }
-
-    fn scatter_alpha(&mut self) -> Result<(), Error> {
-        for &position in self.alpha.touched() {
-            *self.alpha_dense.at_mut(position)? =
-                self.alpha.get(position).ok_or(Error::DimensionMismatch)?;
         }
         Ok(())
     }

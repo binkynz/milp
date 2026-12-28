@@ -1,180 +1,18 @@
-//! Sparse Markowitz LU factorization with threshold partial pivoting and
-//! deterministic tie-breaking.
+//! Sparse Markowitz LU factorization with flat peer-indexed storage, lazy degree
+//! buckets, singleton fast paths, threshold partial pivoting, and deterministic
+//! tie-breaking.
 
-use std::collections::BTreeMap;
+mod active;
 
 use milp_core::index::IndexVec;
 use milp_core::sparse::Lines;
-use milp_core::util::u32_to_usize;
 
+use self::active::{ABSENT, Active, ColEntry, RowEntry};
 use super::Factorization;
 use crate::error::Error;
 use crate::policy::SimplexPolicy;
 use crate::slot::{self, Position, Row};
-
-struct Active {
-    dim: usize,
-    rows: IndexVec<Row, BTreeMap<Position, f64>>,
-    cols: IndexVec<Position, BTreeMap<Row, f64>>,
-    row_done: IndexVec<Row, bool>,
-    col_done: IndexVec<Position, bool>,
-    col_max: IndexVec<Position, f64>,
-    max_initial: f64,
-    max_seen: f64,
-}
-
-impl Active {
-    fn from_columns(dim: usize, columns: &Lines<Row, f64>, zero_tol: f64) -> Result<Active, Error> {
-        if u32_to_usize(columns.line_count()) != dim {
-            return Err(Error::DimensionMismatch);
-        }
-        let mut rows: IndexVec<Row, BTreeMap<Position, f64>> = IndexVec::with_capacity(dim);
-        rows.fill(dim, BTreeMap::new());
-        let mut cols: IndexVec<Position, BTreeMap<Row, f64>> = IndexVec::with_capacity(dim);
-        cols.fill(dim, BTreeMap::new());
-        let mut row_done: IndexVec<Row, bool> = IndexVec::with_capacity(dim);
-        row_done.fill(dim, false);
-        let mut col_done: IndexVec<Position, bool> = IndexVec::with_capacity(dim);
-        col_done.fill(dim, false);
-        let mut col_max: IndexVec<Position, f64> = IndexVec::with_capacity(dim);
-        col_max.fill(dim, 0.0);
-
-        let mut max_initial = 0.0_f64;
-        for col_u32 in 0..columns.line_count() {
-            let Some((row_slice, val_slice)) = columns.line(col_u32) else {
-                continue;
-            };
-            let pos = Position::new(col_u32);
-            let mut local_max = 0.0_f64;
-            for (&row, &val) in row_slice.iter().zip(val_slice) {
-                if row.index() >= dim {
-                    return Err(Error::DimensionMismatch);
-                }
-                if !val.is_finite() {
-                    return Err(Error::NumericalFailure { stage: "lu_input" });
-                }
-                let mag = val.abs();
-                if mag.total_cmp(&zero_tol).is_le() {
-                    continue;
-                }
-                if mag.total_cmp(&local_max).is_gt() {
-                    local_max = mag;
-                }
-                if mag.total_cmp(&max_initial).is_gt() {
-                    max_initial = mag;
-                }
-                let row_map = rows.get_mut(row).ok_or(Error::DimensionMismatch)?;
-                let col_entries = cols.get_mut(pos).ok_or(Error::DimensionMismatch)?;
-                let _ = row_map.insert(pos, val);
-                let _ = col_entries.insert(row, val);
-            }
-            if let Some(slot_max) = col_max.get_mut(pos) {
-                *slot_max = local_max;
-            }
-        }
-
-        Ok(Active {
-            dim,
-            rows,
-            cols,
-            row_done,
-            col_done,
-            col_max,
-            max_initial,
-            max_seen: max_initial,
-        })
-    }
-
-    fn refresh_col_max(&mut self, col: Position) {
-        let max_mag = self.cols.get(col).map_or(0.0, |entries| {
-            entries
-                .values()
-                .map(|val| val.abs())
-                .max_by(f64::total_cmp)
-                .unwrap_or(0.0)
-        });
-        if let Some(slot_max) = self.col_max.get_mut(col) {
-            *slot_max = max_mag;
-        }
-    }
-
-    fn select_pivot(&self, markowitz_tol: f64, pivot_tol: f64) -> Option<(Row, Position, f64)> {
-        let mut best: Option<(usize, f64, Row, Position, f64)> = None;
-        let mut fallback: Option<(f64, Row, Position, f64)> = None;
-
-        for (col, entries) in self.cols.iter() {
-            if self.col_done.get(col).copied().unwrap_or(true) || entries.is_empty() {
-                continue;
-            }
-            let c_len = entries.len();
-            let c_max = self.col_max.get(col).copied().unwrap_or(0.0);
-            let threshold = milp_core::util::f64_max(markowitz_tol * c_max, pivot_tol);
-
-            for (&row, &val) in entries {
-                if self.row_done.get(row).copied().unwrap_or(true) {
-                    continue;
-                }
-                let mag = val.abs();
-                if mag.total_cmp(&pivot_tol).is_lt() {
-                    continue;
-                }
-                if Self::is_better_fallback(fallback, mag, row, col) {
-                    fallback = Some((mag, row, col, val));
-                }
-                if mag.total_cmp(&threshold).is_lt() {
-                    continue;
-                }
-                let r_len = self.rows.get(row).map_or(self.dim, BTreeMap::len);
-                let cost = r_len
-                    .saturating_sub(1)
-                    .saturating_mul(c_len.saturating_sub(1));
-                if Self::is_better_markowitz(best, cost, mag, row, col) {
-                    best = Some((cost, mag, row, col, val));
-                }
-            }
-        }
-
-        if let Some((_, _, row, col, val)) = best {
-            Some((row, col, val))
-        } else {
-            fallback.map(|(_, row, col, val)| (row, col, val))
-        }
-    }
-
-    fn is_better_fallback(
-        current: Option<(f64, Row, Position, f64)>,
-        mag: f64,
-        row: Row,
-        col: Position,
-    ) -> bool {
-        match current {
-            None => true,
-            Some((cur_mag, cur_row, cur_col, _)) => mag
-                .total_cmp(&cur_mag)
-                .then_with(|| cur_row.cmp(&row))
-                .then_with(|| cur_col.cmp(&col))
-                .is_gt(),
-        }
-    }
-
-    fn is_better_markowitz(
-        current: Option<(usize, f64, Row, Position, f64)>,
-        cost: usize,
-        mag: f64,
-        row: Row,
-        col: Position,
-    ) -> bool {
-        match current {
-            None => true,
-            Some((cur_cost, cur_mag, cur_row, cur_col, _)) => cur_cost
-                .cmp(&cost)
-                .then_with(|| mag.total_cmp(&cur_mag))
-                .then_with(|| cur_row.cmp(&row))
-                .then_with(|| cur_col.cmp(&col))
-                .is_gt(),
-        }
-    }
-}
+use crate::vector::Table;
 
 struct Factors {
     row_perm: IndexVec<Position, Row>,
@@ -241,11 +79,7 @@ impl Factors {
             let raw_col = std::mem::take(raw_col_slot);
             let mut mapped: Vec<(Position, f64)> = Vec::with_capacity(raw_col.len());
             for (row, val) in raw_col {
-                let row_step = self
-                    .inv_row_perm
-                    .get(row)
-                    .copied()
-                    .ok_or(Error::DimensionMismatch)?;
+                let row_step = self.inv_row_perm.at(row)?;
                 mapped.push((row_step, val));
             }
             mapped.sort_by_key(|&(pos, _)| pos);
@@ -265,11 +99,7 @@ impl Factors {
             let raw_row = std::mem::take(raw_row_slot);
             let mut mapped: Vec<(Position, f64)> = Vec::with_capacity(raw_row.len());
             for (orig_col, val) in raw_row {
-                let col_step = self
-                    .inv_col_perm
-                    .get(orig_col)
-                    .copied()
-                    .ok_or(Error::DimensionMismatch)?;
+                let col_step = self.inv_col_perm.at(orig_col)?;
                 mapped.push((col_step, val));
                 if let Some(u_col) = self.upper_cols.get_mut(col_step) {
                     u_col.push((step_pos, val));
@@ -320,13 +150,36 @@ impl Factors {
     }
 }
 
+/// Outcome of a Markowitz LU factorization attempt that exposes uncovered rows and
+/// dependent column slots on rank deficiency for targeted singular-slot repair.
+#[derive(Debug)]
+pub(crate) enum FactorAttempt {
+    Factored(Box<Factorization>),
+    Singular {
+        rank: usize,
+        missing_rows: Vec<Row>,
+        singular_cols: Vec<Position>,
+    },
+}
+
 pub(super) fn factorize(
     dim: usize,
     columns: &Lines<Row, f64>,
     policy: &SimplexPolicy,
 ) -> Result<Factorization, Error> {
+    match factorize_with_tol(dim, columns, policy, policy.markowitz_tol().get())? {
+        FactorAttempt::Factored(factor) => Ok(*factor),
+        FactorAttempt::Singular { rank, .. } => Err(Error::SingularBasis { rank, dim }),
+    }
+}
+
+pub(super) fn factorize_with_tol(
+    dim: usize,
+    columns: &Lines<Row, f64>,
+    policy: &SimplexPolicy,
+    markowitz_tol: f64,
+) -> Result<FactorAttempt, Error> {
     let _ = slot::checked_len("factor.dim", dim)?;
-    let markowitz_tol = policy.markowitz_tol().get();
     let pivot_tol = policy.pivot_tol().get();
     let zero_tol = policy.zero_tol().get();
     let growth_limit = policy.growth_limit().get();
@@ -334,41 +187,72 @@ pub(super) fn factorize(
     let mut active = Active::from_columns(dim, columns, zero_tol)?;
     let mut factors = Factors::new(dim)?;
     let growth_cap = active.max_initial * growth_limit;
+    let mut touched_rows: Vec<Row> = Vec::new();
     let mut touched_cols: Vec<Position> = Vec::new();
 
     for step in 0..dim {
-        let Some((piv_row, piv_col, piv_val)) = active.select_pivot(markowitz_tol, pivot_tol)
+        let Some((piv_row, piv_col, piv_val)) = active.select_pivot(markowitz_tol, pivot_tol)?
         else {
-            return Err(Error::SingularBasis { rank: step, dim });
+            let missing_rows: Vec<Row> = active
+                .row_done
+                .iter()
+                .filter_map(|(r, &done)| (!done).then_some(r))
+                .collect();
+            let singular_cols: Vec<Position> = active
+                .col_done
+                .iter()
+                .filter_map(|(c, &done)| (!done).then_some(c))
+                .collect();
+            return Ok(FactorAttempt::Singular {
+                rank: step,
+                missing_rows,
+                singular_cols,
+            });
         };
         let step_pos = slot::key_from_usize::<Position>("factor.steps", step)?;
         record_pivot(&mut factors, step_pos, piv_row, piv_col, piv_val)?;
 
-        let row_entries = take_row_entries(&mut active, piv_row, piv_col)?;
-        let col_entries = take_col_entries(&mut active, piv_row, piv_col)?;
+        let row_entries = take_row_entries(&mut active, piv_row, piv_col, &mut touched_cols)?;
+        let col_entries = take_col_entries(&mut active, piv_row, piv_col, &mut touched_rows)?;
         let inv_piv = 1.0 / piv_val;
         if !inv_piv.is_finite() {
             return Err(Error::NumericalFailure { stage: "lu_pivot" });
         }
 
-        touched_cols.clear();
-        for &(j, _) in &row_entries {
-            touched_cols.push(j);
-        }
-
         let mut multipliers: Vec<(Row, f64)> = Vec::with_capacity(col_entries.len());
-        for (i, a_ik) in col_entries {
-            let mult = a_ik * inv_piv;
-            if mult.abs().total_cmp(&zero_tol).is_le() {
-                continue;
+        if row_entries.is_empty() {
+            for (i, a_ik) in col_entries {
+                let mult = a_ik * inv_piv;
+                if mult.abs().total_cmp(&zero_tol).is_gt() {
+                    multipliers.push((i, mult));
+                }
             }
-            multipliers.push((i, mult));
-            apply_schur_update(&mut active, i, mult, &row_entries, zero_tol, growth_cap)?;
+        } else {
+            for (i, a_ik) in col_entries {
+                let mult = a_ik * inv_piv;
+                if mult.abs().total_cmp(&zero_tol).is_le() {
+                    continue;
+                }
+                multipliers.push((i, mult));
+                apply_schur_update(&mut active, i, mult, &row_entries, zero_tol, growth_cap)?;
+            }
         }
 
-        for &j in &touched_cols {
-            active.refresh_col_max(j);
+        // Re-bucket only rows and columns whose degree actually changed.
+        for &row in &touched_rows {
+            if !active.row_done.at(row)? {
+                let deg = active.rows.get(row).ok_or(Error::DimensionMismatch)?.len();
+                active.push_row_bucket(row, deg);
+            }
         }
+        for &col in &touched_cols {
+            if !active.col_done.at(col)? {
+                let deg = active.cols.get(col).ok_or(Error::DimensionMismatch)?.len();
+                active.push_col_bucket(col, deg);
+            }
+        }
+        active.flush_dirty_col_max()?;
+
         if let Some(raw_l) = factors.raw_lower.get_mut(step_pos) {
             *raw_l = multipliers;
         }
@@ -382,7 +266,7 @@ pub(super) fn factorize(
     let mut fact = factors.finalize_permutations(dim)?;
     fact.max_initial_entry = max_initial;
     fact.max_pivot_entry = max_seen;
-    Ok(fact)
+    Ok(FactorAttempt::Factored(Box::new(fact)))
 }
 
 fn record_pivot(
@@ -396,30 +280,12 @@ fn record_pivot(
     if !inv_piv.is_finite() {
         return Err(Error::NumericalFailure { stage: "lu_pivot" });
     }
-    *factors
-        .row_perm
-        .get_mut(step_pos)
-        .ok_or(Error::DimensionMismatch)? = piv_row;
-    *factors
-        .inv_row_perm
-        .get_mut(piv_row)
-        .ok_or(Error::DimensionMismatch)? = step_pos;
-    *factors
-        .col_perm
-        .get_mut(step_pos)
-        .ok_or(Error::DimensionMismatch)? = piv_col;
-    *factors
-        .inv_col_perm
-        .get_mut(piv_col)
-        .ok_or(Error::DimensionMismatch)? = step_pos;
-    *factors
-        .upper_diag
-        .get_mut(step_pos)
-        .ok_or(Error::DimensionMismatch)? = piv_val;
-    *factors
-        .upper_diag_inv
-        .get_mut(step_pos)
-        .ok_or(Error::DimensionMismatch)? = inv_piv;
+    *factors.row_perm.at_mut(step_pos)? = piv_row;
+    *factors.inv_row_perm.at_mut(piv_row)? = step_pos;
+    *factors.col_perm.at_mut(step_pos)? = piv_col;
+    *factors.inv_col_perm.at_mut(piv_col)? = step_pos;
+    *factors.upper_diag.at_mut(step_pos)? = piv_val;
+    *factors.upper_diag_inv.at_mut(step_pos)? = inv_piv;
     Ok(())
 }
 
@@ -427,22 +293,34 @@ fn take_row_entries(
     active: &mut Active,
     piv_row: Row,
     piv_col: Position,
+    touched_cols: &mut Vec<Position>,
 ) -> Result<Vec<(Position, f64)>, Error> {
-    *active
-        .row_done
-        .get_mut(piv_row)
-        .ok_or(Error::DimensionMismatch)? = true;
-    let row_map = active
+    *active.row_done.at_mut(piv_row)? = true;
+    touched_cols.clear();
+    let row_len = active
         .rows
-        .get_mut(piv_row)
-        .ok_or(Error::DimensionMismatch)?;
-    let mut entries: Vec<(Position, f64)> = Vec::with_capacity(row_map.len());
-    for (col, val) in std::mem::take(row_map) {
-        if let Some(col_map) = active.cols.get_mut(col) {
-            let _ = col_map.remove(&piv_row);
-        }
-        if col != piv_col {
-            entries.push((col, val));
+        .get(piv_row)
+        .ok_or(Error::DimensionMismatch)?
+        .len();
+    let mut entries: Vec<(Position, f64)> = Vec::with_capacity(row_len);
+    while !active
+        .rows
+        .get(piv_row)
+        .ok_or(Error::DimensionMismatch)?
+        .is_empty()
+    {
+        let removed = active.remove_at_row(piv_row, 0)?;
+        if removed.col != piv_col {
+            entries.push((removed.col, removed.val));
+            touched_cols.push(removed.col);
+            if removed
+                .val
+                .abs()
+                .total_cmp(&active.col_max.at(removed.col)?)
+                .is_ge()
+            {
+                active.mark_col_dirty(removed.col)?;
+            }
         }
     }
     Ok(entries)
@@ -452,22 +330,27 @@ fn take_col_entries(
     active: &mut Active,
     piv_row: Row,
     piv_col: Position,
+    touched_rows: &mut Vec<Row>,
 ) -> Result<Vec<(Row, f64)>, Error> {
-    *active
-        .col_done
-        .get_mut(piv_col)
-        .ok_or(Error::DimensionMismatch)? = true;
-    let col_map = active
+    *active.col_done.at_mut(piv_col)? = true;
+    touched_rows.clear();
+    let col_len = active
         .cols
-        .get_mut(piv_col)
-        .ok_or(Error::DimensionMismatch)?;
-    let mut entries: Vec<(Row, f64)> = Vec::with_capacity(col_map.len());
-    for (row, val) in std::mem::take(col_map) {
-        if let Some(row_map) = active.rows.get_mut(row) {
-            let _ = row_map.remove(&piv_col);
-        }
-        if row != piv_row {
-            entries.push((row, val));
+        .get(piv_col)
+        .ok_or(Error::DimensionMismatch)?
+        .len();
+    let mut entries: Vec<(Row, f64)> = Vec::with_capacity(col_len);
+    while let Some(first) = active
+        .cols
+        .get(piv_col)
+        .ok_or(Error::DimensionMismatch)?
+        .first()
+        .copied()
+    {
+        let removed = active.remove_at_row(first.row, first.peer)?;
+        if first.row != piv_row {
+            entries.push((first.row, removed.val));
+            touched_rows.push(first.row);
         }
     }
     Ok(entries)
@@ -481,9 +364,24 @@ fn apply_schur_update(
     zero_tol: f64,
     growth_cap: f64,
 ) -> Result<(), Error> {
+    // Populate O(1) lookup indices for `row`.
+    let row_slice = active.rows.get(row).ok_or(Error::DimensionMismatch)?;
+    for (idx, entry) in row_slice.iter().enumerate() {
+        *active.row_lookup.at_mut(entry.col)? = idx;
+    }
+
     for &(col, u_kj) in row_entries {
-        let row_map = active.rows.get_mut(row).ok_or(Error::DimensionMismatch)?;
-        let prev = row_map.get(&col).copied().unwrap_or(0.0);
+        let lookup_idx = active.row_lookup.at(col)?;
+        let prev = if lookup_idx == ABSENT {
+            0.0
+        } else {
+            active
+                .rows
+                .get(row)
+                .and_then(|v| v.get(lookup_idx))
+                .ok_or(Error::DimensionMismatch)?
+                .val
+        };
         let next = prev - mult * u_kj;
         if !next.is_finite() {
             return Err(Error::NumericalFailure { stage: "lu_growth" });
@@ -495,17 +393,68 @@ fn apply_schur_update(
         if mag.total_cmp(&active.max_seen).is_gt() {
             active.max_seen = mag;
         }
+
         if mag.total_cmp(&zero_tol).is_le() {
-            let _ = row_map.remove(&col);
-            if let Some(col_map) = active.cols.get_mut(col) {
-                let _ = col_map.remove(&row);
+            if lookup_idx != ABSENT {
+                let row_vec = active.rows.get_mut(row).ok_or(Error::DimensionMismatch)?;
+                let last_idx = row_vec.len().saturating_sub(1);
+                if lookup_idx != last_idx {
+                    let moved_col = row_vec.get(last_idx).ok_or(Error::DimensionMismatch)?.col;
+                    *active.row_lookup.at_mut(moved_col)? = lookup_idx;
+                }
+                let _ = active.remove_at_row(row, lookup_idx)?;
+                *active.row_lookup.at_mut(col)? = ABSENT;
+                if prev.abs().total_cmp(&active.col_max.at(col)?).is_ge() {
+                    active.mark_col_dirty(col)?;
+                }
+            }
+        } else if lookup_idx != ABSENT {
+            let entry = active
+                .rows
+                .get_mut(row)
+                .and_then(|v| v.get_mut(lookup_idx))
+                .ok_or(Error::DimensionMismatch)?;
+            let peer = entry.peer;
+            entry.val = next;
+            let col_entry = active
+                .cols
+                .get_mut(col)
+                .and_then(|v| v.get_mut(peer))
+                .ok_or(Error::DimensionMismatch)?;
+            col_entry.val = next;
+            let cur_max = active.col_max.at(col)?;
+            if mag.total_cmp(&cur_max).is_gt() {
+                *active.col_max.at_mut(col)? = mag;
+            } else if prev.abs().total_cmp(&cur_max).is_ge() && mag.total_cmp(&prev.abs()).is_lt() {
+                active.mark_col_dirty(col)?;
             }
         } else {
-            let _ = row_map.insert(col, next);
-            if let Some(col_map) = active.cols.get_mut(col) {
-                let _ = col_map.insert(row, next);
+            let row_vec = active.rows.get_mut(row).ok_or(Error::DimensionMismatch)?;
+            let col_vec = active.cols.get_mut(col).ok_or(Error::DimensionMismatch)?;
+            let r_idx = row_vec.len();
+            let c_idx = col_vec.len();
+            row_vec.push(RowEntry {
+                col,
+                val: next,
+                peer: c_idx,
+            });
+            col_vec.push(ColEntry {
+                row,
+                val: next,
+                peer: r_idx,
+            });
+            *active.row_lookup.at_mut(col)? = r_idx;
+            let cur_max = active.col_max.at(col)?;
+            if mag.total_cmp(&cur_max).is_gt() {
+                *active.col_max.at_mut(col)? = mag;
             }
         }
+    }
+
+    // Clear lookup table entries touched by this row.
+    let row_slice = active.rows.get(row).ok_or(Error::DimensionMismatch)?;
+    for entry in row_slice {
+        *active.row_lookup.at_mut(entry.col)? = ABSENT;
     }
     Ok(())
 }

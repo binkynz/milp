@@ -28,6 +28,8 @@ use milp_core::sparse::{Lines, Scattered};
 use milp_core::util::u64_to_f64;
 
 pub use self::eta::RowEta;
+pub(crate) use self::lu::FactorAttempt;
+pub(crate) use self::solve::SolveScratch;
 use crate::error::Error;
 use crate::policy::SimplexPolicy;
 use crate::slot::{self, Position, Row};
@@ -73,6 +75,30 @@ impl Factorization {
         policy: &SimplexPolicy,
     ) -> Result<Factorization, Error> {
         lu::factorize(dim, columns, policy)
+    }
+
+    /// Factorizes with an explicit Markowitz threshold overriding `policy.markowitz_tol()`.
+    pub(crate) fn factorize_with_tol(
+        dim: usize,
+        columns: &Lines<Row, f64>,
+        policy: &SimplexPolicy,
+        markowitz_tol: f64,
+    ) -> Result<Factorization, Error> {
+        match lu::factorize_with_tol(dim, columns, policy, markowitz_tol)? {
+            lu::FactorAttempt::Factored(factor) => Ok(*factor),
+            lu::FactorAttempt::Singular { rank, .. } => Err(Error::SingularBasis { rank, dim }),
+        }
+    }
+
+    /// Factorizes with an explicit Markowitz threshold, returning exact uncovered rows
+    /// and dependent basis column slots when singular.
+    pub(crate) fn factorize_attempt(
+        dim: usize,
+        columns: &Lines<Row, f64>,
+        policy: &SimplexPolicy,
+        markowitz_tol: f64,
+    ) -> Result<FactorAttempt, Error> {
+        lu::factorize_with_tol(dim, columns, policy, markowitz_tol)
     }
 
     /// Factorizes a `dim × dim` basis matrix given as `(row, pos, value)` triplets.
@@ -248,6 +274,26 @@ impl Factorization {
         eta::update(self, leaving, spike, pivot_tol, zero_tol)
     }
 
+    /// Applies an in-place Forrest-Tomlin update from a sparse `spike` using reusable scratch.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "borrows caller's reusable sparse solve workspace to avoid per-pivot allocations"
+    )]
+    pub(crate) fn update_sparse(
+        &mut self,
+        leaving: Position,
+        spike: &Scattered<Row>,
+        pivot_tol: f64,
+        zero_tol: f64,
+        marks: &mut Scattered<Position>,
+        work: &mut IndexVec<Position, f64>,
+        scratch: &mut SolveScratch,
+    ) -> Result<(), Error> {
+        eta::update_sparse(
+            self, leaving, spike, pivot_tol, zero_tol, marks, work, scratch,
+        )
+    }
+
     /// Solves `B x = rhs` via forward/backward triangular solves and eta application.
     ///
     /// # Errors
@@ -281,7 +327,20 @@ impl Factorization {
         work: &mut IndexVec<Position, f64>,
         zero_tol: f64,
     ) -> Result<(), Error> {
-        solve::ftran_sparse(self, rhs, out, work, zero_tol)
+        let mut scratch = SolveScratch::default();
+        solve::ftran_sparse_with(self, rhs, out, work, zero_tol, &mut scratch)
+    }
+
+    /// Solves `B x = rhs` into `out`, reusing `scratch` to avoid per-call allocations.
+    pub(crate) fn ftran_sparse_with(
+        &self,
+        rhs: &Scattered<Row>,
+        out: &mut Scattered<Position>,
+        work: &mut IndexVec<Position, f64>,
+        zero_tol: f64,
+        scratch: &mut SolveScratch,
+    ) -> Result<(), Error> {
+        solve::ftran_sparse_with(self, rhs, out, work, zero_tol, scratch)
     }
 
     /// Solves `B^T y = rhs` into `out`, exploiting sparsity of `rhs` and intermediate vectors.
@@ -297,7 +356,20 @@ impl Factorization {
         work: &mut IndexVec<Position, f64>,
         zero_tol: f64,
     ) -> Result<(), Error> {
-        solve::btran_sparse(self, rhs, out, work, zero_tol)
+        let mut scratch = SolveScratch::default();
+        solve::btran_sparse_with(self, rhs, out, work, zero_tol, &mut scratch)
+    }
+
+    /// Solves `B^T y = rhs` into `out`, reusing `scratch` to avoid per-call allocations.
+    pub(crate) fn btran_sparse_with(
+        &self,
+        rhs: &Scattered<Position>,
+        out: &mut Scattered<Row>,
+        work: &mut IndexVec<Position, f64>,
+        zero_tol: f64,
+        scratch: &mut SolveScratch,
+    ) -> Result<(), Error> {
+        solve::btran_sparse_with(self, rhs, out, work, zero_tol, scratch)
     }
 }
 

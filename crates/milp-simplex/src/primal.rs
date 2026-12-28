@@ -146,6 +146,7 @@ struct PrimalEngine<'a, 'c> {
     /// `a_j^T edge_rho` on the support of `alpha_row`; zero-length as `edge_rho`.
     edge_dots: Scattered<Col>,
     pos_work: IndexVec<Position, f64>,
+    solve_scratch: crate::factor::SolveScratch,
     breakpoints: Vec<Breakpoint>,
 }
 
@@ -186,6 +187,7 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
             edge_rho: Scattered::new(edge_rows),
             edge_dots: Scattered::new(edge_cols),
             pos_work: zeros,
+            solve_scratch: crate::factor::SolveScratch::default(),
             breakpoints: Vec::new(),
         })
     }

@@ -9,12 +9,14 @@
 //!   reset counter.
 
 use milp_core::index::{BitSet, IndexVec};
+use milp_core::sparse::Scattered;
 use milp_core::units::FiniteF64;
-use milp_core::util::u32_to_usize;
+use milp_core::util::{f64_max, u32_to_usize};
 
 use crate::error::Error;
 use crate::policy::PricingMode;
 use crate::slot::Position;
+use crate::vector::Table;
 
 /// Default maximum Devex updates executed before resetting the reference framework.
 pub const DEFAULT_DEVEX_RESET_PERIOD: u32 = 25;
@@ -150,12 +152,7 @@ impl PricingWeights {
                 ..
             } => {
                 let slot = weights.get_mut(position).ok_or(Error::DimensionMismatch)?;
-                let floor = min_weight.get();
-                *slot = if value.is_finite() && value.total_cmp(&floor).is_gt() {
-                    value
-                } else {
-                    floor
-                };
+                *slot = PricingWeights::clamp_weight(value, min_weight.get());
                 Ok(())
             }
         }
@@ -196,7 +193,7 @@ impl PricingWeights {
         if pivot_col.len() != dim || tau.len() != dim || leaving.index() >= dim {
             return Err(Error::DimensionMismatch);
         }
-        let alpha_p = pivot_col.get(leaving).copied().unwrap_or(0.0);
+        let alpha_p = pivot_col.at(leaving)?;
         if !alpha_p.is_finite() || alpha_p.total_cmp(&0.0).is_eq() {
             return Err(Error::NumericalFailure {
                 stage: "steepest_edge_pivot",
@@ -208,7 +205,7 @@ impl PricingWeights {
             if pivot_row_norm_sq.is_finite() && pivot_row_norm_sq.total_cmp(&floor).is_gt() {
                 pivot_row_norm_sq
             } else {
-                milp_core::util::f64_max(weights.get(leaving).copied().unwrap_or(1.0), floor)
+                f64_max(weights.at(leaving)?, floor)
             };
         let inv_alpha_p = 1.0 / alpha_p;
 
@@ -218,15 +215,79 @@ impl PricingWeights {
                 *weight_slot = PricingWeights::clamp_weight(next, floor);
                 continue;
             }
-            let alpha_i = pivot_col.get(pos).copied().unwrap_or(0.0);
+            let alpha_i = pivot_col.at(pos)?;
             if alpha_i == 0.0 {
                 continue;
             }
             let ratio = alpha_i * inv_alpha_p;
-            let tau_i = tau.get(pos).copied().unwrap_or(0.0);
+            let tau_i = tau.at(pos)?;
             let next = *weight_slot - 2.0 * ratio * tau_i + ratio * ratio * gamma_p;
             *weight_slot = PricingWeights::clamp_weight(next, floor);
         }
+        Ok(())
+    }
+
+    /// Applies the exact Forrest-Goldfarb dual steepest-edge update across the sparse
+    /// support of `pivot_col` (`O(nnz(pivot_col))`).
+    pub(crate) fn update_steepest_edge_sparse(
+        &mut self,
+        leaving: Position,
+        pivot_col: &Scattered<Position>,
+        tau: &Scattered<Position>,
+        pivot_row_norm_sq: f64,
+    ) -> Result<(), Error> {
+        let PricingWeights::SteepestEdge {
+            weights,
+            min_weight,
+        } = self
+        else {
+            return Ok(());
+        };
+        let dim = weights.len();
+        if u32_to_usize(pivot_col.len()) != dim
+            || u32_to_usize(tau.len()) != dim
+            || leaving.index() >= dim
+        {
+            return Err(Error::DimensionMismatch);
+        }
+        let alpha_p = pivot_col.get(leaving).ok_or(Error::NumericalFailure {
+            stage: "steepest_edge_pivot",
+        })?;
+        if !alpha_p.is_finite() || alpha_p.total_cmp(&0.0).is_eq() {
+            return Err(Error::NumericalFailure {
+                stage: "steepest_edge_pivot",
+            });
+        }
+
+        let floor = min_weight.get();
+        let gamma_p =
+            if pivot_row_norm_sq.is_finite() && pivot_row_norm_sq.total_cmp(&floor).is_gt() {
+                pivot_row_norm_sq
+            } else {
+                f64_max(weights.at(leaving)?, floor)
+            };
+        let inv_alpha_p = 1.0 / alpha_p;
+
+        for &pos in pivot_col.touched() {
+            if pos == leaving {
+                continue;
+            }
+            let alpha_i = pivot_col.get(pos).ok_or(Error::DimensionMismatch)?;
+            if alpha_i == 0.0 {
+                continue;
+            }
+            let ratio = alpha_i * inv_alpha_p;
+            let tau_i = if tau.is_marked(pos) {
+                tau.get(pos).ok_or(Error::DimensionMismatch)?
+            } else {
+                0.0
+            };
+            let weight_slot = weights.at_mut(pos)?;
+            let next = *weight_slot - 2.0 * ratio * tau_i + ratio * ratio * gamma_p;
+            *weight_slot = PricingWeights::clamp_weight(next, floor);
+        }
+        let next_leaving = gamma_p * inv_alpha_p * inv_alpha_p;
+        *weights.at_mut(leaving)? = PricingWeights::clamp_weight(next_leaving, floor);
         Ok(())
     }
 
@@ -259,7 +320,7 @@ impl PricingWeights {
         if pivot_col.len() != dim || leaving.index() >= dim {
             return Err(Error::DimensionMismatch);
         }
-        let alpha_p = pivot_col.get(leaving).copied().unwrap_or(0.0);
+        let alpha_p = pivot_col.at(leaving)?;
         if !alpha_p.is_finite() || alpha_p.total_cmp(&0.0).is_eq() {
             return Err(Error::NumericalFailure {
                 stage: "devex_pivot",
@@ -270,7 +331,7 @@ impl PricingWeights {
         let ref_sq = if ref_norm_sq.is_finite() && ref_norm_sq.total_cmp(&floor).is_gt() {
             ref_norm_sq
         } else {
-            milp_core::util::f64_max(weights.get(leaving).copied().unwrap_or(1.0), floor)
+            f64_max(weights.at(leaving)?, floor)
         };
         let inv_alpha_p = 1.0 / alpha_p;
 
@@ -280,7 +341,7 @@ impl PricingWeights {
                 *weight_slot = PricingWeights::clamp_weight(next, floor);
                 continue;
             }
-            let alpha_i = pivot_col.get(pos).copied().unwrap_or(0.0);
+            let alpha_i = pivot_col.at(pos)?;
             if alpha_i == 0.0 {
                 continue;
             }
@@ -290,6 +351,67 @@ impl PricingWeights {
                 *weight_slot = PricingWeights::clamp_weight(estimate, floor);
             }
         }
+        let _ = framework.insert(leaving);
+        *updates_since_reset = updates_since_reset.saturating_add(1);
+        Ok(*updates_since_reset >= reset_period.max(1))
+    }
+
+    /// Applies an approximate Devex update across the sparse support of `pivot_col`
+    /// (`O(nnz(pivot_col))`) and returns `true` if a framework reset is due.
+    pub(crate) fn update_devex_sparse(
+        &mut self,
+        leaving: Position,
+        pivot_col: &Scattered<Position>,
+        ref_norm_sq: f64,
+        reset_period: u32,
+    ) -> Result<bool, Error> {
+        let PricingWeights::Devex {
+            weights,
+            framework,
+            min_weight,
+            updates_since_reset,
+        } = self
+        else {
+            return Ok(false);
+        };
+        let dim = weights.len();
+        if u32_to_usize(pivot_col.len()) != dim || leaving.index() >= dim {
+            return Err(Error::DimensionMismatch);
+        }
+        let alpha_p = pivot_col.get(leaving).ok_or(Error::NumericalFailure {
+            stage: "devex_pivot",
+        })?;
+        if !alpha_p.is_finite() || alpha_p.total_cmp(&0.0).is_eq() {
+            return Err(Error::NumericalFailure {
+                stage: "devex_pivot",
+            });
+        }
+
+        let floor = min_weight.get();
+        let ref_sq = if ref_norm_sq.is_finite() && ref_norm_sq.total_cmp(&floor).is_gt() {
+            ref_norm_sq
+        } else {
+            f64_max(weights.at(leaving)?, floor)
+        };
+        let inv_alpha_p = 1.0 / alpha_p;
+
+        for &pos in pivot_col.touched() {
+            if pos == leaving {
+                continue;
+            }
+            let alpha_i = pivot_col.get(pos).ok_or(Error::DimensionMismatch)?;
+            if alpha_i == 0.0 {
+                continue;
+            }
+            let ratio = alpha_i * inv_alpha_p;
+            let estimate = ratio * ratio * ref_sq;
+            let weight_slot = weights.at_mut(pos)?;
+            if estimate.is_finite() && estimate.total_cmp(weight_slot).is_gt() {
+                *weight_slot = PricingWeights::clamp_weight(estimate, floor);
+            }
+        }
+        let next_leaving = ref_sq * inv_alpha_p * inv_alpha_p;
+        *weights.at_mut(leaving)? = PricingWeights::clamp_weight(next_leaving, floor);
         let _ = framework.insert(leaving);
         *updates_since_reset = updates_since_reset.saturating_add(1);
         Ok(*updates_since_reset >= reset_period.max(1))
@@ -307,8 +429,9 @@ impl PricingWeights {
         }
     }
 
+    /// Clamps a pricing edge weight to at least `floor`, falling back to `floor` when non-finite.
     #[inline]
-    fn clamp_weight(value: f64, floor: f64) -> f64 {
+    pub(crate) fn clamp_weight(value: f64, floor: f64) -> f64 {
         if value.is_finite() && value.total_cmp(&floor).is_gt() {
             value
         } else {

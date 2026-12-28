@@ -4,7 +4,7 @@ use milp_core::index::{BitSet, IndexVec};
 use milp_core::sparse::Scattered;
 use milp_core::util::{i64_to_f64, u32_to_usize};
 
-use crate::basis::{DEFAULT_DEVEX_RESET_PERIOD, SimplexCore};
+use crate::basis::{DEFAULT_DEVEX_RESET_PERIOD, PricingWeights, SimplexCore};
 use crate::error::Error;
 use crate::model::Model;
 use crate::policy::PricingMode;
@@ -165,21 +165,27 @@ impl ColWeights {
         };
         let reference = milp_core::util::f64_max(entering_weight, floor);
         let mut largest = milp_core::units::Peak::ZERO;
+        let mut overflowed = false;
         for &col in alpha_row.touched() {
             if col == exchange.entering {
                 continue;
             }
             let alpha = alpha_row.get(col).ok_or(Error::DimensionMismatch)?;
             let ratio = alpha / exchange.alpha;
+            let estimate = ratio * ratio * reference;
+            if !estimate.is_finite() {
+                overflowed = true;
+                continue;
+            }
             let weight = weights.get_mut(col).ok_or(Error::DimensionMismatch)?;
-            *weight = milp_core::util::f64_max(*weight, ratio * ratio * reference);
+            *weight = PricingWeights::clamp_weight(estimate, *weight);
             largest.raise(*weight);
         }
         let leaving = weights
             .get_mut(exchange.leaving)
             .ok_or(Error::DimensionMismatch)?;
         let next = reference / (exchange.alpha * exchange.alpha);
-        let overflowed = !ColWeights::store_finite(leaving, milp_core::util::f64_max(next, 1.0));
+        overflowed |= !ColWeights::store_finite(leaving, milp_core::util::f64_max(next, 1.0));
         largest.raise(*leaving);
         *updates = updates.saturating_add(1);
         Ok(overflowed

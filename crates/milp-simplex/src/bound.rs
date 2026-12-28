@@ -189,6 +189,7 @@ pub fn implied_row_activity(
 /// # Errors
 ///
 /// Returns [`Error::DimensionMismatch`] if `row` is out of range or table lengths disagree.
+#[cfg(test)]
 pub fn is_row_redundant(
     model: &Model,
     bounds: &IndexVec<Var, Interval<i64>>,
@@ -213,6 +214,7 @@ pub fn is_row_redundant(
 /// # Errors
 ///
 /// Returns [`Error::DimensionMismatch`] if `row` is out of range or table lengths disagree.
+#[cfg(test)]
 pub fn is_row_infeasible(
     model: &Model,
     bounds: &IndexVec<Var, Interval<i64>>,

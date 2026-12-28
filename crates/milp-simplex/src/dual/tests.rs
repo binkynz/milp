@@ -705,7 +705,8 @@ fn refresh_drops_shifts_when_the_basis_turns_singular() {
         .expect("pivot");
     engine.core.invalidate_factor();
     engine.refresh().expect("refresh");
-    assert_eq!(engine.progress.logical_resets, 1);
+    // Targeted singular-slot repair cures the rank-1 defect without a full logical reset.
+    assert_eq!(engine.progress.logical_resets, 0);
     assert!(!engine.is_dirty());
 
     engine.core.invalidate_factor();

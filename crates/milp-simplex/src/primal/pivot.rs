@@ -19,8 +19,12 @@ impl PrimalEngine<'_, '_> {
     pub(super) fn transform_entering(&mut self, col: Col) -> Result<(), Error> {
         self.core
             .extract_col_sparse(self.model, col, &mut self.entering_col)?;
-        self.core
-            .solve_ftran_sparse(&self.entering_col, &mut self.alpha_col, &mut self.pos_work)
+        self.core.solve_ftran_sparse_with(
+            &self.entering_col,
+            &mut self.alpha_col,
+            &mut self.pos_work,
+            &mut self.solve_scratch,
+        )
     }
 
     /// Recomputes the reduced cost of `col` as `c_q - c_B^T alpha_col`.
@@ -195,8 +199,12 @@ impl PrimalEngine<'_, '_> {
 
     /// Solves `rho = B^-T btran_rhs` and prices it over the nonbasic columns.
     pub(super) fn solve_rho(&mut self) -> Result<(), Error> {
-        self.core
-            .solve_btran_sparse(&self.btran_rhs, &mut self.rho, &mut self.pos_work)?;
+        self.core.solve_btran_sparse_with(
+            &self.btran_rhs,
+            &mut self.rho,
+            &mut self.pos_work,
+            &mut self.solve_scratch,
+        )?;
         self.alpha_row.clear();
         let partition = self.core.state().partition();
         let scaling = self.core.scaling();
@@ -228,8 +236,12 @@ impl PrimalEngine<'_, '_> {
         if !matches!(self.col_weights, ColWeights::SteepestEdge { .. }) {
             return Ok(());
         }
-        self.core
-            .solve_btran_sparse(&self.alpha_col, &mut self.edge_rho, &mut self.pos_work)?;
+        self.core.solve_btran_sparse_with(
+            &self.alpha_col,
+            &mut self.edge_rho,
+            &mut self.pos_work,
+            &mut self.solve_scratch,
+        )?;
         self.edge_dots.clear();
         let scaling = self.core.scaling();
         let mut visited = 0_u64;

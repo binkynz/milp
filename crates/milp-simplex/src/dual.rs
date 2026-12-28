@@ -97,8 +97,7 @@ struct DualEngine<'a, 'clock> {
     /// Steepest-edge auxiliary vector, `B^-1 rho`.
     tau: Scattered<Position>,
     work: IndexVec<Position, f64>,
-    alpha_dense: IndexVec<Position, f64>,
-    tau_dense: IndexVec<Position, f64>,
+    solve_scratch: crate::factor::SolveScratch,
 }
 
 impl<'a, 'clock> DualEngine<'a, 'clock> {
@@ -132,9 +131,8 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
             flip_rhs: Scattered::new(rows),
             flip_sol: Scattered::new(rows),
             tau: Scattered::new(rows),
-            work: zeros.clone(),
-            alpha_dense: zeros.clone(),
-            tau_dense: zeros,
+            work: zeros,
+            solve_scratch: crate::factor::SolveScratch::default(),
         })
     }
 

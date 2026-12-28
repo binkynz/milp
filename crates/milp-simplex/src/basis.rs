@@ -14,7 +14,7 @@ pub use self::trigger::{RefactorReason, RefactorTrigger};
 pub use self::weights::{DEFAULT_DEVEX_RESET_PERIOD, PricingWeights};
 use crate::counter::RunControl;
 use crate::error::Error;
-use crate::factor::Factorization;
+use crate::factor::{FactorAttempt, Factorization, SolveScratch};
 use crate::model::Model;
 use crate::policy::SimplexPolicy;
 use crate::scale::Scaling;
@@ -24,6 +24,9 @@ use crate::vector::Table;
 
 /// Default residual drift multiplier above `primal_tol` / `dual_tol` triggering refactorization.
 const DRIFT_FACTOR: f64 = 100.0;
+
+/// Escalated Markowitz thresholds tried when factorization hits numerical growth/failure.
+const MARKOWITZ_LADDER: [f64; 2] = [0.5, 0.99];
 
 /// Single-owner simplex basis core pairing problem state, scaling, LU factors,
 /// pricing weights, and refactorization triggers.
@@ -36,6 +39,10 @@ pub struct SimplexCore {
     weights: PricingWeights,
     trigger: RefactorTrigger,
     recompute_count: u64,
+    pivot_spike: Scattered<Row>,
+    pivot_marks: Scattered<Position>,
+    pivot_work: IndexVec<Position, f64>,
+    pivot_scratch: SolveScratch,
 }
 
 impl SimplexCore {
@@ -58,6 +65,8 @@ impl SimplexCore {
                 * DRIFT_FACTOR;
         let drift_limit = FiniteF64::new(drift_raw).unwrap_or(FiniteF64::ONE);
         let trigger = RefactorTrigger::new(policy.refactor(), drift_limit);
+        let mut pivot_work: IndexVec<Position, f64> = IndexVec::with_capacity(model.row_count());
+        pivot_work.fill(model.row_count(), 0.0);
         Ok(SimplexCore {
             policy,
             scaling,
@@ -66,6 +75,10 @@ impl SimplexCore {
             weights,
             trigger,
             recompute_count: 0,
+            pivot_spike: Scattered::new(row_count_u32),
+            pivot_marks: Scattered::new(row_count_u32),
+            pivot_work,
+            pivot_scratch: SolveScratch::default(),
         })
     }
 
@@ -198,6 +211,20 @@ impl SimplexCore {
         factor.ftran_sparse(rhs, out, work, self.policy.zero_tol().get())
     }
 
+    /// Solves `B x = rhs` into `out` reusing `scratch` to avoid per-call allocations.
+    pub(crate) fn solve_ftran_sparse_with(
+        &self,
+        rhs: &Scattered<Row>,
+        out: &mut Scattered<Position>,
+        work: &mut IndexVec<Position, f64>,
+        scratch: &mut SolveScratch,
+    ) -> Result<(), Error> {
+        let factor = self.factor.as_ref().ok_or(Error::NumericalFailure {
+            stage: "missing_factor",
+        })?;
+        factor.ftran_sparse_with(rhs, out, work, self.policy.zero_tol().get(), scratch)
+    }
+
     /// Solves `B^T y = rhs` into `out` via hyper-sparse reach-based BTRAN.
     ///
     /// # Errors
@@ -216,6 +243,20 @@ impl SimplexCore {
         factor.btran_sparse(rhs, out, work, self.policy.zero_tol().get())
     }
 
+    /// Solves `B^T y = rhs` into `out` reusing `scratch` to avoid per-call allocations.
+    pub(crate) fn solve_btran_sparse_with(
+        &self,
+        rhs: &Scattered<Position>,
+        out: &mut Scattered<Row>,
+        work: &mut IndexVec<Position, f64>,
+        scratch: &mut SolveScratch,
+    ) -> Result<(), Error> {
+        let factor = self.factor.as_ref().ok_or(Error::NumericalFailure {
+            stage: "missing_factor",
+        })?;
+        factor.btran_sparse_with(rhs, out, work, self.policy.zero_tol().get(), scratch)
+    }
+
     /// Extracts the scaled column vector of `col` into reusable sparse buffer `out`.
     ///
     /// # Errors
@@ -228,30 +269,13 @@ impl SimplexCore {
         col: Col,
         out: &mut Scattered<Row>,
     ) -> Result<(), Error> {
-        let dim = model.row_count();
-        if u32_to_usize(out.len()) != dim {
-            return Err(Error::DimensionMismatch);
-        }
-        out.clear();
-        match state::classify_col(model.var_count(), dim, col)? {
-            ColumnKind::Structural(var) => {
-                let (rows, coeffs) = model.col(var).ok_or(Error::DimensionMismatch)?;
-                for (&row, &coeff) in rows.iter().zip(coeffs) {
-                    if coeff == 0 {
-                        continue;
-                    }
-                    let val = self.scaling.scale_coeff(row, var, i64_to_f64(coeff));
-                    out.accumulate(row, val, |acc, delta| acc + delta)?;
-                }
-            }
-            ColumnKind::Logical(row) => {
-                out.set(row, -1.0)?;
-            }
-        }
-        Ok(())
+        fill_col_sparse(model, &self.scaling, col, out)
     }
 
     /// Rebuilds the basis LU factorization from the active partition in `self.state`.
+    ///
+    /// Escalates Markowitz threshold (`policy -> 0.5 -> 0.99`) when factorization hits
+    /// numerical growth or pivot failure.
     ///
     /// # Errors
     ///
@@ -266,9 +290,122 @@ impl SimplexCore {
         let columns = build_basis_columns(model, &self.scaling, &self.state)?;
         let ops = Ops::new(usize_to_u64(columns.nnz().max(dim)));
         let _ = control.record_refactorization(ops);
-        let factor = Factorization::factorize(dim, &columns, &self.policy)?;
+        let factor = self.factor_with_escalation(dim, &columns)?;
         self.factor = Some(factor);
         Ok(())
+    }
+
+    /// Refactorizes the active basis, replacing only singular/dependent slots with their
+    /// uncovered row logicals when partial rank deficiency occurs.
+    ///
+    /// Returns `Ok(true)` if the partition stayed intact, `Ok(false)` if one or more
+    /// singular slots were repaired with logicals.
+    pub(crate) fn refactorize_or_repair(
+        &mut self,
+        model: &Model,
+        control: &mut RunControl<'_>,
+    ) -> Result<bool, Error> {
+        let dim = model.row_count();
+        let columns = build_basis_columns(model, &self.scaling, &self.state)?;
+        let ops = Ops::new(usize_to_u64(columns.nnz().max(dim)));
+        let _ = control.record_refactorization(ops);
+        let base_tol = self.policy.markowitz_tol().get();
+        let (missing_rows, singular_cols) =
+            match Factorization::factorize_attempt(dim, &columns, &self.policy, base_tol) {
+                Ok(FactorAttempt::Factored(factor)) => {
+                    self.factor = Some(*factor);
+                    return Ok(true);
+                }
+                Ok(FactorAttempt::Singular {
+                    missing_rows,
+                    singular_cols,
+                    ..
+                }) => (missing_rows, singular_cols),
+                Err(err @ Error::NumericalFailure { .. }) => {
+                    let factor = self.escalate_markowitz(dim, &columns, err)?;
+                    self.factor = Some(factor);
+                    return Ok(true);
+                }
+                Err(other) => return Err(other),
+            };
+        if missing_rows.len() != singular_cols.len() || missing_rows.is_empty() {
+            return Err(Error::SingularBasis {
+                rank: dim.saturating_sub(missing_rows.len()),
+                dim,
+            });
+        }
+        // Validate every replacement logical is currently nonbasic before mutating the partition.
+        for &row in &missing_rows {
+            let logical = state::logical_col(model.var_count(), row)?;
+            if self.state.partition().is_basic(logical) {
+                return Err(Error::SingularBasis {
+                    rank: dim.saturating_sub(missing_rows.len()),
+                    dim,
+                });
+            }
+        }
+        // Drop stale factors before mutating the partition so errors never leave a mismatch.
+        self.factor = None;
+        for (&slot, &row) in singular_cols.iter().zip(&missing_rows) {
+            let logical = state::logical_col(model.var_count(), row)?;
+            let leaving_col = self
+                .state
+                .partition()
+                .basic_col(slot)
+                .ok_or(Error::DimensionMismatch)?;
+            let leaving_status = Status::default_nonbasic(self.state.col_bounds(leaving_col)?).0;
+            let _ = self
+                .state
+                .partition_mut()
+                .pivot(slot, logical, leaving_status)?;
+            if leaving_status.is_at_bound() {
+                self.state
+                    .sync_nonbasic_primal(leaving_col, &self.scaling)?;
+            } else {
+                *self.state.primal_mut().at_mut(leaving_col)? = 0.0;
+            }
+        }
+        let repaired_cols = build_basis_columns(model, &self.scaling, &self.state)?;
+        let repair_ops = Ops::new(usize_to_u64(repaired_cols.nnz().max(dim)));
+        let _ = control.record_refactorization(repair_ops);
+        let factor = self.factor_with_escalation(dim, &repaired_cols)?;
+        self.factor = Some(factor);
+        Ok(false)
+    }
+
+    fn factor_with_escalation(
+        &self,
+        dim: usize,
+        columns: &Lines<Row, f64>,
+    ) -> Result<Factorization, Error> {
+        let base_tol = self.policy.markowitz_tol().get();
+        match Factorization::factorize_with_tol(dim, columns, &self.policy, base_tol) {
+            Ok(factor) => Ok(factor),
+            Err(err @ Error::NumericalFailure { .. }) => self.escalate_markowitz(dim, columns, err),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn escalate_markowitz(
+        &self,
+        dim: usize,
+        columns: &Lines<Row, f64>,
+        mut last_err: Error,
+    ) -> Result<Factorization, Error> {
+        let base_tol = self.policy.markowitz_tol().get();
+        for escalated in MARKOWITZ_LADDER {
+            if escalated <= base_tol {
+                continue;
+            }
+            match Factorization::factorize_with_tol(dim, columns, &self.policy, escalated) {
+                Ok(factor) => return Ok(factor),
+                Err(err @ Error::NumericalFailure { .. }) => {
+                    last_err = err;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Err(last_err)
     }
 
     /// Ensures a factorization is present, building one if missing.
@@ -482,7 +619,7 @@ impl SimplexCore {
         leaving_status: Status,
         control: &mut RunControl<'_>,
     ) -> Result<Option<RefactorReason>, Error> {
-        let spike = self.extract_col(model, entering)?;
+        fill_col_sparse(model, &self.scaling, entering, &mut self.pivot_spike)?;
         let pivot_tol = self.policy.pivot_tol().get();
         let zero_tol = self.policy.zero_tol().get();
 
@@ -492,7 +629,15 @@ impl SimplexCore {
             });
         };
 
-        let update_res = factor.update(leaving, &spike, pivot_tol, zero_tol);
+        let update_res = factor.update_sparse(
+            leaving,
+            &self.pivot_spike,
+            pivot_tol,
+            zero_tol,
+            &mut self.pivot_marks,
+            &mut self.pivot_work,
+            &mut self.pivot_scratch,
+        );
         if matches!(
             update_res,
             Err(Error::SingularBasis { .. } | Error::NumericalFailure { .. })
@@ -562,6 +707,35 @@ impl SimplexCore {
         }
         peak.get()
     }
+}
+
+fn fill_col_sparse(
+    model: &Model,
+    scaling: &Scaling,
+    col: Col,
+    out: &mut Scattered<Row>,
+) -> Result<(), Error> {
+    let dim = model.row_count();
+    if u32_to_usize(out.len()) != dim {
+        return Err(Error::DimensionMismatch);
+    }
+    out.clear();
+    match state::classify_col(model.var_count(), dim, col)? {
+        ColumnKind::Structural(var) => {
+            let (rows, coeffs) = model.col(var).ok_or(Error::DimensionMismatch)?;
+            for (&row, &coeff) in rows.iter().zip(coeffs) {
+                if coeff == 0 {
+                    continue;
+                }
+                let val = scaling.scale_coeff(row, var, i64_to_f64(coeff));
+                out.accumulate(row, val, |acc, delta| acc + delta)?;
+            }
+        }
+        ColumnKind::Logical(row) => {
+            out.set(row, -1.0)?;
+        }
+    }
+    Ok(())
 }
 
 fn build_basis_columns(
