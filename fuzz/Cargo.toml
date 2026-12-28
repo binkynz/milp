@@ -4,13 +4,31 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[package.metadata]
+cargo-fuzz = true
+
 [workspace]
 
 [dependencies]
-milp-testkit = { path = "../crates/milp-testkit" }
+libfuzzer-sys = "0.4"
+milp-core = { path = "../crates/milp-core", features = ["bigint"] }
+milp-format = { path = "../crates/milp-format", features = ["mps", "vipr"] }
+
+[[bin]]
+name = "fuzz_mps"
+path = "fuzz_targets/fuzz_mps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_vipr"
+path = "fuzz_targets/fuzz_vipr.rs"
+test = false
+doc = false
+bench = false
 
 [lints.rust]
-unsafe_code = "forbid"
 unreachable_pub = "deny"
 dead_code = "deny"
 unused_variables = "deny"
@@ -18,10 +36,6 @@ unused_imports = "deny"
 
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }
-module_name_repetitions = "deny"
-enum_variant_names = "deny"
-wrong_self_convention = "deny"
-too_many_lines = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"

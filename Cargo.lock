@@ -405,7 +405,6 @@ dependencies = [
  "milp-exact",
  "milp-format",
  "milp-simplex",
- "serde",
  "thiserror",
 ]
 
@@ -463,6 +462,7 @@ version = "0.1.0-dev"
 dependencies = [
  "milp-core",
  "milp-exact",
+ "milp-testkit",
  "proptest",
  "thiserror",
 ]

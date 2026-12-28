@@ -3,30 +3,31 @@
 A pure safe Rust, deterministic, exact LP and MILP solver.
 
 - **Pure safe Rust:** `#![forbid(unsafe_code)]` across the entire workspace; zero FFI.
-- **Exact arithmetic:** Rational simplex, exact bound propagation, and verifiable VIPR-style proof certificates.
+- **Exact arithmetic:** 384-bit fixed-width (`Value`) and optional arbitrary-precision (`Rational`) arithmetic, exact bound propagation, and verifiable VIPR 1.0 proof certificates.
 - **Deterministic by construction:** Reproducible outcomes across runs for fixed policy and worker count (`W = 1..N`), driven by deterministic work units instead of wall-clock timers.
 - **Zero public macros:** Ergonomic, strongly typed builder and query APIs with typed column spaces.
 - **WASM-ready:** All five library crates compile cleanly for `wasm32-unknown-unknown --no-default-features`.
 - **Rustdoc-first:** Every module documents its invariants and ownership rules under `-D warnings`.
+- **MSRV:** Rust `1.88`.
 
 ## Workspace Crates
 
-| Crate | Published | Role |
-| --- | --- | --- |
-| `milp-exact` | Yes | Exact rational arithmetic primitives (zero default dependencies) |
-| `milp-core` | Yes | Canonical model IR, typed indices, `Work`/`BudgetCap`, policy |
-| `milp-format` | Yes | Problem and certificate format I/O (MPS, LP, VIPR) |
-| `milp-simplex` | Yes | Exact/hybrid revised simplex LP solver and dual/Farkas certificates |
-| `milp` | Yes | Exact MILP solver (presolve, cuts, symmetry, heuristics, search, certs) |
-| `milp-cli` | Yes | Command-line interface with automatic multi-core execution |
-| `milp-testkit` | No | Shared generators, property helpers, and certificate verifiers |
-| `milp-bench` | No | Reproducible benchmark harness and regression comparison tools |
+| Crate | Published | Status | Role |
+| --- | --- | --- | --- |
+| `milp-exact` | Yes | Implemented | Exact fixed-width & optional `bigint` rational arithmetic, `Dyadic`, `Decimal`, and exact sparse linear solver |
+| `milp-core` | Yes | Implemented | Canonical model IR, typed indices, `Work`/`BudgetCap`, exact scaling, proof IR & verifier |
+| `milp-format` | Yes | Implemented | Exact MPS, `.sol`, and VIPR 1.0 streaming codecs (`fs`, `mps`, `vipr` features) |
+| `milp-simplex` | Yes | Implemented | Exact-certified LP solver (presolve, dual, primal, sifting, barrier, crossover) |
+| `milp` | Yes | Skeleton | Planned MILP engine (presolve, cuts, symmetry, heuristics, search, API) |
+| `milp-cli` | Yes | Skeleton | Planned command-line interface with automatic multi-core execution |
+| `milp-testkit` | No | Implemented | Shared IEEE-754 edge alphabets and deterministic multi-scale LP generators |
+| `milp-bench` | No | Skeleton | Planned benchmark harness and regression comparison CLI |
 
-Additional sub-projects live in `fuzz/` (fuzzing harness), `tools/dylint/` (custom lints), and `examples/wasm/` (WebAssembly demo).
+Additional sub-projects live in `fuzz/` (libFuzzer targets for MPS and VIPR codecs), `tools/dylint/` (11 custom structural lints), and `examples/wasm/` (WebAssembly demo skeleton).
 
 ## Quick Start
 
-> The public API is under active construction; the snippet below is marked `ignore` until the API stabilizes.
+> The top-level `milp` public API is under active construction; the snippet below is marked `ignore` until the API stabilizes.
 
 ```rust,ignore
 use milp::{Model, ObjSense, SolveStatus};
@@ -48,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 All repository checks are driven by [justfile](justfile):
 
 ```bash
-just fast      # clean-room, hygiene, nightly fmt-check, clippy, dylint, nextest
+just fast      # clean-room, hygiene, nightly fmt-check, clippy, dylint, dylint-test, nextest
 just verify    # crate boundary DAG, wasm32 check, rustdoc (-D warnings), cargo-deny
 just ci        # complete CI verification suite
 ```

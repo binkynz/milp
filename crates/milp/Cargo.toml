@@ -16,7 +16,6 @@ threads = ["milp-core/threads", "milp-simplex/threads"]
 fs = ["milp-format?/fs"]
 mps = ["dep:milp-format", "milp-format/mps"]
 vipr = ["dep:milp-format", "milp-format/vipr"]
-serde = ["dep:serde"]
 tracing = ["milp-core/tracing"]
 
 [dependencies]
@@ -25,7 +24,6 @@ milp-core = { workspace = true }
 milp-simplex = { workspace = true }
 thiserror = { workspace = true }
 milp-format = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
 
 [package.metadata.docs.rs]
 all-features = true

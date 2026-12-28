@@ -15,7 +15,13 @@ declare_lint! {
 
 declare_lint_pass!(SwallowedConversionError => [SWALLOWED_CONVERSION_ERROR]);
 
-const SWALLOW_METHODS: &[&str] = &["unwrap_or", "unwrap_or_default", "unwrap_or_else"];
+const SWALLOW_METHODS: &[&str] = &[
+    "unwrap_or",
+    "unwrap_or_default",
+    "unwrap_or_else",
+    "map_or",
+    "map_or_else",
+];
 
 fn is_try_conversion_trait(cx: &LateContext<'_>, trait_def_id: rustc_hir::def_id::DefId) -> bool {
     cx.tcx.get_diagnostic_item(sym::TryFrom) == Some(trait_def_id)

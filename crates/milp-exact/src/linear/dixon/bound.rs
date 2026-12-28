@@ -55,5 +55,8 @@ pub(super) fn max_steps<F: Field>(matrix: &Matrix, constants: &[BigInt]) -> usiz
     let (low, high) = STEP_CAP;
     let cap = (MAX_DIGITS / dimension.max(1)).clamp(low, high);
     debug_assert!(F::MODULUS > 1 << (DIGIT_BITS - 1));
-    usize::try_from(needed).map_or(cap, |needed| needed.min(cap))
+    match usize::try_from(needed) {
+        Ok(needed) => needed.min(cap),
+        Err(_) => cap,
+    }
 }

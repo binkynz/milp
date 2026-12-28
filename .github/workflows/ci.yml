@@ -46,6 +46,8 @@ jobs:
         run: just clippy
       - name: Custom Dylint lints
         run: just dylint
+      - name: Custom Dylint UI tests
+        run: just dylint-test
       - name: Crate boundaries
         run: just check-boundaries
       - name: Rustdoc (-D warnings)
@@ -91,13 +93,13 @@ jobs:
         run: just wasm-demo
 
   msrv:
-    name: MSRV 1.85 Check
+    name: MSRV 1.88 Check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
-      - name: Check workspace on MSRV 1.85
+      - name: Check workspace on MSRV 1.88
         run: |
           if ls crates/*/Cargo.toml >/dev/null 2>&1; then
             cargo check --workspace --all-features

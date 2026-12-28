@@ -53,5 +53,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: Run full test suite
+      - name: Run full test suite (extended property cases)
+        env:
+          PROPTEST_CASES: "1024"
         run: just test

@@ -134,13 +134,13 @@ impl HoldValidity {
     /// Returns [`Error::LevelOrder`] unless the level comes after every held one, and
     /// [`Error::CapacityExceeded`] when identifiers run out.
     pub fn hold(&mut self, hold: Hold) -> Result<HoldId, Error> {
-        if let Some(last) = self.holds.last() {
-            if hold.level <= last.hold.level {
-                return Err(Error::LevelOrder {
-                    level: hold.level,
-                    held: last.hold.level,
-                });
-            }
+        if let Some(last) = self.holds.last()
+            && hold.level <= last.hold.level
+        {
+            return Err(Error::LevelOrder {
+                level: hold.level,
+                held: last.hold.level,
+            });
         }
         let next = self
             .placed_count

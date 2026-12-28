@@ -24,10 +24,10 @@ impl Rational {
         if self.is_zero() {
             return None;
         }
-        if let Repr::Small(ratio) = &self.repr {
-            if let Some(inverse) = ratio.checked_recip() {
-                return Some(Self::small(inverse));
-            }
+        if let Repr::Small(ratio) = &self.repr
+            && let Some(inverse) = ratio.checked_recip()
+        {
+            return Some(Self::small(inverse));
         }
         let ratio = self.to_big().into_owned();
         let (numerator, denominator) = (ratio.numerator(), ratio.denominator());
@@ -170,10 +170,10 @@ impl Neg for &Rational {
     type Output = Rational;
 
     fn neg(self) -> Rational {
-        if let Repr::Small(ratio) = &self.repr {
-            if let Some(negated) = ratio.checked_neg() {
-                return Rational::small(negated);
-            }
+        if let Repr::Small(ratio) = &self.repr
+            && let Some(negated) = ratio.checked_neg()
+        {
+            return Rational::small(negated);
         }
         let ratio = self.to_big();
         Rational::from_reduced(-ratio.numerator(), ratio.denominator().clone())

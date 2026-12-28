@@ -115,5 +115,5 @@ fn is_checkpoint(step: usize) -> bool {
     }
     let base = 1_usize << (step - 1).ilog2();
     let stride = if base <= 256 { base / 2 } else { base / 8 };
-    (step - base) % stride == 0
+    (step - base).is_multiple_of(stride)
 }

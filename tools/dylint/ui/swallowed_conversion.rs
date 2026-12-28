@@ -15,8 +15,17 @@ fn ok_option_propagation(x: usize) -> Option<u32> {
     u32::try_from(x).ok()
 }
 
-fn ok_map_or(x: usize) -> usize {
+fn bad_map_or(x: usize) -> usize {
     usize::try_from(x).map_or(0, |v| v)
+}
+
+fn bad_map_or_else(x: usize) -> usize {
+    usize::try_from(x).map_or_else(|_| 0, |v| v)
+}
+
+#[cfg(any(test, unix))]
+fn bad_cfg_any_bypass(x: usize) -> u32 {
+    u32::try_from(x).unwrap_or(0)
 }
 
 fn ok_try_question_mark(x: usize) -> Result<u32, std::num::TryFromIntError> {

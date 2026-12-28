@@ -79,6 +79,14 @@ fn bad_map_or(res: Result<u32, InvariantError>) -> u32 {
     res.map_or(0, |v| v)
 }
 
+fn bad_map_or_else(res: Result<u32, InvariantError>) -> u32 {
+    res.map_or_else(|_| 0, |v| v)
+}
+
+fn bad_wild_assign(res: Result<(), InvariantError>) {
+    _ = res;
+}
+
 fn ok_generic_wrapper(res: Result<u32, Wrapper<OtherError>>) -> Option<u32> {
     res.ok()
 }

@@ -270,13 +270,13 @@ fn solve_side(
     problem: &Problem<'_>,
     options: &mut Options<'_>,
 ) -> Result<SolveResult<ScaledSolution>, Error> {
-    if let Some(factors) = factors {
-        if let Some(solution) = factors.lift(side, problem, options)? {
-            return Ok(SolveResult {
-                solution,
-                markowitz_ops: 0,
-            });
-        }
+    if let Some(factors) = factors
+        && let Some(solution) = factors.lift(side, problem, options)?
+    {
+        return Ok(SolveResult {
+            solution,
+            markowitz_ops: 0,
+        });
     }
     markowitz::solve(problem.matrix, problem.constants, options)
 }

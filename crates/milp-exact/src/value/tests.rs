@@ -105,6 +105,35 @@ fn from_f64_converts_exact_dyadics_and_rejects_out_of_range() {
     assert_eq!(Value::from_f64(1e-200), None);
 }
 
+#[test]
+fn exhaustive_i8_domain_preserves_lowest_terms_rounding_and_negation() {
+    for num in i8::MIN..=i8::MAX {
+        for den in i8::MIN..=i8::MAX {
+            if den == 0 {
+                assert_eq!(Value::new(wide(i64::from(num)), Wide::ZERO), None);
+                continue;
+            }
+            let val = value(i64::from(num), i64::from(den));
+            assert!(!val.denominator().is_negative() && !val.denominator().is_zero());
+            assert_eq!(val.numerator().gcd(&val.denominator()), Some(Wide::ONE));
+
+            let floor = Value::from_integer(val.floor().unwrap());
+            let ceil = Value::from_integer(val.ceil().unwrap());
+            assert!(floor <= val && val <= ceil);
+            let expected_gap = if val.is_integer() {
+                Value::ZERO
+            } else {
+                Value::ONE
+            };
+            assert_eq!(ceil.checked_sub(&floor), Some(expected_gap));
+
+            let neg = val.checked_neg().unwrap();
+            assert_eq!(neg.checked_neg(), Some(val));
+            assert_eq!(val.cmp(&Value::ZERO), Value::ZERO.cmp(&neg));
+        }
+    }
+}
+
 proptest! {
     #[test]
     fn field_laws_hold(a in any_value(), b in any_value(), c in any_value()) {

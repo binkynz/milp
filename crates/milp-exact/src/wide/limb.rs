@@ -185,10 +185,10 @@ pub(crate) fn shift_right(limbs: &mut [u64], bits: u32, fill: u64) {
 pub(crate) fn mask_low(limbs: &mut [u64], bits: u32) {
     let (words, rest) = split_shift(bits);
     let mut tail = limbs.iter_mut().skip(words);
-    if rest > 0 {
-        if let Some(limb) = tail.next() {
-            *limb &= (1 << rest) - 1;
-        }
+    if rest > 0
+        && let Some(limb) = tail.next()
+    {
+        *limb &= (1 << rest) - 1;
     }
     tail.for_each(|limb| *limb = 0);
 }

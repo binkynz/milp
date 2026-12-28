@@ -103,10 +103,9 @@ impl Rational {
     pub(crate) fn reduce(numerator: BigInt, denominator: BigInt) -> Self {
         if let (Ok(numerator), Ok(denominator)) =
             (i128::try_from(&numerator), i128::try_from(&denominator))
+            && let Some(ratio) = Fraction::new(numerator, denominator)
         {
-            if let Some(ratio) = Fraction::new(numerator, denominator) {
-                return Self::small(ratio);
-            }
+            return Self::small(ratio);
         }
         let common = gcd(&numerator, &denominator);
         let numerator = divide(numerator, &common);

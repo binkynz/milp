@@ -164,6 +164,7 @@ Raw `f64` stays inside numerical kernels only, uses `f64::total_cmp` for orderin
 - Avoid cryptic ad-hoc abbreviations outside standard LP/MIP terms (`lp`, `mip`, `milp`, `lb`, `ub`, `rhs`, `lhs`, `obj`, `col`, `row`, `var`, `sym`, `heur`, `cert`, `gcd`, `lcm`, `lu`, `vipr`, `mps`, `ppm`, `id`).
 - Avoid module stuttering in qualified paths (prefer `domain::Engine`, `cuts::Pool`, and `lp::Session`).
 - Follow standard Rust method prefixes—`as_` (cheap borrow), `to_` (expensive/allocating conversion), `into_` (consuming conversion), and `is_` (boolean predicate)—enforced by Clippy.
+- Prefer `Self` in constructor return types, `is_*`/`has_*` prefixes on boolean fields, and `len() -> usize` (or `*_count() -> usize` for domain counts).
 
 ## One Canonical Way Registry
 
@@ -171,6 +172,7 @@ Raw `f64` stays inside numerical kernels only, uses `f64::total_cmp` for orderin
 | --- | --- | --- |
 | Ordered map / set | `BTreeMap` / `BTreeSet` | `HashMap` / `HashSet` / `RandomState` |
 | Float ordering | `f64::total_cmp` / `f32::total_cmp` | `partial_cmp` |
+| Float max tracking | `milp_core::units::Peak` | `f64::max` / `f64::min` / `total_cmp` loops |
 | Float bit encoding | `milp_exact::Dyadic` / `mul_pow2` | Ad-hoc `to_bits` / `from_bits` |
 | Effort / timeout | `Work` / `WorkMark` / `Deadline` / `BudgetCap` / `StopCap` | `Instant::now` / `SystemTime::now` |
 | Errors | `thiserror::Error` enums | `unwrap()` / `expect()` / `panic!()` |
@@ -200,8 +202,8 @@ All eleven structural lints run under `just dylint` (with `--all-features`; UI t
 | `MIXED_FIELD_VISIBILITY` | Structs whose fields do not all share one visibility (`pub`, `pub(crate)`, `pub(super)`, or private) |
 | `TUPLE_REF_PARAMS` | Function parameters, destructured or not, whose type is a tuple with two or more references |
 | `MUT_BORROW_BAG` | Structs with four or more `&mut` fields, looking through `Option` and `Box` |
-| `SWALLOWED_INVARIANT_ERROR` | Discarding or defaulting (`.ok()`, `.unwrap_or*()`, `.map_or()`, `let _ = ...`) a `Result` whose error type transitively contains `milp_core::invariant::Error` |
-| `SWALLOWED_CONVERSION_ERROR` | Silently defaulting (`.unwrap_or*()` on `TryFrom`/`TryInto` results or any `Result<_, TryFromIntError>`) instead of propagating with `?`, `.ok()`, or using `milp_core::util` |
+| `SWALLOWED_INVARIANT_ERROR` | Discarding or defaulting (`.ok()`, `.unwrap_or*()`, `.map_or*()`, `let _ = ...`, `_ = ...`) a `Result` whose error type transitively contains `milp_core::invariant::Error` |
+| `SWALLOWED_CONVERSION_ERROR` | Silently defaulting (`.unwrap_or*()`, `.map_or*()` on `TryFrom`/`TryInto` results or any `Result<_, TryFromIntError>`) instead of propagating with `?`, `.ok()`, or using `milp_core::util` |
 | `FOREIGN_FREE_FN` | Free functions with parameters (outside `milp-exact` and `milp-core::util`) whose signature and bounds reference zero types or traits defined in the current crate |
 | `ORPHAN_FREE_FN` | Free functions with parameters (outside `milp-exact` and `milp-core::util`) whose non-error local types and traits all come from a single unrelated module |
 | `CFG_TEST_IN_PROD` | `#[cfg(test)]` on production struct fields, enum variants, or statements/expressions in non-test functions |

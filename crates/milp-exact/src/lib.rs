@@ -18,8 +18,6 @@
 //! - **Exact linear solves**: sparse Markowitz elimination-form factorization paired
 //!   with Dixon *p*-adic lifting for exact rational basis solves and Farkas
 //!   certificate reconstruction.
-//! - **Formal proof readiness**: core fixed-width arithmetic invariants are structured
-//!   for bounded model checking with Kani.
 //!
 //! # References
 //!

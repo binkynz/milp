@@ -95,10 +95,10 @@ impl Ray {
     fn dot(&self, terms: &[(OrigCol, i64)]) -> Rational {
         let mut sum = Rational::ZERO;
         for (col, coefficient) in terms {
-            if let Ok(position) = self.entries.binary_search_by_key(col, |(col, _)| *col) {
-                if let Some((_, step)) = self.entries.get(position) {
-                    sum += Rational::from(*coefficient) * step;
-                }
+            if let Ok(position) = self.entries.binary_search_by_key(col, |(col, _)| *col)
+                && let Some((_, step)) = self.entries.get(position)
+            {
+                sum += Rational::from(*coefficient) * step;
             }
         }
         sum

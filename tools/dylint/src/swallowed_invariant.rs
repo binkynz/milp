@@ -19,7 +19,14 @@ declare_lint! {
 
 declare_lint_pass!(SwallowedInvariantError => [SWALLOWED_INVARIANT_ERROR]);
 
-const SWALLOW_METHODS: &[&str] = &["ok", "unwrap_or", "unwrap_or_default", "unwrap_or_else", "map_or"];
+const SWALLOW_METHODS: &[&str] = &[
+    "ok",
+    "unwrap_or",
+    "unwrap_or_default",
+    "unwrap_or_else",
+    "map_or",
+    "map_or_else",
+];
 
 /// Returns `true` if `ty` mentions an invariant error in its type structure or, transitively, in
 /// the fields of any type it mentions.
@@ -93,13 +100,29 @@ impl<'tcx> LateLintPass<'tcx> for SwallowedInvariantError {
     }
 
     fn check_stmt(&mut self, cx: &LateContext<'tcx>, stmt: &'tcx Stmt<'tcx>) {
-        let StmtKind::Let(local) = stmt.kind else {
-            return;
+        let (init, label) = match stmt.kind {
+            StmtKind::Let(local) if matches!(local.pat.kind, PatKind::Wild) => {
+                (local.init, "`let _ = ...`")
+            }
+            StmtKind::Semi(expr) => match expr.kind {
+                ExprKind::Assign(lhs, rhs, _)
+                    if cx
+                        .tcx
+                        .sess
+                        .source_map()
+                        .span_to_snippet(lhs.span)
+                        .is_ok_and(|src| src.trim() == "_") =>
+                {
+                    (Some(rhs), "`_ = ...`")
+                }
+                _ => return,
+            },
+            _ => return,
         };
-        if !matches!(local.pat.kind, PatKind::Wild) || is_exempt(cx, stmt.span, stmt.hir_id) {
+        if is_exempt(cx, stmt.span, stmt.hir_id) {
             return;
         }
-        let Some(init) = local.init else {
+        let Some(init) = init else {
             return;
         };
         let init_ty = cx.typeck_results().expr_ty(init);
@@ -108,7 +131,7 @@ impl<'tcx> LateLintPass<'tcx> for SwallowedInvariantError {
                 cx,
                 SWALLOWED_INVARIANT_ERROR,
                 stmt.span,
-                format!("`let _ = ...` swallows an invariant error in `{init_ty}`"),
+                format!("{label} swallows an invariant error in `{init_ty}`"),
                 Some("propagate the error with `?` or handle it explicitly".into()),
             );
         }

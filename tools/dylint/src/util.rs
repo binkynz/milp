@@ -77,10 +77,12 @@ fn cfg_entry_has_positive_test(entry: &CfgEntry) -> bool {
         CfgEntry::NameValue {
             name, value: None, ..
         } => *name == sym::test,
-        CfgEntry::All(subs, _) | CfgEntry::Any(subs, _) => {
-            subs.iter().any(cfg_entry_has_positive_test)
-        }
-        CfgEntry::Not(..) | CfgEntry::Bool(..) | CfgEntry::NameValue { .. } | CfgEntry::Version(..) => false,
+        CfgEntry::All(subs, _) => subs.iter().any(cfg_entry_has_positive_test),
+        CfgEntry::Any(subs, _) => !subs.is_empty() && subs.iter().all(cfg_entry_has_positive_test),
+        CfgEntry::Not(..)
+        | CfgEntry::Bool(..)
+        | CfgEntry::NameValue { .. }
+        | CfgEntry::Version(..) => false,
     }
 }
 
@@ -100,23 +102,32 @@ fn hir_attrs_indicate_test(attrs: &[Attribute]) -> bool {
     })
 }
 
-fn meta_list_has_positive_test(list: &[ast::MetaItemInner]) -> bool {
-    for item in list {
-        let Some(meta) = item.meta_item() else {
-            continue;
-        };
-        if meta.has_name(sym::not) {
-            continue;
-        }
-        if meta.has_name(sym::test) && meta.is_word() {
-            return true;
-        }
-        if (meta.has_name(sym::all) || meta.has_name(sym::any))
-            && let Some(inner) = meta.meta_item_list()
-            && meta_list_has_positive_test(&inner)
-        {
-            return true;
-        }
+fn meta_list_has_positive_test(list: &[ast::MetaItemInner], require_all: bool) -> bool {
+    if require_all {
+        return !list.is_empty() && list.iter().all(meta_item_has_positive_test);
+    }
+    list.iter().any(meta_item_has_positive_test)
+}
+
+fn meta_item_has_positive_test(item: &ast::MetaItemInner) -> bool {
+    let Some(meta) = item.meta_item() else {
+        return false;
+    };
+    if meta.has_name(sym::not) {
+        return false;
+    }
+    if meta.has_name(sym::test) && meta.is_word() {
+        return true;
+    }
+    if meta.has_name(sym::all)
+        && let Some(inner) = meta.meta_item_list()
+    {
+        return meta_list_has_positive_test(&inner, false);
+    }
+    if meta.has_name(sym::any)
+        && let Some(inner) = meta.meta_item_list()
+    {
+        return meta_list_has_positive_test(&inner, true);
     }
     false
 }
@@ -132,7 +143,7 @@ pub fn ast_has_cfg_test(attrs: &[ast::Attribute]) -> Option<Span> {
         if attr.has_name(sym::cfg)
             && attr
                 .meta_item_list()
-                .is_some_and(|list| meta_list_has_positive_test(&list))
+                .is_some_and(|list| meta_list_has_positive_test(&list, false))
         {
             return Some(attr.span);
         }

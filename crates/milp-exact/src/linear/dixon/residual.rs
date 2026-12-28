@@ -23,7 +23,10 @@ enum Residual {
 
 impl From<BigInt> for Residual {
     fn from(value: BigInt) -> Self {
-        i128::try_from(&value).map_or(Self::Wide(value), Self::Narrow)
+        match i128::try_from(&value) {
+            Ok(small) => Self::Narrow(small),
+            Err(_) => Self::Wide(value),
+        }
     }
 }
 
