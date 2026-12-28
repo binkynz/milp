@@ -1,6 +1,6 @@
 //! Streaming lexer, SHA-256 byte hasher, and parser for VIPR 1.0 proof streams.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::BufRead;
 use std::str::FromStr;
 
@@ -23,6 +23,39 @@ const FORMAT: &str = "vipr";
 struct Token {
     text: String,
     line: usize,
+}
+
+impl Token {
+    fn parse_usize(&self) -> Result<usize, Error> {
+        if self.text.is_empty() || !self.text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Error::InvalidNumber {
+                format: FORMAT,
+                line: self.line,
+                reason: "expected non-negative integer",
+            });
+        }
+        self.text
+            .parse::<usize>()
+            .map_err(|_| Error::InvalidNumber {
+                format: FORMAT,
+                line: self.line,
+                reason: "integer out of range",
+            })
+    }
+
+    fn parse_rational(&self) -> Result<Rational, Error> {
+        Rational::from_str(&self.text).map_err(|err| {
+            let reason = match err {
+                milp_exact::rational::Error::ZeroDenominator => "denominator is zero",
+                _ => "invalid rational literal",
+            };
+            Error::InvalidNumber {
+                format: FORMAT,
+                line: self.line,
+                reason,
+            }
+        })
+    }
 }
 
 /// Streaming VIPR 1.0 reader that hashes every exact wire byte read.
@@ -51,9 +84,8 @@ impl<R: BufRead> Scanner<R> {
     /// Parses a complete VIPR 1.0 [`Certificate`] and returns the SHA-256 [`Digest`] of all wire bytes.
     pub(super) fn parse_certificate(mut self) -> Result<(Certificate, Digest), Error> {
         self.parse_header()?;
-        let mut vars = self.parse_vars()?;
-        self.parse_int(&mut vars)?;
-        let var_count = vars.len();
+        let (mut vars, var_count) = self.parse_vars()?;
+        self.parse_int(&mut vars, var_count)?;
         let objective = self.parse_objective(var_count)?;
         let axioms = self.parse_constraints(var_count)?;
         let goal = self.parse_goal()?;
@@ -160,47 +192,55 @@ impl<R: BufRead> Scanner<R> {
         Ok(())
     }
 
-    fn parse_vars(&mut self) -> Result<IndexVec<OrigCol, Variable>, Error> {
+    fn parse_vars(&mut self) -> Result<(IndexVec<OrigCol, Variable>, u32), Error> {
         self.expect_keyword("VAR")?;
         let (count, _) = self.read_usize("variable count")?;
-        u32::try_from(count).map_err(|_| Error::CapacityExceeded {
+        let var_count = u32::try_from(count).map_err(|_| Error::CapacityExceeded {
             kind: "variables",
             count,
             max: u32::MAX,
         })?;
         let mut vars = IndexVec::new();
-        for _ in 0..count {
+        for _ in 0..var_count {
             let name = self.expect_token("variable name")?.text;
             vars.push(Variable {
                 name,
                 is_integral: false,
-            })
-            .map_err(|_| Error::CapacityExceeded {
-                kind: "variables",
-                count,
-                max: u32::MAX,
             })?;
         }
-        Ok(vars)
+        Ok((vars, var_count))
     }
 
-    fn parse_int(&mut self, vars: &mut IndexVec<OrigCol, Variable>) -> Result<(), Error> {
+    fn parse_int(
+        &mut self,
+        vars: &mut IndexVec<OrigCol, Variable>,
+        var_count: u32,
+    ) -> Result<(), Error> {
         self.expect_keyword("INT")?;
-        let (count, _) = self.read_usize("integral variable count")?;
-        let var_count = vars.len();
-        for _ in 0..count {
-            let col = self.read_col(var_count)?;
-            let var = vars.get_mut(col).ok_or(Error::Parse {
+        let (count, count_line) = self.read_usize("integral variable count")?;
+        if count > vars.len() {
+            return Err(Error::Parse {
                 format: FORMAT,
-                line: self.line_num,
-                reason: "variable index out of range",
-            })?;
-            var.is_integral = true;
+                line: count_line,
+                reason: "integral variable count exceeds variable count",
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for _ in 0..count {
+            let (col, line) = self.read_col(var_count)?;
+            if !seen.insert(col) {
+                return Err(Error::Parse {
+                    format: FORMAT,
+                    line,
+                    reason: "duplicate variable index in INT",
+                });
+            }
+            vars.get_checked_mut(col)?.is_integral = true;
         }
         Ok(())
     }
 
-    fn parse_objective(&mut self, var_count: usize) -> Result<Objective, Error> {
+    fn parse_objective(&mut self, var_count: u32) -> Result<Objective, Error> {
         self.expect_keyword("OBJ")?;
         let sense_tok = self.expect_token("objective sense")?;
         let sense = match sense_tok.text.as_str() {
@@ -214,11 +254,16 @@ impl<R: BufRead> Scanner<R> {
                 });
             }
         };
-        let terms = self.read_terms(var_count, true)?;
+        let mut merged: BTreeMap<OrigCol, Rational> = BTreeMap::new();
+        for (col, coeff) in self.read_terms(var_count)? {
+            *merged.entry(col).or_default() += coeff;
+        }
+        merged.retain(|_, coeff| !coeff.is_zero());
+        let terms = merged.into_iter().collect();
         Ok(Objective { sense, terms })
     }
 
-    fn parse_constraints(&mut self, var_count: usize) -> Result<Vec<Fact>, Error> {
+    fn parse_constraints(&mut self, var_count: u32) -> Result<Vec<Fact>, Error> {
         self.expect_keyword("CON")?;
         let (count, _) = self.read_usize("constraint count")?;
         let (bound_count, bound_line) = self.read_usize("bound count")?;
@@ -264,7 +309,7 @@ impl<R: BufRead> Scanner<R> {
         }
     }
 
-    fn parse_optional_solutions(&mut self, var_count: usize) -> Result<Vec<Solution>, Error> {
+    fn parse_optional_solutions(&mut self, var_count: u32) -> Result<Vec<Solution>, Error> {
         let next = self.expect_token("SOL or DER")?;
         if next.text == "DER" {
             self.tokens.push_front(next);
@@ -281,19 +326,49 @@ impl<R: BufRead> Scanner<R> {
         let mut solutions = Vec::new();
         for _ in 0..count {
             let name = self.expect_token("solution label")?.text;
-            let terms = self.read_terms(var_count, true)?;
-            let mut values: BTreeMap<OrigCol, Rational> = BTreeMap::new();
-            for (col, val) in terms {
-                *values.entry(col).or_default() += val;
-            }
+            let values = self.read_solution_values(var_count)?;
             solutions.push(Solution { name, values });
         }
         Ok(solutions)
     }
 
+    fn read_solution_values(
+        &mut self,
+        var_count: u32,
+    ) -> Result<BTreeMap<OrigCol, Rational>, Error> {
+        let head = self.expect_token("term count or 'all'")?;
+        let mut values: BTreeMap<OrigCol, Rational> = BTreeMap::new();
+        if head.text == "all" {
+            for index in 0..var_count {
+                let value = self.read_rational("solution value")?;
+                if !value.is_zero() {
+                    values.insert(OrigCol::new(index), value);
+                }
+            }
+            return Ok(values);
+        }
+        let count = head.parse_usize()?;
+        let mut seen = BTreeSet::new();
+        for _ in 0..count {
+            let (col, line) = self.read_col(var_count)?;
+            if !seen.insert(col) {
+                return Err(Error::Parse {
+                    format: FORMAT,
+                    line,
+                    reason: "duplicate variable index in SOL",
+                });
+            }
+            let value = self.read_rational("solution value")?;
+            if !value.is_zero() {
+                values.insert(col, value);
+            }
+        }
+        Ok(values)
+    }
+
     fn parse_derivations(
         &mut self,
-        var_count: usize,
+        var_count: u32,
         axiom_count: usize,
     ) -> Result<Vec<Derivation>, Error> {
         self.expect_keyword("DER")?;
@@ -320,7 +395,7 @@ impl<R: BufRead> Scanner<R> {
         Ok(steps)
     }
 
-    fn read_fact(&mut self, var_count: usize) -> Result<Fact, Error> {
+    fn read_fact(&mut self, var_count: u32) -> Result<Fact, Error> {
         let name = self.expect_token("constraint label")?.text;
         let sense_tok = self.expect_token("constraint sense")?;
         let sense = match sense_tok.text.as_str() {
@@ -336,42 +411,31 @@ impl<R: BufRead> Scanner<R> {
             }
         };
         let rhs = self.read_rational("right-hand side")?;
-        let terms = self.read_terms(var_count, false)?;
+        let terms = self.read_terms(var_count)?;
         Ok(Fact {
             name,
             statement: Statement::new(terms, sense, rhs),
         })
     }
 
-    fn read_terms(
-        &mut self,
-        var_count: usize,
-        keep_sparse_zeros: bool,
-    ) -> Result<Vec<(OrigCol, Rational)>, Error> {
+    fn read_terms(&mut self, var_count: u32) -> Result<Vec<(OrigCol, Rational)>, Error> {
         let head = self.expect_token("term count or 'all'")?;
         if head.text == "all" {
             let mut terms = Vec::new();
             for index in 0..var_count {
                 let value = self.read_rational("coefficient")?;
                 if !value.is_zero() {
-                    let col = u32::try_from(index).map(OrigCol::new).map_err(|_| {
-                        Error::CapacityExceeded {
-                            kind: "variables",
-                            count: var_count,
-                            max: u32::MAX,
-                        }
-                    })?;
-                    terms.push((col, value));
+                    terms.push((OrigCol::new(index), value));
                 }
             }
             return Ok(terms);
         }
-        let count = parse_usize_token(&head)?;
+        let count = head.parse_usize()?;
         let mut terms = Vec::new();
         for _ in 0..count {
-            let col = self.read_col(var_count)?;
+            let (col, _) = self.read_col(var_count)?;
             let value = self.read_rational("coefficient")?;
-            if keep_sparse_zeros || !value.is_zero() {
+            if !value.is_zero() {
                 terms.push((col, value));
             }
         }
@@ -465,12 +529,12 @@ impl<R: BufRead> Scanner<R> {
 
     fn read_multipliers(&mut self) -> Result<Vec<(FactId, Rational)>, Error> {
         let count_tok = self.next_brace_token("multiplier count")?;
-        let count = parse_usize_token(&count_tok)?;
+        let count = count_tok.parse_usize()?;
         let mut entries = Vec::new();
         for _ in 0..count {
             let id = self.read_fact_id()?;
             let mult_tok = self.next_brace_token("multiplier value")?;
-            let mult = parse_rational_token(&mult_tok)?;
+            let mult = mult_tok.parse_rational()?;
             entries.push((id, mult));
         }
         Ok(entries)
@@ -478,7 +542,7 @@ impl<R: BufRead> Scanner<R> {
 
     fn read_fact_id(&mut self) -> Result<FactId, Error> {
         let tok = self.next_brace_token("fact index")?;
-        let index = parse_usize_token(&tok)?;
+        let index = tok.parse_usize()?;
         u32::try_from(index)
             .map(FactId::new)
             .map_err(|_| Error::CapacityExceeded {
@@ -507,31 +571,30 @@ impl<R: BufRead> Scanner<R> {
 
     fn read_usize(&mut self, expected: &'static str) -> Result<(usize, usize), Error> {
         let tok = self.expect_token(expected)?;
-        let value = parse_usize_token(&tok)?;
+        let value = tok.parse_usize()?;
         Ok((value, tok.line))
     }
 
-    fn read_col(&mut self, var_count: usize) -> Result<OrigCol, Error> {
+    fn read_col(&mut self, var_count: u32) -> Result<(OrigCol, usize), Error> {
         let (index, line) = self.read_usize("variable index")?;
-        if index >= var_count {
+        let raw = u32::try_from(index).map_err(|_| Error::Parse {
+            format: FORMAT,
+            line,
+            reason: "variable index out of range",
+        })?;
+        if raw >= var_count {
             return Err(Error::Parse {
                 format: FORMAT,
                 line,
                 reason: "variable index out of range",
             });
         }
-        u32::try_from(index)
-            .map(OrigCol::new)
-            .map_err(|_| Error::CapacityExceeded {
-                kind: "variables",
-                count: index,
-                max: u32::MAX,
-            })
+        Ok((OrigCol::new(raw), line))
     }
 
     fn read_rational(&mut self, expected: &'static str) -> Result<Rational, Error> {
         let tok = self.expect_token(expected)?;
-        parse_rational_token(&tok)
+        tok.parse_rational()
     }
 
     fn read_lower_endpoint(&mut self) -> Result<Endpoint<Rational>, Error> {
@@ -543,7 +606,7 @@ impl<R: BufRead> Scanner<R> {
                 line: tok.line,
                 reason: "lower goal endpoint cannot be +inf",
             }),
-            _ => parse_rational_token(&tok).map(Endpoint::Finite),
+            _ => tok.parse_rational().map(Endpoint::Finite),
         }
     }
 
@@ -556,36 +619,7 @@ impl<R: BufRead> Scanner<R> {
                 line: tok.line,
                 reason: "upper goal endpoint cannot be -inf",
             }),
-            _ => parse_rational_token(&tok).map(Endpoint::Finite),
+            _ => tok.parse_rational().map(Endpoint::Finite),
         }
     }
-}
-
-fn parse_usize_token(tok: &Token) -> Result<usize, Error> {
-    if tok.text.is_empty() || !tok.text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(Error::InvalidNumber {
-            format: FORMAT,
-            line: tok.line,
-            reason: "expected non-negative integer",
-        });
-    }
-    tok.text.parse::<usize>().map_err(|_| Error::InvalidNumber {
-        format: FORMAT,
-        line: tok.line,
-        reason: "integer out of range",
-    })
-}
-
-fn parse_rational_token(tok: &Token) -> Result<Rational, Error> {
-    Rational::from_str(&tok.text).map_err(|err| {
-        let reason = match err {
-            milp_exact::rational::Error::ZeroDenominator => "denominator is zero",
-            _ => "invalid rational literal",
-        };
-        Error::InvalidNumber {
-            format: FORMAT,
-            line: tok.line,
-            reason,
-        }
-    })
 }

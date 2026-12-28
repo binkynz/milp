@@ -5,7 +5,7 @@ use std::io::Write;
 
 use milp_core::coord::OrigCol;
 use milp_core::domain::{Endpoint, ObjSense, RelSense};
-use milp_core::proof::vipr::{Certificate, Fact, FactId, Goal, ProofStep, Solution};
+use milp_core::proof::vipr::{Certificate, Derivation, Fact, FactId, Goal, ProofStep, Solution};
 use milp_exact::Rational;
 use sha2::{Digest as _, Sha256};
 
@@ -70,21 +70,19 @@ impl<W: Write> Emitter<W> {
     fn write_vars(&mut self, cert: &Certificate) -> Result<(), Error> {
         self.write_line(format_args!("VAR {}", cert.vars.len()))?;
         for (col, var) in cert.vars.iter() {
-            self.write_label(&var.name, "x", milp_core::util::u32_to_usize(col.get()))?;
+            self.write_label(&var.name, "x", col.index())?;
             self.write_str("\n")?;
         }
         Ok(())
     }
 
     fn write_int(&mut self, cert: &Certificate) -> Result<(), Error> {
-        let integrals: Vec<OrigCol> = cert
-            .vars
-            .iter()
-            .filter_map(|(col, var)| var.is_integral.then_some(col))
-            .collect();
-        self.write_fmt(format_args!("INT {}", integrals.len()))?;
-        for col in integrals {
-            self.write_fmt(format_args!(" {}", col.get()))?;
+        let count = cert.vars.iter().filter(|(_, var)| var.is_integral).count();
+        self.write_fmt(format_args!("INT {count}"))?;
+        for (col, var) in cert.vars.iter() {
+            if var.is_integral {
+                self.write_fmt(format_args!(" {}", col.get()))?;
+            }
         }
         self.write_str("\n")
     }
@@ -137,16 +135,23 @@ impl<W: Write> Emitter<W> {
         for (index, solution) in solutions.iter().enumerate() {
             self.write_label(&solution.name, "s", index)?;
             self.write_str(" ")?;
-            self.write_terms(solution.values.iter().map(|(&col, value)| (col, value)))?;
+            let count = solution
+                .values
+                .values()
+                .filter(|value| !value.is_zero())
+                .count();
+            self.write_fmt(format_args!("{count}"))?;
+            for (col, value) in &solution.values {
+                if !value.is_zero() {
+                    self.write_fmt(format_args!(" {} {value}", col.get()))?;
+                }
+            }
             self.write_str("\n")?;
         }
         Ok(())
     }
 
-    fn write_derivations(
-        &mut self,
-        steps: &[milp_core::proof::vipr::Derivation],
-    ) -> Result<(), Error> {
+    fn write_derivations(&mut self, steps: &[Derivation]) -> Result<(), Error> {
         self.write_line(format_args!("DER {}", steps.len()))?;
         for (index, derivation) in steps.iter().enumerate() {
             self.write_fact(&derivation.fact, "d", index)?;

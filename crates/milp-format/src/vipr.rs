@@ -155,13 +155,8 @@ pub fn write_certificate_path(cert: &Certificate, path: &Path) -> Result<Digest,
         context: "creating vipr file",
         source,
     })?;
-    let mut writer = BufWriter::new(file);
-    let digest = write_certificate(cert, &mut writer)?;
-    writer.flush().map_err(|source| Error::Io {
-        context: "flushing vipr file",
-        source,
-    })?;
-    Ok(digest)
+    let writer = BufWriter::new(file);
+    write_certificate(cert, writer)
 }
 
 /// Parses and independently verifies a VIPR 1.0 proof file against objective

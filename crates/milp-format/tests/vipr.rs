@@ -6,7 +6,9 @@ use std::io::Cursor;
 use milp_core::coord::{OrigCol, OrigRow};
 use milp_core::domain::{Endpoint, Interval, ObjSense, RelSense, VarKind};
 use milp_core::problem::{Builder, Column, Constraint, ConstraintKind, Objective, Problem};
-use milp_core::proof::vipr::{Certificate, Derivation, Fact, FactId, Goal, ProofStep, Statement};
+use milp_core::proof::vipr::{
+    Certificate, Derivation, Fact, FactId, Goal, ProofStep, Solution, Statement,
+};
 use milp_core::row_origin::RowRef;
 use milp_exact::Rational;
 use milp_format::Error;
@@ -22,18 +24,19 @@ fn int(value: i64) -> Rational {
     Rational::from(value)
 }
 
+#[expect(clippy::unwrap_used, reason = "validated test fixture helper")]
 fn frac(numerator: i128, denominator: i128) -> Rational {
-    Rational::new(numerator, denominator).unwrap_or(Rational::ZERO)
+    Rational::new(numerator, denominator).unwrap()
 }
 
+#[expect(clippy::unwrap_used, reason = "validated test fixture helper")]
 fn within(lower: i64, upper: i64) -> Interval<i64> {
-    Interval::new(Endpoint::Finite(lower), Endpoint::Finite(upper))
-        .unwrap_or_else(|_| Interval::unbounded())
+    Interval::new(Endpoint::Finite(lower), Endpoint::Finite(upper)).unwrap()
 }
 
+#[expect(clippy::unwrap_used, reason = "validated test fixture helper")]
 fn at_least(lower: i64) -> Interval<i64> {
-    Interval::new(Endpoint::Finite(lower), Endpoint::Unbounded)
-        .unwrap_or_else(|_| Interval::unbounded())
+    Interval::new(Endpoint::Finite(lower), Endpoint::Unbounded).unwrap()
 }
 
 fn build_problem(
@@ -181,8 +184,8 @@ x0_lo G 0 1 0 1
 x0_hi L 5 1 0 1
 RTP infeas
 DER 3
-d0 G 2 1 0 1 { rnd 1 0 1/2 } 1
-d1 L 1 1 0 1 { rnd 1 1 1/2 } 1
+d0 G 2 1 0 1 { rnd 1 0 1/2 } -1
+d1 L 1 1 0 1 { rnd 1 1 1/2 } -1
 contra G 1 0 { lin 2 4 1 5 -1 } -1
 ";
     let report = check_certificate(Cursor::new(text.as_bytes()), &problem, 0).unwrap();
@@ -267,7 +270,7 @@ fn sol_reason_tight_braces_comments_and_crlf() {
         "a0 L 1 1 0 1 {asm}-1\r\n",
         "a1 G 2 1 0 1 {asm} -1\r\n",
         "b0 G 2 1 1 1 {rnd 2 1 1/2 6 -1}-1\r\n",
-        "b1 G 2 1 1 1 {rnd 2 0 -1/2 7 1}0\r\n",
+        "b1 G 2 1 1 1 {rnd 2 0 -1/2 7 1}-1\r\n",
         "u0 G 2 1 1 1 {uns 8 6 9 7}-1\r\n",
         "cut L 2 1 1 1 {sol}-1\r\n",
         "% trailing comment without newline",
@@ -440,21 +443,27 @@ fn tampered_proofs_are_rejected_by_check_certificate() {
 #[test]
 fn writer_rejects_invalid_labels_and_handles_empty_names() {
     let problem = infeasible_integer_problem().unwrap();
-    let mut cert = Certificate::for_problem(&problem, 0, Goal::Infeasible).unwrap();
-    cert.axioms.push(Fact {
-        name: "bad label".to_owned(),
-        statement: Statement::new([(X, int(1))], RelSense::Ge, int(0)),
-    });
-    assert!(matches!(
-        write_certificate_string(&cert),
-        Err(Error::Unsupported { format: "vipr", .. })
-    ));
+    for bad_name in ["bad label", "bad%label"] {
+        let mut cert = Certificate::for_problem(&problem, 0, Goal::Infeasible).unwrap();
+        cert.axioms.push(Fact {
+            name: bad_name.to_owned(),
+            statement: Statement::new([(X, int(1))], RelSense::Ge, int(0)),
+        });
+        assert!(matches!(
+            write_certificate_string(&cert),
+            Err(Error::Unsupported { format: "vipr", .. })
+        ));
+    }
 
     let mut clean = Certificate::for_problem(&problem, 0, Goal::Infeasible).unwrap();
     clean.vars.get_mut(X).unwrap().name.clear();
     for axiom in &mut clean.axioms {
         axiom.name.clear();
     }
+    clean.solutions.push(Solution {
+        name: String::new(),
+        values: BTreeMap::from([(X, int(0))]),
+    });
     clean.steps = vec![
         Derivation {
             fact: Fact {
@@ -479,8 +488,181 @@ fn writer_rejects_invalid_labels_and_handles_empty_names() {
         },
     ];
     let (text, digest) = write_certificate_string(&clean).unwrap();
+    assert!(text.contains("\ns0 0\n"));
+    let (reparsed, reparse_digest) = read_certificate_str(&text).unwrap();
+    assert_eq!(reparse_digest, digest);
+    assert_eq!(
+        reparsed.solutions.first().map(|s| s.name.as_str()),
+        Some("s0")
+    );
+    assert_eq!(
+        reparsed.solutions.first().map(|s| s.values.is_empty()),
+        Some(true)
+    );
+    // The dummy zero solution is infeasible for `2x = 3`, so check without solutions.
+    clean.solutions.clear();
+    let (text, digest) = write_certificate_string(&clean).unwrap();
     let report = check_certificate(Cursor::new(text.as_bytes()), &problem, 0).unwrap();
     assert_eq!(report.digest, digest);
+}
+
+#[test]
+fn obj_merges_duplicates_drops_zeros_and_round_trips() {
+    let text = "\
+VER 1.0
+VAR 2
+x0
+x1
+INT 0
+OBJ min 4 1 0 0 2 0 3 1 0
+CON 0 0
+RTP range -inf inf
+SOL 0
+DER 0
+";
+    let (cert, _) = read_certificate_str(text).unwrap();
+    assert_eq!(cert.objective.terms, vec![(X, int(5))]);
+
+    let (emitted, write_digest) = write_certificate_string(&cert).unwrap();
+    assert!(emitted.contains("OBJ min\n1 0 5\n"));
+    let (reparsed, reparse_digest) = read_certificate_str(&emitted).unwrap();
+    assert_eq!(write_digest, reparse_digest);
+    assert_eq!(reparsed, cert);
+}
+
+#[test]
+fn sol_rejects_duplicates_and_normalizes_sparse_and_all() {
+    let sparse_dup = VALID_SPLIT_VIPR.replace("best 2 0 1 1 2", "best 2 0 1 0 2");
+    assert!(matches!(
+        read_certificate_str(&sparse_dup),
+        Err(Error::Parse {
+            format: "vipr",
+            reason: "duplicate variable index in SOL",
+            ..
+        })
+    ));
+
+    let sparse_dup_zero = VALID_SPLIT_VIPR.replace("best 2 0 1 1 2", "best 2 0 0 0 1");
+    assert!(matches!(
+        read_certificate_str(&sparse_dup_zero),
+        Err(Error::Parse {
+            format: "vipr",
+            reason: "duplicate variable index in SOL",
+            ..
+        })
+    ));
+
+    let sparse_with_zero = "\
+VER 1.0
+VAR 2
+x0
+x1
+INT 0
+OBJ min 0
+CON 0 0
+RTP range -inf inf
+SOL 1
+p 2 0 3 1 0
+DER 0
+";
+    let dense_all = sparse_with_zero.replace("p 2 0 3 1 0", "p all 3 0");
+    let (sparse_cert, _) = read_certificate_str(sparse_with_zero).unwrap();
+    let (dense_cert, _) = read_certificate_str(&dense_all).unwrap();
+    assert_eq!(sparse_cert, dense_cert);
+
+    let (emitted, write_digest) = write_certificate_string(&sparse_cert).unwrap();
+    let (reparsed, reparse_digest) = read_certificate_str(&emitted).unwrap();
+    assert_eq!(write_digest, reparse_digest);
+    assert_eq!(reparsed, sparse_cert);
+}
+
+#[test]
+fn int_rejects_duplicates_and_excess_count() {
+    let dup_int = VALID_SPLIT_VIPR.replace("INT 2 0 1", "INT 2 0 0");
+    assert!(matches!(
+        read_certificate_str(&dup_int),
+        Err(Error::Parse {
+            format: "vipr",
+            reason: "duplicate variable index in INT",
+            ..
+        })
+    ));
+
+    let too_many_int = VALID_SPLIT_VIPR.replace("INT 2 0 1", "INT 3 0 1 0");
+    assert!(matches!(
+        read_certificate_str(&too_many_int),
+        Err(Error::Parse {
+            format: "vipr",
+            reason: "integral variable count exceeds variable count",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn check_certificate_forwards_objective_index_and_rejects_out_of_range() {
+    let mut builder = Builder::new("multi_obj");
+    builder
+        .add_col(Column {
+            name: "x0".to_owned(),
+            kind: VarKind::Continuous,
+            bounds: within(0, 5),
+        })
+        .unwrap();
+    builder
+        .add_objective(Objective {
+            name: "first".to_owned(),
+            sense: ObjSense::Minimize,
+            offset: int(0),
+            terms: vec![(X, 1)],
+        })
+        .unwrap();
+    builder
+        .add_objective(Objective {
+            name: "second".to_owned(),
+            sense: ObjSense::Maximize,
+            offset: int(0),
+            terms: vec![(X, 2)],
+        })
+        .unwrap();
+    let problem = builder.build().unwrap();
+
+    let text = "\
+VER 1.0
+VAR 1
+x0
+INT 0
+OBJ max 1 0 2
+CON 2 2
+lb G 0 1 0 1
+ub L 5 1 0 1
+RTP range 10 inf
+SOL 1
+opt 1 0 5
+DER 0
+";
+    let report = check_certificate(Cursor::new(text.as_bytes()), &problem, 1).unwrap();
+    assert_eq!(report.axioms, 2);
+    assert_eq!(report.solutions, 1);
+
+    assert!(matches!(
+        check_certificate(Cursor::new(text.as_bytes()), &problem, 2),
+        Err(Error::Proof(_))
+    ));
+}
+
+#[test]
+fn bigint_rational_beyond_i128_round_trips() {
+    let huge = "340282366920938463463374607431768211457/3";
+    let text = format!(
+        "VER 1.0\nVAR 1\nx0\nINT 0\nOBJ min 1 0 {huge}\nCON 1 0\nc0 L {huge} 1 0 1\nRTP range -inf inf\nSOL 0\nDER 0\n"
+    );
+    let (cert, _) = read_certificate_str(&text).unwrap();
+    let (emitted, write_digest) = write_certificate_string(&cert).unwrap();
+    assert!(emitted.contains(huge));
+    let (reparsed, reparse_digest) = read_certificate_str(&emitted).unwrap();
+    assert_eq!(write_digest, reparse_digest);
+    assert_eq!(reparsed, cert);
 }
 
 #[test]
@@ -499,6 +681,16 @@ fn streaming_reader_handles_zero_vars_and_empty_cert() {
 }
 
 #[cfg(feature = "fs")]
+struct TempFileGuard(std::path::PathBuf);
+
+#[cfg(feature = "fs")]
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.0));
+    }
+}
+
+#[cfg(feature = "fs")]
 #[test]
 fn path_helpers_round_trip_and_check_certificate() {
     use milp_format::vipr::{
@@ -507,18 +699,19 @@ fn path_helpers_round_trip_and_check_certificate() {
 
     let problem = integer_split_problem().unwrap();
     let (cert, _) = read_certificate_str(VALID_SPLIT_VIPR).unwrap();
-    let path = std::env::temp_dir().join(format!("milp_vipr_test_{}.vipr", std::process::id()));
+    let guard = TempFileGuard(
+        std::env::temp_dir().join(format!("milp_vipr_test_{}.vipr", std::process::id())),
+    );
+    let path = &guard.0;
 
-    let write_digest = write_certificate_path(&cert, &path).unwrap();
-    let (loaded, read_digest) = read_certificate_path(&path).unwrap();
+    let write_digest = write_certificate_path(&cert, path).unwrap();
+    let (loaded, read_digest) = read_certificate_path(path).unwrap();
     assert_eq!(read_digest, write_digest);
     assert_eq!(loaded, cert);
 
-    let report = check_certificate_path(&path, &problem, 0).unwrap();
+    let report = check_certificate_path(path, &problem, 0).unwrap();
     assert_eq!(report.digest, write_digest);
     assert_eq!(report.axioms, 6);
     assert_eq!(report.steps, 5);
     assert_eq!(report.solutions, 1);
-
-    std::fs::remove_file(&path).unwrap();
 }
