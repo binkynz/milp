@@ -99,11 +99,15 @@ fn resume_presolved(
         ));
     }
     if active_clk.is_frame_expired() {
-        let held = primary_lp.held_pending_presolve_bound();
+        let bound = if paused {
+            primary_lp.certify_pending_presolve_bound(cancel, active_clk)?
+        } else {
+            primary_lp.held_pending_presolve_bound()
+        };
         let primals = paused.then(|| primary_lp.primal_iterate()).flatten();
         primary_lp.discard_pending_presolve_warm();
-        let mode = if held.is_some() {
-            ResumeMode::ResumedBudget(held)
+        let mode = if bound.is_some() {
+            ResumeMode::ResumedBudget(bound)
         } else {
             ResumeMode::ResumedExpired
         };

@@ -148,11 +148,15 @@ fn pass2_presolve_resume_reserves_tail_certifies_budget_stop_and_never_touches_e
         };
         assert_same(&run(twice, None), &settled);
 
-        // An expired stop frame ends pass 2 before the root LP is touched.
+        // A tight stop frame ends pass 2 before the root LP is touched, still certifying the
+        // direct bound of the paused presolved iterate.
         let expired = run(request(&prob, Some(1)), Some(1));
-        assert_eq!(expired.solve.mode, super::ResumeMode::ResumedExpired);
         assert_eq!(expired.solve.outcome, BUDGET_STOP);
         assert_eq!(expired.delta.lp_solves, 0);
+        match expired.solve.mode {
+            super::ResumeMode::ResumedBudget(bound) => assert!(bound.is_none_or(below_optimum)),
+            mode => assert_eq!(mode, super::ResumeMode::ResumedExpired),
+        }
 
         // A pivot limit skips the polish and still certifies the lifted bound.
         let one_pivot = session::LpRequest {
@@ -178,5 +182,20 @@ fn pass2_presolve_resume_reserves_tail_certifies_budget_stop_and_never_touches_e
             super::ResumeMode::ResumedBudget(bound) => assert!(bound.is_none_or(below_optimum)),
             mode => assert_eq!(mode, super::ResumeMode::ResumedExpired),
         }
+
+        // When `req.work` is unbounded and the outer stop frame expires mid-resume, pass 2 still
+        // certifies the direct exact bound from the paused presolved iterate.
+        assert!(full.work.sub_ticks() >= u64::MAX / 4);
+        let expired_full = run(full, Some(work_cap));
+        assert_eq!(expired_full.delta.lp_solves, 0);
+        assert_eq!(expired_full.solve.outcome, BUDGET_STOP);
+        assert!(expired_full.solve.steering_primals.is_some());
+        let super::ResumeMode::ResumedBudget(Some(lifted)) = expired_full.solve.mode else {
+            panic!(
+                "blocks={blocks}: expected certified bound on expiry, got {:?}",
+                expired_full.solve.mode
+            );
+        };
+        assert!(below_optimum(lifted));
     }
 }

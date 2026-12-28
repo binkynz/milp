@@ -1167,6 +1167,61 @@ fn an_interrupted_resume_keeps_the_paused_basis_for_the_retry() {
 }
 
 #[test]
+fn certify_pending_presolve_bound_certifies_directly_when_frame_expired() {
+    let prob = coupled_blocks_problem(10);
+    let full_req = session::LpRequest::from_policy(&policy::LpBridgePolicy::default());
+    let paused_after_pivot = || {
+        let (mut lp, mut clk) = paused_warm_session(&prob);
+        let out = lp
+            .resume_presolve_warm(
+                policy::PositiveCount::const_new(1),
+                full_req.work,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(out.status, session::PresolveWarmStatus::BudgetPaused);
+        assert!(lp.has_pending_presolve_warm());
+        (lp, clk)
+    };
+
+    let (mut lp_open, mut clk_open) = paused_after_pivot();
+    let before_open = clk_open.spent_sub_ticks();
+    let open_bound = lp_open
+        .certify_pending_presolve_bound(None, &mut clk_open)
+        .unwrap();
+    let spent_open = clk_open.spent_sub_ticks().saturating_sub(before_open);
+    assert!(open_bound.is_some());
+
+    let (mut lp_expired, mut clk_expired) = paused_after_pivot();
+    let before_expired = clk_expired.spent_sub_ticks();
+    let mut stop = clk_expired.push_stop_frame_sub_ticks(0);
+    assert!(stop.clock_mut().is_frame_expired());
+    let expired_bound = lp_expired
+        .certify_pending_presolve_bound(None, stop.clock_mut())
+        .unwrap();
+    let _ = stop.finish();
+    let spent_expired = clk_expired.spent_sub_ticks().saturating_sub(before_expired);
+
+    assert_eq!(expired_bound, open_bound);
+    assert_eq!(spent_expired, spent_open);
+
+    // Cancellation still returns only the held bound without running a new evaluation pass.
+    let cancelled = clock::CancelToken::new();
+    cancelled.cancel();
+    let (mut lp_cancel, mut clk_cancel) = paused_after_pivot();
+    let held = lp_cancel.held_pending_presolve_bound();
+    let before_cancel = clk_cancel.spent_sub_ticks();
+    let mut stop = clk_cancel.push_stop_frame_sub_ticks(0);
+    let cancel_bound = lp_cancel
+        .certify_pending_presolve_bound(Some(&cancelled), stop.clock_mut())
+        .unwrap();
+    let _ = stop.finish();
+    assert_eq!(cancel_bound, held);
+    assert_eq!(clk_cancel.spent_sub_ticks(), before_cancel);
+}
+
+#[test]
 fn a_reduced_solve_tells_cancellation_from_numerical_trouble() {
     let prob = coupled_blocks_problem(6);
     let mut lp =

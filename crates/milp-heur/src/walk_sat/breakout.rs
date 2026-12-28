@@ -65,6 +65,7 @@ struct Repair<'a> {
     inc: &'a mut row_eval::IncrementalRows,
     lin_weights: Vec<u64>,
     best_viols: usize,
+    /// Empty until `best_viols == 0`.
     best_values: Vec<i64>,
     /// Scan operations of the round not charged yet.
     scan_ops: u64,
@@ -84,14 +85,19 @@ pub(super) fn run_breakout_repair_with_rows(
     inc: &mut row_eval::IncrementalRows,
     frame: &mut clock::ClockFrame<'_>,
 ) -> Option<Vec<i64>> {
-    // Weight table and initial best-point copy.
+    // Weight table and initial sweep charge; best_values is only copied once feasible.
     let num_linear = target.km.num_linear();
+    let best_viols = inc.total_violated();
     scoring::charge_dense_scan(frame, num_linear.saturating_add(values.len()));
     let mut repair = Repair {
         target,
         lin_weights: vec![1_u64; num_linear],
-        best_viols: inc.total_violated(),
-        best_values: values.to_vec(),
+        best_viols,
+        best_values: if best_viols == 0 {
+            values.to_vec()
+        } else {
+            Vec::new()
+        },
         values,
         inc,
         scan_ops: 0,
@@ -208,8 +214,11 @@ impl Repair<'_> {
         let new_viols = self.inc.total_violated();
         if new_viols < self.best_viols {
             self.best_viols = new_viols;
+            // Charge kept to preserve the work sequence.
             scoring::charge_dense_scan(frame, self.values.len());
-            self.best_values = self.values.to_vec();
+            if new_viols == 0 {
+                self.best_values = self.values.to_vec();
+            }
         }
 
         true

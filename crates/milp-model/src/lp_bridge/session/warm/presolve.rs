@@ -251,12 +251,16 @@ impl session::LpSession {
 
     /// Certifies an exact lifted emergency dual lower bound directly from the paused reduced
     /// presolved LP iterate when Pass-1 full-model polish is skipped before steering heuristics.
+    ///
+    /// Matches [`Self::certify_stopped_bound`]: when the clock frame has expired, a single direct
+    /// evaluation (`bound_direct_with_clock`) still runs without correction or pivoting and keeps
+    /// the tighter of the newly certified bound and any already-held bound.
     pub fn certify_pending_presolve_bound(
         &mut self,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<Option<value::Value>, session::SessionError> {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        if clock::CancelToken::any_cancelled(cancel) {
             return Ok(self.held_pending_presolve_bound());
         }
         let session::PresolveWarmState::Pending(ref mut pending) = self.basis.presolve_warm_state
@@ -264,7 +268,7 @@ impl session::LpSession {
             return Ok(None);
         };
         if pending.reduced.session.iterate().is_none() {
-            return Ok(None);
+            return Ok(self.held_pending_presolve_bound());
         }
         let Some(sb) = pending
             .reduced
